@@ -60,7 +60,7 @@ async function startBff(serverUrl: string): Promise<{ url: string; stop: () => v
 
 /** One supporting answer the gate holds back: what it reads, and how its answer ended. */
 interface HeldAnswer {
-  /** `sql` for a grouped query, `cards` for a Card list. */
+  /** `sql` for a grouped query, `cards` for a Card lookup. */
   readonly kind: 'sql' | 'cards';
   readonly sql: string;
   /** `abandoned` when the BFF closed the answer before its end, as it does when it stops the read; `failed` when the gate broke it off. */
@@ -81,22 +81,24 @@ const outcome = (answer: HeldAnswer) => Promise.race([answer.ended, Promise.reso
  * waiting for the server). The BFF then either closes the answer (it stopped
  * the read) or reads it to the end once released (it kept reading).
  * Supporting answers are the grouped queries (facets, overview, timeline,
- * discovery) and, held at the head, the Card list; every other request
+ * discovery) and, held at the head, the Card lookup; every other request
  * passes untouched.
  */
 async function supportGate(target: string) {
   const held: HeldAnswer[] = [];
   const supporting: string[] = [];
+  const cardReads: { method: string; url: string; body: string }[] = [];
   let holding: false | 'head' | 'body' = false;
   const server = createHttpServer((req, res) => {
     const chunks: Buffer[] = [];
     req.on('data', (chunk: Buffer) => chunks.push(chunk));
     req.on('end', () => {
       const body = Buffer.concat(chunks);
+      if (/^\/v1\/cards(\/lookup|\/related|\/by-ref)?(\?|$)/.test(req.url ?? '')) cardReads.push({ method: req.method ?? '', url: req.url ?? '', body: body.toString() });
       const sql = req.method === 'POST' && req.url === '/v1/query' ? String((JSON.parse(body.toString()) as { sql?: string }).sql ?? '') : '';
       const grouped = /GROUPING SETS|grouping\(at\)/.test(sql);
       if (grouped) supporting.push(sql);
-      const kind = grouped ? 'sql' : req.method === 'GET' && /^\/v1\/cards(\?|$)/.test(req.url ?? '') ? 'cards' : undefined;
+      const kind = grouped ? 'sql' : req.method === 'POST' && req.url === '/v1/cards/lookup' ? 'cards' : undefined;
       const stage = kind === 'sql' || (kind === 'cards' && holding === 'head') ? holding : false;
       let open = () => {};
       let broken = false;
@@ -138,6 +140,8 @@ async function supportGate(target: string) {
     held,
     /** How many supporting queries reached the gate so far. */
     supporting: () => supporting.length,
+    /** Every Card list, lookup and related request that reached the gate, in order. */
+    cardReads,
     /** Hold supporting answers after their head (`true`), before it (`'head'`), or not at all. */
     hold: (on: boolean | 'head') => void (holding = on === true ? 'body' : on),
     stop: () => server.close()
@@ -1609,6 +1613,121 @@ test('authenticated card browsing and prompt comparison', async ({ ui }) => {
   expect(await serverHtml(viewer, `${detail}?kind=Prompt&name=${prompt.name}&version=1.1.0`)).toContain('WYRD_PERMISSION_403_DENIED_RBAC');
 });
 
+test('Used by pages a Prompt with 51 Agents: one bounded related read per page and every Agent reachable', async ({ ui }) => {
+  const cards = await Cards.connect({ client: WyrdClient.connect({ serverUrl: ui.serverUrl, credential: ui.adminKey }) });
+  const dir = mkdtempSync(join(tmpdir(), 'wyrd-ui-used-by-'));
+  writeFileSync(join(dir, 'paged-prompt.yaml'), ['apiVersion: wyrd/v1', 'kind: Prompt', 'metadata: {name: paged-prompt, version: 1.0.0}', 'spec:', '  provider: openai', '  model: gpt-test', '  messages:', '  - role: user', '    content: Answer the question.', ''].join('\n'));
+  await cards.declareFromPath(join(dir, 'paged-prompt.yaml'));
+  const agents = Array.from({ length: 51 }, (_, index) => `paged-agent-${String(index).padStart(2, '0')}`);
+  for (let first = 0; first < agents.length; first += 20)
+    await Promise.all(
+      agents.slice(first, first + 20).map((name) => {
+        const path = join(dir, `${name}.yaml`);
+        writeFileSync(path, ['apiVersion: wyrd/v1', 'kind: Agent', `metadata: {name: ${name}, version: 1.0.0}`, 'spec:', '  prompt: {kind: Prompt, name: paged-prompt, version: 1.0.0}', '  execution_route: {kind: native}', ''].join('\n'));
+        return cards.declareFromPath(path);
+      })
+    );
+  const gate = await supportGate(ui.serverUrl);
+  const bff = await startBff(gate.url);
+  try {
+    const page = await signIn(ui.browser, bff.url, TENANT, ui.adminKey);
+    const usedBy = page.getByRole('region', { name: 'Used by', exact: true });
+    // Used by's own related reads; Relationships pages its inbound Cards apart.
+    const related = () =>
+      gate.cardReads
+        .filter((read) => read.url === '/v1/cards/related')
+        .map((read) => JSON.parse(read.body) as { cursor: string | null; card_ref: { name: string }; kinds: string[] })
+        .filter((read) => read.kinds.includes('Agent'));
+    gate.cardReads.length = 0;
+    await page.goto(`${bff.url}/t/${TENANT}/cards/detail?kind=Prompt&name=paged-prompt&version=1.0.0`);
+    // The first page is the first 50 Agents in order, read in one related read, with no error row for the 51st.
+    await expect.poll(() => usedBy.locator('tbody tr').count()).toBe(50);
+    expect(await usedBy.locator('tbody tr').first().textContent()).toContain('paged-agent-00@1.0.0');
+    expect(await usedBy.textContent()).not.toContain('WYRD_');
+    expect(related()).toEqual([expect.objectContaining({ card_ref: expect.objectContaining({ name: 'paged-prompt' }), cursor: null })]);
+    expect(gate.cardReads.filter((read) => read.url === '/v1/cards/lookup')).toEqual([]);
+    // The next page continues from the server's cursor: one more related read, holding only the 51st Agent.
+    gate.cardReads.length = 0;
+    await usedBy.getByRole('button', { name: 'Next page' }).click();
+    await expect.poll(() => new URL(page.url()).searchParams.get('related')).toBeTruthy();
+    await expect.poll(() => usedBy.locator('tbody tr').count()).toBe(1);
+    expect(await usedBy.locator('tbody tr').first().textContent()).toContain('paged-agent-50@1.0.0');
+    expect(await usedBy.getByRole('button', { name: 'Next page' }).count()).toBe(0);
+    expect(related()).toEqual([expect.objectContaining({ cursor: new URL(page.url()).searchParams.get('related') })]);
+    // Back returns to the first page.
+    await page.goBack();
+    await expect.poll(() => usedBy.locator('tbody tr').count()).toBe(50);
+  } finally {
+    bff.stop();
+    gate.stop();
+  }
+});
+
+test('Relationships pages a Prompt with 1001 referring Agents: a bounded root, one related read per page and every Agent reached once', async ({ ui }) => {
+  const client = WyrdClient.connect({ serverUrl: ui.serverUrl, credential: ui.adminKey });
+  const cards = await Cards.connect({ client });
+  const dir = mkdtempSync(join(tmpdir(), 'wyrd-ui-relationships-'));
+  writeFileSync(join(dir, 'wide-prompt.yaml'), ['apiVersion: wyrd/v1', 'kind: Prompt', 'metadata: {name: wide-prompt, version: 1.0.0}', 'spec:', '  provider: openai', '  model: gpt-test', '  messages:', '  - role: user', '    content: Answer the question.', ''].join('\n'));
+  await cards.declareFromPath(join(dir, 'wide-prompt.yaml'));
+  const agents = Array.from({ length: 1001 }, (_, index) => `wide-agent-${String(index).padStart(4, '0')}`);
+  // One declaration has one root, so each Agent is its own declaration, 50 at a time.
+  for (let first = 0; first < agents.length; first += 50)
+    await Promise.all(
+      agents.slice(first, first + 50).map((name) => {
+        const path = join(dir, `${name}.yaml`);
+        writeFileSync(path, ['apiVersion: wyrd/v1', 'kind: Agent', `metadata: {name: ${name}, version: 1.0.0}`, 'spec:', '  prompt: {kind: Prompt, name: wide-prompt, version: 1.0.0}', '  execution_route: {kind: native}', ''].join('\n'));
+        return cards.declareFromPath(path);
+      })
+    );
+  // The Card read answers the Card and its outbound edges alone, however many Agents reference it.
+  const token = await client.accessToken();
+  const root = await fetch(`${ui.serverUrl}/v1/cards/by-ref?kind=Prompt&name=wide-prompt&version=1.0.0`, { headers: { 'x-wyrd-access-token': `Bearer ${token}` } });
+  const body = await root.text();
+  const relationships = (JSON.parse(body) as { card: { relationships?: Record<string, unknown> } }).card.relationships ?? {};
+  expect(Object.keys(relationships).filter((key) => key.startsWith('inbound'))).toEqual([]);
+  expect(body.length).toBeLessThan(4096);
+
+  const gate = await supportGate(ui.serverUrl);
+  const bff = await startBff(gate.url);
+  try {
+    const page = await signIn(ui.browser, bff.url, TENANT, ui.adminKey);
+    const list = page.getByRole('region', { name: 'Relationships', exact: true });
+    const shown = () => list.locator('li button').evaluateAll((rows) => rows.map((row) => (row.getAttribute('aria-label') ?? '').replace(/#.*$/, '')));
+    const inboundPages = () => gate.cardReads.filter((read) => read.url === '/v1/cards/related' && (JSON.parse(read.body) as { kinds: unknown[] }).kinds.length === 0).map((read) => (JSON.parse(read.body) as { cursor: string | null }).cursor);
+    const reached: string[] = [];
+    const budgets: number[] = [];
+    gate.cardReads.length = 0;
+    await page.goto(`${bff.url}/t/${TENANT}/cards/detail?kind=Prompt&name=wide-prompt&version=1.0.0`);
+    for (;;) {
+      await expect.poll(() => list.locator('li button').count()).toBeGreaterThan(0);
+      const cursor = new URL(page.url()).searchParams.get('inbound');
+      const rows = await shown();
+      // Each page reads the root once, by its exact identity alone, and exactly one inbound related page from the URL's cursor.
+      const roots = gate.cardReads.filter((read) => read.url.startsWith('/v1/cards/by-ref?') && new URLSearchParams(read.url.split('?')[1]).get('name') === 'wide-prompt');
+      expect(roots.map((read) => read.url)).toEqual(['/v1/cards/by-ref?kind=Prompt&name=wide-prompt&version=1.0.0']);
+      expect(inboundPages()).toEqual([cursor]);
+      budgets.push(gate.cardReads.length);
+      reached.push(...rows);
+      const next = list.getByRole('button', { name: 'Next page' });
+      if ((await next.count()) === 0) break;
+      expect(rows).toHaveLength(50);
+      gate.cardReads.length = 0;
+      await next.click();
+      await expect.poll(() => new URL(page.url()).searchParams.get('inbound')).not.toBe(cursor);
+      await expect.poll(async () => (await shown())[0]).not.toBe(rows[0]);
+    }
+    // 21 pages: 20 full pages and one holding the last Agent; every Agent once, with no row replayed across pages.
+    expect(budgets).toHaveLength(21);
+    expect(new Set(budgets)).toEqual(new Set([4]));
+    expect(reached).toHaveLength(1001);
+    expect(new Set(reached)).toEqual(new Set(agents.map((name) => `used by Agent/${name}@1.0.0`)));
+    expect(await list.textContent()).not.toContain('WYRD_');
+  } finally {
+    bff.stop();
+    gate.stop();
+  }
+});
+
 test('an exact Verifier Card page draws its declared graph and where it runs', async ({ ui }) => {
   const cards = await Cards.connect({ client: WyrdClient.connect({ serverUrl: ui.serverUrl, credential: ui.adminKey }) });
   // A Service bound to a three-step Verifier, and a second version of a small Verifier.
@@ -2103,6 +2222,25 @@ judged('the Verify dashboard filters, groups, brushes, pages, opens an execution
     { timeout: 90_000, interval: 1_000 }
   );
 
+  // 201 Verifiers no execution names, sorted by name ahead of the judged ones: a first page of 200 Verifiers by name would hold none of the shown ones.
+  const unrelatedDir = mkdtempSync(join(tmpdir(), 'wyrd-ui-verify-unrelated-'));
+  const unrelated = new Set<string>();
+  for (let first = 1; first <= 201; first += 20) {
+    const batch = Array.from({ length: Math.min(20, 202 - first) }, (_, offset) => first + offset);
+    const receipts = await Promise.all(
+      batch.map((index) => {
+        const path = join(unrelatedDir, `unrelated-${index}.yaml`);
+        writeFileSync(
+          path,
+          ['apiVersion: wyrd/v1', 'kind: Verifier', `metadata: {name: aaa-unrelated-${String(index).padStart(3, '0')}, version: 1.0.0}`, 'spec:', '  inputs: {answer: {type: json}}', '  requirements:', '    - id: says-yes', '      statement: The answer is "yes"', '      check: {kind: assert, path: inputs.answer, operator: equals, expected: "yes"}', ''].join('\n')
+        );
+        return cards.declareFromPath(path);
+      })
+    );
+    for (const receipt of receipts) unrelated.add(declared(receipt).uid);
+  }
+  expect(unrelated.size).toBe(201);
+
   const tenant = 'test-tenant-1';
   buildUi();
   // Every server read passes through the support gate, which holds supporting queries only when asked.
@@ -2126,6 +2264,7 @@ judged('the Verify dashboard filters, groups, brushes, pages, opens an execution
     server.flushBifrost();
 
     // Verify is a destination of the tenant shell; it opens on the newest page of every accepted execution.
+    gate.cardReads.length = 0;
     await page.getByRole('navigation', { name: 'Destinations' }).getByRole('link', { name: 'Verify' }).click();
     await page.waitForURL(list);
     await expect.poll(() => rows.count()).toBe(50);
@@ -2134,6 +2273,15 @@ judged('the Verify dashboard filters, groups, brushes, pages, opens an execution
     for (const title of ['Executions', 'By Verifier']) await expect.poll(() => page.getByRole('region', { name: title }).locator('svg.plot').count()).toBe(1);
     // The Verifier is named from its Card; the pending execution is counted under its recorded status.
     await expect.poll(() => rail.getByRole('button', { name: /turn-check@1\.0\.0/ }).count()).toBe(1);
+    await expect.poll(() => rail.getByRole('button', { name: /answer-check@/ }).count()).toBe(1);
+    // Past 201 unrelated Verifiers, the names come from one lookup of only the UIDs the page shows, never a Verifier listing.
+    const lookups = gate.cardReads.filter((read) => read.url === '/v1/cards/lookup');
+    expect(lookups).toHaveLength(1);
+    expect(gate.cardReads.filter((read) => read.method === 'GET' && read.url.startsWith('/v1/cards?'))).toEqual([]);
+    const asked = (JSON.parse(lookups[0].body) as { uids: string[] }).uids;
+    expect(asked).toContain(assistant.answerCheck.uid);
+    expect(new Set(asked).size).toBe(asked.length);
+    expect(asked.filter((uid) => unrelated.has(uid))).toEqual([]);
     const unfinished = rail.getByRole('button', { name: /^(queued|pending) 1$/ });
     await expect.poll(() => unfinished.count()).toBe(1);
     await captureExecution(page, 'verify-dashboard');
@@ -2356,24 +2504,24 @@ judged('the Verify dashboard filters, groups, brushes, pages, opens an execution
     expect([await rows.count(), await rail.getByRole('button').count()]).toEqual([50, 0]);
     await captureLifecycle(page, 'verify-support-error');
 
-    // Support still waiting for the server's answer is stopped too, the Card-name list included: superseded, then left, each request is closed before any head.
+    // Support still waiting for the server's answer is stopped too: superseded, then left, each request is closed before any head. Verifier names wait for that answer, so none is asked for.
     const kinds = (answers: readonly HeldAnswer[]) => answers.map((answer) => answer.kind).sort();
     await page.goto(list);
     await expect.poll(() => rail.getByRole('button', { name: /failed/ }).count(), { timeout: 30_000 }).toBe(1);
     gate.held.length = 0;
     gate.hold('head');
     await rail.getByRole('button', { name: /failed/ }).click();
-    await expect.poll(() => kinds(gate.held)).toEqual(['cards', 'sql']);
+    await expect.poll(() => kinds(gate.held)).toEqual(['sql']);
     await expect.poll(() => rows.count()).toBe(1);
     await rail.getByRole('button', { name: /completed/ }).click();
-    await expect.poll(() => gate.held.length).toBe(4);
-    expect(kinds(gate.held.slice(2))).toEqual(['cards', 'sql']);
-    await expect.poll(() => Promise.all(gate.held.slice(0, 2).map(outcome))).toEqual(['abandoned', 'abandoned']);
+    await expect.poll(() => gate.held.length).toBe(2);
+    expect(kinds(gate.held.slice(1))).toEqual(['sql']);
+    await expect.poll(() => outcome(gate.held[0])).toBe('abandoned');
     await page.getByRole('navigation', { name: 'Destinations' }).getByRole('link', { name: 'Observe' }).click();
     gate.hold(false);
-    for (const answer of gate.held.slice(4)) answer.release();
+    for (const answer of gate.held.slice(2)) answer.release();
     await page.waitForURL(/\/observe/);
-    await expect.poll(() => Promise.all(gate.held.slice(2, 4).map(outcome))).toEqual(['abandoned', 'abandoned']);
+    await expect.poll(() => outcome(gate.held[1])).toBe('abandoned');
     for (const answer of gate.held) answer.release();
 
     // Live waits for its support before its next refresh, and stops when paused or left.

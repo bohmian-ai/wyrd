@@ -1595,6 +1595,262 @@ async fn the_card_inventory_counts_only_readable_versions() {
     deployment.shutdown().await;
 }
 
+/// One Card lookup returns every named Card the reader may see, once, in
+/// kind, name and version order. A `code-review` family reader naming both
+/// releases, an unrelated Verifier and a missing version gets the two
+/// releases alone; the administrator gets the unrelated Verifier by UID with
+/// its stored spec, and no longer after deleting it. A Prompt reader never
+/// learns the Agent that references the Prompt, through inbound refs, by UID
+/// or as a related Card; an exact-version Prompt reader who may read that
+/// Agent family, and the administrator, see it. A key without Card read is
+/// refused, and more than 1000 refs and UIDs are refused before any read.
+///
+/// # Panics
+/// Panics when a step fails or an outcome differs.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the repository-managed Postgres journey lifecycle"]
+async fn the_card_lookup_returns_only_live_readable_cards() {
+    use wyrd_ai::cards::{
+        CardKind, CardLookupRequest, CardSelector, RelatedCardsRequest, RelatedCardsResponse,
+        RelatedDirection,
+    };
+
+    let deployment = Deployment::start().await;
+    let cards = deployment.cards().await;
+    let first = declare(&cards, "cards/repository_declaration/code-review.yaml").await;
+    let second = declare(&cards, "cards/repository_declaration/code-review-2.yaml").await;
+    let unrelated = declare(&cards, "cards/repository_declaration/unrelated.yaml").await;
+    let one = crate::support::declared(&first, "code-review");
+    let two = crate::support::declared(&second, "code-review");
+    let other = crate::support::declared(&unrelated, "unrelated-check");
+    let missing = wyrd_ai::cards::CardRef {
+        version: "9.9.9".parse().expect("the version parses"),
+        uid: None,
+        ..one.clone()
+    };
+    let request = CardLookupRequest {
+        refs: vec![two.clone(), other.clone(), one.clone(), missing],
+        uids: Vec::new(),
+        include_spec: false,
+        include_inbound: true,
+    };
+    let names = |response: &wyrd_ai::cards::CardLookupResponse| -> Vec<String> {
+        response
+            .items
+            .iter()
+            .map(|item| format!("{}@{}", item.card.name, item.card.version))
+            .collect()
+    };
+
+    let family = deployment
+        .granted_key(
+            "lookup_family",
+            &[json!({"resource": "cards", "action": "read", "scope": {"card": {"family": {"kind": "Verifier", "name": "code-review"}}}})],
+        )
+        .await;
+    let family = Cards::connect_with(&deployment.client(&family))
+        .await
+        .expect("the key connects");
+    let found = family
+        .lookup(&request)
+        .await
+        .expect("the family reader looks up");
+    assert_eq!(names(&found), ["code-review@1.0.0", "code-review@2.0.0"]);
+    assert!(found.items.iter().all(|item| item.spec.is_none()));
+    assert!(
+        found
+            .items
+            .iter()
+            .all(|item| item.inbound_refs.as_ref().is_some_and(Vec::is_empty)),
+        "{found:?}"
+    );
+
+    let by_uid = CardLookupRequest {
+        refs: Vec::new(),
+        uids: vec![other.uid.clone().expect("the server resolves the UID")],
+        include_spec: true,
+        include_inbound: false,
+    };
+    let admin = cards
+        .lookup(&by_uid)
+        .await
+        .expect("the administrator looks up");
+    assert_eq!(names(&admin), ["unrelated-check@1.0.0"]);
+    let spec = admin.items[0].spec.as_ref().expect("the spec is included");
+    assert_eq!(
+        spec["description"],
+        "Lives beside wyrd.toml but no Repository selects it."
+    );
+    cards
+        .delete(CardSelector::exact(other.clone()))
+        .await
+        .expect("the administrator deletes the unrelated Verifier");
+    let after = cards
+        .lookup(&by_uid)
+        .await
+        .expect("the lookup still answers");
+    assert!(
+        after.items.is_empty(),
+        "a deleted Card is omitted: {after:?}"
+    );
+    let all = cards
+        .lookup(&request)
+        .await
+        .expect("the administrator looks up refs");
+    assert_eq!(names(&all), ["code-review@1.0.0", "code-review@2.0.0"]);
+
+    // A readable Prompt referenced by an Agent its reader may not read.
+    let prompt = crate::support::declared(
+        &declare(&cards, "cards/ui_cards/support-reply-1.1.0.yaml").await,
+        "support-reply",
+    );
+    let agent = crate::support::declared(
+        &declare(&cards, "cards/ui_cards/reply-agent.yaml").await,
+        "reply-agent",
+    );
+    let referred = CardLookupRequest {
+        refs: vec![prompt.clone()],
+        uids: vec![agent.uid.clone().expect("the server resolves the UID")],
+        include_spec: false,
+        include_inbound: true,
+    };
+    let users = RelatedCardsRequest {
+        card_ref: prompt.clone(),
+        direction: RelatedDirection::Inbound,
+        kinds: Vec::new(),
+        include_spec: false,
+        include_inbound: false,
+        cursor: None,
+    };
+    let uses = RelatedCardsRequest {
+        card_ref: agent.clone(),
+        direction: RelatedDirection::Outbound,
+        kinds: vec![CardKind::Prompt],
+        include_spec: true,
+        ..users.clone()
+    };
+    let related = |response: &RelatedCardsResponse| -> Vec<String> {
+        response
+            .items
+            .iter()
+            .map(|item| format!("{}@{}", item.card.name, item.card.version))
+            .collect()
+    };
+    let prompt_reader = deployment
+        .granted_key(
+            "lookup_prompt_family",
+            &[json!({"resource": "cards", "action": "read", "scope": {"card": {"family": {"kind": "Prompt", "name": "support-reply"}}}})],
+        )
+        .await;
+    let prompt_reader = Cards::connect_with(&deployment.client(&prompt_reader))
+        .await
+        .expect("the key connects");
+    let seen = prompt_reader
+        .lookup(&referred)
+        .await
+        .expect("the Prompt reader looks up");
+    assert_eq!(names(&seen), ["support-reply@1.1.0"]);
+    assert_eq!(seen.items[0].inbound_refs, Some(Vec::new()), "{seen:?}");
+    assert!(!seen.items[0].more_inbound);
+    let page = prompt_reader
+        .related(&users)
+        .await
+        .expect("the Prompt reader reads related Cards");
+    assert!(
+        page.items.is_empty() && page.next_cursor.is_none(),
+        "{page:?}"
+    );
+    let page = prompt_reader
+        .related(&uses)
+        .await
+        .expect("a hidden root relates to nothing");
+    assert!(page.items.is_empty(), "{page:?}");
+
+    let exact = deployment
+        .granted_key(
+            "lookup_prompt_version",
+            &[
+                json!({"resource": "cards", "action": "read", "scope": {"card": {"version": {"kind": "Prompt", "name": "support-reply", "uid": prompt.uid}}}}),
+                json!({"resource": "cards", "action": "read", "scope": {"card": {"family": {"kind": "Agent", "name": "reply-agent"}}}}),
+            ],
+        )
+        .await;
+    let exact = Cards::connect_with(&deployment.client(&exact))
+        .await
+        .expect("the key connects");
+    let seen = exact
+        .lookup(&referred)
+        .await
+        .expect("the exact reader looks up");
+    assert_eq!(names(&seen), ["reply-agent@1.0.0", "support-reply@1.1.0"]);
+    let sources = seen.items[1].inbound_refs.clone().unwrap_or_default();
+    assert_eq!(
+        sources
+            .iter()
+            .map(|source| source.uid.clone())
+            .collect::<Vec<_>>(),
+        std::slice::from_ref(&agent.uid)
+    );
+    let page = exact
+        .related(&users)
+        .await
+        .expect("the exact reader reads related Cards");
+    assert_eq!(related(&page), ["reply-agent@1.0.0"]);
+    // A Card read names only what the Card references: the Agent names its
+    // Prompt, and the Prompt's read never lists the Agent paged above.
+    let read = exact
+        .get(CardSelector::Exact(prompt.clone()))
+        .await
+        .expect("the exact reader reads the Prompt");
+    assert!(read.relationships.outbound_refs.is_empty(), "{read:?}");
+    let read = exact
+        .get(CardSelector::Exact(agent.clone()))
+        .await
+        .expect("the exact reader reads the Agent");
+    let referenced: Vec<&str> = read
+        .relationships
+        .outbound_refs
+        .iter()
+        .map(|edge| edge.card_ref.name.as_str())
+        .collect();
+    assert_eq!(referenced, ["support-reply"]);
+
+    let page = cards
+        .related(&uses)
+        .await
+        .expect("the administrator reads the Agent's Prompt");
+    assert_eq!(related(&page), ["support-reply@1.1.0"]);
+    assert!(page.items[0].spec.is_some() && page.next_cursor.is_none());
+
+    let none = deployment
+        .scoped_key("lookup_no_cards", &["executions:read"])
+        .await;
+    let none = Cards::connect_with(&deployment.client(&none))
+        .await
+        .expect("the key connects");
+    let refused = none
+        .lookup(&request)
+        .await
+        .expect_err("no Card read is refused");
+    assert_eq!(refused.code(), "WYRD_PERMISSION_403_DENIED_RBAC");
+    let refused = none
+        .related(&users)
+        .await
+        .expect_err("no Card read is refused a related read");
+    assert_eq!(refused.code(), "WYRD_PERMISSION_403_DENIED_RBAC");
+
+    let over = CardLookupRequest {
+        refs: vec![one.clone(); 1001],
+        ..CardLookupRequest::default()
+    };
+    let refused = cards
+        .lookup(&over)
+        .await
+        .expect_err("1001 entries are refused");
+    assert_eq!(refused.code(), "WYRD_REGISTRY_400_LIST_LIMIT_OUT_OF_RANGE");
+    deployment.shutdown().await;
+}
+
 /// Family and exact-version editors author, upload and delete only the Cards
 /// their grants cover.
 ///

@@ -14,6 +14,8 @@ declare global {
       platformSession?: PlatformSession;
       sessionProblem: WyrdProblem | null;
       tenant?: TenantContext;
+      /** This request's one `/principals/me` read, shared by the layout and the page. */
+      profile?: Promise<import('$lib/server/profile').ProfileRead>;
     }
     /** adapter-node's incoming request; absent outside the Node server. */
     interface Platform {

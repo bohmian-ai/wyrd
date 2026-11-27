@@ -436,6 +436,9 @@ relationship), `Skill`, and `Bifrost` (server state) are not Card kinds.
 Every Card uses one envelope: `apiVersion: wyrd/v1`, `metadata`, `kind`,
 `spec`, server-derived `relationships`, and server-managed `status`. There is
 no outer `kind: Card` wrapper and no `spec.type` discriminator.
+`relationships` holds the Card's outbound references only (`outbound`,
+`outbound_refs`); the Cards referencing it are paged through `cards.related`
+(see Related Cards), and a lookup's bounded `inbound_refs` preview.
 `metadata.labels` are short indexed classification fields that humans,
 agents, and inventory views filter on; `metadata.annotations` carry
 longer descriptive context that travels with the Card but is not indexed.
@@ -3335,7 +3338,8 @@ GitHub request and survive disconnect; new PR work retains provider availability
 selected declaration authority and webhook checks.
 
 `status.repository` projects the server-managed `full_name`, whether this
-version is `selected`, and the family's `selected_version`. Adding repository
+version is `selected`, the family's `selected_version`, and the
+`selected_bindings` count that version declares. Adding repository
 access never creates a Repository Card or bindings, and `verified_by: []`
 selects no automatic reviews without disconnecting access.
 
@@ -3439,6 +3443,61 @@ prereleases are present. Both are read in one PostgreSQL transaction in
 the caller's tenant and are authorized and audited as
 `card.read.inventory`; a caller without Card read is refused with
 `WYRD_PERMISSION_403_DENIED_RBAC`, never given zero counts.
+
+### Card lookup
+
+`POST /v1/cards/lookup` takes `CardLookupRequest`: exact `refs` (kind,
+name, version) and `uids`, at most 1000 together, with optional
+`include_spec` and `include_inbound`. It returns `CardLookupResponse`:
+each live Card the caller may read once, as a summary ordered by kind,
+name and version, with its stored spec and its UID-bearing inbound refs
+when asked. Inbound refs are the first 50 live Cards the caller may read
+that point at the Card, by kind, name, version and UID; `more_inbound`
+says more exist. A missing, deleted or unreadable Card is omitted rather
+than refused, so a reader cannot tell them apart, and an unreadable Card
+never appears among inbound refs. More than 1000 entries is
+`WYRD_REGISTRY_400_LIST_LIMIT_OUT_OF_RANGE`. One SQL statement reads the
+batch through the Card identity indexes in the caller's tenant; it is
+authorized and audited as `card.read.lookup`. The MCP tool
+`cards.lookup` is the same read.
+
+### Related Cards
+
+`POST /v1/cards/related` takes `RelatedCardsRequest`: one exact
+`card_ref`, a `direction` (`inbound`, the Cards referencing it, or
+`outbound`, the Cards it references), optional `kinds`, `include_spec`,
+`include_inbound` and an opaque `cursor`. It returns
+`RelatedCardsResponse`: one page of at most 50 live related Cards the
+caller may read, each once, as lookup items ordered by kind, name, version
+and UID, with `next_cursor` for the rest. An absent or unreadable
+`card_ref` relates to nothing, so the page is empty. One SQL statement
+builds the page in the caller's tenant as one keyset range of the edge
+table: each edge stores both ends' kind, name, version and UID, so the
+`kinds` filter and the cursor bound the range and a page reads its own rows,
+with no sort over the Card's other edges. It is authorized and
+audited as `card.read.related`. The MCP tool `cards.related` is the same
+read.
+
+A Card read (HTTP by-ref and by-UID, MCP `cards.get`, every SDK and CLI
+get) never embeds the Cards that reference it: those are this paged
+collection, `direction: inbound`. A read issues the same statements
+whatever the number of referencing Cards.
+
+### Repository listing
+
+`GET /v1/cards/repositories` takes `ListRepositoriesRequest` query
+parameters (`query`, `show`, `repository_id`, `reachable`, `limit` up to
+200, default 50, and an opaque `cursor`). It returns
+`ListRepositoriesResponse`: one row per Repository Card family, with its
+version count, selected version, the version a row opens, the selected
+version's binding count and readiness, joined to the tenant's GitHub
+connection by provider repository id. Reachable repositories with no
+Card follow, only when the caller may read the GitHub connection
+(`undeclared_included`). Families sort by name, then undeclared rows by
+`owner/name`; `total` counts every row before filters. One SQL statement
+builds the page in the caller's tenant, authorized and audited as
+`card.read.repositories`. The MCP tool `cards.repositories` is the same
+read.
 
 ### Heavy artifacts
 

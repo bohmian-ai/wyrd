@@ -21,7 +21,7 @@
     if (valid.name === 'card.open') {
       await goto(`${base}/cards/detail${writeDetail((valid.input as { card_ref: CardRef }).card_ref)}`);
     } else if (valid.name === 'cards.more') {
-      await goto(`${base}/cards${writeInventory({ ...props?.input, ...(valid.input as { pages: number }) })}`, { replaceState: true, noScroll: true, keepFocus: true });
+      await goto(`${base}/cards${writeInventory({ ...props?.input, ...(valid.input as { cursor: string }) })}`, { keepFocus: true });
     } else {
       await goto(`${base}/cards${writeInventory(valid.input as CardInventoryInput)}`, { keepFocus: true, noScroll: true });
     }

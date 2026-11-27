@@ -89,6 +89,12 @@ export type WireRequest =
   | { readonly op: 'cards.get_by_uid'; readonly kind: CardRef['kind']; readonly card_uid: string }
   /** The caller's readable Card versions counted per kind, and the newest registrations: the `cards/inventory` read. */
   | { readonly op: 'cards.inventory' }
+  /** Many Cards by exact ref or UID in one registry statement: the `cards/lookup` read. */
+  | ({ readonly op: 'cards.lookup' } & CardTypes.CardLookupRequest)
+  /** One page of the Cards related to one exact Card, in one registry statement: the `cards/related` read. */
+  | ({ readonly op: 'cards.related' } & CardTypes.RelatedCardsRequest)
+  /** One page of Repository families with selection, access and bindings: the `cards/repositories` read. */
+  | ({ readonly op: 'cards.repositories' } & CardTypes.ListRepositoriesRequest)
   | { readonly op: 'verification.get_execution_details'; readonly execution_id: string }
   /** The reader's own assessment of one finding of the selected report and one page of other authors'. */
   | ({ readonly op: 'verification.get_finding_feedback'; readonly execution_id: string } & CardTypes.FindingFeedbackQuery)
@@ -129,6 +135,9 @@ export interface WireResponses {
   'github.get_connection': GithubConnectionView;
   'cards.get_by_uid': RegisteredCard;
   'cards.inventory': CardTypes.CardInventoryResponse;
+  'cards.lookup': CardTypes.CardLookupResponse;
+  'cards.related': CardTypes.RelatedCardsResponse;
+  'cards.repositories': CardTypes.ListRepositoriesResponse;
   'verification.get_execution_details': CardTypes.VerificationDetails;
   'verification.get_finding_feedback': CardTypes.FindingFeedbackPage;
   'verification.list_invocations': CardTypes.InvocationPage;

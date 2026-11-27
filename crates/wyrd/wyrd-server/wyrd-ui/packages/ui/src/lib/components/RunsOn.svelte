@@ -1,7 +1,7 @@
 <!--
-  Where an exact Verifier version runs: each Service or Agent that binds it,
-  the subject of each binding and when it runs. A refused owner read keeps
-  its row.
+  Where an exact Verifier version runs: one page of the Services and Agents
+  that reference it, the subject of each binding and when it runs, and the
+  next page.
 -->
 <script lang="ts">
   import type { ActionProps, CardRef } from '../contract.js';
@@ -14,6 +14,7 @@
   let { input, result, actions = {}, onaction }: RunsOnProps & ActionProps = $props();
 
   const state = $derived(actions['card.open']);
+  const more = $derived(actions['related.more']);
   const disabled = $derived(!onaction || state?.state === 'pending' || state?.state === 'unavailable');
   const open = (ref: CardRef) => onaction?.({ name: 'card.open', input: { card_ref: ref } });
 </script>
@@ -21,25 +22,26 @@
 <Panel title="Runs on" note="Bindings that pin this exact version">
   {#if result.state === 'populated'}
     <ul class="flush">
-      {#each result.data as owner (fmtCardRef(owner.ref))}
+      {#each result.data.owners as owner (fmtCardRef(owner.ref))}
         <li>
           <span class="owner">
             <span class="kind">{owner.ref.kind}</span>
             <button type="button" class="open" {disabled} title={fmtCardRef(owner.ref)} onclick={() => open(owner.ref)}>{owner.ref.name}@{owner.ref.version}</button>
           </span>
-          {#if owner.bindings.state === 'populated'}
-            {#each owner.bindings.data as binding, index (index)}
-              <span class="muted">{binding.subject ? `component ${binding.subject}` : 'the whole Card'} · {binding.when}</span>
-            {:else}
-              <span class="muted">references this version without a binding</span>
-            {/each}
+          {#each owner.bindings as binding, index (index)}
+            <span class="muted">{binding.subject ? `component ${binding.subject}` : 'the whole Card'} · {binding.when}</span>
           {:else}
-            <span class="muted">{owner.bindings.problem.title} ({owner.bindings.problem.code})</span>
-          {/if}
+            <span class="muted">references this version without a binding</span>
+          {/each}
         </li>
       {/each}
     </ul>
     <ActionNote {state} />
+    {#if result.data.next}
+      {@const cursor = result.data.next}
+      <ActionNote state={more} />
+      <button type="button" class="open next" disabled={!onaction || more?.state === 'pending'} onclick={() => onaction?.({ name: 'related.more', input: { cursor } })}>Next page</button>
+    {/if}
   {:else if result.state === 'empty'}
     <EmptyState state="empty" title={result.reason} />
   {:else if result.state === 'loading'}
@@ -71,6 +73,9 @@
     display: flex;
     align-items: center;
     gap: 8px;
+  }
+  .next {
+    margin: 9px 16px;
   }
   .kind {
     border: 1px solid var(--selected-border);

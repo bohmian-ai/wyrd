@@ -1,8 +1,9 @@
 import { fail, isHttpError, redirect } from '@sveltejs/kit';
-import type { CredentialList, CurrentUserProfile } from 'wyrd-ai';
+import type { CredentialList } from 'wyrd-ai';
 import { reject } from '$lib/server/auth/session';
 import { browserSessions, type BrowserSession } from '$lib/server/auth/browser-sessions';
 import { field } from '$lib/server/form';
+import { currentProfile } from '$lib/server/profile';
 import { problem, retryAfter, safeProblem, upstreamProblem } from '$lib/server/problem';
 import type { Actions, PageServerLoad, RequestEvent } from './$types';
 
@@ -39,8 +40,12 @@ export const load: PageServerLoad = async (event) => {
     const session = signedIn(event);
     // The session already names its principal, so the key page does not wait for the profile.
     const read = async <T>(path: string) => (await (await call(session, 'GET', path)).json()) as T;
+    const profileOf = async () => {
+      const shared = await currentProfile(event.locals, session);
+      return shared.ok ? shared.profile : reject(shared.problem);
+    };
     const [profile, keys, methods] = await Promise.all([
-      read<CurrentUserProfile>('/principals/me'),
+      profileOf(),
       read<CredentialList>(keysPath(session.principalId, event.url.searchParams.get('after'))),
       browserSessions.methods(session.tenantKey, event.url)
     ]);

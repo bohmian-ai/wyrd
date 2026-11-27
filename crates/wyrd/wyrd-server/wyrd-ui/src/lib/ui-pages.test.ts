@@ -538,6 +538,40 @@ test('a Card page reads its Card once and lists its versions once, whichever pan
   }
 });
 
+test('a Card page starts its overview reads once the Card is readable, while the header still lists versions', async () => {
+  // Version listings are held until released; every other read answers from the fixtures.
+  const started: WireRequest['op'][] = [];
+  const held: (() => void)[] = [];
+  const deferred = (root: Executor): Executor => ({
+    run: (batch, signal) => {
+      started.push(...batch.map((request) => request.op));
+      const answer = () => (batch[0].op === 'cards.get_by_ref' ? root : fixtureExecutor).run(batch, signal);
+      return batch.some((request) => request.op === 'cards.list') ? new Promise<void>((release) => held.push(release)).then(answer) : answer();
+    }
+  });
+  const open = (root: Executor, ref: { kind: string; name: string; version: string } = PROMPT) => {
+    started.length = 0;
+    held.length = 0;
+    host.executor = deferred(root);
+    const url = new URL(`http://ui.test/t/acme/cards/detail?${new URLSearchParams(ref)}`);
+    return loadCardDetail({ locals: { browserSession: { client: () => ({}) } }, url, request: new Request(url) } as never) as Promise<Record<string, unknown>>;
+  };
+
+  // A readable Card: the related pages have started while the version listing is still pending.
+  const page = open(fixtureExecutor);
+  await waitFor(() => expect(started.filter((op) => op === 'cards.related')).toHaveLength(2));
+  expect(held).toHaveLength(1);
+  held[0]();
+  expect(Object.keys(await page)).toEqual(expect.arrayContaining(['header', 'facts', 'relationships', 'prompt']));
+
+  // A denied or absent Card starts no dependent read and lists no versions.
+  for (const [root, ref] of [[stateExecutors.denied, PROMPT], [fixtureExecutor, { ...PROMPT, version: '9.9.9' }]] as const) {
+    const refused = await open(root, ref);
+    expect(started, `${ref.version}`).toEqual(['cards.get_by_ref']);
+    expect(Object.keys(refused)).not.toContain('relationships');
+  }
+});
+
 test('an exact Verifier Card page shows its definition, versions and where it runs', async () => {
   const requests: WireRequest[] = [];
   const through = (executor: Executor): Executor => ({ run: (batch, signal) => (requests.push(...batch), executor.run(batch, signal)) });
@@ -568,8 +602,13 @@ test('an exact Verifier Card page shows its definition, versions and where it ru
     `/t/acme/verify?${new URLSearchParams({ where: JSON.stringify([{ column: 'verifier_card_uid', value: verifiers['ticket-policy@1.1.0'].metadata.uid }]) })}`
   );
   // Only exact Card reads: the header gates the rest, and nothing reads executions or telemetry.
-  expect(new Set(requests.map((request) => request.op))).toEqual(new Set(['cards.get_by_ref', 'cards.list']));
+  expect(new Set(requests.map((request) => request.op))).toEqual(new Set(['cards.get_by_ref', 'cards.list', 'cards.related']));
   expect(requests.filter((request) => request.op === 'cards.get_by_ref').every((request) => 'version' in request.card_ref && /^\d/.test(request.card_ref.version))).toBe(true);
+  // Where it runs reads one page of its owners in one related read, never one read per owner; Relationships reads one page of its inbound Cards.
+  expect(requests.filter((request) => request.op === 'cards.related')).toEqual([
+    { op: 'cards.related', card_ref: { kind: 'Verifier', name: 'ticket-policy', version: '1.1.0' }, direction: 'inbound', cursor: null },
+    { op: 'cards.related', card_ref: { kind: 'Verifier', name: 'ticket-policy', version: '1.1.0' }, direction: 'inbound', kinds: ['Agent', 'Service'], include_spec: true, cursor: null }
+  ]);
 
   // Version navigation is exact and read-only: choosing a version navigates to that version's URL.
   await fireEvent.change(page.getByRole('combobox'), { target: { value: '1.0.0' } });
@@ -1010,8 +1049,9 @@ test('the Verify dashboard reads one population and keeps its investigation in t
   expect(table.getAllByText('ticket-policy')).toHaveLength(5);
   expect(page.getByLabelText('WHERE: read-only projection of the active filters')).toHaveTextContent('select facet values to filter');
   // Bounded shared reads only: every query is one batch read of the executions population, and no row is hydrated.
-  expect(new Set(requests.map((request) => request.op))).toEqual(new Set(['bifrost.query', 'cards.list']));
-  expect(requests.filter((request) => request.op === 'cards.list')).toEqual([{ op: 'cards.list', kind: 'Verifier', limit: 200 }]);
+  // Verifier names come from one lookup of the UIDs the facets and chart show, never a Verifier listing page.
+  expect(new Set(requests.map((request) => request.op))).toEqual(new Set(['bifrost.query', 'cards.lookup']));
+  expect(requests.filter((request) => request.op === 'cards.lookup')).toEqual([{ op: 'cards.lookup', uids: [VERIFIER_UIDS.policy, VERIFIER_UIDS.drift] }]);
   expect(queries()).toHaveLength(2);
   expect(queries().every((query) => query.sql.includes(') AS executions WHERE recorded_at >= $1::timestamptz AND recorded_at < $2::timestamptz'))).toBe(true);
   expect(new Set(queries().map((query) => JSON.stringify(query.params?.slice(0, 2)))).size).toBe(1);
@@ -1079,8 +1119,8 @@ test('the Verify dashboard reads one population and keeps its investigation in t
   const denied = await open('', stateExecutors.denied);
   await waitFor(() => expect(denied.container).toHaveTextContent('WYRD_AUTH_403_FORBIDDEN'));
   expect(denied.container).not.toHaveTextContent('No execution matches');
-  // The refusals end the load: the one batch of independent reads, and nothing after it.
-  expect(requests).toHaveLength(3);
+  // The refusals end the load: the list and discovery reads, and no Verifier-name lookup after a refused discovery.
+  expect(requests).toHaveLength(2);
   denied.unmount();
   // A malformed range or an unknown filter column issues no read.
   for (const bad of ['?from=yesterday&to=today', search({ where: [{ column: 'secret', value: 1 }] })]) {
@@ -1094,6 +1134,7 @@ test('the Verify dashboard reads one population and keeps its investigation in t
 import { pullHref, readIndex, repositoryHref, writeIndex } from '$lib/repositories-host';
 import { load as loadRepositories } from '../routes/t/[tenantKey]/repositories/+page.server';
 import { load as loadAccount } from '../routes/t/[tenantKey]/settings/account/+page.server';
+import { load as loadTenantLayout } from '../routes/t/[tenantKey]/+layout.server';
 import { browserSessions, type LoginMethods } from '$lib/server/auth/browser-sessions';
 import type { RepositoryIndexProps } from 'wyrd-ai-ui/loaders';
 import RepositoriesPage from '../routes/t/[tenantKey]/repositories/+page.svelte';
@@ -1164,6 +1205,7 @@ test('a client navigation reads only its list, and support reads the population 
   // The first HTML still carries every section.
   const first = (await loadVerify(asSession('verify', { isDataRequest: false }))) as unknown as { verify: { support: { facets: { result: { state: string } } } } };
   expect(first.verify.support.facets.result.state).toBe('populated');
+
 });
 
 test('each Observe request validates its custom predicate once before reading, and a refused one reads nothing', async () => {
@@ -1293,7 +1335,7 @@ test('the Repositories index lists its Cards without waiting for the GitHub conn
   const listedBefore: boolean[] = [];
   host.executor = {
     run: async (batch, signal) => {
-      if (batch.some((request) => request.op === 'cards.list')) listedBefore.push(!connected);
+      if (batch.some((request) => request.op === 'cards.repositories')) listedBefore.push(!connected);
       const answers = await fixtureExecutor.run(batch, signal);
       if (batch.some((request) => request.op === 'github.get_connection')) await new Promise((settle) => setTimeout(settle, 10)).then(() => (connected = true));
       return answers;
@@ -1421,6 +1463,25 @@ test('account settings reads the profile and the own key page at once, for the s
 
   expect(data).toMatchObject({ profile: { principal_id: 'p-1' }, keys: { items: [] }, recovery: true, problem: null });
   expect(requested).toEqual(['/principals/me (profile answered: false)', '/principals/p-1/credentials?limit=50&cursor=k-9 (profile answered: false)']);
+});
+
+test('account settings and the tenant layout share one profile read in one request', async () => {
+  const requested: string[] = [];
+  vi.spyOn(browserSessions, 'methods').mockResolvedValueOnce({ email_discovery: false } as LoginMethods);
+  vi.spyOn(browserSessions, 'metadata').mockResolvedValueOnce([] as never);
+  const answer = (path: string) => (path === '/principals/me' ? { principal_id: 'p-1', display_name: 'Ada', email: 'ada@example.test' } : { items: [], next_cursor: null });
+  const browserSession = { principalId: 'p-1', tenantKey: 'acme', api: async (_method: string, path: string) => (requested.push(path), Response.json(answer(path))) };
+  const locals = { browserSession, tenant: { tenant: { key: 'acme', name: 'Acme' } } };
+  const url = new URL('http://ui.test/t/acme/settings/account');
+  const [layout, page] = await Promise.all([
+    loadTenantLayout({ locals, url, cookies: {}, untrack: (read: () => unknown) => read() } as never),
+    loadAccount({ locals, url } as never)
+  ]);
+
+  // One /principals/me for the request: the name block and the page show the same snapshot.
+  expect(requested.filter((path) => path === '/principals/me')).toHaveLength(1);
+  expect(layout).toMatchObject({ me: { name: 'Ada', email: 'ada@example.test' } });
+  expect(page).toMatchObject({ profile: { principal_id: 'p-1', display_name: 'Ada' } });
 });
 
 test('Secrets lists each owner on its own: a refused owner is its problem, never an empty success', async () => {
@@ -1652,8 +1713,9 @@ test('a pull request page follows the latest review set, keeps a pinned set in i
   expect(latest.getAllByRole('link', { name: 'payments-api' }).map((link) => link.getAttribute('href'))).toEqual(['/t/acme/repositories/payments-api?version=1.4.0', '/t/acme/repositories/payments-api?version=1.4.0']);
   expect(latest.queryByRole('status')).toBeNull();
   expect(latest.getAllByRole('row').slice(1).map((row) => row.querySelectorAll('td')[1].textContent?.trim())).toEqual(['ticket-policy@1.1.0', 'latency-drift@1.0.0']);
-  // A set is two list reads and the Verifier names: no execution's status or detail is read per member.
-  expect(requests.map((request) => request.op)).toEqual(['bifrost.query', 'bifrost.query', 'cards.list']);
+  // A set is two list reads and one lookup of its members' Verifier UIDs: no execution's status or detail is read per member.
+  expect(requests.map((request) => request.op)).toEqual(['bifrost.query', 'bifrost.query', 'cards.lookup']);
+  expect(requests[2]).toEqual({ op: 'cards.lookup', uids: [VERIFIER_UIDS.policy, VERIFIER_UIDS.drift] });
 
   // Each set, member and Verifier is a link: the earlier set's URL pins it, a member leads to its exact execution
   // and a Verifier to its exact definition.
@@ -1685,7 +1747,7 @@ test('a pull request page follows the latest review set, keeps a pinned set in i
   gone.unmount();
 
   // A refused Verifier-name read leaves the set readable, each member by its Verifier UID.
-  const unnamed = await pull('482', { run: (batch, signal) => (batch[0].op === 'cards.list' ? stateExecutors.denied.run(batch, signal) : fixtureExecutor.run(batch, signal)) });
+  const unnamed = await pull('482', { run: (batch, signal) => (batch[0].op === 'cards.lookup' ? stateExecutors.denied.run(batch, signal) : fixtureExecutor.run(batch, signal)) });
   expect(unnamed.getAllByRole('row')).toHaveLength(3);
   expect(unnamed.container).not.toHaveTextContent('ticket-policy');
   unnamed.unmount();
@@ -2560,6 +2622,7 @@ test('Home, Service, Model and Data overviews read Bifrost a fixed number of tim
   const answer = (request: WireRequest) => {
     if (request.op === 'bifrost.query') return { ok: true, value: isVerification(request) ? failedGroups : request.sql.includes('execution_outputs') ? baselineOnly(request) : EMPTY };
     if (request.op === 'cards.inventory') return { ok: true, value: { counts: [], recent: [] } };
+    if (request.op === 'cards.related') return { ok: true, value: { items: [{ card: { ...(summary('1.0.0', 'active', 'Verifier', 'drift') as object), card_uid: 'D1' } }], next_cursor: null } };
     if (request.op === 'cards.list') {
       const items = request.kind === 'Service' ? [summary('1.0.0', 'active', 'Service', 'support-api')] : request.filter?.includes(tail) ? [summary('1.0.0', 'active', 'Verifier', 'tail')] : [];
       return { ok: true, value: { items, next_cursor: null } };
@@ -2604,7 +2667,7 @@ test('Home, Service, Model and Data overviews read Bifrost a fixed number of tim
     kind: 'Service',
     metadata: { name: 'support-api', version: '1.0.0', uid: 'S1' },
     spec: { components: [{ alias: 'agent', ref: { kind: 'Agent', name: 'a', version: '1.0.0' }, verified_by: [{ verifier: { kind: 'Verifier', name: 'check', version: '1.0.0' } }] }] },
-    relationships: { outbound_refs: [{ alias: 'agent', ref: { kind: 'Agent', name: 'a', version: '1.0.0', uid: 'A1' } }, { ref: { kind: 'Verifier', name: 'check', version: '1.0.0', uid: 'V1' } }], inbound_refs: [] }
+    relationships: { outbound_refs: [{ alias: 'agent', ref: { kind: 'Agent', name: 'a', version: '1.0.0', uid: 'A1' } }, { ref: { kind: 'Verifier', name: 'check', version: '1.0.0', uid: 'V1' } }] }
   } as never;
   expect(await issued(() => loadServiceSections(context, service, serviceSelection(service, '1.0.0')!))).toEqual({
     // Verification once; spans, error logs, and Gateway calls with cost and tokens once each.
@@ -2625,7 +2688,7 @@ test('Home, Service, Model and Data overviews read Bifrost a fixed number of tim
       kind,
       metadata: { name: 'm', version: '1.0.0', uid: 'M1' },
       spec: {},
-      relationships: { outbound_refs: [], inbound_refs: [{ ref: { kind: 'Verifier', name: 'drift', version: '1.0.0', uid: 'D1' } }] }
+      relationships: { outbound_refs: [{ ref: { kind: 'Verifier', name: 'drift', version: '1.0.0', uid: 'D1' } }] }
     }) as never;
   // Drift once, and spans, logs and metric points in one read. Seven owners read no owner Card: the only Card read names the one Verifier the relationships do not.
   let sections: Awaited<ReturnType<typeof loadSubjectSections>>;
@@ -2633,7 +2696,63 @@ test('Home, Service, Model and Data overviews read Bifrost a fixed number of tim
   expect(requests.find((request) => request.op === 'cards.list')).toMatchObject({ kind: 'Verifier', filter: `card_uid in ["${tail}"]`, limit: 1 });
   expect(sections!.drift.state === 'populated' && sections!.drift.data.map((window) => window.workload_card_uid)).toEqual(['S1', 'S2', 'S3', 'S4', 'S5', 'S6', 'S7']);
   expect(Object.fromEntries(Object.entries(sections!.verifiers).map(([uid, ref]) => [uid, ref.name]))).toEqual({ D1: 'drift', [tail]: 'tail' });
-  expect(await issued(() => loadSubjectSections(context, subject('Data')))).toEqual({ queries: 1, cards: [] });
+  // Data pages its baseline Verifiers through one related read, then reads their drift once.
+  expect(await issued(() => loadSubjectSections(context, subject('Data')))).toEqual({ queries: 1, cards: ['cards.related'] });
+  expect(requests.find((request) => request.op === 'cards.related')).toMatchObject({ direction: 'inbound', kinds: ['Verifier'], include_spec: false, include_inbound: false, cursor: null });
+});
+
+test('a Data page reads drift from every baseline Verifier page and keeps the newest results before decoding', async () => {
+  const { loadSubjectSections } = await import('$lib/subject-host');
+  const { DRIFT_RESULTS } = await import('$lib/overview');
+  const column = (name: string) => ({ name, data_type: 'Utf8', nullable: true });
+  // 1,020 baseline Verifiers over 21 related pages of at most 50; the newest results come from the last page.
+  const uids = Array.from({ length: 1020 }, (_, index) => `V${String(index).padStart(4, '0')}`);
+  const pages = Array.from({ length: Math.ceil(uids.length / 50) }, (_, page) => uids.slice(page * 50, (page + 1) * 50));
+  const late = new Set(pages.at(-1));
+  // Each output row carries two drift requirements, so 30 rows decode to 60 reports.
+  const output = JSON.stringify({ requirements: ['p95', 'errors'].map((id) => ({ id, detail: { drift: { verdict: 'Pass', features: {} } } })) });
+  const at = (hour: number) => `2026-10-20T${String(hour).padStart(2, '0')}:00:00Z`;
+  const driftRows = (bound: readonly string[]) =>
+    bound.slice(0, DRIFT_RESULTS).map((uid) => [uid, null, null, at(late.has(uid) ? 20 : 1), RANGE.from, RANGE.to, output]);
+  const requests: WireRequest[] = [];
+  const answer = (request: WireRequest, refusedPage?: number) => {
+    if (request.op === 'cards.related') {
+      const page = request.cursor ? Number(request.cursor) : 0;
+      if (page === refusedPage) return { ok: false, problem: { ...notFound, code: 'WYRD_PERMISSION_403_DENIED_RBAC', status: 403 } };
+      const items = pages[page].map((uid) => ({ card: { ...(summary('1.0.0', 'active', 'Verifier', uid) as object), card_uid: uid } }));
+      return { ok: true, value: { items, next_cursor: page + 1 < pages.length ? String(page + 1) : null } };
+    }
+    if (request.op === 'bifrost.query') {
+      const bound = (request.params ?? []).slice(2).map(String);
+      return { ok: true, value: { columns: ['verifier_card_uid', 'workload_card_uid', 'binding_id', 'ended_at', 'window_start', 'window_end', 'output'].map(column), rows: driftRows(bound), terminal: { outcome: 'success', row_count: 0, warnings: [] } } };
+    }
+    return { ok: false, problem: notFound };
+  };
+  const executor = (refusedPage?: number): Executor => ({ run: (batch) => Promise.resolve(batch.map((request) => (requests.push(request), answer(request, refusedPage)))) as never });
+  const data = { apiVersion: 'wyrd/v1', kind: 'Data', metadata: { name: 'orders', version: '1.0.0', uid: 'D1' }, spec: {}, relationships: { outbound_refs: [] } } as never;
+
+  const sections = await loadSubjectSections({ executor: executor() }, data);
+  const related = requests.filter((request) => request.op === 'cards.related');
+  const queries = requests.filter((request) => request.op === 'bifrost.query');
+  // Every related page once, in cursor order, then one drift query per page of at most 50 UIDs; no per-Verifier read.
+  expect(related.map((request) => request.op === 'cards.related' && request.cursor)).toEqual([null, ...pages.slice(1).map((_, page) => String(page + 1))]);
+  expect(related[0]).toMatchObject({ card_ref: { kind: 'Data', name: 'orders', version: '1.0.0', uid: 'D1' }, direction: 'inbound', kinds: ['Verifier'], include_spec: false, include_inbound: false });
+  expect(queries).toHaveLength(pages.length);
+  expect(queries.map((query) => (query.op === 'bifrost.query' ? (query.params ?? []).length - 2 : 0))).toEqual(pages.map((page) => page.length));
+  expect(requests).toHaveLength(related.length + queries.length);
+  // The newest 30 rows overall are the last page's 20 and the earliest pages' rows after them, each decoding to two reports.
+  const drift = sections!.drift;
+  expect(drift.state).toBe('populated');
+  const windows = drift.state === 'populated' ? drift.data : [];
+  expect(windows).toHaveLength(DRIFT_RESULTS * 2);
+  expect(new Set(windows.slice(0, 40).map((window) => window.verifier_card_uid))).toEqual(late);
+  expect(sections!.verifiers[uids[1019]]).toEqual({ kind: 'Verifier', name: uids[1019], version: '1.0.0', uid: uids[1019] });
+
+  // A refused later page refuses the section: no drift is read from the pages before it.
+  requests.length = 0;
+  const refused = await loadSubjectSections({ executor: executor(3) }, data);
+  expect(refused!.drift.state).toBe('denied');
+  expect(requests.map((request) => request.op)).toEqual(['cards.related', 'cards.related', 'cards.related', 'cards.related']);
 });
 
 test('naming Verifiers is one filtered listing: a truncated or refused listing leaves the rest unnamed and reads nothing more', async () => {
@@ -2743,8 +2862,7 @@ test('a Service keeps its read spans and Gateway use beside a refused log read, 
         { alias: 'agent', ref: { kind: 'Agent', name: 'a', version: '1.0.0', uid: 'A1' } },
         { alias: 'model', ref: { kind: 'Model', name: 'm', version: '1.0.0', uid: 'M1' } },
         { ref: { kind: 'Verifier', name: 'check', version: '1.0.0', uid: 'V1' } }
-      ],
-      inbound_refs: []
+      ]
     }
   } as never;
   const selection = serviceSelection(card, '1.0.0')!;

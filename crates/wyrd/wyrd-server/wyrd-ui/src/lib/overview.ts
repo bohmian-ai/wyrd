@@ -430,30 +430,50 @@ export interface DriftWindow {
 /** The most drift results one section reads. */
 export const DRIFT_RESULTS = 30;
 
+/** The most UIDs one drift query binds: one `cards.related` page. */
+export const DRIFT_UIDS = 50;
+
+/** The drift query over `uids` in `range`, newest first, bounded to {@link DRIFT_RESULTS} outputs. */
+function driftQuery(range: AbsoluteRange, column: 'subject_card_uid' | 'verifier_card_uid', uids: readonly string[]): Query {
+  const params: QueryParam[] = [range.from, range.to];
+  const values = binds(params, uids);
+  const sql =
+    'SELECT r.verifier_card_uid, r.workload_card_uid, r.binding_id, r.ended_at, r.window_start, r.window_end, to_json(o.output) AS output FROM bifrost.verification.results r ' +
+    'JOIN bifrost.verification.execution_outputs o ON o.result_id = r.result_id ' +
+    `WHERE r.ended_at >= $1::timestamptz AND r.ended_at < $2::timestamptz AND o.ended_at >= $1::timestamptz AND o.ended_at < $2::timestamptz AND r.${column} IN (${values}) ` +
+    // ponytail: a text match on the output; an output naming `"drift":` outside a requirement's detail still takes a slot, and the exact parse below drops it. A Variant list predicate replaces it if that crowds.
+    `AND to_json(o.output) LIKE '%"drift":%' ORDER BY r.ended_at DESC LIMIT ${DRIFT_RESULTS}`;
+  return { sql, params };
+}
+
 /**
  * Recorded drift requirement reports in `range`, newest first, of results
  * either judging subject `subject` or run by one of `verifiers`: the feature
  * scores and thresholds exactly as the Drift engine reported them. Outputs
  * without a drift report are excluded before the {@link DRIFT_RESULTS} bound,
- * so ordinary verification never crowds drift out of the read.
+ * so ordinary verification never crowds drift out of the read. UIDs are read
+ * {@link DRIFT_UIDS} to a query, concurrently; the newest
+ * {@link DRIFT_RESULTS} outputs across them are decoded, and one refused
+ * query refuses the section.
  */
 export async function readDrift(
   context: ReadContext,
   range: AbsoluteRange,
   scope: { readonly column: 'subject_card_uid' | 'verifier_card_uid'; readonly uids: readonly string[] }
 ): Promise<Sourced<readonly DriftWindow[]>> {
-  const params: QueryParam[] = [range.from, range.to];
-  const values = binds(params, scope.uids);
-  const sql =
-    'SELECT r.verifier_card_uid, r.workload_card_uid, r.binding_id, r.ended_at, r.window_start, r.window_end, to_json(o.output) AS output FROM bifrost.verification.results r ' +
-    'JOIN bifrost.verification.execution_outputs o ON o.result_id = r.result_id ' +
-    `WHERE r.ended_at >= $1::timestamptz AND r.ended_at < $2::timestamptz AND o.ended_at >= $1::timestamptz AND o.ended_at < $2::timestamptz AND r.${scope.column} IN (${values}) ` +
-    // ponytail: a text match on the output; an output naming `"drift":` outside a requirement's detail still takes a slot, and the exact parse below drops it. A Variant list predicate replaces it if that crowds.
-    `AND to_json(o.output) LIKE '%"drift":%' ORDER BY r.ended_at DESC LIMIT ${DRIFT_RESULTS}`;
-  const query = { sql, params };
+  const queries = Array.from({ length: Math.ceil(scope.uids.length / DRIFT_UIDS) }, (_, page) =>
+    driftQuery(range, scope.column, scope.uids.slice(page * DRIFT_UIDS, (page + 1) * DRIFT_UIDS))
+  );
+  const query = queries[0] ?? driftQuery(range, scope.column, []);
   if (scope.uids.length === 0) return sourced({ state: 'empty', data: [], reason: 'No Verifier is bound to read drift for this Card.' }, query);
-  const read = await rows(context, sql, params);
-  if (read.state !== 'populated') return sourced(read, query);
+  const reads = await Promise.all(queries.map((each) => rows(context, each.sql, each.params)));
+  const refused = reads.find((read): read is Exclude<typeof read, { state: 'populated' }> => read.state !== 'populated');
+  if (refused) return sourced(refused, query);
+  const newest = reads
+    .flatMap((read) => (read.state === 'populated' ? read.data : []))
+    .sort((a, b) => Date.parse(String(b.ended_at)) - Date.parse(String(a.ended_at)))
+    .slice(0, DRIFT_RESULTS);
+  const read = { data: newest };
   type Judged = { id: string; outcome?: string; detail?: { drift?: { method?: string; verdict?: string; features?: Record<string, { score?: number | null; threshold?: number | null; verdict?: string }> } } };
   const data = read.data.flatMap((row) => {
     const output = parse(row.output) as { requirements?: readonly Judged[] } | null;

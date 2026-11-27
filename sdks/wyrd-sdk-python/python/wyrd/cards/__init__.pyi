@@ -680,6 +680,115 @@ class Cards:
         """
         ...
 
+    def lookup(
+        self,
+        refs: builtins.list[CardRef] = ...,
+        uids: builtins.list[str] = ...,
+        *,
+        include_spec: bool = False,
+        include_inbound: bool = False,
+    ) -> builtins.list[CardLookupItem]:
+        """Read many Cards by exact reference or UID in one request.
+
+        Every live Card named that you may read comes back once, ordered by
+        kind, name and version. Absent, deleted and hidden Cards are omitted
+        rather than refused.
+
+        Args:
+            refs: Exact references; a reference carrying a UID matches only
+                that Card.
+            uids: Card UIDs.
+            include_spec: Return each Card's stored spec.
+            include_inbound: Return the first 50 live, readable Cards that
+                reference each Card, with ``more_inbound`` when there are
+                more.
+
+        Returns:
+            The matched Cards.
+
+        Raises:
+            WyrdError: ``WYRD_REGISTRY_400_LIST_LIMIT_OUT_OF_RANGE`` above
+                1000 refs and UIDs together, ``WYRD_SPEC_400_VALIDATION`` for
+                an invalid UID, ``WYRD_PERMISSION_403_DENIED_RBAC`` without a
+                Card read grant, or the server request's error.
+        """
+        ...
+
+    def related(
+        self,
+        card_ref: CardRef,
+        direction: Literal["inbound", "outbound"],
+        *,
+        kinds: builtins.list[CardKind | str] = ...,
+        include_spec: bool = False,
+        include_inbound: bool = False,
+        cursor: str | None = None,
+    ) -> RelatedCards:
+        """Read one page of the live, readable Cards related to one exact Card.
+
+        Rows come by kind, name, version and UID, at most 50 per page. An
+        absent or unreadable ``card_ref`` yields an empty page.
+
+        Args:
+            card_ref: The exact Card whose relationships are followed.
+            direction: ``inbound`` for the Cards referencing ``card_ref``,
+                ``outbound`` for the Cards it references.
+            kinds: Keep related Cards of these kinds; every kind when empty.
+            include_spec: Return each related Card's stored spec.
+            include_inbound: Return the first 50 readable Cards that
+                reference each related Card.
+            cursor: ``next_cursor`` of the previous page.
+
+        Returns:
+            One page of related Cards.
+
+        Raises:
+            WyrdError: ``WYRD_SPEC_400_VALIDATION`` for an unknown direction
+                or kind, ``WYRD_REGISTRY_400_INVALID_CARD_SPEC`` for a
+                foreign cursor, ``WYRD_PERMISSION_403_DENIED_RBAC`` without a
+                Card read grant, or the server request's error.
+        """
+        ...
+
+    def repositories(
+        self,
+        *,
+        query: str | None = None,
+        show: Literal["all", "ready", "inactive", "undeclared"] | None = None,
+        repository_id: str | None = None,
+        reachable: bool = False,
+        limit: int | None = None,
+        cursor: str | None = None,
+    ) -> RepositoryList:
+        """List one page of Repository families with selection, access and bindings.
+
+        Declared families come first by name, then the undeclared
+        repositories the GitHub connection reaches, by ``owner/name``, when
+        you may read the connection.
+
+        Args:
+            query: Case-insensitive text matched against the family name and
+                ``owner/name``.
+            show: Only rows of one readiness segment; ``inactive`` covers
+                ``inactive``, ``none`` and ``unselected``.
+            repository_id: Only the row for this provider repository id.
+            reachable: Only repositories the connection reaches.
+            limit: Page size, 1 to 200; 50 by default.
+            cursor: ``next_cursor`` of the previous page.
+
+        Returns:
+            One page of rows with the total across pages.
+
+        Raises:
+            WyrdError: ``WYRD_REGISTRY_400_LIST_LIMIT_OUT_OF_RANGE`` for a
+                page size outside 1 to 200,
+                ``WYRD_REGISTRY_400_INVALID_CARD_SPEC`` for a foreign cursor,
+                ``WYRD_SPEC_400_VALIDATION`` for an unknown ``show``,
+                ``WYRD_PERMISSION_403_DENIED_RBAC`` without a Card read
+                grant, or the server request's error.
+        """
+        ...
+
     def resolve_latest(self, kind: CardKind | str, name: str) -> CardRef:
         """Resolve the latest Active version of one named Card.
 
@@ -1291,6 +1400,73 @@ class CardInventory:
     counts: list[tuple[CardKind, int]]
     recent: list[CardSummary]
 
+class CardLookupItem:
+    """One Card a lookup matched.
+
+    Attributes:
+        card: the Card's metadata summary.
+        spec: the stored spec, when ``include_spec`` was requested.
+        inbound_refs: exact references of the first 50 live, readable Cards
+            referencing this one, when ``include_inbound`` was requested.
+        more_inbound: whether more readable Cards reference this one than
+            ``inbound_refs`` holds.
+    """
+
+    card: CardSummary
+    spec: dict[str, Any] | None
+    inbound_refs: list[CardRef] | None
+    more_inbound: bool
+
+class RelatedCards:
+    """One page of related Cards.
+
+    Attributes:
+        items: related Cards by kind, name, version and UID.
+        next_cursor: pass as ``cursor`` for the next page; ``None`` on the last.
+    """
+
+    items: list[CardLookupItem]
+    next_cursor: str | None
+
+class RepositoryEntry:
+    """One Repository listing row: a declared family or an undeclared repository.
+
+    Attributes:
+        name: the family name; ``None`` for an undeclared repository.
+        repository_id: the provider repository id.
+        full_name: the ``owner/name`` the GitHub connection reaches, if any.
+        versions: live versions in the family.
+        selected_version: the selected version, if any.
+        opens: the version the family opens on: selected, else newest.
+        bindings: Verifier bindings the selected version declares.
+        readiness: ``ready``, ``inactive`` (not reachable), ``none`` (no
+            bindings), ``unselected`` or ``undeclared``.
+    """
+
+    name: str | None
+    repository_id: str | None
+    full_name: str | None
+    versions: int
+    selected_version: str | None
+    opens: str | None
+    bindings: int
+    readiness: Literal["ready", "inactive", "none", "unselected", "undeclared"]
+
+class RepositoryList:
+    """One Repository listing page.
+
+    Attributes:
+        items: rows in server order.
+        next_cursor: pass as ``cursor`` for the next page; ``None`` on the last.
+        total: rows matching the filters across every page.
+        undeclared_included: whether undeclared repositories were listed.
+    """
+
+    items: list[RepositoryEntry]
+    next_cursor: str | None
+    total: int
+    undeclared_included: bool
+
 class DeclarationOutcome:
     """Server-derived result for one declared Card.
 
@@ -1343,6 +1519,10 @@ __all__ = [
     "CardSummary",
     "CardList",
     "CardInventory",
+    "CardLookupItem",
+    "RelatedCards",
+    "RepositoryEntry",
+    "RepositoryList",
     "DeclarationOutcome",
     "DeclarationReceipt",
     "PullSummary",

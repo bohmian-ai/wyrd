@@ -1467,7 +1467,7 @@ const card = await (await Cards.connect()).get("default/Service/support-desk@1.0
 for (const edge of card.relationships.outbound_refs) console.log(edge.alias, edge.ref);
 ```
 
-It prints one line per component, with its alias and exact version. Fetching `support-prompt` instead shows, under `inbound_refs`, both the Agent and the Service that use it.
+It prints one line per component, with its alias and exact version. A Card read carries only the Cards it references. To find the Cards that use `support-prompt`, page them with `cards.related` (`POST /v1/cards/related` with `direction: inbound`), at most 50 per page with a `next_cursor` for the rest.
 
 ## 6. Change a component
 
@@ -2345,7 +2345,7 @@ Wyrd reads the repository from the `origin` remote, confirms that your tenant's 
 wyrd get --kind Repository --name <name> --version <version>
 ```
 
-Its `status.repository` shows `"selected": true`, the `selected_version`, and the repository's GitHub `full_name`.
+Its `status.repository` shows `"selected": true`, the `selected_version`, how many bindings that version declares in `selected_bindings`, and the repository's GitHub `full_name`.
 
 Declaring an unchanged `wyrd.toml` again reuses the same version. Changing the list declares a new version and selects it; a declaration that fails keeps the previous selection.
 
@@ -8439,6 +8439,9 @@ Tool names contain dots, which many model providers refuse, so each framework fo
 | --- | --- | --- | --- |
 | `cards.list` | `cards:read` | List filters and optional cursor → `{items, next_cursor}` | List Card summaries |
 | `cards.get` | `cards:read` | `{card_ref}` or `{kind, card_uid}` → `{card, created_at, updated_at}` | Read one Card; pass exactly one form |
+| `cards.lookup` | `cards:read` | `{refs, uids, include_spec, include_inbound}`, at most 1000 refs and UIDs → `{items: [{card, spec?, inbound_refs?, more_inbound?}]}` | Read many exact Cards at once; missing, deleted and unreadable Cards are omitted; at most 50 readable inbound refs each |
+| `cards.related` | `cards:read` | `{card_ref, direction, kinds, include_spec, include_inbound, cursor}` → `{items, next_cursor}` | Page the readable Cards referencing (`inbound`) or referenced by (`outbound`) one exact Card, at most 50 per page |
+| `cards.repositories` | `cards:read` | `{query, show, repository_id, reachable, limit, cursor}` → `{items, next_cursor, total, undeclared_included}` | List Repository families joined to the GitHub connection, then reachable repositories without a Card |
 | `verification.get_binding` | `cards:read` | `{binding_id}` → binding status | Read one binding |
 | `verification.get_execution` | `executions:read` on the execution's trusted parent | `{execution_id}` → execution status with its compact result | Read one execution |
 | `verification.get_execution_details` | `executions:read` on the execution's trusted parent | `{execution_id}` → execution details: checks, provenance, steps, and pinned evidence | Read what one completed execution ran |

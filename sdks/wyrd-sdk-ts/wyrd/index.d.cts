@@ -833,6 +833,37 @@ export declare class NativeCards {
    */
   inventory(): Promise<NativeLifecycleResult>
   /**
+   * Reads many Cards by exact ref or UID in one request.
+   *
+   * # Errors
+   *
+   * Returns a napi error only when the response cannot be serialized; a
+   * malformed request, authorization or registry failure is returned in
+   * the result.
+   */
+  lookup(requestJson: string): Promise<NativeLifecycleResult>
+  /**
+   * Reads one page of the Cards related to one exact Card.
+   *
+   * # Errors
+   *
+   * Returns a napi error only when the page cannot be serialized; a
+   * malformed request, authorization or registry failure is returned in
+   * the result.
+   */
+  related(requestJson: string): Promise<NativeLifecycleResult>
+  /**
+   * Lists one page of Repository families with their selection, access
+   * and binding count.
+   *
+   * # Errors
+   *
+   * Returns a napi error only when the page cannot be serialized; a
+   * malformed request, authorization or registry failure is returned in
+   * the result.
+   */
+  repositories(requestJson: string): Promise<NativeLifecycleResult>
+  /**
    * Lists the server inventory of one Card by exact reference.
    *
    * # Errors

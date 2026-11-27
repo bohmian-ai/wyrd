@@ -51,6 +51,9 @@ import type {
   CancelRunningQueryResponse,
   CardInventoryResponse,
   CardKindCount,
+  CardLookupItem,
+  CardLookupRequest,
+  CardLookupResponse,
   CardRef,
   CardDeclarationOutcome,
   CardSummary,
@@ -132,6 +135,14 @@ import type {
   JsonValue,
   ListCardsRequest,
   ListCardsResponse,
+  ListRepositoriesRequest,
+  ListRepositoriesResponse,
+  RelatedCardsRequest,
+  RelatedCardsResponse,
+  RelatedDirection,
+  RepositoryEntry,
+  RepositoryReadiness,
+  RepositoryShow,
   Metadata,
   ModelRef,
   OperatorConnectionStatus,
@@ -305,6 +316,9 @@ export type {
   CardDeclarationOutcome,
   CardInventoryResponse,
   CardKindCount,
+  CardLookupItem,
+  CardLookupRequest,
+  CardLookupResponse,
   CardSummary,
   ColumnRename,
   CompactionType,
@@ -384,6 +398,14 @@ export type {
   JsonValue,
   ListCardsRequest,
   ListCardsResponse,
+  ListRepositoriesRequest,
+  ListRepositoriesResponse,
+  RelatedCardsRequest,
+  RelatedCardsResponse,
+  RelatedDirection,
+  RepositoryEntry,
+  RepositoryReadiness,
+  RepositoryShow,
   ModelRef,
   OperatorConnectionStatus,
   OperatorConnectionView,
@@ -2175,6 +2197,56 @@ export class Cards {
    */
   async inventory(): Promise<CardInventoryResponse> {
     return lifecycleValue<CardInventoryResponse>(await this.#native.inventory());
+  }
+
+  /**
+   * Read many Cards by exact ref or UID in one request.
+   *
+   * @param request - Up to 1000 `refs` and `uids` together; `include_spec`
+   * adds each stored spec, `include_inbound` the first 50 readable Cards
+   * referencing each, with `more_inbound` when there are more.
+   * @returns Every live Card named that the caller may read, once, ordered by
+   * kind, name and version; absent, deleted and hidden Cards are omitted.
+   * @throws {@link WyrdError}: `WYRD_REGISTRY_400_LIST_LIMIT_OUT_OF_RANGE`
+   * above 1000 entries, `WYRD_PERMISSION_403_DENIED_RBAC` without Card read,
+   * else a transport failure.
+   */
+  async lookup(request: CardLookupRequest): Promise<CardLookupResponse> {
+    return lifecycleValue<CardLookupResponse>(await this.#native.lookup(JSON.stringify(request)));
+  }
+
+  /**
+   * Read one page of the live, readable Cards related to one exact Card.
+   *
+   * @param request - The exact `card_ref`, `direction` (`inbound`: Cards
+   * referencing it; `outbound`: Cards it references), optional `kinds`,
+   * `include_spec`, `include_inbound` and the previous page's `cursor`.
+   * @returns At most 50 related Cards by kind, name, version and UID, with
+   * `next_cursor` for the rest; empty when `card_ref` is absent or unreadable.
+   * @throws {@link WyrdError}: `WYRD_REGISTRY_400_INVALID_CARD_SPEC` for a
+   * foreign cursor, `WYRD_PERMISSION_403_DENIED_RBAC` without Card read, else
+   * a transport failure.
+   */
+  async related(request: RelatedCardsRequest): Promise<RelatedCardsResponse> {
+    return lifecycleValue<RelatedCardsResponse>(await this.#native.related(JSON.stringify(request)));
+  }
+
+  /**
+   * List one page of Repository families with their selected version,
+   * `owner/name`, Verifier binding count and readiness.
+   *
+   * @param request - Optional text `query`, readiness `show`, one
+   * `repository_id`, `reachable` only, page `limit` (1 to 200) and `cursor`.
+   * @returns Declared families by name, then the undeclared repositories the
+   * GitHub connection reaches when the caller may read it, with the total
+   * across pages and `undeclared_included`.
+   * @throws {@link WyrdError}: `WYRD_REGISTRY_400_LIST_LIMIT_OUT_OF_RANGE`
+   * outside 1 to 200, `WYRD_REGISTRY_400_INVALID_CARD_SPEC` for a foreign
+   * cursor, `WYRD_PERMISSION_403_DENIED_RBAC` without Card read, else a
+   * transport failure.
+   */
+  async repositories(request: ListRepositoriesRequest = {}): Promise<ListRepositoriesResponse> {
+    return lifecycleValue<ListRepositoriesResponse>(await this.#native.repositories(JSON.stringify(request)));
   }
 
   /**

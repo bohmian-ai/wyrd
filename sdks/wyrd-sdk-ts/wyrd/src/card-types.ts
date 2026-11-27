@@ -1448,6 +1448,69 @@ export interface CardKindCount {
 export type CardLifecycleStatus = "pending" | "active" | "deprecated" | "failed" | "expired" | "deleted";
 
 /**
+ * One Card a [`CardLookupRequest`] matched.
+ */
+export interface CardLookupItem {
+  /**
+   * The Card's summary, as a Card listing returns it.
+   */
+  readonly card: CardSummary;
+  /**
+   * The first 50 live, readable Cards pointing at this one, UID-bearing
+   * and ordered by kind, name, version and UID, when `include_inbound`
+   * was asked.
+   */
+  readonly inbound_refs?: readonly CardRef[] | null;
+  /**
+   * Whether more readable Cards point at this one than `inbound_refs`
+   * holds; a related-Card read with `direction: inbound` pages them.
+   */
+  readonly more_inbound?: boolean;
+  /**
+   * The stored spec, when `include_spec` was asked.
+   */
+  readonly spec?: JsonValue;
+}
+
+/**
+ * Read many Cards by exact identity in one request.
+ *
+ * Each ref names one exact `kind`/`name`/`version`; a ref that also names a
+ * UID matches only the Card holding that UID. Each UID names one Card of
+ * any kind. A Card that is absent, deleted or outside the caller's Card read
+ * grants is omitted, never refused.
+ */
+export interface CardLookupRequest {
+  /**
+   * Return the live Cards whose relationships point at each Card.
+   */
+  readonly include_inbound?: boolean;
+  /**
+   * Return each Card's stored spec.
+   */
+  readonly include_spec?: boolean;
+  /**
+   * Exact Card references.
+   */
+  readonly refs?: readonly CardRef[];
+  /**
+   * Card UIDs.
+   */
+  readonly uids?: readonly CardUid[];
+}
+
+/**
+ * The Cards a [`CardLookupRequest`] matched, each once, ordered by kind,
+ * name and version.
+ */
+export interface CardLookupResponse {
+  /**
+   * Matched Cards.
+   */
+  readonly items: readonly CardLookupItem[];
+}
+
+/**
  * Human-visible Card name.
  */
 export type CardName = string;
@@ -6021,6 +6084,64 @@ export interface ListCardsResponse {
 }
 
 /**
+ * List the tenant's Repository Card families, and the reachable GitHub
+ * repositories no Card names.
+ */
+export interface ListRepositoriesRequest {
+  /**
+   * Opaque continuation cursor.
+   */
+  readonly cursor?: string | null;
+  /**
+   * Maximum rows, `1..=200`; 50 when omitted.
+   */
+  readonly limit?: number | null;
+  /**
+   * Keep rows whose family name or `owner/name` contains this text,
+   * ignoring case.
+   */
+  readonly query?: string | null;
+  /**
+   * Keep only rows the GitHub connection currently reaches.
+   */
+  readonly reachable?: boolean;
+  /**
+   * Keep only the row of this provider repository id.
+   */
+  readonly repository_id?: string | null;
+  /**
+   * Keep rows of this readiness group; `all` when omitted.
+   */
+  readonly show?: RepositoryShow | null;
+}
+
+/**
+ * One page of repositories: Card families by name, then undeclared
+ * repositories by `owner/name`.
+ */
+export interface ListRepositoriesResponse {
+  /**
+   * Page rows.
+   */
+  readonly items: readonly RepositoryEntry[];
+  /**
+   * Opaque continuation cursor.
+   */
+  readonly next_cursor: string | null;
+  /**
+   * Every row before the `query`, `show`, `repository_id` and `reachable`
+   * filters.
+   */
+  readonly total: number;
+  /**
+   * Whether undeclared repositories are listed: only for a caller who may
+   * read the GitHub connection. When false, a repository without a row
+   * may still be reachable.
+   */
+  readonly undeclared_included: boolean;
+}
+
+/**
  * Optional page selection of the list-tables read.
  *
  * With every field omitted the read lists every visible table. With any
@@ -9297,17 +9418,68 @@ export interface RegisteredVerifierCard {
 }
 
 /**
- * Server-derived relationship summary for graph, UI, policy, imports, and diff.
+ * Read one page of the live Cards related to one exact Card.
+ *
+ * The page holds at most 50 related Cards the caller may read, each
+ * once, ordered by kind, name, version and UID, with `next_cursor` for the
+ * rest. A related Card that is deleted, failed, expired or outside the
+ * caller's Card read grants is omitted, as is every row when `card_ref`
+ * itself is absent or unreadable.
+ */
+export interface RelatedCardsRequest {
+  /**
+   * The exact Card whose relationships are followed; a UID, when named,
+   * must be the Card's.
+   */
+  readonly card_ref: CardRef;
+  /**
+   * The `next_cursor` of the previous page, with the same other fields.
+   */
+  readonly cursor?: string | null;
+  /**
+   * Inbound: Cards referencing `card_ref`. Outbound: Cards it references.
+   */
+  readonly direction: RelatedDirection;
+  /**
+   * Return the first 50 readable Cards pointing at each related Card.
+   */
+  readonly include_inbound?: boolean;
+  /**
+   * Return each related Card's stored spec.
+   */
+  readonly include_spec?: boolean;
+  /**
+   * Keep related Cards of these kinds; every kind when empty.
+   */
+  readonly kinds?: readonly CardKind[];
+}
+
+/**
+ * One page of related Cards.
+ */
+export interface RelatedCardsResponse {
+  /**
+   * Related Cards in kind, name, version and UID order.
+   */
+  readonly items: readonly CardLookupItem[];
+  /**
+   * Opaque cursor of the next page; absent on the last.
+   */
+  readonly next_cursor: string | null;
+}
+
+/**
+ * Which edges of a Card's server-derived relationships a
+ * [`RelatedCardsRequest`] follows.
+ */
+export type RelatedDirection = "inbound" | "outbound";
+
+/**
+ * Server-derived outbound relationship summary for graph, UI, policy,
+ * imports, and diff. The Cards that reference this one are a paged
+ * collection of their own (`cards.related`), never part of the Card.
  */
 export interface Relationships {
-  /**
-   * Inbound references as normalized display strings.
-   */
-  readonly inbound?: readonly string[];
-  /**
-   * Exact inbound references.
-   */
-  readonly inbound_refs?: readonly CardRelationship[];
   /**
    * Outbound references as normalized display strings.
    */
@@ -9372,6 +9544,45 @@ export interface ReportSource {
 export type ReportVersion = 1;
 
 /**
+ * One Repository Card family, or one reachable repository without a Card.
+ */
+export interface RepositoryEntry {
+  /**
+   * Bindings the selected version declares; 0 without one.
+   */
+  readonly bindings: number;
+  /**
+   * The connected `owner/name`; absent when the connection does not reach
+   * the repository.
+   */
+  readonly full_name: string | null;
+  /**
+   * The Card family name; absent for an undeclared repository.
+   */
+  readonly name: CardName | null;
+  /**
+   * The version a reader opens: the selected one, else the newest.
+   */
+  readonly opens: VersionBlock | null;
+  /**
+   * Whether pull requests start verification.
+   */
+  readonly readiness: RepositoryReadiness;
+  /**
+   * The provider repository id.
+   */
+  readonly repository_id: string | null;
+  /**
+   * The family's selected version.
+   */
+  readonly selected_version: VersionBlock | null;
+  /**
+   * Readable versions of the family.
+   */
+  readonly versions: number;
+}
+
+/**
  * Stable provider repository id: a positive decimal integer, as a string, that survives repository renames and transfers.
  */
 export type RepositoryId = string;
@@ -9380,6 +9591,16 @@ export type RepositoryId = string;
  * Source-hosting provider of a Repository.
  */
 export type RepositoryProvider = "github";
+
+/**
+ * Whether a repository's pull requests start verification.
+ */
+export type RepositoryReadiness = "ready" | "inactive" | "none" | "unselected" | "undeclared";
+
+/**
+ * Which repositories a [`ListRepositoriesRequest`] keeps.
+ */
+export type RepositoryShow = "all" | "ready" | "inactive" | "undeclared";
 
 /**
  * A connected provider repository and the Verifiers bound to it.
@@ -9430,6 +9651,12 @@ export interface RepositoryStatus {
    * Whether this exact version is the family's selected policy.
    */
   readonly selected: boolean;
+  /**
+   * Bindings the selected version's spec declares, so a reader of any
+   * version learns the family's readiness without reading the selected
+   * one; `0` before any declaration completed.
+   */
+  readonly selected_bindings: number;
   /**
    * The family's selected version; `None` before any declaration of the
    * family completed.

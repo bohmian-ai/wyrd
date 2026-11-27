@@ -60,7 +60,7 @@ import { mcpExecutor } from 'wyrd-ai-ui/mcp';
 import { nodeExecutor } from 'wyrd-ai-ui/node';
 import { env } from '$env/dynamic/private';
 import { browserSessions } from '$lib/server/auth/browser-sessions';
-import { AGENT, PROMPT, agent as agentCard, card, inventory, notFound, observeAnswer, prompts, registered, series, summary, timeseries } from '$lib/ui-fixtures';
+import { AGENT, PROMPT, agent as agentCard, card, inventory, notFound, observeAnswer, prompts, registered, related, series, summary, timeseries } from '$lib/ui-fixtures';
 import { OVERVIEW_RANGE, declarePolicy, exportOtlp, nanos, seedOverview, seedPopulated, seedSignals } from '$lib/ui-signals.integration';
 import { overviewDashboard } from '$lib/observe-host';
 import { POST as loadPanel } from '../routes/t/[tenantKey]/ui/load/+server';
@@ -1102,7 +1102,7 @@ test('card and prompt components use authorized host reads and actions', async (
       });
       expect((await loadUsedBy({ cardRef: prompt }, context)).result).toMatchObject({
         state: 'populated',
-        data: [{ ref: { uid: agent.uid }, agent: { state: 'populated', data: { route: { kind: 'native' }, services: [] } } }]
+        data: { users: [{ ref: { kind: 'Agent', name: agent.name, version: agent.version }, route: { kind: 'native' }, services: [], moreServices: false }] }
       });
       expect((await loadUsedBy({ cardRef: older }, context)).result).toMatchObject({ state: 'empty' });
       const diff = await loadVersionDiff({ cardRef: prompt }, context);
@@ -1173,12 +1173,13 @@ test('card and prompt components use authorized host reads and actions', async (
   const app = await appBridgeView(doc, (name, args) => {
     if (name === 'cards.list') return { items: inventory.filter((item) => (item as { kind: string }).kind === 'Prompt'), next_cursor: null };
     if (name === 'cards.get') return { card: (args.card_ref as { name: string }).name === AGENT.name ? agentCard : prompts['1.1.0'] };
+    if (name === 'cards.related') return related(args as never);
     return notFound;
   });
   await vi.waitFor(() => expect(app.document.querySelector('[data-panel="used"]')?.textContent).toContain(AGENT.name));
   expect(app.document.querySelector('[data-panel="cards"]')?.textContent).toContain(PROMPT.name);
   expect(app.document.querySelector('[data-panel="messages"]')?.textContent).toContain('{{ticket}}');
-  expect(app.calls.map((call) => call.name).sort()).toEqual(['cards.get', 'cards.get', 'cards.get', 'cards.list']);
+  expect(app.calls.map((call) => call.name).sort()).toEqual(['cards.get', 'cards.get', 'cards.list', 'cards.related']);
   expect(app.calls.find((call) => call.name === 'cards.list')?.arguments).toMatchObject({ kind: 'Prompt', limit: 50 });
 });
 
@@ -1229,11 +1230,11 @@ test('an exact Verifier definition and where it runs load through every authoriz
       // Where it runs: the Service itself, one component of another Service, and nothing.
       expect((await loadRunsOn({ cardRef: review }, context)).result).toMatchObject({
         state: 'populated',
-        data: [{ ref: { kind: 'Service', name: 'policy-desk', uid: desk.uid }, bindings: { state: 'populated', data: [{ when: 'explicit invocation only' }] } }]
+        data: { owners: [{ ref: { kind: 'Service', name: 'policy-desk', version: desk.version }, bindings: [{ when: 'explicit invocation only' }] }] }
       });
       expect((await loadRunsOn({ cardRef: promise }, context)).result).toMatchObject({
         state: 'populated',
-        data: [{ ref: { kind: 'Service', name: 'support-desk' }, bindings: { state: 'populated', data: [{ subject: 'agent', when: 'explicit invocation only' }] } }]
+        data: { owners: [{ ref: { kind: 'Service', name: 'support-desk' }, bindings: [{ subject: 'agent', when: 'explicit invocation only' }] }] }
       });
       expect((await loadRunsOn({ cardRef: drift }, context)).result).toMatchObject({ state: 'empty', reason: 'No binding runs this exact version.' });
 
@@ -1286,11 +1287,12 @@ test('an exact Verifier definition and where it runs load through every authoriz
   }
 
   // The built HTML draws the registered declaration and its binding through host tools/call alone.
-  const [verifier, service] = await nodeExecutor(client).run([
+  const [verifier, service, owners] = await nodeExecutor(client).run([
     { op: 'cards.get_by_ref', card_ref: review },
-    { op: 'cards.get_by_ref', card_ref: desk }
+    { op: 'cards.get_by_ref', card_ref: desk },
+    { op: 'cards.related', card_ref: review, direction: 'inbound', kinds: ['Agent', 'Service'], include_spec: true, cursor: null }
   ]);
-  if (!verifier.ok || !service.ok) throw new Error('the registered Cards did not read back');
+  if (!verifier.ok || !service.ok || !owners.ok) throw new Error('the registered Cards did not read back');
   const app = await appBridgeView(
     {
       version: 'wyrd.view/v1',
@@ -1301,7 +1303,7 @@ test('an exact Verifier definition and where it runs load through every authoriz
         { id: 'runs', component: 'RunsOn', input: { cardRef: review } }
       ]
     },
-    (name, args) => (name === 'cards.get' ? { card: (args.card_ref as { kind: string }).kind === 'Service' ? service.value : verifier.value } : notFound)
+    (name) => (name === 'cards.get' ? { card: verifier.value } : name === 'cards.related' ? owners.value : notFound)
   );
   await vi.waitFor(() => expect(app.document.querySelector('[data-panel="runs"]')?.textContent).toContain('policy-desk'));
   const drawn = app.document.querySelector('[data-panel="definition"]') as Element;
@@ -1310,8 +1312,8 @@ test('an exact Verifier definition and where it runs load through every authoriz
     expect.arrayContaining(['input:policy', 'step:refund-rules', 'req:limit-found', 'req:follows-policy'])
   );
   expect(drawn.querySelectorAll('[data-edge]')).toHaveLength(13);
-  // Both panels read the Verifier; the view issues that identical read once, then the owner's.
-  expect(app.calls.map((call) => call.name)).toEqual(['cards.get', 'cards.get', 'cards.get']);
+  // Both panels read the Verifier, then RunsOn reads its owners in one related read.
+  expect(app.calls.map((call) => call.name).sort()).toEqual(['cards.get', 'cards.get', 'cards.related']);
 });
 
 /** The populated data of one execution load, or its refusal as a failure. */

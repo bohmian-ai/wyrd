@@ -15,6 +15,7 @@ mod field_resolver;
 mod get;
 mod lifecycle;
 mod list;
+mod lookup;
 
 pub mod relationships;
 mod repository;
@@ -50,9 +51,11 @@ pub use list::{
     CardInventory, CardQuery, ListCursor, ListPage, MAX_LIST_LIMIT, card_inventory,
     check_uid_exists, find_card_by_spec_hash, query_cards,
 };
-pub use relationships::{
-    inbound_relationships, persist_outbound_relationships, recheck_active_card_refs,
+pub use lookup::{
+    CardLookupRow, InboundSource, RelatedQuery, RepositoryListPage, RepositoryListQuery,
+    RepositoryListRow, list_repositories, lookup_cards, related_cards,
 };
+pub use relationships::{persist_outbound_relationships, recheck_active_card_refs};
 pub use repository::{
     RepositorySelection, SelectedRepository, hold_pending_member, lock_card_repository_selections,
     record_repository_selection, repository_family_identity, repository_family_name,

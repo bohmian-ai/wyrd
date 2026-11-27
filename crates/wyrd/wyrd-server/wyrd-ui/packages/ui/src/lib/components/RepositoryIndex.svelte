@@ -17,7 +17,11 @@
   const show = $derived(input.show ?? 'all');
   const disabled = $derived(!onaction);
   const filter = (next: RepositoryIndexInput) =>
-    onaction?.({ name: 'repository.filter', input: { ...(next.query ? { query: next.query } : {}), ...(next.show && next.show !== 'all' ? { show: next.show } : {}) } });
+    onaction?.({
+      name: 'repository.filter',
+      input: { ...(next.query ? { query: next.query } : {}), ...(next.show && next.show !== 'all' ? { show: next.show } : {}), ...(next.cursor ? { cursor: next.cursor } : {}) }
+    });
+  const filtered = $derived(Boolean(input.query) || show !== 'all');
 </script>
 
 <RepositorySheet>
@@ -55,9 +59,11 @@
         {/each}
       </div>
       <span class="sub" aria-live="polite">{data.rows.length} of {data.total} shown</span>
+      {#if data.next}
+        <button type="button" class="btn btn-sm" {disabled} onclick={() => filter({ query: input.query, show, cursor: data.next })}>Next page</button>
+      {/if}
       <ActionNote state={actions['repository.filter'] ?? actions['card.open'] ?? actions['repository.declare'] ?? actions['connection.open']} />
     </div>
-    {#if data.partial}<p class="note box">{data.partial}</p>{/if}
     <div class="outs-wrap" role="region" aria-label="Repositories" tabindex="-1">
       <table class="outs">
         <thead>
@@ -78,9 +84,6 @@
                   {/if}
                 </div>
               </td>
-              {#if row.problem}
-                <td colspan="3"><div class="cellbox"><span class="muted">{row.problem.title} ({row.problem.code})</span></div></td>
-              {:else}
                 <td>
                   <div class="cellbox">
                     {#if row.card?.selected}
@@ -94,26 +97,19 @@
                 </td>
                 <td>
                   <div class="cellbox">
-                    {#if row.access}
-                      {@const fact = ACCESS_WORDS[row.access]}
-                      <span class="st c-{fact.tone}"><span aria-hidden="true">{fact.glyph}</span>{fact.word}</span>
-                    {/if}
+                    <span class="st c-{ACCESS_WORDS[row.access].tone}"><span aria-hidden="true">{ACCESS_WORDS[row.access].glyph}</span>{ACCESS_WORDS[row.access].word}</span>
                   </div>
                 </td>
                 <td>
                   <div class="cellbox">
-                    {#if row.readiness}
-                      {@const fact = READINESS_WORDS[row.readiness]}
-                      <span class="st c-{fact.tone}"><span aria-hidden="true">{fact.glyph}</span>{fact.word}</span>
-                      <span class="sub">{readinessWhy(row.readiness, row.bindings, row.card?.selected)}</span>
-                    {/if}
+                    <span class="st c-{READINESS_WORDS[row.readiness].tone}"><span aria-hidden="true">{READINESS_WORDS[row.readiness].glyph}</span>{READINESS_WORDS[row.readiness].word}</span>
+                    <span class="sub">{readinessWhy(row.readiness, row.bindings, row.card?.selected)}</span>
                   </div>
                 </td>
-              {/if}
             </tr>
           {:else}
             <tr>
-              <td colspan="4"><div class="cellbox"><span class="prose muted">{data.total === 0 ? 'No Repository Card is registered and the GitHub connection reaches no repository.' : 'No repositories match this filter.'}</span></div></td>
+              <td colspan="4"><div class="cellbox"><span class="prose muted">{!filtered ? 'No Repository Card is registered and the GitHub connection reaches no repository.' : 'No repositories match this filter.'}</span></div></td>
             </tr>
           {/each}
         </tbody>

@@ -70,15 +70,19 @@ export const PROMPT = { kind: 'Prompt', name: 'support-reply', version: '1.1.0' 
 export const AGENT = { kind: 'Agent', name: 'support', version: '1.0.0' } as const satisfies CardRef;
 export const SERVICE = { kind: 'Service', name: 'support-api', version: '1.0.0' } as const satisfies CardRef;
 export const NATIVE = { kind: 'Prompt', name: 'native-reply', version: '1.0.0' } as const satisfies CardRef;
+/** The Cards referencing each fixture Card, by UID: what `cards.related` inbound and a lookup's `inbound_refs` answer, never part of a Card read. */
+const referencing = new Map<string, readonly CardRef[]>();
+/** `card`, recorded as referenced by `inbound`. */
+const referencedBy = (card: RegisteredCard, inbound: readonly CardRef[]) => (referencing.set(card.metadata.uid ?? '', inbound), card);
 const promptCard = (version: string, spec: object, variables: string[], inbound: CardRef[]) =>
-  ({
+  referencedBy({
     apiVersion: 'wyrd/v1',
     kind: 'Prompt',
     metadata: { name: PROMPT.name, version, uid: `card_prompt_${version}`, labels: { team: 'support' }, spec_hash: `sha256:${version}` },
     spec,
-    relationships: { inbound_refs: inbound.map((ref) => ({ ref })), outbound_refs: [] },
+    relationships: { outbound_refs: [] },
     status: { phase: 'active', prompt: { variables, media_variables: [] } }
-  }) as unknown as RegisteredCard;
+  } as unknown as RegisteredCard, inbound);
 export const prompts: Record<string, RegisteredCard> = {
   '1.0.0': promptCard('1.0.0', { provider: 'openai', model: 'gpt-5', system: 'You answer support tickets.', messages: [{ role: 'user', content: 'Ticket: {{ticket}}' }] }, ['ticket'], []),
   '1.1.0': promptCard(
@@ -99,17 +103,20 @@ export const nativePrompt = {
   kind: 'Prompt',
   metadata: { name: NATIVE.name, version: NATIVE.version, uid: 'card_native' },
   spec: { provider: 'openai', model: 'gpt-5', format: 'responses', body: { input: [{ role: 'user', content: 'Ticket: {{ticket}}' }], future_knob: true } },
-  relationships: { inbound_refs: [], outbound_refs: [] },
+  relationships: { outbound_refs: [] },
   status: { phase: 'active', prompt: { variables: ['ticket'], media_variables: [] } }
 } as unknown as RegisteredCard;
-export const agent = {
-  apiVersion: 'wyrd/v1',
-  kind: 'Agent',
-  metadata: { name: AGENT.name, version: AGENT.version, uid: 'card_agent' },
-  spec: { execution_route: { kind: 'wyrd_gateway', deployment: 'primary' }, prompt: PROMPT },
-  relationships: { outbound_refs: [{ ref: PROMPT }], inbound_refs: [{ ref: SERVICE }] },
-  status: { phase: 'active' }
-} as unknown as RegisteredCard;
+export const agent = referencedBy(
+  {
+    apiVersion: 'wyrd/v1',
+    kind: 'Agent',
+    metadata: { name: AGENT.name, version: AGENT.version, uid: 'card_agent' },
+    spec: { execution_route: { kind: 'wyrd_gateway', deployment: 'primary' }, prompt: PROMPT },
+    relationships: { outbound_refs: [{ ref: PROMPT }] },
+    status: { phase: 'active' }
+  } as unknown as RegisteredCard,
+  [SERVICE]
+);
 /**
  * Verifiers as registered: an ordinary one with parallel steps, a fan-in, a gated and retried step and both
  * requirement positions, in two versions; a session judgment over group sources; and a drift check.
@@ -118,14 +125,14 @@ export const VERIFIER = { kind: 'Verifier', name: 'ticket-policy', version: '1.1
 export const SESSION_VERIFIER = { kind: 'Verifier', name: 'session-quality', version: '1.0.0' } as const satisfies CardRef;
 export const DRIFT_VERIFIER = { kind: 'Verifier', name: 'latency-drift', version: '1.0.0' } as const satisfies CardRef;
 const verifierCard = (ref: CardRef, spec: object, inbound: CardRef[] = []) =>
-  ({
+  referencedBy({
     apiVersion: 'wyrd/v1',
     kind: 'Verifier',
     metadata: { name: ref.name, version: ref.version, uid: `card_verifier_${ref.name}_${ref.version}` },
     spec,
-    relationships: { inbound_refs: inbound.map((each) => ({ ref: each })), outbound_refs: [] },
+    relationships: { outbound_refs: [] },
     status: { phase: 'active' }
-  }) as unknown as RegisteredCard;
+  } as unknown as RegisteredCard, inbound);
 const hasAnswer = { id: 'has-answer', statement: 'The ticket carries an answer', check: { kind: 'assert', path: 'inputs.ticket.answer', operator: 'is_non_empty' } };
 export const verifiers: Record<string, RegisteredCard> = {
   'ticket-policy@1.0.0': verifierCard({ ...VERIFIER, version: '1.0.0' }, { description: 'A support ticket carries an answer.', inputs: { ticket: { type: 'json' } }, requirements: [hasAnswer] }),
@@ -172,7 +179,7 @@ export const service = {
     verified_by: [{ verifier: VERIFIER }, { verifier: { ...VERIFIER, version: '1.0.0' }, runs_on: { kind: 'group_end', after: '10m' } }],
     components: [{ alias: 'agent', ref: AGENT, verified_by: [{ verifier: VERIFIER, runs_on: { kind: 'schedule', cron: '0 * * * *', tz: 'Europe/Berlin' } }] }]
   },
-  relationships: { outbound_refs: [{ ref: AGENT, alias: 'agent' }, { ref: VERIFIER }], inbound_refs: [] },
+  relationships: { outbound_refs: [{ ref: AGENT, alias: 'agent' }, { ref: VERIFIER }] },
   status: { phase: 'active' }
 } as unknown as RegisteredCard;
 export const REPOSITORY = { kind: 'Repository', name: 'payments-api', version: '1.4.0' } as const satisfies CardRef;
@@ -192,25 +199,25 @@ export const connection = {
 } as const;
 const pullRequest = { runs_on: { kind: 'pull_request' } };
 const binds = (name: string, version: string) => ({ verifier: { kind: 'Verifier', name, version }, ...pullRequest });
-/** One Repository Card version; `selected` is the family's selected policy and `fullName` is set only while the connection reaches it. */
-const repositoryCard = (name: string, version: string, selected: string, repositoryId: string, fullName: string | null, verifiedBy: object[]) =>
+/** One Repository Card version; `selected` is the family's selected policy, binding `selectedBindings` Verifiers, and `fullName` is set only while the connection reaches it. */
+const repositoryCard = (name: string, version: string, selected: string, selectedBindings: number, repositoryId: string, fullName: string | null, verifiedBy: object[]) =>
   ({
     apiVersion: 'wyrd/v1',
     kind: 'Repository',
     metadata: { name, version, uid: `card_repository_${name}_${version}` },
     spec: { provider: 'github', host: 'github.com', repository_id: repositoryId, verified_by: verifiedBy },
-    relationships: { inbound_refs: [], outbound_refs: [] },
-    status: { phase: 'active', repository: { selected: version === selected, selected_version: selected, full_name: fullName } }
+    relationships: { outbound_refs: [] },
+    status: { phase: 'active', repository: { selected: version === selected, selected_version: selected, selected_bindings: selectedBindings, full_name: fullName } }
   }) as unknown as RegisteredCard;
 /** Repository Cards: ready, access removed on GitHub, and a selected policy that binds nothing. */
 export const repositories: Record<string, RegisteredCard> = Object.fromEntries(
   [
-    repositoryCard('payments-api', '1.4.0', '1.4.0', '718204331', 'acme/payments-api', [binds('pr-review', '1.3.0'), binds('dependency-audit', '0.4.0')]),
-    repositoryCard('payments-api', '1.3.0', '1.4.0', '718204331', 'acme/payments-api', [binds('pr-review', '1.3.0')]),
-    repositoryCard('ledger', '1.1.0', '1.1.0', '702551908', null, [binds('pr-review', '1.3.0')]),
-    repositoryCard('ledger', '1.0.0', '1.1.0', '702551908', null, [binds('pr-review', '1.2.0')]),
-    repositoryCard('docs-site', '0.3.0', '0.3.0', '733019442', 'acme/docs-site', []),
-    repositoryCard('docs-site', '0.2.0', '0.3.0', '733019442', 'acme/docs-site', [binds('pr-review', '1.2.0')])
+    repositoryCard('payments-api', '1.4.0', '1.4.0', 2, '718204331', 'acme/payments-api', [binds('pr-review', '1.3.0'), binds('dependency-audit', '0.4.0')]),
+    repositoryCard('payments-api', '1.3.0', '1.4.0', 2, '718204331', 'acme/payments-api', [binds('pr-review', '1.3.0')]),
+    repositoryCard('ledger', '1.1.0', '1.1.0', 1, '702551908', null, [binds('pr-review', '1.3.0')]),
+    repositoryCard('ledger', '1.0.0', '1.1.0', 1, '702551908', null, [binds('pr-review', '1.2.0')]),
+    repositoryCard('docs-site', '0.3.0', '0.3.0', 0, '733019442', 'acme/docs-site', []),
+    repositoryCard('docs-site', '0.2.0', '0.3.0', 0, '733019442', 'acme/docs-site', [binds('pr-review', '1.2.0')])
   ].map((each) => [`${each.metadata.name}@${each.metadata.version}`, each])
 );
 /** The files registration recorded for the Model. */
@@ -469,7 +476,7 @@ function emptied(value: unknown): unknown {
   if ('rows' in object) return { ...(object as unknown as QueryResult), rows: [], terminal: terminal(0) };
   if ('items' in object) return { items: [], next_cursor: null };
   if ('artifacts' in object) return { artifacts: [] };
-  if ('metadata' in object) return { ...object, relationships: { inbound_refs: [], outbound_refs: [] }, status: { phase: 'active', prompt: { variables: [], media_variables: [] } } };
+  if ('metadata' in object) return { ...object, relationships: { outbound_refs: [] }, status: { phase: 'active', prompt: { variables: [], media_variables: [] } } };
   return value;
 }
 
@@ -698,7 +705,14 @@ export const stateExecutors: Record<'populated' | 'empty' | 'denied' | 'error' |
 export function connectionExecutor(view: { readonly state: 'suspended' | 'not_connected' }): Executor {
   const value = { ...connection, repositories: [], ...view, ...(view.state === 'not_connected' ? { installation_id: undefined } : {}) };
   return {
-    run: (requests) => Promise.all(requests.map(async (request) => (request.op === 'github.get_connection' ? { ok: true, value } : (await fixtureExecutor.run([request]))[0]))) as never
+    run: (requests) =>
+      Promise.all(
+        requests.map(async (request) => {
+          if (request.op === 'github.get_connection') return { ok: true, value };
+          if (request.op === 'cards.repositories') return { ok: true, value: repositoryListing(request, value.repositories) };
+          return (await fixtureExecutor.run([request]))[0];
+        })
+      ) as never
   };
 }
 
@@ -720,6 +734,78 @@ export function liveExecutor(): Executor {
   };
 }
 
+/** The fixture Card an exact reference reads, if any. */
+function cardByRef(ref: CardRef): RegisteredCard | undefined {
+  if (ref.kind === 'Agent') return agent;
+  if (ref.kind === 'Verifier') return verifiers[`${ref.name}@${ref.version}`];
+  if (ref.kind === 'Service') return service;
+  if (ref.kind === 'Repository') return repositories[`${ref.name}@${ref.version}`];
+  if (ref.name === NATIVE.name) return nativePrompt;
+  if (ref.kind === 'Prompt') return prompts[ref.version];
+  return registered;
+}
+
+/** A `cards.lookup` answer over the fixtures: each found ref and UID once, as the server summarizes it. */
+export function lookup(request: CardTypes.CardLookupRequest): CardTypes.CardLookupResponse {
+  const item = (ref: CardRef, card: RegisteredCard) => ({
+    card: { ...(summary(ref.version, 'active', ref.kind, ref.name) as object), card_uid: card.metadata.uid } as CardTypes.CardSummary,
+    ...(request.include_spec ? { spec: card.spec as CardTypes.CardLookupItem['spec'] } : {}),
+    ...(request.include_inbound ? { inbound_refs: [...(referencing.get(card.metadata.uid ?? '') ?? [])] } : {})
+  });
+  const byRef = (request.refs ?? []).flatMap((ref) => {
+    const card = cardByRef(ref);
+    return card ? [item(ref, card)] : [];
+  });
+  // The executions fixtures name Verifiers by these UIDs, as the Verifier listing summarizes them.
+  const listed: Record<string, string> = { [VERIFIER_UIDS.policy]: 'ticket-policy@1.1.0', [VERIFIER_UIDS.drift]: 'latency-drift@1.0.0' };
+  const byUid = (request.uids ?? []).flatMap((uid) => {
+    const card = Object.values(verifiers).find((each) => each.metadata.uid === uid) ?? verifiers[listed[uid]];
+    return card ? [{ ...item({ kind: 'Verifier', name: card.metadata.name, version: card.metadata.version ?? '' }, card), card: { ...(summary(card.metadata.version ?? '', 'active', 'Verifier', card.metadata.name) as object), card_uid: uid } as CardTypes.CardSummary }] : [];
+  });
+  return { items: [...byRef, ...byUid] };
+}
+
+/** A `cards.related` answer over the fixtures: the root's edges of the asked direction and kinds, looked up as `lookup` does, on one page. */
+export function related(request: CardTypes.RelatedCardsRequest): CardTypes.RelatedCardsResponse {
+  const root = cardByRef(request.card_ref);
+  const ends = request.direction === 'inbound' ? (referencing.get(root?.metadata.uid ?? '') ?? []) : (root?.relationships?.outbound_refs ?? []).map((edge) => edge.ref);
+  const refs = ends.filter((ref) => !request.kinds?.length || request.kinds.includes(ref.kind));
+  return { items: lookup({ refs, include_spec: request.include_spec, include_inbound: request.include_inbound }).items, next_cursor: null };
+}
+
+/** A `cards.repositories` answer over the fixture Repository Cards joined to `reach`, graded as the server grades them; undeclared rows only when the reader may read the connection. */
+export function repositoryListing(
+  request: CardTypes.ListRepositoriesRequest,
+  reach: readonly { repository_id: string; full_name: string }[],
+  undeclaredIncluded = true
+): CardTypes.ListRepositoriesResponse {
+  const families = Map.groupBy(Object.values(repositories), (card) => card.metadata.name);
+  const declared = [...families].map(([name, cards]): CardTypes.RepositoryEntry => {
+    const selected = (cards[0].status as { repository?: { selected_version?: string } }).repository?.selected_version;
+    const newest = cards.map((card) => card.metadata.version ?? '').sort((a, b) => b.localeCompare(a, undefined, { numeric: true }))[0];
+    const repositoryId = (cards[0].spec as { repository_id: string }).repository_id;
+    const fullName = reach.find((each) => each.repository_id === repositoryId)?.full_name;
+    const selectedCard = cards.find((card) => card.metadata.version === selected);
+    const bindings = ((selectedCard?.spec as { verified_by?: unknown[] } | undefined)?.verified_by ?? []).length;
+    const readiness = selected === undefined ? 'unselected' : !fullName ? 'inactive' : bindings === 0 ? 'none' : 'ready';
+    return { name, repository_id: repositoryId, full_name: fullName ?? null, versions: cards.length, selected_version: selected ?? null, opens: selected ?? newest, bindings, readiness };
+  });
+  const undeclared = (undeclaredIncluded ? reach : [])
+    .filter((each) => !declared.some((row) => row.repository_id === each.repository_id))
+    .map((each): CardTypes.RepositoryEntry => ({ name: null, repository_id: each.repository_id, full_name: each.full_name, versions: 0, selected_version: null, opens: null, bindings: 0, readiness: 'undeclared' }));
+  const rows = [...declared.sort((a, b) => (a.name ?? '').localeCompare(b.name ?? '')), ...undeclared.sort((a, b) => (a.full_name ?? '').localeCompare(b.full_name ?? ''))];
+  const shows = { ready: ['ready'], inactive: ['inactive', 'none', 'unselected'], undeclared: ['undeclared'] } as const;
+  const text = request.query?.toLowerCase();
+  const kept = rows.filter(
+    (row) =>
+      (!text || `${row.name ?? ''} ${row.full_name ?? ''}`.toLowerCase().includes(text)) &&
+      (!request.show || request.show === 'all' || (shows[request.show] as readonly string[]).includes(row.readiness)) &&
+      (!request.repository_id || row.repository_id === request.repository_id) &&
+      (!request.reachable || row.full_name)
+  );
+  return { items: kept.slice(0, request.limit ?? 50), next_cursor: null, total: rows.length, undeclared_included: undeclaredIncluded };
+}
+
 /** An executor serving the fixtures above, for views rendered without a server. */
 export const fixtureExecutor: Executor = {
   run: (requests) =>
@@ -727,15 +813,15 @@ export const fixtureExecutor: Executor = {
       requests.map((request) => {
         switch (request.op) {
           case 'cards.get_by_ref': {
-            const ref = request.card_ref;
-            if (ref.kind === 'Agent') return { ok: true, value: agent };
-            if (ref.kind === 'Verifier') return verifiers[`${ref.name}@${ref.version}`] ? { ok: true, value: verifiers[`${ref.name}@${ref.version}`] } : { ok: false, problem: notFound };
-            if (ref.kind === 'Service') return { ok: true, value: service };
-            if (ref.kind === 'Repository') return repositories[`${ref.name}@${ref.version}`] ? { ok: true, value: repositories[`${ref.name}@${ref.version}`] } : { ok: false, problem: notFound };
-            if (ref.name === NATIVE.name) return { ok: true, value: nativePrompt };
-            if (ref.kind === 'Prompt') return prompts[ref.version] ? { ok: true, value: prompts[ref.version] } : { ok: false, problem: notFound };
-            return { ok: true, value: registered };
+            const found = cardByRef(request.card_ref);
+            return found ? { ok: true, value: found } : { ok: false, problem: notFound };
           }
+          case 'cards.lookup':
+            return { ok: true, value: lookup(request) };
+          case 'cards.related':
+            return { ok: true, value: related(request) };
+          case 'cards.repositories':
+            return { ok: true, value: repositoryListing(request, connection.repositories) };
           case 'cards.list':
             if (request.kind === 'Repository')
               return {

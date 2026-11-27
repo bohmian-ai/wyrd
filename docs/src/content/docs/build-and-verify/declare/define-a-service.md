@@ -126,7 +126,7 @@ for (const edge of card.relationships.outbound_refs) console.log(edge.alias, edg
 </LangTab>
 </LangTabs>
 
-It prints one line per component, with its alias and exact version. Fetching `support-prompt` instead shows, under `inbound_refs`, both the Agent and the Service that use it.
+It prints one line per component, with its alias and exact version. A Card read carries only the Cards it references. To find the Cards that use `support-prompt`, page them with `cards.related` (`POST /v1/cards/related` with `direction: inbound`), at most 50 per page with a `next_cursor` for the rest.
 
 ## 6. Change a component
 

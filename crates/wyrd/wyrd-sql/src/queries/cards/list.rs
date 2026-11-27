@@ -284,14 +284,25 @@ fn push_card_filters(qb: &mut QueryBuilder<Postgres>, query: &CardQuery) -> Resu
 /// matches every version of its kind and name, an exact scope only its UID.
 /// An empty list matches nothing.
 pub(crate) fn push_visible(qb: &mut QueryBuilder<Postgres>, visible: &[CardPermissionScope]) {
+    push_visible_as(qb, "", visible);
+}
+
+/// [`push_visible`] over the Card columns of `alias`, written `alias.` (or
+/// empty for unqualified columns), for a statement joining several Cards.
+pub(crate) fn push_visible_as(
+    qb: &mut QueryBuilder<Postgres>,
+    alias: &str,
+    visible: &[CardPermissionScope],
+) {
     qb.push(" AND (FALSE");
     for scope in visible {
-        qb.push(" OR (kind = ")
+        qb.push(format!(" OR ({alias}kind = "))
             .push_bind(scope.kind().wire_name())
-            .push(" AND name = ")
+            .push(format!(" AND {alias}name = "))
             .push_bind(scope.name().as_str().to_owned());
         if let CardPermissionScope::Version { uid, .. } = scope {
-            qb.push(" AND card_uid = ").push_bind(uid.as_uuid());
+            qb.push(format!(" AND {alias}card_uid = "))
+                .push_bind(uid.as_uuid());
         }
         qb.push(")");
     }

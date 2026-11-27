@@ -113,6 +113,7 @@ import {
   loadVersionDiff,
   definitionGraph,
   loadRunsOn,
+  verifierLabels as labelVerifiers,
   loadRepositoryIndex,
   loadRepositoryPolicy,
   loadReviewSets,
@@ -161,6 +162,7 @@ import {
   NATIVE,
   notFound,
   PROMPT,
+  lookup,
   prompts,
   SERVICE,
   bareSpan,
@@ -191,6 +193,7 @@ import {
   STACKED,
   registered,
   repositories,
+  repositoryListing,
   series,
   service,
   SESSION_VERIFIER,
@@ -2234,6 +2237,18 @@ function fixtureRecording(override: (request: WireRequest) => WireResult | undef
 const ops = (calls: { request: WireRequest }[]) => calls.map((call) => call.request.op);
 const failure = { code: 'WYRD_SPEC_500_INTERNAL', title: 'Internal error', status: 500 };
 
+test('Verifier names come from one lookup of the distinct UIDs shown, and a refusal leaves them unnamed', async () => {
+  const named = fixtureRecording();
+  const labels = await labelVerifiers([VERIFIER_UIDS.policy, VERIFIER_UIDS.drift, VERIFIER_UIDS.policy, '', null], { executor: named.executor });
+  expect(named.calls.map((call) => call.request)).toEqual([{ op: 'cards.lookup', uids: [VERIFIER_UIDS.policy, VERIFIER_UIDS.drift] }]);
+  expect(labels).toEqual({ [VERIFIER_UIDS.policy]: 'ticket-policy@1.1.0', [VERIFIER_UIDS.drift]: 'latency-drift@1.0.0' });
+  const refused = fixtureRecording((request) => (request.op === 'cards.lookup' ? { ok: false, problem: denied } : undefined));
+  expect(await labelVerifiers([VERIFIER_UIDS.policy], { executor: refused.executor })).toEqual({});
+  const none = fixtureRecording();
+  expect(await labelVerifiers([], { executor: none.executor })).toEqual({});
+  expect(none.calls).toHaveLength(0);
+});
+
 test('card inventory preserves filters cursors and exact references', async () => {
   // A plain word matches names, escaped and case-insensitive; anything else is the metadata query itself.
   expect(inventoryFilter('support')).toBe('name =~ "(?i)support"');
@@ -2242,34 +2257,36 @@ test('card inventory preserves filters cursors and exact references', async () =
   expect(inventoryFilter('exists')).toBe('exists');
   expect(inventoryFilter('  ')).toBeUndefined();
 
-  // Every page follows the previous server cursor; filters reach cards.list unchanged.
+  // One page is one cards.list: a cursor continues without rereading earlier pages; filters reach cards.list unchanged.
   const paged = fixtureRecording();
-  const two = await loadCardInventory({ kind: 'Prompt', status: 'active', include_prerelease: true, query: 'support', pages: 2 }, { executor: paged.executor });
+  const two = await loadCardInventory({ kind: 'Prompt', status: 'active', include_prerelease: true, query: 'support', cursor: 'page-2' }, { executor: paged.executor });
   expect(paged.calls.map((call) => call.request)).toEqual([
-    { op: 'cards.list', limit: 50, cursor: null, filter: 'name =~ "(?i)support"', kind: 'Prompt', status: 'active', include_prerelease: true },
     { op: 'cards.list', limit: 50, cursor: 'page-2', filter: 'name =~ "(?i)support"', kind: 'Prompt', status: 'active', include_prerelease: true }
   ]);
-  expect(two.result).toMatchObject({ state: 'populated', data: { items: inventory, more: false, filtered: true } });
-  const first = await loadCardInventory({}, { executor: fixtureExecutor });
-  expect(first.result).toMatchObject({ state: 'populated', data: { items: inventory.slice(0, 3), more: true, filtered: false } });
+  expect(two.result).toMatchObject({ state: 'populated', data: { items: inventory.slice(3), filtered: true } });
+  expect(two.result.state === 'populated' && 'next' in two.result.data).toBe(false);
+  const firstPage = fixtureRecording();
+  const first = await loadCardInventory({}, { executor: firstPage.executor });
+  expect(firstPage.calls.map((call) => call.request)).toEqual([{ op: 'cards.list', limit: 50, cursor: null }]);
+  expect(first.result).toMatchObject({ state: 'populated', data: { items: inventory.slice(0, 3), next: 'page-2', filtered: false } });
   // A refused page is the panel's state, never rows beside a failure; empty says why.
   const late = recording((request) => ((request as { cursor: string | null }).cursor ? { ok: false, problem: denied } : { ok: true, value: { items: inventory, next_cursor: 'next' } }));
-  expect((await loadCardInventory({ pages: 2 }, { executor: late.executor })).result).toEqual({ state: 'denied', problem: denied });
+  expect((await loadCardInventory({ cursor: 'next' }, { executor: late.executor })).result).toEqual({ state: 'denied', problem: denied });
   expect((await loadCardInventory({}, { executor: stateExecutors.error })).result.state).toBe('error');
   expect((await loadCardInventory({}, { executor: stateExecutors.empty })).result).toMatchObject({ state: 'empty', reason: 'This tenant has no registered Cards.' });
   expect((await loadCardInventory({ query: 'x' }, { executor: stateExecutors.empty })).result).toMatchObject({ state: 'empty', reason: 'No Card version matches these filters.' });
 
-  // Only registrable kinds, listable statuses and bounded pages validate.
-  for (const input of [{ kind: 'Policy' }, { kind: 'External' }, { status: 'deleted' }, { pages: 0 }, { pages: 21 }, { cursor: 'x' }])
+  // Only registrable kinds, listable statuses and a non-empty cursor validate.
+  for (const input of [{ kind: 'Policy' }, { kind: 'External' }, { status: 'deleted' }, { cursor: '' }, { pages: 2 }])
     expect(validatePanel('CardInventory', input)).toMatchObject({ code: 'WYRD_SPEC_400_VALIDATION' });
   expect(catalog.components.CardInventory.emits.map((action) => action.name)).toEqual(['cards.filter', 'cards.more', 'card.open']);
 
-  // The URL round-trips filters and pages; a filter change drops pages, starting a fresh cursor chain.
-  const search = writeInventory({ query: 'support', kind: 'Prompt', status: 'active', include_prerelease: true, pages: 3 });
-  expect(readInventory(new URLSearchParams(search))).toEqual({ query: 'support', kind: 'Prompt', status: 'active', include_prerelease: true, pages: 3 });
+  // The URL round-trips filters and the page cursor; a filter change drops the cursor, starting from the first page.
+  const search = writeInventory({ query: 'support', kind: 'Prompt', status: 'active', include_prerelease: true, cursor: 'page-2' });
+  expect(readInventory(new URLSearchParams(search))).toEqual({ query: 'support', kind: 'Prompt', status: 'active', include_prerelease: true, cursor: 'page-2' });
   expect(writeInventory({ query: 'support' })).toBe('?q=support');
 
-  // Rows open their exact reference; filters, kinds and Load more emit validated intents.
+  // Rows open their exact reference; filters, kinds and Next page emit validated intents.
   const onaction = vi.fn();
   const view = render(CardInventory, { input: { kind: 'Prompt' }, result: first.result, onaction });
   expect(within(view.container).getAllByRole('row')).toHaveLength(4);
@@ -2279,7 +2296,7 @@ test('card inventory preserves filters cursors and exact references', async () =
   await fireEvent.click(within(within(view.container).getByRole('navigation', { name: 'Kind' })).getByRole('button', { name: 'Model' }));
   await fireEvent.change(within(view.container).getByRole('combobox'), { target: { value: 'deprecated' } });
   await fireEvent.click(within(view.container).getByRole('button', { name: 'Prerelease' }));
-  await fireEvent.click(within(view.container).getByRole('button', { name: 'Load more' }));
+  await fireEvent.click(within(view.container).getByRole('button', { name: 'Next page' }));
   const intents = onaction.mock.calls.map(([intent]) => intent);
   expect(intents).toEqual([
     { name: 'card.open', input: { card_ref: { kind: 'Prompt', name: 'support-reply', version: '1.0.0', uid: 'card_Prompt_support-reply_1.0.0' } } },
@@ -2287,19 +2304,19 @@ test('card inventory preserves filters cursors and exact references', async () =
     { name: 'cards.filter', input: { kind: 'Model' } },
     { name: 'cards.filter', input: { kind: 'Prompt', status: 'deprecated' } },
     { name: 'cards.filter', input: { kind: 'Prompt', include_prerelease: true } },
-    { name: 'cards.more', input: { pages: 2 } }
+    { name: 'cards.more', input: { cursor: 'page-2' } }
   ]);
   for (const intent of intents) expect(validateIntent('CardInventory', intent)).toEqual(intent);
   expect(validateIntent('CardInventory', { name: 'card.open', input: { card_ref: { kind: 'Model', name: 'ranker', version: 'latest' } } })).toMatchObject({ code: 'WYRD_SPEC_400_VALIDATION' });
   // A pending action takes no further input.
   await view.rerender({ input: {}, result: first.result, onaction, actions: { 'cards.more': { state: 'pending' } } });
-  expect(within(view.container).getByRole('button', { name: 'Load more' })).toBeDisabled();
+  expect(within(view.container).getByRole('button', { name: 'Next page' })).toBeDisabled();
 
   // Empty, filtered-empty, denied and failed stay distinct.
-  const states = render(CardInventory, { input: { query: 'nothing' }, result: { state: 'empty', data: { items: [], more: false, filtered: true }, reason: 'No Card version matches these filters.' }, onaction });
+  const states = render(CardInventory, { input: { query: 'nothing' }, result: { state: 'empty', data: { items: [], filtered: true }, reason: 'No Card version matches these filters.' }, onaction });
   await fireEvent.click(within(states.container).getByRole('button', { name: 'Clear filter' }));
   expect(onaction).toHaveBeenLastCalledWith({ name: 'cards.filter', input: {} });
-  await states.rerender({ input: {}, result: { state: 'empty', data: { items: [], more: false, filtered: false }, reason: 'This tenant has no registered Cards.' } });
+  await states.rerender({ input: {}, result: { state: 'empty', data: { items: [], filtered: false }, reason: 'This tenant has no registered Cards.' } });
   expect(states.container).toHaveTextContent('wyrd declare');
   await states.rerender({ input: { query: 'a ==' }, result: { state: 'error', problem: { code: 'WYRD_QUERY_400_INVALID_SYNTAX', title: 'Invalid query' } } });
   expect(states.container).toHaveTextContent('WYRD_QUERY_400_INVALID_SYNTAX');
@@ -2307,10 +2324,10 @@ test('card inventory preserves filters cursors and exact references', async () =
   expect(states.container).toHaveTextContent("You can't list Cards here");
 
   // The fixture view document validates and renders through WyrdView.
-  const doc = { version: 'wyrd.view/v1', catalogId: 'wyrd.ui/v1', range: RANGE, panels: [{ id: 'cards', component: 'CardInventory', input: { pages: 2 } }] };
+  const doc = { version: 'wyrd.view/v1', catalogId: 'wyrd.ui/v1', range: RANGE, panels: [{ id: 'cards', component: 'CardInventory', input: { cursor: 'page-2' } }] };
   expect(validateView(doc)).toMatchObject({ panels: [{ component: 'CardInventory' }] });
   const rendered = render(WyrdView, { doc, executor: fixtureExecutor });
-  await waitFor(() => expect(rendered.container.querySelectorAll('[data-panel="cards"] .row')).toHaveLength(6));
+  await waitFor(() => expect(rendered.container.querySelectorAll('[data-panel="cards"] .row')).toHaveLength(inventory.length - 3));
 });
 
 test('exact card detail preserves relationships files and action outcomes', async () => {
@@ -2321,12 +2338,37 @@ test('exact card detail preserves relationships files and action outcomes', asyn
     expect(ops(refused.calls)).toEqual(['cards.get_by_ref']);
   }
 
-  // Relationships keep the server's exact references and direction.
+  // Relationships keep the server's exact references and direction; each inbound Card carries its UID.
+  const SERVICE_REF = { ...SERVICE, uid: 'card_service' };
   const reads = fixtureRecording();
   const relationships = await loadRelationshipList({ cardRef: AGENT }, { executor: reads.executor });
-  expect(reads.calls[0].request).toEqual({ op: 'cards.get_by_ref', card_ref: AGENT });
-  expect(relationships.result).toEqual({ state: 'populated', data: { outbound: [{ ref: PROMPT }], inbound: [{ ref: SERVICE }] } });
+  // The root read carries no inbound edges: one bounded related page owns that list.
+  expect(reads.calls.map((call) => call.request)).toEqual([
+    { op: 'cards.get_by_ref', card_ref: AGENT },
+    { op: 'cards.related', card_ref: AGENT, direction: 'inbound', cursor: null }
+  ]);
+  expect(relationships.result).toEqual({ state: 'populated', data: { outbound: [{ ref: PROMPT }], inbound: [{ ref: SERVICE_REF }] } });
   expect((await loadRelationshipList({ cardRef: AGENT }, { executor: stateExecutors.empty })).result.state).toBe('empty');
+  // 50 and 51 referrers: one related read per page, every returned row, and a next page only when the server has one.
+  for (const next of [null, 'page-2'] as const) {
+    const items = Array.from({ length: 50 }, (_, index) => ({ card: summary('1.0.0', 'active', 'Agent', `agent-${index}`) }));
+    const paged = fixtureRecording((request) => (request.op === 'cards.related' ? { ok: true, value: { items, next_cursor: next } as never } : undefined));
+    const loaded = await loadRelationshipList({ cardRef: PROMPT, ...(next ? { cursor: 'page-1' } : {}) }, { executor: paged.executor });
+    expect(paged.calls.map((call) => call.request)).toEqual([
+      { op: 'cards.get_by_ref', card_ref: PROMPT },
+      { op: 'cards.related', card_ref: PROMPT, direction: 'inbound', cursor: next ? 'page-1' : null }
+    ]);
+    const shown = loaded.result as Extract<typeof loaded.result, { state: 'populated' }>;
+    expect(shown.data.inbound).toHaveLength(50);
+    expect(shown.data.next).toBe(next ?? undefined);
+    const onmore = vi.fn();
+    const panel = render(RelationshipList, { ...loaded, onaction: onmore }).container;
+    if (next) {
+      await fireEvent.click(within(panel).getByRole('button', { name: 'Next page' }));
+      expect(onmore).toHaveBeenLastCalledWith({ name: 'related.more', input: { cursor: next } });
+      expect(validateIntent('RelationshipList', onmore.mock.lastCall?.[0])).toEqual({ name: 'related.more', input: { cursor: next } });
+    } else expect(within(panel).queryByRole('button', { name: 'Next page' })).toBeNull();
+  }
 
   // Files come from the registered-file listing of that exact version; none is empty, never a missing Card.
   const files = fixtureRecording();
@@ -2362,18 +2404,18 @@ test('exact card detail preserves relationships files and action outcomes', asyn
     ['apiVersion: wyrd/v1', 'spec:', '  system: |-', '    a', '    b', '  count: 1', '  empty: []', '  tags:', '    - x', '    - "true"'].join('\n')
   );
 
-  // Following a relationship emits its exact reference; the host reports each outcome beside it.
+  // Following a relationship emits its exact reference, UID included; the host reports each outcome beside it.
   const onaction = vi.fn();
   const list = render(RelationshipList, { ...relationships, onaction });
-  await fireEvent.click(within(list.container).getByRole('button', { name: `used by ${fmtCardRef(SERVICE)}` }));
-  expect(onaction).toHaveBeenCalledWith({ name: 'card.open', input: { card_ref: SERVICE } });
+  await fireEvent.click(within(list.container).getByRole('button', { name: `used by ${fmtCardRef(SERVICE_REF)}` }));
+  expect(onaction).toHaveBeenCalledWith({ name: 'card.open', input: { card_ref: SERVICE_REF } });
   expect(validateIntent('RelationshipList', onaction.mock.calls[0][0])).toEqual(onaction.mock.calls[0][0]);
   await list.rerender({ ...relationships, onaction, actions: { 'card.open': { state: 'pending' } } });
-  expect(within(list.container).getByRole('button', { name: `used by ${fmtCardRef(SERVICE)}` })).toBeDisabled();
+  expect(within(list.container).getByRole('button', { name: `used by ${fmtCardRef(SERVICE_REF)}` })).toBeDisabled();
   await list.rerender({ ...relationships, onaction, actions: { 'card.open': { state: 'denied', problem: denied } } });
   expect(within(list.container).getByRole('alert')).toHaveTextContent(denied.code);
   await list.rerender({ ...relationships, onaction: undefined, actions: {} });
-  expect(within(list.container).getByRole('button', { name: `used by ${fmtCardRef(SERVICE)}` })).toBeDisabled();
+  expect(within(list.container).getByRole('button', { name: `used by ${fmtCardRef(SERVICE_REF)}` })).toBeDisabled();
 
   // Every kind keeps the Files tab; the detail URL names one exact version and nothing else.
   expect(CARD_TABS.map((tab) => tab.id)).toEqual(['overview', 'files', 'yaml']);
@@ -2445,13 +2487,33 @@ test('prompt definitions and comparisons preserve authored forms', async () => {
   expect((await loadPromptVariables({ cardRef: PROMPT }, { executor: stateExecutors.empty })).result).toMatchObject({ state: 'empty', reason: 'This Prompt renders with no variables.' });
   expect(within(render(PromptVariables, variables).container).getAllByRole('row')).toHaveLength(3);
 
-  // Used by: inbound Agent relationships, each Agent read for its route; a refused Agent keeps its row.
+  // Used by: one related read of the Prompt's readable Agents, each with its route and referring Services.
   const users = fixtureRecording();
   const usedBy = await loadUsedBy({ cardRef: PROMPT }, { executor: users.executor });
-  expect(users.calls.map((call) => call.request)).toEqual([{ op: 'cards.get_by_ref', card_ref: PROMPT }, { op: 'cards.get_by_ref', card_ref: AGENT }]);
-  expect(usedBy.result).toEqual({ state: 'populated', data: [{ ref: AGENT, agent: { state: 'populated', data: { route: { kind: 'wyrd_gateway', deployment: 'primary' }, services: [SERVICE] } } }] });
-  const refusedAgent = await loadUsedBy({ cardRef: PROMPT }, { executor: fixtureRecording((request) => (request.op === 'cards.get_by_ref' && request.card_ref.kind === 'Agent' ? { ok: false, problem: denied } : undefined)).executor });
-  expect(refusedAgent.result).toEqual({ state: 'populated', data: [{ ref: AGENT, agent: { state: 'denied', problem: denied } }] });
+  expect(users.calls.map((call) => call.request)).toEqual([
+    { op: 'cards.get_by_ref', card_ref: PROMPT },
+    { op: 'cards.related', card_ref: PROMPT, direction: 'inbound', kinds: ['Agent'], include_spec: true, include_inbound: true, cursor: null }
+  ]);
+  expect(usedBy.result).toEqual({ state: 'populated', data: { users: [{ ref: AGENT, route: { kind: 'wyrd_gateway', deployment: 'primary' }, services: [SERVICE], moreServices: false }] } });
+  const refusedRelated = await loadUsedBy({ cardRef: PROMPT }, { executor: fixtureRecording((request) => (request.op === 'cards.related' ? { ok: false, problem: denied } : undefined)).executor });
+  expect(refusedRelated.result).toEqual({ state: 'denied', problem: denied });
+  // 0, 1, 50 and 51 Agents: one related read per page, every row the server returned, and a next page only when the server has one.
+  const agentPage = (count: number, next: string | null) => ({
+    items: Array.from({ length: count }, (_, index) => ({ card: summary('1.0.0', 'active', 'Agent', `agent-${index}`), spec: { execution_route: { kind: 'native' } }, inbound_refs: [SERVICE], more_inbound: index === 0 })),
+    next_cursor: next
+  });
+  for (const [count, next] of [[0, null], [1, null], [50, null], [50, 'page-2']] as const) {
+    const paged = fixtureRecording((request) => (request.op === 'cards.related' ? { ok: true, value: agentPage(count, next) as never } : undefined));
+    const loaded = await loadUsedBy({ cardRef: PROMPT, ...(next ? { cursor: 'page-1' } : {}) }, { executor: paged.executor });
+    expect(ops(paged.calls), `${count} Agents`).toEqual(['cards.get_by_ref', 'cards.related']);
+    expect(paged.calls[1].request).toMatchObject({ cursor: next ? 'page-1' : null });
+    if (count === 0) expect(loaded.result.state).toBe('empty');
+    else expect(loaded.result).toMatchObject({ state: 'populated', data: { users: { length: count } } });
+    expect((loaded.result as Extract<typeof loaded.result, { state: 'populated' | 'empty' }>).data.next).toBe(next ?? undefined);
+    const panel = render(UsedBy, { ...loaded, onaction: vi.fn() }).container;
+    expect(panel.querySelectorAll('tbody tr')).toHaveLength(count);
+    expect(within(panel).queryByRole('button', { name: 'Next page' }) !== null, `${count} Agents, next ${next}`).toBe(next !== null);
+  }
   const refusedPrompt = recording(() => ({ ok: false, problem: denied }));
   expect((await loadUsedBy({ cardRef: PROMPT }, { executor: refusedPrompt.executor })).result.state).toBe('denied');
   expect(ops(refusedPrompt.calls)).toEqual(['cards.get_by_ref']);
@@ -2460,7 +2522,12 @@ test('prompt definitions and comparisons preserve authored forms', async () => {
   expect(table.container).toHaveTextContent('wyrd_gateway · primary');
   await fireEvent.click(within(table.container).getByRole('button', { name: `${AGENT.name}@${AGENT.version}` }));
   expect(onaction).toHaveBeenLastCalledWith({ name: 'card.open', input: { card_ref: AGENT } });
-  expect(render(UsedBy, refusedAgent).container).toHaveTextContent(denied.code);
+  // An Agent with more referrers than were read says so; the next page is the server's cursor, a valid catalog intent.
+  const continued = render(UsedBy, { input: { cardRef: PROMPT }, result: { state: 'populated', data: { users: [{ ...(usedBy.result as Extract<typeof usedBy.result, { state: 'populated' }>).data.users[0], moreServices: true }], next: 'page-2' } }, onaction });
+  expect(continued.container).toHaveTextContent('and more');
+  await fireEvent.click(within(continued.container).getByRole('button', { name: 'Next page' }));
+  expect(onaction).toHaveBeenLastCalledWith({ name: 'related.more', input: { cursor: 'page-2' } });
+  expect(validateIntent('UsedBy', onaction.mock.lastCall?.[0])).toEqual({ name: 'related.more', input: { cursor: 'page-2' } });
 
   // A comparison pins both versions and shows only the authored differences.
   const compared = fixtureRecording();
@@ -2833,13 +2900,16 @@ test('verifier definition and bindings stay truthful across hosts and states', a
     expect(validatePanel(name, { cardRef: { ...VERIFIER, version: 'latest' } })).toMatchObject({ code: 'WYRD_SPEC_400_VALIDATION' });
   }
 
-  // Runs on: inbound owners, each read for the bindings that pin exactly this version.
+  // Runs on: one related read of the readable Services and Agents, each with the bindings that pin exactly this version.
   const owners = fixtureRecording();
   const runsOn = await loadRunsOn({ cardRef: VERIFIER }, { executor: owners.executor });
-  expect(owners.calls.map((call) => call.request)).toEqual([{ op: 'cards.get_by_ref', card_ref: VERIFIER }, { op: 'cards.get_by_ref', card_ref: SERVICE }]);
+  expect(owners.calls.map((call) => call.request)).toEqual([
+    { op: 'cards.get_by_ref', card_ref: VERIFIER },
+    { op: 'cards.related', card_ref: VERIFIER, direction: 'inbound', kinds: ['Agent', 'Service'], include_spec: true, cursor: null }
+  ]);
   expect(runsOn.result).toEqual({
     state: 'populated',
-    data: [{ ref: SERVICE, bindings: { state: 'populated', data: [{ when: 'explicit invocation only' }, { subject: 'agent', when: 'schedule 0 * * * * Europe/Berlin' }] } }]
+    data: { owners: [{ ref: SERVICE, bindings: [{ when: 'explicit invocation only' }, { subject: 'agent', when: 'schedule 0 * * * * Europe/Berlin' }] }] }
   });
   const onaction = vi.fn();
   const rail = render(RunsOn, { ...runsOn, onaction });
@@ -2851,15 +2921,32 @@ test('verifier definition and bindings stay truthful across hosts and states', a
   expect(onaction).toHaveBeenLastCalledWith({ name: 'card.open', input: { card_ref: SERVICE } });
   expect(validateIntent('RunsOn', onaction.mock.lastCall?.[0])).toEqual(onaction.mock.lastCall?.[0]);
   // The older version is bound at group end; a version nothing binds says so.
-  const older = await loadRunsOn({ cardRef: { ...VERIFIER, version: '1.0.0' } }, { executor: fixtureRecording((request) => (request.op === 'cards.get_by_ref' && request.card_ref.version === '1.0.0' && request.card_ref.kind === 'Verifier' ? { ok: true, value: { ...verifiers['ticket-policy@1.0.0'], relationships: { inbound_refs: [{ ref: SERVICE }] } } as never } : undefined)).executor });
-  expect(older.result).toMatchObject({ data: [{ bindings: { data: [{ when: 'group end after 10m' }] } }] });
+  const older = await loadRunsOn({ cardRef: { ...VERIFIER, version: '1.0.0' } }, { executor: fixtureRecording((request) => (request.op === 'cards.related' ? { ok: true, value: lookup({ refs: [SERVICE], include_spec: true }) as never } : undefined)).executor });
+  expect(older.result).toMatchObject({ data: { owners: [{ bindings: [{ when: 'group end after 10m' }] }] } });
   const unbound = await loadRunsOn({ cardRef: SESSION_VERIFIER }, { executor: fixtureExecutor });
-  expect(unbound.result).toEqual({ state: 'empty', data: [], reason: 'No binding runs this exact version.' });
+  expect(unbound.result).toEqual({ state: 'empty', data: { owners: [] }, reason: 'No binding runs this exact version.' });
   expect(render(RunsOn, unbound).container).toHaveTextContent('No binding runs this exact version.');
-  // A refused owner keeps its row; a refused Verifier issues no owner read.
-  const refusedOwner = await loadRunsOn({ cardRef: VERIFIER }, { executor: fixtureRecording((request) => (request.op === 'cards.get_by_ref' && request.card_ref.kind === 'Service' ? { ok: false, problem: denied } : undefined)).executor });
-  expect(refusedOwner.result).toEqual({ state: 'populated', data: [{ ref: SERVICE, bindings: { state: 'denied', problem: denied } }] });
-  expect(render(RunsOn, refusedOwner).container).toHaveTextContent(denied.code);
+  // 0, 1, 50 and 51 owners: one related read per page, every returned owner with its bindings, and a next page only when the server has one.
+  const serviceSpec = lookup({ refs: [SERVICE], include_spec: true }).items[0].spec;
+  for (const [count, next] of [[0, null], [1, null], [50, null], [50, 'page-2']] as const) {
+    const items = Array.from({ length: count }, (_, index) => ({ card: summary('1.0.0', 'active', 'Service', `service-${index}`), spec: serviceSpec }));
+    const paged = fixtureRecording((request) => (request.op === 'cards.related' ? { ok: true, value: { items, next_cursor: next } as never } : undefined));
+    const loaded = await loadRunsOn({ cardRef: VERIFIER, ...(next ? { cursor: 'page-1' } : {}) }, { executor: paged.executor });
+    expect(ops(paged.calls), `${count} owners`).toEqual(['cards.get_by_ref', 'cards.related']);
+    expect(paged.calls[1].request).toMatchObject({ cursor: next ? 'page-1' : null });
+    const shown = loaded.result as Extract<typeof loaded.result, { state: 'populated' | 'empty' }>;
+    expect(shown.data.owners.map((owner) => owner.bindings.length)).toEqual(Array(count).fill(2));
+    expect(shown.data.next).toBe(next ?? undefined);
+    const panel = render(RunsOn, { ...loaded, onaction }).container;
+    expect(panel.querySelectorAll('li')).toHaveLength(count);
+    if (next) {
+      await fireEvent.click(within(panel).getByRole('button', { name: 'Next page' }));
+      expect(onaction).toHaveBeenLastCalledWith({ name: 'related.more', input: { cursor: next } });
+      expect(validateIntent('RunsOn', onaction.mock.lastCall?.[0])).toEqual({ name: 'related.more', input: { cursor: next } });
+    } else expect(within(panel).queryByRole('button', { name: 'Next page' })).toBeNull();
+  }
+  // A refused related read is the panel's state; a refused Verifier issues no owner read.
+  expect((await loadRunsOn({ cardRef: VERIFIER }, { executor: fixtureRecording((request) => (request.op === 'cards.related' ? { ok: false, problem: denied } : undefined)).executor })).result).toEqual({ state: 'denied', problem: denied });
   const refusedVerifier = recording(() => ({ ok: false, problem: denied }));
   expect((await loadRunsOn({ cardRef: VERIFIER }, { executor: refusedVerifier.executor })).result.state).toBe('denied');
   expect(ops(refusedVerifier.calls)).toEqual(['cards.get_by_ref']);
@@ -2880,7 +2967,7 @@ test('verifier definition and bindings stay truthful across hosts and states', a
   });
   expect(validateView(doc('1.1.0'))).toMatchObject({ panels: [{ component: 'VerifierDefinition' }, { component: 'RunsOn' }] });
   expect(catalog.components.VerifierDefinition.states).toEqual(['populated', 'denied', 'error', 'loading']);
-  expect(catalog.components.RunsOn.emits.map((action) => action.name)).toEqual(['card.open']);
+  expect(catalog.components.RunsOn.emits.map((action) => action.name)).toEqual(['card.open', 'related.more']);
   const placed = render(WyrdView, { doc: doc('1.1.0'), executor: fixtureExecutor });
   await waitFor(() => expect(placed.container.querySelector('[data-node="step:summarise"]')).toBeInTheDocument());
   expect(placed.container).toHaveTextContent('component agent · schedule 0 * * * * Europe/Berlin');
@@ -3991,7 +4078,8 @@ test('an executions list keeps status and verdict apart, names Verifiers the hos
 test('the Repositories index joins Repository Cards and GitHub access by repository id', async () => {
   const reads = fixtureRecording();
   const index = await loadRepositoryIndex({}, { executor: reads.executor });
-  expect(ops(reads.calls)).toEqual(['github.get_connection', 'cards.list', 'cards.get_by_ref', 'cards.get_by_ref', 'cards.get_by_ref']);
+  // One batch: the connection beside one joined listing page, never a read per Card family.
+  expect(reads.calls.map((call) => call.request)).toEqual([{ op: 'github.get_connection' }, { op: 'cards.repositories', limit: 50 }]);
   if (index.result.state !== 'populated') throw new Error(index.result.state);
   expect(index.result.data.total).toBe(4);
   expect(index.result.data.rows).toMatchObject([
@@ -4014,26 +4102,38 @@ test('the Repositories index joins Repository Cards and GitHub access by reposit
   expect(await shown({ query: 'ledger', show: 'ready' })).toEqual([]);
   expect(validatePanel('RepositoryIndex', { show: 'paused' })).toMatchObject({ code: 'WYRD_SPEC_400_VALIDATION' });
 
+  // The next page continues from the listing's cursor with the same search and Show choice.
+  const paged = fixtureRecording();
+  await loadRepositoryIndex({ query: 'pay', show: 'ready', cursor: 'c2' }, { executor: paged.executor });
+  expect(paged.calls.map((call) => call.request)[1]).toEqual({ op: 'cards.repositories', query: 'pay', show: 'ready', limit: 50, cursor: 'c2' });
+
   // A lost or absent connection changes access words, never the Cards; nothing without a Card is listed.
-  const withConnection = (view: object) => fixtureRecording((request) => (request.op === 'github.get_connection' ? { ok: true, value: view as never } : undefined)).executor;
-  const lost = await loadRepositoryIndex({}, { executor: withConnection({ ...connection, state: 'suspended', repositories: [] }) });
+  const withConnection = (view: typeof connection | { host: string; app: unknown; state: string; repositories: readonly { repository_id: string; full_name: string }[] }) =>
+    fixtureRecording((request) =>
+      request.op === 'github.get_connection' ? { ok: true, value: view as never } : request.op === 'cards.repositories' ? { ok: true, value: repositoryListing(request, view.repositories) } : undefined
+    ).executor;
+  const lost = await loadRepositoryIndex({}, { executor: withConnection({ ...connection, state: 'suspended', repositories: connection.repositories.slice(0, 2) }) });
   expect(lost.result).toMatchObject({ state: 'populated', data: { total: 3, rows: [{ access: 'granted' }, { access: 'lost', readiness: 'inactive' }, { access: 'granted' }] } });
   const none = await loadRepositoryIndex({}, { executor: withConnection({ host: 'github.com', app: connection.app, state: 'not_connected', repositories: [] }) });
   expect(none.result).toMatchObject({ state: 'populated', data: { rows: [{}, { access: 'none', readiness: 'inactive' }, {}] } });
 
   // Integration permission is separate from Card permission: a refused connection keeps the Cards and guesses no access reason.
-  const noIntegration = await loadRepositoryIndex({}, { executor: fixtureRecording((request) => (request.op === 'github.get_connection' ? { ok: false, problem: denied } : undefined)).executor });
+  const noIntegration = await loadRepositoryIndex(
+    {},
+    {
+      executor: fixtureRecording((request) =>
+        request.op === 'github.get_connection' ? { ok: false, problem: denied } : request.op === 'cards.repositories' ? { ok: true, value: repositoryListing(request, connection.repositories.slice(0, 2), false) } : undefined
+      ).executor
+    }
+  );
   expect(noIntegration.result).toMatchObject({
     state: 'populated',
     data: { total: 3, connection: { state: 'denied' }, rows: [{ access: 'granted', readiness: 'none' }, { access: 'unreachable', readiness: 'inactive' }, { access: 'granted', readiness: 'ready' }] }
   });
-  // A refused Card listing is the panel's state and no Card is read after it.
-  const noCards = fixtureRecording((request) => (request.op === 'cards.list' ? { ok: false, problem: denied } : undefined));
+  // A refused listing is the panel's state.
+  const noCards = fixtureRecording((request) => (request.op === 'cards.repositories' ? { ok: false, problem: denied } : undefined));
   expect((await loadRepositoryIndex({}, { executor: noCards.executor })).result).toEqual({ state: 'denied', problem: denied });
-  expect(ops(noCards.calls)).toEqual(['github.get_connection', 'cards.list']);
-  // One refused Card read keeps its row; repositories without a Card are then not claimed.
-  const oneRefused = await loadRepositoryIndex({}, { executor: fixtureRecording((request) => (request.op === 'cards.get_by_ref' && request.card_ref.name === 'ledger' ? { ok: false, problem: failure } : undefined)).executor });
-  expect(oneRefused.result).toMatchObject({ state: 'populated', data: { total: 3, partial: expect.stringContaining('could not be read'), rows: [{}, { card: { name: 'ledger' }, problem: failure }, {}] } });
+  expect(ops(noCards.calls)).toEqual(['github.get_connection', 'cards.repositories']);
 
   const onaction = vi.fn();
   const view = render(RepositoryIndex, { ...index, onaction });
@@ -4074,7 +4174,10 @@ test('the Repositories index joins Repository Cards and GitHub access by reposit
   expect(render(RepositoryIndex, none).container).toHaveTextContent('GitHub is not connected.');
   expect(render(RepositoryIndex, noIntegration).container).toHaveTextContent(`GitHub connection unavailable: ${denied.title} (${denied.code})`);
   expect(render(RepositoryIndex, await loadRepositoryIndex({ query: 'zzz' }, { executor: fixtureExecutor })).container).toHaveTextContent('No repositories match this filter.');
-  expect(render(RepositoryIndex, oneRefused).container).toHaveTextContent(`${failure.title} (${failure.code})`);
+  // A further page is offered as Next page, keeping the search and Show choice.
+  const more = render(RepositoryIndex, { input: { query: 'pay' }, result: { state: 'populated', data: { ...(index.result.data as object), next: 'c2' } as never }, onaction });
+  await fireEvent.click(within(more.container).getByRole('button', { name: 'Next page' }));
+  expect(onaction).toHaveBeenLastCalledWith({ name: 'repository.filter', input: { query: 'pay', cursor: 'c2' } });
   expect(render(RepositoryIndex, { input: {}, result: { state: 'denied', problem: denied } }).container).toHaveTextContent(denied.code);
   expect(render(RepositoryIndex, { input: {}, result: { state: 'loading' } }).container).toHaveTextContent('Loading repositories');
 });
@@ -4127,14 +4230,11 @@ test('a Repository Card shows the viewed version apart from the selected policy,
   ]);
   for (const intent of intents) expect(validateIntent('RepositoryPolicy', intent)).toEqual(intent);
 
-  // Viewing an older version reads the selected one for readiness and changes nothing: the page says which is selected.
+  // Viewing an older version takes readiness from its status, reads no other version and changes nothing: the page says which is selected.
   const olderReads = fixtureRecording();
   const viewed = await loadRepositoryPolicy({ cardRef: older, declaration: 'toml' }, { executor: olderReads.executor });
-  expect(olderReads.calls.map((call) => call.request).filter((request) => request.op === 'cards.get_by_ref')).toEqual([
-    { op: 'cards.get_by_ref', card_ref: older },
-    { op: 'cards.get_by_ref', card_ref: selected }
-  ]);
-  expect(viewed.result).toMatchObject({ state: 'populated', data: { selected: false, selectedVersion: '1.4.0', readiness: 'ready', bindings: [{ name: 'pr-review', state: 'not selected' }] } });
+  expect(olderReads.calls.map((call) => call.request).filter((request) => request.op === 'cards.get_by_ref')).toEqual([{ op: 'cards.get_by_ref', card_ref: older }]);
+  expect(viewed.result).toMatchObject({ state: 'populated', data: { selected: false, selectedVersion: '1.4.0', readiness: 'ready', selectedBindings: 2, bindings: [{ name: 'pr-review', state: 'not selected' }] } });
   const old = render(RepositoryPolicy, { ...viewed, onaction });
   expect(old.container).toHaveTextContent('not selected · viewing only');
   expect(within(old.container).getByRole('status')).toHaveTextContent(
@@ -4209,7 +4309,8 @@ test('an accessible repository without a Card shows how to declare one, and an u
 test('the GitHub integration shows safe connection state and asks before disconnecting', async () => {
   const reads = fixtureRecording();
   const github = await loadGithubIntegration({}, { executor: reads.executor });
-  expect(ops(reads.calls).slice(0, 2)).toEqual(['github.get_connection', 'cards.list']);
+  // The connection, then one listing page of reachable repositories: two reads whatever the repository count.
+  expect(reads.calls.map((call) => call.request)).toEqual([{ op: 'github.get_connection' }, { op: 'cards.repositories', reachable: true, limit: 200 }]);
   const onaction = vi.fn();
   const view = render(GithubIntegration, { ...github, onaction });
   expect(view.container).toHaveTextContent('Connected');
@@ -4286,7 +4387,7 @@ test('the GitHub integration shows safe connection state and asks before disconn
     expect(within(shown.container).queryByRole('button')).toBeNull();
   }
   // Refused Cards keep the connection and its repositories; registration is then not claimed either way.
-  const noCards = await loadGithubIntegration({}, { executor: fixtureRecording((request) => (request.op === 'cards.list' ? { ok: false, problem: denied } : undefined)).executor });
+  const noCards = await loadGithubIntegration({}, { executor: fixtureRecording((request) => (request.op === 'cards.repositories' ? { ok: false, problem: denied } : undefined)).executor });
   const cardless = render(GithubIntegration, noCards);
   expect(within(cardless.container).getAllByRole('row')).toHaveLength(4);
   expect(cardless.container).toHaveTextContent(`Repository Cards unavailable: ${denied.title} (${denied.code})`);

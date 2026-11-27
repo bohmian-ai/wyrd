@@ -1,5 +1,6 @@
 //! Card declaration HTTP surface and its server-owned orchestration.
 
+pub(crate) mod lookup;
 mod mapping;
 pub(crate) mod reconciler;
 mod resolve;

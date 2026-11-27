@@ -26,5 +26,3 @@ spec:
 relationships:
   outbound: []
   outbound_refs: []
-  inbound: []
-  inbound_refs: []

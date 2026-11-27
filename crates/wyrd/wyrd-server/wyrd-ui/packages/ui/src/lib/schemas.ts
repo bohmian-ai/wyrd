@@ -103,9 +103,6 @@ export const CardHeaderInputSchema = z
   })
   .strict();
 
-/** The pages an inventory follows through `cards.list` cursors at most. */
-export const INVENTORY_PAGES = 20;
-
 /** Inventory filters; each maps onto the `cards.list` request field of the same meaning. */
 const inventoryFilters = {
   /**
@@ -118,10 +115,11 @@ const inventoryFilters = {
   include_prerelease: z.boolean().optional()
 };
 
-/** The input of `CardInventory`: filters and how many server pages to show. */
-export const CardInventoryInputSchema = z
-  .object({ ...inventoryFilters, pages: z.number().int().min(1).max(INVENTORY_PAGES).optional() })
-  .strict();
+/** A `cards.list` continuation: the opaque `next_cursor` of the page before. */
+const inventoryCursor = z.string().min(1).max(1000);
+
+/** The input of `CardInventory`: filters and the page; absent `cursor` is the first page. */
+export const CardInventoryInputSchema = z.object({ ...inventoryFilters, cursor: inventoryCursor.optional() }).strict();
 
 /** The input of an exact-Card detail component. */
 export const CardDetailInputSchema = z.object({ cardRef: CardRefSchema }).strict();
@@ -138,11 +136,29 @@ export const PromptInputSchema = z.object({ cardRef: promptRef }).strict();
 /** The input of a Verifier component: one exact Verifier Card. */
 export const VerifierInputSchema = z.object({ cardRef: CardRefSchema.extend({ kind: z.literal('Verifier') }) }).strict();
 
+/** A `cards.related` continuation: the opaque `next_cursor` of the page before. */
+const relatedCursor = z.string().min(1).max(1000);
+
+/** The input of a related-Card panel: its exact Card and the page; absent `cursor` is the first page. */
+const relatedPage = <T extends z.ZodRawShape>(schema: z.ZodObject<T>) => schema.extend({ cursor: relatedCursor.optional() }).strict();
+
+/** Show the next page of a related-Card panel. */
+const moreRelated = {
+  description: "Show the next page of related Cards, continuing from this page's server cursor; Back returns to this one.",
+  input: z.object({ cursor: relatedCursor }).strict(),
+  completion: 'host-navigation'
+} as const;
+
 /** The Show choices of the Repositories index: every row, ready ones, registered ones that start nothing, and repositories with no Card. */
 export const REPOSITORY_SHOWS = ['all', 'ready', 'inactive', 'undeclared'] as const;
-const repositoryFilters = { query: z.string().max(200).optional(), show: z.enum(REPOSITORY_SHOWS).optional() };
+const repositoryFilters = {
+  query: z.string().max(200).optional(),
+  show: z.enum(REPOSITORY_SHOWS).optional(),
+  /** The opaque `next_cursor` of the page before this one; absent for the first page. */
+  cursor: z.string().min(1).max(1000).optional()
+};
 
-/** The input of `RepositoryIndex`: the search text and the Show choice. */
+/** The input of `RepositoryIndex`: the search text, the Show choice and the page. */
 export const RepositoryIndexInputSchema = z.object(repositoryFilters).strict();
 
 /** The input of `RepositoryPolicy`: one exact Repository Card and which declaration text to show. */
@@ -581,8 +597,8 @@ export const components = {
         completion: 'host-navigation'
       },
       'cards.more': {
-        description: "Show one more page, following the last page's server cursor.",
-        input: z.object({ pages: z.number().int().min(2).max(INVENTORY_PAGES) }).strict(),
+        description: "Show the next page, continuing from this page's server cursor; Back returns to this one.",
+        input: z.object({ cursor: inventoryCursor }).strict(),
         completion: 'host-navigation'
       },
       'card.open': openCard
@@ -595,10 +611,10 @@ export const components = {
     emits: {}
   },
   RelationshipList: {
-    description: "An exact Card's server-derived relationships: each exact outbound and inbound Card reference.",
-    input: CardDetailInputSchema,
+    description: "An exact Card's server-derived relationships: each exact outbound Card reference, then one page of the readable Cards referencing it, paged by server cursor.",
+    input: relatedPage(CardDetailInputSchema),
     states: ['populated', 'empty', 'denied', 'error', 'loading'],
-    emits: { 'card.open': openCard }
+    emits: { 'card.open': openCard, 'related.more': moreRelated }
   },
   ArtifactTable: {
     description: 'The files registration recorded for one exact Card version: relative path, size, SHA-256 digest and content type.',
@@ -620,10 +636,11 @@ export const components = {
     emits: {}
   },
   UsedBy: {
-    description: "The Agents whose spec references an exact Prompt, from its server-derived inbound relationships, with each Agent's execution route.",
-    input: PromptInputSchema,
+    description:
+      "One page of the readable Agents whose spec references an exact Prompt, from its server-derived inbound relationships, with each Agent's execution route and referencing Services, paged by server cursor.",
+    input: relatedPage(PromptInputSchema),
     states: ['populated', 'empty', 'denied', 'error', 'loading'],
-    emits: { 'card.open': openCard }
+    emits: { 'card.open': openCard, 'related.more': moreRelated }
   },
   VersionDiff: {
     description:
@@ -647,10 +664,10 @@ export const components = {
   },
   RunsOn: {
     description:
-      "The Services and Agents whose bindings pin an exact Verifier version, from its server-derived inbound relationships, with each binding's subject and when it runs.",
-    input: VerifierInputSchema,
+      "One page of the readable Services and Agents referencing an exact Verifier version, from its server-derived inbound relationships, with each binding that pins it, its subject and when it runs, paged by server cursor.",
+    input: relatedPage(VerifierInputSchema),
     states: ['populated', 'empty', 'denied', 'error', 'loading'],
-    emits: { 'card.open': openCard }
+    emits: { 'card.open': openCard, 'related.more': moreRelated }
   },
   RepositoryIndex: {
     description:
@@ -658,7 +675,7 @@ export const components = {
     input: RepositoryIndexInputSchema,
     states: ['populated', 'denied', 'error', 'loading'],
     emits: {
-      'repository.filter': { description: 'Replace the search text and Show choice.', input: z.object(repositoryFilters).strict(), completion: 'host-navigation' },
+      'repository.filter': { description: 'Replace the search text and Show choice, or open the next page of the same filter.', input: z.object(repositoryFilters).strict(), completion: 'host-navigation' },
       'card.open': openCard,
       'repository.declare': declareRepository,
       'connection.open': openConnection
@@ -852,6 +869,7 @@ export type CardHeaderInput = z.infer<typeof CardHeaderInputSchema>;
 export type CardInventoryInput = z.infer<typeof CardInventoryInputSchema>;
 /** A validated exact-Card detail input. */
 export type CardDetailInput = z.infer<typeof CardDetailInputSchema>;
+export type RelationshipListInput = z.infer<ReturnType<typeof relatedPage<typeof CardDetailInputSchema.shape>>>;
 /** A validated `CardFacts` input. */
 export type CardFactsInput = z.infer<typeof CardFactsInputSchema>;
 /** A validated `RepositoryIndex` input. */

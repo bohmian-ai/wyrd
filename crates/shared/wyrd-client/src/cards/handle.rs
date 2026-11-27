@@ -16,7 +16,11 @@ use wyrd_spec::ids::{CardName, CardUid};
 use wyrd_spec::reference::CardRef;
 #[cfg(feature = "internal")]
 use wyrd_spec::registry::GetCardResponse;
-use wyrd_spec::registry::{CardInventoryResponse, ListCardsRequest, ListCardsResponse};
+use wyrd_spec::registry::{
+    CardInventoryResponse, CardLookupRequest, CardLookupResponse, ListCardsRequest,
+    ListCardsResponse, ListRepositoriesRequest, ListRepositoriesResponse, RelatedCardsRequest,
+    RelatedCardsResponse,
+};
 #[cfg(feature = "internal")]
 use wyrd_spec::storage::{DownloadInitRequest, DownloadInitResponse};
 
@@ -516,6 +520,86 @@ impl Cards {
             .client
             .http
             .request_json(reqwest::Method::GET, "/v1/cards/inventory", None::<&()>)
+            .await
+    }
+
+    /// Read many Cards by exact identity in one request.
+    ///
+    /// Each ref names one exact `kind`, `name` and `version`, optionally
+    /// pinned to a UID; each UID names one Card. Every live Card the caller
+    /// may read comes back once, ordered by kind, name and version; absent,
+    /// deleted and hidden Cards are omitted rather than refused.
+    /// `include_spec` adds each stored spec, `include_inbound` the first 50
+    /// readable Cards that reference each one, with `more_inbound` when
+    /// there are more.
+    ///
+    /// # Errors
+    /// Returns `WYRD_REGISTRY_400_LIST_LIMIT_OUT_OF_RANGE` above 1000 refs
+    /// and UIDs together, `WYRD_PERMISSION_403_DENIED_RBAC` without a Card
+    /// read grant, and a Wyrd error when the server request fails.
+    pub async fn lookup(
+        &self,
+        request: &CardLookupRequest,
+    ) -> Result<CardLookupResponse, WyrdError> {
+        self.engine
+            .client
+            .http
+            .request_json(reqwest::Method::POST, "/v1/cards/lookup", Some(request))
+            .await
+    }
+
+    /// Read one page of the live, readable Cards related to one exact Card.
+    ///
+    /// `direction` follows the Cards referencing `card_ref` (`Inbound`) or
+    /// the Cards it references (`Outbound`), optionally kept to `kinds`.
+    /// Rows come by kind, name, version and UID, at most 50 per page; pass
+    /// `next_cursor` back unchanged for the next. An absent or unreadable
+    /// `card_ref` yields an empty page.
+    ///
+    /// # Errors
+    /// Returns `WYRD_REGISTRY_400_INVALID_CARD_SPEC` for a foreign cursor,
+    /// `WYRD_PERMISSION_403_DENIED_RBAC` without a Card read grant, and a
+    /// Wyrd error when the server request fails.
+    pub async fn related(
+        &self,
+        request: &RelatedCardsRequest,
+    ) -> Result<RelatedCardsResponse, WyrdError> {
+        self.engine
+            .client
+            .http
+            .request_json(reqwest::Method::POST, "/v1/cards/related", Some(request))
+            .await
+    }
+
+    /// List one page of Repository Card families with their selected
+    /// version, GitHub `owner/name`, Verifier binding count and readiness.
+    ///
+    /// Undeclared repositories the GitHub connection reaches are included
+    /// when the caller may read the connection, as `undeclared_included`
+    /// reports.
+    ///
+    /// # Errors
+    /// Returns `WYRD_REGISTRY_400_LIST_LIMIT_OUT_OF_RANGE` outside a page of
+    /// 1 to 200, `WYRD_REGISTRY_400_INVALID_CARD_SPEC` for a foreign cursor,
+    /// `WYRD_PERMISSION_403_DENIED_RBAC` without a Card read grant, and a
+    /// Wyrd error when the server request fails.
+    pub async fn repositories(
+        &self,
+        request: &ListRepositoriesRequest,
+    ) -> Result<ListRepositoriesResponse, WyrdError> {
+        let encoded =
+            serde_urlencoded::to_string(request).map_err(|error| WyrdError::Validation {
+                message: format!("repository listing query does not encode: {error}"),
+                details: serde_json::json!({ "location": "query" }),
+            })?;
+        self.engine
+            .client
+            .http
+            .request_json::<(), _>(
+                reqwest::Method::GET,
+                &format!("/v1/cards/repositories?{encoded}"),
+                None,
+            )
             .await
     }
 

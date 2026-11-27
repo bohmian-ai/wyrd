@@ -32,7 +32,7 @@
   const problem = $derived(result.state === 'denied' || result.state === 'error' ? result.problem : undefined);
 
   /** Apply `change` over the current filters; unset values leave the request. */
-  function filter(change: Partial<Omit<CardInventoryInput, 'pages'>>) {
+  function filter(change: Partial<Omit<CardInventoryInput, 'cursor'>>) {
     const next = Object.fromEntries(Object.entries({ ...filters, ...change }).filter(([, value]) => value !== undefined && value !== '' && value !== false));
     onaction?.({ name: 'cards.filter', input: next });
   }
@@ -155,14 +155,15 @@
             <span>{data.items.length} shown</span>
             {#if copied}<span role="status">{copied}</span>{/if}
             <ActionNote state={openState} />
-            {#if data.more}
+            {#if data.next}
+              {@const next = data.next}
               <ActionNote state={moreState} />
               <button
                 type="button"
                 class="btn more"
                 disabled={blocked(moreState)}
                 aria-busy={moreState?.state === 'pending' ? 'true' : undefined}
-                onclick={() => onaction?.({ name: 'cards.more', input: { pages: (input.pages ?? 1) + 1 } })}>Load more</button
+                onclick={() => onaction?.({ name: 'cards.more', input: { cursor: next } })}>Next page</button
               >
             {/if}
           </footer>

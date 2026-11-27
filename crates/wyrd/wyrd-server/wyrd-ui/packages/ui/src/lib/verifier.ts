@@ -5,8 +5,8 @@
  * read beyond exact Card reads is planned.
  */
 import type { CardTypes } from 'wyrd-ai';
-import { failed, wyrdProblem, type CardRef, type Executor, type Loaded } from './contract.js';
-import { readCard } from './cards.js';
+import { wyrdProblem, type CardRef, type Executor, type Loaded } from './contract.js';
+import { readCard, readRelated, relatedRef } from './cards.js';
 
 type VerifierSpec = CardTypes.VerifierSpec;
 type Requirement = CardTypes.Requirement;
@@ -229,20 +229,18 @@ export interface VerifierBinding {
   readonly when: string;
 }
 
-/** One Card whose spec binds the Verifier, and its bindings or the refusal that replaced them. */
+/** One Card whose spec references the Verifier, and its bindings that pin it. */
 export interface VerifierOwner {
   readonly ref: CardRef;
-  readonly bindings: Read<readonly VerifierBinding[]>;
+  readonly bindings: readonly VerifierBinding[];
 }
 
 /** Props of `RunsOn`. */
 export interface RunsOnProps {
-  readonly input: { readonly cardRef: CardRef };
-  readonly result: Loaded<readonly VerifierOwner[]>;
+  readonly input: { readonly cardRef: CardRef; readonly cursor?: string };
+  /** One page of owners; `next` continues to the following page. */
+  readonly result: Loaded<{ readonly owners: readonly VerifierOwner[]; readonly next?: string }>;
 }
-
-/** The most owner Cards one `RunsOn` reads. */
-const OWNER_READS = 50;
 
 /** When a binding runs, as authored: a Trigger reference, a pull request, a schedule, a group end, or explicit invocation only. */
 export function runsWhen(runsOn: CardTypes.VerificationBinding['runs_on']): string {
@@ -267,24 +265,17 @@ function bindingsOf(spec: unknown, verifier: CardRef): VerifierBinding[] {
 }
 
 /**
- * Load where an exact Verifier version runs: the Services and Agents that
- * reference it, from its inbound relationships, each read for its bindings.
- * A refused Verifier read issues no owner read; a refused owner keeps its row.
+ * Load where an exact Verifier version runs: one page of the readable
+ * Services and Agents that reference it, each with its bindings, from one
+ * `cards.related` read. A refused Verifier read issues no related read.
  */
-export async function loadRunsOn(input: { readonly cardRef: CardRef }, context: Context): Promise<RunsOnProps> {
+export async function loadRunsOn(input: RunsOnProps['input'], context: Context): Promise<RunsOnProps> {
   const read = await readVerifier(input.cardRef, context);
   if (read.state !== 'populated') return { input, result: read };
-  const refs = (read.data.relationships?.inbound_refs ?? []).map((edge) => edge.ref).filter((ref) => ref.kind === 'Service' || ref.kind === 'Agent');
-  if (refs.length === 0) return { input, result: { state: 'empty', data: [], reason: 'No binding runs this exact version.' } };
-  const owners = await context.executor.run(
-    refs.slice(0, OWNER_READS).map((ref) => ({ op: 'cards.get_by_ref', card_ref: ref }) as const),
-    context.signal
-  );
-  const data = refs.map((ref, index): VerifierOwner => {
-    const owner = owners[index];
-    if (owner === undefined) return { ref, bindings: { state: 'error', problem: wyrdProblem('validation', `RunsOn reads at most ${OWNER_READS} Cards`) } };
-    if (!owner.ok) return { ref, bindings: failed(owner.problem) };
-    return { ref, bindings: { state: 'populated', data: bindingsOf(owner.value.spec, input.cardRef) } };
-  });
-  return { input, result: { state: 'populated', data } };
+  const page = await readRelated({ card_ref: input.cardRef, direction: 'inbound', kinds: ['Agent', 'Service'], include_spec: true, cursor: input.cursor ?? null }, context);
+  if (page.state !== 'populated') return { input, result: page };
+  const owners = page.data.items.map((item): VerifierOwner => ({ ref: relatedRef(item.card), bindings: bindingsOf(item.spec, input.cardRef) }));
+  const data = { owners, ...(page.data.next_cursor ? { next: page.data.next_cursor } : {}) };
+  if (owners.length > 0) return { input, result: { state: 'populated', data } };
+  return { input, result: { state: 'empty', data, reason: 'No binding runs this exact version.' } };
 }

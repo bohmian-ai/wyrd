@@ -43,7 +43,7 @@
   const base = $derived(`/t/${encodeURIComponent(data.tenant.key)}`);
   let actions = $state<Record<string, ActionState>>({});
   /** A Prompt records no telemetry; its primary action opens the first Agent that uses it. */
-  const agent = $derived(data.prompt?.usedBy.result.state === 'populated' ? data.prompt.usedBy.result.data[0]?.ref : undefined);
+  const agent = $derived(data.prompt?.usedBy.result.state === 'populated' ? data.prompt.usedBy.result.data.users[0]?.ref : undefined);
 
   /** What this Prompt version changed from the one before it; the comparison itself is the Versions tab. */
   const changed = $derived.by(() => {
@@ -122,7 +122,7 @@
       const valid = validateIntent(component, intent);
       if ('code' in valid) return void (actions[intent.name] = { state: 'error', problem: valid });
       if (!data.cardRef) return;
-      const input = valid.input as { card_ref?: CardRef; tab?: string; other_version?: string };
+      const input = valid.input as { card_ref?: CardRef; tab?: string; other_version?: string; cursor?: string };
       const detail = `${base}/cards/detail`;
       switch (valid.name) {
         case 'card.version':
@@ -131,6 +131,8 @@
           return void navigate(valid.name, `${detail}${writeDetail(data.cardRef, { tab: input.tab, compare: data.compare })}`);
         case 'card.open':
           return void navigate(valid.name, `${detail}${writeDetail(input.card_ref!)}`);
+        case 'related.more':
+          return void navigate(valid.name, `${detail}${writeDetail(data.cardRef, component === 'RelationshipList' ? { inbound: input.cursor } : { related: input.cursor })}`);
         case 'prompt.compare':
           return void navigate(valid.name, `${detail}${writeDetail(data.cardRef, { tab: 'versions', compare: input.other_version })}`);
         case 'card.open_in_observe': {
@@ -199,12 +201,18 @@
             </p>
           {/if}
         {:else}
-          {#each data.prompts ?? [] as prompt (`${prompt.input.cardRef.name}@${prompt.input.cardRef.version}`)}
-            <section class="referenced" aria-label="Prompt {prompt.input.cardRef.name}@{prompt.input.cardRef.version}">
-              <a href="{base}/cards/detail{writeDetail(prompt.input.cardRef)}">{prompt.input.cardRef.name}@{prompt.input.cardRef.version}</a>
-              <PromptMessages {...prompt} />
-            </section>
-          {/each}
+          {#if data.prompts?.result.state === 'populated'}
+            {@const prompts = data.prompts.result.data}
+            {#each prompts.prompts as prompt (`${prompt.input.cardRef.name}@${prompt.input.cardRef.version}`)}
+              <section class="referenced" aria-label="Prompt {prompt.input.cardRef.name}@{prompt.input.cardRef.version}">
+                <a href="{base}/cards/detail{writeDetail(prompt.input.cardRef)}">{prompt.input.cardRef.name}@{prompt.input.cardRef.version}</a>
+                <PromptMessages {...prompt} />
+              </section>
+            {/each}
+            {#if prompts.next}<a class="next" href="{base}/cards/detail{writeDetail(data.cardRef!, { related: prompts.next })}">Next page of Prompts</a>{/if}
+          {:else if data.prompts}
+            <EmptyState state={data.prompts.result.state} problem={data.prompts.result.problem} />
+          {/if}
           <CardFacts {...data.facts} />
         {/if}
       </div>

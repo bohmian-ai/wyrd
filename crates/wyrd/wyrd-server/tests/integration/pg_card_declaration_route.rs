@@ -43,7 +43,7 @@ use wyrd_sql::queries::verifier_executions::{
 };
 use wyrd_storage::settings::{BackendConfig, StorageSettings};
 use wyrd_testing::github::GithubAppMock;
-use wyrd_testing::{Bootstrap, WyrdTestServer};
+use wyrd_testing::{Bootstrap, StatementCapture, WyrdTestServer};
 
 /// An assertion Verifier spec over one `json` slot.
 ///
@@ -3003,11 +3003,14 @@ async fn declaration_replay_remints_incomplete_upload_plan() {
 /// The production reconciler retries a missing artifact and activates the Card
 /// after the object becomes available; the client's upload completion,
 /// arriving after that activation already completed the upload, still
-/// succeeds.
+/// succeeds. Both completions record the upload's intake under the
+/// declaring user who started it, so they are the same row: the inventory
+/// keeps exactly one, attributed to that user and not to the reconciler.
 ///
 /// # Panics
-/// Panics when registration, the object write, reconciliation, or the late
-/// completion fails.
+/// Panics when registration, the object write, reconciliation, the late
+/// completion or the inventory read fails, or the inventory holds another
+/// row or attribution.
 #[tokio::test(flavor = "current_thread")]
 async fn card_reconciler_recovers_after_storage_retry() {
     let storage_root = tempfile::tempdir().expect("storage root creates");
@@ -3024,7 +3027,7 @@ async fn card_reconciler_recovers_after_storage_retry() {
         .start_bound()
         .await
         .expect("bound test server starts");
-    let Bootstrap::User { jwt, .. } = server
+    let Bootstrap::User { id: writer, jwt } = server
         .bootstrap_user("registry-reconciler-recovery", &["editor"])
         .await
         .expect("writer bootstraps")
@@ -3098,6 +3101,26 @@ async fn card_reconciler_recovers_after_storage_retry() {
             let status = response.status();
             let body = response_json(response).await;
             assert_eq!(status, StatusCode::OK, "{body}");
+            server
+                .flush_bifrost()
+                .await
+                .expect("inventory rows publish");
+            let rows = server
+                .retained_records(
+                    server.data_tenant_id(),
+                    format!(
+                        "SELECT CAST(sub_principal_id AS VARCHAR), CAST(act_principal_id AS VARCHAR) \
+                         FROM bifrost.storage.objects WHERE intake_id = '{upload_id}'"
+                    ),
+                )
+                .await
+                .expect("the inventory reads");
+            let writer = Some(writer.to_string());
+            assert_eq!(
+                rows,
+                vec![vec![writer.clone(), writer]],
+                "one intake row, the declarer's"
+            );
             server.shutdown().await.expect("test server shuts down");
             return;
         }
@@ -3665,12 +3688,9 @@ async fn card_reads_list_latest_and_delete_are_tenant_safe() {
     assert_eq!(by_ref.status(), StatusCode::OK);
     let prompt_body = response_json(by_ref).await;
     assert_eq!(prompt_body["card"]["metadata"]["name"], "composite-prompt");
-    assert!(
-        !prompt_body["card"]["relationships"]["inbound"]
-            .as_array()
-            .expect("inbound relationships are an array")
-            .is_empty()
-    );
+    // The Prompt's read names what it references; the Cards using it are
+    // `cards.related`, never part of the read.
+    assert_eq!(prompt_body["card"]["relationships"], json!({}));
 
     let latest = server
         .oneshot_authenticated(
@@ -6005,6 +6025,178 @@ async fn flat_card_http_contract() {
         .await
         .expect("read after delete responds");
     assert_eq!(gone.status(), StatusCode::NOT_FOUND);
+
+    server.shutdown().await.expect("test server shuts down");
+}
+
+#[tokio::test(flavor = "current_thread")]
+/// A Card read costs the same statements however many Cards reference it.
+///
+/// A Prompt referenced by one declared Agent is read by reference and by
+/// UID; 1000 more referencing Agents are then seeded and the reads repeat.
+/// Each route, at each size, captures exactly its pinned budget of
+/// statements and Card data SELECTs, so a lost capture or one extra read
+/// fails. Both reads issue the identical statements, none of them a read of
+/// the Cards referencing the Prompt, and return the identical Card with its
+/// outbound relationships only.
+///
+/// # Panics
+/// Panics when the server, bootstrap, declaration, seeding, or a read fails,
+/// a route misses its statement budget, or the statements or Card differ
+/// between 1 and 1001 referencing Agents.
+async fn card_read_statements_do_not_grow_with_referencing_cards() {
+    // Each route captures six statements: five Card data SELECTs (the row,
+    // its manifest, its bindings, its drift baseline and its Repository
+    // status) and the transaction's COMMIT; the capture records no BEGIN.
+    const BY_REF_BUDGET: (usize, usize) = (6, 5);
+    const BY_UID_BUDGET: (usize, usize) = (6, 5);
+    let capture = StatementCapture::installed(&["get_card_by_ref_http", "get_card_http"]);
+    let server = WyrdTestServer::start_in_process()
+        .await
+        .expect("test server starts");
+    let Bootstrap::User { jwt, .. } = server
+        .bootstrap_user("fan-in-writer", &["editor"])
+        .await
+        .expect("writer bootstraps")
+    else {
+        panic!("user bootstrap returned a non-user principal");
+    };
+    let declared = server
+        .oneshot_authenticated(
+            &jwt,
+            prompt_declaration_request("fan-in-prompt", "fan-in-prompt"),
+        )
+        .await
+        .expect("prompt declaration responds");
+    assert_eq!(declared.status(), StatusCode::CREATED);
+    let prompt_uid = response_json(declared).await["outcomes"][0]["card_ref"]["uid"]
+        .as_str()
+        .expect("prompt uid")
+        .parse::<Uuid>()
+        .expect("prompt uid parses");
+    let agent = server
+        .oneshot_authenticated(
+            &jwt,
+            request_with_body(
+                "fan-in-agent",
+                json!({
+                    "submissions": [{
+                        "apiVersion": "wyrd/v1",
+                        "kind": "Agent",
+                        "metadata": {"name": "fan-in-agent", "version": "1.0.0"},
+                        "spec": {
+                            "prompt": {"kind": "Prompt", "name": "fan-in-prompt", "version": "1.0.0"},
+                            "execution_route": {"kind": "native"}
+                        },
+                        "artifacts": []
+                    }]
+                }),
+            ),
+        )
+        .await
+        .expect("agent declaration responds");
+    assert_eq!(agent.status(), StatusCode::CREATED);
+    let uris = [
+        "/v1/cards/by-ref?kind=Prompt&name=fan-in-prompt&version=1.0.0".to_owned(),
+        format!("/v1/cards/by-uid/Prompt/{prompt_uid}"),
+    ];
+    // Each route's captured statements, kept apart: every statement in its
+    // handler span, then the Card data SELECTs among them, which exclude the
+    // transaction and tenant-binding overhead every tenant connection adds.
+    let read = || async {
+        capture.take();
+        let mut cards = Vec::new();
+        let mut statements = Vec::new();
+        for uri in &uris {
+            let request = Request::builder()
+                .method(Method::GET)
+                .uri(uri)
+                .body(Body::empty())
+                .expect("read request builds");
+            let response = server
+                .oneshot_authenticated(&jwt, request)
+                .await
+                .expect("read responds");
+            assert_eq!(response.status(), StatusCode::OK, "{uri}");
+            cards.push(response_json(response).await["card"].clone());
+            statements.push(
+                capture
+                    .take()
+                    .into_iter()
+                    .map(|(_, sql)| sql)
+                    .collect::<Vec<String>>(),
+            );
+        }
+        (cards, statements)
+    };
+    let budget = |statements: &[String]| {
+        let reads = statements
+            .iter()
+            .filter(|sql| {
+                let sql = sql.trim_start().to_ascii_uppercase();
+                (sql.starts_with("SELECT") || sql.starts_with("WITH")) && sql.contains("WYRD.")
+            })
+            .count();
+        (statements.len(), reads)
+    };
+    let (one_cards, one_statements) = read().await;
+
+    let agents: Vec<Uuid> = (0..1000).map(|_| Uuid::now_v7()).collect();
+    let pool = server
+        .pg_fixture()
+        .superuser_pool()
+        .expect("superuser pool opens");
+    let mut seed = pool.begin().await.expect("seed transaction");
+    sqlx::query(
+        "INSERT INTO wyrd.cards \
+            (card_uid, data_tenant_id, kind, name, version, spec, spec_hash, status, sub_principal_id, act_principal_id) \
+         SELECT uid, $2, 'Agent', 'fan-in-agent-' || ordinal, '1.0.0', '{}'::jsonb, 'h', 'active', uid, uid \
+         FROM UNNEST($1::uuid[]) WITH ORDINALITY AS seeded(uid, ordinal)",
+    )
+    .bind(&agents)
+    .bind(server.data_tenant_id().as_uuid())
+    .execute(&mut *seed)
+    .await
+    .expect("referencing Agents seed");
+    sqlx::query(
+        "INSERT INTO wyrd.card_relationships \
+            (card_uid, data_tenant_id, target_kind, target_name, target_version, target_uid, \
+             source_kind, source_name, source_version) \
+         SELECT card_uid, $2, 'Prompt', 'fan-in-prompt', '1.0.0', $3, kind, name, version \
+         FROM wyrd.cards WHERE card_uid = ANY($1::uuid[])",
+    )
+    .bind(&agents)
+    .bind(server.data_tenant_id().as_uuid())
+    .bind(prompt_uid)
+    .execute(&mut *seed)
+    .await
+    .expect("referencing edges seed");
+    seed.commit().await.expect("seed commits");
+    let (many_cards, many_statements) = read().await;
+
+    // (captured statements, Card data SELECTs) per route, at 1 and at 1001
+    // referencing Agents.
+    for (route, expected) in [("by-ref", BY_REF_BUDGET), ("by-UID", BY_UID_BUDGET)] {
+        let index = usize::from(route == "by-UID");
+        for statements in [&one_statements[index], &many_statements[index]] {
+            assert_eq!(budget(statements), expected, "{route}: {statements:#?}");
+        }
+    }
+    assert_eq!(one_statements, many_statements);
+    assert!(
+        !one_statements
+            .iter()
+            .flatten()
+            .any(|sql| sql.contains("card_relationships") && sql.contains("target_uid =")),
+        "{one_statements:#?}"
+    );
+    assert_eq!(one_cards, many_cards);
+    for card in &many_cards {
+        assert_eq!(card["metadata"]["uid"], json!(prompt_uid.to_string()));
+        let relationships = card["relationships"].as_object().expect("relationships");
+        assert!(!relationships.contains_key("inbound"), "{card}");
+        assert!(!relationships.contains_key("inbound_refs"), "{card}");
+    }
 
     server.shutdown().await.expect("test server shuts down");
 }

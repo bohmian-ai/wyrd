@@ -14,8 +14,8 @@ into runtime objects.
 from .._wyrd.cards import (
     CardInventory,
     CardKind,
-    CardLookupItem,
     CardList,
+    CardLookupItem,
     CardRef,
     Cards,
     CardSummary,

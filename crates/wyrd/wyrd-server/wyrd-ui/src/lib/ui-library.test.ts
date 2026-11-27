@@ -3879,14 +3879,11 @@ test('a Repository Card shows the viewed version apart from the selected policy,
   ]);
   for (const intent of intents) expect(validateIntent('RepositoryPolicy', intent)).toEqual(intent);
 
-  // Viewing an older version reads the selected one for readiness and changes nothing: the page says which is selected.
+  // Viewing an older version takes readiness from its status, reads no other version and changes nothing: the page says which is selected.
   const olderReads = fixtureRecording();
   const viewed = await loadRepositoryPolicy({ cardRef: older, declaration: 'toml' }, { executor: olderReads.executor });
-  expect(olderReads.calls.map((call) => call.request).filter((request) => request.op === 'cards.get_by_ref')).toEqual([
-    { op: 'cards.get_by_ref', card_ref: older },
-    { op: 'cards.get_by_ref', card_ref: selected }
-  ]);
-  expect(viewed.result).toMatchObject({ state: 'populated', data: { selected: false, selectedVersion: '1.4.0', readiness: 'ready', bindings: [{ name: 'pr-review', state: 'not selected' }] } });
+  expect(olderReads.calls.map((call) => call.request).filter((request) => request.op === 'cards.get_by_ref')).toEqual([{ op: 'cards.get_by_ref', card_ref: older }]);
+  expect(viewed.result).toMatchObject({ state: 'populated', data: { selected: false, selectedVersion: '1.4.0', readiness: 'ready', selectedBindings: 2, bindings: [{ name: 'pr-review', state: 'not selected' }] } });
   const old = render(RepositoryPolicy, { ...viewed, onaction });
   expect(old.container).toHaveTextContent('not selected · viewing only');
   expect(within(old.container).getByRole('status')).toHaveTextContent(

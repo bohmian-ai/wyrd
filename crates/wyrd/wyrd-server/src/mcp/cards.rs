@@ -16,7 +16,9 @@ use wyrd_spec::registry::{
 use super::principals::{parse_args, tool};
 use super::{WyrdMcpHandler, structured};
 use crate::components::auth::Caller;
-use crate::components::cards::lookup::{list_repositories_for, lookup_cards_for, related_cards_for};
+use crate::components::cards::lookup::{
+    list_repositories_for, lookup_cards_for, related_cards_for,
+};
 use crate::components::cards::routes::{get_card_by_ref_for, get_card_for, list_cards_for};
 use crate::state::AppState;
 

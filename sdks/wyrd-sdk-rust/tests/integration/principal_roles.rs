@@ -1789,7 +1789,7 @@ async fn the_card_lookup_returns_only_live_readable_cards() {
             .iter()
             .map(|source| source.uid.clone())
             .collect::<Vec<_>>(),
-        [agent.uid.clone()]
+        std::slice::from_ref(&agent.uid)
     );
     let page = exact
         .related(&users)

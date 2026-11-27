@@ -195,8 +195,8 @@ export interface RepositoryPolicyProps {
     readonly fullName?: string;
     readonly installation?: number | null;
     readonly access: RepositoryAccess;
-    /** Readiness of the selected policy; absent when that version could not be read. */
-    readonly readiness?: RepositoryReadiness;
+    /** Readiness of the selected policy. */
+    readonly readiness: RepositoryReadiness;
     /** Bindings of the selected policy. */
     readonly selectedBindings: number;
     readonly bindings: readonly RepositoryBinding[];
@@ -227,8 +227,9 @@ function projectToml(card: RegisteredCard): string {
 
 /**
  * Load one exact Repository Card version: its bindings, whether it is the
- * selected policy, and access. A refused Card issues no further read; a
- * version that is not selected reads the selected one for readiness only.
+ * selected policy, and access. A refused Card issues no further read;
+ * readiness reads the selected version's binding count from the Card's
+ * status, so no version reads another.
  */
 export async function loadRepositoryPolicy(input: RepositoryPolicyInput, context: Context): Promise<RepositoryPolicyProps> {
   const [read] = await context.executor.run([{ op: 'cards.get_by_ref', card_ref: input.cardRef }], context.signal);
@@ -239,15 +240,10 @@ export async function loadRepositoryPolicy(input: RepositoryPolicyInput, context
   const status = repositoryOf(card);
   const selectedVersion = status?.selected_version ?? undefined;
   const selected = status?.selected === true;
-  const [versions, connection, [other]] = await Promise.all([
-    listVersions(card, context),
-    readConnection(context),
-    selectedVersion && !selected ? context.executor.run([{ op: 'cards.get_by_ref', card_ref: { ...input.cardRef, version: selectedVersion } }], context.signal) : Promise.resolve([undefined])
-  ]);
+  const [versions, connection] = await Promise.all([listVersions(card, context), readConnection(context)]);
   const access = accessOf(status?.full_name, connection);
-  const policy = selected ? card : other?.ok ? other.value : undefined;
-  const selectedBindings = policy ? (specOf(policy).verified_by?.length ?? 0) : 0;
-  const readiness = selectedVersion === undefined ? 'unselected' : policy ? readinessOf(access, selectedVersion, selectedBindings) : undefined;
+  const selectedBindings = status?.selected_bindings ?? 0;
+  const readiness = readinessOf(access, selectedVersion, selectedBindings);
   const state = !selected ? 'not selected' : access === 'granted' ? 'active' : 'inactive · no access';
   const bindings = (specOf(card).verified_by ?? []).map((binding): RepositoryBinding => {
     const ref = exact(binding.verifier);
@@ -265,7 +261,7 @@ export async function loadRepositoryPolicy(input: RepositoryPolicyInput, context
         ...(status?.full_name ? { fullName: status.full_name } : {}),
         ...(connection.state === 'populated' ? { installation: connection.data.installation_id } : {}),
         access,
-        ...(readiness ? { readiness } : {}),
+        readiness,
         selectedBindings,
         bindings,
         declaration: input.declaration === 'toml' ? projectToml(card) : fmtYaml(card)

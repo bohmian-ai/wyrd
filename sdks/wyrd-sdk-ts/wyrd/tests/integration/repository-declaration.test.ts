@@ -78,7 +78,7 @@ test("toml policy is selected only once declared", async ({ server, cards, admin
   expect(first.root).toMatchObject({ kind: "Repository", name: "api" });
   expect(first.outcomes.map((outcome) => outcome.card_ref.name)).toEqual(["code-review", "api"]);
   expect(await repository(cards, first.root)).toEqual([
-    { selected: true, selected_version: first.root.version, full_name: "acme/api" },
+    { selected: true, selected_version: first.root.version, selected_bindings: 1, full_name: "acme/api" },
     1,
   ]);
   expect((await cards.declareFromPath(policy(root, "minimal"))).root).toEqual(first.root);
@@ -86,10 +86,15 @@ test("toml policy is selected only once declared", async ({ server, cards, admin
   const changed = await cards.declareFromPath(policy(root, "changed"));
   expect(changed.root.version).not.toBe(first.root.version);
   expect(await repository(cards, changed.root)).toEqual([
-    { selected: true, selected_version: changed.root.version, full_name: "acme/api" },
+    { selected: true, selected_version: changed.root.version, selected_bindings: 2, full_name: "acme/api" },
     2,
   ]);
-  expect((await repository(cards, first.root))[0]?.selected).toBe(false);
+  // The replaced version names the selected version's bindings without another read.
+  expect((await repository(cards, first.root))[0]).toMatchObject({
+    selected: false,
+    selected_version: changed.root.version,
+    selected_bindings: 2,
+  });
 
   await expect(cards.declareFromPath(policy(root, "pinned"))).rejects.toMatchObject({
     code: "WYRD_REGISTRY_409_SPEC_DRIFT",
@@ -104,7 +109,7 @@ test("toml policy is selected only once declared", async ({ server, cards, admin
 
   const empty = await cards.declareFromPath(policy(root, "empty"));
   expect(await repository(cards, empty.root)).toEqual([
-    { selected: true, selected_version: empty.root.version, full_name: "acme/api" },
+    { selected: true, selected_version: empty.root.version, selected_bindings: 0, full_name: "acme/api" },
     0,
   ]);
   expect((await (await GithubConnection.connect({ client: admin })).get()).state).toBe("active");

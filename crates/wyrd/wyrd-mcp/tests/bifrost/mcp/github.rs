@@ -38,6 +38,25 @@ mod pg_tests {
             .with_arguments(arguments.as_object().cloned().ok_or("an object")?))
     }
 
+    /// The API key of a new Service principal `name` holding `roles`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the principal cannot be bootstrapped.
+    async fn bootstrapped(
+        server: &WyrdTestServer,
+        name: &str,
+        roles: &[&str],
+    ) -> Result<ResolvedCredential, McpJourneyError> {
+        let principal = server.bootstrap_service(name, roles).await?;
+        Ok(ResolvedCredential::ApiKey(
+            principal
+                .api_key()
+                .ok_or("a service bootstraps with a machine key")?
+                .clone(),
+        ))
+    }
+
     /// The tool `name` with no arguments.
     fn call(name: &'static str) -> CallToolRequestParams {
         CallToolRequestParams::new(name).with_arguments(serde_json::Map::new())
@@ -284,6 +303,7 @@ mod pg_tests {
             json!({
                 "selected": true,
                 "selected_version": declared.root.version,
+                "selected_bindings": 1,
                 "full_name": "acme/web",
             })
         );
@@ -313,7 +333,8 @@ mod pg_tests {
             .collect();
         assert_eq!(names, [json!("web")]);
         // One lookup reads the exact Repository with its spec; a ref that
-        // names no Card is omitted, and more than 1000 refs is refused.
+        // names no Card is omitted, and more than 1000 refs is refused with
+        // its stable code.
         let missing = json!({ "kind": "Repository", "name": "web", "version": "9.9.9" });
         let looked = structured(
             agent
@@ -327,16 +348,80 @@ mod pg_tests {
         assert_eq!(items.len(), 1);
         assert_eq!(items[0]["card"]["name"], "web");
         assert_eq!(items[0]["spec"]["repository_id"], "2");
-        let over = agent
-            .call_tool(call_with(
-                "cards.lookup",
-                &json!({ "refs": vec![missing; 1001] }),
-            )?)
-            .await;
+        let over = refused(
+            agent
+                .call_tool(call_with(
+                    "cards.lookup",
+                    &json!({ "refs": vec![missing; 1001] }),
+                )?)
+                .await,
+        )?;
         assert!(
-            !over.is_ok_and(|result| result.is_error != Some(true)),
-            "a lookup past 1000 refs is refused"
+            over.contains("WYRD_REGISTRY_400_LIST_LIMIT_OUT_OF_RANGE"),
+            "{over}"
         );
+        // The Repository's bound Verifier is one related read away.
+        let verifier = declared
+            .outcomes
+            .iter()
+            .find(|outcome| outcome.card_ref.name.as_str() == "code-review")
+            .ok_or("the bound Verifier is declared")?
+            .card_ref
+            .clone();
+        let uses = json!({ "card_ref": &declared.root, "direction": "outbound" });
+        let related = structured(agent.call_tool(call_with("cards.related", &uses)?).await?)?;
+        assert_eq!(related["items"][0]["card"]["card_uid"], json!(verifier.uid));
+        assert_eq!(related["items"].as_array().map(Vec::len), Some(1));
+        // A reader of the Repository family alone gets the Repository by
+        // UID and never the Verifier it binds, by UID or as related.
+        server
+            .seed_role(
+                "mcp_repository_reader",
+                &[json!({"resource": "cards", "action": "read", "scope": {"card": {"family": {"kind": "Repository", "name": "web"}}}})],
+            )
+            .await?;
+        let scoped = ()
+            .serve_with_lifecycle(
+                transport(
+                    &server,
+                    bootstrapped(&server, "mcp-repository-reader", &["mcp_repository_reader"])
+                        .await?,
+                    None,
+                )?,
+                discover(),
+            )
+            .await?;
+        let uids = json!({ "uids": [&declared.root.uid, &verifier.uid] });
+        let looked = structured(scoped.call_tool(call_with("cards.lookup", &uids)?).await?)?;
+        let found: Vec<_> = looked["items"]
+            .as_array()
+            .ok_or("items")?
+            .iter()
+            .map(|item| item["card"]["card_uid"].clone())
+            .collect();
+        assert_eq!(found, [json!(declared.root.uid)]);
+        let related = structured(scoped.call_tool(call_with("cards.related", &uses)?).await?)?;
+        assert_eq!(related["items"], json!([]));
+        scoped.cancel().await?;
+        // A principal without Card read is refused with the stable RBAC code.
+        let unread = ()
+            .serve_with_lifecycle(
+                transport(
+                    &server,
+                    bootstrapped(&server, "mcp-lookup-denied", &[]).await?,
+                    None,
+                )?,
+                discover(),
+            )
+            .await?;
+        for (tool, arguments) in [("cards.lookup", &uids), ("cards.related", &uses)] {
+            let refusal = refused(unread.call_tool(call_with(tool, arguments)?).await)?;
+            assert!(
+                refusal.contains("WYRD_PERMISSION_403_DENIED_RBAC"),
+                "{tool}: {refusal}"
+            );
+        }
+        unread.cancel().await?;
         // The Repository listing joins the family to the connection's
         // repository in one read.
         let repositories = structured(

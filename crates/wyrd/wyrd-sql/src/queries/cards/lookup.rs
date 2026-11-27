@@ -227,7 +227,7 @@ pub async fn related_cards(
          WHERE card.status NOT IN ('deleted', 'failed', 'expired')",
     );
     if !query.kinds.is_empty() {
-        let kinds: Vec<&str> = query.kinds.iter().map(|kind| kind.wire_name()).collect();
+        let kinds: Vec<&str> = query.kinds.iter().map(CardKind::wire_name).collect();
         qb.push(" AND card.kind = ANY(")
             .push_bind(kinds)
             .push("::text[])");
@@ -1040,7 +1040,7 @@ mod pg_tests {
             let expected = if count == 51 {
                 vec![50, 1]
             } else {
-                vec![count as usize]
+                vec![usize::try_from(count).expect("a count is not negative")]
             };
             assert_eq!(sizes, expected, "{count} related Cards");
         }

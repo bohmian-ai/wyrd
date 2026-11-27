@@ -500,6 +500,10 @@ pub struct RepositoryStatus {
     /// The family's selected version; `None` before any declaration of the
     /// family completed.
     pub selected_version: Option<VersionBlock>,
+    /// Bindings the selected version's spec declares, so a reader of any
+    /// version learns the family's readiness without reading the selected
+    /// one; `0` before any declaration completed.
+    pub selected_bindings: u32,
     /// `owner/name` as the provider last reported it, while the tenant's
     /// connection can reach the repository; `None` when it cannot.
     pub full_name: Option<String>,

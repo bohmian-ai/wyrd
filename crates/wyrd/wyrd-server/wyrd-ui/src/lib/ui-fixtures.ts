@@ -192,25 +192,25 @@ export const connection = {
 } as const;
 const pullRequest = { runs_on: { kind: 'pull_request' } };
 const binds = (name: string, version: string) => ({ verifier: { kind: 'Verifier', name, version }, ...pullRequest });
-/** One Repository Card version; `selected` is the family's selected policy and `fullName` is set only while the connection reaches it. */
-const repositoryCard = (name: string, version: string, selected: string, repositoryId: string, fullName: string | null, verifiedBy: object[]) =>
+/** One Repository Card version; `selected` is the family's selected policy, binding `selectedBindings` Verifiers, and `fullName` is set only while the connection reaches it. */
+const repositoryCard = (name: string, version: string, selected: string, selectedBindings: number, repositoryId: string, fullName: string | null, verifiedBy: object[]) =>
   ({
     apiVersion: 'wyrd/v1',
     kind: 'Repository',
     metadata: { name, version, uid: `card_repository_${name}_${version}` },
     spec: { provider: 'github', host: 'github.com', repository_id: repositoryId, verified_by: verifiedBy },
     relationships: { inbound_refs: [], outbound_refs: [] },
-    status: { phase: 'active', repository: { selected: version === selected, selected_version: selected, full_name: fullName } }
+    status: { phase: 'active', repository: { selected: version === selected, selected_version: selected, selected_bindings: selectedBindings, full_name: fullName } }
   }) as unknown as RegisteredCard;
 /** Repository Cards: ready, access removed on GitHub, and a selected policy that binds nothing. */
 export const repositories: Record<string, RegisteredCard> = Object.fromEntries(
   [
-    repositoryCard('payments-api', '1.4.0', '1.4.0', '718204331', 'acme/payments-api', [binds('pr-review', '1.3.0'), binds('dependency-audit', '0.4.0')]),
-    repositoryCard('payments-api', '1.3.0', '1.4.0', '718204331', 'acme/payments-api', [binds('pr-review', '1.3.0')]),
-    repositoryCard('ledger', '1.1.0', '1.1.0', '702551908', null, [binds('pr-review', '1.3.0')]),
-    repositoryCard('ledger', '1.0.0', '1.1.0', '702551908', null, [binds('pr-review', '1.2.0')]),
-    repositoryCard('docs-site', '0.3.0', '0.3.0', '733019442', 'acme/docs-site', []),
-    repositoryCard('docs-site', '0.2.0', '0.3.0', '733019442', 'acme/docs-site', [binds('pr-review', '1.2.0')])
+    repositoryCard('payments-api', '1.4.0', '1.4.0', 2, '718204331', 'acme/payments-api', [binds('pr-review', '1.3.0'), binds('dependency-audit', '0.4.0')]),
+    repositoryCard('payments-api', '1.3.0', '1.4.0', 2, '718204331', 'acme/payments-api', [binds('pr-review', '1.3.0')]),
+    repositoryCard('ledger', '1.1.0', '1.1.0', 1, '702551908', null, [binds('pr-review', '1.3.0')]),
+    repositoryCard('ledger', '1.0.0', '1.1.0', 1, '702551908', null, [binds('pr-review', '1.2.0')]),
+    repositoryCard('docs-site', '0.3.0', '0.3.0', 0, '733019442', 'acme/docs-site', []),
+    repositoryCard('docs-site', '0.2.0', '0.3.0', 0, '733019442', 'acme/docs-site', [binds('pr-review', '1.2.0')])
   ].map((each) => [`${each.metadata.name}@${each.metadata.version}`, each])
 );
 /** The files registration recorded for the Model. */

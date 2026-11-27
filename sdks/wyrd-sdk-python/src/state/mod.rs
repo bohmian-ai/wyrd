@@ -26,9 +26,9 @@ use wyrd_spec::query::MetadataQuery;
 use wyrd_spec::reference::CardRef;
 use wyrd_spec::registry::{
     CardDeclarationOutcome, CardInventoryResponse, CardLifecycleStatus, CardLookupItem,
-    CardLookupRequest, RelatedCardsRequest, RelatedDirection,
-    CardSummary, DeclarationOutcomeKind, DeclarationReceipt, ListCardsRequest, ListCardsResponse,
-    ListRepositoriesRequest, RepositoryEntry, RepositoryShow,
+    CardLookupRequest, CardSummary, DeclarationOutcomeKind, DeclarationReceipt, ListCardsRequest,
+    ListCardsResponse, ListRepositoriesRequest, RelatedCardsRequest, RelatedDirection,
+    RepositoryEntry, RepositoryShow,
 };
 
 use wyrd_client::state::{ConfigureOptions, DeclareOptions, TelemetryFlushFailure, WyrdState};
@@ -2413,8 +2413,7 @@ impl PyCards {
     /// when the server request fails.
     #[pyo3(signature = (card_ref, direction, *, kinds=Vec::new(), include_spec=false, include_inbound=false, cursor=None))]
     fn related(
-        &self,
-        py: Python<'_>,
+        slf: PyRef<'_, Self>,
         card_ref: PyRef<'_, CardRefPy>,
         direction: String,
         kinds: Vec<Bound<'_, PyAny>>,
@@ -2422,6 +2421,7 @@ impl PyCards {
         include_inbound: bool,
         cursor: Option<String>,
     ) -> CardPyResult<PyRelatedCards> {
+        let py = slf.py();
         let request = RelatedCardsRequest {
             card_ref: card_ref.0.clone(),
             direction: serde_json::from_value::<RelatedDirection>(Value::String(direction))
@@ -2431,7 +2431,7 @@ impl PyCards {
             include_inbound,
             cursor,
         };
-        let page = crate::trace::block_on(py, self.cards(py)?.related(&request))
+        let page = crate::trace::block_on(py, slf.cards(py)?.related(&request))
             .map_err(WyrdPyError::from)?;
         Ok(PyRelatedCards {
             items: page

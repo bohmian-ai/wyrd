@@ -215,6 +215,10 @@ mod pg_tests {
             replaced.selected_version,
             Some(changed.root.version.clone())
         );
+        assert_eq!(
+            replaced.selected_bindings, 2,
+            "a replaced version names the selected version's bindings"
+        );
 
         let pinned = declare_toml(&cards, &checkout, "pinned")
             .await

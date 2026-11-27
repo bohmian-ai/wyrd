@@ -3252,7 +3252,8 @@ GitHub request and survive disconnect; new PR work retains provider availability
 selected declaration authority and webhook checks.
 
 `status.repository` projects the server-managed `full_name`, whether this
-version is `selected`, and the family's `selected_version`. Adding repository
+version is `selected`, the family's `selected_version`, and the
+`selected_bindings` count that version declares. Adding repository
 access never creates a Repository Card or bindings, and `verified_by: []`
 selects no automatic reviews without disconnecting access.
 

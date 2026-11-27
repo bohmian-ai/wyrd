@@ -682,12 +682,12 @@ class Cards:
 
     def lookup(
         self,
-        refs: list[CardRef] = ...,
-        uids: list[str] = ...,
+        refs: builtins.list[CardRef] = ...,
+        uids: builtins.list[str] = ...,
         *,
         include_spec: bool = False,
         include_inbound: bool = False,
-    ) -> list[CardLookupItem]:
+    ) -> builtins.list[CardLookupItem]:
         """Read many Cards by exact reference or UID in one request.
 
         Every live Card named that you may read comes back once, ordered by
@@ -719,7 +719,7 @@ class Cards:
         card_ref: CardRef,
         direction: Literal["inbound", "outbound"],
         *,
-        kinds: list[CardKind | str] = ...,
+        kinds: builtins.list[CardKind | str] = ...,
         include_spec: bool = False,
         include_inbound: bool = False,
         cursor: str | None = None,
@@ -1519,6 +1519,10 @@ __all__ = [
     "CardSummary",
     "CardList",
     "CardInventory",
+    "CardLookupItem",
+    "RelatedCards",
+    "RepositoryEntry",
+    "RepositoryList",
     "DeclarationOutcome",
     "DeclarationReceipt",
     "PullSummary",

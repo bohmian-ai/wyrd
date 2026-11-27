@@ -8816,6 +8816,12 @@ export interface RepositoryStatus {
    */
   readonly selected: boolean;
   /**
+   * Bindings the selected version's spec declares, so a reader of any
+   * version learns the family's readiness without reading the selected
+   * one; `0` before any declaration completed.
+   */
+  readonly selected_bindings: number;
+  /**
    * The family's selected version; `None` before any declaration of the
    * family completed.
    */

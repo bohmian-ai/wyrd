@@ -47,7 +47,7 @@ Wyrd reads the repository from the `origin` remote, confirms that your tenant's 
 wyrd get --kind Repository --name <name> --version <version>
 ```
 
-Its `status.repository` shows `"selected": true`, the `selected_version`, and the repository's GitHub `full_name`.
+Its `status.repository` shows `"selected": true`, the `selected_version`, how many bindings that version declares in `selected_bindings`, and the repository's GitHub `full_name`.
 
 Declaring an unchanged `wyrd.toml` again reuses the same version. Changing the list declares a new version and selects it; a declaration that fails keeps the previous selection.
 

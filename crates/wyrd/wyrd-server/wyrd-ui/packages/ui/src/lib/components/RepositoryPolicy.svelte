@@ -95,14 +95,8 @@
       <div>
         <dt>Automatic verification</dt>
         <dd>
-          {#if data.readiness}
-            {@const fact = READINESS_WORDS[data.readiness]}
-            <span class="st c-{fact.tone}"><span aria-hidden="true">{fact.glyph}</span>{fact.word}</span>
-            <span class="why">{readinessWhy(data.readiness, data.selectedBindings, data.selectedVersion)}</span>
-          {:else}
-            <span class="st c-muted"><span aria-hidden="true">○</span>Unavailable</span>
-            <span class="why">The selected version {data.selectedVersion} could not be read.</span>
-          {/if}
+          <span class="st c-{READINESS_WORDS[data.readiness].tone}"><span aria-hidden="true">{READINESS_WORDS[data.readiness].glyph}</span>{READINESS_WORDS[data.readiness].word}</span>
+          <span class="why">{readinessWhy(data.readiness, data.selectedBindings, data.selectedVersion)}</span>
         </dd>
       </div>
     </dl>

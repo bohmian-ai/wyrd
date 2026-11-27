@@ -12,6 +12,7 @@ import { z } from "zod";
 import { Bifrost, Cards, Principals, WyrdClient, WyrdState } from "wyrd-ai";
 import type {
   CardLookupResponse,
+  RelatedCardsResponse,
   AccessOperation,
   AccessSummary,
   CreateRoleBindingRequest,
@@ -400,7 +401,7 @@ test("the card lookup returns only live readable cards", async ({ server }) => {
   const two = declared(await admin.declareFromPath(fixture("cards/repository_declaration/code-review-2.yaml")));
   const other = declared(await admin.declareFromPath(fixture("cards/repository_declaration/unrelated.yaml")));
   const missing = { kind: "Verifier", name: "code-review", version: "9.9.9" } as const;
-  const names = (response: CardLookupResponse): string[] =>
+  const names = (response: CardLookupResponse | RelatedCardsResponse): string[] =>
     response.items.map((item) => `${item.card.name}@${item.card.version}`);
   const principals = await Principals.connect();
   const created = await principals.createServicePrincipal({
@@ -424,10 +425,51 @@ test("the card lookup returns only live readable cards", async ({ server }) => {
   expect((await admin.lookup(byUid)).items).toEqual([]);
   expect(names(await admin.lookup({ refs: [two, other, one] }))).toEqual(["code-review@1.0.0", "code-review@2.0.0"]);
 
+  // A Prompt reader never learns the Agent that references it; an exact Prompt reader who may read Agents does.
+  const prompt = declared(await admin.declareFromPath(fixture("cards/ui_cards/support-reply-1.1.0.yaml")));
+  const agent = declared(await admin.declareFromPath(fixture("cards/ui_cards/reply-agent.yaml")));
+  const readerOf = async (name: string, scopes: PermissionScope[]) => {
+    const reader = await principals.createServicePrincipal({
+      name,
+      assignments: scopes.map((scope) => ({ role: "viewer", scope })),
+    });
+    return Cards.connect({ client: WyrdClient.connect({ credential: reader.credential }) });
+  };
+  const users = {
+    card_ref: prompt,
+    direction: "inbound",
+    kinds: [],
+    include_spec: false,
+    include_inbound: false,
+    cursor: null,
+  } as const;
+  const uses = { ...users, card_ref: agent, direction: "outbound", kinds: ["Prompt"], include_spec: true } as const;
+  const promptReader = await readerOf("lookup-prompt-family", [
+    { card: { family: { kind: "Prompt", name: "support-reply" } } },
+  ]);
+  const seen = await promptReader.lookup({ refs: [prompt], uids: [agent.uid], include_inbound: true });
+  expect(seen.items.map((item) => [item.card.name, item.inbound_refs, item.more_inbound])).toEqual([
+    ["support-reply", [], undefined],
+  ]);
+  expect((await promptReader.related(users)).items).toEqual([]);
+  expect((await promptReader.related(uses)).items).toEqual([]);
+  const exact = await readerOf("lookup-prompt-version", [
+    { card: { version: { kind: "Prompt", name: "support-reply", uid: prompt.uid } } },
+    { card: { family: { kind: "Agent", name: "reply-agent" } } },
+  ]);
+  const referred = await exact.lookup({ refs: [prompt], include_inbound: true });
+  expect(referred.items[0]?.inbound_refs?.map((source) => source.uid)).toEqual([agent.uid]);
+  const page = await exact.related(users);
+  expect([names(page), page.next_cursor]).toEqual([["reply-agent@1.0.0"], null]);
+  const prompts = await admin.related(uses);
+  expect(names(prompts)).toEqual(["support-reply@1.1.0"]);
+  expect(prompts.items[0]?.spec).toBeTruthy();
+
   const none = await Cards.connect({
     client: WyrdClient.connect({ credential: server.scopedApiKey("lookup_no_cards", ["executions:read"]) }),
   });
   await expect(none.lookup({ refs: [one] })).rejects.toMatchObject(DENIED);
+  await expect(none.related(users)).rejects.toMatchObject(DENIED);
   await expect(admin.lookup({ refs: Array.from({ length: 1001 }, () => one) })).rejects.toMatchObject({
     code: "WYRD_REGISTRY_400_LIST_LIMIT_OUT_OF_RANGE",
   });

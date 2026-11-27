@@ -1230,11 +1230,11 @@ test('an exact Verifier definition and where it runs load through every authoriz
       // Where it runs: the Service itself, one component of another Service, and nothing.
       expect((await loadRunsOn({ cardRef: review }, context)).result).toMatchObject({
         state: 'populated',
-        data: [{ ref: { kind: 'Service', name: 'policy-desk', uid: desk.uid }, bindings: { state: 'populated', data: [{ when: 'explicit invocation only' }] } }]
+        data: { owners: [{ ref: { kind: 'Service', name: 'policy-desk', version: desk.version }, bindings: [{ when: 'explicit invocation only' }] }] }
       });
       expect((await loadRunsOn({ cardRef: promise }, context)).result).toMatchObject({
         state: 'populated',
-        data: [{ ref: { kind: 'Service', name: 'support-desk' }, bindings: { state: 'populated', data: [{ subject: 'agent', when: 'explicit invocation only' }] } }]
+        data: { owners: [{ ref: { kind: 'Service', name: 'support-desk' }, bindings: [{ subject: 'agent', when: 'explicit invocation only' }] }] }
       });
       expect((await loadRunsOn({ cardRef: drift }, context)).result).toMatchObject({ state: 'empty', reason: 'No binding runs this exact version.' });
 

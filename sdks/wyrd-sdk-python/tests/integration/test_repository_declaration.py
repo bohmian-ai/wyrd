@@ -8,6 +8,7 @@ declaration completes.
 import shutil
 from collections.abc import Iterator
 from pathlib import Path
+from typing import Any
 
 import pytest
 from wyrd import WyrdError, verify
@@ -97,10 +98,20 @@ def test_toml_policy_is_selected_only_once_declared(
     changed = cards.declare_from_path(policy(root, "changed"))
     assert changed.root.version != first.root.version
     assert repository(cards, changed.root) == (
-        {"selected": True, "selected_version": changed.root.version, "full_name": "acme/api"},
+        {
+            "selected": True,
+            "selected_version": changed.root.version,
+            "selected_bindings": 2,
+            "full_name": "acme/api",
+        },
         2,
     )
-    assert repository(cards, first.root)[0]["selected"] is False
+    replaced = repository(cards, first.root)[0]
+    assert (replaced["selected"], replaced["selected_version"], replaced["selected_bindings"]) == (
+        False,
+        changed.root.version,
+        2,
+    )
 
     for variant, code in (
         ("pinned", "WYRD_REGISTRY_409_SPEC_DRIFT"),
@@ -116,7 +127,12 @@ def test_toml_policy_is_selected_only_once_declared(
 
     empty = cards.declare_from_path(policy(root, "empty"))
     assert repository(cards, empty.root) == (
-        {"selected": True, "selected_version": empty.root.version, "full_name": "acme/api"},
+        {
+            "selected": True,
+            "selected_version": empty.root.version,
+            "selected_bindings": 0,
+            "full_name": "acme/api",
+        },
         0,
     )
     assert GithubConnection(admin).get()["state"] == "active"
@@ -168,11 +184,12 @@ def test_the_repository_listing_joins_selection_access_and_bindings(
     hidden = Cards(reader).repositories()
     assert (rows(hidden), hidden.undeclared_included) == ([web], False)
 
-    for kwargs, code in [
+    refusals: list[tuple[dict[str, Any], str]] = [
         ({"limit": 0}, "WYRD_REGISTRY_400_LIST_LIMIT_OUT_OF_RANGE"),
         ({"cursor": "not-a-cursor"}, "WYRD_REGISTRY_400_INVALID_CARD_SPEC"),
         ({"show": "everything"}, "WYRD_SPEC_400_VALIDATION"),
-    ]:
+    ]
+    for kwargs, code in refusals:
         with pytest.raises(WyrdError) as refused:
             cards.repositories(**kwargs)
         assert refused.value.code == code

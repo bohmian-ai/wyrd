@@ -671,6 +671,8 @@ pub(super) struct FilePage<'a> {
     pub search: &'a str,
     /// Prefix every listed path starts with; empty for any.
     pub prefix: &'a str,
+    /// Prefix every listed file's content type starts with; empty for any.
+    pub content_type: &'a str,
     /// `(path, output_path)` of the previous page's last file.
     pub after: Option<(&'a str, &'a str)>,
     /// Most files returned.
@@ -1359,6 +1361,12 @@ impl HistoryReader {
         }
         if !page.prefix.is_empty() {
             conditions.push(format!("starts_with(path, {})", binds.text(page.prefix)));
+        }
+        if !page.content_type.is_empty() {
+            conditions.push(format!(
+                "starts_with(content_type, {})",
+                binds.text(page.content_type)
+            ));
         }
         if let Some((path, output)) = page.after {
             let (path, output) = (binds.text(path), binds.text(output));

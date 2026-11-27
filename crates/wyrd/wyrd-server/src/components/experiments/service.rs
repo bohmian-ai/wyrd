@@ -338,7 +338,8 @@ fn position<T: serde::de::DeserializeOwned>(cursor: &str) -> Result<T, WyrdError
 /// file's order key.
 #[derive(Debug, Serialize, Deserialize)]
 struct FilePosition {
-    /// Content hash of the Run, search, and prefix the listing read.
+    /// Content hash of the Run, search, path prefix, and content-type
+    /// prefix the listing read.
     query: String,
     /// Run-relative path of the previous page's last file.
     path: String,
@@ -1615,7 +1616,8 @@ impl<'a> Tracking<'a> {
 
     /// One page of the completed files of the Run `run_id`'s current
     /// Artifact outputs, in Run-relative path order, filtered by `query`'s
-    /// case-insensitive search and path prefix before paging.
+    /// case-insensitive search, path prefix and content-type prefix before
+    /// paging.
     ///
     /// The files come from the completed-object inventory, so a deleted
     /// Artifact lists nothing and a retried completion lists once.
@@ -1636,7 +1638,7 @@ impl<'a> Tracking<'a> {
         }
         .page_size()?;
         let search = query.search.to_lowercase();
-        let identity = digest(&(run_id.as_str(), &search, &query.prefix))?;
+        let identity = digest(&(run_id.as_str(), &search, &query.prefix, &query.content_type))?;
         let after = query
             .cursor
             .as_deref()
@@ -1668,6 +1670,7 @@ impl<'a> Tracking<'a> {
                 bound: &bound,
                 search: &search,
                 prefix: &query.prefix,
+                content_type: &query.content_type,
                 after: after
                     .as_ref()
                     .map(|after| (after.path.as_str(), after.output_path.as_str())),

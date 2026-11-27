@@ -790,7 +790,7 @@ pub(crate) fn stored_format(entry: &StoredArtifactEntry) -> Option<MediaFormat> 
 }
 
 /// The format `path`'s extension names, if supported.
-pub(super) fn extension_format(path: &str) -> Option<MediaFormat> {
+pub(crate) fn extension_format(path: &str) -> Option<MediaFormat> {
     Path::new(path)
         .extension()
         .and_then(|extension| extension.to_str()?.parse().ok())

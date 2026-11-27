@@ -8514,6 +8514,12 @@ export interface RunFile {
  */
 export interface RunFilesQuery {
   /**
+   * Prefix of every listed file's recorded content type, such as
+   * `image/`; empty lists every file, and a file stored without a
+   * content type matches only an empty prefix.
+   */
+  readonly content_type?: string;
+  /**
    * Continuation a previous page of the same query returned.
    */
   readonly cursor?: string | null;

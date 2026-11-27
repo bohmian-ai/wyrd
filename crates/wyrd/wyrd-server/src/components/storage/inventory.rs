@@ -22,6 +22,7 @@ use arrow::array::{Array as _, AsArray as _, RecordBatch};
 use arrow::datatypes::{DataType, Field, Int64Type, Schema, SchemaRef};
 use base64::Engine as _;
 use chrono::Utc;
+use skald_spec::MediaFormat;
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 use vala_bifrost_redux::catalog::TableRef;
@@ -47,6 +48,7 @@ use crate::scribe_outbox::ScribeWrite;
 use crate::state::AppState;
 use crate::verification::authority::SystemReadAuthority;
 use crate::verification::drift::ObservationWindow;
+use crate::verification::hosted::evidence::extension_format;
 use crate::verification::inputs::TABLE_NOT_FOUND;
 
 /// Fully qualified name of the inventory table.
@@ -77,7 +79,9 @@ pub struct ObjectFact {
     pub sha256: Option<String>,
     /// Stored byte length.
     pub size_bytes: i64,
-    /// Content type, when known.
+    /// Content type, when known. A Card file recorded without one is
+    /// stored with the type its path extension names, so
+    /// `bifrost.storage.objects` readers filter on one column.
     pub content_type: Option<String>,
     /// Server-side-encryption marker, when known.
     pub sse_marker: Option<String>,
@@ -110,7 +114,10 @@ impl ObjectFact {
         }
     }
 
-    /// This fact as its staged row, stamped `recorded_at` now.
+    /// This fact as its staged row, stamped `recorded_at` now. A declared
+    /// content type is kept; a Card file without one records the type its
+    /// relative path's extension names, as the Artifact reader resolves it,
+    /// and an unrecognized extension records none.
     ///
     /// # Errors
     /// Returns an internal error when the digest is not base64 or a value
@@ -127,6 +134,12 @@ impl ObjectFact {
             })
             .transpose()?;
         let card_uid = self.card_uid.as_ref().map(ToString::to_string);
+        let content_type = self.content_type.as_deref().or_else(|| {
+            self.relative_path
+                .as_deref()
+                .and_then(extension_format)
+                .map(MediaFormat::mime)
+        });
         let cells = SCHEMA
             .fields()
             .iter()
@@ -136,7 +149,7 @@ impl ObjectFact {
                 "backend" => Cell::text(Some(self.backend.as_str())),
                 "sha256" => Cell::text(sha256.as_deref()),
                 "size_bytes" => Cell::Int(Some(self.size_bytes)),
-                "content_type" => Cell::text(self.content_type.as_deref()),
+                "content_type" => Cell::text(content_type),
                 "sse_marker" => Cell::text(self.sse_marker.as_deref()),
                 "origin" => Cell::text(Some(self.origin.as_str())),
                 SUBJECT_CARD_UID => Cell::text(card_uid.as_deref()),
@@ -515,5 +528,61 @@ impl<'s> ObjectInventory<'s> {
             objects.envelope = None;
         }
         Ok(objects)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A completed Card file at `relative_path` declaring `content_type`.
+    fn card_file(relative_path: &str, content_type: Option<&str>) -> ObjectFact {
+        ObjectFact {
+            storage_path: format!("tenant/card/{relative_path}"),
+            upload_id: None,
+            backend: "local".to_owned(),
+            sha256: None,
+            size_bytes: 1,
+            content_type: content_type.map(str::to_owned),
+            sse_marker: None,
+            origin: ObjectOrigin::CardFile,
+            card_uid: None,
+            relative_path: Some(relative_path.to_owned()),
+            state: ObjectState::Completed,
+        }
+    }
+
+    /// A Card file recorded without a content type lands with the type its
+    /// extension names, a declared type is kept, and an unknown extension
+    /// records none.
+    ///
+    /// # Panics
+    /// Panics when a projected row's content type differs.
+    #[test]
+    fn row_records_the_extension_content_type_only_when_none_is_declared() {
+        let recorded = |fact: ObjectFact| {
+            fact.row()
+                .expect("the row projects")
+                .text("content_type")
+                .map(str::to_owned)
+        };
+        assert_eq!(
+            recorded(card_file("plots/loss.png", None)).as_deref(),
+            Some("image/png")
+        );
+        assert_eq!(
+            recorded(card_file("roc.JPG", None)).as_deref(),
+            Some("image/jpeg")
+        );
+        assert_eq!(
+            recorded(card_file(
+                "plots/loss.png",
+                Some("application/octet-stream")
+            ))
+            .as_deref(),
+            Some("application/octet-stream")
+        );
+        assert_eq!(recorded(card_file("weights.bin", None)), None);
+        assert_eq!(recorded(card_file("README", None)), None);
     }
 }

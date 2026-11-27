@@ -1520,6 +1520,11 @@ pub struct RunFilesQuery {
     /// Run-relative path prefix; empty lists every file.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub prefix: String,
+    /// Prefix of every listed file's recorded content type, such as
+    /// `image/`; empty lists every file, and a file stored without a
+    /// content type matches only an empty prefix.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub content_type: String,
     /// Continuation a previous page of the same query returned.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cursor: Option<String>,

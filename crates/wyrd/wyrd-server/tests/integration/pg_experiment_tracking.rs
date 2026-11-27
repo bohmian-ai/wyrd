@@ -507,7 +507,8 @@ fn paths(page: &serde_json::Value) -> Vec<&str> {
 /// A Run's file listing is the completed objects of its current Artifact
 /// outputs, read from the object inventory: a single file is named by its
 /// output path and a directory's files under it, a republished path lists
-/// only its current snapshot, search and prefix select before paging, every
+/// only its current snapshot, search, path prefix and content-type prefix
+/// select before paging, every
 /// page continues the same listing without loss or repeat, a cursor never
 /// continues another listing, and a deleted Artifact lists nothing.
 ///
@@ -573,6 +574,10 @@ async fn run_files_list_current_completed_outputs_in_path_order() {
     assert_eq!(paths(&searched), ["plots/roc/auc.png"]);
     let (_, prefixed) = files(&server, &jwt, &run_id, "prefix=plots/").await;
     assert_eq!(paths(&prefixed), ["plots/loss.png", "plots/roc/auc.png"]);
+    let (_, images) = files(&server, &jwt, &run_id, "content_type=image/").await;
+    assert_eq!(paths(&images), ["plots/loss.png", "plots/roc/auc.png"]);
+    let (_, texts) = files(&server, &jwt, &run_id, "content_type=text/plain").await;
+    assert_eq!(paths(&texts), ["notes/summary.txt"]);
 
     let mut walked = Vec::new();
     let mut query = "limit=1".to_owned();

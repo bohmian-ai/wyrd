@@ -853,7 +853,7 @@ test('execution reads run as the existing SDK, HTTP and MCP operations', async (
     publication: vi.fn(async () => 'publication')
   };
   const connect = vi.spyOn(verify.Execution, 'connect').mockResolvedValue(handle as never);
-  const get = vi.fn(async (path: string) => (path.endsWith('card_1') ? Response.json({ card: registered }) : Response.json(notFound, { status: 404 })));
+  const get = vi.fn(async (_method: string, path: string) => (path.endsWith('card_1') ? Response.json({ card: registered }) : Response.json(notFound, { status: 404 })));
   try {
     const client = {} as WyrdClient;
     expect(await nodeExecutor(client, get).run(requests)).toEqual([
@@ -863,18 +863,18 @@ test('execution reads run as the existing SDK, HTTP and MCP operations', async (
       { ok: true, value: 'publications' },
       { ok: true, value: 'publication' }
     ]);
-    expect(get).toHaveBeenCalledWith('/cards/by-uid/Verifier/card_1');
+    expect(get).toHaveBeenCalledWith('GET', '/cards/by-uid/Verifier/card_1');
     expect(connect).toHaveBeenCalledWith('exec_1', { client });
     expect(handle.invocations).toHaveBeenCalledWith({ cursor: 'next', limit: 50 });
     expect(handle.publications).toHaveBeenCalledWith({ cursor: undefined, limit: undefined });
     expect(handle.publication).toHaveBeenCalledWith('draft', 'tree', { attempt: 2, item_index: 1, iteration_index: null, path: undefined });
     // A refused UID read keeps the server's problem; a UID is never interpolated as a path.
     expect((await nodeExecutor(client, get).run([{ op: 'cards.get_by_uid', kind: 'Verifier', card_uid: '../x y' }]))[0]).toEqual({ ok: false, problem: { code: notFound.code, title: notFound.title, status: 404, detail: undefined } });
-    expect(get).toHaveBeenLastCalledWith('/cards/by-uid/Verifier/..%2Fx%20y');
+    expect(get).toHaveBeenLastCalledWith('GET', '/cards/by-uid/Verifier/..%2Fx%20y');
     // Without a host GET the client's own authenticated fetch reads the same route.
     const httpAuth = vi.fn(async () => Response.json({ card: registered }));
     expect((await nodeExecutor({ serverUrl: 'http://wyrd.test', httpAuth } as never).run([requests[0]]))[0]).toEqual({ ok: true, value: registered });
-    expect(httpAuth).toHaveBeenCalledWith('http://wyrd.test/v1/cards/by-uid/Verifier/card_1');
+    expect(httpAuth).toHaveBeenCalledWith('http://wyrd.test/v1/cards/by-uid/Verifier/card_1', { method: 'GET' });
   } finally {
     connect.mockRestore();
   }

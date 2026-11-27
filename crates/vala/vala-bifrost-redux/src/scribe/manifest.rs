@@ -12,7 +12,8 @@
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 
 use serde::{Deserialize, Serialize};
 
@@ -153,10 +154,25 @@ pub fn write_atomic(path: impl AsRef<Path>, manifest: &Manifest) -> Result<(), S
     Ok(())
 }
 
-/// Serializes every manifest read-modify-write in this process, so two
-/// advances of one shard manifest never lose each other's watermark.
-// ponytail: one process-wide lock; per-path locks if manifest advances contend.
-static ADVANCE_GUARD: std::sync::Mutex<()> = std::sync::Mutex::new(());
+/// One lock per manifest path, so two advances of one shard manifest never
+/// lose each other's watermark while different shards' manifests advance in
+/// parallel.
+///
+/// Staging and the WAL frontier both derive a shard's manifest path from the
+/// same WAL root, so they key the same entry. Entries are never removed: a
+/// process writes one manifest per shard of each stream it replays or owns.
+static ADVANCE_LOCKS: LazyLock<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>> =
+    LazyLock::new(Default::default);
+
+/// Returns the read-modify-write lock for one manifest path.
+///
+/// The map lock is held only to find or insert the entry, never across IO.
+fn advance_lock(path: &Path) -> Arc<Mutex<()>> {
+    // Both locks guard no data a panic can leave half-updated, so a poisoned
+    // lock is still usable.
+    let mut locks = ADVANCE_LOCKS.lock().unwrap_or_else(PoisonError::into_inner);
+    Arc::clone(locks.entry(path.to_path_buf()).or_default())
+}
 
 /// Raises one shard manifest's watermarks, never lowering any, and writes it
 /// atomically.
@@ -177,9 +193,8 @@ pub fn advance(
     if path.parent().is_some_and(|parent| !parent.exists()) {
         return Ok(());
     }
-    let _guard = ADVANCE_GUARD
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let lock = advance_lock(path);
+    let _guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
     let mut manifest = read_manifest(path)?.unwrap_or_else(|| Manifest::new(stream));
     for (seal_key, lsn) in watermarks {
         manifest.update_sealed_lsn(&seal_key, lsn);
@@ -201,9 +216,8 @@ pub fn advance_safe_segment(
     stream: StreamIdentity,
     segment: u64,
 ) -> Result<(), ScribeError> {
-    let _guard = ADVANCE_GUARD
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let lock = advance_lock(path);
+    let _guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
     let mut manifest = read_manifest(path)?.unwrap_or_else(|| Manifest::new(stream));
     manifest.safe_segment = Some(
         manifest
@@ -250,6 +264,63 @@ mod tests {
     use crate::scribe::stream_identity::{NodeId, WriterEpoch};
 
     use tempfile::TempDir;
+
+    /// A manifest advance holds only its own path's lock: while one shard's
+    /// manifest is mid-write another shard's advances, and a second advance
+    /// of the held manifest waits until the first finishes.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the other shard's advance waits on the held manifest, or
+    /// the same-path advance finishes while the first still holds it.
+    #[test]
+    fn manifest_advances_exclude_only_their_own_path() {
+        const BOUND: std::time::Duration = std::time::Duration::from_secs(10);
+        let root = TempDir::new().expect("WAL root");
+        let manifest = |shard: &str| {
+            let directory = root.path().join(shard);
+            std::fs::create_dir_all(&directory).expect("shard directory");
+            directory.join("manifest")
+        };
+        let (held, other) = (manifest("shard-00"), manifest("shard-01"));
+        let stream = StreamIdentity::new(NodeId::generate(), WriterEpoch::new(1));
+        let advance_in_thread = |path: PathBuf, segment| {
+            let (done, finished) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                done.send(advance_safe_segment(&path, stream, segment))
+                    .expect("test waits for the advance");
+            });
+            finished
+        };
+
+        let lock = advance_lock(&held);
+        let guard = lock.lock().expect("manifest lock");
+        advance_in_thread(other.clone(), 4)
+            .recv_timeout(BOUND)
+            .expect("another shard's manifest advances while one is held")
+            .expect("the advance writes");
+        let same_path = advance_in_thread(held.clone(), 7);
+        assert!(
+            same_path
+                .recv_timeout(std::time::Duration::from_millis(100))
+                .is_err(),
+            "a second advance of the held manifest waits for the first"
+        );
+
+        drop(guard);
+        same_path
+            .recv_timeout(BOUND)
+            .expect("the same-path advance finishes once released")
+            .expect("the advance writes");
+        let safe = |path: &Path| {
+            read_manifest(path)
+                .expect("manifest")
+                .expect("written")
+                .safe_segment
+        };
+        assert_eq!(safe(&other), Some(4));
+        assert_eq!(safe(&held), Some(7));
+    }
 
     #[test]
     fn manifest_roundtrip() {

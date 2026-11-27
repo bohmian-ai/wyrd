@@ -2059,16 +2059,19 @@ pub struct WalWriter {
     /// reference never loses the only record that the file must be removed.
     deferred_deletes: Arc<Mutex<BTreeSet<PathBuf>>>,
     /// Released-segment prefixes by shard directory, loaded from each shard
-    /// manifest on first release.
-    frontiers: Arc<Mutex<HashMap<PathBuf, ShardFrontier>>>,
+    /// manifest on first release. Each directory has its own lock, held
+    /// across its manifest write, so shards advance their frontiers in
+    /// parallel.
+    frontiers: Arc<ShardEntries<ShardFrontier>>,
     /// Signalled after a persisted frontier advances, so receipt cleanup can
     /// delete the receipts it now covers without waiting for its cadence.
     frontier_advanced: Arc<tokio::sync::Notify>,
     /// Retired segment files of this stream kept for reuse, by shard directory.
     ///
     /// They exist only while this writer lives: construction deletes every
-    /// leftover one, since no replay reads them.
-    free_segments: Arc<Mutex<HashMap<PathBuf, Vec<PathBuf>>>>,
+    /// leftover one, since no replay reads them. Each directory has its own
+    /// pool, never locked across a rename or sync.
+    free_segments: Arc<ShardEntries<FreeSegments>>,
     /// Scribe-local fault raised when the WAL no longer matches what the
     /// writer reported; shared by every handle and never reset in process.
     fault: tokio_util::sync::CancellationToken,
@@ -2081,10 +2084,42 @@ pub struct WalWriter {
 /// so an earlier segment still held blocks every later one.
 #[derive(Debug, Default)]
 struct ShardFrontier {
+    /// Whether `safe` has been read from the shard manifest.
+    loaded: bool,
     /// Highest persisted sequence of the prefix, `None` before the first.
     safe: Option<u64>,
     /// Released sequences above `safe`, waiting for the gap below them.
     released: BTreeSet<u64>,
+}
+
+/// Per-shard-directory state behind its own lock, found through a map lock
+/// that is held only for the lookup and never across IO.
+type ShardEntries<T> = Mutex<HashMap<PathBuf, Arc<Mutex<T>>>>;
+
+/// Returns one shard directory's entry, creating it empty.
+///
+/// # Errors
+///
+/// Returns [`ScribeError::Internal`] when the entry map lock is poisoned.
+fn shard_entry<T: Default>(
+    entries: &ShardEntries<T>,
+    directory: &Path,
+) -> Result<Arc<Mutex<T>>, ScribeError> {
+    let mut entries = entries.lock().map_err(|_| ScribeError::Internal {
+        detail: "WAL shard entry lock poisoned".to_owned(),
+    })?;
+    Ok(Arc::clone(
+        entries.entry(directory.to_path_buf()).or_default(),
+    ))
+}
+
+/// One shard directory's retired segment files kept for reuse.
+#[derive(Debug, Default)]
+struct FreeSegments {
+    /// Renamed, synced files ready for the next segment.
+    files: Vec<PathBuf>,
+    /// Retirements counted against the cap while they rename outside the lock.
+    reserved: usize,
 }
 
 #[derive(Debug, Default)]
@@ -2383,6 +2418,11 @@ impl WalWriter {
         self.base_dir
             .join(Uuid::from_bytes(self.node_id).simple().to_string())
             .join(self.writer_epoch.to_string())
+    }
+
+    /// Directory holding one shard's segments of this stream.
+    fn shard_dir(&self, shard_id: usize) -> PathBuf {
+        self.stream_dir().join(format!("shard-{shard_id:02}"))
     }
 
     /// Recover the next segment and LSN counters for the current stream.
@@ -3020,23 +3060,42 @@ impl WalWriter {
         let Some(segment) = state.current_segment.as_ref() else {
             return Ok(());
         };
-        if candidates.contains(segment.path()) {
-            segment.trim(state.current_segment_size)?;
-            segment.sync_data()?;
-            state.current_segment = None;
-            state.current_segment_size = 0;
-            state.current_segment_records = 0;
+        if !candidates.contains(segment.path()) {
+            return Ok(());
         }
-        Ok(())
+        segment.trim(state.current_segment_size)?;
+        segment.sync_data()?;
+        let closed = segment.path().to_path_buf();
+        state.current_segment = None;
+        state.current_segment_size = 0;
+        state.current_segment_records = 0;
+        drop(state);
+        // A segment released while it was still current waits in the
+        // deferred set for a pass over its directory. An idle shard may run
+        // no further retirement, so the close runs that pass itself.
+        let deferred = self
+            .deferred_deletes
+            .lock()
+            .map_err(|_| ScribeError::Internal {
+                detail: "WAL deferred deletion lock poisoned".to_owned(),
+            })?
+            .contains(&closed);
+        match closed.parent() {
+            Some(directory) if deferred => {
+                self.delete_closed_segments_in(&BTreeSet::from([directory.to_path_buf()]), &[])
+            }
+            _ => Ok(()),
+        }
     }
 
-    /// Deletes released segments plus every earlier deferred deletion.
+    /// Deletes released segments plus earlier deferred deletions in the same
+    /// shard directories; an empty call retries every deferred deletion.
     ///
     /// The released paths join the shared deferred set before any file is
-    /// touched. Each pass then removes every deferred path that is no longer a
-    /// current segment; a still-current path or a failed removal stays
-    /// deferred for the next pass, so partial progress never loses a pending
-    /// deletion.
+    /// touched. Each pass then removes every deferred path in its directories
+    /// that is no longer a current segment; a still-current path or a failed
+    /// removal stays deferred for the next pass over its directory, so partial
+    /// progress never loses a pending deletion.
     ///
     /// # Errors
     ///
@@ -3044,6 +3103,41 @@ impl WalWriter {
     /// poisoned, or the first removal or directory-sync failure after every
     /// other deferred path has been attempted.
     fn delete_closed_segments(&self, segments: &[PathBuf]) -> Result<(), ScribeError> {
+        let directories = if segments.is_empty() {
+            // An empty pass retries every deferred deletion.
+            self.deferred_deletes
+                .lock()
+                .map_err(|_| ScribeError::Internal {
+                    detail: "WAL deferred deletion lock poisoned".to_owned(),
+                })?
+                .iter()
+                .filter_map(|path| path.parent().map(Path::to_path_buf))
+                .collect::<BTreeSet<_>>()
+        } else {
+            segments
+                .iter()
+                .filter_map(|path| path.parent().map(Path::to_path_buf))
+                .collect::<BTreeSet<_>>()
+        };
+        self.delete_closed_segments_in(&directories, segments)
+    }
+
+    /// Runs one deletion pass over `directories` only.
+    ///
+    /// `segments` join the shared deferred set; only deferred paths inside
+    /// `directories` are attempted, and only those directories' shards have
+    /// their current segment checked, so one shard's retirement never waits
+    /// on another shard's appends, headers, or manifest. A deferred path is
+    /// retried by the next pass over its own directory.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::delete_closed_segments`].
+    fn delete_closed_segments_in(
+        &self,
+        directories: &BTreeSet<PathBuf>,
+        segments: &[PathBuf],
+    ) -> Result<(), ScribeError> {
         if self.is_faulted() {
             // A faulted WAL keeps every file for the restart replay that
             // decides what it holds; the paths stay deferred, not forgotten.
@@ -3063,10 +3157,20 @@ impl WalWriter {
                     detail: "WAL deferred deletion lock poisoned".to_owned(),
                 })?;
             deferred.extend(segments.iter().cloned());
-            deferred.iter().cloned().collect::<Vec<_>>()
+            deferred
+                .iter()
+                .filter(|path| {
+                    path.parent()
+                        .is_some_and(|parent| directories.contains(parent))
+                })
+                .cloned()
+                .collect::<Vec<_>>()
         };
         let mut active = Vec::new();
-        for state in self.states.iter() {
+        for (shard_id, state) in self.states.iter().enumerate() {
+            if !directories.contains(&self.shard_dir(shard_id)) {
+                continue;
+            }
             let state = state.lock().map_err(|_| ScribeError::Internal {
                 detail: "WAL state lock poisoned (retire_segments)".to_owned(),
             })?;
@@ -3113,12 +3217,8 @@ impl WalWriter {
     /// segment header or manifest cannot be read, or a manifest cannot be
     /// written; a frontier that failed to persist is left unchanged.
     fn cover_released(&self, paths: &[PathBuf]) -> Result<Vec<PathBuf>, ScribeError> {
-        let mut frontiers = self.frontiers.lock().map_err(|_| ScribeError::Internal {
-            detail: "WAL frontier lock poisoned".to_owned(),
-        })?;
         let mut covered = Vec::new();
-        let mut held = Vec::new();
-        let mut touched = HashMap::new();
+        let mut by_directory = BTreeMap::<PathBuf, (StreamIdentity, Vec<(u64, PathBuf)>)>::new();
         for path in paths {
             let header = match File::open(path) {
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {
@@ -3140,31 +3240,31 @@ impl WalWriter {
             let Some(directory) = path.parent() else {
                 continue;
             };
-            let frontier = match frontiers.entry(directory.to_path_buf()) {
-                std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
-                std::collections::hash_map::Entry::Vacant(entry) => {
-                    let safe = crate::scribe::manifest::read_manifest(directory.join("manifest"))?
-                        .and_then(|manifest| manifest.safe_segment);
-                    entry.insert(ShardFrontier {
-                        safe,
-                        released: BTreeSet::new(),
-                    })
-                }
-            };
-            if frontier.safe.is_none_or(|safe| header.seg_seq > safe) {
-                frontier.released.insert(header.seg_seq);
-            }
             let stream = StreamIdentity::new(
                 crate::scribe::stream_identity::NodeId::new(Uuid::from_bytes(header.node_id)),
                 crate::scribe::stream_identity::WriterEpoch::new(header.writer_epoch),
             );
-            touched.insert(directory.to_path_buf(), stream);
-            held.push((directory.to_path_buf(), header.seg_seq, path.clone()));
+            let (latest, members) = by_directory
+                .entry(directory.to_path_buf())
+                .or_insert_with(|| (stream, Vec::new()));
+            *latest = stream;
+            members.push((header.seg_seq, path.clone()));
         }
-        for (directory, stream) in touched {
-            let Some(frontier) = frontiers.get_mut(&directory) else {
-                continue;
-            };
+        for (directory, (stream, members)) in by_directory {
+            let entry = shard_entry(&self.frontiers, &directory)?;
+            let mut frontier = entry.lock().map_err(|_| ScribeError::Internal {
+                detail: "WAL frontier lock poisoned".to_owned(),
+            })?;
+            if !frontier.loaded {
+                frontier.safe = crate::scribe::manifest::read_manifest(directory.join("manifest"))?
+                    .and_then(|manifest| manifest.safe_segment);
+                frontier.loaded = true;
+            }
+            for (sequence, _) in &members {
+                if frontier.safe.is_none_or(|safe| *sequence > safe) {
+                    frontier.released.insert(*sequence);
+                }
+            }
             let mut advanced = frontier.safe;
             while let Some(next) = advanced
                 .map_or(Some(0), |safe| safe.checked_add(1))
@@ -3172,25 +3272,24 @@ impl WalWriter {
             {
                 advanced = Some(next);
             }
-            let Some(safe) = advanced.filter(|_| advanced != frontier.safe) else {
-                continue;
-            };
-            crate::scribe::manifest::advance_safe_segment(
-                &directory.join("manifest"),
-                stream,
-                safe,
-            )?;
-            frontier.released.retain(|sequence| *sequence > safe);
-            frontier.safe = Some(safe);
-            self.frontier_advanced.notify_one();
+            if let Some(safe) = advanced.filter(|_| advanced != frontier.safe) {
+                crate::scribe::manifest::advance_safe_segment(
+                    &directory.join("manifest"),
+                    stream,
+                    safe,
+                )?;
+                frontier.released.retain(|sequence| *sequence > safe);
+                frontier.safe = Some(safe);
+                self.frontier_advanced.notify_one();
+            }
+            let safe = frontier.safe;
+            covered.extend(
+                members
+                    .into_iter()
+                    .filter(|(sequence, _)| safe.is_some_and(|safe| *sequence <= safe))
+                    .map(|(_, path)| path),
+            );
         }
-        covered.extend(held.into_iter().filter_map(|(directory, sequence, path)| {
-            frontiers
-                .get(&directory)
-                .and_then(|frontier| frontier.safe)
-                .is_some_and(|safe| sequence <= safe)
-                .then_some(path)
-        }));
         Ok(covered)
     }
 
@@ -3210,26 +3309,39 @@ impl WalWriter {
             && directory.starts_with(self.stream_dir())
             && path.exists()
         {
-            let mut free = self
-                .free_segments
-                .lock()
-                .map_err(|_| ScribeError::Internal {
+            let pool = shard_entry(&self.free_segments, directory)?;
+            let lock = || {
+                pool.lock().map_err(|_| ScribeError::Internal {
                     detail: "WAL free segment lock poisoned".to_owned(),
-                })?;
-            let pool = free.entry(directory.to_path_buf()).or_default();
-            if pool.len() < FREE_SEGMENTS_PER_SHARD {
-                let target = path.with_extension("free");
-                match std::fs::rename(path, &target) {
-                    // Another retirement of the same segment won the race.
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-                    renamed => renamed
-                        .and_then(|()| File::open(directory)?.sync_all())
-                        .map_err(|error| ScribeError::Internal {
-                            detail: format!("WAL segment recycling failed: {error}"),
-                        })?,
+                })
+            };
+            let reserved = {
+                let mut free = lock()?;
+                let room = free.files.len() + free.reserved < FREE_SEGMENTS_PER_SHARD;
+                if room {
+                    free.reserved += 1;
                 }
-                pool.push(target);
-                return Ok(());
+                room
+            };
+            if reserved {
+                // The rename and sync run outside the pool lock, so the
+                // shard's next segment never waits on this directory sync.
+                let target = path.with_extension("free");
+                let recycled =
+                    std::fs::rename(path, &target).and_then(|()| File::open(directory)?.sync_all());
+                let mut free = lock()?;
+                free.reserved -= 1;
+                return match recycled {
+                    Ok(()) => {
+                        free.files.push(target);
+                        Ok(())
+                    }
+                    // Another retirement of the same segment won the race.
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                    Err(error) => Err(ScribeError::Internal {
+                        detail: format!("WAL segment recycling failed: {error}"),
+                    }),
+                };
             }
         }
         Self::delete_segment_file(path)
@@ -3281,20 +3393,19 @@ impl WalWriter {
 
         let seq = state.seg_seq;
         state.seg_seq = state.seg_seq.saturating_add(1);
-        let shard_dir = self.stream_dir().join(format!("shard-{shard_id:02}"));
+        let shard_dir = self.shard_dir(usize::from(shard_id));
         std::fs::create_dir_all(&shard_dir).map_err(|error| ScribeError::Internal {
             detail: format!("failed to create WAL shard directory: {error}"),
         })?;
         let path = shard_dir.join(format!("{seq}.wal"));
         let header = SegmentHeader::new(self.node_id, self.writer_epoch, seq, shard_id);
-        let free = self
-            .free_segments
+        let free = shard_entry(&self.free_segments, &shard_dir)?
             .lock()
             .map_err(|_| ScribeError::Internal {
                 detail: "WAL free segment lock poisoned".to_owned(),
             })?
-            .get_mut(&shard_dir)
-            .and_then(Vec::pop);
+            .files
+            .pop();
 
         let segment = Arc::new(match free {
             Some(free) => WalSegment::recycle(free, &path, header)?,
@@ -5074,6 +5185,100 @@ mod tests {
         );
     }
 
+    /// One shard's retirement holds only its own directory's locks: while
+    /// shard A holds its frontier and free pool, as it does across its
+    /// manifest and directory syncs, shard B opens new segments and retires
+    /// its own.
+    ///
+    /// # Panics
+    ///
+    /// Panics if shard B's append or retirement waits on shard A's locks, or
+    /// either shard's closed segment is not recycled.
+    #[test]
+    fn a_shard_retires_while_another_shard_holds_its_retirement_locks() {
+        let temp_dir = TempDir::new().expect("temp dir");
+        let writer = WalWriter::new(
+            temp_dir.path(),
+            [12_u8; 16],
+            1,
+            WalConfig {
+                segment_bytes: 1200,
+            },
+        )
+        .expect("writer");
+        let key = test_seal_key(crate::test_support::tenant());
+        let shard = |batch: u8| {
+            crate::scribe::routing::shard_for(
+                key.tenant,
+                &key.table,
+                Uuid::from_bytes([batch; 16]),
+                crate::scribe::routing::TEST_SHARD_COUNT,
+            )
+        };
+        let (a, b) = (
+            0_u8,
+            (1..=u8::MAX)
+                .find(|batch| shard(*batch) != shard(0))
+                .expect("two shards"),
+        );
+        let append = |batch: u8, fill: u8| {
+            writer
+                .append_and_fsync_for_test(&key, [batch; 16], &[fill; 300])
+                .expect("append");
+        };
+        // Two records fill a segment, so four close segments 0 and 1.
+        for fill in 0..4 {
+            append(a, fill);
+            append(b, fill);
+        }
+        let first_segment = |batch: u8| {
+            let directory = writer.shard_dir(shard(batch));
+            WalReader::open_directory_unfiltered(temp_dir.path())
+                .expect("reader")
+                .segments
+                .iter()
+                .map(|segment| segment.reference())
+                .find(|segment| segment.path.parent() == Some(directory.as_path()))
+                .expect("closed segment")
+        };
+        let (a_first, b_first) = (first_segment(a), first_segment(b));
+        let a_directory = writer.shard_dir(shard(a));
+        let frontier = shard_entry(&writer.frontiers, &a_directory).expect("frontier entry");
+        let pool = shard_entry(&writer.free_segments, &a_directory).expect("pool entry");
+
+        let held = (
+            frontier.lock().expect("frontier"),
+            pool.lock().expect("pool"),
+        );
+        let (done, finished) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                writer
+                    .retire_segments(std::slice::from_ref(&b_first))
+                    .expect("retire B");
+                append(b, 4);
+                done.send(()).expect("test waits");
+            });
+            let reached = finished.recv_timeout(std::time::Duration::from_secs(10));
+            // Release before asserting, so a regression fails instead of
+            // leaving the blocked worker for the scope to join forever.
+            drop(held);
+            reached.expect("shard B retires and rolls while shard A holds its locks");
+        });
+        assert!(
+            !b_first.path.exists(),
+            "shard B recycled its closed segment"
+        );
+
+        writer
+            .retire_segments(std::slice::from_ref(&a_first))
+            .expect("retire A");
+        assert!(
+            a_first.path.with_extension("free").exists(),
+            "shard A recycles once released"
+        );
+    }
+
     #[test]
     fn retirement_deletes_only_closed_segments() {
         let temp_dir = TempDir::new().expect("temp dir");
@@ -5775,8 +5980,9 @@ mod tests {
     ///
     /// # Panics
     ///
-    /// Panics if releasing the current segment deletes it, if a failed
-    /// removal forgets the path, or if a later empty pass leaves it on disk.
+    /// Panics if releasing the current segment deletes it, if closing it does
+    /// not attempt the deferred deletion, if a failed removal forgets the
+    /// path, or if a later empty pass leaves it on disk.
     #[test]
     fn released_segment_deletion_retries_until_it_succeeds() {
         use std::os::unix::fs::PermissionsExt;
@@ -5800,17 +6006,15 @@ mod tests {
             segment.path.exists(),
             "the current segment is never deleted"
         );
-        writer
-            .close_segments_if_unowned(
-                shard_of(&segment),
-                std::slice::from_ref(&segment),
-                &HashSet::new(),
-            )
-            .expect("close");
         let shard_dir = segment.path.parent().expect("shard directory");
         std::fs::set_permissions(shard_dir, std::fs::Permissions::from_mode(0o500))
             .expect("read-only shard directory");
-        let refused = writer.retire_segments(&[]);
+        // Closing the deferred segment runs its directory's deletion pass.
+        let refused = writer.close_segments_if_unowned(
+            shard_of(&segment),
+            std::slice::from_ref(&segment),
+            &HashSet::new(),
+        );
         std::fs::set_permissions(shard_dir, std::fs::Permissions::from_mode(0o700))
             .expect("writable shard directory");
         refused.expect_err("removal from a read-only directory fails");

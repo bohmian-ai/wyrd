@@ -1259,6 +1259,117 @@
         "names the product the surface belongs to; it is identity, never a control",
         "trusted application chrome, not catalog: an authored view must never label itself as a product"
       ]
+    },
+    "Code": {
+      "status": "built",
+      "catalog": false,
+      "altitude": "quiet",
+      "consumers": [
+        "packages/ui/src/lib/components/CardFacts.svelte",
+        "packages/ui/src/lib/components/CodeReviewReport.svelte",
+        "packages/ui/src/lib/components/FilePreview.svelte",
+        "packages/ui/src/lib/components/PromptMessages.svelte",
+        "packages/ui/src/lib/components/RepositoryDeclare.svelte",
+        "packages/ui/src/lib/components/RepositoryPolicy.svelte",
+        "packages/ui/src/lib/components/VerificationExecution.svelte",
+        "packages/ui/src/lib/components/VerifierDefinition.svelte",
+        "src/lib/ui-library.test.ts"
+      ],
+      "tokens": [
+        "--border-soft",
+        "--code-bg",
+        "--code-hit",
+        "--code-keyword",
+        "--code-muted",
+        "--code-number",
+        "--code-string",
+        "--code-text",
+        "--danger",
+        "--declare",
+        "--font-mono",
+        "--ok",
+        "--r"
+      ],
+      "props": {
+        "text": "string",
+        "language": "Language (highlight.ts)",
+        "gutter?": "readonly GutterLine[]",
+        "label?": "string"
+      },
+      "rules": [
+        "The one code block: text highlighted by the grammar of its language, with an optional line gutter.",
+        "Colour is decoration only: the text is exactly the source, selectable and copyable, and never becomes markup.",
+        "A long block keeps a bounded height and scrolls."
+      ]
+    },
+    "LineChart": {
+      "status": "built",
+      "catalog": false,
+      "altitude": "quiet",
+      "consumers": [],
+      "tokens": [
+        "--border",
+        "--declare",
+        "--font-mono",
+        "--font-sans",
+        "--muted",
+        "--r",
+        "--surface",
+        "--text"
+      ],
+      "props": {
+        "series": "readonly { label: string; points: readonly [x: number, y: number | null][] }[]",
+        "xLabel": "string",
+        "yLabel": "string",
+        "label": "string",
+        "zero?": "boolean",
+        "height?": "number",
+        "digits?": "number",
+        "unit?": "string",
+        "xText?": "(x: number) => string"
+      },
+      "rules": [
+        "Recorded points over a numeric x, such as metric steps: straight segments between recorded points, never smoothed or filled.",
+        "A null y is a gap, never a zero; the tooltip reads only recorded samples.",
+        "Series take the palette order with a dash and marker per series; the legend names each series and its latest value.",
+        "A nearest-sample cursor and tooltip follow the pointer, and Arrow keys, Home and End move it from the keyboard.",
+        "Chart plots time on x; LineChart plots any number."
+      ]
+    },
+    "FilePreview": {
+      "status": "built",
+      "catalog": false,
+      "altitude": "quiet",
+      "consumers": [],
+      "tokens": [
+        "--border",
+        "--declare",
+        "--font-mono",
+        "--font-sans",
+        "--muted",
+        "--r",
+        "--surface",
+        "--text",
+        "--warn"
+      ],
+      "props": {
+        "file": "{ path; size_bytes; content_type?; sha256; recorded_at; artifact: CardRef }",
+        "preview": "Loaded<CardFilePreview>",
+        "download?": "string",
+        "page?": "number",
+        "continued?": "boolean",
+        "onpage?": "(page: number) => void",
+        "onnext?": "(cursor: string) => void",
+        "onfirst?": "() => void",
+        "onretry?": "() => void"
+      },
+      "rules": [
+        "One stored file's bounded preview as the Artifact reader answered it; it never reads bytes itself.",
+        "Images show inline with an Actual size toggle; a PDF, TIFF or GIF shows one page or frame with a pager.",
+        "Text and table windows page with First and Next through the reader cursor; JSON shows its recorded leaves with syntax colouring.",
+        "HTML renders only in a sandboxed frame with no script, network, form, popup or navigation, under a policy parsed before any file byte, with a Source toggle.",
+        "A format the reader cannot show, or a file over its limit, shows the reader's limitation beside the original's download."
+      ]
     }
   },
   "styles": {

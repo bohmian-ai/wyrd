@@ -12,7 +12,8 @@ use utoipa_axum::routes;
 use wyrd_spec::error::WyrdProblem;
 use wyrd_spec::experiment::{
     EndRunRequest, MetricHistoryQuery, MetricPoint, Page, RecordRunRequest, RecordRunResponse,
-    RunArtifact, RunArtifactsQuery, RunQuery, RunRecord, RunSummary, StartRunRequest,
+    RunArtifact, RunArtifactsQuery, RunFile, RunFilesQuery, RunQuery, RunRecord, RunSummary,
+    StartRunRequest,
 };
 use wyrd_spec::vala::ids::RunId;
 
@@ -32,6 +33,7 @@ pub fn experiments_router() -> OpenApiRouter<AppState> {
         .routes(routes!(end_run_http))
         .routes(routes!(metric_history_http))
         .routes(routes!(run_artifacts_http))
+        .routes(routes!(run_files_http))
 }
 
 /// Start one fresh Run in an Experiment.
@@ -298,6 +300,42 @@ async fn run_artifacts_http(
     Ok(Json(
         Tracking::new(&state, &caller)
             .artifacts(&run_id, &query)
+            .await?,
+    ))
+}
+
+/// Read one page of the stored files of a Run's current Artifact outputs.
+///
+/// # Errors
+/// Returns the canonical path and query rejections and the errors of
+/// [`Tracking::files`].
+#[utoipa::path(
+    get,
+    path = "/experiments/runs/{run_id}/files",
+    params(("run_id" = String, Path, description = "Server-minted Run id"), RunFilesQuery),
+    responses(
+        (status = 200, description = "One page of stored output files", body = Page<RunFile>),
+        (status = 404, description = "The tenant has no such Run (WYRD_EXPERIMENT_404_RUN_NOT_FOUND)", body = WyrdProblem),
+        (status = 400, description = "The request is outside the operation's closed shape: an unknown, missing, or mistyped field (WYRD_SPEC_400_VALIDATION)", body = WyrdProblem),
+        (status = 422, description = "The page size is invalid, or the cursor belongs to another listing (WYRD_EXPERIMENT_422_INVALID_INPUT)", body = WyrdProblem),
+        (status = 401, description = "The request carried no usable access token (WYRD_AUTH_401_UNAUTHENTICATED, WYRD_AUTH_401_INVALID_TOKEN, WYRD_AUTH_401_TOKEN_EXPIRED)", body = WyrdProblem),
+        (status = 403, description = "The principal may not perform this operation (WYRD_PERMISSION_403_DENIED_RBAC)", body = WyrdProblem),
+        (status = 503, description = "The registry, the tracking tables, or the object inventory are unavailable; retry the same request (WYRD_REGISTRY_503_REGISTRY_UNAVAILABLE, WYRD_VALA_503_QUERY_VISIBILITY_UNAVAILABLE)", body = WyrdProblem)
+    ),
+    tag = "Experiments"
+)]
+#[tracing::instrument(skip_all, fields(operation = "experiment.run.files"))]
+async fn run_files_http(
+    State(state): State<AppState>,
+    caller: Caller,
+    run_id: Result<Path<RunId>, PathRejection>,
+    query: Result<Query<RunFilesQuery>, QueryRejection>,
+) -> Result<Json<Page<RunFile>>, WyrdErrorResponse> {
+    let Path(run_id) = run_id.map_err(|rejection| path_rejection(&rejection))?;
+    let Query(query) = query.map_err(|rejection| query_rejection(&rejection))?;
+    Ok(Json(
+        Tracking::new(&state, &caller)
+            .files(&run_id, &query)
             .await?,
     ))
 }

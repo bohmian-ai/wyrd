@@ -464,3 +464,145 @@ async fn a_partially_rejected_recording_does_not_end_the_run() {
     let read = experiments.get_run(&run_id).await.expect("the Run reads");
     assert_eq!(read.summary.status, RunStatus::Running);
 }
+
+/// One page of `run_id`'s stored output files for the query string `query`.
+///
+/// # Panics
+/// Panics when the route does not answer or its body is not JSON.
+async fn files(
+    server: &WyrdTestServer,
+    jwt: &str,
+    run_id: &RunId,
+    query: &str,
+) -> (StatusCode, serde_json::Value) {
+    let response = server
+        .oneshot_authenticated(
+            jwt,
+            Request::get(format!("/v1/experiments/runs/{run_id}/files?{query}"))
+                .body(Body::empty())
+                .expect("a request"),
+        )
+        .await
+        .expect("route responds");
+    let status = response.status();
+    let body = axum::body::to_bytes(response.into_body(), 1 << 20)
+        .await
+        .expect("the body reads");
+    (
+        status,
+        serde_json::from_slice(&body).expect("the body is JSON"),
+    )
+}
+
+/// The Run-relative paths of one files page.
+fn paths(page: &serde_json::Value) -> Vec<&str> {
+    page["items"]
+        .as_array()
+        .expect("items")
+        .iter()
+        .map(|file| file["path"].as_str().expect("a path"))
+        .collect()
+}
+
+/// A Run's file listing is the completed objects of its current Artifact
+/// outputs, read from the object inventory: a single file is named by its
+/// output path and a directory's files under it, a republished path lists
+/// only its current snapshot, search and prefix select before paging, every
+/// page continues the same listing without loss or repeat, a cursor never
+/// continues another listing, and a deleted Artifact lists nothing.
+///
+/// # Panics
+/// Panics when a listing differs from the files the trial published.
+#[tokio::test(flavor = "multi_thread")]
+async fn run_files_list_current_completed_outputs_in_path_order() {
+    let (server, jwt, client) = authenticated(WyrdTestServer::builder()).await;
+    let experiments = Experiments::connect_with(&client)
+        .await
+        .expect("handle connects");
+    let run = trial(&experiments, "files").await;
+    let run_id = run.run_id().clone();
+    let plots = tempfile::tempdir().expect("a plot directory");
+    std::fs::create_dir(plots.path().join("roc")).expect("a nested directory");
+    for (path, bytes) in [("loss.png", b"loss"), ("roc/auc.png", b"auc!")] {
+        std::fs::write(plots.path().join(path), bytes).expect("a plot writes");
+    }
+    run.log_artifact(plots.path().to_path_buf(), Some("plots"))
+        .await
+        .expect("the directory publishes");
+    run.log_text("draft", "notes/summary.txt")
+        .await
+        .expect("the first notes publish");
+    let notes = run
+        .log_text("final", "notes/summary.txt")
+        .await
+        .expect("the current notes publish");
+    let config = run
+        .log_json(&serde_json::json!({"depth": 8}), "config.json")
+        .await
+        .expect("the config publishes");
+    run.end(RunStatus::Finished).await.expect("the Run ends");
+    complete(&experiments, &run_id).await;
+
+    let (status, all) = files(&server, &jwt, &run_id, "").await;
+    assert_eq!(status, StatusCode::OK, "{all}");
+    assert_eq!(
+        paths(&all),
+        [
+            "config.json",
+            "notes/summary.txt",
+            "plots/loss.png",
+            "plots/roc/auc.png"
+        ]
+    );
+    assert_eq!(all["recording"], "complete");
+    let summary = &all["items"][1];
+    assert_eq!(summary["output_path"], "notes/summary.txt");
+    assert_eq!(summary["relative_path"], "summary.txt");
+    assert_eq!(
+        summary["artifact"]["uid"],
+        notes.uid.as_ref().expect("a uid").as_str()
+    );
+    assert_eq!(summary["size_bytes"], 5);
+    assert_eq!(
+        summary["sha256"],
+        hex::encode(<sha2::Sha256 as sha2::Digest>::digest(b"final"))
+    );
+    assert_eq!(all["items"][3]["relative_path"], "roc/auc.png");
+
+    let (_, searched) = files(&server, &jwt, &run_id, "search=AUC").await;
+    assert_eq!(paths(&searched), ["plots/roc/auc.png"]);
+    let (_, prefixed) = files(&server, &jwt, &run_id, "prefix=plots/").await;
+    assert_eq!(paths(&prefixed), ["plots/loss.png", "plots/roc/auc.png"]);
+
+    let mut walked = Vec::new();
+    let mut query = "limit=1".to_owned();
+    loop {
+        let (status, page) = files(&server, &jwt, &run_id, &query).await;
+        assert_eq!(status, StatusCode::OK, "{page}");
+        assert_eq!(paths(&page).len(), 1, "{page}");
+        walked.extend(paths(&page).into_iter().map(str::to_owned));
+        let Some(next) = page["next_cursor"].as_str() else {
+            break;
+        };
+        query = format!("limit=1&cursor={next}");
+    }
+    assert_eq!(walked, paths(&all));
+
+    let (_, first) = files(&server, &jwt, &run_id, "limit=1&search=png").await;
+    let cursor = first["next_cursor"].as_str().expect("a second page");
+    let (status, refused) = files(&server, &jwt, &run_id, &format!("cursor={cursor}")).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{refused}");
+    assert_eq!(refused["code"], "WYRD_EXPERIMENT_422_INVALID_INPUT");
+
+    Cards::connect_with(&client)
+        .await
+        .expect("handle connects")
+        .delete(wyrd_client::cards::CardSelector::Exact(config))
+        .await
+        .expect("the config deletes");
+    let (_, remaining) = files(&server, &jwt, &run_id, "").await;
+    assert_eq!(
+        paths(&remaining),
+        ["notes/summary.txt", "plots/loss.png", "plots/roc/auc.png"]
+    );
+}

@@ -35,8 +35,8 @@ use wyrd_spec::experiment::{
     CardAssociation, CardRole, DescriptionChange, EndRunRequest, ExperimentSelector,
     ExperimentSource, HardwareRecording, MetricHistoryQuery, MetricPoint, Page, PageRequest,
     RecordRunRequest, RecordRunResponse, Recording, RunArtifact, RunArtifactsQuery,
-    RunCardAssociation, RunQuery, RunRecord, RunSort, RunStatus, RunSummary, RunTableOutput,
-    SortDirection, StartRunRequest, TableOutputRows,
+    RunCardAssociation, RunFile, RunFilesQuery, RunQuery, RunRecord, RunSort, RunStatus,
+    RunSummary, RunTableOutput, SortDirection, StartRunRequest, TableOutputRows,
 };
 use wyrd_spec::ids::CardName;
 use wyrd_spec::metadata::Labels;
@@ -53,7 +53,7 @@ use wyrd_sql::queries::experiment_runs::{
 use wyrd_sql::row_types::cards::ParsedCardRow;
 
 use super::history::{
-    AssociationFilter, AssociationRow, Completion, HistoryOrder, HistoryReader, Interval,
+    AssociationFilter, AssociationRow, Completion, FilePage, HistoryOrder, HistoryReader, Interval,
     MetricRow, Operation, OrderBy, RecordedMetric, RecordedRun, Revision, RunHistory, Selection,
     SeriesPredicate, SortKey,
 };
@@ -332,6 +332,18 @@ fn position<T: serde::de::DeserializeOwned>(cursor: &str) -> Result<T, WyrdError
         .ok_or_else(|| {
             WyrdError::experiment_invalid_input("cursor", "is not a cursor this read returned")
         })
+}
+
+/// Where a Run file page ended: the listing it belongs to and its last
+/// file's order key.
+#[derive(Debug, Serialize, Deserialize)]
+struct FilePosition {
+    /// Content hash of the Run, search, and prefix the listing read.
+    query: String,
+    /// Run-relative path of the previous page's last file.
+    path: String,
+    /// Output path of the previous page's last file.
+    output_path: String,
 }
 
 /// Where a search page ended: the query it belongs to and the sorted value
@@ -1592,6 +1604,101 @@ impl<'a> Tracking<'a> {
                 card: association.row.card()?,
                 recorded_at: association.recorded_at,
                 current: selected,
+            });
+        }
+        Ok(Page {
+            items,
+            next_cursor,
+            recording: recording(run.complete && !reader.degraded()),
+        })
+    }
+
+    /// One page of the completed files of the Run `run_id`'s current
+    /// Artifact outputs, in Run-relative path order, filtered by `query`'s
+    /// case-insensitive search and path prefix before paging.
+    ///
+    /// The files come from the completed-object inventory, so a deleted
+    /// Artifact lists nothing and a retried completion lists once.
+    ///
+    /// # Errors
+    /// Returns `WYRD_EXPERIMENT_422_INVALID_INPUT` for a malformed page size
+    /// or a cursor of another listing, `WYRD_EXPERIMENT_404_RUN_NOT_FOUND`,
+    /// the permission denial, and read errors.
+    #[tracing::instrument(skip_all, fields(operation = "experiment.run.files", %run_id))]
+    pub async fn files(
+        &self,
+        run_id: &RunId,
+        query: &RunFilesQuery,
+    ) -> Result<Page<RunFile>, WyrdError> {
+        let size = PageRequest {
+            cursor: None,
+            limit: query.limit,
+        }
+        .page_size()?;
+        let search = query.search.to_lowercase();
+        let identity = digest(&(run_id.as_str(), &search, &query.prefix))?;
+        let after = query
+            .cursor
+            .as_deref()
+            .map(position::<FilePosition>)
+            .transpose()?;
+        if after.as_ref().is_some_and(|after| after.query != identity) {
+            return Err(WyrdError::experiment_invalid_input(
+                "cursor",
+                "belongs to another file listing",
+            ));
+        }
+        let (reader, run) = self.read(run_id, "experiment.run.files").await?;
+        // Associations are in recording order, so the last one of a path is
+        // its current selection.
+        let mut current: BTreeMap<&str, &AssociationRow> = BTreeMap::new();
+        let associations = reader.associations(run.run_id).await?;
+        for association in &associations {
+            if let (CardRole::Output, Some(path)) = (association.row.role, &association.row.path) {
+                current.insert(path, &association.row);
+            }
+        }
+        current.retain(|_, row| row.card_kind == CardKind::Artifact.wire_name());
+        let bound: Vec<(&str, &str)> = current
+            .iter()
+            .map(|(path, row)| (row.associated_card_uid.as_str(), *path))
+            .collect();
+        let mut files = reader
+            .files(FilePage {
+                bound: &bound,
+                search: &search,
+                prefix: &query.prefix,
+                after: after
+                    .as_ref()
+                    .map(|after| (after.path.as_str(), after.output_path.as_str())),
+                limit: size + 1,
+            })
+            .await?;
+        let more = files.len() > size;
+        files.truncate(size);
+        let next_cursor = match files.last() {
+            Some(last) if more => Some(cursor(&FilePosition {
+                query: identity,
+                path: last.path.clone(),
+                output_path: last.output_path.clone(),
+            })?),
+            _ => None,
+        };
+        let mut items = Vec::with_capacity(files.len());
+        for file in files {
+            let artifact = current
+                .get(file.output_path.as_str())
+                .ok_or_else(|| WyrdError::internal("a listed file has no bound output"))?
+                .card()?;
+            items.push(RunFile {
+                path: file.path,
+                output_path: file.output_path,
+                artifact,
+                relative_path: file.relative_path,
+                size_bytes: file.size_bytes,
+                content_type: file.content_type,
+                sha256: file.sha256,
+                recorded_at: file.recorded_at,
             });
         }
         Ok(Page {

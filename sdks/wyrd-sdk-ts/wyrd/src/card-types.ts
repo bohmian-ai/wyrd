@@ -8254,6 +8254,74 @@ export interface RunCardAssociation {
 }
 
 /**
+ * One stored file of a Run's current Artifact outputs, as the completed
+ * object inventory records it.
+ *
+ * `path` is Run-relative: a single-file Artifact's file is its logical path,
+ * and a collection's file is the logical path, `/`, then the file's path
+ * inside the Artifact. `artifact` and `relative_path` name the exact stored
+ * file for preview and download.
+ */
+export interface RunFile {
+  /**
+   * Exact Artifact Card holding the file.
+   */
+  readonly artifact: CardRef;
+  /**
+   * Stored content type, when known.
+   */
+  readonly content_type?: string;
+  /**
+   * Logical output path the Artifact is bound at.
+   */
+  readonly output_path: string;
+  /**
+   * Run-relative file path, the listing's order.
+   */
+  readonly path: string;
+  /**
+   * When storage recorded the completed object.
+   */
+  readonly recorded_at: string;
+  /**
+   * The file's path inside the Artifact.
+   */
+  readonly relative_path: string;
+  /**
+   * Lowercase hex SHA-256 of the stored bytes.
+   */
+  readonly sha256: string;
+  /**
+   * Stored byte length.
+   */
+  readonly size_bytes: number;
+}
+
+/**
+ * Query of a Run's stored-file listing: the files of its current Artifact
+ * outputs, in path order.
+ */
+export interface RunFilesQuery {
+  /**
+   * Continuation a previous page of the same query returned.
+   */
+  readonly cursor?: string | null;
+  /**
+   * Page size, 50 by default and at most 200.
+   */
+  readonly limit?: number | null;
+  /**
+   * Run-relative path prefix; empty lists every file.
+   */
+  readonly prefix?: string;
+  /**
+   * Case-insensitive substring every listed Run-relative path contains;
+   * empty lists every file.
+   */
+  readonly search?: string;
+}
+
+/**
  * Run identifier carried by every observation from one agent invocation.
  *
  * UUIDv7 string at the wire boundary. Client-generated so retries converge on

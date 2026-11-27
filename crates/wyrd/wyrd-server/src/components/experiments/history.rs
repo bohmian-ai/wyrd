@@ -31,6 +31,7 @@ use vala_bifrost_redux::tables::experiments::{
     AssociationsTable, EXPERIMENT_CARD_UID, HardwareTable, MetricsTable, ParametersTable,
     RECORD_ORDINAL, RUN_SEQUENCE, RUN_STARTED_AT, RunsTable,
 };
+use vala_bifrost_redux::tables::storage::{ObjectOrigin, ObjectState, ObjectsTable};
 use wyrd_queue::variant::{EncodedVariant, VariantColumnBuilder, variant_cell_to_json};
 use wyrd_runtime::principal::PrincipalId;
 use wyrd_spec::DataTenantId;
@@ -637,6 +638,45 @@ pub(super) struct RunHistory {
     pub latest: Vec<RecordedMetric>,
 }
 
+/// One completed stored file of a Run's current Artifact output.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct StoredFile {
+    /// Run-relative path: the output path for a single-file Artifact whose
+    /// one file is the output path's last segment, else the output path,
+    /// `/`, then the file's path inside the Artifact.
+    pub path: String,
+    /// Logical output path the Artifact is bound at.
+    pub output_path: String,
+    /// The Artifact Card version holding the file.
+    pub card_uid: String,
+    /// The file's path inside the Artifact.
+    pub relative_path: String,
+    /// Stored byte length.
+    pub size_bytes: i64,
+    /// Stored content type, when known.
+    pub content_type: Option<String>,
+    /// Lowercase hex SHA-256 of the stored bytes.
+    pub sha256: String,
+    /// When storage recorded the completed object.
+    pub recorded_at: DateTime<Utc>,
+}
+
+/// One page of a Run's stored files: which Artifacts are bound where, the
+/// listing's filters, and where the previous page ended.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct FilePage<'a> {
+    /// `(card_uid, output_path)` of each current Artifact output.
+    pub bound: &'a [(&'a str, &'a str)],
+    /// Lowercase substring every listed path contains; empty for any.
+    pub search: &'a str,
+    /// Prefix every listed path starts with; empty for any.
+    pub prefix: &'a str,
+    /// `(path, output_path)` of the previous page's last file.
+    pub after: Option<(&'a str, &'a str)>,
+    /// Most files returned.
+    pub limit: usize,
+}
+
 /// The rows of the tracking tables one read is about.
 #[derive(Debug, Clone, Copy)]
 pub(super) enum Scope<'a> {
@@ -945,14 +985,17 @@ impl HistoryReader {
             .await
             .map_err(|error| unavailable(&error))?;
         conn.commit().await.map_err(|error| unavailable(&error))?;
-        let tables = [
+        let mut tables = [
             RunsTable::NAME,
             ParametersTable::NAME,
             MetricsTable::NAME,
             HardwareTable::NAME,
             AssociationsTable::NAME,
         ]
-        .map(|name| TableRef::new(BifrostNamespace::Experiments, name));
+        .map(|name| TableRef::new(BifrostNamespace::Experiments, name))
+        .to_vec();
+        // A Run's output files are the completed objects of its Artifacts.
+        tables.push(TableRef::new(BifrostNamespace::Storage, ObjectsTable::NAME));
         let system = system.map(PrincipalId::new);
         let read = SystemReadAuthority::resolve(state, tenant, system, &tables)
             .await
@@ -1257,6 +1300,107 @@ impl HistoryReader {
         }
         associations.sort_by_key(|association| (association.sequence, association.ordinal));
         Ok(associations)
+    }
+
+    /// One page of the completed files of the Artifacts `page` binds, in
+    /// `(path, output_path)` order.
+    ///
+    /// A Card with a deletion lists nothing, and a file recorded complete
+    /// more than once lists its latest record.
+    ///
+    /// # Errors
+    /// Returns the query error when the read fails and an internal error
+    /// when a row is malformed.
+    pub(super) async fn files(&self, page: FilePage<'_>) -> Result<Vec<StoredFile>, WyrdError> {
+        if page.bound.is_empty() {
+            return Ok(Vec::new());
+        }
+        let batches = self.rows(Self::files_sql(page)).await?;
+        let mut files = Vec::new();
+        for batch in &batches {
+            for row in 0..batch.num_rows() {
+                files.push(StoredFile {
+                    path: required(batch, "path", row)?,
+                    output_path: required(batch, "output_path", row)?,
+                    card_uid: required(batch, SUBJECT_CARD_UID, row)?,
+                    relative_path: required(batch, "relative_path", row)?,
+                    size_bytes: int(batch, "size_bytes", row)?,
+                    content_type: text(batch, "content_type", row)?,
+                    sha256: required(batch, "sha256", row)?,
+                    recorded_at: instant(batch, "recorded_at", row)?,
+                });
+            }
+        }
+        files.sort_by(|left, right| {
+            (&left.path, &left.output_path).cmp(&(&right.path, &right.output_path))
+        });
+        Ok(files)
+    }
+
+    /// The query for one [`FilePage`]: the bound Cards' object rows,
+    /// selected at the source by Card, folded to one latest completed row
+    /// per file of each undeleted Card, named by Run path, then filtered and
+    /// paged.
+    fn files_sql(page: FilePage<'_>) -> (String, Binds) {
+        let mut binds = Binds::default();
+        let mut cards = Vec::new();
+        let mut rows = Vec::new();
+        for (card, output) in page.bound {
+            let card = binds.text(card);
+            rows.push(format!("({card}, {})", binds.text(output)));
+            cards.push(card);
+        }
+        let mut conditions = vec!["true".to_owned()];
+        if !page.search.is_empty() {
+            conditions.push(format!(
+                "strpos(lower(path), {}) > 0",
+                binds.text(page.search)
+            ));
+        }
+        if !page.prefix.is_empty() {
+            conditions.push(format!("starts_with(path, {})", binds.text(page.prefix)));
+        }
+        if let Some((path, output)) = page.after {
+            let (path, output) = (binds.text(path), binds.text(output));
+            conditions.push(format!(
+                "(path > {path} OR (path = {path} AND output_path > {output}))"
+            ));
+        }
+        let sql = format!(
+            "WITH bound (card, output_path) AS (VALUES {rows}), \
+             objects AS (SELECT {SUBJECT_CARD_UID}, relative_path, sha256, size_bytes, \
+                                content_type, origin, state, recorded_at \
+                           FROM bifrost.storage.objects \
+                          WHERE {SUBJECT_CARD_UID} IN ({cards})), \
+             live AS (SELECT *, count(*) OVER (PARTITION BY {SUBJECT_CARD_UID}) AS files \
+                        FROM (SELECT objects.*, row_number() OVER (\
+                                     PARTITION BY {SUBJECT_CARD_UID}, relative_path \
+                                     ORDER BY recorded_at DESC) AS pick \
+                                FROM objects \
+                               WHERE origin = '{file}' AND state = '{completed}' \
+                                 AND {SUBJECT_CARD_UID} NOT IN (\
+                                     SELECT {SUBJECT_CARD_UID} FROM objects \
+                                      WHERE state = '{deleted}')) \
+                       WHERE pick = 1), \
+             named AS (SELECT CASE WHEN live.files = 1 AND live.relative_path = \
+                                        regexp_replace(bound.output_path, '^.*/', '') \
+                                   THEN bound.output_path \
+                                   ELSE concat(bound.output_path, '/', live.relative_path) \
+                              END AS path, \
+                              bound.output_path, live.{SUBJECT_CARD_UID}, live.relative_path, \
+                              live.sha256, live.size_bytes, live.content_type, live.recorded_at \
+                         FROM bound JOIN live ON live.{SUBJECT_CARD_UID} = bound.card) \
+             SELECT * FROM named WHERE {conditions} \
+             ORDER BY path, output_path LIMIT {limit}",
+            rows = rows.join(", "),
+            cards = cards.join(", "),
+            file = ObjectOrigin::CardFile.as_str(),
+            completed = ObjectState::Completed.as_str(),
+            deleted = ObjectState::Deleted.as_str(),
+            conditions = conditions.join(" AND "),
+            limit = page.limit,
+        );
+        (sql, binds)
     }
 
     /// The query for every parameter the Runs in `scope` fixed, with its

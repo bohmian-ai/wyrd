@@ -54,8 +54,8 @@ use wyrd_spec::card::verifier::{VerificationBinding, VerifierSpec};
 use wyrd_spec::envelope::{Card, CardKind};
 use wyrd_spec::error::WyrdError;
 use wyrd_spec::experiment::{
-    ExperimentSource, MetricHistoryQuery, MetricPoint, RunArtifact, RunArtifactsQuery, RunQuery,
-    RunRecord, RunSummary, RunTableOutput,
+    ExperimentSource, MetricHistoryQuery, MetricPoint, RunArtifact, RunArtifactsQuery, RunFile,
+    RunFilesQuery, RunQuery, RunRecord, RunSummary, RunTableOutput,
 };
 use wyrd_spec::gateway::{
     GatewayAccountingEntryV1, GatewayAttemptSpanFieldsV1, GatewayCallPayloadV1,
@@ -375,6 +375,8 @@ fn contracts() -> Value {
         RunQuery,
         MetricHistoryQuery,
         RunArtifactsQuery,
+        RunFile,
+        RunFilesQuery,
     )
     .into_iter()
     .collect();

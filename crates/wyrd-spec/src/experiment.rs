@@ -1037,6 +1037,36 @@ pub struct RunArtifact {
     pub current: bool,
 }
 
+/// One stored file of a Run's current Artifact outputs, as the completed
+/// object inventory records it.
+///
+/// `path` is Run-relative: a single-file Artifact's file is its logical path,
+/// and a collection's file is the logical path, `/`, then the file's path
+/// inside the Artifact. `artifact` and `relative_path` name the exact stored
+/// file for preview and download.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
+pub struct RunFile {
+    /// Run-relative file path, the listing's order.
+    pub path: String,
+    /// Logical output path the Artifact is bound at.
+    pub output_path: String,
+    /// Exact Artifact Card holding the file.
+    pub artifact: CardRef,
+    /// The file's path inside the Artifact.
+    pub relative_path: String,
+    /// Stored byte length.
+    pub size_bytes: i64,
+    /// Stored content type, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(schema_with = "crate::schema::skipped_option::<String>")]
+    pub content_type: Option<String>,
+    /// Lowercase hex SHA-256 of the stored bytes.
+    pub sha256: String,
+    /// When storage recorded the completed object.
+    pub recorded_at: DateTime<Utc>,
+}
+
 /// A Run with its current metadata, parameters, and latest metrics.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
@@ -1470,6 +1500,27 @@ pub struct RunArtifactsQuery {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub history: bool,
     /// Continuation a previous page returned.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cursor: Option<String>,
+    /// Page size, 50 by default and at most 200.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<u32>,
+}
+
+/// Query of a Run's stored-file listing: the files of its current Artifact
+/// outputs, in path order.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[cfg_attr(feature = "server", derive(utoipa::ToSchema, utoipa::IntoParams))]
+#[serde(deny_unknown_fields)]
+pub struct RunFilesQuery {
+    /// Case-insensitive substring every listed Run-relative path contains;
+    /// empty lists every file.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub search: String,
+    /// Run-relative path prefix; empty lists every file.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub prefix: String,
+    /// Continuation a previous page of the same query returned.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cursor: Option<String>,
     /// Page size, 50 by default and at most 200.

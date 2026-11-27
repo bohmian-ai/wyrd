@@ -4727,6 +4727,9 @@ impl ShardOwner {
     /// installed immutable before the incoming group can append to fresh state.
     /// Only an owner with no dispatched group calls this, so no group is
     /// writing to, or waiting to insert into, the generation it closes.
+    /// Each rotation counts once in `bifrost_scribe_rotation_total{trigger}`
+    /// under the first threshold it crossed, so operators can see which
+    /// limit sizes a shard's generations.
     ///
     /// # Errors
     ///
@@ -4739,6 +4742,8 @@ impl ShardOwner {
         let Some(rotation_trigger) = self.rotation_trigger(group, (0, 0))? else {
             return Ok(());
         };
+        metrics::counter!("bifrost_scribe_rotation_total", "trigger" => rotation_trigger)
+            .increment(1);
         let rotation_result = self.rotate_active_generation().await;
         if let Err(error) = &rotation_result {
             tracing::warn!(

@@ -283,6 +283,9 @@ pub(super) struct Retained {
     /// newest retained `status` event recorded; `None` while a queue row
     /// exists, for direct work, or when no terminal status is visible.
     pub(super) settled: Option<(VerificationExecutionStatus, Option<VerificationError>)>,
+    /// The trusted authorization parent the read was authorized against;
+    /// `None` for delivery's own unauthorized read.
+    pub(super) parent: Option<CardPermissionScope>,
 }
 
 impl Retained {
@@ -609,7 +612,7 @@ impl<'a> VerificationControl<'a> {
         audit::authorize(
             self.state,
             caller,
-            &Permission::executions_read(parent),
+            &Permission::executions_read(parent.clone()),
             operation,
             &resource,
         )
@@ -649,6 +652,7 @@ impl<'a> VerificationControl<'a> {
             direct,
             decisions,
             settled,
+            parent: Some(parent),
         })
     }
 
@@ -703,6 +707,7 @@ impl<'a> VerificationControl<'a> {
             direct: None,
             decisions,
             settled: None,
+            parent: None,
         };
         let status = retained.status();
         let waiting = retained

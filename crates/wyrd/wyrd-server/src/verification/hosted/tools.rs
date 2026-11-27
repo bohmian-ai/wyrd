@@ -30,7 +30,8 @@ use skald_tool::{AgentTool, ToolError, ToolRegistry};
 use tokio::sync::OwnedMutexGuard;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
-use tokio_util::task::TaskTracker;
+use tokio_util::task::{AbortOnDropHandle, TaskTracker};
+use tracing::Instrument as _;
 use vala_verify::blocks::{
     AgentToolset, BlockError, CallInput, CodeTool, ToolBridge, ToolLimits, ToolSession,
     hold_permit, tool_error,
@@ -274,6 +275,37 @@ impl Invocation {
         self.envelopes
             .time(Envelope::Tool, self.dispatch(tool, call_id, args, bridge))
             .await
+    }
+
+    /// Run built-in `tool` through [`Self::call`] on its own tracked task.
+    ///
+    /// A call from `code.run` arrives while the sandbox, the Agent loop, and
+    /// the request that started the execution are still being polled on the
+    /// same worker stack; awaiting the tool inline there stacks its work,
+    /// such as query planning, on top of all of them. Its own task starts
+    /// each tool on a fresh stack however deep its caller is. The task is
+    /// tracked, so the session waits for it before releasing the workspace,
+    /// and aborted when the call is dropped, so a deadline, cancellation, or
+    /// stopped session still cancels the work as an inline call would.
+    ///
+    /// # Errors
+    /// Returns [`Self::call`] failures, and [`ToolError::Invocation`] when
+    /// the task panicked.
+    async fn spawn(
+        self: &Arc<Self>,
+        tool: BuiltinTool,
+        call_id: Option<&str>,
+        args: Value,
+    ) -> Result<Value, ToolError> {
+        let call_id = call_id.map(str::to_owned);
+        let running = Arc::clone(self);
+        let task = self.work.spawn(
+            async move { running.call(tool, call_id.as_deref(), args, None).await }
+                .in_current_span(),
+        );
+        AbortOnDropHandle::new(task)
+            .await
+            .map_err(|error| invocation(error.to_string()))?
     }
 
     /// Authorize `tool` for the accepted caller, then run it with `args`.
@@ -649,7 +681,7 @@ impl AgentTool for Builtin {
     /// # Errors
     /// Returns [`Invocation::call`] failures.
     async fn invoke(&self, args: Value) -> Result<Value, ToolError> {
-        self.invocation.call(self.tool, None, args, None).await
+        self.invocation.spawn(self.tool, None, args).await
     }
 
     /// Authorize, then run the tool for provider tool call `call_id`.
@@ -657,9 +689,7 @@ impl AgentTool for Builtin {
     /// # Errors
     /// Returns [`Invocation::call`] failures.
     async fn invoke_call(&self, call_id: &str, args: Value) -> Result<Value, ToolError> {
-        self.invocation
-            .call(self.tool, Some(call_id), args, None)
-            .await
+        self.invocation.spawn(self.tool, Some(call_id), args).await
     }
 }
 

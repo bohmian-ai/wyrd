@@ -169,14 +169,16 @@ export const ProducerSchema = z
 
 /** What an execution view shows beyond the execution itself; every field is shareable selection state. */
 const executionSelection = {
-  /** The selected graph node: `input:`, `step:` or `req:` plus its id, or `task:` plus the id of a reported waiting task whose kind is unknown without the definition; `outputs` for every retained output; `none` for no selection. Absent, a judged execution selects its first failed requirement. */
+  /** The selected graph node: `input:`, `step:` or `req:` plus its id, or `task:` plus the id of a reported waiting task whose kind is unknown without the definition; `outputs` for every retained output; `report` for the code review report the server selects; `none` for no selection. Absent, a judged execution selects its first failed requirement. */
   node: z.string().min(1).max(300).optional(),
   /** The selected invocation attempt of the selected step. */
   producer: ProducerSchema.optional(),
   /** The publication of that attempt to read, by its name. */
   output: z.string().min(1).max(300).optional(),
   /** Read the completed records (steps, checks, provenance) as well. */
-  details: z.boolean().optional()
+  details: z.boolean().optional(),
+  /** The report finding open in the report, or the one a step value opened from it returns to. */
+  finding: z.string().min(1).max(512).optional()
 };
 
 /** The input of `VerificationExecution`: one exact execution, its selection, and the page cursors to continue from. */
@@ -185,7 +187,9 @@ export const ExecutionInputSchema = z
     executionId: z.string().min(1).max(200),
     ...executionSelection,
     invocations: z.string().min(1).max(4096).optional(),
-    publications: z.string().min(1).max(4096).optional()
+    publications: z.string().min(1).max(4096).optional(),
+    /** Continue the open finding's other reviewers from this cursor. */
+    feedback: z.string().min(1).max(2048).optional()
   })
   .strict();
 
@@ -684,6 +688,7 @@ export const components = {
         completion: 'host-navigation'
       },
       'record.open': { description: 'Open one exact member execution.', input: z.object({ execution_id: z.string().min(1).max(200) }).strict(), completion: 'host-navigation' },
+      'report.open': { description: "Open one settled member execution with its code review report selected; the report is read there, not here.", input: z.object({ execution_id: z.string().min(1).max(200) }).strict(), completion: 'host-navigation' },
       'card.open': openCard
     }
   },
@@ -719,7 +724,7 @@ export const components = {
       },
       'execution.page': {
         description: "Read the page after the one shown, following the server's opaque cursor.",
-        input: z.union([z.object({ invocations: z.string().min(1) }).strict(), z.object({ publications: z.string().min(1) }).strict()]),
+        input: z.union([z.object({ invocations: z.string().min(1) }).strict(), z.object({ publications: z.string().min(1) }).strict(), z.object({ feedback: z.string().min(1) }).strict()]),
         completion: 'host-navigation'
       },
       'execution.open': {
@@ -736,6 +741,20 @@ export const components = {
         description:
           'Approve or reject one exact pending approval occurrence of this execution through the existing decision operation; the host reports the receipt or refusal and reads the status again.',
         input: z.object({ execution_id: z.string().min(1), approval_id: z.string().min(1), decision: z.enum(['approved', 'rejected']), reason: z.string().min(1).max(4096).optional() }).strict(),
+        completion: 'host-action'
+      },
+      'finding.feedback': {
+        description:
+          "Save the reader's own assessment of one finding of the selected report through the existing feedback operation; the host reports the saved revision or refusal and reads the feedback again. It never changes the report, verdict or GitHub delivery.",
+        input: z
+          .object({
+            execution_id: z.string().min(1),
+            target: z.object({ step: z.string().min(1), item: z.number().int().nonnegative().optional(), finding: z.string().min(1).max(512) }).strict(),
+            assessment: z.enum(['correct', 'incorrect', 'not_actionable']),
+            note: z.string().max(2000).optional(),
+            expected_revision: z.number().int().positive().optional()
+          })
+          .strict(),
         completion: 'host-action'
       },
       'publication.download': {

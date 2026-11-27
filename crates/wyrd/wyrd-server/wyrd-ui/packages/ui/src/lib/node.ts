@@ -102,6 +102,13 @@ export function nodeExecutor(client: WyrdClient, get: (path: string) => Promise<
         return (await cards()).inventory();
       case 'verification.get_execution_details':
         return (await execution(request.execution_id)).details();
+      case 'verification.get_finding_feedback': {
+        const { op: _, execution_id, ...query } = request;
+        const search = new URLSearchParams(Object.entries(query).flatMap(([key, value]) => (value == null ? [] : [[key, String(value)]])));
+        const response = await get(`/verification/executions/${encodeURIComponent(execution_id)}/feedback?${search}`);
+        if (!response.ok) throw new Refused(await refusal(response));
+        return response.json();
+      }
       case 'verification.list_invocations':
         return (await execution(request.execution_id)).invocations({ cursor: request.cursor, limit: request.limit });
       case 'verification.list_publications':

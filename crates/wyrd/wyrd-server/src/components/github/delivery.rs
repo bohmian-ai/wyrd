@@ -37,7 +37,6 @@ use std::time::{Duration, Instant};
 use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use chrono::Utc;
 use secrecy::SecretString;
-use serde::Deserialize as _;
 use sha2::{Digest as _, Sha256};
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
@@ -61,7 +60,7 @@ use wyrd_sql::queries::cards::get_card_by_uid;
 use wyrd_sql::queries::verifier_executions::{PullRequestKey, VerifierExecutionQueue};
 
 use super::app::{DeliveryFailure, GithubApp};
-use super::extraction::output::PullRequestExtraction;
+use super::presentation::retained_extraction;
 use super::presentation::{CheckRun, Completed, Presentation, Review, Settled, review_marker};
 use super::service::GithubConnections;
 use crate::components::verification::service::{Presented, VerificationControl};
@@ -388,10 +387,7 @@ impl<'a> GithubDeliveries<'a> {
             Spec::Verifier(spec) => select_report(spec, steps),
             _ => ReportSelection::None,
         };
-        let extraction = steps
-            .iter()
-            .filter_map(|step| step.output.as_ref())
-            .find_map(|output| PullRequestExtraction::deserialize(output).ok());
+        let extraction = retained_extraction(steps).map(|(_, extraction)| extraction);
         Ok(Presentation::render(
             &name,
             execution_id,

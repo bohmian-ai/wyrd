@@ -522,8 +522,8 @@ svg {
   border-color: var(--code-muted);
 }
 .code .copy[data-state='Copied'] {
-  border-color: var(--evidence);
-  color: var(--evidence);
+  border-color: var(--code-string);
+  color: var(--code-string);
 }
 .code .copy svg {
   width: 13px;

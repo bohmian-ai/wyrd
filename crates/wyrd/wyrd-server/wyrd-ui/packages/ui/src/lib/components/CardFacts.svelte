@@ -46,7 +46,7 @@
 
 {#if card && input.yaml}
   <Panel title="YAML" note="the Card as the server returned it">
-    <Code text={fmtYaml(card)} />
+    <Code text={fmtYaml(card)} language="yaml" />
   </Panel>
 {:else if card}
   <Panel title="Metadata" note="server-managed">

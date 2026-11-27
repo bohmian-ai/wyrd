@@ -1,5 +1,6 @@
 <script>
   import Graph from './Graph.svelte';
+  import Code from './Code.svelte';
   import Inspector from './Inspector.svelte';
   import { DEFS, versionsOf, toYaml } from './catalog.js';
   import { NOW } from './data.js';
@@ -48,7 +49,7 @@
         <Inspector />
       {:else}
         <section class="panel">
-          <pre class="code yaml" data-testid="yaml">{toYaml(def)}</pre>
+          <Code code={toYaml(def)} lang="yaml" class="yaml" data-testid="yaml" />
           <p class="note small" style="padding: 0 14px 12px">Read-only projection. Field spellings are illustrative, not final.</p>
         </section>
       {/if}

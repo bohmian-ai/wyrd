@@ -106,6 +106,218 @@
     }
   },
   {
+    "id": "code-review-sweep-failure",
+    "priority": 80,
+    "httpRequest": {
+      "method": "POST",
+      "path": "/v1/chat/completions",
+      "body": {
+        "type": "JSON",
+        "json": {
+          "model": "gpt-4o",
+          "messages": [
+            {
+              "role": "user",
+              "content": "${json-unit.regex}(?s)REVIEW-SWEEP.*Pull request:\\n[^\\n]*\"title\":\"\\[wyrd-demo-fail\\].*"
+            }
+          ]
+        },
+        "matchType": "ONLY_MATCHING_FIELDS"
+      }
+    },
+    "httpResponse": {
+      "statusCode": 200,
+      "headers": {
+        "content-type": [
+          "application/json"
+        ]
+      },
+      "body": {
+        "type": "JSON",
+        "json": {
+          "id": "chatcmpl-mockserver",
+          "object": "chat.completion",
+          "created": 1,
+          "model": "gpt-4o",
+          "choices": [
+            {
+              "index": 0,
+              "finish_reason": "stop",
+              "message": {
+                "role": "assistant",
+                "content": "{\"summary\": \"Scripted development review from MockServer: the [wyrd-demo-fail] title requested one high-severity finding. No model read this change.\", \"coverage\": {\"complete\": true, \"limitations\": []}, \"findings\": [{\"id\": \"scripted-high-finding\", \"severity\": \"high\", \"confidence\": \"high\", \"title\": \"Scripted high-severity finding (development data)\", \"explanation\": \"MockServer returns this finding for every pull request whose title starts with [wyrd-demo-fail], so the review fails. It describes no real problem in the change.\", \"locations\": [], \"evidence\": [], \"remediation\": null}]}"
+              }
+            }
+          ],
+          "usage": {
+            "prompt_tokens": 5,
+            "completion_tokens": 3,
+            "total_tokens": 8
+          }
+        }
+      }
+    }
+  },
+  {
+    "id": "code-review-sweep-pass",
+    "priority": 70,
+    "httpRequest": {
+      "method": "POST",
+      "path": "/v1/chat/completions",
+      "body": {
+        "type": "JSON",
+        "json": {
+          "model": "gpt-4o",
+          "messages": [
+            {
+              "role": "user",
+              "content": "${json-unit.regex}(?s)REVIEW-SWEEP.*Pull request:.*"
+            }
+          ]
+        },
+        "matchType": "ONLY_MATCHING_FIELDS"
+      }
+    },
+    "httpResponse": {
+      "statusCode": 200,
+      "headers": {
+        "content-type": [
+          "application/json"
+        ]
+      },
+      "body": {
+        "type": "JSON",
+        "json": {
+          "id": "chatcmpl-mockserver",
+          "object": "chat.completion",
+          "created": 1,
+          "model": "gpt-4o",
+          "choices": [
+            {
+              "index": 0,
+              "finish_reason": "stop",
+              "message": {
+                "role": "assistant",
+                "content": "{\"summary\": \"Scripted development review from MockServer: no findings. No model read this change.\", \"coverage\": {\"complete\": true, \"limitations\": []}, \"findings\": []}"
+              }
+            }
+          ],
+          "usage": {
+            "prompt_tokens": 5,
+            "completion_tokens": 3,
+            "total_tokens": 8
+          }
+        }
+      }
+    }
+  },
+  {
+    "id": "code-review-critic-failure",
+    "priority": 80,
+    "httpRequest": {
+      "method": "POST",
+      "path": "/v1/chat/completions",
+      "body": {
+        "type": "JSON",
+        "json": {
+          "model": "gpt-4o",
+          "messages": [
+            {
+              "role": "user",
+              "content": "${json-unit.regex}(?s)REVIEW-CRITIC.*Pull request:\\n[^\\n]*\"title\":\"\\[wyrd-demo-fail\\].*"
+            }
+          ]
+        },
+        "matchType": "ONLY_MATCHING_FIELDS"
+      }
+    },
+    "httpResponse": {
+      "statusCode": 200,
+      "headers": {
+        "content-type": [
+          "application/json"
+        ]
+      },
+      "body": {
+        "type": "JSON",
+        "json": {
+          "id": "chatcmpl-mockserver",
+          "object": "chat.completion",
+          "created": 1,
+          "model": "gpt-4o",
+          "choices": [
+            {
+              "index": 0,
+              "finish_reason": "stop",
+              "message": {
+                "role": "assistant",
+                "content": "{\"summary\": \"Scripted development review from MockServer: the [wyrd-demo-fail] title requested one high-severity finding. No model read this change.\", \"coverage\": {\"complete\": true, \"limitations\": []}, \"groups\": [{\"primary\": {\"sweep\": 0, \"index\": 0}, \"support\": [{\"sweep\": 0, \"index\": 0}, {\"sweep\": 1, \"index\": 0}, {\"sweep\": 2, \"index\": 0}, {\"sweep\": 3, \"index\": 0}, {\"sweep\": 4, \"index\": 0}, {\"sweep\": 5, \"index\": 0}, {\"sweep\": 6, \"index\": 0}, {\"sweep\": 7, \"index\": 0}], \"accepted\": true, \"reason\": \"Scripted critic acceptance for development; no model validated this candidate.\"}]}"
+              }
+            }
+          ],
+          "usage": {
+            "prompt_tokens": 5,
+            "completion_tokens": 3,
+            "total_tokens": 8
+          }
+        }
+      }
+    }
+  },
+  {
+    "id": "code-review-critic-pass",
+    "priority": 70,
+    "httpRequest": {
+      "method": "POST",
+      "path": "/v1/chat/completions",
+      "body": {
+        "type": "JSON",
+        "json": {
+          "model": "gpt-4o",
+          "messages": [
+            {
+              "role": "user",
+              "content": "${json-unit.regex}(?s)REVIEW-CRITIC.*Pull request:.*"
+            }
+          ]
+        },
+        "matchType": "ONLY_MATCHING_FIELDS"
+      }
+    },
+    "httpResponse": {
+      "statusCode": 200,
+      "headers": {
+        "content-type": [
+          "application/json"
+        ]
+      },
+      "body": {
+        "type": "JSON",
+        "json": {
+          "id": "chatcmpl-mockserver",
+          "object": "chat.completion",
+          "created": 1,
+          "model": "gpt-4o",
+          "choices": [
+            {
+              "index": 0,
+              "finish_reason": "stop",
+              "message": {
+                "role": "assistant",
+                "content": "{\"summary\": \"Scripted development review from MockServer: no findings. No model read this change.\", \"coverage\": {\"complete\": true, \"limitations\": []}, \"groups\": []}"
+              }
+            }
+          ],
+          "usage": {
+            "prompt_tokens": 5,
+            "completion_tokens": 3,
+            "total_tokens": 8
+          }
+        }
+      }
+    }
+  },
+  {
     "id": "policy-judge",
     "priority": 30,
     "httpRequest": {

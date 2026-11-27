@@ -1,0 +1,35 @@
+# Each code step captures one ordinary value: zero, false, null, a mixed
+# list, and one doubled value per listed item.
+apiVersion: wyrd/v1
+kind: Verifier
+metadata:
+  name: captures-values
+  version: 1.0.0
+spec:
+  description: Every captured value is retained as the step's output.
+  inputs:
+    items: {type: json}
+  steps:
+    - id: zero
+      action: {kind: code, entrypoint: zero, source: {inline: "def zero():\n    return 0\n"}}
+    - id: off
+      action: {kind: code, entrypoint: off, source: {inline: "def off():\n    return False\n"}}
+    - id: none
+      action: {kind: code, entrypoint: none, source: {inline: "def none():\n    return None\n"}}
+    - id: listed
+      action:
+        kind: code
+        entrypoint: listed
+        inputs: {items: inputs.items}
+        source: {inline: "def listed(items):\n    return [len(items), 'two', None]\n"}
+    - id: doubled
+      foreach: {items: inputs.items, max_items: 4}
+      action:
+        kind: code
+        entrypoint: doubled
+        inputs: {item: item}
+        source: {inline: "def doubled(item):\n    return item * 2\n"}
+  requirements:
+    - id: counted
+      statement: The list step counted every item
+      check: {kind: assert, path: "steps.listed.output[0]", operator: equals, expected: 2}

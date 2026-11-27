@@ -669,8 +669,9 @@ pub struct RegisterTableResponse {
 ///
 /// # Errors
 ///
-/// Returns the deserializer's error when the value is `null` or is not a `T`.
-fn present<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+/// Returns the deserializer's error when the value is not a `T`; `null` is
+/// refused unless `T` itself accepts it, as [`serde_json::Value`] does.
+pub(crate) fn present<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
 where
     D: serde::Deserializer<'de>,
     T: Deserialize<'de>,

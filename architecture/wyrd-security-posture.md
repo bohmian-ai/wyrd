@@ -1046,6 +1046,20 @@ Verifier read or GitHub configuration is unnecessary. Opening another Card's
 definition checks that Card independently. Starting work, authoring policy and
 approval require their distinct operations; approval also requires parent read.
 
+Finding-feedback reads follow the same `executions:read` trusted-parent and
+sensitive-content boundary. A write additionally requires `executions:write`
+on that parent, including the retained Repository for PR work; it never requires
+read of the referenced Verifier definition or GitHub configuration. Only the
+subject principal can create or revise its assessment, including for admin
+callers; callers cannot nominate another author. Preserve actor/delegation and
+User/Service kind attribution through normal authorization and nonblocking audit.
+Apply forced tenant RLS to `wyrd.verification_finding_feedback` and visibility
+before feedback lists, counts or pagination. Feedback survives queue cleanup and
+author deactivation without granting orphan records independent read authority.
+Matching authorized saves are no-ops; stale value-changing saves refuse before
+mutation. Report availability/identity validation and author checks still apply
+to retries. No new UI role, implicit grant or authorization preflight is added.
+
 Point reads, downloads, lists, search, counts and pagination apply visibility
 before returning or aggregating results. Unknown/inaccessible exact objects are
 indistinguishable. Unprovable parents remain hidden even from admins. Public SQL

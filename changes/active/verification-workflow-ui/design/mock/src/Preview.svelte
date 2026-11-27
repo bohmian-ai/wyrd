@@ -1,6 +1,8 @@
 <script>
   import { micromark } from 'micromark';
   import { bytes, sizeOf } from './data.js';
+  import Code from './Code.svelte';
+  import { LANG_NAME, langOfPath, highlightFences } from './highlight.js';
 
   let { out, producer, live } = $props();
   // Source shows the exact stored text, escaped; Readable renders it safely.
@@ -8,16 +10,15 @@
   const raw = $derived(typeof out.content === 'string' ? out.content : JSON.stringify(out.content, null, 2));
   const renders = $derived(out.kind === 'directory' || out.name.endsWith('.md'));
 
-  const esc = (s) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
-  // Escapes first, then colours tokens; content can never become markup.
-  const json = (v) => esc(JSON.stringify(v, null, 2)).replace(/("(?:\\.|[^"\\])*")(\s*:)?|\b(true|false|null)\b|(-?\d+(?:\.\d+)?)/g,
-    (m, str, colon, kw, num) => str ? (colon ? `<span class="k">${str}</span>${colon}` : `<span class="s">${str}</span>`) : kw ? `<span class="n">${kw}</span>` : `<span class="n">${num}</span>`);
+  // JSON and directory manifests are JSON values; a file's language comes from its name only, so an unknown name stays plain text.
+  const lang = $derived(out.kind === 'file' ? langOfPath(out.name) : 'json');
 </script>
 
 <div class="preview" data-testid="preview">
   <div class="preview-head">
     <span class="mono">{out.name}{out.kind === 'directory' ? '/' : ''}</span>
     <span class="tag">{out.kind}</span>
+    {#if source || !renders}<span class="tag" data-lang-label>{LANG_NAME[lang]}</span>{/if}
     <span class="small muted mono">{bytes(sizeOf(out))}</span>
     <span class="small muted mono">from {producer}</span>
     {#if renders}
@@ -32,9 +33,9 @@
   {/if}
   <div class="preview-body">
     {#if source && renders}
-      <pre class="code" data-testid="source-text">{raw}</pre>
+      <Code code={raw} {lang} data-testid="source-text" />
     {:else if out.kind === 'json'}
-      <pre class="code">{@html json(out.content)}</pre>
+      <Code code={raw} lang="json" />
     {:else if out.kind === 'directory'}
       <div class="outs-wrap">
         <table class="outs manifest">
@@ -48,9 +49,9 @@
       </div>
     {:else if out.name.endsWith('.md')}
       <!-- micromark escapes raw HTML unless allowDangerousHtml is set; it is not. -->
-      <div class="md">{@html micromark(out.content)}</div>
+      {#key out.content}<div class="md" {@attach highlightFences}>{@html micromark(out.content)}</div>{/key}
     {:else}
-      <pre class="code">{out.content}</pre>
+      <Code code={out.content} {lang} />
     {/if}
   </div>
 </div>

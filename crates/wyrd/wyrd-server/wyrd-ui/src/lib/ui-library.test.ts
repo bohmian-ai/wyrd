@@ -76,7 +76,6 @@ import {
   VerifierGraph,
   VerificationExecution,
   fmtYaml,
-  codeTokens,
   diffLines,
   Chart,
   Drawer,
@@ -173,6 +172,9 @@ import {
   driftReport,
   executionDetails,
   executionStatus,
+  findingFeedback,
+  reviewReport,
+  reviewedDetails,
   EXECUTIONS,
   invocations,
   facet,
@@ -207,6 +209,8 @@ import {
   verifiers
 } from '$lib/ui-fixtures';
 import { reactive } from '$lib/ui-fixtures.svelte';
+import { languageOf, languageOfPath, tokenize, type Language } from '../../packages/ui/src/lib/highlight';
+import Code from '../../packages/ui/src/lib/components/Code.svelte';
 
 /** An executor answering each read with `answer` and recording every request and signal. */
 function recording(answer: (request: WireRequest) => WireResult | Promise<WireResult>) {
@@ -2353,7 +2357,7 @@ test('exact card detail preserves relationships files and action outcomes', asyn
   expect(shown.container).toHaveTextContent('team=support');
   const yaml = render(CardFacts, { ...facts, input: { cardRef: PROMPT, yaml: true } });
   expect(yaml.container.querySelector('pre')?.textContent).toBe(fmtYaml(prompts['1.1.0']));
-  expect(yaml.container.querySelector('pre [data-token="key"]')).toHaveTextContent('apiVersion');
+  expect(yaml.container.querySelector('pre[data-language="yaml"] [data-role="keyword"]')).toHaveTextContent('apiVersion');
   expect(fmtYaml({ apiVersion: 'wyrd/v1', spec: { system: 'a\nb', count: 1, empty: [], tags: ['x', 'true'] } })).toBe(
     ['apiVersion: wyrd/v1', 'spec:', '  system: |-', '    a', '    b', '  count: 1', '  empty: []', '  tags:', '    - x', '    - "true"'].join('\n')
   );
@@ -3055,11 +3059,11 @@ test('execution states mark the declared graph with recorded progress', () => {
     'req:policy-followed': { value: 'not judged', dim: false },
     'req:has-answer': { value: 'not judged', dim: false }
   });
-  // Settled: the compact result judges requirements; a step that never ran says so, and a started step is not running.
+  // Settled: the compact result judges requirements; a step with no recorded invocation says so, since a direct run records none, and a started step is not running.
   const settled = executionStates(graph, executionStatus.exec_settled, [invocation('read-photo', { state: 'action', status: 'skipped' }), invocation('classify', { state: 'started' })]);
   expect(settled).toMatchObject({
     'step:read-photo': { value: 'skipped' },
-    'step:score': { value: 'not run', dim: true },
+    'step:score': { value: 'not recorded', dim: true },
     'step:classify': { value: 'not finished', dim: true },
     'req:classified': { value: 'passed' },
     'req:policy-followed': { value: 'failed' }
@@ -3076,6 +3080,292 @@ test('execution states mark the declared graph with recorded progress', () => {
   ]);
   expect(fanned['step:score']).toEqual({ value: 'failed', word: '2 of 4 failed', dim: false });
   expect(fanned['step:classify']).toEqual({ value: 'succeeded', dim: true });
+});
+
+test('a code review report reads as findings with retained excerpts and GitHub placement, its severity apart from the verdict', async () => {
+  // Setup: `exec_reviewed` failed; its `review` step delivered a two-finding report the server selected, one finding placed inline with a suggestion and one refused as out of range.
+  const onaction = vi.fn();
+  const reads = fixtureRecording();
+  const view = render(VerificationExecution, { ...(await loadExecution({ executionId: EXECUTIONS.reviewed, node: 'report' }, { executor: reads.executor })), onaction });
+  // The report opens on demand with completed details; no feedback is read until a finding is open.
+  expect(ops(reads.calls)).toContain('verification.get_execution_details');
+  expect(ops(reads.calls)).not.toContain('verification.get_finding_feedback');
+
+  const report = within(view.container).getByRole('region', { name: 'Code review report' });
+  expect(report).toHaveTextContent(reviewReport.summary);
+  expect([...report.querySelectorAll('[data-count]')].map((each) => [each.getAttribute('data-count'), each.querySelector('b')?.textContent])).toEqual([
+    ['critical', '0'],
+    ['high', '1'],
+    ['medium', '0'],
+    ['low', '1']
+  ]);
+  expect(report.querySelector('[data-coverage]')).toHaveAttribute('data-coverage', 'incomplete');
+  expect(report).toHaveTextContent('tests/ was not read');
+  expect(report).toHaveTextContent('steps.review.output · code_review v1');
+  // Severity is a finding's; the verdict stays the authored requirement's.
+  expect(view.container.querySelector('[data-verdict]')).toHaveAttribute('data-verdict', 'failed');
+
+  // A location excerpt is cut from the retained source the server placed it in: its line, two either side, the anchored line marked.
+  const found = report.querySelector('[data-finding="refund-window"]') as HTMLDetailsElement;
+  const location = found.querySelector('[data-anchor="location:src/refund.py:3"]') as HTMLElement;
+  expect([...location.querySelectorAll('.ln')].map((line) => [line.querySelector('.no')?.textContent, line.getAttribute('data-mark')])).toEqual([
+    ['1', null],
+    ['2', null],
+    ['3', 'hit'],
+    ['4', null],
+    ['5', null]
+  ]);
+  expect(location).toHaveTextContent('window = 31');
+  expect(location).toHaveTextContent('steps.read.output/files/src~1refund.py');
+  expect(location.querySelector('[data-language-label]')).toHaveTextContent('Python');
+  // The server says whether each anchor is on a changed line or context outside the change.
+  expect(location.querySelector('[data-anchor-placement]')).toHaveTextContent('changed line');
+  expect(found.querySelector('[data-anchor^="evidence:"] [data-anchor-placement]')).toHaveTextContent('context');
+  expect(location.querySelector('pre')).toHaveAttribute('data-language', 'python');
+  // The unapplied suggestion shows the current lines beside the replacement, and never claims it was applied.
+  const suggestion = found.querySelector('[data-suggestion]') as HTMLElement;
+  expect(suggestion).toHaveTextContent('Unapplied suggestion replaces src/refund.py:3');
+  expect(within(suggestion).getByLabelText('Current lines')).toHaveTextContent('window = 31');
+  expect(within(suggestion).getByLabelText('Suggested replacement')).toHaveTextContent('window = 30');
+  expect(found.querySelector('[data-on-github]')).toHaveAttribute('data-on-github', 'inline');
+  expect(found.querySelector('[data-on-github]')).toHaveTextContent('with the suggested replacement as a GitHub suggestion');
+
+  // A refused anchor keeps the server's reason and is never moved to another line.
+  const refused = report.querySelector('[data-finding="docstring"]') as HTMLElement;
+  expect(refused.querySelector('[data-no-excerpt]')).toHaveTextContent('anchor_out_of_range');
+  expect(refused.querySelector('.ln')).toBeNull();
+  expect(refused.querySelector('[data-on-github]')).toHaveAttribute('data-on-github', 'refused');
+
+  // Opening a finding puts it in the link; the producer step opens with the finding to return to.
+  found.open = true;
+  await fireEvent(found, new Event('toggle'));
+  expect(onaction).toHaveBeenLastCalledWith({ name: 'execution.select', input: { node: 'report', finding: 'refund-window' } });
+  await view.rerender({ ...(await loadExecution({ executionId: EXECUTIONS.reviewed, node: 'report', finding: 'refund-window' }, { executor: fixtureExecutor })), onaction });
+  await fireEvent.click(within(view.container).getByRole('button', { name: 'Producer step · review' }));
+  expect(onaction).toHaveBeenLastCalledWith({ name: 'execution.select', input: { node: 'step:review', finding: 'refund-window' } });
+  await view.rerender({ ...(await loadExecution({ executionId: EXECUTIONS.reviewed, node: 'step:review', finding: 'refund-window' }, { executor: fixtureExecutor })), onaction });
+  await fireEvent.click(within(view.container).getByRole('button', { name: 'Back to finding refund-window' }));
+  expect(onaction).toHaveBeenLastCalledWith({ name: 'execution.select', input: { node: 'report', finding: 'refund-window' } });
+});
+
+test('an unknown finding in the link opens nothing in its place and reads no feedback', async () => {
+  const reads = fixtureRecording();
+  const view = render(VerificationExecution, { ...(await loadExecution({ executionId: EXECUTIONS.reviewed, node: 'report', finding: 'no-such-finding' }, { executor: reads.executor })) });
+  expect(ops(reads.calls)).not.toContain('verification.get_finding_feedback');
+  expect(view.container.querySelector('[data-finding-missing]')).toHaveTextContent('Finding no-such-finding is not in this report. No other finding was opened in its place.');
+  expect([...view.container.querySelectorAll('details[data-finding]')].filter((each) => (each as HTMLDetailsElement).open)).toHaveLength(0);
+});
+
+test('an open finding reads its feedback as soon as its report details arrive, not after unrelated reads', async () => {
+  // Setup: every read after the status waits until the test answers it, so which reads have started is observable.
+  const held: { op: string; answer: () => void }[] = [];
+  let holding = true;
+  const reads = recording(async (request) => {
+    if (holding && request.op !== 'verification.get_execution') await new Promise<void>((answer) => held.push({ op: request.op, answer }));
+    return (await fixtureExecutor.run([request]))[0];
+  });
+  const input = { executionId: EXECUTIONS.reviewed, node: 'report', finding: 'refund-window' } as const;
+  const loading = loadExecution(input, { executor: reads.executor });
+  const waiting = (op: string) => held.find((read) => read.op === op);
+  await vi.waitFor(() => expect(waiting('verification.get_execution_details') && waiting('cards.get_by_ref')).toBeTruthy());
+
+  // Only the details are answered; the Verifier definition stays unanswered.
+  waiting('verification.get_execution_details')?.answer();
+  await vi.waitFor(() => expect(ops(reads.calls)).toContain('verification.get_finding_feedback'));
+  expect(ops(reads.calls)).not.toContain('verification.list_invocations');
+
+  holding = false;
+  for (const read of held) read.answer();
+  const loaded = await loading;
+  expect(loaded.result).toMatchObject({ state: 'populated', data: { feedback: { state: 'populated' } } });
+  // The same reads as an unheld load: one feedback read of the exact finding, nothing added.
+  const unheld = fixtureRecording();
+  await loadExecution(input, { executor: unheld.executor });
+  expect(ops(reads.calls).toSorted()).toEqual(ops(unheld.calls).toSorted());
+  expect(reads.calls.map((call) => call.request).filter((request) => request.op === 'verification.get_finding_feedback')).toEqual([
+    { op: 'verification.get_finding_feedback', execution_id: 'exec_reviewed', step: 'review', finding: 'refund-window' }
+  ]);
+});
+
+test('each review inspection state the server returns reads as itself, never as a report', async () => {
+  const states: [CardTypes.ReviewInspection | null, string][] = [
+    [null, 'none'],
+    [{ state: 'no_retained_envelope' }, 'no_retained_envelope'],
+    [{ state: 'invalid', source: { step: 'review', item: null }, reason: 'version_unsupported', message: 'version 2 is not supported.' }, 'invalid'],
+    [{ state: 'ambiguous', candidates: 2, sources: [{ step: 'review', item: 0 }, { step: 'review', item: 1 }] }, 'ambiguous'],
+    [{ state: 'unavailable', reason: 'definition_unavailable' }, 'unavailable'],
+    [{ state: 'selected', source: { step: 'gone', item: null }, findings: [] }, 'uncaptured']
+  ];
+  for (const [review, state] of states) {
+    const executor = fixtureRecording((request) => (request.op === 'verification.get_execution_details' ? { ok: true, value: { ...reviewedDetails, review } } : undefined)).executor;
+    const view = render(VerificationExecution, { ...(await loadExecution({ executionId: EXECUTIONS.reviewed, node: 'report' }, { executor })) });
+    const report = within(view.container).getByRole('region', { name: 'Code review report' });
+    expect(report.querySelector('[data-report-state]')).toHaveAttribute('data-report-state', state);
+    expect(report.querySelector('[data-report-summary]')).toBeNull();
+    expect(view.container.querySelector('[data-verdict]')).toHaveAttribute('data-verdict', 'failed');
+    if (state === 'ambiguous') expect(within(report).getAllByRole('button').map((each) => each.textContent)).toEqual(['steps.review.output[0]', 'steps.review.output[1]']);
+    view.unmount();
+  }
+});
+
+test('finding feedback saves one assessment of the exact finding, refuses a stale or unpermitted save and keeps what was typed', async () => {
+  // Setup: the reader saved `correct` at revision 2 on `refund-window`; another reviewer found it not actionable.
+  const onaction = vi.fn();
+  const sent = () => onaction.mock.lastCall?.[0];
+  const actions = reactive<Record<string, ActionState>>({});
+  const reads = fixtureRecording();
+  const view = render(VerificationExecution, { ...(await loadExecution({ executionId: EXECUTIONS.reviewed, node: 'report', finding: 'refund-window' }, { executor: reads.executor })), onaction, actions });
+  expect(reads.calls.map((call) => call.request).filter((request) => request.op === 'verification.get_finding_feedback')).toEqual([
+    { op: 'verification.get_finding_feedback', execution_id: 'exec_reviewed', step: 'review', finding: 'refund-window' }
+  ]);
+  const feedback = view.container.querySelector('[data-finding="refund-window"] [data-feedback]') as HTMLElement;
+  expect(feedback.querySelector('[data-feedback-assessment]')).toHaveTextContent('Correct');
+  expect(feedback).toHaveTextContent('revision 2');
+  expect(feedback.querySelector('[data-feedback-note]')).toHaveTextContent('Policy doc says 30.');
+  expect(feedback.querySelector('[data-feedback-target]')).toHaveTextContent('exec_reviewed · steps.review.output · refund-window');
+  expect(feedback.querySelector('[data-feedback-others]')).toHaveTextContent('Not actionable');
+  expect(feedback.querySelector('[data-feedback-others]')).toHaveTextContent('user usr_lead · revision 1');
+
+  // Changing it sends the exact target, the choice, the trimmed note and the revision read.
+  await fireEvent.click(within(feedback).getByRole('button', { name: 'Change feedback' }));
+  await fireEvent.click(within(feedback).getByRole('radio', { name: 'Incorrect' }));
+  await fireEvent.input(within(feedback).getByRole('textbox', { name: /Note/ }), { target: { value: '  31 is the grace day.  ' } });
+  await fireEvent.click(within(feedback).getByRole('button', { name: 'Submit feedback' }));
+  const intent = { name: 'finding.feedback', input: { execution_id: 'exec_reviewed', target: { step: 'review', finding: 'refund-window' }, assessment: 'incorrect', note: '31 is the grace day.', expected_revision: 2 } };
+  expect(sent()).toEqual(intent);
+  expect(validateIntent('VerificationExecution', sent())).toEqual(sent());
+  expect(catalog.components.VerificationExecution.emits.find((action) => action.name === 'finding.feedback')?.completion).toBe('host-action');
+  expect(validateIntent('VerificationExecution', { ...intent, input: { ...intent.input, assessment: 'maybe' } })).toHaveProperty('code');
+  expect(validateIntent('VerificationExecution', { ...intent, input: { ...intent.input, note: 'x'.repeat(2001) } })).toHaveProperty('code');
+
+  // While pending nothing is sent again; a stale refusal keeps the form and the typed note.
+  actions['finding.feedback'] = { state: 'pending' };
+  await tick();
+  expect(within(feedback).getByRole('button', { name: /Submitting feedback/ })).toBeDisabled();
+  const sends = onaction.mock.calls.length;
+  await fireEvent.submit(feedback.querySelector('form') as HTMLFormElement);
+  expect(onaction.mock.calls).toHaveLength(sends);
+  actions['finding.feedback'] = { state: 'error', problem: { code: 'WYRD_VERIFICATION_409_FEEDBACK_CONFLICT', title: 'Your feedback on this finding changed since you read it.' } };
+  await tick();
+  expect(within(feedback).getByRole('textbox', { name: /Note/ })).toHaveValue('  31 is the grace day.  ');
+  expect(within(feedback).getByRole('radio', { name: 'Incorrect' })).toBeChecked();
+  expect(feedback).toHaveTextContent('WYRD_VERIFICATION_409_FEEDBACK_CONFLICT');
+
+  // A save closes the form onto the stored assessment.
+  await fireEvent.click(within(feedback).getByRole('button', { name: 'Submit feedback' }));
+  expect(sent()).toEqual(intent);
+  actions['finding.feedback'] = { state: 'pending' };
+  await tick();
+  actions['finding.feedback'] = { state: 'success', message: 'Feedback saved (revision 3). It is not sent to GitHub.' };
+  await tick();
+  await tick();
+  expect(feedback.querySelector('form')).toBeNull();
+  expect(feedback).toHaveTextContent('Feedback saved (revision 3)');
+
+  // Denied: the feedback stays readable and no control offers to save.
+  actions['finding.feedback'] = { state: 'denied', problem: denied };
+  await tick();
+  expect(within(feedback).queryByRole('button', { name: 'Change feedback' })).toBeNull();
+  expect(feedback.querySelector('[data-feedback-readonly]')).toHaveTextContent('saving feedback needs executions:write');
+  view.unmount();
+
+  // With no assessment of the reader's, a choice is required before anything is sent.
+  const fresh = render(VerificationExecution, { ...(await loadExecution({ executionId: EXECUTIONS.reviewed, node: 'report', finding: 'docstring' }, { executor: fixtureExecutor })), onaction });
+  const form = fresh.container.querySelector('[data-finding="docstring"] [data-feedback-form]') as HTMLFormElement;
+  const before = onaction.mock.calls.length;
+  await fireEvent.click(within(form).getByRole('button', { name: 'Submit feedback' }));
+  expect(onaction.mock.calls).toHaveLength(before);
+  expect(within(form).getByRole('alert')).toHaveTextContent('Choose an assessment before submitting.');
+  expect(within(form).getByRole('radio', { name: 'Correct' })).toHaveFocus();
+});
+
+test('finding feedback continues other reviewers from the server cursor for the same finding only', async () => {
+  // Setup: the server answers a first page of other reviewers with a cursor, and the page after it for that cursor.
+  const first = { ...findingFeedback, next_cursor: 'others/1' } as CardTypes.FindingFeedbackPage;
+  const later = { ...findingFeedback, others: [{ ...findingFeedback.others[0], author: { principal_kind: 'user', principal_id: 'usr_late' } }], next_cursor: null } as CardTypes.FindingFeedbackPage;
+  const answer = (request: WireRequest): WireResult | undefined =>
+    request.op === 'verification.get_finding_feedback' && request.finding === 'refund-window' ? { ok: true, value: request.cursor === 'others/1' ? later : first } : undefined;
+  const onaction = vi.fn();
+  const reads = fixtureRecording(answer);
+  const view = render(VerificationExecution, { ...(await loadExecution({ executionId: EXECUTIONS.reviewed, node: 'report', finding: 'refund-window' }, { executor: reads.executor })), onaction });
+  const feedback = view.container.querySelector('[data-finding="refund-window"] [data-feedback]') as HTMLElement;
+  expect(feedback.querySelector('[data-feedback-others]')).toHaveTextContent('Other reviewers · 1+');
+
+  // The next page is a host navigation carrying only the server's cursor; the catalog accepts it.
+  await fireEvent.click(within(feedback).getByRole('button', { name: 'Next page of other reviewers' }));
+  expect(onaction.mock.lastCall?.[0]).toEqual({ name: 'execution.page', input: { feedback: 'others/1' } });
+  expect(validateIntent('VerificationExecution', onaction.mock.lastCall?.[0])).toEqual(onaction.mock.lastCall?.[0]);
+  view.unmount();
+
+  // Reading with that cursor asks for the same exact finding once and shows the later reviewer beside the reader's own assessment.
+  const next = fixtureRecording(answer);
+  const paged = render(VerificationExecution, { ...(await loadExecution({ executionId: EXECUTIONS.reviewed, node: 'report', finding: 'refund-window', feedback: 'others/1' }, { executor: next.executor })), onaction });
+  expect(next.calls.map((call) => call.request).filter((request) => request.op === 'verification.get_finding_feedback')).toEqual([
+    { op: 'verification.get_finding_feedback', execution_id: 'exec_reviewed', step: 'review', finding: 'refund-window', cursor: 'others/1' }
+  ]);
+  const shown = paged.container.querySelector('[data-finding="refund-window"] [data-feedback]') as HTMLElement;
+  expect(shown.querySelector('[data-feedback-others]')).toHaveTextContent('user usr_late');
+  expect(shown.querySelector('[data-feedback-assessment]')).toHaveTextContent('Correct');
+  expect(within(shown).queryByRole('button', { name: 'Next page of other reviewers' })).toBeNull();
+  paged.unmount();
+
+  // An unknown finding reads no feedback, cursor or not.
+  const unknown = fixtureRecording(answer);
+  await loadExecution({ executionId: EXECUTIONS.reviewed, node: 'report', finding: 'missing', feedback: 'others/1' }, { executor: unknown.executor });
+  expect(ops(unknown.calls)).not.toContain('verification.get_finding_feedback');
+});
+
+test('a finding feedback note is bounded by Unicode scalar values, not UTF-16 units', async () => {
+  // Setup: no assessment of the reader's on `docstring` yet.
+  const onaction = vi.fn();
+  const view = render(VerificationExecution, { ...(await loadExecution({ executionId: EXECUTIONS.reviewed, node: 'report', finding: 'docstring' }, { executor: fixtureExecutor })), onaction });
+  const form = view.container.querySelector('[data-finding="docstring"] [data-feedback-form]') as HTMLFormElement;
+  const note = within(form).getByRole('textbox', { name: /Note/ });
+  expect(note).not.toHaveAttribute('maxlength');
+  await fireEvent.click(within(form).getByRole('radio', { name: 'Correct' }));
+
+  // 2,000 astral characters are 4,000 UTF-16 units and still within the bound; they are sent whole.
+  const astral = '\u{1F600}'.repeat(2000);
+  await fireEvent.input(note, { target: { value: astral } });
+  expect(within(form).queryByRole('alert')).toBeNull();
+  await fireEvent.click(within(form).getByRole('button', { name: 'Submit feedback' }));
+  expect(onaction.mock.lastCall?.[0].input.note).toBe(astral);
+  expect(validateIntent('VerificationExecution', onaction.mock.lastCall?.[0])).toEqual(onaction.mock.lastCall?.[0]);
+
+  // One more is refused before anything is sent, and the typed note stays.
+  const sends = onaction.mock.calls.length;
+  await fireEvent.input(note, { target: { value: `${astral}\u{1F600}` } });
+  expect(within(form).getByRole('alert')).toHaveTextContent('The note is 2001 characters; the server keeps at most 2000.');
+  await fireEvent.click(within(form).getByRole('button', { name: 'Submit feedback' }));
+  expect(onaction.mock.calls).toHaveLength(sends);
+  expect(note).toHaveValue(`${astral}\u{1F600}`);
+  view.unmount();
+});
+
+test('a code block renders its source text exactly, highlighted, numbered or plain', () => {
+  const source = 'def f(x):\n    return "a<b>"  # c\n\nend = 1';
+  for (const props of [{ language: 'python' as const }, { language: 'text' as const }]) {
+    const shown = render(Code, { text: source, ...props });
+    expect(shown.container.querySelector('pre')?.textContent).toBe(source);
+    shown.unmount();
+  }
+  // With a gutter, each line keeps its own text; numbers are presentation outside the source.
+  const shown = render(Code, { text: source, language: 'python', gutter: source.split('\n').map((_, index) => ({ no: index + 1 })) });
+  const lines = [...shown.container.querySelectorAll('.ln')].map((line) => [...line.childNodes].filter((node) => !(node as HTMLElement).classList?.contains('no')).map((node) => node.textContent).join(''));
+  expect(lines.join('')).toBe(source);
+  expect(lines).toEqual(['def f(x):\n', '    return "a<b>"  # c\n', '\n', 'end = 1']);
+  expect(shown.container.querySelector('script, b')).toBeNull();
+});
+
+test('the shared highlighter keeps source text exactly and falls back to plain lines', () => {
+  const source = 'def f(x):\n    return "a<b>" # c\n';
+  const lines = tokenize(source, 'python');
+  expect(lines.map((line) => line.map((token) => token.text).join('')).join('\n')).toBe(source);
+  expect(lines.flat().some((token) => token.role === 'keyword')).toBe(true);
+  expect(tokenize(source, 'text')).toEqual(source.split('\n').map((text) => [{ text, role: '' }]));
+  const long = 'x'.repeat(65_537);
+  expect(tokenize(long, 'python')).toEqual([[{ text: long, role: '' }]]);
+  expect([languageOfPath('src/refund.py'), languageOfPath('web/app.tsx'), languageOfPath('Makefile'), languageOf('YML'), languageOf('cobol')]).toEqual(['python', 'tsx', 'text', 'yaml', 'text']);
 });
 
 test('execution inspector shows recorded state, judgments and outputs as separate facts', async () => {
@@ -3144,7 +3434,7 @@ test('execution inspector shows recorded state, judgments and outputs as separat
   expect([positions(), viewport()]).toEqual(before);
   // A newer status on refresh changes the marks only.
   await shown.rerender({ ...(await load(picked, fixtureRecording((request) => (request.op === 'verification.list_invocations' ? { ok: true, value: { execution_id: 'exec_settled', history: { acknowledged: 0, pending: 2, failed: 0 }, status: 'completed', items: [], next_cursor: 'next/1' } as never } : undefined)).executor)), onaction });
-  expect(node('step:score').querySelector('[data-status]')).toHaveTextContent('not run');
+  expect(node('step:score').querySelector('[data-status]')).toHaveTextContent('not recorded');
   expect([positions(), viewport()]).toEqual(before);
   expect(shown.container.querySelector('[data-part="history"]')).toHaveTextContent('2 history events are not yet retained');
   await fireEvent.click(within(shown.container).getByRole('button', { name: 'Next page of recorded progress' }));
@@ -3416,7 +3706,7 @@ test('TASK-006: a waiting execution shows each reached approval occurrence and d
   ]);
   // A settled execution waits for nothing, whatever a stale snapshot says.
   const cancelled = executionStates(parked, { ...reported, status: 'cancelled' }, []);
-  expect([cancelled['input:eval_report'], cancelled['step:compare'], cancelled['req:reported']]).toEqual([undefined, { value: 'not run', dim: true }, { value: 'not judged', dim: true }]);
+  expect([cancelled['input:eval_report'], cancelled['step:compare'], cancelled['req:reported']]).toEqual([undefined, { value: 'not recorded', dim: true }, { value: 'not judged', dim: true }]);
   // Once review's only occurrence is decided, the step reads that decision until its invocation is recorded.
   const decidedOnly = { ...executionStatus.exec_approval, approvals: executionStatus.exec_approval.approvals?.filter((each) => each.approval_id === 'apo_review_0') };
   expect(executionStates(parked, decidedOnly, [])['step:review']).toEqual({ value: 'rejected' });
@@ -3535,26 +3825,62 @@ test('an unavailable read, a refused progress read and context not yet retained 
   expect(within(drift.container).getByRole('region', { name: 'Drift features' }).querySelectorAll('tbody tr')).toHaveLength(3);
 });
 
-test('JSON and YAML blocks are coloured by syntax role without changing their text', () => {
-  const json = JSON.stringify({ kind: 'json', value: { item: 'tent', price: 150, late: false, ref: 'policy@1.0.0' } }, null, 2);
-  const yaml = fmtYaml({ signal: { kind: 'Distribution', features: ['latency'] }, threshold: 0.25, started: '2026-11-16T00:00:00Z' });
-  for (const text of [json, yaml]) expect(codeTokens(text).map((token) => token.text).join('')).toBe(text);
+test('declarations and values are highlighted by their YAML, TOML or JSON grammar without changing their text', async () => {
+  const roles = (pre: Element | null | undefined, role: string) => [...(pre?.querySelectorAll(`[data-role="${role}"]`) ?? [])].map((each) => each.textContent);
+  // A YAML block scalar's lines are its string, never keys; a TOML multi-line string keeps its `key = value` lines inside it.
+  const yaml = 'kind: Verifier\nspec:\n  description: |\n    Multi line: "not a key"\n    second <b> line\n  threshold: 0.25\n  enabled: true';
+  const toml = '# wyrd.toml\n[repository]\nname = "web"\nrules = """\nmulti = "line"\n"""\nlimit = 3';
+  const json = JSON.stringify({ item: '<script>alert(1)</script>', price: 150, late: false, none: null, op: 'a >= b' }, null, 2);
+  const block = (text: string, language: Language) => {
+    const shown = render(Code, { text, language });
+    const pre = shown.container.querySelector('pre');
+    expect(pre).toHaveAttribute('data-language', language);
+    expect(pre?.textContent).toBe(text);
+    expect(pre?.querySelector('script, b')).toBeNull();
+    return { pre, shown };
+  };
+  const yamlBlock = block(yaml, 'yaml');
+  expect(roles(yamlBlock.pre, 'keyword')).toEqual(expect.arrayContaining(['kind', 'spec', 'description', 'threshold', 'enabled']));
+  expect(roles(yamlBlock.pre, 'keyword')).not.toContain('Multi line');
+  expect(roles(yamlBlock.pre, 'string')).toEqual(expect.arrayContaining(['    Multi line: "not a key"', '    second <b> line']));
+  expect(roles(yamlBlock.pre, 'constant')).toEqual(['0.25', 'true']);
+  const tomlBlock = block(toml, 'toml');
+  expect(roles(tomlBlock.pre, 'comment')).toEqual(['# wyrd.toml']);
+  expect(roles(tomlBlock.pre, 'string')).toEqual(expect.arrayContaining(['"web"', 'multi = "line"']));
+  expect(roles(tomlBlock.pre, 'constant')).toEqual(['3']);
+  const jsonBlock = block(json, 'json');
+  expect(roles(jsonBlock.pre, 'keyword')).toEqual(['"item"', '"price"', '"late"', '"none"', '"op"']);
+  expect(roles(jsonBlock.pre, 'string')).toEqual(['"<script>alert(1)</script>"', '"a >= b"']);
+  expect(roles(jsonBlock.pre, 'constant')).toEqual(['150', 'false', 'null']);
+  for (const each of [yamlBlock, tomlBlock, jsonBlock]) each.shown.unmount();
 
-  const of = (text: string, kind: string) => codeTokens(text).filter((token) => token.kind === kind).map((token) => token.text);
-  expect(of(json, 'key')).toEqual(['"kind"', '"value"', '"item"', '"price"', '"late"', '"ref"']);
-  expect(of(json, 'string')).toEqual(['"json"', '"tent"', '"policy@1.0.0"']);
-  expect(of(json, 'number')).toEqual(['150']);
-  expect(of(json, 'literal')).toEqual(['false']);
-  expect(of(yaml, 'key')).toEqual(['signal', 'kind', 'features', 'threshold', 'started']);
-  // A version or a timestamp is not a number.
-  expect(of(yaml, 'number')).toEqual(['0.25']);
+  // Past the tokenizer's bound, or as plain text, a block keeps its exact text with no roles.
+  for (const [text, language] of [['a: 1\n'.repeat(20_000), 'yaml'], [yaml, 'text']] as const) {
+    const { pre, shown } = block(text, language);
+    expect(pre?.querySelector('[data-role]')).toBeNull();
+    shown.unmount();
+  }
 
-  const toml = '# wyrd.toml, "quoted" 1\n[repository.verified_by]\nverifier = [\n  "./review/pr-review.yaml",\n]\nruns_on = { kind = "pull_request" }\n';
-  const tomlOf = (kind: string) => codeTokens(toml, true).filter((token) => token.kind === kind).map((token) => token.text);
-  expect(codeTokens(toml, true).map((token) => token.text).join('')).toBe(toml);
-  expect(tomlOf('comment')).toEqual(['# wyrd.toml, "quoted" 1']);
-  expect(tomlOf('key')).toEqual(['repository.verified_by', 'verifier', 'runs_on', 'kind']);
-  expect(tomlOf('string')).toEqual(['"./review/pr-review.yaml"', '"pull_request"']);
+  // The callers name their format: a Verifier's authored YAML, a Repository's wyrd.toml projection, and a step's structured value as JSON.
+  const definition = render(VerifierDefinition, await loadVerifierDefinition({ cardRef: VERIFIER }, { executor: fixtureExecutor }));
+  await waitFor(() => expect(definition.container.querySelector('[data-node="step:score"]')).toBeInTheDocument());
+  await fireEvent.click(definition.container.querySelector('[data-node="step:score"]') as Element);
+  const authored = definition.container.querySelector('pre[data-language="yaml"]');
+  expect(roles(authored, 'keyword')).toContain('id');
+  definition.unmount();
+  const policy = render(RepositoryPolicy, await loadRepositoryPolicy({ cardRef: { kind: 'Repository', name: 'payments-api', version: '1.3.0' }, declaration: 'toml' }, { executor: fixtureExecutor }));
+  expect(roles(policy.container.querySelector('pre[data-language="toml"]'), 'string').length).toBeGreaterThan(0);
+  policy.unmount();
+  const [first] = executionDetails.outcome.steps;
+  const structured = { ...executionDetails, outcome: { ...executionDetails.outcome, steps: [{ ...first, output: { refund: true, days: 30 } }, ...executionDetails.outcome.steps.slice(1)] } };
+  const executor = fixtureRecording((request) => (request.op === 'verification.get_execution_details' ? { ok: true, value: structured } : undefined)).executor;
+  const execution = render(VerificationExecution, { ...(await loadExecution({ executionId: EXECUTIONS.settled, node: `step:${first.id}`, details: true }, { executor })) });
+  const step = within(execution.container).getByRole('region', { name: `Step ${first.id}` });
+  const output = [...step.querySelectorAll('.field')].find((field) => field.querySelector('.label')?.textContent === 'Final step output')?.querySelector('pre');
+  expect(output).toHaveAttribute('data-language', 'json');
+  expect(output?.textContent).toBe(JSON.stringify({ refund: true, days: 30 }, null, 2));
+  expect(roles(output, 'constant')).toEqual(['true', '30']);
+  execution.unmount();
 });
 
 test('an execution reads with one mark per recorded value, in one tone, on Verify, a review set, its graph and its inspector', async () => {
@@ -4092,11 +4418,11 @@ test('a pull request shows its review sets, each member with its own status and 
   expect(rows.map((row) => row.getAttribute('aria-current'))).toEqual([null, null, 'true']);
   expect(page.getByRole('status')).toHaveTextContent('You are viewing earlier review set g1. This link stays on it. Latest set g3');
   // Each member keeps its own status, verdict and failed requirements.
-  expect(page.getAllByRole('columnheader').map((cell) => cell.textContent)).toEqual(['Execution', 'Verifier', 'Status', 'Verdict', 'Failed requirements']);
+  expect(page.getAllByRole('columnheader').map((cell) => cell.textContent)).toEqual(['Execution', 'Verifier', 'Status', 'Verdict', 'Failed requirements', 'Review report']);
   const cells = page.getAllByRole('row').slice(1).map((row) => [...row.querySelectorAll('td')].map((cell) => cell.textContent?.trim()));
   expect(cells).toEqual([
-    ['e1', 'ci-gate@1.0.0', '⊘cancelled', 'none', '—'],
-    ['e2', 'code-review@2.1.0', '■completed', '✕failed', 'approves']
+    ['e1', 'ci-gate@1.0.0', '⊘cancelled', 'none', '—', 'Open review report'],
+    ['e2', 'code-review@2.1.0', '■completed', '✕failed', 'approves', 'Open review report']
   ]);
   expect(view.container).toHaveTextContent('Each Verifier records its own status and verdict. A review set has no combined verdict.');
 
@@ -4104,12 +4430,14 @@ test('a pull request shows its review sets, each member with its own status and 
   await fireEvent.click(page.getByRole('button', { name: 'Latest set g3' }));
   await fireEvent.click(rows[1]);
   await fireEvent.click(page.getByRole('button', { name: 'e2' }));
+  await fireEvent.click(page.getAllByRole('button', { name: 'Open review report' })[1]);
   await fireEvent.click(page.getByRole('button', { name: 'api' }));
   const intents = onaction.mock.calls.map(([intent]) => intent);
   expect(intents).toEqual([
     { name: 'review_set.open', input: {} },
     { name: 'review_set.open', input: { generation: 'g2' } },
     { name: 'record.open', input: { execution_id: 'e2' } },
+    { name: 'report.open', input: { execution_id: 'e2' } },
     { name: 'card.open', input: { card_ref: { kind: 'Repository', name: 'api', version: '1.0.0' } } }
   ]);
   for (const intent of intents) expect(validateIntent('ReviewSets', intent)).toEqual(intent);
@@ -4124,6 +4452,8 @@ test('a pull request shows its review sets, each member with its own status and 
   expect(links.map((link) => link.getAttribute('aria-current'))).toEqual([null, null, 'true']);
   expect(linked.getByRole('link', { name: 'Latest set g3' })).toHaveAttribute('href', '/to/review_set.open?');
   expect(linked.getByRole('link', { name: 'e2' })).toHaveAttribute('href', '/to/record.open?execution_id=e2');
+  // Each settled member opens its review report on its own execution page; the report is not read here.
+  expect(linked.getAllByRole('link', { name: 'Open review report' }).map((link) => link.getAttribute('href'))).toEqual(['/to/report.open?execution_id=e1', '/to/report.open?execution_id=e2']);
   expect(linked.getByRole('link', { name: 'api' })).toHaveAttribute('href', `/to/card.open?card_ref=${encodeURIComponent(JSON.stringify({ kind: 'Repository', name: 'api', version: '1.0.0' }))}`);
   // A named Verifier links to its exact definition.
   expect(linked.getByRole('link', { name: 'code-review@2.1.0' })).toHaveAttribute('href', `/to/card.open?card_ref=${encodeURIComponent(JSON.stringify({ kind: 'Verifier', name: 'code-review', version: '2.1.0' }))}`);
@@ -4143,7 +4473,7 @@ test('a review set says when it is the latest pin, incomplete, cut short or not 
   const partial = render(ReviewSets, latest);
   expect(within(partial.container).getByRole('status')).toHaveTextContent('Pinned to g2, the latest set when this link was made. Follow the latest set');
   expect(partial.container).toHaveTextContent('1 of 2 member records are retained. This set is incomplete.');
-  expect([...partial.container.querySelectorAll('tbody tr:last-child td')].map((cell) => cell.textContent?.trim())).toEqual(['e4', '—', 'record not retained', 'none', '—']);
+  expect([...partial.container.querySelectorAll('tbody tr:last-child td')].map((cell) => cell.textContent?.trim())).toEqual(['e4', '—', 'record not retained', 'none', '—', '—']);
 
   // A pinned set that is not retained is reported; the latest is offered, never shown in its place.
   const gone = render(ReviewSets, await loadReviewSets({ ...PULL, generation: 'gone' }, { executor: reviewReads(history, []).executor }));
@@ -4221,10 +4551,10 @@ test("a pull request execution shows its recorded GitHub delivery apart from its
   // Setup: one settled pull request execution whose recorded verdict stays the same across every delivery outcome.
   const admitted = { host: 'github.com', repository_id: '718204331', number: 482, base: { ref: 'main', sha: 'b1' }, head: { ref: 'refund-window', sha: '9f2c1ab0c4' }, generation: 'g1', members: [EXECUTIONS.settled] };
   const settledStatus = executionStatus[EXECUTIONS.settled];
-  const open = async (github_delivery?: CardTypes.GithubDelivery, refuse?: string) => {
+  const open = async (github_delivery?: CardTypes.GithubDelivery, refuse?: string, recorded: Partial<typeof settledStatus> = {}) => {
     const reads = fixtureRecording((request) =>
       request.op === 'verification.get_execution'
-        ? { ok: true, value: { ...settledStatus, pull_request: admitted, ...(github_delivery === undefined ? {} : { github_delivery }) } }
+        ? { ok: true, value: { ...settledStatus, ...recorded, pull_request: admitted, ...(github_delivery === undefined ? {} : { github_delivery }) } }
         : request.op === refuse
           ? { ok: false, problem: { code: 'WYRD_AUTH_403_FORBIDDEN', title: 'Forbidden', status: 403 } }
           : undefined
@@ -4265,6 +4595,17 @@ test("a pull request execution shows its recorded GitHub delivery apart from its
   expect(delivery(pending.view)).toHaveTextContent('pending');
   expect(delivery(pending.view)).not.toHaveTextContent('queued');
   pending.view.unmount();
+
+  // A cancelled member's own error is labelled as the execution's, apart from its still-pending delivery.
+  const cancelled = await open({ status: 'pending' }, undefined, { status: 'cancelled', result: undefined, error: { code: 'pull_request_superseded', message: 'a newer head replaced this review set' } });
+  const executionError = within(cancelled.view.container).getByRole('note', { name: 'Execution error' });
+  expect(executionError).toHaveTextContent('Execution error');
+  expect(executionError).toHaveTextContent('pull_request_superseded: a newer head replaced this review set');
+  expect(delivery(cancelled.view)).toHaveAttribute('data-github-delivery', 'pending');
+  expect(delivery(cancelled.view)).not.toHaveTextContent('queued');
+  expect(delivery(cancelled.view)).not.toHaveTextContent('pull_request_superseded');
+  expect(cancelled.view.container.querySelector('[data-execution-status]')).toHaveAttribute('data-execution-status', 'cancelled');
+  cancelled.view.unmount();
 
   // An unreadable Verifier definition does not erase the readable delivery.
   const undefinedVerifier = await open({ status: 'failed', reason: 'github_unavailable' }, 'cards.get_by_ref');

@@ -42,7 +42,7 @@
     {/key}
     <Panel title={shown?.title ?? 'Declaration'} note={shown?.where}>
       {#if shown}
-        <Code text={shown.yaml} />
+        <Code text={shown.yaml} language="yaml" />
       {:else}
         <p class="hint">Select an input, step or requirement in the graph to read its declaration.</p>
       {/if}

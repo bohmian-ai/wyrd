@@ -57,8 +57,10 @@ export interface ExecutionData {
   readonly invocations?: Part<CardTypes.InvocationPage>;
   /** Retained outputs, read only when the outputs or a step are selected. */
   readonly publications?: Part<CardTypes.PublicationPage>;
-  /** Completed records, read only when asked for. */
+  /** Completed records, read when asked for or when the report is selected. */
   readonly details?: Part<CardTypes.VerificationDetails>;
+  /** Feedback on the open finding, read only when the selected report holds it. */
+  readonly feedback?: Part<CardTypes.FindingFeedbackPage>;
   /** The selected publication's body or manifest. */
   readonly publication?: Part<CardTypes.Publication>;
   /** The selected file publication's text, when it is one file within the preview bound. */
@@ -184,8 +186,8 @@ async function readPublication(
  * that outcome and no further read. Otherwise the definition is read, the
  * invocation page only when the Verifier has steps, a step is selected or no
  * result is recorded yet, and the selection adds only what it names: the publication page for
- * the outputs or a step, completed details when asked for and the
- * execution has a result, one publication, one source slot's members, the
+ * the outputs or a step, completed details when asked for or the report is selected and the
+ * execution has a result, the open finding's feedback, one publication, one source slot's members, the
  * accepted inputs, one drift requirement's recorded context, or a pull
  * request execution's Repository Card name. The returned
  * input carries the selection actually shown.
@@ -204,8 +206,15 @@ export async function loadExecution(input: ExecutionInput, context: Context): Pr
   const drifted = type === 'req' && state.result?.outcome.requirements.some((each) => each.id === node && each.detail?.drift);
 
   const absent = (read: WireResult) => !read.ok && read.problem.code === NOT_QUEUED;
+  const finding = type === 'report' ? input.finding : undefined;
   const defined = readDefinition(state, one);
-  const [definition, invocations, publications, details, selected, members, inputs, drift, repository] = await Promise.all([
+  const detailed =
+    !input.details && type !== 'report'
+      ? undefined
+      : !state.result
+        ? Promise.resolve({ state: 'empty', reason: 'Details are recorded when the execution completes with a visible result.' } as const)
+        : one({ op: 'verification.get_execution_details', execution_id: id }).then((read) => part<CardTypes.VerificationDetails>(read));
+  const [definition, invocations, publications, details, feedback, selected, members, inputs, drift, repository] = await Promise.all([
     defined,
     // Step states come from recorded progress, and so do requirement states until a result is recorded. Without a readable definition, recorded progress is the only list of steps to select.
     defined.then(async (definition) => {
@@ -218,11 +227,9 @@ export async function loadExecution(input: ExecutionInput, context: Context): Pr
           (read): Part<CardTypes.PublicationPage> => (absent(read) ? { state: 'empty', reason: 'This execution ran directly and retains no outputs.' } : part<CardTypes.PublicationPage>(read))
         )
       : undefined,
-    !input.details
-      ? undefined
-      : !state.result
-        ? ({ state: 'empty', reason: 'Details are recorded when the execution completes with a visible result.' } as const)
-        : one({ op: 'verification.get_execution_details', execution_id: id }).then((read) => part<CardTypes.VerificationDetails>(read)),
+    detailed,
+    // The open finding's feedback waits only on the details that say whether the report holds it.
+    finding ? detailed?.then((details) => readFeedback(id, details, finding, input.feedback, one)) : undefined,
     type === 'step' && input.producer && input.output ? readPublication({ execution_id: id, step_id: node, name: input.output, ...input.producer }, one) : undefined,
     slot
       ? context.executor
@@ -247,9 +254,28 @@ export async function loadExecution(input: ExecutionInput, context: Context): Pr
     input,
     result: {
       state: 'populated',
-      data: { status: state, definition, ...(invocations && { invocations }), ...(publications && { publications }), ...(details && { details }), ...selected, ...(members && { members }), ...(inputs && { inputs }), ...(drift && { drift }), ...(repository && { repository }) }
+      data: { status: state, definition, ...(invocations && { invocations }), ...(publications && { publications }), ...(details && { details }), ...(feedback && { feedback }), ...selected, ...(members && { members }), ...(inputs && { inputs }), ...(drift && { drift }), ...(repository && { repository }) }
     }
   };
+}
+
+/**
+ * Feedback on `finding` of the report the server selected in `details`; none
+ * when details are unread or the report does not hold that finding, so an
+ * unknown finding never reads another's feedback. `cursor` continues other
+ * reviewers from the page before.
+ */
+async function readFeedback(
+  id: string,
+  details: Part<CardTypes.VerificationDetails> | undefined,
+  finding: string,
+  cursor: string | undefined,
+  one: (request: WireRequest) => Promise<WireResult>
+): Promise<Part<CardTypes.FindingFeedbackPage> | undefined> {
+  const review = details?.state === 'populated' ? details.data.review : undefined;
+  if (review?.state !== 'selected' || !review.findings.some((each) => each.id === finding)) return undefined;
+  const { step, item } = review.source;
+  return part<CardTypes.FindingFeedbackPage>(await one({ op: 'verification.get_finding_feedback', execution_id: id, step, ...(item == null ? {} : { item }), finding, ...(cursor ? { cursor } : {}) }));
 }
 
 /**
@@ -305,14 +331,16 @@ export function missingInputs(status: VerificationExecutionState): string[] {
  * In an unfinished execution, a missing input is not provided yet, and a step
  * with a pending approval occurrence waits for approval. A step with no
  * recorded invocation reads its latest decided occurrence, else waits for
- * input when the status reports it waiting for one. Otherwise a
+ * input when the status reports it waiting for one, else, once settled, is
+ * `not recorded`: a direct run records no invocations, so the compact status
+ * cannot tell a step that ran from one that never did. Otherwise a
  * step reads the last attempt of each of its items and iterations; a requirement
  * reads the compact result, else its recorded requirement attempts. Nothing
  * here positions or sizes a node.
  */
 export function executionStates(graph: DefinitionGraph, status: VerificationExecutionState, items: readonly Invocation[]): Record<string, NodeState> {
   const done = settled(status.status);
-  const idle: NodeState = { value: done ? 'not run' : 'not started', dim: done };
+  const idle: NodeState = { value: done ? 'not recorded' : 'not started', dim: done };
   const states: Record<string, NodeState> = {};
   const waits = inputWaits(status);
   for (const slot of missingInputs(status)) states[`input:${slot}`] = { value: 'not provided', wait: true };

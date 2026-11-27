@@ -91,6 +91,27 @@
     }
   }
 
+  /**
+   * Save the reader's own assessment of one finding once, then read the
+   * feedback again: a stale revision's refusal is shown beside the form,
+   * which keeps what the reader typed, over the newer assessment it read back.
+   */
+  async function feedback(input: { execution_id: string }) {
+    const name = 'finding.feedback';
+    if (actions[name]?.state === 'pending') return;
+    if (input.execution_id !== data.executionId) return void (actions[name] = { state: 'error', problem: { code: 'WYRD_SPEC_400_VALIDATION', title: 'The feedback names another execution than this page shows.' } });
+    actions[name] = { state: 'pending' };
+    const { execution_id: _, ...body } = input;
+    const response = await fetch(`${here}/feedback`, { method: 'PUT', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) }).catch(() => undefined);
+    const answer = (await response?.json().catch(() => null)) as { revision?: unknown; code?: unknown; title?: unknown } | null;
+    await invalidateAll().catch(() => undefined);
+    if (response?.ok && typeof answer?.revision === 'number') actions[name] = { state: 'success', message: `Feedback saved (revision ${answer.revision}). It is not sent to GitHub.` };
+    else if (response?.status === 409 && typeof answer?.code === 'string')
+      actions[name] = { state: 'error', problem: { ...(answer as unknown as Problem), title: 'Your feedback on this finding changed since you read it. The newer assessment is shown above; nothing was overwritten. Submit again to replace it.' } };
+    else if (answer && typeof answer.code === 'string') actions[name] = { state: response?.status === 401 || response?.status === 403 ? 'denied' : 'error', problem: answer as unknown as Problem };
+    else actions[name] = { state: 'error', problem: { code: 'WYRD_SPEC_500_INTERNAL', title: 'The feedback did not reach the server. Nothing is recorded; submit it again.' } };
+  }
+
   function onaction(intent: ActionIntent) {
     const valid = validateIntent('VerificationExecution', intent);
     if ('code' in valid) return void (actions[intent.name] = { state: 'error', problem: valid });
@@ -113,6 +134,8 @@
         return void cancel();
       case 'approval.decide':
         return void decide(input as Parameters<typeof decide>[0]);
+      case 'finding.feedback':
+        return void feedback(input as Parameters<typeof feedback>[0]);
       case 'publication.download': {
         const producer = input.producer as NonNullable<ExecutionInput['producer']>;
         const query = new URLSearchParams({ step: input.step_id as string, name: input.name as string, attempt: String(producer.attempt) });

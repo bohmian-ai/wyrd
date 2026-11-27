@@ -37,7 +37,7 @@
     {#if spec.body}
       <section aria-label="Native body">
         <h4>Native body · unchanged</h4>
-        <Code text={fmtYaml(spec.body)} />
+        <Code text={fmtYaml(spec.body)} language="yaml" />
       </section>
     {:else}
       {#if spec.system}
@@ -51,13 +51,13 @@
     {#if schema}
       <details aria-label="Response format">
         <summary>Response format · JSON schema{fields ? ` · ${fields}` : ''}</summary>
-        <Code text={JSON.stringify(schema, null, 2)} />
+        <Code text={JSON.stringify(schema, null, 2)} language="json" />
       </details>
     {/if}
     {#if spec.settings && Object.keys(spec.settings).length > 0}
       <section aria-label="Settings">
         <h4>Settings</h4>
-        <Code text={fmtYaml(spec.settings)} />
+        <Code text={fmtYaml(spec.settings)} language="yaml" />
       </section>
     {/if}
   </Panel>

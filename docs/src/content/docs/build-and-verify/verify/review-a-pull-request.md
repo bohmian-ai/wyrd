@@ -15,13 +15,15 @@ Have an Agent review every pull request, decide the verdict from its report with
 - A gateway deployment for your model; the example uses one named `openai`.
 - A credential holding `cards:write` and `verifier:run`, as for [Repositories](/build-and-verify/declare/declare-a-repository/).
 
-## 1. Ask the Agent for a report
+## 1. Sweep the change independently
 
-Give the reviewer's Prompt `response_format: code_review`:
+The reviewer Agent makes one find-only sweep of the pinned pull request and returns candidate findings:
 
 <CodeFromFile file="examples/review-a-pull-request/reviewer.yaml" lang="yaml" title="reviewer.yaml" />
 
-The model must answer in the standard code review report: a `summary`, `coverage` (`complete` and its `limitations`) and `findings`. Each finding has an `id`, a `severity` (`critical`, `high`, `medium` or `low`), a `confidence` (`high`, `medium` or `low`), a `title`, an `explanation`, source `locations`, and an optional `remediation` whose `suggested_edit` replaces an exact line range. A location names the `path`, the `commit` and the inclusive `start_line` and `end_line`. A code step may return the same report.
+A critic Agent then validates every candidate against the same source, groups candidates with the same cause and names which sweeps support each group. It never invents findings or drops one silently:
+
+<CodeFromFile file="examples/review-a-pull-request/critic.yaml" lang="yaml" title="critic.yaml" />
 
 ## 2. Decide the verdict from the report
 
@@ -29,7 +31,9 @@ The report never decides the verdict. Your requirement does:
 
 <CodeFromFile file="examples/review-a-pull-request/verifier.yaml" lang="yaml" title="verifier.yaml" />
 
-The `pr` step extracts the pull request; `review` hands its source to the Agent. `acceptable-review` fails on a `critical` or `high` finding and is `inconclusive` when the review did not cover the whole change, so an empty report from an incomplete review never passes. Its verdict cites the reviewed pull request through `pull_request`, the extraction's own source slot, so a clean review with no findings still names the commits it reviewed. Change the rule to suit your team.
+The `pr` step extracts the pull request. `sweeps` runs the reviewer eight times, `critic` validates their candidates, and the `consensus` code step publishes a finding only when the critic accepts it and at least three distinct sweeps support it. It refuses a critique that names an unknown candidate, assigns one twice or leaves one unaccounted for. `report` returns the standard code review report: a `summary`, `coverage` (`complete` and its `limitations`) and `findings`. Each finding has an `id`, a `severity` (`critical`, `high`, `medium` or `low`), a `confidence` (`high`, `medium` or `low`), a `title`, an `explanation`, source `locations` and `evidence`, and an optional `remediation` whose `suggested_edit` replaces an exact line range. A location names the `path`, the `commit` and the inclusive `start_line` and `end_line`. An Agent whose Prompt declares `response_format: code_review` may return the same report directly.
+
+`acceptable-review` fails on a `critical` or `high` finding and is `inconclusive` when the review did not cover the whole change, so an empty report from an incomplete review never passes. Its verdict cites the reviewed pull request through `pull_request`, the extraction's own source slot, so a clean review with no findings still names the commits it reviewed. Change the thresholds and the rule to suit your team.
 
 ## 3. Bind it to pull requests
 
@@ -80,6 +84,12 @@ Read the execution with the MCP tool `verification.get_execution` or `GET /v1/ve
 | `report_invalid` | The report did not match the format; the Check shows only the verdict |
 
 Delivery runs after the verdict, from the stored result: it never reruns the review. Wyrd waits as long as GitHub's `Retry-After` or rate-limit reset asks and retries a few times. Before writing it looks for the Check and review it may already have posted, so a retry or a server restart updates them in place. If GitHub accepted a write but its answer was lost, a rare duplicate review is possible.
+
+## 6. Read the report and assess its findings
+
+The execution's completed details (`GET /v1/verification/executions/{execution_id}/details`) carry `review`: which step output the server selected as the report, where each finding's anchors sit in the retained source, and how delivery placed each finding. In the Wyrd UI, open the pull request under Repositories and choose **Open review report** for a settled member.
+
+Record whether a finding is right with `PUT /v1/verification/executions/{execution_id}/feedback`, giving the finding's `target`, an `assessment` (`correct`, `incorrect` or `not_actionable`) and an optional `note`. Read it back with `GET` on the same path, passing the target's `step`, `item` and `finding` as query parameters; the answer holds your assessment as `mine` and other authors' as `others`. Each caller keeps one current assessment per finding; send the `expected_revision` you read to change it, and a stale revision is refused without overwriting the newer one. Saving needs `executions:write` on the execution's Repository or Service. Feedback stays in Wyrd: it never changes the report, the verdict or what was posted to GitHub.
 
 ## If it fails
 

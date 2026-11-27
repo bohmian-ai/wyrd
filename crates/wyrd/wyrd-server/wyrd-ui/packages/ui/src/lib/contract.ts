@@ -90,6 +90,8 @@ export type WireRequest =
   /** The caller's readable Card versions counted per kind, and the newest registrations: the `cards/inventory` read. */
   | { readonly op: 'cards.inventory' }
   | { readonly op: 'verification.get_execution_details'; readonly execution_id: string }
+  /** The reader's own assessment of one finding of the selected report and one page of other authors'. */
+  | ({ readonly op: 'verification.get_finding_feedback'; readonly execution_id: string } & CardTypes.FindingFeedbackQuery)
   | ({ readonly op: 'verification.list_invocations'; readonly execution_id: string } & CardTypes.ExecutionPageQuery)
   | ({ readonly op: 'verification.list_publications'; readonly execution_id: string } & CardTypes.ExecutionPageQuery)
   | ({ readonly op: 'verification.get_publication'; readonly execution_id: string; readonly step_id: string; readonly name: string } & CardTypes.PublicationSelector)
@@ -128,6 +130,7 @@ export interface WireResponses {
   'cards.get_by_uid': RegisteredCard;
   'cards.inventory': CardTypes.CardInventoryResponse;
   'verification.get_execution_details': CardTypes.VerificationDetails;
+  'verification.get_finding_feedback': CardTypes.FindingFeedbackPage;
   'verification.list_invocations': CardTypes.InvocationPage;
   'verification.list_publications': CardTypes.PublicationPage;
   'verification.get_publication': CardTypes.Publication;

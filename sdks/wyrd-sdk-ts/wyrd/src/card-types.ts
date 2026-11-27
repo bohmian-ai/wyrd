@@ -503,6 +503,32 @@ export interface ArtifactSelection {
 }
 
 /**
+ * Which part of a source `artifacts.open` reads.
+ */
+export type ArtifactSelection2 = ArtifactSelection2Image | ArtifactSelection2Table | ArtifactSelection2Text | "auto";
+
+/**
+ * Bounded pixels of an image.
+ */
+export interface ArtifactSelection2Image {
+  readonly image: ImageSelection;
+}
+
+/**
+ * Ordered cells of a table.
+ */
+export interface ArtifactSelection2Table {
+  readonly table: TableSelection;
+}
+
+/**
+ * Located units of text.
+ */
+export interface ArtifactSelection2Text {
+  readonly text: TextSelection;
+}
+
+/**
  * Versioned artifact descriptor.
  */
 export interface ArtifactSpec {
@@ -978,6 +1004,66 @@ export interface CardDeclarationOutcome {
    * Server-managed lifecycle state.
    */
   readonly status: CardLifecycleStatus;
+}
+
+/**
+ * What a browser preview of one Artifact file read, or why it read
+ * nothing: `content` is `null` when the file is over the preview limit or
+ * its format or the selection cannot be read, and `limitations` says why.
+ * The original stays downloadable either way.
+ */
+export interface CardFilePreview {
+  /**
+   * The content read.
+   */
+  readonly content?: OpenedContent | null;
+  /**
+   * The format the file was read as, when known.
+   */
+  readonly format?: MediaFormat | null;
+  /**
+   * What the read could not show, or why it read nothing.
+   */
+  readonly limitations: readonly string[];
+  /**
+   * An image selection's delivered pixels.
+   */
+  readonly media?: PreviewMedia | null;
+  /**
+   * Continues this selection, or `null` when nothing follows.
+   */
+  readonly next_cursor?: string | null;
+  /**
+   * The selection actually read, when one was.
+   */
+  readonly selection?: ArtifactSelection2 | null;
+  /**
+   * SHA-256 of the whole original file.
+   */
+  readonly sha256: Sha256Hex;
+  /**
+   * Length of the whole original file in bytes.
+   */
+  readonly size_bytes: number;
+}
+
+/**
+ * One bounded browser preview of an exact Artifact file: the file, by its
+ * Card version and path inside it, and the part of it to read.
+ */
+export interface CardFilePreviewRequest {
+  /**
+   * The Artifact Card version holding the file.
+   */
+  readonly card_uid: CardUid;
+  /**
+   * The file's path inside the Artifact.
+   */
+  readonly relative_path: string;
+  /**
+   * What part of the file to read.
+   */
+  readonly selection: ArtifactSelection2;
 }
 
 /**
@@ -1833,6 +1919,28 @@ export interface CredentialRef {
    * Credential provider or secret store name.
    */
   readonly provider: string;
+}
+
+/**
+ * A pixel rectangle, origin top-left.
+ */
+export interface Crop {
+  /**
+   * Height in pixels, at least one.
+   */
+  readonly height: number;
+  /**
+   * Width in pixels, at least one.
+   */
+  readonly width: number;
+  /**
+   * Left column.
+   */
+  readonly x: number;
+  /**
+   * Top row.
+   */
+  readonly y: number;
 }
 
 /**
@@ -4333,6 +4441,21 @@ export interface ImageMeta {
 }
 
 /**
+ * An image selection; an empty one is the whole first page.
+ */
+export interface ImageSelection {
+  /**
+   * Pixel region of the source image; `null` is the whole image.
+   */
+  readonly crop?: Crop | null;
+  /**
+   * One-based page: a GIF's frame, a TIFF's image, or a PDF page,
+   * rendered; page 1 when absent, the only page of a PNG or JPEG.
+   */
+  readonly page?: number | null;
+}
+
+/**
  * Predicate operator for a column split.
  */
 export type Inequality = "Eq" | "Ne" | "Gt" | "Ge" | "Lt" | "Le" | "In";
@@ -5368,6 +5491,80 @@ export interface NumpyMeta {
 }
 
 /**
+ * The content of one open.
+ */
+export type OpenedContent = OpenedContentImage | OpenedContentTable | OpenedContentText;
+
+/**
+ * The delivered image's dimensions; its pixels are the media.
+ */
+export interface OpenedContentImage {
+  readonly image: OpenedImage;
+}
+
+/**
+ * Ordered cells.
+ */
+export interface OpenedContentTable {
+  readonly table: OpenedTable;
+}
+
+/**
+ * Located text.
+ */
+export interface OpenedContentText {
+  readonly text: OpenedText;
+}
+
+/**
+ * The image delivered to the model.
+ */
+export interface OpenedImage {
+  /**
+   * Delivered height in pixels.
+   */
+  readonly height: number;
+  /**
+   * MIME type of the delivered media.
+   */
+  readonly mime_type: string;
+  /**
+   * The evidence reference a Verdict cites the selected page or crop by,
+   * issued when the source is an exact Artifact original; absent
+   * otherwise.
+   */
+  readonly reference?: string | null;
+  /**
+   * Delivered width in pixels.
+   */
+  readonly width: number;
+}
+
+/**
+ * Ordered cells of a bounded run of data rows.
+ */
+export interface OpenedTable {
+  /**
+   * Projected header names, in cell order.
+   */
+  readonly columns: readonly string[];
+  /**
+   * The rows read.
+   */
+  readonly rows: readonly TableRow[];
+}
+
+/**
+ * Located units of text, each whole.
+ */
+export interface OpenedText {
+  /**
+   * The units read, in source order.
+   */
+  readonly units: readonly TextUnit[];
+}
+
+/**
  * One operation a reusable role grants, without an object selection.
  */
 export interface Operation {
@@ -6103,6 +6300,20 @@ export interface PortableSettings {
    * Nucleus sampling mass in `[0, 1]`.
    */
   readonly top_p?: number | null;
+}
+
+/**
+ * Delivered image bytes of one preview.
+ */
+export interface PreviewMedia {
+  /**
+   * Standard base64 of the image bytes.
+   */
+  readonly data: string;
+  /**
+   * MIME type of `data`.
+   */
+  readonly mime_type: string;
 }
 
 /**
@@ -9552,6 +9763,49 @@ export interface SuggestedEdit {
 }
 
 /**
+ * One source row's projected cells.
+ */
+export interface TableRow {
+  /**
+   * Cell text in [`OpenedTable::columns`] order.
+   */
+  readonly cells: readonly string[];
+  /**
+   * The evidence reference a Verdict cites this row by, issued when the
+   * source is an exact Artifact original; absent otherwise.
+   */
+  readonly reference?: string | null;
+  /**
+   * One-based source row number; the header is row 1.
+   */
+  readonly row: number;
+}
+
+/**
+ * A table selection: projected columns and a bounded run of data rows.
+ */
+export interface TableSelection {
+  /**
+   * Header names to project, in the order returned; every column when
+   * absent.
+   */
+  readonly columns?: readonly string[] | null;
+  /**
+   * `next_cursor` of a previous open of this same source and selection;
+   * it carries the projection and limit, so neither is repeated.
+   */
+  readonly cursor?: string | null;
+  /**
+   * Most data rows; [`DEFAULT_PAGE`] when absent, at most [`MAX_PAGE`].
+   */
+  readonly limit?: number | null;
+  /**
+   * The XLSX sheet to read; the first sheet when absent. A CSV has none.
+   */
+  readonly sheet?: string | null;
+}
+
+/**
  * Lifecycle status of a registered Bifrost table.
  */
 export type TableStatus = "Active" | "Deprecated" | "Quarantined";
@@ -9600,6 +9854,54 @@ export interface TextMeta {
    * Optional manifest Artifact card reference.
    */
   readonly manifest_ref?: Ref | null;
+}
+
+/**
+ * A text selection: one page or slide of a document, or a run of its
+ * located units; an empty one is the first [`DEFAULT_PAGE`] units.
+ *
+ * Units are what citations locate: PDF pages and PPTX slides, DOCX and
+ * XLSX text fields by JSON pointer, and the lines of every other text
+ * format, HTML included as its source.
+ */
+export interface TextSelection {
+  /**
+   * `next_cursor` of a previous text open of this same source; it
+   * carries the position and limit, so neither is repeated.
+   */
+  readonly cursor?: string | null;
+  /**
+   * Most units; [`DEFAULT_PAGE`] when absent, at most [`MAX_PAGE`].
+   */
+  readonly limit?: number | null;
+  /**
+   * The one PDF page or PPTX slide to read; it cannot combine with
+   * `start`, `limit`, or `cursor`.
+   */
+  readonly page?: number | null;
+  /**
+   * One-based first unit; 1 when absent.
+   */
+  readonly start?: number | null;
+}
+
+/**
+ * One located unit of text, as a citation names it.
+ */
+export interface TextUnit {
+  /**
+   * Where the unit is in the source.
+   */
+  readonly locator: Locator;
+  /**
+   * The evidence reference a Verdict cites this unit by, issued when the
+   * source is an exact Artifact original; absent otherwise.
+   */
+  readonly reference?: string | null;
+  /**
+   * The unit's text.
+   */
+  readonly text: string;
 }
 
 /**

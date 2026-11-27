@@ -23,8 +23,9 @@ use wyrd_runtime::resources::{ByteCharge, ByteLedger};
 use wyrd_spec::auth::Sha256Hex;
 use wyrd_spec::error::WyrdError;
 use wyrd_spec::registry::{
-    ArtifactSelection, DEFAULT_PAGE, ImageSelection, MAX_PAGE, OpenedContent, OpenedImage,
-    OpenedTable, OpenedText, ReadKind, TableRow, TableSelection, TextSelection, TextUnit,
+    ArtifactSelection, CardFilePreview, DEFAULT_PAGE, ImageSelection, MAX_PAGE, OpenedContent,
+    OpenedImage, OpenedTable, OpenedText, PreviewMedia, ReadKind, TableRow, TableSelection,
+    TextSelection, TextUnit,
 };
 use wyrd_spec::verification::execution::Locator;
 
@@ -738,6 +739,105 @@ fn unsupported(kind: &str, format: Option<MediaFormat>) -> ToolError {
             "a {kind} selection cannot read {format}; use a read kind artifacts.list_files reports"
         ),
     )
+}
+
+/// A bounded browser preview of `selection` of the stored Artifact file
+/// `entry` at `object`, read by the same selection owner `artifacts.open`
+/// uses, under the Deployment's input file and result limits.
+///
+/// The caller has already authorized the Card read and resolved `entry`
+/// from the completed-object inventory. A file over the input file limit,
+/// or a format or selection the reader cannot serve, answers no content and
+/// says why in `limitations`; the original stays downloadable. Only a file
+/// within the limit is read, and its bytes are checked against the stored
+/// length and digest before any selection.
+///
+/// # Errors
+/// Returns `WYRD_SERVER_503_SERVICE_UNAVAILABLE` when process memory cannot
+/// hold the read now, the storage errors of the object read, and an
+/// internal error when the stored row or bytes disagree with each other.
+pub(crate) async fn preview(
+    state: &crate::state::AppState,
+    object: &wyrd_storage::tenant_path::ValidatedPath,
+    entry: &wyrd_spec::registry::StoredArtifactEntry,
+    selection: ArtifactSelection,
+) -> Result<CardFilePreview, WyrdError> {
+    let limits = state
+        .verification
+        .blocks()
+        .map_or_else(super::HostedLimits::default, |blocks| *blocks.limits());
+    let sha256 = super::evidence::stored_digest(entry)
+        .ok_or_else(|| WyrdError::internal("the stored file digest is malformed"))?;
+    let size = u64::try_from(entry.size_bytes)
+        .map_err(|_| WyrdError::internal("the stored file size is negative"))?;
+    let format = super::evidence::stored_format(entry);
+    let unread = |limitation: String| CardFilePreview {
+        sha256,
+        size_bytes: size,
+        format,
+        selection: None,
+        content: None,
+        media: None,
+        next_cursor: None,
+        limitations: vec![limitation],
+    };
+    if size > limits.file_max_bytes {
+        return Ok(unread(format!(
+            "the file is {size} bytes, over the {} byte preview limit; download the original",
+            limits.file_max_bytes
+        )));
+    }
+    let busy = || WyrdError::ServiceUnavailable {
+        message: "process memory cannot hold the preview now; retry".to_owned(),
+        details: json!({}),
+    };
+    let memory = state.resources.memory().clone();
+    let charge = memory.try_charge(size).map_err(|_| busy())?;
+    let bytes = state
+        .storage
+        .get_object_bounded(object, size)
+        .await
+        .map_err(|error| {
+            WyrdError::from(wyrd_spec::error::storage::WyrdStorageError::from(error))
+        })?;
+    if u64::try_from(bytes.len()).ok() != Some(size) || Sha256Hex::digest(&bytes) != sha256 {
+        return Err(WyrdError::internal(
+            "the stored file does not match its recorded length and digest",
+        ));
+    }
+    let selected = tokio::task::spawn_blocking(move || {
+        let _source = charge;
+        Selection {
+            bytes: &bytes,
+            sha256,
+            format,
+            result_max_bytes: limits.tool_result_max_bytes,
+            limits: limits.extract(),
+            memory: &memory,
+        }
+        .read(selection)
+    })
+    .await
+    .map_err(|error| WyrdError::internal(format!("the preview read stopped: {error}")))?;
+    match selected {
+        Ok(selected) => Ok(CardFilePreview {
+            sha256,
+            size_bytes: size,
+            format,
+            selection: Some(selected.selection),
+            content: Some(selected.content),
+            media: selected.media.and_then(|media| match media.source {
+                MediaSource::Base64 { mime_type, data } => Some(PreviewMedia { mime_type, data }),
+                _ => None,
+            }),
+            next_cursor: selected.next_cursor,
+            limitations: selected.limitations,
+        }),
+        Err(ToolError::StructuredInvocation(refusal)) if refusal.status < 500 => {
+            Ok(unread(refusal.detail))
+        }
+        Err(_) => Err(busy()),
+    }
 }
 
 /// The refusal of bytes that do not read as their format.

@@ -606,3 +606,175 @@ async fn run_files_list_current_completed_outputs_in_path_order() {
         ["notes/summary.txt", "plots/loss.png", "plots/roc/auc.png"]
     );
 }
+
+/// The preview `jwt` reads of `selection` of `file`, a Run files listing
+/// item.
+///
+/// # Panics
+/// Panics when the route does not answer or its body is not JSON.
+async fn preview(
+    server: &WyrdTestServer,
+    jwt: &str,
+    file: &serde_json::Value,
+    selection: serde_json::Value,
+) -> (StatusCode, serde_json::Value) {
+    let body = serde_json::json!({
+        "card_uid": file["artifact"]["uid"],
+        "relative_path": file["relative_path"],
+        "selection": selection,
+    });
+    let response = server
+        .oneshot_authenticated(
+            jwt,
+            Request::post("/v1/cards/preview")
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .expect("a request"),
+        )
+        .await
+        .expect("route responds");
+    let status = response.status();
+    let body = axum::body::to_bytes(response.into_body(), 1 << 22)
+        .await
+        .expect("the body reads");
+    (
+        status,
+        serde_json::from_slice(&body).expect("the body is JSON"),
+    )
+}
+
+/// A browser preview reads a Run's published files through the Agent
+/// reader: an image returns its pixels, a CSV table a bounded page that its
+/// cursor continues, text its lines, and a format the reader cannot serve
+/// no content with its limitation. A caller without the Card read, or in
+/// another tenant, reads nothing, and a deleted Artifact's file is gone.
+///
+/// # Panics
+/// Panics when a preview differs from the published bytes or a refused
+/// caller reads content.
+#[tokio::test(flavor = "multi_thread")]
+async fn previews_read_published_files_through_the_artifact_reader() {
+    let (server, jwt, client) = authenticated(WyrdTestServer::builder()).await;
+    let experiments = Experiments::connect_with(&client)
+        .await
+        .expect("handle connects");
+    let run = trial(&experiments, "previews").await;
+    let run_id = run.run_id().clone();
+    let pixel = base64::Engine::decode(
+        &base64::engine::general_purpose::STANDARD,
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==",
+    )
+    .expect("the pixel decodes");
+    run.log_plot(&pixel, "plots/pixel.png")
+        .await
+        .expect("the plot publishes");
+    run.log_text("alpha\nbeta\n", "notes.txt")
+        .await
+        .expect("the notes publish");
+    let tree = tempfile::tempdir().expect("a source directory");
+    let mut table = b"step,auc\n".to_vec();
+    for step in 1..=3 {
+        table.extend_from_slice(format!("{step},0.{step}\n").as_bytes());
+    }
+    std::fs::write(tree.path().join("table.csv"), &table).expect("the table writes");
+    std::fs::write(tree.path().join("weights.bin"), [0_u8, 159, 146, 150]).expect("weights write");
+    run.log_artifact(tree.path().join("table.csv"), None)
+        .await
+        .expect("the table publishes");
+    let weights = run
+        .log_artifact(tree.path().join("weights.bin"), None)
+        .await
+        .expect("the weights publish");
+    run.end(RunStatus::Finished).await.expect("the Run ends");
+    complete(&experiments, &run_id).await;
+    let (_, listed) = files(&server, &jwt, &run_id, "").await;
+    let file = |path: &str| {
+        listed["items"]
+            .as_array()
+            .expect("items")
+            .iter()
+            .find(|file| file["path"] == path)
+            .cloned()
+            .unwrap_or_else(|| panic!("{path} is listed: {listed}"))
+    };
+
+    let (status, image) = preview(&server, &jwt, &file("plots/pixel.png"), "auto".into()).await;
+    assert_eq!(status, StatusCode::OK, "{image}");
+    assert_eq!(image["content"]["image"]["width"], 1);
+    assert_eq!(image["media"]["mime_type"], "image/png");
+    assert_eq!(
+        base64::Engine::decode(
+            &base64::engine::general_purpose::STANDARD,
+            image["media"]["data"].as_str().expect("image data")
+        )
+        .expect("the media decodes"),
+        pixel
+    );
+    assert_eq!(image["size_bytes"], pixel.len());
+
+    let first = serde_json::json!({"table": {"limit": 2}});
+    let (_, rows) = preview(&server, &jwt, &file("table.csv"), first).await;
+    assert_eq!(
+        rows["content"]["table"]["columns"],
+        serde_json::json!(["step", "auc"])
+    );
+    assert_eq!(
+        rows["content"]["table"]["rows"][1]["cells"],
+        serde_json::json!(["2", "0.2"])
+    );
+    let next = serde_json::json!({"table": {"cursor": rows["next_cursor"]}});
+    let (_, rest) = preview(&server, &jwt, &file("table.csv"), next).await;
+    assert_eq!(rest["content"]["table"]["rows"][0]["row"], 4);
+    assert_eq!(rest["next_cursor"], serde_json::Value::Null);
+
+    let (_, text) = preview(&server, &jwt, &file("notes.txt"), "auto".into()).await;
+    let lines: Vec<&str> = text["content"]["text"]["units"]
+        .as_array()
+        .expect("units")
+        .iter()
+        .map(|unit| unit["text"].as_str().expect("text"))
+        .collect();
+    assert_eq!(lines, ["alpha", "beta"]);
+
+    let (status, opaque) = preview(&server, &jwt, &file("weights.bin"), "auto".into()).await;
+    assert_eq!(status, StatusCode::OK, "{opaque}");
+    assert_eq!(opaque["content"], serde_json::Value::Null);
+    assert_eq!(
+        opaque["limitations"].as_array().map(Vec::len),
+        Some(1),
+        "{opaque}"
+    );
+
+    let Bootstrap::User { jwt: bare, .. } = server
+        .bootstrap_user("tracking-bare", &[])
+        .await
+        .expect("a bare user bootstraps")
+    else {
+        panic!("user bootstrap returned a machine principal");
+    };
+    let (status, denied) = preview(&server, &bare, &file("notes.txt"), "auto".into()).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{denied}");
+    let other = server
+        .seed_tenant("tracking-other")
+        .await
+        .expect("another tenant seeds");
+    let Bootstrap::User { jwt: foreign, .. } = server
+        .bootstrap_user_in_tenant(other, "tracking-foreign", &["admin"])
+        .await
+        .expect("a foreign admin bootstraps")
+    else {
+        panic!("user bootstrap returned a machine principal");
+    };
+    let (status, hidden) = preview(&server, &foreign, &file("notes.txt"), "auto".into()).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{hidden}");
+    assert_eq!(hidden.get("content"), None);
+
+    Cards::connect_with(&client)
+        .await
+        .expect("handle connects")
+        .delete(wyrd_client::cards::CardSelector::Exact(weights))
+        .await
+        .expect("the weights delete");
+    let (status, gone) = preview(&server, &jwt, &file("weights.bin"), "auto".into()).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{gone}");
+}

@@ -771,7 +771,7 @@ pub(super) struct ArtifactInventory {
 
 /// The SHA-256 a stored inventory row records in base64, or `None` when
 /// malformed.
-pub(super) fn stored_digest(entry: &StoredArtifactEntry) -> Option<Sha256Hex> {
+pub(crate) fn stored_digest(entry: &StoredArtifactEntry) -> Option<Sha256Hex> {
     base64::engine::general_purpose::STANDARD
         .decode(&entry.sha256)
         .ok()
@@ -781,7 +781,7 @@ pub(super) fn stored_digest(entry: &StoredArtifactEntry) -> Option<Sha256Hex> {
 /// The format a stored inventory row's content type names, or else the one
 /// its path's extension names, as `artifacts.list_files` and
 /// `artifacts.open` read it; staging keeps only the stored content type.
-pub(super) fn stored_format(entry: &StoredArtifactEntry) -> Option<MediaFormat> {
+pub(crate) fn stored_format(entry: &StoredArtifactEntry) -> Option<MediaFormat> {
     entry
         .content_type
         .as_deref()

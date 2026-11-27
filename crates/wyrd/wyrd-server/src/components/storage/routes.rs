@@ -12,7 +12,7 @@ use std::str::FromStr;
 
 use axum::Json;
 use axum::body::Body;
-use axum::extract::rejection::{PathRejection, QueryRejection};
+use axum::extract::rejection::{JsonRejection, PathRejection, QueryRejection};
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
@@ -21,6 +21,7 @@ use wyrd_runtime::Permission;
 use wyrd_spec::error::storage::WyrdStorageError;
 use wyrd_spec::error::{WyrdError, WyrdProblem};
 use wyrd_spec::ids::{CardUid, IdempotencyKey};
+use wyrd_spec::registry::{CardFilePreview, CardFilePreviewRequest};
 use wyrd_spec::storage::{
     AbortResponse, DownloadInitRequest, IDEMPOTENCY_KEY_HEADER, LocalBlobUploadResponse,
     PartUrlResponse, UploadCompleteRequest, UploadId, UploadInitRequest,
@@ -35,8 +36,9 @@ use crate::components::storage::inventory::{
     ObjectFact, ObjectInventory, ObjectOrigin, ObjectState,
 };
 use crate::components::verification::service::VerificationControl;
-use crate::http::error::WyrdErrorResponse;
+use crate::http::error::{WyrdErrorResponse, body_rejection};
 use crate::state::AppState;
+use crate::verification::hosted::inspection;
 use utoipa_axum::router::OpenApiRouter;
 use utoipa_axum::routes;
 
@@ -47,7 +49,8 @@ pub fn storage_router(state: &AppState) -> OpenApiRouter<AppState> {
         .routes(routes!(part_url))
         .routes(routes!(complete))
         .routes(routes!(abort))
-        .routes(routes!(download_init));
+        .routes(routes!(download_init))
+        .routes(routes!(preview));
 
     if matches!(state.storage.backend_config(), BackendConfig::Local { .. }) {
         router
@@ -521,6 +524,76 @@ async fn download_init(
         .await
         .map(Json)
         .map_err(WyrdErrorResponse::from)
+}
+
+/// Read a bounded browser preview of one completed Artifact file.
+///
+/// The file must be one the object inventory records for the Card, after
+/// card-read authorization; its bytes are read only when within the preview
+/// limit, and an unreadable format or selection answers its limitation.
+///
+/// # Errors
+/// Returns the authorization refusal, the Card and inventory lookup errors,
+/// and the errors of [`inspection::preview`].
+#[utoipa::path(
+    post,
+    path = "/cards/preview",
+    request_body = CardFilePreviewRequest,
+    responses(
+        (status = 200, description = "The preview, or why it read nothing",
+         body = CardFilePreview),
+        (status = 400, description = "The request is outside the operation's closed shape \
+          (WYRD_SPEC_400_VALIDATION)", body = WyrdProblem),
+        (status = 401, description = "The request carried no usable access token \
+          (WYRD_AUTH_401_UNAUTHENTICATED, WYRD_AUTH_401_INVALID_TOKEN, \
+          WYRD_AUTH_401_TOKEN_EXPIRED)", body = WyrdProblem),
+        (status = 403, description = "The principal lacks card read \
+          (WYRD_PERMISSION_403_DENIED_RBAC)", body = WyrdProblem),
+        (status = 404, description = "No such Card or completed file \
+          (WYRD_REGISTRY_404_CARD_NOT_FOUND, WYRD_STORAGE_404_OBJECT_NOT_FOUND)",
+         body = WyrdProblem),
+        (status = 500, description = "The storage backend or the platform store failed \
+          (WYRD_STORAGE_500_BACKEND, WYRD_SPEC_500_INTERNAL)", body = WyrdProblem),
+        (status = 503, description = "Process memory, the storage backend, or the object \
+          inventory is transiently unavailable; retry the preview \
+          (WYRD_SERVER_503_SERVICE_UNAVAILABLE, WYRD_STORAGE_503_BACKEND_UNAVAILABLE, \
+          WYRD_VALA_503_QUERY_VISIBILITY_UNAVAILABLE)", body = WyrdProblem)
+    ),
+    tag = "Storage"
+)]
+#[tracing::instrument(skip(state, caller, body), fields(operation = "storage.preview"))]
+async fn preview(
+    State(state): State<AppState>,
+    caller: Caller,
+    body: Result<Json<CardFilePreviewRequest>, JsonRejection>,
+) -> Result<Json<CardFilePreview>, WyrdErrorResponse> {
+    let Json(body) = body.map_err(|rejection| body_rejection(&rejection))?;
+    let objects = authorize_card_objects(
+        &state,
+        &caller,
+        "storage.preview",
+        &format!("card:{}", body.card_uid),
+    )?;
+    let stored = card_file(
+        &state,
+        &caller,
+        &body.card_uid,
+        &body.relative_path,
+        objects.as_deref(),
+    )
+    .await?;
+    let object = wyrd_storage::tenant_path::validate(
+        &wyrd_storage::tenant_path::build(
+            caller.data_tenant_id,
+            body.card_uid.as_str(),
+            stored.relative_path.as_str(),
+        ),
+        caller.data_tenant_id,
+    )
+    .map_err(|_| WyrdError::internal("the stored file path is not a valid tenant path"))?;
+    Ok(Json(
+        inspection::preview(&state, &object, &stored, body.selection).await?,
+    ))
 }
 
 /// Query naming one stored object on the local development backend.

@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 use skald_spec::MediaFormat;
 
 use crate::auth::Sha256Hex;
+use crate::ids::CardUid;
 use crate::reference::CardRef;
 use crate::verification::execution::Locator;
 
@@ -418,6 +419,60 @@ pub struct TableRow {
     /// source is an exact Artifact original; absent otherwise.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reference: Option<String>,
+}
+
+/// One bounded browser preview of an exact Artifact file: the file, by its
+/// Card version and path inside it, and the part of it to read.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
+#[serde(deny_unknown_fields)]
+pub struct CardFilePreviewRequest {
+    /// The Artifact Card version holding the file.
+    #[cfg_attr(feature = "server", schema(value_type = String))]
+    pub card_uid: CardUid,
+    /// The file's path inside the Artifact.
+    pub relative_path: String,
+    /// What part of the file to read.
+    pub selection: ArtifactSelection,
+}
+
+/// What a browser preview of one Artifact file read, or why it read
+/// nothing: `content` is `null` when the file is over the preview limit or
+/// its format or the selection cannot be read, and `limitations` says why.
+/// The original stays downloadable either way.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
+#[serde(deny_unknown_fields)]
+pub struct CardFilePreview {
+    /// SHA-256 of the whole original file.
+    #[cfg_attr(feature = "server", schema(value_type = String))]
+    pub sha256: Sha256Hex,
+    /// Length of the whole original file in bytes.
+    pub size_bytes: u64,
+    /// The format the file was read as, when known.
+    #[cfg_attr(feature = "server", schema(value_type = Option<String>))]
+    pub format: Option<MediaFormat>,
+    /// The selection actually read, when one was.
+    pub selection: Option<ArtifactSelection>,
+    /// The content read.
+    pub content: Option<OpenedContent>,
+    /// An image selection's delivered pixels.
+    pub media: Option<PreviewMedia>,
+    /// Continues this selection, or `null` when nothing follows.
+    pub next_cursor: Option<String>,
+    /// What the read could not show, or why it read nothing.
+    pub limitations: Vec<String>,
+}
+
+/// Delivered image bytes of one preview.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
+#[serde(deny_unknown_fields)]
+pub struct PreviewMedia {
+    /// MIME type of `data`.
+    pub mime_type: String,
+    /// Standard base64 of the image bytes.
+    pub data: String,
 }
 
 #[cfg(test)]

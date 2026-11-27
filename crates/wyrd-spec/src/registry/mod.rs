@@ -14,11 +14,11 @@ pub use bundle::{BundleArtifactManifest, BundleCardManifest, BundleManifest, Bun
 pub use enums::{CardLifecycleStatus, DeclarationOutcomeKind};
 pub use ids::{DeclarationOperationId, PathValidationError, RelativeArtifactPath};
 pub use inspection::{
-    ArtifactFile, ArtifactFileRef, ArtifactSelection, ArtifactSource, Crop, DEFAULT_PAGE,
-    DownloadArtifactRequest, DownloadedArtifact, ExternalFile, ImageSelection,
-    ListArtifactFilesRequest, ListArtifactFilesResponse, MAX_PAGE, OpenArtifactRequest,
-    OpenArtifactResult, OpenedContent, OpenedImage, OpenedTable, OpenedText, ReadKind, TableRow,
-    TableSelection, TextSelection, TextUnit,
+    ArtifactFile, ArtifactFileRef, ArtifactSelection, ArtifactSource, CardFilePreview,
+    CardFilePreviewRequest, Crop, DEFAULT_PAGE, DownloadArtifactRequest, DownloadedArtifact,
+    ExternalFile, ImageSelection, ListArtifactFilesRequest, ListArtifactFilesResponse, MAX_PAGE,
+    OpenArtifactRequest, OpenArtifactResult, OpenedContent, OpenedImage, OpenedTable, OpenedText,
+    PreviewMedia, ReadKind, TableRow, TableSelection, TextSelection, TextUnit,
 };
 pub use reads::{
     ArtifactInventoryResponse, CardLocator, CardSummary, DeleteCardResponse, GetCardResponse,

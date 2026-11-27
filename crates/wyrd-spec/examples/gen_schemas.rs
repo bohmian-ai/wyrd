@@ -72,11 +72,12 @@ use wyrd_spec::operator_connection::{
 };
 use wyrd_spec::reference::CardRef;
 use wyrd_spec::registry::{
-    ArtifactInventoryResponse, ArtifactManifestEntry, CardDeclarationOutcome, CardLifecycleStatus,
-    CardLocator, CardSubmission, CardSummary, CardUploadEntry, CardUploadPlan,
-    DeclarationOperationId, DeclarationOutcomeKind, DeclarationReceipt, DeclarationReplaySeed,
-    DeclareCardRequest, DeclareCardResponse, DeleteCardResponse, GetCardResponse, ListCardsRequest,
-    ListCardsResponse, ListVersionsResponse, RelativeArtifactPath, StoredArtifactEntry,
+    ArtifactInventoryResponse, ArtifactManifestEntry, CardDeclarationOutcome, CardFilePreview,
+    CardFilePreviewRequest, CardLifecycleStatus, CardLocator, CardSubmission, CardSummary,
+    CardUploadEntry, CardUploadPlan, DeclarationOperationId, DeclarationOutcomeKind,
+    DeclarationReceipt, DeclarationReplaySeed, DeclareCardRequest, DeclareCardResponse,
+    DeleteCardResponse, GetCardResponse, ListCardsRequest, ListCardsResponse, ListVersionsResponse,
+    RelativeArtifactPath, StoredArtifactEntry,
 };
 use wyrd_spec::run::{RunKind, RunRef};
 use wyrd_spec::security::{SecretRef, TlsConfig};
@@ -377,6 +378,8 @@ fn contracts() -> Value {
         RunArtifactsQuery,
         RunFile,
         RunFilesQuery,
+        CardFilePreviewRequest,
+        CardFilePreview,
     )
     .into_iter()
     .collect();

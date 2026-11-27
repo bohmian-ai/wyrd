@@ -120,6 +120,8 @@ WIRE_ROOTS = [
     "RunArtifactsQuery",
     "RunFile",
     "RunFilesQuery",
+    "CardFilePreviewRequest",
+    "CardFilePreview",
     "RunQuery",
     "RunRecord",
     "RunSummary",
@@ -139,6 +141,7 @@ WIRE_ROOTS = [
 # only read from a response, so a field the server always serializes is required.
 REQUEST_ROOTS = {
     "BifrostQueryRequest",
+    "CardFilePreviewRequest",
     "CreateOperatorConnectionRequest",
     "CreateServicePrincipalRequest",
     "CredentialListQuery",

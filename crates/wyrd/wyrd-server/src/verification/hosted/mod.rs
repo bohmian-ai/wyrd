@@ -11,7 +11,7 @@ use std::time::Duration;
 
 pub mod blocks;
 pub mod evidence;
-mod inspection;
+pub(crate) mod inspection;
 pub mod publications;
 pub mod registry;
 pub mod sandbox;

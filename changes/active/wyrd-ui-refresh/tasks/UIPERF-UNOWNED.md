@@ -452,3 +452,86 @@ Checks on the final tree, each passing:
 - `mise run codegen:check`;
 - `mise run py:lints` and `mise run py:typecheck`;
 - `git diff --check`.
+
+## Review r3 follow-up: keyset related pages and intake attribution
+
+Maintainer rulings of 2026-11-26 ("inbound related pages" and "storage intake
+attribution" in `implementation-plan.md`). The rulings supersede the r3
+related-plan note and the r3 reconciler note above.
+
+### Surface changes
+
+- Migration `20261126070000_card_relationship_source_identity.sql` adds
+  `source_kind`, `source_name` and `source_version` to
+  `wyrd.card_relationships`, backfills them from `wyrd.cards`, and sets them
+  NOT NULL.
+  - It adds `card_relationships_inbound_page` on (tenant, target, source kind,
+    name, version, UID).
+  - It drops `card_relationships_target_idx`, because the new index has the
+    same leading columns and serves every read the old one served, including
+    the delete-time inbound check.
+- `persist_outbound_relationships` reads the source identity from the source
+  row in its one INSERT. A missing source fails NOT NULL instead of writing an
+  edge silently.
+- `related_cards` reads edges in the related Card's stored (kind, name,
+  version, UID) order, one keyset range with LIMIT 51, with `kinds` and the
+  cursor inside the range.
+  - Inbound pages use `card_relationships_inbound_page`; outbound pages use
+    `card_relationships_identity_unique`.
+  - DISTINCT is removed, because an edge names one source and target pair at
+    most once. The `cards.lookup` inbound previews read the same index in the
+    same order.
+  - The `related_cards_page_every_relation_in_one_statement_each` seed no
+    longer inserts a duplicate edge with a fabricated `target_kind`, a state
+    the writer cannot produce.
+- Both completion paths record a Card file's intake row under the Card's
+  creation attribution: the declaring user who started its uploads. These are
+  `verify_card_manifests` (activation and reconciler) and the completion route
+  (`card_upload_creator`, one Card read by UID). The two writes are then the
+  same row, and Scribe absorbs the second as a replay. Scribe's conflict rules
+  are unchanged.
+  - File uploads have one completion path and keep the caller's attribution.
+- `wyrd-design.md` (Related Cards) and `bifrost-design.md` (storage objects)
+  record both rulings.
+
+### Before and after
+
+| Read | r3 | Now |
+|---|---|---|
+| Data Verifier page, 1,121 edges | Hash Join over an Aggregate of all 1,121 edges, top-N sort to 51 | one `card_relationships_inbound_page` range, 51 edges read, no Sort |
+| Data Verifier page, 10,000 edges | every edge, by the same plan shape (derived, not run) | 51 edges read, no Sort |
+| Continuation page (after `-0049`), both sizes | as above | 51 edges read, no Sort |
+| Statements per related page | 1 | 1 (`related_cards_bound_pages_of_zero_one_fifty_and_fifty_one`) |
+| Late upload completion after activation | 503 `WYRD_VALA_503_BIFROST_WRITER_UNAVAILABLE` | 200; one intake row, attributed to the declarer |
+
+Page timings on `da1b9fd9e`, measured with the same harness. The figures are
+the median of 5 runs, given as r3 / now:
+
+| Page | HTTP | Waves | Median |
+|---|---|---|---|
+| Prompt, UsedBy (50 Agents) | 7 / 7 | 4 / 4 | 61.3 / 61.2 ms |
+| Prompt with 1001 Agents | 7 / 7 | 4 / 4 | 156.0 / 158.2 ms |
+| Verifier, RunsOn (50 Services) | 7 / 7 | 4 / 4 | 67.4 / 67.2 ms |
+| Agent, Prompts (1 Prompt) | 7 / 7 | 4 / 4 | 52.5 / 55.0 ms |
+| Account Settings | 5 / 5 | 2 / 2 | 16.3 / 16.5 ms |
+
+The page medians are flat within run noise. At these fan-ins, a related page
+was not the slow part of the page. The change bounds each page's cost as the
+fan-in grows, as the EXPLAIN rows show.
+
+### Closure table
+
+| Item | Test | What the assertion observes | Selector | Result |
+|---|---|---|---|---|
+| Keyset related page, EXPLAIN | wyrd-sql `card_read_and_verifier_pages_probe_their_indexes` | <ul><li>Data `orders` has 1,121 edges and `events` has 10,000.</li><li>On the first and continuation Verifier pages of each, the `card_relationships` node is one `card_relationships_inbound_page` scan with 51 Actual Rows.</li><li>No Sort or Incremental Sort node, no Seq Scan, and 51 plan rows.</li><li>The by-ref and by-UID assertions are unchanged.</li></ul> | `R -p wyrd-sql --lib -E 'test(=queries::cards::lookup::pg_tests::card_read_and_verifier_pages_probe_their_indexes)'` | pass |
+| Related page statements and order | `related_cards_page_every_relation_in_one_statement_each`, `related_cards_bound_pages_of_zero_one_fifty_and_fifty_one` | one statement per page, at page sizes of 0, 1, 50, 51 and 1,001 rows; every source once in order | `R -p wyrd-sql --lib -E 'test(/queries::cards::lookup::pg_tests::related_cards_/)'` | pass |
+| Writer and backfill | wyrd-sql `pg_cards_declare::` integration | the edges the writer persists, with relationship locks and isolation | `R -p wyrd-sql --test integration -E 'test(/^pg_cards_declare::/)'` | pass (14) |
+| Intake attribution | `pg_card_declaration_route::card_reconciler_recovers_after_storage_retry`, extended | <ul><li>The late completion after activation returns 200.</li><li>`bifrost.storage.objects` holds exactly one row for the intake, with `sub_principal_id` and `act_principal_id` equal to the declaring user.</li></ul> | `R -p wyrd-server --test integration --run-ignored=all -E 'test(=pg_card_declaration_route::card_reconciler_recovers_after_storage_retry)'` | pass |
+| Card routes, unchanged behavior | the `pg_card_declaration_route::` suite | as before | `R -p wyrd-server --test integration --run-ignored=all -E 'test(/^pg_card_declaration_route::/)'` | pass (47 of 47) |
+| Journeys over related | Rust principal-roles and authoring; MCP github and verification; UIJ card browsing, Used by 51, Relationships 1001, Verifier page, Model and Data pages | as in r3 | the r3 selectors | pass |
+
+Checks run on the final tree, each exiting 0:
+- `mise run fmt` and `mise run lints`;
+- `mise run codegen:check`;
+- `mise run check:tenant-isolation`;
+- `git diff --check`.

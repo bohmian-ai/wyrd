@@ -1061,7 +1061,14 @@ impl Workload for Competing {
             .await
             .map_err(ExperimentError::workload)?;
         let senders = match client(&server) {
-            Ok(client) => lanes(&client, &SPLIT.map(|(op, _)| op)).await,
+            Ok(client) => {
+                lanes(
+                    &client,
+                    &SPLIT.map(|(op, _)| op),
+                    crate::query::WRITE_EVENT_ROWS_PER_DAY,
+                )
+                .await
+            }
             Err(error) => Err(error),
         };
         self.server = Some(server);

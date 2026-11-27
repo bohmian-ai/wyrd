@@ -1492,7 +1492,7 @@ mod tests {
         assert!(
             writes.controls["fixture"]["native"]
                 .as_str()
-                .is_some_and(|fixture| fixture.starts_with("native-2m"))
+                .is_some_and(|fixture| fixture.starts_with("native-live"))
         );
         for (declaration, hot_settings) in [(&hot, true), (&writes, false), (&parquet, false)] {
             assert_eq!(

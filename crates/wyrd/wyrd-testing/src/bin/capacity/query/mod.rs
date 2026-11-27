@@ -101,9 +101,16 @@ impl Scale {
 /// second, in place of a calibration a smoke must never take or give.
 const SMOKE_INGEST_ROWS_PER_S: f64 = 20_000.0;
 
-/// Rows the L1 native and OTLP write fixtures spread over their day; a
-/// window's rows continue past it, so every repetition writes fresh rows.
+/// Rows the read experiments' native and OTLP fixtures spread over their
+/// day of event time; rows past it continue into the following days.
 pub const WRITE_FIXTURE_ROWS: i64 = 2_000_000;
+
+/// Rows per day of event time the L1 write cases send: one row per
+/// microsecond, so event time advances like a live stream of a million rows
+/// a second. A case's rows then stay within one hourly partition, as live
+/// traffic's near-current timestamps do, instead of sweeping a synthetic day
+/// that splits every shard generation into one staged member per hour.
+pub const WRITE_EVENT_ROWS_PER_DAY: i64 = 86_400_000_000;
 
 /// Strict point-lookup p99 objective, milliseconds; equality misses.
 pub const POINT_P99_MS: f64 = 5.0;
@@ -613,10 +620,10 @@ fn l1_records(root: &Path) -> Vec<Record> {
 /// L2 must match.
 fn write_fixture() -> Value {
     json!({
-        "native": format!("native-2m: events rows into bifrost.datasets.events_ingest, {WRITE_FIXTURE_ROWS} rows per day, fresh ids every window"),
-        "spans": format!("spans-2m: GenAI/HTTP spans into bifrost.traces.spans, {WRITE_FIXTURE_ROWS} spans per day, fresh ids every window"),
-        "spans_1k": format!("spans-1k-2m: the spans-2m spans at about 1 KiB of OTLP wire each (Kubernetes and SDK resource attributes, twelve more span attributes, a prompt and a log event per span) into bifrost.traces.spans, {WRITE_FIXTURE_ROWS} spans per day, ids distinct from spans-2m, fresh ids every window"),
-        "logs": format!("logs-2m: bulky Kubernetes logs into bifrost.logs.records, {WRITE_FIXTURE_ROWS} records per day, fresh ids every window"),
+        "native": format!("native-live: events rows into bifrost.datasets.events_ingest, {WRITE_EVENT_ROWS_PER_DAY} rows per day, fresh ids every window"),
+        "spans": format!("spans-live: GenAI/HTTP spans into bifrost.traces.spans, {WRITE_EVENT_ROWS_PER_DAY} spans per day, fresh ids every window"),
+        "spans_1k": format!("spans-1k-live: the spans-live spans at about 1 KiB of OTLP wire each (Kubernetes and SDK resource attributes, twelve more span attributes, a prompt and a log event per span) into bifrost.traces.spans, {WRITE_EVENT_ROWS_PER_DAY} spans per day, ids distinct from spans-live, fresh ids every window"),
+        "logs": format!("logs-live: bulky Kubernetes logs into bifrost.logs.records, {WRITE_EVENT_ROWS_PER_DAY} records per day, fresh ids every window"),
     })
 }
 
@@ -1635,13 +1642,16 @@ async fn start(settings: &[(&str, &str)]) -> Result<LocalServer> {
 pub type Lane = (WriteOp, run::Sender, Arc<AtomicI64>);
 
 /// Every write path of `ops`, in that order, over the public `client`, each
-/// cursor at zero.
+/// cursor at zero, spreading `rows_per_day` rows over each day of event time:
+/// [`WRITE_EVENT_ROWS_PER_DAY`] for measured ingest (the L1 write cases and
+/// L2 `competing`), [`WRITE_FIXTURE_ROWS`] for the storage samples read
+/// experiments load.
 ///
 /// # Errors
 ///
 /// Returns the native writer's connection or registration failure, or the
 /// OTLP connection failure.
-async fn lanes(client: &WyrdClient, ops: &[WriteOp]) -> Result<Vec<Lane>> {
+async fn lanes(client: &WyrdClient, ops: &[WriteOp], rows_per_day: i64) -> Result<Vec<Lane>> {
     let otlp = run::Otlp::connect(client).await?;
     let mut lanes = Vec::new();
     for op in ops {
@@ -1652,7 +1662,7 @@ async fn lanes(client: &WyrdClient, ops: &[WriteOp]) -> Result<Vec<Lane>> {
                     workload::INGEST_TABLE,
                     workload::Fixture {
                         first: 0,
-                        rows: WRITE_FIXTURE_ROWS,
+                        rows: rows_per_day,
                     },
                 )
                 .await?
@@ -1660,14 +1670,14 @@ async fn lanes(client: &WyrdClient, ops: &[WriteOp]) -> Result<Vec<Lane>> {
             WriteOp::Spans | WriteOp::WideSpans => run::Sender::Spans(
                 otlp.clone(),
                 telemetry::Telemetry {
-                    spans: WRITE_FIXTURE_ROWS,
+                    spans: rows_per_day,
                     wide: *op == WriteOp::WideSpans,
                 },
             ),
             WriteOp::Logs => run::Sender::Logs(
                 otlp.clone(),
                 logs::Logs {
-                    records: WRITE_FIXTURE_ROWS,
+                    records: rows_per_day,
                 },
             ),
         };
@@ -1832,6 +1842,38 @@ mod tests {
             )
         );
         assert_ne!(sharded, limits(&PARQUET_ENV, None));
+    }
+
+    /// Measured ingest sends near-live event time: even the fastest case's
+    /// rows (native at about 2.6M rows/s over a 150 s case, under 400M rows)
+    /// stay inside the first hourly partition on every write path.
+    #[test]
+    fn measured_ingest_stays_within_one_hourly_partition() {
+        const CASE_ROWS: i64 = 400_000_000;
+        let hour_nanos = workload::HOUR_MS * 1_000_000;
+        let native = workload::Fixture {
+            first: 0,
+            rows: WRITE_EVENT_ROWS_PER_DAY,
+        };
+        assert!(
+            native.event_time(CASE_ROWS) - native.event_time(0) < workload::HOUR_MS,
+            "native"
+        );
+        let spans = telemetry::Telemetry {
+            spans: WRITE_EVENT_ROWS_PER_DAY,
+            wide: false,
+        };
+        assert!(
+            spans.start_nanos(CASE_ROWS) - spans.start_nanos(0) < hour_nanos,
+            "spans"
+        );
+        let logs = logs::Logs {
+            records: WRITE_EVENT_ROWS_PER_DAY,
+        };
+        assert!(
+            logs.time_nanos(CASE_ROWS) - logs.time_nanos(0) < hour_nanos,
+            "logs"
+        );
     }
 
     /// The two hot halves split each fixture into whole traces whose start

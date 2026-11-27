@@ -479,7 +479,10 @@ typed columns:
 - `bifrost.verification.execution_events` retains typed execution lifecycle, invocation
   and publication facts, including bounded authored JSON in its existing sensitive value
   semantics. It preserves server-assigned event identity, execution sequence/cut and
-  producer indices/attempt. Extend its versioned metadata for authoritative terminal
+  producer indices/attempt. A `status` event records a queued execution's lifecycle
+  transition after its queue commit and is never a checkpoint; a cancellation's carries
+  the sanitized error the cancellation recorded, so work that never checkpointed keeps
+  its status and error once its queue row is gone. Extend its versioned metadata for authoritative terminal
   selection: exact result ID or null, full sanitized error and recorded
   tenant/Verifier/subject/repository/actor identity; inspectable invocation/disposition
   records; complete file/directory manifests with private verified File associations,
@@ -2382,7 +2385,7 @@ explicit Blooms, replacing generic Service-first tracking defaults:
 | parameters | day(run_started_at) | experiment_card_uid ASC, name ASC, run_id ASC | experiment_card_uid, run_id, name, value_string |
 | metrics | day(observed_at) | experiment_card_uid ASC, name ASC, run_id ASC, step DESC | experiment_card_uid, run_id, name |
 | hardware | day(observed_at) | experiment_card_uid ASC, run_id ASC, producer_id ASC, observed_at ASC | experiment_card_uid, run_id, name, producer_id, resource_key |
-| associations | day(run_started_at) | experiment_card_uid ASC, run_id ASC, logical_path ASC, run_sequence DESC | experiment_card_uid, run_id, card_uid, card_name, logical_path |
+| associations | day(run_started_at) | experiment_card_uid ASC, run_id ASC, logical_path ASC, run_sequence DESC | experiment_card_uid, run_id, associated_card_uid, card_name, logical_path |
 
 Nullable sort keys use NULLS LAST. UID clustering groups equality matches; it is
 not user ordering or a global index. Preserve existing layout validation, writer

@@ -1,5 +1,6 @@
 <script>
   import CopyBtn from './CopyBtn.svelte';
+  import Code from './Code.svelte';
   import Fact from './Fact.svelte';
   import Lifecycle from './Lifecycle.svelte';
   import { REPOS, CONN, cardYaml, tomlFor } from './catalog.js';
@@ -78,7 +79,7 @@
       <a class="tab" role="tab" href={repoHref({ dtab: 'toml' })} aria-selected={ui.dtab === 'toml'} data-tab="toml">wyrd.toml</a>
     </div>
     <div class="tabpanel" role="tabpanel">
-      <pre class="code small-code" data-testid="decl">{decl}</pre>
+      <Code code={decl} lang={ui.dtab === 'yaml' ? 'yaml' : 'toml'} class="small-code" data-testid="decl" />
       <p class="note small">Read-only. Change policy by editing the declaration and running wyrd declare.</p>
     </div>
   </section>

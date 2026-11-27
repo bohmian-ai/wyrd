@@ -1,0 +1,14 @@
+# A desk whose agent answers are reviewed by sandboxed Python that returns a
+# code review report, so a person can assess its findings. No model.
+apiVersion: wyrd/v1
+kind: Service
+metadata:
+  name: review-desk
+  version: 1.0.0
+spec:
+  service_type: agent
+  components:
+    - alias: agent
+      ref: ./review-agent.yaml
+      verified_by:
+        - verifier: ./reports-findings.yaml

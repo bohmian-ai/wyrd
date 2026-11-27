@@ -37,11 +37,12 @@
 <script lang="ts">
   import type { Snippet } from 'svelte';
   import type { ActionProps, QueryResult } from '../contract.js';
-  import { EXECUTION_STATUS, EXECUTION_VERDICT, KEY_COLUMNS, LIST_LIMIT, STATUS_NAMES, cellText, columnLabel, isInstant, listSort, severityLevel, shortId, shownColumns, signalColumns, sortColumns, type ListSort, type RecordTableProps } from '../loaders.js';
+  import { EXECUTION_VERDICTS, KEY_COLUMNS, LIST_LIMIT, STATUS_NAMES, cellText, columnLabel, isInstant, listSort, severityLevel, shortId, shownColumns, signalColumns, sortColumns, type ListSort, type RecordTableProps } from '../loaders.js';
   import { fmtCount } from '../format.js';
   import { columnIndex, numeric } from '../plot.js';
   import ActionButton from './ActionButton.svelte';
   import ActionNote from './ActionNote.svelte';
+  import StatusMark from './StatusMark.svelte';
   import DurationBar from './DurationBar.svelte';
   import EmptyState from './EmptyState.svelte';
   import StatusPill, { type Tone } from './StatusPill.svelte';
@@ -77,7 +78,7 @@
   function tally(members: readonly (readonly unknown[])[]) {
     const at = rows ? columnIndex(rows, 'verdict') : -1;
     const n = (verdict: string | null) => members.filter((row) => row[at] === verdict).length;
-    return [counted(members.length), ...Object.keys(EXECUTION_VERDICT).filter((verdict) => n(verdict)).map((verdict) => `${n(verdict)} ${verdict}`), ...(n(null) ? [`${n(null)} no verdict`] : [])].join(' · ');
+    return [counted(members.length), ...EXECUTION_VERDICTS.filter((verdict) => n(verdict)).map((verdict) => `${n(verdict)} ${verdict}`), ...(n(null) ? [`${n(null)} no verdict`] : [])].join(' · ');
   }
   /** The executions table's `min-width` in its style: below it the table scrolls sideways and the foot says so. */
   const EXECUTIONS_MIN = 880;
@@ -235,6 +236,12 @@
     onaction?.({ name: 'record.open', input: target });
   }
 
+  /** Open the review sets of `pull`, a pull request column value (`<Repository Card>#<number>`), at the row's own review set. */
+  function openPull(pull: string, generation: unknown) {
+    const at = pull.lastIndexOf('#');
+    onaction?.({ name: 'pull_request.open', input: { repository: pull.slice(0, at), number: Number(pull.slice(at + 1)), ...(typeof generation === 'string' ? { generation } : {}) } });
+  }
+
   function onscroll(event: Event) {
     reading = (event.currentTarget as HTMLElement).scrollTop > 0;
   }
@@ -342,11 +349,13 @@
                     {@const value = row[columnIndex(rows, column)]}
                     {#if column === extrasBefore}{@render extras(rows, row, traceCounts)}{/if}<td class:name={signal && column === 'name'} class={pinned(column)}>
                       {#if signal === 'executions' && column === 'verdict'}
-                        {@const mark = EXECUTION_VERDICT[String(value)]}
-                        {#if mark}<span class="badge tone-{mark[2]}"><span aria-hidden="true">{mark[0]}</span>{mark[1]}</span>{:else}<span class="null">none</span>{/if}
+                        {#if value != null}<StatusMark value={String(value)} badge />{:else}<span class="null">none</span>{/if}
                       {:else if signal === 'executions' && column === 'status'}
-                        {@const mark = EXECUTION_STATUS[String(value)] ?? ['', String(value), 'text']}
-                        <span class="st tone-{mark[2]}" title={value === 'not recorded' ? UNSETTLED : undefined}><span aria-hidden="true">{mark[0]}</span>{mark[1]}</span>
+                        <StatusMark value={String(value)} title={value === 'not recorded' ? UNSETTLED : undefined} />
+                      {:else if signal === 'executions' && column === 'pull_request' && typeof value === 'string'}
+                        <button type="button" class="pull" title="Open the review sets of {value}" onclick={(event) => (event.stopPropagation(), openPull(value, row[columnIndex(rows, 'review_set')]))}>{value}</button>
+                      {:else if signal === 'executions' && column === 'head' && typeof value === 'string'}
+                        <span class="id" title={value}>{value.slice(0, 7)}</span>
                       {:else if signal === 'executions' && value === null}
                         <span class="null">—</span>
                       {:else if signal === 'executions' && column === 'recorded_at'}
@@ -401,13 +410,13 @@
       {/if}
     </div>
     <ActionNote state={openState} />
-    {#if query && !more}
+    {#if query && !more && onaction}
       <span class="query">
         <ActionButton
           variant="link"
           label="Open in Query"
           icon="↗"
-          state={onaction ? actions['record.open_in_query'] : { state: 'unavailable', reason: 'This host has no Query' }}
+          state={actions['record.open_in_query']}
           onclick={() => onaction?.({ name: 'record.open_in_query', input: query })}
         />
       </span>
@@ -460,6 +469,17 @@
 {/snippet}
 
 <style>
+  .pull {
+    padding: 0;
+    border: 0;
+    background: transparent;
+    color: var(--declare);
+    font: inherit;
+    cursor: pointer;
+  }
+  .pull:hover {
+    text-decoration: underline;
+  }
   .query {
     align-self: flex-end;
   }
@@ -656,38 +676,6 @@
   }
   .null {
     color: var(--muted);
-  }
-  .st,
-  .badge {
-    display: inline-flex;
-    align-items: center;
-    gap: 5px;
-    font: 12px var(--font-mono);
-    white-space: nowrap;
-  }
-  .badge {
-    padding: 0 6px;
-    border: 2px solid currentColor;
-    border-radius: var(--r);
-    font: 11px/16px var(--font-mono);
-  }
-  .tone-text {
-    color: var(--text);
-  }
-  .tone-muted {
-    color: var(--muted);
-  }
-  .tone-run {
-    color: var(--declare);
-  }
-  .tone-ok {
-    color: var(--ok);
-  }
-  .tone-warn {
-    color: var(--warn);
-  }
-  .tone-danger {
-    color: var(--danger);
   }
   [data-signal='executions'] table {
     min-width: 880px;

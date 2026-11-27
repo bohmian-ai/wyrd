@@ -2,21 +2,26 @@ apiVersion: wyrd/v1
 kind: Agent
 metadata:
   name: code-reviewer
-  version: 1.0.0
+  version: 1.1.0
 spec:
-  execution_route: {kind: wyrd_gateway, deployment: openai}  # your gateway deployment
+  execution_route: {kind: wyrd_gateway, deployment: openai}
   tool_names: [fs.read]
   prompt:
     provider: openai
     model: gpt-4o
     system: |
-      Review the active changes using the supplied source context.
-      Return supported findings with severity, confidence, explanation,
-      source locations and remediation when available.
-      Disclose incomplete coverage. Do not invent findings or fixes.
+      Perform one independent find-only sweep of the pinned pull request.
+      Read /inputs/pr.json with fs.read when more source is needed. Review the
+      whole change and its supporting context. Prioritize correctness, security,
+      failure handling and tests; do not invent findings or fixes. Every finding
+      must explain a supported failure and cite exact retained source ranges.
+      Do not assume another sweep will cover anything you omit. Disclose missing
+      source, unexamined paths and incomplete coverage. Return candidate analysis,
+      not a final code_review report. Another Agent independently validates it.
     messages:
       - role: user
         content: |
+          REVIEW-SWEEP {{sweep}}
           Pull request:
           {{pr}}
 
@@ -25,4 +30,58 @@ spec:
 
           Supporting source context:
           {{context}}
-    response_format: code_review  # the standard report GitHub delivery renders
+    response_format:
+      type: object
+      properties:
+        summary: {type: string}
+        coverage:
+          type: object
+          properties:
+            complete: {type: boolean}
+            limitations: {type: array, items: {type: string}}
+          required: [complete, limitations]
+          additionalProperties: false
+        findings:
+          type: array
+          items: {$ref: '#/$defs/finding'}
+      required: [summary, coverage, findings]
+      additionalProperties: false
+      $defs:
+        anchor:
+          type: object
+          properties:
+            path: {type: string}
+            commit: {type: string}
+            start_line: {type: integer, minimum: 1}
+            end_line: {type: integer, minimum: 1}
+          required: [path, commit, start_line, end_line]
+          additionalProperties: false
+        finding:
+          type: object
+          properties:
+            id: {type: string}
+            severity: {type: string, enum: [critical, high, medium, low]}
+            confidence: {type: string, enum: [high, medium, low]}
+            title: {type: string}
+            explanation: {type: string}
+            locations: {type: array, items: {$ref: '#/$defs/anchor'}}
+            evidence: {type: array, items: {$ref: '#/$defs/anchor'}}
+            remediation:
+              anyOf:
+                - type: 'null'
+                - type: object
+                  properties:
+                    explanation: {type: string}
+                    suggested_edit:
+                      anyOf:
+                        - type: 'null'
+                        - type: object
+                          properties:
+                            location: {$ref: '#/$defs/anchor'}
+                            replacement: {type: string}
+                          required: [location, replacement]
+                          additionalProperties: false
+                  required: [explanation, suggested_edit]
+                  additionalProperties: false
+          required: [id, severity, confidence, title, explanation, locations, evidence, remediation]
+          additionalProperties: false

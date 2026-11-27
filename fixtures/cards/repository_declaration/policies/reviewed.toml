@@ -1,0 +1,6 @@
+[repository.metadata]
+version = "0.3.0"
+
+[repository.verified_by]
+verifier = ["./pull-request-review.yaml"]
+runs_on = { kind = "pull_request" }

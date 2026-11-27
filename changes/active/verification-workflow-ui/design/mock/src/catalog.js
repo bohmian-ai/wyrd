@@ -1,6 +1,7 @@
 // Mock data only: every Verifier definition, execution, review set and Repository Card this preview lists. Names,
 // ids, timestamps and check spellings are samples; nothing here is a wire contract.
 import { PR_REVIEW, I, O, T, NOW, UPDATES, runningExecution, completedExecution, finishRunning } from './data.js';
+import { CODE_REVIEW, CODE_REVIEW_EXECUTIONS, CODE_REVIEW_SETS, CODE_REVIEW_REPO } from './codereview.js';
 
 /* ---------- Definitions (exact name@version) ---------- */
 
@@ -172,9 +173,10 @@ const RUNS_ON = {
   'answer-judged@1.0.0': [{ kind: 'Service', target: 'assistant@2.0.0', when: '25% of calls', state: 'active' }],
   'latency-drift@1.0.0': [{ kind: 'Service', target: 'assistant@2.0.0', when: 'daily 00:00 UTC', state: 'active' }],
   'model-release@1.0.0': [{ kind: 'Model', target: 'refund-classifier@2.3.0', when: 'on registration', state: 'active' }],
+  'code-review@1.0.0': [{ kind: 'Repository', target: 'refund-worker@2.0.0', when: 'pull_request', state: 'active', href: repoHref('refund-worker') }],
 };
 
-export const DEFS = Object.fromEntries([PR_REVIEW, PR_REVIEW_120, POLICY, DOCUMENT_FORMATS, TOOL_REVIEW, ANSWER_CHECK, ANSWER_JUDGED, DEPENDENCY_AUDIT, SESSION, DRIFT, MODEL_RELEASE]
+export const DEFS = Object.fromEntries([PR_REVIEW, PR_REVIEW_120, POLICY, DOCUMENT_FORMATS, TOOL_REVIEW, ANSWER_CHECK, ANSWER_JUDGED, DEPENDENCY_AUDIT, SESSION, DRIFT, MODEL_RELEASE, CODE_REVIEW]
   .map((d) => { const key = `${d.name}@${d.version}`; return [key, { ...d, key, runsOn: RUNS_ON[key] ?? [] }]; }));
 export const versionsOf = (name) => Object.values(DEFS).filter((d) => d.name === name).map((d) => d.version).sort().reverse();
 
@@ -220,6 +222,7 @@ export const REPOS = [
       '0.3.0': { uid: '01a3b5e8…6f12', registered: '2026-11-02 13:55', verifiers: [] },
       '0.2.0': { uid: '01a37c90…d41e', registered: '2026-10-09 08:40', verifiers: [['pr-review', '1.2.0']] },
     } },
+  CODE_REVIEW_REPO,
   { card: null, full: 'acme/web-checkout', id: '741660215', access: true },
 ];
 
@@ -273,6 +276,7 @@ export const REVIEW_SETS = [
   // Arrives through the simulated live feed: a new head on PR 482.
   { id: 'rs-482-4', card: 'payments-api', policy: '1.4.0', pr: 482, title: 'Cache refund eligibility per merchant', head: 'e07b3d5', occurrence: 'new head', at: T(14, 59, 55),
     members: ['exe-e07b3d51', 'exe-e07b3d62'], hidden: true },
+  ...CODE_REVIEW_SETS,
 ];
 
 /* ---------- Executions ---------- */
@@ -537,6 +541,7 @@ function build() {
     derive(R('exe-9b77d2a4', 'pr-review@1.2.0', T(11, 2, 51, 5), 'completed', 'passed', PR('ledger', 215, 'Post ledger adjustments idempotently', 'e14c5b8', 'rs-215-1', '1.0.0'))),
     derive(R('exe-6a0d3f52', 'pr-review@1.2.0', T(10, 31, 17, 2), 'completed', 'passed', PR('docs-site', 88, 'Move API reference to generated pages', 'a90b1c4', 'rs-88-1', '0.2.0'))),
     ...DRIFT_DAYS.map((_, k) => driftExec(k)),
+    ...CODE_REVIEW_EXECUTIONS,
     // Arrive through the simulated live feed.
     { ...policyExec(R('exe-80a1f3c9', null, T(14, 59, 50), 'completed', 'passed', { ...DESK, run: 'run-80a1f3', session: null }),
       { refund: 35, text: 'Under the refunds policy, you can get a refund of $35.', trace: '80a1…e3f7' }), hidden: true },

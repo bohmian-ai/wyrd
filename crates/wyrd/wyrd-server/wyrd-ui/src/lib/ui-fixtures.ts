@@ -356,15 +356,15 @@ export const VERIFIER_UIDS = { policy: '01a1e602-c0e3-7880-ad65-f29c521418cb', d
 export const verifierLabels = { [VERIFIER_UIDS.policy]: 'ticket-policy@1.1.0', [VERIFIER_UIDS.drift]: 'latency-drift@1.0.0' };
 /** Executions, as the Verify list reads them: shown columns, then execution_id. Completed with each verdict, a recorded cancel, a direct execution with no result, completed before its result row is visible, and one waiting. */
 export const executions = result(
-  [col('recorded_at', 'Timestamp(µs, "+00:00")'), col('verifier_card_uid'), col('subject_name'), col('run_id'), col('group_id'), col('service_name'), col('status'), col('verdict'), col('execution_id')],
+  [col('recorded_at', 'Timestamp(µs, "+00:00")'), col('verifier_card_uid'), col('subject_name'), col('run_id'), col('group_id'), col('service_name'), col('status'), col('verdict'), col('execution_id'), col('pull_request'), col('review_set'), col('head'), col('policy')],
   [
-    ['2026-10-20T11:58:02.412000Z', VERIFIER_UIDS.policy, 'support-agent', '01a1e602-c9a9-7d0b-a028-5acc7427195f', null, 'support-api', 'completed', 'failed', 'exec_failed'],
-    ['2026-10-20T11:57:41.000000Z', VERIFIER_UIDS.policy, 'support-agent', '01a1e602-c7e4-7396-97d9-a8f9dfc2cde9', 'conversation-7', 'support-api', 'completed', 'passed', 'exec_passed'],
-    ['2026-10-20T11:40:00.000000Z', VERIFIER_UIDS.drift, 'latency-model', null, null, null, 'completed', 'inconclusive', 'exec_inconclusive'],
-    ['2026-10-20T11:31:10.000000Z', VERIFIER_UIDS.drift, 'latency-model', null, null, null, 'cancelled', null, 'exec_cancelled'],
-    ['2026-10-20T11:30:00.000000Z', VERIFIER_UIDS.policy, 'support-agent', null, null, 'support-api', 'not recorded', null, 'exec_open'],
-    ['2026-10-20T11:29:00.000000Z', VERIFIER_UIDS.policy, 'support-agent', null, null, 'support-api', 'completed', null, 'exec_lagging'],
-    ['2026-10-20T11:28:00.000000Z', VERIFIER_UIDS.policy, 'support-agent', null, null, 'support-api', 'waiting', null, 'exec_waiting']
+    ['2026-10-20T11:58:02.412000Z', VERIFIER_UIDS.policy, 'support-agent', '01a1e602-c9a9-7d0b-a028-5acc7427195f', null, 'support-api', 'completed', 'failed', 'exec_failed', 'payments-api#482', '01a1e7a0-5b1c-7d2e-9c41-0f6d2b7a9e11', '9f2c1ab0c4', 'payments-api@1.4.0'],
+    ['2026-10-20T11:57:41.000000Z', VERIFIER_UIDS.policy, 'support-agent', '01a1e602-c7e4-7396-97d9-a8f9dfc2cde9', 'conversation-7', 'support-api', 'completed', 'passed', 'exec_passed', 'payments-api#482', '01a1e7a0-5b1c-7d2e-9c41-0f6d2b7a9e11', '9f2c1ab0c4', 'payments-api@1.4.0'],
+    ['2026-10-20T11:40:00.000000Z', VERIFIER_UIDS.drift, 'latency-model', null, null, null, 'completed', 'inconclusive', 'exec_inconclusive', null, null, null, null],
+    ['2026-10-20T11:31:10.000000Z', VERIFIER_UIDS.drift, 'latency-model', null, null, null, 'cancelled', null, 'exec_cancelled', null, null, null, null],
+    ['2026-10-20T11:30:00.000000Z', VERIFIER_UIDS.policy, 'support-agent', null, null, 'support-api', 'not recorded', null, 'exec_open', null, null, null, null],
+    ['2026-10-20T11:29:00.000000Z', VERIFIER_UIDS.policy, 'support-agent', null, null, 'support-api', 'completed', null, 'exec_lagging', null, null, null, null],
+    ['2026-10-20T11:28:00.000000Z', VERIFIER_UIDS.policy, 'support-agent', null, null, 'support-api', 'waiting', null, 'exec_waiting', null, null, null, null]
   ]
 );
 /** Executions per bucket by verdict and by Verifier, as the two Verify charts read them. */
@@ -473,8 +473,8 @@ function emptied(value: unknown): unknown {
   return value;
 }
 
-/** Execution ids the fixtures answer: running, settled, a session judgment, and a drift judgment. */
-export const EXECUTIONS = { running: 'exec_running', settled: 'exec_settled', session: 'exec_session', drift: 'exec_drift' } as const;
+/** Execution ids the fixtures answer: running, settled, a session judgment, a drift judgment, and one waiting for input and approvals. */
+export const EXECUTIONS = { running: 'exec_running', settled: 'exec_settled', session: 'exec_session', drift: 'exec_drift', approval: 'exec_approval', reviewed: 'exec_reviewed' } as const;
 const produced = (step_id: string, attempt = 1, item_index: number | null = null, iteration_index: number | null = null) => ({ step_id, attempt, item_index, iteration_index });
 const judged = (id: string, outcome: CardTypes.RequirementOutcome, statement: string, extra: object = {}) => ({ id, outcome, statement, reason: outcome === 'passed' ? null : `${id} did not hold`, ...extra });
 /** The drift judgment `exec_drift` recorded: one drifted feature, one stable, one without a score. */
@@ -497,6 +497,7 @@ const settledRequirements = [
 export const executionStatus = {
   exec_running: { execution_id: 'exec_running', status: 'running', dispatches: [] },
   exec_settled: { execution_id: 'exec_settled', status: 'completed', dispatches: [], result: resultOf('exec_settled', VERIFIER, 'failed', settledRequirements) },
+  exec_reviewed: { execution_id: 'exec_reviewed', status: 'completed', dispatches: [], result: resultOf('exec_reviewed', VERIFIER, 'failed', settledRequirements) },
   exec_session: {
     execution_id: 'exec_session',
     status: 'completed',
@@ -506,12 +507,26 @@ export const executionStatus = {
     result: resultOf('exec_session', SESSION_VERIFIER, 'failed', [judged('all-passed', 'failed', 'No reply in the session failed', { actual: ['failed', 'passed'] })])
   },
   exec_drift: { execution_id: 'exec_drift', status: 'completed', dispatches: [], result: resultOf('exec_drift', DRIFT_VERIFIER, 'failed', [judged('latency-stable', 'failed', 'Latency stays within its fitted baseline', { detail: { drift: driftReport } })]) },
-  exec_m2: { execution_id: 'exec_m2', status: 'completed', dispatches: [], result: resultOf('exec_m2', VERIFIER, 'passed', []) }
+  exec_m2: { execution_id: 'exec_m2', status: 'completed', dispatches: [], result: resultOf('exec_m2', VERIFIER, 'passed', []) },
+  exec_approval: {
+    execution_id: 'exec_approval',
+    status: 'waiting',
+    dispatches: [],
+    waiting: ['eval_report'],
+    input_waits: [{ task_id: 'compare', slots: ['eval_report'] }],
+    approvals: [
+      { approval_id: 'apo_release_0', step_id: 'release', item: 0, iteration: null, message: 'Promote item 0 of refund-classifier?', status: 'pending', actor_id: null, decided_at: null, reason: null },
+      { approval_id: 'apo_release_1', step_id: 'release', item: 1, iteration: null, message: 'Promote item 1 of refund-classifier?', status: 'approved', actor_id: 'pr_ana', decided_at: '2026-10-20T11:40:00Z', reason: 'reviewed the diff' },
+      { approval_id: 'apo_review_0', step_id: 'review', item: null, iteration: 0, message: 'Reviewed?', status: 'rejected', actor_id: 'pr_bo', decided_at: '2026-10-20T11:41:00Z', reason: null },
+      { approval_id: 'apo_review_1', step_id: 'review', item: null, iteration: 1, message: 'Reviewed again?', status: 'pending', actor_id: null, decided_at: null, reason: null }
+    ]
+  }
 } as unknown as Record<string, VerificationExecutionState>;
 const action = (producer: ReturnType<typeof produced>, status: string, speculation = 'none', reason: string | null = null) => ({ state: 'action', producer, status, speculation, reason });
 /** Recorded invocations by execution id: retries, a started step, and requirement judgments. */
 export const invocations = {
   exec_running: [action(produced('read-photo'), 'succeeded'), action(produced('score'), 'failed', 'none', 'timed out'), action(produced('score', 2), 'succeeded'), { state: 'started', producer: produced('classify'), speculation: 'none' }],
+  exec_approval: [action(produced('gather'), 'succeeded'), { state: 'started', producer: produced('audit'), speculation: 'none' }],
   exec_settled: [
     action(produced('read-photo'), 'succeeded'),
     action(produced('score'), 'failed', 'none', 'timed out'),
@@ -549,12 +564,106 @@ export const executionDetails = {
     steps: [{ id: 'score', status: 'succeeded', attempts: 2, duration_ms: 1840 }, { id: 'classify', status: 'succeeded', attempts: 1, duration_ms: 920, provenance: { agent: AGENT } }]
   }
 } as unknown as CardTypes.VerificationDetails;
+const HEAD = '9f2c1ab'.padEnd(40, '0');
+const refundSource = ['def refund(order, days):', '    """Refund an order inside the policy window."""', '    window = 31', '    if days <= window:', '        return order.total', '    return 0', ''].join('\n');
+const at = (start_line: number, end_line = start_line, path = 'src/refund.py') => ({ path, commit: HEAD, start_line, end_line });
+/** The code review report `exec_reviewed` delivered from its `review` step: one finding placed inline with a suggestion, one whose anchor the server refused. */
+export const reviewReport = {
+  format: 'code_review',
+  version: 1,
+  summary: 'The refund window disagrees with the 30-day policy.',
+  coverage: { complete: false, limitations: ['tests/ was not read'] },
+  findings: [
+    {
+      id: 'refund-window',
+      title: 'Refund window is 31 days, policy says 30',
+      severity: 'high',
+      confidence: 'high',
+      explanation: 'The window constant admits refunds one day past the policy.',
+      locations: [at(3)],
+      evidence: [at(4, 5)],
+      remediation: { explanation: 'Use the policy value.', suggested_edit: { location: at(3), replacement: '    window = 30' } }
+    },
+    { id: 'docstring', title: 'Docstring omits the window', severity: 'low', confidence: 'medium', explanation: 'Readers cannot see the window length.', locations: [at(40, 41)], evidence: [], remediation: null }
+  ]
+};
+/** The completed records of `exec_reviewed`, with the review the server selected and placed. */
+export const reviewedDetails = {
+  ...resultOf('exec_reviewed', VERIFIER, 'failed', settledRequirements.map((each) => ({ ...each, check: { kind: 'assert', operator: 'is_non_empty' }, provenance: null, tool_calls: [] }))),
+  outcome: {
+    verdict: 'failed',
+    requirements: settledRequirements.map((each) => ({ ...each, check: { kind: 'assert', operator: 'is_non_empty' } })),
+    steps: [
+      { id: 'read', status: 'succeeded', attempts: 1, duration_ms: 120, output: { files: { 'src/refund.py': refundSource } } },
+      { id: 'review', status: 'succeeded', attempts: 1, duration_ms: 4200, output: reviewReport }
+    ]
+  },
+  review: {
+    state: 'selected',
+    source: { step: 'review', item: null },
+    findings: [
+      {
+        id: 'refund-window',
+        comment: { placement: 'inline', suggestion: true },
+        anchors: [
+          { index: 0, role: 'location', source: { state: 'retained', step: 'read', pointer: '/files/src~1refund.py', first_line: 1, changed: true } },
+          { index: 0, role: 'evidence', source: { state: 'retained', step: 'read', pointer: '/files/src~1refund.py', first_line: 1, changed: false } },
+          { index: 0, role: 'suggested_edit', source: { state: 'retained', step: 'read', pointer: '/files/src~1refund.py', first_line: 1, changed: true } }
+        ]
+      },
+      { id: 'docstring', comment: { placement: 'refused', reason: 'anchor_out_of_range' }, anchors: [{ index: 0, role: 'location', source: { state: 'refused', reason: 'anchor_out_of_range' } }] }
+    ]
+  }
+} as unknown as CardTypes.VerificationDetails;
+const feedbackOf = (assessment: CardTypes.FindingAssessment, principal_id: string, revision: number, note: string | null) => ({
+  assessment,
+  author: { principal_kind: 'user', principal_id },
+  created_at: '2026-10-20T12:01:00Z',
+  updated_at: '2026-10-20T12:05:00Z',
+  note,
+  result_id: 'res_reviewed',
+  revision,
+  target: { step: 'review', item: null, finding: 'refund-window' }
+});
+/** Feedback on `refund-window`: the reader's own, at revision 2, and one other reviewer's. */
+export const findingFeedback = { mine: feedbackOf('correct', 'usr_reader', 2, 'Policy doc says 30.'), others: [feedbackOf('not_actionable', 'usr_lead', 1, null)], next_cursor: null } as unknown as CardTypes.FindingFeedbackPage;
+/** One pull request's retained review sets: the latest after a push, and the earlier one it superseded. */
+export const REVIEW = { repository: 'payments-api', number: 482, latest: '01a1e7a0-5b1c-7d2e-9c41-0f6d2b7a9e11', earlier: '01a1e79f-2a40-7b93-8e15-6c0b1d4f7a22' } as const;
+const reviewSet = (generation: string, at: string, head: string, members: readonly string[], source: object) => [
+  '1.4.0',
+  'card_repository_payments-api_1.4.0',
+  at,
+  JSON.stringify({ host: 'github.com', repository_id: '718204331', number: REVIEW.number, base: { ref: 'main', sha: 'c0ffee1'.padEnd(40, '0') }, head: { ref: 'refund-window', sha: head.padEnd(40, '0') }, generation, members, ...source })
+];
+const reviewSets = [
+  reviewSet(REVIEW.latest, '2026-10-20T11:57:40.000000Z', '9f2c1ab', ['exec_failed', 'exec_passed'], { delivery_id: 'd-2', title: 'Refund window follows the 30-day policy', full_name: 'acme/payments-api' }),
+  reviewSet(REVIEW.earlier, '2026-10-20T11:28:00.000000Z', '41d07be', ['exec_cancelled', 'exec_waiting'], { request_key: 'review-1' })
+];
+const reviewMembers: Record<string, unknown[]> = {
+  exec_failed: ['exec_failed', VERIFIER_UIDS.policy, 'completed', 'failed', 'res_failed', JSON.stringify({ requirements: [{ id: 'policy-followed', outcome: 'failed' }, { id: 'tone', outcome: 'passed' }] })],
+  exec_passed: ['exec_passed', VERIFIER_UIDS.drift, 'completed', 'passed', 'res_passed', JSON.stringify({ requirements: [{ id: 'latency-stable', outcome: 'passed' }] })],
+  exec_cancelled: ['exec_cancelled', VERIFIER_UIDS.policy, 'cancelled', null, null, null],
+  exec_waiting: ['exec_waiting', VERIFIER_UIDS.drift, 'waiting', null, null, null]
+};
+/** The review-set reads: one pull request's history, one pinned set, and a set's members among the listed executions. */
+function reviewAnswer(sql: string, params: readonly unknown[]): QueryResult | undefined {
+  if (sql.includes("WHERE origin = 'pull_request'")) {
+    const mine = params[0] === REVIEW.repository && params[1] === String(REVIEW.number) ? reviewSets : [];
+    const rows = sql.includes("inputs ->> 'generation' =") ? mine.filter((row) => String(row[3]).includes(`"generation":"${params[2]}"`)) : mine;
+    return result([col('subject_version'), col('workload_card_uid'), col('recorded_at', 'Timestamp(µs, "+00:00")'), col('inputs')], rows);
+  }
+  if (!sql.startsWith('SELECT executions.execution_id')) return undefined;
+  const rows = params.slice(2).flatMap((id) => (reviewMembers[String(id)] ? [reviewMembers[String(id)]] : []));
+  return result([col('execution_id'), col('verifier_card_uid'), col('status'), col('verdict'), col('result_id'), col('output')], rows);
+}
+
 const executionMissing = { code: 'WYRD_VERIFICATION_404_EXECUTION_NOT_FOUND', title: 'Execution not found', status: 404 };
 /** Retained metadata rows the execution loader reads, by the SQL's distinguishing text. */
 function executionAnswer(sql: string, params: readonly unknown[]): QueryResult | undefined {
   if (sql.includes(') AS executions')) return undefined;
   const id = String(params[0]);
   if (sql.startsWith('SELECT verifier_card_uid')) return result([col('verifier_card_uid')], executionStatus[id] ? [[verifiers['ticket-policy@1.1.0'].metadata.uid]] : []);
+  if (sql.startsWith('SELECT subject_name')) return result([col('subject_name')], [['payments-api']]);
   if (sql.startsWith('SELECT to_json(inputs)')) return result([col('inputs')], [[JSON.stringify({ ticket: { answer: 'Refund issued' }, photo: null })]]);
   if (sql.startsWith('SELECT binding_id')) return result([col('binding_id'), col('window_start', NS), col('window_end', NS), col('ended_at', NS)], [['bind_01', '2026-10-20T10:00:00Z', '2026-10-20T11:00:00Z', '2026-10-20T11:00:05Z']]);
   if (sql.startsWith('SELECT r.execution_id'))
@@ -672,7 +781,9 @@ export const fixtureExecutor: Executor = {
           case 'verification.list_publications':
             return { ok: true, value: { execution_id: request.execution_id, items: publications[request.execution_id] ?? [], next_cursor: null } };
           case 'verification.get_execution_details':
-            return request.execution_id === 'exec_settled' ? { ok: true, value: executionDetails } : { ok: false, problem: executionMissing };
+            return request.execution_id === 'exec_settled' ? { ok: true, value: executionDetails } : request.execution_id === 'exec_reviewed' ? { ok: true, value: reviewedDetails } : { ok: false, problem: executionMissing };
+          case 'verification.get_finding_feedback':
+            return request.execution_id === 'exec_reviewed' && request.finding === 'refund-window' ? { ok: true, value: findingFeedback } : { ok: true, value: { mine: null, others: [], next_cursor: null } };
           case 'verification.get_publication':
             return bodies[request.name]
               ? { ok: true, value: { ...bodies[request.name], name: request.name, producer: { step_id: request.step_id, attempt: request.attempt, item_index: request.item_index ?? null, iteration_index: request.iteration_index ?? null } } }
@@ -680,7 +791,7 @@ export const fixtureExecutor: Executor = {
           case 'verification.read_publication_text':
             return { ok: true, value: { text: request.name === 'report' ? '# Report\n<img src=x onerror=alert(1)>' : null, truncated: false } };
           case 'bifrost.query': {
-            const recorded = executionAnswer(request.sql, request.params ?? []);
+            const recorded = reviewAnswer(request.sql, request.params ?? []) ?? executionAnswer(request.sql, request.params ?? []);
             if (recorded) return { ok: true, value: recorded };
             // Honour bound $1/$2 like the server, so a brushed range visibly narrows the plot.
             const observed = observeAnswer(request.sql);

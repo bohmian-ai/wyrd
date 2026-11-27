@@ -1,7 +1,7 @@
 ---
 id: TASK-007
 kind: implementation
-status: proposed
+status: complete
 spec: SPEC-verification-workflow-ui
 spec_revision: 8
 supporting_spec: SPEC-authorization-model
@@ -11,6 +11,8 @@ depends_on: [TASK-002, TASK-005]
 ---
 
 # Retained PR context and independent GitHub delivery status
+
+Review: **PASS** at `d74c51184` on 2026-11-25, including the R1 correction. See the [accepted verdict](../review/TASK-007-R1-d74c51184-01/verdict.md).
 
 ## Outcome and activation
 
@@ -95,6 +97,51 @@ fixtures alone cannot establish queue-free retained projection.
    inspection tests with repository Postgres/Bifrost and controlled provider.
    Current queue-free absent PR/delivery fields should produce behavioral RED.
    Fix only this read projection before later UI scenarios.
+   **Evidence (2026-11-24).** Dependency inputs: TASK-002 inspector/loader and
+   TASK-005 PR context at `e031fbd11`. Assertions:
+   `pg_github_delivery.rs` `after_queue_cleanup` (deletes the terminal row via
+   the superuser pool, asserts one row deleted, re-reads and compares
+   `status`/`pull_request`/`result`/`github_delivery`, no new execution, queue
+   or `delivery_requests` row) used by
+   `a_delivered_execution_reads_the_same_after_queue_cleanup`,
+   `a_new_head_during_delivery_skips_every_later_write` (skipped/superseded)
+   and `a_permanent_refusal_is_a_visible_failed_outcome` (failed/github_refused).
+   Command (`<sel>` = each `test(=pg_github_delivery::…)`):
+   `mise exec -- scripts/postgres/with-test-postgres.sh -- bash -lc 'mise run db:migrate:all:inner && cargo nextest run --locked -p wyrd-server --test integration -E "<sel>"'`.
+   RED: all three failed at `pg_github_delivery.rs:634` "pull_request is
+   retained" (left `null`). GREEN after `service.rs` reads the PR association
+   from the Scribe-acknowledged input record (`ExecutionRecord::pull_request`,
+   `inputs.rs`) when no queue row remains, returning
+   `WYRD_VALA_503_QUERY_VISIBILITY_UNAVAILABLE` if that record is not visible:
+   those three, `a_recorded_outcome_outlives_its_retry_receipts` and
+   `pg_github_pull_requests::pull_request_inspection_requires_repository_read`
+   pass; non-PR queue-free regressions
+   `pg_durable_verifier_work::failures_read_back_from_state_instead_of_the_queue_payload`
+   and `pg_deferred_evidence::task_input_waits_are_reported_while_an_independent_step_runs`
+   pass. Commit `5215b54d9`. **Mechanical deviation:** no owner deletes terminal
+   `wyrd.verifier_executions` rows, so the server tier deletes the row directly
+   and SDK/UI tiers use the new test seam `remove_settled_execution_row`.
+   Work that never checkpointed (superseded, draft, closed or access-lost
+   members; one claimed and fenced, the rest never ran): **RED** with
+   `WYRD_VERIFICATION_404_EXECUTION_NOT_FOUND` after cleanup
+   (`pg_github_pull_requests.rs`, read after the queue-row delete). Fix
+   (commit `70f4d5b6d`, design `999245ba5`): input records now store the
+   subject's `subject_kind`/`subject_name` (read beside the queue row at
+   admission), each cancellation stores its queue error on its terminal
+   `status` event, and `retained()` proves the parent from the input record and
+   takes status/error from the newest terminal `status` event once the queue
+   row is gone; such work is read-only. **GREEN:** the end of
+   `pull_request_lifecycle_admits_supersedes_and_ends_through_the_webhook`
+   deletes all ten cancelled rows and asserts `status`, `error`,
+   `pull_request` and `github_delivery` unchanged
+   (`cmd('test(=pg_github_pull_requests::pull_request_lifecycle_admits_supersedes_and_ends_through_the_webhook)')`).
+   Regression: `-E 'test(/^pg_(github|durable_verifier_work|verification_|deferred_evidence)/)'`
+   197 passed; wyrd-sql `pg_verifier_executions` 42 passed; `wyrd-server --lib`
+   680 passed; `lints`, `check:tenant-isolation`, `check:deps`,
+   `git diff --check` clean. **Limit:** records written before `70f4d5b6d`
+   carry no subject kind/name, so such work stays hidden after cleanup;
+   refused PR members still record no error on their status event.
+
 
 2. **Preserve authority and public consumers.** Against those same retained
    records, readers without the Repository parent, a shared-Verifier-only
@@ -109,6 +156,35 @@ fixtures alone cannot establish queue-free retained projection.
    owners; reuse their fixtures/runners and add actual selectors before RED.
    A new projection bypass or consumer loss should fail; unchanged authorization/
    decoding can be already-green regression proof with no manufactured churn.
+   **Evidence (2026-11-24).** Server: `pull_request_inspection_requires_repository_read`
+   (`pg_github_pull_requests.rs`) after queue-row delete asserts verifier-only
+   reader 404, a directly granted custom role holding only
+   `executions:read` on the Repository's exact scope (no Verifier or GitHub
+   configuration grant) reads equal `status`/`pull_request`/`result`/`github_delivery`,
+   `revoke_role` refuses it within `AUTHORITY_PROPAGATION` as
+   `WYRD_PERMISSION_403_DENIED_RBAC` (route-level, names no execution), and
+   another tenant's admin reads 404. Same command as scenario 1 with
+   `test(=pg_github_pull_requests::pull_request_inspection_requires_repository_read)`: GREEN
+   (commits `9f07f9c70`, `0c0a6ac3a`). Diagnoses: (a) an immediate read after revoke
+   returned 200 — cause: cache refresh is notification-driven, bounded at 5s
+   (`wyrd-security-posture.md` "Current authority and freshness"); (b) still 200
+   after 5s — cause: `bootstrap_user` binds roles with `RoleSource::Idp` and
+   `revoke_role` deletes only `source = 'direct'` bindings, silently returning
+   `Ok`; fixed in the test by a direct `grant_role`. **Risk:** the same silent
+   no-op makes `crates/wyrd/wyrd-testing/tests/bifrost/server/verification_runtime.rs:3073`
+   prove nothing about its revoked runner (outside this task's write set).
+   Consumers (already-green regression proof, added after the server fix; the
+   Rust SDK selector FAILED at `deferred_evidence.rs:530` with `service.rs`
+   restored to `5215b54d9~1`, establishing assertion strength):
+   Rust `WYRD_REG_E2E=1 mise exec -- scripts/postgres/with-test-postgres.sh -- bash -lc "mise run db:migrate:all:inner && cargo nextest run --locked -p wyrd-ai --test integration -P journey --run-ignored=all -E 'test(=deferred_evidence::pg_tests::a_person_approves_the_pending_signoff)'"`;
+   Python `… -- bash -lc "mise run db:migrate:inner && cd sdks/wyrd-sdk-python && uv run python -m pytest -q tests/integration/test_deferred_evidence.py -k approves"`;
+   TypeScript `… -- bash -lc "mise run db:migrate:inner && cd sdks/wyrd-sdk-ts/wyrd && pnpm exec vitest run tests/integration/deferred-evidence.test.ts -t 'approves the pending signoff'"`;
+   MCP `… -- bash -lc "mise run db:migrate:all:inner && cargo nextest run --locked -p wyrd-mcp --test mcp -P journey --run-ignored=all -E 'test(/github::.*an_agent_approves_a_pending_signoff/)'"`.
+   All GREEN (commit `71ceaa21e`). `py:typecheck` found the Python
+   `ExecutionState` stub lacked `github_delivery`; added `GithubDelivery`/`AnchorProblem`
+   TypedDicts. `fmt`, `lints`, `py:format`, `py:lints`, `py:typecheck`,
+   `ts:lints`, `ts:typecheck` pass. Not run: `check:deps`, `check:tenant-isolation`.
+
 
 3. **Render recorded delivery independently.** Load that corrected status through
    shared Node/MCP UI executors and the inspector. Present pending/delivered/
@@ -120,6 +196,24 @@ fixtures alone cannot establish queue-free retained projection.
    `ui-library.test.ts` and actual records through
    `ui-library.integration.test.ts`. Missing delivery rendering should produce
    RED; no new read op is needed.
+   **Evidence (2026-11-24).** Component: `ui-library.test.ts` "a pull request
+   execution shows its recorded GitHub delivery apart from its verdict, and
+   other work shows none" covers delivered, failed (`github_refused` + anchor
+   problem), skipped (`superseded`), pending (never "queued"), refused Verifier
+   definition, no section for non-PR work, one status read only, and a refused
+   status read showing its code with no delivery. Command:
+   `cd crates/wyrd/wyrd-server/wyrd-ui && pnpm --filter wyrd-ai-ui build && pnpm exec vitest run src/lib/ui-library.test.ts -t "a pull request execution shows its recorded GitHub delivery"`.
+   RED: `[data-github-delivery]` null at `ui-library.test.ts:4185`. GREEN after a
+   "GitHub delivery" fact in `VerificationExecution.svelte` (StatusMark + one new
+   `delivered` mark in `observe.ts`; reason and anchor words are display
+   mapping). `mise run ui:check` GREEN (119 tests). Commit `ef5c858eb`.
+   Real records: the uncommitted TASK-007 test in `ui-library.integration.test.ts`
+   (`WYRD_UI_INTEGRATION=1`, `removeSettledExecutionRow`, Node and MCP executors,
+   Repository family viewer) was **RED** (the superseded member read 404 after
+   cleanup) and is **GREEN** after `70f4d5b6d` with `ts:build:testing` rebuilt
+   (`uiInt('src/lib/ui-library.integration.test.ts', 'TASK-007')`); commit
+   `b0f398bf4`.
+
 
 4. **Follow actual provider outcomes without re-verifying.** Use existing
    backend-controlled success, permanent refusal, lost-answer/retry/recovery and
@@ -131,6 +225,50 @@ fixtures alone cannot establish queue-free retained projection.
    delivery fixtures, UI host integration and production BFF/browser journeys.
    Reuse backend reconciliation evidence and add RED for missing connected UI
    association/refresh behavior, not a second retry engine.
+   **Evidence (2026-11-24).** Seam: no existing TypeScript control produced a
+   failed or skipped delivery. The shared `wyrd_testing::github::GithubAppMock`
+   already owns the faults `pg_github_delivery.rs` uses, so
+   `native-testing/src/github.rs` projects three of them unchanged:
+   `failNextDeliveryRequest(request, 'refuse' | 'lose_answer')`,
+   `stallNextDeliveryRequest(request)` (`NativeHeldAnswer.arrived()`/`release()`)
+   and `deliveryRequests()`. No new fault logic, server change or contract.
+   Assertions: `ui-library.integration.test.ts` "TASK-007: refused, recovered and
+   superseded GitHub deliveries read as recorded through the Node and MCP hosts,
+   and reading changes nothing" (`ci-gate` on `acme/api`). PR 7: terminal Check
+   update refused, so `failed`/`github_refused` with verdict `passed`. PR 8: the
+   update's answer is lost, retried and recorded `delivered`. PR 9: a new head
+   during the stalled update, so the earlier execution reads
+   `skipped`/`superseded` and the newer one `waiting` with its own `delivered`
+   in-progress Check. Settled rows are removed with `removeSettledExecutionRow`.
+   Then a Repository-family viewer reads all four through Node and MCP:
+   `status`/`pull_request`/`result`/`github_delivery` equal the pre-cleanup reads,
+   the inspector's `data-github-delivery` and `data-verdict` match (`:3042`),
+   and only read ops are issued. Distinct executions in `execution_inputs`, the
+   `results` count and every GitHub request are unchanged after the reads
+   (`:3053`). Pending, never "queued", for a member superseded before any
+   attempt is proven by the earlier TASK-007 test (`:2850`, scenario 3).
+   Command (`<name>` = test name substring):
+   `mise exec -- scripts/postgres/with-test-postgres.sh -- bash -lc "mise run db:migrate:all:inner && env WYRD_UI_INTEGRATION=1 pnpm --dir crates/wyrd/wyrd-server/wyrd-ui exec vitest run src/lib/ui-library.integration.test.ts -t '<name>'"`,
+   after `mise run ts:build:testing`, `build:server` and the `wyrd-ai-ui` build.
+   **RED:** none was behavioral. The first run failed because a refused
+   *in-progress* Check create (`POST`) recorded `failed`, and the later terminal
+   create then recorded `delivered`. That was the test's wrong assumption, not
+   missing UI behavior, so the faults now target the terminal `PATCH`.
+   Scenario 1 built the reads and scenario 3 the rendering, so this is
+   regression proof of real records. Assertion strength: mutating
+   `VerificationExecution.svelte` to render `failed` as `pending` fails at
+   `:3042`; restored. **GREEN** (commit `5eb3241d6`). `fmt`, `lints`,
+   `check:deps`, `check:tenant-isolation`, `ui:check` (121 tests, svelte-check
+   0 errors) pass. **Observation for the maintainer:** when GitHub refuses an
+   in-progress Check and a later terminal write succeeds, the recorded outcome
+   becomes `delivered` and the earlier refusal is not shown. That matches
+   "latest recorded outcome", but nothing records it as a ruling. **Limits:**
+   `skipped`/`access_removed` is not driven through a UI host. It needs an
+   `installation` `deleted` webhook control the TS mock lacks; it rests on
+   `pg_github_delivery::removed_access_during_delivery_skips_every_later_write`,
+   with the shared skipped rendering proven above. The production BFF/browser
+   journey is not exercised here (see scenario 5).
+
 
 5. **Reopen pinned history and compare the approved context.** Follow TASK-005's
    earlier set/member link after queue cleanup, refresh/copy/reload and return
@@ -144,6 +282,86 @@ fixtures alone cannot establish queue-free retained projection.
    delivery wiring should produce RED; record AC-009 comparison evidence and get
    the maintainer's ruling on remaining mock differences under
    [wyrd-ui](../../../../.agents/skills/wyrd-ui/SKILL.md#matching-an-approved-mock).
+   **Evidence (2026-11-24).** Host parity, GREEN (commit `0e36ce7f9`):
+   `ui-library.integration.test.ts` "TASK-007: a pinned earlier review set and
+   its member keep their recorded GitHub delivery through every host after the
+   queue row is removed and the pull request moves on" (`:3056`). Head A's
+   member is superseded before starting (`cancelled`, delivery `pending`), and
+   head B passes. The member's row is removed, then a `synchronize` webhook
+   gives the PR head C. Through Node and MCP, two reads (first and refresh) of
+   `{repository, number, generation: A}` keep `selected` on A while `current`
+   moves on (`:3107`). The member's `status`/`pull_request`/`result`/
+   `github_delivery` equal the pre-cleanup read. The custom app
+   (`examples/ui-app` `/view/load`) returns the same set and member without its
+   key. The built artifact draws both panels through MCP read tools only, with
+   `data-github-delivery="pending"`, never "queued" (`:3144`). A viewer of
+   another Repository gets `WYRD_VERIFICATION_404_EXECUTION_NOT_FOUND` for the
+   member, and for the pinned set an answer identical to a never-reviewed PR's
+   (`:3161`); neither carries `github_delivery`, the repository name or a SHA.
+   Same command as scenario 4. No RED: TASK-005 and scenario 1 already supplied
+   this wiring, so the first runs failed only on test assumptions (MCP's read
+   tool is `cards.get`; an outsider's set read is `empty`). The pin is
+   distinguished by asserting `current ≠ A` beside `selected = A`. No loader
+   mutation was run, because `observe.ts` holds another task's uncommitted
+   changes.
+   Production browser, GREEN (commit `ac4a2f867`; maintainer approved adding
+   it to `ui-pages.integration.test.ts`; only this hunk was staged, so the
+   file's other uncommitted hunks stay unstaged):
+   "a pinned earlier review set member keeps its recorded GitHub delivery in the
+   browser through reload, copy link and Back while the pull request moves on"
+   (`:3125`). Long Repository name
+   `settlement-reconciliation-and-refund-eligibility`. The BFF runs behind a
+   loopback hop (the Access unavailable pattern). A Repository-family reader
+   opens the PR, selects the earlier set (`?set=`, "You are viewing earlier
+   review set") and its member: `cancelled`, delivery `pending`, never
+   "queued". The PR then receives head C. Refresh, reload and Copy link (the
+   clipboard holds the exact member URL, opened in a new page) keep the same
+   execution and delivery. Back returns to the pinned set, which still has the
+   `aria-current` row among three (`:3238`). Keyboard: Enter on the member link,
+   then Enter on the member's `<repo>#7` button, returns to the pinned set
+   (`:3248`). Touch: a 390px `isMobile`/`hasTouch` context taps through with no
+   sideways scroll. The hop answers the member read with
+   `WYRD_VALA_503_QUERY_VISIBILITY_UNAVAILABLE` and then with
+   `WYRD_SPEC_500_INTERNAL`. Each page shows its code, with no delivery fact and
+   no "failed" or "queued" (`:3270`); once the hop stops, the page reads
+   `pending` again. A reader of another family gets the member as
+   `WYRD_VERIFICATION_404_EXECUTION_NOT_FOUND`, identical to a nonexistent id
+   (`:3291`), and the pinned PR as "No review set is retained", with no
+   delivery or SHA. `captureRepositories` asserts no sideways scroll and
+   captures 1440 and 390 in both themes.
+   Command: `mise exec -- scripts/postgres/with-test-postgres.sh -- bash -lc "mise run db:migrate:all:inner && env WYRD_UI_INTEGRATION=1 WYRD_UI_CAPTURE_DIR=<dir> pnpm --dir crates/wyrd/wyrd-server/wyrd-ui exec vitest run src/lib/ui-pages.integration.test.ts -t 'a pinned earlier review set member keeps'"`,
+   with `wyrd-ai-ui` built first (`buildUi()` builds only the app). No
+   behavioral RED: it passed on the first run, because TASK-005 and scenario 1
+   supplied the wiring. Assertion strength: dropping `generation` from the
+   inspector's `pull_request.open` input fails at `:3248`; restored and
+   rebuilt. `ui:check` passes (121 tests, svelte-check 0 errors).
+   **AC-009 side-by-side** (mock `selfcheck.mjs --shots`: `exec-pr`, `pull-482`
+   at 1440 light/dark and `pull-482` at 390; production: `repositories-{pull-pinned-delivery,execution-pinned-delivery,execution-delivered,execution-pinned-unavailable,execution-pinned-error}-{light,dark}-{1440,390}.png`).
+   Differences, each awaiting the maintainer's ruling; none was restyled:
+   (1) The mock execution page has no GitHub delivery element. Production adds
+   a "GitHub delivery" fact (status mark, reason, anchor problems) to the
+   facts row, after Pull request.
+   (2) On the cancelled member, the execution error ("✕
+   pull_request_superseded: a newer source…", red) renders directly under the
+   GitHub delivery fact at 390. It can read as a delivery failure, though it
+   is the execution's status error.
+   (3) The mock has no wording for delivery reasons or anchor problems.
+   Production maps `github_refused`, `superseded`, `access_removed` and anchor
+   problems in `VerificationExecution.svelte`.
+   (4) The mock has no pending state. Production shows "○ pending" and keeps it
+   indefinitely for work superseded before any attempt.
+   (5) Neither the mock's nor production's PR member table shows delivery.
+   Confirm it stays out.
+   (6) Out of TASK-007's scope, reported only (owned by TASK-002/TASK-005):
+   - Mock execution header: Verifier `name@version` title and description, an
+     inline facts line (PR title, review set link, started, triggered by), and
+     Copy link/← Verify/Cancel buttons with a PR-context banner. Production
+     instead has a boxed facts grid and Refresh/Copy link in the breadcrumb
+     bar, with no review-set id or PR title in the facts.
+   - Mock set ids are `rs-482-3`; production shows truncated generation UUIDs.
+   - A reader without the Verifier grant sees a truncated Verifier UID in the
+     member table where the mock shows a `name@version` link.
+
 
 ## Verification and handoff
 

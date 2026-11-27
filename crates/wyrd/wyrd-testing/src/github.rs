@@ -165,8 +165,9 @@ impl PullRequest {
         }
     }
 
-    /// GitHub's JSON shape of the pull request numbered `number`.
-    fn json(&self, repository: u64, number: u64) -> Value {
+    /// GitHub's JSON shape of the pull request numbered `number` of
+    /// `repository`, named `full_name` when an installation selected it.
+    fn json(&self, repository: u64, full_name: Option<&str>, number: u64) -> Value {
         json!({
             "number": number,
             "html_url": format!("https://github.test/repositories/{repository}/pull/{number}"),
@@ -174,7 +175,7 @@ impl PullRequest {
             "state": if self.open { "open" } else { "closed" },
             "draft": self.draft,
             "merged": false,
-            "base": {"ref": self.base_ref, "sha": self.base_sha, "repo": {"id": repository}},
+            "base": {"ref": self.base_ref, "sha": self.base_sha, "repo": {"id": repository, "full_name": full_name}},
             "head": {
                 "ref": self.head_ref,
                 "sha": self.head_sha,
@@ -279,6 +280,16 @@ struct MockState {
     serial: u64,
 }
 
+impl MockState {
+    /// The `owner/name` an installation selected `repository` under.
+    fn full_name(&self, repository: u64) -> Option<&str> {
+        self.installations
+            .values()
+            .find_map(|installation| installation.repositories.get(&repository))
+            .map(String::as_str)
+    }
+}
+
 /// The shared mock owner.
 #[derive(Debug)]
 struct Inner {
@@ -310,7 +321,17 @@ impl GithubAppMock {
     /// # Errors
     /// Returns [`WyrdTestServerError::Bind`] when no port can be bound.
     pub fn start() -> Result<Self, WyrdTestServerError> {
-        let listener = std::net::TcpListener::bind(("127.0.0.1", 0))
+        Self::start_on(0)
+    }
+
+    /// Serve the mock on loopback `port` (`0` picks a free one) on the shared
+    /// Wyrd runtime; a fixed port lets a server configured before the mock
+    /// starts, such as `dev:full`'s, reach it.
+    ///
+    /// # Errors
+    /// Returns [`WyrdTestServerError::Bind`] when `port` cannot be bound.
+    pub fn start_on(port: u16) -> Result<Self, WyrdTestServerError> {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", port))
             .map_err(|error| WyrdTestServerError::Bind(error.to_string()))?;
         listener
             .set_nonblocking(true)
@@ -563,7 +584,7 @@ impl GithubAppMock {
         json!({
             "action": action,
             "number": number,
-            "pull_request": pull_request.json(repository, number),
+            "pull_request": pull_request.json(repository, state.full_name(repository), number),
             "repository": {"id": repository},
             "installation": {"id": installation},
         })
@@ -1229,7 +1250,8 @@ async fn pull_request(
             _ if !issued => StatusCode::UNAUTHORIZED.into_response(),
             (_, Some(status)) => status.into_response(),
             (Some(pull_request), None) if reachable => {
-                axum::Json(pull_request.json(repository, number)).into_response()
+                axum::Json(pull_request.json(repository, state.full_name(repository), number))
+                    .into_response()
             }
             _ => StatusCode::NOT_FOUND.into_response(),
         };

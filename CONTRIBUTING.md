@@ -44,8 +44,24 @@ the dev tenant's GitHub connection covers `bohmian-ai/wyrd-example-py`, it
 registers that repository through the Cards API, bound to the Verifier, so each
 non-draft pull request gets a `wyrd/code-review` Check and a `COMMENT` review.
 Model answers come from MockServer; everything else is the real integration.
-Without GitHub settings it prints `review       off: this server has no GitHub
-App` and the rest of the stack runs unchanged.
+
+Without GitHub settings, `dev:full` starts a local GitHub App
+(`target/debug/dev-github`, from `wyrd-testing`) on `127.0.0.1:8090`. It
+serves the pinned demo commit as pull request #1 into its parent, read from
+the git checkout, and connects tenant `dev` through the App's install page.
+The harness then registers the repository, requests a review of #1 through the
+SDK and prints its pull request and report links:
+
+```console
+review       pull request #1 admitted: http://127.0.0.1:3000/t/dev/repositories/wyrd-example-py/pulls/1?set=<generation>
+review       #1 failed; report http://127.0.0.1:3000/t/dev/verify/executions/<id>?node=report
+```
+
+The pull request's `[wyrd-demo-fail]` title makes MockServer's scripted
+reviewer report one high finding, so the review fails and has a finding to
+inspect and give feedback on. No model and no github.com reads anything.
+
+To review real pull requests instead, connect your own App:
 
 1. Create your own GitHub App as in
    [Connect GitHub](docs/src/content/docs/operate/connect-github.md), with the

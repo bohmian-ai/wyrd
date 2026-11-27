@@ -40,12 +40,19 @@
   --danger-soft: #fbe9ea;
 
   /* code */
-  --code-bg: #12141c;
-  --code-text: #e6e4da;
-  --code-muted: #8f92a5;
-  --code-keyword: #7a8cff;
-  --code-string: #c5f23b;
-  --code-number: #f0a13c;
+  --code-bg: #ffffff;
+  --code-text: #101014;
+  --code-muted: #62626d;
+  --code-keyword: #4452cf;
+  --code-string: #5c6f21;
+  --code-number: #845b29;
+  --code-hit: #eceefe;
+
+  /* severity */
+  --sev-critical: #b91c1c;
+  --sev-high: #c2410c;
+  --sev-medium: #a16207;
+  --sev-low: #475569;
 
   /* observe-canvas */
   --nav-surface: #eef0f4;
@@ -104,6 +111,13 @@
   --code-keyword: #7a8cff;
   --code-string: #c5f23b;
   --code-number: #f0a13c;
+  --code-hit: #21253c;
+
+  /* severity */
+  --sev-critical: #f87171;
+  --sev-high: #fb923c;
+  --sev-medium: #facc15;
+  --sev-low: #94a3b8;
 
   /* observe-canvas */
   --nav-surface: #0e1017;

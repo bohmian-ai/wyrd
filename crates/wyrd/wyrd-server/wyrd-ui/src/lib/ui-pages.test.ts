@@ -500,9 +500,10 @@ import { fireEvent, render, waitFor, within } from '@testing-library/svelte';
 import { vi } from 'vitest';
 import { goto, invalidate, invalidateAll } from '$app/navigation';
 import { EXECUTIONS, fixtureExecutor, PROMPT, SERVICE, stateExecutors, VERIFIER, VERIFIER_UIDS, verifiers } from '$lib/ui-fixtures';
-import { readExecution, writeExecution } from '$lib/verify-host';
+import { readExecution, verifyInputs, verifyStep, writeExecution } from '$lib/verify-host';
 import { load as loadExecutionPage } from '../routes/t/[tenantKey]/verify/executions/[executionId]/+page.server';
 import ExecutionPage from '../routes/t/[tenantKey]/verify/executions/[executionId]/+page.svelte';
+import { PUT as saveFeedback } from '../routes/t/[tenantKey]/verify/executions/[executionId]/feedback/+server';
 import { load as loadCardDetail } from '../routes/t/[tenantKey]/cards/detail/+page.server';
 import CardDetail from '../routes/t/[tenantKey]/cards/detail/+page.svelte';
 import { load as loadVerify } from '../routes/t/[tenantKey]/verify/+page.server';
@@ -726,6 +727,166 @@ test('an exact execution page keeps its selection in the URL and cancels once th
   expect(requests).toHaveLength(1);
 });
 
+
+/** A copy of loaded execution page data in which the server has recorded `decision` for occurrence `approvalId`. */
+function withRecordedDecision<T>(data: T, approvalId: string, decision: { status: 'approved' | 'rejected'; actor_id: string; decided_at: string }): T {
+  const copy = structuredClone(data) as { execution: { result: { data: { status: { approvals: { approval_id: string }[] } } } } };
+  const occurrence = copy.execution.result.data.status.approvals.find((each) => each.approval_id === approvalId);
+  if (!occurrence) throw new Error(`no occurrence ${approvalId} in the loaded page`);
+  Object.assign(occurrence, decision);
+  return copy as T;
+}
+
+test('TASK-006: an execution page decides one exact approval occurrence once and reads it back', async () => {
+  // Setup: the page shows `exec_approval` on its `release` step, whose occurrence `apo_release_0` is pending.
+  host.executor = fixtureExecutor;
+  const url = new URL('http://ui.test/t/acme/verify/executions/exec_approval?node=step%3Arelease');
+  const loaded = { ...(await loadExecutionPage({ locals: { browserSession: { client: () => ({}), api: vi.fn() } }, params: { tenantKey: 'acme', executionId: 'exec_approval' }, url, request: new Request(url) } as never)), tenant: { key: 'acme', name: 'Acme' } };
+  const page = render(ExecutionPage, { data: loaded } as never);
+  const here = '/t/acme/verify/executions/exec_approval';
+  const occurrence = () => page.container.querySelector('[data-approval="apo_release_0"]') as HTMLElement;
+  const approve = () => within(occurrence()).getByRole('button', { name: /Approve/ });
+  const answers: ((response: Response | Error) => void)[] = [];
+  const fetched = vi.spyOn(globalThis, 'fetch').mockImplementation(() => new Promise<Response>((resolve, reject) => answers.push((answer) => (answer instanceof Error ? reject(answer) : resolve(answer)))));
+  vi.mocked(invalidateAll).mockClear();
+
+  // Approve with a reason is one host request for that exact occurrence; a second click while it is pending sends nothing.
+  await fireEvent.input(within(occurrence()).getByRole('textbox', { name: /Reason/ }), { target: { value: 'metrics hold' } });
+  await fireEvent.click(approve());
+  await waitFor(() => expect(approve()).toBeDisabled());
+  await fireEvent.click(approve());
+  const sent = { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ decision: 'approved', reason: 'metrics hold' }) };
+  expect(fetched.mock.calls).toEqual([[`${here}/approvals/apo_release_0`, sent]]);
+  expect(occurrence()).toHaveTextContent('Submitting for apo_release_0…');
+
+  // The durable receipt is the mock's page notice for that occurrence, and the status is read again; it claims no finished continuation.
+  const notice = () => page.container.querySelector('[data-decision-notice]');
+  answers[0](Response.json({ approval_id: 'apo_release_0', status: 'approved', actor_id: 'pr_me', decided_at: '2026-10-20T11:50:00Z', reason: 'metrics hold' }));
+  await waitFor(() => expect(notice()).toHaveTextContent('Accepted by the server: approved apo_release_0 (decided by pr_me at 2026-10-20T11:50:00Z). The same execution continues; no new work was started.'));
+  expect(invalidateAll).toHaveBeenCalledTimes(1);
+
+  // A conflict the reread cannot explain is the server's stable problem, and the readable occurrence stays.
+  await fireEvent.click(approve());
+  answers[1](Response.json({ code: 'WYRD_VERIFICATION_409_APPROVAL_NOT_PENDING', title: 'The approval is no longer pending', status: 409 }, { status: 409 }));
+  await waitFor(() => expect(notice()).toHaveTextContent('WYRD_VERIFICATION_409_APPROVAL_NOT_PENDING'));
+  expect(occurrence().querySelector('[data-approval-status]')).toHaveTextContent('pending');
+  expect(invalidateAll).toHaveBeenCalledTimes(2);
+
+  // A lost answer is resolved by reading that occurrence back: still pending, it asks for an explicit retry and sends nothing itself.
+  await fireEvent.click(approve());
+  answers[2](new TypeError('network'));
+  await waitFor(() => expect(notice()).toHaveTextContent('No decision is recorded for apo_release_0; submit it again to retry.'));
+  expect(fetched).toHaveBeenCalledTimes(3);
+  // When the status cannot be read again, the outcome is unknown rather than pending, and the control is not left waiting.
+  vi.mocked(invalidateAll).mockRejectedValueOnce(new Error('offline'));
+  await fireEvent.click(approve());
+  answers[3](new TypeError('network'));
+  await waitFor(() => expect(notice()).toHaveTextContent('Whether apo_release_0 was decided is unknown: its status could not be read. Refresh before deciding again.'));
+  expect(approve()).toBeEnabled();
+  expect(fetched).toHaveBeenCalledTimes(4);
+  // The retry is the same decision and reason, sent only when asked; this time the server recorded it before its answer was lost.
+  const decided = withRecordedDecision(loaded, 'apo_release_0', { status: 'approved', actor_id: 'pr_me', decided_at: '2026-10-20T11:52:00Z' });
+  vi.mocked(invalidateAll).mockImplementationOnce(async () => void (await page.rerender({ data: decided } as never)));
+  await fireEvent.click(approve());
+  expect(fetched.mock.calls[4]).toEqual([`${here}/approvals/apo_release_0`, sent]);
+  answers[4](Response.json({ code: 'WYRD_SERVICE_503_UNAVAILABLE', title: 'Unavailable', status: 503 }, { status: 503 }));
+  await waitFor(() => expect(notice()).toHaveTextContent('Refreshed: the answer was lost; the server records approved apo_release_0 by pr_me at 2026-10-20T11:52:00Z.'));
+  expect(occurrence().querySelector('[data-approval-status]')).toHaveTextContent('approved');
+  expect(within(occurrence()).queryByRole('button', { name: /Approve/ })).toBeNull();
+  expect(fetched).toHaveBeenCalledTimes(5);
+
+  // Someone else decided first: the reread explains the conflict as the mock's notice does, and nothing is applied.
+  await page.rerender({ data: loaded } as never);
+  const otherFirst = withRecordedDecision(loaded, 'apo_release_0', { status: 'rejected', actor_id: 'pr_bo', decided_at: '2026-10-20T11:49:00Z' });
+  vi.mocked(invalidateAll).mockImplementationOnce(async () => void (await page.rerender({ data: otherFirst } as never)));
+  await fireEvent.click(approve());
+  answers[5](Response.json({ code: 'WYRD_VERIFICATION_409_APPROVAL_NOT_PENDING', title: 'The approval is no longer pending', status: 409 }, { status: 409 }));
+  await waitFor(() => expect(notice()).toHaveTextContent('Refreshed: pr_bo already rejected apo_release_0. Your approval was not applied.'));
+  expect(occurrence().querySelector('[data-approval-status]')).toHaveTextContent('rejected');
+
+  // A refusal is the server's stable problem; the occurrence stays readable and offers no decision, as the mock's viewer sees it.
+  await page.rerender({ data: loaded } as never);
+  await fireEvent.click(approve());
+  answers[6](Response.json({ code: 'WYRD_PERMISSION_403_DENIED_RBAC', title: 'Permission denied', status: 403 }, { status: 403 }));
+  await waitFor(() => expect(notice()).toHaveTextContent('WYRD_PERMISSION_403_DENIED_RBAC'));
+  expect(occurrence().querySelector('[data-approval-status]')).toHaveTextContent('pending');
+  expect(occurrence().querySelector('[data-viewer-note]')).toHaveTextContent('needs approve on this Verifier and read on its Repository');
+  expect(within(occurrence()).queryByRole('button', { name: /Approve/ })).toBeNull();
+  expect(fetched).toHaveBeenCalledTimes(7);
+  fetched.mockRestore();
+  page.unmount();
+});
+
+test('an execution page opens one finding from its URL and saves feedback on it once through the host', async () => {
+  // Setup: the link names the report and its `refund-window` finding; the reader saved `correct` at revision 2.
+  expect(writeExecution({ node: 'report', finding: 'refund-window' })).toBe('?node=report&finding=refund-window');
+  expect(readExecution('exec_1', new URLSearchParams('node=report&finding=refund-window'))).toEqual({ executionId: 'exec_1', node: 'report', finding: 'refund-window' });
+  // A later page of other reviewers keeps the server's cursor beside the finding it continues.
+  expect(writeExecution({ node: 'report', finding: 'refund-window', feedback: 'others/1' })).toBe('?node=report&finding=refund-window&feedback=others%2F1');
+  expect(readExecution('exec_1', new URLSearchParams('node=report&finding=refund-window&feedback=others%2F1'))).toEqual({ executionId: 'exec_1', node: 'report', finding: 'refund-window', feedback: 'others/1' });
+  host.executor = fixtureExecutor;
+  const url = new URL(`http://ui.test/t/acme/verify/executions/${EXECUTIONS.reviewed}?node=report&finding=refund-window`);
+  const loaded = { ...(await loadExecutionPage({ locals: { browserSession: { client: () => ({}), api: vi.fn() } }, params: { tenantKey: 'acme', executionId: EXECUTIONS.reviewed }, url, request: new Request(url) } as never)), tenant: { key: 'acme', name: 'Acme' } };
+  const page = render(ExecutionPage, { data: loaded } as never);
+  const feedback = () => page.container.querySelector('[data-finding="refund-window"] [data-feedback]') as HTMLElement;
+  expect((page.container.querySelector('[data-finding="refund-window"]') as HTMLDetailsElement).open).toBe(true);
+  expect(feedback().querySelector('[data-feedback-assessment]')).toHaveTextContent('Correct');
+  const answers: ((response: Response | Error) => void)[] = [];
+  const fetched = vi.spyOn(globalThis, 'fetch').mockImplementation(() => new Promise<Response>((resolve, reject) => answers.push((answer) => (answer instanceof Error ? reject(answer) : resolve(answer)))));
+  vi.mocked(invalidateAll).mockClear();
+
+  // One PUT names the exact finding, the kept note and the revision read; a second submit while it is pending sends nothing.
+  await fireEvent.click(within(feedback()).getByRole('button', { name: 'Change feedback' }));
+  await fireEvent.click(within(feedback()).getByRole('radio', { name: 'Incorrect' }));
+  await fireEvent.click(within(feedback()).getByRole('button', { name: 'Submit feedback' }));
+  await waitFor(() => expect(within(feedback()).getByRole('button', { name: /Submitting feedback/ })).toBeDisabled());
+  await fireEvent.submit(feedback().querySelector('form') as HTMLFormElement);
+  const sent = { method: 'PUT', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ target: { step: 'review', finding: 'refund-window' }, assessment: 'incorrect', note: 'Policy doc says 30.', expected_revision: 2 }) };
+  expect(fetched.mock.calls).toEqual([['/t/acme/verify/executions/exec_reviewed/feedback', sent]]);
+
+  // A stale revision is refused beside the kept form, and the feedback is read again.
+  answers[0](Response.json({ code: 'WYRD_VERIFICATION_409_FEEDBACK_CONFLICT', title: 'Feedback changed', status: 409 }, { status: 409 }));
+  await waitFor(() => expect(feedback()).toHaveTextContent('Your feedback on this finding changed since you read it.'));
+  expect(within(feedback()).getByRole('radio', { name: 'Incorrect' })).toBeChecked();
+  expect(invalidateAll).toHaveBeenCalledTimes(1);
+
+  // A save reports the stored revision and that nothing goes to GitHub.
+  await fireEvent.click(within(feedback()).getByRole('button', { name: 'Submit feedback' }));
+  answers[1](Response.json({ assessment: 'incorrect', revision: 3 }));
+  await waitFor(() => expect(feedback()).toHaveTextContent('Feedback saved (revision 3). It is not sent to GitHub.'));
+  expect(invalidateAll).toHaveBeenCalledTimes(2);
+
+  // A refused save is denied: the feedback stays readable and offers no save.
+  await fireEvent.click(within(feedback()).getByRole('button', { name: 'Change feedback' }));
+  await fireEvent.click(within(feedback()).getByRole('radio', { name: 'Correct' }));
+  await fireEvent.click(within(feedback()).getByRole('button', { name: 'Submit feedback' }));
+  answers[2](Response.json({ code: 'WYRD_PERMISSION_403_DENIED_RBAC', title: 'Permission denied', status: 403 }, { status: 403 }));
+  await waitFor(() => expect(feedback()).toHaveTextContent('WYRD_PERMISSION_403_DENIED_RBAC'));
+  expect(within(feedback()).queryByRole('button', { name: 'Submit feedback' })).toBeNull();
+  fetched.mockRestore();
+  page.unmount();
+});
+
+test('the feedback route forwards only a valid save of the session itself and relays the server answer', async () => {
+  const api = vi.fn(async () => Response.json({ revision: 1 }));
+  const event = (body: unknown) => ({ locals: { browserSession: { api } }, params: { tenantKey: 'acme', executionId: 'exec/1' }, request: new Request('http://ui.test/x', { method: 'PUT', body: JSON.stringify(body) }) }) as never;
+  const save = { target: { step: 'review', finding: 'refund-window' }, assessment: 'correct', note: 'ok', expected_revision: 1 };
+  expect(await (await saveFeedback(event(save))).json()).toEqual({ revision: 1 });
+  expect(api.mock.calls).toEqual([['PUT', '/verification/executions/exec%2F1/feedback', save]]);
+  // An unknown assessment, an over-long note or a field the operation does not take is refused here and never forwarded.
+  for (const bad of [{ ...save, assessment: 'maybe' }, { ...save, note: 'x'.repeat(2001) }, { ...save, execution_id: 'other' }, null]) {
+    const answer = await saveFeedback(event(bad));
+    expect(answer.status).toBe(400);
+    expect(await answer.json()).toMatchObject({ code: 'WYRD_SPEC_400_VALIDATION' });
+  }
+  expect(api).toHaveBeenCalledTimes(1);
+  // The server's stable problem is relayed with its status.
+  api.mockResolvedValueOnce(Response.json({ code: 'WYRD_VERIFICATION_409_FEEDBACK_CONFLICT', title: 'Feedback changed', status: 409 }, { status: 409 }));
+  const conflict = await saveFeedback(event(save));
+  expect(conflict.status).toBe(409);
+  expect(await conflict.json()).toMatchObject({ code: 'WYRD_VERIFICATION_409_FEEDBACK_CONFLICT' });
+});
+
 test('executions list, facets and charts read one population in bounded shared queries', async () => {
   const where = [{ column: 'status', value: 'completed' }, { column: 'verdict', value: null }];
   const context = () => {
@@ -754,8 +915,8 @@ test('executions list, facets and charts read one population in bounded shared q
   expect(population).toContain('WHERE recorded_at >= $1::timestamptz AND recorded_at < $2::timestamptz AND status = $3 AND verdict IS NULL');
   expect(table.executed?.params).toEqual([RANGE.from, RANGE.to, 'completed']);
   expect(sql(list.calls[0])).toMatch(/ORDER BY recorded_at DESC, execution_id ASC LIMIT 51$/);
-  // Each row carries its exact identities and correlations, shown or not: the subject Card, the selected result, the binding and the Workload.
-  expect(sql(list.calls[0])).toMatch(/^SELECT .*, execution_id, subject_kind, subject_version, subject_card_uid, result_id, binding_id, workload_card_uid FROM /);
+  // Each row carries its exact identities and correlations, shown or not: the subject Card, the selected result, the binding, the Workload and its review set.
+  expect(sql(list.calls[0])).toMatch(/^SELECT .*, execution_id, subject_kind, subject_version, subject_card_uid, result_id, binding_id, workload_card_uid, review_set FROM /);
   expect(table.result).toMatchObject({ state: 'empty', reason: 'No execution matches these filters in this window.' });
 
   // Facets and both charts read that same population and WHERE in one aggregate; Verifiers are ranked by the server.
@@ -836,7 +997,7 @@ test('the Verify dashboard reads one population and keeps its investigation in t
   expect(rail.getByRole('button', { name: /no recorded verdict/ })).toHaveTextContent('2');
   expect(rail.getByRole('button', { name: /latency-drift@1.0.0/ })).toHaveTextContent('2');
   // The rail counts the facets of the approved design, in its order.
-  expect(rail.getAllByRole('heading').map((heading) => heading.textContent?.trim())).toEqual(['Status', 'Verdict', 'Verifier', 'Service', 'Card', 'Run', 'Session']);
+  expect(rail.getAllByRole('heading').map((heading) => heading.textContent?.trim())).toEqual(['Status', 'Verdict', 'Verifier', 'Service', 'Card', 'Run', 'Session', 'Pull request']);
   // A Verifier value links to its exact definition.
   expect(rail.getByRole('link', { name: 'Open Verifier latency-drift@1.0.0' })).toHaveAttribute('href', '/t/acme/cards/detail?kind=Verifier&name=latency-drift&version=1.0.0');
   const table = within(page.getByRole('region', { name: 'executions rows' }));
@@ -855,7 +1016,7 @@ test('the Verify dashboard reads one population and keeps its investigation in t
   expect(goto).toHaveBeenLastCalledWith(`/t/acme/verify${search({ where: [{ column: 'verdict', value: 'failed' }] })}`, { keepFocus: true, noScroll: true });
   // Group by is a row of choices with the current one pressed, beside the total the status facet counts.
   const groups = within(page.getByRole('group', { name: 'Group by' }));
-  expect(groups.getAllByRole('button').map((button) => [button.textContent?.trim(), button.getAttribute('aria-pressed')])).toEqual([['none', 'true'], ['run', 'false'], ['Card', 'false'], ['Service', 'false'], ['session', 'false']]);
+  expect(groups.getAllByRole('button').map((button) => [button.textContent?.trim(), button.getAttribute('aria-pressed')])).toEqual([['none', 'true'], ['run', 'false'], ['Card', 'false'], ['Service', 'false'], ['session', 'false'], ['pull request', 'false']]);
   expect(page.getByText('7 executions')).toBeInTheDocument();
   // The list says how many of them it shows and has no more to ask for.
   expect(page.getByText('Showing 7 of 7 · newest first')).toBeInTheDocument();
@@ -925,7 +1086,7 @@ test('the Verify dashboard reads one population and keeps its investigation in t
   }
 });
 
-import { readIndex, repositoryHref, writeIndex } from '$lib/repositories-host';
+import { pullHref, readIndex, repositoryHref, writeIndex } from '$lib/repositories-host';
 import { load as loadRepositories } from '../routes/t/[tenantKey]/repositories/+page.server';
 import { load as loadAccount } from '../routes/t/[tenantKey]/settings/account/+page.server';
 import { browserSessions, type LoginMethods } from '$lib/server/auth/browser-sessions';
@@ -935,11 +1096,13 @@ import { load as loadRepository } from '../routes/t/[tenantKey]/repositories/[na
 import RepositoryPage from '../routes/t/[tenantKey]/repositories/[name]/+page.svelte';
 import { load as loadUndeclared } from '../routes/t/[tenantKey]/repositories/github/[repositoryId]/+page.server';
 import UndeclaredPage from '../routes/t/[tenantKey]/repositories/github/[repositoryId]/+page.svelte';
+import { load as loadPull } from '../routes/t/[tenantKey]/repositories/[name]/pulls/[number]/+page.server';
+import PullPage from '../routes/t/[tenantKey]/repositories/[name]/pulls/[number]/+page.svelte';
 import { load as loadGithub } from '../routes/t/[tenantKey]/settings/(admin)/integrations/github/+page.server';
 import GithubPage from '../routes/t/[tenantKey]/settings/(admin)/integrations/github/+page.svelte';
 import { load as loadSecrets } from '../routes/t/[tenantKey]/settings/(admin)/secrets/+page.server';
 import StoredSecretsPage from '../routes/platform/ui/secrets/+page.svelte';
-import { connectionExecutor } from '$lib/ui-fixtures';
+import { connectionExecutor, REVIEW } from '$lib/ui-fixtures';
 import { EventEmitter } from 'node:events';
 import { GET as getObserveSupport } from '../routes/t/[tenantKey]/observe/support/+server';
 import { GET as getVerifySupport } from '../routes/t/[tenantKey]/verify/support/+server';
@@ -1343,6 +1506,107 @@ test('Settings connects and disconnects GitHub once through the host and reads s
   expect(calls).toEqual([{ op: 'github.get_connection' }]);
   fetched.mockRestore();
   opened.mockRestore();
+});
+
+test('a pull request page follows the latest review set, keeps a pinned set in its URL and opens a member', async () => {
+  const requests: WireRequest[] = [];
+  const tenant = { key: 'acme', name: 'Acme' };
+  /** The page data of /t/acme/repositories/payments-api/pulls/`rest`. */
+  const load = async (rest: string, executor: Executor = fixtureExecutor) => {
+    host.executor = { run: (batch, signal) => (requests.push(...batch), executor.run(batch, signal)) };
+    requests.length = 0;
+    const url = new URL(`http://ui.test/t/acme/repositories/payments-api/pulls/${rest}`);
+    const event = { locals: { browserSession: { client: () => ({}) } }, params: { tenantKey: 'acme', name: 'payments-api', number: rest.split('?')[0] }, url, request: new Request(url) };
+    return { data: { ...(await loadPull(event as never)), tenant } };
+  };
+  /** The pull request page at `rest`. */
+  const pull = async (rest: string, executor?: Executor) => render(PullPage, (await load(rest, executor)) as never);
+  vi.mocked(goto).mockClear();
+  expect(pullHref('/t/acme', 'a b', 7)).toBe('/t/acme/repositories/a%20b/pulls/7');
+  expect(pullHref('/t/acme', 'a b', 7, 'g 1')).toBe('/t/acme/repositories/a%20b/pulls/7?set=g+1');
+
+  // The plain link shows the latest set and its members, named by the Verifiers the page read.
+  const latest = await pull(String(REVIEW.number));
+  expect(latest.getByRole('heading', { level: 1 })).toHaveTextContent('Refund window follows the 30-day policy');
+  // The Repository named in the header and in the crumbs leads to the policy version the set recorded.
+  expect(latest.getAllByRole('link', { name: 'payments-api' }).map((link) => link.getAttribute('href'))).toEqual(['/t/acme/repositories/payments-api?version=1.4.0', '/t/acme/repositories/payments-api?version=1.4.0']);
+  expect(latest.queryByRole('status')).toBeNull();
+  expect(latest.getAllByRole('row').slice(1).map((row) => row.querySelectorAll('td')[1].textContent?.trim())).toEqual(['ticket-policy@1.1.0', 'latency-drift@1.0.0']);
+  // A set is two list reads and the Verifier names: no execution's status or detail is read per member.
+  expect(requests.map((request) => request.op)).toEqual(['bifrost.query', 'bifrost.query', 'cards.list']);
+
+  // Each set, member and Verifier is a link: the earlier set's URL pins it, a member leads to its exact execution
+  // and a Verifier to its exact definition.
+  const sets = within(latest.getByRole('navigation', { name: 'Review sets of #482' })).getAllByRole('link');
+  expect(sets.map((link) => link.getAttribute('href'))).toEqual(['/t/acme/repositories/payments-api/pulls/482', `/t/acme/repositories/payments-api/pulls/482?set=${REVIEW.earlier}`]);
+  expect(latest.getByRole('link', { name: 'exec_failed' })).toHaveAttribute('href', '/t/acme/verify/executions/exec_failed');
+  expect(latest.getByRole('link', { name: 'ticket-policy@1.1.0' })).toHaveAttribute('href', '/t/acme/cards/detail?kind=Verifier&name=ticket-policy&version=1.1.0');
+  latest.unmount();
+
+  // The pinned link stays on its set and offers the latest.
+  const pinned = await pull(`482?set=${REVIEW.earlier}`);
+  expect(pinned.getByRole('status')).toHaveTextContent('You are viewing earlier review set');
+  // The earlier set was recorded before titles were retained, so it is headed by its number.
+  expect(pinned.getByRole('heading', { level: 1 })).toHaveTextContent('#482');
+  expect(pinned.getAllByRole('row').slice(1).map((row) => row.querySelector('td')?.textContent?.trim())).toEqual(['exec_cancelled', 'exec_waiting']);
+  expect(within(pinned.getByRole('status')).getByRole('link')).toHaveAttribute('href', '/t/acme/repositories/payments-api/pulls/482');
+  // Changing the pull request while that set is open shows the other pull request alone: no pinned banner, set or member carries over.
+  await pinned.rerender((await load('1')) as never);
+  expect(pinned.container).toHaveTextContent('No review set is retained for this pull request.');
+  expect(pinned.queryByRole('status')).toBeNull();
+  expect(pinned.container.querySelector('table')).toBeNull();
+  expect(pinned.container).not.toHaveTextContent('exec_cancelled');
+  pinned.unmount();
+
+  // A pinned set that is not retained is reported and never replaced by the latest.
+  const gone = await pull('482?set=never-retained');
+  expect(gone.getByRole('status')).toHaveTextContent('is not retained for this pull request');
+  expect(gone.container.querySelector('table')).toBeNull();
+  gone.unmount();
+
+  // A refused Verifier-name read leaves the set readable, each member by its Verifier UID.
+  const unnamed = await pull('482', { run: (batch, signal) => (batch[0].op === 'cards.list' ? stateExecutors.denied.run(batch, signal) : fixtureExecutor.run(batch, signal)) });
+  expect(unnamed.getAllByRole('row')).toHaveLength(3);
+  expect(unnamed.container).not.toHaveTextContent('ticket-policy');
+  unnamed.unmount();
+
+  // A pull request with no retained set, a refused read and a malformed number each say so; the last reads nothing.
+  const none = await pull('1');
+  expect(none.container).toHaveTextContent('No review set is retained for this pull request.');
+  none.unmount();
+  const denied = await pull('482', stateExecutors.denied);
+  expect(denied.container).toHaveTextContent('WYRD_AUTH_403_FORBIDDEN');
+  expect(requests.map((request) => request.op)).toEqual(['bifrost.query']);
+  denied.unmount();
+  const malformed = await pull('latest');
+  expect(malformed.container).toHaveTextContent('WYRD_SPEC_400_VALIDATION');
+  expect(requests).toEqual([]);
+});
+
+test('Repository activity, Verify and an execution each lead to the pull request review sets', async () => {
+  const tenant = { key: 'acme', name: 'Acme' };
+  const session = { locals: { browserSession: { client: () => ({}), api: () => Promise.resolve(new Response()) } } };
+  host.executor = fixtureExecutor;
+  vi.mocked(goto).mockClear();
+
+  // Repository activity names each row's pull request; pressing it opens that row's own review set.
+  const repositoryUrl = new URL('http://ui.test/t/acme/repositories/payments-api?version=1.4.0');
+  const repository = render(RepositoryPage, { data: { ...(await loadRepository({ ...session, params: { tenantKey: 'acme', name: 'payments-api' }, url: repositoryUrl, request: new Request(repositoryUrl) } as never)), tenant } } as never);
+  const activity = within(repository.getByRole('region', { name: 'Verification activity' }));
+  // Each row names its pull request, the head it reviewed and the policy version that admitted it, in the mock's order.
+  expect(activity.getAllByRole('columnheader').map((cell) => cell.textContent?.replace(/[↑↓]/g, '').trim())).toEqual(['Time', 'Pull request', 'Head', 'Verifier', 'Policy', 'Status', 'Verdict']);
+  const pulled = activity.getAllByRole('row').find((row) => row.textContent?.includes('payments-api#482'));
+  expect(pulled && within(pulled).getByTitle('9f2c1ab0c4')).toHaveTextContent(/^9f2c1ab$/);
+  await fireEvent.click(activity.getAllByRole('button', { name: 'payments-api#482' })[0]);
+  expect(goto).toHaveBeenLastCalledWith(`/t/acme/repositories/payments-api/pulls/482?set=${REVIEW.latest}`);
+  repository.unmount();
+
+  // Verify counts and groups by pull request over the same population, and its rows open the same page.
+  const state = readState(new URLSearchParams());
+  expect(verifyInputs(state).facets.facets).toContain('pull_request');
+  expect(verifyInputs({ ...state, group: 'pull_request' }).list).toMatchObject({ groupBy: 'pull_request' });
+  expect(verifyStep(state, { name: 'pull_request.open', input: { repository: 'a b', number: 7 } }, '')).toEqual({ pull: '/repositories/a%20b/pulls/7' });
+  expect(verifyStep(state, { name: 'pull_request.open', input: { repository: 'api', number: 7, generation: 'g1' } }, '')).toEqual({ pull: '/repositories/api/pulls/7?set=g1' });
 });
 
 import WorkspacePage from '../routes/signup/workspace/+page.svelte';

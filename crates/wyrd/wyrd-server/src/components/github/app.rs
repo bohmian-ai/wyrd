@@ -116,12 +116,18 @@ pub(crate) struct PullRequestSide {
 pub(crate) struct PullRequestRepository {
     /// Stable repository id.
     pub(crate) id: u64,
+    /// `owner/name`; display only, since a rename keeps `id`.
+    #[serde(default)]
+    pub(crate) full_name: Option<String>,
 }
 
 /// `GET /repositories/{id}/pulls/{number}` body, as far as Wyrd reads it:
 /// GitHub's current state of the pull request.
 #[derive(Debug, Clone, Deserialize)]
 pub(crate) struct PullRequestBody {
+    /// Title; display only, so a body without one still admits.
+    #[serde(default)]
+    pub(crate) title: Option<String>,
     /// `open` or `closed`.
     pub(crate) state: String,
     /// Whether it is a draft.

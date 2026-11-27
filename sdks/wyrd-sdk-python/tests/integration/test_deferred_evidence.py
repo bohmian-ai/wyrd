@@ -6,6 +6,8 @@ repository and commit explicitly or through ``WYRD_REPOSITORY`` /
 also wait for a person: another principal approves the pending signoff with
 ``Execution.decide`` and the same execution passes. An approver bound only on
 the shared Verifier is refused until it may also read the owning Repository.
+Once the settled execution's scheduling row is removed, a Repository reader
+still reads the same pull request, result and GitHub delivery.
 """
 
 import hashlib
@@ -87,7 +89,9 @@ def test_published_evidence_resumes_the_waiting_execution(
     payload = mock.pull_request_event(101, 2, 7, "opened")
     assert mock.deliver(server.base_url, "pull_request", payload) == 202
     execution = verify.Execution(binding_status(server, binding)["last_execution_id"], admin)
-    assert until(execution, "waiting")["waiting"] == ["ci"]
+    state = until(execution, "waiting")
+    assert state["waiting"] == ["ci"]
+    assert state["input_waits"] == [{"task_id": "green", "slots": ["ci"]}]
 
     evidence = verify.Evidence(admin)
     accepted = evidence.publish("ci", {"status": "green"}, repository="acme/web", commit=HEAD)
@@ -96,6 +100,7 @@ def test_published_evidence_resumes_the_waiting_execution(
     assert accepted["repository"]["repository_id"] == "2"
     assert accepted["tags"] == {"commit": HEAD}
     assert execution.wait(30).verdict == "passed"
+    assert "input_waits" not in execution.status()
 
     monkeypatch.setenv("WYRD_REPOSITORY", "acme/web")
     monkeypatch.setenv("WYRD_COMMIT", HEAD)
@@ -141,12 +146,37 @@ def test_a_person_approves_the_pending_signoff(
     assert pending["status"] == "pending"
     assert pending["actor_id"] is None
     approval_id = pending["approval_id"]
+    assert state["input_waits"] == [{"task_id": "green", "slots": ["ci"]}]
+
+    principals = Principals(admin)
+
+    def reader(name: str, kind: str, card: str) -> verify.Execution:
+        family = {"kind": kind, "name": card}
+        created = principals.create_service_principal(
+            {
+                "name": name,
+                "assignments": [{"role": "viewer", "scope": {"card": {"family": family}}}],
+            }
+        )
+        client = WyrdClient(
+            server_url=server.base_url, credential=created["credential"], grpc_url=server.grpc_url
+        )
+        return verify.Execution(execution_id, client)
+
+    repository_reader = reader("signoff-repository-reader", "Repository", "web")
+    seen = repository_reader.status()
+    assert seen["input_waits"] == [{"task_id": "green", "slots": ["ci"]}]
+    verifier_reader = reader("signoff-verifier-reader", "Verifier", "signoff")
+    with pytest.raises(WyrdError) as unseen:
+        verifier_reader.status()
+    assert unseen.value.code == "WYRD_VERIFICATION_404_EXECUTION_NOT_FOUND"
 
     verify.Evidence(admin).publish("ci", {"status": "green"}, repository="acme/web", commit=HEAD)
     deadline = time.monotonic() + 30
     while (state := execution.status())["status"] != "waiting" or state.get("waiting"):
         assert time.monotonic() < deadline, state
         time.sleep(0.1)
+    assert "input_waits" not in state
 
     viewer = verify.Execution(execution_id, client_for(server, "viewer"))
     with pytest.raises(WyrdError) as refused:
@@ -158,7 +188,6 @@ def test_a_person_approves_the_pending_signoff(
         editor.decide(approval_id, "approved")
     assert refused.value.code == "WYRD_PERMISSION_403_DENIED_RBAC"
 
-    principals = Principals(admin)
     created = principals.create_service_principal(
         {
             "name": "signoff-approver",
@@ -199,6 +228,23 @@ def test_a_person_approves_the_pending_signoff(
     [approved] = execution.status()["approvals"]
     assert approved["status"] == "approved"
     assert approved["actor_id"] == decided["actor_id"]
+
+    deadline = time.monotonic() + 30
+    while (before := repository_reader.status()).get("github_delivery", {}).get("status") in (
+        None,
+        "pending",
+    ):
+        assert time.monotonic() < deadline, before
+        time.sleep(0.1)
+    assert before["pull_request"]["members"] == [execution_id]
+    server.remove_settled_execution_row(execution_id)
+    after = repository_reader.status()
+    assert after["status"] == "completed"
+    for field in ("pull_request", "result", "github_delivery"):
+        assert after[field] == before[field], field
+    with pytest.raises(WyrdError) as unseen:
+        verifier_reader.status()
+    assert unseen.value.code == "WYRD_VERIFICATION_404_EXECUTION_NOT_FOUND"
 
 
 def test_a_published_ci_plot_reaches_the_waiting_reviewer(

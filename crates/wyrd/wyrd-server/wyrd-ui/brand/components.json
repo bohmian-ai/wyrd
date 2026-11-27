@@ -64,7 +64,7 @@
       "rules": [
         "One chart over read-only SQL: timeseries, bar, stat or table.",
         "A non-populated state renders EmptyState in place of the plot and never a value; a degraded terminal draws the plot with its partial notice.",
-        "The footer names the exact SQL and offers Open in Query with the executed binds.",
+        "The footer names the exact SQL and, when the host handles it, offers Open in Query with the executed binds; without a handler, such as on the Query page itself, there is no link.",
         "A timeseries lists its series with their latest, largest and mean plotted values; unticking a series hides its line, and the series keeps its style while hidden.",
         "A host may key the series by typed `identity` columns instead: every recorded point stays on its own series, nothing is summed or folded, and the series table shows the exact `summary` rows under the same identity.",
         "Past twenty series only the first twenty start shown, and the table says so.",
@@ -444,6 +444,43 @@
         "No edit, activate, pause or rollback control. States: populated, denied, error, loading. Emits card.version, card.open, repository.declaration, connection.open."
       ]
     },
+    "ReviewSets": {
+      "status": "built",
+      "catalog": true,
+      "altitude": "quiet",
+      "consumers": [
+        "src/routes/t/[tenantKey]/repositories/[name]/pulls/[number]/+page.svelte",
+        "view documents (WyrdView)"
+      ],
+      "tokens": [
+        "--border",
+        "--border-soft",
+        "--danger",
+        "--declare",
+        "--declare-soft",
+        "--font-mono",
+        "--font-sans",
+        "--muted",
+        "--ok",
+        "--r",
+        "--surface",
+        "--surface-hover",
+        "--text",
+        "--warn"
+      ],
+      "props": {
+        "input": "ReviewSetsInput (schemas.ts)",
+        "result": "loader result",
+        "labels?": "Verifier Card UID to name@version, read by the host",
+        "actions?": "per-action state",
+        "onaction?": "(intent) => void"
+      },
+      "rules": [
+        "One pull request's retained review sets newest first. The plain input follows the latest set; a generation pins one set and is never replaced by the latest when it is not retained.",
+        "Members are the set's frozen list: each shows its own status, verdict and failed requirements, and a member whose record is not retained is listed as missing. A set has no combined verdict.",
+        "No review request, rerun or cancel control. States: populated, empty, denied, error, loading. Emits review_set.open, record.open, card.open."
+      ]
+    },
     "RepositoryDeclare": {
       "status": "built",
       "catalog": true,
@@ -537,13 +574,20 @@
       "tokens": [
         "--border",
         "--border-soft",
+        "--code-hit",
         "--danger",
         "--declare",
+        "--declare-ink",
         "--declare-soft",
         "--font-mono",
         "--font-sans",
         "--muted",
+        "--ok",
         "--r",
+        "--sev-critical",
+        "--sev-high",
+        "--sev-low",
+        "--sev-medium",
         "--surface",
         "--surface-hover",
         "--text",
@@ -561,7 +605,10 @@
         "Recorded values only: no outcome, threshold, score or state is recomputed, and a missing judgment reads as not judged, never as passed or running. A drift judgment's baseline and condition are the exact Verifier's declaration, never a current Card status.",
         "A step lists every recorded invocation by item, iteration and one-based attempt; an output belongs to the invocation that produced it and is never a step's primary result.",
         "Previews are inert: JSON and the text of one retained file within the preview bound are shown as escaped, bounded text (Markdown as its source), a directory is its manifest, a larger or non-text file says so, and file bytes otherwise leave only through the host's publication.download.",
-        "Completed details load only when asked for; Cancel is offered until the execution settles and runs as the host's execution.cancel.",
+        "Completed details load only when asked for or when the code review report is selected; Cancel is offered until the execution settles and runs as the host's execution.cancel.",
+        "The code review report is the one the server's inspection selects: its summary, severity counts, coverage and expandable findings, each with explanation, retained source excerpts cut from the referenced text, remediation and an unapplied suggestion. A missing, invalid, ambiguous or unavailable report says so and never guesses; an unknown finding opens no other. Severity badges use --sev-* with a glyph and word and are never the verdict.",
+        "Feedback on the open finding is the reader's own assessment and note, saved as the host's finding.feedback; other authors' assessments are listed read-only. It never changes the report, verdict or GitHub delivery.",
+        "A step opened from a finding offers Back to that finding.",
         "States: populated, denied, error, loading. Selection, paging, opening a member or the Verifier Card, and cancelling are host actions."
       ]
     },
@@ -934,19 +981,35 @@
         "One exact Card reference, `Kind/name@version`; a link only when the host supplies one."
       ]
     },
-    "VerdictPill": {
+    "StatusMark": {
       "status": "built",
       "catalog": false,
       "altitude": "quiet",
       "consumers": [
-        "src/routes/_gallery/+page.svelte (public package component)"
+        "packages/ui/src/lib/components/RecordTable.svelte",
+        "packages/ui/src/lib/components/ReviewSets.svelte",
+        "packages/ui/src/lib/components/VerificationExecution.svelte",
+        "packages/ui/src/lib/components/VerifierGraphNode.svelte"
       ],
-      "tokens": [],
+      "tokens": [
+        "--danger",
+        "--declare",
+        "--font-mono",
+        "--muted",
+        "--ok",
+        "--r",
+        "--text",
+        "--warn"
+      ],
       "props": {
-        "verdict": "CardTypes.VerificationVerdict"
+        "value": "string",
+        "badge?": "boolean",
+        "label?": "string",
+        "title?": "string"
       },
       "rules": [
-        "A verification verdict as a StatusPill: the word and glyph carry the result."
+        "One recorded execution status, verdict, outcome or graph word, drawn from EXECUTION_MARKS on every page: glyph, word and tone together, so hue is never the only channel.",
+        "badge boxes the mark, for a verdict; label replaces the word, never the glyph or tone; a value the mapping does not name reads as its own word in body text."
       ]
     },
     "StatusPill": {
@@ -958,7 +1021,6 @@
         "packages/ui/src/lib/components/Chart.svelte",
         "packages/ui/src/lib/components/RecordDetail.svelte",
         "packages/ui/src/lib/components/RecordTable.svelte",
-        "packages/ui/src/lib/components/VerdictPill.svelte",
         "src/routes/t/[tenantKey]/observe/+page.svelte"
       ],
       "tokens": [
@@ -1235,7 +1297,7 @@
     "Badge": {
       "implementedBy": [
         "StatusPill",
-        "VerdictPill"
+        "StatusMark"
       ],
       "tokens": [
         "--ok",

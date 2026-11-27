@@ -15,8 +15,10 @@ mod pg_tests {
     use wyrd_ai::WyrdClient;
     use wyrd_ai::cards::CardSelector;
     use wyrd_ai::verify::{
-        ApprovalDecision, ApprovalStatus, Evidence, EvidenceStatus, Execution, File,
+        ApprovalDecision, ApprovalStatus, Evidence, EvidenceStatus, Execution, File, InputWait,
     };
+    use wyrd_spec::ids::SlotName;
+    use wyrd_spec::verification::execution::GithubDeliveryStatus;
     use wyrd_spec::verification::{VerificationExecutionStatus, VerificationVerdict};
     use wyrd_testing::WyrdTestServer;
     use wyrd_testing::github::{GithubAppMock, PullRequest};
@@ -35,6 +37,19 @@ mod pg_tests {
     /// The head commit of pull request 7.
     fn head() -> String {
         "a1".repeat(20)
+    }
+
+    /// Each task `waits` names as its step or requirement ID and slot names.
+    fn named(waits: &[InputWait]) -> Vec<(&str, Vec<&str>)> {
+        waits
+            .iter()
+            .map(|wait| {
+                (
+                    wait.task_id.as_str(),
+                    wait.slots.iter().map(SlotName::as_str).collect(),
+                )
+            })
+            .collect()
     }
 
     /// A deployment whose administrator connected installation 101
@@ -169,6 +184,12 @@ mod pg_tests {
         let head = head();
         let opened =
             Opened::waiting_for(&fixture("cards/deferred_evidence/repository.yaml"), "ci").await;
+        let state = opened
+            .execution
+            .status()
+            .await
+            .expect("the execution reads");
+        assert_eq!(named(&state.input_waits), [("green", vec!["ci"])]);
         let evidence = opened.evidence().await;
         let green = serde_json::json!({ "status": "green" });
         let accepted = evidence
@@ -180,6 +201,12 @@ mod pg_tests {
         assert_eq!(accepted.repository.repository_id.as_str(), "2");
         assert_eq!(accepted.tags.commit.as_str(), head);
         assert_eq!(opened.verdict().await, VerificationVerdict::Passed);
+        let state = opened
+            .execution
+            .status()
+            .await
+            .expect("the execution reads");
+        assert!(state.input_waits.is_empty(), "{state:?}");
 
         let replayed = evidence
             .publish("ci", green, Some("acme/web"), Some(&head))
@@ -269,11 +296,14 @@ mod pg_tests {
     /// execution as unknown and cannot decide it; with a separate read of the
     /// Repository family it reads the pending approval, and its approval
     /// returns the durable receipt, replays on retry, and the execution passes
-    /// under its original ID with the decision listed.
+    /// under its original ID with the decision listed. Once its settled
+    /// scheduling row is removed, a Repository reader still reads the same PR
+    /// source, result and GitHub delivery, and a shared-Verifier reader still
+    /// reads it as unknown.
     ///
     /// # Panics
     /// Panics when the occurrence is not pending, a decision or refusal
-    /// differs, or the execution does not pass.
+    /// differs, the execution does not pass, or the retained read differs.
     #[tokio::test(flavor = "multi_thread")]
     #[ignore = "requires the repository-managed Postgres journey lifecycle"]
     async fn a_person_approves_the_pending_signoff() {
@@ -290,6 +320,40 @@ mod pg_tests {
         assert_eq!(pending.message, "Ship this change?");
         assert_eq!(pending.status, ApprovalStatus::Pending);
         let approval = pending.approval_id;
+        assert_eq!(named(&state.input_waits), [("green", vec!["ci"])]);
+
+        // A reader of the Repository family alone, with no grant on the
+        // Verifier's definition, reads the same task wait; a reader of only the
+        // shared Verifier, not the execution's parent, reads it as unknown.
+        let deployment = &opened.deployment;
+        let id = *opened.execution.id();
+        let reader = |name: &'static str, kind: &'static str, card: &'static str| async move {
+            let scope = serde_json::json!({"card": {"family": {"kind": kind, "name": card}}});
+            let key = deployment
+                .granted_key(
+                    name,
+                    &[
+                        serde_json::json!({"resource": "cards", "action": "read", "scope": scope}),
+                        serde_json::json!({"resource": "executions", "action": "read", "scope": scope}),
+                    ],
+                )
+                .await;
+            Execution::connect_with(id, &deployment.client(&key))
+                .await
+                .expect("the execution handle connects")
+        };
+        let repository_reader = reader("signoff_repository_reader", "Repository", "web").await;
+        let seen = repository_reader
+            .status()
+            .await
+            .expect("the Repository reader reads the execution");
+        assert_eq!(named(&seen.input_waits), [("green", vec!["ci"])]);
+        let verifier_reader = reader("signoff_verifier_reader", "Verifier", "signoff").await;
+        let unseen = verifier_reader
+            .status()
+            .await
+            .expect_err("a reader of another parent learns nothing");
+        assert_eq!(unseen.code(), "WYRD_VERIFICATION_404_EXECUTION_NOT_FOUND");
         opened
             .evidence()
             .await
@@ -309,6 +373,7 @@ mod pg_tests {
                 .await
                 .expect("the execution reads");
             if state.status == VerificationExecutionStatus::Waiting && state.waiting.is_empty() {
+                assert!(state.input_waits.is_empty(), "{state:?}");
                 break;
             }
             assert!(Instant::now() < deadline, "{state:?}");
@@ -411,6 +476,47 @@ mod pg_tests {
             .expect("the execution reads");
         assert_eq!(state.approvals[0].status, ApprovalStatus::Approved);
         assert_eq!(state.approvals[0].actor_id, receipt.actor_id);
+
+        // Once its GitHub delivery is recorded and its settled scheduling row
+        // is removed, the Repository reader reads the same PR source, result
+        // and delivery from the retained records; the shared-Verifier reader
+        // still reads it as unknown.
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let before = loop {
+            let state = repository_reader
+                .status()
+                .await
+                .expect("the execution reads");
+            if state
+                .github_delivery
+                .as_ref()
+                .is_some_and(|delivery| delivery.status != GithubDeliveryStatus::Pending)
+            {
+                break state;
+            }
+            assert!(Instant::now() < deadline, "{state:?}");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        };
+        assert!(before.pull_request.is_some(), "{before:?}");
+        opened
+            .deployment
+            .server()
+            .remove_settled_execution_row(id)
+            .await
+            .expect("the settled row is removed");
+        let after = repository_reader
+            .status()
+            .await
+            .expect("the retained execution reads");
+        assert_eq!(after.status, VerificationExecutionStatus::Completed);
+        assert_eq!(after.pull_request, before.pull_request);
+        assert_eq!(after.result, before.result);
+        assert_eq!(after.github_delivery, before.github_delivery);
+        let unseen = verifier_reader
+            .status()
+            .await
+            .expect_err("the retained execution stays unseen");
+        assert_eq!(unseen.code(), "WYRD_VERIFICATION_404_EXECUTION_NOT_FOUND");
         opened.deployment.shutdown().await;
     }
 }

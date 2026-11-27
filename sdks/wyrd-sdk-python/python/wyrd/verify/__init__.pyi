@@ -497,6 +497,8 @@ class VerificationDetails(TypedDict, Generic[DataT]):
     subject: CardRefWire
     outcome: OutcomeDetails[DataT]
     deployment_environment: NotRequired[str]
+    review: NotRequired[ReviewInspection]
+    """Where the selected code review report is and how its anchors resolve."""
 
 class VerificationResultWire(TypedDict, Generic[DataT]):
     """A result as ``Execution.status()`` carries it under ``result``."""
@@ -674,6 +676,10 @@ class PullRequestActivation(TypedDict):
     host: str
     repository_id: str
     number: int
+    title: NotRequired[str]
+    """The pull request's title when this source was admitted; absent on older sources."""
+    full_name: NotRequired[str]
+    """The base repository's ``owner/name`` when this source was admitted; absent on older sources."""
     base: PullRequestRef
     head: PullRequestRef
     head_repository_id: NotRequired[str | None]
@@ -684,6 +690,39 @@ class PullRequestActivation(TypedDict):
     """Idempotency key of the review request that admitted the source."""
     members: NotRequired[list[str]]
     """Every execution ID the generation admitted."""
+
+class AnchorProblem(TypedDict):
+    """A report finding anchor the retained source does not hold."""
+
+    finding: str
+    reason: Literal[
+        "anchor_commit_mismatch",
+        "anchor_path_unknown",
+        "anchor_source_unavailable",
+        "anchor_out_of_range",
+    ]
+
+class GithubDelivery(TypedDict):
+    """How far GitHub delivery of a ``pull_request`` execution's current state got.
+
+    Delivery never changes the verdict, and its failure never fails the
+    execution. ``reason`` says why a ``skipped`` or ``failed`` delivery did not
+    finish, or why a ``delivered`` Check shows no report.
+    """
+
+    status: Literal["pending", "delivered", "skipped", "failed"]
+    reason: NotRequired[
+        Literal[
+            "superseded",
+            "access_removed",
+            "github_refused",
+            "github_unavailable",
+            "report_ambiguous",
+            "report_invalid",
+        ]
+    ]
+    problems: NotRequired[list[AnchorProblem]]
+    """Findings listed in the Check summary because their anchors were refused."""
 
 ApprovalStatus: TypeAlias = Literal["pending", "approved", "rejected", "expired"]
 """Where one approval occurrence stands; ``expired`` ends with its execution."""
@@ -708,6 +747,17 @@ class ApprovalOccurrence(TypedDict):
     decided_at: str | None
     reason: str | None
 
+class InputWait(TypedDict):
+    """One declared task held before dispatch for deferred inputs not yet consumed.
+
+    ``task_id`` is a step or whole-Verifier requirement; an attached
+    requirement's inputs count for its step. No invocation exists for it yet.
+    """
+
+    task_id: str
+    slots: list[str]
+    """The missing deferred inputs it reads; never empty."""
+
 class ApprovalReceipt(TypedDict):
     """``Execution.decide()``: the durable decision of one approval occurrence."""
 
@@ -717,6 +767,59 @@ class ApprovalReceipt(TypedDict):
     decided_at: str | None
     """RFC 3339 UTC time the decision was accepted."""
     reason: str | None
+
+class ReportSource(TypedDict):
+    """The step output, and fanout item, holding a code review report."""
+
+    step: str
+    item: NotRequired[int]
+
+class CommentPlacement(TypedDict):
+    """Where GitHub delivery places one finding's comment."""
+
+    placement: Literal["inline", "summary", "refused"]
+    suggestion: NotRequired[bool]
+    """``inline`` only: whether the comment carries the suggested edit."""
+    reason: NotRequired[str]
+    """``refused`` only: why an anchor did not resolve."""
+
+class AnchorSource(TypedDict):
+    """Retained source one anchor resolves to, or why it does not."""
+
+    state: Literal["retained", "refused"]
+    step: NotRequired[str]
+    pointer: NotRequired[str]
+    """``retained`` only: JSON Pointer into ``step``'s output to the source text."""
+    first_line: NotRequired[int]
+    """``retained`` only: the line number of the text's first line."""
+    changed: NotRequired[bool]
+    """``retained`` only: whether the anchor lies inside a head-side diff hunk."""
+    reason: NotRequired[str]
+
+class AnchorInspection(TypedDict):
+    """One anchor of one finding."""
+
+    role: Literal["location", "evidence", "suggested_edit"]
+    index: int
+    source: AnchorSource
+
+class FindingInspection(TypedDict):
+    """One finding's comment placement and anchors, by report-local ID."""
+
+    id: str
+    comment: CommentPlacement
+    anchors: list[AnchorInspection]
+
+class ReviewInspection(TypedDict):
+    """``VerificationDetails["review"]``: the server's code review report selection."""
+
+    state: Literal["no_retained_envelope", "selected", "invalid", "ambiguous", "unavailable"]
+    source: NotRequired[ReportSource]
+    findings: NotRequired[list[FindingInspection]]
+    sources: NotRequired[list[ReportSource]]
+    candidates: NotRequired[int]
+    reason: NotRequired[str]
+    message: NotRequired[str]
 
 class ExecutionState(TypedDict, Generic[DataT]):
     """``Execution.status()``: the lifecycle, terminal error, visible result, and grouping."""
@@ -734,6 +837,10 @@ class ExecutionState(TypedDict, Generic[DataT]):
     """The deferred inputs a ``waiting`` execution is parked for."""
     approvals: NotRequired[list[ApprovalOccurrence]]
     """Every approval occurrence the execution reached, in step order."""
+    input_waits: NotRequired[list[InputWait]]
+    """Each task an unfinished execution holds for deferred inputs, in task order; never decides ``status``."""
+    github_delivery: NotRequired[GithubDelivery]
+    """A ``pull_request`` execution's GitHub delivery; absent for every other origin."""
 
 class EvidenceRepository(TypedDict):
     """The connected repository a publication's slug resolved to."""

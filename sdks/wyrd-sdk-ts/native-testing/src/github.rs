@@ -4,7 +4,9 @@
 use napi::Result;
 use napi_derive::napi;
 use serde_json::Value;
-use wyrd_testing::github::{BrowserAnswer, GithubAppMock, GithubBrowser, PullRequest};
+use wyrd_testing::github::{
+    BrowserAnswer, DeliveryFault, GithubAppMock, GithubBrowser, HeldAnswer, PullRequest,
+};
 
 use crate::reason;
 
@@ -68,6 +70,31 @@ impl NativeGithubAppMock {
         self.mock.install_target(u64::from(id));
     }
 
+    /// Serve retained PR source from an installation repository's exact
+    /// `GET` path, including its query, with a successful response.
+    ///
+    /// This projects the shared GitHub fixture's existing source reader;
+    /// the bytes may contain JSON, a raw blob, or a repository archive.
+    ///
+    /// # Panics
+    /// Panics only if the invariant HTTP success status cannot be represented.
+    #[napi]
+    pub fn serve_repository(
+        &self,
+        repository: u32,
+        path: String,
+        body: napi::bindgen_prelude::Buffer,
+    ) {
+        self.mock.serve_repository(
+            u64::from(repository),
+            &path,
+            200_u16
+                .try_into()
+                .expect("200 is a valid HTTP success status"),
+            body.to_vec(),
+        );
+    }
+
     /// Make pull request `number` of `repository` open on `main` at
     /// `base_sha` with head `head_sha` from the same repository, or a draft
     /// or closed one, replacing any earlier state.
@@ -121,11 +148,74 @@ impl NativeGithubAppMock {
             .map_err(reason)
     }
 
+    /// Answer the next Check run or review request whose method and path
+    /// start with `request`, such as `POST /check-runs`, with `fault`:
+    /// `refuse` answers `422` and applies nothing; `lose_answer` applies the
+    /// write, then answers `504`, as when GitHub's answer never reaches Wyrd.
+    ///
+    /// # Errors
+    ///
+    /// Returns a napi error for any other `fault`.
+    #[napi]
+    pub fn fail_next_delivery_request(&self, request: String, fault: String) -> Result<()> {
+        let fault = match fault.as_str() {
+            "refuse" => DeliveryFault::Refuse,
+            "lose_answer" => DeliveryFault::LoseAnswer,
+            other => return Err(reason(format!("unknown delivery fault `{other}`"))),
+        };
+        self.mock.fail_next_delivery_request(&request, fault);
+        Ok(())
+    }
+
+    /// Hold the next Check run or review request starting with `request`
+    /// until released, then answer it `502 Bad Gateway`.
+    #[napi]
+    #[must_use]
+    pub fn stall_next_delivery_request(&self, request: String) -> NativeHeldAnswer {
+        NativeHeldAnswer {
+            hold: self.mock.stall_next_delivery_request(&request),
+        }
+    }
+
+    /// Every Check run and review request GitHub received, as its method and
+    /// path, in arrival order.
+    #[napi]
+    #[must_use]
+    pub fn delivery_requests(&self) -> Vec<String> {
+        self.mock
+            .delivery_requests()
+            .into_iter()
+            .map(|(_, request)| request)
+            .collect()
+    }
+
     /// Every code, token and secret the mock issued, for leak assertions.
     #[napi]
     #[must_use]
     pub fn secrets(&self) -> Vec<String> {
         self.mock.secrets()
+    }
+}
+
+/// One GitHub answer the mock holds until the journey releases it.
+#[napi]
+pub struct NativeHeldAnswer {
+    /// The shared hold the mock's route waits on.
+    hold: HeldAnswer,
+}
+
+#[napi]
+impl NativeHeldAnswer {
+    /// Resolve once the held request has arrived and its answer is fixed.
+    #[napi]
+    pub async fn arrived(&self) {
+        self.hold.arrived().await;
+    }
+
+    /// Let the held answer go.
+    #[napi]
+    pub fn release(&self) {
+        self.hold.release();
     }
 }
 

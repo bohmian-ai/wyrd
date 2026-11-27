@@ -41,6 +41,14 @@
     ['Drift window · exe-d1f7a00e', '#/x/exe-d1f7a00e'],
     ['PR #482 review sets (latest)', pullHref('payments-api', 482)],
     ['PR #482 earlier set rs-482-1 (pinned)', pullHref('payments-api', 482, 'rs-482-1')],
+    ['Code review: PR #57 review sets (latest)', pullHref('refund-worker', 57)],
+    ['Code review: report with findings · exe-c0de5703', '#/x/exe-c0de5703?sel=report%3A&finding=F1'],
+    ['Code review: critical finding F4 and its feedback form · exe-c0de5703', '#/x/exe-c0de5703?sel=report%3A&finding=F4'],
+    ['Code review: clean report, earlier set rs-57-1 (pinned)', pullHref('refund-worker', 57, 'rs-57-1')],
+    ['Code review: incomplete report, failed delivery · exe-c0de5702', '#/x/exe-c0de5702?sel=report%3A'],
+    ['Code review: malformed report · exe-c0de5801', '#/x/exe-c0de5801?sel=report%3A'],
+    ['Code review: ambiguous report · exe-c0de5802', '#/x/exe-c0de5802?sel=report%3A'],
+    ['Code review: uncaptured report value · exe-c0de5803', '#/x/exe-c0de5803?sel=report%3A'],
     ['Repositories', '#/repositories'],
     ['Repository ready · payments-api', '#/repositories/payments-api'],
     ['Repository access removed · ledger', '#/repositories/ledger'],
@@ -52,7 +60,7 @@
 </script>
 
 <div class="preview-strip" role="region" aria-label="Design preview controls">
-  <span class="preview-label">Design preview · sample data · simulated server responses · not product controls</span>
+  <span class="preview-label">Design preview · sample data · simulated server responses · finding feedback is simulated and kept for this page session only · not product controls</span>
   <span class="preview-gap"></span>
   <label class="preview-pick">Examples
     <select data-testid="examples" value="" onchange={(e) => { if (e.currentTarget.value) location.hash = e.currentTarget.value; e.currentTarget.value = ''; }}>
@@ -74,6 +82,9 @@
   </div>
   <label class="preview-pick">Decision response
     <select data-testid="respond" bind:value={ui.respond}><option value="accepted">accepted</option><option value="conflict">conflict</option><option value="expired">expired</option></select>
+  </label>
+  <label class="preview-pick" title="How the server answers the completed-details read for the code-review samples">Details read
+    <select data-testid="details" bind:value={ui.details}><option value="allowed">allowed</option><option value="loading">loading</option><option value="refused">refused</option><option value="unavailable">unavailable</option></select>
   </label>
   <label class="preview-pick">Cancel response
     <select data-testid="race" bind:value={ui.race}><option value="cancelled">cancelled</option><option value="finished">finished first</option></select>

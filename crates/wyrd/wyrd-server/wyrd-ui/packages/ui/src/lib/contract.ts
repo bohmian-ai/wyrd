@@ -70,6 +70,8 @@ export type WireRequest =
   /** One Card by kind and server-minted UID: the existing `cards/by-uid` read, for an execution that retains only its Verifier's UID. */
   | { readonly op: 'cards.get_by_uid'; readonly kind: CardRef['kind']; readonly card_uid: string }
   | { readonly op: 'verification.get_execution_details'; readonly execution_id: string }
+  /** The reader's own assessment of one finding of the selected report and one page of other authors'. */
+  | ({ readonly op: 'verification.get_finding_feedback'; readonly execution_id: string } & CardTypes.FindingFeedbackQuery)
   | ({ readonly op: 'verification.list_invocations'; readonly execution_id: string } & CardTypes.ExecutionPageQuery)
   | ({ readonly op: 'verification.list_publications'; readonly execution_id: string } & CardTypes.ExecutionPageQuery)
   | ({ readonly op: 'verification.get_publication'; readonly execution_id: string; readonly step_id: string; readonly name: string } & CardTypes.PublicationSelector)
@@ -106,6 +108,7 @@ export interface WireResponses {
   'github.get_connection': GithubConnectionView;
   'cards.get_by_uid': RegisteredCard;
   'verification.get_execution_details': CardTypes.VerificationDetails;
+  'verification.get_finding_feedback': CardTypes.FindingFeedbackPage;
   'verification.list_invocations': CardTypes.InvocationPage;
   'verification.list_publications': CardTypes.PublicationPage;
   'verification.get_publication': CardTypes.Publication;

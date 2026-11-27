@@ -305,7 +305,7 @@ impl DomainTable for HardwareTable {
 /// `bifrost.experiments.associations` — one row per Card a Run consumed or
 /// produced.
 ///
-/// `card_uid` is the exact associated version and `card_kind`, `card_name`
+/// `associated_card_uid` is the exact associated version and `card_kind`, `card_name`
 /// and `card_version` its readable identity;
 /// `role` is `input` or `output`, `context` the user's purpose, and
 /// `logical_path` the Run-relative path of a named Artifact output. Reusing a
@@ -323,7 +323,7 @@ impl DomainTable for AssociationsTable {
     fn arrow_fields() -> Vec<Field> {
         child_fields(vec![
             int64(RECORD_ORDINAL, false),
-            utf8("card_uid", false),
+            utf8("associated_card_uid", false),
             utf8("card_kind", false),
             utf8("card_name", false),
             utf8("card_version", false),
@@ -348,7 +348,7 @@ impl DomainTable for AssociationsTable {
             &[
                 EXPERIMENT_CARD_UID,
                 RUN_ID,
-                "card_uid",
+                "associated_card_uid",
                 "card_name",
                 "logical_path",
             ],
@@ -549,7 +549,7 @@ mod tests {
         ]));
         assert_schema::<AssociationsTable>(&with_child(&[
             "record_ordinal: Int64",
-            "card_uid: Utf8",
+            "associated_card_uid: Utf8",
             "card_kind: Utf8",
             "card_name: Utf8",
             "card_version: Utf8",
@@ -591,7 +591,7 @@ mod tests {
         assert_eq!(
             layout::<AssociationsTable>(),
             "Day(run_started_at) | experiment_card_uid Asc, run_id Asc, logical_path Asc, \
-             run_sequence Desc | experiment_card_uid, run_id, card_uid, card_name, logical_path"
+             run_sequence Desc | experiment_card_uid, run_id, associated_card_uid, card_name, logical_path"
         );
         for (name, layout) in [
             ("runs", RunsTable::physical_layout()),

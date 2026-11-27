@@ -644,7 +644,9 @@ and `evidence` anchors (path, commit, inclusive line range) and an optional
 `remediation` with an optional `suggested_edit`. It takes no `data`. The
 report is ordinary step output: normal code may return the same envelope,
 authored requirements judge it like any other output, and its severities
-never decide a verdict. It is optional; only GitHub delivery reads it.
+never decide a verdict. It is optional; GitHub delivery and authorized execution
+inspection consume it. Inspection selects the same accepted successful final
+outputs as delivery and never makes the report a new execution outcome or store.
 
 `provider` names the Prompt's protocol family and the native destination; a
 custom name is an OpenAI-compatible Chat provider. It never names a gateway
@@ -1854,7 +1856,21 @@ published later for one connected repository's commit with
 `POST /v1/verification/evidence/publish` (`repository` as `owner/name`,
 `tags.commit`, `input`, `value`). References alone make a step or check a
 consumer of the slot, so a consumer and its dependents wait while independent
-steps run; there is no wait action, Trigger, or `depends_on` for it. When no
+steps run; there is no wait action, Trigger, or `depends_on` for it. Execution
+inspection reports each direct pending consumer immediately in `input_waits`:
+`{task_id, slots}`, with one entry per declared step or whole-Verifier requirement,
+ordered by task ID and nonempty sorted unique missing-slot names. Attached checks
+contribute to their owning step; indirect dependents are not input consumers.
+This is pre-dispatch state and creates no invocation or fanout occurrence.
+Independent work keeps the execution `running`; input waits do not determine run
+status or verdict. The engine records the snapshot through the existing fenced
+asynchronous state writer. Consuming accepted evidence removes its slots;
+publication acceptance alone does not refresh a running engine's inputs. Recovery
+recomputes the snapshot, terminal selection clears it, and terminal inspection
+exposes no active waits. Definitions never determine recorded task waits.
+Execution-state format 6 retains this list; formats 3–5 load it empty until
+resumed scheduling. Upgrade by stopping old workers before format-6 writers
+start; no mixed-version reader guarantee or SQL migration is implied. When no
 runnable work remains the execution reports `waiting` with the slot names,
 releases its workspace, Python, and model capacity, keeps its claim and lease
 until Scribe acknowledges the parked revision, and only then releases its
@@ -2478,8 +2494,13 @@ of the replacement's and is then inherited; this rare interval is accepted and n
 PostgreSQL ownership table closes it. An attempt's execution failure is recorded
 in the state with the execution's exact identity before the queue settles it, so
 retained reads of it need neither the queue row nor the source Cards. A
-cancellation or revocation settles only the queue row, which owns that status; a
-running holder learns of it through its lost token and records nothing more.
+cancellation or revocation settles the queue row, which coordinates live work and
+writes no revision. After that commit its owner stages a `cancelled` `status`
+event with the sanitized cancellation error and the execution's exact Verifier and
+subject UIDs, and the execution's input record names its subject's kind and name,
+so retained reads of work that never checkpointed need neither the queue row nor a
+checkpoint. A running holder learns of the cancellation through
+its lost token and records nothing more.
 
 Queue leases renew on the PostgreSQL clock; expiry never revives an old lease.
 The background lease-renewal owner sets each claim's local lost/cancelled token
@@ -2545,11 +2566,53 @@ loading reconstructs logical progress rather than replaying engine instructions.
 Unknown IDs are not found only after an authoritative read; unavailable required
 sources cause retryable failure. Existing result payload meanings stay unchanged.
 
+Completed details may include optional server-derived code-review inspection.
+Reuse canonical report selection, trusted executed Verifier fanout metadata and
+the retained-source validation shared with GitHub delivery. Reference the existing
+selected output and retained source ranges rather than copying payloads. Report
+selection is unique, no retained envelope, invalid, ambiguous or unavailable;
+no retained envelope does not establish whether a report was authored. A missing
+internal definition makes optional inspection unavailable without suppressing
+otherwise readable generic details or requiring a definition grant. Older details
+without the extension remain readable. Source commit/path/side/context offsets
+stay exact; unavailable source does not hide a readable report. Inspection never
+fetches live provider source, reruns verification or changes its verdict.
+
+Finding feedback is separate mutable control data, not verification outcome
+content. The verification service owns typed reads and conditional own-assessment
+writes over HTTP only; no SDK, CLI or MCP surface carries feedback. Store one current
+`correct`, `incorrect` or `not_actionable` assessment and optional plain-text note
+(up to 2,000 Unicode scalar values) per subject principal and exact tenant/
+execution/selected-result/report-producer/item/finding. Validate the target against
+the selected valid retained report; unknown, invalid or ambiguous targets refuse
+writes. Preserve subject/actor attribution and principal kind. Feedback never
+changes the report, authored verdict or GitHub delivery and supplies no threads,
+edit history, delete action or vote score.
+
+`wyrd-sql` owns `wyrd.verification_finding_feedback`, introduced by the new migration
+`20261125000000_verification_finding_feedback.sql`: tenant-qualified exact-target/
+author uniqueness, assessment/note, attribution, revision and database timestamps,
+with forced RLS. Store no copied source/report payload. Read under trusted-parent
+and sensitive-content authority; writing also requires `executions:write` on that
+parent and only updates the authenticated subject's assessment. After authorization,
+a save matching the current assessment/note returns its current receipt with no
+write, duplicate or revision increment, even with an old expected revision.
+Different values require the current revision; stale edits conflict and preserve
+newer feedback. The UI reads current state before another save. No idempotency
+ledger or separate retry service is needed. Feedback survives queue cleanup and
+author deactivation, remains attributable by ID and is retained until tenant
+deletion. Unavailable report evidence cannot expose orphan feedback as finding
+proof or allow new writes. No queue cascade or retention scheduler is introduced.
+
 Dedicated execution reads check current caller grants on the trusted retained
 authorization parent, plus explicit sensitive-content controls, without requiring
 source Card retrieval or leftover queue rows. At acceptance, the parent is the
 subject Card for ordinary verification, the Verifier for subjectless direct work,
-and the Repository for PR work and all members. Exact and family identity survive
+and the Repository for PR work and all members. Once the queue row is gone, an
+execution's accepted identity proves its parent; for work that never
+checkpointed, its retained input record does, and its newest terminal `status`
+event answers its status and cancellation error. A status event never authorizes on
+its own. Exact and family identity survive
 with inputs, outputs, events, results, evidence and approvals. Unknown/inaccessible
 objects are indistinguishable; unprovable parents remain hidden even from admins.
 Parent visibility governs reads/downloads/lists/search/counts before aggregation

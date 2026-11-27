@@ -4,8 +4,11 @@
 #   example-app.sh prepare   pinned checkout + this checkout's production wheel
 #   example-app.sh setup     gateway deployment to MockServer, Cards, capture policy, the Cards board's fixtures,
 #                            the reusable code-review Verifier
-#   example-app.sh register  wait for the GitHub connection to cover the demo repository, then
-#                            declare its Repository bound to that Verifier (scripts/dev/review_repository.py)
+#   example-app.sh github ENV CREDENTIALS  the local GitHub App (target/debug/dev-github): the pinned commit
+#                            as pull request #1 into its parent, the server's settings written to ENV
+#   example-app.sh register [--review N]  wait for the GitHub connection to cover the demo repository, then
+#                            declare its Repository bound to that Verifier (scripts/dev/review_repository.py);
+#                            --review N then reviews pull request N and prints its links
 #   example-app.sh serve     the API on 127.0.0.1:${WYRD_EXAMPLE_PORT:-8000}
 #   example-app.sh batch ARGS   one bounded workload batch (scripts/batch.py)
 #   example-app.sh test ARGS    the app's pytest suite with the testing-enabled wheel,
@@ -19,7 +22,7 @@ set -Eeuo pipefail
 
 readonly root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 readonly repo=https://github.com/bohmian-ai/wyrd-example-py
-readonly base=3222cf1359f4a2e43081127e6d8b1089eaeebd67
+readonly base=a0763ff0f24571a9adfea277e86988ecd225ea41
 readonly app="$root/target/dev/wyrd-example-py"
 readonly port=${WYRD_EXAMPLE_PORT:-8000}
 
@@ -118,9 +121,12 @@ case ${1:-} in
     cd "$app"
     exec uv run --no-sync python -m pytest "$@" ;;
   setup) setup ;;
+  github)
+    exec "$root/target/debug/dev-github" "$app" "$(git -C "$app" rev-parse "$base^")" "$base" "$2" "$3" ;;
   register)
     cd "$app"
-    exec uv run --no-sync python "$root/scripts/dev/review_repository.py" ;;
+    shift
+    exec uv run --no-sync python "$root/scripts/dev/review_repository.py" "$@" ;;
   serve)
     cd "$app"
     # Export metrics every 5 s instead of every 60 s so a short batch sees them.
@@ -130,5 +136,5 @@ case ${1:-} in
     shift
     cd "$app"
     exec uv run --no-sync python -m scripts.batch --base-url "http://127.0.0.1:$port" "$@" ;;
-  *) echo "usage: $0 prepare|setup|register|serve|batch [--requests N --concurrency N]|test [PYTEST ARGS]" >&2; exit 2 ;;
+  *) echo "usage: $0 prepare|setup|github ENV CREDENTIALS|register [--review N]|serve|batch [--requests N --concurrency N]|test [PYTEST ARGS]" >&2; exit 2 ;;
 esac

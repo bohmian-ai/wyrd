@@ -1,4 +1,17 @@
-/* Design preview only. Tokens come from brand/theme.css; nothing here defines a colour. */
+/* Design preview only. Palette values come from brand/theme.css. */
+[data-mode="light"] {
+  --code-bg: var(--surface);
+  --code-text: var(--text);
+  /* The dark field's hues fail on white, so light mode deepens the same hues toward ink until every token holds
+     4.5:1 on white and on the anchored-line fill (--declare-soft). */
+  --code-muted: var(--muted);
+  --code-keyword: color-mix(in srgb, var(--declare) 85%, var(--text));
+  --code-string: color-mix(in srgb, var(--series-5) 60%, var(--text));
+  --code-number: color-mix(in srgb, var(--warn) 52%, var(--text));
+  /* Finding severity hues, independent of status and verdict tokens. */
+  --sev-critical: #b91c1c; --sev-high: #c2410c; --sev-medium: #a16207; --sev-low: #475569;
+}
+[data-mode="dark"] { --sev-critical: #f87171; --sev-high: #fb923c; --sev-medium: #facc15; --sev-low: #94a3b8; }
 * { box-sizing: border-box; }
 html, body { margin: 0; background: var(--bg); color: var(--text); font: 14px/1.45 var(--font-sans); }
 body { overflow-x: hidden; }
@@ -62,6 +75,13 @@ button { font: inherit; color: inherit; }
 .badge { display: inline-flex; align-items: center; gap: 5px; padding: 0 6px; border: 2px solid currentColor; font: 11px/16px var(--font-mono); border-radius: var(--r); white-space: nowrap; }
 .st { display: inline-flex; align-items: center; gap: 5px; font: 11px var(--font-mono); white-space: nowrap; }
 .c-ok { color: var(--ok); } .c-danger { color: var(--danger); } .c-warn { color: var(--warn); }
+/* Finding severity, never a verdict. One treatment for all four (2px outline, --surface fill, same weight); only the
+   dedicated --sev-* hue differs and colours word, glyph and outline. Glyph and word always. The --surface fill keeps
+   every hue at 4.5:1 or better on whatever row, open summary or hover field holds the badge. */
+.badge.sev-critical { --sev: var(--sev-critical); } .badge.sev-high { --sev: var(--sev-high); }
+.badge.sev-medium { --sev: var(--sev-medium); } .badge.sev-low { --sev: var(--sev-low); }
+.badge[class*="sev-"] { color: var(--sev); background: var(--surface); }
+.metric .badge { align-self: flex-start; }
 .c-run { color: var(--declare); } .c-muted { color: var(--muted); } .c-text { color: var(--text); }
 .glyph { width: 12px; flex: none; text-align: center; font: 12px var(--font-mono); }
 .push { margin-left: auto; }
@@ -183,9 +203,16 @@ button { font: inherit; color: inherit; }
 .md ul, .md ol { margin: 0 0 10px; padding-left: 22px; }
 .md code { font: 13px var(--font-mono); background: var(--surface-2); padding: 0 4px; border-radius: var(--r); }
 .md blockquote { margin: 0 0 10px; padding-left: 12px; border-left: 2px solid var(--border); color: var(--muted); }
-.md pre, .code { margin: 0 0 10px; border: 1px solid var(--border); background: var(--code-bg); color: var(--code-text); font: 12px/1.55 var(--font-mono); padding: 12px 14px; border-radius: var(--r); overflow-x: auto; white-space: pre; }
+.md pre, .code { margin: 0 0 10px; border: 1px solid var(--border); background: var(--code-bg); color: var(--code-text); font: 12px/1.55 var(--font-mono); font-variant-ligatures: none; padding: 12px 14px; border-radius: var(--r); overflow-x: auto; white-space: pre; }
 .md pre code { background: none; padding: 0; font-size: 12px; color: inherit; }
-.code .k { color: var(--code-keyword); } .code .s { color: var(--code-string); } .code .n { color: var(--code-number); }
+/* Syntax roles (src/highlight.js) on the Wyrd code tokens, per brand/DESIGN.md: keywords, strings, numbers with
+   constants and function names, comments and punctuation muted; comments also italic. */
+:is(.code, .md pre) .t-keyword { color: var(--code-keyword); }
+:is(.code, .md pre) .t-string { color: var(--code-string); }
+:is(.code, .md pre) :is(.t-constant, .t-function) { color: var(--code-number); }
+:is(.code, .md pre) :is(.t-comment, .t-punctuation) { color: var(--code-muted); }
+:is(.code, .md pre) .t-comment { font-style: italic; }
+:is(.code, .md pre) .t-link { color: var(--code-keyword); text-decoration: underline; }
 
 .sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
 .grow { flex: 1; }
@@ -399,3 +426,68 @@ a.btn { text-decoration: none; }
   .facets { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
   .facets > :first-child { grid-column: 1 / -1; }
 }
+
+/* Code review report: summary bar, stacked finding cards (scannable header, expandable body), a context sidebar. */
+.rgrid { display: grid; grid-template-columns: minmax(0, 1fr) 300px; gap: 14px; padding: 14px; align-items: start; }
+.rmain { display: flex; flex-direction: column; gap: 10px; min-width: 0; }
+.rside { display: flex; flex-direction: column; gap: 10px; min-width: 0; }
+.rsec { display: flex; flex-direction: column; gap: 10px; }
+.sidecard { border: 1px solid var(--border); background: var(--bg); border-radius: var(--r); padding: 10px 12px; display: flex; flex-direction: column; gap: 8px; }
+.sidecard h3 { margin: 0; font-weight: 400; }
+.sidecard p { margin: 0; }
+.sidecard .dkv { grid-template-columns: 90px minmax(0, 1fr); }
+.metrics { display: flex; flex-wrap: wrap; border: 1px solid var(--border); border-radius: var(--r); background: var(--bg); }
+.metric { display: flex; flex-direction: column; gap: 1px; padding: 6px 14px; border-right: 1px solid var(--border-soft); font: 11px var(--font-mono); color: var(--muted); }
+.metric:last-child { border-right: 0; }
+.metric b { font: 18px var(--font-mono); color: var(--text); font-weight: 400; }
+.lims { margin: 4px 0 0; padding-left: 18px; font-size: 13px; display: flex; flex-direction: column; gap: 3px; }
+.nofind { border: 1px dashed var(--border); padding: 12px 14px; display: flex; flex-direction: column; gap: 4px; border-radius: var(--r); }
+.fcards { display: flex; flex-direction: column; gap: 8px; }
+.fcard { border: 1px solid var(--border); border-radius: var(--r); background: var(--bg); min-width: 0; }
+.fcard > summary { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; padding: 10px 12px; cursor: pointer; list-style: none; }
+.fcard > summary::-webkit-details-marker { display: none; }
+.fcard > summary:hover { background: var(--surface-hover); }
+.fcard[open] > summary { background: var(--surface-2); border-bottom: 1px solid var(--border); }
+.fcard[open] { box-shadow: inset 2px 0 0 var(--declare); }
+.ftitle { font-weight: var(--weight-strong); font-size: 13px; flex: 1 1 240px; min-width: 0; }
+.chev { color: var(--muted); font-size: 12px; }
+.fcard[open] .chev { transform: rotate(180deg); }
+.loc-tag { display: inline-block; padding: 0 6px; border: 1px solid var(--border); background: var(--surface); font-size: 11px; line-height: 18px; border-radius: var(--r); overflow-wrap: anywhere; }
+.ffield { padding: 10px 12px; border-bottom: 1px solid var(--border-soft); display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+.ffield:last-child { border-bottom: 0; }
+.anchor { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+.anchor-head { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; }
+.code.excerpt { margin: 0; padding: 6px 0; }
+.excerpt .ln { display: block; padding: 0 12px 0 0; }
+.excerpt .no { display: inline-block; width: 3.5em; padding-right: 10px; text-align: right; color: var(--code-muted); user-select: none; }
+.excerpt .ln.hit { background: color-mix(in srgb, var(--declare) 22%, transparent); box-shadow: inset 2px 0 0 var(--declare); }
+[data-mode="light"] .excerpt .ln.hit { background: var(--declare-soft); }
+.excerpt .ln.del { box-shadow: inset 2px 0 0 var(--danger); }
+.excerpt .ln.add { box-shadow: inset 2px 0 0 var(--ok); }
+.fix { border: 1px dashed var(--border); border-radius: var(--r); }
+.fix > summary { padding: 6px 10px; cursor: pointer; font-size: 12px; display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+.fix[open] > summary { border-bottom: 1px dashed var(--border); }
+.fix-grid { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 10px; padding: 10px; }
+.fix-grid > div { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+.fix > p { padding: 0 10px 10px; margin: 0; }
+@media (max-width: 1100px) { .rgrid { grid-template-columns: minmax(0, 1fr); } }
+@media (max-width: 900px) { .fix-grid { grid-template-columns: minmax(0, 1fr); } .rgrid { padding: 10px; } }
+.preview-pick { max-width: 100%; }
+.preview-pick select { min-width: 0; max-width: 100%; }
+.anchor-head .push { min-width: 0; overflow-wrap: anywhere; }
+
+/* Finding feedback: one assessment (native radios in the segmented control), an optional note, a saved state. */
+.fb-head { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; }
+.fb { display: flex; flex-direction: column; gap: 8px; }
+.fb-choices { border: 0; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+.fb-choices legend { padding: 0; margin-bottom: 6px; }
+.fb-choice { display: inline-flex; align-items: center; gap: 6px; color: var(--text); }
+.fb-choice input { margin: 0; accent-color: var(--declare); }
+.fb-choice:has(input:checked) { background: var(--declare-soft); border-color: var(--selected-border); }
+.fb-choice:has(input:focus-visible) { outline: 2px solid var(--declare); outline-offset: 1px; position: relative; }
+.fb-err { margin: 0; padding: 4px 8px; border-left: 2px solid var(--danger); color: var(--text); }
+.fb-err [aria-hidden] { color: var(--danger); }
+.fb-saved { display: flex; flex-direction: column; gap: 6px; padding: 8px 10px; border: 1px solid var(--border); border-left: 2px solid var(--ok); background: var(--surface); border-radius: var(--r); }
+.fb-saved p { margin: 0; }
+.fb-note { white-space: pre-wrap; overflow-wrap: anywhere; }
+.fb-change { align-self: flex-start; }

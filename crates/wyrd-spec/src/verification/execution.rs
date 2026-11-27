@@ -36,6 +36,7 @@ use crate::reference::CardRef;
 use crate::storage::ids::UploadId;
 use crate::storage::upload::UploadPlan;
 use crate::vala::ids::{RunId, TraceId};
+use crate::verification::report::ReviewInspection;
 use crate::verification::{PublicationName, TaskId};
 
 /// `POST /v1/verification/execute` and `POST /v1/verification/enqueue`
@@ -336,6 +337,22 @@ pub struct ApprovalOccurrenceState {
     pub reason: Option<String>,
 }
 
+/// One declared step or whole-Verifier requirement held before dispatch
+/// because deferred inputs it reads directly have not been consumed. An
+/// attached requirement's inputs count for its step; a task only downstream
+/// of a waiting one is not listed. No invocation exists for it yet.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, JsonSchema)]
+#[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
+#[serde(deny_unknown_fields)]
+pub struct InputWait {
+    /// The waiting step or whole-Verifier requirement.
+    #[cfg_attr(feature = "server", schema(value_type = String))]
+    pub task_id: TaskId,
+    /// The missing deferred inputs it reads; never empty.
+    #[cfg_attr(feature = "server", schema(value_type = Vec<String>))]
+    pub slots: BTreeSet<SlotName>,
+}
+
 /// How to upload one missing file through the shared storage lifecycle.
 ///
 /// Transfer the bytes by `plan`, then finish with
@@ -414,6 +431,12 @@ pub struct VerificationExecutionState<T = Map<String, Value>> {
     /// decided, in step order; empty when it reached none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub approvals: Vec<ApprovalOccurrenceState>,
+    /// Every declared task an unfinished execution holds because a deferred
+    /// input it reads has not been consumed, one per task in task order,
+    /// reported while independent work still runs; empty otherwise. It never
+    /// decides the status and never implies a verdict.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub input_waits: Vec<InputWait>,
     /// How far GitHub delivery of a `pull_request` execution's current
     /// state got; absent for every other origin. Delivery never changes the
     /// verdict, and its failure never fails the execution.
@@ -558,6 +581,17 @@ pub struct PullRequestActivation {
     pub repository_id: RepositoryId,
     /// Pull request number in the base repository.
     pub number: u64,
+    /// The pull request's title when this source was admitted, for display
+    /// only: a later title edit admits nothing. Absent on a source admitted
+    /// before titles were retained.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    /// The base repository's `owner/name` when this source was admitted, for
+    /// linking to the pull request on the provider; display only, since a
+    /// rename keeps `repository_id`. Absent on a source admitted before
+    /// names were retained.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub full_name: Option<String>,
     /// Base branch and commit.
     pub base: PullRequestRef,
     /// Head branch and commit.
@@ -714,6 +748,12 @@ pub struct VerificationDetails<T = Map<String, Value>, F: PromptForm = Authored>
     /// Verdict, requirement and step breakdown, and evidence.
     #[cfg_attr(feature = "server", schema(value_type = OutcomeDetails))]
     pub outcome: OutcomeDetails<T, F>,
+    /// The server's inspection of the code review report `outcome.steps`
+    /// hold: which output, if any, is the report and where retained source
+    /// holds each finding anchor. Absent from a server that does not
+    /// inspect reports; a client never infers the report itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review: Option<ReviewInspection>,
 }
 
 /// Overall verdict with its full requirement and step breakdown and the
@@ -843,8 +883,13 @@ pub struct StepResult {
     pub id: TaskId,
     /// Final status, as `steps.<id>.status` reads it.
     pub status: StepStatus,
-    /// The action output, when capture permits it.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// The action output, when capture permits it. A captured `null` is
+    /// present as `null`; an absent field means no output was captured.
+    #[serde(
+        default,
+        deserialize_with = "crate::vala::api::present",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub output: Option<Value>,
     /// Attempts made, retries included; zero when skipped.
     pub attempts: u32,
@@ -1376,6 +1421,7 @@ impl VerificationExecutionState {
             pull_request,
             waiting,
             approvals,
+            input_waits,
             github_delivery,
         } = self;
         Ok(VerificationExecutionState {
@@ -1390,6 +1436,7 @@ impl VerificationExecutionState {
             pull_request,
             waiting,
             approvals,
+            input_waits,
             github_delivery,
         })
     }
@@ -1473,6 +1520,7 @@ impl VerificationDetails {
             subject,
             deployment_environment,
             outcome,
+            review,
         } = self;
         Ok(VerificationDetails {
             execution_id,
@@ -1480,6 +1528,7 @@ impl VerificationDetails {
             verifier,
             subject,
             deployment_environment,
+            review,
             outcome: OutcomeDetails {
                 verdict: outcome.verdict,
                 requirements: outcome
@@ -1999,6 +2048,41 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    /// A step that captured `null` keeps it: only an omitted output means
+    /// nothing was captured, and each form reads back as itself.
+    ///
+    /// # Panics
+    /// Panics when a captured `null` reads as no output or either form does
+    /// not round-trip.
+    #[test]
+    fn a_captured_null_output_is_not_a_missing_output() {
+        let step = |output: Option<Value>| StepResult {
+            id: TaskId::new("none").expect("step id"),
+            status: StepStatus::Succeeded,
+            output,
+            attempts: 1,
+            duration_ms: 0,
+            reason: None,
+            provenance: None,
+            tool_calls: Vec::new(),
+        };
+        for (output, wire) in [
+            (
+                Some(Value::Null),
+                json!({"id": "none", "status": "succeeded", "output": null, "attempts": 1, "duration_ms": 0}),
+            ),
+            (
+                None,
+                json!({"id": "none", "status": "succeeded", "attempts": 1, "duration_ms": 0}),
+            ),
+        ] {
+            let written = serde_json::to_value(step(output.clone())).expect("a step serializes");
+            assert_eq!(written, wire);
+            let read: StepResult = serde_json::from_value(wire).expect("a step decodes");
+            assert_eq!(read.output, output);
+        }
+    }
 
     /// Exactly one verdict predicate holds for each verdict.
     ///

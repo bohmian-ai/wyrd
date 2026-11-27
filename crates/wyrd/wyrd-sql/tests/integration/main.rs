@@ -26,4 +26,6 @@ mod pg_query_compile;
 mod pg_stored_secrets;
 mod pg_tenant_slug;
 mod pg_verification_bindings;
+/// Per-author finding feedback revisions, paging and tenant isolation.
+mod pg_verification_feedback;
 mod pg_verifier_executions;

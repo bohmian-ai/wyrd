@@ -102,6 +102,11 @@ use wyrd_spec::verification::execution::{
     PublicationPage, PublicationSelector, PublishEvidenceResponse, VerificationDetails,
     VerificationExecutionState, VerificationRequest, VerificationResult,
 };
+use wyrd_spec::verification::feedback::{
+    FindingAssessment, FindingFeedback, FindingFeedbackPage, FindingFeedbackQuery, FindingTarget,
+    SaveFindingFeedbackRequest,
+};
+use wyrd_spec::verification::report::{CodeReviewReport, ReviewInspection};
 use wyrd_spec::verification::{ExecutionPlan, VerificationBindingStatus};
 
 /// Writes the consumed generated outputs, or prints the transient contract bundle.
@@ -345,6 +350,14 @@ fn contracts() -> Value {
         PublicationSelector,
         ExecutionPlan,
         VerificationDetails,
+        ReviewInspection,
+        CodeReviewReport,
+        FindingTarget,
+        FindingAssessment,
+        SaveFindingFeedbackRequest,
+        FindingFeedback,
+        FindingFeedbackQuery,
+        FindingFeedbackPage,
         CreateOperatorConnectionRequest,
         UpdateOperatorConnectionRequest,
         OperatorConnectionView,
@@ -481,6 +494,13 @@ fn write_problem_examples(out: &Path) -> Result<(), Box<dyn StdError>> {
         (
             "oneTimeCodeInvalid",
             WyrdError::OneTimeCodeInvalid {
+                message: String::new(),
+                details: json!({}),
+            },
+        ),
+        (
+            "originRefused",
+            WyrdError::OriginRefused {
                 message: String::new(),
                 details: json!({}),
             },

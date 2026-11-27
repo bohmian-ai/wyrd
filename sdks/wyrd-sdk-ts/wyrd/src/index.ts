@@ -47,6 +47,7 @@ export type {
 } from "./card-types.js";
 import type {
   AlterTableRequest as AlterTableRequestWire,
+  ReviewInspection,
   ArtifactInventoryResponse,
   ApprovalDecision,
   ApprovalId,
@@ -169,6 +170,7 @@ import type {
   CancelExecutionResponse,
   DownloadInitResponse,
   ExecutionPageQuery,
+  InputWait,
   InvocationPage,
   Publication,
   PublicationPage,
@@ -242,6 +244,7 @@ export interface CancelRunningQueryResult {
 export type { WyrdErrorCode } from "./error-codes.js";
 /** Wire contracts generated from the `wyrd-spec` Rust types, under their SDK names. */
 export type {
+  ReviewInspection,
   ApprovalDecision,
   ApprovalId,
   ApprovalOccurrenceState,
@@ -337,6 +340,7 @@ export type {
   CancelExecutionResponse,
   DownloadInitResponse,
   ExecutionPageQuery,
+  InputWait,
   InvocationPage,
   Publication,
   PublicationPage,

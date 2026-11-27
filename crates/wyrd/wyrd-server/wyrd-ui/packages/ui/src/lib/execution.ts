@@ -57,8 +57,10 @@ export interface ExecutionData {
   readonly invocations?: Part<CardTypes.InvocationPage>;
   /** Retained outputs, read only when the outputs or a step are selected. */
   readonly publications?: Part<CardTypes.PublicationPage>;
-  /** Completed records, read only when asked for. */
+  /** Completed records, read when asked for or when the report is selected. */
   readonly details?: Part<CardTypes.VerificationDetails>;
+  /** Feedback on the open finding, read only when the selected report holds it. */
+  readonly feedback?: Part<CardTypes.FindingFeedbackPage>;
   /** The selected publication's body or manifest. */
   readonly publication?: Part<CardTypes.Publication>;
   /** The selected file publication's text, when it is one file within the preview bound. */
@@ -69,6 +71,8 @@ export interface ExecutionData {
   readonly inputs?: Part<unknown>;
   /** The drift context of the selected drift requirement. */
   readonly drift?: Part<DriftContext>;
+  /** The Repository Card a pull request execution's retained input names; absent for other origins and until that input is visible. */
+  readonly repository?: string;
 }
 
 /** Props of `VerificationExecution`. */
@@ -97,6 +101,7 @@ const part = <T>(read: WireResult, value: (value: never) => T = (each) => each a
 const NOT_QUEUED = 'WYRD_VERIFICATION_404_EXECUTION_NOT_FOUND';
 
 const VERIFIER_UID = 'SELECT verifier_card_uid FROM bifrost.verification.execution_inputs WHERE execution_id = $1 LIMIT 1';
+const REPOSITORY = 'SELECT subject_name FROM bifrost.verification.execution_inputs WHERE execution_id = $1 LIMIT 1';
 const INPUTS = 'SELECT to_json(inputs) AS inputs FROM bifrost.verification.execution_inputs WHERE execution_id = $1 LIMIT 1';
 const DRIFT_ROW = 'SELECT binding_id, window_start, window_end, ended_at FROM bifrost.verification.results WHERE execution_id = $1 LIMIT 1';
 const DRIFT_ROWS =
@@ -181,9 +186,10 @@ async function readPublication(
  * that outcome and no further read. Otherwise the definition is read, the
  * invocation page only when the Verifier has steps, a step is selected or no
  * result is recorded yet, and the selection adds only what it names: the publication page for
- * the outputs or a step, completed details when asked for and the
- * execution has a result, one publication, one source slot's members, the
- * accepted inputs, or one drift requirement's recorded context. The returned
+ * the outputs or a step, completed details when asked for or the report is selected and the
+ * execution has a result, the open finding's feedback, one publication, one source slot's members, the
+ * accepted inputs, one drift requirement's recorded context, or a pull
+ * request execution's Repository Card name. The returned
  * input carries the selection actually shown.
  */
 export async function loadExecution(input: ExecutionInput, context: Context): Promise<VerificationExecutionProps> {
@@ -200,12 +206,19 @@ export async function loadExecution(input: ExecutionInput, context: Context): Pr
   const drifted = type === 'req' && state.result?.outcome.requirements.some((each) => each.id === node && each.detail?.drift);
 
   const absent = (read: WireResult) => !read.ok && read.problem.code === NOT_QUEUED;
+  const finding = type === 'report' ? input.finding : undefined;
   const defined = readDefinition(state, one);
-  const [definition, invocations, publications, details, selected, members, inputs, drift] = await Promise.all([
+  const detailed =
+    !input.details && type !== 'report'
+      ? undefined
+      : !state.result
+        ? Promise.resolve({ state: 'empty', reason: 'Details are recorded when the execution completes with a visible result.' } as const)
+        : one({ op: 'verification.get_execution_details', execution_id: id }).then((read) => part<CardTypes.VerificationDetails>(read));
+  const [definition, invocations, publications, details, feedback, selected, members, inputs, drift, repository] = await Promise.all([
     defined,
-    // Step states come from recorded progress, and so do requirement states until a result is recorded.
+    // Step states come from recorded progress, and so do requirement states until a result is recorded. Without a readable definition, recorded progress is the only list of steps to select.
     defined.then(async (definition) => {
-      if (state.result && type !== 'step' && !(definition.state === 'populated' && definition.data.graph.steps.length)) return undefined;
+      if (state.result && type !== 'step' && definition.state === 'populated' && !definition.data.graph.steps.length) return undefined;
       const read = await one({ op: 'verification.list_invocations', execution_id: id, limit: EXECUTION_PAGE, ...(input.invocations ? { cursor: input.invocations } : {}) });
       return absent(read) ? undefined : part<CardTypes.InvocationPage>(read);
     }),
@@ -214,11 +227,9 @@ export async function loadExecution(input: ExecutionInput, context: Context): Pr
           (read): Part<CardTypes.PublicationPage> => (absent(read) ? { state: 'empty', reason: 'This execution ran directly and retains no outputs.' } : part<CardTypes.PublicationPage>(read))
         )
       : undefined,
-    !input.details
-      ? undefined
-      : !state.result
-        ? ({ state: 'empty', reason: 'Details are recorded when the execution completes with a visible result.' } as const)
-        : one({ op: 'verification.get_execution_details', execution_id: id }).then((read) => part<CardTypes.VerificationDetails>(read)),
+    detailed,
+    // The open finding's feedback waits only on the details that say whether the report holds it.
+    finding ? detailed?.then((details) => readFeedback(id, details, finding, input.feedback, one)) : undefined,
     type === 'step' && input.producer && input.output ? readPublication({ execution_id: id, step_id: node, name: input.output, ...input.producer }, one) : undefined,
     slot
       ? context.executor
@@ -235,22 +246,49 @@ export async function loadExecution(input: ExecutionInput, context: Context): Pr
                 : { state: 'empty', reason: 'The accepted inputs of this execution are not yet visible. Refresh to read them again.' }
         )
       : undefined,
-    drifted ? readDrift(id, node, one) : undefined
+    drifted ? readDrift(id, node, one) : undefined,
+    // A pull request's status names its provider repository; the Card name its review sets are read by is on the retained input.
+    state.pull_request ? one({ op: 'bifrost.query', sql: REPOSITORY, params: [id], max_rows: 1 }).then((read) => (read.ok ? text((read.value as QueryResult).rows[0]?.[0]) : null)) : undefined
   ]);
   return {
     input,
     result: {
       state: 'populated',
-      data: { status: state, definition, ...(invocations && { invocations }), ...(publications && { publications }), ...(details && { details }), ...selected, ...(members && { members }), ...(inputs && { inputs }), ...(drift && { drift }) }
+      data: { status: state, definition, ...(invocations && { invocations }), ...(publications && { publications }), ...(details && { details }), ...(feedback && { feedback }), ...selected, ...(members && { members }), ...(inputs && { inputs }), ...(drift && { drift }), ...(repository && { repository }) }
     }
   };
 }
 
-/** A recorded state as its node shows it: a word, the tone its glyph and colour follow, and whether it recedes. */
+/**
+ * Feedback on `finding` of the report the server selected in `details`; none
+ * when details are unread or the report does not hold that finding, so an
+ * unknown finding never reads another's feedback. `cursor` continues other
+ * reviewers from the page before.
+ */
+async function readFeedback(
+  id: string,
+  details: Part<CardTypes.VerificationDetails> | undefined,
+  finding: string,
+  cursor: string | undefined,
+  one: (request: WireRequest) => Promise<WireResult>
+): Promise<Part<CardTypes.FindingFeedbackPage> | undefined> {
+  const review = details?.state === 'populated' ? details.data.review : undefined;
+  if (review?.state !== 'selected' || !review.findings.some((each) => each.id === finding)) return undefined;
+  const { step, item } = review.source;
+  return part<CardTypes.FindingFeedbackPage>(await one({ op: 'verification.get_finding_feedback', execution_id: id, step, ...(item == null ? {} : { item }), finding, ...(cursor ? { cursor } : {}) }));
+}
+
+/**
+ * A recorded state as its node shows it: the `EXECUTION_MARKS` value its glyph,
+ * word and tone come from, the words that replace that word when items differ,
+ * and whether it recedes.
+ */
 export interface NodeState {
-  readonly word: string;
-  readonly tone: 'neutral' | 'ok' | 'warn' | 'danger' | 'running';
+  readonly value: string;
+  readonly word?: string;
   readonly dim?: boolean;
+  /** The node waits on something outside the execution: an input not provided yet or a pending approval. */
+  readonly wait?: boolean;
 }
 
 type Invocation = CardTypes.ExecutionInvocation;
@@ -267,47 +305,80 @@ export function attemptsOf(items: readonly Invocation[], step: string): Invocati
   return [...last.values()];
 }
 
-const OUTCOME_TONES = { passed: 'ok', failed: 'danger', inconclusive: 'warn', not_applicable: 'neutral' } as const;
-const STEP_TONES = { succeeded: 'ok', failed: 'danger', skipped: 'neutral' } as const;
-
-/** One word for several recorded values: the value they share, else how many of them are `bad`. */
-function together(values: readonly string[], bad: string): string {
-  if (new Set(values).size === 1) return values[0].replace('_', ' ');
-  return `${values.filter((value) => value === bad).length} of ${values.length} ${bad}`;
+/** One state for several recorded values: the value they share, else a failure, counted, when any failed. */
+function together(values: readonly string[]): Pick<NodeState, 'value' | 'word'> {
+  if (new Set(values).size === 1) return { value: values[0] };
+  const failed = values.filter((value) => value === 'failed').length;
+  return { value: failed ? 'failed' : values[0], word: `${failed} of ${values.length} failed` };
 }
 
 /**
- * The recorded state of every step and requirement node, by node key. A step
- * reads the last attempt of each of its items and iterations; a requirement
+ * The deferred inputs each task of an unfinished execution waits for, by step
+ * or whole-Verifier requirement ID, as its status reports them. A settled
+ * execution, or a retained state recorded before tasks reported waits, has none.
+ */
+export function inputWaits(status: VerificationExecutionState): ReadonlyMap<string, readonly string[]> {
+  return new Map(settled(status.status) ? [] : (status.input_waits ?? []).map((each) => [each.task_id, each.slots]));
+}
+
+/** Inputs an unfinished execution started without and still waits for: its parked summary and every slot a task reports, in name order. */
+export function missingInputs(status: VerificationExecutionState): string[] {
+  return settled(status.status) ? [] : [...new Set([...(status.waiting ?? []), ...[...inputWaits(status).values()].flat()])].sort();
+}
+
+/**
+ * The recorded state of every input, step and requirement node, by node key.
+ * In an unfinished execution, a missing input is not provided yet, and a step
+ * with a pending approval occurrence waits for approval. A step with no
+ * recorded invocation reads its latest decided occurrence, else waits for
+ * input when the status reports it waiting for one, else, once settled, is
+ * `not recorded`: a direct run records no invocations, so the compact status
+ * cannot tell a step that ran from one that never did. Otherwise a
+ * step reads the last attempt of each of its items and iterations; a requirement
  * reads the compact result, else its recorded requirement attempts. Nothing
  * here positions or sizes a node.
  */
 export function executionStates(graph: DefinitionGraph, status: VerificationExecutionState, items: readonly Invocation[]): Record<string, NodeState> {
   const done = settled(status.status);
-  const idle: NodeState = { word: done ? 'not run' : 'pending', tone: 'neutral', dim: done };
+  const idle: NodeState = { value: done ? 'not recorded' : 'not started', dim: done };
   const states: Record<string, NodeState> = {};
+  const waits = inputWaits(status);
+  for (const slot of missingInputs(status)) states[`input:${slot}`] = { value: 'not provided', wait: true };
   for (const step of graph.steps) {
     const latest = new Map<string, Invocation>();
     for (const item of attemptsOf(items, step.id)) if ((latest.get(slotKey(item.producer))?.producer.attempt ?? 0) <= item.producer.attempt) latest.set(slotKey(item.producer), item);
     const last = [...latest.values()];
     const speculation = last.find((item) => item.speculation !== 'none')?.speculation;
     const dim = speculation === 'discarded' || speculation === 'blocked';
-    if (last.length === 0) states[step.key] = idle;
-    else if (last.some((item) => item.state === 'started')) states[step.key] = done ? { word: 'not finished', tone: 'neutral', dim: true } : { word: 'running', tone: 'running', dim };
+    const occurrences = status.approvals?.filter((each) => each.step_id === step.id) ?? [];
+    if (!done && occurrences.some((each) => each.status === 'pending')) states[step.key] = { value: 'awaiting_approval', wait: true };
+    else if (last.length === 0 && occurrences.length) states[step.key] = { value: occurrences.at(-1)!.status };
+    else if (last.length === 0 && waits.has(step.id)) states[step.key] = { value: 'awaiting_input', wait: true };
+    else if (last.length === 0) states[step.key] = idle;
+    else if (last.some((item) => item.state === 'started')) states[step.key] = done ? { value: 'not finished', dim: true } : { value: 'running', dim };
     else {
       const recorded = last.map((item) => (item.state === 'action' ? item.status : item.state === 'requirement' ? item.outcome : 'started'));
-      const word = together(recorded, 'failed');
-      states[step.key] = { word, tone: recorded.includes('failed') ? 'danger' : (STEP_TONES[recorded[0] as keyof typeof STEP_TONES] ?? 'neutral'), dim };
+      states[step.key] = { ...together(recorded), dim };
     }
   }
-  for (const requirement of [...graph.steps.flatMap((step) => step.requirements), ...graph.requirements]) {
-    const judged = status.result?.outcome.requirements.filter((each) => each.id === requirement.id).map((each) => each.outcome);
-    const recorded = judged?.length ? judged : attemptsOf(items, requirement.id).flatMap((item) => (item.state === 'requirement' ? [item.outcome] : []));
-    if (recorded.length === 0) states[requirement.key] = { word: 'not judged', tone: 'neutral', dim: done };
-    else states[requirement.key] = { word: together(recorded, 'failed'), tone: recorded.includes('failed') ? 'danger' : OUTCOME_TONES[recorded[0]] };
-  }
+  for (const requirement of [...graph.steps.flatMap((step) => step.requirements), ...graph.requirements]) states[requirement.key] = requirementState(status, items, requirement.id);
   return states;
 }
+
+/**
+ * The recorded state of one requirement, with or without its definition: its
+ * judgments in the selected result, else its settled requirement invocations,
+ * else waiting for input when the status reports it waiting for one, else not judged.
+ */
+export function requirementState(status: VerificationExecutionState, items: readonly Invocation[], id: string): NodeState {
+  const judged = status.result?.outcome.requirements.filter((each) => each.id === id).map((each) => each.outcome);
+  const recorded = judged?.length ? judged : requirementAttempts(items, id).map((item) => item.outcome);
+  if (recorded.length) return together(recorded);
+  return inputWaits(status).has(id) ? { value: 'awaiting_input', wait: true } : { value: 'not judged', dim: settled(status.status) };
+}
+
+/** The settled requirement invocations of `id`, one per item, iteration and attempt, in first-seen order. */
+export const requirementAttempts = (items: readonly Invocation[], id: string) => attemptsOf(items, id).flatMap((item) => (item.state === 'requirement' ? [item] : []));
 
 /** A refused part's problem, for callers that only report it. */
 export const refusal = (part: Part<unknown> | undefined): Problem | undefined => (part?.state === 'denied' || part?.state === 'error' ? part.problem : undefined);

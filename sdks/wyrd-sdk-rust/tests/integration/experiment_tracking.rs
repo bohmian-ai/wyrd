@@ -1736,8 +1736,8 @@ struct Joined {
 /// One association as `bifrost.experiments.associations` holds it.
 #[derive(Debug, PartialEq, serde::Deserialize)]
 struct Associated {
-    /// The `card_uid` column.
-    card_uid: String,
+    /// The `associated_card_uid` column.
+    associated_card_uid: String,
     /// The `card_kind` column.
     card_kind: String,
     /// The `card_name` column.
@@ -2042,14 +2042,14 @@ async fn revised_tracking_facts_read_back_through_bifrost() {
 
     let associated: Vec<Associated> = bifrost
         .sql_as(
-            "SELECT card_uid, card_kind, card_name, card_version, role, context \
+            "SELECT associated_card_uid, card_kind, card_name, card_version, role, context \
                FROM bifrost.experiments.associations WHERE run_id = $1 ORDER BY card_kind",
             &id,
         )
         .await
         .expect("the associations read");
     let exact = |card: &CardRef, role: &str, context: &str| Associated {
-        card_uid: card.uid.as_ref().expect("exact").to_string(),
+        associated_card_uid: card.uid.as_ref().expect("exact").to_string(),
         card_kind: card.kind.wire_name().to_owned(),
         card_name: card.name.to_string(),
         card_version: card.version.to_string(),

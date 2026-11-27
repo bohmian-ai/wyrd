@@ -255,7 +255,12 @@ impl AssociationRow {
     fn card(&self) -> Result<CardRef, WyrdError> {
         let kind = CardKind::from_wire_name(&self.card_kind)
             .ok_or_else(|| WyrdError::internal("a recorded Card kind is unknown"))?;
-        exact(kind, &self.card_name, &self.card_version, &self.card_uid)
+        exact(
+            kind,
+            &self.card_name,
+            &self.card_version,
+            &self.associated_card_uid,
+        )
     }
 }
 
@@ -999,7 +1004,7 @@ impl<'a> Tracking<'a> {
                 )
                 .await?;
             rows.push(AssociationRow {
-                card_uid: card.card_uid.to_string(),
+                associated_card_uid: card.card_uid.to_string(),
                 card_kind: card.kind.wire_name().to_owned(),
                 card_name: card.name.to_string(),
                 card_version: card.version.to_string(),

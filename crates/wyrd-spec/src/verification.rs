@@ -10,6 +10,7 @@
 //! and step-graph planning that Verifier specs and the engine share.
 
 pub mod execution;
+pub mod feedback;
 pub mod ids;
 pub mod operator;
 pub mod plan;

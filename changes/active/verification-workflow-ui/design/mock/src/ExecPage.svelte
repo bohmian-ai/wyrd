@@ -2,6 +2,7 @@
   import Graph from './Graph.svelte';
   import Inspector from './Inspector.svelte';
   import { LIFECYCLE, VERDICT, ACTION, when, day } from './data.js';
+  import { DELIVERY } from './codereview.js';
   import { ui, execs, sets, current, select, execLink, execHref, cancel, cancellable, blockedOf, admin, verifierHref, pullHref, verifyHref, cardOfRepo } from './store.svelte.js';
 
   // One execution page for every Verifier: the same header, graph and inspector.
@@ -11,6 +12,7 @@
   const life = $derived(LIFECYCLE[x.status]);
   const judged = $derived(Object.keys(def.reqs).filter((r) => x.reqs[r]).length);
   const outputCount = $derived(Object.values(x.steps).reduce((n, s) => n + s.inst.reduce((m, i) => m + i.outs.length, 0), 0));
+  const valueCount = $derived(Object.values(x.steps).filter((s) => s.value?.state === 'captured').length);
   const blocked = $derived(blockedOf(x));
   const windows = $derived(def.windowed ? Object.values(execs).filter((e) => e.def === def.key).sort((a, b) => a.at - b.at) : []);
   const wi = $derived(windows.findIndex((e) => e.id === x.id));
@@ -79,8 +81,14 @@
           {:else}<span class="muted small">{unfinished ? 'none while running' : 'no recorded verdict'}</span>{/if}
         </dd></div>
         <div><dt>Requirements</dt><dd class="mono small">{judged} of {Object.keys(def.reqs).length} judged</dd></div>
+        {#if x.repo}
+          <div><dt>Review</dt><dd><button class="linkbtn small" data-testid="report-btn" aria-pressed={ui.sel === 'report:'} onclick={() => select('report:')}>Code review report</button></dd></div>
+        {/if}
+        {#if x.delivery}{@const d = DELIVERY[x.delivery.status]}
+          <div><dt>GitHub delivery</dt><dd><span class="st {d[2]}" data-testid="delivery-fact"><span aria-hidden="true">{d[0]}</span>{d[1]}</span></dd></div>
+        {/if}
         {#if Object.keys(def.steps).length}
-          <div><dt>Outputs</dt><dd><button class="linkbtn small" data-testid="all-outputs-btn" aria-pressed={ui.sel === 'execution:'} onclick={() => select('execution:')}>All retained outputs ({outputCount})</button></dd></div>
+          <div><dt>Outputs</dt><dd><button class="linkbtn small" data-testid="all-outputs-btn" aria-pressed={ui.sel === 'execution:'} onclick={() => select('execution:')}>All retained outputs ({#if valueCount}{valueCount} step values · {outputCount} publications{:else}{outputCount}{/if})</button></dd></div>
         {/if}
       </dl>
       <div class="xactions">

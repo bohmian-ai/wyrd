@@ -42,7 +42,7 @@ const HARDWARE_PAGE: &str = "SELECT CAST(observed_at AS BIGINT) AS observed_micr
   ORDER BY observed_at, run_sequence, record_ordinal LIMIT 2";
 
 /// The association readback's projection, as the Run read selects it.
-const ASSOCIATION_COLUMNS: &str = "card_uid, card_kind, card_name, card_version, role, context, \
+const ASSOCIATION_COLUMNS: &str = "associated_card_uid, card_kind, card_name, card_version, role, context, \
         logical_path, run_sequence, record_ordinal, wyrd_ingested_at";
 
 /// One hardware sample as the chart query pages it.

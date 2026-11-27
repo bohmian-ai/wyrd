@@ -79,7 +79,7 @@ pub(super) struct MetricRow<'a> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct AssociationRow {
     /// The associated Card version.
-    pub card_uid: String,
+    pub associated_card_uid: String,
     /// The associated Card's kind, as its wire name.
     pub card_kind: String,
     /// The associated Card's registered name.
@@ -373,7 +373,11 @@ impl Operation<'_> {
         self.batch::<AssociationsTable>(associations.len(), |name| {
             Ok(Some(match name {
                 RECORD_ORDINAL => Self::ordinals(associations.len()),
-                "card_uid" => texts(associations.iter().map(|row| Some(row.card_uid.as_str()))),
+                "associated_card_uid" => texts(
+                    associations
+                        .iter()
+                        .map(|row| Some(row.associated_card_uid.as_str())),
+                ),
                 "card_kind" => texts(associations.iter().map(|row| Some(row.card_kind.as_str()))),
                 "card_name" => texts(associations.iter().map(|row| Some(row.card_name.as_str()))),
                 "card_version" => texts(
@@ -1236,7 +1240,7 @@ impl HistoryReader {
             for row in 0..batch.num_rows() {
                 associations.push(RecordedAssociation {
                     row: AssociationRow {
-                        card_uid: required(batch, "card_uid", row)?,
+                        associated_card_uid: required(batch, "associated_card_uid", row)?,
                         card_kind: required(batch, "card_kind", row)?,
                         card_name: required(batch, "card_name", row)?,
                         card_version: required(batch, "card_version", row)?,
@@ -1285,7 +1289,7 @@ impl HistoryReader {
     fn associations_sql(run: Uuid) -> (String, Binds) {
         let mut binds = Binds::default();
         let sql = format!(
-            "SELECT card_uid, card_kind, card_name, card_version, role, context, \
+            "SELECT associated_card_uid, card_kind, card_name, card_version, role, context, \
                     logical_path, {RUN_SEQUENCE}, {RECORD_ORDINAL}, {WYRD_INGESTED_AT} \
              FROM bifrost.experiments.associations AS history WHERE {}",
             Scope::Runs(&[run]).bind(&mut binds).on("history")
@@ -1553,7 +1557,10 @@ impl HistoryReader {
             filters.push(recorded(ParametersTable::NAME, filter));
         }
         for association in &selection.associations {
-            let mut filter = format!("history.card_uid = {}", binds.text(association.card_uid));
+            let mut filter = format!(
+                "history.associated_card_uid = {}",
+                binds.text(association.card_uid)
+            );
             if let Some(role) = association.role {
                 filter = format!("{filter} AND history.role = {}", binds.text(role.as_str()));
             }
@@ -2158,7 +2165,7 @@ mod tests {
             let rows: Vec<AssociationRow> = cards
                 .iter()
                 .map(|(card, role, path)| AssociationRow {
-                    card_uid: (*card).to_owned(),
+                    associated_card_uid: (*card).to_owned(),
                     card_kind: "Model".to_owned(),
                     card_name: (*card).to_owned(),
                     card_version: "1.0.0".to_owned(),
@@ -3165,7 +3172,10 @@ mod tests {
                 ),
                 "{plan}"
             );
-            assert!(has(plan, &["FilterExec", "card_uid@", "= card"]), "{plan}");
+            assert!(
+                has(plan, &["FilterExec", "associated_card_uid@", "= card"]),
+                "{plan}"
+            );
             // The metric predicate tests the ordered latest value.
             assert!(
                 has(
@@ -3283,7 +3293,7 @@ mod tests {
         assert!(
             has(
                 &associated,
-                &["FilterExec: run_id@", "projection=[card_uid@"]
+                &["FilterExec: run_id@", "projection=[associated_card_uid@"]
             ),
             "{associated}"
         );

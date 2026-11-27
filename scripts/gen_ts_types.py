@@ -122,6 +122,14 @@ WIRE_ROOTS = [
     "RunRecord",
     "RunSummary",
     "RunTableOutput",
+    "ReviewInspection",
+    "CodeReviewReport",
+    "FindingTarget",
+    "FindingAssessment",
+    "FindingFeedbackQuery",
+    "SaveFindingFeedbackRequest",
+    "FindingFeedback",
+    "FindingFeedbackPage",
 ]
 
 # Wire roots the SDK sends. Every definition reachable from one of these or
@@ -133,6 +141,7 @@ REQUEST_ROOTS = {
     "CreateServicePrincipalRequest",
     "CredentialListQuery",
     "ExecutionPageQuery",
+    "FindingFeedbackQuery",
     "GatewayCapturePolicyWrite",
     "GatewayFallbackPolicy",
     "GatewayGovernancePolicy",
@@ -144,6 +153,7 @@ REQUEST_ROOTS = {
     "RevokePrincipalRequest",
     "RunArtifactsQuery",
     "RunQuery",
+    "SaveFindingFeedbackRequest",
     "UpdateOperatorConnectionRequest",
 }
 

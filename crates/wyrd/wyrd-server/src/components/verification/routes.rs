@@ -22,6 +22,9 @@ use wyrd_spec::verification::execution::{
     PublicationPage, PublicationSelector, PublishEvidenceRequest, PublishEvidenceResponse,
     VerificationDetails, VerificationExecutionState, VerificationRequest, VerificationResult,
 };
+use wyrd_spec::verification::feedback::{
+    FindingFeedback, FindingFeedbackPage, FindingFeedbackQuery, SaveFindingFeedbackRequest,
+};
 use wyrd_spec::verification::{
     MAX_EXECUTE_BODY_BYTES, PublicationName, TaskId, VerificationBindingStatus,
 };
@@ -54,6 +57,7 @@ pub fn verification_router() -> OpenApiRouter<AppState> {
         .routes(routes!(publication_content))
         .routes(routes!(cancel_execution))
         .routes(routes!(decide_approval))
+        .routes(routes!(finding_feedback, save_finding_feedback))
 }
 
 /// Read a bounded JSON body and decode it as `T`.
@@ -738,6 +742,121 @@ async fn decide_approval(
     Ok(Json(
         VerificationControl::new(&state)
             .decide_approval(&caller, execution_id, approval_id, request)
+            .await?,
+    ))
+}
+
+/// Read the caller's own assessment of one finding of a completed
+/// execution's selected code review report and one page of other authors'.
+///
+/// # Errors
+/// Returns a stable Wyrd error when the path or query is invalid, the caller
+/// lacks `executions:read` on the execution's trusted parent, the execution
+/// is not visible in the caller's tenant, its selected result holds no valid
+/// report naming the finding, or a read fails.
+#[utoipa::path(
+    get,
+    path = "/verification/executions/{execution_id}/feedback",
+    params(
+        ("execution_id" = ExecutionId, Path, description = "Execution ID returned by \
+          POST /v1/verification/execute or POST /v1/verification/enqueue"),
+        FindingFeedbackQuery
+    ),
+    responses(
+        (status = 200, description = "The caller's assessment and other authors' in save order",
+         body = FindingFeedbackPage),
+        (status = 400, description = "The execution ID, target, limit, or cursor is invalid \
+          (WYRD_SPEC_400_VALIDATION, WYRD_VERIFICATION_400_INPUT_INVALID)", body = WyrdProblem),
+        (status = 401, description = "The request carried no usable access token \
+          (WYRD_AUTH_401_UNAUTHENTICATED, WYRD_AUTH_401_INVALID_TOKEN, \
+          WYRD_AUTH_401_TOKEN_EXPIRED)", body = WyrdProblem),
+        (status = 403, description = "The principal lacks executions:read on the execution's \
+          trusted parent (WYRD_PERMISSION_403_DENIED_RBAC)", body = WyrdProblem),
+        (status = 404, description = "No such completed execution in the caller's tenant, or \
+          its selected result holds no valid report naming this finding \
+          (WYRD_VERIFICATION_404_EXECUTION_NOT_FOUND, \
+          WYRD_VERIFICATION_404_FINDING_NOT_FOUND)", body = WyrdProblem),
+        (status = 503, description = "The registry is unavailable, or no verifier is \
+          configured for the access token (WYRD_REGISTRY_503_REGISTRY_UNAVAILABLE, \
+          WYRD_AUTH_503_VERIFY_UNAVAILABLE)", body = WyrdProblem)
+    ),
+    tag = "Verification"
+)]
+#[tracing::instrument(
+    skip(state, caller, query),
+    fields(operation = "verification.feedback.read")
+)]
+async fn finding_feedback(
+    State(state): State<AppState>,
+    caller: Caller,
+    execution_id: Result<Path<ExecutionId>, PathRejection>,
+    query: Result<Query<FindingFeedbackQuery>, QueryRejection>,
+) -> Result<Json<FindingFeedbackPage>, WyrdErrorResponse> {
+    let Path(execution_id) = execution_id.map_err(|rejection| path_rejection(&rejection))?;
+    let Query(query) = query.map_err(|rejection| query_rejection(&rejection))?;
+    Ok(Json(
+        VerificationControl::new(&state)
+            .finding_feedback(&caller, execution_id, &query)
+            .await?,
+    ))
+}
+
+/// Save the caller's own assessment of one finding of a completed
+/// execution's selected code review report and return it as stored.
+///
+/// An identical save replays the stored assessment. Feedback never changes
+/// the report, the verdict, or delivery.
+///
+/// # Errors
+/// Returns a stable Wyrd error when the path or body is invalid, the caller
+/// lacks `executions:read` and `executions:write` on the execution's trusted
+/// parent, the execution is not visible, its selected result holds no valid
+/// report naming the finding, the caller's assessment moved past the named
+/// revision, or the write fails.
+#[utoipa::path(
+    put,
+    path = "/verification/executions/{execution_id}/feedback",
+    params(("execution_id" = ExecutionId, Path, description = "Execution ID returned by \
+        POST /v1/verification/execute or POST /v1/verification/enqueue")),
+    request_body = SaveFindingFeedbackRequest,
+    responses(
+        (status = 200, description = "The caller's assessment as stored", body = FindingFeedback),
+        (status = 400, description = "The execution ID or body is invalid, or the note is too \
+          long (WYRD_SPEC_400_VALIDATION, WYRD_VERIFICATION_400_INPUT_INVALID)",
+          body = WyrdProblem),
+        (status = 401, description = "The request carried no usable access token \
+          (WYRD_AUTH_401_UNAUTHENTICATED, WYRD_AUTH_401_INVALID_TOKEN, \
+          WYRD_AUTH_401_TOKEN_EXPIRED)", body = WyrdProblem),
+        (status = 403, description = "The principal lacks executions:read or executions:write \
+          on the execution's trusted parent (WYRD_PERMISSION_403_DENIED_RBAC)",
+          body = WyrdProblem),
+        (status = 404, description = "No such completed execution in the caller's tenant, or \
+          its selected result holds no valid report naming this finding \
+          (WYRD_VERIFICATION_404_EXECUTION_NOT_FOUND, \
+          WYRD_VERIFICATION_404_FINDING_NOT_FOUND)", body = WyrdProblem),
+        (status = 409, description = "The caller's assessment changed since the named revision; \
+          read it and save again (WYRD_VERIFICATION_409_FEEDBACK_CONFLICT)", body = WyrdProblem),
+        (status = 503, description = "The registry is unavailable, or no verifier is \
+          configured for the access token (WYRD_REGISTRY_503_REGISTRY_UNAVAILABLE, \
+          WYRD_AUTH_503_VERIFY_UNAVAILABLE)", body = WyrdProblem)
+    ),
+    tag = "Verification"
+)]
+#[tracing::instrument(
+    skip(state, caller, body),
+    fields(operation = "verification.feedback.save")
+)]
+async fn save_finding_feedback(
+    State(state): State<AppState>,
+    caller: Caller,
+    execution_id: Result<Path<ExecutionId>, PathRejection>,
+    body: Body,
+) -> Result<Json<FindingFeedback>, WyrdErrorResponse> {
+    let Path(execution_id) = execution_id.map_err(|rejection| path_rejection(&rejection))?;
+    let request: SaveFindingFeedbackRequest = decode_body(body).await?;
+    Ok(Json(
+        VerificationControl::new(&state)
+            .save_finding_feedback(&caller, execution_id, &request)
             .await?,
     ))
 }

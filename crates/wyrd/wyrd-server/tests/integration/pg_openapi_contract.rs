@@ -1771,12 +1771,13 @@ async fn card_contract_publishes_typed_lifecycle_and_problem_shapes() {
     server.shutdown().await.expect("server shuts down");
 }
 
-/// The Verification surface is exactly fourteen typed operations.
+/// The Verification surface is exactly sixteen typed operations.
 ///
 /// Binding status, evidence planning, deferred evidence publication, direct
 /// execution, enqueue, execution
 /// status, invocation and publication pages, publication read, download, and
-/// local content, cancellation, and an approval decision publish their typed
+/// local content, cancellation, an approval decision, and reading and saving
+/// finding feedback publish their typed
 /// request and response schemas; local content answers `application/octet-stream` bytes,
 /// enqueue answers `202 Accepted`, direct execution answers `200` with its
 /// compact result and documents its stable refusals, execution details are
@@ -1804,7 +1805,7 @@ async fn card_contract_publishes_typed_lifecycle_and_problem_shapes() {
 /// disposition, or producer field is unpublished, or when the document names
 /// a retired evaluation identifier.
 #[tokio::test]
-async fn verification_contract_publishes_fourteen_typed_operations_and_the_local_upload() {
+async fn verification_contract_publishes_sixteen_typed_operations_and_the_local_upload() {
     let server = WyrdTestServer::start_in_process()
         .await
         .expect("test server starts");
@@ -1837,6 +1838,8 @@ async fn verification_contract_publishes_fourteen_typed_operations_and_the_local
             ),
             ("/v1/verification/executions/{execution_id}/cancel", "post"),
             ("/v1/verification/executions/{execution_id}/details", "get"),
+            ("/v1/verification/executions/{execution_id}/feedback", "get"),
+            ("/v1/verification/executions/{execution_id}/feedback", "put"),
             (
                 "/v1/verification/executions/{execution_id}/invocations",
                 "get"
@@ -1873,6 +1876,11 @@ async fn verification_contract_publishes_fourteen_typed_operations_and_the_local
     assert_eq!(
         schema_ref(enqueue, "202").as_deref(),
         Some("#/components/schemas/EnqueueVerificationResponse")
+    );
+    assert_eq!(
+        paths["/v1/verification/executions/{execution_id}/feedback"]["put"]["requestBody"]["content"]
+            ["application/json"]["schema"]["$ref"],
+        "#/components/schemas/SaveFindingFeedbackRequest"
     );
     let decide =
         &paths["/v1/verification/executions/{execution_id}/approvals/{approval_id}"]["post"];
@@ -1937,6 +1945,16 @@ async fn verification_contract_publishes_fourteen_typed_operations_and_the_local
             "/v1/verification/executions/{execution_id}/cancel",
             "post",
             "CancelExecutionResponse",
+        ),
+        (
+            "/v1/verification/executions/{execution_id}/feedback",
+            "get",
+            "FindingFeedbackPage",
+        ),
+        (
+            "/v1/verification/executions/{execution_id}/feedback",
+            "put",
+            "FindingFeedback",
         ),
     ] {
         assert_eq!(

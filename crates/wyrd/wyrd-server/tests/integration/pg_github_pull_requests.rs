@@ -598,6 +598,8 @@ async fn pull_request_lifecycle_admits_supersedes_and_ends_through_the_webhook()
             "host": mock.host(),
             "repository_id": "4242",
             "number": 7,
+            "title": "Change",
+            "full_name": "acme/policy",
             "base": {"ref": "main", "sha": "b1"},
             "head": {"ref": "feature", "sha": "a1"},
             "head_repository_id": "4242",
@@ -873,6 +875,29 @@ async fn pull_request_lifecycle_admits_supersedes_and_ends_through_the_webhook()
     // cancellation as the execution's current status.
     let cancelled: Vec<Uuid> = rows.iter().map(|row| row.execution_id).collect();
     deployment.await_newest(&cancelled, "cancelled").await;
+
+    // None of them wrote a checkpoint: one was claimed and fenced, the rest
+    // never ran. Once each scheduling row is gone, its status, cancellation
+    // reason, pins and delivery read the same from retained history.
+    let pool = deployment
+        .server
+        .pg_fixture()
+        .superuser_pool()
+        .expect("fixture exposes a superuser pool");
+    for execution in cancelled {
+        let before = deployment.status(execution).await;
+        let deleted = sqlx::query("DELETE FROM wyrd.verifier_executions WHERE execution_id = $1")
+            .bind(execution)
+            .execute(&pool)
+            .await
+            .expect("the queue row deletes")
+            .rows_affected();
+        assert_eq!(deleted, 1, "the terminal scheduling row is removed");
+        let retained = deployment.status(execution).await;
+        for field in ["status", "error", "pull_request", "github_delivery"] {
+            assert_eq!(retained[field], before[field], "{field}: {retained}");
+        }
+    }
 }
 
 /// Forty-one PRs opened at once each admit exactly one execution per
@@ -1999,7 +2024,7 @@ async fn a_repository_removal_during_a_pull_request_read_admits_nothing() {
 ///
 /// # Panics
 /// Panics when the request cannot be served.
-async fn read_as(deployment: &Deployment, jwt: &str, uri: &str) -> (StatusCode, Value) {
+pub(crate) async fn read_as(deployment: &Deployment, jwt: &str, uri: &str) -> (StatusCode, Value) {
     let request = Request::builder()
         .uri(uri)
         .body(Body::empty())
@@ -2022,7 +2047,11 @@ async fn read_as(deployment: &Deployment, jwt: &str, uri: &str) -> (StatusCode, 
 /// Inspecting a PR execution, and its sibling progress read, needs
 /// `executions:read` on its trusted parent, the Repository: the same grant
 /// on the shared Verifier reads it as unknown, also once the queue row is gone and
-/// only the accepted state remains.
+/// only the accepted state remains. Then a role reading only that
+/// Repository's executions reads the same PR source, result and delivery
+/// until it is revoked, which refuses it within the authority propagation
+/// bound without naming the execution, and another tenant's administrator
+/// reads it as unknown.
 ///
 /// # Panics
 /// Panics when a caller reading only the Verifier reads a PR execution, or
@@ -2124,6 +2153,87 @@ async fn pull_request_inspection_requires_repository_read() {
     let (code, body) = read_as(&deployment, &both, &status).await;
     assert_eq!(code, StatusCode::OK, "{body}");
     assert_eq!(body["status"], "completed");
+    let members = body["pull_request"]["members"].as_array().expect("members");
+    assert!(members.contains(&json!(execution)), "{body}");
+
+    // A custom role reading only executions of this Repository, with no
+    // Verifier definition or GitHub configuration grant, reads the same
+    // retained PR execution until its grant is revoked; another tenant's
+    // administrator learns nothing.
+    let repository = {
+        let uid: wyrd_spec::ids::CardUid =
+            serde_json::from_value(body["result"]["subject"]["uid"].clone())
+                .expect("the subject is the exact Repository");
+        let mut conn = deployment.conn().await;
+        let mut scopes =
+            wyrd_sql::queries::cards::card_scopes(&mut conn, std::slice::from_ref(&uid))
+                .await
+                .expect("scope reads");
+        conn.commit().await.expect("read commits");
+        scopes.remove(&uid).expect("the Repository is registered")
+    };
+    server
+        .seed_role(
+            "pr_repository_only",
+            &[Permission::executions_read(repository)],
+        )
+        .await
+        .expect("role seeds");
+    let principal = server
+        .bootstrap_user("pr-repository-reader", &[])
+        .await
+        .expect("reader bootstraps");
+    // A direct grant, which revocation removes; provider-sourced bindings
+    // belong to the provider projection.
+    server
+        .grant_role(&principal, "pr_repository_only")
+        .await
+        .expect("the role is granted");
+    let Bootstrap::User { jwt: reader, .. } = &principal else {
+        panic!("user bootstrap returned a non-user principal");
+    };
+    let granted = wyrd_testing::principal::within_propagation(&StatusCode::OK, || async {
+        read_as(&deployment, reader, &status).await.0
+    })
+    .await;
+    assert_eq!(granted, StatusCode::OK, "the granted reader reads it");
+    let (_, scoped) = read_as(&deployment, reader, &status).await;
+    for field in ["status", "pull_request", "result", "github_delivery"] {
+        assert_eq!(scoped[field], body[field], "{field}: {scoped}");
+    }
+    server
+        .revoke_role(&principal, "pr_repository_only")
+        .await
+        .expect("the role is revoked");
+    // The revocation reaches the existing bearer through the authority
+    // cache's notification, within its propagation bound. With no
+    // executions grant left the route itself refuses, naming no execution.
+    let refused = wyrd_testing::principal::within_propagation(&StatusCode::FORBIDDEN, || async {
+        read_as(&deployment, reader, &status).await.0
+    })
+    .await;
+    assert_eq!(
+        refused,
+        StatusCode::FORBIDDEN,
+        "the revoked reader is refused"
+    );
+    let (_, body) = read_as(&deployment, reader, &status).await;
+    assert_eq!(body["code"], "WYRD_PERMISSION_403_DENIED_RBAC", "{body}");
+
+    let foreign = server
+        .seed_tenant("pr-foreign")
+        .await
+        .expect("another tenant seeds");
+    let Bootstrap::User { jwt: foreign, .. } = server
+        .bootstrap_user_in_tenant(foreign, "pr-foreign-admin", &["admin"])
+        .await
+        .expect("foreign admin bootstraps")
+    else {
+        panic!("user bootstrap returned a non-user principal");
+    };
+    let (code, body) = read_as(&deployment, &foreign, &status).await;
+    assert_eq!(code, StatusCode::NOT_FOUND, "{body}");
+    assert_eq!(body["code"], "WYRD_VERIFICATION_404_EXECUTION_NOT_FOUND");
 }
 
 /// One PR execution's retained input record, as an authorized SDK Bifrost

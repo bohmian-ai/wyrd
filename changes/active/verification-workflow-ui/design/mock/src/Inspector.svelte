@@ -1,8 +1,10 @@
 <script>
   import Preview from './Preview.svelte';
   import DriftDetail from './DriftDetail.svelte';
+  import Report from './Report.svelte';
+  import { DETAILS_NOTE, NO_VALUE } from './codereview.js';
   import { ACTION, OUTCOME, DISPOSITION, VERDICT, LIFECYCLE, instKey, instLabel, bytes, sizeOf, when } from './data.js';
-  import { ui, execs, select, selection, openOutput, openTrace, execHref, currentInst, reqState, sync, current, decide, failedOf, admin } from './store.svelte.js';
+  import { ui, execs, select, selection, openOutput, openTrace, execHref, currentInst, reqState, sync, current, decide, failedOf, admin, reportOf, detailsOf } from './store.svelte.js';
 
   const def = $derived(current().def);
   const x = $derived(current().exec);
@@ -12,12 +14,16 @@
   const out = $derived(inst?.outs.find((o) => o.name === ui.out) ?? inst?.outs[0]);
   // Simple steps run once: no item, iteration or attempt controls.
   const multi = $derived(!!step?.st && (!!step.def.fanout || !!step.def.repeat || step.st.inst.length > 1));
-  const tabs = $derived(step?.st ? ['overview', ...(step.def.reqs.length ? ['requirements'] : []), 'outputs'] : []);
+  const tabs = $derived(step?.st ? ['overview', ...(step.def.reqs.length ? ['requirements'] : []), ...(step.st.value ? ['value'] : []), 'outputs'] : []);
+  const TAB = { overview: 'Overview', requirements: 'Requirements', value: 'Step value', outputs: 'Outputs' };
+  const rsel = $derived(reportOf(x));
+  const where = (id, item) => (item == null ? `steps.${id}.output` : `steps.${id}.output[${item}]`);
   const tab = $derived(tabs.includes(ui.tab) ? ui.tab : 'overview');
   const span = $derived(ui.trace && x?.spans?.find((s) => s.id === ui.trace));
 
   // Every retained publication, in definition order. None is privileged: a final step's output is one row like any other.
   const allOutputs = $derived(x ? Object.keys(def.steps).flatMap((s) => x.steps[s].inst.flatMap((i) => i.outs.map((o) => ({ step: s, i, o })))) : []);
+  const stepValues = $derived(x ? Object.keys(def.steps).filter((s) => x.steps[s].value) : []);
 
   const setTab = (t) => { ui.tab = t; sync(); };
   const setInst = (i) => { ui.inst = instKey(i); ui.out = i.outs[0]?.name ?? ''; sync(); };
@@ -101,6 +107,26 @@
   </div>
 {/snippet}
 
+{#snippet stepValue()}
+  {@const v = step.st.value}
+  {@const d = detailsOf(x)}
+  {@const fan = !!step.def.fanout}
+  {@const item = fan ? inst?.item : null}
+  {@const settledAt = fan ? step.st.inst.filter((i) => i.item === item).at(-1) : null}
+  {@const isSource = (s) => s.step === step.id && (s.item == null || s.item === item)}
+  <div data-testid="step-value">
+    {#if d !== 'allowed'}<p class="note box" role="status" data-testid="details-{d}">{DETAILS_NOTE[d]}</p>
+    {:else if v.state !== 'captured'}<p class="note box" data-testid="no-value">{NO_VALUE}</p>
+    {:else}
+      <p class="note small" data-testid="value-label">{#if fan}Item {item} of the step's completed value: one value per item, recorded from the attempt that settled it (attempt {settledAt.att}).{#if inst.state !== 'succeeded'} This attempt {inst.state} and holds no value of its own.{/if}{:else}The step's completed value, recorded when it settled.{/if} It is not a publication.</p>
+      {#if rsel?.kind === 'one' && isSource(rsel.source)}<p class="banner info small" data-testid="is-report">This value is the execution's code review report. <button class="linkbtn small" onclick={() => select('report:')}>Read it as a report</button></p>
+      {:else if rsel?.kind === 'ambiguous' && rsel.sources.some(isSource)}<p class="banner warn small" data-testid="is-ambiguous">One of {rsel.sources.length} code_review envelopes in this execution, so none is chosen as the report.</p>
+      {:else if rsel?.kind === 'invalid' && isSource(rsel.source)}<p class="banner warn small">This code_review envelope is not a usable report: <span class="mono">{rsel.problem.reason}</span>.</p>{/if}
+      <Preview out={{ name: where(step.id, item), kind: 'json', content: fan ? v.content[item] : v.content }} producer="completed step record" live={false} />
+    {/if}
+  </div>
+{/snippet}
+
 <section class="inspector" aria-label="Inspector" data-testid="inspector">
   {#if span}
     <div class="insp-head">
@@ -139,6 +165,7 @@
   {:else if step}
     {@const a = ACTION[step.st.action]}
     <div class="insp-head">
+      {#if ui.ret}<button class="btn btn-sm" data-testid="to-finding" onclick={() => select('report:', { finding: ui.ret })}>← Back to finding {ui.ret}</button>{/if}
       <span class="gn-id" data-testid="insp-title">{step.id}</span><span class="kt">{step.def.kind}</span>
       <span class="mono small muted">{step.def.ref}</span>
       <span class="right">
@@ -166,7 +193,7 @@
         <div class="tabs" role="tablist" aria-label="Step detail">
           {#each tabs as t (t)}
             <button class="tab" role="tab" aria-selected={t === tab} onclick={() => setTab(t)}>
-              {t[0].toUpperCase() + t.slice(1)}{#if t === 'outputs' && inst} · {inst.outs.length}{/if}
+              {TAB[t]}{#if t === 'outputs' && inst} · {inst.outs.length}{/if}
             </button>
           {/each}
         </div>
@@ -188,6 +215,8 @@
               {#if inst}<dt>{multi ? 'Selected' : 'Invocation'}</dt><dd>{instLabel(inst)} · {ACTION[inst.state][1]} · {inst.outs.length} {inst.outs.length === 1 ? 'publication' : 'publications'}{#if !multi && inst.reason} · {inst.reason}{/if}</dd>
               {:else if !step.st.waitingFor}<dt>Invocation</dt><dd>none yet · starts once {step.def.deps.join(' and ')} {step.def.deps.length > 1 ? 'have' : 'has'} settled</dd>{/if}
             </dl>
+          {:else if tab === 'value'}
+            {@render stepValue()}
           {:else if tab === 'requirements'}
             {#each step.def.reqs as r (r)}{@render reqDetail(r)}{/each}
           {:else if inst && inst.outs.length}
@@ -203,11 +232,13 @@
             </div>
             <Preview out={out} producer="{step.id} · {instLabel(inst)}" live={inst.state === 'started' && x.status === 'running'} />
           {:else}
-            <p class="note">{inst ? 'This invocation has not published anything.' : 'No invocation yet, so nothing is published.'}</p>
+            <p class="note">{inst ? `This invocation published nothing.${step.st.value ? ' Publications are named outputs; the step\'s completed value is under Step value.' : ''}` : 'No invocation yet, so nothing is published.'}</p>
           {/if}
         </div>
       </div>
     </div>
+  {:else if sel.type === 'report' && x}
+    <Report />
   {:else if sel.type === 'req'}
     <div class="insp-head"><span class="gn-id" data-testid="insp-title">{sel.id}</span><span class="small muted">Requirement · {placement(sel.id)}</span></div>
     <div class="tabpanel">
@@ -253,8 +284,20 @@
       <p style="margin: 12px 0 0"><a class="btn btn-sm" data-testid="open-member" href={execHref(m.id)}>Open {m.id}</a></p>
     </div>
   {:else if x}
-    <div class="insp-head"><span class="gn-id" data-testid="insp-title">All retained outputs</span><span class="small muted">{allOutputs.length} publications across every step and invocation. Selecting one opens its producer.</span></div>
+    <div class="insp-head"><span class="gn-id" data-testid="insp-title">All retained outputs</span><span class="small muted">{allOutputs.length} publications across every step and invocation. Selecting one opens its producer.{#if stepValues.length} Completed step values are listed separately below.{/if}</span></div>
     <div class="tabpanel">
+      {#if stepValues.length}
+        <div class="section-head"><h3 class="h">Completed step values</h3></div>
+        <div class="outs-wrap"><table class="outs" data-testid="all-step-values">
+          <thead><tr><th>Step</th><th>Captured value</th><th></th></tr></thead>
+          <tbody>{#each stepValues as s (s)}<tr>
+            <td><span class="mono">{s}</span></td>
+            <td><span>{x.steps[s].value.state === 'captured' ? 'Available' : 'Not captured'}</span></td>
+            <td><button class="rowbtn" onclick={() => select(`step:${s}`, { tab: 'value' })}>Inspect step value</button></td>
+          </tr>{/each}</tbody>
+        </table></div>
+        <div class="section-head"><h3 class="h">Publications</h3></div>
+      {/if}
       {#if allOutputs.length}
         <div class="outs-wrap">
           <table class="outs" data-testid="all-outputs">

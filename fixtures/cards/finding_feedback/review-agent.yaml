@@ -1,0 +1,11 @@
+apiVersion: wyrd/v1
+kind: Agent
+metadata:
+  name: review-agent
+  version: 1.0.0
+spec:
+  prompt: ./review-prompt.yaml
+  execution_route:
+    kind: native
+  run_config:
+    max_iterations: 1

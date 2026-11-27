@@ -481,7 +481,7 @@ Managed columns: none applicable. Overview filters only on `started_at` and `req
 
 ### Known limits
 
-- The Overview deployment selector shows the first 200 deployments. A selected deployment beyond them stays selectable. Deployments, Pricing models and Secrets provider keys page past 200 with a "More" link.
+- Superseded by the R1 remediation below: every Gateway selector now pages past 200.
 - Post-commit warm refresh (6 to 9 statements) still runs after each mutation, and the counts above exclude it.
 - The new routes are HTTP-only. They are covered by the server pg tests and the browser journeys.
 
@@ -563,6 +563,74 @@ All exited 0:
 - `J` with the four journey selectors above in one lifecycle: 4 passed.
 - `test:gateway:vault:inner` in its lifecycle: 2 passed.
 - `BJ` with `-t 'Gateway'`: 2 passed. `BJ` with `-t 'secrets in Settings'`: 1 passed.
+
+## R1 remediation: bounded pricing listing, reachable selectors, percentile dispute, coherent budget facts
+
+This section answers `review/uiperf-005-r1/TASK-005-R1-bounded-pricing-and-ui-facts.md` (FIND-TASK-005-9 to 12), reviewed at candidate a4504099e. It sits on `change/wyrd-ui-refresh` at 21a88d55d (merge 3956b39c8). The F6, cost-pinning and answered/refused tests above are unchanged and were rerun.
+
+### Fixes
+
+- **FIND-9, bounded model enumeration.** `PRICING_VIEW_SQL` no longer runs `SELECT DISTINCT ... LIMIT` over retained versions. A recursive `priced` term seeks the primary key `(data_tenant_id, deployment, model, version)` once per distinct `(deployment, model)`, after the cursor, and stops at the page size. The union with deployed models, inactive-only models, in-force selection, order, `after`/`next` and RLS tenant isolation are unchanged. It is still one statement and one HTTP view call, with no new index or table.
+- **FIND-10, reachable selectors.** The loader now passes the cursors it used to drop: Overview's `next`, and Controls' deployment `next` and `principalsNext`. A new `more` action reads exactly one page after the last shown entry from that list's owner: `GET /admin/gateway/views/overview?after=`, `GET /admin/gateway/views/controls?after=`, or `GET /principals/choices?after=`. `More.svelte` appends the page in place, with no `invalidateAll` and no reload.
+  - Overview: "More deployments". Controls: "More people and services" and "More deployments".
+  - Initial loads are unchanged. A selected deployment and stored subjects beyond the shown pages stay selectable. Stored subjects are still resolved by the one `ids` batch.
+- **FIND-11, percentile dispute.** The query is retained, with measurements of the disputed query itself (below).
+- **FIND-12, coherent budget facts.** The budgets action follows its `PATCH` with one bounded `GET /admin/gateway/views/controls?limit=1` and answers its `quotas`. These are enforcement's facts computed from the stored governance, so no browser math is involved. Controls replaces its quota state from that answer. If the read fails, the facts become `quotas: null`, which renders "Enforcement status could not be read", never the replaced limit. Unsaved edits still read the stored budget's facts.
+
+### Closure table
+
+| Finding | Test | Assertion observes | Selector | Result |
+|---|---|---|---|---|
+| 9 | `wyrd-sql` `queries::gateway::pg_tests::pricing_listing_seeks_each_model_once_however_long_its_history` | Seed: an inactive-only model with 10,000 versions, an active model, a history-only model, a deployed-only model and a neighbor tenant's model. Pages of 2 list exactly `[dep-a/hist, dep-a/live]` then `[dep-b/deployed, dep-c/old]`, then nothing. Only `live` has an in-force price, and the neighbor's model never appears. `EXPLAIN (ANALYZE, FORMAT JSON)` of a 200-row page: every `gateway_model_pricing` node is an index scan, and the rows they produced or discarded, times loops, are under 50 (measured 5). Against the old DISTINCT query the same test fails: 10,004 rows, through a Seq Scan | `RS` with `-p wyrd-sql --lib -E 'test(=queries::gateway::pg_tests::pricing_listing_seeks_each_model_once_however_long_its_history)'` | pass |
+| 9 | `pg_administration_tests::gateway_views_and_section_writes_cost_fixed_statements` | Unchanged Pricing pages over 1000 versions and 201 models: same order, cursors and statement counts | `RS --lib -E 'test(=components::gateway::pg_administration_tests::gateway_views_and_section_writes_cost_fixed_statements)'` | pass |
+| 10 | `gateway.test.ts` "a select pages past its first 200 choices one bounded owner read per More, and never on load" | Loads make the same calls as before (Controls: its view and one choices page; Overview: its view) and return the cursors. Each `more` makes exactly 1 owner request with `after` and returns its page and `next`. An unknown list is a 400 with no request | `VT` | pass |
+| 10 | `ui-pages.integration.test.ts` "an administrator picks a deployment and a principal beyond the first page of choices" | 201 deployments and 201 more services. Overview offers 200 names; one More is 1 POST and makes 201 available. Choosing `d-200` puts it in the URL and filters the stats to its 2 of 3 calls, and the select keeps `d-200`. In Controls, each More is 1 POST until no cursor is left; then a limit for `gw-choice-200` on `d-200` saves, and reads back as that principal (`ids` resolves its label) and that deployment. No `__data.json` request at any point | `BJ` with `-t 'beyond the first page'` | pass |
+| 11 | measurement below; `gateway.test.ts` "each Gateway tab reads one administration view, and Overview one scan of its calls" | The pinned SQL keeps one `FROM bifrost.gateway.calls`, `GROUPING SETS`, exact `percentile_cont` and the marker-row counting | `VT` | pass, disputed with measurement |
+| 12 | `gateway.test.ts` "each save is one section or model mutation ..." | A budget save is `PATCH` then `GET /admin/gateway/views/controls?limit=1` and answers that view's quotas. When the view cannot be read it answers `quotas: null` | `VT` | pass |
+| 12 | `ui-pages.integration.test.ts` "an administrator reads Gateway calls, prices a model, saves limits and budgets, ..." | A real server budget of $50 with nonzero consumption. The unsaved edit to 75 leaves the facts unchanged. After saving 75, status reports limit 75 at the same consumption, and the row shows `Limit $75.00, <status remaining> left` and no `$50.00`. No `__data.json` request | `BJ` with `-t 'Gateway calls'` | pass |
+| F6, cost pinning, Secrets name | `gateway_governance_retains_referenced_pricing`, `a_price_change_values_only_calls_admitted_after_it`, `gateway_credential_inventory_is_one_statement_and_keyless` | Unchanged | the selectors above | pass |
+
+### FIND-11 measurement
+
+- **Fixture.** One `routed` real server and Bifrost. 3,000 Chat Completions calls through the local provider, over 2 deployments and 10 models (10 deployment models), flushed. The 24h Overview window has 23 result rows.
+- **Method.** The same `nodeExecutor` request. The three forms are interleaved for 15 rounds after 1 warmup each, and wall time is taken per request. The case was temporary and is not committed; its raw samples are in the session scratchpad (`pct.json`, `pct2.json`).
+- **Forms measured:**
+  - *retained*: today's one-scan query.
+  - *none*: the same one scan with both percentiles replaced by `NULL`. No one-scan form can do less percentile work, so this bounds any selective one-scan target.
+  - *split*: the conventional selective form. It is the retained aggregation without percentiles, `UNION ALL` a second grouped aggregation computing p50/p95 only for `(at)` and `(deployment, model)`.
+
+| Form | Executed scans (files) | Median ms | Samples ms |
+|---|---|---|---|
+| retained | 1 (1) | 100.8 | 102.2, 103.6, 103.1, 100.4, 96.3, 95.5, 101.0, 96.5, 100.4, 100.3, 100.8, 97.6, 105.6, 102.0, 107.5 |
+| none (lower bound) | 1 (1) | 89.3 | 86.7, 87.8, 92.1, 93.7, 93.0, 87.9, 91.5, 86.7, 87.7, 89.3, 93.9, 87.7, 92.6, 86.8, 109.8 |
+| split (selective) | 2 (2) | 109.6 | 107.5, 111.9, 105.1, 120.3, 104.8, 110.4, 101.2, 102.5, 109.6, 108.4, 106.2, 112.3, 112.0, 116.9, 119.2 |
+
+An earlier run of retained and none on the same fixture gave medians of 86.2 and 78.6 ms. The request, statement and wave counts are 1, 1 and 1 for every form.
+
+`GROUPING SETS` evaluates every aggregate for every set, and an aggregate's `FILTER` cannot test `grouping()`. So the only selective form is a second aggregation, and Bifrost scans the table again for it. That form is 8.8 ms (9%) slower than the retained query. Even dropping every percentile saves at most 11.5 ms (11%), and no selective one-scan query can reach that bound. The retained query is the fastest correct form measured, so it stays. The 1-versus-2-scan evidence and the page medians recorded above are kept as they were.
+
+### Before and after
+
+| Interaction | Before (a4504099e) | After |
+|---|---|---|
+| Pricing listing, one model with 10,000 retained versions | DISTINCT over the history: 10,004 pricing rows, Seq Scan, 3.75 ms executed | 5 pricing rows, index seeks only, 0.21 ms executed |
+| Choosing a deployment or principal past the first 200 | impossible | 1 bounded owner read per More; initial load unchanged |
+| Budget save | 1 HTTP mutation (3 domain + 4 post-commit warm = 7 gateway statements), facts left stale | 2 HTTP (`PATCH` 7 gateway statements, then the Controls view's 1), facts current |
+| Limits, fallback or capture save | 1 HTTP mutation; patch costs 7 gateway statements including warm | unchanged |
+| Price add or retire | `POST` (4 domain + 4 warm = 8) then 1 pricing view read, 9 gateway statements | unchanged |
+
+The end-to-end counts come from the full `StatementLog` of the same pg test, not its `committed()` prefix, printed temporarily: patch 7 gateway statements of 9, add 8 of 10, retire 8 of 10. The domain counts pinned above stay 3, 4 and 4.
+
+### Commands and results
+
+All exited 0:
+
+- `mise run fmt`, `mise run lints`, `mise run check:tenant-isolation`.
+- `mise run ui:check`: svelte-check clean, 172 vitest tests passed.
+- `RS -p wyrd-sql --lib` with the FIND-9 selector: 1 passed.
+- `RS --lib` with the four wyrd-server selectors above: 4 passed.
+- `BJ` with `-t 'Gateway calls|beyond the first page'`: the extended Gateway journey passed. The first paging run failed because it assumed two pages of principals while the tenant has more. The fixed journey, rerun with `-t 'beyond the first page'`, passed.
+- `codegen:check` was not rerun: no contract or projection changed.
 
 ## Verification and handoff
 

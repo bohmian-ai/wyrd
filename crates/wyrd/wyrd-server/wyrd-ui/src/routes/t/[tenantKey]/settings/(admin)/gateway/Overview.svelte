@@ -8,6 +8,7 @@
   import LineChart from '$lib/LineChart.svelte';
   import { DEFAULT_RANGE, RANGES, fmtClock, fmtCompact, fmtDay, fmtInt, fmtMoney, fmtPct, fmtSeconds, fmtWhen } from '$lib/gateway';
   import Refusal from '../Refusal.svelte';
+  import More from './More.svelte';
   import type { PageData } from './$types';
 
   interface Props {
@@ -22,6 +23,9 @@
   const calls = $derived(to('/observe', { signal: 'traces', last: data.range, where: JSON.stringify([{ column: 'service_name', value: 'wyrd.gateway' }]) }));
   /** A status time, or that this server has none. */
   const at = (iso: string | null | undefined) => (iso ? fmtWhen(Date.parse(iso)) : 'never on this server');
+  /** The deployment names the select offers: the view's first page, then each page More appends, until the data changes. */
+  let names = $derived(data.deployments ?? []);
+  let next = $derived(data.next);
   const pick = (event: Event) => {
     const value = (event.currentTarget as HTMLSelectElement).value;
     void goto(here({ deployment: value === 'all' ? null : value }), { keepFocus: true, noScroll: true });
@@ -38,9 +42,10 @@
     <label class="sr-only" for="gw-deployment">Deployment</label>
     <select id="gw-deployment" class="app-input" value={data.deployment ?? 'all'} onchange={pick}>
       <option value="all">All deployments</option>
-      <!-- The view lists the first page of names; a chosen deployment beyond it stays selectable. -->
-      {#each data.deployment && !data.deployments.includes(data.deployment) ? [...data.deployments, data.deployment] : data.deployments as name (name)}<option value={name}>{name}</option>{/each}
+      <!-- The view lists one page of names at a time; a chosen deployment beyond those shown stays selectable. -->
+      {#each data.deployment && !names.includes(data.deployment) ? [...names, data.deployment] : names as name (name)}<option value={name}>{name}</option>{/each}
     </select>
+    {#if next}<More list="overview" after={next} label="More deployments" onpage={(items: string[], cursor) => ((names = [...names, ...items]), (next = cursor))} />{/if}
   </div>
 
   {#if !o}

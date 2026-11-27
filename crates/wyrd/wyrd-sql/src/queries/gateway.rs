@@ -319,12 +319,30 @@ macro_rules! overridden_sql {
 /// currency, governance, and, when `$6` names a model of deployment `$5`, a
 /// page of its versions effective before `$7`, `$8` long, newest first.
 ///
-/// Each side of the listing is a bounded index-ordered scan: deployments by
-/// name, pricing by its `(deployment, model, effective_at)` key. Per-model
-/// lookups use the partial active index.
+/// Each side of the listing is bounded by the page, not by retained rows:
+/// deployments are read by name, and `priced` seeks the primary key once per
+/// distinct `(deployment, model)`, jumping over each model's versions, so a
+/// model's retained history costs one index descent however long it is.
+/// Per-model lookups use the partial active index.
 const PRICING_VIEW_SQL: &str = concat!(
     r"
-    WITH listed AS (
+    WITH RECURSIVE priced(deployment, model, n) AS (
+        (SELECT p.deployment, p.model, 1
+           FROM wyrd.gateway_model_pricing p
+          WHERE (p.deployment, p.model) > (COALESCE($1, ''), COALESCE($2, ''))
+          ORDER BY p.deployment, p.model
+          LIMIT 1)
+        UNION ALL
+        SELECT next.deployment, next.model, priced.n + 1
+          FROM priced
+         CROSS JOIN LATERAL (
+              SELECT p.deployment, p.model
+                FROM wyrd.gateway_model_pricing p
+               WHERE (p.deployment, p.model) > (priced.deployment, priced.model)
+               ORDER BY p.deployment, p.model
+               LIMIT 1) next
+         WHERE priced.n < $3
+    ), listed AS (
         (SELECT d.name AS deployment, m.model
            FROM wyrd.gateway_provider_deployments d
           CROSS JOIN LATERAL jsonb_array_elements_text(
@@ -334,11 +352,7 @@ const PRICING_VIEW_SQL: &str = concat!(
           ORDER BY d.name, m.model
           LIMIT $3)
         UNION
-        (SELECT DISTINCT p.deployment, p.model
-           FROM wyrd.gateway_model_pricing p
-          WHERE (p.deployment, p.model) > (COALESCE($1, ''), COALESCE($2, ''))
-          ORDER BY p.deployment, p.model
-          LIMIT $3)
+        SELECT deployment, model FROM priced
     ), page AS (
         SELECT deployment, model FROM listed ORDER BY deployment, model LIMIT $3
     )
@@ -1233,4 +1247,173 @@ pub async fn release_gateway_batch(conn: &mut TenantConn<'_>, batch_id: Uuid) ->
         .execute(&mut **conn.transaction())
         .await
         .map(|_| ())
+}
+
+#[cfg(test)]
+mod pg_tests {
+    use chrono::Utc;
+    use serde_json::{Value, json};
+    use sqlx::AssertSqlSafe;
+    use sqlx::types::Json;
+    use wyrd_dev_fixtures::pg::PgFixture;
+
+    use super::PRICING_VIEW_SQL;
+
+    /// Retained versions of the one inactive-only model; far more than any
+    /// page, so a listing that walked them would show it.
+    const HISTORY: i32 = 10_000;
+
+    /// Rows every `gateway_model_pricing` node of an executed `plan` produced
+    /// or discarded, summed over its loops, and the node types that read it.
+    fn pricing_work(plan: &Value) -> (f64, Vec<Value>) {
+        let mut rows = 0.0;
+        let mut kinds = Vec::new();
+        let mut nodes = vec![&plan[0]["Plan"]];
+        while let Some(node) = nodes.pop() {
+            if node["Relation Name"] == "gateway_model_pricing" {
+                let loops = node["Actual Loops"].as_f64().unwrap_or(0.0);
+                let touched = [
+                    "Actual Rows",
+                    "Rows Removed by Filter",
+                    "Rows Removed by Index Recheck",
+                ]
+                .iter()
+                .filter_map(|key| node[*key].as_f64())
+                .sum::<f64>();
+                rows += touched * loops;
+                kinds.push(node["Node Type"].clone());
+            }
+            nodes.extend(node["Plans"].as_array().into_iter().flatten());
+        }
+        (rows, kinds)
+    }
+
+    /// The Pricing listing pages the tenant's distinct priced and deployed
+    /// models in order, with prices in force and no neighbor's model, and
+    /// reads pricing only by index, touching a bounded number of rows however
+    /// many versions one inactive-only model retains.
+    ///
+    /// # Panics
+    /// Panics when the fixture cannot start, seeding, reading or `EXPLAIN`
+    /// fails, a page differs, or the listing's pricing work follows the
+    /// retained history.
+    #[tokio::test]
+    async fn pricing_listing_seeks_each_model_once_however_long_its_history() {
+        let fixture = PgFixture::start().await.expect("fixture starts");
+        let tenant = fixture.data_tenant_id().as_uuid();
+        let neighbor = fixture
+            .seed_additional_tenant("pricing-neighbor")
+            .await
+            .expect("neighbor seeds")
+            .as_uuid();
+        let superuser = fixture.superuser_pool().expect("superuser pool");
+        sqlx::query(
+            "INSERT INTO wyrd.gateway_model_pricing
+                 (data_tenant_id, deployment, model, version, effective_at, active, entry)
+             SELECT $1, 'dep-a', 'hist', 'v' || g, now() - g * INTERVAL '1 hour', false,
+                    jsonb_build_object('version', 'v' || g)
+               FROM generate_series(1, $3) AS g
+             UNION ALL
+             SELECT $1, 'dep-a', 'live', 'v1', now() - INTERVAL '1 hour', true, '{\"version\": \"v1\"}'
+             UNION ALL
+             SELECT $1, 'dep-c', 'old', 'v1', now() - INTERVAL '1 hour', false, '{\"version\": \"v1\"}'
+             UNION ALL
+             SELECT $2, 'dep-a', 'neighbor', 'v1', now() - INTERVAL '1 hour', true, '{\"version\": \"v1\"}'",
+        )
+        .bind(tenant)
+        .bind(neighbor)
+        .bind(HISTORY)
+        .execute(&superuser)
+        .await
+        .expect("pricing seeds");
+        sqlx::query(
+            "INSERT INTO wyrd.gateway_provider_deployments (data_tenant_id, name, deployment)
+             VALUES ($1, 'dep-b', '{\"models\": [\"deployed\"]}')",
+        )
+        .bind(tenant)
+        .execute(&superuser)
+        .await
+        .expect("deployment seeds");
+        sqlx::query("ANALYZE wyrd.gateway_model_pricing")
+            .execute(&superuser)
+            .await
+            .expect("pricing analyzes");
+
+        let now = Utc::now();
+        let mut conn = fixture.tenant_conn().await.expect("tenant connection");
+        let mut listed = Vec::new();
+        let mut after = None;
+        let mut owned: Option<(String, String)>;
+        loop {
+            let (Json(models),): (Json<Vec<Value>>,) = sqlx::query_as(AssertSqlSafe(format!(
+                "SELECT v.models FROM ({PRICING_VIEW_SQL}) v"
+            )))
+            .bind(after.map(|(deployment, _): (&str, &str)| deployment))
+            .bind(after.map(|(_, model): (&str, &str)| model))
+            .bind(2_i64)
+            .bind(now)
+            .bind(None::<&str>)
+            .bind(None::<&str>)
+            .bind(None::<chrono::DateTime<Utc>>)
+            .bind(1_i64)
+            .fetch_one(&mut **conn.transaction())
+            .await
+            .expect("pricing page reads");
+            if models.is_empty() {
+                break;
+            }
+            listed.push(
+                models
+                    .iter()
+                    .map(|m| json!([m["deployment"], m["model"], m["in_force"].is_object()]))
+                    .collect::<Vec<_>>(),
+            );
+            let last = models.last().expect("a last model");
+            owned = Some((
+                last["deployment"].as_str().expect("deployment").to_owned(),
+                last["model"].as_str().expect("model").to_owned(),
+            ));
+            after = owned.as_ref().map(|(d, m)| (d.as_str(), m.as_str()));
+        }
+        assert_eq!(
+            listed,
+            [
+                vec![
+                    json!(["dep-a", "hist", false]),
+                    json!(["dep-a", "live", true])
+                ],
+                vec![
+                    json!(["dep-b", "deployed", false]),
+                    json!(["dep-c", "old", false])
+                ],
+            ],
+            "two ordered pages of the tenant's models, in-force price only on the live one"
+        );
+
+        let (Json(plan),): (Json<Value>,) = sqlx::query_as(AssertSqlSafe(format!(
+            "EXPLAIN (ANALYZE, FORMAT JSON) {PRICING_VIEW_SQL}"
+        )))
+        .bind(None::<&str>)
+        .bind(None::<&str>)
+        .bind(200_i64)
+        .bind(now)
+        .bind(None::<&str>)
+        .bind(None::<&str>)
+        .bind(None::<chrono::DateTime<Utc>>)
+        .bind(1_i64)
+        .fetch_one(&mut **conn.transaction())
+        .await
+        .expect("listing explains");
+        let (rows, kinds) = pricing_work(&plan);
+        assert!(
+            kinds
+                .iter()
+                .all(|kind| kind == "Index Scan" || kind == "Index Only Scan"),
+            "pricing is read only by index: {kinds:?} in {plan}"
+        );
+        assert!(
+            rows < 50.0,
+            "the listing touched {rows} pricing rows of {HISTORY} retained: {plan}"
+        );
+    }
 }

@@ -69,6 +69,8 @@ const answers: Record<string, unknown> = {
   '/admin/gateway/views/pricing?model=openai%2Fgpt-4o&after=openai%2Fgpt-4': { currency: 'USD', models: [], next: null, history: { versions: [] } },
   '/admin/gateway/views/pricing?model=openai%2Fgpt-4o': { currency: 'USD', models: [], next: null, history: { versions: [] } },
   '/principals/choices': { choices: [], next: null },
+  '/principals/choices?after=p-200': { choices: [{ principal_id: 'p-201', label: 'Last runner' }], next: null },
+  '/admin/gateway/views/overview?after=d-200': { deployments: ['d-201'], next: null, recording },
   [`/principals/choices?ids=${PRINCIPAL}`]: { choices: [{ principal_id: PRINCIPAL, label: 'Batch runner' }], next: null },
   '/principals?kind=user&limit=1': { principals: [], next: null, counts: { active: 3, suspended: 0 } },
   '/principals?kind=service&limit=1': { principals: [], next: null, counts: { active: 1, suspended: 1 } },
@@ -256,11 +258,11 @@ test('Deployments refuse on a missing or revoked credential and describe cooldow
 });
 
 /** Run one form action with `fields`, returning its result and the REST calls it made. */
-async function submit(name: keyof typeof actions, fields: Record<string, string>) {
+async function submit(name: keyof typeof actions, fields: Record<string, string>, overrides: Record<string, unknown> = {}) {
   const calls: string[] = [];
   const form = new FormData();
   for (const [key, value] of Object.entries(fields)) form.set(key, value);
-  const result = await actions[name]({ request: new Request('http://ui.test', { method: 'POST', body: form }), locals: { browserSession: session(calls) }, setHeaders: () => {} } as never);
+  const result = await actions[name]({ request: new Request('http://ui.test', { method: 'POST', body: form }), locals: { browserSession: session(calls, overrides) }, setHeaders: () => {} } as never);
   return { result, calls };
 }
 
@@ -273,8 +275,18 @@ test('each save is one section or model mutation, never a read of the stored pol
     `PATCH /admin/gateway/governance-policy ${JSON.stringify({ limits: [{ subject: 'tenant', target: 'all', requests_per_minute: 10, tokens_per_minute: null, concurrent_calls: null }] })}`
   ]);
 
-  const budgets = await submit('budgets', { budgets: JSON.stringify(draft.budgets), unknown: JSON.stringify(draft.unknown), currency: 'USD' });
-  expect(budgets.calls).toEqual([`PATCH /admin/gateway/governance-policy ${JSON.stringify({ budgets: governance.budgets, unknown_cost: 'allow_unpriced' })}`]);
+  // A budget save also answers enforcement's facts for the saved budgets, from one bounded Controls read.
+  const raised = [{ ...quotas[0], limit: '1800', remaining: '1787.5' }];
+  const budgets = await submit(
+    'budgets',
+    { budgets: JSON.stringify(draft.budgets), unknown: JSON.stringify(draft.unknown), currency: 'USD' },
+    { '/admin/gateway/views/controls?limit=1': { ...(answers['/admin/gateway/views/controls'] as object), quotas: raised } }
+  );
+  expect(budgets.calls).toEqual([`PATCH /admin/gateway/governance-policy ${JSON.stringify({ budgets: governance.budgets, unknown_cost: 'allow_unpriced' })}`, 'GET /admin/gateway/views/controls?limit=1']);
+  expect(budgets.result).toMatchObject({ section: 'budgets', quotas: raised });
+  // When the facts cannot be read they are unknown, never the replaced configuration's.
+  const unread = await submit('budgets', { budgets: JSON.stringify(draft.budgets), unknown: JSON.stringify(draft.unknown), currency: 'USD' });
+  expect(unread.result).toMatchObject({ section: 'budgets', quotas: null });
 
   const fallback = await submit('fallback', { fallback: JSON.stringify([{ id: 'f1', scope: 'global', candidates: ['openai/gpt-4o'] }]) });
   expect(fallback.result).toEqual({ section: 'fallback', at: expect.any(Number), stored: { fallback: [{ id: 'f1', scope: 'global', candidates: ['openai/gpt-4o'] }] } });
@@ -292,6 +304,32 @@ test('each save is one section or model mutation, never a read of the stored pol
 
   const retire = await submit('unprice', { model: 'openai/gpt-4o' });
   expect(retire.calls).toEqual([`POST /admin/gateway/model-prices/retire ${JSON.stringify({ model: { deployment: 'openai', model: 'gpt-4o' } })}`, 'GET /admin/gateway/views/pricing?model=openai%2Fgpt-4o']);
+});
+
+test('a select pages past its first 200 choices one bounded owner read per More, and never on load', async () => {
+  const controls = answers['/admin/gateway/views/controls'] as Record<string, unknown>;
+  const loaded = await visit('?tab=controls', {
+    '/admin/gateway/views/controls': { ...controls, next: 'openai' },
+    '/principals/choices': { choices: [{ principal_id: 'p-200', label: 'Runner 200' }], next: 'p-200' }
+  });
+  expect(loaded.calls.toSorted()).toEqual(['GET /admin/gateway/views/controls', 'GET /principals/choices']);
+  expect(loaded.data).toMatchObject({ next: 'openai', principalsNext: 'p-200' });
+  const overview = await visit('', { '/admin/gateway/views/overview': { deployments: ['d-200'], next: 'd-200', recording } });
+  expect(overview.calls).toEqual(['GET /admin/gateway/views/overview']);
+  expect(overview.data).toMatchObject({ deployments: ['d-200'], next: 'd-200' });
+
+  const principals = await submit('more', { list: 'principals', after: 'p-200' });
+  expect(principals.calls).toEqual(['GET /principals/choices?after=p-200']);
+  expect(principals.result).toEqual({ more: { list: 'principals', items: [{ id: 'p-201', label: 'Last runner' }], next: null } });
+  const deployments = await submit('more', { list: 'overview', after: 'd-200' });
+  expect(deployments.calls).toEqual(['GET /admin/gateway/views/overview?after=d-200']);
+  expect(deployments.result).toEqual({ more: { list: 'overview', items: ['d-201'], next: null } });
+  const targets = await submit('more', { list: 'controls', after: 'openai' }, { '/admin/gateway/views/controls?after=openai': { ...controls, deployments: [{ name: 'zeta', models: ['m'] }], next: null } });
+  expect(targets.calls).toEqual(['GET /admin/gateway/views/controls?after=openai']);
+  expect(targets.result).toEqual({ more: { list: 'controls', items: [{ name: 'zeta', models: ['m'] }], next: null } });
+  const refused = await submit('more', { list: 'everything', after: 'x' });
+  expect(refused.calls).toEqual([]);
+  expect(refused.result).toMatchObject({ status: 400 });
 });
 
 test('Budgets show the stored budget enforcement facts, unchanged by unsaved edits, and this month unpriced count', async () => {

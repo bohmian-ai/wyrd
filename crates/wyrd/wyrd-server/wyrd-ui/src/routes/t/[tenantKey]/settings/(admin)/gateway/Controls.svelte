@@ -11,25 +11,37 @@
   import { SECTIONS, fmtClock, fmtInt, fmtMoney, fmtWhen, modelPaths, type Draft, type Section } from '$lib/gateway';
   import type { WyrdProblem } from '$lib/server/problem';
   import Refusal from '../Refusal.svelte';
+  import More from './More.svelte';
   import type { PageData } from './$types';
 
-  type Form = { problem?: WyrdProblem; section?: string; at?: number; stored?: Partial<Draft> } | null | undefined;
+  type Form = { problem?: WyrdProblem; section?: string; at?: number; stored?: Partial<Draft>; quotas?: PageData['quotas'] } | null | undefined;
   interface Props {
     data: Extract<PageData, { tab: 'controls' }>;
     form: Form;
     to: (path: string, params?: Record<string, string>) => string;
   }
   let { data, form, to }: Props = $props();
+  const copy = <T,>(value: T): T => structuredClone($state.snapshot(value) as T);
   const OPERATIONS = [
     ['chat_completions', 'Chat Completions'],
     ['responses', 'Responses'],
     ['embeddings', 'Embeddings'],
     ['batches', 'Batches']
   ] as const;
-  const MODEL_REFS = $derived(modelPaths(data.deployments));
+  /** What the selects offer: each view's first page, then each page More appends. */
+  // svelte-ignore state_referenced_locally -- pages appended in place; a reload starts again from the first
+  let deployments = $state(copy(data.deployments));
+  // svelte-ignore state_referenced_locally -- the deployment cursor after the pages appended so far
+  let deploymentsNext = $state(data.next);
+  // svelte-ignore state_referenced_locally -- pages appended in place; a reload starts again from the first
+  let principals = $state(copy(data.principals));
+  // svelte-ignore state_referenced_locally -- the choice cursor after the pages appended so far
+  let principalsNext = $state(data.principalsNext);
+  // svelte-ignore state_referenced_locally -- enforcement's quotas as loaded, then as a budget save answers them
+  let quotas = $state(data.quotas);
+  const MODEL_REFS = $derived(modelPaths(deployments));
   const CURRENCY = $derived(data.currency);
 
-  const copy = <T,>(value: T): T => structuredClone($state.snapshot(value) as T);
   // svelte-ignore state_referenced_locally -- the stored policy as loaded, then as each save's answer stores it, so a save never reloads the page
   let stored = $state<Draft | null>(data.draft ? copy(data.draft) : null);
   // svelte-ignore state_referenced_locally -- the draft starts from the stored policy and is reset per card on save or discard
@@ -104,7 +116,9 @@
       return async ({ result, update }) => {
         await update({ reset: false, invalidateAll: false });
         answered = k;
-        const saved = result.type === 'success' ? (result.data as Form)?.stored : undefined;
+        const answer = result.type === 'success' ? (result.data as Form) : undefined;
+        const saved = answer?.stored;
+        if (answer && answer.quotas !== undefined) quotas = answer.quotas;
         if (saved && draft && stored)
           for (const p of SECTIONS[k]) {
             (stored as Record<string, unknown>)[p] = copy(saved[p]);
@@ -122,7 +136,7 @@
     list.splice(i + by, 0, x);
   };
   const scopeLabel = (s: string) => (s === 'global' ? 'All calls' : s.startsWith('operation:') ? (OPERATIONS.find(([k]) => `operation:${k}` === s)?.[1] ?? s.slice(10)) : s.slice(6));
-  const principalLabel = (key: string) => data.principals.find((p) => `principal:${p.id}` === key)?.label ?? key.slice('principal:'.length);
+  const principalLabel = (key: string) => principals.find((p) => `principal:${p.id}` === key)?.label ?? key.slice('principal:'.length);
   /** Stored choices the lists no longer offer stay selectable, so a save never silently changes them. */
   const extra = (values: string[], offered: string[]) => [...new Set(values.filter((v) => !offered.includes(v)))];
   /**
@@ -132,9 +146,9 @@
   function enforced(id: string) {
     const budget = stored?.budgets.find((b) => b.id === id);
     if (!budget) return 'unsaved' as const;
-    if (!data.quotas) return 'unknown' as const;
+    if (!quotas) return 'unknown' as const;
     return (
-      data.quotas.find((q) => {
+      quotas.find((q) => {
         if (typeof q.scope === 'string' || !('budget' in q.scope)) return false;
         const b = q.scope.budget;
         const key = b.subject === 'tenant' ? 'tenant' : 'principal' in b.subject ? `principal:${b.subject.principal.principal_id}` : `role:${b.subject.role.role_name}`;
@@ -173,6 +187,12 @@
     <span class="g" aria-hidden="true">●</span>
     <div class="grow">Each card saves on its own. Enforcement across servers is approximate and can briefly overshoot.</div>
   </div>
+  {#if principalsNext || deploymentsNext}
+    <div class="pages">
+      {#if principalsNext}<More list="principals" after={principalsNext} label="More people and services" onpage={(items: typeof principals, cursor) => ((principals = [...principals, ...items.filter((p) => !principals.some((q) => q.id === p.id))]), (principalsNext = cursor))} />{/if}
+      {#if deploymentsNext}<More list="controls" after={deploymentsNext} label="More deployments" onpage={(items: typeof deployments, cursor) => ((deployments = [...deployments, ...items]), (deploymentsNext = cursor))} />{/if}
+    </div>
+  {/if}
 
   <section class="card" aria-labelledby="c-limits" data-testid="limits">
     <header><h2 id="c-limits">Limits</h2><span class="muted small">Requests and tokens per minute, and calls at once</span></header>
@@ -186,17 +206,17 @@
               <td>
                 <select class="app-input" bind:value={r.subject} aria-label="Caller" aria-invalid={!!errors.limits[`${r.id}.subject`]}>
                   <option value="tenant">Whole workspace</option>
-                  {#each data.principals as p (p.id)}<option value="principal:{p.id}">{p.label}</option>{/each}
-                  {#each extra([r.subject], ['tenant', ...data.principals.map((p) => `principal:${p.id}`)]) as v (v)}<option value={v}>{principalLabel(v)}</option>{/each}
+                  {#each principals as p (p.id)}<option value="principal:{p.id}">{p.label}</option>{/each}
+                  {#each extra([r.subject], ['tenant', ...principals.map((p) => `principal:${p.id}`)]) as v (v)}<option value={v}>{principalLabel(v)}</option>{/each}
                 </select>
                 {@render err('limits', `${r.id}.subject`)}
               </td>
               <td>
                 <select class="app-input" bind:value={r.target} aria-label="Applies to">
                   <option value="all">All deployments</option>
-                  {#each data.deployments as d (d.name)}<option value="deployment:{d.name}">{d.name}, every model</option>{/each}
+                  {#each deployments as d (d.name)}<option value="deployment:{d.name}">{d.name}, every model</option>{/each}
                   {#each MODEL_REFS as m (m)}<option value="model:{m}">{m}</option>{/each}
-                  {#each extra([r.target], ['all', ...data.deployments.map((d) => `deployment:${d.name}`), ...MODEL_REFS.map((m) => `model:${m}`)]) as v (v)}<option value={v}>{v.slice(v.indexOf(':') + 1)}</option>{/each}
+                  {#each extra([r.target], ['all', ...deployments.map((d) => `deployment:${d.name}`), ...MODEL_REFS.map((m) => `model:${m}`)]) as v (v)}<option value={v}>{v.slice(v.indexOf(':') + 1)}</option>{/each}
                 </select>
               </td>
               {#each [['rpm', 'Requests per minute'], ['tpm', 'Tokens per minute'], ['concurrent', 'Concurrent calls']] as const as [f, label] (f)}
@@ -231,8 +251,8 @@
                 <select class="app-input" bind:value={r.subject} aria-label="Who" aria-invalid={!!errors.budgets[`${r.id}.subject`]}>
                   <option value="tenant">Whole workspace</option>
                   {#each data.roles as p (p)}<option value="role:{p}">Role: {p}</option>{/each}
-                  {#each data.principals as p (p.id)}<option value="principal:{p.id}">{p.label}</option>{/each}
-                  {#each extra([r.subject], ['tenant', ...data.roles.map((p) => `role:${p}`), ...data.principals.map((p) => `principal:${p.id}`)]) as v (v)}<option value={v}>{v.startsWith('role:') ? `Role: ${v.slice(5)}` : principalLabel(v)}</option>{/each}
+                  {#each principals as p (p.id)}<option value="principal:{p.id}">{p.label}</option>{/each}
+                  {#each extra([r.subject], ['tenant', ...data.roles.map((p) => `role:${p}`), ...principals.map((p) => `principal:${p.id}`)]) as v (v)}<option value={v}>{v.startsWith('role:') ? `Role: ${v.slice(5)}` : principalLabel(v)}</option>{/each}
                 </select>
                 {@render err('budgets', `${r.id}.subject`)}
               </td>
@@ -374,6 +394,12 @@
     align-items: center;
     font-family: var(--font-sans);
     font-size: 12px;
+  }
+  .pages {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    margin-bottom: 12px;
   }
   .controlsfoot .buttons {
     margin-left: auto;

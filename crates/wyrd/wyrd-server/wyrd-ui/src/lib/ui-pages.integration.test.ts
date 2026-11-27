@@ -5137,6 +5137,17 @@ routed('an administrator reads Gateway calls, prices a model, saves limits and b
     await budgets.getByLabel('Amount in USD').fill('75');
     expect(await page.getByTestId('status-budgets').textContent()).toContain('Unsaved changes.');
     expect(await shown()).toEqual([fmtMoney(quota.consumed!, 'USD'), facts]);
+    // Saving the new amount shows enforcement's facts for it, from the save's answer, never the replaced limit's.
+    reloads.length = 0;
+    await page.getByTestId('save-budgets').click();
+    await expect.poll(() => page.getByTestId('status-budgets').textContent()).toContain('Saved at');
+    const raised = (await status()).quotas.find((q) => typeof q.scope !== 'string' && 'budget' in q.scope)!;
+    expect(raised).toMatchObject({ limit: '75', consumed: quota.consumed });
+    const [spent, current] = await shown();
+    expect(spent).toBe(fmtMoney(quota.consumed!, 'USD'));
+    expect(current).toContain(`Limit ${fmtMoney('75', 'USD')}, ${fmtMoney(raised.remaining!, 'USD')} left`);
+    expect(current).not.toContain(fmtMoney('50', 'USD'));
+    expect(reloads).toEqual([]);
     await page.reload();
     await captureGateway(page, `${gateway}?tab=controls`, 'controls');
 
@@ -5174,6 +5185,102 @@ routed('an administrator reads Gateway calls, prices a model, saves limits and b
     expect(refused.status()).toBeGreaterThanOrEqual(400);
     expect(refused.status()).toBeLessThan(500);
     expect(await governance()).toEqual(before);
+  } finally {
+    await browser.close();
+    bff.stop();
+  }
+});
+
+/**
+ * With more than one page of deployments and principals, an administrator
+ * pages each select once, filters the Overview to the last deployment, and
+ * saves a limit for the last principal on it; each More is one bounded read
+ * and nothing reloads the page.
+ */
+routed('an administrator picks a deployment and a principal beyond the first page of choices', async ({ server }) => {
+  vi.stubEnv('WYRD_TEST_GATEWAY_PROVIDER_KEY', 'sk-ui-upstream');
+  const tenant = server.tenantSlug;
+  const adminKey = server.bootstrapService(['admin'], 'gateway_pages_admin');
+  const api = await tenantApi(server.baseUrl, adminKey);
+  const must = async (method: string, path: string, body?: unknown) => {
+    const answer = await api(method, path, body);
+    expect(answer.status, `${path} ${JSON.stringify(answer.body)}`).toBeLessThan(300);
+    return answer.body;
+  };
+  await must('PUT', '/admin/gateway/provider-credentials/openai-key', { name: 'openai-key', provider: 'openai', source: { environment: { binding: 'test-provider-key' } } });
+  const names = Array.from({ length: 201 }, (_, i) => `d-${String(i).padStart(3, '0')}`);
+  for (const name of names)
+    await must('PUT', `/admin/gateway/provider-deployments/${name}`, { name, adapter: 'openai', auth: { bearer: { credential: 'openai-key' } }, capabilities: ['chat_completions'], models: ['m'] });
+  for (let i = 0; i < 201; i++) server.bootstrapService([], `gw-choice-${String(i).padStart(3, '0')}`);
+  await must('PUT', '/admin/gateway/capture-policy', { mode: 'metadata', payload_fields: [] });
+  const token = await WyrdClient.connect({ serverUrl: server.baseUrl, credential: adminKey }).accessToken();
+  for (const deployment of ['d-000', 'd-200', 'd-200']) {
+    const answer = await fetch(`${server.baseUrl}/v1/chat/completions`, {
+      method: 'POST',
+      headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ model: `${deployment}/m`, messages: [{ role: 'user', content: 'hi' }] })
+    });
+    expect(answer.status, await answer.clone().text()).toBe(200);
+  }
+  server.flushBifrost();
+
+  buildUi();
+  const bff = await startBff(server.baseUrl);
+  const browser = await chromium.launch();
+  try {
+    const gateway = `${bff.url}/t/${tenant}/settings/gateway`;
+    const page = await signIn(browser, bff.url, tenant, adminKey);
+    const reloads: string[] = [];
+    const more: string[] = [];
+    page.on('request', (request) => {
+      if (request.url().includes('__data.json')) reloads.push(request.url());
+      if (request.method() === 'POST' && request.url().includes('?/more')) more.push(request.url());
+    });
+
+    // Overview offers the first 200 names; one More appends the rest, and choosing the last filters its calls.
+    await page.goto(`${gateway}?range=24h`);
+    const select = page.locator('#gw-deployment');
+    expect(await select.locator('option').count()).toBe(201);
+    expect(await page.getByTestId('gateway-stats').textContent()).toContain('3Requests');
+    await page.getByTestId('more-overview').click();
+    await expect.poll(() => select.locator('option').count()).toBe(202);
+    expect(more).toHaveLength(1);
+    expect(reloads).toEqual([]);
+    await select.selectOption('d-200');
+    await page.waitForURL(/deployment=d-200/);
+    await expect.poll(() => page.getByTestId('gateway-stats').textContent()).toContain('2Requests');
+    expect(await select.inputValue()).toBe('d-200');
+
+    // Controls pages its callers and targets the same way, and saves a limit for the last of each.
+    await page.goto(`${gateway}?tab=controls`);
+    reloads.length = 0;
+    more.length = 0;
+    const limits = page.getByTestId('limits');
+    // Each More reads one page after the last choice shown, until the owner reports no next page.
+    const caller = limits.getByLabel('Caller');
+    await limits.getByRole('button', { name: 'Add limit' }).click();
+    let clicks = 0;
+    while (await page.getByTestId('more-principals').count()) {
+      const shown = await caller.locator('option').count();
+      await page.getByTestId('more-principals').click();
+      clicks++;
+      await expect.poll(async () => (await page.getByTestId('more-principals').count()) === 0 || (await caller.locator('option').count()) > shown).toBe(true);
+      expect(more).toHaveLength(clicks);
+    }
+    expect(clicks).toBeGreaterThan(0);
+    await page.getByTestId('more-controls').click();
+    await expect.poll(() => page.getByTestId('more-controls').count()).toBe(0);
+    expect(more).toHaveLength(clicks + 1);
+    await caller.selectOption({ label: 'gw-choice-200' });
+    await limits.getByLabel('Applies to').selectOption({ label: 'd-200, every model' });
+    await limits.getByLabel('Requests per minute').fill('5');
+    await page.getByTestId('save-limits').click();
+    await expect.poll(() => page.getByTestId('status-limits').textContent()).toContain('Saved at');
+    expect(reloads).toEqual([]);
+    const [limit] = ((await must('GET', '/admin/gateway/governance-policy')) as CardTypes.GatewayGovernancePolicy).limits;
+    expect(limit).toMatchObject({ target: { deployment: { deployment: 'd-200' } }, requests_per_minute: 5 });
+    const subject = (limit.subject as { principal: { principal_id: string } }).principal.principal_id;
+    expect(((await must('GET', `/principals/choices?ids=${subject}`)) as CardTypes.PrincipalChoicePage).choices).toEqual([{ principal_id: subject, label: 'gw-choice-200' }]);
   } finally {
     await browser.close();
     bff.stop();

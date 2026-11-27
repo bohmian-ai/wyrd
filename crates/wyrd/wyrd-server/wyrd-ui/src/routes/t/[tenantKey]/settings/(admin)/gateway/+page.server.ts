@@ -42,18 +42,24 @@ function view<T>(session: BrowserSession, tab: Tab, url: URL, keys: readonly str
 const subjects = (controls: CardTypes.GatewayControlsView) =>
   [...controls.limits, ...controls.budgets].flatMap(({ subject }) => (typeof subject !== 'string' && 'principal' in subject ? [subject.principal.principal_id] : []));
 
+const choice = (c: CardTypes.PrincipalChoice) => ({ id: c.principal_id, label: c.label });
+
 /**
- * The names Controls' selects offer: the first page of choices, and in one
- * more batch any principal a stored limit or budget names beyond it, so a
- * stored subject keeps its label.
+ * The names Controls' selects offer: the first page of choices with its
+ * cursor, and in one more batch any principal a stored limit or budget names
+ * beyond it, so a stored subject keeps its label.
  */
 async function principals(session: BrowserSession, controls: Promise<{ value: CardTypes.GatewayControlsView | null }>) {
   const [page, { value }] = await Promise.all([read<CardTypes.PrincipalChoicePage>(session, '/principals/choices'), controls]);
   const listed = new Set(page.choices.map((choice) => choice.principal_id));
   const missing = [...new Set(value ? subjects(value) : [])].filter((id) => !listed.has(id)).slice(0, 200);
   const named = missing.length ? (await read<CardTypes.PrincipalChoicePage>(session, `/principals/choices?ids=${missing.join(',')}`)).choices : [];
-  return [...page.choices, ...named].map((choice) => ({ id: choice.principal_id, label: choice.label }));
+  return { choices: page.choices.map(choice), named: named.map(choice), next: page.next ?? null };
 }
+
+/** The selects that page past their first 200 entries, each read one page at a time from its owner's cursor. */
+const LISTS = ['overview', 'controls', 'principals'] as const;
+type List = (typeof LISTS)[number];
 
 /**
  * One tab's reads as this session, issued together. Each tab reads one
@@ -78,6 +84,7 @@ export const load: PageServerLoad = async ({ locals, url, request, parent }) => 
       tab: 'overview' as const,
       now,
       deployments: listed.value?.deployments ?? null,
+      next: listed.value?.next ?? null,
       problem: listed.problem,
       range,
       deployment,
@@ -94,10 +101,12 @@ export const load: PageServerLoad = async ({ locals, url, request, parent }) => 
       tab: 'controls' as const,
       now,
       deployments: policy.value?.deployments ?? [],
+      next: policy.value?.next ?? null,
       draft: policy.value ? draftOf(policy.value, policy.value.fallback, policy.value.capture) : null,
       problem: policy.problem,
       currency: policy.value?.currency ?? 'USD',
-      principals: names.value ?? [],
+      principals: names.value ? [...names.value.choices, ...names.value.named] : [],
+      principalsNext: names.value?.next ?? null,
       roles: roleNames ?? [],
       quotas: policy.value?.quotas ?? null,
       unpricedMonth
@@ -164,11 +173,34 @@ export const actions: Actions = {
     act(event, async (form, session) => {
       return saved('limits', { governance: await govern(session, () => ({ limits: limitsOf(submitted(form, 'limits')) })) });
     }),
-  /** Replace the budgets and unknown-cost admission, in the workspace's pricing currency, which the server checks. */
+  /**
+   * Replace the budgets and unknown-cost admission, in the workspace's pricing currency, which the server checks.
+   * Answers enforcement's quotas for the saved budgets too, read once from the Controls view, so no fact of the
+   * replaced configuration is shown as current.
+   */
   budgets: (event) =>
     act(event, async (form, session) => {
       const unknown = submitted(form, 'unknown');
-      return saved('budgets', { governance: await govern(session, () => ({ budgets: budgetsOf(submitted(form, 'budgets'), field(form, 'currency')), unknown_cost: unknown.cost })) });
+      const stored = saved('budgets', { governance: await govern(session, () => ({ budgets: budgetsOf(submitted(form, 'budgets'), field(form, 'currency')), unknown_cost: unknown.cost })) });
+      const { value } = await owned(() => read<CardTypes.GatewayControlsView>(session, '/admin/gateway/views/controls?limit=1'));
+      return { ...stored, quotas: value?.quotas ?? null };
+    }),
+  /** One more page of a select's choices, after the last one it shows, from that list's owner. */
+  more: (event) =>
+    act(event, async (form, session) => {
+      const list = field(form, 'list') as List;
+      if (!LISTS.includes(list)) reject('validation');
+      const after = encodeURIComponent(field(form, 'after'));
+      if (list === 'principals') {
+        const page = await read<CardTypes.PrincipalChoicePage>(session, `/principals/choices?after=${after}`);
+        return { more: { list, items: page.choices.map(choice), next: page.next ?? null } };
+      }
+      if (list === 'overview') {
+        const page = await read<CardTypes.GatewayOverviewView>(session, `/admin/gateway/views/overview?after=${after}`);
+        return { more: { list, items: page.deployments, next: page.next ?? null } };
+      }
+      const page = await read<CardTypes.GatewayControlsView>(session, `/admin/gateway/views/controls?after=${after}`);
+      return { more: { list, items: page.deployments, next: page.next ?? null } };
     }),
   /** Replace the fallback rules, or remove the policy when no rule is left. */
   fallback: (event) =>

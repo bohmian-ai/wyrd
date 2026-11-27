@@ -19,8 +19,8 @@ use wyrd_spec::ids::DataTenantId;
 use crate::catalog::TableRef;
 use crate::contracts::ScribeError;
 use crate::scribe::execution_lanes::{
-    ScribeIngressCpuPool, ScribePersistenceCpuPool, ScribeWalIoOp, ScribeWalIoPool,
-    ScribeWalIoResult,
+    ScribeIngressCpuPool, ScribePersistenceCpuPool, ScribeWalCleanup, ScribeWalIoOp,
+    ScribeWalIoPool, ScribeWalIoResult,
 };
 use crate::scribe::memory::{MemoryCategory, ScribeOwnership};
 use crate::scribe::memtable::{
@@ -242,7 +242,6 @@ struct RetainedGeneration {
     /// Whether governed Arrow and memtable ownership has already been released.
     memory_released: bool,
     wal_segments: Vec<crate::scribe::wal::WalSegmentRef>,
-    wal: crate::scribe::wal::WalHandle,
     /// Replay identity retained when committed retirement cannot finish.
     replay_identity: Arc<Mutex<Option<crate::scribe::memory::ReplayIdentityOwnership>>>,
 }
@@ -826,8 +825,9 @@ pub(crate) enum ShardCommand {
     ///
     /// Retirement is immediate: any `ImmutableState::Committed` generation is
     /// retired on this pass. Unlike [`ShardCommand::FlushExpired`], the
-    /// `response` fires after the owner completes the pass, so a caller that
-    /// must observe settled ownership has a definite boundary to await.
+    /// `response` fires after the pass's physical WAL retirements finish, so
+    /// a caller that must observe settled ownership has a definite boundary
+    /// to await. The owner itself does not wait for them.
     RetireCommitted {
         /// Completes after the owner handles the retirement pass.
         response: tokio::sync::oneshot::Sender<Result<(), ScribeError>>,
@@ -950,6 +950,8 @@ struct ShardOwner {
     stream: StreamIdentity,
     /// WAL handle for this fixed shard.
     wal_handle: WalHandle,
+    /// This shard's background WAL close and retirement backlog.
+    cleanup: ScribeWalCleanup,
     /// Shared active/immutable memory ledger.
     memory_ownership: ScribeOwnership,
     /// Snapshot published for synchronous inspection callers.
@@ -1218,6 +1220,7 @@ impl ScribeShardRuntime {
                 control_postgres: control_postgres.clone(),
                 completion_tx: senders[id].sender.clone(),
                 stream,
+                cleanup: ScribeWalCleanup::new(wal_io.clone(), wal_handle.clone()),
                 wal_handle,
                 memory_ownership: memory_ownership.clone(),
                 snapshot: Arc::clone(&snapshots[id]),
@@ -1710,13 +1713,19 @@ impl ShardOwner {
                 if let Err(error) = self.flush_expired(now) {
                     tracing::warn!(error = %error, shard = self.id, "age flush failed");
                 }
-                if let Err(error) = self.retire_committed().await {
+                // Retirement runs on the shard's cleanup backlog: nothing here
+                // waits on cleanup IO.
+                if let Err(error) = self.start_retirement() {
                     tracing::warn!(error = %error, shard = self.id, "committed generation retirement failed");
                 }
             }
-            ShardCommand::RetireCommitted { response } => {
-                let _ = response.send(self.retire_committed().await);
-            }
+            ShardCommand::RetireCommitted { response } => match self.start_retirement() {
+                // The caller awaits the physical boundary; the owner does not.
+                Ok(()) => self.cleanup.answer_when_finished(response),
+                Err(error) => {
+                    let _ = response.send(Err(error));
+                }
+            },
             ShardCommand::FlushAll { response } => {
                 let _ = response.send(self.flush_all());
             }
@@ -2596,11 +2605,17 @@ impl ShardOwner {
                 .values()
                 .flat_map(|segments| segments.keys().cloned())
                 .collect::<HashSet<_>>();
-            if let Err(error) = self
-                .wal_handle
-                .close_segments_if_unowned(&generation.wal_segments, &active_paths)
+            // The close trims and fsyncs, so it runs on the WAL IO lane, not
+            // on this owner's async worker. An append that lands in the
+            // segment before it closes only makes this close act as a size
+            // rollover would: that bucket still owns the closed segment.
+            if generation
+                .wal_segments
+                .iter()
+                .any(|segment| !active_paths.contains(&segment.path))
             {
-                tracing::warn!(error = %error, "closed WAL segment could not be detached after bucket rotation");
+                self.cleanup
+                    .close_if_unowned(&generation.wal_segments, active_paths);
             }
             return true;
         };
@@ -2728,11 +2743,47 @@ impl ShardOwner {
     /// A failed WAL retirement is logged and remains recoverable on the next
     /// lifecycle pass.
     ///
+    /// Awaits every physical retirement this pass started; the owner itself
+    /// uses [`Self::start_retirement`], which does not.
+    ///
+    /// # Errors
+    ///
+    /// Returns the ownership-transition error from
+    /// [`Self::retire_committed_generation`], or an internal error when a
+    /// retirement job panicked.
+    ///
     /// # Cancellation
     ///
     /// Cancellation may leave a generation retained; its memory and WAL
     /// references remain owned until the next retirement pass.
+    #[cfg(test)]
     async fn retire_committed(&mut self) -> Result<(), ScribeError> {
+        self.start_retirement()?;
+        self.cleanup
+            .finished()
+            .await
+            .map_err(|_| ScribeError::Internal {
+                detail: "WAL cleanup ended before answering".to_owned(),
+            })?
+    }
+
+    /// Settles every committed generation's ownership and starts its physical
+    /// WAL retirement in the background.
+    ///
+    /// Ownership settles here, in order, before each `RetireWal` is spawned,
+    /// so WAL segment refcounts are still released last. Only the physical
+    /// retirement (manifest frontier, recycle, delete) runs after this
+    /// returns: its result changes no owner state, and a failure stays
+    /// deferred in the WAL for the next pass. The owner therefore returns to
+    /// dispatching appends instead of waiting on cleanup IO. The returned
+    /// handles let a caller that needs the physical boundary await it.
+    ///
+    /// # Errors
+    ///
+    /// Returns the ownership-transition error from
+    /// [`Self::retire_committed_generation`]; retirements already started
+    /// keep running.
+    fn start_retirement(&mut self) -> Result<(), ScribeError> {
         let generation_ids = self
             .retained_generations
             .keys()
@@ -2742,16 +2793,7 @@ impl ShardOwner {
             let Some(retained) = self.retire_committed_generation(generation_id)? else {
                 continue;
             };
-            if let Err(error) = self
-                .wal_io
-                .submit(ScribeWalIoOp::RetireWal {
-                    wal: retained.wal,
-                    segments: retained.wal_segments,
-                })
-                .await
-            {
-                tracing::warn!(error = %error, generation_id, "WAL retirement submission failed");
-            }
+            self.cleanup.retire(retained.wal_segments);
         }
         Ok(())
     }
@@ -2985,7 +3027,6 @@ impl ShardOwner {
                 arrow_bytes: completion.arrow_bytes,
                 memory_released: false,
                 wal_segments: completion.wal_segments,
-                wal: completion.wal,
                 replay_identity: Arc::new(Mutex::new(None)),
             },
         );
@@ -3296,7 +3337,6 @@ impl ShardOwner {
                 arrow_bytes: completion.arrow_bytes,
                 memory_released: false,
                 wal_segments: completion.wal_segments,
-                wal: completion.wal,
                 replay_identity: Arc::new(Mutex::new(None)),
             },
         );
@@ -4938,12 +4978,9 @@ impl ShardOwner {
             // above forever: the closed bytes would never become deletable and
             // WAL disk pressure could never clear. Release the reference
             // instead, which is exactly what a terminal cohort would have done.
-            self.wal_io
-                .submit(ScribeWalIoOp::RetireWal {
-                    wal: self.wal_handle.clone(),
-                    segments: segment_refs.clone(),
-                })
-                .await?;
+            // Like a terminal cohort's, the physical retirement runs in the
+            // background, so rotation waits only for the close above.
+            self.cleanup.retire(segment_refs.clone());
         } else {
             self.rotation_cohorts.push_back(ShardRotationCohort {
                 shard_id: self.id,
@@ -7393,6 +7430,166 @@ mod tests {
         assert_eq!(job.generation.generation_id, generation.generation_id);
     }
 
+    /// An age flush settles a committed generation's ownership and returns
+    /// while its physical WAL retirement is still running, so the owner
+    /// never waits on cleanup IO before dispatching the next group.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the flush waits for the held retirement, ownership is not
+    /// settled when it returns, or the retirement does not finish once
+    /// released.
+    #[tokio::test]
+    async fn an_age_flush_does_not_wait_for_physical_wal_retirement() {
+        const BOUND: std::time::Duration = std::time::Duration::from_secs(10);
+        let key = owner_key();
+        let memtable = Memtable::new();
+        memtable
+            .insert(&key, owner_meta(&key), owner_batch())
+            .expect("owner insert");
+        let frozen = memtable.freeze(&key).expect("owner freeze");
+        let (seal_id, arrow_bytes) = (frozen.seal_id, frozen.arrow_bytes);
+        drop(frozen);
+        let wal_root = tempfile::tempdir().expect("WAL directory");
+        let node = crate::scribe::stream_identity::NodeId::generate();
+        let stream = StreamIdentity::new(node, crate::scribe::stream_identity::WriterEpoch::new(1));
+        let wal = Arc::new(
+            WalWriter::new(
+                wal_root.path(),
+                *node.as_bytes(),
+                1,
+                crate::scribe::wal::WalConfig::default(),
+            )
+            .expect("WAL writer"),
+        );
+        let wal_handle = wal.handle_for_shard(0).expect("WAL handle");
+        let mut owner = owner_for_completion_test(memtable, &wal, wal_handle.clone(), stream);
+        owner
+            .memtable
+            .complete_staged(seal_id, owner_staged_member(seal_id))
+            .expect("owner completion");
+        owner
+            .memory_ownership
+            .reserve_immutable(arrow_bytes)
+            .expect("immutable ledger ownership");
+        owner.retained_generations.insert(
+            seal_id,
+            RetainedGeneration {
+                arrow_bytes,
+                memory_released: false,
+                wal_segments: vec![crate::scribe::wal::WalSegmentRef {
+                    path: std::path::PathBuf::from("segment-age.wal"),
+                }],
+                replay_identity: Arc::new(Mutex::new(None)),
+            },
+        );
+        let (reached, release) = owner
+            .wal_io
+            .hold_next_for_test(crate::scribe::execution_lanes::WalHoldKind::Retire);
+
+        tokio::time::timeout(
+            BOUND,
+            owner.handle_command(ShardCommand::FlushExpired {
+                now: std::time::Instant::now(),
+            }),
+        )
+        .await
+        .expect("the age flush returns while its retirement is held");
+        assert!(
+            !owner.retained_generations.contains_key(&seal_id),
+            "ownership settles before the flush returns"
+        );
+        assert_eq!(owner.memory_ownership.immutable_bytes(), 0);
+        tokio::time::timeout(BOUND, reached)
+            .await
+            .expect("the retirement runs in the background")
+            .expect("the hold reports");
+
+        drop(release);
+        tokio::time::timeout(BOUND, owner.wal_io.drain())
+            .await
+            .expect("the released retirement finishes");
+        assert_eq!(owner.wal_io.retire_submissions_for_test(), 1);
+    }
+
+    /// Submitting a generation whose segment no active bucket owns closes
+    /// that segment on the WAL IO lane rather than trimming and syncing it on
+    /// the owner's async worker.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the close does not reach the WAL IO lane, the submission
+    /// waits for it, or it does not finish once released.
+    #[tokio::test]
+    async fn submitting_a_generation_closes_its_unowned_segment_on_the_wal_lane() {
+        const BOUND: std::time::Duration = std::time::Duration::from_secs(10);
+        let key = owner_key();
+        let memtable = Memtable::new();
+        memtable
+            .insert(&key, owner_meta(&key), owner_batch())
+            .expect("owner insert");
+        let frozen = memtable.freeze(&key).expect("owner freeze");
+        let wal_root = tempfile::tempdir().expect("WAL directory");
+        let node = crate::scribe::stream_identity::NodeId::generate();
+        let stream = StreamIdentity::new(node, crate::scribe::stream_identity::WriterEpoch::new(1));
+        let wal = Arc::new(
+            WalWriter::new(
+                wal_root.path(),
+                *node.as_bytes(),
+                1,
+                crate::scribe::wal::WalConfig::default(),
+            )
+            .expect("WAL writer"),
+        );
+        let wal_handle = wal.handle_for_shard(0).expect("WAL handle");
+        let mut generation =
+            Arc::try_unwrap(owner_generation(&key, &frozen, stream, wal_handle.clone()))
+                .expect("sole generation owner");
+        generation.wal_segments = vec![crate::scribe::wal::WalSegmentRef {
+            path: wal_root.path().join("0.wal"),
+        }];
+        let generation = Arc::new(generation);
+        let mut owner = owner_for_completion_test(memtable, &wal, wal_handle, stream);
+        let (persistence, mut persistence_rx) = PersistenceRuntime::bounded_for_test(1);
+        owner.persistence = Some(Arc::new(persistence));
+        let binding = crate::catalog::TenantTableBinding::resolve((key.tenant, key.table.clone()))
+            .expect("test binding");
+        owner.pending_generations.insert(
+            key.clone(),
+            VecDeque::from([PendingGeneration {
+                generation: Arc::clone(&generation),
+                binding,
+                submitted: false,
+                retry_scheduled: false,
+                replay_response: None,
+                replay_owned: false,
+                successor: None,
+            }]),
+        );
+        let (reached, release) = owner
+            .wal_io
+            .hold_next_for_test(crate::scribe::execution_lanes::WalHoldKind::CloseUnowned);
+
+        owner.flush_all().expect("explicit flush");
+        let job = persistence_rx.recv().await.expect("submitted job");
+        assert_eq!(job.generation.generation_id, generation.generation_id);
+        tokio::time::timeout(BOUND, reached)
+            .await
+            .expect("the close runs on the WAL IO lane")
+            .expect("the hold reports");
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(50), owner.wal_io.drain())
+                .await
+                .is_err(),
+            "the submission returned while the close is still held"
+        );
+
+        drop(release);
+        tokio::time::timeout(BOUND, owner.wal_io.drain())
+            .await
+            .expect("the released close finishes");
+    }
+
     /// A seal key's generations stage concurrently but publish in order.
     ///
     /// Three queued generations of one key are all submitted at once, each
@@ -7508,7 +7705,6 @@ mod tests {
                     generation_id: generations[1].generation_id,
                     staged: Some(owner_staged_member(2)),
                     wal_segments: Vec::new(),
-                    wal: generations[1].wal.clone(),
                     arrow_bytes: generations[1].arrow_bytes,
                     replay_identity: None,
                     error: None,
@@ -7722,7 +7918,6 @@ mod tests {
                 generation_id: current.generation_id,
                 staged: Some(owner_staged_member(1)),
                 wal_segments: Vec::new(),
-                wal: current.wal.clone(),
                 arrow_bytes: current.arrow_bytes,
                 replay_identity: Some(advance_identity),
                 error: None,
@@ -8131,7 +8326,6 @@ mod tests {
                     generation_id: retirement_generation.generation_id,
                     staged: Some(owner_staged_member(1)),
                     wal_segments: Vec::new(),
-                    wal: retirement_generation.wal.clone(),
                     arrow_bytes: retirement_generation.arrow_bytes,
                     replay_identity: Some(retirement_identity),
                     error: None,
@@ -8637,6 +8831,7 @@ mod tests {
         let budget =
             crate::scribe::embedded_scribe_resources(crate::scribe::AdmissionConfig::default());
         let _ = wal;
+        let wal_io = ScribeWalIoPool::new(1);
         let owner = ShardOwner {
             id: 0,
             receiver,
@@ -8661,11 +8856,12 @@ mod tests {
             persistence_cpu: ScribePersistenceCpuPool::new(1),
             ingress_cpu: ScribeIngressCpuPool::new(1),
             variant_layouts: Arc::clone(budget.variant_layouts()),
-            wal_io: ScribeWalIoPool::new(1),
+            wal_io: wal_io.clone(),
             persistence: None,
             control_postgres: None,
             completion_tx: completion_tx.clone(),
             stream,
+            cleanup: ScribeWalCleanup::new(wal_io.clone(), wal_handle.clone()),
             wal_handle,
             memory_ownership: ScribeOwnership::new(&budget).expect("memory ownership"),
             snapshot: Arc::new(Mutex::new(ShardMemtableSnapshot::default())),
@@ -9021,7 +9217,6 @@ mod tests {
                 arrow_bytes: frozen.arrow_bytes,
                 memory_released: false,
                 wal_segments: Vec::new(),
-                wal: wal_handle,
                 replay_identity: Arc::new(Mutex::new(None)),
             },
         );
@@ -9442,7 +9637,6 @@ mod tests {
                     generation_id: generation.generation_id,
                     staged: Some(owner_staged_member(1)),
                     wal_segments: Vec::new(),
-                    wal: wal_handle,
                     arrow_bytes: generation.arrow_bytes,
                     replay_identity: None,
                     error: None,
@@ -10672,7 +10866,6 @@ mod tests {
                     generation_id: crate::scribe::persistence::GenerationId(999),
                     staged: Some(owner_staged_member(1)),
                     wal_segments: Vec::new(),
-                    wal: wal_handle,
                     arrow_bytes: 1,
                     replay_identity: None,
                     error: None,
@@ -10808,7 +11001,6 @@ mod tests {
                     generation_id: generation.generation_id,
                     staged: Some(owner_staged_member(1)),
                     wal_segments: generation.wal_segments.clone(),
-                    wal: generation.wal.clone(),
                     arrow_bytes: generation.arrow_bytes,
                     replay_identity: None,
                     error: None,
@@ -11821,7 +12013,6 @@ mod tests {
                 arrow_bytes: frozen.arrow_bytes,
                 memory_released: false,
                 wal_segments: Vec::new(),
-                wal: wal_handle,
                 replay_identity: Arc::new(Mutex::new(None)),
             },
         );
@@ -11946,7 +12137,6 @@ mod tests {
                 arrow_bytes,
                 memory_released: false,
                 wal_segments: Vec::new(),
-                wal: wal_handle,
                 replay_identity: Arc::new(Mutex::new(None)),
             },
         );
@@ -12067,7 +12257,6 @@ mod tests {
                 arrow_bytes,
                 memory_released: false,
                 wal_segments: Vec::new(),
-                wal: wal_handle,
                 replay_identity: Arc::new(Mutex::new(None)),
             },
         );
@@ -12253,7 +12442,6 @@ mod tests {
                 arrow_bytes: 0,
                 memory_released: true,
                 wal_segments: vec![shared.clone()],
-                wal: owner.wal_handle.clone(),
                 replay_identity: Arc::new(Mutex::new(None)),
             },
         );

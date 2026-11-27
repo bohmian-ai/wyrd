@@ -630,8 +630,6 @@ pub(crate) struct PersistenceCompletion {
     pub(crate) staged: Option<crate::scribe::assembly::StagedMemberId>,
     /// WAL segments retained until shard retirement.
     pub(crate) wal_segments: Vec<WalSegmentRef>,
-    /// WAL handle required for grace-ordered retirement.
-    pub(crate) wal: crate::scribe::wal::WalHandle,
     /// Arrow bytes released after the generation becomes retireable.
     pub(crate) arrow_bytes: usize,
     /// Replay identity returned after the persistence attempt settles.
@@ -2112,7 +2110,6 @@ impl PersistenceWorker {
                 generation_id: generation.generation_id,
                 staged: Some(member),
                 wal_segments: generation.wal_segments.clone(),
-                wal: generation.wal.clone(),
                 arrow_bytes: generation.arrow_bytes,
                 replay_identity,
                 error: None,
@@ -2121,7 +2118,6 @@ impl PersistenceWorker {
                 generation_id: generation.generation_id,
                 staged: None,
                 wal_segments: generation.wal_segments.clone(),
-                wal: generation.wal.clone(),
                 arrow_bytes: generation.arrow_bytes,
                 replay_identity,
                 error: Some(error.to_string()),

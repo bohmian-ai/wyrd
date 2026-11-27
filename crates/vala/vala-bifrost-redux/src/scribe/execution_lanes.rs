@@ -2217,6 +2217,16 @@ pub(crate) enum ScribeWalIoOp {
         /// Fixed shard WAL handle whose active generation closes.
         wal: WalHandle,
     },
+    /// Closes the shard's current segment when it is one of `segments` and
+    /// no active bucket owned it at submission, as a size rollover would.
+    CloseSegmentsIfUnowned {
+        /// Fixed shard WAL handle whose current segment may close.
+        wal: WalHandle,
+        /// Segments of the generation that just entered persistence.
+        segments: Vec<WalSegmentRef>,
+        /// Segments active buckets owned when the generation was submitted.
+        active_paths: std::collections::HashSet<PathBuf>,
+    },
 }
 
 /// Results produced by [`ScribeWalIoPool`].
@@ -2249,6 +2259,152 @@ pub(crate) enum ScribeWalIoResult {
     },
 }
 
+/// One shard's coalescing WAL cleanup backlog.
+///
+/// The shard owner hands off unowned-segment closes and physical retirement
+/// here and never waits for them. At most one batch per shard runs at a time;
+/// everything handed off while it runs merges into the next batch, so a slow
+/// disk grows one batch's segment list instead of the number of waiting
+/// tasks. Retirement segments are concatenated, never deduplicated: each one
+/// releases one WAL reference. A failed batch is not re-queued, because
+/// releasing its references again would double-count them; the WAL keeps
+/// failed deletions deferred and retries them on its next pass.
+#[derive(Debug, Clone)]
+pub(crate) struct ScribeWalCleanup {
+    lane: ScribeWalIoPool,
+    wal: WalHandle,
+    backlog: Arc<std::sync::Mutex<WalCleanupBacklog>>,
+}
+
+/// Work handed to a [`ScribeWalCleanup`] and not yet taken by a batch.
+#[derive(Debug, Default)]
+struct WalCleanupBacklog {
+    /// Segments to close when no active bucket owns them.
+    close: Vec<WalSegmentRef>,
+    /// The newest active-path snapshot; older ones are only staler.
+    active_paths: std::collections::HashSet<PathBuf>,
+    /// WAL references to release, one per entry.
+    retire: Vec<WalSegmentRef>,
+    /// Callers answered once the batch holding their request finishes.
+    waiters: Vec<oneshot::Sender<Result<(), ScribeError>>>,
+    /// Whether a batch task is running; it drains the backlog before exiting.
+    running: bool,
+}
+
+impl WalCleanupBacklog {
+    /// Whether no work or waiter is left for a batch.
+    fn is_empty(&self) -> bool {
+        self.close.is_empty() && self.retire.is_empty() && self.waiters.is_empty()
+    }
+}
+
+impl ScribeWalCleanup {
+    /// Creates the cleanup backlog for one shard's WAL handle.
+    pub(crate) fn new(lane: ScribeWalIoPool, wal: WalHandle) -> Self {
+        Self {
+            lane,
+            wal,
+            backlog: Arc::default(),
+        }
+    }
+
+    /// Closes `segments` in the background if no active bucket owns them.
+    ///
+    /// A stale `active_paths` snapshot is safe: closing a segment an append
+    /// has since reached acts as a size rollover would.
+    pub(crate) fn close_if_unowned(
+        &self,
+        segments: &[WalSegmentRef],
+        active_paths: std::collections::HashSet<PathBuf>,
+    ) {
+        self.enqueue(|backlog| {
+            backlog.close.extend_from_slice(segments);
+            backlog.active_paths = active_paths;
+        });
+    }
+
+    /// Releases one WAL reference per segment in the background.
+    pub(crate) fn retire(&self, segments: Vec<WalSegmentRef>) {
+        if segments.is_empty() {
+            return;
+        }
+        self.enqueue(|backlog| backlog.retire.extend(segments));
+    }
+
+    /// Answers `response` once every cleanup handed off before this call has
+    /// finished. Failed cleanup is logged and left deferred in the WAL, so
+    /// the answer marks the boundary, not the outcome.
+    pub(crate) fn answer_when_finished(&self, response: oneshot::Sender<Result<(), ScribeError>>) {
+        self.enqueue(|backlog| backlog.waiters.push(response));
+    }
+
+    /// Returns a receiver answered as [`Self::answer_when_finished`] does.
+    #[cfg(test)]
+    pub(crate) fn finished(&self) -> oneshot::Receiver<Result<(), ScribeError>> {
+        let (sender, receiver) = oneshot::channel();
+        self.answer_when_finished(sender);
+        receiver
+    }
+
+    /// Locks the backlog. It holds only plain lists that no panic can leave
+    /// half-updated, so a poisoned lock still guards valid state.
+    fn lock(&self) -> std::sync::MutexGuard<'_, WalCleanupBacklog> {
+        self.backlog
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Adds work and starts a batch task unless one is already running.
+    fn enqueue(&self, add: impl FnOnce(&mut WalCleanupBacklog)) {
+        let mut backlog = self.lock();
+        add(&mut backlog);
+        if std::mem::replace(&mut backlog.running, true) {
+            return;
+        }
+        drop(backlog);
+        let cleanup = self.clone();
+        self.lane
+            .spawn_background(async move { cleanup.run().await });
+    }
+
+    /// Runs batches until the backlog is empty, then clears `running` under
+    /// the same lock, so a later hand-off starts a new task.
+    async fn run(&self) {
+        loop {
+            let batch = {
+                let mut backlog = self.lock();
+                if backlog.is_empty() {
+                    backlog.running = false;
+                    return;
+                }
+                let batch = std::mem::take(&mut *backlog);
+                backlog.running = true;
+                batch
+            };
+            if !batch.close.is_empty() {
+                self.lane
+                    .run_background(ScribeWalIoOp::CloseSegmentsIfUnowned {
+                        wal: self.wal.clone(),
+                        segments: batch.close,
+                        active_paths: batch.active_paths,
+                    })
+                    .await;
+            }
+            if !batch.retire.is_empty() {
+                self.lane
+                    .run_background(ScribeWalIoOp::RetireWal {
+                        wal: self.wal.clone(),
+                        segments: batch.retire,
+                    })
+                    .await;
+            }
+            for waiter in batch.waiters {
+                let _ = waiter.send(Ok(()));
+            }
+        }
+    }
+}
+
 /// Bounded filesystem lane for WAL append, sync, replay support, and retirement.
 #[derive(Debug, Clone)]
 pub struct ScribeWalIoPool {
@@ -2270,6 +2426,12 @@ pub struct ScribeWalIoPool {
     saturation_events: Arc<AtomicU64>,
     /// Notification used by bounded drain waiters.
     drained: Arc<Notify>,
+    /// Bounds running background cleanup to the pool's extra threads, so
+    /// retirement never holds a configured worker that appends and syncs need.
+    background_permits: Arc<Semaphore>,
+    /// Background jobs spawned and not yet terminal, including those still
+    /// waiting for a background permit; drain waits for them too.
+    background: Arc<AtomicUsize>,
     /// Deterministic synchronization delay used by approved test harnesses.
     sync_delay: std::time::Duration,
     /// Maximum admitted WAL operations.
@@ -2286,13 +2448,42 @@ pub struct ScribeWalIoPool {
     /// Record write operations submitted through the production lane in unit tests.
     #[cfg(test)]
     write_submissions: Arc<AtomicU64>,
-    /// One armed hold on the next sync: the worker reports the completed sync
-    /// and keeps its result until the holder releases it.
+    /// One armed hold on the next operation of one kind: the worker reports
+    /// the completed operation and keeps its result until the holder
+    /// releases it.
     #[cfg(test)]
-    sync_hold: Arc<std::sync::Mutex<Option<WalSyncHold>>>,
+    sync_hold: Arc<std::sync::Mutex<Option<(WalHoldKind, WalSyncHold)>>>,
 }
 
-/// A test hold placed on one WAL sync after it is durable.
+/// The WAL operation kind a test hold catches.
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WalHoldKind {
+    /// [`ScribeWalIoOp::SyncWal`].
+    Sync,
+    /// [`ScribeWalIoOp::RetireWal`].
+    Retire,
+    /// [`ScribeWalIoOp::CloseSegmentsIfUnowned`].
+    CloseUnowned,
+}
+
+#[cfg(test)]
+impl WalHoldKind {
+    /// Reports whether `operation` is of this kind.
+    fn matches(self, operation: &ScribeWalIoOp) -> bool {
+        matches!(
+            (self, operation),
+            (Self::Sync, ScribeWalIoOp::SyncWal { .. })
+                | (Self::Retire, ScribeWalIoOp::RetireWal { .. })
+                | (
+                    Self::CloseUnowned,
+                    ScribeWalIoOp::CloseSegmentsIfUnowned { .. }
+                )
+        )
+    }
+}
+
+/// A test hold placed on one WAL operation after it completes.
 #[cfg(test)]
 #[derive(Debug)]
 struct WalSyncHold {
@@ -2339,8 +2530,10 @@ impl ScribeWalIoPool {
         sync_delay: std::time::Duration,
     ) -> Result<Self, rayon::ThreadPoolBuildError> {
         let capacity = capacity.max(1);
+        let worker_count = worker_count.max(1);
+        let background_slots = (worker_count / 2).max(1);
         let pool = rayon::ThreadPoolBuilder::new()
-            .num_threads(worker_count.max(1))
+            .num_threads(worker_count + background_slots)
             .thread_name(|index| format!("wyrd-scribe-wal-io-{index}"))
             .build()?;
         register_lane_gauges("wal_io");
@@ -2354,6 +2547,8 @@ impl ScribeWalIoPool {
             failed: Arc::new(AtomicU64::new(0)),
             saturation_events: Arc::new(AtomicU64::new(0)),
             drained: Arc::new(Notify::new()),
+            background_permits: Arc::new(Semaphore::new(background_slots)),
+            background: Arc::new(AtomicUsize::new(0)),
             sync_delay,
             capacity,
             #[cfg(test)]
@@ -2418,14 +2613,17 @@ impl ScribeWalIoPool {
         let delay = self.sync_delay;
         let (sender, receiver) = oneshot::channel();
         #[cfg(test)]
-        let hold = matches!(&operation, ScribeWalIoOp::SyncWal { .. })
-            .then(|| {
-                self.sync_hold
-                    .lock()
-                    .expect("WAL sync hold lock must not be poisoned")
-                    .take()
-            })
-            .flatten();
+        let hold = {
+            let mut armed = self
+                .sync_hold
+                .lock()
+                .expect("WAL sync hold lock must not be poisoned");
+            armed
+                .as_ref()
+                .is_some_and(|(kind, _)| kind.matches(&operation))
+                .then(|| armed.take().map(|(_, hold)| hold))
+                .flatten()
+        };
         depth.fetch_add(1, Ordering::AcqRel);
         record_lane_enqueued("wal_io");
         let active = Arc::clone(&self.active);
@@ -2482,9 +2680,41 @@ impl ScribeWalIoPool {
     /// WAL state, resource leases, or lane metrics before the owning Scribe
     /// releases them. Delegates to [`wait_lane_drained`], which registers for
     /// the drain edge before sampling the counter so an already-idle lane
-    /// cannot be missed.
+    /// cannot be missed. Background jobs count from the moment they are
+    /// spawned, so one still waiting for its permit is not missed either.
     pub(crate) async fn drain(&self) {
+        wait_lane_drained(&self.background, &self.drained).await;
         wait_lane_drained(&self.depth, &self.drained).await;
+    }
+
+    /// Runs `work` as a detached background task that [`Self::drain`]
+    /// waits for from the moment it is spawned.
+    fn spawn_background(&self, work: impl std::future::Future<Output = ()> + Send + 'static) {
+        self.background.fetch_add(1, Ordering::AcqRel);
+        let lane = self.clone();
+        tokio::spawn(async move {
+            work.await;
+            lane.background.fetch_sub(1, Ordering::AcqRel);
+            lane.drained.notify_waiters();
+        });
+    }
+
+    /// Runs one cleanup operation under a background permit.
+    ///
+    /// The pool has one extra thread per permit, so the configured workers
+    /// stay free for appends and syncs. A failure is logged, not returned:
+    /// cleanup results change no owner state, and the WAL keeps a failed
+    /// deletion deferred for its next pass.
+    async fn run_background(&self, operation: ScribeWalIoOp) {
+        let result = match Arc::clone(&self.background_permits).acquire_owned().await {
+            Ok(_permit) => self.submit(operation).await,
+            Err(error) => Err(ScribeError::Internal {
+                detail: format!("WAL background permits closed: {error}"),
+            }),
+        };
+        if let Err(error) = result {
+            tracing::warn!(error = %error, "background WAL cleanup failed; the WAL keeps it deferred for the next retirement pass");
+        }
     }
 
     #[cfg(test)]
@@ -2535,13 +2765,27 @@ impl ScribeWalIoPool {
     pub(crate) fn hold_next_sync_for_test(
         &self,
     ) -> (oneshot::Receiver<()>, std::sync::mpsc::Sender<()>) {
+        self.hold_next_for_test(WalHoldKind::Sync)
+    }
+
+    /// Holds the next submitted operation of `kind` after it completes; see
+    /// [`Self::hold_next_sync_for_test`].
+    ///
+    /// # Panics
+    ///
+    /// Panics if the hold lock is poisoned.
+    #[cfg(test)]
+    pub(crate) fn hold_next_for_test(
+        &self,
+        kind: WalHoldKind,
+    ) -> (oneshot::Receiver<()>, std::sync::mpsc::Sender<()>) {
         let (reached, reached_rx) = oneshot::channel();
         let (release_tx, release) = std::sync::mpsc::channel();
         *self
             .sync_hold
             .lock()
             .expect("WAL sync hold lock must not be poisoned") =
-            Some(WalSyncHold { reached, release });
+            Some((kind, WalSyncHold { reached, release }));
         (reached_rx, release_tx)
     }
 }
@@ -2606,6 +2850,13 @@ fn execute_wal_io(
         ScribeWalIoOp::CloseActiveGeneration { wal } => wal
             .close_active_generation()
             .map(ScribeWalIoResult::GenerationClosed),
+        ScribeWalIoOp::CloseSegmentsIfUnowned {
+            wal,
+            segments,
+            active_paths,
+        } => wal
+            .close_segments_if_unowned(&segments, &active_paths)
+            .map(|()| ScribeWalIoResult::Completed),
     }
 }
 
@@ -2784,9 +3035,9 @@ mod tests {
 
     use super::{
         DecodeContext, ReplayRetirementSettlement, ScribeIngressCpuPool, ScribePersistenceCpuOp,
-        ScribePersistenceCpuPool, ScribeWalIoPool, conform_to_registered, decode, decode_rows,
-        record_lane_saturation, source_schema_fingerprint, stamp_correlation_columns,
-        wait_lane_drained,
+        ScribePersistenceCpuPool, ScribeWalCleanup, ScribeWalIoOp, ScribeWalIoPool, WalHoldKind,
+        WalSegmentRef, conform_to_registered, decode, decode_rows, record_lane_saturation,
+        source_schema_fingerprint, stamp_correlation_columns, wait_lane_drained,
     };
     use crate::contracts::{IngressPayload, ScribeError, StampedAttribution};
     use crate::resources::{BifrostRole, BifrostRuntimeResources, ScribeMemoryCategory};
@@ -4082,6 +4333,142 @@ mod tests {
             started_rx.try_recv().is_ok(),
             "the job ran once the lane was released"
         );
+    }
+
+    /// Builds a two-shard WAL for cleanup tests.
+    fn cleanup_wal() -> (tempfile::TempDir, crate::scribe::wal::WalWriter) {
+        let wal_root = tempfile::TempDir::new().expect("WAL directory");
+        let writer = crate::scribe::wal::WalWriter::new(
+            wal_root.path(),
+            [3_u8; 16],
+            2,
+            crate::scribe::wal::WalConfig::default(),
+        )
+        .expect("WAL writer");
+        (wal_root, writer)
+    }
+
+    /// Names a segment that was never written; cleanup tolerates it.
+    fn segment(name: &str) -> WalSegmentRef {
+        WalSegmentRef {
+            path: std::path::PathBuf::from(name),
+        }
+    }
+
+    /// Background WAL cleanup runs on the pool's extra threads, so a held
+    /// retirement never keeps a foreground sync from running, even when only
+    /// one worker is configured.
+    ///
+    /// One worker gets one background permit and one extra thread. With
+    /// shard 0's retirement held on that thread, shard 1's waits for the
+    /// permit before it reaches the lane, while a sync still runs on the
+    /// configured worker. Drain waits for both shards' cleanup.
+    ///
+    /// # Panics
+    ///
+    /// Panics if shard 1's retirement reaches the lane while shard 0 holds
+    /// the only permit, the sync waits behind cleanup, or drain returns early.
+    #[tokio::test]
+    async fn background_cleanup_never_holds_every_wal_worker() {
+        const BOUND: std::time::Duration = std::time::Duration::from_secs(10);
+        let (_root, writer) = cleanup_wal();
+        let lane = ScribeWalIoPool::new(1);
+        let shard = |id| {
+            ScribeWalCleanup::new(
+                lane.clone(),
+                writer.handle_for_shard(id).expect("WAL handle"),
+            )
+        };
+        let (first, second) = (shard(0), shard(1));
+        let (reached, release) = lane.hold_next_for_test(WalHoldKind::Retire);
+
+        first.retire(vec![segment("first.wal")]);
+        tokio::time::timeout(BOUND, reached)
+            .await
+            .expect("the first retirement runs")
+            .expect("the hold reports");
+        second.retire(vec![segment("second.wal")]);
+        tokio::task::yield_now().await;
+        assert_eq!(
+            lane.retire_submissions_for_test(),
+            1,
+            "the second retirement waits for the only background permit"
+        );
+        tokio::time::timeout(
+            BOUND,
+            lane.submit(ScribeWalIoOp::SyncWal {
+                wal: writer.handle_for_shard(0).expect("WAL handle"),
+                segments: Vec::new(),
+            }),
+        )
+        .await
+        .expect("a sync does not wait behind background cleanup")
+        .expect("the sync completes");
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(50), lane.drain())
+                .await
+                .is_err(),
+            "drain waits for held background cleanup"
+        );
+
+        drop(release);
+        tokio::time::timeout(BOUND, lane.drain())
+            .await
+            .expect("drain returns once cleanup ends");
+        assert_eq!(lane.retire_submissions_for_test(), 2);
+    }
+
+    /// Cleanup handed off while a shard's batch runs merges into one next
+    /// batch, so a slow disk cannot pile up waiting tasks, and a waiter is
+    /// answered only after the work handed off before it.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the held batch does not run, the waiter is answered before
+    /// the merged batch, or the three later retirements run as more than one
+    /// batch.
+    #[tokio::test]
+    async fn cleanup_handed_off_during_a_batch_merges_into_one_batch() {
+        const BOUND: std::time::Duration = std::time::Duration::from_secs(10);
+        let (_root, writer) = cleanup_wal();
+        let lane = ScribeWalIoPool::new(1);
+        let cleanup = ScribeWalCleanup::new(
+            lane.clone(),
+            writer.handle_for_shard(0).expect("WAL handle"),
+        );
+        let (reached, release) = lane.hold_next_for_test(WalHoldKind::Retire);
+
+        cleanup.retire(vec![segment("held.wal")]);
+        tokio::time::timeout(BOUND, reached)
+            .await
+            .expect("the first batch runs")
+            .expect("the hold reports");
+        for name in ["a.wal", "b.wal", "c.wal"] {
+            cleanup.retire(vec![segment(name)]);
+            // Let any task a hand-off spawned take its work before the next.
+            tokio::task::yield_now().await;
+        }
+        let mut finished = cleanup.finished();
+        tokio::task::yield_now().await;
+        assert!(
+            finished.try_recv().is_err(),
+            "the waiter is not answered while earlier cleanup is held"
+        );
+
+        drop(release);
+        tokio::time::timeout(BOUND, finished)
+            .await
+            .expect("the waiter is answered")
+            .expect("the backlog answers before it exits")
+            .expect("the boundary is reported as reached");
+        assert_eq!(
+            lane.retire_submissions_for_test(),
+            2,
+            "the three later retirements ran as one batch"
+        );
+        tokio::time::timeout(BOUND, lane.drain())
+            .await
+            .expect("drain returns once cleanup ends");
     }
 
     #[test]

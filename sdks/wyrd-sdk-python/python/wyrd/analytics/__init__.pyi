@@ -448,11 +448,12 @@ class AssetAccessGrant(TypedDict):
     level: AccessLevel
 
 class AssetAccessList(TypedDict):
-    """Who may use one asset's definition."""
+    """Who may use one asset's definition, with one page of at most 100 grants, oldest first."""
 
     maintainer: str
     association: NotRequired[AnalyticsAssociation]
     grants: list[AssetAccessGrant]
+    next_cursor: NotRequired[str]
 
 class Analytics:
     """Saved analytics handle; every call blocks with the GIL released and raises ``WyrdError``."""
@@ -604,15 +605,17 @@ class Analytics:
         """
         ...
 
-    def access(self, id: str) -> AssetAccessList:
-        """Show the maintainer, association and explicit grants.
+    def access(self, id: str, *, after: str | None = None) -> AssetAccessList:
+        """Show the maintainer, association and one page of explicit grants.
 
         Args:
             id: the asset id.
+            after: the previous page's ``next_cursor``; the first page when absent.
 
         Raises:
             WyrdError: ``WYRD_ANALYTICS_404_ASSET_NOT_FOUND`` for an asset the
-                caller cannot read; the server's stable code otherwise.
+                caller cannot read, ``WYRD_SPEC_400_VALIDATION`` for an ``after``
+                no page returned; the server's stable code otherwise.
 
         """
         ...

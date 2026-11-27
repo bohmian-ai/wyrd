@@ -11,8 +11,8 @@ use serde_json::Value;
 use wyrd_client::analytics::{
     Analytics as NativeAnalytics, AnalyticsAssetId, CopyAnalyticsAssetRequest,
     CreateAnalyticsAssetRequest, ExecuteAnalyticsRequest, ExecuteDashboardDefinitionRequest,
-    ExecuteDashboardRequest, GrantAssetAccessRequest, ListAnalyticsAssetsQuery, RoleBindingId,
-    SetMaintainerRequest, UpdateAnalyticsAssetRequest,
+    ExecuteDashboardRequest, GrantAssetAccessRequest, ListAnalyticsAssetsQuery,
+    ListAssetAccessQuery, RoleBindingId, SetMaintainerRequest, UpdateAnalyticsAssetRequest,
 };
 use wyrd_utils::py::{WyrdPyResult, pyobject_to_json};
 
@@ -212,15 +212,18 @@ impl Analytics {
         to_python(py, &value)
     }
 
-    /// Show who may use one asset's definition.
+    /// Show who may use one asset's definition, with the page of grants
+    /// after `after`, the previous page's `next_cursor`.
     ///
     /// # Errors
     /// Raises `WyrdError` with the server's stable error when an argument does
     /// not match the wire contract, the caller lacks the needed access, or the
     /// request fails.
-    fn access(&self, py: Python<'_>, id: &str) -> WyrdPyResult<Py<PyAny>> {
+    #[pyo3(signature = (id, *, after=None))]
+    fn access(&self, py: Python<'_>, id: &str, after: Option<String>) -> WyrdPyResult<Py<PyAny>> {
         let id = asset(id)?;
-        let value = crate::trace::block_on(py, self.handle(py)?.access(&id))?;
+        let query = ListAssetAccessQuery { after };
+        let value = crate::trace::block_on(py, self.handle(py)?.access(&id, &query))?;
         to_python(py, &value)
     }
 

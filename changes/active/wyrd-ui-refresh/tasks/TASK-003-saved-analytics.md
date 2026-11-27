@@ -504,7 +504,7 @@ None applicable. Service scope already filters on the managed `workload_card_uid
 
 ### Accepted behavior changes
 
-The chart picker shows the first page (100) of charts. A validation failure in any batch fails the whole Service Charts execution. Range bounds apply to dashboard and chart reads, not to the Query workbench. Redundant post-write reads were dropped. The design section (`architecture/wyrd-design.md`, dashboard execution) now states the range bound and the batched/family request.
+The chart picker shows the first page (100) of charts and reads each older page only when the editor presses More charts (UIPERF r1). A validation failure in any batch fails the whole Service Charts execution. Range bounds apply to dashboard and chart reads, not to the Query workbench. Redundant post-write reads were dropped. The design section (`architecture/wyrd-design.md`, dashboard execution) now states the range bound and the batched/family request.
 
 ### Commands
 
@@ -520,6 +520,45 @@ The chart picker shows the first page (100) of charts. A validation failure in a
 | `pnpm --dir crates/wyrd/wyrd-server/wyrd-ui test src/lib/ui-pages.test.ts` | 61 passed |
 | journey selector above (after `ts:build`, `ts:build:testing`) | 2 passed, 41 skipped |
 | `mise run fmt`, `lints`, `codegen:check`, `ui:check`, `ts:format`, `ts:lints`, `py:lints`, `docs:check`; `git diff --check` | all clean |
+
+## UIPERF r1 remediation
+
+Record: `review/uiperf-003-r1/TASK-003-R1-bounded-share-and-chart-picker.md`. Reviewed candidate `e48371cea`; merged `change/wyrd-ui-refresh` at `21a88d55d` first (no conflicts).
+
+| Finding | Change |
+|---|---|
+| FIND-TASK-003-17 | `GET /v1/analytics/assets/{id}/access` takes `ListAssetAccessQuery { after }` and `AssetAccessList` gains `next_cursor` (wyrd-spec; Rust client `access(id, &query)`, Python `access(id, *, after=None)`, TS `access(id, { after })`, CLI `--after`, MCP `{id, after?}`, regenerated `card-types.ts`, docs). `LIST_SCOPE_BINDINGS_SQL` is now one page: `scope_key = $1::jsonb::text`, `b.id > COALESCE($3, nil)`, `ORDER BY b.id LIMIT $4`; `access_of` fetches `LIST_PAGE_SIZE + 1`, returns 100 and names the 100th binding id as the cursor. The unmerged migration `20261126060000` now indexes `(data_tenant_id, scope_key, id)`, matching the page predicate and order. Grant's dependency check no longer reads dependency grant lists: `SUBJECT_SCOPES_SQL` (`subject_scopes`, `Analytics::held`) returns, in one statement per layer, the dependency scopes at which the recipient's own columns hold a binding, at most one row per dependency. Grant and revoke answer the first page. BFF `access` and `charts` forward `after`; the Share drawer appends pages with More grants; the picker keeps its loaded charts and appends the next page with More charts |
+| FIND-TASK-003-18 | as above: the picker's `charts` BFF forwards the listing cursor; the page keeps `chartsCursor` and appends without dropping earlier charts or the draft |
+
+| # | Scenario: required observation | Test | Assertion | Selector | Result |
+|---|---|---|---|---|---|
+| 17a | many unrelated bindings plus more grants than a page: plan uses the migrated index for scope and order; bounded fetch; every grant once | `queries::auth::role_bindings::pg_tests::an_access_list_reads_only_its_scopes_however_many_bindings_the_tenant_holds` | 60,000 other-scope + 150 asked-for bindings, analyzed, tenant connection under FORCE RLS: page plan root is `Limit`, no `Sort`, its only bindings node is `auth_role_bindings_by_scope`; the recipient lookup also reads only through it; LIMIT 101 pages fetch 101 then 50, and keeping 100 per page walks all 150 ids once in id order; the lookup returns exactly the recipient's held scope | `cargo nextest run --locked -p wyrd-sql --lib -E 'test(=queries::auth::role_bindings::pg_tests::an_access_list_reads_only_its_scopes_however_many_bindings_the_tenant_holds)'` | PASS |
+| 17b | Share pages through the handler: bounded returned page, cursor progression, constant statements | `pg_analytics::the_access_list_costs_the_same_however_many_accounts_it_names` | 105 grants: each grant answers `min(n, 100)` grants and a `next_cursor` from the 101st; GET at 1 and 105 grants costs the same `[count(""), count("analytics_"), count("scope_key = $1")]`, `[1, 1]` analytics/grant reads; page 1 = 100 with a cursor, page 2 = 5 without; the walk equals the 105 accounts in grant order; `after=nope` is 400 | `PGA -E 'test(=pg_analytics::the_access_list_costs_the_same_however_many_accounts_it_names)'` | PASS |
+| 17c | dependency permission past the first page is recognized; no duplicate or omitted grant; refusals exact; revoke updates with one operation | same test, plus existing `sharing_never_publishes_a_private_dependency`, `sharing_dependencies_costs_the_same_however_many_there_are` | granting a chart pinning `shared` to the account whose `shared` grant is on page 2 is 200 with one binding INSERT and page 2 still holds 5 (no duplicate); a recipient without it gets 409 with `details.dependencies == [shared]`; revoking the chart's root grant answers `grants: []`; revoking a `shared` grant answers the first 100 of 104 with a cursor after one grant read. The existing tests keep scope/source/role refusals and 1 vs 24 dependency costs | `PGA -E 'test(/pg_analytics::/)'` | PASS (15) |
+| 17d | BFF forwards the cursor; grant/revoke answer the list in one call | `ui-pages.test.ts` `the Share drawer and the chart picker read one page per request, forwarding its cursor`; existing `a grant and a revoke each make one call and answer the access list it returned` | access GET with and without `after=b100` is exactly one backend `GET …/access[?after=b100]`; grant/revoke one call each returning `access` (the drawer replaces its list with it, `invalidateAll: false`) | `mise exec -- pnpm --dir crates/wyrd/wyrd-server/wyrd-ui test src/lib/ui-pages.test.ts` | PASS |
+| 18a | ≥101 readable charts: view makes no picker read; Edit reads one page; an older chart is reachable in one more listing; earlier charts kept; add, save, reopen persists and renders the exact pin | dashboard journey `a dashboard reads every panel…` | Spare is the oldest of 101 charts; open = only `POST …/execute`; Edit = only `GET /v1/analytics/assets?kind=chart`, 100 chart options, no Spare; More charts = one `GET …?kind=chart&after=<cursor>`, 101 options, no More button; adding issues nothing; Save = `PUT` + `POST …/execute`; saved panel-3 pins `{spare.id, 1}` and the Spare region renders | journey selector below | PASS |
+| 18b | the picker BFF forwards the cursor | 17d unit test | charts GET with and without `after=c100` is one backend `GET /analytics/assets?kind=chart[&after=c100]` | as 17d | PASS |
+
+Limit: the More grants control in the Share drawer is proved through its BFF and the handler (17b–17d), not by a browser run over 101 real grants.
+
+| Interaction | HTTP before → after | Statements / rows before → after |
+|---|---|---|
+| Open Share (G grants) | 1 → 1 per page | 2 PG, the grant read fetching all G rows → 2 PG, the grant read fetching at most 101 rows in index order |
+| Grant (D dependencies, G_d grants each) | 1 → 1 | per layer one grant read fetching every grant on every dependency (ΣG_d rows) → one recipient lookup returning ≤ D rows; still one binding INSERT; answer is the first page |
+| Revoke | 1 → 1 | one grant read of all G rows → one page read of ≤ 101 rows |
+| Picker, chart N > 100 | unreachable → 1 listing per page asked for | 1 listing → 1 listing per page; no eager reads |
+
+No latency was measured for this remediation.
+
+Commands (all under `mise exec -- scripts/postgres/with-test-postgres.sh --` where Postgres is needed, `CARGO_TARGET_DIR=<worktree>/target`):
+
+| Command | Result |
+|---|---|
+| 17a selector | 1 passed |
+| `PGA -E 'test(/pg_analytics::/)'` | 15 passed |
+| `pnpm --dir crates/wyrd/wyrd-server/wyrd-ui test src/lib/ui-pages.test.ts` (via `ui:check`) | passed (176 UI unit tests) |
+| `env WYRD_UI_INTEGRATION=1 pnpm --dir crates/wyrd/wyrd-server/wyrd-ui test src/lib/ui-pages.integration.test.ts -t 'a dashboard reads every panel'` (after `ts:build`, `ts:build:testing`) | 1 passed, 42 skipped |
+| `cargo clippy -p wyrd-sql -p wyrd-server -p wyrd-client -p wyrd-cli -p wyrd-spec --all-targets -D warnings`; `mise run fmt`, `codegen:check`, `ui:check`, `ts:format`, `ts:lints`, `py:lints`, `py:typecheck`, `docs:check`, `check:tenant-isolation`; `git diff --check` | clean |
 
 ## Verification and handoff
 

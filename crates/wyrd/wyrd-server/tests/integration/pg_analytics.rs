@@ -1236,10 +1236,15 @@ async fn a_list_page_reaches_readable_assets_past_unreadable_ones() {
 }
 
 /// The access list is one joined grant read whether it names one Service
-/// account or fifty, and a grant or revoke answers the updated list.
+/// account or 105, in pages of at most 100 grants that a cursor walks to
+/// every grant exactly once; a grant or revoke answers the updated first
+/// page. A dependency grant held past the first page is still recognized,
+/// so sharing a chart neither duplicates nor demands it, while a recipient
+/// lacking it is refused with exactly that dependency.
 ///
 /// # Panics
-/// Panics when a route answers unexpectedly or a count differs.
+/// Panics when a route answers unexpectedly, a count differs, or a page
+/// omits or repeats a grant.
 #[tokio::test(flavor = "current_thread")]
 async fn the_access_list_costs_the_same_however_many_accounts_it_names() {
     StatementLog::install();
@@ -1247,8 +1252,10 @@ async fn the_access_list_costs_the_same_however_many_accounts_it_names() {
     let (_, alice) = user(&server, "al-alice", &["editor"]).await;
     let asset = created(&server, &alice, "shared", query(SPANS)).await;
     let access = format!("/v1/analytics/assets/{asset}/access");
+    let grant = |id: &str| json!({"subject": {"principal": {"id": id, "kind": "service"}}, "level": "read"});
+    let mut accounts = Vec::new();
     let mut costs = Vec::new();
-    for index in 0..50 {
+    for index in 0..106 {
         let Bootstrap::Machine { id, .. } = server
             .bootstrap_service(&format!("al-svc-{index}"), &["viewer"])
             .await
@@ -1256,42 +1263,147 @@ async fn the_access_list_costs_the_same_however_many_accounts_it_names() {
         else {
             panic!("a service bootstrap returned a user");
         };
+        accounts.push(id.to_string());
+        if index == 105 {
+            break;
+        }
         let (status, granted) = send(
             &server,
             &alice,
             Method::POST,
             &access,
-            Some(json!({"subject": {"principal": {"id": id, "kind": "service"}}, "level": "read"})),
+            Some(grant(&accounts[index])),
         )
         .await;
         assert_eq!(status, StatusCode::OK, "{granted}");
         assert_eq!(
             granted["grants"].as_array().map(Vec::len),
-            Some(index + 1),
-            "the grant answers the list"
+            Some((index + 1).min(100)),
+            "the grant answers the first page"
         );
-        if index == 0 || index == 49 {
+        assert_eq!(
+            granted["next_cursor"].is_string(),
+            index >= 100,
+            "{granted}"
+        );
+        if index == 0 || index == 104 {
             let ((status, list), read) =
                 StatementLog::capture(send(&server, &alice, Method::GET, &access, None)).await;
             assert_eq!(status, StatusCode::OK, "{list}");
-            assert_eq!(list["grants"], granted["grants"]);
+            assert_eq!(list, granted);
             costs.push([
                 read.count(""),
                 read.count("analytics_"),
-                read.count("scope_key = ANY"),
+                read.count("scope_key = $1"),
             ]);
         }
     }
-    // One grant listing joins every account's kind: fifty accounts cost
-    // every statement one does, with no account read per grant.
+    // One grant page joins every account's kind: 105 accounts cost every
+    // statement one does, with no account read per grant.
     assert_eq!(costs[0], costs[1], "the account count adds no statement");
     assert_eq!(
         costs[0][1..],
         [1, 1],
         "one asset read and one joined grant read"
     );
-    let (_, list) = send(&server, &alice, Method::GET, &access, None).await;
-    let binding = list["grants"][0]["binding_id"].as_str().expect("binding");
+    let subjects = |page: &Value| {
+        page["grants"]
+            .as_array()
+            .expect("grants")
+            .iter()
+            .map(|grant| {
+                grant["subject"]["principal"]["id"]
+                    .as_str()
+                    .expect("id")
+                    .to_owned()
+            })
+            .collect::<Vec<_>>()
+    };
+    let (_, first) = send(&server, &alice, Method::GET, &access, None).await;
+    let cursor = first["next_cursor"].as_str().expect("a second page");
+    let (status, second) = send(
+        &server,
+        &alice,
+        Method::GET,
+        &format!("{access}?after={cursor}"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{second}");
+    assert_eq!(second.get("next_cursor"), None, "{second}");
+    let walked = [subjects(&first), subjects(&second)].concat();
+    assert_eq!((subjects(&first).len(), walked.len()), (100, 105));
+    assert_eq!(walked, accounts[..105], "every grant once, in grant order");
+    let (status, refused) = send(
+        &server,
+        &alice,
+        Method::GET,
+        &format!("{access}?after=nope"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{refused}");
+
+    // The last account's grant on `shared` is on the second page.
+    let pinned = created(
+        &server,
+        &alice,
+        "pinned",
+        chart(json!({"saved": {"id": asset, "revision": 1}}), "n"),
+    )
+    .await;
+    let chart_access = format!("/v1/analytics/assets/{pinned}/access");
+    let ((status, shared), shared_cost) = StatementLog::capture(send(
+        &server,
+        &alice,
+        Method::POST,
+        &chart_access,
+        Some(grant(&accounts[104])),
+    ))
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "the held dependency is recognized: {shared}"
+    );
+    assert_eq!(subjects(&shared), [accounts[104].clone()]);
+    assert_eq!(shared_cost.count("INSERT INTO wyrd.auth_role_bindings"), 1);
+    let (_, second) = send(
+        &server,
+        &alice,
+        Method::GET,
+        &format!("{access}?after={cursor}"),
+        None,
+    )
+    .await;
+    assert_eq!(subjects(&second).len(), 5, "no duplicate dependency grant");
+    let (status, refused) = send(
+        &server,
+        &alice,
+        Method::POST,
+        &chart_access,
+        Some(grant(&accounts[105])),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{refused}");
+    assert_eq!(
+        refused["details"]["dependencies"],
+        json!([asset]),
+        "{refused}"
+    );
+
+    let root = shared["grants"][0]["binding_id"].as_str().expect("binding");
+    let (status, revoked) = send(
+        &server,
+        &alice,
+        Method::DELETE,
+        &format!("{chart_access}/{root}"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{revoked}");
+    assert_eq!(revoked["grants"], json!([]), "the revoke answers the list");
+    let binding = first["grants"][0]["binding_id"].as_str().expect("binding");
     let ((status, revoked), revoke) = StatementLog::capture(send(
         &server,
         &alice,
@@ -1302,12 +1414,15 @@ async fn the_access_list_costs_the_same_however_many_accounts_it_names() {
     .await;
     assert_eq!(status, StatusCode::OK, "{revoked}");
     assert_eq!(
-        revoked["grants"].as_array().map(Vec::len),
-        Some(49),
-        "the revoke answers the list"
+        (
+            revoked["grants"].as_array().map(Vec::len),
+            revoked["next_cursor"].is_string()
+        ),
+        (Some(100), true),
+        "the revoke answers the first page of the 104 left"
     );
     assert_eq!(
-        revoke.count("scope_key = ANY"),
+        revoke.count("scope_key = $1"),
         1,
         "one joined grant read after the delete"
     );

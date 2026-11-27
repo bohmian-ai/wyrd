@@ -730,7 +730,10 @@ export interface AssetAccessGrant {
 }
 
 /**
- * Who may use one asset's definition.
+ * Who may use one asset's definition: its maintainer, association and one
+ * page of at most [`LIST_PAGE_SIZE`] explicit grants in grant order.
+ *
+ * A grant or revoke answers the first page as it stands after the change.
  */
 export interface AssetAccessList {
   /**
@@ -738,13 +741,17 @@ export interface AssetAccessList {
    */
   readonly association?: AnalyticsAssociation | null;
   /**
-   * Explicit grants.
+   * This page of explicit grants, oldest first.
    */
   readonly grants: readonly AssetAccessGrant[];
   /**
    * Maintainer of a library asset.
    */
   readonly maintainer: PrincipalId;
+  /**
+   * Pass as `after` for the next page of grants; absent on the last page.
+   */
+  readonly next_cursor?: string | null;
 }
 
 /**
@@ -5284,6 +5291,16 @@ export interface ListAnalyticsAssetsQuery {
    * name the same family.
    */
   readonly service_uid?: CardUid | null;
+}
+
+/**
+ * Which page of one asset's explicit grants to read.
+ */
+export interface ListAssetAccessQuery {
+  /**
+   * The previous page's `next_cursor`; the first page when absent.
+   */
+  readonly after?: string | null;
 }
 
 /**

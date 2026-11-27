@@ -49,8 +49,8 @@ use wyrd_sql::queries::analytics::{
     insert_asset, latest_family_dashboard, list_analytics_assets, set_analytics_maintainer,
 };
 use wyrd_sql::queries::auth::{
-    ScopeBindingRow, advance_authorization_revision, delete_scope_binding, insert_role_bindings,
-    list_scope_bindings, role_by_name,
+    ScopeBindingRow, SubjectColumns, advance_authorization_revision, delete_scope_binding,
+    insert_role_bindings, list_scope_bindings, role_by_name, subject_scopes,
 };
 use wyrd_sql::queries::cards::get_card_by_uid;
 
@@ -1580,92 +1580,98 @@ impl<'a> Analytics<'a> {
         Ok(AssetReferenceList { references, hidden })
     }
 
-    /// Explicit grants at each of `ids`' scopes, by asset, joined to their
-    /// accounts in one statement; no statement when `ids` is empty.
+    /// The access list of one loaded asset with one page of its grants, at
+    /// most [`LIST_PAGE_SIZE`] after `after`, joined to their accounts in one
+    /// statement that fetches one row past the page.
     ///
     /// # Errors
     /// An internal error when the read fails or a stored binding is corrupt.
-    async fn grants(
-        conn: &mut TenantConn<'_>,
-        ids: &[Uuid],
-    ) -> Result<HashMap<Uuid, Vec<AssetAccessGrant>>, WyrdErrorResponse> {
-        let mut grants: HashMap<Uuid, Vec<AssetAccessGrant>> = HashMap::new();
-        if ids.is_empty() {
-            return Ok(grants);
-        }
-        let scopes = ids
-            .iter()
-            .map(|id| serde_json::to_value(asset_scope(*id)?).map_err(internal))
-            .collect::<Result<Vec<_>, WyrdErrorResponse>>()?;
-        let rows = list_scope_bindings(conn, &scopes, &ANALYTICS_ROLES)
-            .await
-            .map_err(internal)?;
-        for ScopeBindingRow {
-            binding,
-            account_kind,
-        } in rows
-        {
-            let level = AccessLevel::of_role(&binding.role_name)
-                .ok_or_else(|| internal("a grant names no analytics role"))?;
-            let kinds = [
-                binding
-                    .subject
-                    .user_id
-                    .map(|id| (id, PrincipalKindTag::User)),
-                binding.subject.service_account_id.map(|id| {
-                    let kind = if account_kind.as_deref() == Some("tenant_admin") {
-                        PrincipalKindTag::TenantAdmin
-                    } else {
-                        PrincipalKindTag::Service
-                    };
-                    (id, kind)
-                }),
-            ];
-            let view = binding_view(binding, &kinds.into_iter().flatten().collect::<Vec<_>>())?;
-            let PermissionScope::Analytics(asset) = view.scope else {
-                return Err(internal("a grant is not at an asset scope"));
-            };
-            grants
-                .entry(asset.as_uuid())
-                .or_default()
-                .push(AssetAccessGrant {
-                    binding_id: view.id,
-                    subject: view.subject,
-                    level,
-                });
-        }
-        Ok(grants)
-    }
-
-    /// The access list of one loaded asset with its grants read anew.
-    ///
-    /// # Errors
-    /// An internal error when the read fails.
     async fn access_of(
         conn: &mut TenantConn<'_>,
         loaded: Loaded,
+        after: Option<Uuid>,
     ) -> Result<AssetAccessList, WyrdErrorResponse> {
-        let grants = Self::grants(conn, &[loaded.row.id])
-            .await?
-            .remove(&loaded.row.id)
-            .unwrap_or_default();
+        let scope = serde_json::to_value(asset_scope(loaded.row.id)?).map_err(internal)?;
+        let mut rows = list_scope_bindings(
+            conn,
+            &scope,
+            &ANALYTICS_ROLES,
+            after,
+            i64::try_from(LIST_PAGE_SIZE + 1).map_err(internal)?,
+        )
+        .await
+        .map_err(internal)?;
+        let more = rows.len() > LIST_PAGE_SIZE;
+        rows.truncate(LIST_PAGE_SIZE);
+        let next_cursor = more
+            .then(|| rows.last().map(|row| row.binding.id.to_string()))
+            .flatten();
+        let grants = rows
+            .into_iter()
+            .map(
+                |ScopeBindingRow {
+                     binding,
+                     account_kind,
+                 }| {
+                    let level = AccessLevel::of_role(&binding.role_name)
+                        .ok_or_else(|| internal("a grant names no analytics role"))?;
+                    let kinds = [
+                        binding
+                            .subject
+                            .user_id
+                            .map(|id| (id, PrincipalKindTag::User)),
+                        binding.subject.service_account_id.map(|id| {
+                            let kind = if account_kind.as_deref() == Some("tenant_admin") {
+                                PrincipalKindTag::TenantAdmin
+                            } else {
+                                PrincipalKindTag::Service
+                            };
+                            (id, kind)
+                        }),
+                    ];
+                    let view =
+                        binding_view(binding, &kinds.into_iter().flatten().collect::<Vec<_>>())?;
+                    Ok(AssetAccessGrant {
+                        binding_id: view.id,
+                        subject: view.subject,
+                        level,
+                    })
+                },
+            )
+            .collect::<Result<_, WyrdErrorResponse>>()?;
         Ok(AssetAccessList {
             maintainer: PrincipalId::new(loaded.row.maintainer),
             association: loaded.association,
             grants,
+            next_cursor,
         })
     }
 
-    /// Who may use one asset's definition.
+    /// Who may use one asset's definition, one page of grants after `after`.
     ///
     /// # Errors
-    /// The read refusal and an internal error.
-    pub(crate) async fn access_list(&self, id: Uuid) -> Result<AssetAccessList, WyrdErrorResponse> {
+    /// `WYRD_SPEC_400_VALIDATION` for an `after` no page returned, the read
+    /// refusal and an internal error.
+    pub(crate) async fn access_list(
+        &self,
+        id: Uuid,
+        after: Option<&str>,
+    ) -> Result<AssetAccessList, WyrdErrorResponse> {
+        let after = after
+            .map(|cursor| {
+                Uuid::parse_str(cursor).map_err(|_| {
+                    WyrdErrorResponse::from(WyrdError::Validation {
+                        message: "after is not a next_cursor this list returned".to_owned(),
+                        details: json!({ "field": "after" }),
+                    })
+                })
+            })
+            .transpose()?;
         let mut conn = tenant_conn(self.state, self.caller).await?;
         let loaded = self
             .load(&mut conn, id, "analytics.access.list", None)
             .await?;
-        let access = Self::access_of(&mut conn, loaded).await?;
+        let access = Self::access_of(&mut conn, loaded, after).await?;
         conn.commit().await.map_err(internal)?;
         Ok(access)
     }
@@ -1745,12 +1751,9 @@ impl<'a> Analytics<'a> {
                     undecided.push((dependency, &target.loaded));
                 }
             }
-            let ids = undecided.iter().map(|(id, _)| *id).collect::<Vec<_>>();
-            let existing = Self::grants(&mut conn, &ids).await?;
+            let held = Self::held(&mut conn, subject, &undecided).await?;
             for (dependency, target) in undecided {
-                if existing.get(&dependency).is_some_and(|grants| {
-                    grants.iter().any(|grant| grant.subject == request.subject)
-                }) {
+                if held.contains(&dependency) {
                     continue;
                 }
                 if request.include_dependencies {
@@ -1798,12 +1801,40 @@ impl<'a> Analytics<'a> {
         insert_role_bindings(&mut conn, subject, &bindings)
             .await
             .map_err(internal)?;
-        let access = Self::access_of(&mut conn, loaded).await?;
+        let access = Self::access_of(&mut conn, loaded, None).await?;
         advance_authorization_revision(&mut conn)
             .await
             .map_err(internal)?;
         conn.commit().await.map_err(internal)?;
         Ok(access)
+    }
+
+    /// The assets among `assets` the subject already holds a grant on,
+    /// read in one statement bounded by their count; no statement when there
+    /// are none.
+    ///
+    /// # Errors
+    /// An internal error when the read fails or a stored scope is corrupt.
+    async fn held(
+        conn: &mut TenantConn<'_>,
+        subject: SubjectColumns,
+        assets: &[(Uuid, &Loaded)],
+    ) -> Result<BTreeSet<Uuid>, WyrdErrorResponse> {
+        let scopes = assets
+            .iter()
+            .map(|(id, _)| serde_json::to_value(asset_scope(*id)?).map_err(internal))
+            .collect::<Result<Vec<_>, WyrdErrorResponse>>()?;
+        subject_scopes(conn, subject, &scopes, &ANALYTICS_ROLES)
+            .await
+            .map_err(internal)?
+            .into_iter()
+            .map(
+                |scope| match serde_json::from_value(scope).map_err(internal)? {
+                    PermissionScope::Analytics(asset) => Ok(asset.as_uuid()),
+                    _ => Err(internal("a grant is not at an asset scope")),
+                },
+            )
+            .collect()
     }
 
     /// The id of the built-in role conferring `level`.
@@ -1846,7 +1877,7 @@ impl<'a> Analytics<'a> {
                 details: json!({ "binding_id": binding.to_string() }),
             }));
         }
-        let access = Self::access_of(&mut conn, loaded).await?;
+        let access = Self::access_of(&mut conn, loaded, None).await?;
         advance_authorization_revision(&mut conn)
             .await
             .map_err(internal)?;

@@ -1239,7 +1239,20 @@ pub struct AssetAccessGrant {
     pub level: AccessLevel,
 }
 
-/// Who may use one asset's definition.
+/// Which page of one asset's explicit grants to read.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[cfg_attr(feature = "server", derive(utoipa::IntoParams, utoipa::ToSchema))]
+#[serde(deny_unknown_fields)]
+pub struct ListAssetAccessQuery {
+    /// The previous page's `next_cursor`; the first page when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after: Option<String>,
+}
+
+/// Who may use one asset's definition: its maintainer, association and one
+/// page of at most [`LIST_PAGE_SIZE`] explicit grants in grant order.
+///
+/// A grant or revoke answers the first page as it stands after the change.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
 #[serde(deny_unknown_fields)]
@@ -1249,8 +1262,11 @@ pub struct AssetAccessList {
     /// Service family whose authority governs an associated asset.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub association: Option<AnalyticsAssociation>,
-    /// Explicit grants.
+    /// This page of explicit grants, oldest first.
     pub grants: Vec<AssetAccessGrant>,
+    /// Pass as `after` for the next page of grants; absent on the last page.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<String>,
 }
 
 /// Grant one account or group access to one library asset.

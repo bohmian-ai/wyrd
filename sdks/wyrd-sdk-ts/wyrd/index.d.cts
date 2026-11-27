@@ -81,12 +81,13 @@ export declare class NativeAnalytics {
    */
   references(id: string): Promise<NativeLifecycleResult>
   /**
-   * Shows one asset's maintainer, association and explicit grants.
+   * Shows one asset's maintainer, association and the page of explicit
+   * grants a serialized `ListAssetAccessQuery` names.
    *
    * # Errors
    * See the impl note.
    */
-  access(id: string): Promise<NativeLifecycleResult>
+  access(id: string, queryJson: string): Promise<NativeLifecycleResult>
   /**
    * Grants access from a serialized `GrantAssetAccessRequest`.
    *

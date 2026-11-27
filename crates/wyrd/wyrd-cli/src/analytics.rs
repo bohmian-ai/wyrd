@@ -12,7 +12,7 @@ use std::process::ExitCode;
 use clap::{Args, Subcommand};
 use wyrd_client::analytics::{
     Analytics, AnalyticsAssetId, AnalyticsAssetKind, CardName, CardUid, ExecuteDashboardRequest,
-    ExecutionSelections, ListAnalyticsAssetsQuery, RoleBindingId,
+    ExecutionSelections, ListAnalyticsAssetsQuery, ListAssetAccessQuery, RoleBindingId,
 };
 
 use crate::card::print_json;
@@ -34,8 +34,8 @@ pub enum AnalyticsCommand {
     Revisions(IdArgs),
     /// List the readable assets pinning one asset.
     References(IdArgs),
-    /// Show one asset's maintainer, association and grants.
-    Access(IdArgs),
+    /// Show one asset's maintainer, association and one page of grants.
+    Access(AccessArgs),
     /// Save a new asset from a `CreateAnalyticsAssetRequest` body.
     Create(BodyArgs),
     /// Save a new revision from an `UpdateAnalyticsAssetRequest` body.
@@ -102,6 +102,17 @@ pub struct GetArgs {
     /// Exact revision; the current one when absent.
     #[arg(long)]
     pub revision: Option<u32>,
+}
+
+/// Read one page of one asset's access.
+#[derive(Debug, Args)]
+pub struct AccessArgs {
+    /// Asset and deployment.
+    #[command(flatten)]
+    pub asset: IdArgs,
+    /// The previous page's `next_cursor`; the first page when absent.
+    #[arg(long, value_name = "CURSOR")]
+    pub after: Option<String>,
 }
 
 /// A request body read from a file or stdin.
@@ -198,9 +209,12 @@ pub async fn dispatch(command: AnalyticsCommand) -> Result<ExitCode, WyrdCliErro
         AnalyticsCommand::References(args) => {
             print_json(&connect(&args.endpoint).await?.references(&args.id).await?)
         }
-        AnalyticsCommand::Access(args) => {
-            print_json(&connect(&args.endpoint).await?.access(&args.id).await?)
-        }
+        AnalyticsCommand::Access(AccessArgs { asset, after }) => print_json(
+            &connect(&asset.endpoint)
+                .await?
+                .access(&asset.id, &ListAssetAccessQuery { after })
+                .await?,
+        ),
         AnalyticsCommand::Create(args) => {
             let request = read_body(&args.body_file, ANALYTICS_BODY)?;
             print_json(&connect(&args.endpoint).await?.create(&request).await?)

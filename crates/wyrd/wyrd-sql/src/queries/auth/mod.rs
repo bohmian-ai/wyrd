@@ -82,6 +82,7 @@ pub use role_bindings::{
     delete_group_membership, delete_role_binding, delete_scope_binding, insert_group,
     insert_group_membership, insert_role_binding, insert_role_bindings, list_group_memberships,
     list_groups, list_role_bindings, list_scope_bindings, replace_idp_user_bindings,
+    subject_scopes,
 };
 pub use roles::{
     RoleListRow, RoleRow, delete_role, insert_role, list_roles, role_by_id, role_by_name,

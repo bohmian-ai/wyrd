@@ -2881,6 +2881,11 @@ projections.
   `WYRD_VALA_400_QUERY_POPULATION_UNSUPPORTED`; the check plans the query and
   runs nothing. Listing with `service_uid` reads a family's assets as viewed
   in that exact version, so a reader of the version alone sees them.
+- **Access.** `GET /v1/analytics/assets/{id}/access` answers the maintainer,
+  association and one page of at most 100 explicit grants in grant order;
+  `next_cursor` passed as `after` reads the next page. A grant or revoke
+  answers the first page after the change. Dependency checks read the
+  recipient's own grants on the dependencies, never a displayed page.
 - **Execution.** Every run reads through the ordinary Bifrost query service
   as the viewer, never the author. A Service-scoped run restricts every scan
   to the selected exact version's population

@@ -4735,9 +4735,11 @@ test('a dashboard reads every panel in one execution per range, edits as a draft
   const analytics = await Analytics.connect({ client: WyrdClient.connect({ serverUrl: ui.serverUrl, credential: ui.adminKey }) });
   const chart = async (title: string, visualization: ChartDefinition['visualization']) =>
     (await analytics.create({ title, definition: { kind: 'chart', spec: { visualization, query: { inline: { sql: SPANS, parameters: ranged } } } } })).summary;
+  // Spare is the oldest of 101 charts, so only the picker's second page offers it.
+  const spare = await chart('Spare', { type: 'bar', x: 'at', y: ['spans'] });
   const spans = await chart('Spans', { type: 'timeseries', x: 'at', y: ['spans'] });
   const table = await chart('Span table', { type: 'table' });
-  const spare = await chart('Spare', { type: 'bar', x: 'at', y: ['spans'] });
+  await Promise.all(Array.from({ length: 98 }, (_, index) => chart(`Filler ${index}`, { type: 'stat', y: 'spans' })));
   const spec: Dashboard = {
     default_range: RANGE,
     variables: [],
@@ -4782,7 +4784,8 @@ test('a dashboard reads every panel in one execution per range, edits as a draft
     expect(new URL(page.url()).searchParams.get('last')).toBe('15m');
     expect(reads() - before).toBe(1);
 
-    // Editing reads the chart picker once and no data: moving or resizing a panel and placing a saved chart change only the draft.
+    // Editing reads the chart picker's first page and no data: moving or resizing a panel and placing a saved chart change only the draft.
+    // Spare is past the first 100 charts; More charts reads the next page in one listing and keeps the first page's charts.
     before = reads();
     await page.getByRole('link', { name: 'Edit', exact: true }).click();
     await page.getByRole('complementary', { name: 'Edit panels' }).waitFor();
@@ -4790,10 +4793,23 @@ test('a dashboard reads every panel in one execution per range, edits as a draft
     await page.keyboard.press('ArrowDown');
     await page.keyboard.press('Shift+ArrowDown');
     await page.keyboard.press('Enter');
-    await page.getByLabel('Add a saved chart').selectOption({ label: 'Spare · r1' });
+    const picker = page.getByLabel('Add a saved chart');
+    await page.getByRole('button', { name: 'More charts' }).waitFor();
+    expect(await picker.locator('option').count()).toBe(1 + 100);
+    expect(await picker.locator('option', { hasText: 'Spare · r1' }).count()).toBe(0);
+    const first = tap.take();
+    expect(first).toEqual(['GET /v1/analytics/assets?kind=chart']);
+    await page.getByRole('button', { name: 'More charts' }).click();
+    await picker.locator('option', { hasText: 'Spare · r1' }).waitFor({ state: 'attached' });
+    expect(await picker.locator('option').count()).toBe(1 + 101);
+    expect(await page.getByRole('button', { name: 'More charts' }).count()).toBe(0);
+    const more = tap.take();
+    expect(more).toHaveLength(1);
+    expect(more[0]).toMatch(/^GET \/v1\/analytics\/assets\?kind=chart&after=[^&]+$/);
+    await picker.selectOption({ label: 'Spare · r1' });
     await page.getByRole('button', { name: 'Add', exact: true }).click();
     await page.getByText('Save the dashboard to run this panel.').waitFor();
-    expect(tap.take()).toEqual(['GET /v1/analytics/assets?kind=chart']);
+    expect(tap.take()).toEqual([]);
     expect(runs).toBe(1);
     expect(reads() - before).toBe(0);
 

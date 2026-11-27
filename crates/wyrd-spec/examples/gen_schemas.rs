@@ -17,7 +17,7 @@ use wyrd_spec::analytics::{
     AnalyticsExecution, AssetAccessList, AssetReferenceList, AssetRevisionList,
     CopyAnalyticsAssetRequest, CreateAnalyticsAssetRequest, DashboardExecution,
     ExecuteAnalyticsRequest, ExecuteDashboardDefinitionRequest, ExecuteDashboardRequest,
-    GrantAssetAccessRequest, ListAnalyticsAssetsQuery, SetMaintainerRequest,
+    GrantAssetAccessRequest, ListAnalyticsAssetsQuery, ListAssetAccessQuery, SetMaintainerRequest,
     UpdateAnalyticsAssetRequest,
 };
 use wyrd_spec::auth::{
@@ -407,6 +407,7 @@ fn contracts() -> Value {
         ExecuteDashboardRequest,
         GrantAssetAccessRequest,
         ListAnalyticsAssetsQuery,
+        ListAssetAccessQuery,
         SetMaintainerRequest,
         UpdateAnalyticsAssetRequest,
     )

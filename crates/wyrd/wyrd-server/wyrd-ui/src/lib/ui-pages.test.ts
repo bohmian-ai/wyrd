@@ -25,6 +25,8 @@ import {
 import { presetLabel, rangeLabel, readInstant } from './TimePicker.svelte';
 import { actions as dashboardActions, load as loadDashboard } from '../routes/t/[tenantKey]/observe/dashboards/[id]/+page.server';
 import { load as loadDashboards } from '../routes/t/[tenantKey]/observe/dashboards/+page.server';
+import { GET as readDashboardAccess } from '../routes/t/[tenantKey]/observe/dashboards/[id]/access/+server';
+import { GET as readPickerCharts } from '../routes/t/[tenantKey]/observe/dashboards/charts/+server';
 import { actions as cardDetailActions } from '../routes/t/[tenantKey]/cards/detail/+page.server';
 import { DETAIL_PARAMS, closed, groupColumns, listInputs, listParams, moved, readState, selectedMetric, step, writeState, zoomed } from './observe-host';
 
@@ -3042,6 +3044,21 @@ test('the dashboard library reads one page per request and names the next', asyn
   const url = new URL('http://ui.test/t/acme/observe/dashboards?archived=1&after=c0');
   expect(await loadDashboards({ locals: { browserSession: session }, url } as never)).toMatchObject({ next: 'c1' });
   expect(calls).toEqual([['GET', '/analytics/assets?kind=dashboard&include_archived=true&after=c0', undefined]]);
+});
+
+test('the Share drawer and the chart picker read one page per request, forwarding its cursor', async () => {
+  for (const [read, path, expected] of [
+    [readDashboardAccess, 'board-1/access', 'GET /analytics/assets/board-1/access'],
+    [readDashboardAccess, 'board-1/access?after=b100', 'GET /analytics/assets/board-1/access?after=b100'],
+    [readPickerCharts, 'charts', 'GET /analytics/assets?kind=chart'],
+    [readPickerCharts, 'charts?after=c100', 'GET /analytics/assets?kind=chart&after=c100']
+  ] as const) {
+    const { calls, session } = bffSession(() => Response.json({ maintainer: 'p1', grants: [], assets: [], next_cursor: 'n' }));
+    const url = new URL(`http://ui.test/t/acme/observe/dashboards/${path}`);
+    const response = await read({ locals: { browserSession: session }, params: { id: 'board-1' }, url, request: new Request(url) } as never);
+    expect(await response.json()).toMatchObject({ next_cursor: 'n' });
+    expect(calls.map(([method, called]) => `${method} ${called}`)).toEqual([expected]);
+  }
 });
 
 test('saving and archiving a dashboard each make one call', async () => {

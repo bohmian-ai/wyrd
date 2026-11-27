@@ -1333,7 +1333,8 @@ impl<'s> Rum<'s> {
     }
 
     /// Web Vitals and resource latency of application `name` in `range`:
-    /// one statement whose rows are tagged by section.
+    /// one statement, one scan of the range, whose rows are tagged by
+    /// section.
     ///
     /// A view's vital is its latest sample, so a vital updated several times
     /// counts once, and its p75 is exact. Views whose browser cannot measure
@@ -1402,14 +1403,12 @@ impl<'s> Rum<'s> {
                             );
                         }
                     }
-                    Some("coverage") => {
+                    Some("view") => {
                         total = columns.count("n", row)?;
                         for (index, column) in ["lcp", "inp", "cls"].into_iter().enumerate() {
                             supported[index] = columns.count(column, row)?;
                         }
                         performance.sample_rate_count = columns.count("rates", row)?;
-                    }
-                    Some("rate") => {
                         if let Some(rate) = columns.float("sample_rate", row)? {
                             performance.sample_rates.push(rate);
                         }

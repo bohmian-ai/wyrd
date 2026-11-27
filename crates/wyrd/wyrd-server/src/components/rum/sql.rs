@@ -91,55 +91,64 @@ impl RumSql {
         )
     }
 
-    /// The one performance statement, its rows tagged by `section`:
-    /// `vital`, the exact p75 of each vital over each view's latest sample;
-    /// `coverage`, one row of all views, the views whose browser can measure
-    /// each vital, and the count of distinct sampling rates; `rate`, the
-    /// lowest [`MAX_SAMPLE_RATES`] distinct rates; and `resource`, the
-    /// slowest resources by p75. Every section is bounded: three vitals, one
-    /// coverage row, the rate cap, and the row limit.
+    /// The one performance statement, one scan of the range, its rows
+    /// tagged by `section`.
+    ///
+    /// The scan groups once by a key that depends on `kind`: a vital by view
+    /// and name, keeping the view's latest sample; a resource by name and
+    /// method, with its exact p75; and a view by sampling rate. The outer
+    /// levels read only that grouped result: `vital` rows carry the exact p75
+    /// of each vital over the views' latest samples; `view` rows are the
+    /// lowest [`MAX_SAMPLE_RATES`] rates, each carrying the range's total
+    /// views, the views whose browser can measure each vital, and the
+    /// distinct-rate count; `resource` rows are the slowest resources by p75,
+    /// up to the row limit. No level reads the table twice, since a reused
+    /// relation would be planned as another scan.
     pub(super) fn performance(&self) -> String {
         let scope = &self.scope;
         let limit = self.limit;
-        let text = "CAST(NULL AS VARCHAR)";
-        let int = "CAST(NULL AS BIGINT)";
-        let float = "CAST(NULL AS DOUBLE)";
-        let columns = "section, name, method, n, lcp, inp, cls, failures, rates, p75, sample_rate";
+        let support = |vital: &str| {
+            format!("sum(CASE WHEN vital_support LIKE '%{vital}%' THEN 1 ELSE 0 END)")
+        };
+        let (lcp, inp, cls) = (support("LCP"), support("INP"), support("CLS"));
         format!(
-            "SELECT {columns} FROM ( \
-             SELECT 'vital' AS section, name, {text} AS method, count(*) AS n, \
-                    {int} AS lcp, {int} AS inp, {int} AS cls, {int} AS failures, {int} AS rates, \
-                    percentile_cont(0.75) WITHIN GROUP (ORDER BY value) AS p75, \
-                    {float} AS sample_rate FROM ( \
-                 SELECT name, value, row_number() OVER ( \
-                     PARTITION BY view_id, name ORDER BY client_time DESC, sequence DESC \
-                 ) AS newest FROM {EVENTS} WHERE {scope} AND kind = 'vital') \
-             WHERE newest = 1 GROUP BY name \
-             UNION ALL \
-             SELECT 'coverage' AS section, {text} AS name, {text} AS method, count(*) AS n, \
-                    sum(CASE WHEN vital_support LIKE '%LCP%' THEN 1 ELSE 0 END) AS lcp, \
-                    sum(CASE WHEN vital_support LIKE '%INP%' THEN 1 ELSE 0 END) AS inp, \
-                    sum(CASE WHEN vital_support LIKE '%CLS%' THEN 1 ELSE 0 END) AS cls, \
-                    {int} AS failures, count(DISTINCT sample_rate) AS rates, {float} AS p75, \
-                    {float} AS sample_rate \
-             FROM {EVENTS} WHERE {scope} AND kind = 'view' \
-             UNION ALL \
-             SELECT 'rate' AS section, {text} AS name, {text} AS method, {int} AS n, \
-                    {int} AS lcp, {int} AS inp, {int} AS cls, {int} AS failures, {int} AS rates, \
-                    {float} AS p75, sample_rate FROM ( \
-                 SELECT DISTINCT sample_rate FROM {EVENTS} \
-                 WHERE {scope} AND kind = 'view' AND sample_rate IS NOT NULL \
-                 ORDER BY sample_rate LIMIT {MAX_SAMPLE_RATES}) \
-             UNION ALL \
-             SELECT 'resource' AS section, name, method, requests AS n, {int} AS lcp, \
-                    {int} AS inp, {int} AS cls, failures, {int} AS rates, p75_ms AS p75, \
-                    {float} AS sample_rate FROM ( \
-                 SELECT name, method, count(*) AS requests, \
-                        sum(CASE WHEN outcome <> 'ok' OR status_code >= 500 THEN 1 ELSE 0 END) \
-                            AS failures, \
-                        percentile_cont(0.75) WITHIN GROUP (ORDER BY duration_ms) AS p75_ms \
-                 FROM {EVENTS} WHERE {scope} AND kind = 'resource' \
-                 GROUP BY name, method ORDER BY p75_ms DESC LIMIT {limit}))"
+            "SELECT kind AS section, name, method, \
+                    CASE WHEN kind = 'view' THEN views ELSE n END AS n, \
+                    lcp, inp, cls, failures, rates, p75, sample_rate FROM ( \
+               SELECT kind, name, method, sample_rate, n, failures, p75, \
+                      sum(n) OVER (PARTITION BY kind) AS views, \
+                      sum(lcp) OVER (PARTITION BY kind) AS lcp, \
+                      sum(inp) OVER (PARTITION BY kind) AS inp, \
+                      sum(cls) OVER (PARTITION BY kind) AS cls, \
+                      count(*) OVER (PARTITION BY kind) AS rates, \
+                      row_number() OVER (PARTITION BY kind ORDER BY \
+                          CASE WHEN kind = 'resource' THEN -p75 ELSE sample_rate END \
+                          ASC NULLS FIRST) AS place FROM ( \
+                 SELECT kind, name, method, sample_rate, \
+                        CASE WHEN kind = 'vital' THEN count(*) ELSE sum(n) END AS n, \
+                        CASE WHEN kind = 'vital' \
+                             THEN percentile_cont(0.75) WITHIN GROUP (ORDER BY latest) \
+                             ELSE max(p75) END AS p75, \
+                        sum(lcp) AS lcp, sum(inp) AS inp, sum(cls) AS cls, \
+                        sum(failures) AS failures FROM ( \
+                   SELECT kind, CASE WHEN kind = 'vital' THEN view_id END AS view_id, \
+                          CASE WHEN kind = 'view' THEN NULL ELSE name END AS name, \
+                          CASE WHEN kind = 'resource' THEN method END AS method, \
+                          CASE WHEN kind = 'view' THEN sample_rate END AS sample_rate, \
+                          count(*) AS n, \
+                          last_value(value ORDER BY client_time, sequence) AS latest, \
+                          {lcp} AS lcp, {inp} AS inp, {cls} AS cls, \
+                          sum(CASE WHEN outcome <> 'ok' OR status_code >= 500 THEN 1 ELSE 0 END) \
+                              AS failures, \
+                          percentile_cont(0.75) WITHIN GROUP (ORDER BY duration_ms) AS p75 \
+                   FROM {EVENTS} WHERE {scope} AND kind IN ('vital', 'view', 'resource') \
+                   GROUP BY kind, CASE WHEN kind = 'vital' THEN view_id END, \
+                            CASE WHEN kind = 'view' THEN NULL ELSE name END, \
+                            CASE WHEN kind = 'resource' THEN method END, \
+                            CASE WHEN kind = 'view' THEN sample_rate END) \
+                 GROUP BY kind, name, method, sample_rate)) \
+             WHERE kind = 'vital' OR (kind = 'resource' AND place <= {limit}) \
+                OR (kind = 'view' AND place <= {MAX_SAMPLE_RATES})"
         )
     }
 }
@@ -192,7 +201,7 @@ mod tests {
             );
             assert!(statement.contains(EVENTS), "{read}");
             assert!(
-                statement.contains("LIMIT"),
+                statement.contains("LIMIT") || statement.contains("place <= "),
                 "{read} is bounded: {statement}"
             );
             assert!(
@@ -209,8 +218,62 @@ mod tests {
         // The sampling-rate breakdown is capped, never grouped open-ended;
         // its full cardinality is a count.
         let performance = sql.performance();
-        assert!(!performance.contains("GROUP BY sample_rate"));
-        assert!(performance.contains(&format!("ORDER BY sample_rate LIMIT {MAX_SAMPLE_RATES}")));
-        assert!(performance.contains("count(DISTINCT sample_rate)"));
+        assert!(performance.contains(&format!("place <= {MAX_SAMPLE_RATES}")));
+    }
+
+    /// Proves the performance statement scans the events range once: its
+    /// plan over the table holds exactly one table scan, so no section
+    /// reads the range again, and the statement plans and runs over an
+    /// empty range.
+    ///
+    /// # Panics
+    /// Panics when the statement does not plan or run, or plans other than
+    /// one scan.
+    #[tokio::test(flavor = "current_thread")]
+    async fn performance_scans_the_range_once() {
+        use std::sync::Arc;
+
+        use arrow::datatypes::Schema;
+        use datafusion::datasource::MemTable;
+        use datafusion::physical_plan::displayable;
+        use datafusion::prelude::{SessionConfig, SessionContext};
+        use vala_bifrost_redux::tables::{DomainTable as _, RumEventsTable};
+
+        let context = SessionContext::new_with_config(
+            SessionConfig::new().with_default_catalog_and_schema("bifrost", "rum"),
+        );
+        let schema = Arc::new(Schema::new(RumEventsTable::arrow_fields()));
+        let table = MemTable::try_new(schema, vec![Vec::new()]).expect("an empty table");
+        context
+            .register_table("events", Arc::new(table))
+            .expect("the table registers");
+        let range = RumRange {
+            from: Utc::now() - chrono::TimeDelta::hours(1),
+            to: Utc::now(),
+            limit: None,
+        };
+        let frame = context
+            .sql(&RumSql::new(Uuid::now_v7(), &range, 100).performance())
+            .await
+            .expect("the statement plans");
+        let plan = frame
+            .clone()
+            .create_physical_plan()
+            .await
+            .expect("the statement plans physically");
+        let text = displayable(plan.as_ref()).indent(true).to_string();
+        assert_eq!(
+            text.matches("DataSourceExec").count(),
+            1,
+            "one scan: {text}"
+        );
+        assert!(
+            frame
+                .collect()
+                .await
+                .expect("the statement runs")
+                .iter()
+                .all(|batch| batch.num_rows() == 0)
+        );
     }
 }

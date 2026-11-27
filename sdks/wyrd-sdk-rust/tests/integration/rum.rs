@@ -1323,3 +1323,81 @@ async fn an_error_read_matches_maps_once_and_resolves_the_reader_once() {
     );
     deployment.shutdown().await;
 }
+
+/// An initial session deep link through the composed explorer read returns
+/// the selector page, the application, the sessions view and the open
+/// timeline from exactly one application-table statement.
+///
+/// # Panics
+/// Panics when the read fails, a section is missing, or the handler runs
+/// other than one application statement.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the repository-managed Postgres journey lifecycle"]
+async fn a_deep_link_reads_its_application_once() {
+    let statements = wyrd_testing::StatementCapture::installed(&["get_explorer"]);
+    let (deployment, rum, release) = registered().await;
+    let session = Uuid::now_v7();
+    rum.ingest(
+        &storefront(),
+        &batch(&release, vec![event(session, 1, Utc::now(), view())]),
+    )
+    .await
+    .expect("ingests");
+    deployment
+        .server()
+        .flush_bifrost()
+        .await
+        .expect("rows publish");
+    let token = deployment
+        .admin()
+        .access_token()
+        .await
+        .expect("access token mints");
+    let range = now_range();
+    let url = format!(
+        "{}/v1/rum/explorer",
+        deployment
+            .server()
+            .base_url()
+            .expect("bound server has a URL")
+    );
+
+    statements.take();
+    let explorer: serde_json::Value = reqwest::Client::new()
+        .get(url)
+        .header("X-Wyrd-Access-Token", format!("Bearer {}", token.expose()))
+        .query(&[
+            ("app", "storefront".to_owned()),
+            ("from", range.from.to_rfc3339()),
+            ("to", range.to.to_rfc3339()),
+            ("tab", "sessions".to_owned()),
+            ("session", session.to_string()),
+            ("applications", "true".to_owned()),
+        ])
+        .send()
+        .await
+        .expect("the explorer answers")
+        .error_for_status()
+        .expect("the explorer reads")
+        .json()
+        .await
+        .expect("an explorer body");
+    let run = statements.take_touching(&["wyrd.rum_applications"]);
+    assert_eq!(explorer["problems"], json!([]), "{explorer}");
+    assert_eq!(explorer["application"]["name"], "storefront");
+    assert_eq!(
+        explorer["applications"]["applications"][0]["name"],
+        "storefront"
+    );
+    assert_eq!(
+        explorer["sessions"]["sessions"][0]["session_id"],
+        session.to_string()
+    );
+    assert_eq!(
+        explorer["timeline"]["events"].as_array().map(Vec::len),
+        Some(1),
+        "{explorer}"
+    );
+    assert_eq!(run.len(), 1, "one application statement: {run:?}");
+    deployment.shutdown().await;
+}

@@ -121,6 +121,9 @@ WIRE_ROOTS = [
     # Browser RUM.
     "RumApplication",
     "RumApplicationList",
+    "RumApplicationPage",
+    "RumExplorer",
+    "RumExplorerQuery",
     "RumApplicationWrite",
     "RumBatch",
     "RumBatchReceipt",

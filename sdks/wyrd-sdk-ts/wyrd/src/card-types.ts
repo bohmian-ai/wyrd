@@ -9033,15 +9033,34 @@ export interface RumApplication {
  */
 export interface RumApplicationList {
   /**
-   * Applications ordered by name.
+   * Applications ordered by name, at most the page's limit.
    */
   readonly applications: readonly RumApplication[];
+  /**
+   * When more readable applications follow, the name to pass as `after`
+   * for the next page; `None` on the last page.
+   */
+  readonly next_after: RumApplicationName | null;
 }
 
 /**
  * Tenant-unique name of one browser RUM application.
  */
 export type RumApplicationName = string;
+
+/**
+ * One keyset page of the application listing.
+ */
+export interface RumApplicationPage {
+  /**
+   * Return applications named after this one; absent for the first page.
+   */
+  readonly after: RumApplicationName | null;
+  /**
+   * Most applications returned, 1 to 500; default 100.
+   */
+  readonly limit: number | null;
+}
 
 /**
  * Create or replace one RUM application.
@@ -9408,6 +9427,96 @@ export interface RumEventVital {
 }
 
 /**
+ * An explorer read's answer. Each requested section is either present or
+ * named in `problems`; a refused section never fails the others.
+ */
+export interface RumExplorer {
+  /**
+   * The application read; absent when none is named and the caller may
+   * read none, or when it is refused.
+   */
+  readonly application?: RumApplication | null;
+  /**
+   * The first selector page, when requested.
+   */
+  readonly applications?: RumApplicationList | null;
+  /**
+   * The open error.
+   */
+  readonly error?: RumErrorDetail | null;
+  /**
+   * The error groups, when that view was requested.
+   */
+  readonly errors?: RumErrorGroupList | null;
+  /**
+   * The performance summary, when that view was requested.
+   */
+  readonly performance?: RumPerformance | null;
+  /**
+   * The sections that were refused.
+   */
+  readonly problems: readonly RumSectionProblem[];
+  /**
+   * The session list, when that view was requested.
+   */
+  readonly sessions?: RumSessionList | null;
+  /**
+   * The open session's timeline.
+   */
+  readonly timeline?: RumSessionTimeline | null;
+}
+
+/**
+ * One explorer read: an application, optionally the first selector page,
+ * one view over one range, and one open session or error, composed by the
+ * server so a page needs one request and one application lookup.
+ */
+export interface RumExplorerQuery {
+  /**
+   * The application; absent means the first one the caller may read.
+   */
+  readonly app: RumApplicationName | null;
+  /**
+   * Whether to include the first page of the application selector.
+   */
+  readonly applications: boolean;
+  /**
+   * The error event to read; it wins over `session`.
+   */
+  readonly error: string | null;
+  /**
+   * Inclusive start of ingestion time.
+   */
+  readonly from: string;
+  /**
+   * Most rows a view returns, 1 to 500; default 100.
+   */
+  readonly limit: number | null;
+  /**
+   * The session whose timeline to read.
+   */
+  readonly session: string | null;
+  /**
+   * The view to read; absent reads none.
+   */
+  readonly tab: RumExplorerTab | null;
+  /**
+   * Exclusive end of ingestion time.
+   */
+  readonly to: string;
+}
+
+/**
+ * A section of an explorer read.
+ */
+export type RumExplorerSection = "application" | "sessions" | "errors" | "performance" | "timeline" | "error";
+
+/**
+ * One view of the Browser explorer.
+ */
+export type RumExplorerTab = "sessions" | "errors" | "performance";
+
+/**
  * How a browser request was issued.
  */
 export type RumInitiator = "fetch" | "xhr";
@@ -9441,7 +9550,13 @@ export interface RumPerformance {
    */
   readonly resources: readonly RumResourceSummary[];
   /**
-   * Distinct sampling rates in range; sampled data is not total traffic.
+   * How many distinct sampling rates the range holds; more than
+   * `sample_rates.len()` when the list is cut at [`MAX_SAMPLE_RATES`].
+   */
+  readonly sample_rate_count: number;
+  /**
+   * The lowest distinct sampling rates in range, at most
+   * [`MAX_SAMPLE_RATES`]; sampled data is not total traffic.
    */
   readonly sample_rates: readonly number[];
   /**
@@ -9563,6 +9678,20 @@ export interface RumSdk {
    * SDK version.
    */
   readonly version: string;
+}
+
+/**
+ * The refusal one explorer section was answered with.
+ */
+export interface RumSectionProblem {
+  /**
+   * Its stable problem, as the section's own route would return it.
+   */
+  readonly problem: WyrdProblem;
+  /**
+   * The refused section.
+   */
+  readonly section: RumExplorerSection;
 }
 
 /**

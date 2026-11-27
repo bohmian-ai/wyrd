@@ -82,11 +82,13 @@ async function startBff(serverUrl: string): Promise<{ url: string; stop: () => v
   return { url, stop: () => child.kill() };
 }
 
-/** A loopback hop to `target` that records the method and path of every request it forwards. */
+/** A loopback hop to `target` that records the method, path and query (less the time window) of every request it forwards. */
 async function countingHop(target: string) {
   const seen: string[] = [];
   const hop = await listen((req, res) => {
-    seen.push(`${req.method} ${new URL(req.url ?? '/', target).pathname}`);
+    const url = new URL(req.url ?? '/', target);
+    for (const key of ['from', 'to']) url.searchParams.delete(key);
+    seen.push(`${req.method} ${url.pathname}${url.search}`);
     const upstream = httpRequest(new URL(req.url ?? '/', target), { method: req.method, headers: req.headers }, (answer) => {
       res.writeHead(answer.statusCode ?? 502, answer.headers);
       answer.pipe(res);
@@ -364,12 +366,12 @@ test('a shop collects through its relay and the explorer reads sessions, errors,
   expect(resources.find((each) => each.url.endsWith('/pixel'))?.trace_id).toBeNull();
   ui.flush();
 
-  // The explorer: one application read and one view read per load, nothing repeated, and each view
-  // read is the Bifrost executions its tab needs: one for sessions or errors, three for performance,
-  // one more for an open drawer.
+  // The explorer: the first paint is one read of the selector, the application, its view and any open
+  // drawer; later navigation reads only what changed. Each read is the Bifrost executions its sections
+  // need: one for the tab's view, one for an open drawer.
   const page = await signIn(ui.browser, ui.base, ui.adminKey);
   const root = `${ui.base}/t/${TENANT}/rum`;
-  const reads = (...paths: string[]) => paths.map((path) => `GET /v1/rum/applications${path}`);
+  const reads = (...queries: string[]) => queries.map((query) => `GET /v1/rum/explorer?${query}`);
   ui.hop.take();
   let before = ui.reads();
   await page.goto(root);
@@ -378,17 +380,17 @@ test('a shop collects through its relay and the explorer reads sessions, errors,
   expect(await sessionRow.count()).toBe(2);
   expect(await page.getByTestId('rum-sampled').textContent()).toContain('Sampled at 100%');
   expect(await page.getByTestId('rum-setup').textContent()).toContain(`Service ${APP}`);
-  expect(ui.hop.take()).toEqual(reads('', `/${APP}/sessions`));
+  expect(ui.hop.take()).toEqual(reads('tab=sessions&applications=true'));
   expect(ui.reads() - before).toBe(1);
 
-  // Opening the session reads its timeline beside the list and links the traced request to its backend trace.
+  // Opening the session reads only its timeline, never the list again, and links the traced request to its backend trace.
   before = ui.reads();
   await sessionRow.nth(1).getByRole('link').click();
   const timeline = page.getByRole('list', { name: 'Session timeline' });
   await timeline.getByText('route change').waitFor();
   const sessionId = new URL(page.url()).searchParams.get('session');
-  expect(ui.hop.take().sort()).toEqual(reads('', `/${APP}/sessions`, `/${APP}/sessions/${sessionId}`).sort());
-  expect(ui.reads() - before).toBe(2);
+  expect(ui.hop.take()).toEqual(reads(`app=${APP}&session=${sessionId}`));
+  expect(ui.reads() - before).toBe(1);
   expect(await timeline.textContent()).toContain('checkout');
   const traceLink = timeline.getByRole('link', { name: /^Trace / }).first();
   const traceId = new URL((await traceLink.getAttribute('href')) ?? '', ui.base).searchParams.get('trace');
@@ -400,14 +402,23 @@ test('a shop collects through its relay and the explorer reads sessions, errors,
   await page.getByText('GET /api/cart').first().waitFor();
   ui.hop.take();
 
-  // Closing the drawer returns to the tab's one execution.
+  // A deep link is one read with both executions; closing its drawer reads nothing.
+  before = ui.reads();
   await page.goto(`${root}?session=${sessionId}`);
   await timeline.waitFor();
-  ui.hop.take();
+  expect(ui.hop.take()).toEqual(reads(`tab=sessions&session=${sessionId}&applications=true`));
+  expect(ui.reads() - before).toBe(2);
   before = ui.reads();
   await page.keyboard.press('Escape');
   await expect.poll(() => new URL(page.url()).searchParams.has('session')).toBe(false);
-  await expect.poll(() => ui.hop.take()).toEqual(reads('', `/${APP}/sessions`));
+  await timeline.waitFor({ state: 'detached' });
+  expect(ui.hop.take()).toEqual([]);
+  expect(ui.reads() - before).toBe(0);
+
+  // Changing the range rereads the view alone, never the selector.
+  await page.getByRole('navigation', { name: 'Range' }).getByRole('link', { name: '6h' }).click();
+  await expect.poll(() => new URL(page.url()).searchParams.get('range')).toBe('6h');
+  await expect.poll(() => ui.hop.take()).toEqual(reads(`app=${APP}&tab=sessions`));
   expect(ui.reads() - before).toBe(1);
 
   // Errors group by type and message; the stack resolves against the uploaded map for a source reader.
@@ -416,15 +427,15 @@ test('a shop collects through its relay and the explorer reads sessions, errors,
   const groups = page.getByRole('region', { name: 'Errors' }).getByRole('row');
   await groups.nth(2).waitFor();
   expect(await groups.count()).toBe(3);
-  expect(ui.hop.take()).toEqual(reads('', `/${APP}/errors`));
+  expect(ui.hop.take()).toEqual(reads('tab=errors&applications=true'));
   expect(ui.reads() - before).toBe(1);
   before = ui.reads();
   await groups.filter({ hasText: 'TypeError' }).getByRole('link').click();
   await page.getByTestId('rum-mapping').waitFor();
   expect(await page.getByTestId('rum-mapping').textContent()).toBe('Resolved');
   const errorId = new URL(page.url()).searchParams.get('error');
-  expect(ui.hop.take().sort()).toEqual(reads('', `/${APP}/errors`, `/${APP}/errors/${errorId}`).sort());
-  expect(ui.reads() - before).toBe(2);
+  expect(ui.hop.take()).toEqual(reads(`app=${APP}&error=${errorId}`));
+  expect(ui.reads() - before).toBe(1);
   const frames = page.getByRole('region', { name: 'Original frames' });
   expect(await frames.textContent()).toContain('webpack://src/math.ts');
   expect(await page.content()).not.toContain('secret source');
@@ -439,20 +450,21 @@ test('a shop collects through its relay and the explorer reads sessions, errors,
   expect(await vitals.getByRole('row').count()).toBe(4);
   expect(await vitals.getByRole('row', { name: /^LCP/ }).textContent()).toMatch(/of 2/);
   expect(await page.getByRole('region', { name: 'Slowest requests' }).textContent()).toContain('/api/fail');
-  expect(ui.hop.take()).toEqual(reads('', `/${APP}/performance`));
-  expect(ui.reads() - before).toBe(3);
+  expect(ui.hop.take()).toEqual(reads('tab=performance&applications=true'));
+  expect(ui.reads() - before).toBe(1);
 
-  // An error opened over performance adds its one execution, and closing it returns to three.
+  // An error opened over performance adds its one execution, and closing it reads nothing.
   before = ui.reads();
   await page.goto(`${root}?tab=performance&error=${errorId}`);
   await page.getByTestId('rum-mapping').waitFor();
-  expect(ui.hop.take().sort()).toEqual(reads('', `/${APP}/performance`, `/${APP}/errors/${errorId}`).sort());
-  expect(ui.reads() - before).toBe(4);
+  expect(ui.hop.take()).toEqual(reads(`tab=performance&error=${errorId}&applications=true`));
+  expect(ui.reads() - before).toBe(2);
   before = ui.reads();
   await page.keyboard.press('Escape');
   await expect.poll(() => new URL(page.url()).searchParams.has('error')).toBe(false);
-  await expect.poll(() => ui.hop.take()).toEqual(reads('', `/${APP}/performance`));
-  expect(ui.reads() - before).toBe(3);
+  await page.getByTestId('rum-mapping').waitFor({ state: 'detached' });
+  expect(ui.hop.take()).toEqual([]);
+  expect(ui.reads() - before).toBe(0);
   await capture(page, page.url(), 'performance');
   await capture(page, root, 'sessions');
 
@@ -476,13 +488,18 @@ test('the explorer names an empty tenant, a missing application and a refused re
   const before = ui.reads('empty');
   await empty.goto(`${ui.base}/t/rum-empty/rum`);
   await empty.getByText('No browser applications yet').waitFor();
-  expect(ui.hop.take()).toEqual(['GET /v1/rum/applications']);
+  expect(ui.hop.take()).toEqual(['GET /v1/rum/explorer?tab=sessions&applications=true']);
   expect(ui.reads('empty') - before).toBe(0);
   await capture(empty, empty.url(), 'empty');
 
   const admin = await signIn(ui.browser, ui.base, ui.adminKey);
-  await admin.goto(`${ui.base}/t/${TENANT}/rum?app=gone`);
+  // A missing application costs its one lookup in one read; no doomed view or drawer read follows.
+  ui.hop.take();
+  const beforeGone = ui.reads();
+  await admin.goto(`${ui.base}/t/${TENANT}/rum?app=gone&session=00000000-0000-4000-8000-000000000000`);
   await admin.getByText('No application named gone').waitFor();
+  expect(ui.hop.take()).toEqual(['GET /v1/rum/explorer?app=gone&tab=sessions&session=00000000-0000-4000-8000-000000000000&applications=true']);
+  expect(ui.reads() - beforeGone).toBe(0);
   expect(await admin.locator('ul.apps').getByRole('link', { name: APP, exact: true }).count()).toBe(1);
 
   const viewer = await signIn(ui.browser, ui.base, ui.viewerKey);
@@ -685,4 +702,30 @@ test('a reused XHR records each request once and a stopped page sends nothing as
   expect(events.flatMap((event) => (event.kind === 'action' ? [event.action.name] : []))).toEqual(['held-while-stopped']);
   expect([states.stopped.state, states.stopped.queued, states.stopped.delivered]).toEqual(['stopped', 10, 0]);
   expect([states.final.state, states.final.queued, states.final.delivered, states.final.dropped.cleared]).toEqual(['started', 0, 10, 1]);
+});
+
+test('a tenant with more applications than one selector page reaches the next page in one request', async ({ ui }) => {
+  // 101 more applications sort after the shop, so the first page is the shop and 99 of them.
+  const names = Array.from({ length: 101 }, (_, index) => `zz-${String(index).padStart(3, '0')}`);
+  for (const name of names) await ui.rum.putApplication(name, { service: APP, environments: ['production'] });
+  const page = await signIn(ui.browser, ui.base, ui.adminKey);
+  const selector = page.locator('#rum-app option');
+  ui.hop.take();
+
+  // The selected application past the first page is still shown and selected.
+  await page.goto(`${ui.base}/t/${TENANT}/rum?app=zz-100`);
+  await page.getByTestId('rum-setup').waitFor();
+  expect(ui.hop.take()).toEqual(['GET /v1/rum/explorer?app=zz-100&tab=sessions&applications=true']);
+  expect(await selector.count()).toBe(101);
+  expect(await page.locator('#rum-app').inputValue()).toBe('zz-100');
+
+  // "More applications" reads the next page once and appends it; the last page ends the control.
+  await page.getByRole('button', { name: 'More applications' }).click();
+  await expect.poll(() => selector.count()).toBe(102);
+  expect(ui.hop.take()).toEqual(['GET /v1/rum/applications?after=zz-098']);
+  expect(await selector.allTextContents()).toEqual(['shop', ...names]);
+  expect(await page.getByRole('button', { name: 'More applications' }).count()).toBe(0);
+  expect(await page.locator('#rum-app').inputValue()).toBe('zz-100');
+
+  for (const name of names) await ui.rum.deleteApplication(name);
 });

@@ -22,12 +22,13 @@ use arrow::datatypes::{
 };
 use base64::Engine as _;
 use chrono::{DateTime, Utc};
+use futures_util::{StreamExt as _, TryStreamExt as _};
 use serde_json::json;
 use sha2::{Digest as _, Sha256};
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
-use vala_bifrost_redux::catalog::{BifrostCatalogError, TableRef};
+use vala_bifrost_redux::catalog::{BifrostCatalogError, TableRef, TableUid};
 use vala_bifrost_redux::namespaces::BifrostNamespace;
 use vala_bifrost_redux::tables::DomainTable as _;
 use vala_bifrost_redux::tables::RumEventsTable;
@@ -43,12 +44,13 @@ use wyrd_spec::envelope::CardKind;
 use wyrd_spec::error::WyrdError;
 use wyrd_spec::ids::{RumApplicationName, RumSourceArtifactId};
 use wyrd_spec::rum::{
-    MAX_SOURCE_MAP_BYTES, RumApplication, RumApplicationList, RumApplicationWrite, RumBatch,
-    RumBatchReceipt, RumContractError, RumErrorDetail, RumErrorGroup, RumErrorGroupList, RumEvent,
-    RumEventBody, RumMappingStatus, RumPerformance, RumRange, RumResolvedFrame, RumResourceSummary,
-    RumSessionList, RumSessionSummary, RumSessionTimeline, RumSourceArtifact,
-    RumSourceArtifactIdentity, RumSourceArtifactList, RumStackMapping, RumStoredEvent,
-    RumVitalName, RumVitalSummary,
+    MAX_SOURCE_MAP_BYTES, RumApplication, RumApplicationList, RumApplicationPage,
+    RumApplicationWrite, RumBatch, RumBatchReceipt, RumContractError, RumErrorDetail,
+    RumErrorGroup, RumErrorGroupList, RumEvent, RumEventBody, RumExplorer, RumExplorerQuery,
+    RumExplorerSection, RumExplorerTab, RumMappingStatus, RumPerformance, RumRange,
+    RumResolvedFrame, RumResourceSummary, RumSectionProblem, RumSessionList, RumSessionSummary,
+    RumSessionTimeline, RumSourceArtifact, RumSourceArtifactIdentity, RumSourceArtifactList,
+    RumStackFrame, RumStackMapping, RumStoredEvent, RumVitalName, RumVitalSummary,
 };
 use wyrd_spec::vala::BifrostError;
 use wyrd_spec::vala::api::BifrostQueryRequest;
@@ -62,7 +64,9 @@ use wyrd_sql::queries::rum::{
 use wyrd_storage::error::StorageError;
 use wyrd_storage::tenant_path;
 
-use super::source_map::{SourceMap, off_worker, parse_stack, url_path};
+use super::source_map::{
+    DECODE_PERMITS, SourceMap, admit, admitted, off_worker, parse_stack, url_path,
+};
 use super::sql::{EVENTS, RumSql};
 use crate::audit;
 use crate::components::auth::Caller;
@@ -182,6 +186,22 @@ impl<'s> Rum<'s> {
             .await
             .map_err(unavailable)?
             .ok_or_else(|| not_found("application", name.as_str()))?;
+        self.authorize_application(caller, &row, action, operation)?;
+        Ok(row)
+    }
+
+    /// Authorizes `action` on stored application `row`'s Service family.
+    ///
+    /// # Errors
+    /// Returns the mapped permission denial, or an internal error for an
+    /// invalid stored Service name.
+    fn authorize_application(
+        &self,
+        caller: &Caller,
+        row: &RumApplicationRow,
+        action: Action,
+        operation: &str,
+    ) -> Result<(), WyrdError> {
         let service = wyrd_spec::ids::CardName::new(row.service_name.clone())
             .map_err(|_| WyrdError::internal("stored RUM service name is invalid"))?;
         audit::authorize(
@@ -189,9 +209,9 @@ impl<'s> Rum<'s> {
             caller,
             &Self::service_permission(action, &service),
             operation,
-            &format!("rum_application:{name}"),
-        )?;
-        Ok(row)
+            &format!("rum_application:{}", row.name),
+        )
+        .map(drop)
     }
 
     /// The wire view of a stored application.
@@ -282,35 +302,101 @@ impl<'s> Rum<'s> {
         Self::view(row)
     }
 
-    /// Lists the applications whose Service family the caller may read.
+    /// Lists one keyset page of the applications whose Service family the
+    /// caller may read: one bounded statement.
     ///
     /// # Errors
-    /// Returns storage unavailability.
+    /// Returns `WYRD_RUM_400_INVALID_REQUEST` for an invalid page size, or
+    /// storage unavailability.
     pub async fn list_applications(
         &self,
         caller: &Caller,
+        page: &RumApplicationPage,
     ) -> Result<RumApplicationList, WyrdError> {
+        let limit = page.limit().map_err(|error| invalid(&error))?;
         let mut conn = self.conn(caller).await?;
-        let rows = rum::rum_applications(&mut conn)
-            .await
-            .map_err(unavailable)?;
+        let (listed, _) = self
+            .application_page(caller, &mut conn, page.after.as_ref(), limit, None)
+            .await?;
         conn.commit().await.map_err(unavailable)?;
-        let mut applications = Vec::with_capacity(rows.len());
-        for row in rows {
-            let Ok(service) = wyrd_spec::ids::CardName::new(row.service_name.clone()) else {
-                continue;
-            };
-            let readable = caller
-                .principal
-                .effective_permissions
-                .contains(&Self::service_permission(Action::Read, &service));
-            if readable {
-                applications.push(Self::view(row)?);
-            }
-        }
-        Ok(RumApplicationList { applications })
+        listed.into_view()
     }
 
+    /// Reads, in one statement, up to `limit` applications after `after`
+    /// whose Service family the caller may read, and the application named
+    /// `selected` whatever its family, which the caller then authorizes.
+    ///
+    /// The caller's readable Service families filter the page in SQL before
+    /// its limit, so a narrowly scoped reader never pages through denied
+    /// rows; each row is still checked against the full permission set.
+    ///
+    /// # Errors
+    /// Returns storage unavailability.
+    async fn application_page(
+        &self,
+        caller: &Caller,
+        conn: &mut TenantConn<'_>,
+        after: Option<&RumApplicationName>,
+        limit: u32,
+        selected: Option<&RumApplicationName>,
+    ) -> Result<(Listed, Option<RumApplicationRow>), WyrdError> {
+        let services: Option<Vec<String>> = caller
+            .principal
+            .effective_permissions
+            .card_objects(&Resource::Cards, &Action::Read)
+            .map(|scopes| {
+                scopes
+                    .into_iter()
+                    .filter_map(|scope| match scope {
+                        CardPermissionScope::Family {
+                            kind: CardKind::Service,
+                            name,
+                        } => Some(name.as_str().to_owned()),
+                        _ => None,
+                    })
+                    .collect()
+            });
+        let fetch = if limit == 0 { 0 } else { i64::from(limit) + 1 };
+        let rows = rum::rum_application_page(
+            conn,
+            after.map(RumApplicationName::as_str),
+            fetch,
+            services.as_deref(),
+            selected.map(RumApplicationName::as_str),
+        )
+        .await
+        .map_err(unavailable)?;
+        let mut picked = None;
+        let mut page = Vec::new();
+        for listed in rows {
+            if listed.selected {
+                picked = Some(listed.row);
+            } else {
+                page.push(listed.row);
+            }
+        }
+        let next_after = if page.len() > limit as usize {
+            page.truncate(limit as usize);
+            page.last().map(|row| row.name.clone())
+        } else {
+            None
+        };
+        page.retain(|row| {
+            wyrd_spec::ids::CardName::new(row.service_name.clone()).is_ok_and(|service| {
+                caller
+                    .principal
+                    .effective_permissions
+                    .contains(&Self::service_permission(Action::Read, &service))
+            })
+        });
+        Ok((
+            Listed {
+                rows: page,
+                next_after,
+            },
+            picked,
+        ))
+    }
     /// Deletes application `name`, its source artifacts' private objects,
     /// receipts, and index rows. Stored events stay under Bifrost retention.
     ///
@@ -769,38 +855,51 @@ impl<'s> Rum<'s> {
             .application(caller, &mut conn, name, Action::Read, operation)
             .await?;
         conn.commit().await.map_err(unavailable)?;
+        let table = self.event_table(caller).await?;
+        let exists = self.authorize_events(caller, table.as_ref(), operation)?;
+        Ok((application, exists))
+    }
+
+    /// The tenant's `bifrost.rum.events` table, `None` when never written.
+    ///
+    /// # Errors
+    /// Returns service unavailability when the Bifrost catalog cannot answer.
+    async fn event_table(&self, caller: &Caller) -> Result<Option<TableUid>, WyrdError> {
         let table = TableRef::new(BifrostNamespace::Rum, RumEventsTable::NAME);
         let catalog = self
             .state
             .bifrost
             .catalog()
             .ok_or_else(|| unavailable("this replica has no Bifrost catalog"))?;
-        let table_uid = match catalog.table_uid(&table, caller.data_tenant_id).await {
-            Ok(uid) => uid,
-            Err(BifrostCatalogError::TableNotFound(_)) => {
-                audit::authorize(
-                    self.state,
-                    caller,
-                    &Permission::bifrost_query_read(),
-                    operation,
-                    EVENTS,
-                )?;
-                return Ok((application, false));
-            }
-            Err(other) => return Err(unavailable(other)),
-        };
-        audit::authorize(
-            self.state,
-            caller,
-            &Permission {
+        match catalog.table_uid(&table, caller.data_tenant_id).await {
+            Ok(uid) => Ok(Some(uid)),
+            Err(BifrostCatalogError::TableNotFound(_)) => Ok(None),
+            Err(other) => Err(unavailable(other)),
+        }
+    }
+
+    /// Authorizes `operation`'s read of the event table `table`, and returns
+    /// whether it exists; an unwritten table needs `bifrost_query:read`.
+    ///
+    /// # Errors
+    /// Returns the mapped permission denial.
+    fn authorize_events(
+        &self,
+        caller: &Caller,
+        table: Option<&TableUid>,
+        operation: &str,
+    ) -> Result<bool, WyrdError> {
+        let permission = match table {
+            Some(uid) => Permission {
                 resource: Resource::BifrostQuery,
                 action: Action::Read,
-                scope: table.permission_scope(&table_uid),
+                scope: TableRef::new(BifrostNamespace::Rum, RumEventsTable::NAME)
+                    .permission_scope(uid),
             },
-            operation,
-            EVENTS,
-        )?;
-        Ok((application, true))
+            None => Permission::bifrost_query_read(),
+        };
+        audit::authorize(self.state, caller, &permission, operation, EVENTS)?;
+        Ok(table.is_some())
     }
 
     /// Runs `select` over `bifrost.rum.events` of `tenant` as its SYSTEM
@@ -870,12 +969,25 @@ impl<'s> Rum<'s> {
     ) -> Result<RumSessionList, WyrdError> {
         let limit = range.limit().map_err(|error| invalid(&error))?;
         let (application, exists) = self.readable(caller, name, "rum.sessions.list").await?;
+        let sql = RumSql::new(application.application_id, range, limit);
+        self.sessions_of(caller.data_tenant_id, exists.then_some(&sql))
+            .await
+    }
+
+    /// The sessions `sql` selects, none when the event table is unwritten.
+    ///
+    /// # Errors
+    /// Returns query unavailability.
+    async fn sessions_of(
+        &self,
+        tenant: DataTenantId,
+        sql: Option<&RumSql>,
+    ) -> Result<RumSessionList, WyrdError> {
         let mut sessions = Vec::new();
-        if !exists {
+        let Some(sql) = sql else {
             return Ok(RumSessionList { sessions });
-        }
-        let sql = RumSql::new(application.application_id, range, limit).sessions();
-        for batch in self.query(caller.data_tenant_id, sql).await? {
+        };
+        for batch in self.query(tenant, sql.sessions()).await? {
             let columns = Columns(&batch);
             for row in 0..batch.num_rows() {
                 sessions.push(RumSessionSummary {
@@ -910,11 +1022,25 @@ impl<'s> Rum<'s> {
     ) -> Result<RumSessionTimeline, WyrdError> {
         let limit = range.limit().map_err(|error| invalid(&error))?;
         let (application, exists) = self.readable(caller, name, "rum.session.get").await?;
-        let events = if exists {
-            let sql = RumSql::new(application.application_id, range, limit).timeline(session_id);
-            self.stored(caller.data_tenant_id, sql).await?
-        } else {
-            Vec::new()
+        let sql = RumSql::new(application.application_id, range, limit);
+        self.timeline_of(caller.data_tenant_id, exists.then_some(&sql), session_id)
+            .await
+    }
+
+    /// Session `session_id`'s events `sql` selects.
+    ///
+    /// # Errors
+    /// Returns `WYRD_RUM_404_NOT_FOUND` for a session with no events, or
+    /// query unavailability.
+    async fn timeline_of(
+        &self,
+        tenant: DataTenantId,
+        sql: Option<&RumSql>,
+        session_id: Uuid,
+    ) -> Result<RumSessionTimeline, WyrdError> {
+        let events = match sql {
+            Some(sql) => self.stored(tenant, sql.timeline(session_id)).await?,
+            None => Vec::new(),
         };
         if events.is_empty() {
             return Err(not_found("session", &session_id.to_string()));
@@ -967,12 +1093,25 @@ impl<'s> Rum<'s> {
     ) -> Result<RumErrorGroupList, WyrdError> {
         let limit = range.limit().map_err(|error| invalid(&error))?;
         let (application, exists) = self.readable(caller, name, "rum.errors.list").await?;
+        let sql = RumSql::new(application.application_id, range, limit);
+        self.error_groups_of(caller.data_tenant_id, exists.then_some(&sql))
+            .await
+    }
+
+    /// The error groups `sql` selects, none when the table is unwritten.
+    ///
+    /// # Errors
+    /// Returns query unavailability.
+    async fn error_groups_of(
+        &self,
+        tenant: DataTenantId,
+        sql: Option<&RumSql>,
+    ) -> Result<RumErrorGroupList, WyrdError> {
         let mut groups = Vec::new();
-        if !exists {
+        let Some(sql) = sql else {
             return Ok(RumErrorGroupList { groups });
-        }
-        let sql = RumSql::new(application.application_id, range, limit).error_groups();
-        for batch in self.query(caller.data_tenant_id, sql).await? {
+        };
+        for batch in self.query(tenant, sql.error_groups()).await? {
             let columns = Columns(&batch);
             for row in 0..batch.num_rows() {
                 groups.push(RumErrorGroup {
@@ -1010,11 +1149,31 @@ impl<'s> Rum<'s> {
         let limit = range.limit().map_err(|error| invalid(&error))?;
         let operation = "rum.error.get";
         let (application, exists) = self.readable(caller, name, operation).await?;
-        let mut events = if exists {
-            let sql = RumSql::new(application.application_id, range, limit).error(event_id);
-            self.stored(caller.data_tenant_id, sql).await?
-        } else {
-            Vec::new()
+        let sql = RumSql::new(application.application_id, range, limit);
+        self.error_detail_of(caller, &application, exists.then_some(&sql), event_id)
+            .await
+    }
+
+    /// Error `event_id` that `sql` selects, with its stack mapping.
+    ///
+    /// # Errors
+    /// Returns `WYRD_RUM_404_NOT_FOUND` for an unknown error event, or
+    /// storage and query unavailability.
+    async fn error_detail_of(
+        &self,
+        caller: &Caller,
+        application: &RumApplicationRow,
+        sql: Option<&RumSql>,
+        event_id: Uuid,
+    ) -> Result<RumErrorDetail, WyrdError> {
+        let operation = "rum.error.get";
+        let name = &application.name;
+        let mut events = match sql {
+            Some(sql) => {
+                self.stored(caller.data_tenant_id, sql.error(event_id))
+                    .await?
+            }
+            None => Vec::new(),
         };
         let event = events
             .pop()
@@ -1093,9 +1252,11 @@ impl<'s> Rum<'s> {
                 |id| Identity::Debug(*id),
             )
         };
-        let wanted: BTreeSet<Uuid> = stack
+        let wanted: Vec<Uuid> = stack
             .iter()
             .filter_map(|frame| debug_ids.get(&frame.file).copied())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
             .collect();
         let paths: Vec<String> = stack
             .iter()
@@ -1103,100 +1264,83 @@ impl<'s> Rum<'s> {
             .collect::<BTreeSet<_>>()
             .into_iter()
             .collect();
-        let wanted: Vec<Uuid> = wanted.into_iter().collect();
         let mut conn = self.conn(caller).await?;
-        let rows =
-            rum::rum_source_artifacts_matching(&mut conn, application_id, release, &paths, &wanted)
+        let matches =
+            rum::rum_source_artifacts_current(&mut conn, application_id, release, &paths, &wanted)
                 .await
                 .map_err(unavailable)?;
         conn.commit().await.map_err(unavailable)?;
-        // Newest first, so the first row per identity is its current state.
-        let mut current: HashMap<Identity, RumSourceArtifactRow> = HashMap::new();
-        for row in rows {
-            if let Some(id) = row.debug_id.filter(|id| wanted.contains(id)) {
-                current
-                    .entry(Identity::Debug(id))
-                    .or_insert_with(|| row.clone());
-            }
-            if let Some(path) = row.minified_path.clone().filter(|_| row.release == release) {
-                current.entry(Identity::Path(path)).or_insert(row);
-            }
-        }
+        // The newest artifact of each identity, and whether it is a tombstone.
+        let current: HashMap<Identity, (Uuid, bool)> = matches
+            .into_iter()
+            .filter_map(|found| {
+                let identity = match (found.debug_id, found.minified_path) {
+                    (Some(id), _) => Identity::Debug(id),
+                    (None, Some(path)) => Identity::Path(path),
+                    (None, None) => return None,
+                };
+                Some((identity, (found.artifact_id, found.deleted)))
+            })
+            .collect();
         // A frame with a debug id but no debug-id artifact falls back to its path.
-        let used = |frame: &wyrd_spec::rum::RumStackFrame| {
-            let exact = identity(frame);
-            if current.contains_key(&exact) {
-                exact
-            } else {
-                Identity::Path(url_path(&frame.file))
-            }
-        };
-        let keys: Vec<Identity> = stack.iter().map(used).collect();
-        if !keys.iter().any(|key| current.contains_key(key)) {
+        let artifacts: Vec<Option<(Uuid, bool)>> = stack
+            .iter()
+            .map(|frame| {
+                current
+                    .get(&identity(frame))
+                    .or_else(|| current.get(&Identity::Path(url_path(&frame.file))))
+                    .copied()
+            })
+            .collect();
+        if artifacts.iter().all(Option::is_none) {
             return Ok((RumMappingStatus::Unmatched, Vec::new()));
         }
-        let artifacts: Vec<Option<Uuid>> = keys
-            .iter()
-            .map(|key| current.get(key).map(|row| row.artifact_id))
-            .collect();
-        let mut objects: HashMap<Uuid, Vec<u8>> = HashMap::new();
-        for row in keys.iter().filter_map(|key| current.get(key)) {
-            if row.deleted_at.is_some() || objects.contains_key(&row.artifact_id) {
-                continue;
-            }
-            let object =
-                tenant_path::rum_source(caller.data_tenant_id, application_id, row.artifact_id);
-            match self
-                .state
-                .storage
+        let tenant = caller.data_tenant_id;
+        let storage = &self.state.storage;
+        let resolved = resolve_maps(map_work(stack, &artifacts), |artifact_id| async move {
+            let object = tenant_path::rum_source(tenant, application_id, artifact_id);
+            match storage
                 .get_object_bounded(&object, MAX_SOURCE_MAP_BYTES as u64)
                 .await
             {
-                Ok(bytes) => {
-                    objects.insert(row.artifact_id, bytes);
-                }
+                Ok(bytes) => Ok(Some(bytes)),
                 // Bucket lifecycle expired the object under its live index
                 // row: the map is unavailable, the error is not.
-                Err(StorageError::ObjectNotFound { .. }) => {}
-                Err(other) => return Err(unavailable(other)),
+                Err(StorageError::ObjectNotFound { .. }) => Ok(None),
+                Err(other) => Err(unavailable(other)),
             }
-        }
-        let stack = stack.to_vec();
-        off_worker(move || {
-            let maps: HashMap<Uuid, SourceMap> = objects
-                .into_iter()
-                .filter_map(|(id, bytes)| SourceMap::parse(&bytes).ok().map(|map| (id, map)))
-                .collect();
-            if maps.is_empty() {
-                return (RumMappingStatus::Unavailable, Vec::new());
-            }
-            let frames = stack
-                .into_iter()
-                .zip(artifacts)
-                .map(|(frame, artifact)| RumResolvedFrame {
-                    original: artifact
-                        .and_then(|id| maps.get(&id))
-                        .and_then(|map| map.lookup(frame.line, frame.column)),
-                    minified: frame,
-                })
-                .collect::<Vec<_>>();
-            let status = if frames.iter().any(|frame| frame.original.is_some()) {
-                RumMappingStatus::Resolved
-            } else {
-                RumMappingStatus::Unmatched
-            };
-            (status, frames)
         })
-        .await
+        .await?;
+        if resolved.iter().all(Option::is_none) {
+            return Ok((RumMappingStatus::Unavailable, Vec::new()));
+        }
+        let mut originals: Vec<Option<RumStackFrame>> = vec![None; stack.len()];
+        for (index, original) in resolved.into_iter().flatten().flatten() {
+            originals[index] = original;
+        }
+        let frames: Vec<RumResolvedFrame> = stack
+            .iter()
+            .cloned()
+            .zip(originals)
+            .map(|(minified, original)| RumResolvedFrame { original, minified })
+            .collect();
+        let status = if frames.iter().any(|frame| frame.original.is_some()) {
+            RumMappingStatus::Resolved
+        } else {
+            RumMappingStatus::Unmatched
+        };
+        Ok((status, frames))
     }
 
     /// Web Vitals and resource latency of application `name` in `range`:
-    /// three grouped statements run concurrently.
+    /// one statement, one scan of the range, whose rows are tagged by
+    /// section.
     ///
     /// A view's vital is its latest sample, so a vital updated several times
     /// counts once, and its p75 is exact. Views whose browser cannot measure
     /// a vital are reported apart from views that measured nothing, never as
-    /// zero.
+    /// zero. Sampling rates are listed up to [`wyrd_spec::rum::MAX_SAMPLE_RATES`], with
+    /// their full distinct count.
     ///
     /// # Errors
     /// Returns `WYRD_RUM_400_INVALID_REQUEST` for an invalid range, the
@@ -1209,6 +1353,22 @@ impl<'s> Rum<'s> {
     ) -> Result<RumPerformance, WyrdError> {
         let limit = range.limit().map_err(|error| invalid(&error))?;
         let (application, exists) = self.readable(caller, name, "rum.performance.get").await?;
+        let sql = RumSql::new(application.application_id, range, limit);
+        self.performance_of(caller.data_tenant_id, exists.then_some(&sql))
+            .await
+    }
+
+    /// The performance summary `sql` selects, empty when the table is
+    /// unwritten.
+    ///
+    /// # Errors
+    /// Returns query unavailability, or query visibility unavailability for
+    /// a row of an unknown section.
+    async fn performance_of(
+        &self,
+        tenant: DataTenantId,
+        sql: Option<&RumSql>,
+    ) -> Result<RumPerformance, WyrdError> {
         let mut performance = RumPerformance {
             vitals: RumVitalName::ALL
                 .iter()
@@ -1223,45 +1383,51 @@ impl<'s> Rum<'s> {
                 .collect(),
             resources: Vec::new(),
             sample_rates: Vec::new(),
+            sample_rate_count: 0,
         };
-        if !exists {
+        let Some(sql) = sql else {
             return Ok(performance);
-        }
-        let tenant = caller.data_tenant_id;
-        let [vitals, views, resources] =
-            RumSql::new(application.application_id, range, limit).performance();
-        let (vitals, views, resources) = tokio::try_join!(
-            self.query(tenant, vitals),
-            self.query(tenant, views),
-            self.query(tenant, resources),
-        )?;
+        };
         let mut supported = [0_u64; 3];
         let mut total = 0;
-        for batch in &views {
-            let columns = Columns(batch);
+        let mut measured: HashMap<String, (u64, Option<f64>)> = HashMap::new();
+        for batch in self.query(tenant, sql.performance()).await? {
+            let columns = Columns(&batch);
             for row in 0..batch.num_rows() {
-                total += columns.count("views", row)?;
-                for (index, column) in ["lcp", "inp", "cls"].into_iter().enumerate() {
-                    supported[index] += columns.count(column, row)?;
-                }
-                if let Some(rate) = columns.float("sample_rate", row)? {
-                    performance.sample_rates.push(rate);
+                match columns.text("section", row)?.as_deref() {
+                    Some("vital") => {
+                        if let Some(name) = columns.text("name", row)? {
+                            measured.insert(
+                                name,
+                                (columns.count("n", row)?, columns.float("p75", row)?),
+                            );
+                        }
+                    }
+                    Some("view") => {
+                        total = columns.count("n", row)?;
+                        for (index, column) in ["lcp", "inp", "cls"].into_iter().enumerate() {
+                            supported[index] = columns.count(column, row)?;
+                        }
+                        performance.sample_rate_count = columns.count("rates", row)?;
+                        if let Some(rate) = columns.float("sample_rate", row)? {
+                            performance.sample_rates.push(rate);
+                        }
+                    }
+                    Some("resource") => performance.resources.push(RumResourceSummary {
+                        url: columns.text("name", row)?.unwrap_or_default(),
+                        method: columns.text("method", row)?.unwrap_or_default(),
+                        count: columns.count("n", row)?,
+                        failures: columns.count("failures", row)?,
+                        p75_ms: columns.float("p75", row)?.unwrap_or_default(),
+                    }),
+                    _ => return Err(columns.malformed("section")),
                 }
             }
         }
         performance.sample_rates.sort_by(f64::total_cmp);
-        let mut measured: HashMap<String, (u64, Option<f64>)> = HashMap::new();
-        for batch in &vitals {
-            let columns = Columns(batch);
-            for row in 0..batch.num_rows() {
-                if let Some(name) = columns.text("name", row)? {
-                    measured.insert(
-                        name,
-                        (columns.count("views", row)?, columns.float("p75", row)?),
-                    );
-                }
-            }
-        }
+        performance
+            .resources
+            .sort_by(|left, right| right.p75_ms.total_cmp(&left.p75_ms));
         for (index, summary) in performance.vitals.iter_mut().enumerate() {
             summary.total_views = total;
             summary.supported_views = supported[index];
@@ -1269,20 +1435,252 @@ impl<'s> Rum<'s> {
                 (summary.views, summary.p75) = (*count, *p75);
             }
         }
-        for batch in &resources {
-            let columns = Columns(batch);
-            for row in 0..batch.num_rows() {
-                performance.resources.push(RumResourceSummary {
-                    url: columns.text("name", row)?.unwrap_or_default(),
-                    method: columns.text("method", row)?.unwrap_or_default(),
-                    count: columns.count("requests", row)?,
-                    failures: columns.count("failures", row)?,
-                    p75_ms: columns.float("p75_ms", row)?.unwrap_or_default(),
-                });
-            }
-        }
         Ok(performance)
     }
+
+    /// One explorer read: the application (named, or the caller's first
+    /// readable one), the first selector page when asked, the requested
+    /// view, and the open error or else session, from one shared
+    /// application lookup and catalog lookup.
+    ///
+    /// The selector page and the selected application are one statement.
+    /// Each section authorizes and audits its own event read and runs
+    /// beside the others; a refused or failed section is named in
+    /// `problems` and never fails the rest. A missing or refused
+    /// application reads no section.
+    ///
+    /// # Errors
+    /// Returns `WYRD_RUM_400_INVALID_REQUEST` for an invalid range, or
+    /// storage unavailability when the application lookup or the Bifrost
+    /// catalog cannot answer.
+    pub async fn explorer(
+        &self,
+        caller: &Caller,
+        query: &RumExplorerQuery,
+    ) -> Result<RumExplorer, WyrdError> {
+        let range = query.range();
+        let limit = range.limit().map_err(|error| invalid(&error))?;
+        let mut answer = RumExplorer {
+            applications: None,
+            application: None,
+            sessions: None,
+            errors: None,
+            performance: None,
+            timeline: None,
+            error: None,
+            problems: Vec::new(),
+        };
+        let page = match (query.applications, &query.app) {
+            (true, _) => RumApplicationPage::default()
+                .limit()
+                .map_err(|error| invalid(&error))?,
+            (false, None) => 1,
+            (false, Some(_)) => 0,
+        };
+        let mut conn = self.conn(caller).await?;
+        let (listed, selected) = self
+            .application_page(caller, &mut conn, None, page, query.app.as_ref())
+            .await?;
+        conn.commit().await.map_err(unavailable)?;
+        let first = listed.rows.first().cloned();
+        if query.applications {
+            answer.applications = Some(listed.into_view()?);
+        }
+        let row = match &query.app {
+            Some(name) => selected.ok_or_else(|| not_found("application", name.as_str())),
+            None => match first {
+                Some(row) => Ok(row),
+                None => return Ok(answer),
+            },
+        };
+        let row = row.and_then(|row| {
+            self.authorize_application(caller, &row, Action::Read, "rum.explorer.get")
+                .map(|()| row)
+        });
+        let row = match row {
+            Ok(row) => row,
+            Err(error) => {
+                answer.problems.push(RumSectionProblem {
+                    section: RumExplorerSection::Application,
+                    problem: error.problem(),
+                });
+                return Ok(answer);
+            }
+        };
+        answer.application = Some(Self::view(row.clone())?);
+        let table = self.event_table(caller).await?;
+        let sql = RumSql::new(row.application_id, &range, limit);
+        let tenant = caller.data_tenant_id;
+        let readable = |operation: &str| {
+            self.authorize_events(caller, table.as_ref(), operation)
+                .map(|exists| exists.then_some(&sql))
+        };
+        let view = async {
+            match query.tab {
+                None => (None, None, None),
+                Some(RumExplorerTab::Sessions) => {
+                    let read = match readable("rum.sessions.list") {
+                        Ok(sql) => self.sessions_of(tenant, sql).await,
+                        Err(error) => Err(error),
+                    };
+                    (Some(read), None, None)
+                }
+                Some(RumExplorerTab::Errors) => {
+                    let read = match readable("rum.errors.list") {
+                        Ok(sql) => self.error_groups_of(tenant, sql).await,
+                        Err(error) => Err(error),
+                    };
+                    (None, Some(read), None)
+                }
+                Some(RumExplorerTab::Performance) => {
+                    let read = match readable("rum.performance.get") {
+                        Ok(sql) => self.performance_of(tenant, sql).await,
+                        Err(error) => Err(error),
+                    };
+                    (None, None, Some(read))
+                }
+            }
+        };
+        let detail = async {
+            match (query.error, query.session) {
+                (Some(event_id), _) => {
+                    let read = match readable("rum.error.get") {
+                        Ok(sql) => self.error_detail_of(caller, &row, sql, event_id).await,
+                        Err(error) => Err(error),
+                    };
+                    (None, Some(read))
+                }
+                (None, Some(session_id)) => {
+                    let read = match readable("rum.session.get") {
+                        Ok(sql) => self.timeline_of(tenant, sql, session_id).await,
+                        Err(error) => Err(error),
+                    };
+                    (Some(read), None)
+                }
+                (None, None) => (None, None),
+            }
+        };
+        let ((sessions, errors, performance), (timeline, error)) = tokio::join!(view, detail);
+        let problems = &mut answer.problems;
+        answer.sessions = settle(problems, RumExplorerSection::Sessions, sessions);
+        answer.errors = settle(problems, RumExplorerSection::Errors, errors);
+        answer.performance = settle(problems, RumExplorerSection::Performance, performance);
+        answer.timeline = settle(problems, RumExplorerSection::Timeline, timeline);
+        answer.error = settle(problems, RumExplorerSection::Error, error);
+        Ok(answer)
+    }
+}
+
+/// The value of a requested section `read`, or `None` with its refusal
+/// recorded in `problems`; `None` too for a section not requested.
+fn settle<T>(
+    problems: &mut Vec<RumSectionProblem>,
+    section: RumExplorerSection,
+    read: Option<Result<T, WyrdError>>,
+) -> Option<T> {
+    match read? {
+        Ok(value) => Some(value),
+        Err(error) => {
+            problems.push(RumSectionProblem {
+                section,
+                problem: error.problem(),
+            });
+            None
+        }
+    }
+}
+
+/// One readable page of the application selector.
+struct Listed {
+    /// Readable applications, by name.
+    rows: Vec<RumApplicationRow>,
+    /// The name to continue after, when more applications follow.
+    next_after: Option<String>,
+}
+
+impl Listed {
+    /// The wire page.
+    ///
+    /// # Errors
+    /// Returns an internal error when a stored name is invalid.
+    fn into_view(self) -> Result<RumApplicationList, WyrdError> {
+        let invalid = |_| WyrdError::internal("stored RUM application is invalid");
+        Ok(RumApplicationList {
+            applications: self
+                .rows
+                .into_iter()
+                .map(Rum::view)
+                .collect::<Result<_, _>>()?,
+            next_after: self
+                .next_after
+                .map(RumApplicationName::new)
+                .transpose()
+                .map_err(invalid)?,
+        })
+    }
+}
+
+/// The distinct live artifacts a stack resolves through, each with the
+/// frames it maps as (frame index, line, column). Resolution reads each
+/// entry's object once, so object reads are bounded by distinct artifacts,
+/// never by frames, and a tombstoned artifact is never read.
+fn map_work(
+    stack: &[RumStackFrame],
+    artifacts: &[Option<(Uuid, bool)>],
+) -> BTreeMap<Uuid, Vec<(usize, u32, u32)>> {
+    let mut work: BTreeMap<Uuid, Vec<(usize, u32, u32)>> = BTreeMap::new();
+    for (index, (frame, artifact)) in stack.iter().zip(artifacts).enumerate() {
+        if let Some((artifact_id, false)) = artifact {
+            work.entry(*artifact_id)
+                .or_default()
+                .push((index, frame.line, frame.column));
+        }
+    }
+    work
+}
+
+/// Reads each artifact of `work` once through `get` and resolves only that
+/// map's own frames, at most [`DECODE_PERMITS`] artifacts at a time. A
+/// decode permit is taken before the object is read, so no more than that
+/// many maps' bytes are held at once, and each map's bytes are dropped once
+/// its frames resolve. `get` answers `None` for a missing object, which
+/// resolves to `None` without another read.
+///
+/// # Errors
+/// Returns the first error `get` returns, or an internal error when a
+/// decode panics.
+async fn resolve_maps<F, Fut>(
+    work: BTreeMap<Uuid, Vec<(usize, u32, u32)>>,
+    get: F,
+) -> Result<Vec<Option<Resolved>>, WyrdError>
+where
+    F: Fn(Uuid) -> Fut,
+    Fut: Future<Output = Result<Option<Vec<u8>>, WyrdError>>,
+{
+    futures_util::stream::iter(work)
+        .map(|(artifact_id, frames)| {
+            let get = &get;
+            async move {
+                let permit = admit().await;
+                let Some(bytes) = get(artifact_id).await? else {
+                    return Ok(None);
+                };
+                admitted(permit, move || {
+                    let map = SourceMap::parse(&bytes).ok()?;
+                    drop(bytes);
+                    Some(
+                        frames
+                            .into_iter()
+                            .map(|(index, line, column)| (index, map.lookup(line, column)))
+                            .collect(),
+                    )
+                })
+                .await
+            }
+        })
+        .buffer_unordered(DECODE_PERMITS)
+        .try_collect()
+        .await
 }
 
 /// The server-stamped context every row of one accepted batch shares.
@@ -1413,6 +1811,10 @@ impl RowContext<'_> {
     }
 }
 
+/// One source map's resolved frames: each frame's stack index and its
+/// original location, `None` where the map has no mapping.
+type Resolved = Vec<(usize, Option<RumStackFrame>)>;
+
 /// Typed access to one query result batch's columns.
 struct Columns<'a>(&'a RecordBatch);
 
@@ -1423,7 +1825,8 @@ impl Columns<'_> {
         WyrdError::from(BifrostError::QueryVisibilityUnavailable)
     }
 
-    /// Text at `row` of `column`.
+    /// Text at `row` of `column`, whichever string layout the plan chose
+    /// (a `UNION ALL` of sections may coerce text to a view layout).
     ///
     /// # Errors
     /// Returns query visibility unavailability when `column` is missing or
@@ -1433,7 +1836,15 @@ impl Columns<'_> {
             .0
             .column_by_name(column)
             .ok_or_else(|| self.malformed(column))?;
-        let strings = array
+        if !matches!(
+            array.data_type(),
+            DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
+        ) {
+            return Err(self.malformed(column));
+        }
+        let value =
+            arrow::compute::cast(array, &DataType::Utf8).map_err(|_| self.malformed(column))?;
+        let strings = value
             .as_string_opt::<i32>()
             .ok_or_else(|| self.malformed(column))?;
         Ok(strings.is_valid(row).then(|| strings.value(row).to_owned()))
@@ -1508,5 +1919,125 @@ impl Columns<'_> {
             .then(|| DateTime::from_timestamp_micros(stamps.value(row)))
             .flatten()
             .ok_or_else(|| self.malformed(column))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use uuid::Uuid;
+    use wyrd_spec::rum::RumStackFrame;
+
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::{DECODE_PERMITS, map_work, resolve_maps};
+
+    /// A minified frame of `file` at `line`.
+    fn frame(file: &str, line: u32) -> RumStackFrame {
+        RumStackFrame {
+            function: None,
+            file: file.to_owned(),
+            line,
+            column: 1,
+        }
+    }
+
+    /// Object reads follow distinct live artifacts, never frames: fifty
+    /// frames through one map are one read whether or not the object still
+    /// exists, a tombstoned map is never read, and each map carries exactly
+    /// its own frames.
+    ///
+    /// # Panics
+    /// Panics when the work list differs.
+    #[test]
+    fn object_reads_follow_distinct_live_artifacts_not_frames() {
+        let (one, two, gone) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
+        let mut stack: Vec<RumStackFrame> = (1..=50).map(|line| frame("/app.js", line)).collect();
+        let mut artifacts = vec![Some((one, false)); 50];
+        stack.extend([
+            frame("/vendor.js", 7),
+            frame("/old.js", 3),
+            frame("/none.js", 1),
+        ]);
+        artifacts.extend([Some((two, false)), Some((gone, true)), None]);
+
+        let work = map_work(&stack, &artifacts);
+
+        assert_eq!(work.keys().copied().collect::<Vec<_>>().len(), 2);
+        assert_eq!(work[&one].len(), 50);
+        assert_eq!(work[&two], [(50, 7, 1)]);
+        assert!(!work.contains_key(&gone), "a tombstone is never read");
+    }
+
+    /// A map of `add` minified onto line 1, column 11.
+    const MAP: &str =
+        r#"{"version":3,"sources":["src/math.ts"],"names":["add"],"mappings":"AAAA,UAAAA,iBACE;"}"#;
+
+    /// Fifty frames through one expired map read its object exactly once
+    /// and resolve to an unavailable map; the same frames through a present
+    /// map are one read too, resolving every frame.
+    ///
+    /// # Panics
+    /// Panics when the object reads or resolutions differ.
+    #[tokio::test]
+    async fn fifty_frames_through_one_map_read_its_object_once() {
+        let artifact = Uuid::now_v7();
+        let stack: Vec<RumStackFrame> = (0..50).map(|_| frame("/app.js", 1)).collect();
+        let artifacts = vec![Some((artifact, false)); 50];
+        for present in [false, true] {
+            let reads = AtomicUsize::new(0);
+            let resolved = resolve_maps(map_work(&stack, &artifacts), |_| {
+                reads.fetch_add(1, Ordering::SeqCst);
+                async move { Ok(present.then(|| MAP.as_bytes().to_vec())) }
+            })
+            .await
+            .expect("maps resolve");
+            assert_eq!(reads.load(Ordering::SeqCst), 1, "present={present}");
+            match resolved.as_slice() {
+                [None] => assert!(!present, "a present map resolves"),
+                [Some(frames)] => {
+                    assert!(present, "an absent map resolves nothing");
+                    assert_eq!(frames.len(), 50);
+                }
+                other => panic!("one map, got {other:?}"),
+            }
+        }
+    }
+
+    /// Many distinct maps read each object once, never more than
+    /// [`DECODE_PERMITS`] at a time.
+    ///
+    /// # Panics
+    /// Panics when an object is read twice or the reads exceed the ceiling.
+    #[tokio::test]
+    async fn distinct_maps_read_once_each_under_the_decode_ceiling() {
+        let ids: Vec<Uuid> = (0..8).map(|_| Uuid::now_v7()).collect();
+        let stack: Vec<RumStackFrame> = (0..16).map(|line| frame("/app.js", line)).collect();
+        let artifacts: Vec<_> = (0..16).map(|index| Some((ids[index % 8], false))).collect();
+        let (live, peak, seen) = (
+            AtomicUsize::new(0),
+            AtomicUsize::new(0),
+            Mutex::new(Vec::new()),
+        );
+        let resolved = resolve_maps(map_work(&stack, &artifacts), |artifact| {
+            seen.lock().expect("unpoisoned").push(artifact);
+            let (live, peak) = (&live, &peak);
+            async move {
+                let now = live.fetch_add(1, Ordering::SeqCst) + 1;
+                peak.fetch_max(now, Ordering::SeqCst);
+                tokio::task::yield_now().await;
+                live.fetch_sub(1, Ordering::SeqCst);
+                Ok(Some(MAP.as_bytes().to_vec()))
+            }
+        })
+        .await
+        .expect("maps resolve");
+        let mut seen = seen.into_inner().expect("unpoisoned");
+        seen.sort();
+        let mut expected = ids.clone();
+        expected.sort();
+        assert_eq!(seen, expected, "each object is read exactly once");
+        assert_eq!(resolved.len(), 8);
+        assert!(peak.load(Ordering::SeqCst) <= DECODE_PERMITS);
     }
 }

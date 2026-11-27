@@ -8,12 +8,12 @@
 //! only.
 
 use serde::Deserialize;
-use tokio::sync::Semaphore;
+use tokio::sync::{Semaphore, SemaphorePermit};
 use wyrd_spec::error::WyrdError;
 use wyrd_spec::rum::{RumContractError, RumStackFrame};
 
 /// Map decodings and resolutions allowed to run at once per process.
-const DECODE_PERMITS: usize = 2;
+pub(super) const DECODE_PERMITS: usize = 2;
 
 /// The process-wide decoding permits.
 static DECODES: Semaphore = Semaphore::const_new(DECODE_PERMITS);
@@ -29,10 +29,31 @@ static DECODES: Semaphore = Semaphore::const_new(DECODE_PERMITS);
 pub async fn off_worker<T: Send + 'static>(
     work: impl FnOnce() -> T + Send + 'static,
 ) -> Result<T, WyrdError> {
-    let permit = DECODES
+    admitted(admit().await, work).await
+}
+
+/// One of the process-wide decoding permits, waiting while all are held.
+///
+/// Read-time resolution takes the permit before it downloads a map, so the
+/// raw map bytes held at once are bounded by the permits, not by requests.
+///
+/// # Panics
+/// Never: the semaphore is never closed.
+pub async fn admit() -> SemaphorePermit<'static> {
+    DECODES
         .acquire()
         .await
-        .expect("the decode semaphore is never closed");
+        .expect("the decode semaphore is never closed")
+}
+
+/// Runs `work` on the blocking pool under `permit`, released when it ends.
+///
+/// # Errors
+/// Returns an internal error when `work` panics.
+pub async fn admitted<T: Send + 'static>(
+    permit: SemaphorePermit<'static>,
+    work: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, WyrdError> {
     tokio::task::spawn_blocking(move || {
         let _permit = permit;
         work()

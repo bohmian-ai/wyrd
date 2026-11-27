@@ -356,14 +356,14 @@ repository-managed services. Do not add benchmarks or weaken gates.
 
 The BFF forwards one server read per section. Every server read is tenant-scoped through the caller's connection. Every Bifrost statement filters `application_id` and an `ingested_at` range, is bounded, and aggregates in SQL. `components::rum::sql::tests::every_read_is_few_pruned_bounded_statements` pins this. The explorer journey pins the HTTP reads per load and, since r1, the actual Bifrost executions through `bifrostReadDecisionCount`, which counts the Oracle's audited read decisions.
 
-| Page load or interaction | Server reads (concurrent unless noted) | Bifrost statements |
+Since the UI performance remediation, every page read is one `GET /v1/rum/explorer` request; see "UI performance remediation" below for the per-page counts.
+
+| Page load or interaction | Server reads | Bifrost statements |
 | --- | --- | --- |
-| `/rum` with no `?app` | applications list, then the tab read | 0, then the tab's |
-| `/rum?app=…` (sessions) | applications list + sessions | 1 |
-| `?tab=errors` | list + error groups | 1 |
-| `?tab=performance` | list + performance | 3, concurrent |
-| open a session | list + sessions + timeline | 1 + 1 (LIMIT 10000) |
-| open an error | list + error groups + error detail | 1 + 1 (+2 Postgres, ≤1 object read per map) |
+| `/rum`, with or without `?app` | one explorer read (selector page + application + tab) | the tab's 1 |
+| `?tab=performance` | one explorer read | 1 |
+| open a session or error | one explorer read of that detail only | 1 (error: +1 artifact SELECT, ≤1 object read per distinct map) |
+| close a drawer | none | 0 |
 
 Commands:
 - `CARGO_BUILD_JOBS=8 CARGO_INCREMENTAL=0 mise exec -- cargo nextest run --locked -p wyrd-server --lib -E 'test(=components::rum::sql::tests::every_read_is_few_pruned_bounded_statements)'`: 1 passed;
@@ -518,3 +518,107 @@ updates evidence and returns for focused re-review. Do not self-review, merge, p
 spawn a reviewer or rewrite approved behavior. A material ambiguity returns
 SPEC_REVISION_REQUIRED with the exact missing decision; ordinary private mechanics
 remain implementation-owned.
+
+### UI performance remediation (UIPERF-008-1..6)
+
+Requirement: `review/ui-performance-audit/TASK-008.md`. All six findings are fixed; none is disputed. Fix commit: `0203ea967`.
+
+#### Fixes
+
+- **UIPERF-008-1.** `rum_source_artifacts_current` replaces the history read. It is one statement: `unnest` of the requested paths and of the debug ids, each `CROSS JOIN LATERAL ... ORDER BY uploaded_at DESC, artifact_id DESC LIMIT 1`. It returns at most one row per identity, keeps tombstones (`deleted`), and projects only identity, artifact id and deletion. Migration `20261125008100_rum_read_indexes.sql` adds the two non-live history indexes the audit named. The debug-id-to-path fallback is unchanged.
+- **UIPERF-008-2.** `map_work` builds the distinct live-artifact work list before any I/O. `resolve_maps` reads each artifact once, including a missing object, which becomes `None` and is never retried. It takes the decode permit before the GET (`source_map::admit`), runs at most `DECODE_PERMITS` at a time (`buffer_unordered`), resolves only that map's frames, and drops the bytes. Mapping status is still computed for event-only readers.
+- **UIPERF-008-3 and UIPERF-008-6.** `RumSql::performance` is one statement over one scan of the application's pruned range, so a read is one Bifrost execution, one SYSTEM lookup and one table scan (r1: it was a `UNION ALL` of four scans).
+  - The scan groups once, keyed by kind: a vital by view and name, keeping its latest sample (`last_value(value ORDER BY client_time, sequence)`); a resource by name and method, with its exact `percentile_cont` p75 and failures; a view by sampling rate, with per-vital support sums.
+  - The outer levels read only that grouped result, never the table again: the vital p75 is the exact `percentile_cont` over the views' latest samples. Window sums over the view rows give total views, per-vital support and the distinct-rate count (one view row per rate). `row_number` per kind keeps the lowest `MAX_SAMPLE_RATES` (16) rates and the slowest resources up to the row limit.
+  - Rows are tagged `vital`, `view` (each carries the coverage totals) and `resource`. An empty range returns no rows and zero coverage.
+  - `RumPerformance.sample_rate_count` (wyrd-spec, regenerated) gives the true distinct-rate count, and the page shows "and N more rates" when the list is cut.
+  - A CTE would not do this: DataFusion inlines each reference as another scan, so every level reads only the level below it.
+- **UIPERF-008-4.** New `GET /v1/rum/explorer` (`RumExplorerQuery` → `RumExplorer`, with per-section `problems`). It does one application statement (selector page and selected row together), resolves the event table once, authorizes each section, and runs the view and the detail concurrently. In the UI:
+  - `rum/+layout.server.ts` reads the URL untracked and makes the one first-paint read (selector, application, view, drawer).
+  - `(explorer)/+layout.ts` tracks only `app`/`range`/`tab` and fetches the view alone through the BFF `rum/explorer/+server.ts`.
+  - `(explorer)/+page.ts` tracks only `session`/`error` and fetches the detail alone. Closing a drawer fetches nothing.
+  - A first-paint read is reused only for the URL it was read for, until the first navigation away (`spentBoots`, a `WeakSet` of markers that holds no data).
+  - A missing `?app=` costs one lookup and no view or drawer read.
+- **UIPERF-008-5.** `RumApplicationPage {after, limit}` (default 100, 1..=500) is a keyset page on `(tenant, name)`. Readable Service families are pushed into SQL before the LIMIT (`service_name = ANY`). One extra row is fetched to set a truthful `next_after`. The selected application is read by its key in the same statement, whichever page it is on. The Rust, Python and TypeScript SDK `applications(page)` calls project it. When `next_after` is set the selector shows "More applications"; each click reads the next page once through the BFF `rum/applications/+server.ts` and appends it. Nothing pages automatically.
+
+Managed-column ruling: none applicable, and no query changed. Every RUM statement filters `application_id` (a Bloom key) and the `ingested_at` partition range. None rebuilds Service, version or environment through joins, attribute maps or Card lookups. Adding `service_name =` would be wrong: an application's Service can be reassigned (`upsert_rum_application`), and the filter would hide events ingested under the earlier Service.
+
+#### Closure table
+
+| Finding | Required proof (audit) | Test | Assertion | Selector | Result |
+| --- | --- | --- | --- | --- | --- |
+| 008-1 | one artifact SELECT; ≤ one row per requested identity under heavy history; deleted latest stays unavailable; indexed probes, not a history scan | `wyrd-sql queries::rum::pg_tests::current_artifacts_probe_one_newest_row_per_identity` | 5,000 superseded uploads per identity → exactly 2 rows; the tombstoned newest debug row returns `deleted = true`; `EXPLAIN` shows only Index Scans on the two history indexes | `scripts/postgres/with-test-postgres.sh -- bash -lc "mise run db:migrate:inner && cargo nextest run --locked -p wyrd-sql --lib --run-ignored=all -E 'test(/queries::rum::pg_tests::/)'"` | PASS |
+| 008-1 | exactly one artifact SELECT per error request, at runtime | `wyrd-ai::integration rum::an_error_read_matches_maps_once_and_resolves_the_reader_once` | 20-frame stack, map uploaded twice → `StatementCapture` over the `get_error` handler span records exactly 1 statement on `wyrd.rum_source_artifacts`; 20 frames resolved | `scripts/postgres/with-test-postgres.sh -- bash -lc "mise run db:migrate:all:inner && cargo nextest run --locked -p wyrd-ai --test integration -P journey --run-ignored=all -E 'test(=rum::an_error_read_matches_maps_once_and_resolves_the_reader_once)'"` | PASS |
+| 008-1, 008-3 | one SYSTEM lookup per Bifrost execution, at runtime | same | same capture: `get_error` span → exactly 1 `wyrd.auth_service_accounts` statement; `get_performance` span → exactly 1 | same | PASS |
+| 008-1 | deleted map stays unavailable end to end | `wyrd-ai::integration rum::source_maps_resolve_privately_and_late`, `rum::an_expired_map_object_leaves_the_error_readable` | tombstoned or expired map → `Unavailable`; stack kept | `mise run test:rum:journey` (`-p wyrd-ai --test integration -P journey --run-ignored=all -E 'test(/^rum::/)'`) | PASS (10/10) |
+| 008-2 | 50 frames through one absent object → exactly 1 GET; one present object → 1 GET | `wyrd-server components::rum::service::tests::fifty_frames_through_one_map_read_its_object_once` | read counter == 1 for absent and present; absent → `[None]`; present → 50 resolved frames | `cargo nextest run --locked -p wyrd-server --lib -E 'test(/components::rum::/)'` | PASS |
+| 008-2 | multi-map concurrency ceiling; one GET per distinct map | `...::distinct_maps_read_once_each_under_the_decode_ceiling` | 16 frames over 8 maps → each id read exactly once; peak in-flight ≤ `DECODE_PERMITS` | same | PASS |
+| 008-2 | tombstones never read; work follows distinct artifacts | `...::object_reads_follow_distinct_live_artifacts_not_frames` | 2 work entries for 53 frames; tombstone absent | same | PASS |
+| 008-3 | Performance = one Oracle execution; open detail adds one | `ui-rum.integration.test.ts` › "a shop collects…" | `?tab=performance` → `ui.reads() - before == 1`; `tab=performance&error=…` → `2`; close → `0` | `WYRD_UI_INTEGRATION=1 pnpm --dir crates/wyrd/wyrd-server/wyrd-ui test src/lib/ui-rum.integration.test.ts` (under `with-test-postgres.sh`) | PASS (5/5) |
+| 008-3 (r1) | one scan of the events range, from the physical plan | `wyrd-server components::rum::sql::tests::performance_scans_the_range_once` | the statement plans in DataFusion over a table with the events schema; the physical plan holds exactly 1 `DataSourceExec`, and the statement runs over an empty range with no rows. Against the previous `UNION ALL` statement it failed with 4 | `mise exec -- cargo nextest run --locked -p wyrd-server --lib -E 'test(/components::rum::/)'` | PASS (9/9); RED on the old statement: `left: 4, right: 1` |
+| 008-3 (r2) | exact p75 over each view's final vital; superseded and lower-sequence updates excluded | `wyrd-server components::rum::sql::tests::performance_takes_each_views_final_vital_exactly` | the real `RumSql::performance` statement over a populated in-memory events table: 4 views and 6 LCP samples. v1 is superseded by a later client time (100 → 900); v2 has two samples at an equal client time, where sequence 4 (200) beats sequence 3 (600). The result is exactly `[("LCP", 4, 525.0)]`. Aggregating every update would give 550 over 6 views, and the lower sequence would give 675. Mutation check: `sequence DESC` in the ordering → `("LCP", 4, 675.0)`, failing | `mise exec -- cargo nextest run --locked -p wyrd-server --lib -E 'test(=components::rum::sql::tests::performance_takes_each_views_final_vital_exactly)'` | PASS; module `test(/components::rum::/)` 10/10 |
+| 008-3 | unsupported coverage, exact totals, rate and resource bounds through the real server | same file › "unsupported vitals stay unknown…"; `rum::performance_bounds_its_rates_and_counts_them_exactly` | `supported_views < total_views`; 17 views → total = supported = 17; 17 rates → 16 listed, count 17; `limit = 1` → 1 resource. This journey seeds no vitals, so the exact-p75 proof is the r2 owner row above | above | PASS |
+| 008-4 (r1) | the composed deep-link read runs one application statement, at runtime | `wyrd-ai::integration rum::a_deep_link_reads_its_application_once` | real `GET /v1/rum/explorer?app=storefront&tab=sessions&session=…&applications=true`: `StatementCapture` over the `get_explorer` span records exactly 1 statement on `wyrd.rum_applications`; no problems, the selector page lists `storefront`, the application is `storefront`, sessions lists the seeded session, and the timeline has its 1 event | `scripts/postgres/with-test-postgres.sh -- bash -lc "mise run db:migrate:all:inner && cargo nextest run --locked -p wyrd-ai --test integration -P journey --run-ignored=all -E 'test(=rum::a_deep_link_reads_its_application_once)'"` | PASS |
+| 008-4 | detail only on open; zero calls on close; range change does not list; deep link one read; `app=gone` (with a detail) one read, no doomed reads | `ui-rum.integration.test.ts` › "a shop collects…", "the explorer names an empty tenant…" | hop log equals `[GET /v1/rum/explorer?app=shop&session=…]` (1 exec); close → `[]`, 0 execs; range → `[…?app=shop&tab=sessions]` (no `applications`); deep link → one read, 2 execs; `app=gone&session=…` → one read, 0 execs | as above | PASS |
+| 008-5 | bounded page, truthful continuation, refusal of bad sizes | `wyrd-ai::integration rum::applications_list_in_bounded_pages` | limit 2 → `[basket, catalog]`, `next_after = catalog`; next page → `[profile, storefront]`, `next_after = None`; limit 0 and 501 → `WYRD_RUM_400_INVALID_REQUEST` | `mise run test:rum:journey` | PASS |
+| 008-5 | family filter before LIMIT; selected app outside the page; one statement | `wyrd-sql queries::rum::pg_tests::application_page_filters_families_before_its_limit` | 30 apps, every 3rd readable, limit 4 → `app-00,03,06,09` plus selected `app-29`; limit 0 → empty; no Seq Scan | pg selector above | PASS |
+| 008-5 | selector reaches applications past the first page; selected app past the page stays selected; one request per asked page; no automatic paging | `ui-rum.integration.test.ts` › "a tenant with more applications than one selector page reaches the next page in one request" | 102 apps, `?app=zz-100` → one hop `GET /v1/rum/explorer?app=zz-100&tab=sessions&applications=true`, 101 options, `zz-100` selected; "More applications" → exactly one hop `GET /v1/rum/applications?after=zz-098`, options = all 102 names in order, button gone, `zz-100` still selected | UI file command above | PASS (6/6) |
+| 008-5 | zero listing requests on tab or drawer changes | `ui-rum.integration.test.ts` | every post-paint hop lacks `applications=true` | as above | PASS |
+| 008-6 | more distinct rates than the bound; exact totals; bounded list with truthful count | `wyrd-ai::integration rum::performance_bounds_its_rates_and_counts_them_exactly` | 17 rates → `sample_rate_count == 17`, `sample_rates.len() == 16` (lowest, in order), each vital 17/17 views; `limit = 1` → 1 resource | `mise run test:rum:journey` | PASS |
+| 008-6 | replace the GROUP-BY-means-bounded assertion | `wyrd-server components::rum::sql::tests::every_read_is_few_pruned_bounded_statements` | every read is one statement bounded by LIMIT, or for Performance by `place <= 16` on the rate rows; the result-cardinality proof is the 17-rate journey row above | unit selector above | PASS |
+
+Disclosed limits:
+- There is no selector search; the selector pages by "More applications" only.
+- `GET /v1/rum/explorer` is an HTTP and BFF surface only; the SDKs project the paged listing, not the explorer.
+
+#### Before → after
+
+H = BFF→Rust HTTP requests. P = task-owned Postgres SELECTs (application/listing, SYSTEM principal per Bifrost execution, artifact match). B = Bifrost executions. Waves = sequential BFF→server request rounds.
+- Before counts are the audit's source-derived counts. The pre-fix journey assertions, which ran green at `ea8f60ea1` during the measurement run, match its H and B.
+- After counts are this commit's journey assertions (H, B) plus the server code path (P).
+
+Latency is wall time in Chromium. A page load runs from `page.goto` until its section renders. An interaction runs from the click or Escape until its result renders or detaches. Each figure is the median of 5 runs, against the RUM journey's `WyrdTestServer` and repository Postgres, at `ea8f60ea1` and at `0203ea967`.
+- Seed: tenant `TENANT`, 1 RUM application (`shop`), 2 sessions, 2 views (`/`, `/checkout`), 4 resources, 2 errors (`TypeError`, unhandled rejection), 1 action, the browser's vitals, and 1 uploaded source map.
+- The measurement block was temporary and is not committed.
+
+| Page / interaction | HTTP requests before -> after | SQL/Bifrost statements before -> after | Sequential waves before -> after | Measured load latency before -> after |
+| --- | --- | --- | --- | --- |
+| `/rum` sessions, no `app` | 2 -> 1 | P3+B1 -> P2+B1 | 2 -> 1 | 181 ms -> 109 ms |
+| `?tab=errors` initial | 2 -> 1 | P3+B1 -> P2+B1 | 1 -> 1 (2 -> 1 without `app`) | 188 ms -> 128 ms |
+| `?tab=performance` initial | 2 -> 1 | P5+B3 -> P2+B1 | 1 -> 1 (2 -> 1 without `app`) | 218 ms -> 170 ms |
+| Session deep link | 3 -> 1 | P5+B2 -> P3+B2 | 2 -> 1 | 136 ms -> 118 ms |
+| Error deep link (stack) | 3 -> 1 | P6+B2 -> P4+B2 | 2 -> 1 | 159 ms -> 136 ms |
+| Open session drawer | 3 -> 1 | P5+B2 -> P2+B1 | 1 -> 1 | 216 ms -> 104 ms |
+| Open error drawer over errors | 3 -> 1 | P6+B2 -> P3+B1; GETs ≤F -> ≤K | 1 -> 1 | 219 ms -> 202 ms |
+| Close session drawer | 2 -> 0 | P3+B1 -> 0 | 1 -> 0 | 5 ms -> 5 ms (the old drawer detached before its reload finished; the reload's work still ran) |
+| Close error drawer over performance | 2 -> 0 | P5+B3 -> 0 | 1 -> 0 | 194 ms -> 27 ms |
+| Change range | 2 -> 1 | P3+B1 -> P2+B1 | 1 -> 1 | 119 ms -> 101 ms |
+| Switch tab to performance | 2 -> 1 | P5+B3 -> P2+B1 | 1 -> 1 | 216 ms -> 208 ms |
+| Empty tenant | 1 -> 1 | P1+B0 -> P1+B0 | 1 -> 1 | not measured (unchanged count) |
+| Missing `?app=gone` with a session | 3 -> 1 | P3+B0 -> P1+B0 | 1 -> 1 | not measured |
+| Selector next page (tenant with > 100 applications) | unreachable (only `?app=`) -> 1 per click | -> P1+B0 per click | -> 1 | not measured (new interaction) |
+
+Performance scan (r1). Each Performance row above is unchanged in H/P/B; it scans the events range once instead of four times. Measured comparison: the same workload, `rum::performance_bounds_its_rates_and_counts_them_exactly` (17 views and 17 resources over 17 rates), with a temporary loop of 15 timed `rum.performance` reads after one warm-up. Two runs were made with each statement on the same candidate, swapping only `sql.rs`/`service.rs`. The loop is not committed.
+
+| Statement | Run 1 median | Run 2 median |
+| --- | --- | --- |
+| previous `UNION ALL`, 4 scans | 93.17 ms | 81.49 ms |
+| single scan | 90.43 ms | 79.75 ms |
+
+The single scan does not worsen latency; at this seed size the difference is within run-to-run spread.
+
+Raw runs (ms):
+- Before: sessions 181,189,176,181,173; errors 193,174,179,188,191; performance 251,218,213,202,220; session link 136,127,134,144,160; error link 159,171,143,170,155; open session 220,217,216,120,122; close session 5,5,4,5,6; open error 219,223,223,216,209; close error/perf 307,292,190,194,186; range 119,112,133,122,116; tab 209,217,226,206,216.
+- After: 139,109,147,98,107; 127,128,130,162,119; 180,241,170,154,143; 134,110,118,115,126; 136,136,119,135,143; 104,104,113,104,114; 6,4,4,5,5; 104,212,200,216,202; 25,27,32,5,27; 101,94,96,106,113; 203,214,208,216,205.
+
+#### Commands (all at `0203ea967` unless noted)
+
+- `mise run fmt`, `mise run lints`, `mise run py:format`, `mise run py:lints`, `mise run ts:format`, `mise run ts:lints`, `mise run ts:typecheck`, `mise run ui:check`, `mise run codegen:check`, `mise run check:tenant-isolation`: all pass.
+- `cargo nextest run --locked -p wyrd-server --lib -E 'test(/components::rum::/)'`: 8 passed.
+- `cargo nextest run --locked -p wyrd-spec --lib -E 'test(/rum/)'`: 15 passed.
+- `wyrd-sql` RUM pg tests (selector above): 2 passed.
+- `mise run test:rum:journey` (Rust SDK 10 passed, CLI `rum_journey`), `mise run ts:test:rum:journey`, `mise run py:test:rum:journey`: all pass.
+- `(mise run ts:build ::: ts:build:testing ::: build:server && mise exec -- scripts/postgres/with-test-postgres.sh -- env WYRD_UI_INTEGRATION=1 pnpm --dir crates/wyrd/wyrd-server/wyrd-ui test src/lib/ui-rum.integration.test.ts)`: 5 passed.
+- Runtime statement pins and selector paging, after merging `change/wyrd-ui-refresh`: the `rum::an_error_read_matches_maps_once_and_resolves_the_reader_once` selector above, 1 passed; the UI file above, 6 passed; `mise run fmt`, `mise run ts:format`, `mise run ts:lints`, `mise run ui:check`, `cargo clippy --locked -p wyrd-ai --tests --all-features -- -D warnings`, `git diff --check`: all pass.
+- r1 (UIPERF-008-3 single scan, UIPERF-008-4 explorer pin): `cargo nextest run --locked -p wyrd-server --lib -E 'test(/components::rum::/)'` 9 passed; Rust SDK RUM journey (`-E 'test(/^rum::/)'`) 11 passed with the new statement, and the new `rum::a_deep_link_reads_its_application_once` passed after its auth header fix; CLI `rum_journey` 1 passed; `mise run build:server` then the UI file, 6 passed (Performance B1, open-detail +1, close 0); `mise run fmt`, `cargo clippy --locked -p wyrd-server -p wyrd-ai --tests --all-features -- -D warnings`, `git diff --check`: all pass. No contract changed, so codegen was not rerun.
+- r2 (exact vital proof, after merging `change/wyrd-ui-refresh` at 21a88d55d): the owner selector in the r2 row, 1 passed; `cargo nextest run --locked -p wyrd-server --lib -E 'test(/components::rum::/)'`, 10 passed; `mise run fmt`, `cargo clippy --locked -p wyrd-server --tests --all-features -- -D warnings`, `git diff --check`: all pass. Test-only change: no journey, timing or codegen rerun.

@@ -17,10 +17,10 @@ use uuid::Uuid;
 use wyrd_spec::error::WyrdProblem;
 use wyrd_spec::ids::{RumApplicationName, RumSourceArtifactId};
 use wyrd_spec::rum::{
-    MAX_BATCH_BYTES, MAX_SOURCE_MAP_BYTES, RumApplication, RumApplicationList, RumApplicationWrite,
-    RumBatch, RumBatchReceipt, RumContractError, RumErrorDetail, RumErrorGroupList, RumPerformance,
-    RumRange, RumSessionList, RumSessionTimeline, RumSourceArtifact, RumSourceArtifactIdentity,
-    RumSourceArtifactList,
+    MAX_BATCH_BYTES, MAX_SOURCE_MAP_BYTES, RumApplication, RumApplicationList, RumApplicationPage,
+    RumApplicationWrite, RumBatch, RumBatchReceipt, RumContractError, RumErrorDetail,
+    RumErrorGroupList, RumExplorer, RumExplorerQuery, RumPerformance, RumRange, RumSessionList,
+    RumSessionTimeline, RumSourceArtifact, RumSourceArtifactIdentity, RumSourceArtifactList,
 };
 
 use super::service::{Rum, invalid};
@@ -53,6 +53,7 @@ pub fn rum_router() -> OpenApiRouter<AppState> {
         .routes(routes!(list_errors))
         .routes(routes!(get_error))
         .routes(routes!(get_performance))
+        .routes(routes!(get_explorer))
 }
 
 /// Parses an application path name.
@@ -97,23 +98,30 @@ fn query<T>(query: Result<Query<T>, QueryRejection>) -> RumResult<T> {
 #[utoipa::path(
     get,
     path = "/rum/applications",
+    params(RumApplicationPage),
     responses(
         (status = 200, body = RumApplicationList),
+        (status = 400, description = "Invalid page (WYRD_RUM_400_INVALID_REQUEST)", body = WyrdProblem, content_type = "application/problem+json"),
         (status = 401, description = "Authentication required (WYRD_AUTH_401_UNAUTHENTICATED)", body = WyrdProblem, content_type = "application/problem+json"),
         (status = 503, description = "RUM storage unavailable (WYRD_SERVER_503_SERVICE_UNAVAILABLE)", body = WyrdProblem, content_type = "application/problem+json")
     ),
     tag = "RUM"
 )]
-/// `GET /v1/rum/applications`: the applications whose Service the caller may read.
+/// `GET /v1/rum/applications`: one keyset page of the applications whose
+/// Service the caller may read.
 ///
 /// # Errors
-/// Returns authentication or storage errors.
+/// Returns validation, authentication, or storage errors.
 #[tracing::instrument(skip_all, fields(operation = "rum.application.list"))]
 pub(crate) async fn list_applications(
     State(state): State<AppState>,
     caller: Caller,
+    page: Result<Query<RumApplicationPage>, QueryRejection>,
 ) -> RumResult<Json<RumApplicationList>> {
-    Ok(Json(Rum::new(&state).list_applications(&caller).await?))
+    let page = query(page)?;
+    Ok(Json(
+        Rum::new(&state).list_applications(&caller, &page).await?,
+    ))
 }
 
 #[utoipa::path(
@@ -494,4 +502,31 @@ pub(crate) async fn get_performance(
     Ok(Json(
         Rum::new(&state).performance(&caller, &name, &range).await?,
     ))
+}
+
+#[utoipa::path(
+    get,
+    path = "/rum/explorer",
+    params(RumExplorerQuery),
+    responses(
+        (status = 200, body = RumExplorer),
+        (status = 400, description = "Invalid range or query (WYRD_RUM_400_INVALID_REQUEST)", body = WyrdProblem, content_type = "application/problem+json"),
+        (status = 503, description = "RUM storage unavailable (WYRD_SERVER_503_SERVICE_UNAVAILABLE)", body = WyrdProblem, content_type = "application/problem+json")
+    ),
+    tag = "RUM"
+)]
+/// `GET /v1/rum/explorer`: one application's requested view and open
+/// session or error, with the first selector page when asked, in one read;
+/// a refused section is named in `problems`.
+///
+/// # Errors
+/// Returns validation, authentication, or storage errors.
+#[tracing::instrument(skip_all, fields(operation = "rum.explorer.get"))]
+pub(crate) async fn get_explorer(
+    State(state): State<AppState>,
+    caller: Caller,
+    explorer: Result<Query<RumExplorerQuery>, QueryRejection>,
+) -> RumResult<Json<RumExplorer>> {
+    let explorer = query(explorer)?;
+    Ok(Json(Rum::new(&state).explorer(&caller, &explorer).await?))
 }

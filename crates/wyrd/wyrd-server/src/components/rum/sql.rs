@@ -276,4 +276,99 @@ mod tests {
                 .all(|batch| batch.num_rows() == 0)
         );
     }
+
+    /// Proves a vital's p75 is exact over each view's final sample: a later
+    /// client time supersedes an earlier one, and at an equal client time
+    /// the higher sequence wins. The final samples 900, 200, 300 and 400
+    /// give p75 525 over 4 views; every update would give 550 over 6, and
+    /// the lower sequence at the tied time would give 675.
+    ///
+    /// # Panics
+    /// Panics when the statement does not run or returns another count or
+    /// p75.
+    #[tokio::test(flavor = "current_thread")]
+    async fn performance_takes_each_views_final_vital_exactly() {
+        use arrow::array::{Array as _, AsArray as _};
+        use arrow::datatypes::{Float64Type, Int64Type};
+        use datafusion::prelude::{SessionConfig, SessionContext};
+
+        let application = Uuid::now_v7();
+        let range = RumRange {
+            from: Utc
+                .with_ymd_and_hms(2026, 11, 25, 0, 0, 0)
+                .single()
+                .expect("valid"),
+            to: Utc
+                .with_ymd_and_hms(2026, 11, 26, 0, 0, 0)
+                .single()
+                .expect("valid"),
+            limit: None,
+        };
+        let context = SessionContext::new_with_config(
+            SessionConfig::new().with_default_catalog_and_schema("bifrost", "rum"),
+        );
+        // (view, client second, sequence, value)
+        let samples = [
+            ("v1", 1, 1, 100.0),
+            ("v1", 2, 2, 900.0),
+            ("v2", 5, 4, 200.0),
+            ("v2", 5, 3, 600.0),
+            ("v3", 1, 1, 300.0),
+            ("v4", 1, 1, 400.0),
+        ];
+        let rows = samples
+            .iter()
+            .map(|(view, second, sequence, value)| {
+                format!("('{view}', TIMESTAMP '2026-11-25T12:00:0{second}Z', {sequence}, {value})")
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        context
+            .sql(&format!(
+                "CREATE TABLE events AS SELECT '{application}' AS application_id, \
+                        TIMESTAMP '2026-11-25T12:00:00Z' AS ingested_at, 'vital' AS kind, \
+                        view_id, 'LCP' AS name, CAST(NULL AS VARCHAR) AS method, \
+                        0.5 AS sample_rate, value, client_time, CAST(sequence AS BIGINT) AS sequence, \
+                        CAST(NULL AS VARCHAR) AS vital_support, CAST(NULL AS VARCHAR) AS outcome, \
+                        CAST(NULL AS BIGINT) AS status_code, CAST(NULL AS DOUBLE) AS duration_ms \
+                 FROM (VALUES {rows}) AS samples(view_id, client_time, sequence, value)"
+            ))
+            .await
+            .expect("the table is created")
+            .collect()
+            .await
+            .expect("the table fills");
+        let batches = context
+            .sql(&format!(
+                "SELECT name, CAST(n AS BIGINT) AS n, CAST(p75 AS DOUBLE) AS p75 FROM ({}) \
+                 WHERE section = 'vital'",
+                RumSql::new(application, &range, 100).performance()
+            ))
+            .await
+            .expect("the statement plans")
+            .collect()
+            .await
+            .expect("the statement runs");
+        let vitals: Vec<(String, i64, f64)> = batches
+            .iter()
+            .flat_map(|batch| {
+                let names =
+                    arrow::compute::cast(batch.column(0), &arrow::datatypes::DataType::Utf8)
+                        .expect("names are text");
+                let counts = batch.column(1).as_primitive::<Int64Type>().clone();
+                let p75s = batch.column(2).as_primitive::<Float64Type>().clone();
+                (0..batch.num_rows())
+                    .map(|row| {
+                        assert!(p75s.is_valid(row), "a measured vital has a p75");
+                        (
+                            names.as_string::<i32>().value(row).to_owned(),
+                            counts.value(row),
+                            p75s.value(row),
+                        )
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        assert_eq!(vitals, vec![("LCP".to_owned(), 4, 525.0)]);
+    }
 }

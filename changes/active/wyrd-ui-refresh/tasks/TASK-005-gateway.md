@@ -470,7 +470,7 @@ Latency was measured with Playwright request timing on page GETs and form POSTs:
 | Pricing | 3 -> 1 | 3 -> 1 | 1 -> 1 | 104 ms -> 34 ms |
 | Pricing history (model selected) | 3 -> 1 | 3 -> 1 | 1 -> 1 | 96 ms -> 41 ms |
 | Secrets (Gateway slice) | 5 -> 4 (Gateway 2 -> 1) | Gateway 2 -> 1 | 1 -> 1 | 73 ms -> 40 ms |
-| Limits/budgets save | 2 -> 1 | P+8 (1008 at P=1000) -> 3 | 2 -> 1 | 1428 ms -> 179 ms |
+| Limits/budgets save | 2 -> 1; budgets 2 since R1 (`PATCH`, then the Controls view) | P+8 (1008 at P=1000) -> 3; budgets since R1: 8 including warming (`PATCH` 3 domain + 4 post-commit warm, then the Controls view's 1) | 2 -> 1; budgets 2 since R1 | 1428 ms -> 179 ms at 05ea14902; budgets since R1: 64.8 ms on the journey fixture (R2 evidence below) |
 | Add price override | 2 -> 1 | P+8 -> 4 | 2 -> 1 | 997 ms -> 187 ms |
 | Retire price override | 2 -> 1 | P+8 -> 4 | 2 -> 1 | 1020 ms -> 182 ms |
 | Full policy PUT | 1 -> 1 | P+6 -> 5 | 1 -> 1 | not measured |
@@ -615,7 +615,7 @@ An earlier run of retained and none on the same fixture gave medians of 86.2 and
 |---|---|---|
 | Pricing listing, one model with 10,000 retained versions | DISTINCT over the history: 10,004 pricing rows, Seq Scan, 3.75 ms executed | 5 pricing rows, index seeks only, 0.21 ms executed |
 | Choosing a deployment or principal past the first 200 | impossible | 1 bounded owner read per More; initial load unchanged |
-| Budget save | 1 HTTP mutation (3 domain + 4 post-commit warm = 7 gateway statements), facts left stale | 2 HTTP (`PATCH` 7 gateway statements, then the Controls view's 1), facts current |
+| Budget save | 1 HTTP mutation (3 domain + 4 post-commit warm = 7 gateway statements), facts left stale | 2 HTTP requests in 2 sequential waves (`PATCH` 7 gateway statements, then the Controls view's 1: 8 including warming), facts current; 64.8 ms median end to end (R2) |
 | Limits, fallback or capture save | 1 HTTP mutation; patch costs 7 gateway statements including warm | unchanged |
 | Price add or retire | `POST` (4 domain + 4 warm = 8) then 1 pricing view read, 9 gateway statements | unchanged |
 
@@ -631,6 +631,94 @@ All exited 0:
 - `RS --lib` with the four wyrd-server selectors above: 4 passed.
 - `BJ` with `-t 'Gateway calls|beyond the first page'`: the extended Gateway journey passed. The first paging run failed because it assumed two pages of principals while the tenant has more. The fixed journey, rerun with `-t 'beyond the first page'`, passed.
 - `codegen:check` was not rerun: no contract or projection changed.
+
+## R2 remediation: one-scan selective percentiles and budget-save timing
+
+Both findings needed evidence only. No shipped code changed, so no SQL read changed and the read-budget gate does not apply. Every measurement below ran at 3e5a25aea, which is 358f13dfc merged with `change/wyrd-ui-refresh` at 35a84db50. The measurement cases were temporary and are not committed. Their raw JSON is in the session scratchpad (`pct3.json`, `save-r2.json`).
+
+### Closure table
+
+| Finding | Outcome | Evidence |
+|---|---|---|
+| FIND-11 | **Disputed, measured.** The conventional one-scan selective form is correct but 84% slower, so the retained query stays | Table below |
+| FIND-12 | **Closed.** A budget save is 2 HTTP requests in 2 sequential waves and 8 gateway statements including warming. It takes 64.8 ms median from the click to the end of the facts response | Table below; both tables above are updated |
+
+### FIND-11: one-scan selective percentiles
+
+- **Form measured: *selective*.** It is one scan and one aggregation pass. Each call row is repeated once per displayed grouping set, using `unnest(make_array(0, 1, 2, 3, 4)) AS s`. The `g_*` flags and grouping keys are derived from `s` and masked to `NULL` outside their set. A plain `GROUP BY s, g_at, g_model, g_currency, at, deployment, model, currency` replaces `GROUPING SETS`. The percentile inputs are CASE-masked to `NULL` outside the displayed sets: `p50` over `CASE WHEN u IS NULL AND s = 0 THEN latency_s END` (buckets only) and `p95` over `CASE WHEN u IS NULL AND s < 2 THEN latency_s END` (buckets and models). The output columns and order are the retained query's, so `shapeOverview` is unchanged.
+- **Correctness check.** In the same case, `shapeOverview` of both forms was deep-equal, unfiltered and with `deployment = backup`. The fixture gave 3,000 requests, 2,850 unpriced, `112.500000000000` USD and 20 model rows.
+- **Fixture and method.** The FIND-11 R1 fixture: 3,000 Chat Completions calls over 2 deployments × 10 models, plus 1 price, flushed. Both forms went through the same `nodeExecutor` `bifrost.query` with a 24h window. Each had 1 warmup, then 15 interleaved rounds timed by wall clock per request. `EXPLAIN ANALYZE` was taken afterwards.
+
+| Form | Executed scans (files) | Rows into the aggregate | Aggregate | Aggregate compute | Median ms | Samples ms |
+|---|---|---|---|---|---|---|
+| retained | 1 (1) | 9,000 | `Partial` + `Final` (parallel) | 25.2 + 2.2 ms | 102.6 | 100.0, 99.1, 107.4, 105.5, 103.3, 102.9, 102.5, 99.4, 104.4, 101.2, 99.8, 102.6, 99.9, 103.0, 103.7 |
+| selective (one scan) | 1 (1) | 45,000 | `Single` | 69.8 ms | 188.5 | 186.7, 187.8, 186.3, 187.6, 189.2, 189.9, 186.5, 189.2, 187.7, 189.3, 193.6, 188.7, 189.0, 187.2, 188.5 |
+
+Selective plan, from the top: `SortExec` (44 rows) → `ProjectionExec` → `AggregateExec mode=Single` grouped by `s, g_at, g_model, g_currency, at, deployment, model, currency` (44 rows, 69.82 ms) → 4 × `ProjectionExec` (45.00 K rows) → `ProjectionExec` (9.00 K, the usage `unnest`) → `DataSourceExec` (3.00 K rows, 1 file).
+
+Retained plan: `SortExec` → `ProjectionExec` → `AggregateExec mode=Final` (2.22 ms) → `AggregateExec mode=Partial` (25.19 ms) → 2 × `ProjectionExec` (9.00 K rows) → `DataSourceExec` (3.00 K rows, 1 file).
+
+Selective SQL, as run (`$1`/`$2` window, `$3` bucket):
+
+```sql
+SELECT g_at, g_model, g_currency, at, deployment, model, currency,
+  count(*) FILTER (WHERE u IS NULL) AS requests,
+  count(*) FILTER (WHERE u IS NULL AND outcome <> 'succeeded' AND NOT refused) AS failed,
+  count(*) FILTER (WHERE u IS NULL AND refused) AS refused,
+  count(*) FILTER (WHERE u IS NULL AND cost IS NULL AND NOT refused AND (outcome = 'succeeded' OR has_usage)) AS unpriced,
+  CAST(sum(CAST(cost AS DECIMAL(38, 12))) FILTER (WHERE u IS NULL) AS VARCHAR) AS cost,
+  CAST(sum(CAST(u['quantity'] AS DECIMAL(38, 0))) FILTER (WHERE u['unit'] = 'tokens' AND u['dimension'] = 'input_tokens') AS VARCHAR) AS input_tokens,
+  CAST(sum(CAST(u['quantity'] AS DECIMAL(38, 0))) FILTER (WHERE u['unit'] = 'tokens' AND u['dimension'] = 'output_tokens') AS VARCHAR) AS output_tokens,
+  CAST(sum(CAST(u['quantity'] AS DECIMAL(38, 0))) FILTER (WHERE u['unit'] = 'tokens' AND u['dimension'] = 'cache_read_input_tokens') AS VARCHAR) AS cache_read_input_tokens,
+  percentile_cont(0.5) WITHIN GROUP (ORDER BY CASE WHEN u IS NULL AND s = 0 THEN latency_s END) AS p50,
+  percentile_cont(0.95) WITHIN GROUP (ORDER BY CASE WHEN u IS NULL AND s < 2 THEN latency_s END) AS p95
+FROM (SELECT s,
+        CASE WHEN s = 0 THEN 0 ELSE 1 END AS g_at,
+        CASE WHEN s IN (1, 2) THEN 0 ELSE 1 END AS g_model,
+        CASE WHEN s IN (2, 3) THEN 0 ELSE 1 END AS g_currency,
+        CASE WHEN s = 0 THEN at_ END AS at,
+        CASE WHEN s IN (1, 2) THEN deployment_ END AS deployment,
+        CASE WHEN s IN (1, 2) THEN model_ END AS model,
+        CASE WHEN s IN (2, 3) THEN currency_ END AS currency,
+        outcome, refused, cost, has_usage, latency_s, u
+      FROM (SELECT *, unnest(make_array(0, 1, 2, 3, 4)) AS s
+            FROM (SELECT date_bin($3::interval, started_at) AS at_, requested_deployment AS deployment_,
+                         requested_model['model'] AS model_, outcome, refused, cost, currency AS currency_,
+                         usage IS NOT NULL AS has_usage,
+                         date_part('epoch', terminal_at) - date_part('epoch', started_at) AS latency_s,
+                         unnest(array_prepend(NULL, usage)) AS u
+                  FROM bifrost.gateway.calls
+                  WHERE started_at >= $1::timestamptz AND started_at < $2::timestamptz) AS scoped) AS per_set) AS keyed
+GROUP BY s, g_at, g_model, g_currency, at, deployment, model, currency
+ORDER BY g_at, at, deployment, model, currency
+```
+
+The selective form skips percentile work outside the displayed sets. But to do that in one pass it must give every row a set index, which multiplies the aggregate's input by the number of sets (9,000 → 45,000 rows). DataFusion then plans that keyed aggregate, with its ordered-set percentiles, as one `Single`-mode pass rather than the retained query's parallel `Partial`/`Final` pair. It is 85.9 ms (84%) slower. The R1 *none* bound, 89.3 ms with no percentiles at all, still caps what any one-scan form could save, at 11.5 ms. Both forms that compute percentiles only for the displayed groups have now been measured. The two-scan split is 9% slower and the one-scan mask is 84% slower. So the retained query stays. All R1 measurements and revisions above are kept as they were.
+
+### FIND-12: budget-save timing
+
+- **Path timed.** The Controls page's budget Save posts `?/budgets` to the BFF. The action `PATCH`es `/admin/gateway/governance-policy` (wave 1), then reads `/admin/gateway/views/controls?limit=1` (wave 2), and answers with both. The browser sends exactly 1 request per save; the temporary case asserted this. No page reload happens.
+- **Requests and statements.** 2 HTTP requests from the BFF to the server, in 2 sequential waves. `PATCH` is 7 gateway statements (3 domain + 4 post-commit warm), then the Controls view is 1: 8 in all including warming. These are the R1 `StatementLog` and `gateway.test.ts` counts.
+- **Fixture.** The "Gateway calls" journey's own seed: 1 credential, 1 deployment (`openai`, `gpt-4o`), metadata capture, 1 price override, a stored limit and a tenant USD budget, plus its few recorded calls. This is not the 60-deployment, 1,000-version seed behind the historical 179 ms (05ea14902), so the two figures are not a before/after pair.
+- **Method.** A temporary block ran right after the journey's save of 75. It made 16 saves of distinct amounts (76 to 91) through the real form. The first was discarded as warmup. For each save it measured three things:
+  - *click → response end*: `performance.now()` from the Save click until Playwright's `response.finished()` for `?/budgets`.
+  - *request timing*: Playwright's `request.timing().responseEnd` for the POST.
+  - *click → facts*: until the enforcement row shows `Limit $<amount>`.
+
+| Measure | Median ms | Samples ms (15) |
+|---|---|---|
+| click → response end | 64.8 | 79.3, 64.8, 64.1, 56.5, 70.0, 64.6, 75.8, 75.6, 68.2, 67.3, 56.5, 63.7, 52.7, 70.3, 63.9 |
+| request timing (`responseEnd`) | 36.5 | 43.5, 33.0, 35.1, 30.0, 37.5, 40.6, 38.6, 36.5, 43.2, 35.7, 31.7, 36.1, 29.2, 36.6, 39.5 |
+| click → facts shown | 67.0 | 81.7, 67.0, 66.5, 59.3, 72.7, 67.0, 78.2, 78.1, 70.0, 69.7, 58.9, 66.6, 54.0, 72.7, 65.7 |
+
+### Commands and results
+
+Both exited 0, with the temporary cases in place; both cases are now removed:
+
+- `CARGO_TARGET_DIR=$PWD/target mise exec -- scripts/postgres/with-test-postgres.sh -- env WYRD_UI_INTEGRATION=1 PCT_OUT=<scratchpad>/pct3.json pnpm --dir crates/wyrd/wyrd-server/wyrd-ui test src/lib/ui-pages.integration.test.ts -t 'PERCENTILE MEASUREMENT'`: 1 passed. Shaped Overviews were equal.
+- `CARGO_TARGET_DIR=$PWD/target mise exec -- scripts/postgres/with-test-postgres.sh -- env WYRD_UI_INTEGRATION=1 SAVE_OUT=<scratchpad>/save-r2.json pnpm --dir crates/wyrd/wyrd-server/wyrd-ui test src/lib/ui-pages.integration.test.ts -t 'Gateway calls'`: 1 passed, including the journey's own assertions.
+
+Not run, because no UI or query code changed: `ui:check`, `fmt`, `lints`, the read-budget gate and `check:tenant-isolation`.
 
 ## Verification and handoff
 

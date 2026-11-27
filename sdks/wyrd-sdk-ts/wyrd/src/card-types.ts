@@ -311,13 +311,21 @@ export type AnalyticsAssetId = string;
 export type AnalyticsAssetKind = "query" | "chart" | "dashboard";
 
 /**
- * Assets the caller may read, newest first, at most 500.
+ * One page of assets the caller may read, most recently saved first.
+ *
+ * A page examines at most [`LIST_PAGE_SIZE`] assets and returns the
+ * readable ones among them, so a page may hold fewer, even none, while
+ * `next_cursor` is present.
  */
 export interface AnalyticsAssetList {
   /**
    * Readable assets.
    */
   readonly assets: readonly AnalyticsAssetSummary[];
+  /**
+   * Pass as `after` for the next page; absent on the last page.
+   */
+  readonly next_cursor?: string | null;
 }
 
 /**
@@ -722,7 +730,10 @@ export interface AssetAccessGrant {
 }
 
 /**
- * Who may use one asset's definition.
+ * Who may use one asset's definition: its maintainer, association and one
+ * page of at most [`LIST_PAGE_SIZE`] explicit grants in grant order.
+ *
+ * A grant or revoke answers the first page as it stands after the change.
  */
 export interface AssetAccessList {
   /**
@@ -730,13 +741,17 @@ export interface AssetAccessList {
    */
   readonly association?: AnalyticsAssociation | null;
   /**
-   * Explicit grants.
+   * This page of explicit grants, oldest first.
    */
   readonly grants: readonly AssetAccessGrant[];
   /**
    * Maintainer of a library asset.
    */
   readonly maintainer: PrincipalId;
+  /**
+   * Pass as `after` for the next page of grants; absent on the last page.
+   */
+  readonly next_cursor?: string | null;
 }
 
 /**
@@ -1956,6 +1971,12 @@ export interface CreateAnalyticsAssetRequest {
    */
   readonly description?: string | null;
   /**
+   * For a Service-associated chart: also place it, in the same
+   * transaction, on the family's most recently saved dashboard, or on a
+   * new family dashboard titled `<family> charts` when it has none.
+   */
+  readonly place_on_family_dashboard?: boolean;
+  /**
    * Declared-chart provenance; the server checks the declaration exists.
    */
   readonly provenance?: AssetProvenance | null;
@@ -2314,6 +2335,11 @@ export interface DashboardDefinition {
  */
 export interface DashboardExecution {
   /**
+   * The executed saved revision with its definition, read once for this
+   * execution; absent for an unsaved definition.
+   */
+  readonly asset?: AnalyticsAsset | null;
+  /**
    * Bucket bound for the range.
    */
   readonly bucket: string;
@@ -2321,6 +2347,11 @@ export interface DashboardExecution {
    * Exact dashboard revision executed; absent for an unsaved definition.
    */
   readonly dashboard?: AssetRevisionRef | null;
+  /**
+   * The Service family dashboard's execution an unsaved execution asked
+   * for with `family`, absent when the family has none.
+   */
+  readonly family?: DashboardExecution | null;
   /**
    * Executed panels, in dashboard order.
    */
@@ -3258,9 +3289,22 @@ export interface ExecuteAnalyticsRequest {
  */
 export interface ExecuteDashboardDefinitionRequest {
   /**
+   * Further definitions run in the same execution, each validated like
+   * `definition`; their panels follow its panels in the response, so panel
+   * ids must be unique across all of them. At most
+   * [`MAX_EXECUTION_DEFINITIONS`] definitions in all.
+   */
+  readonly batches?: readonly DashboardDefinition[];
+  /**
    * The dashboard run; its saved panel pins are read-checked for the caller.
    */
   readonly definition: DashboardDefinition;
+  /**
+   * With `selections.scope`: also run the Service family's most recently
+   * saved dashboard, returned as `family`. Every read of both shares one
+   * deduplication and concurrency bound.
+   */
+  readonly family?: boolean;
   /**
    * Common selections.
    */
@@ -3283,6 +3327,13 @@ export interface ExecuteDashboardRequest {
    * Common selections.
    */
   readonly selections?: ExecutionSelections;
+  /**
+   * Variable values as text, as a URL carries them, typed by the
+   * dashboard's declarations; a text that names no declared variable or
+   * does not parse as its type is ignored. A typed value in
+   * `selections.variables` wins.
+   */
+  readonly variable_text?: Readonly<Record<string, string>>;
 }
 
 /**
@@ -3297,6 +3348,11 @@ export interface ExecutedQuery {
    * Population restriction applied at every scan.
    */
   readonly population?: ResolvedPopulation | null;
+  /**
+   * Range every scan was bounded to on its table's time column, for a
+   * chart or dashboard panel; a query run alone is unbounded.
+   */
+  readonly range?: ResolvedRange | null;
   /**
    * SQL run unchanged.
    */
@@ -3958,6 +4014,50 @@ export interface GatewayCapturePolicyWrite {
 export type GatewayCatalogState = "current" | "stale" | "unavailable";
 
 /**
+ * `GET /admin/gateway/views/controls`: governance without pricing history,
+ * fallback, capture, and quota state.
+ */
+export interface GatewayControlsView {
+  /**
+   * Spending budgets.
+   */
+  readonly budgets: readonly GatewayBudget[];
+  /**
+   * Capture policy.
+   */
+  readonly capture: GatewayCapturePolicy;
+  /**
+   * The one currency active prices and budgets share, else `USD`.
+   */
+  readonly currency: CurrencyCode;
+  /**
+   * One page of deployments a limit can target, ordered by name.
+   */
+  readonly deployments: readonly GatewayDeploymentModels[];
+  /**
+   * Fallback policy.
+   */
+  readonly fallback: GatewayFallbackPolicy;
+  /**
+   * Rate and concurrency limits.
+   */
+  readonly limits: readonly GatewayLimit[];
+  /**
+   * Cursor of the next deployment page, present only when one may exist.
+   */
+  readonly next?: string | null;
+  /**
+   * One quota entry per limit measure and budget, as this replica holds
+   * them.
+   */
+  readonly quotas: readonly GatewayQuotaView[];
+  /**
+   * Unknown-cost admission.
+   */
+  readonly unknown_cost: UnknownCostPolicy;
+}
+
+/**
  * Non-negative decimal amount carried as canonical text.
  *
  * V1 performs no arithmetic in the contract layer, so the value stays an
@@ -3983,6 +4083,58 @@ export interface GatewayDeploymentHealthView {
 }
 
 /**
+ * A deployment's name and the models it lists.
+ */
+export interface GatewayDeploymentModels {
+  /**
+   * Models it lists; null when it serves any model.
+   */
+  readonly models?: readonly ModelId[] | null;
+  /**
+   * Deployment name.
+   */
+  readonly name: ProviderDeploymentName;
+}
+
+/**
+ * One deployment with the state of the credential it names and this
+ * replica's cooldown.
+ */
+export interface GatewayDeploymentState {
+  /**
+   * Whether this replica is cooling the deployment down.
+   */
+  readonly cooling_down: boolean;
+  /**
+   * State of the credential it names; null when it names none or the
+   * credential does not exist.
+   */
+  readonly credential_state?: ProviderCredentialState | null;
+  /**
+   * The stored deployment.
+   */
+  readonly deployment: ProviderDeployment;
+}
+
+/**
+ * `GET /admin/gateway/views/deployments`.
+ */
+export interface GatewayDeploymentsView {
+  /**
+   * One page of deployments, ordered by name.
+   */
+  readonly deployments: readonly GatewayDeploymentState[];
+  /**
+   * The tenant fallback policy, whose rules name deployments.
+   */
+  readonly fallback: GatewayFallbackPolicy;
+  /**
+   * Cursor of the next page, present only when one may exist.
+   */
+  readonly next?: string | null;
+}
+
+/**
  * Tenant fallback policy; at most one rule per scope, rules never merge.
  */
 export interface GatewayFallbackPolicy {
@@ -3990,6 +4142,25 @@ export interface GatewayFallbackPolicy {
    * Scoped rules.
    */
   readonly rules: readonly FallbackRule[];
+}
+
+/**
+ * `PATCH /admin/gateway/governance-policy`: replaces only the named
+ * sections; pricing and omitted sections stay as stored.
+ */
+export interface GatewayGovernancePatch {
+  /**
+   * Replacement budgets.
+   */
+  readonly budgets?: readonly GatewayBudget[] | null;
+  /**
+   * Replacement limits.
+   */
+  readonly limits?: readonly GatewayLimit[] | null;
+  /**
+   * Replacement unknown-cost admission.
+   */
+  readonly unknown_cost?: UnknownCostPolicy | null;
 }
 
 /**
@@ -4124,9 +4295,59 @@ export interface GatewayModelPricing {
 }
 
 /**
+ * The prices one model is valued at now and whether the tenant overrides it.
+ */
+export interface GatewayModelPricingSummary {
+  /**
+   * Adapter of its deployment; null when the deployment no longer exists.
+   */
+  readonly adapter?: ProviderAdapter | null;
+  /**
+   * Price analytics records new calls at.
+   */
+  readonly analytics?: GatewayPriceInForce | null;
+  /**
+   * Price budgets and unknown-cost refusal value new calls at.
+   */
+  readonly enforcement?: GatewayPriceInForce | null;
+  /**
+   * Model.
+   */
+  readonly model: ModelRef;
+  /**
+   * Whether any tenant pricing version of the model is active.
+   */
+  readonly overridden: boolean;
+  /**
+   * When the tenant version `analytics` uses took effect; null for a
+   * catalog price or none.
+   */
+  readonly since?: string | null;
+}
+
+/**
  * Typed capability a caller requests from the gateway.
  */
 export type GatewayOperation = "chat_completions" | "responses" | "embeddings" | "images" | "audio" | "batches" | "system_one";
+
+/**
+ * `GET /admin/gateway/views/overview`: what the Overview needs besides its
+ * Bifrost reads.
+ */
+export interface GatewayOverviewView {
+  /**
+   * One page of deployment names, ordered by name.
+   */
+  readonly deployments: readonly ProviderDeploymentName[];
+  /**
+   * Cursor of the next page, present only when one may exist.
+   */
+  readonly next?: string | null;
+  /**
+   * This replica's call metadata recording counts.
+   */
+  readonly recording: GatewayRecordingHealth;
+}
 
 /**
  * Payload column selected for capture.
@@ -4234,6 +4455,24 @@ export interface GatewayPriceCatalogStatus {
 }
 
 /**
+ * One page of a model's retained pricing versions, newest first.
+ */
+export interface GatewayPriceHistory {
+  /**
+   * `before` of the next page, present only when one may exist.
+   */
+  readonly next_before?: string | null;
+  /**
+   * The model's prices now.
+   */
+  readonly summary: GatewayModelPricingSummary;
+  /**
+   * Versions ordered by `effective_at`, newest first.
+   */
+  readonly versions: readonly GatewayModelPricing[];
+}
+
+/**
  * The price one valuation uses for a model now.
  */
 export interface GatewayPriceInForce {
@@ -4283,9 +4522,86 @@ export interface GatewayPriceRate {
 }
 
 /**
+ * Outcome of a retirement.
+ */
+export interface GatewayPriceRetired {
+  /**
+   * Versions that were active and are now retired.
+   */
+  readonly retired: number;
+}
+
+/**
+ * `POST /admin/gateway/model-prices/retire`: stops every tenant pricing
+ * version of one model; versions are retained.
+ */
+export interface GatewayPriceRetirement {
+  /**
+   * Model whose versions stop.
+   */
+  readonly model: ModelRef;
+}
+
+/**
  * Where a price in force comes from.
  */
 export type GatewayPriceSource = "tenant" | "catalog";
+
+/**
+ * `POST /admin/gateway/model-prices`: a new active tenant pricing version
+ * for one model. The server names it `tenant-<YYYY-MM-DD>`, adding `-2`,
+ * `-3`, ... when the label is taken; earlier versions are kept.
+ */
+export interface GatewayPriceVersionWrite {
+  /**
+   * Pricing currency; must match active prices and budgets.
+   */
+  readonly currency: CurrencyCode;
+  /**
+   * Admission time from which it applies.
+   */
+  readonly effective_at: string;
+  /**
+   * Priced model.
+   */
+  readonly model: ModelRef;
+  /**
+   * Non-empty rates.
+   */
+  readonly rates: readonly GatewayPriceRate[];
+}
+
+/**
+ * `GET /admin/gateway/views/pricing`.
+ */
+export interface GatewayPricingView {
+  /**
+   * Background price catalog state.
+   */
+  readonly catalog: GatewayPriceCatalogStatus;
+  /**
+   * The one currency active prices and budgets share, else `USD`.
+   */
+  readonly currency: CurrencyCode;
+  /**
+   * Catalog revision the monetary policy pinned for enforcement.
+   */
+  readonly enforcement_catalog_revision?: string | null;
+  /**
+   * The requested model's history page; null when none was requested.
+   */
+  readonly history?: GatewayPriceHistory | null;
+  /**
+   * One page of the models the tenant prices or lists on a deployment,
+   * ordered by deployment then model.
+   */
+  readonly models: readonly GatewayModelPricingSummary[];
+  /**
+   * Cursor of the next page, `<deployment>/<model>`, present only when one
+   * may exist.
+   */
+  readonly next?: string | null;
+}
 
 /**
  * The quantity a quota entry measures.
@@ -4438,6 +4754,36 @@ export interface GatewayStatusView {
    * This replica's call metadata recording counts for the tenant.
    */
   readonly recording: GatewayRecordingHealth;
+}
+
+/**
+ * Paging of an administration view.
+ */
+export interface GatewayViewQuery {
+  /**
+   * Cursor of the previous page: a deployment or credential name, or a
+   * `<deployment>/<model>` address on the Pricing view.
+   */
+  readonly after?: string | null;
+  /**
+   * Pricing view only: return history versions effective before this
+   * instant, the previous history page's `next_before`.
+   */
+  readonly before?: string | null;
+  /**
+   * Page size between 1 and 200; default 200.
+   */
+  readonly limit?: number | null;
+  /**
+   * Pricing view only: `<deployment>/<model>` whose retained versions to
+   * include.
+   */
+  readonly model?: string | null;
+  /**
+   * Credentials view only: list just the credential of this name, so a
+   * selected credential beyond the first page is still shown.
+   */
+  readonly name?: ProviderCredentialName | null;
 }
 
 /**
@@ -5275,6 +5621,10 @@ export interface LightningMeta {
  */
 export interface ListAnalyticsAssetsQuery {
   /**
+   * The previous page's `next_cursor`; the first page when absent.
+   */
+  readonly after?: string | null;
+  /**
    * Include archived assets.
    */
   readonly include_archived?: boolean;
@@ -5294,6 +5644,16 @@ export interface ListAnalyticsAssetsQuery {
    * name the same family.
    */
   readonly service_uid?: CardUid | null;
+}
+
+/**
+ * Which page of one asset's explicit grants to read.
+ */
+export interface ListAssetAccessQuery {
+  /**
+   * The previous page's `next_cursor`; the first page when absent.
+   */
+  readonly after?: string | null;
 }
 
 /**
@@ -6859,6 +7219,55 @@ export interface PortableSettings {
 }
 
 /**
+ * One assignable principal as a choice list shows it.
+ */
+export interface PrincipalChoice {
+  /**
+   * Display name, else account name, else email, else the id.
+   */
+  readonly label: string;
+  /**
+   * Principal id.
+   */
+  readonly principal_id: PrincipalId;
+}
+
+/**
+ * Response of `GET /v1/principals/choices`.
+ */
+export interface PrincipalChoicePage {
+  /**
+   * Choices ordered by id.
+   */
+  readonly choices: readonly PrincipalChoice[];
+  /**
+   * Cursor for the next page, present only when one may exist.
+   */
+  readonly next: PrincipalId | null;
+}
+
+/**
+ * Query of `GET /v1/principals/choices`: keyset paging, or exactly the
+ * listed ids.
+ */
+export interface PrincipalChoiceQuery {
+  /**
+   * Last `principal_id` of the previous page.
+   */
+  readonly after?: PrincipalId | null;
+  /**
+   * Comma-separated principal ids to resolve, at most 200; when present
+   * the page holds exactly those that are assignable and `after` is
+   * ignored.
+   */
+  readonly ids?: string | null;
+  /**
+   * Page size between 1 and 200; default 200.
+   */
+  readonly limit?: number | null;
+}
+
+/**
  * Stable principal id on auth wire contracts.
  */
 export type PrincipalId = string;
@@ -7218,6 +7627,20 @@ export interface ProviderAuthBearerBearer {
 export type ProviderAuthHeader = string;
 
 /**
+ * `GET /admin/gateway/views/credentials`.
+ */
+export interface ProviderCredentialInventory {
+  /**
+   * One page of credentials, ordered by name.
+   */
+  readonly credentials: readonly ProviderCredentialUse[];
+  /**
+   * Cursor of the next page, present only when one may exist.
+   */
+  readonly next?: string | null;
+}
+
+/**
  * Tenant-unique gateway provider credential name.
  */
 export type ProviderCredentialName = string;
@@ -7265,6 +7688,20 @@ export interface ProviderCredentialSourceViewExternalSecretExternalSecret {
  * Lifecycle state of a provider credential.
  */
 export type ProviderCredentialState = "active" | "revoked";
+
+/**
+ * A credential with the deployments that name it.
+ */
+export interface ProviderCredentialUse {
+  /**
+   * The redacted credential.
+   */
+  readonly credential: ProviderCredentialView;
+  /**
+   * Deployments naming it, ordered by name.
+   */
+  readonly deployments: readonly ProviderDeploymentName[];
+}
 
 /**
  * Redacted read view of one provider credential.
@@ -9266,15 +9703,34 @@ export interface RumApplication {
  */
 export interface RumApplicationList {
   /**
-   * Applications ordered by name.
+   * Applications ordered by name, at most the page's limit.
    */
   readonly applications: readonly RumApplication[];
+  /**
+   * When more readable applications follow, the name to pass as `after`
+   * for the next page; `None` on the last page.
+   */
+  readonly next_after: RumApplicationName | null;
 }
 
 /**
  * Tenant-unique name of one browser RUM application.
  */
 export type RumApplicationName = string;
+
+/**
+ * One keyset page of the application listing.
+ */
+export interface RumApplicationPage {
+  /**
+   * Return applications named after this one; absent for the first page.
+   */
+  readonly after: RumApplicationName | null;
+  /**
+   * Most applications returned, 1 to 500; default 100.
+   */
+  readonly limit: number | null;
+}
 
 /**
  * Create or replace one RUM application.
@@ -9641,6 +10097,96 @@ export interface RumEventVital {
 }
 
 /**
+ * An explorer read's answer. Each requested section is either present or
+ * named in `problems`; a refused section never fails the others.
+ */
+export interface RumExplorer {
+  /**
+   * The application read; absent when none is named and the caller may
+   * read none, or when it is refused.
+   */
+  readonly application?: RumApplication | null;
+  /**
+   * The first selector page, when requested.
+   */
+  readonly applications?: RumApplicationList | null;
+  /**
+   * The open error.
+   */
+  readonly error?: RumErrorDetail | null;
+  /**
+   * The error groups, when that view was requested.
+   */
+  readonly errors?: RumErrorGroupList | null;
+  /**
+   * The performance summary, when that view was requested.
+   */
+  readonly performance?: RumPerformance | null;
+  /**
+   * The sections that were refused.
+   */
+  readonly problems: readonly RumSectionProblem[];
+  /**
+   * The session list, when that view was requested.
+   */
+  readonly sessions?: RumSessionList | null;
+  /**
+   * The open session's timeline.
+   */
+  readonly timeline?: RumSessionTimeline | null;
+}
+
+/**
+ * One explorer read: an application, optionally the first selector page,
+ * one view over one range, and one open session or error, composed by the
+ * server so a page needs one request and one application lookup.
+ */
+export interface RumExplorerQuery {
+  /**
+   * The application; absent means the first one the caller may read.
+   */
+  readonly app: RumApplicationName | null;
+  /**
+   * Whether to include the first page of the application selector.
+   */
+  readonly applications: boolean;
+  /**
+   * The error event to read; it wins over `session`.
+   */
+  readonly error: string | null;
+  /**
+   * Inclusive start of ingestion time.
+   */
+  readonly from: string;
+  /**
+   * Most rows a view returns, 1 to 500; default 100.
+   */
+  readonly limit: number | null;
+  /**
+   * The session whose timeline to read.
+   */
+  readonly session: string | null;
+  /**
+   * The view to read; absent reads none.
+   */
+  readonly tab: RumExplorerTab | null;
+  /**
+   * Exclusive end of ingestion time.
+   */
+  readonly to: string;
+}
+
+/**
+ * A section of an explorer read.
+ */
+export type RumExplorerSection = "application" | "sessions" | "errors" | "performance" | "timeline" | "error";
+
+/**
+ * One view of the Browser explorer.
+ */
+export type RumExplorerTab = "sessions" | "errors" | "performance";
+
+/**
  * How a browser request was issued.
  */
 export type RumInitiator = "fetch" | "xhr";
@@ -9674,7 +10220,13 @@ export interface RumPerformance {
    */
   readonly resources: readonly RumResourceSummary[];
   /**
-   * Distinct sampling rates in range; sampled data is not total traffic.
+   * How many distinct sampling rates the range holds; more than
+   * `sample_rates.len()` when the list is cut at [`MAX_SAMPLE_RATES`].
+   */
+  readonly sample_rate_count: number;
+  /**
+   * The lowest distinct sampling rates in range, at most
+   * [`MAX_SAMPLE_RATES`]; sampled data is not total traffic.
    */
   readonly sample_rates: readonly number[];
   /**
@@ -9796,6 +10348,20 @@ export interface RumSdk {
    * SDK version.
    */
   readonly version: string;
+}
+
+/**
+ * The refusal one explorer section was answered with.
+ */
+export interface RumSectionProblem {
+  /**
+   * Its stable problem, as the section's own route would return it.
+   */
+  readonly problem: WyrdProblem;
+  /**
+   * The refused section.
+   */
+  readonly section: RumExplorerSection;
 }
 
 /**

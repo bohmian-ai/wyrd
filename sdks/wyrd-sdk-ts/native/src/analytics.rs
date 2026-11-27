@@ -14,8 +14,8 @@ use serde::Serialize;
 use wyrd_client::analytics::{
     Analytics, AnalyticsAssetId, CopyAnalyticsAssetRequest, CreateAnalyticsAssetRequest,
     ExecuteAnalyticsRequest, ExecuteDashboardDefinitionRequest, ExecuteDashboardRequest,
-    GrantAssetAccessRequest, ListAnalyticsAssetsQuery, RoleBindingId, SetMaintainerRequest,
-    UpdateAnalyticsAssetRequest,
+    GrantAssetAccessRequest, ListAnalyticsAssetsQuery, ListAssetAccessQuery, RoleBindingId,
+    SetMaintainerRequest, UpdateAnalyticsAssetRequest,
 };
 use wyrd_spec::error::WyrdError;
 
@@ -242,7 +242,8 @@ impl NativeAnalytics {
         run(env, async move { analytics.references(&asset(&id)?).await })
     }
 
-    /// Shows one asset's maintainer, association and explicit grants.
+    /// Shows one asset's maintainer, association and the page of explicit
+    /// grants a serialized `ListAssetAccessQuery` names.
     ///
     /// # Errors
     /// See the impl note.
@@ -251,9 +252,17 @@ impl NativeAnalytics {
         &self,
         env: &'env Env,
         id: String,
+        query_json: String,
     ) -> napi::Result<PromiseRaw<'env, NativeLifecycleResult>> {
         let analytics = self.analytics.clone();
-        run(env, async move { analytics.access(&asset(&id)?).await })
+        run(env, async move {
+            analytics
+                .access(
+                    &asset(&id)?,
+                    &decode::<ListAssetAccessQuery>("query", &query_json)?,
+                )
+                .await
+        })
     }
 
     /// Grants access from a serialized `GrantAssetAccessRequest`.

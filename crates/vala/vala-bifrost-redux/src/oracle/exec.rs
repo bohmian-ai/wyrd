@@ -1555,6 +1555,12 @@ impl OracleTableProvider {
 }
 
 impl OracleTableProvider {
+    /// The column this table's time axis partitions and prunes on, which a
+    /// range-bounded read restricts.
+    pub(super) fn time_column(&self) -> &str {
+        self.time_axis.column()
+    }
+
     /// Loads each of `files`' footer and page index into the node's footer
     /// cache, as `DataFusion`'s `ListingTable` does per file per scan when it
     /// infers statistics; a file already cached costs one lookup.

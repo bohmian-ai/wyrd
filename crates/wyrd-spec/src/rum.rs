@@ -196,8 +196,39 @@ pub struct RumApplication {
 #[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
 #[serde(deny_unknown_fields)]
 pub struct RumApplicationList {
-    /// Applications ordered by name.
+    /// Applications ordered by name, at most the page's limit.
     pub applications: Vec<RumApplication>,
+    /// When more readable applications follow, the name to pass as `after`
+    /// for the next page; `None` on the last page.
+    #[serde(default)]
+    pub next_after: Option<RumApplicationName>,
+}
+
+/// One keyset page of the application listing.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[cfg_attr(feature = "server", derive(utoipa::ToSchema, utoipa::IntoParams))]
+#[serde(deny_unknown_fields)]
+pub struct RumApplicationPage {
+    /// Return applications named after this one; absent for the first page.
+    #[serde(default)]
+    pub after: Option<RumApplicationName>,
+    /// Most applications returned, 1 to 500; default 100.
+    #[serde(default)]
+    pub limit: Option<u32>,
+}
+
+impl RumApplicationPage {
+    /// The validated page size.
+    ///
+    /// # Errors
+    /// Returns [`RumContractError`] for a limit outside 1..=500.
+    pub fn limit(&self) -> Result<u32, RumContractError> {
+        match self.limit {
+            None => Ok(100),
+            Some(limit @ 1..=500) => Ok(limit),
+            Some(_) => Err(RumContractError::new("limit", "must be from 1 to 500")),
+        }
+    }
 }
 
 /// The SDK that collected a batch.
@@ -939,9 +970,16 @@ pub struct RumPerformance {
     pub vitals: Vec<RumVitalSummary>,
     /// Slowest resources by p75.
     pub resources: Vec<RumResourceSummary>,
-    /// Distinct sampling rates in range; sampled data is not total traffic.
+    /// The lowest distinct sampling rates in range, at most
+    /// [`MAX_SAMPLE_RATES`]; sampled data is not total traffic.
     pub sample_rates: Vec<f64>,
+    /// How many distinct sampling rates the range holds; more than
+    /// `sample_rates.len()` when the list is cut at [`MAX_SAMPLE_RATES`].
+    pub sample_rate_count: u64,
 }
+
+/// Most distinct sampling rates a performance read lists.
+pub const MAX_SAMPLE_RATES: u32 = 16;
 
 /// A time range and limit of a RUM read.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
@@ -972,6 +1010,117 @@ impl RumRange {
             Some(_) => Err(RumContractError::new("limit", "must be from 1 to 500")),
         }
     }
+}
+
+/// One view of the Browser explorer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum RumExplorerTab {
+    /// The session list.
+    Sessions,
+    /// The error groups.
+    Errors,
+    /// Web Vitals and resource latency.
+    Performance,
+}
+
+/// One explorer read: an application, optionally the first selector page,
+/// one view over one range, and one open session or error, composed by the
+/// server so a page needs one request and one application lookup.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[cfg_attr(feature = "server", derive(utoipa::ToSchema, utoipa::IntoParams))]
+#[serde(deny_unknown_fields)]
+pub struct RumExplorerQuery {
+    /// The application; absent means the first one the caller may read.
+    #[serde(default)]
+    pub app: Option<RumApplicationName>,
+    /// Inclusive start of ingestion time.
+    pub from: DateTime<Utc>,
+    /// Exclusive end of ingestion time.
+    pub to: DateTime<Utc>,
+    /// Most rows a view returns, 1 to 500; default 100.
+    #[serde(default)]
+    pub limit: Option<u32>,
+    /// The view to read; absent reads none.
+    #[serde(default)]
+    pub tab: Option<RumExplorerTab>,
+    /// The session whose timeline to read.
+    #[serde(default)]
+    pub session: Option<Uuid>,
+    /// The error event to read; it wins over `session`.
+    #[serde(default)]
+    pub error: Option<Uuid>,
+    /// Whether to include the first page of the application selector.
+    #[serde(default)]
+    pub applications: bool,
+}
+
+impl RumExplorerQuery {
+    /// The range every section reads.
+    #[must_use]
+    pub const fn range(&self) -> RumRange {
+        RumRange {
+            from: self.from,
+            to: self.to,
+            limit: self.limit,
+        }
+    }
+}
+
+/// A section of an explorer read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum RumExplorerSection {
+    /// The named application.
+    Application,
+    /// The session list.
+    Sessions,
+    /// The error groups.
+    Errors,
+    /// The performance summary.
+    Performance,
+    /// The open session's timeline.
+    Timeline,
+    /// The open error.
+    Error,
+}
+
+/// The refusal one explorer section was answered with.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
+#[serde(deny_unknown_fields)]
+pub struct RumSectionProblem {
+    /// The refused section.
+    pub section: RumExplorerSection,
+    /// Its stable problem, as the section's own route would return it.
+    pub problem: crate::error::WyrdProblem,
+}
+
+/// An explorer read's answer. Each requested section is either present or
+/// named in `problems`; a refused section never fails the others.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
+#[serde(deny_unknown_fields)]
+pub struct RumExplorer {
+    /// The first selector page, when requested.
+    pub applications: Option<RumApplicationList>,
+    /// The application read; absent when none is named and the caller may
+    /// read none, or when it is refused.
+    pub application: Option<RumApplication>,
+    /// The session list, when that view was requested.
+    pub sessions: Option<RumSessionList>,
+    /// The error groups, when that view was requested.
+    pub errors: Option<RumErrorGroupList>,
+    /// The performance summary, when that view was requested.
+    pub performance: Option<RumPerformance>,
+    /// The open session's timeline.
+    pub timeline: Option<RumSessionTimeline>,
+    /// The open error.
+    pub error: Option<RumErrorDetail>,
+    /// The sections that were refused.
+    pub problems: Vec<RumSectionProblem>,
 }
 
 #[cfg(test)]

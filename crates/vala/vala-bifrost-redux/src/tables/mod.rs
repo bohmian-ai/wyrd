@@ -1612,9 +1612,11 @@ mod tests {
                         PartitionTransformWire::Hour,
                         &["series_id", "metric_name"],
                     ),
-                    ("gateway", "calls") => {
-                        ("started_at", PartitionTransformWire::Hour, &["call_id"])
-                    }
+                    ("gateway", "calls") => (
+                        "started_at",
+                        PartitionTransformWire::Hour,
+                        &["call_id", "requested_deployment"],
+                    ),
                     ("drift", "observations") => {
                         ("created_at", PartitionTransformWire::Day, &["series"])
                     }

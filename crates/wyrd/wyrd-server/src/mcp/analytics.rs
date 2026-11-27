@@ -114,6 +114,17 @@ struct AssetBodyArgs<T> {
     request: T,
 }
 
+/// Arguments of `analytics.access`.
+#[derive(Debug, serde::Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct AccessArgs {
+    /// Asset id from `analytics.list`.
+    id: AnalyticsAssetId,
+    /// The previous page's `next_cursor`; the first page of grants when absent.
+    #[serde(default)]
+    after: Option<String>,
+}
+
 /// Arguments of `analytics.revoke`.
 #[derive(Debug, serde::Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -155,11 +166,12 @@ pub(super) fn descriptors_unscoped() -> Vec<Tool> {
              ones also pin it.",
             true,
         ),
-        tool::<IdArgs, AssetAccessList>(
+        tool::<AccessArgs, AssetAccessList>(
             ACCESS,
             "Show an asset's access",
-            "Show one asset's maintainer, Service association and explicit grants. Requires \
-             managing the asset.",
+            "Show one asset's maintainer, Service association and one page of explicit grants, \
+             oldest first; pass `next_cursor` as `after` for the next page. Requires managing \
+             the asset.",
             true,
         ),
         tool::<BodyArgs<ExecuteAnalyticsRequest>, AnalyticsExecution>(
@@ -290,8 +302,12 @@ impl WyrdMcpHandler {
                 structured(&analytics.references(id.as_uuid()).await?)
             }
             ACCESS => {
-                let IdArgs { id } = args(arguments, name)?;
-                structured(&analytics.access_list(id.as_uuid()).await?)
+                let AccessArgs { id, after } = args(arguments, name)?;
+                structured(
+                    &analytics
+                        .access_list(id.as_uuid(), after.as_deref())
+                        .await?,
+                )
             }
             EXECUTE => {
                 let BodyArgs { request } = args(arguments, name)?;

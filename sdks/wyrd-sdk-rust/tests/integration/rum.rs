@@ -19,9 +19,9 @@ use wyrd_ai::analytics::{
 use wyrd_ai::bifrost::{BifrostOptions, QueryParam};
 use wyrd_ai::platform::TraceSearchRequest;
 use wyrd_ai::rum::{
-    RumApplicationName, RumApplicationWrite, RumBatch, RumError, RumErrorSource, RumEvent,
-    RumEventBody, RumLoadingType, RumMappingStatus, RumRange, RumSdk, RumSourceArtifactIdentity,
-    RumStackFrame, RumView, RumVitalSupport,
+    RumApplicationName, RumApplicationPage, RumApplicationWrite, RumBatch, RumError,
+    RumErrorSource, RumEvent, RumEventBody, RumLoadingType, RumMappingStatus, RumRange, RumSdk,
+    RumSourceArtifactIdentity, RumStackFrame, RumView, RumVitalSupport,
 };
 use wyrd_ai::usage::{UsageGranularity, UsageQuery, UsageReport, UsageSource};
 use wyrd_ai::{Analytics, Bifrost, Platform, Rum, Usage};
@@ -378,7 +378,7 @@ async fn foreign_and_malformed_batches_are_refused() {
     );
     assert!(
         other
-            .applications()
+            .applications(&RumApplicationPage::default())
             .await
             .expect("other tenant lists")
             .applications
@@ -867,6 +867,7 @@ async fn shared_charts_run_as_each_viewer_and_platform_diagnostics_hold_no_brows
         .expect("author connects");
     let chart = author
         .create(&CreateAnalyticsAssetRequest {
+            place_on_family_dashboard: false,
             title: "browser events by kind".to_owned(),
             description: None,
             definition: AnalyticsDefinition::Chart(ChartDefinition {
@@ -1107,4 +1108,297 @@ async fn accepted_events_and_source_maps_count_once_in_usage() {
 struct Stored {
     /// Rows.
     n: i64,
+}
+
+/// The application listing is one bounded page by name with a truthful
+/// continuation: two pages of two cover four applications once, the last
+/// page has no continuation, and a page size outside 1..=500 is refused.
+///
+/// # Panics
+/// Panics when a page, its continuation, or a refusal differs.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the repository-managed Postgres journey lifecycle"]
+async fn applications_list_in_bounded_pages() {
+    let (deployment, rum, _) = registered().await;
+    let root = deployment.admin_root().clone();
+    for name in ["basket", "catalog", "profile"] {
+        rum.put_application(
+            &RumApplicationName::new(name).expect("application name"),
+            &RumApplicationWrite {
+                service: root.name.clone(),
+                environments: BTreeSet::from(["production".to_owned()]),
+            },
+        )
+        .await
+        .expect("application registers");
+    }
+    let names = |list: &wyrd_ai::rum::RumApplicationList| {
+        list.applications
+            .iter()
+            .map(|each| each.name.as_str().to_owned())
+            .collect::<Vec<_>>()
+    };
+    let first = rum
+        .applications(&RumApplicationPage {
+            after: None,
+            limit: Some(2),
+        })
+        .await
+        .expect("first page lists");
+    assert_eq!(names(&first), ["basket", "catalog"]);
+    assert_eq!(
+        first.next_after.as_ref().map(RumApplicationName::as_str),
+        Some("catalog")
+    );
+    let last = rum
+        .applications(&RumApplicationPage {
+            after: first.next_after.clone(),
+            limit: Some(2),
+        })
+        .await
+        .expect("second page lists");
+    assert_eq!(names(&last), ["profile", "storefront"]);
+    assert_eq!(last.next_after, None, "the last page has no continuation");
+    for limit in [0, 501] {
+        let refused = rum
+            .applications(&RumApplicationPage {
+                after: None,
+                limit: Some(limit),
+            })
+            .await
+            .expect_err("an out-of-range page size is refused");
+        assert_eq!(refused.code(), "WYRD_RUM_400_INVALID_REQUEST", "{limit}");
+    }
+    deployment.shutdown().await;
+}
+
+/// More distinct sampling rates than the response carries keep exact view
+/// coverage over every rate, list only the lowest
+/// [`wyrd_ai::rum::MAX_SAMPLE_RATES`], and say how many rates there are;
+/// a one-row limit bounds the resources.
+///
+/// # Panics
+/// Panics when coverage, the rate list, its count, or the row bound differs.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the repository-managed Postgres journey lifecycle"]
+async fn performance_bounds_its_rates_and_counts_them_exactly() {
+    let (deployment, rum, release) = registered().await;
+    let rates: Vec<f64> = (1..=17).map(|step| f64::from(step) * 0.05).collect();
+    for rate in &rates {
+        let session = Uuid::now_v7();
+        let request = RumEventBody::Resource {
+            resource: wyrd_ai::rum::RumResource {
+                initiator: wyrd_ai::rum::RumInitiator::Fetch,
+                method: "GET".to_owned(),
+                url: format!("https://shop.example/api/{}", session.simple()),
+                status_code: Some(200),
+                duration_ms: 10.0,
+                outcome: wyrd_ai::rum::RumResourceOutcome::Ok,
+                trace_id: None,
+                span_id: None,
+            },
+        };
+        let events = vec![
+            event(session, 1, Utc::now(), view()),
+            event(session, 2, Utc::now(), request),
+        ];
+        rum.ingest(
+            &storefront(),
+            &RumBatch {
+                sample_rate: *rate,
+                ..batch(&release, events)
+            },
+        )
+        .await
+        .expect("ingests");
+    }
+    deployment
+        .server()
+        .flush_bifrost()
+        .await
+        .expect("rows publish");
+    let summary = rum
+        .performance(
+            &storefront(),
+            &RumRange {
+                limit: Some(1),
+                ..now_range()
+            },
+        )
+        .await
+        .expect("performance reads");
+    assert_eq!(summary.sample_rate_count, 17);
+    let cap = wyrd_ai::rum::MAX_SAMPLE_RATES as usize;
+    assert_eq!(summary.sample_rates.len(), cap);
+    for (listed, expected) in summary.sample_rates.iter().zip(&rates[..cap]) {
+        assert!((listed - expected).abs() < 1e-9, "{listed} != {expected}");
+    }
+    for vital in &summary.vitals {
+        assert_eq!((vital.total_views, vital.supported_views), (17, 17));
+    }
+    assert_eq!(summary.resources.len(), 1, "the row limit bounds resources");
+    deployment.shutdown().await;
+}
+
+/// One error read over a twenty-frame stack, after its map was replaced,
+/// matches source maps in exactly one statement and resolves the SYSTEM
+/// reader once; a Performance read resolves it once too, for its one
+/// execution.
+///
+/// # Panics
+/// Panics when a read fails, the stack does not resolve, or a handler runs
+/// other than one artifact match or one SYSTEM lookup.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the repository-managed Postgres journey lifecycle"]
+async fn an_error_read_matches_maps_once_and_resolves_the_reader_once() {
+    let statements = wyrd_testing::StatementCapture::installed(&["get_error", "get_performance"]);
+    let (deployment, rum, release) = registered().await;
+    let frames = format!("\n    at add ({ASSET}:1:11)").repeat(20);
+    let error = event(
+        Uuid::now_v7(),
+        1,
+        Utc::now(),
+        RumEventBody::Error {
+            error: RumError {
+                source: RumErrorSource::Error,
+                error_type: "TypeError".to_owned(),
+                message: "b is undefined".to_owned(),
+                stack: Some(format!("TypeError: b is undefined{frames}")),
+                debug_ids: BTreeMap::new(),
+            },
+        },
+    );
+    let event_id = error.event_id;
+    rum.ingest(&storefront(), &batch(&release, vec![error]))
+        .await
+        .expect("ingests");
+    deployment
+        .server()
+        .flush_bifrost()
+        .await
+        .expect("rows publish");
+    for _ in 0..2 {
+        rum.upload_source(
+            &storefront(),
+            &RumSourceArtifactIdentity {
+                release: release.clone(),
+                minified_path: Some("/assets/app.js".to_owned()),
+                debug_id: None,
+            },
+            MAP.as_bytes().to_vec(),
+        )
+        .await
+        .expect("map uploads");
+    }
+    let count = |run: &[(String, String)], table: &str| {
+        run.iter().filter(|(_, sql)| sql.contains(table)).count()
+    };
+
+    statements.take();
+    let detail = rum
+        .error(&storefront(), event_id, &now_range())
+        .await
+        .expect("error reads");
+    let run = statements.take();
+    assert_eq!(detail.mapping.status, RumMappingStatus::Resolved);
+    assert_eq!(detail.mapping.frames.map(|frames| frames.len()), Some(20));
+    assert_eq!(
+        count(&run, "wyrd.rum_source_artifacts"),
+        1,
+        "one artifact match: {run:?}"
+    );
+    assert_eq!(
+        count(&run, "wyrd.auth_service_accounts"),
+        1,
+        "one SYSTEM lookup: {run:?}"
+    );
+
+    rum.performance(&storefront(), &now_range())
+        .await
+        .expect("performance reads");
+    let run = statements.take();
+    assert_eq!(
+        count(&run, "wyrd.auth_service_accounts"),
+        1,
+        "one SYSTEM lookup for one execution: {run:?}"
+    );
+    deployment.shutdown().await;
+}
+
+/// An initial session deep link through the composed explorer read returns
+/// the selector page, the application, the sessions view and the open
+/// timeline from exactly one application-table statement.
+///
+/// # Panics
+/// Panics when the read fails, a section is missing, or the handler runs
+/// other than one application statement.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the repository-managed Postgres journey lifecycle"]
+async fn a_deep_link_reads_its_application_once() {
+    let statements = wyrd_testing::StatementCapture::installed(&["get_explorer"]);
+    let (deployment, rum, release) = registered().await;
+    let session = Uuid::now_v7();
+    rum.ingest(
+        &storefront(),
+        &batch(&release, vec![event(session, 1, Utc::now(), view())]),
+    )
+    .await
+    .expect("ingests");
+    deployment
+        .server()
+        .flush_bifrost()
+        .await
+        .expect("rows publish");
+    let token = deployment
+        .admin()
+        .access_token()
+        .await
+        .expect("access token mints");
+    let range = now_range();
+    let url = format!(
+        "{}/v1/rum/explorer",
+        deployment
+            .server()
+            .base_url()
+            .expect("bound server has a URL")
+    );
+
+    statements.take();
+    let explorer: serde_json::Value = reqwest::Client::new()
+        .get(url)
+        .header("X-Wyrd-Access-Token", format!("Bearer {}", token.expose()))
+        .query(&[
+            ("app", "storefront".to_owned()),
+            ("from", range.from.to_rfc3339()),
+            ("to", range.to.to_rfc3339()),
+            ("tab", "sessions".to_owned()),
+            ("session", session.to_string()),
+            ("applications", "true".to_owned()),
+        ])
+        .send()
+        .await
+        .expect("the explorer answers")
+        .error_for_status()
+        .expect("the explorer reads")
+        .json()
+        .await
+        .expect("an explorer body");
+    let run = statements.take_touching(&["wyrd.rum_applications"]);
+    assert_eq!(explorer["problems"], json!([]), "{explorer}");
+    assert_eq!(explorer["application"]["name"], "storefront");
+    assert_eq!(
+        explorer["applications"]["applications"][0]["name"],
+        "storefront"
+    );
+    assert_eq!(
+        explorer["sessions"]["sessions"][0]["session_id"],
+        session.to_string()
+    );
+    assert_eq!(
+        explorer["timeline"]["events"].as_array().map(Vec::len),
+        Some(1),
+        "{explorer}"
+    );
+    assert_eq!(run.len(), 1, "one application statement: {run:?}");
+    deployment.shutdown().await;
 }

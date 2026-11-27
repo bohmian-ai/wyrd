@@ -81,12 +81,13 @@ export declare class NativeAnalytics {
    */
   references(id: string): Promise<NativeLifecycleResult>
   /**
-   * Shows one asset's maintainer, association and explicit grants.
+   * Shows one asset's maintainer, association and the page of explicit
+   * grants a serialized `ListAssetAccessQuery` names.
    *
    * # Errors
    * See the impl note.
    */
-  access(id: string): Promise<NativeLifecycleResult>
+  access(id: string, queryJson: string): Promise<NativeLifecycleResult>
   /**
    * Grants access from a serialized `GrantAssetAccessRequest`.
    *
@@ -1514,13 +1515,14 @@ export declare class NativeRum {
    */
   application(name: string): Promise<NativeLifecycleResult>
   /**
-   * Lists the caller tenant's applications.
+   * Lists one page of the caller tenant's applications from a serialized
+   * `RumApplicationPage`.
    *
    * # Errors
    *
    * Returns a napi error only when the answer cannot be serialized.
    */
-  applications(): Promise<NativeLifecycleResult>
+  applications(pageJson: string): Promise<NativeLifecycleResult>
   /**
    * Deletes application `name`.
    *

@@ -972,19 +972,37 @@ async fn gateway_api_key_exchange_is_scoped_cached_and_revocable() {
         "the second tenant's own deployment serves it"
     );
     bodies.push(own.text().await.expect("answer"));
-    let settled = journey.settled_usage(6).await;
+    // The retired key's post-retirement call is refused before exchange, so
+    // the first tenant answered five calls and recorded two RBAC refusals.
+    let settled = journey.settled_usage(5).await;
     assert_eq!(
         settled.len(),
-        6,
-        "the first tenant's captures hold only its own six calls: {settled:?}"
+        5,
+        "the first tenant's captures hold only its own five answered calls: {settled:?}"
     );
+    let denied = json!({"error_code": "WYRD_PERMISSION_403_DENIED_RBAC", "attempt_count": 0});
+    assert_eq!(
+        journey.refused_calls(&inspector, 2).await,
+        [denied.clone(), denied],
+        "each refusal of the unscoped key is recorded and never dispatched"
+    );
+    let other_inspector = secrecy::SecretString::from(other_key.clone());
     assert_eq!(
         journey
-            .captured_calls(&secrecy::SecretString::from(other_key.clone()), 1)
+            .captured_json(
+                &other_inspector,
+                "SELECT call_id FROM bifrost.gateway.calls WHERE NOT refused",
+                1,
+            )
             .await
             .len(),
         1,
-        "the second tenant's captures hold only its call"
+        "the second tenant's captures hold only its answered call"
+    );
+    assert_eq!(
+        journey.refused_calls(&other_inspector, 1).await,
+        [json!({"error_code": "WYRD_GATEWAY_404_MODEL_UNAVAILABLE", "attempt_count": 0})],
+        "the second tenant's call before its deployment is recorded as a refusal"
     );
 
     // The raw key reaches no provider, response, capture row, or span.

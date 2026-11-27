@@ -2539,6 +2539,7 @@ mod tests {
             served_subject: None,
             executed_by: None,
             population: None,
+            range: None,
         }
     }
 

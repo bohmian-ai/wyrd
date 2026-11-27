@@ -29,6 +29,10 @@ pub const RESPONSE_PAYLOAD: &str = "response_payload";
 /// Optional resolved `ModelRef` Struct column; present exactly when routing resolved a model.
 pub const RESOLVED_MODEL: &str = "resolved_model";
 
+/// The requested model's deployment as a top-level scalar, the column a
+/// deployment filter targets so its Bloom filter can prune files.
+pub const REQUESTED_DEPLOYMENT: &str = "requested_deployment";
+
 /// Built-in definition of `bifrost.gateway.calls`.
 pub struct CallsTable;
 
@@ -158,6 +162,7 @@ impl DomainTable for CallsTable {
                 ])),
                 false,
             ),
+            utf8(REQUESTED_DEPLOYMENT, false),
             // Optional, so both children are nullable: a required Parquet leaf
             // under a null Struct reads back padded values that a field query
             // would expose. The table validator still refuses a partial model.
@@ -202,9 +207,16 @@ impl DomainTable for CallsTable {
     }
 
     /// Hourly partitions on `started_at`, attribution-sorted, Bloom-pruned on
-    /// the shared attribution set and `call_id`.
+    /// the shared attribution set, `call_id` and the requested deployment.
+    ///
+    /// The managed sort keys already fill the layout's four, so a deployment
+    /// filter prunes through its Bloom filter rather than a sort key.
     fn physical_layout() -> PhysicalLayoutWire {
-        attributed_layout(hourly_layout, "started_at", &["call_id"])
+        attributed_layout(
+            hourly_layout,
+            "started_at",
+            &["call_id", REQUESTED_DEPLOYMENT],
+        )
     }
 }
 
@@ -244,6 +256,7 @@ mod tests {
                 ("operation", false),
                 ("ingress_dialect", false),
                 ("requested_model", false),
+                ("requested_deployment", false),
                 ("resolved_model", true),
                 ("resolved_deployment", true),
                 ("streaming", false),

@@ -904,7 +904,12 @@ impl AuthorityCache {
     /// Records that the tenant's committed revision is at least `revision`,
     /// so no older snapshot serves, including one whose first load is in
     /// flight, until a load reaches it.
-    fn observe(&self, tenant: DataTenantId, revision: i64) {
+    ///
+    /// An access write calls this with the revision it advanced, after its
+    /// commit, so this process's next request reloads rather than serving
+    /// the pre-write snapshot until its own notification is heard. Other
+    /// processes still learn the revision from that notification.
+    pub fn observe(&self, tenant: DataTenantId, revision: i64) {
         let mut entries = self.entries();
         let entry = entries
             .tenants

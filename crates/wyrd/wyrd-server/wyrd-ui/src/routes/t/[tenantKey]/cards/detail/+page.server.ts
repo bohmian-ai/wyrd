@@ -23,14 +23,14 @@ import { nodeExecutor } from 'wyrd-ai-ui/node';
 import { reject } from '$lib/server/auth/session';
 import { CARD_TABS, PROMPT_TABS, SERVICE_TABS, SUBJECT_TABS, VERIFIER_TABS } from '$lib/cards-host';
 import { loadServiceSections, serviceSelection, type ServiceSelection } from '$lib/service-host';
-import { act, call, id, settle } from '$lib/server/admin';
+import { act, call, settle } from '$lib/server/admin';
 import type { BrowserSession } from '$lib/server/auth/browser-sessions';
 import { safeProblem, upstreamProblem } from '$lib/server/problem';
-import { RANGES, addPanel, type ChartDefinition, type Dashboard } from '$lib/dashboards-host';
+import { RANGES, type ChartDefinition } from '$lib/dashboards-host';
 import { CHARTS_RANGE, chartsDefinitions, editedBindings, editedChart, nextMinor, scopedSelections, type Binding } from '$lib/service-charts';
-import { Cards, type AnalyticsAsset, type AnalyticsAssetList, type CardTypes, type DashboardExecution } from 'wyrd-ai';
+import { Cards, type AnalyticsAsset, type CardTypes, type DashboardExecution } from 'wyrd-ai';
 import { fail, redirect } from '@sveltejs/kit';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { loadSubjectSections } from '$lib/subject-host';
@@ -133,34 +133,22 @@ const post = <T>(session: BrowserSession, path: string, body: unknown, signal: A
   );
 
 /**
- * The Charts tab of one exact Service: the built-in and declared charts run
- * as unsaved definitions of at most 24 panels each, normally one, concurrent
- * with one list of the family's saved dashboards as viewed in this version,
- * whose family dashboard runs as soon as the list answers. Every execution
- * is scoped to this exact Service, so the server keeps only its population
- * at every scan, as this viewer. The range is `last` when the toolbar
- * offers it, else the last 24 hours. A later batch's refusal is reported as
- * `declaredProblem` beside the charts it held.
+ * The Charts tab of one exact Service in one execution: the built-in and
+ * declared charts, as unsaved definitions of at most 24 panels each, and the
+ * family's most recently saved dashboard as viewed in this version. The
+ * server resolves the Service and the range once, keeps only its population
+ * at every scan, as this viewer, and runs each distinct read once under one
+ * concurrency bound. The range is `last` when the toolbar offers it, else
+ * the last 24 hours.
  */
 async function loadCharts(session: BrowserSession, card: RegisteredCard, selection: ServiceSelection, last: string | null, signal: AbortSignal) {
   const range = last && (RANGES as readonly string[]).includes(last) ? last : CHARTS_RANGE;
   const selections = scopedSelections(range, selection.service.uid);
   const spec = card.spec as CardTypes.ServiceSpec;
-  const listed = settle(
-    session.api('GET', `/analytics/assets?${new URLSearchParams({ kind: 'dashboard', service_uid: selection.service.uid })}`, undefined, signal).then(async (response) => {
-      if (!response.ok) reject(await upstreamProblem(response));
-      return (await response.json()) as AnalyticsAssetList;
-    })
-  );
-  const batches = Promise.all(chartsDefinitions(spec).map((definition) => post<DashboardExecution>(session, '/analytics/dashboards/execute', { definition, selections }, signal)));
-  const familyRun = listed.then(async (list) => {
-    const family = 'problem' in list ? undefined : list.assets.find((asset) => !asset.archived_at);
-    return { list, family, saved: family ? await post<DashboardExecution>(session, `/analytics/dashboards/${id(family.id)}/execute`, { selections }, signal) : undefined };
-  });
-  const [[first, ...rest], { list, family, saved }] = await Promise.all([batches, familyRun]);
-  const defined = 'problem' in first ? first : { ...first, panels: [...first.panels, ...rest.flatMap((each) => ('problem' in each ? [] : each.panels))] };
-  const declaredProblem = rest.flatMap((each) => ('problem' in each ? [each.problem] : []))[0];
-  return { range, selection, spec, defined, declaredProblem, family: family ? { summary: family, execution: saved } : undefined, listProblem: 'problem' in list ? list.problem : undefined };
+  const [definition, ...batches] = chartsDefinitions(spec);
+  const defined = await post<DashboardExecution>(session, '/analytics/dashboards/execute', { definition, batches, selections, family: true }, signal);
+  const family = 'problem' in defined ? undefined : defined.family;
+  return { range, selection, spec, defined, family: family?.asset ? { summary: family.asset.summary, execution: family } : undefined };
 }
 
 /**
@@ -184,31 +172,17 @@ const chartOf = (form: FormData, parameters?: readonly Binding[]) =>
 export const actions: Actions = {
   /**
    * Save one new chart to this Service's family and place it on the family
-   * dashboard, creating that dashboard on its first chart. Both are
-   * associated with the family, so the server requires family Card write;
-   * a version-only principal is refused and nothing is saved.
+   * dashboard in one request; the server creates that dashboard on the
+   * family's first chart. Both are associated with the family, so the
+   * server requires family Card write; a version-only principal is refused
+   * and nothing is saved.
    */
   chart: (event) =>
     act(event, async (form, session) => {
       const family = { service_family: { name: field(form, 'service') } };
-      const created = (await (await call(session, 'POST', '/analytics/assets', { title: field(form, 'title'), definition: { kind: 'chart', spec: chartOf(form) }, association: family })).json()) as AnalyticsAsset;
-      const pinned = { id: created.summary.id, revision: created.revision };
-      const dashboardId = field(form, 'dashboard');
-      if (dashboardId) {
-        const current = (await (await call(session, 'GET', `/analytics/assets/${id(dashboardId)}`)).json()) as AnalyticsAsset;
-        const spec = current.definition.spec as Dashboard;
-        await call(session, 'PUT', `/analytics/assets/${id(dashboardId)}`, {
-          base_revision: current.revision,
-          title: current.title,
-          definition: { kind: 'dashboard', spec: { ...spec, panels: addPanel(spec.panels, pinned) } }
-        });
-      } else {
-        await call(session, 'POST', '/analytics/assets', {
-          title: `${field(form, 'service')} charts`,
-          definition: { kind: 'dashboard', spec: { default_range: { last: CHARTS_RANGE }, panels: addPanel([], pinned) } },
-          association: family
-        });
-      }
+      const created = (await (
+        await call(session, 'POST', '/analytics/assets', { title: field(form, 'title'), definition: { kind: 'chart', spec: chartOf(form) }, association: family, place_on_family_dashboard: true })
+      ).json()) as AnalyticsAsset;
       return { done: `Saved “${created.title}” to the ${field(form, 'service')} family.` };
     }),
   /**
@@ -224,7 +198,7 @@ export const actions: Actions = {
       const next = nextMinor(ref.version);
       if (!next) return fail(400, { problem: safeProblem({ code: 'WYRD_SPEC_400_VALIDATION' }) });
       const index = Number(field(form, 'index'));
-      const dir = mkdtempSync(join(tmpdir(), 'wyrd-service-charts-'));
+      const dir = await mkdtemp(join(tmpdir(), 'wyrd-service-charts-'));
       try {
         const cards = await Cards.connect({ client: session.client() });
         const card = await cards.get(ref);
@@ -238,13 +212,13 @@ export const actions: Actions = {
         const charts = (spec.charts ?? []).map((each, at) => (at === index ? { ...each, title: field(form, 'title') || each.title, chart: chartOf(form, parameters) } : each));
         const file = join(dir, 'service.yaml');
         // JSON is YAML: the declaration is the stored Card at the next version with this chart changed.
-        writeFileSync(file, JSON.stringify({ apiVersion: 'wyrd/v1', kind: 'Service', metadata: { name: ref.name, version: next, ...(card.metadata.labels ? { labels: card.metadata.labels } : {}) }, spec: declarable({ ...spec, charts }) }));
+        await writeFile(file, JSON.stringify({ apiVersion: 'wyrd/v1', kind: 'Service', metadata: { name: ref.name, version: next, ...(card.metadata.labels ? { labels: card.metadata.labels } : {}) }, spec: declarable({ ...spec, charts }) }));
         await cards.declareFromPath(file);
       } catch (cause) {
         const problem = safeProblem(cause);
         return fail(problem.status, { problem });
       } finally {
-        rmSync(dir, { recursive: true, force: true });
+        await rm(dir, { recursive: true, force: true });
       }
       redirect(303, `${event.url.pathname}?${new URLSearchParams({ kind: 'Service', name: ref.name, version: next, tab: 'charts' })}`);
     })

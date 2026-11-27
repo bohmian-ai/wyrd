@@ -133,7 +133,7 @@ uses the caller's own data authority; a refused or failed run is its
 | `analytics.get` | read | `{id, revision?}` → AnalyticsAsset | Read the current or an exact revision |
 | `analytics.revisions` | read | `{id}` → AssetRevisionList | List immutable revisions, newest first |
 | `analytics.references` | read | `{id}` → AssetReferenceList | List readable assets pinning this one and count hidden ones |
-| `analytics.access` | manage | `{id}` → AssetAccessList | Show maintainer, association and grants |
+| `analytics.access` | manage | `{id, after?}` → AssetAccessList | Show maintainer, association and one page of at most 100 grants; pass `next_cursor` as `after` |
 | `analytics.execute` | read; the caller's data rights | `{request: ExecuteAnalyticsRequest}` → AnalyticsExecution | Run a saved or draft query or chart |
 | `analytics.execute_dashboard` | read; the caller's data rights | `{id, request: ExecuteDashboardRequest}` → DashboardExecution | Run a dashboard's panels, each with its own outcome |
 | `analytics.execute_dashboard_definition` | the caller's data rights | `{request: ExecuteDashboardDefinitionRequest}` → DashboardExecution | Run an unsaved dashboard definition in one request; `dashboard` is absent from the result |

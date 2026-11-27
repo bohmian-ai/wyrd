@@ -1,6 +1,5 @@
 import { isHttpError } from '@sveltejs/kit';
 import type { CardTypes } from 'wyrd-ai';
-import { credentialOf } from '$lib/gateway';
 import { act, call, id, read } from '$lib/server/admin';
 import { reject } from '$lib/server/auth/session';
 import { problem, safeProblem, type WyrdProblem } from '$lib/server/problem';
@@ -124,9 +123,10 @@ function issuerRow(view: TrustedIssuerView): Secret {
  * that refuses or fails shows its safe problem and lists nothing, never an
  * empty success.
  */
-export const load: PageServerLoad = async ({ locals }) => {
+export const load: PageServerLoad = async ({ locals, url }) => {
   const session = locals.browserSession;
-  if (!session) return { secrets: [], problems: [{ owner: 'provider' as Owner, label: OWNERS.provider, problem: problem('upstream') }] };
+  if (!session) return { secrets: [], next: null, problems: [{ owner: 'provider' as Owner, label: OWNERS.provider, problem: problem('upstream') }] };
+  const paging: { next: string | null } = { next: null };
   const owned = async (owner: Owner, rows: () => Promise<Secret[]>) => {
     try {
       return { owner, rows: await rows(), problem: null };
@@ -136,13 +136,17 @@ export const load: PageServerLoad = async ({ locals }) => {
     }
   };
   const results = await Promise.all([
+    // One page of keys after `?after=`, each with the deployments naming it, joined by the server; a selected `?key=`
+    // beyond that page is read on its own, so a link from a deployment always shows its key.
     owned('provider', async () => {
-      // The deployments name their credential; a session that may not list them still sees its keys.
-      const [views, deployments] = await Promise.all([
-        read<CardTypes.ProviderCredentialView[]>(session, '/admin/gateway/provider-credentials'),
-        read<CardTypes.ProviderDeployment[]>(session, '/admin/gateway/provider-deployments').catch(() => [])
-      ]);
-      return views.map((view) => providerRow(view, deployments.filter((d) => credentialOf(d) === view.name).map((d) => d.name)));
+      const after = url.searchParams.get('after');
+      const page = await read<CardTypes.ProviderCredentialInventory>(session, `/admin/gateway/views/credentials${after ? `?after=${encodeURIComponent(after)}` : ''}`);
+      paging.next = page.next ?? null;
+      const key = url.searchParams.get('key');
+      const uses = [...page.credentials];
+      if (key && !uses.some((use) => use.credential.name === key))
+        uses.push(...(await read<CardTypes.ProviderCredentialInventory>(session, `/admin/gateway/views/credentials?name=${encodeURIComponent(key)}`)).credentials);
+      return uses.map((use) => providerRow(use.credential, [...use.deployments]));
     }),
     owned('operator', async () => (await read<CardTypes.OperatorConnectionView[]>(session, '/operator-connections')).map(operatorRow)),
     owned('oidc', async () => oidcRows(await read<Connections>(session, '/identity/oidc/connections'))),
@@ -152,6 +156,7 @@ export const load: PageServerLoad = async ({ locals }) => {
   ]);
   return {
     secrets: results.flatMap((result) => result.rows),
+    next: paging.next,
     problems: results.flatMap(({ owner, problem }) => (problem ? [{ owner, label: OWNERS[owner], problem: problem as WyrdProblem }] : []))
   };
 };

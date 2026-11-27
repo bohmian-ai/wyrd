@@ -1240,6 +1240,17 @@ unpriced, except a subset such as cached input, which its parent's rate
 already charges; a subset with its own rate is charged at it and removed from
 its parent, so nothing is counted twice.
 
+Tenant price versions are immutable, append-only history. A price change is a
+new version with its own effective time; the version in force is the latest
+active one effective at or before admission, and each call keeps the version
+and cost it was admitted under. A stored version's content (model, version,
+currency, effective time, rates) is written once and never rewritten:
+resending a version with identical content is accepted and writes nothing,
+and resending it with different content is refused with
+`WYRD_GATEWAY_409_RESOURCE_CONFLICT`. Eligibility is the separate `active`
+column, not part of the stored entry; retiring a model's versions, omitting a
+version from a governance `PUT`, or deleting governance sets only `active`.
+
 `GET /admin/gateway/status` (also MCP `gateway.get_status`, `wyrd gateway status`
 and each SDK) needs `gateway:read` and reports what this replica's enforcement
 owners hold: catalog source, state (`current`, `stale` past two intervals, or
@@ -1249,6 +1260,28 @@ measure and budget with limit, consumption, remaining, reset, currency and the
 refusal code a covered call meets, always labelled approximate with its
 refresh time; replica-local deployment cooldown; and recording counts.
 Unknown values stay null. Status is not a strict cluster-wide total.
+
+The administration screens read bounded views instead of status, each needing
+`gateway:read` and costing one SQL statement plus facts this replica holds in
+memory; none loads the runtime snapshot or opens a credential through KMS.
+`GET /admin/gateway/views/{overview,deployments,controls,pricing,credentials}`
+page by name with `after` and `limit` (1–200, default 200) and answer `next`;
+`pricing` also takes `model` for one model's version history, newest first,
+paged by `before`; `credentials` also takes `name` to read just that
+credential, so a key linked from a deployment beyond the first page still
+shows. Controls carries governance without pricing. Section writes
+need `gateway:write`: `PATCH /admin/gateway/governance-policy` replaces only the
+named `limits`, `budgets` or `unknown_cost`; `POST /admin/gateway/model-prices`
+adds one tenant version (the server names it and refuses a clashing start or a
+second currency); `POST /admin/gateway/model-prices/retire` deactivates one
+model's versions, which are retained. A full governance `PUT` writes pricing in
+one set-based statement, so its cost does not grow with retained history.
+`GET /principals/choices` (`service_accounts:write`) pages assignable principals
+as id and label only, or resolves up to 200 `ids` in one batch, for subject
+pickers. `bifrost.gateway.calls` carries `requested_deployment`, the requested
+model's deployment as a Bloom-filtered scalar, so a deployment filter prunes
+other deployments' files; a warehouse holding the older built-in schema is
+rebuilt under the built-in schema rule.
 
 #### Request correlator — `Wyrd-Request-Id`
 
@@ -2881,18 +2914,28 @@ projections.
   `WYRD_VALA_400_QUERY_POPULATION_UNSUPPORTED`; the check plans the query and
   runs nothing. Listing with `service_uid` reads a family's assets as viewed
   in that exact version, so a reader of the version alone sees them.
+- **Access.** `GET /v1/analytics/assets/{id}/access` answers the maintainer,
+  association and one page of at most 100 explicit grants in grant order;
+  `next_cursor` passed as `after` reads the next page. A grant or revoke
+  answers the first page after the change. Dependency checks read the
+  recipient's own grants on the dependencies, never a displayed page.
 - **Execution.** Every run reads through the ordinary Bifrost query service
   as the viewer, never the author. A Service-scoped run restricts every scan
   to the selected exact version's population
   ([Oracle](./bifrost-design.md#immutable-planning-and-source-authority)).
   Result-schema drift is reported in the outcome and never edits the
-  definition. A dashboard runs at most 24 panels, at most
+  definition. Every scan a dashboard or chart read makes is bounded to the
+  resolved range on its table's time column, so old partitions are never
+  read; a read touching a table without a time column is refused rather
+  than widened. A dashboard runs at most 24 panels, at most
   `MAX_CONCURRENT_PANEL_READS = 4` reads at once, deduplicating only reads
   identical in SQL, bindings and population within one request; nothing is
   cached across requests or viewers. Each panel carries its own outcome, so a
   refusal or failure never hides another panel. An unsaved definition
   (built-in or declared charts) runs the same way through
-  `POST /v1/analytics/dashboards/execute`, so one page load is one request.
+  `POST /v1/analytics/dashboards/execute`, so one page load is one request;
+  further `batches` of 24 and, with `family: true`, the Service family's
+  latest dashboard run in that same request under the same limit.
 - **Reopen.** `GET /v1/analytics/assets/{id}/query` returns a query or chart
   with the query it runs, a saved reference resolved to its pinned revision in
   the same read; the pinned target is authorized and audited like a direct

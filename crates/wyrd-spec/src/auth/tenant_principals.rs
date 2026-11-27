@@ -575,6 +575,51 @@ pub struct PrincipalPage {
     pub counts: PrincipalStatusCounts,
 }
 
+/// One assignable principal as a choice list shows it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
+#[serde(deny_unknown_fields)]
+pub struct PrincipalChoice {
+    /// Principal id.
+    pub principal_id: PrincipalId,
+    /// Display name, else account name, else email, else the id.
+    pub label: String,
+}
+
+/// Response of `GET /v1/principals/choices`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
+#[serde(deny_unknown_fields)]
+pub struct PrincipalChoicePage {
+    /// Choices ordered by id.
+    pub choices: Vec<PrincipalChoice>,
+    /// Cursor for the next page, present only when one may exist.
+    #[serde(default)]
+    pub next: Option<PrincipalId>,
+}
+
+/// Query of `GET /v1/principals/choices`: keyset paging, or exactly the
+/// listed ids.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[cfg_attr(feature = "server", derive(utoipa::IntoParams))]
+#[cfg_attr(feature = "server", into_params(parameter_in = Query))]
+#[serde(deny_unknown_fields)]
+pub struct PrincipalChoiceQuery {
+    /// Comma-separated principal ids to resolve, at most 200; when present
+    /// the page holds exactly those that are assignable and `after` is
+    /// ignored.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ids: Option<String>,
+    /// Page size between 1 and 200; default 200.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(range(min = 1, max = 200))]
+    #[cfg_attr(feature = "server", param(minimum = 1, maximum = 200))]
+    pub limit: Option<u32>,
+    /// Last `principal_id` of the previous page.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after: Option<PrincipalId>,
+}
+
 /// Query of `GET /v1/principals`: exact-match filters and keyset paging.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[cfg_attr(feature = "server", derive(utoipa::IntoParams))]

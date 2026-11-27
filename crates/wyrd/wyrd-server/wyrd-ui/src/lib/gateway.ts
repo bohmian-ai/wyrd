@@ -36,6 +36,8 @@ const FAILED = "outcome <> 'succeeded' AND NOT refused";
  * reported no usage was never billed, so it is not unpriced.
  */
 const UNPRICED = "cost IS NULL AND NOT refused AND (outcome = 'succeeded' OR usage IS NOT NULL)";
+/** {@link UNPRICED} over the Overview's expanded rows, where `has_usage` is the call's `usage IS NOT NULL`. */
+const UNPRICED_CALL = "cost IS NULL AND NOT refused AND (outcome = 'succeeded' OR has_usage)";
 
 /** The token dimensions the Overview shows, each in its own column. */
 export const TOKEN_DIMENSIONS = ['input_tokens', 'output_tokens', 'cache_read_input_tokens'] as const;
@@ -52,40 +54,43 @@ export function windowOf(range: RangeKey, now: number): Window {
 }
 
 /**
- * The Overview's two reads, issued together: one scan of the calls grouped
- * per bucket, per deployment model, per deployment model and currency, per
- * currency and over the range; and one scan of their usage amounts grouped
- * per deployment model and token dimension. `deployment`, when set, narrows
- * both to one deployment.
+ * The Overview's one read: a single scan of the calls in the range grouped per
+ * bucket, per deployment model, per deployment model and currency, per
+ * currency and over the range, with the token totals per deployment model.
+ * `deployment`, when set, narrows it to one deployment through the
+ * `requested_deployment` column, which file statistics and a Bloom filter prune.
+ *
+ * Each call expands to one marker row (`u IS NULL`) followed by one row per
+ * usage amount, so call counts, costs and latency percentiles read only marker
+ * rows and token sums read only amount rows: a call is never counted once per
+ * usage amount and every sum stays an exact DECIMAL.
  */
-export function overviewReads(range: RangeKey, window: Window, deployment: string | null): WireRequest[] {
+export function overviewRead(range: RangeKey, window: Window, deployment: string | null): Extract<WireRequest, { op: 'bifrost.query' }> {
   const params: string[] = [new Date(window.from).toISOString(), new Date(window.to).toISOString()];
-  const scope = `started_at >= $1::timestamptz AND started_at < $2::timestamptz${deployment ? ` AND requested_model['deployment'] = $3` : ''}`;
+  const scope = `started_at >= $1::timestamptz AND started_at < $2::timestamptz${deployment ? ' AND requested_deployment = $3' : ''}`;
   if (deployment) params.push(deployment);
   const bucket = `$${params.length + 1}::interval`;
-  const calls = [
+  const call = (predicate?: string) => `FILTER (WHERE u IS NULL${predicate ? ` AND ${predicate}` : ''})`;
+  const tokens = TOKEN_DIMENSIONS.map(
+    (name) => ` CAST(sum(CAST(u['quantity'] AS DECIMAL(38, 0))) FILTER (WHERE u['unit'] = 'tokens' AND u['dimension'] = '${name}') AS VARCHAR) AS ${name},`
+  ).join('');
+  const sql = [
     `SELECT grouping(at) AS g_at, grouping(deployment) AS g_model, grouping(currency) AS g_currency, at, deployment, model, currency,`,
-    ` count(*) AS requests, count(*) FILTER (WHERE ${FAILED}) AS failed, count(*) FILTER (WHERE refused) AS refused,`,
-    ` count(*) FILTER (WHERE ${UNPRICED}) AS unpriced,`,
-    ` CAST(sum(CAST(cost AS DECIMAL(38, 12))) AS VARCHAR) AS cost,`,
-    ` percentile_cont(0.5) WITHIN GROUP (ORDER BY latency_s) AS p50, percentile_cont(0.95) WITHIN GROUP (ORDER BY latency_s) AS p95`,
-    ` FROM (SELECT date_bin(${bucket}, started_at) AS at, requested_model['deployment'] AS deployment, requested_model['model'] AS model,`,
-    ` outcome, refused, cost, currency, usage, date_part('epoch', terminal_at) - date_part('epoch', started_at) AS latency_s`,
+    ` count(*) ${call()} AS requests, count(*) ${call(FAILED)} AS failed, count(*) ${call('refused')} AS refused,`,
+    ` count(*) ${call(UNPRICED_CALL)} AS unpriced,`,
+    ` CAST(sum(CAST(cost AS DECIMAL(38, 12))) ${call()} AS VARCHAR) AS cost,`,
+    tokens,
+    // percentile_cont skips nulls, so only marker rows feed the exact percentiles.
+    ` percentile_cont(0.5) WITHIN GROUP (ORDER BY CASE WHEN u IS NULL THEN latency_s END) AS p50,`,
+    ` percentile_cont(0.95) WITHIN GROUP (ORDER BY CASE WHEN u IS NULL THEN latency_s END) AS p95`,
+    ` FROM (SELECT date_bin(${bucket}, started_at) AS at, requested_deployment AS deployment, requested_model['model'] AS model,`,
+    ` outcome, refused, cost, currency, usage IS NOT NULL AS has_usage, date_part('epoch', terminal_at) - date_part('epoch', started_at) AS latency_s,`,
+    ` unnest(array_prepend(NULL, usage)) AS u`,
     ` FROM bifrost.gateway.calls WHERE ${scope}) AS scoped`,
     ` GROUP BY GROUPING SETS ((at), (deployment, model), (deployment, model, currency), (currency), ())`,
     ` ORDER BY g_at, at, deployment, model, currency`
   ].join('');
-  const tokens = [
-    `SELECT deployment, model, dimension, CAST(sum(CAST(quantity AS DECIMAL(38, 0))) AS VARCHAR) AS quantity`,
-    ` FROM (SELECT requested_model['deployment'] AS deployment, requested_model['model'] AS model, u['dimension'] AS dimension, u['unit'] AS unit, u['quantity'] AS quantity`,
-    ` FROM (SELECT requested_model, unnest(usage) AS u FROM bifrost.gateway.calls WHERE ${scope}) AS amounts) AS usage`,
-    ` WHERE unit = 'tokens' AND dimension IN (${TOKEN_DIMENSIONS.map((name) => `'${name}'`).join(', ')})`,
-    ` GROUP BY deployment, model, dimension ORDER BY deployment, model, dimension`
-  ].join('');
-  return [
-    { op: 'bifrost.query', sql: calls, params: [...params, RANGES[range].bucket], max_rows: MAX_ROWS },
-    { op: 'bifrost.query', sql: tokens, params, max_rows: MAX_ROWS }
-  ];
+  return { op: 'bifrost.query', sql, params: [...params, RANGES[range].bucket], max_rows: MAX_ROWS };
 }
 
 /**
@@ -119,7 +124,7 @@ export type ModelUsage = Counts & {
   tokens: Partial<Record<TokenDimension, number>>;
   costs: Cost[];
 };
-/** The Overview's figures, all from the two reads. */
+/** The Overview's figures, all from its one read. */
 export type Overview = {
   totals: Counts;
   costs: Cost[];
@@ -139,8 +144,8 @@ function records(result: QueryResult): Record<string, unknown>[] {
 /** An instant Bifrost returned, as epoch milliseconds; a zone-less timestamp is UTC. */
 const instant = (value: unknown) => (typeof value === 'number' ? value : Date.parse(/[zZ]|[+-]\d\d:?\d\d$/.test(String(value)) ? String(value) : `${String(value)}Z`));
 
-/** Shape the Overview's two answers over `window`, bucketed per `range`. */
-export function shapeOverview(range: RangeKey, window: Window, calls: QueryResult, tokens: QueryResult): Overview {
+/** Shape the Overview's answer over `window`, bucketed per `range`. */
+export function shapeOverview(range: RangeKey, window: Window, calls: QueryResult): Overview {
   const rows = records(calls);
   const counts = (row: Record<string, unknown>): Counts => ({
     requests: num(row.requests) ?? 0,
@@ -154,17 +159,14 @@ export function shapeOverview(range: RangeKey, window: Window, calls: QueryResul
   const key = (row: Record<string, unknown>) => `${row.deployment}\u0000${row.model}`;
   const costs = new Map<string, Cost[]>();
   for (const row of set(1, 0, 0)) costs.set(key(row), [...(costs.get(key(row)) ?? []), ...priced(row)]);
-  const usage = new Map<string, ModelUsage['tokens']>();
-  for (const row of records(tokens)) {
-    const quantity = num(row.quantity);
-    if (quantity !== null) usage.set(key(row), { ...usage.get(key(row)), [String(row.dimension)]: quantity });
-  }
+  const tokensOf = (row: Record<string, unknown>): ModelUsage['tokens'] =>
+    Object.fromEntries(TOKEN_DIMENSIONS.flatMap((name) => (num(row[name]) === null ? [] : [[name, num(row[name])]])));
   const models = set(1, 0, 1).map((row) => ({
     deployment: String(row.deployment),
     model: String(row.model),
     ...counts(row),
     p95: num(row.p95),
-    tokens: usage.get(key(row)) ?? {},
+    tokens: tokensOf(row),
     costs: costs.get(key(row)) ?? []
   }));
   const { step } = RANGES[range];
@@ -188,15 +190,14 @@ export function shapeOverview(range: RangeKey, window: Window, calls: QueryResul
 }
 
 /**
- * Run the Overview's two reads as one concurrent batch and shape them; a
- * refused or failed read is its problem, never an empty Overview.
+ * Run the Overview's read and shape it; a refused or failed read is its
+ * problem, never an empty Overview.
  */
 export async function loadOverview(executor: Executor, range: RangeKey, now: number, deployment: string | null, signal?: AbortSignal) {
   const window = windowOf(range, now);
-  const [calls, tokens] = await executor.run(overviewReads(range, window, deployment), signal);
+  const [calls] = await executor.run([overviewRead(range, window, deployment)], signal);
   if (!calls.ok) return { overview: null, problem: calls.problem };
-  if (!tokens.ok) return { overview: null, problem: tokens.problem };
-  return { overview: shapeOverview(range, window, calls.value as QueryResult, tokens.value as QueryResult), problem: null as Problem | null };
+  return { overview: shapeOverview(range, window, calls.value as QueryResult), problem: null as Problem | null };
 }
 
 /** This month's unpriced call count, or null when the read is refused or fails. */
@@ -225,7 +226,7 @@ export const credentialOf = (deployment: CardTypes.ProviderDeployment): string |
   deployment.auth === 'none' ? null : 'bearer' in deployment.auth ? deployment.auth.bearer.credential : deployment.auth.api_key_header.credential;
 
 /** Every `<deployment>/<model>` a caller can address, in deployment order. */
-export const modelPaths = (deployments: readonly CardTypes.ProviderDeployment[]) => deployments.flatMap((d) => (d.models ?? []).map((model) => `${d.name}/${model}`));
+export const modelPaths = (deployments: readonly Pick<CardTypes.ProviderDeployment, 'name' | 'models'>[]) => deployments.flatMap((d) => (d.models ?? []).map((model) => `${d.name}/${model}`));
 
 /* ---- Controls: editable rows and their wire form ----------------------------- */
 
@@ -257,7 +258,7 @@ const count = (value: number | null | undefined) => (value ? String(value) : '')
  * The Controls draft of the stored governance, fallback and capture policies. Row ids count within their own
  * section, so saving one card leaves another card's rows matching their stored rows.
  */
-export function draftOf(governance: CardTypes.GatewayGovernancePolicy, fallback: CardTypes.GatewayFallbackPolicy, capture: CardTypes.GatewayCapturePolicy): Draft {
+export function draftOf(governance: Pick<CardTypes.GatewayGovernancePolicy, 'limits' | 'budgets' | 'unknown_cost'>, fallback: CardTypes.GatewayFallbackPolicy, capture: CardTypes.GatewayCapturePolicy): Draft {
   return {
     limits: governance.limits.map((limit, i) => ({
       id: `l${i + 1}`,
@@ -295,28 +296,19 @@ function targetOf(key: string): CardTypes.GatewayPolicyTarget {
 }
 const limitValue = (value: string) => (value.trim() ? Number(value.trim()) : null);
 
-/** The governance policy `current` with the draft's limits replaced. */
-export function withLimits(current: CardTypes.GatewayGovernancePolicy, rows: readonly LimitRow[]): CardTypes.GatewayGovernancePolicy {
-  return {
-    ...current,
-    limits: rows.map((row) => ({
-      subject: subjectOf(row.subject) as CardTypes.GatewayLimitSubject,
-      target: targetOf(row.target),
-      requests_per_minute: limitValue(row.rpm),
-      tokens_per_minute: limitValue(row.tpm),
-      concurrent_calls: limitValue(row.concurrent)
-    }))
-  };
-}
+/** The draft's limits as stored limits. */
+export const limitsOf = (rows: readonly LimitRow[]): CardTypes.GatewayLimit[] =>
+  rows.map((row) => ({
+    subject: subjectOf(row.subject) as CardTypes.GatewayLimitSubject,
+    target: targetOf(row.target),
+    requests_per_minute: limitValue(row.rpm),
+    tokens_per_minute: limitValue(row.tpm),
+    concurrent_calls: limitValue(row.concurrent)
+  }));
 
-/** The governance policy `current` with the draft's budgets and unknown-cost admission, all in `currency`. */
-export function withBudgets(current: CardTypes.GatewayGovernancePolicy, rows: readonly BudgetRow[], unknown: CardTypes.UnknownCostPolicy, currency: string): CardTypes.GatewayGovernancePolicy {
-  return {
-    ...current,
-    budgets: rows.map((row) => ({ subject: subjectOf(row.subject), period: row.period === 'day' ? 'calendar_day_utc' : 'calendar_month_utc', amount: row.amount.trim(), currency })),
-    unknown_cost: unknown
-  };
-}
+/** The draft's budgets as stored budgets, all in `currency`. */
+export const budgetsOf = (rows: readonly BudgetRow[], currency: string): CardTypes.GatewayBudget[] =>
+  rows.map((row) => ({ subject: subjectOf(row.subject), period: row.period === 'day' ? 'calendar_day_utc' : 'calendar_month_utc', amount: row.amount.trim(), currency }));
 
 /** The fallback policy the draft's rules describe. */
 export function fallbackOf(rows: readonly FallbackRow[]): CardTypes.GatewayFallbackPolicy {
@@ -338,15 +330,6 @@ export const captureOf = (capture: Draft['capture']): CardTypes.GatewayCapturePo
   mode: capture.mode,
   payload_fields: capture.mode === 'payload' ? [...(capture.request ? ['request' as const] : []), ...(capture.response ? ['response' as const] : [])] : []
 });
-
-/**
- * The workspace's one pricing currency: the currency active prices and
- * budgets already share, else the catalog's US dollars. The server enforces
- * the rule; the form uses it to say which currency a new amount is in.
- */
-export function currencyOf(governance: CardTypes.GatewayGovernancePolicy): string {
-  return governance.pricing.find((entry) => entry.active)?.currency ?? governance.budgets[0]?.currency ?? 'USD';
-}
 
 /* ---- Pricing ----------------------------------------------------------------- */
 

@@ -117,6 +117,27 @@ const COUNT_ASSIGNABLE_PRINCIPALS_SQL: &str = concat!(
     principal_filter_sql!()
 );
 
+/// A keyset page of assignable principals' ids and labels, or exactly the
+/// listed ids; no Roles, identities or counts.
+const PRINCIPAL_CHOICES_SQL: &str = r"
+        SELECT id, COALESCE(display_name, name, email, id::text) AS label
+          FROM (
+                SELECT u.id, u.display_name, u.username AS name, u.email
+                  FROM wyrd.auth_users u
+                 WHERE u.data_tenant_id = wyrd.current_tenant()
+                   AND u.status <> 'deleted'
+                UNION ALL
+                SELECT s.id, NULL::text, s.name, NULL::text
+                  FROM wyrd.auth_service_accounts s
+                 WHERE s.data_tenant_id = wyrd.current_tenant()
+                   AND s.principal_kind = 'service'
+                   AND s.status <> 'deleted'
+               ) principals
+         WHERE ($1::uuid[] IS NULL OR id = ANY($1))
+           AND ($2::uuid IS NULL OR id > $2)
+         ORDER BY id
+         LIMIT $3";
+
 /// One assignable principal.
 #[derive(Debug, Clone, sqlx::FromRow)]
 pub struct AssignablePrincipalRow {
@@ -223,6 +244,39 @@ pub async fn list_assignable_principals(
         .await
 }
 
+/// One assignable principal's id and the label a choice list shows.
+#[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
+pub struct PrincipalChoiceRow {
+    /// Principal id.
+    pub id: Uuid,
+    /// Display name, else account name, else email, else the id.
+    pub label: String,
+}
+
+/// List up to `limit` assignable principals' ids and labels, ordered by id,
+/// in one statement.
+///
+/// With `ids`, only those principals are returned, so a caller resolves
+/// every principal it already references in one batch; otherwise the page
+/// starts after `after`. Deleted principals, the tenant administrator and
+/// the `system` writer are never returned.
+///
+/// # Errors
+/// Returns a SQLx error when Postgres rejects the query.
+pub async fn list_principal_choices(
+    conn: &mut TenantConn<'_>,
+    ids: Option<&[Uuid]>,
+    after: Option<Uuid>,
+    limit: i64,
+) -> Result<Vec<PrincipalChoiceRow>, sqlx::Error> {
+    sqlx::query_as::<_, PrincipalChoiceRow>(PRINCIPAL_CHOICES_SQL)
+        .bind(ids)
+        .bind(after)
+        .bind(limit)
+        .fetch_all(&mut **conn.transaction())
+        .await
+}
+
 /// Count the principals in each status that `filter` matches, across every
 /// page; `filter.after` is ignored.
 ///
@@ -246,7 +300,7 @@ pub async fn count_assignable_principals(
 mod tests {
     use super::{
         ASSIGNABLE_PRINCIPAL_BY_ID_SQL, COUNT_ASSIGNABLE_PRINCIPALS_SQL,
-        LIST_ASSIGNABLE_PRINCIPALS_SQL,
+        LIST_ASSIGNABLE_PRINCIPALS_SQL, PRINCIPAL_CHOICES_SQL,
     };
 
     /// Neither lookup, listing nor counting reaches deleted principals, the tenant
@@ -262,6 +316,7 @@ mod tests {
             ASSIGNABLE_PRINCIPAL_BY_ID_SQL,
             LIST_ASSIGNABLE_PRINCIPALS_SQL,
             COUNT_ASSIGNABLE_PRINCIPALS_SQL,
+            PRINCIPAL_CHOICES_SQL,
         ] {
             assert_eq!(sql.matches("status <> 'deleted'").count(), 2);
             assert!(sql.contains("principal_kind = 'service'"));

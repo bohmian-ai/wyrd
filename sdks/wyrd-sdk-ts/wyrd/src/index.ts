@@ -40,6 +40,7 @@ import type {
   ExecuteDashboardRequest,
   GrantAssetAccessRequest,
   ListAnalyticsAssetsQuery,
+  ListAssetAccessQuery,
   SetMaintainerRequest,
   UpdateAnalyticsAssetRequest,
   ArtifactSpec,
@@ -105,6 +106,7 @@ import type {
   GithubRepositoryAccess,
   RumApplication,
   RumApplicationList,
+  RumApplicationPage,
   RumApplicationWrite,
   RumBatch,
   RumBatchReceipt,
@@ -305,6 +307,7 @@ export type {
   ExecuteDashboardRequest,
   GrantAssetAccessRequest,
   ListAnalyticsAssetsQuery,
+  ListAssetAccessQuery,
   SetMaintainerRequest,
   UpdateAnalyticsAssetRequest,
   ArtifactInventoryResponse,
@@ -365,6 +368,7 @@ export type {
   GithubRepositoryAccess,
   RumApplication,
   RumApplicationList,
+  RumApplicationPage,
   RumApplicationWrite,
   RumBatch,
   RumBatchReceipt,
@@ -2436,10 +2440,11 @@ export class Analytics {
   }
 
   /**
-   * List the assets the caller may read.
+   * List one page of the assets the caller may read, most recently saved first.
    *
-   * @param query - Optional kind, Service family and archived filters.
-   * @returns The readable asset summaries.
+   * @param query - Optional kind, Service family and archived filters, and
+   * `after`, the previous page's `next_cursor`.
+   * @returns The page's readable asset summaries and, when more remain, `next_cursor`.
    * @throws {@link WyrdError} for a transport or authorization failure.
    */
   async list(query: ListAnalyticsAssetsQuery = {}): Promise<AnalyticsAssetList> {
@@ -2541,14 +2546,15 @@ export class Analytics {
   }
 
   /**
-   * Show the maintainer, association and explicit grants.
+   * Show the maintainer, association and one page of explicit grants.
    *
    * @param id - The asset id.
-   * @returns The asset's access.
-   * @throws {@link WyrdError} when the caller cannot manage the asset.
+   * @param query - `after`, the previous page's `next_cursor`; the first page when absent.
+   * @returns The asset's access with at most 100 grants and `next_cursor` when more remain.
+   * @throws {@link WyrdError} when the caller cannot manage the asset or `after` is not a returned cursor.
    */
-  async access(id: string): Promise<AssetAccessList> {
-    return lifecycleValue<AssetAccessList>(await this.#native.access(id));
+  async access(id: string, query: ListAssetAccessQuery = {}): Promise<AssetAccessList> {
+    return lifecycleValue<AssetAccessList>(await this.#native.access(id, JSON.stringify(query)));
   }
 
   /**
@@ -2775,9 +2781,9 @@ export class Rum {
     return lifecycleValue<RumApplication>(await this.#native.application(name));
   }
 
-  /** List the caller tenant's applications. */
-  async applications(): Promise<RumApplicationList> {
-    return lifecycleValue<RumApplicationList>(await this.#native.applications());
+  /** List one page of the caller tenant's applications, by name; pass the answer's `next_after` as `page.after` for the next page. */
+  async applications(page: Partial<RumApplicationPage> = {}): Promise<RumApplicationList> {
+    return lifecycleValue<RumApplicationList>(await this.#native.applications(JSON.stringify(page)));
   }
 
   /**

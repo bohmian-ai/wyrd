@@ -13,7 +13,7 @@ use wyrd_spec::analytics::{
     AnalyticsExecution, AssetAccessList, AssetReferenceList, AssetRevisionList,
     CopyAnalyticsAssetRequest, CreateAnalyticsAssetRequest, DashboardExecution,
     ExecuteAnalyticsRequest, ExecuteDashboardDefinitionRequest, ExecuteDashboardRequest,
-    GrantAssetAccessRequest, ListAnalyticsAssetsQuery, SetMaintainerRequest,
+    GrantAssetAccessRequest, ListAnalyticsAssetsQuery, ListAssetAccessQuery, SetMaintainerRequest,
     UpdateAnalyticsAssetRequest,
 };
 use wyrd_spec::error::WyrdProblem;
@@ -353,9 +353,10 @@ pub(crate) async fn list_references(
 #[utoipa::path(
     get,
     path = "/analytics/assets/{id}/access",
-    params(("id" = Uuid, Path, description = "Analytics asset id")),
+    params(("id" = Uuid, Path, description = "Analytics asset id"), ListAssetAccessQuery),
     responses(
-        (status = 200, description = "Maintainer, association and explicit grants", body = AssetAccessList),
+        (status = 200, description = "Maintainer, association and one page of explicit grants", body = AssetAccessList),
+        (status = 400, description = "`after` is not a returned cursor (WYRD_SPEC_400_VALIDATION)", body = WyrdProblem),
         (status = 404, description = "No such asset, or one the caller cannot read (WYRD_ANALYTICS_404_ASSET_NOT_FOUND)", body = WyrdProblem),
         (status = 500, description = "A tenant store operation failed (WYRD_SPEC_500_INTERNAL)", body = WyrdProblem)
     ),
@@ -366,11 +367,13 @@ pub(crate) async fn list_access(
     State(state): State<AppState>,
     caller: Caller,
     id: Result<Path<AnalyticsAssetId>, PathRejection>,
+    query: Result<Query<ListAssetAccessQuery>, QueryRejection>,
 ) -> Result<Json<AssetAccessList>, WyrdErrorResponse> {
     let Path(id) = id.map_err(|rejection| path_rejection(&rejection))?;
+    let Query(query) = query.map_err(|rejection| query_rejection(&rejection))?;
     Ok(Json(
         Analytics::new(&state, &caller)
-            .access_list(id.as_uuid())
+            .access_list(id.as_uuid(), query.after.as_deref())
             .await?,
     ))
 }

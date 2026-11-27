@@ -193,14 +193,29 @@ impl Analytics {
             .await
     }
 
-    /// Show who may use one asset's definition.
+    /// Show who may use one asset's definition, with the page of its grants
+    /// `query` names; follow `next_cursor` as `after` for the next page.
     ///
     /// # Errors
-    /// Returns a Wyrd error when the asset is not readable, or the request fails.
-    pub async fn access(&self, id: &AnalyticsAssetId) -> Result<AssetAccessList, WyrdError> {
+    /// Returns a Wyrd error when the asset is not readable, `after` is not a
+    /// returned cursor, or the request fails.
+    ///
+    /// # Panics
+    /// Never in practice: a query of one optional string always URL-encodes.
+    pub async fn access(
+        &self,
+        id: &AnalyticsAssetId,
+        query: &ListAssetAccessQuery,
+    ) -> Result<AssetAccessList, WyrdError> {
+        let query = serde_urlencoded::to_string(query)
+            .expect("an access page query of one optional string always URL-encodes");
         self.client
             .http
-            .request_json::<(), _>(Method::GET, &Self::path(id, "/access"), None)
+            .request_json::<(), _>(
+                Method::GET,
+                &Self::path(id, &format!("/access?{query}")),
+                None,
+            )
             .await
     }
 

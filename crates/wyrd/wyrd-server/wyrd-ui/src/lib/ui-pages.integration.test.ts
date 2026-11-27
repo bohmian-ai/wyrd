@@ -19,7 +19,7 @@ import { Analytics, Bifrost, Cards, GithubConnection, Principals, WyrdClient, Wy
 import { z } from 'zod';
 import { bucketFor, loadExecution } from 'wyrd-ai-ui/loaders';
 import { nodeExecutor } from 'wyrd-ai-ui/node';
-import { fmtClock, fmtMoney, fmtSeconds, fmtWhen } from '$lib/gateway';
+import { fmtClock, fmtMoney, fmtSeconds, fmtWhen, overviewRead, shapeOverview, windowOf } from '$lib/gateway';
 import { OVERVIEW_RANGE, declarePolicy, exportOtlp, nanos, seedOverview, seedSignals } from '$lib/ui-signals.integration';
 import { startFakeGoogle } from '$lib/fake-google.integration';
 import type { ChartDefinition, Dashboard } from '$lib/dashboards-host';
@@ -4884,9 +4884,11 @@ test('a dashboard reads every panel in one execution per range, edits as a draft
   const analytics = await Analytics.connect({ client: WyrdClient.connect({ serverUrl: ui.serverUrl, credential: ui.adminKey }) });
   const chart = async (title: string, visualization: ChartDefinition['visualization']) =>
     (await analytics.create({ title, definition: { kind: 'chart', spec: { visualization, query: { inline: { sql: SPANS, parameters: ranged } } } } })).summary;
+  // Spare is the oldest of 101 charts, so only the picker's second page offers it.
+  const spare = await chart('Spare', { type: 'bar', x: 'at', y: ['spans'] });
   const spans = await chart('Spans', { type: 'timeseries', x: 'at', y: ['spans'] });
   const table = await chart('Span table', { type: 'table' });
-  const spare = await chart('Spare', { type: 'bar', x: 'at', y: ['spans'] });
+  await Promise.all(Array.from({ length: 98 }, (_, index) => chart(`Filler ${index}`, { type: 'stat', y: 'spans' })));
   const spec: Dashboard = {
     default_range: RANGE,
     variables: [],
@@ -4911,14 +4913,14 @@ test('a dashboard reads every panel in one execution per range, edits as a draft
     await page.getByRole('link', { name: 'Agent overview' }).waitFor();
     expect(tap.take()).toEqual(['GET /v1/analytics/assets?kind=dashboard']);
 
-    // Opening it runs every panel in one execution beside the definition and the chart picker; the browser reads nothing more.
+    // Opening it is one execution of every panel that answers the definition too; the browser reads nothing more.
     // Its two panels run the same query, so the execution is one Bifrost read.
     let before = reads();
     await page.getByRole('link', { name: 'Agent overview' }).click();
     await page.waitForURL(`${root}/${board.id}`);
     await page.getByRole('region', { name: 'Span table table' }).waitFor();
     await page.getByRole('application', { name: /^Spans: / }).waitFor();
-    expect(tap.take().sort()).toEqual([`GET /v1/analytics/assets/${board.id}`, 'GET /v1/analytics/assets?kind=chart', `POST /v1/analytics/dashboards/${board.id}/execute`].sort());
+    expect(tap.take()).toEqual([`POST /v1/analytics/dashboards/${board.id}/execute`]);
     expect(runs).toBe(0);
     expect(reads() - before).toBe(1);
 
@@ -4931,7 +4933,8 @@ test('a dashboard reads every panel in one execution per range, edits as a draft
     expect(new URL(page.url()).searchParams.get('last')).toBe('15m');
     expect(reads() - before).toBe(1);
 
-    // Editing reads nothing: moving or resizing a panel and placing a saved chart change only the draft.
+    // Editing reads the chart picker's first page and no data: moving or resizing a panel and placing a saved chart change only the draft.
+    // Spare is past the first 100 charts; More charts reads the next page in one listing and keeps the first page's charts.
     before = reads();
     await page.getByRole('link', { name: 'Edit', exact: true }).click();
     await page.getByRole('complementary', { name: 'Edit panels' }).waitFor();
@@ -4939,7 +4942,20 @@ test('a dashboard reads every panel in one execution per range, edits as a draft
     await page.keyboard.press('ArrowDown');
     await page.keyboard.press('Shift+ArrowDown');
     await page.keyboard.press('Enter');
-    await page.getByLabel('Add a saved chart').selectOption({ label: 'Spare · r1' });
+    const picker = page.getByLabel('Add a saved chart');
+    await page.getByRole('button', { name: 'More charts' }).waitFor();
+    expect(await picker.locator('option').count()).toBe(1 + 100);
+    expect(await picker.locator('option', { hasText: 'Spare · r1' }).count()).toBe(0);
+    const first = tap.take();
+    expect(first).toEqual(['GET /v1/analytics/assets?kind=chart']);
+    await page.getByRole('button', { name: 'More charts' }).click();
+    await picker.locator('option', { hasText: 'Spare · r1' }).waitFor({ state: 'attached' });
+    expect(await picker.locator('option').count()).toBe(1 + 101);
+    expect(await page.getByRole('button', { name: 'More charts' }).count()).toBe(0);
+    const more = tap.take();
+    expect(more).toHaveLength(1);
+    expect(more[0]).toMatch(/^GET \/v1\/analytics\/assets\?kind=chart&after=[^&]+$/);
+    await picker.selectOption({ label: 'Spare · r1' });
     await page.getByRole('button', { name: 'Add', exact: true }).click();
     await page.getByText('Save the dashboard to run this panel.').waitFor();
     expect(tap.take()).toEqual([]);
@@ -4951,9 +4967,12 @@ test('a dashboard reads every panel in one execution per range, edits as a draft
     await page.getByRole('button', { name: 'Save', exact: true }).click();
     await page.getByText('Revision 2 was saved while you edited.').waitFor();
     expect(await page.locator('[data-panel]').count()).toBe(3);
+    // Saving is one mutation and the page then reads itself in one execution.
+    tap.take();
     await page.getByRole('button', { name: 'Save over r2' }).click();
     await page.waitForURL((url) => !url.searchParams.has('edit'));
     await page.getByRole('region', { name: 'Spare', exact: true }).waitFor();
+    expect(tap.take()).toEqual([`PUT /v1/analytics/assets/${board.id}`, `POST /v1/analytics/dashboards/${board.id}/execute`]);
     const saved = await analytics.get(board.id);
     expect(saved.revision).toBe(3);
     const panels = saved.definition.kind === 'dashboard' ? saved.definition.spec.panels : [];
@@ -4979,9 +4998,13 @@ test('a dashboard reads every panel in one execution per range, edits as a draft
     await page.goto(`${root}/${board.id}`);
     await page.getByRole('link', { name: 'Duplicate', exact: true }).click();
     await page.getByLabel('Name').fill('Agent overview, mine');
+    // Duplicating is one copy and the copy then reads itself in one execution.
+    tap.take();
     await page.getByRole('button', { name: 'Duplicate', exact: true }).click();
     await page.waitForURL((url) => url.pathname.startsWith(`/t/${TENANT}/observe/dashboards/`) && !url.pathname.endsWith(board.id));
     await page.getByRole('heading', { name: 'Agent overview, mine' }).waitFor();
+    const copy = new URL(page.url()).pathname.split('/').pop();
+    expect(tap.take()).toEqual([`POST /v1/analytics/assets/${board.id}/copy`, `POST /v1/analytics/dashboards/${copy}/execute`]);
 
     // A caller who was never shared it cannot tell it exists.
     const reader = await signIn(ui.browser, bff.url, TENANT, ui.readerKey);
@@ -5036,6 +5059,120 @@ async function captureGateway(page: Page, url: string, name: string) {
  * reports it. A non-administrator sees the refusal and their direct post
  * changes nothing.
  */
+/** The scan operators of an `EXPLAIN ANALYZE` plan, with the files they opened and the rows they emitted. */
+function scanWork(plan: string) {
+  const scans = plan.split('\n').filter((line) => /(DataSource|Scan|Memtable|Parquet)\w*Exec/.test(line));
+  const sum = (name: string) => scans.reduce((total, line) => total + Number(line.match(new RegExp(`[ ,\\[]${name}=([0-9]+)`))?.[1] ?? 0), 0);
+  return { scans: scans.length, files: sum('files_opened'), rows: sum('output_rows'), lines: scans };
+}
+
+/**
+ * The Overview reads real `bifrost.gateway.calls` rows in one statement and
+ * one scan of the table, whatever the usage each call reported: successful
+ * calls with two token amounts, a failed call with none and a refused call
+ * count once each, tokens sum exactly, and p50/p95 are the exact interpolated
+ * percentiles of the recorded latencies. Filtering one deployment prunes the
+ * other deployment's flushed file through `requested_deployment`, which the
+ * nested `requested_model` field it replaces could not.
+ */
+routed('the Gateway Overview reads its calls in one scan, and a deployment filter prunes the other deployments', async ({ server }) => {
+  vi.stubEnv('WYRD_TEST_GATEWAY_PROVIDER_KEY', 'sk-ui-upstream');
+  const adminKey = server.bootstrapService(['admin'], 'gateway_scan_admin');
+  const api = await tenantApi(server.baseUrl, adminKey);
+  const must = async (method: string, path: string, body: unknown) => {
+    const answer = await api(method, path, body);
+    expect(answer.status, `${path} ${JSON.stringify(answer.body)}`).toBeLessThan(300);
+  };
+  await must('PUT', '/admin/gateway/provider-credentials/openai-key', { name: 'openai-key', provider: 'openai', source: { environment: { binding: 'test-provider-key' } } });
+  for (const name of ['openai', 'backup'])
+    await must('PUT', `/admin/gateway/provider-deployments/${name}`, { name, adapter: 'openai', auth: { bearer: { credential: 'openai-key' } }, capabilities: ['chat_completions'], models: ['gpt-4o'] });
+  await must('PUT', '/admin/gateway/capture-policy', { mode: 'metadata', payload_fields: [] });
+  const token = await WyrdClient.connect({ serverUrl: server.baseUrl, credential: adminKey }).accessToken();
+  const ask = async (deployment: string, status: number) => {
+    const answer = await fetch(`${server.baseUrl}/v1/chat/completions`, {
+      method: 'POST',
+      headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ model: `${deployment}/gpt-4o`, messages: [{ role: 'user', content: 'hi' }] })
+    });
+    expect(answer.status, await answer.clone().text()).toBe(status);
+  };
+  // Each deployment's calls land in their own flushed file within the same hour.
+  for (let n = 0; n < 3; n++) await ask('openai', 200);
+  providerDown = true;
+  try {
+    await ask('openai', 503);
+  } finally {
+    providerDown = false;
+  }
+  await must('PUT', '/admin/gateway/governance-policy', {
+    limits: [{ subject: 'tenant', target: { deployment: { deployment: 'openai' } }, requests_per_minute: 1, tokens_per_minute: null, concurrent_calls: null }],
+    budgets: [],
+    pricing: [],
+    unknown_cost: 'allow_unpriced'
+  });
+  // The limit admits one more call in this minute and refuses the next.
+  await ask('openai', 200);
+  await ask('openai', 429);
+  server.flushBifrost();
+  for (let n = 0; n < 2; n++) await ask('backup', 200);
+  server.flushBifrost();
+
+  const run = nodeExecutor(WyrdClient.connect({ serverUrl: server.baseUrl, credential: adminKey }));
+  const window = windowOf('24h', Date.now());
+  const query = async (sql: string, params: readonly unknown[] = []) => {
+    const [result] = await run.run([{ op: 'bifrost.query', sql, params } as never]);
+    if (!result.ok) throw new Error(`${sql}: ${JSON.stringify(result.problem)}`);
+    return result.value as { columns: { name: string }[]; rows: unknown[][] };
+  };
+  /** A Bifrost read's SQL and parameters. */
+  type Read = { sql: string; params?: readonly unknown[] };
+  const explained = async (read: Read) => scanWork((await query(`EXPLAIN ANALYZE ${read.sql}`, read.params)).rows.map((row) => String(row[1])).join('\n'));
+
+  // Independent facts from the raw rows.
+  const raw = await query(
+    "SELECT requested_deployment, outcome, refused, usage IS NOT NULL AS has_usage, date_part('epoch', terminal_at) - date_part('epoch', started_at) AS latency_s FROM bifrost.gateway.calls",
+    []
+  );
+  const facts = raw.rows.map(([deployment, outcome, refused, usage, latency]) => ({ deployment, outcome, refused, usage, latency: Number(latency) }));
+  expect(facts.filter((row) => row.deployment === 'openai').map((row) => [row.outcome === 'succeeded', row.refused, row.usage]).sort()).toEqual(
+    [[false, false, false], [false, true, false], [true, false, true], [true, false, true], [true, false, true], [true, false, true]].sort()
+  );
+  const percentile = (values: number[], at: number) => {
+    const sorted = [...values].sort((a, b) => a - b);
+    const rank = at * (sorted.length - 1);
+    const below = Math.floor(rank);
+    return sorted[below] + (sorted[Math.ceil(rank)] - sorted[below]) * (rank - below);
+  };
+
+  const all = overviewRead('24h', window, null);
+  const overview = shapeOverview('24h', window, (await query(all.sql, all.params)) as never);
+  expect(overview.totals).toEqual({ requests: 8, failed: 1, refused: 1, unpriced: 6 });
+  const openai = overview.models.find((row) => row.deployment === 'openai');
+  expect(openai).toMatchObject({ requests: 6, failed: 1, refused: 1, tokens: { input_tokens: 400_000, output_tokens: 200_000 } });
+  expect(openai?.p95).toBeCloseTo(percentile(facts.filter((row) => row.deployment === 'openai').map((row) => row.latency), 0.95), 9);
+  expect(overview.models.find((row) => row.deployment === 'backup')).toMatchObject({ requests: 2, tokens: { input_tokens: 200_000, output_tokens: 100_000 } });
+
+  // One statement, and the same scans as a plain read of the table over the range.
+  const plain = { sql: 'SELECT count(*) FROM bifrost.gateway.calls WHERE started_at >= $1::timestamptz AND started_at < $2::timestamptz', params: (all.params ?? []).slice(0, 2) };
+  const reference = { ...plain, ...(await explained(plain)) };
+  const whole = await explained(all);
+  expect(whole.scans, whole.lines.join('\n')).toBe(reference.scans);
+  expect(whole.rows).toBe(8);
+
+  // One deployment's Overview reads only its own file; the other is pruned.
+  const filtered = overviewRead('24h', window, 'backup');
+  const backup = await explained(filtered);
+  expect(backup.scans).toBe(reference.scans);
+  expect(whole.files, whole.lines.join('\n')).toBe(2);
+  expect(backup.files, backup.lines.join('\n')).toBe(1);
+  expect(backup.rows).toBe(2);
+  // The same filter on the nested model field has no file statistics or Bloom filter to prune by.
+  const nested = await explained({ sql: `${reference.sql} AND requested_model['deployment'] = $3`, params: [...(reference.params ?? []), 'backup'] });
+  expect(nested.files, nested.lines.join('\n')).toBe(2);
+  expect(shapeOverview('24h', window, (await query(filtered.sql, filtered.params)) as never).totals.requests).toBe(2);
+  if (process.env.WYRD_QUERY_DIAGNOSTICS) writeFileSync(process.env.WYRD_QUERY_DIAGNOSTICS, JSON.stringify({ reference, whole, backup, nested }, null, 2));
+});
+
 routed('an administrator reads Gateway calls, prices a model, saves limits and budgets, and follows its key to Secrets and back', async ({ server }) => {
   vi.stubEnv('WYRD_TEST_GATEWAY_PROVIDER_KEY', 'sk-ui-upstream');
   const tenant = server.tenantSlug;
@@ -5102,12 +5239,18 @@ routed('an administrator reads Gateway calls, prices a model, saves limits and b
     await page.goto(`${gateway}?tab=pricing&model=${encodeURIComponent('openai/gpt-4o')}`);
     const priced = page.getByRole('region', { name: 'Prices in force' }).locator('tr[data-model="openai/gpt-4o"]');
     expect(await priced.textContent()).toContain('No price: calls unpriced');
+    // A save applies its own answer in place: no page or layout data is reloaded after it.
+    const reloads: string[] = [];
+    page.on('request', (request) => {
+      if (request.url().includes('__data.json')) reloads.push(request.url());
+    });
     await page.getByTestId('override-start').click();
     await page.getByLabel('Input, per million tokens', { exact: true }).fill('2.50');
     await page.getByLabel('Output, per million tokens', { exact: true }).fill('10');
     await page.getByTestId('override-form').getByRole('button', { name: 'Save' }).click();
     await expect.poll(() => priced.textContent()).toContain('Tenant override');
     expect(await priced.getByTestId('price-input').textContent()).toBe('$2.50');
+    expect(reloads).toEqual([]);
     expect((await governance()).pricing).toMatchObject([{ model: { deployment: 'openai', model: 'gpt-4o' }, currency: 'USD', active: true }]);
     await captureGateway(page, `${gateway}?tab=pricing&model=${encodeURIComponent('openai/gpt-4o')}`, 'pricing');
     await ask();
@@ -5147,6 +5290,8 @@ routed('an administrator reads Gateway calls, prices a model, saves limits and b
     await budgets.getByLabel('Amount in USD').fill('50');
     await page.getByTestId('save-budgets').click();
     await expect.poll(() => page.getByTestId('status-budgets').textContent()).toContain('Saved at');
+    expect(await page.getByTestId('status-limits').textContent()).toContain('No changes.');
+    expect(reloads).toEqual([]);
     const stored = await governance();
     expect(stored.budgets).toEqual([{ subject: 'tenant', period: 'calendar_month_utc', amount: '50', currency: 'USD' }]);
     expect(stored.limits).toHaveLength(1);
@@ -5164,6 +5309,17 @@ routed('an administrator reads Gateway calls, prices a model, saves limits and b
     await budgets.getByLabel('Amount in USD').fill('75');
     expect(await page.getByTestId('status-budgets').textContent()).toContain('Unsaved changes.');
     expect(await shown()).toEqual([fmtMoney(quota.consumed!, 'USD'), facts]);
+    // Saving the new amount shows enforcement's facts for it, from the save's answer, never the replaced limit's.
+    reloads.length = 0;
+    await page.getByTestId('save-budgets').click();
+    await expect.poll(() => page.getByTestId('status-budgets').textContent()).toContain('Saved at');
+    const raised = (await status()).quotas.find((q) => typeof q.scope !== 'string' && 'budget' in q.scope)!;
+    expect(raised).toMatchObject({ limit: '75', consumed: quota.consumed });
+    const [spent, current] = await shown();
+    expect(spent).toBe(fmtMoney(quota.consumed!, 'USD'));
+    expect(current).toContain(`Limit ${fmtMoney('75', 'USD')}, ${fmtMoney(raised.remaining!, 'USD')} left`);
+    expect(current).not.toContain(fmtMoney('50', 'USD'));
+    expect(reloads).toEqual([]);
     await page.reload();
     await captureGateway(page, `${gateway}?tab=controls`, 'controls');
 
@@ -5183,8 +5339,10 @@ routed('an administrator reads Gateway calls, prices a model, saves limits and b
 
     // Removing the price keeps its version, inactive, so the recorded call keeps its provenance.
     await page.goto(`${gateway}?tab=pricing&model=${encodeURIComponent('openai/gpt-4o')}`);
+    reloads.length = 0;
     await page.getByRole('button', { name: 'Remove override' }).click();
     await expect.poll(() => priced.textContent()).toContain('No price: calls unpriced');
+    expect(reloads).toEqual([]);
     expect((await governance()).pricing).toMatchObject([{ active: false }]);
 
     // Someone without Gateway access sees the refusal, and their direct post changes nothing.
@@ -5199,6 +5357,102 @@ routed('an administrator reads Gateway calls, prices a model, saves limits and b
     expect(refused.status()).toBeGreaterThanOrEqual(400);
     expect(refused.status()).toBeLessThan(500);
     expect(await governance()).toEqual(before);
+  } finally {
+    await browser.close();
+    bff.stop();
+  }
+});
+
+/**
+ * With more than one page of deployments and principals, an administrator
+ * pages each select once, filters the Overview to the last deployment, and
+ * saves a limit for the last principal on it; each More is one bounded read
+ * and nothing reloads the page.
+ */
+routed('an administrator picks a deployment and a principal beyond the first page of choices', async ({ server }) => {
+  vi.stubEnv('WYRD_TEST_GATEWAY_PROVIDER_KEY', 'sk-ui-upstream');
+  const tenant = server.tenantSlug;
+  const adminKey = server.bootstrapService(['admin'], 'gateway_pages_admin');
+  const api = await tenantApi(server.baseUrl, adminKey);
+  const must = async (method: string, path: string, body?: unknown) => {
+    const answer = await api(method, path, body);
+    expect(answer.status, `${path} ${JSON.stringify(answer.body)}`).toBeLessThan(300);
+    return answer.body;
+  };
+  await must('PUT', '/admin/gateway/provider-credentials/openai-key', { name: 'openai-key', provider: 'openai', source: { environment: { binding: 'test-provider-key' } } });
+  const names = Array.from({ length: 201 }, (_, i) => `d-${String(i).padStart(3, '0')}`);
+  for (const name of names)
+    await must('PUT', `/admin/gateway/provider-deployments/${name}`, { name, adapter: 'openai', auth: { bearer: { credential: 'openai-key' } }, capabilities: ['chat_completions'], models: ['m'] });
+  for (let i = 0; i < 201; i++) server.bootstrapService([], `gw-choice-${String(i).padStart(3, '0')}`);
+  await must('PUT', '/admin/gateway/capture-policy', { mode: 'metadata', payload_fields: [] });
+  const token = await WyrdClient.connect({ serverUrl: server.baseUrl, credential: adminKey }).accessToken();
+  for (const deployment of ['d-000', 'd-200', 'd-200']) {
+    const answer = await fetch(`${server.baseUrl}/v1/chat/completions`, {
+      method: 'POST',
+      headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ model: `${deployment}/m`, messages: [{ role: 'user', content: 'hi' }] })
+    });
+    expect(answer.status, await answer.clone().text()).toBe(200);
+  }
+  server.flushBifrost();
+
+  buildUi();
+  const bff = await startBff(server.baseUrl);
+  const browser = await chromium.launch();
+  try {
+    const gateway = `${bff.url}/t/${tenant}/settings/gateway`;
+    const page = await signIn(browser, bff.url, tenant, adminKey);
+    const reloads: string[] = [];
+    const more: string[] = [];
+    page.on('request', (request) => {
+      if (request.url().includes('__data.json')) reloads.push(request.url());
+      if (request.method() === 'POST' && request.url().includes('?/more')) more.push(request.url());
+    });
+
+    // Overview offers the first 200 names; one More appends the rest, and choosing the last filters its calls.
+    await page.goto(`${gateway}?range=24h`);
+    const select = page.locator('#gw-deployment');
+    expect(await select.locator('option').count()).toBe(201);
+    expect(await page.getByTestId('gateway-stats').textContent()).toContain('3Requests');
+    await page.getByTestId('more-overview').click();
+    await expect.poll(() => select.locator('option').count()).toBe(202);
+    expect(more).toHaveLength(1);
+    expect(reloads).toEqual([]);
+    await select.selectOption('d-200');
+    await page.waitForURL(/deployment=d-200/);
+    await expect.poll(() => page.getByTestId('gateway-stats').textContent()).toContain('2Requests');
+    expect(await select.inputValue()).toBe('d-200');
+
+    // Controls pages its callers and targets the same way, and saves a limit for the last of each.
+    await page.goto(`${gateway}?tab=controls`);
+    reloads.length = 0;
+    more.length = 0;
+    const limits = page.getByTestId('limits');
+    // Each More reads one page after the last choice shown, until the owner reports no next page.
+    const caller = limits.getByLabel('Caller');
+    await limits.getByRole('button', { name: 'Add limit' }).click();
+    let clicks = 0;
+    while (await page.getByTestId('more-principals').count()) {
+      const shown = await caller.locator('option').count();
+      await page.getByTestId('more-principals').click();
+      clicks++;
+      await expect.poll(async () => (await page.getByTestId('more-principals').count()) === 0 || (await caller.locator('option').count()) > shown).toBe(true);
+      expect(more).toHaveLength(clicks);
+    }
+    expect(clicks).toBeGreaterThan(0);
+    await page.getByTestId('more-controls').click();
+    await expect.poll(() => page.getByTestId('more-controls').count()).toBe(0);
+    expect(more).toHaveLength(clicks + 1);
+    await caller.selectOption({ label: 'gw-choice-200' });
+    await limits.getByLabel('Applies to').selectOption({ label: 'd-200, every model' });
+    await limits.getByLabel('Requests per minute').fill('5');
+    await page.getByTestId('save-limits').click();
+    await expect.poll(() => page.getByTestId('status-limits').textContent()).toContain('Saved at');
+    expect(reloads).toEqual([]);
+    const [limit] = ((await must('GET', '/admin/gateway/governance-policy')) as CardTypes.GatewayGovernancePolicy).limits;
+    expect(limit).toMatchObject({ target: { deployment: { deployment: 'd-200' } }, requests_per_minute: 5 });
+    const subject = (limit.subject as { principal: { principal_id: string } }).principal.principal_id;
+    expect(((await must('GET', `/principals/choices?ids=${subject}`)) as CardTypes.PrincipalChoicePage).choices).toEqual([{ principal_id: subject, label: 'gw-choice-200' }]);
   } finally {
     await browser.close();
     bff.stop();
@@ -6015,8 +6269,8 @@ judged('a Service Charts tab reads only its exact release, saves new charts to t
     const declaredStat = (on: Page) => on.getByRole('region', { name: 'Declared charts' }).locator('[data-chart="span-count"] .stat');
     const familyCharts = (on: Page) => on.getByRole('region', { name: 'Family charts' }).locator('section.chart');
 
-    // S03a: each release's built-in and declared charts read only its own population, in one execution per load:
-    // the three built-ins, the metrics read and the one declared chart are five Bifrost queries.
+    // S03a: each release's built-in and declared charts and its family dashboard read only its own population, in one
+    // execution per load: the three built-ins, the metrics read and the one declared chart are five Bifrost queries.
     tap.take();
     const reads = () => server.bifrostReadDecisionCount();
     let before = reads();
@@ -6025,7 +6279,7 @@ judged('a Service Charts tab reads only its exact release, saves new charts to t
     expect(reads() - before).toBe(5);
     expect(await page.getByLabel('Population').textContent()).toContain('workload_card_uid = chart-desk@1.0.0');
     expect(await page.getByRole('region', { name: 'Built-in charts' }).locator('section.chart').count()).toBe(3);
-    expect(tap.take().map((request) => request.split('?')[0])).toEqual(['GET /v1/analytics/assets', 'POST /v1/analytics/dashboards/execute']);
+    expect(tap.take()).toEqual(['POST /v1/analytics/dashboards/execute']);
     expect(await page.getByRole('region', { name: 'Custom metrics' }).locator('section.chart').getAttribute('aria-label')).toBe('queue.depth');
     await page.goto(charts('2.0.0'));
     await expect.poll(() => declaredStat(page).textContent()).toBe('5');
@@ -6033,7 +6287,7 @@ judged('a Service Charts tab reads only its exact release, saves new charts to t
     expect(await page.locator('main').textContent()).toContain('No metric points carry this Service');
     tap.take();
 
-    // S03b: + New chart saves to the family; every release shows it, still one list and two executions per load.
+    // S03b: + New chart saves to the family in one request; every release shows it, still one execution per load.
     await page.goto(charts('1.0.0'));
     tap.take();
     await page.getByRole('button', { name: '+ New chart' }).click();
@@ -6050,17 +6304,15 @@ judged('a Service Charts tab reads only its exact release, saves new charts to t
     await editor.getByRole('button', { name: 'Save to the chart-desk family' }).click();
     await expect.poll(() => page.getByRole('status').filter({ hasText: 'Saved “Family spans” to the chart-desk family.' }).count()).toBe(1);
     await expect.poll(() => familyCharts(page).count()).toBe(1);
-    tap.take();
+    // One create places the chart on the new family dashboard; the page then reads itself once.
+    expect(tap.take()).toEqual(['POST /v1/analytics/assets', 'POST /v1/analytics/dashboards/execute']);
     before = reads();
     await page.goto(charts('2.0.0'));
     await expect.poll(() => familyCharts(page).count()).toBe(1);
     expect(await familyCharts(page).first().getAttribute('aria-label')).toBe('Family spans');
     // The same five queries plus the family chart's one.
     expect(reads() - before).toBe(6);
-    const load = tap.take().map((request) => request.split('?')[0]);
-    expect(load.filter((request) => request.startsWith('GET /v1/analytics/assets'))).toHaveLength(1);
-    expect(load.filter((request) => request.endsWith('/execute'))).toHaveLength(2);
-    expect(load).toHaveLength(3);
+    expect(tap.take()).toEqual(['POST /v1/analytics/dashboards/execute']);
 
     // S03d: Open in Query carries the chart's exact SQL, its binds and this release's scope.
     await page.getByRole('region', { name: 'Signals · records per bucket' }).getByRole('button', { name: /Open in Query/ }).click();

@@ -65,6 +65,9 @@
       </tbody>
     </table>
   </div>
+  {#if data.next}
+    <div class="toolbar"><a class="app-control" href="{base}?{new URLSearchParams({ ...(data.archived ? { archived: '1' } : {}), after: data.next })}">Older dashboards</a></div>
+  {/if}
 {/if}
 
 {#if creating}

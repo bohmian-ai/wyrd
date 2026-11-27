@@ -10,8 +10,8 @@ use pyo3::types::PyModule;
 use serde_json::Value;
 use wyrd_client::Rum as NativeRum;
 use wyrd_client::rum::{
-    RumApplicationName, RumApplicationWrite, RumBatch, RumRange, RumSourceArtifactId,
-    RumSourceArtifactIdentity,
+    RumApplicationName, RumApplicationPage, RumApplicationWrite, RumBatch, RumRange,
+    RumSourceArtifactId, RumSourceArtifactIdentity,
 };
 use wyrd_utils::py::{WyrdPyResult, pyobject_to_json};
 
@@ -126,12 +126,23 @@ impl Rum {
         to_python(py, &stored)
     }
 
-    /// List the caller tenant's applications.
+    /// List one page of the caller tenant's applications, by name; pass
+    /// the answer's `next_after` as `page["after"]` for the next page.
     ///
     /// # Errors
-    /// Raises `WyrdError` for a missing permission or a failed request.
-    fn applications(&self, py: Python<'_>) -> WyrdPyResult<Py<PyAny>> {
-        let list = crate::trace::block_on(py, self.handle(py)?.applications())?;
+    /// Raises `WyrdError` for an invalid page, a missing permission, or a
+    /// failed request.
+    #[pyo3(signature = (page=None))]
+    fn applications(
+        &self,
+        py: Python<'_>,
+        page: Option<&Bound<'_, PyAny>>,
+    ) -> WyrdPyResult<Py<PyAny>> {
+        let page: RumApplicationPage = match page {
+            Some(page) => document("page", page)?,
+            None => RumApplicationPage::default(),
+        };
+        let list = crate::trace::block_on(py, self.handle(py)?.applications(&page))?;
         to_python(py, &list)
     }
 

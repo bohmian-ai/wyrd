@@ -51,15 +51,26 @@ async fn administer<'a>(
     tenant_conn(state, caller).await
 }
 
-/// Advance the revision and commit one access write.
+/// Advance the revision, commit one access write, and have this process's
+/// authority cache observe the revision, so the write is visible to the next
+/// request this server answers.
 ///
 /// # Errors
 /// Returns an internal error when either statement fails.
-async fn commit_change(mut conn: TenantConn<'_>) -> Result<(), WyrdErrorResponse> {
-    advance_authorization_revision(&mut conn)
+async fn commit_change(
+    state: &AppState,
+    caller: &Caller,
+    mut conn: TenantConn<'_>,
+) -> Result<(), WyrdErrorResponse> {
+    let revision = advance_authorization_revision(&mut conn)
         .await
         .map_err(internal)?;
-    conn.commit().await.map_err(internal)
+    conn.commit().await.map_err(internal)?;
+    state
+        .auth
+        .authority
+        .observe(caller.data_tenant_id, revision);
+    Ok(())
 }
 
 /// List every role with its operations.
@@ -189,7 +200,7 @@ pub(crate) async fn put_access_role(
         .into_iter()
         .find(|row| row.id == id)
         .ok_or_else(|| internal("the stored role was not listed"))?;
-    commit_change(conn).await?;
+    commit_change(&state, &caller, conn).await?;
     role_view(stored).map(Json)
 }
 
@@ -242,7 +253,7 @@ pub(crate) async fn delete_access_role(
         ));
     }
     delete_role(&mut conn, &role).await.map_err(internal)?;
-    commit_change(conn).await?;
+    commit_change(&state, &caller, conn).await?;
     Ok(Json(RoleView {
         id: row.id,
         name: row.name,
@@ -386,7 +397,7 @@ pub(crate) async fn create_access_binding(
         })
         .ok_or_else(|| internal("the inserted binding is not visible"))?;
     let kinds = account_kinds(&mut conn, std::slice::from_ref(&row)).await?;
-    commit_change(conn).await?;
+    commit_change(&state, &caller, conn).await?;
     Ok(Json(binding_view(row, &kinds)?))
 }
 
@@ -448,7 +459,7 @@ pub(crate) async fn delete_access_binding(
     delete_role_binding(&mut conn, row.id)
         .await
         .map_err(internal)?;
-    commit_change(conn).await?;
+    commit_change(&state, &caller, conn).await?;
     Ok(Json(binding_view(row, &kinds)?))
 }
 
@@ -531,7 +542,7 @@ pub(crate) async fn create_access_group(
     insert_group(&mut conn, id.as_uuid(), name)
         .await
         .map_err(internal)?;
-    commit_change(conn).await?;
+    commit_change(&state, &caller, conn).await?;
     Ok(Json(GroupView {
         id,
         name: name.to_owned(),
@@ -577,7 +588,7 @@ pub(crate) async fn delete_access_group(
     delete_group(&mut conn, group_id.as_uuid())
         .await
         .map_err(internal)?;
-    commit_change(conn).await?;
+    commit_change(&state, &caller, conn).await?;
     Ok(Json(group))
 }
 
@@ -682,7 +693,7 @@ async fn change_membership(
     }
     .map_err(internal)?;
     let group = group(&mut conn, group_id).await?;
-    commit_change(conn).await?;
+    commit_change(state, caller, conn).await?;
     Ok(Json(group))
 }
 

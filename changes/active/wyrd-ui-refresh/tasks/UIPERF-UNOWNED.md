@@ -355,3 +355,100 @@ Checks run on the final tree, each passing:
 - `mise run ui:check`;
 - `mise run codegen:check`;
 - `git diff --check`.
+
+## Review r3 remediation
+
+Requirement: `review/uiperf-unowned-r3/UIPERF-UNOWNED-R3-finish-shared-bounded-root.md`.
+The maintainer approved the root-cause fix for FIND-1. FIND-4, FIND-6 and
+FIND-7 are closed.
+
+### Surface changes
+
+- Every Card get (HTTP `by-ref`, `by-uid`, MCP `cards.get`, SDK `get`, the
+  hosted evidence caller) returns the Card with outbound relationships only.
+  `Relationships.inbound`, `inbound_refs`, `inbound_relationships` and
+  `omit_inbound` are deleted, with the UI contract field, its Model/Data
+  exception and the raw `/v1` branch in the Node host. Referencing Cards are
+  paged by `cards.related` with `direction: inbound`. `cards.lookup` previews
+  and the delete-time inbound check are unchanged.
+- Data detail pages read their baseline Verifiers through every
+  `cards.related` page (inbound, kinds `[Verifier]`). They run the drift read
+  once per 50 UIDs and keep the newest 30 raw rows before decoding. Any refused
+  page refuses the section. Model pages keep one drift read on the subject UID.
+- Maintainer ruling (option A): `SELECT_BY_REF` filters
+  `status NOT IN ('deleted', 'failed', 'expired')`. This is the
+  `cards_identity_unique` predicate. It covers `get_card_by_ref` and
+  `find_card_by_ref`, including the declaration's `resolve_existing`. A failed
+  or expired Card reads as 404 by reference, stays readable by UID, and does
+  not block a redeclare. `space` was dropped by `20261024000000`, so the index
+  is `(data_tenant_id, kind, name, version)`.
+
+### EXPLAIN facts (20,000 Data Cards, ANALYZE)
+
+- `by-ref`: one Index Scan on `cards_identity_unique`, with 1 row and no Seq
+  Scan. Before option A, the `status != 'deleted'` predicate could not use the
+  partial index: it ran a Seq Scan, or `idx_cards_kind` when the kind was small.
+- `by-uid`: `cards_pkey` or `cards_tenant_uid_unique`, with 1 row.
+- Data related page and continuation (120 Verifiers among 1121 edges, limit
+  50): `cards_identity_unique`, `card_relationships_target_idx` and
+  `idx_cards_kind`, with 51 rows and no Seq Scan. The plan aggregates all of
+  the root's edges and then takes the top 51 by sort. This is the approved
+  `related` design: one statement per page. Its cost grows with the root's
+  edge count, not with the page.
+
+### Before and after
+
+The same scratch harness as r2 was run on `a71d0e441`, after rebuilding the SDK,
+the testing SDK, the server and `wyrd-ai-ui`. Each figure is a median of 5 runs.
+
+Card statements:
+- `by-ref` costs 5, the same as the r2 `omit_inbound` read, with no inbound
+  SELECT.
+- `pg_card_declaration_route::card_read_statements_do_not_grow_with_referencing_cards`
+  pins equal statement lists at 1 and 1001 referencing Agents, by reference and
+  by UID.
+
+| Page | HTTP r2 / r3 | Waves r2 / r3 | Root `by-ref` bytes r2 / r3 | Median r2 / r3 |
+|---|---|---|---|---|
+| Prompt, UsedBy (50 Agents) | 7 / 7 | 4 / 4 | 558 / 558 | 73.5 / 61.3 ms |
+| Prompt with 1001 Agents | 7 / 7 | 4 / 4 | 556 / 556 (base 178,762) | 172.4 / 156.0 ms |
+| Verifier, RunsOn (50 Services) | 7 / 7 | 4 / 4 | 647 / 647 | 78.6 / 67.4 ms |
+| Agent, Prompts (1 Prompt) | 7 / 7 | 4 / 4 | 762 / 762 | 66.9 / 52.5 ms |
+| Account Settings | 5 / 5 | 2 / 2 | n/a | 23.3 / 16.3 ms |
+
+The bytes and counts now hold for every caller, not only for the UI. A Data
+page with N baseline Verifiers costs ceil(N/50) related reads and ceil(N/50)
+drift reads. Both are paged, and neither is a per-row read.
+
+### Closure table
+
+`R`, `UIJ` as in r2.
+
+| Finding | Test | What the assertion observes | Selector | Result |
+|---|---|---|---|---|
+| FIND-1 server statements | `pg_card_declaration_route::card_read_statements_do_not_grow_with_referencing_cards` | <ul><li>The captured statement lists for the `by-ref` and `by-uid` reads are equal at 1 and 1001 referencing Agents.</li><li>No statement reads `card_relationships` by `target_uid`.</li><li>The Card is equal at both sizes, with no `inbound` or `inbound_refs` key.</li></ul> | `R -p wyrd-server --test integration --run-ignored=all -E 'test(=pg_card_declaration_route::card_read_statements_do_not_grow_with_referencing_cards)'` | pass |
+| FIND-1 EXPLAIN | wyrd-sql `card_read_and_verifier_pages_probe_their_indexes` | the index facts above, with the row counts and no Seq Scan on `cards` or `card_relationships` | `R -p wyrd-sql --lib -E 'test(=queries::cards::lookup::pg_tests::card_read_and_verifier_pages_probe_their_indexes)'` | pass |
+| Option A live row | wyrd-sql `card_read_by_reference_resolves_only_the_live_row` | <ul><li>A failed row and a live row at one identity resolve to the live UID.</li><li>An expired row is 404 by reference and readable by UID.</li></ul> | `R -p wyrd-sql --lib -E 'test(=queries::cards::lookup::pg_tests::card_read_by_reference_resolves_only_the_live_row)'` | pass |
+| Option A redeclare | the `pg_card_declaration_route::` suite and the Rust `authoring::multi_component_service_verifies_each_subject` and `authoring::declarations_match_files_and_keep_refusals` journeys, through `resolve_existing` | the declaration outcomes and replays | `R -p wyrd-server --test integration --run-ignored=all -E 'test(/^pg_card_declaration_route::/)'`; `R -p wyrd-ai --test integration -P journey --run-ignored=all -E 'test(=authoring::...)'` | 46 of 47 pass; 2 of 2 pass (see the note on the reconciler) |
+| FIND-1 Data loader | `ui-pages.test.ts` "a Data page reads drift from every baseline Verifier page and keeps the newest results before decoding" | <ul><li>For 1020 Verifiers there are 21 related pages, in the cursor order.</li><li>There are 21 drift reads, with 50 or 20 binds each, and no other request.</li><li>The 30 newest rows decode to 60 windows, the first 40 from the last page.</li><li>A refused page 3 gives `denied` after 4 related reads.</li></ul> | `mise run ui:check` | pass |
+| FIND-1 UI journey | UIJ "Relationships pages a Prompt with 1001 referring Agents" | <ul><li>The plain `by-ref` read has no `inbound*` key and is under 4096 bytes.</li><li>The one root has no query flag, and the per-page budget is 4 card reads on all 21 pages.</li></ul> | `UIJ src/lib/ui-pages.integration.test.ts -t 'Relationships pages a Prompt with 1001 referring Agents'` | pass |
+| FIND-1 SDK journeys | Rust, Python and TS principal-roles "the card lookup returns only live readable cards" | the Prompt get lists no relationships; the Agent get's `outbound_refs` names `support-reply` | the three principal-roles selectors | pass |
+| FIND-1 MCP journeys | `github::pg_tests::an_agent_reads_the_selected_repository_policy`, `verification::pg_tests::agent_discovers_service_and_component_cards` | `cards.get` has no `inbound*` keys; `cards.related` inbound returns exactly the referencing root | `R -p wyrd-mcp --test mcp -P journey --run-ignored=all -E '...'` | pass |
+| FIND-4, FIND-6, FIND-7 | n/a | closed | n/a | closed |
+
+`card_reconciler_recovers_after_storage_retry` fails on this tree, and on
+every run of it in this task, with `WYRD_VALA_503_BIFROST_WRITER_UNAVAILABLE`
+on the late upload completion. The trace shows why. The reconciler's
+activation already wrote the inventory row. The late completion then stages
+the same logical batch id, Scribe refuses it as a held id ("Scribe refused a
+batch whose id another batch already holds"), and the outbox treats that
+refusal as terminal. The failing path is in the storage inventory and Scribe
+outbox owners, and this diff touches neither.
+
+Checks on the final tree, each passing:
+- `mise run fmt` and `mise run lints`;
+- `mise run ts:format:check`, `mise run ts:lints` and `mise run ts:typecheck`;
+- `mise run ui:check`;
+- `mise run codegen:check`;
+- `mise run py:lints` and `mise run py:typecheck`;
+- `git diff --check`.

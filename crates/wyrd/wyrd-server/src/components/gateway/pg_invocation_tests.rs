@@ -46,7 +46,7 @@ use wyrd_spec::gateway::{
     FALLBACK_HEADER, GatewayCallId, GatewayCallOutcome, GatewayCaptureMode,
     GatewayCapturePolicyWrite, GatewayDecimal, GatewayFallbackOverride, GatewayLimit,
     GatewayLimitSubject, GatewayOperation, GatewayPayloadField, GatewayPolicyTarget,
-    GatewayUsageAmount, ModelRef, ProviderDeployment,
+    GatewayPriceVersionWrite, GatewayUsageAmount, ModelRef, ProviderDeployment,
 };
 use wyrd_spec::ids::{ProviderCredentialName, ProviderDeploymentName};
 use wyrd_spec::request_id::RequestId;
@@ -1137,6 +1137,62 @@ async fn gateway_invocation_authorizes_each_model_and_accounts_attempts() {
         4,
         "internal and public calls, and the authenticated refusal, share one accounting"
     );
+}
+
+/// A price change appends a version that values only calls admitted after
+/// it: a call admitted before, and still in flight when the change commits,
+/// keeps its original price version and cost.
+///
+/// # Panics
+/// Panics when the Postgres fixture, a seed or call, or an assertion fails.
+#[tokio::test]
+async fn a_price_change_values_only_calls_admitted_after_it() {
+    let fixture = PgFixture::start().await.expect("fixture starts");
+    let tenant = fixture.data_tenant_id();
+    let dispatch = Scripted::shared();
+    let scribe = Arc::new(RecordingScribe::default());
+    let state = scribe.record(replica(&fixture, dispatch.clone()).await);
+    configure(&state, tenant, json!([]), json!([]), "allow_unpriced").await;
+    capture_metadata(&state, tenant).await;
+    let caller = invoker(tenant, 1, [open_access()]);
+    let invocation = GatewayInvocation::new(&state);
+    let write: GatewayPriceVersionWrite = serde_json::from_value(json!({
+        "model": model("dep-a/a"), "currency": "USD",
+        "effective_at": Utc::now() - TimeDelta::seconds(1),
+        "rates": [
+            {"dimension": "input_tokens", "unit": "1m_tokens", "price": "4"},
+            {"dimension": "output_tokens", "unit": "1m_tokens", "price": "16"},
+        ],
+    }))
+    .expect("price decodes");
+
+    dispatch.push(Step::Park(completed(100, 50)));
+    let early = invocation.invoke(&caller, request("dep-a/a", None, Duration::from_secs(30)));
+    let change = async {
+        dispatch.entered.notified().await;
+        let entry = GatewayAdministration::new(&state)
+            .add_price(&admin(tenant), write)
+            .await
+            .expect("price adds");
+        warm(&state, [tenant]).await;
+        dispatch.push(Step::Return(completed(100, 50)));
+        let late = invocation
+            .invoke(&caller, request("dep-a/a", None, Duration::from_secs(30)))
+            .await
+            .expect("later call completes");
+        dispatch.release.notify_one();
+        (entry, late)
+    };
+    let (early, (entry, late)) = tokio::join!(early, change);
+    let early = early.expect("earlier call completes");
+    drain_gateway(&state).await;
+
+    let before = captured(&scribe, early.call_id);
+    assert_eq!(before["pricing_versions"], json!(["a-v1"]), "{before}");
+    assert_cost(&row_cost(&before), "0.0006");
+    let after = captured(&scribe, late.call_id);
+    assert_eq!(after["pricing_versions"], json!([entry.version]), "{after}");
+    assert_cost(&row_cost(&after), "0.0012");
 }
 
 /// Two replicas share limits and budgets once their usage synchronizes: a

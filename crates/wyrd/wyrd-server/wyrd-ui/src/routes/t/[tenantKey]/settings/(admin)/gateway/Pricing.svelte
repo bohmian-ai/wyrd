@@ -10,10 +10,11 @@
   import { guidance } from '$lib/Entry.svelte';
   import { PRICE_DIMENSIONS, adapterLabel, fmtClock, fmtMoney, fmtWhen, modelPath, perMillion, tiered, type PriceField } from '$lib/gateway';
   import type { WyrdProblem } from '$lib/server/problem';
+  import type { CardTypes } from 'wyrd-ai';
   import Refusal from '../Refusal.svelte';
   import type { PageData } from './$types';
 
-  type Form = { problem?: WyrdProblem; section?: string; at?: number; model?: string } | null | undefined;
+  type Form = { problem?: WyrdProblem; section?: string; at?: number; model?: string; view?: CardTypes.GatewayPricingView } | null | undefined;
   interface Props {
     data: Extract<PageData, { tab: 'pricing' }>;
     form: Form;
@@ -21,7 +22,8 @@
     to: (path: string, params?: Record<string, string>) => string;
   }
   let { data, form, here, to }: Props = $props();
-  const view = $derived(data.view.value);
+  /** The loaded view, or the one a price save answered with, applied in place of a page reload. */
+  const view = $derived(form?.view ?? data.view.value);
   const catalog = $derived(view?.catalog);
   const prices = $derived(view?.models ?? []);
   const CURRENCY = $derived(view?.currency ?? 'USD');
@@ -80,13 +82,13 @@
     }
     refused = false;
     return async ({ result, update }) => {
-      await update({ reset: false });
+      await update({ reset: false, invalidateAll: false });
       answered = true;
       if (result.type === 'success') editing = false;
     };
   };
   const removed: SubmitFunction = () => async ({ update }) => {
-    await update();
+    await update({ invalidateAll: false });
     answered = true;
   };
 </script>
@@ -159,7 +161,7 @@
         </tbody>
       </table>
     </div>
-    {#if view?.next}<div class="cardfoot"><span></span><a class="app-control" href={here({ after: view.next, model: null, before: null })}>Next models</a></div>{/if}
+    {#if view?.next}<div class="cardfoot"><span></span><a class="app-control" href={here({ after: view.next, model: null, before: null })}>More models</a></div>{/if}
 
     {#if open}
       {@const e = open.analytics}
@@ -192,6 +194,7 @@
         {#if editing}
           <form class="override" method="POST" action="?/price" use:enhance={save} novalidate data-testid="override-form">
             <input type="hidden" name="model" value={path} />
+            <input type="hidden" name="after" value={page.url.searchParams.get('after') ?? ''} />
             <h4>{open.overridden ? 'Edit negotiated price' : 'Set negotiated price'}</h4>
             <div class="formgrid">
               {#each PRICE_DIMENSIONS as [f, , label] (f)}
@@ -223,7 +226,7 @@
           <div class="buttons">
             <button class="app-control" type="button" onclick={() => start(open)} data-testid="override-start">{open.overridden ? 'Edit negotiated price' : 'Set negotiated price'}</button>
             {#if open.overridden}
-              <form method="POST" action="?/unprice" use:enhance={removed} class="inline"><input type="hidden" name="model" value={path} /><button class="app-control danger" type="submit">Remove override</button></form>
+              <form method="POST" action="?/unprice" use:enhance={removed} class="inline"><input type="hidden" name="model" value={path} /><input type="hidden" name="after" value={page.url.searchParams.get('after') ?? ''} /><button class="app-control danger" type="submit">Remove override</button></form>
             {/if}
             <a class="app-control" href={to('gateway', { deployment: open.model.deployment })}>Usage for this model</a>
           </div>

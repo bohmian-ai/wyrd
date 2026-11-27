@@ -66,6 +66,8 @@ const answers: Record<string, unknown> = {
     next: null,
     history: null
   },
+  '/admin/gateway/views/pricing?model=openai%2Fgpt-4o&after=openai%2Fgpt-4': { currency: 'USD', models: [], next: null, history: { versions: [] } },
+  '/admin/gateway/views/pricing?model=openai%2Fgpt-4o': { currency: 'USD', models: [], next: null, history: { versions: [] } },
   '/principals/choices': { choices: [], next: null },
   [`/principals/choices?ids=${PRINCIPAL}`]: { choices: [{ principal_id: PRINCIPAL, label: 'Batch runner' }], next: null },
   '/principals?kind=user&limit=1': { principals: [], next: null, counts: { active: 3, suspended: 0 } },
@@ -78,7 +80,9 @@ function session(calls: string[], overrides: Record<string, unknown> = {}) {
     client: () => ({}),
     api: async (method: string, path: string, body?: unknown) => {
       calls.push(`${method} ${path}${body === undefined ? '' : ` ${JSON.stringify(body)}`}`);
-      if (method !== 'GET') return Response.json({}, { status: method === 'POST' ? 201 : 200 });
+      // A write answers what it stored: a section patch the merged governance, a replacement its body.
+      if (method === 'PATCH') return Response.json({ ...governance, ...(body as object) });
+      if (method !== 'GET') return Response.json(method === 'PUT' ? body : {}, { status: method === 'POST' ? 201 : 200 });
       const answer = path in overrides ? overrides[path] : answers[path];
       return answer === undefined ? Response.json({ code: 'WYRD_SPEC_404_NOT_FOUND', title: 'Not found', status: 404 }, { status: 404 }) : Response.json(answer);
     }
@@ -260,10 +264,11 @@ async function submit(name: keyof typeof actions, fields: Record<string, string>
   return { result, calls };
 }
 
-test('each save is one section or model mutation, never a read of the stored policy first', async () => {
+test('each save is one section or model mutation, never a read of the stored policy first, and answers what the card shows in place', async () => {
   const draft = draftOf(governance as never, { rules: [] }, { mode: 'disabled', payload_fields: [], version: 1 });
   const limits = await submit('limits', { limits: JSON.stringify([{ ...draft.limits[0], rpm: '10', concurrent: '' }]) });
-  expect(limits.result).toMatchObject({ section: 'limits' });
+  // The card takes back exactly its own sections, as the server stored them, so the page is not reloaded.
+  expect(limits.result).toEqual({ section: 'limits', at: expect.any(Number), stored: { limits: [{ ...draft.limits[0], rpm: '10', concurrent: '' }] } });
   expect(limits.calls).toEqual([
     `PATCH /admin/gateway/governance-policy ${JSON.stringify({ limits: [{ subject: 'tenant', target: 'all', requests_per_minute: 10, tokens_per_minute: null, concurrent_calls: null }] })}`
   ]);
@@ -271,14 +276,22 @@ test('each save is one section or model mutation, never a read of the stored pol
   const budgets = await submit('budgets', { budgets: JSON.stringify(draft.budgets), unknown: JSON.stringify(draft.unknown), currency: 'USD' });
   expect(budgets.calls).toEqual([`PATCH /admin/gateway/governance-policy ${JSON.stringify({ budgets: governance.budgets, unknown_cost: 'allow_unpriced' })}`]);
 
-  const price = await submit('price', { model: 'openai/gpt-4o', from: '2026-12-01', input: '2.5', output: '', cached: '', currency: 'USD' });
-  expect(price.result).toMatchObject({ section: 'pricing', model: 'openai/gpt-4o' });
+  const fallback = await submit('fallback', { fallback: JSON.stringify([{ id: 'f1', scope: 'global', candidates: ['openai/gpt-4o'] }]) });
+  expect(fallback.result).toEqual({ section: 'fallback', at: expect.any(Number), stored: { fallback: [{ id: 'f1', scope: 'global', candidates: ['openai/gpt-4o'] }] } });
+  const cleared = await submit('fallback', { fallback: '[]' });
+  expect(cleared.calls).toEqual(['DELETE /admin/gateway/fallback-policy']);
+  expect(cleared.result).toMatchObject({ stored: { fallback: [] } });
+
+  // A price save re-reads only the saved model's Pricing view, on the page of models it was made from.
+  const price = await submit('price', { model: 'openai/gpt-4o', from: '2026-12-01', input: '2.5', output: '', cached: '', currency: 'USD', after: 'openai/gpt-4' });
+  expect(price.result).toMatchObject({ section: 'pricing', model: 'openai/gpt-4o', view: { history: { versions: [] } } });
   expect(price.calls).toEqual([
-    `POST /admin/gateway/model-prices ${JSON.stringify({ model: { deployment: 'openai', model: 'gpt-4o' }, currency: 'USD', effective_at: '2026-12-01T00:00:00Z', rates: [{ dimension: 'input_tokens', unit: '1m_tokens', price: '2.5' }] })}`
+    `POST /admin/gateway/model-prices ${JSON.stringify({ model: { deployment: 'openai', model: 'gpt-4o' }, currency: 'USD', effective_at: '2026-12-01T00:00:00Z', rates: [{ dimension: 'input_tokens', unit: '1m_tokens', price: '2.5' }] })}`,
+    'GET /admin/gateway/views/pricing?model=openai%2Fgpt-4o&after=openai%2Fgpt-4'
   ]);
 
   const retire = await submit('unprice', { model: 'openai/gpt-4o' });
-  expect(retire.calls).toEqual([`POST /admin/gateway/model-prices/retire ${JSON.stringify({ model: { deployment: 'openai', model: 'gpt-4o' } })}`]);
+  expect(retire.calls).toEqual([`POST /admin/gateway/model-prices/retire ${JSON.stringify({ model: { deployment: 'openai', model: 'gpt-4o' } })}`, 'GET /admin/gateway/views/pricing?model=openai%2Fgpt-4o']);
 });
 
 test('Budgets show the stored budget enforcement facts, unchanged by unsaved edits, and this month unpriced count', async () => {

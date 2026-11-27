@@ -25,15 +25,15 @@ use wyrd_spec::ids::{ProviderCredentialName, ProviderDeploymentName};
 use wyrd_sql::queries::gateway::{
     GatewayPriceProbe, GatewayPricingViewPage, GatewayPricingWrite, gateway_controls_view,
     gateway_credential_inventory, gateway_deployment_names, gateway_deployments_view,
-    gateway_pricing_view, lock_gateway_governance, retire_gateway_pricing, update_gateway_policies,
-    upsert_gateway_pricing,
+    gateway_pricing_view, insert_gateway_pricing, lock_gateway_governance, retire_gateway_pricing,
+    update_gateway_policies,
 };
 use wyrd_sql::row_types::gateway::GatewayPolicyRow;
 
 use super::super::ledger::GatewayLedger;
 use super::{
     GatewayAdministration, capture_from, credential_view, decode, decode_or_default, encode,
-    internal, invalid, price_in_force, unavailable,
+    internal, invalid, price_content, price_in_force, unavailable,
 };
 use crate::components::auth::Caller;
 
@@ -425,9 +425,10 @@ impl GatewayAdministration<'_> {
                 "gateway_provider_credentials",
                 |mut conn| async move {
                     let name = name.as_ref().map(ProviderCredentialName::as_str);
-                    let rows = gateway_credential_inventory(&mut conn, after.as_deref(), probe, name)
-                        .await
-                        .map_err(unavailable)?;
+                    let rows =
+                        gateway_credential_inventory(&mut conn, after.as_deref(), probe, name)
+                            .await
+                            .map_err(unavailable)?;
                     conn.commit().await.map_err(unavailable)?;
                     Ok(rows)
                 },
@@ -589,8 +590,8 @@ impl GatewayAdministration<'_> {
                         error.reason,
                     ))
                 })?;
-                let document = encode(&entry)?;
-                upsert_gateway_pricing(
+                let document = price_content(&entry)?;
+                insert_gateway_pricing(
                     &mut conn,
                     GatewayPricingWrite {
                         deployment: entry.model.deployment.as_str(),

@@ -162,26 +162,26 @@ const UPDATE_POLICY_SQL: &str = r"
            updated_at = now()
 ";
 
-/// Lists every retained pricing version with its authoritative `active` flag.
+/// Lists every retained pricing version with its authoritative `active` flag,
+/// which the stored entry does not carry.
 const PRICING_SQL: &str = r"
-    SELECT active, entry
+    SELECT active, entry || jsonb_build_object('active', active) AS entry
       FROM wyrd.gateway_model_pricing
      ORDER BY deployment, model, effective_at
 ";
 
-/// Inserts a pricing version, or updates only the `active` flag and entry of an
-/// existing `(deployment, model, version)`; callers reject changed version content.
-const UPSERT_PRICING_SQL: &str = r"
+/// Inserts a new pricing version. Versions are insert-only: an existing
+/// `(deployment, model, version)` is a unique violation, never overwritten.
+const INSERT_PRICING_SQL: &str = r"
     INSERT INTO wyrd.gateway_model_pricing (
         data_tenant_id, deployment, model, version, effective_at, active, entry
     ) VALUES ($1, $2, $3, $4, $5, $6, $7)
-    ON CONFLICT (data_tenant_id, deployment, model, version) DO UPDATE SET
-        active = EXCLUDED.active,
-        entry = EXCLUDED.entry
 ";
 
-/// Inserts new pricing versions and updates changed ones from parallel
-/// arrays in one statement; callers send only new or changed versions.
+/// Inserts new pricing versions and sets only `active` on existing ones from
+/// parallel arrays in one statement. A stored version's `entry` and
+/// `effective_at` are never rewritten; callers refuse changed content first
+/// and send only new versions or eligibility changes.
 const UPSERT_PRICING_SET_SQL: &str = r"
     INSERT INTO wyrd.gateway_model_pricing (
         data_tenant_id, deployment, model, version, effective_at, active, entry
@@ -190,16 +190,14 @@ const UPSERT_PRICING_SET_SQL: &str = r"
       FROM unnest($2::text[], $3::text[], $4::text[], $5::timestamptz[], $6::bool[], $7::jsonb[])
            AS r(deployment, model, version, effective_at, active, entry)
     ON CONFLICT (data_tenant_id, deployment, model, version) DO UPDATE SET
-        active = EXCLUDED.active,
-        entry = EXCLUDED.entry
+        active = EXCLUDED.active
 ";
 
 /// Retires every active version of one model; the partial active index
 /// finds them.
 const RETIRE_PRICING_SQL: &str = r"
     UPDATE wyrd.gateway_model_pricing
-       SET active = false,
-           entry = entry || jsonb_build_object('active', false)
+       SET active = false
      WHERE deployment = $1
        AND model = $2
        AND active
@@ -467,7 +465,7 @@ pub struct GatewayDeploymentWrite<'a> {
     pub deployment: &'a Value,
 }
 
-/// Column values for one pricing entry create-or-retire.
+/// Column values for one new pricing version.
 #[derive(Debug, Clone, Copy)]
 pub struct GatewayPricingWrite<'a> {
     /// Deployment name of the priced address.
@@ -480,7 +478,7 @@ pub struct GatewayPricingWrite<'a> {
     pub effective_at: DateTime<Utc>,
     /// Authoritative eligibility flag.
     pub active: bool,
-    /// Complete pricing entry JSON.
+    /// Immutable version content, without `active`.
     pub entry: &'a Value,
 }
 
@@ -737,15 +735,16 @@ pub async fn gateway_pricing(conn: &mut TenantConn<'_>) -> Result<Vec<GatewayPri
         .await
 }
 
-/// Creates a pricing version or updates a retained version's eligibility.
+/// Inserts one new pricing version; an existing version is never changed.
 ///
 /// # Errors
-/// Returns a SQLx error when Postgres rejects the write.
-pub async fn upsert_gateway_pricing(
+/// Returns a SQLx error when Postgres rejects the write, including a unique
+/// violation when the version already exists.
+pub async fn insert_gateway_pricing(
     conn: &mut TenantConn<'_>,
     write: GatewayPricingWrite<'_>,
 ) -> Result<(), Error> {
-    sqlx::query(UPSERT_PRICING_SQL)
+    sqlx::query(INSERT_PRICING_SQL)
         .bind(conn.data_tenant_id().as_uuid())
         .bind(write.deployment)
         .bind(write.model)
@@ -781,11 +780,12 @@ pub struct GatewayPricingSetRow {
     pub effective_at: DateTime<Utc>,
     /// Authoritative eligibility flag.
     pub active: bool,
-    /// Complete pricing entry JSON.
+    /// Immutable version content, without `active`; ignored for an existing version.
     pub entry: Value,
 }
 
-/// Inserts or updates `rows` in one statement; an empty set issues none.
+/// Inserts new versions and sets eligibility of existing ones in one
+/// statement; an empty set issues none.
 ///
 /// # Errors
 /// Returns a SQLx error when Postgres rejects the write.

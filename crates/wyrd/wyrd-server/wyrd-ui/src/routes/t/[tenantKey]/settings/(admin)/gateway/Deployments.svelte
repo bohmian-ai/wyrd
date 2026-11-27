@@ -64,7 +64,7 @@
       </tbody>
     </table>
   </div>
-  {#if data.view.value?.next}<p class="pager"><a class="app-control" href={here({ after: data.view.value.next, d: null })}>Next deployments</a></p>{/if}
+  {#if data.view.value?.next}<p class="pager"><a class="app-control" href={here({ after: data.view.value.next, d: null })}>More deployments</a></p>{/if}
 
   {#if open}
     {@const [tone, , label, reason] = state(open)}

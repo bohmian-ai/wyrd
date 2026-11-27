@@ -1,7 +1,7 @@
 import { isHttpError } from '@sveltejs/kit';
 import type { CardTypes } from 'wyrd-ai';
 import { nodeExecutor } from 'wyrd-ai-ui/node';
-import { budgetsOf, captureOf, draftOf, fallbackOf, limitsOf, loadOverview, loadUnpricedMonth, modelRef, rangeOf, type Draft, type Section } from '$lib/gateway';
+import { SECTIONS, budgetsOf, captureOf, draftOf, fallbackOf, limitsOf, loadOverview, loadUnpricedMonth, modelRef, rangeOf, type Draft, type Section } from '$lib/gateway';
 import { act, call, read } from '$lib/server/admin';
 import type { BrowserSession } from '$lib/server/auth/browser-sessions';
 import { reject } from '$lib/server/auth/session';
@@ -117,7 +117,7 @@ function submitted<K extends keyof Draft>(form: FormData, key: K): Draft[K] {
   }
 }
 
-/** Replace only the named governance sections; pricing and the others stay as stored. */
+/** Replace only the named governance sections; pricing and the others stay as stored. Answers the stored governance. */
 async function govern(session: BrowserSession, change: () => CardTypes.GatewayGovernancePatch) {
   let patch: CardTypes.GatewayGovernancePatch;
   try {
@@ -125,11 +125,27 @@ async function govern(session: BrowserSession, change: () => CardTypes.GatewayGo
   } catch {
     reject('validation');
   }
-  await call(session, 'PATCH', GOVERNANCE, patch);
+  return (await (await call(session, 'PATCH', GOVERNANCE, patch)).json()) as CardTypes.GatewayGovernancePolicy;
 }
 
-/** A confirmed save names its card and when the server accepted it. */
-const saved = (section: Section) => ({ section, at: Date.now() });
+type Stored = { governance?: CardTypes.GatewayGovernancePolicy; fallback?: CardTypes.GatewayFallbackPolicy; capture?: CardTypes.GatewayCapturePolicy };
+/**
+ * A confirmed save: its card, when the server accepted it, and that card's sections as the server stored them,
+ * which the card takes back in place, so a save never reloads the page.
+ */
+function saved(section: Section, stored: Stored) {
+  const draft = draftOf(stored.governance ?? { limits: [], budgets: [], unknown_cost: 'allow_unpriced' }, stored.fallback ?? { rules: [] }, stored.capture ?? { mode: 'disabled', payload_fields: [], version: 0 });
+  return { section, at: Date.now(), stored: Object.fromEntries(SECTIONS[section].map((key) => [key, draft[key]])) as Partial<Draft> };
+}
+
+/** A price save's answer: the Pricing view the page shows, re-read once for the saved model, in place of a page reload. */
+async function priced(session: BrowserSession, form: FormData, model: CardTypes.ModelRef) {
+  const query = new URLSearchParams({ model: `${model.deployment}/${model.model}` });
+  const after = optional(form, 'after');
+  if (after) query.set('after', after);
+  const view = await read<CardTypes.GatewayPricingView>(session, `/admin/gateway/views/pricing?${query}`);
+  return { section: 'pricing', at: Date.now(), model: `${model.deployment}/${model.model}`, view };
+}
 
 /** One required, bounded text field. */
 function field(form: FormData, name: string): string {
@@ -146,15 +162,13 @@ export const actions: Actions = {
   /** Replace the limits; budgets, prices and unknown-cost admission are kept as stored. */
   limits: (event) =>
     act(event, async (form, session) => {
-      await govern(session, () => ({ limits: limitsOf(submitted(form, 'limits')) }));
-      return saved('limits');
+      return saved('limits', { governance: await govern(session, () => ({ limits: limitsOf(submitted(form, 'limits')) })) });
     }),
   /** Replace the budgets and unknown-cost admission, in the workspace's pricing currency, which the server checks. */
   budgets: (event) =>
     act(event, async (form, session) => {
       const unknown = submitted(form, 'unknown');
-      await govern(session, () => ({ budgets: budgetsOf(submitted(form, 'budgets'), field(form, 'currency')), unknown_cost: unknown.cost }));
-      return saved('budgets');
+      return saved('budgets', { governance: await govern(session, () => ({ budgets: budgetsOf(submitted(form, 'budgets'), field(form, 'currency')), unknown_cost: unknown.cost })) });
     }),
   /** Replace the fallback rules, or remove the policy when no rule is left. */
   fallback: (event) =>
@@ -166,15 +180,16 @@ export const actions: Actions = {
       } catch {
         reject('validation');
       }
-      if (policy.rules.length) await call(session, 'PUT', FALLBACK, policy);
-      else await call(session, 'DELETE', FALLBACK);
-      return saved('fallback');
+      if (!policy.rules.length) {
+        await call(session, 'DELETE', FALLBACK);
+        return saved('fallback', {});
+      }
+      return saved('fallback', { fallback: (await (await call(session, 'PUT', FALLBACK, policy)).json()) as CardTypes.GatewayFallbackPolicy });
     }),
   /** Replace capture; it is controlled independently of governance. */
   capture: (event) =>
     act(event, async (form, session) => {
-      await call(session, 'PUT', CAPTURE, captureOf(submitted(form, 'capture')));
-      return saved('capture');
+      return saved('capture', { capture: (await (await call(session, 'PUT', CAPTURE, captureOf(submitted(form, 'capture')))).json()) as CardTypes.GatewayCapturePolicy });
     }),
   /**
    * Add a negotiated price version for one model, from its start. Earlier
@@ -194,13 +209,13 @@ export const actions: Actions = {
       ).flatMap(([name, dimension]) => (optional(form, name) ? [{ dimension, unit: '1m_tokens', price: optional(form, name) }] : []));
       // The server names the version and refuses a currency or start that clashes with stored prices.
       await call(session, 'POST', PRICES, { model, currency: field(form, 'currency'), effective_at: `${from}T00:00:00Z`, rates });
-      return { section: 'pricing', at: Date.now(), model: `${model.deployment}/${model.model}` };
+      return priced(session, form, model);
     }),
   /** Stop every negotiated price for one model; its versions stay so recorded calls keep their provenance. */
   unprice: (event) =>
     act(event, async (form, session) => {
       const model = modelRef(field(form, 'model'));
       await call(session, 'POST', `${PRICES}/retire`, { model });
-      return { section: 'pricing', at: Date.now(), model: `${model.deployment}/${model.model}` };
+      return priced(session, form, model);
     })
 };

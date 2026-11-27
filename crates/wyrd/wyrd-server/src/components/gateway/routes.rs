@@ -791,9 +791,10 @@ pub(crate) async fn delete_fallback(
     request_body = GatewayGovernancePolicy,
     responses(
         (status = 200, body = GatewayGovernancePolicy),
-        (status = 400, description = "Invalid governance policy or changed pricing version (WYRD_GATEWAY_400_INVALID_CONFIGURATION)", body = WyrdProblem, content_type = "application/problem+json"),
+        (status = 400, description = "Invalid governance policy (WYRD_GATEWAY_400_INVALID_CONFIGURATION)", body = WyrdProblem, content_type = "application/problem+json"),
         (status = 401, description = "Authentication required (WYRD_AUTH_401_UNAUTHENTICATED, WYRD_AUTH_401_INVALID_TOKEN, WYRD_AUTH_401_TOKEN_EXPIRED)", body = WyrdProblem, content_type = "application/problem+json"),
         (status = 403, description = "Gateway permission required (WYRD_PERMISSION_403_DENIED_RBAC)", body = WyrdProblem, content_type = "application/problem+json"),
+        (status = 409, description = "A stored pricing version was resent with different content; nothing is applied (WYRD_GATEWAY_409_RESOURCE_CONFLICT)", body = WyrdProblem, content_type = "application/problem+json"),
         (status = 503, description = "Administration store or token verification unavailable (WYRD_SERVER_503_SERVICE_UNAVAILABLE, WYRD_AUTH_503_VERIFY_UNAVAILABLE)", body = WyrdProblem, content_type = "application/problem+json"),
         (status = "default", description = "Other gateway refusal (WYRD_SPEC_500_INTERNAL)", body = WyrdProblem, content_type = "application/problem+json")
     ),
@@ -804,8 +805,9 @@ pub(crate) async fn delete_fallback(
 /// Atomically replaces governance, retaining omitted pricing versions inactive.
 ///
 /// # Errors
-/// Returns `GatewayInvalidConfiguration` for an invalid body or policy or a changed
-/// pricing version, and authentication, permission, or storage errors.
+/// Returns `GatewayInvalidConfiguration` for an invalid body or policy,
+/// `GatewayResourceConflict` for a resent pricing version with different
+/// content, and authentication, permission, or storage errors.
 #[tracing::instrument(skip_all, fields(operation = "gateway.governance_policy.put"))]
 pub(crate) async fn put_governance(
     State(state): State<AppState>,

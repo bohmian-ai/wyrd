@@ -5067,12 +5067,18 @@ routed('an administrator reads Gateway calls, prices a model, saves limits and b
     await page.goto(`${gateway}?tab=pricing&model=${encodeURIComponent('openai/gpt-4o')}`);
     const priced = page.getByRole('region', { name: 'Prices in force' }).locator('tr[data-model="openai/gpt-4o"]');
     expect(await priced.textContent()).toContain('No price: calls unpriced');
+    // A save applies its own answer in place: no page or layout data is reloaded after it.
+    const reloads: string[] = [];
+    page.on('request', (request) => {
+      if (request.url().includes('__data.json')) reloads.push(request.url());
+    });
     await page.getByTestId('override-start').click();
     await page.getByLabel('Input, per million tokens', { exact: true }).fill('2.50');
     await page.getByLabel('Output, per million tokens', { exact: true }).fill('10');
     await page.getByTestId('override-form').getByRole('button', { name: 'Save' }).click();
     await expect.poll(() => priced.textContent()).toContain('Tenant override');
     expect(await priced.getByTestId('price-input').textContent()).toBe('$2.50');
+    expect(reloads).toEqual([]);
     expect((await governance()).pricing).toMatchObject([{ model: { deployment: 'openai', model: 'gpt-4o' }, currency: 'USD', active: true }]);
     await captureGateway(page, `${gateway}?tab=pricing&model=${encodeURIComponent('openai/gpt-4o')}`, 'pricing');
     await ask();
@@ -5112,6 +5118,8 @@ routed('an administrator reads Gateway calls, prices a model, saves limits and b
     await budgets.getByLabel('Amount in USD').fill('50');
     await page.getByTestId('save-budgets').click();
     await expect.poll(() => page.getByTestId('status-budgets').textContent()).toContain('Saved at');
+    expect(await page.getByTestId('status-limits').textContent()).toContain('No changes.');
+    expect(reloads).toEqual([]);
     const stored = await governance();
     expect(stored.budgets).toEqual([{ subject: 'tenant', period: 'calendar_month_utc', amount: '50', currency: 'USD' }]);
     expect(stored.limits).toHaveLength(1);
@@ -5148,8 +5156,10 @@ routed('an administrator reads Gateway calls, prices a model, saves limits and b
 
     // Removing the price keeps its version, inactive, so the recorded call keeps its provenance.
     await page.goto(`${gateway}?tab=pricing&model=${encodeURIComponent('openai/gpt-4o')}`);
+    reloads.length = 0;
     await page.getByRole('button', { name: 'Remove override' }).click();
     await expect.poll(() => priced.textContent()).toContain('No price: calls unpriced');
+    expect(reloads).toEqual([]);
     expect((await governance()).pricing).toMatchObject([{ active: false }]);
 
     // Someone without Gateway access sees the refusal, and their direct post changes nothing.

@@ -1150,8 +1150,32 @@ async fn gateway_fallback_policy_replaces_and_resets() {
     settle_audit(&state).await;
 }
 
-/// Proves governance validation, pricing immutability, and retention of
-/// omitted pricing versions, inactive, across replace and delete.
+/// `(version, effective_at, entry)` of every stored pricing version, as
+/// stored text, in version order.
+///
+/// # Panics
+/// Panics when the tenant connection, read, or commit fails.
+async fn price_contents(
+    fixture: &PgFixture,
+    tenant: DataTenantId,
+) -> Vec<(String, String, String)> {
+    let mut conn = fixture.tenant_conn_for(tenant).await.expect("tenant conn");
+    let rows = sqlx::query_as(
+        "SELECT version, effective_at::text, entry::text \
+           FROM wyrd.gateway_model_pricing ORDER BY version",
+    )
+    .fetch_all(&mut **conn.transaction())
+    .await
+    .expect("pricing reads");
+    conn.commit().await.expect("pricing read commits");
+    rows
+}
+
+/// Proves governance validation, insert-only pricing versions (an identical
+/// resend is accepted, a changed one refused, and no write rewrites a stored
+/// version, including one stored before entries stopped carrying `active`),
+/// and retention of omitted versions, inactive, across replace, retire and
+/// delete.
 ///
 /// # Panics
 /// Panics when the Postgres fixture, a seed or call, or an assertion fails.
@@ -1198,6 +1222,21 @@ async fn gateway_governance_retains_referenced_pricing() {
         WyrdError::GatewayInvalidConfiguration { .. }
     ));
 
+    // A version stored before entries stopped carrying `active`.
+    let mut conn = fixture.tenant_conn_for(tenant).await.expect("tenant conn");
+    sqlx::query(
+        "INSERT INTO wyrd.gateway_model_pricing \
+         (data_tenant_id, deployment, model, version, effective_at, active, entry) \
+         VALUES ($1, 'openai', 'gpt-4o', 'v0', '2025-12-01T00:00:00Z', true, $2)",
+    )
+    .bind(tenant.as_uuid())
+    .bind(pricing("v0", "2025-12-01T00:00:00Z", "2.00"))
+    .execute(&mut **conn.transaction())
+    .await
+    .expect("legacy version seeds");
+    conn.commit().await.expect("seed commits");
+    let legacy = price_contents(&fixture, tenant).await;
+
     let stored = gateway
         .put_governance(
             &admin,
@@ -1208,7 +1247,28 @@ async fn gateway_governance_retains_referenced_pricing() {
         )
         .await
         .expect("put");
-    assert_eq!(stored.pricing.len(), 2);
+    assert_eq!(stored.pricing.len(), 3);
+    let written = price_contents(&fixture, tenant).await;
+    assert_eq!(
+        written[0], legacy[0],
+        "retaining a version never rewrites it"
+    );
+    assert!(
+        written[1..]
+            .iter()
+            .all(|(_, _, entry)| !entry.contains("\"active\"")),
+        "eligibility lives only in its column: {written:?}"
+    );
+    gateway
+        .put_governance(
+            &admin,
+            policy(vec![
+                pricing("v1", "2026-01-01T00:00:00Z", "2.50"),
+                pricing("v2", "2026-03-01T00:00:00Z", "3.00"),
+            ]),
+        )
+        .await
+        .expect("an identical resend is accepted");
     let changed = gateway
         .put_governance(
             &admin,
@@ -1216,7 +1276,13 @@ async fn gateway_governance_retains_referenced_pricing() {
         )
         .await
         .expect_err("pricing version is immutable");
-    assert_invalid(&changed, "pricing[0]");
+    match &changed {
+        WyrdError::GatewayResourceConflict { details, .. } => {
+            assert_eq!(details["field"], "pricing[0]", "{changed:?}");
+        }
+        other => panic!("expected a pricing version conflict, got {other:?}"),
+    }
+    assert_eq!(price_contents(&fixture, tenant).await, written);
 
     let replaced = gateway
         .put_governance(
@@ -1232,11 +1298,26 @@ async fn gateway_governance_retains_referenced_pricing() {
         .collect();
     assert_eq!(
         versions,
-        vec![("v1", false), ("v2", false), ("v3", true)],
+        vec![("v0", false), ("v1", false), ("v2", false), ("v3", true)],
         "omitted versions are retained inactive"
     );
+    let replaced = price_contents(&fixture, tenant).await;
+    assert_eq!(replaced[..3], written[..], "replacement only appends");
+    let retirement: wyrd_spec::gateway::GatewayPriceRetirement =
+        serde_json::from_value(json!({"model": {"deployment": "openai", "model": "gpt-4o"}}))
+            .expect("retirement decodes");
+    let retired = gateway
+        .retire_price(&admin, retirement)
+        .await
+        .expect("retire");
+    assert_eq!(retired.retired, 1);
     gateway.delete_governance(&admin).await.expect("delete");
     gateway.delete_governance(&admin).await.expect("idempotent");
+    assert_eq!(
+        price_contents(&fixture, tenant).await,
+        replaced,
+        "retiring and deleting set only `active`"
+    );
     let reset = gateway.governance(&admin).await.expect("reset");
     assert!(reset.limits.is_empty() && reset.budgets.is_empty());
     assert_eq!(
@@ -1248,7 +1329,10 @@ async fn gateway_governance_retains_referenced_pricing() {
         .iter()
         .map(|p| (p.version.as_str(), p.active))
         .collect();
-    assert_eq!(versions, vec![("v1", false), ("v2", false), ("v3", false)]);
+    assert_eq!(
+        versions,
+        vec![("v0", false), ("v1", false), ("v2", false), ("v3", false)]
+    );
     settle_audit(&state).await;
 }
 
@@ -2183,21 +2267,8 @@ async fn gateway_views_and_section_writes_cost_fixed_statements() {
         limits: Some(Vec::new()),
         ..GatewayGovernancePatch::default()
     };
-    // A save is the section mutation, this server's post-commit warm, and one
-    // re-read of the saved tab's view that the page applies in place.
-    let (patched, log) = StatementLog::capture(async {
-        let patched = gateway.patch_governance(&admin, patch).await;
-        (patched, gateway.controls_view(&admin, &query).await)
-    })
-    .await;
-    assert!(patched.0.expect("patch").limits.is_empty());
-    assert!(patched.1.expect("controls after save").limits.is_empty());
-    assert_eq!(
-        log.naming(GATEWAY_TABLES).len(),
-        0,
-        "limits save, warm and view: {:#?}",
-        log.naming(GATEWAY_TABLES)
-    );
+    let (patched, log) = StatementLog::capture(gateway.patch_governance(&admin, patch)).await;
+    assert!(patched.expect("patch").limits.is_empty());
     let patch_log = log.committed();
     let patch_statements = patch_log.naming(GATEWAY_TABLES);
     assert_eq!(patch_statements.len(), 3, "patch: {patch_statements:?}");
@@ -2215,44 +2286,18 @@ async fn gateway_views_and_section_writes_cost_fixed_statements() {
         "rates": [{"dimension": "input_tokens", "unit": "1m_tokens", "price": "3.00"}],
     }))
     .expect("price write decodes");
-    let opened = GatewayViewQuery {
-        model: Some("openai/gpt-4o".to_owned()),
-        ..GatewayViewQuery::default()
-    };
-    let (added, log) = StatementLog::capture(async {
-        let added = gateway.add_price(&admin, write).await;
-        (added, gateway.pricing_view(&admin, &opened).await)
-    })
-    .await;
-    added.0.expect("add price");
-    added.1.expect("pricing after add");
+    let (added, log) = StatementLog::capture(gateway.add_price(&admin, write)).await;
+    added.expect("add price");
     let add_statements = log.committed().naming(GATEWAY_TABLES).len();
     assert_eq!(add_statements, 4, "add price: {:?}", log.0);
-    assert_eq!(
-        log.naming(GATEWAY_TABLES).len(),
-        0,
-        "add price, warm and view: {:#?}",
-        log.naming(GATEWAY_TABLES)
-    );
 
     let retirement: GatewayPriceRetirement =
         serde_json::from_value(json!({"model": {"deployment": "openai", "model": "gpt-4o"}}))
             .expect("retirement decodes");
-    let (retired, log) = StatementLog::capture(async {
-        let retired = gateway.retire_price(&admin, retirement).await;
-        (retired, gateway.pricing_view(&admin, &opened).await)
-    })
-    .await;
-    assert!(retired.0.expect("retire").retired >= 1);
-    retired.1.expect("pricing after retire");
+    let (retired, log) = StatementLog::capture(gateway.retire_price(&admin, retirement)).await;
+    assert!(retired.expect("retire").retired >= 1);
     let retire_statements = log.committed().naming(GATEWAY_TABLES).len();
     assert_eq!(retire_statements, 4, "retire: {:?}", log.0);
-    assert_eq!(
-        log.naming(GATEWAY_TABLES).len(),
-        0,
-        "retire, warm and view: {:#?}",
-        log.naming(GATEWAY_TABLES)
-    );
     settle_audit(&state).await;
 }
 
@@ -2395,7 +2440,10 @@ async fn gateway_credential_inventory_is_one_statement_and_keyless() {
         .credential_inventory(&admin, &named("neighbor-key"))
         .await
         .expect("foreign name");
-    assert!(foreign.credentials.is_empty(), "a neighbor's key is never selectable");
+    assert!(
+        foreign.credentials.is_empty(),
+        "a neighbor's key is never selectable"
+    );
 
     // Each view's facts come from storage and this replica's memory alone.
     let deployments = keyless_gateway

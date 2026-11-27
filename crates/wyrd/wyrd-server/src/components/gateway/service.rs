@@ -1302,14 +1302,17 @@ fn sealed(ciphertext: Option<String>) -> Vec<u8> {
 /// and returns the stored policy.
 ///
 /// Pricing is never deleted: an omitted version is retained inactive, so a
-/// call admitted on it can still append accounting that references it. Only
-/// new or changed versions are written, in one set statement, so the
+/// call admitted on it can still append accounting that references it. A
+/// stored version's content is never rewritten: a resend with different
+/// content is refused, and only new versions and eligibility changes are
+/// written, in one set statement, so the
 /// statement count is constant: ensure, lock, read pricing, write set,
 /// update policy.
 ///
 /// # Errors
-/// Returns `GatewayInvalidConfiguration` when a stored pricing version would
-/// change or the merged policy is invalid, and storage errors.
+/// Returns `GatewayResourceConflict` when a resent pricing version's content
+/// differs from the stored one, `GatewayInvalidConfiguration` when the
+/// merged policy is invalid, and storage errors.
 async fn replace_governance(
     conn: &mut TenantConn<'_>,
     policy: GatewayGovernancePolicy,
@@ -1331,10 +1334,16 @@ async fn replace_governance(
             .get(&(&entry.model, entry.version.as_str()))
             .is_some_and(|stored| !stored.same_version_content(entry));
         if changed {
-            return Err(invalid(GatewayContractError::new(
-                format!("pricing[{index}]"),
-                "a pricing version is immutable",
-            )));
+            return Err(WyrdError::GatewayResourceConflict {
+                message: format!(
+                    "pricing version {} of {} already exists with different content",
+                    entry.version, entry.model
+                ),
+                details: json!({
+                    "field": format!("pricing[{index}]"),
+                    "reason": "a pricing version is immutable; add a new version instead",
+                }),
+            });
         }
     }
     let submitted: HashSet<(&ModelRef, &str)> = merged
@@ -1369,7 +1378,7 @@ async fn replace_governance(
                 version: entry.version.clone(),
                 effective_at: entry.effective_at,
                 active: entry.active,
-                entry: encode(entry)?,
+                entry: price_content(entry)?,
             })
         })
         .collect::<Result<Vec<_>, WyrdError>>()?;
@@ -1473,6 +1482,19 @@ fn require_path_name(path: &str, body: &str) -> Result<(), WyrdError> {
             "must match the path name",
         )))
     }
+}
+
+/// The stored, immutable content of a pricing version: the entry without
+/// `active`, which only its column holds, so retiring never rewrites it.
+///
+/// # Errors
+/// Returns `Internal` when serialization fails.
+fn price_content(entry: &GatewayModelPricing) -> Result<Value, WyrdError> {
+    let mut content = encode(entry)?;
+    if let Some(fields) = content.as_object_mut() {
+        fields.remove("active");
+    }
+    Ok(content)
 }
 
 /// Encodes a contract value as JSON.

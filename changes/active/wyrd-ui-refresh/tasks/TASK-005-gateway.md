@@ -481,7 +481,7 @@ Managed columns: none applicable. Overview filters only on `started_at` and `req
 
 ### Known limits
 
-- The Overview deployment selector and the Secrets inventory show the first 200 entries.
+- The Overview deployment selector shows the first 200 deployments. A selected deployment beyond them stays selectable. Deployments, Pricing models and Secrets provider keys page past 200 with a "More" link.
 - Post-commit warm refresh (6 to 9 statements) still runs after each mutation, and the counts above exclude it.
 - The new routes are HTTP-only. They are covered by the server pg tests and the browser journeys.
 
@@ -499,6 +499,70 @@ All exited 0:
 - `cargo nextest run --locked -p vala-bifrost-redux --lib -E 'test(/tables::/)'`: 63 passed.
 - `cargo nextest run --locked -p wyrd-spec --lib -E 'test(/gateway::record/)'`: 6 passed.
 - `BJ` with `-t 'Gateway calls|secrets in Settings|reads its calls in one scan'`: 3 passed.
+
+## Price immutability, paging, saves in place and journey remediation
+
+This section answers F6 of `review/gateway-diagnosis/r2-report.md`, the "More" and no-refresh items, and the gateway journey failures that TASK-010's review assigned here. It sits on `change/wyrd-ui-refresh` after the merge of TASK-010.
+
+### Fixes
+
+- **F6, insert-only price versions.** `wyrd.gateway_model_pricing` keeps `active` as its own column, and new entries no longer carry it. Readers merge it back with `entry || jsonb_build_object('active', active)`.
+  - `POST /gateway/model-prices` is a plain `INSERT`, so a version that already exists is a unique violation, never an update.
+  - The set-based policy write updates only `active` on conflict.
+  - Before any write, `replace_governance` compares each resent version's content (without `active`) with the stored row. A difference is refused with `WYRD_GATEWAY_409_RESOURCE_CONFLICT`, `details.field = pricing[i]`, and nothing is applied. An identical resend writes nothing.
+  - Retire, omission and delete set only `active`.
+  - The `PUT` OpenAPI entry lists the 409. `architecture/wyrd-design.md` "Gateway pricing and status" states the rule.
+- **More past 200.** Deployments ("More deployments"), Pricing ("More models") and Secrets ("More provider keys") follow the repository's `?after=` keyset link.
+  - Secrets reads `GET /gateway/views/credentials?after=`.
+  - When the `?key=` credential is not on the current page, Secrets makes one `?name=` read for it. `GatewayViewQuery.name` filters the same statement.
+- **No refresh after save.** Every Gateway form uses `update({ reset: false, invalidateAll: false })`.
+  - Limits, budgets, status limits, fallback and capture apply the mutation's answer to the card in place.
+  - Price and unprice re-read only the saved model's pricing view, because the server derives in-force prices.
+- **Journey separation.** `settled_calls` and its context reads count only `WHERE NOT refused`. `harness::refused_calls` reads refused rows (`error_code`, `attempt_count`, `usage`, `cost`) so each journey asserts its refusals by code.
+  - `assert_tenant_calls` counts all retained rows and waits for one span per answered row, since a refusal never dispatches.
+  - The peer fixture `submit_partial_resolved_model` supplies `requested_deployment`, `refused`, `timing`, `attempts` and `budget_pricing_versions`.
+
+### Closure table
+
+| Item | Test | Assertion observes | Selector | Result |
+|---|---|---|---|---|
+| F6 insert-only; pre-existing rows unchanged; conflict refused; retire sets only `active` | `pg_administration_tests::gateway_governance_retains_referenced_pricing` | A legacy v0 row seeded by SQL, with `active` in its entry, keeps its `version`, `effective_at` and `entry` text across put, identical resend, changed resend (409 `pricing[0]`, contents unchanged), replace, retire and delete. New entries hold no `active` key. Only the `active` flags change | `RS --lib -E 'test(=components::gateway::pg_administration_tests::gateway_governance_retains_referenced_pricing)'` | pass |
+| A call before a price change keeps its cost and version | `pg_invocation_tests::a_price_change_values_only_calls_admitted_after_it` | A call parked mid-flight across `add_price` settles with `pricing_versions == ["a-v1"]` and cost 0.0006. A call admitted after the change has the new version and cost 0.0012 | `RS --lib -E 'test(=components::gateway::pg_invocation_tests::a_price_change_values_only_calls_admitted_after_it)'` | pass |
+| Fixed statement counts after F6 | `pg_administration_tests::gateway_views_and_section_writes_cost_fixed_statements` | Unchanged counts: views cost 1 each; PUT `[5,5,5]`; patch 3; add and retire 4 each | `RS --lib -E 'test(=components::gateway::pg_administration_tests::gateway_views_and_section_writes_cost_fixed_statements)'` | pass |
+| Secrets `name` read | `pg_administration_tests::gateway_credential_inventory_is_one_statement_and_keyless` | `?name=` costs 1 statement, returns that credential with `dep-a, dep-b`, and never a neighbor tenant's key | `RS --lib -E 'test(=components::gateway::pg_administration_tests::gateway_credential_inventory_is_one_statement_and_keyless)'` | pass |
+| Saves answer in place (loader) | `gateway.test.ts` "each save is one section or model mutation ... and answers what the card shows in place" | Limits returns the stored sections. Fallback PUT and DELETE return the stored or cleared fallback. Price and unprice make one mutation, then one GET of the model's pricing view | `VT` | pass |
+| Secrets paging (loader) | `ui-pages.test.ts` Secrets tests | With no `after`, `next` is null. A paged read follows `after`, then a `name=zz-key` read for the selected key, and returns `next = openai-p` with both keys listed | `VT` | pass |
+| No reload after save (browser) | `ui-pages.integration.test.ts` "an administrator reads Gateway calls, prices a model, saves limits and budgets, ..." | No `__data.json` request after the price save, the limits and budgets saves, or the override removal. Status limits shows "No changes." | `BJ` with `-t 'Gateway'` | 2 passed (with the Overview scan journey) |
+| Answered vs refused, compatible | `compatible::configured_gateway_headers_are_authorized_and_captured` | Context rows are answered only. 3 refused rows are `{error_code: WYRD_VALA_403_BIFROST_CARD_SCOPE, attempt_count: 0}` | `J -E 'test(=compatible::configured_gateway_headers_are_authorized_and_captured)'` | pass |
+| Answered vs refused, resilience | `resilience::gateway_capacity_paces_streams_isolates_tenants_and_recovers` | The second tenant has 3 + concurrent answered rows and 3 `WYRD_GATEWAY_429_LIMIT_EXCEEDED` refusals with `attempt_count 0`. It retains 6 + concurrent rows, and every answered row has its span | `J -E 'test(=resilience::gateway_capacity_paces_streams_isolates_tenants_and_recovers)'` | pass |
+| Answered vs refused, native (N2) | `native::gateway_api_key_exchange_is_scoped_cached_and_revocable` | The first tenant has 5 answered calls and 2 `WYRD_PERMISSION_403_DENIED_RBAC` refusals. The second tenant has 1 answered call and 1 `WYRD_GATEWAY_404_MODEL_UNAVAILABLE` refusal from before its deployment | `J -E 'test(=native::gateway_api_key_exchange_is_scoped_cached_and_revocable)'` | pass |
+| Peer fixture timing | `peer::oracle_only_gateway_captures_through_the_peer_scribe` | The peer Scribe accepts and captures the complete row | `J -E 'test(=peer::oracle_only_gateway_captures_through_the_peer_scribe)'` | pass |
+| Vault | `vault::vault_credentials_rotate_and_fail_closed_when_the_latest_version_goes_away`, `vault::vault_refuses_bad_references_and_fails_closed_on_denied_or_unreachable_reads` | Unchanged Vault journeys | `mise exec -- scripts/postgres/with-test-postgres.sh -- bash -lc 'mise run db:migrate:all:inner && mise run test:gateway:vault:inner'` | 2 passed |
+
+`J` = `WYRD_TEST_GATEWAY_PROVIDER_KEY=sk-native-upstream mise exec -- scripts/postgres/with-test-postgres.sh -- bash -lc "mise run db:migrate:all:inner && cargo nextest run --locked -p wyrd-testing --test gateway -P journey --run-ignored=all <filter>"`. The repository has no outer `test:gateway:vault` task; `test:gateway:vault:inner` is what `test:gateway:journey` and `test:gateway:gate` compose.
+
+### Before and after
+
+| Interaction | Before | After |
+|---|---|---|
+| Limits, budgets, status limits, fallback or capture save | 1 mutation, then a full page reload: the page loader and the Settings layout loader re-run (3 + 3 reads) | 1 mutation, 0 reads |
+| Add or retire a price | 1 mutation, then a full page reload | 1 mutation, then 1 pricing-view read for that model |
+| Re-sending a stored price version with new content | silently overwrote the stored entry | refused with 409, nothing applied |
+| Retire, omit or delete a price | rewrote the entry JSON | updates only `active` |
+| Gateway journeys (compatible, resilience, native, peer) | 4 failed | 4 passed |
+
+### Commands and results
+
+All exited 0:
+
+- `mise run fmt`; `cargo clippy --locked --workspace --all-features --all-targets -- -D warnings` (the first `mise run lints` step).
+- `mise run codegen:regen` (adds `GatewayViewQuery.name` to `sdks/wyrd-sdk-ts/wyrd/src/card-types.ts`), then `mise run codegen:check`.
+- `mise run ui:check`: svelte-check clean, 171 vitest tests passed.
+- `mise run check:tenant-isolation`: passed.
+- `RS --lib` with the four exact selectors above: 4 passed.
+- `J` with the four journey selectors above in one lifecycle: 4 passed.
+- `test:gateway:vault:inner` in its lifecycle: 2 passed.
+- `BJ` with `-t 'Gateway'`: 2 passed. `BJ` with `-t 'secrets in Settings'`: 1 passed.
 
 ## Verification and handoff
 

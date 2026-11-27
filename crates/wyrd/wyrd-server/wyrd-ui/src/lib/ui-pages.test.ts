@@ -1372,8 +1372,9 @@ test('Secrets lists each owner on its own: a refused owner is its problem, never
       return path in answers ? Response.json(answers[path]) : new Response(JSON.stringify(refused), { status: 403, headers: { 'content-type': 'application/problem+json' } });
     }
   };
-  const data = (await loadSecrets({ locals: { browserSession } } as never)) as {
+  const data = (await loadSecrets({ locals: { browserSession }, url: new URL('http://ui.test/t/acme/settings/secrets') } as never)) as {
     secrets: { name: string; state: string; revoke: boolean; deployments?: string[] }[];
+    next: string | null;
     problems: { owner: string; problem: { status: number } }[];
   };
 
@@ -1386,6 +1387,17 @@ test('Secrets lists each owner on its own: a refused owner is its problem, never
   expect(requested.filter((path) => path.startsWith('/admin/gateway'))).toEqual(['/admin/gateway/views/credentials']);
   // Operator connections refused: named, not shown as none. A public issuer holds no secret.
   expect(data.problems).toMatchObject([{ owner: 'operator', problem: { status: 403 } }]);
+  expect(data.next).toBeNull();
+
+  // Past one page, More follows the cursor; a key a deployment links to beyond that page is read by name, once.
+  const far = (name: string) => ({ credential: { name, provider: 'openai', source: 'managed_secret', state: 'active', rotated_at: null, revoked_at: null, created_at: '2026-10-01T00:00:00Z', updated_at: '2026-10-01T00:00:00Z' }, deployments: [] });
+  answers['/admin/gateway/views/credentials?after=openai-old'] = { credentials: [far('openai-p')], next: 'openai-p' };
+  answers['/admin/gateway/views/credentials?name=zz-key'] = { credentials: [far('zz-key')], next: null };
+  requested.length = 0;
+  const paged = (await loadSecrets({ locals: { browserSession }, url: new URL('http://ui.test/t/acme/settings/secrets?after=openai-old&key=zz-key') } as never)) as typeof data;
+  expect(paged.secrets.filter((secret) => secret.state === 'active' && secret.name !== 'idp.example.test').map(({ name }) => name)).toEqual(['openai-p', 'zz-key']);
+  expect(paged.next).toBe('openai-p');
+  expect(requested.filter((path) => path.startsWith('/admin/gateway'))).toEqual(['/admin/gateway/views/credentials?after=openai-old', '/admin/gateway/views/credentials?name=zz-key']);
 });
 
 test('Usage reads its month once and shows a refusal or outage as a problem, never zero', async () => {

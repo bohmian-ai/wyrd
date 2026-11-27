@@ -1199,9 +1199,11 @@ async fn concurrent_calls(
         .collect()
 }
 
-/// Asserts `own`'s real client reads exactly its answered concurrent calls,
-/// each with the subject and actor of the key that made it and never the
-/// no-caller marker, and their attempt spans under the same pair, while
+/// Asserts `own`'s real client reads exactly its `retained` call rows,
+/// answered and refused, with each concurrent call under the subject and
+/// actor of the key that made it and never the no-caller marker, and waits
+/// for one attempt span per answered row (a refusal never dispatches, so it
+/// has no span), each concurrent call's span under the same pair, while
 /// none of `other`'s call or trace identities appear. Returns `own`'s call
 /// IDs.
 ///
@@ -1217,7 +1219,7 @@ async fn assert_tenant_calls(
     let rows = journey
         .captured_json(
             &own.inspector,
-            "SELECT call_id, request_id, sub_principal_id, act_principal_id \
+            "SELECT call_id, request_id, sub_principal_id, act_principal_id, refused \
              FROM bifrost.gateway.calls",
             retained,
         )
@@ -1255,11 +1257,15 @@ async fn assert_tenant_calls(
         "every concurrent call is captured once"
     );
 
+    let answered = rows
+        .iter()
+        .filter(|row| row["refused"] == json!(false))
+        .count();
     let spans = journey
         .captured_json(
             &own.inspector,
             "SELECT trace_id, sub_principal_id, act_principal_id FROM bifrost.traces.spans",
-            retained,
+            answered,
         )
         .await;
     let mut traced = BTreeSet::new();
@@ -1567,14 +1573,24 @@ async fn gateway_capacity_paces_streams_isolates_tenants_and_recovers() {
     );
     assert_eq!(
         journey
-            .captured_calls(&second.inspector, 3 + concurrent)
+            .captured_json(
+                &second.inspector,
+                "SELECT call_id FROM bifrost.gateway.calls WHERE NOT refused",
+                3 + concurrent,
+            )
             .await
             .len(),
         3 + concurrent,
-        "the second tenant reads its answered calls and no refusal"
+        "the second tenant reads its answered calls"
+    );
+    let limited = json!({"error_code": "WYRD_GATEWAY_429_LIMIT_EXCEEDED", "attempt_count": 0});
+    assert_eq!(
+        journey.refused_calls(&second.inspector, 3).await,
+        [limited.clone(), limited.clone(), limited],
+        "each limit refusal is recorded as a refused call that never dispatched"
     );
     let first_ids = assert_tenant_calls(&journey, &first, &second, 2 + concurrent).await;
-    let other_ids = assert_tenant_calls(&journey, &second, &first, 3 + concurrent).await;
+    let other_ids = assert_tenant_calls(&journey, &second, &first, 6 + concurrent).await;
     assert!(
         first_ids.is_disjoint(&other_ids),
         "call and trace identities are disjoint"

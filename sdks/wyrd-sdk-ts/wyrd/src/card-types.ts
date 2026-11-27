@@ -4660,6 +4660,11 @@ export interface GatewayViewQuery {
    * include.
    */
   readonly model?: string | null;
+  /**
+   * Credentials view only: list just the credential of this name, so a
+   * selected credential beyond the first page is still shown.
+   */
+  readonly name?: ProviderCredentialName | null;
 }
 
 /**

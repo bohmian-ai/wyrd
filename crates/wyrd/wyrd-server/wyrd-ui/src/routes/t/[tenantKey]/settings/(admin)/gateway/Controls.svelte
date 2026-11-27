@@ -13,7 +13,7 @@
   import Refusal from '../Refusal.svelte';
   import type { PageData } from './$types';
 
-  type Form = { problem?: WyrdProblem; section?: string; at?: number } | null | undefined;
+  type Form = { problem?: WyrdProblem; section?: string; at?: number; stored?: Partial<Draft> } | null | undefined;
   interface Props {
     data: Extract<PageData, { tab: 'controls' }>;
     form: Form;
@@ -30,12 +30,14 @@
   const CURRENCY = $derived(data.currency);
 
   const copy = <T,>(value: T): T => structuredClone($state.snapshot(value) as T);
+  // svelte-ignore state_referenced_locally -- the stored policy as loaded, then as each save's answer stores it, so a save never reloads the page
+  let stored = $state<Draft | null>(data.draft ? copy(data.draft) : null);
   // svelte-ignore state_referenced_locally -- the draft starts from the stored policy and is reset per card on save or discard
   let draft = $state<Draft | null>(data.draft ? copy(data.draft) : null);
   let next = 10_000;
   const newId = () => `n${++next}`;
   const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
-  const dirty = (k: Section) => !!draft && !!data.draft && SECTIONS[k].some((p) => !same($state.snapshot(draft![p]), data.draft![p]));
+  const dirty = (k: Section) => !!draft && !!stored && SECTIONS[k].some((p) => !same($state.snapshot(draft![p]), $state.snapshot(stored![p])));
 
   const posInt = (v: string) => /^[1-9]\d*$/.test(v.trim());
   const amount = (v: string) => /^\d+(\.\d{1,2})?$/.test(v.trim()) && Number(v) > 0;
@@ -89,7 +91,7 @@
   let answered = $state<Section | null>(null);
   const saved = $derived(form?.section && !form.problem ? (form.section as Section) : null);
 
-  /** Check one card, send only its sections, and on success take the stored policy back into that card. */
+  /** Check one card, send only its sections, and on success take the sections the server stored back into that card, in place. */
   const submit =
     (k: Section): SubmitFunction =>
     ({ cancel }) => {
@@ -100,14 +102,19 @@
       }
       refused[k] = false;
       return async ({ result, update }) => {
-        await update({ reset: false });
+        await update({ reset: false, invalidateAll: false });
         answered = k;
-        if (result.type === 'success' && draft && data.draft) for (const p of SECTIONS[k]) (draft as Record<string, unknown>)[p] = copy(data.draft[p]);
+        const saved = result.type === 'success' ? (result.data as Form)?.stored : undefined;
+        if (saved && draft && stored)
+          for (const p of SECTIONS[k]) {
+            (stored as Record<string, unknown>)[p] = copy(saved[p]);
+            (draft as Record<string, unknown>)[p] = copy(saved[p]);
+          }
       };
     };
   function discard(k: Section) {
-    if (!draft || !data.draft) return;
-    for (const p of SECTIONS[k]) (draft as Record<string, unknown>)[p] = copy(data.draft[p]);
+    if (!draft || !stored) return;
+    for (const p of SECTIONS[k]) (draft as Record<string, unknown>)[p] = copy(stored[p]);
     refused[k] = false;
   }
   const move = (list: string[], i: number, by: number) => {
@@ -123,15 +130,15 @@
    * for a row not yet saved, `unknown` when status could not be read, and null when status holds no quota for it.
    */
   function enforced(id: string) {
-    const stored = data.draft?.budgets.find((b) => b.id === id);
-    if (!stored) return 'unsaved' as const;
+    const budget = stored?.budgets.find((b) => b.id === id);
+    if (!budget) return 'unsaved' as const;
     if (!data.quotas) return 'unknown' as const;
     return (
       data.quotas.find((q) => {
         if (typeof q.scope === 'string' || !('budget' in q.scope)) return false;
         const b = q.scope.budget;
         const key = b.subject === 'tenant' ? 'tenant' : 'principal' in b.subject ? `principal:${b.subject.principal.principal_id}` : `role:${b.subject.role.role_name}`;
-        return key === stored.subject && b.period === (stored.period === 'day' ? 'calendar_day_utc' : 'calendar_month_utc');
+        return key === budget.subject && b.period === (budget.period === 'day' ? 'calendar_day_utc' : 'calendar_month_utc');
       }) ?? null
     );
   }

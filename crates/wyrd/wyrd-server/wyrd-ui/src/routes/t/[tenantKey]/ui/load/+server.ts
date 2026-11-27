@@ -22,7 +22,7 @@ export const POST: RequestHandler = async ({ locals, request }) => {
     return refuse(inputProblem('Panel', { path: ['range', ...issue.path], message: issue.message }));
   }
   const loaded = await loadPanel(body.component, body.input, {
-    executor: nodeExecutor(session.client(), (path) => session.api('GET', path)),
+    executor: nodeExecutor(session.client(), (method, path, body) => session.api(method, path, body)),
     range: range.data,
     signal: request.signal
   });

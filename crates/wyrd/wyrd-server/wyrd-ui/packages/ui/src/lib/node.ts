@@ -36,14 +36,36 @@ async function refusal(response: Response): Promise<Problem> {
   return wyrdProblem('upstream', `The server answered ${response.status}`);
 }
 
+/** One `/v1` call as the executor's principal: method, server-relative path and optional JSON body. */
+export type V1Call = (method: 'GET' | 'POST', path: string, body?: unknown) => Promise<Response>;
+
+/** `call`'s JSON answer, or its refusal as a stable problem. */
+async function answered(call: Promise<Response>): Promise<unknown> {
+  const response = await call;
+  if (!response.ok) throw new Refused(await refusal(response));
+  return response.json();
+}
+
+/** `query`'s set fields as URL search params; nested values are not query fields. */
+function search(query: object): URLSearchParams {
+  return new URLSearchParams(Object.entries(query).flatMap(([key, value]) => (value == null ? [] : [[key, String(value)]])));
+}
+
 /**
  * Build an executor over one SDK client.
  *
- * `get` reads one `/v1` path as the same principal, for the reads the SDK has
- * no method for. A host whose client forwards a browser session passes its
- * session's own GET; absent, the client's authenticated fetch is used.
+ * `api` calls one `/v1` path as the same principal, for the reads the SDK has
+ * no method for or whose SDK values (such as 64-bit integers as `bigint`)
+ * cannot cross a JSON boundary. A host whose client forwards a browser
+ * session passes its session's own call; absent, the client's authenticated
+ * fetch is used.
  */
-export function nodeExecutor(client: WyrdClient, get: (path: string) => Promise<Response> = (path) => client.httpAuth(`${client.serverUrl}/v1${path}`)): Executor {
+export function nodeExecutor(
+  client: WyrdClient,
+  api: V1Call = (method, path, body) =>
+    client.httpAuth(`${client.serverUrl}/v1${path}`, body === undefined ? { method } : { method, headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) })
+): Executor {
+  const get = (path: string) => api('GET', path);
   const cards = retained(() => Cards.connect({ client }));
   const bifrost = retained(() => Bifrost.connect({ client }));
   const github = retained(() => GithubConnection.connect({ client }));
@@ -98,10 +120,25 @@ export function nodeExecutor(client: WyrdClient, get: (path: string) => Promise<
         return (await execution(request.execution_id)).details();
       case 'verification.get_finding_feedback': {
         const { op: _, execution_id, ...query } = request;
-        const search = new URLSearchParams(Object.entries(query).flatMap(([key, value]) => (value == null ? [] : [[key, String(value)]])));
-        const response = await get(`/verification/executions/${encodeURIComponent(execution_id)}/feedback?${search}`);
-        if (!response.ok) throw new Refused(await refusal(response));
-        return response.json();
+        return answered(get(`/verification/executions/${encodeURIComponent(execution_id)}/feedback?${search(query)}`));
+      }
+      case 'experiments.search_runs': {
+        const { op: _, ...query } = request;
+        return answered(api('POST', '/experiments/runs/search', query));
+      }
+      case 'experiments.get_run':
+        return answered(get(`/experiments/runs/${encodeURIComponent(request.run_id)}`));
+      case 'experiments.metric_history': {
+        const { op: _, run_id, name, ...query } = request;
+        return answered(get(`/experiments/runs/${encodeURIComponent(run_id)}/metrics/${encodeURIComponent(name)}?${search(query)}`));
+      }
+      case 'experiments.run_files': {
+        const { op: _, run_id, ...query } = request;
+        return answered(get(`/experiments/runs/${encodeURIComponent(run_id)}/files?${search(query)}`));
+      }
+      case 'cards.preview_file': {
+        const { op: _, ...preview } = request;
+        return answered(api('POST', '/cards/preview', preview));
       }
       case 'verification.list_invocations':
         return (await execution(request.execution_id)).invocations({ cursor: request.cursor, limit: request.limit });

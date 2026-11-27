@@ -37,6 +37,9 @@ export { default as StatusPill, CARD_TONES, type Tone } from './components/Statu
 export { default as Sparkline } from './components/Sparkline.svelte';
 export { default as DurationBar } from './components/DurationBar.svelte';
 export { default as Drawer } from './components/Drawer.svelte';
+export { default as Code } from './components/Code.svelte';
+export { default as LineChart } from './components/LineChart.svelte';
+export { default as FilePreview } from './components/FilePreview.svelte';
 export * from './format.js';
 export type * from './contract.js';
 export type {

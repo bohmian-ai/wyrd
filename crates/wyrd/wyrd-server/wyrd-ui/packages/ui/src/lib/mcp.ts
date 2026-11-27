@@ -15,16 +15,22 @@ function tool(request: WireRequest): { name: string; arguments: Record<string, u
       return { name: 'cards.get', arguments: rest, value: (content) => content.card };
     case 'github.get_connection':
       return { name: 'github_connection.get', arguments: {} };
+    case 'experiments.metric_history':
+      return { name: 'experiments.get_metric_history', arguments: JSON.parse(JSON.stringify(rest)) as Record<string, unknown> };
     case 'verification.get_execution':
     case 'verification.get_execution_details':
     case 'verification.list_invocations':
     case 'verification.list_publications':
     case 'verification.get_publication':
     case 'cards.list':
-    // No MCP tool lists a Card's files, reads a retained file's text or reads finding feedback; the host's refusal of the call is the read's outcome.
+    case 'experiments.search_runs':
+    case 'experiments.get_run':
+    // No MCP tool lists a Card's or a Run's files, previews a Card file, reads a retained file's text or reads finding feedback; the host's refusal of the call is the read's outcome.
     case 'cards.list_artifacts':
     case 'verification.get_finding_feedback':
     case 'verification.read_publication_text':
+    case 'experiments.run_files':
+    case 'cards.preview_file':
     case 'bifrost.query':
     case 'bifrost.list_tables':
     case 'bifrost.describe_table':

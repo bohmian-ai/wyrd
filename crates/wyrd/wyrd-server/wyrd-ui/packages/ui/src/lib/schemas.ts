@@ -249,7 +249,7 @@ const SPAN_FILTERS = [
 // slack for clocks, and never the tenant's whole history.
 // ponytail: states and results stay unbounded above, since work accepted in the range may end any time later.
 const SINCE = "$1::timestamptz - INTERVAL '1 hour'";
-const EXECUTIONS =
+export const EXECUTIONS =
   '(SELECT i.execution_id, i.recorded_at, i.verifier_card_uid, i.binding_id, i.group_id, i.origin, i.run_id, ' +
   'i.subject_kind, i.subject_name, i.subject_version, i.subject_card_uid, i.workload_card_uid, i.service_name, i.service_version, i.deployment_environment, ' +
   // A pull request execution's Repository Card and number as one value, the review set that admitted it, the head it

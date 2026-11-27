@@ -79,6 +79,7 @@ export * from './cards.js';
 export * from './verifier.js';
 export * from './repositories.js';
 export * from './execution.js';
+export * from './experiment.js';
 
 /** What every loader receives from its host. */
 export interface LoadContext {

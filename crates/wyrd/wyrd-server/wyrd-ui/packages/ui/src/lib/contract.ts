@@ -75,13 +75,33 @@ export type WireRequest =
   | ({ readonly op: 'verification.list_invocations'; readonly execution_id: string } & CardTypes.ExecutionPageQuery)
   | ({ readonly op: 'verification.list_publications'; readonly execution_id: string } & CardTypes.ExecutionPageQuery)
   | ({ readonly op: 'verification.get_publication'; readonly execution_id: string; readonly step_id: string; readonly name: string } & CardTypes.PublicationSelector)
-  | ({ readonly op: 'verification.read_publication_text'; readonly execution_id: string; readonly step_id: string; readonly name: string; readonly max_bytes: number } & CardTypes.PublicationSelector);
+  | ({ readonly op: 'verification.read_publication_text'; readonly execution_id: string; readonly step_id: string; readonly name: string; readonly max_bytes: number } & CardTypes.PublicationSelector)
+  /** One page of the Runs the caller may read, latest revision first filtered, sorted then paged by the server. */
+  | ({ readonly op: 'experiments.search_runs' } & CardTypes.RunQuery)
+  /** One Run in full: its associations, hardware state and native table outputs. */
+  | { readonly op: 'experiments.get_run'; readonly run_id: string }
+  /** One page of one metric's recorded samples. */
+  | ({ readonly op: 'experiments.metric_history'; readonly run_id: string; readonly name: string } & CardTypes.MetricHistoryQuery)
+  /** One page of a Run's stored output files, from its current Artifact bindings and the object inventory. */
+  | ({ readonly op: 'experiments.run_files'; readonly run_id: string } & CardTypes.RunFilesQuery)
+  /** One bounded preview of one stored Card file through the Artifact reader. */
+  | ({ readonly op: 'cards.preview_file' } & CardTypes.CardFilePreviewRequest);
 
 /** The leading bytes of one retained publication file as text; `text` is null when they are not UTF-8 text. */
 export interface PublicationText {
   readonly text: string | null;
   /** Whether the file holds more than the bytes asked for. */
   readonly truncated: boolean;
+}
+
+/**
+ * One page of a tracking read as JSON carries it. A recorded integer beyond
+ * the safe range reads as the nearest double here.
+ */
+export interface TrackingPage<T> {
+  readonly items: readonly T[];
+  readonly next_cursor?: string;
+  readonly recording: CardTypes.Recording;
 }
 
 /** A complete bounded query result: positional rows, returned only after a valid terminal. */
@@ -113,6 +133,11 @@ export interface WireResponses {
   'verification.list_publications': CardTypes.PublicationPage;
   'verification.get_publication': CardTypes.Publication;
   'verification.read_publication_text': PublicationText;
+  'experiments.search_runs': TrackingPage<CardTypes.RunSummary>;
+  'experiments.get_run': CardTypes.RunRecord;
+  'experiments.metric_history': TrackingPage<CardTypes.MetricPoint>;
+  'experiments.run_files': TrackingPage<CardTypes.RunFile>;
+  'cards.preview_file': CardTypes.CardFilePreview;
 }
 
 /** One read's outcome: its response, or the structured refusal or failure. */

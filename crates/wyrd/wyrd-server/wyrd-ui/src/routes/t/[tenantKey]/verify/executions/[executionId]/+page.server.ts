@@ -13,7 +13,7 @@ import type { PageServerLoad } from './$types';
 export const load: PageServerLoad = async ({ locals, params, url, request }) => {
   const session = locals.browserSession ?? reject('unauthenticated');
   const loaded = await loadPanel('VerificationExecution', readExecution(params.executionId, url.searchParams), {
-    executor: nodeExecutor(session.client(), (path) => session.api('GET', path)),
+    executor: nodeExecutor(session.client(), (method, path, body) => session.api(method, path, body)),
     signal: request.signal
   });
   return { executionId: params.executionId, ...('code' in loaded ? { problem: loaded as Problem } : { execution: loaded as VerificationExecutionProps }) };

@@ -543,7 +543,7 @@ test('a Card page starts its overview reads once the Card is readable, while the
       return batch.some((request) => request.op === 'cards.list') ? new Promise<void>((release) => held.push(release)).then(answer) : answer();
     }
   });
-  const open = (root: Executor, ref = PROMPT) => {
+  const open = (root: Executor, ref: { kind: string; name: string; version: string } = PROMPT) => {
     started.length = 0;
     held.length = 0;
     host.executor = deferred(root);

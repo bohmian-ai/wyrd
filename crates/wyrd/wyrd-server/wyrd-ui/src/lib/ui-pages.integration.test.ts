@@ -1631,7 +1631,12 @@ test('Used by pages a Prompt with 51 Agents: one bounded related read per page a
   try {
     const page = await signIn(ui.browser, bff.url, TENANT, ui.adminKey);
     const usedBy = page.getByRole('region', { name: 'Used by', exact: true });
-    const related = () => gate.cardReads.filter((read) => read.url === '/v1/cards/related').map((read) => JSON.parse(read.body) as { cursor: string | null; card_ref: { name: string } });
+    // Used by's own related reads; Relationships pages its inbound Cards apart.
+    const related = () =>
+      gate.cardReads
+        .filter((read) => read.url === '/v1/cards/related')
+        .map((read) => JSON.parse(read.body) as { cursor: string | null; card_ref: { name: string }; kinds: string[] })
+        .filter((read) => read.kinds.includes('Agent'));
     gate.cardReads.length = 0;
     await page.goto(`${bff.url}/t/${TENANT}/cards/detail?kind=Prompt&name=paged-prompt&version=1.0.0`);
     // The first page is the first 50 Agents in order, read in one related read, with no error row for the 51st.

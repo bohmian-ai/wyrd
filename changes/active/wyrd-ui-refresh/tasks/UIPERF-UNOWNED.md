@@ -232,3 +232,126 @@ N up to 50, and a larger N pages through `related` (see FIND-1).
 | FIND-5 MCP negatives | MCP `github::pg_tests::an_agent_reads_the_selected_repository_policy` | `cards.lookup` with 1001 refs is refused with `WYRD_REGISTRY_400_LIST_LIMIT_OUT_OF_RANGE`. `cards.related` outbound returns exactly the bound Verifier. A Repository-family role's UID lookup of [repo, verifier] returns only the repo, and its related returns `[]`. A principal with no role is refused both tools with `WYRD_PERMISSION_403_DENIED_RBAC` | `R -p wyrd-mcp --test mcp -P journey --run-ignored=all -E 'test(=github::pg_tests::an_agent_reads_the_selected_repository_policy)'` | pass |
 | UNOWNED-6 Repository policy | `ui-library.test.ts` "a Repository Card shows the viewed version apart from the selected policy, its exact bindings and a read-only declaration"; Rust/Python/TS `toml_policy_is_selected_only_once_declared`; UIJ "Repository Cards join GitHub access by repository id through the Node and MCP hosts" | viewing 1.3.0 sends exactly one `cards.get_by_ref`, with readiness `ready` and `selectedBindings` 2 taken from status. The SDKs see `selected_bindings` 1, then 2, then 0, and 2 on the replaced version. Node and MCP hosts agree on the older version's `selectedBindings: 2` | `mise run ui:check`; `R -p wyrd-ai --test integration -P journey --run-ignored=all -E 'test(/^repository_declaration::.*toml_policy_is_selected_only_once_declared$/)'`; Python and TS repository-declaration selectors; `UIJ src/lib/ui-library.integration.test.ts -t 'Repository Cards join GitHub access'` | pass |
 | FIND-2, UNOWNED-11, UNOWNED-16 Verify labels | n/a | n/a | n/a | reassigned to UIPERF-VERIFY per the 2026-11-26 ruling |
+
+## Review r2 remediation
+
+Requirement: `review/uiperf-unowned-r2/UIPERF-UNOWNED-R2-finish-bounded-detail-proof.md`.
+FIND-3 and FIND-5 stay closed with their assertions intact. FIND-2, UNOWNED-11
+and the Verify label part stay with UIPERF-VERIFY per the 2026-11-26 ruling.
+
+### Surface changes
+
+- `GET /v1/cards/by-ref` takes `omit_inbound=true`, and MCP `cards.get` takes
+  `omit_inbound: true` beside `card_ref`. With it, the inbound edges are not
+  read: `relationships.inbound` and `inbound_refs` come back empty. The Card,
+  its status and its outbound edges are unchanged. Every other caller keeps the
+  default full read. `by-ref` also takes an optional `uid`, which must be the
+  UID at that identity, or the read is 404. The delete route accepts neither
+  key. The SDK methods are unchanged; the Node host sends the option over a
+  raw `/v1` GET.
+- The UI root read sets `omit_inbound` for every kind except Model and Data,
+  whose subject sections still read inbound Verifier baselines.
+- Relationships now reads its inbound Cards as one `cards.related` page, 50
+  rows per page, with UID-bearing refs. Its cursor is carried in the `inbound`
+  URL parameter, and the panel has a Next page button.
+- The detail host starts every overview panel as soon as the root read
+  succeeds. They run beside the CardHeader version listing. A denied or absent
+  root still starts nothing else.
+
+### Before and after (FIND-1, FIND-4, FIND-6)
+
+This uses the same scratch harness as r1, appended to the test file for the
+run and then removed. Each page was measured as 1 warm-up then 5 timed GETs
+through a counting proxy that also records response bytes.
+
+The Repository fixture follows the existing GitHub mock journey setup:
+- installation 101 with `acme/api`;
+- GitHub connected through `connectGithub`;
+- `answer-check`, then the `minimal` policy (0.1.0) and the `changed` policy
+  (0.1.1, selected).
+
+The three commits measured are:
+- base `ea8f60ea1`;
+- r1 `f6d660ef2`;
+- r2 `259525da1`.
+
+Each commit had the SDK, the testing SDK, the server and `wyrd-ai-ui` rebuilt.
+
+Card statements are derived, not captured on the page:
+- the full `by-ref` read costs 6 statements, including the one inbound SELECT;
+- an `omit_inbound` `by-ref` costs 5;
+- each `cards.related` page costs 1, as `related_cards_page_every_relation_in_one_statement_each` pins;
+- the `GET /v1/cards` version list and the session calls are the same on every commit.
+
+| Page | HTTP base / r1 / r2 | Card statements base / r1 / r2 | Waves base / r1 / r2 | Root `by-ref` bytes base / r1 / r2 | Median base / r1 / r2 |
+|---|---|---|---|---|---|
+| Prompt, UsedBy (50 Agents) | 55 / 6 / 7 | 306 / 7 / 7 | 5 / 5 / 4 | 9,386 / 9,386 / 558 | 200.8 / 87.1 / 73.5 ms |
+| Prompt with 1001 Agents | 55 / 6 / 7 | 306 / 7 / 7 | 5 / 5 / 4 | 178,762 / 178,762 / 556 | 252.3 / 207.3 / 172.4 ms |
+| Verifier, RunsOn (50 Services) | 55 / 6 / 7 | 306 / 7 / 7 | 5 / 5 / 4 | 9,875 / 9,875 / 647 | 186.9 / 98.0 / 78.6 ms |
+| Agent, Prompts (1 Prompt) | 6 / 6 / 7 | 12 / 7 / 7 | 5 / 5 / 4 | 762 / 762 / 762 | 82.9 / 76.2 / 66.9 ms |
+| Account Settings | 6 / 5 / 5 | n/a | 2 / 2 / 2 | n/a | 29.8 / 23.4 / 23.3 ms |
+| Repository api@0.1.0, not selected | 9 / 7 / 7 (2 `by-ref` + 2 `/v1/cards` -> 1 + 1) | 12 / 6 / 6 | 5 / 5 / 5 | 1,000 + 1,370 / 1,022 / 1,022 | 191.3 / 143.8 / 146.8 ms |
+| Repository api@0.1.1, selected | 8 / 7 / 7 | 6 / 6 / 6 | 5 / 5 / 5 | 1,370 / 1,392 / 1,392 | 162.8 / 143.1 / 152.9 ms |
+
+In r2, a Card page's extra call is the Relationships `cards.related` page. It
+replaces the inbound graph that was in the root, and it runs in the same wave
+as UsedBy, RunsOn or Prompts. The version listing no longer adds a wave.
+
+The Repository rows of r1 and r2 match the UNOWNED-6 fix. Their difference is
+within run-to-run spread. The 1001-Agent row in r1 shows the pre-fix root,
+which hydrated the full 178 KB reverse graph.
+
+Raw runs, in ms:
+- r2:
+  - UsedBy: 87.9, 79.3, 73.5, 68.2, 68.4;
+  - 1001: 173.7, 164.4, 173.7, 172.4, 74.3;
+  - RunsOn: 80.3, 78.1, 79.9, 78.6, 71.7;
+  - Prompts: 65.0, 64.1, 74.6, 66.9, 68.9;
+  - Account: 21.8, 22.2, 23.4, 23.3, 25.1;
+  - Repo 0.1.0: 159.3, 154.5, 145.7, 146.7, 146.8;
+  - Repo 0.1.1: 153.7, 156.4, 142.7, 152.9, 148.4.
+- r1:
+  - UsedBy: 76.4, 87.2, 90.7, 84.5, 87.1;
+  - 1001: 209.2, 217.4, 207.3, 107.0, 207.1;
+  - RunsOn: 90.9, 100.9, 97.6, 98.0, 99.1;
+  - Prompts: 76.2, 81.0, 77.1, 75.8, 70.2;
+  - Account: 17.7, 22.4, 24.7, 23.4, 24.8;
+  - Repo 0.1.0: 150.5, 137.7, 141.7, 149.1, 143.8;
+  - Repo 0.1.1: 149.9, 143.8, 138.2, 136.7, 143.1.
+- base:
+  - UsedBy: 228.5, 200.4, 197.1, 218.5, 200.8;
+  - 1001: 306.7, 260.9, 244.9, 252.3, 235.4;
+  - RunsOn: 192.2, 181.0, 184.2, 186.9, 197.6;
+  - Prompts: 85.5, 84.4, 73.6, 77.0, 82.9;
+  - Account: 17.8, 18.8, 49.3, 33.6, 29.8;
+  - Repo 0.1.0: 212.8, 191.3, 197.7, 183.1, 186.3;
+  - Repo 0.1.1: 173.2, 169.8, 162.1, 162.8, 158.8.
+
+### Closure table
+
+`R` = `mise exec -- scripts/postgres/with-test-postgres.sh -- cargo nextest run --locked`.
+`UIJ` = `mise exec -- scripts/postgres/with-test-postgres.sh -- env WYRD_UI_INTEGRATION=1 pnpm --dir crates/wyrd/wyrd-server/wyrd-ui test`.
+
+| Finding | Test | What the assertion observes | Selector | Result |
+|---|---|---|---|---|
+| FIND-1 bounded root, UI | UIJ "Relationships pages a Prompt with 1001 referring Agents: a bounded root, one related read per page and every Agent reached once" | <ul><li>The full `by-ref` read carries 1001 `inbound_refs`; the `omit_inbound` read carries 0.</li><li>In the browser, every page issues exactly one `wide-prompt` root `by-ref`, with `omit_inbound=true`, and exactly one Relationships `cards.related` read whose cursor is the URL's `inbound` value.</li><li>There are 21 pages: 20 of 50 rows, then 1 row.</li><li>The per-page HTTP budget is the same on all 21 pages.</li><li>1001 rows are reached, every Agent exactly once, with no `WYRD_` error row.</li></ul> | `UIJ src/lib/ui-pages.integration.test.ts -t 'Relationships pages a Prompt with 1001 referring Agents'` | pass |
+| FIND-1 server contract | `pg_card_declaration_route::by_ref_read_omits_inbound_edges_on_request` | <ul><li>The default read carries the Agent inbound edge.</li><li>`omit_inbound=true` leaves `inbound` and `inbound_refs` empty, with the same metadata, spec and status.</li><li>The Agent keeps its outbound edge.</li><li>`uid` of the Prompt gives 200; the Agent's UID gives `WYRD_REGISTRY_404_CARD_NOT_FOUND`.</li><li>`DELETE ...&omit_inbound=true` gives `WYRD_SPEC_400_VALIDATION`.</li></ul> | `R -p wyrd-server --test integration --run-ignored=all -E 'test(=pg_card_declaration_route::by_ref_read_omits_inbound_edges_on_request)'` | pass |
+| FIND-1 MCP contract | MCP `github::pg_tests::an_agent_reads_the_selected_repository_policy`, now extended | <ul><li>`cards.get` of the bound Verifier carries 1 inbound ref, and 0 with `omit_inbound: true`, with the same spec.</li><li>`{kind, card_uid, omit_inbound}` is refused with `WYRD_SPEC_400_VALIDATION`.</li><li>The FIND-5 assertions are unchanged.</li></ul> | `R -p wyrd-mcp --test mcp -P journey --run-ignored=all -E 'test(=github::pg_tests::an_agent_reads_the_selected_repository_policy)'` | pass |
+| FIND-1 loaders | `ui-library.test.ts` "exact card detail preserves relationships files and action outcomes" | <ul><li>Relationships sends `cards.get_by_ref` with `omit_inbound: true`, then one `cards.related` inbound read with the URL cursor.</li><li>At 50 rows there is no Next page; at 50 rows plus a cursor, Next emits `related.more` with that cursor, which the catalog validates.</li><li>Other loaders' root pins carry `omit_inbound: true`.</li></ul> | `mise run ui:check` | pass |
+| FIND-1 retained SQL bounds | wyrd-sql `related_cards_page_every_relation_in_one_statement_each`, `related_cards_bound_pages_of_zero_one_fifty_and_fifty_one`, `lookup_reads_refs_and_uids_in_one_statement` | unchanged from r1 | `R -p wyrd-sql --lib -E 'test(/queries::cards::lookup::pg_tests::(lookup_reads_refs_and_uids_in_one_statement\|related_cards_)/)'` | pass (3) |
+| FIND-6 overlap | `ui-pages.test.ts` "a Card page starts its overview reads once the Card is readable, while the header still lists versions" | <ul><li>With `cards.list` held by a deferred executor, both `cards.related` reads (UsedBy and Relationships) have started; the load then completes once the listing is released.</li><li>A denied root and an absent 9.9.9 root each start only `cards.get_by_ref`, list no versions, and return no panels.</li><li>No wall-clock threshold is used.</li></ul> | `mise run ui:check` | pass |
+| FIND-6 pins kept | `ui-pages.test.ts` "a Card page reads its Card once and lists its versions once ..." and "an exact Verifier Card page ..."; UIJ "Used by pages a Prompt with 51 Agents", "an exact Verifier Card page draws its declared graph and where it runs", "authenticated card browsing and prompt comparison" | <ul><li>One root read and one version listing per page.</li><li>Denied gives one request.</li><li>UsedBy, RunsOn: one related read per page, carrying the cursor.</li></ul> | `mise run ui:check`; `UIJ src/lib/ui-pages.integration.test.ts -t '...'` | pass |
+| FIND-4 Repository policy latency | scratch harness above, GitHub mock journey setup | the HTTP counts, waves, bytes and medians on base, r1 and r2, recorded above | scratch run, removed | recorded |
+| FIND-7 Python gates | `mise run py:lints`, `mise run py:typecheck` on `259525da1`; the r2 tail changes no Python | the exit codes | as named | 0 / 0 |
+| FIND-3, FIND-5 | the r1 selectors, unchanged | the r1 assertions, intact | the r1 rows; Rust, Python and TS principal-roles and repository-declaration journeys; UIJ ui-library "card and prompt components ...", "an exact Verifier definition ...", "Repository Cards join GitHub access ..." | pass |
+| FIND-2, UNOWNED-11, Verify label | n/a | n/a | n/a | UIPERF-VERIFY, per the 2026-11-26 ruling |
+
+Checks run on the final tree, each passing:
+- `mise run fmt`;
+- `mise run lints`;
+- `mise run ts:format:check`;
+- `mise run ts:lints`;
+- `mise run ts:typecheck`;
+- `mise run ui:check`;
+- `mise run codegen:check`;
+- `git diff --check`.

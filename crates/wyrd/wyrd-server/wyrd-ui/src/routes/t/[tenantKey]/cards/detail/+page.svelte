@@ -30,6 +30,7 @@
   } from 'wyrd-ai-ui';
   import { validateIntent, type ComponentName } from 'wyrd-ai-ui/loaders';
   import { writeDetail } from '$lib/cards-host';
+  import Workspace from '$lib/experiment/Workspace.svelte';
   import type { PageProps } from './$types';
 
   let { data }: PageProps = $props();
@@ -53,6 +54,12 @@
 
   /** The exact Verifier version shown, by the Card UID its executions record. */
   const verifierUid = $derived(data.verifier && data.header?.result.state === 'populated' ? data.header.result.data.card.metadata.uid : undefined);
+
+  /** An Experiment's overview is its Runs workspace, for the exact version shown. */
+  const experiment = $derived.by(() => {
+    const uid = data.header?.result.state === 'populated' ? data.header.result.data.card.metadata.uid : undefined;
+    return data.cardRef?.kind === 'Experiment' && uid ? { ...data.cardRef, uid } : undefined;
+  });
 
   /** Navigating to another version clears this version's content until the new one loads. */
   const switching = $derived.by(() => {
@@ -116,6 +123,8 @@
     <div class="content">
       {#if 'code' in data.diff}<EmptyState state="error" problem={data.diff} />{:else}<VersionDiff {...data.diff} {actions} onaction={onaction('VersionDiff')} />{/if}
     </div>
+  {:else if experiment && data.tab === 'overview'}
+    <div class="content">{#key experiment.uid}<Workspace {experiment} {base} />{/key}</div>
   {:else if data.facts && data.relationships}
     <div class="content columns">
       <div class="main">

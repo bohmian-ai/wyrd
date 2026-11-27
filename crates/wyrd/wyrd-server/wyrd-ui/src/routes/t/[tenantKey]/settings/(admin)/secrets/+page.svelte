@@ -114,6 +114,7 @@
       </tbody>
     </table>
   </div>
+  {#if data.next}<p style="margin-top:12px"><a href="{base}?after={encodeURIComponent(data.next)}">More provider keys</a></p>{/if}
 {/if}
 
 {#if adding}

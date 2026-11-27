@@ -6,6 +6,7 @@
 <script lang="ts">
   import { page } from '$app/state';
   import { adapterLabel, credentialOf, modelPath } from '$lib/gateway';
+  import type { CardTypes } from 'wyrd-ai';
   import Refusal from '../Refusal.svelte';
   import type { PageData } from './$types';
 
@@ -15,46 +16,42 @@
     to: (path: string, params?: Record<string, string>) => string;
   }
   let { data, here, to }: Props = $props();
-  const deployments = $derived(data.deployments.value ?? []);
-  const open = $derived(deployments.find((d) => d.name === page.url.searchParams.get('d')) ?? null);
+  const rows = $derived(data.view.value?.deployments ?? []);
+  const open = $derived(rows.find((row) => row.deployment.name === page.url.searchParams.get('d')) ?? null);
   const ACCESS = { open: 'Open', granted: 'Granted only' } as const;
-  const credentialState = (name: string | null) => (name ? data.credentials.value?.find((c) => c.name === name)?.state : undefined);
-  const cooling = (name: string) => data.status.value?.deployments.some((d) => d.deployment === name && d.cooling_down) ?? false;
   /**
-   * Whether new calls are refused, and why, from the credential's owner and this server's status; a missing or
-   * revoked key refuses, and a failed read leaves the state unknown rather than healthy.
+   * Whether new calls are refused, and why, from the state of the credential the deployment names and this
+   * server's cooldown; a missing or revoked key refuses.
    */
-  function state(d: (typeof deployments)[number]) {
-    const credential = credentialOf(d);
-    const known = credentialState(credential);
-    if (credential && data.credentials.value && known !== 'active')
-      return ['danger', '✕', 'Refusing calls', `${known === 'revoked' ? 'Its credential was revoked' : 'Its credential does not exist'}. New calls are refused until the deployment uses an active key.`] as const;
-    if (cooling(d.name)) return ['warn', '!', 'Cooling down', 'Its provider failed recently. Until the cooldown ends this server tries its other candidates first and calls it only when none answers; other servers keep their own.'] as const;
-    if ((credential && !data.credentials.value) || !data.status.value)
-      return ['off', '?', 'Status unknown', `${credential && !data.credentials.value ? 'Its credential' : "This server's status"} could not be read, so whether new calls are admitted is unknown.`] as const;
+  function state(row: (typeof rows)[number]) {
+    const credential = credentialOf(row.deployment);
+    if (credential && row.credential_state !== 'active')
+      return ['danger', '✕', 'Refusing calls', `${row.credential_state === 'revoked' ? 'Its credential was revoked' : 'Its credential does not exist'}. New calls are refused until the deployment uses an active key.`] as const;
+    if (row.cooling_down) return ['warn', '!', 'Cooling down', 'Its provider failed recently. Until the cooldown ends this server tries its other candidates first and calls it only when none answers; other servers keep their own.'] as const;
     return ['ok', '✓', 'Admitting calls', null] as const;
   }
   const naming = (name: string) =>
-    (data.fallback.value?.rules ?? []).filter(
+    (data.view.value?.fallback.rules ?? []).filter(
       (rule) => (typeof rule.scope !== 'string' && 'model' in rule.scope && rule.scope.model.model.deployment === name) || rule.candidates.some((c) => c.deployment === name)
     );
-  const scopeText = (scope: (NonNullable<typeof data.fallback.value>)['rules'][number]['scope']) =>
+  const scopeText = (scope: CardTypes.GatewayFallbackPolicy['rules'][number]['scope']) =>
     scope === 'global' ? 'all calls' : 'operation' in scope ? scope.operation.operation : modelPath(scope.model.model);
 </script>
 
-{#if data.deployments.problem}
-  <Refusal problem={data.deployments.problem} action="Manage the LLM Gateway" />
+{#if data.view.problem}
+  <Refusal problem={data.view.problem} action="Manage the LLM Gateway" />
 {:else}
   <!-- svelte-ignore a11y_no_noninteractive_tabindex -- a scrolling table must be reachable by keyboard -->
   <div class="tablewrap" role="region" aria-label="Deployments" tabindex="0">
     <table>
       <thead><tr><th>Deployment</th><th>Adapter</th><th>Allowed models</th><th>Access</th><th>Credential</th><th>Status</th></tr></thead>
       <tbody>
-        {#each deployments as d (d.name)}
-          {@const [tone, glyph, label] = state(d)}
+        {#each rows as row (row.deployment.name)}
+          {@const d = row.deployment}
+          {@const [tone, glyph, label] = state(row)}
           {@const credential = credentialOf(d)}
-          <tr class:selected={open?.name === d.name}>
-            <td class="nowrap"><a href={here({ d: open?.name === d.name ? null : d.name })} aria-expanded={open?.name === d.name}><b>{d.name}</b></a></td>
+          <tr class:selected={open?.deployment.name === d.name}>
+            <td class="nowrap"><a href={here({ d: open?.deployment.name === d.name ? null : d.name })} aria-expanded={open?.deployment.name === d.name}><b>{d.name}</b></a></td>
             <td class="nowrap">{adapterLabel(d.adapter)}</td>
             <td>{#each d.models ?? [] as m (m)}<span class="role mono">{m}</span>{:else}<span class="muted">Any model</span>{/each}</td>
             <td class="nowrap">{ACCESS[d.access ?? 'open']}</td>
@@ -67,13 +64,14 @@
       </tbody>
     </table>
   </div>
+  {#if data.view.value?.next}<p class="pager"><a class="app-control" href={here({ after: data.view.value.next, d: null })}>More deployments</a></p>{/if}
 
   {#if open}
     {@const [tone, , label, reason] = state(open)}
-    {@const credential = credentialOf(open)}
+    {@const credential = credentialOf(open.deployment)}
     <section class="card detail" aria-labelledby="dep-title" data-testid="deployment-detail">
       <header>
-        <h2 id="dep-title">{open.name}</h2>
+        <h2 id="dep-title">{open.deployment.name}</h2>
         <span class="right"><a class="app-control" href={here({ d: null })}>Close</a></span>
       </header>
       {#if reason}
@@ -83,18 +81,18 @@
       {/if}
       <div class="cardbody">
         <dl class="dl">
-          <dt>Adapter</dt><dd>{adapterLabel(open.adapter)}</dd>
-          <dt>Callers address</dt><dd>{#each open.models ?? [] as m (m)}<span class="role mono">{open.name}/{m}</span>{:else}<span class="role mono">{open.name}/&lt;model&gt;</span>{/each}</dd>
+          <dt>Adapter</dt><dd>{adapterLabel(open.deployment.adapter)}</dd>
+          <dt>Callers address</dt><dd>{#each open.deployment.models ?? [] as m (m)}<span class="role mono">{open.deployment.name}/{m}</span>{:else}<span class="role mono">{open.deployment.name}/&lt;model&gt;</span>{/each}</dd>
           <dt>Access</dt>
           <dd>
-            {(open.access ?? 'open') === 'open' ? 'Open: anyone with a gateway invoke grant that covers it.' : 'Granted only: grants scoped to this deployment or its models.'}
+            {(open.deployment.access ?? 'open') === 'open' ? 'Open: anyone with a gateway invoke grant that covers it.' : 'Granted only: grants scoped to this deployment or its models.'}
             <a href={to('roles')}>Grants are in Roles</a>
           </dd>
           <dt>Credential</dt>
           <dd>{#if credential}<a class="mono" href={to('secrets', { key: credential })}>{credential}</a> <span class="muted small">Replace, revoke or renew it in Secrets.</span>{:else}<span class="muted">None: the provider needs no key.</span>{/if}</dd>
           <dt>Fallback rules</dt>
           <dd>
-            {#each naming(open.name) as rule, i (i)}<span class="role mono">{scopeText(rule.scope)} → {rule.candidates.map(modelPath).join(', ')}</span>{:else}<span class="muted">None name this deployment.</span>{/each}
+            {#each naming(open.deployment.name) as rule, i (i)}<span class="role mono">{scopeText(rule.scope)} → {rule.candidates.map(modelPath).join(', ')}</span>{:else}<span class="muted">None name this deployment.</span>{/each}
             <a href={to('gateway', { tab: 'controls' })}>Controls</a>
           </dd>
         </dl>
@@ -112,6 +110,9 @@
   }
   .detail {
     margin-top: 16px;
+  }
+  .pager {
+    margin-top: 12px;
   }
   .detail .note {
     margin-bottom: 0;

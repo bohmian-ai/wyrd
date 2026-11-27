@@ -537,11 +537,12 @@ impl Journey {
     }
 
     /// Drains the call tasks, then reads the `attempt_count` and settled
-    /// `usage` of the tenant's first `expected` captured calls, oldest first,
-    /// `usage` null when unknown.
+    /// `usage` of the tenant's first `expected` answered (not refused)
+    /// captured calls, oldest first, `usage` null when unknown.
     ///
     /// A call's usage is recorded only on its captured row, so the journey
-    /// stores a `metadata` capture policy before its calls.
+    /// stores a `metadata` capture policy before its calls. Refused calls are
+    /// captured too; [`Self::refused_calls`] reads them.
     ///
     /// # Panics
     /// Panics when the tasks do not drain, the rows do not land, or a row
@@ -552,7 +553,8 @@ impl Journey {
         for batch in self
             .captured(
                 &self.api_keys[0],
-                "SELECT attempt_count, usage FROM bifrost.gateway.calls ORDER BY started_at",
+                "SELECT attempt_count, usage FROM bifrost.gateway.calls \
+                 WHERE NOT refused ORDER BY started_at",
                 expected,
             )
             .await
@@ -571,8 +573,8 @@ impl Journey {
             .collect()
     }
 
-    /// The settled `usage` of the tenant's first `expected` captured calls,
-    /// oldest first; see [`Self::settled_calls`].
+    /// The settled `usage` of the tenant's first `expected` answered
+    /// captured calls, oldest first; see [`Self::settled_calls`].
     ///
     /// # Panics
     /// Panics as [`Self::settled_calls`] does.
@@ -582,6 +584,28 @@ impl Journey {
             .into_iter()
             .map(|(_, usage)| usage)
             .collect()
+    }
+
+    /// Drains the call tasks, then reads the refused calls the tenant of
+    /// `inspector` captured, oldest first, once `expected` have landed: each
+    /// row's `error_code`, `attempt_count` and, when recorded, `usage` and
+    /// `cost`, so a caller can assert a refusal dispatched and cost nothing.
+    ///
+    /// # Panics
+    /// Panics when the tasks do not drain or the rows do not land.
+    pub(crate) async fn refused_calls(
+        &self,
+        inspector: &SecretString,
+        expected: usize,
+    ) -> Vec<Value> {
+        self.drain_calls().await;
+        self.captured_json(
+            inspector,
+            "SELECT error_code, attempt_count, usage, cost FROM bifrost.gateway.calls \
+             WHERE refused ORDER BY started_at",
+            expected,
+        )
+        .await
     }
 
     /// Stores the `metadata` capture policy, which records every later call's

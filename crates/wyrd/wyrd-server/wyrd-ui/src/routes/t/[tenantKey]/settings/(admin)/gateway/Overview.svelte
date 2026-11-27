@@ -1,13 +1,14 @@
 <!--
   Gateway → Overview: traffic, failures and latency over a range, then usage and known cost per deployment and
   model. Token kinds stay in their own columns and costs in their own currency; unpriced calls are counted, and
-  their cost is unknown rather than zero. Call recording health is the answering server's own, from status.
+  their cost is unknown rather than zero. Call recording health is the answering server's own, from its Overview view.
 -->
 <script lang="ts">
   import { goto } from '$app/navigation';
   import LineChart from '$lib/LineChart.svelte';
   import { DEFAULT_RANGE, RANGES, fmtClock, fmtCompact, fmtDay, fmtInt, fmtMoney, fmtPct, fmtSeconds, fmtWhen } from '$lib/gateway';
   import Refusal from '../Refusal.svelte';
+  import More from './More.svelte';
   import type { PageData } from './$types';
 
   interface Props {
@@ -22,14 +23,17 @@
   const calls = $derived(to('/observe', { signal: 'traces', last: data.range, where: JSON.stringify([{ column: 'service_name', value: 'wyrd.gateway' }]) }));
   /** A status time, or that this server has none. */
   const at = (iso: string | null | undefined) => (iso ? fmtWhen(Date.parse(iso)) : 'never on this server');
+  /** The deployment names the select offers: the view's first page, then each page More appends, until the data changes. */
+  let names = $derived(data.deployments ?? []);
+  let next = $derived(data.next);
   const pick = (event: Event) => {
     const value = (event.currentTarget as HTMLSelectElement).value;
     void goto(here({ deployment: value === 'all' ? null : value }), { keepFocus: true, noScroll: true });
   };
 </script>
 
-{#if data.deployments.problem}
-  <Refusal problem={data.deployments.problem} action="Manage the LLM Gateway" />
+{#if data.problem || !data.deployments || !data.recording}
+  <Refusal problem={data.problem} action="Manage the LLM Gateway" />
 {:else}
   <div class="toolbar">
     <nav class="seg" aria-label="Range">
@@ -38,8 +42,10 @@
     <label class="sr-only" for="gw-deployment">Deployment</label>
     <select id="gw-deployment" class="app-input" value={data.deployment ?? 'all'} onchange={pick}>
       <option value="all">All deployments</option>
-      {#each data.deployments.value as d (d.name)}<option value={d.name}>{d.name}</option>{/each}
+      <!-- The view lists one page of names at a time; a chosen deployment beyond those shown stays selectable. -->
+      {#each data.deployment && !names.includes(data.deployment) ? [...names, data.deployment] : names as name (name)}<option value={name}>{name}</option>{/each}
     </select>
+    {#if next}<More list="overview" after={next} label="More deployments" onpage={(items: string[], cursor) => ((names = [...names, ...items]), (next = cursor))} />{/if}
   </div>
 
   {#if !o}
@@ -148,10 +154,6 @@
           <dt>Rows lost</dt>
           <dd data-testid="recording-dropped" class:bad={r.dropped > 0}>{fmtInt(r.dropped)} · last {at(r.last_dropped_at)}{#if r.last_drop_reason}{' · reason '}<code>{r.last_drop_reason}</code>{/if}</dd>
         </dl>
-      {:else}
-        <p class="muted" role="status" data-testid="recording-problem">
-          Recording health is unknown: this server's status could not be read.{#if data.recordingProblem?.code}{' '}<code>{data.recordingProblem.code}</code>{/if}
-        </p>
       {/if}
     </div>
   </section>

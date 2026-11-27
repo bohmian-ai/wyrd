@@ -3895,6 +3895,50 @@ export interface GatewayCapturePolicyWrite {
 export type GatewayCatalogState = "current" | "stale" | "unavailable";
 
 /**
+ * `GET /admin/gateway/views/controls`: governance without pricing history,
+ * fallback, capture, and quota state.
+ */
+export interface GatewayControlsView {
+  /**
+   * Spending budgets.
+   */
+  readonly budgets: readonly GatewayBudget[];
+  /**
+   * Capture policy.
+   */
+  readonly capture: GatewayCapturePolicy;
+  /**
+   * The one currency active prices and budgets share, else `USD`.
+   */
+  readonly currency: CurrencyCode;
+  /**
+   * One page of deployments a limit can target, ordered by name.
+   */
+  readonly deployments: readonly GatewayDeploymentModels[];
+  /**
+   * Fallback policy.
+   */
+  readonly fallback: GatewayFallbackPolicy;
+  /**
+   * Rate and concurrency limits.
+   */
+  readonly limits: readonly GatewayLimit[];
+  /**
+   * Cursor of the next deployment page, present only when one may exist.
+   */
+  readonly next?: string | null;
+  /**
+   * One quota entry per limit measure and budget, as this replica holds
+   * them.
+   */
+  readonly quotas: readonly GatewayQuotaView[];
+  /**
+   * Unknown-cost admission.
+   */
+  readonly unknown_cost: UnknownCostPolicy;
+}
+
+/**
  * Non-negative decimal amount carried as canonical text.
  *
  * V1 performs no arithmetic in the contract layer, so the value stays an
@@ -3920,6 +3964,58 @@ export interface GatewayDeploymentHealthView {
 }
 
 /**
+ * A deployment's name and the models it lists.
+ */
+export interface GatewayDeploymentModels {
+  /**
+   * Models it lists; null when it serves any model.
+   */
+  readonly models?: readonly ModelId[] | null;
+  /**
+   * Deployment name.
+   */
+  readonly name: ProviderDeploymentName;
+}
+
+/**
+ * One deployment with the state of the credential it names and this
+ * replica's cooldown.
+ */
+export interface GatewayDeploymentState {
+  /**
+   * Whether this replica is cooling the deployment down.
+   */
+  readonly cooling_down: boolean;
+  /**
+   * State of the credential it names; null when it names none or the
+   * credential does not exist.
+   */
+  readonly credential_state?: ProviderCredentialState | null;
+  /**
+   * The stored deployment.
+   */
+  readonly deployment: ProviderDeployment;
+}
+
+/**
+ * `GET /admin/gateway/views/deployments`.
+ */
+export interface GatewayDeploymentsView {
+  /**
+   * One page of deployments, ordered by name.
+   */
+  readonly deployments: readonly GatewayDeploymentState[];
+  /**
+   * The tenant fallback policy, whose rules name deployments.
+   */
+  readonly fallback: GatewayFallbackPolicy;
+  /**
+   * Cursor of the next page, present only when one may exist.
+   */
+  readonly next?: string | null;
+}
+
+/**
  * Tenant fallback policy; at most one rule per scope, rules never merge.
  */
 export interface GatewayFallbackPolicy {
@@ -3927,6 +4023,25 @@ export interface GatewayFallbackPolicy {
    * Scoped rules.
    */
   readonly rules: readonly FallbackRule[];
+}
+
+/**
+ * `PATCH /admin/gateway/governance-policy`: replaces only the named
+ * sections; pricing and omitted sections stay as stored.
+ */
+export interface GatewayGovernancePatch {
+  /**
+   * Replacement budgets.
+   */
+  readonly budgets?: readonly GatewayBudget[] | null;
+  /**
+   * Replacement limits.
+   */
+  readonly limits?: readonly GatewayLimit[] | null;
+  /**
+   * Replacement unknown-cost admission.
+   */
+  readonly unknown_cost?: UnknownCostPolicy | null;
 }
 
 /**
@@ -4061,9 +4176,59 @@ export interface GatewayModelPricing {
 }
 
 /**
+ * The prices one model is valued at now and whether the tenant overrides it.
+ */
+export interface GatewayModelPricingSummary {
+  /**
+   * Adapter of its deployment; null when the deployment no longer exists.
+   */
+  readonly adapter?: ProviderAdapter | null;
+  /**
+   * Price analytics records new calls at.
+   */
+  readonly analytics?: GatewayPriceInForce | null;
+  /**
+   * Price budgets and unknown-cost refusal value new calls at.
+   */
+  readonly enforcement?: GatewayPriceInForce | null;
+  /**
+   * Model.
+   */
+  readonly model: ModelRef;
+  /**
+   * Whether any tenant pricing version of the model is active.
+   */
+  readonly overridden: boolean;
+  /**
+   * When the tenant version `analytics` uses took effect; null for a
+   * catalog price or none.
+   */
+  readonly since?: string | null;
+}
+
+/**
  * Typed capability a caller requests from the gateway.
  */
 export type GatewayOperation = "chat_completions" | "responses" | "embeddings" | "images" | "audio" | "batches" | "system_one";
+
+/**
+ * `GET /admin/gateway/views/overview`: what the Overview needs besides its
+ * Bifrost reads.
+ */
+export interface GatewayOverviewView {
+  /**
+   * One page of deployment names, ordered by name.
+   */
+  readonly deployments: readonly ProviderDeploymentName[];
+  /**
+   * Cursor of the next page, present only when one may exist.
+   */
+  readonly next?: string | null;
+  /**
+   * This replica's call metadata recording counts.
+   */
+  readonly recording: GatewayRecordingHealth;
+}
 
 /**
  * Payload column selected for capture.
@@ -4171,6 +4336,24 @@ export interface GatewayPriceCatalogStatus {
 }
 
 /**
+ * One page of a model's retained pricing versions, newest first.
+ */
+export interface GatewayPriceHistory {
+  /**
+   * `before` of the next page, present only when one may exist.
+   */
+  readonly next_before?: string | null;
+  /**
+   * The model's prices now.
+   */
+  readonly summary: GatewayModelPricingSummary;
+  /**
+   * Versions ordered by `effective_at`, newest first.
+   */
+  readonly versions: readonly GatewayModelPricing[];
+}
+
+/**
  * The price one valuation uses for a model now.
  */
 export interface GatewayPriceInForce {
@@ -4220,9 +4403,86 @@ export interface GatewayPriceRate {
 }
 
 /**
+ * Outcome of a retirement.
+ */
+export interface GatewayPriceRetired {
+  /**
+   * Versions that were active and are now retired.
+   */
+  readonly retired: number;
+}
+
+/**
+ * `POST /admin/gateway/model-prices/retire`: stops every tenant pricing
+ * version of one model; versions are retained.
+ */
+export interface GatewayPriceRetirement {
+  /**
+   * Model whose versions stop.
+   */
+  readonly model: ModelRef;
+}
+
+/**
  * Where a price in force comes from.
  */
 export type GatewayPriceSource = "tenant" | "catalog";
+
+/**
+ * `POST /admin/gateway/model-prices`: a new active tenant pricing version
+ * for one model. The server names it `tenant-<YYYY-MM-DD>`, adding `-2`,
+ * `-3`, ... when the label is taken; earlier versions are kept.
+ */
+export interface GatewayPriceVersionWrite {
+  /**
+   * Pricing currency; must match active prices and budgets.
+   */
+  readonly currency: CurrencyCode;
+  /**
+   * Admission time from which it applies.
+   */
+  readonly effective_at: string;
+  /**
+   * Priced model.
+   */
+  readonly model: ModelRef;
+  /**
+   * Non-empty rates.
+   */
+  readonly rates: readonly GatewayPriceRate[];
+}
+
+/**
+ * `GET /admin/gateway/views/pricing`.
+ */
+export interface GatewayPricingView {
+  /**
+   * Background price catalog state.
+   */
+  readonly catalog: GatewayPriceCatalogStatus;
+  /**
+   * The one currency active prices and budgets share, else `USD`.
+   */
+  readonly currency: CurrencyCode;
+  /**
+   * Catalog revision the monetary policy pinned for enforcement.
+   */
+  readonly enforcement_catalog_revision?: string | null;
+  /**
+   * The requested model's history page; null when none was requested.
+   */
+  readonly history?: GatewayPriceHistory | null;
+  /**
+   * One page of the models the tenant prices or lists on a deployment,
+   * ordered by deployment then model.
+   */
+  readonly models: readonly GatewayModelPricingSummary[];
+  /**
+   * Cursor of the next page, `<deployment>/<model>`, present only when one
+   * may exist.
+   */
+  readonly next?: string | null;
+}
 
 /**
  * The quantity a quota entry measures.
@@ -4375,6 +4635,36 @@ export interface GatewayStatusView {
    * This replica's call metadata recording counts for the tenant.
    */
   readonly recording: GatewayRecordingHealth;
+}
+
+/**
+ * Paging of an administration view.
+ */
+export interface GatewayViewQuery {
+  /**
+   * Cursor of the previous page: a deployment or credential name, or a
+   * `<deployment>/<model>` address on the Pricing view.
+   */
+  readonly after?: string | null;
+  /**
+   * Pricing view only: return history versions effective before this
+   * instant, the previous history page's `next_before`.
+   */
+  readonly before?: string | null;
+  /**
+   * Page size between 1 and 200; default 200.
+   */
+  readonly limit?: number | null;
+  /**
+   * Pricing view only: `<deployment>/<model>` whose retained versions to
+   * include.
+   */
+  readonly model?: string | null;
+  /**
+   * Credentials view only: list just the credential of this name, so a
+   * selected credential beyond the first page is still shown.
+   */
+  readonly name?: ProviderCredentialName | null;
 }
 
 /**
@@ -6738,6 +7028,55 @@ export interface PortableSettings {
 }
 
 /**
+ * One assignable principal as a choice list shows it.
+ */
+export interface PrincipalChoice {
+  /**
+   * Display name, else account name, else email, else the id.
+   */
+  readonly label: string;
+  /**
+   * Principal id.
+   */
+  readonly principal_id: PrincipalId;
+}
+
+/**
+ * Response of `GET /v1/principals/choices`.
+ */
+export interface PrincipalChoicePage {
+  /**
+   * Choices ordered by id.
+   */
+  readonly choices: readonly PrincipalChoice[];
+  /**
+   * Cursor for the next page, present only when one may exist.
+   */
+  readonly next: PrincipalId | null;
+}
+
+/**
+ * Query of `GET /v1/principals/choices`: keyset paging, or exactly the
+ * listed ids.
+ */
+export interface PrincipalChoiceQuery {
+  /**
+   * Last `principal_id` of the previous page.
+   */
+  readonly after?: PrincipalId | null;
+  /**
+   * Comma-separated principal ids to resolve, at most 200; when present
+   * the page holds exactly those that are assignable and `after` is
+   * ignored.
+   */
+  readonly ids?: string | null;
+  /**
+   * Page size between 1 and 200; default 200.
+   */
+  readonly limit?: number | null;
+}
+
+/**
  * Stable principal id on auth wire contracts.
  */
 export type PrincipalId = string;
@@ -7097,6 +7436,20 @@ export interface ProviderAuthBearerBearer {
 export type ProviderAuthHeader = string;
 
 /**
+ * `GET /admin/gateway/views/credentials`.
+ */
+export interface ProviderCredentialInventory {
+  /**
+   * One page of credentials, ordered by name.
+   */
+  readonly credentials: readonly ProviderCredentialUse[];
+  /**
+   * Cursor of the next page, present only when one may exist.
+   */
+  readonly next?: string | null;
+}
+
+/**
  * Tenant-unique gateway provider credential name.
  */
 export type ProviderCredentialName = string;
@@ -7144,6 +7497,20 @@ export interface ProviderCredentialSourceViewExternalSecretExternalSecret {
  * Lifecycle state of a provider credential.
  */
 export type ProviderCredentialState = "active" | "revoked";
+
+/**
+ * A credential with the deployments that name it.
+ */
+export interface ProviderCredentialUse {
+  /**
+   * The redacted credential.
+   */
+  readonly credential: ProviderCredentialView;
+  /**
+   * Deployments naming it, ordered by name.
+   */
+  readonly deployments: readonly ProviderDeploymentName[];
+}
 
 /**
  * Redacted read view of one provider credential.

@@ -494,7 +494,7 @@ async fn configured_gateway_headers_are_authorized_and_captured() {
             "SELECT ingress_dialect, CAST(workload_card_uid AS VARCHAR) AS workload, \
              service_name, service_version, deployment_environment, subject_kind, subject_name, \
              subject_version, CAST(subject_card_uid AS VARCHAR) AS subject, run_id \
-             FROM bifrost.gateway.calls ORDER BY started_at",
+             FROM bifrost.gateway.calls WHERE NOT refused ORDER BY started_at",
             5,
         )
         .await;
@@ -550,6 +550,12 @@ async fn configured_gateway_headers_are_authorized_and_captured() {
         ]
         .map(canonical),
         "each call keeps its own admitted context with registry-derived names"
+    );
+    let refused = json!({"error_code": scope, "attempt_count": 0});
+    assert_eq!(
+        journey.refused_calls(&inspector, 3).await,
+        [refused.clone(), refused.clone(), refused],
+        "each Card-scope refusal is recorded as a refused call that never dispatched"
     );
 
     let scratch = tempfile::tempdir().expect("scratch directory");

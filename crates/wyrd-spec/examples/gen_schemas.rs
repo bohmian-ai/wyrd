@@ -24,9 +24,9 @@ use wyrd_spec::auth::{
     AbsoluteUrl, AccessSummary, CallbackQuery, CreateGroupRequest, CreateRoleBindingRequest,
     CreateServicePrincipalRequest, CreateServicePrincipalResponse, CredentialListQuery,
     CredentialListResponse, CurrentUserProfile, GatewayAccess, GroupList, IssuedCredential,
-    IssuerUrl, LoginInitResponse, PrincipalKindTag, PrincipalPage, PrincipalQuery, PutRoleRequest,
-    RevokePrincipalRequest, RoleBindingList, RoleBindingQuery, RoleList, TokenAudience,
-    TokenRequest, TokenResponse,
+    IssuerUrl, LoginInitResponse, PrincipalChoicePage, PrincipalChoiceQuery, PrincipalKindTag,
+    PrincipalPage, PrincipalQuery, PutRoleRequest, RevokePrincipalRequest, RoleBindingList,
+    RoleBindingQuery, RoleList, TokenAudience, TokenRequest, TokenResponse,
 };
 use wyrd_spec::card::agent::AgentSpec;
 use wyrd_spec::card::artifact::{ArtifactSpec, FrameworkAdapterRef};
@@ -63,9 +63,12 @@ use wyrd_spec::envelope::{Card, CardKind};
 use wyrd_spec::error::WyrdError;
 use wyrd_spec::gateway::{
     GatewayAccountingEntryV1, GatewayAttemptSpanFieldsV1, GatewayCallPayloadV1,
-    GatewayCapturePolicy, GatewayCapturePolicyWrite, GatewayFallbackOverride,
-    GatewayFallbackPolicy, GatewayGovernancePolicy, GatewayStatusView, ProviderCredentialView,
-    ProviderCredentialWrite, ProviderDeployment,
+    GatewayCapturePolicy, GatewayCapturePolicyWrite, GatewayControlsView, GatewayDeploymentsView,
+    GatewayFallbackOverride, GatewayFallbackPolicy, GatewayGovernancePatch,
+    GatewayGovernancePolicy, GatewayModelPricing, GatewayOverviewView, GatewayPriceRetired,
+    GatewayPriceRetirement, GatewayPriceVersionWrite, GatewayPricingView, GatewayStatusView,
+    GatewayViewQuery, ProviderCredentialInventory, ProviderCredentialView, ProviderCredentialWrite,
+    ProviderDeployment,
 };
 use wyrd_spec::github_connection::{
     GithubConnectResponse, GithubConnectionView, GithubPullRequestReviewRequest,
@@ -302,6 +305,8 @@ fn contracts() -> Value {
         CreateGroupRequest,
         PrincipalPage,
         PrincipalQuery,
+        PrincipalChoicePage,
+        PrincipalChoiceQuery,
         SecretRef,
         TlsConfig,
         GatewayAccess,
@@ -317,6 +322,17 @@ fn contracts() -> Value {
         GatewayCallPayloadV1,
         GatewayAttemptSpanFieldsV1,
         GatewayStatusView,
+        GatewayViewQuery,
+        GatewayOverviewView,
+        GatewayDeploymentsView,
+        GatewayControlsView,
+        GatewayPricingView,
+        ProviderCredentialInventory,
+        GatewayGovernancePatch,
+        GatewayPriceVersionWrite,
+        GatewayModelPricing,
+        GatewayPriceRetirement,
+        GatewayPriceRetired,
         BifrostTableEntry,
         BifrostTableDescription,
         TableStatus,

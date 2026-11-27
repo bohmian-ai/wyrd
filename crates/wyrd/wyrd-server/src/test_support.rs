@@ -432,3 +432,99 @@ pub(crate) fn seeded_kms(active: u8, retained: &[u8]) -> Arc<wyrd_kms::WyrdKms> 
     };
     Arc::new(wyrd_kms::WyrdKms::new(&config, false).expect("file facade builds"))
 }
+
+/// Every SQL statement sqlx executed on one test's thread, in order.
+///
+/// sqlx reports each executed statement as a `sqlx::query` tracing event; a
+/// process-wide layer records them with the thread that ran them, and
+/// [`StatementLog::capture`] keeps those of its own thread. A test that pins
+/// how many statements one operation costs runs on a current-thread
+/// runtime, so the statements it awaits run on its thread.
+pub(crate) struct StatementLog(pub(crate) Vec<String>);
+
+/// The process-wide recorder behind [`StatementLog`].
+#[derive(Default)]
+struct StatementRecorder(std::sync::Mutex<Vec<(std::thread::ThreadId, String)>>);
+
+impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for &'static StatementRecorder {
+    fn on_event(&self, event: &tracing::Event<'_>, _: tracing_subscriber::layer::Context<'_, S>) {
+        /// The full statement, else its summary when it fits one line.
+        #[derive(Default)]
+        struct Text {
+            summary: String,
+            statement: String,
+        }
+        impl tracing::field::Visit for Text {
+            fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+                match field.name() {
+                    "summary" => value.clone_into(&mut self.summary),
+                    "db.statement" => value.trim().clone_into(&mut self.statement),
+                    _ => {}
+                }
+            }
+            fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+                self.record_str(field, format!("{value:?}").trim_matches('"'));
+            }
+        }
+        if event.metadata().target() != "sqlx::query" {
+            return;
+        }
+        let mut text = Text::default();
+        event.record(&mut text);
+        let text = if text.statement.is_empty() {
+            text.summary
+        } else {
+            text.statement
+        };
+        self.0
+            .lock()
+            .expect("statement log lock")
+            .push((std::thread::current().id(), text));
+    }
+}
+
+impl StatementLog {
+    /// Runs `work` and returns the statements this thread executed meanwhile.
+    ///
+    /// # Panics
+    /// Panics when another global tracing subscriber is already installed.
+    pub(crate) async fn capture<T>(work: impl std::future::Future<Output = T>) -> (T, Self) {
+        use tracing_subscriber::layer::SubscriberExt as _;
+        static RECORDER: OnceLock<&'static StatementRecorder> = OnceLock::new();
+        let recorder = RECORDER.get_or_init(|| {
+            let recorder: &'static StatementRecorder = Box::leak(Box::default());
+            tracing::subscriber::set_global_default(tracing_subscriber::registry().with(recorder))
+                .expect("install the statement recorder");
+            recorder
+        });
+        let start = recorder.0.lock().expect("statement log lock").len();
+        let output = work.await;
+        let thread = std::thread::current().id();
+        let statements = recorder.0.lock().expect("statement log lock")[start..]
+            .iter()
+            .filter(|(ran_on, _)| *ran_on == thread)
+            .map(|(_, text)| text.clone())
+            .collect();
+        (output, Self(statements))
+    }
+
+    /// The statements naming any of `tables`, such as `wyrd.gateway_`.
+    pub(crate) fn naming(&self, tables: &[&str]) -> Vec<&str> {
+        self.0
+            .iter()
+            .filter(|text| tables.iter().any(|table| text.contains(table)))
+            .map(String::as_str)
+            .collect()
+    }
+
+    /// The statements up to the first `COMMIT`: one operation's own work,
+    /// before anything it runs after committing.
+    pub(crate) fn committed(&self) -> Self {
+        let end = self
+            .0
+            .iter()
+            .position(|text| text.trim().eq_ignore_ascii_case("COMMIT"))
+            .unwrap_or(self.0.len());
+        Self(self.0[..end].to_vec())
+    }
+}

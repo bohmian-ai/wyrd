@@ -1349,26 +1349,55 @@ test('account settings reads the profile and the own key page at once, for the s
 test('Secrets lists each owner on its own: a refused owner is its problem, never an empty success', async () => {
   const refused = { type: 'about:blank', title: 'Permission denied', status: 403, code: 'WYRD_PERMISSION_403_DENIED_RBAC', remediation: 'Ask an administrator.' };
   const answers: Record<string, unknown> = {
-    '/admin/gateway/provider-credentials': [
-      { name: 'openai-prod', provider: 'openai', source: 'managed_secret', state: 'active', rotated_at: '2026-11-01T00:00:00Z', revoked_at: null, created_at: '2026-10-01T00:00:00Z', updated_at: '2026-11-01T00:00:00Z' },
-      { name: 'openai-old', provider: 'openai', source: 'managed_secret', state: 'revoked', rotated_at: null, revoked_at: '2026-10-02T00:00:00Z', created_at: '2026-10-01T00:00:00Z', updated_at: '2026-10-02T00:00:00Z' }
-    ],
+    '/admin/gateway/views/credentials': {
+      credentials: [
+        {
+          credential: { name: 'openai-prod', provider: 'openai', source: 'managed_secret', state: 'active', rotated_at: '2026-11-01T00:00:00Z', revoked_at: null, created_at: '2026-10-01T00:00:00Z', updated_at: '2026-11-01T00:00:00Z' },
+          deployments: ['openai']
+        },
+        {
+          credential: { name: 'openai-old', provider: 'openai', source: 'managed_secret', state: 'revoked', rotated_at: null, revoked_at: '2026-10-02T00:00:00Z', created_at: '2026-10-01T00:00:00Z', updated_at: '2026-10-02T00:00:00Z' },
+          deployments: []
+        }
+      ],
+      next: null
+    },
     '/identity/oidc/connections': { active: { id: 'c-1', state: 'Active', issuer: 'https://idp.example.test/realm', client_id: 'wyrd', client_auth: 'SecretBasic' }, candidate: null, callback_url: null },
     '/admin/trusted-issuers': [{ issuer: 'https://ci.example.test', client_id: 'ci', client_auth: 'Public' }]
   };
+  const requested: string[] = [];
   const browserSession = {
-    api: async (_method: string, path: string) =>
-      path in answers ? Response.json(answers[path]) : new Response(JSON.stringify(refused), { status: 403, headers: { 'content-type': 'application/problem+json' } })
+    api: async (_method: string, path: string) => {
+      requested.push(path);
+      return path in answers ? Response.json(answers[path]) : new Response(JSON.stringify(refused), { status: 403, headers: { 'content-type': 'application/problem+json' } });
+    }
   };
-  const data = (await loadSecrets({ locals: { browserSession } } as never)) as { secrets: { name: string; state: string; revoke: boolean }[]; problems: { owner: string; problem: { status: number } }[] };
+  const data = (await loadSecrets({ locals: { browserSession }, url: new URL('http://ui.test/t/acme/settings/secrets') } as never)) as {
+    secrets: { name: string; state: string; revoke: boolean; deployments?: string[] }[];
+    next: string | null;
+    problems: { owner: string; problem: { status: number } }[];
+  };
 
-  expect(data.secrets.map(({ name, state, revoke }) => [name, state, revoke])).toEqual([
-    ['openai-prod', 'active', true],
-    ['openai-old', 'revoked', false],
-    ['idp.example.test', 'active', false]
+  expect(data.secrets.map(({ name, state, revoke, deployments }) => [name, state, revoke, deployments])).toEqual([
+    ['openai-prod', 'active', true, ['openai']],
+    ['openai-old', 'revoked', false, []],
+    ['idp.example.test', 'active', false, []]
   ]);
+  // Provider keys and the deployments naming each come from one Gateway read, joined by the server.
+  expect(requested.filter((path) => path.startsWith('/admin/gateway'))).toEqual(['/admin/gateway/views/credentials']);
   // Operator connections refused: named, not shown as none. A public issuer holds no secret.
   expect(data.problems).toMatchObject([{ owner: 'operator', problem: { status: 403 } }]);
+  expect(data.next).toBeNull();
+
+  // Past one page, More follows the cursor; a key a deployment links to beyond that page is read by name, once.
+  const far = (name: string) => ({ credential: { name, provider: 'openai', source: 'managed_secret', state: 'active', rotated_at: null, revoked_at: null, created_at: '2026-10-01T00:00:00Z', updated_at: '2026-10-01T00:00:00Z' }, deployments: [] });
+  answers['/admin/gateway/views/credentials?after=openai-old'] = { credentials: [far('openai-p')], next: 'openai-p' };
+  answers['/admin/gateway/views/credentials?name=zz-key'] = { credentials: [far('zz-key')], next: null };
+  requested.length = 0;
+  const paged = (await loadSecrets({ locals: { browserSession }, url: new URL('http://ui.test/t/acme/settings/secrets?after=openai-old&key=zz-key') } as never)) as typeof data;
+  expect(paged.secrets.filter((secret) => secret.state === 'active' && secret.name !== 'idp.example.test').map(({ name }) => name)).toEqual(['openai-p', 'zz-key']);
+  expect(paged.next).toBe('openai-p');
+  expect(requested.filter((path) => path.startsWith('/admin/gateway'))).toEqual(['/admin/gateway/views/credentials?after=openai-old', '/admin/gateway/views/credentials?name=zz-key']);
 });
 
 test('Usage reads its month once and shows a refusal or outage as a problem, never zero', async () => {

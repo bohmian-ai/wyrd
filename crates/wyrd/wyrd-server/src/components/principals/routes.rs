@@ -27,9 +27,10 @@ use wyrd_runtime::Permission;
 use wyrd_spec::auth::{
     AccountAuthentication, Attribution, CreateServicePrincipalRequest,
     CreateServicePrincipalResponse, CreateUserCredentialRequest, CredentialListQuery,
-    CredentialListResponse, CredentialMetadata, IssuedCredential, PrincipalId, PrincipalKindTag,
-    PrincipalPage, PrincipalQuery, PrincipalStatus, PrincipalStatusCounts, PrincipalSummary,
-    SecretBearer, SocialProvider, WorkloadFamily, WorkloadRestriction,
+    CredentialListResponse, CredentialMetadata, IssuedCredential, PrincipalChoice,
+    PrincipalChoicePage, PrincipalChoiceQuery, PrincipalId, PrincipalKindTag, PrincipalPage,
+    PrincipalQuery, PrincipalStatus, PrincipalStatusCounts, PrincipalSummary, SecretBearer,
+    SocialProvider, WorkloadFamily, WorkloadRestriction,
 };
 use wyrd_spec::error::{WyrdError, WyrdProblem};
 use wyrd_spec::vala::api::AuditOutcome;
@@ -38,8 +39,9 @@ use wyrd_sql::TenantConn;
 use wyrd_sql::queries::auth::{
     ApiKeyMetadataRow, AssignablePrincipalRow, PrincipalFilter, SubjectColumns,
     assignable_principal, count_assignable_principals, credential_belongs_to, insert_api_key,
-    insert_service_account, list_api_key_metadata, list_assignable_principals, revoke_api_key,
-    service_account_by_id, set_workload_restriction, user_by_id,
+    insert_service_account, list_api_key_metadata, list_assignable_principals,
+    list_principal_choices, revoke_api_key, service_account_by_id, set_workload_restriction,
+    user_by_id,
 };
 
 use super::accounts::{credential_page, is_principal_admin, is_self, mint_user_credential};
@@ -74,6 +76,7 @@ pub fn principals_router() -> OpenApiRouter<AppState> {
     OpenApiRouter::new()
         .routes(routes!(crate::auth::revoke::revoke_principal))
         .routes(routes!(list_principals, create_service_principal))
+        .routes(routes!(list_principal_choices_route))
         .routes(routes!(super::access::principal_access))
         .routes(routes!(super::access::list_access_roles))
         .routes(routes!(
@@ -868,6 +871,109 @@ async fn list_principals(
     }))
 }
 
+/// Ids and labels of the tenant's assignable principals, for a choice list.
+///
+/// One statement per page: no Roles, identities or status counts. With
+/// `ids`, the page holds exactly those of the listed principals that are
+/// assignable, so a screen resolves the principals it already references in
+/// one batch.
+///
+/// # Errors
+/// Returns `WYRD_SPEC_400_VALIDATION` for a malformed query, a page size
+/// outside 1–200, or more than 200 or malformed `ids`; the RBAC denial
+/// without principal administration; and an internal error when the read
+/// fails.
+#[utoipa::path(
+    get,
+    path = "/principals/choices",
+    params(PrincipalChoiceQuery),
+    responses(
+        (status = 200, description = "One page of principal choices", body = PrincipalChoicePage),
+        (status = 400, description = "The query is malformed, its limit is outside 1-200, or \
+          ids holds more than 200 or a malformed id (WYRD_SPEC_400_VALIDATION)", body = WyrdProblem),
+        (status = 401, description = "The request carried no usable access token \
+          (WYRD_AUTH_401_UNAUTHENTICATED, WYRD_AUTH_401_INVALID_TOKEN, \
+          WYRD_AUTH_401_TOKEN_EXPIRED)", body = WyrdProblem),
+        (status = 403, description = "Tenant principal administration required \
+          (WYRD_PERMISSION_403_DENIED_RBAC)", body = WyrdProblem),
+        (status = 500, description = "A tenant store read failed \
+          (WYRD_SPEC_500_INTERNAL)", body = WyrdProblem),
+        (status = 503, description = "No verifier is configured for the access token (\
+          WYRD_AUTH_503_VERIFY_UNAVAILABLE)", body = WyrdProblem)
+    ),
+    tag = "Principals"
+)]
+#[tracing::instrument(level = "info", skip(state, caller, query))]
+async fn list_principal_choices_route(
+    State(state): State<AppState>,
+    caller: Caller,
+    query: Result<Query<PrincipalChoiceQuery>, QueryRejection>,
+) -> Result<Json<PrincipalChoicePage>, WyrdErrorResponse> {
+    let Query(query) = query.map_err(|rejection| {
+        invalid(
+            "principal choice query is malformed",
+            serde_json::json!({ "query": rejection.body_text() }),
+        )
+    })?;
+    let limit = query.limit.unwrap_or(DEFAULT_PAGE_SIZE);
+    if !(1..=MAX_PAGE_SIZE).contains(&limit) {
+        return Err(invalid(
+            "limit must be between 1 and 200",
+            serde_json::json!({ "limit": limit }),
+        ));
+    }
+    let ids = query
+        .ids
+        .as_deref()
+        .map(|ids| {
+            ids.split(',')
+                .map(|id| id.trim().parse::<Uuid>())
+                .collect::<Result<Vec<_>, _>>()
+                .ok()
+                .filter(|ids| ids.len() <= MAX_PAGE_SIZE as usize)
+                .ok_or_else(|| {
+                    invalid(
+                        "ids must be at most 200 comma-separated principal ids",
+                        serde_json::json!({ "ids": ids }),
+                    )
+                })
+        })
+        .transpose()?;
+    let mut conn = authorize(
+        &state,
+        &caller,
+        "list tenant principal choices",
+        "auth.principal.choices",
+        "principals",
+    )
+    .await?;
+    let after = if ids.is_some() {
+        None
+    } else {
+        query.after.map(|after| after.as_uuid())
+    };
+    // One row past the page says whether another page exists.
+    let mut rows = list_principal_choices(&mut conn, ids.as_deref(), after, i64::from(limit) + 1)
+        .await
+        .map_err(internal)?;
+    conn.commit().await.map_err(internal)?;
+    let more = rows.len() > limit as usize;
+    rows.truncate(limit as usize);
+    let choices: Vec<PrincipalChoice> = rows
+        .into_iter()
+        .map(|row| PrincipalChoice {
+            principal_id: PrincipalId::new(row.id),
+            label: row.label,
+        })
+        .collect();
+    let next = if more {
+        choices.last().map(|last| last.principal_id)
+    } else {
+        None
+    };
+    Ok(Json(PrincipalChoicePage { choices, next }))
+}
+
 /// Replace one Service account's workload restriction.
 ///
 /// Requires tenant administration (`*`). Setting the stored value again is an
@@ -1118,4 +1224,146 @@ pub(super) fn internal(error: impl Display) -> WyrdErrorResponse {
         "tenant principal administration failed",
         &error,
     ))
+}
+
+/// Postgres-backed statement budget of the principal choice list.
+#[cfg(test)]
+mod pg_tests {
+    use std::sync::Arc;
+
+    use axum::Json;
+    use axum::extract::{Query, State};
+    use uuid::Uuid;
+    use wyrd_dev_fixtures::pg::PgFixture;
+    use wyrd_runtime::{Permission, PermissionSet, Principal, PrincipalId, PrincipalKind};
+    use wyrd_spec::DataTenantId;
+    use wyrd_spec::auth::{Attribution, PrincipalChoiceQuery};
+    use wyrd_spec::request_id::RequestId;
+    use wyrd_sql::queries::auth::{insert_service_account, suspend_service_account_principal};
+    use wyrd_storage::{LocalSigner, StorageHandle};
+
+    use super::list_principal_choices_route;
+    use crate::components::auth::Caller;
+    use crate::state::AppState;
+    use crate::test_support::StatementLog;
+
+    /// Server state over `fixture`'s Postgres.
+    async fn state(fixture: &PgFixture) -> AppState {
+        let root = tempfile::tempdir()
+            .expect("storage tempdir")
+            .keep()
+            .join("principal-storage");
+        std::fs::create_dir_all(&root).expect("storage root creates");
+        crate::test_support::test_app_state(
+            Arc::new(crate::postgres::ServerPostgres::from_parts(
+                fixture.wyrd_postgres().clone(),
+                fixture.vala_postgres().clone(),
+            )),
+            Arc::new(StorageHandle::new(
+                LocalSigner::new(root).expect("local signer creates"),
+            )),
+            crate::test_support::test_catalog().await,
+        )
+    }
+
+    /// A caller in `tenant` that administers principals.
+    fn administrator(tenant: DataTenantId) -> Caller {
+        Caller {
+            data_tenant_id: tenant,
+            principal: Principal::new(
+                PrincipalId::new(Uuid::now_v7()),
+                PrincipalKind::User,
+                tenant,
+                PermissionSet::from_iter([Permission::service_accounts_write()]),
+            ),
+            request_id: RequestId::now_v7(),
+            delegation_chain: Vec::new(),
+            executed_by: None,
+        }
+    }
+
+    /// Proves every choices page, and a batch of referenced ids, costs one
+    /// directory statement with more than one page of principals, a
+    /// suspended account and a tenant neighbor present.
+    #[tokio::test]
+    async fn principal_choices_cost_one_statement_per_page() {
+        let fixture = PgFixture::start().await.expect("fixture starts");
+        let tenant = fixture.data_tenant_id();
+        let neighbor = fixture
+            .seed_additional_tenant("principal-choices-neighbor")
+            .await
+            .expect("neighbor tenant");
+        let mut ids = Vec::new();
+        for (owner, count) in [(tenant, 205), (neighbor, 3)] {
+            let mut conn = fixture.tenant_conn_for(owner).await.expect("tenant conn");
+            for index in 0..count {
+                let id = Uuid::now_v7();
+                insert_service_account(
+                    &mut conn,
+                    id,
+                    "service",
+                    None,
+                    &format!("choice-{index:03}"),
+                    None,
+                    Attribution::direct(wyrd_spec::auth::PrincipalId::new(Uuid::nil())),
+                )
+                .await
+                .expect("service inserts");
+                if owner == tenant {
+                    ids.push(id);
+                }
+            }
+            conn.commit().await.expect("fixture commits");
+        }
+        let suspended = ids[3];
+        let mut conn = fixture.tenant_conn_for(tenant).await.expect("tenant conn");
+        assert!(
+            suspend_service_account_principal(&mut conn, suspended)
+                .await
+                .expect("suspends")
+        );
+        conn.commit().await.expect("suspension commits");
+        let state = state(&fixture).await;
+        let caller = administrator(tenant);
+        let directory = ["wyrd.auth_users", "wyrd.auth_service_accounts"];
+        let page = |query: PrincipalChoiceQuery| {
+            list_principal_choices_route(State(state.clone()), caller.clone(), Ok(Query(query)))
+        };
+
+        let (first, log) = StatementLog::capture(page(PrincipalChoiceQuery {
+            limit: Some(200),
+            ..PrincipalChoiceQuery::default()
+        }))
+        .await;
+        let Json(first) = first.expect("first page");
+        assert_eq!(log.naming(&directory).len(), 1, "{:?}", log.0);
+        assert_eq!(first.choices.len(), 200);
+        let suspended_id = wyrd_spec::auth::PrincipalId::new(suspended);
+        assert!(
+            first.choices.iter().any(|c| c.principal_id == suspended_id),
+            "a suspended account a policy may still name is a choice"
+        );
+
+        let (second, log) = StatementLog::capture(page(PrincipalChoiceQuery {
+            limit: Some(200),
+            after: first.next,
+            ..PrincipalChoiceQuery::default()
+        }))
+        .await;
+        let Json(second) = second.expect("second page");
+        assert_eq!(log.naming(&directory).len(), 1, "{:?}", log.0);
+        assert_eq!(second.choices.len(), 5, "205 tenant accounts, no neighbor");
+        assert!(second.next.is_none());
+
+        let beyond = ids[204];
+        let (batch, log) = StatementLog::capture(page(PrincipalChoiceQuery {
+            ids: Some(format!("{beyond},{}", ids[0])),
+            ..PrincipalChoiceQuery::default()
+        }))
+        .await;
+        let Json(batch) = batch.expect("id batch");
+        assert_eq!(log.naming(&directory).len(), 1, "{:?}", log.0);
+        let labels: Vec<&str> = batch.choices.iter().map(|c| c.label.as_str()).collect();
+        assert_eq!(labels, ["choice-000", "choice-204"]);
+    }
 }

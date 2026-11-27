@@ -1,20 +1,7 @@
 import { isHttpError } from '@sveltejs/kit';
 import type { CardTypes } from 'wyrd-ai';
 import { nodeExecutor } from 'wyrd-ai-ui/node';
-import {
-  captureOf,
-  currencyOf,
-  draftOf,
-  fallbackOf,
-  loadOverview,
-  loadUnpricedMonth,
-  modelRef,
-  rangeOf,
-  withBudgets,
-  withLimits,
-  type Draft,
-  type Section
-} from '$lib/gateway';
+import { SECTIONS, budgetsOf, captureOf, draftOf, fallbackOf, limitsOf, loadOverview, loadUnpricedMonth, modelRef, rangeOf, type Draft, type Section } from '$lib/gateway';
 import { act, call, read } from '$lib/server/admin';
 import type { BrowserSession } from '$lib/server/auth/browser-sessions';
 import { reject } from '$lib/server/auth/session';
@@ -28,6 +15,7 @@ type Tab = (typeof TABS)[number];
 const GOVERNANCE = '/admin/gateway/governance-policy';
 const FALLBACK = '/admin/gateway/fallback-policy';
 const CAPTURE = '/admin/gateway/capture-policy';
+const PRICES = '/admin/gateway/model-prices';
 
 /** Read one `/v1` answer; a refusal or outage becomes its safe problem, never an empty success. */
 async function owned<T>(value: () => Promise<T>): Promise<{ value: T; problem: null } | { value: null; problem: WyrdProblem }> {
@@ -39,76 +27,92 @@ async function owned<T>(value: () => Promise<T>): Promise<{ value: T; problem: n
   }
 }
 
-/** Names a principal is shown by, from the directory's first page of each kind. */
-async function principals(session: BrowserSession) {
-  const page = await read<CardTypes.PrincipalPage>(session, '/principals?limit=200');
-  return page.principals.map((p) => ({ id: p.principal_id, label: p.display_name ?? p.name ?? p.email ?? p.principal_id }));
+/** One tab's administration view, carrying the URL's paging and, on Pricing, the opened model's history page. */
+function view<T>(session: BrowserSession, tab: Tab, url: URL, keys: readonly string[] = []) {
+  const query = new URLSearchParams();
+  for (const key of keys) {
+    const value = url.searchParams.get(key);
+    if (value) query.set(key, value);
+  }
+  const search = query.toString();
+  return owned(() => read<T>(session, `/admin/gateway/views/${tab}${search ? `?${search}` : ''}`));
 }
 
+/** Principal ids the stored limits and budgets name. */
+const subjects = (controls: CardTypes.GatewayControlsView) =>
+  [...controls.limits, ...controls.budgets].flatMap(({ subject }) => (typeof subject !== 'string' && 'principal' in subject ? [subject.principal.principal_id] : []));
+
+const choice = (c: CardTypes.PrincipalChoice) => ({ id: c.principal_id, label: c.label });
+
 /**
- * One tab's reads as this session, issued together. Every tab lists the
- * deployments; Overview adds the two grouped `bifrost.gateway.calls` reads
- * and this server's recording health from status,
- * Deployments the credentials, fallback rules and replica-local cooldown,
- * Controls the three policies, the names its selects offer, enforcement's
- * quota view and one count of this month's unpriced calls, and Pricing the
- * status and governance prices.
+ * The names Controls' selects offer: the first page of choices with its
+ * cursor, and in one more batch any principal a stored limit or budget names
+ * beyond it, so a stored subject keeps its label.
  */
-export const load: PageServerLoad = async ({ locals, url, request }) => {
+async function principals(session: BrowserSession, controls: Promise<{ value: CardTypes.GatewayControlsView | null }>) {
+  const [page, { value }] = await Promise.all([read<CardTypes.PrincipalChoicePage>(session, '/principals/choices'), controls]);
+  const listed = new Set(page.choices.map((choice) => choice.principal_id));
+  const missing = [...new Set(value ? subjects(value) : [])].filter((id) => !listed.has(id)).slice(0, 200);
+  const named = missing.length ? (await read<CardTypes.PrincipalChoicePage>(session, `/principals/choices?ids=${missing.join(',')}`)).choices : [];
+  return { choices: page.choices.map(choice), named: named.map(choice), next: page.next ?? null };
+}
+
+/** The selects that page past their first 200 entries, each read one page at a time from its owner's cursor. */
+const LISTS = ['overview', 'controls', 'principals'] as const;
+type List = (typeof LISTS)[number];
+
+/**
+ * One tab's reads as this session, issued together. Each tab reads one
+ * bounded administration view; Overview adds its one grouped
+ * `bifrost.gateway.calls` read, and Controls the names its selects offer and
+ * one count of this month's unpriced calls, taking Role names from the
+ * Settings layout.
+ */
+export const load: PageServerLoad = async ({ locals, url, request, parent }) => {
   const session = locals.browserSession ?? reject('unauthenticated');
   const param = url.searchParams.get('tab');
   const tab: Tab = TABS.includes(param as Tab) ? (param as Tab) : 'overview';
-  const deployments = owned(() => read<CardTypes.ProviderDeployment[]>(session, '/admin/gateway/provider-deployments'));
-  const status = () => owned(() => read<CardTypes.GatewayStatusView>(session, '/admin/gateway/status'));
-  const governance = () => owned(() => read<CardTypes.GatewayGovernancePolicy>(session, GOVERNANCE));
-  const fallback = () => owned(() => read<CardTypes.GatewayFallbackPolicy>(session, FALLBACK));
   const executor = () => nodeExecutor(session.client());
   const now = Date.now();
 
   if (tab === 'overview') {
     const range = rangeOf(url.searchParams.get('range'));
-    // The deployment filter is a bound parameter, so the calls are read alongside the list; a name no deployment has matches no call.
+    // The deployment filter is a bound parameter, so the calls are read alongside the view; a name no deployment has matches no call.
     const deployment = url.searchParams.get('deployment') || null;
-    const [listed, { overview, problem }, health] = await Promise.all([deployments, loadOverview(executor(), range, now, deployment, request.signal), status()]);
-    return { tab: 'overview' as const, now, deployments: listed, range, deployment, overview, overviewProblem: problem, recording: health.value?.recording ?? null, recordingProblem: health.problem };
+    const [listed, { overview, problem }] = await Promise.all([view<CardTypes.GatewayOverviewView>(session, tab, url), loadOverview(executor(), range, now, deployment, request.signal)]);
+    return {
+      tab: 'overview' as const,
+      now,
+      deployments: listed.value?.deployments ?? null,
+      next: listed.value?.next ?? null,
+      problem: listed.problem,
+      range,
+      deployment,
+      overview,
+      overviewProblem: problem,
+      recording: listed.value?.recording ?? null
+    };
   }
-  if (tab === 'deployments') {
-    const [listed, credentials, rules, health] = await Promise.all([
-      deployments,
-      owned(() => read<CardTypes.ProviderCredentialView[]>(session, '/admin/gateway/provider-credentials')),
-      fallback(),
-      status()
-    ]);
-    return { tab: 'deployments' as const, now, deployments: listed, credentials, fallback: rules, status: health };
-  }
+  if (tab === 'deployments') return { tab: 'deployments' as const, now, view: await view<CardTypes.GatewayDeploymentsView>(session, tab, url, ['after']) };
   if (tab === 'controls') {
-    const [listed, policy, rules, capture, names, roles, health, unpricedMonth] = await Promise.all([
-      deployments,
-      governance(),
-      fallback(),
-      owned(() => read<CardTypes.GatewayCapturePolicy>(session, CAPTURE)),
-      owned(() => principals(session)),
-      owned(() => read<{ roles: CardTypes.RoleView[] }>(session, '/access/roles').then(({ roles }) => roles.map((role) => role.name))),
-      status(),
-      loadUnpricedMonth(executor(), now, request.signal)
-    ]);
-    const draft = policy.value && rules.value && capture.value ? draftOf(policy.value, rules.value, capture.value) : null;
-    const problem = policy.problem ?? rules.problem ?? capture.problem;
+    const controls = view<CardTypes.GatewayControlsView>(session, tab, url);
+    const [policy, names, unpricedMonth, { roleNames }] = await Promise.all([controls, owned(() => principals(session, controls)), loadUnpricedMonth(executor(), now, request.signal), parent()]);
     return {
       tab: 'controls' as const,
       now,
-      deployments: listed,
-      draft,
-      problem,
-      currency: policy.value ? currencyOf(policy.value) : 'USD',
-      principals: names.value ?? [],
-      roles: roles.value ?? [],
-      quotas: health.value?.quotas ?? null,
+      deployments: policy.value?.deployments ?? [],
+      next: policy.value?.next ?? null,
+      draft: policy.value ? draftOf(policy.value, policy.value.fallback, policy.value.capture) : null,
+      problem: policy.problem,
+      currency: policy.value?.currency ?? 'USD',
+      principals: names.value ? [...names.value.choices, ...names.value.named] : [],
+      principalsNext: names.value?.next ?? null,
+      roles: roleNames ?? [],
+      quotas: policy.value?.quotas ?? null,
       unpricedMonth
     };
   }
-  const [listed, health, policy] = await Promise.all([deployments, status(), governance()]);
-  return { tab: 'pricing' as const, now, deployments: listed, status: health, governance: policy };
+  return { tab: 'pricing' as const, now, view: await view<CardTypes.GatewayPricingView>(session, tab, url, ['after', 'model', 'before']) };
 };
 
 /** The submitted draft section; a malformed form is a validation refusal. */
@@ -122,20 +126,35 @@ function submitted<K extends keyof Draft>(form: FormData, key: K): Draft[K] {
   }
 }
 
-/** Replace governance after reading it, so a card's Save changes only its own section. */
-async function govern(session: BrowserSession, change: (current: CardTypes.GatewayGovernancePolicy) => CardTypes.GatewayGovernancePolicy) {
-  const current = await read<CardTypes.GatewayGovernancePolicy>(session, GOVERNANCE);
-  let next: CardTypes.GatewayGovernancePolicy;
+/** Replace only the named governance sections; pricing and the others stay as stored. Answers the stored governance. */
+async function govern(session: BrowserSession, change: () => CardTypes.GatewayGovernancePatch) {
+  let patch: CardTypes.GatewayGovernancePatch;
   try {
-    next = change(current);
+    patch = change();
   } catch {
     reject('validation');
   }
-  await call(session, 'PUT', GOVERNANCE, { ...next, catalog_revision: undefined });
+  return (await (await call(session, 'PATCH', GOVERNANCE, patch)).json()) as CardTypes.GatewayGovernancePolicy;
 }
 
-/** A confirmed save names its card and when the server accepted it. */
-const saved = (section: Section) => ({ section, at: Date.now() });
+type Stored = { governance?: CardTypes.GatewayGovernancePolicy; fallback?: CardTypes.GatewayFallbackPolicy; capture?: CardTypes.GatewayCapturePolicy };
+/**
+ * A confirmed save: its card, when the server accepted it, and that card's sections as the server stored them,
+ * which the card takes back in place, so a save never reloads the page.
+ */
+function saved(section: Section, stored: Stored) {
+  const draft = draftOf(stored.governance ?? { limits: [], budgets: [], unknown_cost: 'allow_unpriced' }, stored.fallback ?? { rules: [] }, stored.capture ?? { mode: 'disabled', payload_fields: [], version: 0 });
+  return { section, at: Date.now(), stored: Object.fromEntries(SECTIONS[section].map((key) => [key, draft[key]])) as Partial<Draft> };
+}
+
+/** A price save's answer: the Pricing view the page shows, re-read once for the saved model, in place of a page reload. */
+async function priced(session: BrowserSession, form: FormData, model: CardTypes.ModelRef) {
+  const query = new URLSearchParams({ model: `${model.deployment}/${model.model}` });
+  const after = optional(form, 'after');
+  if (after) query.set('after', after);
+  const view = await read<CardTypes.GatewayPricingView>(session, `/admin/gateway/views/pricing?${query}`);
+  return { section: 'pricing', at: Date.now(), model: `${model.deployment}/${model.model}`, view };
+}
 
 /** One required, bounded text field. */
 function field(form: FormData, name: string): string {
@@ -152,15 +171,36 @@ export const actions: Actions = {
   /** Replace the limits; budgets, prices and unknown-cost admission are kept as stored. */
   limits: (event) =>
     act(event, async (form, session) => {
-      await govern(session, (current) => withLimits(current, submitted(form, 'limits')));
-      return saved('limits');
+      return saved('limits', { governance: await govern(session, () => ({ limits: limitsOf(submitted(form, 'limits')) })) });
     }),
-  /** Replace the budgets and unknown-cost admission, in the workspace's pricing currency. */
+  /**
+   * Replace the budgets and unknown-cost admission, in the workspace's pricing currency, which the server checks.
+   * Answers enforcement's quotas for the saved budgets too, read once from the Controls view, so no fact of the
+   * replaced configuration is shown as current.
+   */
   budgets: (event) =>
     act(event, async (form, session) => {
       const unknown = submitted(form, 'unknown');
-      await govern(session, (current) => withBudgets(current, submitted(form, 'budgets'), unknown.cost, currencyOf(current)));
-      return saved('budgets');
+      const stored = saved('budgets', { governance: await govern(session, () => ({ budgets: budgetsOf(submitted(form, 'budgets'), field(form, 'currency')), unknown_cost: unknown.cost })) });
+      const { value } = await owned(() => read<CardTypes.GatewayControlsView>(session, '/admin/gateway/views/controls?limit=1'));
+      return { ...stored, quotas: value?.quotas ?? null };
+    }),
+  /** One more page of a select's choices, after the last one it shows, from that list's owner. */
+  more: (event) =>
+    act(event, async (form, session) => {
+      const list = field(form, 'list') as List;
+      if (!LISTS.includes(list)) reject('validation');
+      const after = encodeURIComponent(field(form, 'after'));
+      if (list === 'principals') {
+        const page = await read<CardTypes.PrincipalChoicePage>(session, `/principals/choices?after=${after}`);
+        return { more: { list, items: page.choices.map(choice), next: page.next ?? null } };
+      }
+      if (list === 'overview') {
+        const page = await read<CardTypes.GatewayOverviewView>(session, `/admin/gateway/views/overview?after=${after}`);
+        return { more: { list, items: page.deployments, next: page.next ?? null } };
+      }
+      const page = await read<CardTypes.GatewayControlsView>(session, `/admin/gateway/views/controls?after=${after}`);
+      return { more: { list, items: page.deployments, next: page.next ?? null } };
     }),
   /** Replace the fallback rules, or remove the policy when no rule is left. */
   fallback: (event) =>
@@ -172,15 +212,16 @@ export const actions: Actions = {
       } catch {
         reject('validation');
       }
-      if (policy.rules.length) await call(session, 'PUT', FALLBACK, policy);
-      else await call(session, 'DELETE', FALLBACK);
-      return saved('fallback');
+      if (!policy.rules.length) {
+        await call(session, 'DELETE', FALLBACK);
+        return saved('fallback', {});
+      }
+      return saved('fallback', { fallback: (await (await call(session, 'PUT', FALLBACK, policy)).json()) as CardTypes.GatewayFallbackPolicy });
     }),
   /** Replace capture; it is controlled independently of governance. */
   capture: (event) =>
     act(event, async (form, session) => {
-      await call(session, 'PUT', CAPTURE, captureOf(submitted(form, 'capture')));
-      return saved('capture');
+      return saved('capture', { capture: (await (await call(session, 'PUT', CAPTURE, captureOf(submitted(form, 'capture')))).json()) as CardTypes.GatewayCapturePolicy });
     }),
   /**
    * Add a negotiated price version for one model, from its start. Earlier
@@ -198,25 +239,15 @@ export const actions: Actions = {
           ['cached', 'cache_read_input_tokens']
         ] as const
       ).flatMap(([name, dimension]) => (optional(form, name) ? [{ dimension, unit: '1m_tokens', price: optional(form, name) }] : []));
-      await govern(session, (current) => {
-        const taken = new Set(current.pricing.filter((entry) => entry.model.deployment === model.deployment && entry.model.model === model.model).map((entry) => entry.version));
-        let version = `tenant-${from}`;
-        for (let n = 2; taken.has(version); n++) version = `tenant-${from}-${n}`;
-        return {
-          ...current,
-          pricing: [...current.pricing, { model, version, currency: field(form, 'currency'), effective_at: `${from}T00:00:00Z`, active: true, rates }]
-        };
-      });
-      return { section: 'pricing', at: Date.now(), model: `${model.deployment}/${model.model}` };
+      // The server names the version and refuses a currency or start that clashes with stored prices.
+      await call(session, 'POST', PRICES, { model, currency: field(form, 'currency'), effective_at: `${from}T00:00:00Z`, rates });
+      return priced(session, form, model);
     }),
   /** Stop every negotiated price for one model; its versions stay so recorded calls keep their provenance. */
   unprice: (event) =>
     act(event, async (form, session) => {
       const model = modelRef(field(form, 'model'));
-      await govern(session, (current) => ({
-        ...current,
-        pricing: current.pricing.map((entry) => (entry.model.deployment === model.deployment && entry.model.model === model.model ? { ...entry, active: false } : entry))
-      }));
-      return { section: 'pricing', at: Date.now(), model: `${model.deployment}/${model.model}` };
+      await call(session, 'POST', `${PRICES}/retire`, { model });
+      return priced(session, form, model);
     })
 };

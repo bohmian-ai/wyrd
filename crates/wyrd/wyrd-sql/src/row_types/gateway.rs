@@ -113,3 +113,69 @@ pub struct GatewayBatchRow {
     /// Last observed provider batch object; `None` while creation is pending.
     pub batch: Option<Value>,
 }
+
+/// One redacted credential row with the deployments naming it.
+#[derive(Debug, Clone, FromRow)]
+pub struct GatewayCredentialUseRow {
+    /// The redacted credential.
+    #[sqlx(flatten)]
+    pub credential: GatewayCredentialRow,
+    /// Names of the deployments referencing it, ordered.
+    pub deployments: Vec<String>,
+}
+
+/// One page of deployments with their credential states and the fallback
+/// policy, read in one statement.
+#[derive(Debug, Clone, FromRow)]
+pub struct GatewayDeploymentsViewRow {
+    /// `[{deployment, credential_state}]` ordered by name.
+    pub deployments: Value,
+    /// Fallback policy JSON.
+    pub fallback: Option<Value>,
+}
+
+/// The Controls view's policies, workspace currency and deployment page,
+/// read in one statement.
+#[derive(Debug, Clone, FromRow)]
+pub struct GatewayControlsViewRow {
+    /// Fallback, governance and capture documents.
+    #[sqlx(flatten)]
+    pub policies: GatewayPolicyRow,
+    /// Currency of any one active pricing version.
+    pub currency: Option<String>,
+    /// `[{name, models}]` ordered by name.
+    pub deployments: Value,
+}
+
+/// The Pricing view's model page, currency, governance and optional history,
+/// read in one statement.
+#[derive(Debug, Clone, FromRow)]
+pub struct GatewayPricingViewRow {
+    /// `[{deployment, model, stored, in_force, overridden}]`; `stored` is the
+    /// deployment document, or null ordered by
+    /// deployment then model; `in_force` is the active tenant version in
+    /// force now, or null.
+    pub models: Value,
+    /// Currency of any one active pricing version.
+    pub currency: Option<String>,
+    /// Governance policy JSON without pricing.
+    pub governance: Option<Value>,
+    /// `{stored, in_force, overridden, versions}` of the requested model,
+    /// versions newest first; null when none was requested.
+    pub history: Option<Value>,
+}
+
+/// The locked policy row with the facts a governance section write
+/// validates against.
+#[derive(Debug, Clone, FromRow)]
+pub struct GatewayGovernanceLockRow {
+    /// Fallback, governance and capture documents.
+    #[sqlx(flatten)]
+    pub policies: GatewayPolicyRow,
+    /// Currency of any one active pricing version.
+    pub currency: Option<String>,
+    /// Versions of the named model equal to or suffixing the base label.
+    pub taken: Vec<String>,
+    /// Whether the named model already has a version at the effective time.
+    pub clash: bool,
+}

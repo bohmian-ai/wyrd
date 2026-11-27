@@ -570,6 +570,10 @@ pub struct GatewayCallPayloadV1 {
     pub ingress_dialect: String,
     /// Requested model.
     pub requested_model: ModelRef,
+    /// The requested model's deployment, as a top-level column so a
+    /// deployment filter prunes stored files; always
+    /// `requested_model.deployment`.
+    pub requested_deployment: ProviderDeploymentName,
     /// Resolved model after fallback, if resolved.
     pub resolved_model: Option<ModelRef>,
     /// Resolved deployment, if resolved.
@@ -769,7 +773,8 @@ impl GatewayCallAttemptV1 {
 }
 
 impl GatewayCallPayloadV1 {
-    /// Rejects a schema version other than 1, an invalid dialect, error code,
+    /// Rejects a schema version other than 1, a requested deployment other
+    /// than the requested model's, an invalid dialect, error code,
     /// usage amount, or pricing-version set, an inconsistent cost/currency
     /// pair, non-canonical or over-bound payload JSON, an invalid,
     /// unsorted, or duplicated captured-object reference, more than
@@ -782,6 +787,12 @@ impl GatewayCallPayloadV1 {
     pub fn validate(&self) -> Result<(), GatewayContractError> {
         if self.schema_version != 1 {
             return Err(GatewayContractError::new("schema_version", "must be 1"));
+        }
+        if self.requested_deployment != self.requested_model.deployment {
+            return Err(GatewayContractError::new(
+                "requested_deployment",
+                "must be the requested model's deployment",
+            ));
         }
         super::validate_text("ingress_dialect", &self.ingress_dialect)?;
         validate_error_code(self.error_code.as_deref())?;
@@ -901,6 +912,7 @@ mod tests {
             "operation": "chat_completions",
             "ingress_dialect": "openai_chat_completions",
             "requested_model": {"deployment": "openai", "model": "gpt-4o"},
+            "requested_deployment": "openai",
             "resolved_model": null,
             "resolved_deployment": null,
             "streaming": false,
@@ -1040,6 +1052,7 @@ mod tests {
             "operation": "chat_completions",
             "ingress_dialect": "openai_chat_completions",
             "requested_model": {"deployment": "openai", "model": "gpt-4o"},
+            "requested_deployment": "openai",
             "resolved_model": null,
             "resolved_deployment": null,
             "streaming": false,

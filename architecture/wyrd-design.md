@@ -1240,6 +1240,17 @@ unpriced, except a subset such as cached input, which its parent's rate
 already charges; a subset with its own rate is charged at it and removed from
 its parent, so nothing is counted twice.
 
+Tenant price versions are immutable, append-only history. A price change is a
+new version with its own effective time; the version in force is the latest
+active one effective at or before admission, and each call keeps the version
+and cost it was admitted under. A stored version's content (model, version,
+currency, effective time, rates) is written once and never rewritten:
+resending a version with identical content is accepted and writes nothing,
+and resending it with different content is refused with
+`WYRD_GATEWAY_409_RESOURCE_CONFLICT`. Eligibility is the separate `active`
+column, not part of the stored entry; retiring a model's versions, omitting a
+version from a governance `PUT`, or deleting governance sets only `active`.
+
 `GET /admin/gateway/status` (also MCP `gateway.get_status`, `wyrd gateway status`
 and each SDK) needs `gateway:read` and reports what this replica's enforcement
 owners hold: catalog source, state (`current`, `stale` past two intervals, or
@@ -1249,6 +1260,28 @@ measure and budget with limit, consumption, remaining, reset, currency and the
 refusal code a covered call meets, always labelled approximate with its
 refresh time; replica-local deployment cooldown; and recording counts.
 Unknown values stay null. Status is not a strict cluster-wide total.
+
+The administration screens read bounded views instead of status, each needing
+`gateway:read` and costing one SQL statement plus facts this replica holds in
+memory; none loads the runtime snapshot or opens a credential through KMS.
+`GET /admin/gateway/views/{overview,deployments,controls,pricing,credentials}`
+page by name with `after` and `limit` (1–200, default 200) and answer `next`;
+`pricing` also takes `model` for one model's version history, newest first,
+paged by `before`; `credentials` also takes `name` to read just that
+credential, so a key linked from a deployment beyond the first page still
+shows. Controls carries governance without pricing. Section writes
+need `gateway:write`: `PATCH /admin/gateway/governance-policy` replaces only the
+named `limits`, `budgets` or `unknown_cost`; `POST /admin/gateway/model-prices`
+adds one tenant version (the server names it and refuses a clashing start or a
+second currency); `POST /admin/gateway/model-prices/retire` deactivates one
+model's versions, which are retained. A full governance `PUT` writes pricing in
+one set-based statement, so its cost does not grow with retained history.
+`GET /principals/choices` (`service_accounts:write`) pages assignable principals
+as id and label only, or resolves up to 200 `ids` in one batch, for subject
+pickers. `bifrost.gateway.calls` carries `requested_deployment`, the requested
+model's deployment as a Bloom-filtered scalar, so a deployment filter prunes
+other deployments' files; a warehouse holding the older built-in schema is
+rebuilt under the built-in schema rule.
 
 #### Request correlator — `Wyrd-Request-Id`
 

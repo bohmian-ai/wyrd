@@ -157,3 +157,78 @@ Cargo always ran with `CARGO_TARGET_DIR=<shared target> CARGO_BUILD_JOBS=4 CARGO
 | Remediation round: rebuild, then UI journeys `-t 'Verify dashboard\|Repository Cards join GitHub access\|connects GitHub from Settings\|card and prompt components\|exact Verifier definition'` | 5 passed |
 | Latency measurement, after (branch) and before (`git switch --detach ea8f60ea1`, rebuild of SDK, server and `wyrd-ai-ui`) | medians in the table above |
 
+
+## Review r1 remediation
+
+Requirement: `review/uiperf-unowned-r1/UIPERF-UNOWNED-R1-close-bounded-reads.md`.
+Verifier labels (FIND-UIPERF-UNOWNED-2, UNOWNED-11 and the Verify label part of
+UNOWNED-16) are reassigned to UIPERF-VERIFY per the 2026-11-26 ruling; this
+branch keeps `cards.lookup` for its other callers and adds no label reads.
+
+### Surface changes
+
+- `cards.related`: `POST /v1/cards/related` with `{card_ref, direction:
+  inbound|outbound, kinds, include_spec, include_inbound, cursor}`. It returns one
+  page of 50 live, readable related Cards plus `next_cursor`, in one SELECT per
+  page. A hidden or absent root yields an empty page. The route is shipped on
+  HTTP, the Rust, Python and TypeScript SDKs, and a read-only MCP tool gated on
+  `cards:read`.
+- `include_inbound` on `cards.lookup` and `cards.related` returns at most 50
+  readable sources with `more_inbound`; unreadable sources are never returned.
+- UsedBy, RunsOn and Agent Prompts each read one `cards.related` page and carry
+  its cursor in the `related` URL parameter.
+- `status.repository.selected_bindings` is the binding count of the family's
+  selected version. A non-selected Repository version page no longer reads the
+  selected version.
+
+### Before and after (FIND-4)
+
+Fixture, identical on both commits: one Prompt with 50 Agents, one Verifier
+bound by 50 Services, Agent `perf-agent-00` with its one Prompt, and the admin's
+Account Settings. A scratch test, appended to `ui-pages.integration.test.ts` for
+the run and removed afterwards, signed in through the production BFF in front of
+`WyrdTestServer` and repository Postgres. Every HTTP call to the server went
+through a counting proxy. For each page: 1 warm-up GET of the server-rendered
+HTML, then 5 timed GETs. Latency is the median of the 5; HTTP counts and kinds
+come from the same runs. A wave is a group of calls that started after every
+earlier call finished. Before is `ea8f60ea1`, with the SDK, testing SDK, server
+and `wyrd-ai-ui` rebuilt; after is this branch.
+
+SQL statements are derived, not captured on the page:
+- each `cards.get_by_ref` costs 6 statements (audit cost);
+- `cards.related` costs 1 statement per page, as pinned by
+  `related_cards_page_every_relation_in_one_statement_each`;
+- the `GET /v1/cards` version list, the session and the profile calls are the
+  same on both commits.
+
+| Page | HTTP before -> after | Card statements before -> after | Waves before -> after | Median latency before -> after |
+|---|---|---|---|---|
+| Prompt detail, UsedBy (50 Agents) | 55 -> 6 (51 `by-ref` -> 1 `by-ref` + 1 `related`) | 306 -> 7 | 5 -> 5 | 198.8 ms -> 84.3 ms |
+| Verifier detail, RunsOn (50 Services) | 55 -> 6 (51 `by-ref` -> 1 + 1 `related`) | 306 -> 7 | 5 -> 5 | 186.8 ms -> 78.4 ms |
+| Agent detail, Prompts (1 Prompt) | 6 -> 6 (2 `by-ref` -> 1 + 1 `related`) | 12 -> 7 | 5 -> 5 | 82.8 ms -> 71.5 ms |
+| Account Settings | 6 -> 5 (2 `/principals/me` -> 1) | n/a | 2 -> 2 | 22.6 ms -> 20.8 ms |
+| Repository policy, non-selected version | 2 `cards.get_by_ref` -> 1 (unit-pinned) | 12 -> 6 | unchanged (the dropped read was concurrent) | not measured: needs the GitHub App mock, and the dropped read was concurrent |
+
+Raw runs, in ms:
+- UsedBy: before 198.8, 199.6, 205.9, 177.6, 182.8; after 89.5, 85.2, 83.6, 84.3, 81.9.
+- RunsOn: before 200.7, 186.8, 176.6, 203.1, 186.5; after 78.4, 79.0, 77.7, 76.2, 79.1.
+- Agent Prompts: before 82.6, 84.6, 80.1, 82.8, 83.3; after 72.2, 71.5, 68.0, 71.3, 72.1.
+- Account Settings: before 21.3, 22.4, 22.6, 22.9, 24.2; after 17.8, 21.7, 22.2, 20.1, 20.8.
+
+Each Card page above is measured on its own. The first 50 rows stand for every
+N up to 50, and a larger N pages through `related` (see FIND-1).
+
+### Closure table
+
+`R` = `mise exec -- scripts/postgres/with-test-postgres.sh -- cargo nextest run --locked`.
+`UIJ` = `mise exec -- scripts/postgres/with-test-postgres.sh -- env WYRD_UI_INTEGRATION=1 pnpm --dir crates/wyrd/wyrd-server/wyrd-ui test`.
+
+| Finding | Test | Assertion observes | Selector | Result |
+|---|---|---|---|---|
+| FIND-1 related paging | wyrd-sql `queries::cards::lookup::pg_tests::related_cards_page_every_relation_in_one_statement_each`, `related_cards_bound_pages_of_zero_one_fifty_and_fifty_one` | 1001 Agents over 21 pages: in order, no replay, one statement and at most 51 rows per page. A duplicate edge and a newer-version pin are excluded. A hub's 120 inbound Services are bounded to 50 plus `more_inbound`. Outbound and `kinds` work. An exact-scoped reader, a hidden root and a missing root are covered. 0/1/50/51 give the expected pages and cursors | `R -p wyrd-sql --lib -E 'test(/queries::cards::lookup::pg_tests::(lookup_reads_refs_and_uids_in_one_statement\|related_cards_)/)'` | pass (3) |
+| FIND-1 related paging, UI | `ui-library.test.ts` UsedBy and RunsOn loops; UIJ "Used by pages a Prompt with 51 Agents: one bounded related read per page and every Agent reachable" | each page sends exactly one `cards.related` with the prior cursor. In the browser: 50 rows and one related read with a null cursor and no lookup; Next gives 1 row (`paged-agent-50`) from one related read carrying the URL cursor; Back gives 50 again | `mise run ui:check`; `UIJ src/lib/ui-pages.integration.test.ts -t 'Used by pages a Prompt with 51 Agents'` | pass |
+| FIND-3 inbound visibility | `lookup_reads_refs_and_uids_in_one_statement`; Rust/Python/TS "the card lookup returns only live readable cards" | a scoped reader's inbound omits the hidden `spy` Agent. A Prompt-family reader gets empty `inbound_refs` and no related Agent, and the Agent's outbound is empty. An exact-Prompt plus Agent-family reader sees exactly `reply-agent@1.0.0`. A key without Card read is refused lookup and related with `WYRD_PERMISSION_403_DENIED_RBAC` | `R -p wyrd-ai --test integration -P journey --run-ignored=all -E 'test(=principal_roles::the_card_lookup_returns_only_live_readable_cards)'`; `pytest -m integration tests/integration/test_principal_roles.py::test_the_card_lookup_returns_only_live_readable_cards`; `vitest run tests/integration/principal-roles.test.ts -t 'the card lookup returns only live readable cards'` | pass (1/1/1) |
+| FIND-4 latency evidence | scratch harness above | measured HTTP calls, waves and medians on both commits | scratch run, removed | recorded above |
+| FIND-5 MCP negatives | MCP `github::pg_tests::an_agent_reads_the_selected_repository_policy` | `cards.lookup` with 1001 refs is refused with `WYRD_REGISTRY_400_LIST_LIMIT_OUT_OF_RANGE`. `cards.related` outbound returns exactly the bound Verifier. A Repository-family role's UID lookup of [repo, verifier] returns only the repo, and its related returns `[]`. A principal with no role is refused both tools with `WYRD_PERMISSION_403_DENIED_RBAC` | `R -p wyrd-mcp --test mcp -P journey --run-ignored=all -E 'test(=github::pg_tests::an_agent_reads_the_selected_repository_policy)'` | pass |
+| UNOWNED-6 Repository policy | `ui-library.test.ts` "a Repository Card shows the viewed version apart from the selected policy, its exact bindings and a read-only declaration"; Rust/Python/TS `toml_policy_is_selected_only_once_declared`; UIJ "Repository Cards join GitHub access by repository id through the Node and MCP hosts" | viewing 1.3.0 sends exactly one `cards.get_by_ref`, with readiness `ready` and `selectedBindings` 2 taken from status. The SDKs see `selected_bindings` 1, then 2, then 0, and 2 on the replaced version. Node and MCP hosts agree on the older version's `selectedBindings: 2` | `mise run ui:check`; `R -p wyrd-ai --test integration -P journey --run-ignored=all -E 'test(/^repository_declaration::.*toml_policy_is_selected_only_once_declared$/)'`; Python and TS repository-declaration selectors; `UIJ src/lib/ui-library.integration.test.ts -t 'Repository Cards join GitHub access'` | pass |
+| FIND-2, UNOWNED-11, UNOWNED-16 Verify labels | n/a | n/a | n/a | reassigned to UIPERF-VERIFY per the 2026-11-26 ruling |

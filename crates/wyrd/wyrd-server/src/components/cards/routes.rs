@@ -118,13 +118,15 @@ pub(crate) async fn get_card_for(
 
 /// Fetch one Card by its exact kind/name/version identity.
 ///
-/// The query names the flat identity alone; it is decoded strictly, so a
-/// removed `space` selector is refused before authorization or any read.
+/// The query names the flat identity, optionally the UID that identity must
+/// hold, and `omit_inbound`, which leaves the inbound edges for the
+/// related-Card read to page; it is decoded strictly, so a removed `space`
+/// selector is refused before authorization or any read.
 ///
 /// # Errors
 /// Returns `WYRD_SPEC_400_VALIDATION` for an unknown, missing, or mistyped query
-/// key, `WYRD_REGISTRY_400_INVALID_CARD_SPEC` for an ill-formed kind, name, or
-/// version, and the permission and registry errors of
+/// key, `WYRD_REGISTRY_400_INVALID_CARD_SPEC` for an ill-formed kind, name,
+/// version, or UID, and the permission and registry errors of
 /// [`get_card_by_ref_for`].
 #[utoipa::path(
     get,
@@ -132,7 +134,9 @@ pub(crate) async fn get_card_for(
     params(
         ("kind" = String, Query, description = "Exact Card kind"),
         ("name" = String, Query, description = "Exact Card name"),
-        ("version" = String, Query, description = "Exact Card version")
+        ("version" = String, Query, description = "Exact Card version"),
+        ("uid" = Option<String>, Query, description = "The Card UID this identity must hold; another Card's UID reads as not found"),
+        ("omit_inbound" = Option<bool>, Query, description = "Leave `relationships.inbound` and `inbound_refs` empty instead of reading every Card that references this one; page them with `POST /v1/cards/related` (`direction: inbound`). Default false")
     ),
     responses(
         (status = 200, description = "Hydrated Card", body = GetCardResponse),
@@ -156,17 +160,25 @@ pub(crate) async fn get_card_for(
 async fn get_card_by_ref_http(
     State(state): State<AppState>,
     caller: Caller,
-    query: Result<Query<CardRefQuery>, QueryRejection>,
+    query: Result<Query<CardReadQuery>, QueryRejection>,
 ) -> Result<Json<GetCardResponse>, WyrdErrorResponse> {
-    let card_ref = card_query(query)?.into_card_ref()?;
-    Ok(Json(get_card_by_ref_for(&state, &caller, &card_ref).await?))
+    let (selector, uid, inbound) = card_query(query)?.into_parts();
+    let card_ref = CardRef {
+        uid: uid.as_deref().map(parse_card_uid).transpose()?,
+        ..selector.into_card_ref()?
+    };
+    Ok(Json(
+        get_card_by_ref_for(&state, &caller, &card_ref, inbound).await?,
+    ))
 }
 
 /// Authorize, audit, and read one Card by its exact identity.
 ///
 /// Shared by HTTP and MCP so both audit `cards:read`
 /// under the same exact-reference resource. A reference that also names a
-/// UID must name the UID of the Card at that identity.
+/// UID must name the UID of the Card at that identity. `inbound` false
+/// leaves the inbound edges unread, as [`service::get_card_objects_by_ref`]
+/// says.
 ///
 /// # Errors
 /// Returns the errors of [`get_card_objects_by_ref_for`].
@@ -174,14 +186,16 @@ pub(crate) async fn get_card_by_ref_for(
     state: &AppState,
     caller: &Caller,
     card_ref: &CardRef,
+    inbound: bool,
 ) -> Result<GetCardResponse, WyrdError> {
-    get_card_objects_by_ref_for(state, caller, card_ref)
+    get_card_objects_by_ref_for(state, caller, card_ref, inbound)
         .await
         .map(|(response, _)| response)
 }
 
 /// [`get_card_by_ref_for`], also returning the completed files its
-/// hydration verified, for a reader of the Card's files.
+/// hydration verified, for a reader of the Card's files; `inbound` false
+/// leaves the inbound edges unread.
 ///
 /// # Errors
 /// Returns the errors of [`authorize_card_ref`],
@@ -193,9 +207,10 @@ pub(crate) async fn get_card_objects_by_ref_for(
     state: &AppState,
     caller: &Caller,
     card_ref: &CardRef,
+    inbound: bool,
 ) -> Result<(GetCardResponse, CardFiles), WyrdError> {
     let objects = authorize_card_ref(state, caller, card_ref)?;
-    let (response, files) = service::get_card_objects_by_ref(state, caller, card_ref)
+    let (response, files) = service::get_card_objects_by_ref(state, caller, card_ref, inbound)
         .await
         .map_err(conceal_absence)?;
     require_visible(objects.as_deref(), &response.card)?;
@@ -851,6 +866,40 @@ impl CardRefQuery {
             })?,
             uid: None,
         })
+    }
+}
+
+/// Query of the exact `by-ref` read: the [`CardRefQuery`] selector, the UID
+/// the identity must hold, and whether to leave the inbound edges unread.
+/// Any other key is refused.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CardReadQuery {
+    /// Card kind wire name, such as `Prompt`.
+    kind: String,
+    /// Card name within the kind.
+    name: String,
+    /// One exact Card version.
+    version: String,
+    /// The UID the Card at this identity must hold.
+    #[serde(default)]
+    uid: Option<String>,
+    /// Leave `relationships.inbound` and `inbound_refs` empty; the
+    /// related-Card read pages them.
+    #[serde(default)]
+    omit_inbound: bool,
+}
+
+impl CardReadQuery {
+    /// Split into the exact selector, the UID it must hold, and whether to
+    /// read the inbound edges.
+    fn into_parts(self) -> (CardRefQuery, Option<String>, bool) {
+        let selector = CardRefQuery {
+            kind: self.kind,
+            name: self.name,
+            version: self.version,
+        };
+        (selector, self.uid, !self.omit_inbound)
     }
 }
 

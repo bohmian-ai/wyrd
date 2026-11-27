@@ -17,7 +17,7 @@ import {
   type StoredArtifactEntry,
   type WireRequest
 } from './contract.js';
-import type { CardDetailInput, CardFactsInput, CardInventoryInput, VersionDiffInput } from './schemas.js';
+import type { CardDetailInput, CardFactsInput, CardInventoryInput, RelationshipListInput, VersionDiffInput } from './schemas.js';
 
 /** What a card loader receives from its host; the same shape as every `LoadContext`. */
 interface Context {
@@ -151,10 +151,15 @@ export async function loadCardInventory(input: CardInventoryInput, context: Cont
 /** A settled read: its value, or the refusal or failure that replaced it. */
 type Read<T> = Extract<Loaded<T>, { state: 'populated' | 'denied' | 'error' }>;
 
-/** Read one exact Card, once per load context. */
+/**
+ * Read one exact Card, once per load context. Its inbound relationships are
+ * left to one bounded `cards.related` page, except on a Model or Data Card,
+ * whose observed sections name the Verifiers referencing it.
+ */
 export function readCard(ref: CardRef, context: Context): Promise<Read<RegisteredCard>> {
   return shared(context, `card\n${ref.kind}\n${ref.name}\n${ref.version}\n${ref.uid ?? ''}`, async () => {
-    const [read] = await context.executor.run([{ op: 'cards.get_by_ref', card_ref: ref }], context.signal);
+    const omit = ref.kind !== 'Model' && ref.kind !== 'Data';
+    const [read] = await context.executor.run([{ op: 'cards.get_by_ref', card_ref: ref, ...(omit ? { omit_inbound: true } : {}) }], context.signal);
     return read.ok ? { state: 'populated' as const, data: read.value } : failed(read.problem);
   });
 }
@@ -201,23 +206,32 @@ export async function loadCardFacts(input: CardFactsInput, context: Context): Pr
 /** One exact related Card and the alias a parent composition gave it. */
 export type CardRelationship = NonNullable<CardRelationships['outbound_refs']>[number];
 
-/** A Card's server-derived relationships, each direction in the server's order. */
+/** A Card's server-derived relationships, each direction in the server's order; `next` continues the inbound page. */
 export interface CardRelationshipsData {
   readonly outbound: readonly CardRelationship[];
   readonly inbound: readonly CardRelationship[];
+  readonly next?: string;
 }
 
 /** Props of `RelationshipList`. */
 export interface RelationshipListProps {
-  readonly input: CardDetailInput;
+  readonly input: RelationshipListInput;
   readonly result: Loaded<CardRelationshipsData>;
 }
 
-/** Load an exact Card's relationships as the server derived them. */
-export async function loadRelationshipList(input: CardDetailInput, context: Context): Promise<RelationshipListProps> {
+/**
+ * Load an exact Card's outbound relationships from its read, and one page of
+ * the readable Cards referencing it from one `cards.related` read. A refused
+ * Card read issues no related read.
+ */
+export async function loadRelationshipList(input: RelationshipListInput, context: Context): Promise<RelationshipListProps> {
   const read = await readCard(input.cardRef, context);
   if (read.state !== 'populated') return { input, result: read };
-  const data = { outbound: read.data.relationships?.outbound_refs ?? [], inbound: read.data.relationships?.inbound_refs ?? [] };
+  const page = await readRelated({ card_ref: input.cardRef, direction: 'inbound', cursor: input.cursor ?? null }, context);
+  if (page.state !== 'populated') return { input, result: page };
+  const inbound = page.data.items.map((item): CardRelationship => ({ ref: { ...relatedRef(item.card), uid: item.card.card_uid } }));
+  const next = page.data.next_cursor;
+  const data = { outbound: read.data.relationships?.outbound_refs ?? [], inbound, ...(next ? { next } : {}) };
   if (data.outbound.length + data.inbound.length > 0) return { input, result: { state: 'populated', data } };
   return { input, result: { state: 'empty', data, reason: 'This Card references no Card and no Card references it.' } };
 }

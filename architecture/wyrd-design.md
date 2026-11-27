@@ -3389,6 +3389,14 @@ builds the page in the caller's tenant; it is authorized and
 audited as `card.read.related`. The MCP tool `cards.related` is the same
 read.
 
+The exact read `GET /v1/cards/by-ref` returns every inbound edge by
+default. With `omit_inbound=true` (MCP `cards.get` `omit_inbound: true`
+beside `card_ref`) it reads no inbound edge and leaves
+`relationships.inbound` and `inbound_refs` empty; the Card, its status
+and its outbound edges are unchanged, and a reader pages the inbound
+Cards here with `direction: inbound`. An optional `uid` must be the UID
+at that identity, or the read is `WYRD_REGISTRY_404_CARD_NOT_FOUND`.
+
 ### Repository listing
 
 `GET /v1/cards/repositories` takes `ListRepositoriesRequest` query

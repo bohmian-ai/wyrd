@@ -607,10 +607,10 @@ export const components = {
     emits: {}
   },
   RelationshipList: {
-    description: "An exact Card's server-derived relationships: each exact outbound and inbound Card reference.",
-    input: CardDetailInputSchema,
+    description: "An exact Card's server-derived relationships: each exact outbound Card reference, then one page of the readable Cards referencing it, paged by server cursor.",
+    input: relatedPage(CardDetailInputSchema),
     states: ['populated', 'empty', 'denied', 'error', 'loading'],
-    emits: { 'card.open': openCard }
+    emits: { 'card.open': openCard, 'related.more': moreRelated }
   },
   ArtifactTable: {
     description: 'The files registration recorded for one exact Card version: relative path, size, SHA-256 digest and content type.',
@@ -850,6 +850,7 @@ export type CardHeaderInput = z.infer<typeof CardHeaderInputSchema>;
 export type CardInventoryInput = z.infer<typeof CardInventoryInputSchema>;
 /** A validated exact-Card detail input. */
 export type CardDetailInput = z.infer<typeof CardDetailInputSchema>;
+export type RelationshipListInput = z.infer<ReturnType<typeof relatedPage<typeof CardDetailInputSchema.shape>>>;
 /** A validated `CardFacts` input. */
 export type CardFactsInput = z.infer<typeof CardFactsInputSchema>;
 /** A validated `RepositoryIndex` input. */

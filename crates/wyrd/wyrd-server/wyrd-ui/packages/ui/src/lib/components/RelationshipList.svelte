@@ -1,6 +1,7 @@
 <!--
   An exact Card's server-derived relationships: the Cards it references, then
-  the Cards that reference it, each an exact version the host can open.
+  one page of the Cards that reference it, each an exact version the host can
+  open, and the next page.
 -->
 <script lang="ts">
   import type { ActionProps, CardRef } from '../contract.js';
@@ -21,6 +22,7 @@
   let { input, result, actions = {}, onaction, label }: RelationshipListProps & ActionProps & Props = $props();
 
   const state = $derived(actions['card.open']);
+  const more = $derived(actions['related.more']);
   const disabled = $derived(!onaction || state?.state === 'pending' || state?.state === 'unavailable');
   const groups = $derived(
     result.state === 'populated'
@@ -50,6 +52,11 @@
       {/each}
     </ul>
     <ActionNote {state} />
+    {#if result.data.next}
+      {@const cursor = result.data.next}
+      <ActionNote state={more} />
+      <button type="button" class="open next" disabled={!onaction || more?.state === 'pending'} onclick={() => onaction?.({ name: 'related.more', input: { cursor } })}>Next page</button>
+    {/if}
   {:else if result.state === 'empty'}
     <EmptyState state="empty" title={result.reason} />
   {:else if result.state === 'loading'}
@@ -68,7 +75,7 @@
   li + li {
     border-top: 1px solid var(--border-soft);
   }
-  button {
+  li button {
     display: flex;
     align-items: center;
     gap: 10px;
@@ -80,13 +87,13 @@
     font: 12px var(--font-mono);
     text-align: left;
   }
-  button:enabled {
+  li button:enabled {
     cursor: pointer;
   }
-  button:enabled:hover {
+  li button:enabled:hover {
     background: var(--surface-2);
   }
-  button:focus-visible {
+  li button:focus-visible {
     outline: 2px solid var(--declare);
     outline-offset: -2px;
   }
@@ -105,6 +112,9 @@
     font-size: 10px;
     letter-spacing: 0.04em;
     text-transform: uppercase;
+  }
+  .next {
+    margin: 9px 16px;
   }
   .ref {
     min-width: 0;

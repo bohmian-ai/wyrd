@@ -532,6 +532,40 @@ test('a Card page reads its Card once and lists its versions once, whichever pan
   }
 });
 
+test('a Card page starts its overview reads once the Card is readable, while the header still lists versions', async () => {
+  // Version listings are held until released; every other read answers from the fixtures.
+  const started: WireRequest['op'][] = [];
+  const held: (() => void)[] = [];
+  const deferred = (root: Executor): Executor => ({
+    run: (batch, signal) => {
+      started.push(...batch.map((request) => request.op));
+      const answer = () => (batch[0].op === 'cards.get_by_ref' ? root : fixtureExecutor).run(batch, signal);
+      return batch.some((request) => request.op === 'cards.list') ? new Promise<void>((release) => held.push(release)).then(answer) : answer();
+    }
+  });
+  const open = (root: Executor, ref = PROMPT) => {
+    started.length = 0;
+    held.length = 0;
+    host.executor = deferred(root);
+    const url = new URL(`http://ui.test/t/acme/cards/detail?${new URLSearchParams(ref)}`);
+    return loadCardDetail({ locals: { browserSession: { client: () => ({}) } }, url, request: new Request(url) } as never) as Promise<Record<string, unknown>>;
+  };
+
+  // A readable Card: the related pages have started while the version listing is still pending.
+  const page = open(fixtureExecutor);
+  await waitFor(() => expect(started.filter((op) => op === 'cards.related')).toHaveLength(2));
+  expect(held).toHaveLength(1);
+  held[0]();
+  expect(Object.keys(await page)).toEqual(expect.arrayContaining(['header', 'facts', 'relationships', 'prompt']));
+
+  // A denied or absent Card starts no dependent read and lists no versions.
+  for (const [root, ref] of [[stateExecutors.denied, PROMPT], [fixtureExecutor, { ...PROMPT, version: '9.9.9' }]] as const) {
+    const refused = await open(root, ref);
+    expect(started, `${ref.version}`).toEqual(['cards.get_by_ref']);
+    expect(Object.keys(refused)).not.toContain('relationships');
+  }
+});
+
 test('an exact Verifier Card page shows its definition, versions and where it runs', async () => {
   const requests: WireRequest[] = [];
   const through = (executor: Executor): Executor => ({ run: (batch, signal) => (requests.push(...batch), executor.run(batch, signal)) });
@@ -564,8 +598,9 @@ test('an exact Verifier Card page shows its definition, versions and where it ru
   // Only exact Card reads: the header gates the rest, and nothing reads executions or telemetry.
   expect(new Set(requests.map((request) => request.op))).toEqual(new Set(['cards.get_by_ref', 'cards.list', 'cards.related']));
   expect(requests.filter((request) => request.op === 'cards.get_by_ref').every((request) => 'version' in request.card_ref && /^\d/.test(request.card_ref.version))).toBe(true);
-  // Where it runs reads one page of its owners in one related read, never one read per owner.
+  // Where it runs reads one page of its owners in one related read, never one read per owner; Relationships reads one page of its inbound Cards.
   expect(requests.filter((request) => request.op === 'cards.related')).toEqual([
+    { op: 'cards.related', card_ref: { kind: 'Verifier', name: 'ticket-policy', version: '1.1.0' }, direction: 'inbound', cursor: null },
     { op: 'cards.related', card_ref: { kind: 'Verifier', name: 'ticket-policy', version: '1.1.0' }, direction: 'inbound', kinds: ['Agent', 'Service'], include_spec: true, cursor: null }
   ]);
 
@@ -598,7 +633,7 @@ test('an exact Verifier Card page shows its definition, versions and where it ru
   const denied = await open('?kind=Verifier&name=ticket-policy&version=1.1.0', stateExecutors.denied);
   expect(denied.container).toHaveTextContent('WYRD_AUTH_403_FORBIDDEN');
   expect(denied.container.querySelector('[data-node]')).toBeNull();
-  expect(requests).toEqual([{ op: 'cards.get_by_ref', card_ref: VERIFIER }]);
+  expect(requests).toEqual([{ op: 'cards.get_by_ref', card_ref: VERIFIER, omit_inbound: true }]);
   denied.unmount();
   const missing = await open('?kind=Verifier&name=ticket-policy&version=9.9.9');
   expect(missing.container).toHaveTextContent('WYRD_REGISTRY_404_CARD_NOT_FOUND');

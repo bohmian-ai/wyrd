@@ -44,11 +44,12 @@ export const SERVICE_TABS = [CARD_TABS[0], { id: 'charts', label: 'Charts' }, PR
 export const SUBJECT_TABS = [CARD_TABS[0], PROMPT_TABS[1], CARD_TABS[2]] as const;
 
 /** The detail URL search for one exact Card, each value encoded on its own. */
-export function writeDetail(ref: CardRef, extra: { tab?: string; compare?: string; related?: string } = {}): string {
+export function writeDetail(ref: CardRef, extra: { tab?: string; compare?: string; related?: string; inbound?: string } = {}): string {
   const params = new URLSearchParams({ kind: ref.kind, name: ref.name, version: ref.version });
   if (ref.uid) params.set('uid', ref.uid);
   if (extra.tab && extra.tab !== 'overview') params.set('tab', extra.tab);
   if (extra.compare) params.set('compare', extra.compare);
   if (extra.related) params.set('related', extra.related);
+  if (extra.inbound) params.set('inbound', extra.inbound);
   return `?${params}`;
 }

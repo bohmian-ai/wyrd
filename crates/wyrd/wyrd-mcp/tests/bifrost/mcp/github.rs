@@ -372,6 +372,24 @@ mod pg_tests {
         let related = structured(agent.call_tool(call_with("cards.related", &uses)?).await?)?;
         assert_eq!(related["items"][0]["card"]["card_uid"], json!(verifier.uid));
         assert_eq!(related["items"].as_array().map(Vec::len), Some(1));
+        // The exact read carries the Verifier's inbound edge from the
+        // Repository unless asked to leave it to cards.related; the
+        // option belongs to the reference read alone.
+        let edges = |read: &serde_json::Value| {
+            read["card"]["relationships"]["inbound_refs"]
+                .as_array()
+                .map_or(0, Vec::len)
+        };
+        let exact = json!({ "card_ref": &verifier });
+        let full = structured(agent.call_tool(call_with("cards.get", &exact)?).await?)?;
+        assert_eq!(edges(&full), 1, "{full}");
+        let bounded = json!({ "card_ref": &verifier, "omit_inbound": true });
+        let bounded = structured(agent.call_tool(call_with("cards.get", &bounded)?).await?)?;
+        assert_eq!(edges(&bounded), 0, "{bounded}");
+        assert_eq!(bounded["card"]["spec"], full["card"]["spec"]);
+        let by_uid = json!({ "kind": "Verifier", "card_uid": &verifier.uid, "omit_inbound": true });
+        let refusal = refused(agent.call_tool(call_with("cards.get", &by_uid)?).await)?;
+        assert!(refusal.contains("WYRD_SPEC_400_VALIDATION"), "{refusal}");
         // A reader of the Repository family alone gets the Repository by
         // UID and never the Verifier it binds, by UID or as related.
         server

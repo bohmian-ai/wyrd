@@ -50,6 +50,11 @@ pub(crate) struct GetCardArgs {
     /// Server-minted Card UID; use with `kind`.
     #[serde(default)]
     pub(crate) card_uid: Option<CardUid>,
+    /// With `card_ref`: leave `relationships.inbound` and `inbound_refs`
+    /// empty instead of reading every referencing Card; page them with
+    /// `cards.related`. Default false.
+    #[serde(default)]
+    pub(crate) omit_inbound: bool,
 }
 
 /// Dispatches one validated selector to the shared audited read owners.
@@ -57,7 +62,8 @@ impl GetCardArgs {
     /// Read the selected Card through the HTTP read's authorization and audit.
     ///
     /// An exact `card_ref` goes to the reference read; `kind` with `card_uid`
-    /// goes to the UID read. Any other combination is ambiguous or partial.
+    /// goes to the UID read. Any other combination is ambiguous or partial,
+    /// and `omit_inbound` applies only to the reference read.
     ///
     /// # Errors
     /// Returns [`WyrdError::Validation`] for an ambiguous or partial selector,
@@ -68,13 +74,16 @@ impl GetCardArgs {
         caller: &Caller,
     ) -> Result<GetCardResponse, WyrdError> {
         match (self.card_ref, self.kind, self.card_uid) {
-            (Some(card_ref), None, None) => get_card_by_ref_for(state, caller, &card_ref).await,
-            (None, Some(kind), Some(card_uid)) => {
+            (Some(card_ref), None, None) => {
+                get_card_by_ref_for(state, caller, &card_ref, !self.omit_inbound).await
+            }
+            (None, Some(kind), Some(card_uid)) if !self.omit_inbound => {
                 get_card_for(state, caller, &kind, &card_uid).await
             }
             _ => Err(WyrdError::Validation {
                 message: format!(
-                    "{GET} takes either card_ref alone or kind with card_uid, not both or part"
+                    "{GET} takes either card_ref alone or kind with card_uid, not both or \
+                     part; omit_inbound applies only to card_ref"
                 ),
                 details: serde_json::json!({ "tool": GET }),
             }),
@@ -93,7 +102,8 @@ pub(crate) fn descriptors() -> Vec<Tool> {
              carries a Verifier's PSI/SPC baseline status and an owner Card's derived \
              binding_ids. card.relationships.outbound_refs and inbound_refs contain exact \
              related identities in each edge's ref field; follow them with cards.get by \
-             card_ref. Requires cards:read.",
+             card_ref. With card_ref, omit_inbound: true leaves inbound edges empty; page \
+             them with cards.related. Requires cards:read.",
             true,
         ),
         tool::<ListCardsRequest, ListCardsResponse>(

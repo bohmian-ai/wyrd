@@ -145,6 +145,10 @@ pub async fn get_card_by_uid(
 ///
 /// Reads the row, inbound edges, artifact manifest, and owned verification
 /// binding IDs in one tenant transaction, then hydrates the immutable blob.
+/// With `inbound` false the inbound edges are not read and
+/// `relationships.inbound` and `inbound_refs` stay empty, for a reader that
+/// pages them through the related-Card read instead; outbound edges, status
+/// and files are unchanged.
 ///
 /// # Errors
 /// Returns the registry not-found, unavailable, or integrity errors raised by
@@ -153,6 +157,7 @@ pub async fn get_card_objects_by_ref(
     state: &AppState,
     caller: &Caller,
     card_ref: &CardRef,
+    inbound: bool,
 ) -> Result<(GetCardResponse, CardFiles), WyrdError> {
     let mut conn = state.registry_tenant_conn(caller.data_tenant_id).await?;
     let row = wyrd_sql::queries::cards::get_card_by_ref(
@@ -162,7 +167,11 @@ pub async fn get_card_objects_by_ref(
         &card_ref.version,
     )
     .await?;
-    let inbound = inbound_relationships(&mut conn, &row.card_uid).await?;
+    let inbound = if inbound {
+        inbound_relationships(&mut conn, &row.card_uid).await?
+    } else {
+        Vec::new()
+    };
     let manifests = manifest_completion_rows(&mut conn, &row.card_uid).await?;
     let verification = verification_status(&mut conn, &row.card_uid).await?;
     let repository = repository_status(&mut conn, &row.card_uid).await?;

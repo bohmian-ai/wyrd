@@ -93,7 +93,7 @@ async function supportGate(target: string) {
     req.on('data', (chunk: Buffer) => chunks.push(chunk));
     req.on('end', () => {
       const body = Buffer.concat(chunks);
-      if (/^\/v1\/cards(\/lookup|\/related)?(\?|$)/.test(req.url ?? '')) cardReads.push({ method: req.method ?? '', url: req.url ?? '', body: body.toString() });
+      if (/^\/v1\/cards(\/lookup|\/related|\/by-ref)?(\?|$)/.test(req.url ?? '')) cardReads.push({ method: req.method ?? '', url: req.url ?? '', body: body.toString() });
       const sql = req.method === 'POST' && req.url === '/v1/query' ? String((JSON.parse(body.toString()) as { sql?: string }).sql ?? '') : '';
       const grouped = /GROUPING SETS|grouping\(at\)/.test(sql);
       if (grouped) supporting.push(sql);
@@ -1651,6 +1651,72 @@ test('Used by pages a Prompt with 51 Agents: one bounded related read per page a
     // Back returns to the first page.
     await page.goBack();
     await expect.poll(() => usedBy.locator('tbody tr').count()).toBe(50);
+  } finally {
+    bff.stop();
+    gate.stop();
+  }
+});
+
+test('Relationships pages a Prompt with 1001 referring Agents: a bounded root, one related read per page and every Agent reached once', async ({ ui }) => {
+  const client = WyrdClient.connect({ serverUrl: ui.serverUrl, credential: ui.adminKey });
+  const cards = await Cards.connect({ client });
+  const dir = mkdtempSync(join(tmpdir(), 'wyrd-ui-relationships-'));
+  writeFileSync(join(dir, 'wide-prompt.yaml'), ['apiVersion: wyrd/v1', 'kind: Prompt', 'metadata: {name: wide-prompt, version: 1.0.0}', 'spec:', '  provider: openai', '  model: gpt-test', '  messages:', '  - role: user', '    content: Answer the question.', ''].join('\n'));
+  await cards.declareFromPath(join(dir, 'wide-prompt.yaml'));
+  const agents = Array.from({ length: 1001 }, (_, index) => `wide-agent-${String(index).padStart(4, '0')}`);
+  // One declaration has one root, so each Agent is its own declaration, 50 at a time.
+  for (let first = 0; first < agents.length; first += 50)
+    await Promise.all(
+      agents.slice(first, first + 50).map((name) => {
+        const path = join(dir, `${name}.yaml`);
+        writeFileSync(path, ['apiVersion: wyrd/v1', 'kind: Agent', `metadata: {name: ${name}, version: 1.0.0}`, 'spec:', '  prompt: {kind: Prompt, name: wide-prompt, version: 1.0.0}', '  execution_route: {kind: native}', ''].join('\n'));
+        return cards.declareFromPath(path);
+      })
+    );
+  // The bounded root read answers the Card with no inbound edges; the full read still carries all of them.
+  const token = await client.accessToken();
+  const byRef = async (omit: boolean) => {
+    const response = await fetch(`${ui.serverUrl}/v1/cards/by-ref?kind=Prompt&name=wide-prompt&version=1.0.0${omit ? '&omit_inbound=true' : ''}`, { headers: { 'x-wyrd-access-token': `Bearer ${token}` } });
+    return ((await response.json()) as { card: { relationships?: { inbound_refs?: unknown[] } } }).card.relationships;
+  };
+  expect((await byRef(true))?.inbound_refs ?? []).toEqual([]);
+  expect((await byRef(false))?.inbound_refs).toHaveLength(1001);
+
+  const gate = await supportGate(ui.serverUrl);
+  const bff = await startBff(gate.url);
+  try {
+    const page = await signIn(ui.browser, bff.url, TENANT, ui.adminKey);
+    const list = page.getByRole('region', { name: 'Relationships', exact: true });
+    const shown = () => list.locator('li button').evaluateAll((rows) => rows.map((row) => (row.getAttribute('aria-label') ?? '').replace(/#.*$/, '')));
+    const inboundPages = () => gate.cardReads.filter((read) => read.url === '/v1/cards/related' && (JSON.parse(read.body) as { kinds: unknown[] }).kinds.length === 0).map((read) => (JSON.parse(read.body) as { cursor: string | null }).cursor);
+    const reached: string[] = [];
+    const budgets: number[] = [];
+    gate.cardReads.length = 0;
+    await page.goto(`${bff.url}/t/${TENANT}/cards/detail?kind=Prompt&name=wide-prompt&version=1.0.0`);
+    for (;;) {
+      await expect.poll(() => list.locator('li button').count()).toBeGreaterThan(0);
+      const cursor = new URL(page.url()).searchParams.get('inbound');
+      const rows = await shown();
+      // Each page reads the root once, bounded, and exactly one inbound related page from the URL's cursor.
+      const roots = gate.cardReads.filter((read) => read.url.startsWith('/v1/cards/by-ref?') && new URLSearchParams(read.url.split('?')[1]).get('name') === 'wide-prompt');
+      expect(roots.map((read) => new URLSearchParams(read.url.split('?')[1]).get('omit_inbound'))).toEqual(['true']);
+      expect(inboundPages()).toEqual([cursor]);
+      budgets.push(gate.cardReads.length);
+      reached.push(...rows);
+      const next = list.getByRole('button', { name: 'Next page' });
+      if ((await next.count()) === 0) break;
+      expect(rows).toHaveLength(50);
+      gate.cardReads.length = 0;
+      await next.click();
+      await expect.poll(() => new URL(page.url()).searchParams.get('inbound')).not.toBe(cursor);
+      await expect.poll(async () => (await shown())[0]).not.toBe(rows[0]);
+    }
+    // 21 pages: 20 full pages and one holding the last Agent; every Agent once, with no row replayed across pages.
+    expect(budgets).toHaveLength(21);
+    expect(new Set(budgets).size).toBe(1);
+    expect(reached).toHaveLength(1001);
+    expect(new Set(reached)).toEqual(new Set(agents.map((name) => `used by Agent/${name}@1.0.0`)));
+    expect(await list.textContent()).not.toContain('WYRD_');
   } finally {
     bff.stop();
     gate.stop();

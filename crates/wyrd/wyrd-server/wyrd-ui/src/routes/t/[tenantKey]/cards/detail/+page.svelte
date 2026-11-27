@@ -132,7 +132,7 @@
         case 'card.open':
           return void navigate(valid.name, `${detail}${writeDetail(input.card_ref!)}`);
         case 'related.more':
-          return void navigate(valid.name, `${detail}${writeDetail(data.cardRef, { related: input.cursor })}`);
+          return void navigate(valid.name, `${detail}${writeDetail(data.cardRef, component === 'RelationshipList' ? { inbound: input.cursor } : { related: input.cursor })}`);
         case 'prompt.compare':
           return void navigate(valid.name, `${detail}${writeDetail(data.cardRef, { tab: 'versions', compare: input.other_version })}`);
         case 'card.open_in_observe': {

@@ -548,7 +548,7 @@ impl TenantEvidence {
             .map_err(|error| refusal(&error))?;
             return Ok(inventory);
         }
-        let (resolved, files) = get_card_objects_by_ref_for(&self.state, &self.caller, card)
+        let (resolved, files) = get_card_objects_by_ref_for(&self.state, &self.caller, card, true)
             .await
             .map_err(|error| refusal(&error))?;
         let uid = resolved

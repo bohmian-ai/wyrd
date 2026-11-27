@@ -6009,6 +6009,142 @@ async fn flat_card_http_contract() {
     server.shutdown().await.expect("test server shuts down");
 }
 
+#[tokio::test(flavor = "current_thread")]
+/// `omit_inbound` bounds the exact `by-ref` read without changing the Card.
+///
+/// A Prompt referenced by one Agent reads with that inbound edge by default;
+/// with `omit_inbound=true` the same Card, status, and outbound edges come
+/// back with no inbound edge. A `uid` must be the UID at that identity, and
+/// the delete route accepts neither key.
+///
+/// # Panics
+/// Panics when the server, bootstrap, or a request fails, or a bounded read
+/// carries an inbound edge, loses an outbound edge, or accepts another Card's
+/// UID.
+async fn by_ref_read_omits_inbound_edges_on_request() {
+    let server = WyrdTestServer::start_in_process()
+        .await
+        .expect("test server starts");
+    let Bootstrap::User { jwt, .. } = server
+        .bootstrap_user("omit-inbound-writer", &["editor"])
+        .await
+        .expect("writer bootstraps")
+    else {
+        panic!("user bootstrap returned a non-user principal");
+    };
+    let read = |uri: String| {
+        let request = Request::builder()
+            .method(Method::GET)
+            .uri(uri)
+            .body(Body::empty())
+            .expect("read request builds");
+        let server = &server;
+        let jwt = &jwt;
+        async move {
+            let response = server
+                .oneshot_authenticated(jwt, request)
+                .await
+                .expect("read responds");
+            (response.status(), response_json(response).await)
+        }
+    };
+    let declared = server
+        .oneshot_authenticated(
+            &jwt,
+            prompt_declaration_request("omit-prompt", "omit-inbound-prompt"),
+        )
+        .await
+        .expect("prompt declaration responds");
+    assert_eq!(declared.status(), StatusCode::CREATED);
+    let agent = server
+        .oneshot_authenticated(
+            &jwt,
+            request_with_body(
+                "omit-inbound-agent",
+                json!({
+                    "submissions": [{
+                        "apiVersion": "wyrd/v1",
+                        "kind": "Agent",
+                        "metadata": {"name": "omit-agent", "version": "1.0.0"},
+                        "spec": {
+                            "prompt": {"kind": "Prompt", "name": "omit-prompt", "version": "1.0.0"},
+                            "execution_route": {"kind": "native"}
+                        },
+                        "artifacts": []
+                    }]
+                }),
+            ),
+        )
+        .await
+        .expect("agent declaration responds");
+    assert_eq!(agent.status(), StatusCode::CREATED);
+    let agent_uid = response_json(agent).await["outcomes"][0]["card_ref"]["uid"].clone();
+    let prompt = "/v1/cards/by-ref?kind=Prompt&name=omit-prompt&version=1.0.0";
+
+    let (status, full) = read(prompt.to_owned()).await;
+    assert_eq!(status, StatusCode::OK, "{full}");
+    let full = &full["card"];
+    assert_eq!(
+        full["relationships"]["inbound_refs"][0]["ref"]["name"], "omit-agent",
+        "{full}"
+    );
+    let (status, bounded) = read(format!("{prompt}&omit_inbound=true")).await;
+    assert_eq!(status, StatusCode::OK, "{bounded}");
+    let bounded = &bounded["card"];
+    let edges = |key: &str| bounded["relationships"][key].as_array().map_or(0, Vec::len);
+    assert_eq!(
+        (edges("inbound"), edges("inbound_refs")),
+        (0, 0),
+        "{bounded}"
+    );
+    assert_eq!(bounded["metadata"], full["metadata"]);
+    assert_eq!(bounded["spec"], full["spec"]);
+    assert_eq!(bounded["status"], full["status"]);
+
+    // The referencing Agent keeps its outbound edge when its own inbound edges are left unread.
+    let (status, referrer) = read(
+        "/v1/cards/by-ref?kind=Agent&name=omit-agent&version=1.0.0&omit_inbound=true".to_owned(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{referrer}");
+    assert_eq!(
+        referrer["card"]["relationships"]["outbound_refs"][0]["ref"]["name"], "omit-prompt",
+        "{referrer}"
+    );
+
+    // The UID names the Card at this identity; another Card's UID reads as not found.
+    let uid = full["metadata"]["uid"].as_str().expect("prompt uid");
+    let (status, exact) = read(format!("{prompt}&uid={uid}&omit_inbound=true")).await;
+    assert_eq!(status, StatusCode::OK, "{exact}");
+    assert_eq!(exact["card"]["metadata"]["uid"], uid);
+    let other = agent_uid.as_str().expect("agent uid");
+    let (status, mismatch) = read(format!("{prompt}&uid={other}")).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{mismatch}");
+    assert_eq!(
+        mismatch["code"], "WYRD_REGISTRY_404_CARD_NOT_FOUND",
+        "{mismatch}"
+    );
+
+    let delete = server
+        .oneshot_authenticated(
+            &jwt,
+            Request::builder()
+                .method(Method::DELETE)
+                .uri(format!("{prompt}&omit_inbound=true"))
+                .body(Body::empty())
+                .expect("delete request builds"),
+        )
+        .await
+        .expect("delete responds");
+    assert_eq!(delete.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        response_json(delete).await["code"],
+        "WYRD_SPEC_400_VALIDATION"
+    );
+
+    server.shutdown().await.expect("test server shuts down");
+}
+
 /// A declared single-artifact Prompt on a bound server over local storage.
 struct ArtifactPrompt {
     /// The bound server the Prompt was declared on.

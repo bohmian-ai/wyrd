@@ -2338,9 +2338,9 @@ test('exact card detail preserves relationships files and action outcomes', asyn
   const SERVICE_REF = { ...SERVICE, uid: 'card_service' };
   const reads = fixtureRecording();
   const relationships = await loadRelationshipList({ cardRef: AGENT }, { executor: reads.executor });
-  // The root read leaves its inbound edges to one bounded related page, which owns that list.
+  // The root read carries no inbound edges: one bounded related page owns that list.
   expect(reads.calls.map((call) => call.request)).toEqual([
-    { op: 'cards.get_by_ref', card_ref: AGENT, omit_inbound: true },
+    { op: 'cards.get_by_ref', card_ref: AGENT },
     { op: 'cards.related', card_ref: AGENT, direction: 'inbound', cursor: null }
   ]);
   expect(relationships.result).toEqual({ state: 'populated', data: { outbound: [{ ref: PROMPT }], inbound: [{ ref: SERVICE_REF }] } });
@@ -2351,7 +2351,7 @@ test('exact card detail preserves relationships files and action outcomes', asyn
     const paged = fixtureRecording((request) => (request.op === 'cards.related' ? { ok: true, value: { items, next_cursor: next } as never } : undefined));
     const loaded = await loadRelationshipList({ cardRef: PROMPT, ...(next ? { cursor: 'page-1' } : {}) }, { executor: paged.executor });
     expect(paged.calls.map((call) => call.request)).toEqual([
-      { op: 'cards.get_by_ref', card_ref: PROMPT, omit_inbound: true },
+      { op: 'cards.get_by_ref', card_ref: PROMPT },
       { op: 'cards.related', card_ref: PROMPT, direction: 'inbound', cursor: next ? 'page-1' : null }
     ]);
     const shown = loaded.result as Extract<typeof loaded.result, { state: 'populated' }>;
@@ -2430,7 +2430,7 @@ test('exact card detail preserves relationships files and action outcomes', asyn
   await view.rerender({ doc: doc('1.1.0'), executor: held.executor });
   await waitFor(() => expect(held.calls).toHaveLength(2));
   expect(held.calls[0].signal?.aborted).toBe(true);
-  expect(held.calls[1].request).toEqual({ op: 'cards.get_by_ref', card_ref: { ...PROMPT, version: '1.1.0' }, omit_inbound: true });
+  expect(held.calls[1].request).toEqual({ op: 'cards.get_by_ref', card_ref: { ...PROMPT, version: '1.1.0' } });
   pending[1]({ ok: true, value: prompts['1.1.0'] });
   await waitFor(() => expect(view.container).toHaveTextContent('sha256:1.1.0'));
   pending[0]({ ok: true, value: prompts['1.0.0'] });
@@ -2487,7 +2487,7 @@ test('prompt definitions and comparisons preserve authored forms', async () => {
   const users = fixtureRecording();
   const usedBy = await loadUsedBy({ cardRef: PROMPT }, { executor: users.executor });
   expect(users.calls.map((call) => call.request)).toEqual([
-    { op: 'cards.get_by_ref', card_ref: PROMPT, omit_inbound: true },
+    { op: 'cards.get_by_ref', card_ref: PROMPT },
     { op: 'cards.related', card_ref: PROMPT, direction: 'inbound', kinds: ['Agent'], include_spec: true, include_inbound: true, cursor: null }
   ]);
   expect(usedBy.result).toEqual({ state: 'populated', data: { users: [{ ref: AGENT, route: { kind: 'wyrd_gateway', deployment: 'primary' }, services: [SERVICE], moreServices: false }] } });
@@ -2529,9 +2529,9 @@ test('prompt definitions and comparisons preserve authored forms', async () => {
   const compared = fixtureRecording();
   const diff = await loadVersionDiff({ cardRef: PROMPT }, { executor: compared.executor });
   expect(compared.calls.map((call) => call.request)).toEqual([
-    { op: 'cards.get_by_ref', card_ref: PROMPT, omit_inbound: true },
+    { op: 'cards.get_by_ref', card_ref: PROMPT },
     { op: 'cards.list', kind: 'Prompt', name: 'support-reply', include_prerelease: true, limit: 100, cursor: null },
-    { op: 'cards.get_by_ref', card_ref: { kind: 'Prompt', name: 'support-reply', version: '1.0.0' }, omit_inbound: true }
+    { op: 'cards.get_by_ref', card_ref: { kind: 'Prompt', name: 'support-reply', version: '1.0.0' } }
   ]);
   expect(diff.result).toMatchObject({ state: 'populated', data: { versions: ['1.1.0', '1.0.0'], other: '1.0.0' } });
   const changes = (diff.result as { data: VersionDiffData }).data.changes;
@@ -2854,7 +2854,7 @@ test('verifier definition and bindings stay truthful across hosts and states', a
   // One exact Card read yields the authored spec and its graph; no other read is planned.
   const reads = fixtureRecording();
   const definition = await loadVerifierDefinition({ cardRef: VERIFIER }, { executor: reads.executor });
-  expect(reads.calls.map((call) => call.request)).toEqual([{ op: 'cards.get_by_ref', card_ref: VERIFIER, omit_inbound: true }]);
+  expect(reads.calls.map((call) => call.request)).toEqual([{ op: 'cards.get_by_ref', card_ref: VERIFIER }]);
   expect(definition.result).toEqual({ state: 'populated', data: { spec: verifiers['ticket-policy@1.1.0'].spec, graph: definitionGraph(specOf('ticket-policy@1.1.0')) } });
 
   // The page region: description, graph, and the authored declaration of the selected node.
@@ -2900,7 +2900,7 @@ test('verifier definition and bindings stay truthful across hosts and states', a
   const owners = fixtureRecording();
   const runsOn = await loadRunsOn({ cardRef: VERIFIER }, { executor: owners.executor });
   expect(owners.calls.map((call) => call.request)).toEqual([
-    { op: 'cards.get_by_ref', card_ref: VERIFIER, omit_inbound: true },
+    { op: 'cards.get_by_ref', card_ref: VERIFIER },
     { op: 'cards.related', card_ref: VERIFIER, direction: 'inbound', kinds: ['Agent', 'Service'], include_spec: true, cursor: null }
   ]);
   expect(runsOn.result).toEqual({
@@ -2951,7 +2951,7 @@ test('verifier definition and bindings stay truthful across hosts and states', a
   // The same loader serves an MCP host through the existing cards.get tool, with the same graph.
   const app = { callServerTool: vi.fn(async () => ({ content: [], structuredContent: { card: verifiers['latency-drift@1.0.0'] } })) };
   const viaMcp = await loadVerifierDefinition({ cardRef: DRIFT_VERIFIER }, { executor: mcpExecutor(app as never) });
-  expect(app.callServerTool).toHaveBeenCalledWith({ name: 'cards.get', arguments: { card_ref: DRIFT_VERIFIER, omit_inbound: true } }, { signal: undefined });
+  expect(app.callServerTool).toHaveBeenCalledWith({ name: 'cards.get', arguments: { card_ref: DRIFT_VERIFIER } }, { signal: undefined });
   expect(viaMcp.result).toMatchObject({ state: 'populated', data: { graph: definitionGraph(specOf('latency-drift@1.0.0')) } });
 
   // Both components are placeable in a view document, and the shared renderer draws them from it.

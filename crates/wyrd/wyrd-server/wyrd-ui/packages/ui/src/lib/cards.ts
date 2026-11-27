@@ -152,14 +152,12 @@ export async function loadCardInventory(input: CardInventoryInput, context: Cont
 type Read<T> = Extract<Loaded<T>, { state: 'populated' | 'denied' | 'error' }>;
 
 /**
- * Read one exact Card, once per load context. Its inbound relationships are
- * left to one bounded `cards.related` page, except on a Model or Data Card,
- * whose observed sections name the Verifiers referencing it.
+ * Read one exact Card, once per load context: the Card and its outbound
+ * relationships. The Cards referencing it are paged through `cards.related`.
  */
 export function readCard(ref: CardRef, context: Context): Promise<Read<RegisteredCard>> {
   return shared(context, `card\n${ref.kind}\n${ref.name}\n${ref.version}\n${ref.uid ?? ''}`, async () => {
-    const omit = ref.kind !== 'Model' && ref.kind !== 'Data';
-    const [read] = await context.executor.run([{ op: 'cards.get_by_ref', card_ref: ref, ...(omit ? { omit_inbound: true } : {}) }], context.signal);
+    const [read] = await context.executor.run([{ op: 'cards.get_by_ref', card_ref: ref }], context.signal);
     return read.ok ? { state: 'populated' as const, data: read.value } : failed(read.problem);
   });
 }

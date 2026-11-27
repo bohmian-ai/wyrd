@@ -582,6 +582,9 @@ def test_the_card_lookup_returns_only_live_readable_cards(server: WyrdTestServer
     assert [str(source.uid) for source in referred[0].inbound_refs or []] == [str(agent.uid)]
     users = exact.related(prompt, "inbound")
     assert (names(users.items), users.next_cursor) == (["reply-agent@1.0.0"], None)
+    # A Card read names only what the Card references: the Prompt's read never lists the Agent paged above.
+    assert exact.get(prompt).relationships == {}
+    assert [edge["ref"]["name"] for edge in exact.get(agent).relationships["outbound_refs"]] == ["support-reply"]
     uses = cards.related(agent, "outbound", kinds=[CardKind.Prompt], include_spec=True)
     assert names(uses.items) == ["support-reply@1.1.0"]
     assert uses.items[0].spec is not None

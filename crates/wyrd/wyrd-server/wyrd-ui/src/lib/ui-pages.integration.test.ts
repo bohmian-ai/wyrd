@@ -1678,14 +1678,13 @@ test('Relationships pages a Prompt with 1001 referring Agents: a bounded root, o
         return cards.declareFromPath(path);
       })
     );
-  // The bounded root read answers the Card with no inbound edges; the full read still carries all of them.
+  // The Card read answers the Card and its outbound edges alone, however many Agents reference it.
   const token = await client.accessToken();
-  const byRef = async (omit: boolean) => {
-    const response = await fetch(`${ui.serverUrl}/v1/cards/by-ref?kind=Prompt&name=wide-prompt&version=1.0.0${omit ? '&omit_inbound=true' : ''}`, { headers: { 'x-wyrd-access-token': `Bearer ${token}` } });
-    return ((await response.json()) as { card: { relationships?: { inbound_refs?: unknown[] } } }).card.relationships;
-  };
-  expect((await byRef(true))?.inbound_refs ?? []).toEqual([]);
-  expect((await byRef(false))?.inbound_refs).toHaveLength(1001);
+  const root = await fetch(`${ui.serverUrl}/v1/cards/by-ref?kind=Prompt&name=wide-prompt&version=1.0.0`, { headers: { 'x-wyrd-access-token': `Bearer ${token}` } });
+  const body = await root.text();
+  const relationships = (JSON.parse(body) as { card: { relationships?: Record<string, unknown> } }).card.relationships ?? {};
+  expect(Object.keys(relationships).filter((key) => key.startsWith('inbound'))).toEqual([]);
+  expect(body.length).toBeLessThan(4096);
 
   const gate = await supportGate(ui.serverUrl);
   const bff = await startBff(gate.url);
@@ -1702,9 +1701,9 @@ test('Relationships pages a Prompt with 1001 referring Agents: a bounded root, o
       await expect.poll(() => list.locator('li button').count()).toBeGreaterThan(0);
       const cursor = new URL(page.url()).searchParams.get('inbound');
       const rows = await shown();
-      // Each page reads the root once, bounded, and exactly one inbound related page from the URL's cursor.
+      // Each page reads the root once, by its exact identity alone, and exactly one inbound related page from the URL's cursor.
       const roots = gate.cardReads.filter((read) => read.url.startsWith('/v1/cards/by-ref?') && new URLSearchParams(read.url.split('?')[1]).get('name') === 'wide-prompt');
-      expect(roots.map((read) => new URLSearchParams(read.url.split('?')[1]).get('omit_inbound'))).toEqual(['true']);
+      expect(roots.map((read) => read.url)).toEqual(['/v1/cards/by-ref?kind=Prompt&name=wide-prompt&version=1.0.0']);
       expect(inboundPages()).toEqual([cursor]);
       budgets.push(gate.cardReads.length);
       reached.push(...rows);
@@ -1718,7 +1717,7 @@ test('Relationships pages a Prompt with 1001 referring Agents: a bounded root, o
     }
     // 21 pages: 20 full pages and one holding the last Agent; every Agent once, with no row replayed across pages.
     expect(budgets).toHaveLength(21);
-    expect(new Set(budgets).size).toBe(1);
+    expect(new Set(budgets)).toEqual(new Set([4]));
     expect(reached).toHaveLength(1001);
     expect(new Set(reached)).toEqual(new Set(agents.map((name) => `used by Agent/${name}@1.0.0`)));
     expect(await list.textContent()).not.toContain('WYRD_');

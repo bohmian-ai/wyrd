@@ -1796,6 +1796,24 @@ async fn the_card_lookup_returns_only_live_readable_cards() {
         .await
         .expect("the exact reader reads related Cards");
     assert_eq!(related(&page), ["reply-agent@1.0.0"]);
+    // A Card read names only what the Card references: the Agent names its
+    // Prompt, and the Prompt's read never lists the Agent paged above.
+    let read = exact
+        .get(CardSelector::Exact(prompt.clone()))
+        .await
+        .expect("the exact reader reads the Prompt");
+    assert!(read.relationships.outbound_refs.is_empty(), "{read:?}");
+    let read = exact
+        .get(CardSelector::Exact(agent.clone()))
+        .await
+        .expect("the exact reader reads the Agent");
+    let referenced: Vec<&str> = read
+        .relationships
+        .outbound_refs
+        .iter()
+        .map(|edge| edge.card_ref.name.as_str())
+        .collect();
+    assert_eq!(referenced, ["support-reply"]);
 
     let page = cards
         .related(&uses)

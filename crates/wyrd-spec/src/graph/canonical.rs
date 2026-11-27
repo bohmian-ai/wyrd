@@ -62,8 +62,6 @@ pub fn relationships_from_spec(spec: &Spec) -> Relationships {
     Relationships {
         outbound,
         outbound_refs,
-        inbound: Vec::new(),
-        inbound_refs: Vec::new(),
     }
 }
 
@@ -144,7 +142,6 @@ mod tests {
             relationships.outbound_refs[0].card_ref.to_string(),
             "Prompt/prompt@1.0.0#018f0000-0000-7000-8000-000000000001"
         );
-        assert!(relationships.inbound.is_empty());
     }
 
     /// Build an unpinned, spec-free submission fixture named by flat kind and name.

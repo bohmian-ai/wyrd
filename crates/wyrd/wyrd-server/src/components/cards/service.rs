@@ -57,7 +57,7 @@ use wyrd_sql::queries::cards::{
     activate_card, card_inventory, commit_declaration_operation, declaration_request_hash,
     fail_card, find_card_by_ref, get_card_by_uid as sql_get_card_by_uid,
     get_card_for_reconciliation as sql_get_card_for_reconciliation, get_latest_card_by_range,
-    hold_pending_member, inbound_relationships, insert_artifact_manifest_rows, insert_card_row,
+    hold_pending_member, insert_artifact_manifest_rows, insert_card_row,
     insert_declaration_operation, list_versions, lock_card_reconciliation_lease,
     lock_card_repository_selections, lock_pending_card_for_activation, lock_version_line,
     lookup_existing_operation, lookup_expired_operation, manifest_completion_rows,
@@ -108,8 +108,8 @@ struct CardListCursor {
 
 /// Load a fully hydrated Card by its tenant-scoped UID.
 ///
-/// Reads the row, inbound edges, artifact manifest, and owned verification
-/// binding IDs in one tenant transaction, then hydrates the immutable blob.
+/// Reads the row, artifact manifest, and owned verification binding IDs in
+/// one tenant transaction, then hydrates the immutable blob.
 ///
 /// # Errors
 /// Returns the registry not-found, unavailable, or integrity errors raised by
@@ -121,34 +121,20 @@ pub async fn get_card_by_uid(
 ) -> Result<GetCardResponse, WyrdError> {
     let mut conn = state.registry_tenant_conn(caller.data_tenant_id).await?;
     let row = sql_get_card_by_uid(&mut conn, card_uid).await?;
-    let inbound = inbound_relationships(&mut conn, card_uid).await?;
     let manifests = manifest_completion_rows(&mut conn, card_uid).await?;
     let verification = verification_status(&mut conn, card_uid).await?;
     let repository = repository_status(&mut conn, card_uid).await?;
     conn.commit().await.map_err(registry_db_error)?;
     let files = card_files(&manifests)?;
-    hydrate_card(
-        state,
-        caller,
-        row,
-        inbound,
-        &files,
-        verification,
-        repository,
-    )
-    .await
+    hydrate_card(state, caller, row, &files, verification, repository).await
 }
 
 /// Load a fully hydrated Card by its exact tenant-scoped reference, with
 /// the completed files its hydration verified, so a reader of its files
 /// needs no second read.
 ///
-/// Reads the row, inbound edges, artifact manifest, and owned verification
-/// binding IDs in one tenant transaction, then hydrates the immutable blob.
-/// With `inbound` false the inbound edges are not read and
-/// `relationships.inbound` and `inbound_refs` stay empty, for a reader that
-/// pages them through the related-Card read instead; outbound edges, status
-/// and files are unchanged.
+/// Reads the row, artifact manifest, and owned verification binding IDs in
+/// one tenant transaction, then hydrates the immutable blob.
 ///
 /// # Errors
 /// Returns the registry not-found, unavailable, or integrity errors raised by
@@ -157,7 +143,6 @@ pub async fn get_card_objects_by_ref(
     state: &AppState,
     caller: &Caller,
     card_ref: &CardRef,
-    inbound: bool,
 ) -> Result<(GetCardResponse, CardFiles), WyrdError> {
     let mut conn = state.registry_tenant_conn(caller.data_tenant_id).await?;
     let row = wyrd_sql::queries::cards::get_card_by_ref(
@@ -167,26 +152,12 @@ pub async fn get_card_objects_by_ref(
         &card_ref.version,
     )
     .await?;
-    let inbound = if inbound {
-        inbound_relationships(&mut conn, &row.card_uid).await?
-    } else {
-        Vec::new()
-    };
     let manifests = manifest_completion_rows(&mut conn, &row.card_uid).await?;
     let verification = verification_status(&mut conn, &row.card_uid).await?;
     let repository = repository_status(&mut conn, &row.card_uid).await?;
     conn.commit().await.map_err(registry_db_error)?;
     let files = card_files(&manifests)?;
-    let response = hydrate_card(
-        state,
-        caller,
-        row,
-        inbound,
-        &files,
-        verification,
-        repository,
-    )
-    .await?;
+    let response = hydrate_card(state, caller, row, &files, verification, repository).await?;
     Ok((response, files))
 }
 
@@ -224,8 +195,8 @@ pub async fn get_card_spec_by_ref(
 
 /// Resolve and load the newest stable Active Card in one identity line.
 ///
-/// Reads the row, inbound edges, artifact manifest, and owned verification
-/// binding IDs in one tenant transaction, then hydrates the immutable blob.
+/// Reads the row, artifact manifest, and owned verification binding IDs in
+/// one tenant transaction, then hydrates the immutable blob.
 ///
 /// # Errors
 /// Returns the registry not-found, unavailable, or integrity errors raised by
@@ -239,22 +210,12 @@ pub async fn get_latest_card(
     let range = VersionRange::default();
     let mut conn = state.registry_tenant_conn(caller.data_tenant_id).await?;
     let row = get_latest_card_by_range(&mut conn, kind, &name, &range).await?;
-    let inbound = inbound_relationships(&mut conn, &row.card_uid).await?;
     let manifests = manifest_completion_rows(&mut conn, &row.card_uid).await?;
     let verification = verification_status(&mut conn, &row.card_uid).await?;
     let repository = repository_status(&mut conn, &row.card_uid).await?;
     conn.commit().await.map_err(registry_db_error)?;
     let files = card_files(&manifests)?;
-    hydrate_card(
-        state,
-        caller,
-        row,
-        inbound,
-        &files,
-        verification,
-        repository,
-    )
-    .await
+    hydrate_card(state, caller, row, &files, verification, repository).await
 }
 
 /// List versions in one card identity line, excluding deleted rows and,
@@ -518,8 +479,8 @@ fn card_files(manifests: &[CardManifestCompletionRow]) -> Result<CardFiles, Wyrd
 /// Rebuild the served Card from its immutable blob and live registry state.
 ///
 /// Reads the blob at the registry's retained pointer, verifies it against the
-/// registry row and completed files, then overlays server-derived state: inbound
-/// relationships and `status`, whose `verification.binding_ids` lists the
+/// registry row and completed files, then overlays server-derived `status`,
+/// whose `verification.binding_ids` lists the
 /// owner's projected bindings and is omitted when the Card owns none, and
 /// whose `prompt` carries a Prompt Card's compiled variables and whose
 /// `repository` is a Repository's selection view.
@@ -532,7 +493,6 @@ async fn hydrate_card(
     state: &AppState,
     caller: &Caller,
     row: wyrd_sql::row_types::cards::ParsedCardRow,
-    inbound: Vec<CardRef>,
     files: &CardFiles,
     verification: Option<VerificationStatus>,
     repository: Option<RepositoryStatus>,
@@ -570,14 +530,6 @@ async fn hydrate_card(
         ));
     }
     verify_card_read_integrity(&row, &card, files)?;
-    card.relationships.inbound = inbound.iter().map(ToString::to_string).collect();
-    card.relationships.inbound_refs = inbound
-        .into_iter()
-        .map(|card_ref| wyrd_spec::envelope::CardRelationship {
-            card_ref,
-            alias: None,
-        })
-        .collect();
     let prompt = match &card.spec {
         Spec::Prompt(spec) => Some(spec.status()),
         _ => None,
@@ -3456,8 +3408,8 @@ async fn verify_manifest_storage(
 
 /// Normalize a Card into the immutable definition stored in its blob.
 ///
-/// Relationships are derived from the already-bound spec, and live status plus
-/// inbound edges are deliberately excluded from this content-addressed value.
+/// Relationships are derived from the already-bound spec, and live status is
+/// deliberately excluded from this content-addressed value.
 fn immutable_card_projection(mut card: Card) -> Card {
     card.relationships = relationships_from_spec(&card.spec);
     card.status = None;
@@ -3782,19 +3734,19 @@ mod tests {
         }
     }
 
-    /// Keep blob bytes stable while mutable status and inbound edges change.
+    /// Keep blob bytes stable while mutable status changes.
     ///
     /// # Panics
     /// Panics when the fixture Card does not decode, a blob fails to
     /// serialize, or the two blobs differ.
     #[test]
-    fn immutable_blob_projection_is_deterministic_and_excludes_live_edges() {
+    fn immutable_blob_projection_is_deterministic_and_excludes_live_status() {
         let mut card: wyrd_spec::envelope::Card = serde_json::from_value(serde_json::json!({
             "apiVersion": "wyrd/v1",
             "kind": "Prompt",
             "metadata": { "name": "blob", "version": "1.0.0" },
             "spec": { "provider": "openai", "model": "gpt-4o", "messages": [{"role": "user", "content": "hello"}] },
-            "relationships": { "outbound": [], "inbound": ["live-edge"] },
+            "relationships": { "outbound": [] },
             "status": { "phase": "pending" }
         }))
         .expect("test_setup: blob card fixture is valid");
@@ -3808,7 +3760,6 @@ mod tests {
             prompt: None,
             repository: None,
         });
-        card.relationships.inbound = vec!["different-live-edge".to_owned()];
         let second = immutable_card_blob_bytes(card).expect("blob serializes");
 
         assert_eq!(first, second);
@@ -3910,7 +3861,7 @@ mod pg_tests {
             "kind": "Repository",
             "metadata": { "name": name, "version": version },
             "spec": { "provider": "github", "host": "github.com", "repository_id": "42", "verified_by": [] },
-            "relationships": { "outbound": [], "inbound": [] }
+            "relationships": { "outbound": [] }
         }))
         .expect("repository fixture deserializes");
         let operation_id = DeclarationOperationId::new(Uuid::now_v7());
@@ -4004,7 +3955,7 @@ mod pg_tests {
             "kind": kind,
             "metadata": { "name": name, "version": version },
             "spec": spec,
-            "relationships": { "outbound": [], "inbound": [] }
+            "relationships": { "outbound": [] }
         }))
         .expect("card fixture deserializes");
         let key = format!("{name}@{version}");

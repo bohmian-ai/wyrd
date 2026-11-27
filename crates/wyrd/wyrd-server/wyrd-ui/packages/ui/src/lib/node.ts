@@ -51,14 +51,8 @@ export function nodeExecutor(client: WyrdClient, get: (path: string) => Promise<
 
   async function read(request: WireRequest, signal?: AbortSignal): Promise<unknown> {
     switch (request.op) {
-      case 'cards.get_by_ref': {
-        if (!request.omit_inbound) return (await cards()).get(request.card_ref);
-        // The SDK reads every inbound edge; this read leaves them to `cards.related`, and the server checks a named UID.
-        const { kind, name, version, uid } = request.card_ref;
-        const response = await get(`/cards/by-ref?${new URLSearchParams({ kind, name, version, ...(uid ? { uid } : {}), omit_inbound: 'true' })}`);
-        if (!response.ok) throw new Refused(await refusal(response));
-        return ((await response.json()) as { card: unknown }).card;
-      }
+      case 'cards.get_by_ref':
+        return (await cards()).get(request.card_ref);
       case 'cards.list': {
         const { op: _, ...query } = request;
         return (await cards()).list(query, { signal });

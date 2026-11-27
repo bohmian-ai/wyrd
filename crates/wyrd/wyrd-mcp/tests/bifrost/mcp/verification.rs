@@ -329,7 +329,8 @@ mod pg_tests {
             Ok(())
         }
 
-        /// Follow the Service's Model and Agent edges, then their inbound references.
+        /// Follow the Service's Model and Agent edges, then page back to the Service
+        /// through `cards.related`.
         ///
         /// # Errors
         /// Returns MCP or response decoding failures.
@@ -346,16 +347,39 @@ mod pg_tests {
                     .iter()
                     .find(|edge| edge.card_ref.kind == kind)
                     .ok_or("Service has both component kinds")?;
-                let component = self.get(&edge.card_ref).await?;
-                assert_eq!(component.card.kind, kind);
+                // The component's own read carries its outbound edges only;
+                // its parents are one related page away.
+                let raw = structured(
+                    self.agent
+                        .call_tool(call(
+                            CARDS_GET,
+                            serde_json::json!({ "card_ref": &edge.card_ref }),
+                        )?)
+                        .await?,
+                )?;
+                assert_eq!(raw["card"]["kind"], serde_json::json!(kind.wire_name()));
                 assert!(
-                    component
-                        .card
-                        .relationships
-                        .inbound_refs
-                        .iter()
-                        .any(|edge| edge.card_ref == self.service),
-                    "component identifies its exact parent"
+                    raw["card"]["relationships"].get("inbound").is_none()
+                        && raw["card"]["relationships"].get("inbound_refs").is_none(),
+                    "{raw}"
+                );
+                let parents = structured(
+                    self.agent
+                        .call_tool(call(
+                            "cards.related",
+                            serde_json::json!({ "card_ref": &edge.card_ref, "direction": "inbound", "kinds": ["Service"] }),
+                        )?)
+                        .await?,
+                )?;
+                let uids: Vec<_> = parents["items"]
+                    .as_array()
+                    .ok_or("related items")?
+                    .iter()
+                    .map(|item| item["card"]["card_uid"].clone())
+                    .collect();
+                assert!(
+                    uids.contains(&serde_json::json!(self.service.uid)),
+                    "component's related page names its exact parent: {parents}"
                 );
             }
             Ok(())

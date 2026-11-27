@@ -61,8 +61,7 @@ export function wyrdProblem(kind: keyof typeof problems, detail: string): Proble
 
 /** The closed set of existing domain reads a loader may plan. */
 export type WireRequest =
-  /** `omit_inbound` leaves the Card's inbound relationships empty; `cards.related` pages them. */
-  | { readonly op: 'cards.get_by_ref'; readonly card_ref: CardRef; readonly omit_inbound?: boolean }
+  | { readonly op: 'cards.get_by_ref'; readonly card_ref: CardRef }
   | ({ readonly op: 'cards.list' } & ListCardsRequest)
   | { readonly op: 'cards.list_artifacts'; readonly card_ref: CardRef }
   | {

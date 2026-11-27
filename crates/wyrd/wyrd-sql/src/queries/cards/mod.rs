@@ -55,9 +55,7 @@ pub use lookup::{
     CardLookupRow, InboundSource, RelatedQuery, RepositoryListPage, RepositoryListQuery,
     RepositoryListRow, list_repositories, lookup_cards, related_cards,
 };
-pub use relationships::{
-    inbound_relationships, persist_outbound_relationships, recheck_active_card_refs,
-};
+pub use relationships::{persist_outbound_relationships, recheck_active_card_refs};
 pub use repository::{
     RepositorySelection, SelectedRepository, hold_pending_member, lock_card_repository_selections,
     record_repository_selection, repository_family_identity, repository_family_name,

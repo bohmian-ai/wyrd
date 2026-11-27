@@ -100,58 +100,6 @@ pub async fn persist_outbound_relationships(
     Ok(())
 }
 
-/// Load active cards that point at `card_uid` through server-derived edges.
-///
-/// Deleted source cards are excluded so the returned inbound relationship
-/// projection reflects the live registry graph rather than tombstone history.
-/// Each source is returned as a flat, UID-bearing [`CardRef`]. The read runs in
-/// the caller's tenant transaction and never commits.
-///
-/// # Errors
-/// Returns registry unavailability when the query fails, the Card UID error
-/// for an invalid stored UID, and `WYRD_REGISTRY_400_INVALID_CARD_SPEC` when a
-/// stored source kind, name, or version no longer decodes.
-pub async fn inbound_relationships(
-    conn: &mut TenantConn<'_>,
-    card_uid: &CardUid,
-) -> Result<Vec<CardRef>, WyrdError> {
-    let rows = sqlx::query_as::<_, (String, String, String, uuid::Uuid)>(
-        "SELECT source.kind, source.name, source.version, source.card_uid \
-           FROM wyrd.card_relationships relationship \
-           JOIN wyrd.cards source \
-             ON source.data_tenant_id = relationship.data_tenant_id \
-            AND source.card_uid = relationship.card_uid \
-          WHERE relationship.target_uid = $1 \
-            AND source.status <> 'deleted' \
-          ORDER BY source.kind, source.name, source.version, source.card_uid",
-    )
-    .bind(card_uid.as_uuid())
-    .fetch_all(&mut **conn.transaction())
-    .await
-    .map_err(registry_db_error)?;
-
-    rows.into_iter()
-        .map(|(kind, name, version, uid)| {
-            let card_ref = CardRef {
-                kind: wyrd_spec::envelope::CardKind::from_wire_name(&kind).ok_or_else(|| {
-                    WyrdError::registry_invalid_card_spec(format!(
-                        "stored relationship source has invalid kind {kind:?}"
-                    ))
-                })?,
-                name: wyrd_spec::ids::CardName::new(name)
-                    .map_err(|error| WyrdError::registry_invalid_card_spec(error.to_string()))?,
-                version: version.parse().map_err(|error| {
-                    WyrdError::registry_invalid_card_spec(format!(
-                        "stored relationship source has invalid version: {error}"
-                    ))
-                })?,
-                uid: Some(CardUid::from_uuid(uid).map_err(WyrdError::from_card_uid_error)?),
-            };
-            Ok(card_ref)
-        })
-        .collect()
-}
-
 fn unresolved_dependency(card_ref: &CardRef) -> WyrdError {
     let identity = card_ref.to_string();
     WyrdError::RegistryUnresolvedDependency {

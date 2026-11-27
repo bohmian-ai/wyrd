@@ -199,9 +199,19 @@ pub async fn related_cards(
     conn: &mut TenantConn<'_>,
     query: &RelatedQuery<'_>,
 ) -> Result<Vec<CardLookupRow>, WyrdError> {
+    related_statement("", query)
+        .build_query_as::<CardLookupRow>()
+        .fetch_all(&mut **conn.transaction())
+        .await
+        .map_err(registry_db_error)
+}
+
+/// The [`related_cards`] statement, after `prefix` (empty, or `EXPLAIN`).
+fn related_statement(prefix: &str, query: &RelatedQuery<'_>) -> QueryBuilder<Postgres> {
     let card = query.card;
-    let mut qb: QueryBuilder<Postgres> =
-        QueryBuilder::new("WITH root AS (SELECT card_uid FROM wyrd.cards WHERE kind = ");
+    let mut qb: QueryBuilder<Postgres> = QueryBuilder::new(format!(
+        "{prefix}WITH root AS (SELECT card_uid FROM wyrd.cards WHERE kind = "
+    ));
     qb.push_bind(card.kind.wire_name())
         .push(" AND name = ")
         .push_bind(card.name.as_str().to_owned())
@@ -248,10 +258,7 @@ pub async fn related_cards(
     }
     qb.push(" ORDER BY card.kind, card.name, card.version, card.card_uid LIMIT ")
         .push_bind(i64::from(query.limit) + 1);
-    qb.build_query_as::<CardLookupRow>()
-        .fetch_all(&mut **conn.transaction())
-        .await
-        .map_err(registry_db_error)
+    qb
 }
 
 /// One [`list_repositories`] page and the count it was drawn from.
@@ -462,7 +469,7 @@ mod pg_tests {
 
     use super::{
         InboundSource, RelatedQuery, RepositoryListQuery, list_repositories, lookup_cards,
-        lookup_statement, related_cards,
+        lookup_statement, related_cards, related_statement,
     };
     use crate::tenant_conn::TenantConn;
 
@@ -1108,6 +1115,184 @@ mod pg_tests {
             indexes.contains(&"cards_pkey") || indexes.contains(&"cards_tenant_uid_unique"),
             "{plan}"
         );
+    }
+
+    /// The index names `plan` probes, after asserting it reads neither
+    /// `wyrd.cards` nor `wyrd.card_relationships` sequentially.
+    ///
+    /// # Panics
+    /// Panics when the plan scans either table sequentially.
+    fn probed_indexes(plan: &Value) -> Vec<&str> {
+        let nodes = nodes(plan);
+        assert!(
+            !nodes.iter().any(|node| node["Node Type"] == "Seq Scan"
+                && (node["Relation Name"] == "cards"
+                    || node["Relation Name"] == "card_relationships")),
+            "{plan}"
+        );
+        nodes
+            .iter()
+            .filter_map(|node| node["Index Name"].as_str())
+            .collect()
+    }
+
+    /// Over a tenant of 20,000 analyzed Data Cards and 6,000 relationships,
+    /// the Card read by reference and by UID probes one index whatever the
+    /// Card's fan-in, and a Data Card's Verifier pages, first and
+    /// continuation, probe the relationship target and Card indexes and
+    /// return one row past the page.
+    ///
+    /// # Panics
+    /// Panics when seeding or `EXPLAIN` fails, or a plan scans a table
+    /// sequentially, misses its index or returns other rows.
+    #[tokio::test]
+    async fn card_read_and_verifier_pages_probe_their_indexes() {
+        let fixture = PgFixture::start().await.expect("fixture starts");
+        superuser(
+            &fixture,
+            "INSERT INTO wyrd.cards (card_uid, data_tenant_id, kind, name, version, spec, spec_hash,
+                                     status, sub_principal_id, act_principal_id)
+             SELECT gen_random_uuid(), $1, 'Data', 'data-' || g, '1.0.0', '{}', 'h', 'active',
+                    gen_random_uuid(), gen_random_uuid()
+               FROM generate_series(1, 20000) AS g",
+        )
+        .await;
+        let data = seed(
+            &fixture,
+            "Data",
+            "orders",
+            "1.0.0",
+            "active",
+            serde_json::json!({}),
+        )
+        .await;
+        let other = seed(
+            &fixture,
+            "Data",
+            "events",
+            "1.0.0",
+            "active",
+            serde_json::json!({}),
+        )
+        .await;
+        seed_sources(&fixture, "Agent", "agent", 1001, data).await;
+        let verifiers = seed_sources(&fixture, "Verifier", "verifier", 120, data).await;
+        seed_sources(&fixture, "Agent", "elsewhere", 5000, other).await;
+        superuser(&fixture, "ANALYZE wyrd.cards").await;
+        superuser(&fixture, "ANALYZE wyrd.card_relationships").await;
+        let explain = "EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) ";
+        let mut conn = TenantConn::acquire(fixture.app_pool(), fixture.data_tenant_id())
+            .await
+            .expect("tenant connection");
+
+        let (Json(plan),): (Json<Value>,) = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "{explain}{}",
+            super::super::get::SELECT_BY_REF
+        )))
+        .bind("Data")
+        .bind("orders")
+        .bind("1.0.0")
+        .fetch_one(&mut **conn.transaction())
+        .await
+        .expect("by-ref read explains");
+        assert_eq!(probed_indexes(&plan), ["cards_identity_unique"], "{plan}");
+        assert_eq!(plan[0]["Plan"]["Actual Rows"], 1, "{plan}");
+        let (Json(plan),): (Json<Value>,) = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "{explain}{}",
+            super::super::get::SELECT_BY_UID
+        )))
+        .bind(data)
+        .fetch_one(&mut **conn.transaction())
+        .await
+        .expect("by-UID read explains");
+        let indexes = probed_indexes(&plan);
+        assert!(
+            indexes == ["cards_pkey"] || indexes == ["cards_tenant_uid_unique"],
+            "{plan}"
+        );
+        assert_eq!(plan[0]["Plan"]["Actual Rows"], 1, "{plan}");
+
+        let orders = card_ref(CardKind::Data, "orders", "1.0.0");
+        let first = RelatedQuery {
+            card: &orders,
+            inbound: true,
+            kinds: &[CardKind::Verifier],
+            with_inbound: false,
+            after: None,
+            limit: 50,
+            visible: None,
+        };
+        let continuation = RelatedQuery {
+            after: Some((
+                "Verifier".to_owned(),
+                "verifier-0049".to_owned(),
+                "1.0.0".to_owned(),
+                verifiers[49],
+            )),
+            ..first.clone()
+        };
+        for page in [first, continuation] {
+            let (Json(plan),): (Json<Value>,) = related_statement(explain, &page)
+                .build_query_as()
+                .fetch_one(&mut **conn.transaction())
+                .await
+                .expect("Verifier page explains");
+            let indexes = probed_indexes(&plan);
+            assert!(indexes.contains(&"cards_identity_unique"), "{plan}");
+            assert!(indexes.contains(&"card_relationships_target_idx"), "{plan}");
+            // The related Verifiers join by UID or as the kind's index range.
+            assert!(
+                indexes.iter().any(|index| {
+                    ["cards_pkey", "cards_tenant_uid_unique", "idx_cards_kind"].contains(index)
+                }),
+                "{plan}"
+            );
+            assert_eq!(plan[0]["Plan"]["Actual Rows"], 51, "{plan}");
+        }
+    }
+
+    /// A Card read by reference resolves the live row at an identity: a
+    /// failed row beside a live one is skipped, and an identity holding only
+    /// an expired row reads as not found while that row stays readable by
+    /// UID.
+    ///
+    /// # Panics
+    /// Panics when the fixture cannot start, seeding fails, or a read
+    /// returns another row or error.
+    #[tokio::test]
+    async fn card_read_by_reference_resolves_only_the_live_row() {
+        use crate::queries::cards::{get_card_by_ref, get_card_by_uid};
+
+        let fixture = PgFixture::start().await.expect("fixture starts");
+        let spec = serde_json::json!({
+            "provider": "openai",
+            "model": "gpt-4o",
+            "messages": [{"role": "user", "content": "hello"}]
+        });
+        seed(&fixture, "Prompt", "twice", "1.0.0", "failed", spec.clone()).await;
+        let live = seed(&fixture, "Prompt", "twice", "1.0.0", "active", spec.clone()).await;
+        let expired = seed(&fixture, "Prompt", "lapsed", "1.0.0", "expired", spec).await;
+        let mut conn = TenantConn::acquire(fixture.app_pool(), fixture.data_tenant_id())
+            .await
+            .expect("tenant connection");
+        let read = |name: &str| {
+            let identity = card_ref(CardKind::Prompt, name, "1.0.0");
+            (identity.name, identity.version)
+        };
+        let (name, version) = read("twice");
+        let row = get_card_by_ref(&mut conn, CardKind::Prompt, &name, &version)
+            .await
+            .expect("the live row resolves");
+        assert_eq!(row.card_uid.as_uuid(), live);
+        let (name, version) = read("lapsed");
+        let missing = get_card_by_ref(&mut conn, CardKind::Prompt, &name, &version)
+            .await
+            .expect_err("an expired row is not the Card");
+        assert_eq!(missing.code(), "WYRD_REGISTRY_404_CARD_NOT_FOUND");
+        let row = get_card_by_uid(&mut conn, &CardUid::from_uuid(expired).expect("uid"))
+            .await
+            .expect("the expired row stays readable by UID");
+        assert_eq!(row.card_uid.as_uuid(), expired);
     }
 
     /// Repository families, their selected policy, full name and bindings,

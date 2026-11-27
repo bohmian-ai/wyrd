@@ -461,6 +461,11 @@ test("the card lookup returns only live readable cards", async ({ server }) => {
   expect(referred.items[0]?.inbound_refs?.map((source) => source.uid)).toEqual([agent.uid]);
   const page = await exact.related(users);
   expect([names(page), page.next_cursor]).toEqual([["reply-agent@1.0.0"], null]);
+  // A Card read names only what the Card references: the Prompt's read never lists the Agent paged above.
+  expect((await exact.get(prompt)).relationships).toEqual({});
+  expect((await exact.get(agent)).relationships?.outbound_refs?.map((edge) => edge.ref.name)).toEqual([
+    "support-reply",
+  ]);
   const prompts = await admin.related(uses);
   expect(names(prompts)).toEqual(["support-reply@1.1.0"]);
   expect(prompts.items[0]?.spec).toBeTruthy();

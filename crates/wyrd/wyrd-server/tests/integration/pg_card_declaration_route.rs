@@ -43,7 +43,7 @@ use wyrd_sql::queries::verifier_executions::{
 };
 use wyrd_storage::settings::{BackendConfig, StorageSettings};
 use wyrd_testing::github::GithubAppMock;
-use wyrd_testing::{Bootstrap, WyrdTestServer};
+use wyrd_testing::{Bootstrap, StatementCapture, WyrdTestServer};
 
 /// An assertion Verifier spec over one `json` slot.
 ///
@@ -3665,12 +3665,9 @@ async fn card_reads_list_latest_and_delete_are_tenant_safe() {
     assert_eq!(by_ref.status(), StatusCode::OK);
     let prompt_body = response_json(by_ref).await;
     assert_eq!(prompt_body["card"]["metadata"]["name"], "composite-prompt");
-    assert!(
-        !prompt_body["card"]["relationships"]["inbound"]
-            .as_array()
-            .expect("inbound relationships are an array")
-            .is_empty()
-    );
+    // The Prompt's read names what it references; the Cards using it are
+    // `cards.related`, never part of the read.
+    assert_eq!(prompt_body["card"]["relationships"], json!({}));
 
     let latest = server
         .oneshot_authenticated(
@@ -6010,64 +6007,54 @@ async fn flat_card_http_contract() {
 }
 
 #[tokio::test(flavor = "current_thread")]
-/// `omit_inbound` bounds the exact `by-ref` read without changing the Card.
+/// A Card read costs the same statements however many Cards reference it.
 ///
-/// A Prompt referenced by one Agent reads with that inbound edge by default;
-/// with `omit_inbound=true` the same Card, status, and outbound edges come
-/// back with no inbound edge. A `uid` must be the UID at that identity, and
-/// the delete route accepts neither key.
+/// A Prompt referenced by one declared Agent is read by reference and by
+/// UID; 1000 more referencing Agents are then seeded and the reads repeat.
+/// Both reads issue the identical statements, none of them a read of the
+/// Cards referencing the Prompt, and return the identical Card with its
+/// outbound relationships only.
 ///
 /// # Panics
-/// Panics when the server, bootstrap, or a request fails, or a bounded read
-/// carries an inbound edge, loses an outbound edge, or accepts another Card's
-/// UID.
-async fn by_ref_read_omits_inbound_edges_on_request() {
+/// Panics when the server, bootstrap, declaration, seeding, or a read fails,
+/// or the statements or Card differ between 1 and 1001 referencing Agents.
+async fn card_read_statements_do_not_grow_with_referencing_cards() {
+    let capture = StatementCapture::installed(&["get_card_by_ref_http", "get_card_http"]);
     let server = WyrdTestServer::start_in_process()
         .await
         .expect("test server starts");
     let Bootstrap::User { jwt, .. } = server
-        .bootstrap_user("omit-inbound-writer", &["editor"])
+        .bootstrap_user("fan-in-writer", &["editor"])
         .await
         .expect("writer bootstraps")
     else {
         panic!("user bootstrap returned a non-user principal");
     };
-    let read = |uri: String| {
-        let request = Request::builder()
-            .method(Method::GET)
-            .uri(uri)
-            .body(Body::empty())
-            .expect("read request builds");
-        let server = &server;
-        let jwt = &jwt;
-        async move {
-            let response = server
-                .oneshot_authenticated(jwt, request)
-                .await
-                .expect("read responds");
-            (response.status(), response_json(response).await)
-        }
-    };
     let declared = server
         .oneshot_authenticated(
             &jwt,
-            prompt_declaration_request("omit-prompt", "omit-inbound-prompt"),
+            prompt_declaration_request("fan-in-prompt", "fan-in-prompt"),
         )
         .await
         .expect("prompt declaration responds");
     assert_eq!(declared.status(), StatusCode::CREATED);
+    let prompt_uid = response_json(declared).await["outcomes"][0]["card_ref"]["uid"]
+        .as_str()
+        .expect("prompt uid")
+        .parse::<Uuid>()
+        .expect("prompt uid parses");
     let agent = server
         .oneshot_authenticated(
             &jwt,
             request_with_body(
-                "omit-inbound-agent",
+                "fan-in-agent",
                 json!({
                     "submissions": [{
                         "apiVersion": "wyrd/v1",
                         "kind": "Agent",
-                        "metadata": {"name": "omit-agent", "version": "1.0.0"},
+                        "metadata": {"name": "fan-in-agent", "version": "1.0.0"},
                         "spec": {
-                            "prompt": {"kind": "Prompt", "name": "omit-prompt", "version": "1.0.0"},
+                            "prompt": {"kind": "Prompt", "name": "fan-in-prompt", "version": "1.0.0"},
                             "execution_route": {"kind": "native"}
                         },
                         "artifacts": []
@@ -6078,69 +6065,76 @@ async fn by_ref_read_omits_inbound_edges_on_request() {
         .await
         .expect("agent declaration responds");
     assert_eq!(agent.status(), StatusCode::CREATED);
-    let agent_uid = response_json(agent).await["outcomes"][0]["card_ref"]["uid"].clone();
-    let prompt = "/v1/cards/by-ref?kind=Prompt&name=omit-prompt&version=1.0.0";
-
-    let (status, full) = read(prompt.to_owned()).await;
-    assert_eq!(status, StatusCode::OK, "{full}");
-    let full = &full["card"];
-    assert_eq!(
-        full["relationships"]["inbound_refs"][0]["ref"]["name"], "omit-agent",
-        "{full}"
-    );
-    let (status, bounded) = read(format!("{prompt}&omit_inbound=true")).await;
-    assert_eq!(status, StatusCode::OK, "{bounded}");
-    let bounded = &bounded["card"];
-    let edges = |key: &str| bounded["relationships"][key].as_array().map_or(0, Vec::len);
-    assert_eq!(
-        (edges("inbound"), edges("inbound_refs")),
-        (0, 0),
-        "{bounded}"
-    );
-    assert_eq!(bounded["metadata"], full["metadata"]);
-    assert_eq!(bounded["spec"], full["spec"]);
-    assert_eq!(bounded["status"], full["status"]);
-
-    // The referencing Agent keeps its outbound edge when its own inbound edges are left unread.
-    let (status, referrer) = read(
-        "/v1/cards/by-ref?kind=Agent&name=omit-agent&version=1.0.0&omit_inbound=true".to_owned(),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "{referrer}");
-    assert_eq!(
-        referrer["card"]["relationships"]["outbound_refs"][0]["ref"]["name"], "omit-prompt",
-        "{referrer}"
-    );
-
-    // The UID names the Card at this identity; another Card's UID reads as not found.
-    let uid = full["metadata"]["uid"].as_str().expect("prompt uid");
-    let (status, exact) = read(format!("{prompt}&uid={uid}&omit_inbound=true")).await;
-    assert_eq!(status, StatusCode::OK, "{exact}");
-    assert_eq!(exact["card"]["metadata"]["uid"], uid);
-    let other = agent_uid.as_str().expect("agent uid");
-    let (status, mismatch) = read(format!("{prompt}&uid={other}")).await;
-    assert_eq!(status, StatusCode::NOT_FOUND, "{mismatch}");
-    assert_eq!(
-        mismatch["code"], "WYRD_REGISTRY_404_CARD_NOT_FOUND",
-        "{mismatch}"
-    );
-
-    let delete = server
-        .oneshot_authenticated(
-            &jwt,
-            Request::builder()
-                .method(Method::DELETE)
-                .uri(format!("{prompt}&omit_inbound=true"))
+    let uris = [
+        "/v1/cards/by-ref?kind=Prompt&name=fan-in-prompt&version=1.0.0".to_owned(),
+        format!("/v1/cards/by-uid/Prompt/{prompt_uid}"),
+    ];
+    let read = || async {
+        capture.take();
+        let mut cards = Vec::new();
+        for uri in &uris {
+            let request = Request::builder()
+                .method(Method::GET)
+                .uri(uri)
                 .body(Body::empty())
-                .expect("delete request builds"),
-        )
-        .await
-        .expect("delete responds");
-    assert_eq!(delete.status(), StatusCode::BAD_REQUEST);
-    assert_eq!(
-        response_json(delete).await["code"],
-        "WYRD_SPEC_400_VALIDATION"
+                .expect("read request builds");
+            let response = server
+                .oneshot_authenticated(&jwt, request)
+                .await
+                .expect("read responds");
+            assert_eq!(response.status(), StatusCode::OK, "{uri}");
+            cards.push(response_json(response).await["card"].clone());
+        }
+        let statements: Vec<String> = capture.take().into_iter().map(|(_, sql)| sql).collect();
+        (cards, statements)
+    };
+    let (one_cards, one_statements) = read().await;
+
+    let agents: Vec<Uuid> = (0..1000).map(|_| Uuid::now_v7()).collect();
+    let pool = server
+        .pg_fixture()
+        .superuser_pool()
+        .expect("superuser pool opens");
+    let mut seed = pool.begin().await.expect("seed transaction");
+    sqlx::query(
+        "INSERT INTO wyrd.cards \
+            (card_uid, data_tenant_id, kind, name, version, spec, spec_hash, status, sub_principal_id, act_principal_id) \
+         SELECT uid, $2, 'Agent', 'fan-in-agent-' || ordinal, '1.0.0', '{}'::jsonb, 'h', 'active', uid, uid \
+         FROM UNNEST($1::uuid[]) WITH ORDINALITY AS seeded(uid, ordinal)",
+    )
+    .bind(&agents)
+    .bind(server.data_tenant_id().as_uuid())
+    .execute(&mut *seed)
+    .await
+    .expect("referencing Agents seed");
+    sqlx::query(
+        "INSERT INTO wyrd.card_relationships \
+            (card_uid, data_tenant_id, target_kind, target_name, target_version, target_uid) \
+         SELECT uid, $2, 'Prompt', 'fan-in-prompt', '1.0.0', $3 FROM UNNEST($1::uuid[]) AS uid",
+    )
+    .bind(&agents)
+    .bind(server.data_tenant_id().as_uuid())
+    .bind(prompt_uid)
+    .execute(&mut *seed)
+    .await
+    .expect("referencing edges seed");
+    seed.commit().await.expect("seed commits");
+    let (many_cards, many_statements) = read().await;
+
+    assert_eq!(one_statements, many_statements);
+    assert!(
+        !one_statements
+            .iter()
+            .any(|sql| sql.contains("card_relationships") && sql.contains("target_uid =")),
+        "{one_statements:#?}"
     );
+    assert_eq!(one_cards, many_cards);
+    for card in &many_cards {
+        assert_eq!(card["metadata"]["uid"], json!(prompt_uid.to_string()));
+        let relationships = card["relationships"].as_object().expect("relationships");
+        assert!(!relationships.contains_key("inbound"), "{card}");
+        assert!(!relationships.contains_key("inbound_refs"), "{card}");
+    }
 
     server.shutdown().await.expect("test server shuts down");
 }

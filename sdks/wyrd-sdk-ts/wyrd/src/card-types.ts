@@ -9100,17 +9100,11 @@ export interface RelatedCardsResponse {
 export type RelatedDirection = "inbound" | "outbound";
 
 /**
- * Server-derived relationship summary for graph, UI, policy, imports, and diff.
+ * Server-derived outbound relationship summary for graph, UI, policy,
+ * imports, and diff. The Cards that reference this one are a paged
+ * collection of their own (`cards.related`), never part of the Card.
  */
 export interface Relationships {
-  /**
-   * Inbound references as normalized display strings.
-   */
-  readonly inbound?: readonly string[];
-  /**
-   * Exact inbound references.
-   */
-  readonly inbound_refs?: readonly CardRelationship[];
   /**
    * Outbound references as normalized display strings.
    */

@@ -436,6 +436,9 @@ relationship), `Skill`, and `Bifrost` (server state) are not Card kinds.
 Every Card uses one envelope: `apiVersion: wyrd/v1`, `metadata`, `kind`,
 `spec`, server-derived `relationships`, and server-managed `status`. There is
 no outer `kind: Card` wrapper and no `spec.type` discriminator.
+`relationships` holds the Card's outbound references only (`outbound`,
+`outbound_refs`); the Cards referencing it are paged through `cards.related`
+(see Related Cards), and a lookup's bounded `inbound_refs` preview.
 `metadata.labels` are short indexed classification fields that humans,
 agents, and inventory views filter on; `metadata.annotations` carry
 longer descriptive context that travels with the Card but is not indexed.
@@ -3432,13 +3435,10 @@ builds the page in the caller's tenant; it is authorized and
 audited as `card.read.related`. The MCP tool `cards.related` is the same
 read.
 
-The exact read `GET /v1/cards/by-ref` returns every inbound edge by
-default. With `omit_inbound=true` (MCP `cards.get` `omit_inbound: true`
-beside `card_ref`) it reads no inbound edge and leaves
-`relationships.inbound` and `inbound_refs` empty; the Card, its status
-and its outbound edges are unchanged, and a reader pages the inbound
-Cards here with `direction: inbound`. An optional `uid` must be the UID
-at that identity, or the read is `WYRD_REGISTRY_404_CARD_NOT_FOUND`.
+A Card read (HTTP by-ref and by-UID, MCP `cards.get`, every SDK and CLI
+get) never embeds the Cards that reference it: those are this paged
+collection, `direction: inbound`. A read issues the same statements
+whatever the number of referencing Cards.
 
 ### Repository listing
 

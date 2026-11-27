@@ -70,15 +70,19 @@ export const PROMPT = { kind: 'Prompt', name: 'support-reply', version: '1.1.0' 
 export const AGENT = { kind: 'Agent', name: 'support', version: '1.0.0' } as const satisfies CardRef;
 export const SERVICE = { kind: 'Service', name: 'support-api', version: '1.0.0' } as const satisfies CardRef;
 export const NATIVE = { kind: 'Prompt', name: 'native-reply', version: '1.0.0' } as const satisfies CardRef;
+/** The Cards referencing each fixture Card, by UID: what `cards.related` inbound and a lookup's `inbound_refs` answer, never part of a Card read. */
+const referencing = new Map<string, readonly CardRef[]>();
+/** `card`, recorded as referenced by `inbound`. */
+const referencedBy = (card: RegisteredCard, inbound: readonly CardRef[]) => (referencing.set(card.metadata.uid ?? '', inbound), card);
 const promptCard = (version: string, spec: object, variables: string[], inbound: CardRef[]) =>
-  ({
+  referencedBy({
     apiVersion: 'wyrd/v1',
     kind: 'Prompt',
     metadata: { name: PROMPT.name, version, uid: `card_prompt_${version}`, labels: { team: 'support' }, spec_hash: `sha256:${version}` },
     spec,
-    relationships: { inbound_refs: inbound.map((ref) => ({ ref })), outbound_refs: [] },
+    relationships: { outbound_refs: [] },
     status: { phase: 'active', prompt: { variables, media_variables: [] } }
-  }) as unknown as RegisteredCard;
+  } as unknown as RegisteredCard, inbound);
 export const prompts: Record<string, RegisteredCard> = {
   '1.0.0': promptCard('1.0.0', { provider: 'openai', model: 'gpt-5', system: 'You answer support tickets.', messages: [{ role: 'user', content: 'Ticket: {{ticket}}' }] }, ['ticket'], []),
   '1.1.0': promptCard(
@@ -99,17 +103,20 @@ export const nativePrompt = {
   kind: 'Prompt',
   metadata: { name: NATIVE.name, version: NATIVE.version, uid: 'card_native' },
   spec: { provider: 'openai', model: 'gpt-5', format: 'responses', body: { input: [{ role: 'user', content: 'Ticket: {{ticket}}' }], future_knob: true } },
-  relationships: { inbound_refs: [], outbound_refs: [] },
+  relationships: { outbound_refs: [] },
   status: { phase: 'active', prompt: { variables: ['ticket'], media_variables: [] } }
 } as unknown as RegisteredCard;
-export const agent = {
-  apiVersion: 'wyrd/v1',
-  kind: 'Agent',
-  metadata: { name: AGENT.name, version: AGENT.version, uid: 'card_agent' },
-  spec: { execution_route: { kind: 'wyrd_gateway', deployment: 'primary' }, prompt: PROMPT },
-  relationships: { outbound_refs: [{ ref: PROMPT }], inbound_refs: [{ ref: SERVICE }] },
-  status: { phase: 'active' }
-} as unknown as RegisteredCard;
+export const agent = referencedBy(
+  {
+    apiVersion: 'wyrd/v1',
+    kind: 'Agent',
+    metadata: { name: AGENT.name, version: AGENT.version, uid: 'card_agent' },
+    spec: { execution_route: { kind: 'wyrd_gateway', deployment: 'primary' }, prompt: PROMPT },
+    relationships: { outbound_refs: [{ ref: PROMPT }] },
+    status: { phase: 'active' }
+  } as unknown as RegisteredCard,
+  [SERVICE]
+);
 /**
  * Verifiers as registered: an ordinary one with parallel steps, a fan-in, a gated and retried step and both
  * requirement positions, in two versions; a session judgment over group sources; and a drift check.
@@ -118,14 +125,14 @@ export const VERIFIER = { kind: 'Verifier', name: 'ticket-policy', version: '1.1
 export const SESSION_VERIFIER = { kind: 'Verifier', name: 'session-quality', version: '1.0.0' } as const satisfies CardRef;
 export const DRIFT_VERIFIER = { kind: 'Verifier', name: 'latency-drift', version: '1.0.0' } as const satisfies CardRef;
 const verifierCard = (ref: CardRef, spec: object, inbound: CardRef[] = []) =>
-  ({
+  referencedBy({
     apiVersion: 'wyrd/v1',
     kind: 'Verifier',
     metadata: { name: ref.name, version: ref.version, uid: `card_verifier_${ref.name}_${ref.version}` },
     spec,
-    relationships: { inbound_refs: inbound.map((each) => ({ ref: each })), outbound_refs: [] },
+    relationships: { outbound_refs: [] },
     status: { phase: 'active' }
-  }) as unknown as RegisteredCard;
+  } as unknown as RegisteredCard, inbound);
 const hasAnswer = { id: 'has-answer', statement: 'The ticket carries an answer', check: { kind: 'assert', path: 'inputs.ticket.answer', operator: 'is_non_empty' } };
 export const verifiers: Record<string, RegisteredCard> = {
   'ticket-policy@1.0.0': verifierCard({ ...VERIFIER, version: '1.0.0' }, { description: 'A support ticket carries an answer.', inputs: { ticket: { type: 'json' } }, requirements: [hasAnswer] }),
@@ -172,7 +179,7 @@ export const service = {
     verified_by: [{ verifier: VERIFIER }, { verifier: { ...VERIFIER, version: '1.0.0' }, runs_on: { kind: 'group_end', after: '10m' } }],
     components: [{ alias: 'agent', ref: AGENT, verified_by: [{ verifier: VERIFIER, runs_on: { kind: 'schedule', cron: '0 * * * *', tz: 'Europe/Berlin' } }] }]
   },
-  relationships: { outbound_refs: [{ ref: AGENT, alias: 'agent' }, { ref: VERIFIER }], inbound_refs: [] },
+  relationships: { outbound_refs: [{ ref: AGENT, alias: 'agent' }, { ref: VERIFIER }] },
   status: { phase: 'active' }
 } as unknown as RegisteredCard;
 export const REPOSITORY = { kind: 'Repository', name: 'payments-api', version: '1.4.0' } as const satisfies CardRef;
@@ -199,7 +206,7 @@ const repositoryCard = (name: string, version: string, selected: string, selecte
     kind: 'Repository',
     metadata: { name, version, uid: `card_repository_${name}_${version}` },
     spec: { provider: 'github', host: 'github.com', repository_id: repositoryId, verified_by: verifiedBy },
-    relationships: { inbound_refs: [], outbound_refs: [] },
+    relationships: { outbound_refs: [] },
     status: { phase: 'active', repository: { selected: version === selected, selected_version: selected, selected_bindings: selectedBindings, full_name: fullName } }
   }) as unknown as RegisteredCard;
 /** Repository Cards: ready, access removed on GitHub, and a selected policy that binds nothing. */
@@ -469,7 +476,7 @@ function emptied(value: unknown): unknown {
   if ('rows' in object) return { ...(object as unknown as QueryResult), rows: [], terminal: terminal(0) };
   if ('items' in object) return { items: [], next_cursor: null };
   if ('artifacts' in object) return { artifacts: [] };
-  if ('metadata' in object) return { ...object, relationships: { inbound_refs: [], outbound_refs: [] }, status: { phase: 'active', prompt: { variables: [], media_variables: [] } } };
+  if ('metadata' in object) return { ...object, relationships: { outbound_refs: [] }, status: { phase: 'active', prompt: { variables: [], media_variables: [] } } };
   return value;
 }
 
@@ -679,7 +686,7 @@ export function lookup(request: CardTypes.CardLookupRequest): CardTypes.CardLook
   const item = (ref: CardRef, card: RegisteredCard) => ({
     card: { ...(summary(ref.version, 'active', ref.kind, ref.name) as object), card_uid: card.metadata.uid } as CardTypes.CardSummary,
     ...(request.include_spec ? { spec: card.spec as CardTypes.CardLookupItem['spec'] } : {}),
-    ...(request.include_inbound ? { inbound_refs: (card.relationships?.inbound_refs ?? []).map((edge) => edge.ref) } : {})
+    ...(request.include_inbound ? { inbound_refs: [...(referencing.get(card.metadata.uid ?? '') ?? [])] } : {})
   });
   const byRef = (request.refs ?? []).flatMap((ref) => {
     const card = cardByRef(ref);
@@ -696,8 +703,9 @@ export function lookup(request: CardTypes.CardLookupRequest): CardTypes.CardLook
 
 /** A `cards.related` answer over the fixtures: the root's edges of the asked direction and kinds, looked up as `lookup` does, on one page. */
 export function related(request: CardTypes.RelatedCardsRequest): CardTypes.RelatedCardsResponse {
-  const edges = cardByRef(request.card_ref)?.relationships?.[request.direction === 'inbound' ? 'inbound_refs' : 'outbound_refs'] ?? [];
-  const refs = edges.map((edge) => edge.ref).filter((ref) => !request.kinds?.length || request.kinds.includes(ref.kind));
+  const root = cardByRef(request.card_ref);
+  const ends = request.direction === 'inbound' ? (referencing.get(root?.metadata.uid ?? '') ?? []) : (root?.relationships?.outbound_refs ?? []).map((edge) => edge.ref);
+  const refs = ends.filter((ref) => !request.kinds?.length || request.kinds.includes(ref.kind));
   return { items: lookup({ refs, include_spec: request.include_spec, include_inbound: request.include_inbound }).items, next_cursor: null };
 }
 

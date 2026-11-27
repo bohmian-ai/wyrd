@@ -96,6 +96,8 @@ export type WireRequest =
   /** One page of Repository families with selection, access and bindings: the `cards/repositories` read. */
   | ({ readonly op: 'cards.repositories' } & CardTypes.ListRepositoriesRequest)
   | { readonly op: 'verification.get_execution_details'; readonly execution_id: string }
+  /** The reader's own assessment of one finding of the selected report and one page of other authors'. */
+  | ({ readonly op: 'verification.get_finding_feedback'; readonly execution_id: string } & CardTypes.FindingFeedbackQuery)
   | ({ readonly op: 'verification.list_invocations'; readonly execution_id: string } & CardTypes.ExecutionPageQuery)
   | ({ readonly op: 'verification.list_publications'; readonly execution_id: string } & CardTypes.ExecutionPageQuery)
   | ({ readonly op: 'verification.get_publication'; readonly execution_id: string; readonly step_id: string; readonly name: string } & CardTypes.PublicationSelector)
@@ -137,6 +139,7 @@ export interface WireResponses {
   'cards.related': CardTypes.RelatedCardsResponse;
   'cards.repositories': CardTypes.ListRepositoriesResponse;
   'verification.get_execution_details': CardTypes.VerificationDetails;
+  'verification.get_finding_feedback': CardTypes.FindingFeedbackPage;
   'verification.list_invocations': CardTypes.InvocationPage;
   'verification.list_publications': CardTypes.PublicationPage;
   'verification.get_publication': CardTypes.Publication;

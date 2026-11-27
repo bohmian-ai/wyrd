@@ -1,5 +1,6 @@
 <script>
   import CopyBtn from './CopyBtn.svelte';
+  import Code from './Code.svelte';
   import Fact from './Fact.svelte';
   import { REPOS, CONN, UNDECLARED_TOML } from './catalog.js';
   import { ui, access, readiness, connected } from './store.svelte.js';
@@ -29,7 +30,7 @@
   <section class="section" aria-labelledby="d-h">
     <div class="section-head"><h2 class="h" id="d-h">Declare it</h2><CopyBtn label="Copy wyrd.toml" text={UNDECLARED_TOML} /></div>
     <p class="prose">Add this file at the repository root, point verifier at your own Verifier definitions, then run:</p>
-    <pre class="code small-code" data-testid="decl">{UNDECLARED_TOML}</pre>
+    <Code code={UNDECLARED_TOML} lang="toml" class="small-code" data-testid="decl" />
     <div class="ident"><code class="mono">{cmd}</code><CopyBtn label="Copy command" text={cmd} /></div>
     <p class="note">The server infers the Repository Card name, provider, host and repository_id, verifies them against this connection, registers the Card and selects that exact version.</p>
   </section>

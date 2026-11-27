@@ -321,7 +321,17 @@ impl GithubAppMock {
     /// # Errors
     /// Returns [`WyrdTestServerError::Bind`] when no port can be bound.
     pub fn start() -> Result<Self, WyrdTestServerError> {
-        let listener = std::net::TcpListener::bind(("127.0.0.1", 0))
+        Self::start_on(0)
+    }
+
+    /// Serve the mock on loopback `port` (`0` picks a free one) on the shared
+    /// Wyrd runtime; a fixed port lets a server configured before the mock
+    /// starts, such as `dev:full`'s, reach it.
+    ///
+    /// # Errors
+    /// Returns [`WyrdTestServerError::Bind`] when `port` cannot be bound.
+    pub fn start_on(port: u16) -> Result<Self, WyrdTestServerError> {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", port))
             .map_err(|error| WyrdTestServerError::Bind(error.to_string()))?;
         listener
             .set_nonblocking(true)

@@ -24,9 +24,10 @@ function tool(request: WireRequest): { name: string; arguments: Record<string, u
     case 'cards.lookup':
     case 'cards.related':
     case 'cards.repositories':
-    // No MCP tool lists a Card's files, counts the Card inventory or reads a retained file's text yet; the host's refusal of the call is the read's outcome.
+    // No MCP tool lists a Card's files, counts the Card inventory, reads a retained file's text or reads finding feedback; the host's refusal of the call is the read's outcome.
     case 'cards.list_artifacts':
     case 'cards.inventory':
+    case 'verification.get_finding_feedback':
     case 'verification.read_publication_text':
     case 'bifrost.query':
     case 'bifrost.query_profile':

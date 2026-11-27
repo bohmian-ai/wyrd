@@ -46,10 +46,12 @@ designed but not yet built.
   mode, blue-black canvas and lighter panels in dark mode, cobalt (light) / periwinkle (dark)
   as the primary accent, and lime as the observation and evidence signal. Lime, green, amber,
   and red are the same hue in both modes; only the primary accent and the neutrals shift.
-  Code blocks sit on the dark panel field in both modes, lifted above the dark canvas.
+  Code blocks use a light surface and dark ink in light mode, and the dark panel
+  field in dark mode. Light mode deepens the syntax hues toward ink, so every token holds
+  4.5:1 on the code field and on an anchored line (`--code-hit`).
   An editor the reader types into, such as the Query SQL editor, is a work surface rather
   than a code block: it sits on `--surface` with `--text` ink in both modes, keywords and
-  binds in `--declare`, and code string and number colours only on the dark field.
+  binds in `--declare`, with syntax-role colors readable against each theme's field.
   Layout, type, geometry, and interaction behavior remain shared.
 - The Observe canvas roles (navigation surface, selected/filter border, log info fill and
   series 3–5) were adopted on 2026-11-02 from the approved Observe boards: their dark values
@@ -80,12 +82,17 @@ designed but not yet built.
 | Warning | `--warn` | `#f0a13c` | `#f0a13c` | caution, with a non-color cue |
 | Failure | `--danger` | `#e2484d` | `#e2484d` | failed judgment or error, with a non-color cue |
 | Failure soft | `--danger-soft` | `#fbe9ea` | `#2b1a22` | failure context field |
-| Code surface | `--code-bg` | `#12141c` | `#12141c` | code and terminal blocks |
-| Code ink | `--code-text` | `#e6e4da` | `#e6e4da` | default code text |
-| Code comment | `--code-muted` | `#8f92a5` | `#8f92a5` | code comments and punctuation |
-| Code keyword | `--code-keyword` | `#7a8cff` | `#7a8cff` | keywords and storage |
-| Code string | `--code-string` | `#c5f23b` | `#c5f23b` | strings and literal values |
-| Code number | `--code-number` | `#f0a13c` | `#f0a13c` | numbers, constants, function names |
+| Code surface | `--code-bg` | `#ffffff` | `#12141c` | code and terminal blocks |
+| Code ink | `--code-text` | `#101014` | `#e6e4da` | default code text |
+| Code comment | `--code-muted` | `#62626d` | `#8f92a5` | code comments, punctuation and line numbers |
+| Code keyword | `--code-keyword` | `#4452cf` | `#7a8cff` | keywords and storage |
+| Code string | `--code-string` | `#5c6f21` | `#c5f23b` | strings and literal values |
+| Code number | `--code-number` | `#845b29` | `#f0a13c` | numbers, constants, function names |
+| Anchored line | `--code-hit` | `#eceefe` | `#21253c` | the lines a finding names, with a `--declare` edge |
+| Critical | `--sev-critical` | `#b91c1c` | `#f87171` | critical finding badge |
+| High | `--sev-high` | `#c2410c` | `#fb923c` | high finding badge |
+| Medium | `--sev-medium` | `#a16207` | `#facc15` | medium finding badge |
+| Low | `--sev-low` | `#475569` | `#94a3b8` | low finding badge |
 | Navigation surface | `--nav-surface` | `#eef0f4` | `#0e1017` | the primary navigation rail |
 | Selected/filter border | `--selected-border` | `#4d5ef0` | `#3a4170` | applied WHERE, pressed segment, open filter control, zoom badge |
 | Log info fill | `--level-info` | `#4d5ef0` | `#3a4170` | info segment of a severity timeline; warn and error use `--warn` and `--danger` |
@@ -278,3 +285,12 @@ Recorded so nobody re-adds it by accident: the parent-company mark and wordmark 
 chrome; lime secondary actions; the client/server/control plane color roles; the five-pixel radius, 2–3px borders, and
 hard-offset shadow dial with its lift/sink motion; Archivo, Space Grotesk, JetBrains Mono,
 Fraunces, and the arcade/pixel faces; and runtime Google Fonts imports.
+
+### Finding severity
+
+A code review finding's severity has its own `--sev-*` tokens, independent of the status
+and verdict tokens: severity describes a finding and is never a verdict. Every severity
+badge has the same shape (2px outline, `--surface` fill, same weight) and carries its
+glyph and word: critical ■, high ▲, medium ◆, low ○. The hue colours word, glyph and
+outline; the `--surface` fill keeps each label at 4.5:1 in both modes on every row,
+open summary and hover field.

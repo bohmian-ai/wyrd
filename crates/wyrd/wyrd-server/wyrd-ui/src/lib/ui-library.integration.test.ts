@@ -3015,6 +3015,61 @@ test('a reader of the subject but not the Verifier previews and downloads a reco
   expect([file.status, await file.text()]).toEqual([200, 'beta']);
 });
 
+/** A deployment hosting Python Verifiers, each test on its own server. */
+const capturing = serverTest({ perTest: true, verificationRuntime: true });
+
+capturing('a completed execution shows each step\'s captured value apart from publications, through every host', async ({ server }) => {
+  // Setup: `captures-values` ran for two items; its steps captured 0, false, null, a list and one value per item, and published nothing.
+  const cards = await Cards.connect();
+  const receipt = await cards.declareFromPath(fixture('cards/captured_values/value-desk.yaml'));
+  const bundle = mkdtempSync(join(tmpdir(), 'wyrd-ui-value-desk-'));
+  await cards.pull(receipt.root, bundle);
+  const root = declared(receipt);
+  const { key } = await runtimeAccount({ kind: 'Service', name: root.name });
+  const desk = WyrdState.fromPath(bundle, { client: WyrdClient.connect({ credential: key, workloadUid: root.uid }) });
+  await desk.startBifrost();
+  const submitted = await desk.run('agent').observe.submit('captures-values', { items: [1, 2] });
+  if (submitted.kind !== 'queued') throw new Error('captures-values queues an execution');
+  await submitted.execution.wait({ timeoutMs: 60_000 });
+  await desk.shutdown();
+  const executionId = submitted.execution.id;
+
+  const client = WyrdClient.connect();
+  const mcp = await mcpOver(server.baseUrl, client);
+  try {
+    for (const [host, executor] of [['node', nodeExecutor(client)], ['mcp', mcp.executor]] as const) {
+      // The completed details hold every captured value as recorded, falsy and empty ones included.
+      const first = await loadExecution({ executionId, node: 'step:none', details: true }, { executor });
+      const opened = data(first, host);
+      if (opened.details?.state !== 'populated') throw new Error(`${host}: ${JSON.stringify(opened.details)}`);
+      expect(opened.details.data.outcome.verdict, host).toBe('passed');
+      expect(Object.fromEntries(opened.details.data.outcome.steps.map((step) => [step.id, step.output])), host).toEqual({ zero: 0, off: false, none: null, listed: [2, 'two', null], doubled: [2, 4] });
+
+      // Each step's inspector shows its own value as the final step output, never as missing.
+      const shown = render(VerificationExecution, { ...first, onaction: vi.fn() });
+      for (const [id, text] of [['zero', '0'], ['off', 'false'], ['none', 'null'], ['listed', '[\n  2,\n  "two",\n  null\n]']] as const) {
+        await shown.rerender({ ...(await loadExecution({ executionId, node: `step:${id}`, details: true }, { executor })), onaction: vi.fn() });
+        const step = within(shown.container).getByRole('region', { name: `Step ${id}` });
+        const final = [...step.querySelectorAll('.field')].find((field) => field.querySelector('.label')?.textContent === 'Final step output');
+        expect(final?.querySelector('pre')?.textContent, `${host} ${id}`).toBe(text);
+        expect(step, `${host} ${id}`).not.toHaveTextContent('contains no captured step output');
+      }
+
+      // A fanout item's invocation keeps its own producer; the final output stays the whole aggregate and no publication appears.
+      const item = { item_index: 1, iteration_index: null, attempt: 1 };
+      await shown.rerender({ ...(await loadExecution({ executionId, node: 'step:doubled', producer: item, details: true }, { executor })), onaction: vi.fn() });
+      const doubled = within(shown.container).getByRole('region', { name: 'Step doubled' });
+      expect(doubled.querySelector('[data-producer]'), host).toHaveAttribute('data-producer', 'item 1 · attempt 1');
+      const aggregate = [...doubled.querySelectorAll('.field')].find((field) => field.querySelector('.label')?.textContent === 'Final step output');
+      expect(aggregate?.querySelector('pre')?.textContent, host).toBe('[\n  2,\n  4\n]');
+      expect(doubled.querySelector('[data-preview]'), host).toBeNull();
+      shown.unmount();
+    }
+  } finally {
+    await mcp.close();
+  }
+});
+
 deferred('TASK-005: a Repository grant reads that Repository\'s review sets and nothing of another Repository', async ({ server }) => {
   // Setup: Repositories `api` and `web` both run the `ci-gate` Verifier. `api` is reviewed under two policy versions, `web` once.
   const github = server.githubApp;
@@ -3197,4 +3252,226 @@ deferred('TASK-007: a pull request execution keeps its recorded GitHub delivery 
   } finally {
     await mcp.close();
   }
+});
+
+deferred('TASK-007: refused, recovered and superseded GitHub deliveries read as recorded through the Node and MCP hosts, and reading changes nothing', async ({ server }) => {
+  // Setup: `acme/api` runs the `ci-gate` Verifier on its pull requests; each passes once CI publishes for its head.
+  const github = server.githubApp;
+  const admin = await connectGithub(server);
+  const cards = await Cards.connect({ client: admin });
+  const principals = await Principals.connect({ client: admin });
+  const connection = await GithubConnection.connect({ client: admin });
+  const evidence = await verify.Evidence.connect({ client: admin });
+  await cards.declareFromPath(fixture('cards/deferred_evidence/repository.yaml'));
+  const api = (await declarePolicy(cards, github.host, 'acme/api', 'gated')).name;
+  const status = async (id: string) => (await verify.Execution.connect(id, { client: admin })).status();
+  /** Review pull request `number` at `head` and return its one member once it waits for CI and its in-progress Check is delivered, so its terminal delivery is the Check update. */
+  const admit = async (number: number, head: string, key: string) => {
+    github.setPullRequest(1, number, 'b1'.repeat(20), head);
+    const [id] = (await connection.reviewPullRequest({ host: github.host, repository_id: '1', number }, key)).executions;
+    await vi.waitFor(
+      async () => {
+        const state = await status(id);
+        expect([state.waiting?.includes('ci'), state.github_delivery?.status]).toEqual([true, 'delivered']);
+      },
+      { timeout: 30_000, interval: 200 }
+    );
+    return id;
+  };
+  /** `id`'s status once it completed and GitHub delivery recorded something other than pending. */
+  const settled = async (id: string) =>
+    vi.waitFor(
+      async () => {
+        const state = await status(id);
+        expect([state.status, state.github_delivery?.status === 'pending']).toEqual(['completed', false]);
+        return state;
+      },
+      { timeout: 60_000, interval: 500 }
+    );
+
+  // GitHub refuses the terminal Check update of pull request 7: a failed delivery, never retried, beside its passed verdict.
+  const refused = await admit(7, 'a7'.repeat(20), 'task-007-refused');
+  github.failNextDeliveryRequest('PATCH /check-runs', 'refuse');
+  await evidence.publish('ci', { status: 'green' }, { repository: 'acme/api', commit: 'a7'.repeat(20) });
+  const refusedState = await settled(refused);
+  expect([refusedState.github_delivery, refusedState.result?.outcome.verdict]).toEqual([{ status: 'failed', reason: 'github_refused' }, 'passed']);
+
+  // GitHub applies pull request 8's Check update but its answer is lost: delivery retries and records it delivered.
+  const recovered = await admit(8, 'a8'.repeat(20), 'task-007-recovered');
+  github.failNextDeliveryRequest('PATCH /check-runs', 'lose_answer');
+  await evidence.publish('ci', { status: 'green' }, { repository: 'acme/api', commit: 'a8'.repeat(20) });
+  const recoveredState = await settled(recovered);
+  expect([recoveredState.github_delivery, recoveredState.result?.outcome.verdict]).toEqual([{ status: 'delivered' }, 'passed']);
+
+  // Pull request 9 is pushed to while its terminal Check update is in flight: the earlier execution is skipped as superseded, and the newer one waits with its own in-progress Check.
+  const earlier = await admit(9, 'a9'.repeat(20), 'task-007-earlier');
+  const held = github.stallNextDeliveryRequest('PATCH /check-runs');
+  await evidence.publish('ci', { status: 'green' }, { repository: 'acme/api', commit: 'a9'.repeat(20) });
+  await held.arrived();
+  const later = await admit(9, 'b9'.repeat(20), 'task-007-later');
+  held.release();
+  const earlierState = await settled(earlier);
+  expect([earlierState.github_delivery, earlierState.result?.outcome.verdict]).toEqual([{ status: 'skipped', reason: 'superseded' }, 'passed']);
+  const laterState = await status(later);
+  expect([laterState.status, laterState.github_delivery, laterState.pull_request?.head.sha]).toEqual(['waiting', { status: 'delivered' }, 'b9'.repeat(20)]);
+
+  // The settled executions' scheduling rows are removed while Postgres stays available.
+  for (const id of [refused, recovered, earlier]) server.removeSettledExecutionRow(id);
+  server.flushBifrost();
+
+  // What the tenant has recorded before any UI read: its executions, its results, and every request GitHub received.
+  const retained = await Bifrost.connect({ client: admin });
+  const counted = async () => {
+    server.flushBifrost();
+    const [[executions], [results]] = await Promise.all(
+      ['SELECT count(DISTINCT execution_id) AS n FROM bifrost.verification.execution_inputs', 'SELECT count(*) AS n FROM bifrost.verification.results'].map((sql) =>
+        retained.sql(sql, [], z.object({ n: z.coerce.number() }))
+      )
+    );
+    return { executions: executions.n, results: results.n, provider: github.deliveryRequests() };
+  };
+  const recorded = await counted();
+
+  // A viewer of the `api` family only, with no Verifier or GitHub configuration grant.
+  const assignments = [{ role: 'viewer', scope: { card: { family: { kind: 'Repository', name: api } } } }] as const;
+  const reader = WyrdClient.connect({ credential: (await principals.createServicePrincipal({ name: 'outcome-reader', assignments })).credential });
+  const mcp = await mcpOver(server.baseUrl, reader);
+  try {
+    for (const [host, executor] of [['node', nodeExecutor(reader)], ['mcp', mcp.executor]] as const) {
+      const requests: WireRequest[] = [];
+      const recording: Executor = { run: (batch, signal) => (requests.push(...batch), executor.run(batch, signal)) };
+      for (const [id, before, outcome] of [
+        [refused, refusedState, 'failed'],
+        [recovered, recoveredState, 'delivered'],
+        [earlier, earlierState, 'skipped'],
+        [later, laterState, 'delivered']
+      ] as const) {
+        const loaded = await loadExecution({ executionId: id, node: 'none' }, { executor: recording });
+        const shown = data(loaded, `${host} ${outcome}`);
+        // Each execution keeps its own pull request head, verdict and delivery: the earlier one on pull request 9 is never the later one's.
+        for (const field of ['status', 'pull_request', 'result', 'github_delivery'] as const) expect(shown.status[field], `${host} ${outcome} ${field}`).toEqual(before[field]);
+        const view = render(VerificationExecution, loaded);
+        const delivery = view.container.querySelector('[data-github-delivery]');
+        expect(delivery, `${host} ${outcome}`).toHaveAttribute('data-github-delivery', outcome);
+        expect(view.container.querySelector('[data-verdict]'), `${host} ${outcome}`).toHaveAttribute('data-verdict', before.result?.outcome.verdict ?? '');
+        view.unmount();
+      }
+      const reads = ['verification.get_execution', 'cards.get_by_ref', 'cards.get_by_uid', 'bifrost.query', 'verification.list_invocations'];
+      expect(requests.filter((request) => !reads.includes(request.op)), host).toEqual([]);
+    }
+  } finally {
+    await mcp.close();
+  }
+  // Reading started no execution, judged nothing again and sent GitHub nothing: no retry of the refusal, no update of the waiting one's Check.
+  expect(await counted()).toEqual(recorded);
+});
+
+deferred('TASK-007: a pinned earlier review set and its member keep their recorded GitHub delivery through every host after the queue row is removed and the pull request moves on', async ({ server }) => {
+  // Setup: `acme/api` runs `ci-gate` on pull request 7. Head A is reviewed and waits; head B supersedes it before it starts and passes once CI publishes.
+  const github = server.githubApp;
+  const admin = await connectGithub(server);
+  const cards = await Cards.connect({ client: admin });
+  const principals = await Principals.connect({ client: admin });
+  const connection = await GithubConnection.connect({ client: admin });
+  await cards.declareFromPath(fixture('cards/deferred_evidence/repository.yaml'));
+  const api = (await declarePolicy(cards, github.host, 'acme/api', 'gated')).name;
+  const review = (key: string) => connection.reviewPullRequest({ host: github.host, repository_id: '1', number: 7 }, key);
+  github.setPullRequest(1, 7, 'b1'.repeat(20), REVIEW_HEAD);
+  const earlier = await review('task-007-pinned');
+  github.setPullRequest(1, 7, 'b1'.repeat(20), 'b3'.repeat(20));
+  const later = await review('task-007-newer');
+  const [member] = earlier.executions;
+  const newer = await verify.Execution.connect(later.executions[0], { client: admin });
+  await vi.waitFor(async () => expect((await newer.status()).waiting).toContain('ci'), { timeout: 30_000, interval: 200 });
+  await (await verify.Evidence.connect({ client: admin })).publish('ci', { status: 'green' }, { repository: 'acme/api', commit: 'b3'.repeat(20) });
+  expect((await newer.wait({ timeoutMs: 30_000 })).outcome.verdict).toBe('passed');
+  const before = await (await verify.Execution.connect(member, { client: admin })).status();
+  expect([before.status, before.github_delivery, before.pull_request?.generation]).toEqual(['cancelled', { status: 'pending' }, earlier.generation]);
+
+  // Action: the member's scheduling row is removed, then the pull request receives a new head while the pinned link is open.
+  server.removeSettledExecutionRow(member);
+  github.setPullRequest(1, 7, 'b1'.repeat(20), 'c4'.repeat(20));
+  expect(github.deliverPullRequest(server.baseUrl, 101, 1, 7, 'synchronize')).toBe(202);
+  const PINNED = { repository: api, number: 7, generation: earlier.generation };
+  const MEMBER = { executionId: member, node: 'none' };
+  const range = { from: new Date(Date.now() - 3_600_000).toISOString(), to: new Date(Date.now() + 60_000).toISOString() };
+
+  // A viewer of the `api` family only, with no Verifier or GitHub configuration grant, and a viewer of `web` alone.
+  const viewer = async (name: string, family: string) =>
+    WyrdClient.connect({ credential: (await principals.createServicePrincipal({ name, assignments: [{ role: 'viewer', scope: { card: { family: { kind: 'Repository', name: family } } } }] })).credential });
+  const reader = await viewer('pinned-reader', api);
+  const outsider = await viewer('pinned-outsider', 'web');
+  const mcp = await mcpOver(server.baseUrl, reader);
+  try {
+    for (const [host, executor] of [['node', nodeExecutor(reader)], ['mcp', mcp.executor]] as const) {
+      // Read twice, as a refresh would: the pinned set stays the earlier one while the plain link has moved on, and its member keeps its own recorded delivery.
+      for (const read of ['first', 'refresh']) {
+        const sets = await vi.waitFor(
+          async () => {
+            server.flushBifrost();
+            const loaded = await loadReviewSets(PINNED, { executor, range });
+            if (loaded.result.state !== 'populated') throw new Error(`${host}: ${JSON.stringify(loaded.result)}`);
+            expect(loaded.result.data.sets, `${host} ${read}`).toHaveLength(3);
+            return loaded.result.data;
+          },
+          { timeout: 30_000, interval: 500 }
+        );
+        expect(sets.current, `${host} ${read}`).not.toBe(earlier.generation);
+        expect(sets.selected?.generation, `${host} ${read}`).toBe(earlier.generation);
+        expect(sets.selected?.members.map(({ execution_id, status }) => [execution_id, status]), `${host} ${read}`).toEqual([[member, 'cancelled']]);
+        const shown = data(await loadExecution(MEMBER, { executor }), `${host} ${read}`);
+        for (const field of ['status', 'pull_request', 'result', 'github_delivery'] as const) expect(shown.status[field], `${host} ${read} ${field}`).toEqual(before[field]);
+      }
+    }
+  } finally {
+    await mcp.close();
+  }
+
+  // A custom app's server reads the same pinned set and member with its own key, and never returns the key.
+  for (const [component, input] of [['ReviewSets', PINNED], ['VerificationExecution', MEMBER]] as const) {
+    const answer = await loadExamplePanel({ request: new Request('http://app.test/view/load', { method: 'POST', body: JSON.stringify({ component, input, range }) }) } as never);
+    const text = await answer.text();
+    expect(text).not.toContain(server.apiKey);
+    expect(JSON.parse(text), component).toMatchObject(
+      component === 'ReviewSets'
+        ? { result: { state: 'populated', data: { selected: { generation: earlier.generation, members: [{ execution_id: member }] } } } }
+        : { result: { state: 'populated', data: { status: { status: 'cancelled', github_delivery: { status: 'pending' }, pull_request: { generation: earlier.generation } } } } }
+    );
+  }
+
+  // The built `ui://wyrd/view` artifact draws the pinned set and the member's pending delivery through host tools/call alone, answered by the real MCP server as the reader.
+  const artifactHost = new Client({ name: 'wyrd-ui-artifact-host', version: '1.0.0' }, { versionNegotiation: { mode: 'auto' } });
+  await artifactHost.connect(new StreamableHTTPClientTransport(new URL('/mcp', server.baseUrl), { fetch: reader.httpAuth }));
+  try {
+    const doc = {
+      version: 'wyrd.view/v1',
+      catalogId: 'wyrd.ui/v1',
+      range,
+      panels: [
+        { id: 'sets', component: 'ReviewSets', input: PINNED },
+        { id: 'member', component: 'VerificationExecution', input: MEMBER }
+      ]
+    };
+    const built = await appBridgeView(doc, async (name, args) => ((await artifactHost.callTool({ name, arguments: args })).structuredContent ?? {}) as object);
+    const panel = (id: string) => built.document.querySelector(`[data-panel="${id}"]`) as Element;
+    await vi.waitFor(() => expect(panel('member').querySelector('[data-github-delivery]')).toHaveAttribute('data-github-delivery', 'pending'));
+    await vi.waitFor(() => expect(panel('sets').querySelectorAll('.outs tbody tr')).toHaveLength(1));
+    expect(panel('sets').querySelector('.setrow[aria-current="true"]')?.textContent).toContain(earlier.generation.slice(0, 8));
+    expect(panel('member').querySelector('[data-github-delivery]')).not.toHaveTextContent('queued');
+    // Every MCP tool it called is a read tool.
+    const reads = ['verification.get_execution', 'cards.get', 'bifrost.query', 'verification.list_invocations'];
+    expect(built.calls.map((call) => call.name).filter((name) => !reads.includes(name))).toEqual([]);
+  } finally {
+    await artifactHost.close();
+  }
+
+  // A reader without the `api` grant finds neither the member nor the pinned set, and reads no provider detail.
+  const refused = await loadExecution(MEMBER, { executor: nodeExecutor(outsider) });
+  expect(refused.result).toMatchObject({ state: 'error', problem: { code: 'WYRD_VERIFICATION_404_EXECUTION_NOT_FOUND' } });
+  const unseen = await loadReviewSets(PINNED, { executor: nodeExecutor(outsider), range });
+  // The pinned set reads exactly as a pull request that was never reviewed.
+  const neverReviewed = await loadReviewSets({ repository: api, number: 99 }, { executor: nodeExecutor(admin), range });
+  expect(unseen.result).toEqual(neverReviewed.result);
+  expect(unseen.result.state).toBe('empty');
+  for (const answer of [refused, unseen]) expect(JSON.stringify(answer.result)).not.toMatch(/github_delivery|acme\/api|b1b1b1/);
 });

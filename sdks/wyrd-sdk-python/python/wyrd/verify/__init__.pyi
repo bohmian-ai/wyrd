@@ -442,6 +442,8 @@ class VerificationDetails(TypedDict, Generic[DataT]):
     subject: CardRefWire
     outcome: OutcomeDetails[DataT]
     deployment_environment: NotRequired[str]
+    review: NotRequired[ReviewInspection]
+    """Where the selected code review report is and how its anchors resolve."""
 
 class VerificationResultWire(TypedDict, Generic[DataT]):
     """A result as ``Execution.status()`` carries it under ``result``."""
@@ -710,6 +712,59 @@ class ApprovalReceipt(TypedDict):
     decided_at: str | None
     """RFC 3339 UTC time the decision was accepted."""
     reason: str | None
+
+class ReportSource(TypedDict):
+    """The step output, and fanout item, holding a code review report."""
+
+    step: str
+    item: NotRequired[int]
+
+class CommentPlacement(TypedDict):
+    """Where GitHub delivery places one finding's comment."""
+
+    placement: Literal["inline", "summary", "refused"]
+    suggestion: NotRequired[bool]
+    """``inline`` only: whether the comment carries the suggested edit."""
+    reason: NotRequired[str]
+    """``refused`` only: why an anchor did not resolve."""
+
+class AnchorSource(TypedDict):
+    """Retained source one anchor resolves to, or why it does not."""
+
+    state: Literal["retained", "refused"]
+    step: NotRequired[str]
+    pointer: NotRequired[str]
+    """``retained`` only: JSON Pointer into ``step``'s output to the source text."""
+    first_line: NotRequired[int]
+    """``retained`` only: the line number of the text's first line."""
+    changed: NotRequired[bool]
+    """``retained`` only: whether the anchor lies inside a head-side diff hunk."""
+    reason: NotRequired[str]
+
+class AnchorInspection(TypedDict):
+    """One anchor of one finding."""
+
+    role: Literal["location", "evidence", "suggested_edit"]
+    index: int
+    source: AnchorSource
+
+class FindingInspection(TypedDict):
+    """One finding's comment placement and anchors, by report-local ID."""
+
+    id: str
+    comment: CommentPlacement
+    anchors: list[AnchorInspection]
+
+class ReviewInspection(TypedDict):
+    """``VerificationDetails["review"]``: the server's code review report selection."""
+
+    state: Literal["no_retained_envelope", "selected", "invalid", "ambiguous", "unavailable"]
+    source: NotRequired[ReportSource]
+    findings: NotRequired[list[FindingInspection]]
+    sources: NotRequired[list[ReportSource]]
+    candidates: NotRequired[int]
+    reason: NotRequired[str]
+    message: NotRequired[str]
 
 class ExecutionState(TypedDict, Generic[DataT]):
     """``Execution.status()``: the lifecycle, terminal error, visible result, and grouping."""

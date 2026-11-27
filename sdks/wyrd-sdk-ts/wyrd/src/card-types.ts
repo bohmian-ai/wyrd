@@ -483,6 +483,24 @@ export interface AnalyticsExecution {
 }
 
 /**
+ * One finding anchor and the retained source that holds it.
+ */
+export interface AnchorInspection {
+  /**
+   * Zero-based position in that list.
+   */
+  readonly index: number;
+  /**
+   * The list it belongs to.
+   */
+  readonly role: AnchorRole;
+  /**
+   * Where it is retained, or why it is not.
+   */
+  readonly source: AnchorSource;
+}
+
+/**
  * A report finding anchor the retained source does not hold.
  */
 export interface AnchorProblem {
@@ -500,6 +518,56 @@ export interface AnchorProblem {
  * Why a finding anchor was refused.
  */
 export type AnchorProblemReason = "anchor_commit_mismatch" | "anchor_path_unknown" | "anchor_source_unavailable" | "anchor_out_of_range";
+
+/**
+ * Which list of a finding an anchor belongs to.
+ */
+export type AnchorRole = "location" | "evidence" | "suggested_edit";
+
+/**
+ * Whether retained source holds an anchor.
+ */
+export type AnchorSource = AnchorSourceRetained | AnchorSourceRefused;
+
+/**
+ * The retained source does not hold the anchor.
+ */
+export interface AnchorSourceRefused {
+  /**
+   * Why.
+   */
+  readonly reason: AnchorProblemReason;
+  readonly state: "refused";
+}
+
+/**
+ * The text at `pointer` in step `step`'s output of the same details
+ * response holds the anchor's lines. That text's first line is line
+ * `first_line` of the file, so anchor line `n` is its line
+ * `n - first_line + 1`.
+ */
+export interface AnchorSourceRetained {
+  /**
+   * Whether the anchor's lines lie inside one head-side diff hunk,
+   * where GitHub can hold an inline comment; `false` for context
+   * outside the change.
+   */
+  readonly changed: boolean;
+  /**
+   * The file line the text starts at: 1 for a whole file side, a
+   * context span's own start otherwise.
+   */
+  readonly first_line: number;
+  /**
+   * RFC 6901 JSON Pointer to the text string in that output.
+   */
+  readonly pointer: string;
+  readonly state: "retained";
+  /**
+   * The step whose output retains the text.
+   */
+  readonly step: TaskId;
+}
 
 /**
  * Validated value for free-form Card annotations.
@@ -864,6 +932,32 @@ export interface AssetRevisionSummary {
    * Title of the revision.
    */
   readonly title: string;
+}
+
+/**
+ * One verified delegation hop projected into a durable audit record.
+ *
+ * The projection is deliberately identity-only: a delegation chain reaches
+ * audit from a token the verifier already accepted, so the record needs the
+ * delegator's identity and the exact workload root it was acting under,
+ * never the credential that carried them. Steps are stored in the same initiator-first
+ * order the verifier produced, because the order is the delegation, not an
+ * incidental encoding.
+ */
+export interface AuditDelegationStep {
+  /**
+   * Stable identity of the delegating principal.
+   */
+  readonly principal_id: PrincipalId;
+  /**
+   * Card-free kind discriminator of the delegating principal.
+   */
+  readonly principal_kind: PrincipalKindTag;
+  /**
+   * Exact Service root the delegator acted under; absent for a
+   * rootless hop.
+   */
+  readonly workload_uid?: CardUid | null;
 }
 
 /**
@@ -1774,6 +1868,42 @@ export interface Citation {
 }
 
 /**
+ * The report envelope discriminator.
+ */
+export type CodeReviewFormat = "code_review";
+
+/**
+ * The standard code review report: one review's summary, how much of its
+ * scope it covered, and its findings.
+ *
+ * Every member is present; an unlocated finding has empty location arrays
+ * and an unavailable remediation is `null`. Severity and confidence describe
+ * each finding and never decide a verdict.
+ */
+export interface CodeReviewReport {
+  /**
+   * What the review covered.
+   */
+  readonly coverage: Coverage;
+  /**
+   * The findings, each with a report-unique `id`.
+   */
+  readonly findings: readonly Finding[];
+  /**
+   * Always `code_review`.
+   */
+  readonly format: CodeReviewFormat;
+  /**
+   * The review's overall summary.
+   */
+  readonly summary: string;
+  /**
+   * Always `1`.
+   */
+  readonly version: ReportVersion;
+}
+
+/**
  * A code execution runtime.
  */
 export type CodeRuntime = "python";
@@ -1837,6 +1967,42 @@ export interface ColumnRename {
   readonly to: string;
 }
 
+/**
+ * Where GitHub delivery prepares one finding. This is review content, not
+ * a delivery receipt.
+ */
+export type CommentPlacement = CommentPlacementInline | CommentPlacementSummary | CommentPlacementRefused;
+
+/**
+ * An inline comment inside a head-side diff hunk.
+ */
+export interface CommentPlacementInline {
+  readonly placement: "inline";
+  /**
+   * Whether the comment carries the finding's suggested edit.
+   */
+  readonly suggestion: boolean;
+}
+
+/**
+ * Listed in the Check summary with the problem of its first refused
+ * anchor.
+ */
+export interface CommentPlacementRefused {
+  readonly placement: "refused";
+  /**
+   * The refusal.
+   */
+  readonly reason: AnchorProblemReason;
+}
+
+/**
+ * Listed in the Check summary only.
+ */
+export interface CommentPlacementSummary {
+  readonly placement: "summary";
+}
+
 export type CommitSha = string;
 
 /**
@@ -1883,6 +2049,11 @@ export interface Condition {
    */
   readonly path: Reference;
 }
+
+/**
+ * How well the evidence supports a finding.
+ */
+export type Confidence = "high" | "medium" | "low";
 
 /**
  * Immutable tenant-scoped Operator connection name, unique per provider.
@@ -1952,6 +2123,20 @@ export interface CopyAnalyticsAssetRequest {
    * Title of the copy; the source title when absent.
    */
   readonly title?: string | null;
+}
+
+/**
+ * How much of its scope a review covered.
+ */
+export interface Coverage {
+  /**
+   * Whether the review covered everything it was asked to.
+   */
+  readonly complete: boolean;
+  /**
+   * What it could not cover, and why.
+   */
+  readonly limitations: readonly string[];
 }
 
 /**
@@ -3747,6 +3932,25 @@ export interface FeatureDriftReport {
 export type FeatureName = string;
 
 /**
+ * Who recorded one assessment, retained without a live account join.
+ */
+export interface FeedbackAuthor {
+  /**
+   * Who acted for it when it last saved, initiator first; empty when it
+   * acted itself.
+   */
+  readonly delegation?: readonly AuditDelegationStep[];
+  /**
+   * The authenticated principal the assessment belongs to.
+   */
+  readonly principal_id: PrincipalId;
+  /**
+   * Its kind: a person (`user`, `tenant_admin`) or a `service`.
+   */
+  readonly principal_kind: PrincipalKindTag;
+}
+
+/**
  * Ordered field declaration used by Wyrd data schemas and model signatures.
  */
 export interface FieldSpec {
@@ -3828,6 +4032,172 @@ export interface FieldSpec2Input {
    * Whether the column is nullable. Defaults to `true`.
    */
   readonly nullable?: boolean;
+}
+
+/**
+ * One review finding.
+ */
+export interface Finding {
+  /**
+   * How well the evidence supports it.
+   */
+  readonly confidence: Confidence;
+  /**
+   * Supporting source; empty when none.
+   */
+  readonly evidence: readonly SourceAnchor[];
+  /**
+   * The explanation and its impact.
+   */
+  readonly explanation: string;
+  /**
+   * Unique within the report; kept unchanged through aggregation and
+   * every delivery retry.
+   */
+  readonly id: string;
+  /**
+   * Where the problem is; empty when it has no source location.
+   */
+  readonly locations: readonly SourceAnchor[];
+  /**
+   * How to fix it, or `null` when the review offers no remediation.
+   */
+  readonly remediation: Remediation | null;
+  /**
+   * Impact if the finding holds.
+   */
+  readonly severity: Severity;
+  /**
+   * One-line title.
+   */
+  readonly title: string;
+}
+
+/**
+ * A principal's assessment of one finding.
+ */
+export type FindingAssessment = "correct" | "incorrect" | "not_actionable";
+
+/**
+ * One principal's current assessment of one finding.
+ */
+export interface FindingFeedback {
+  /**
+   * The assessment.
+   */
+  readonly assessment: FindingAssessment;
+  /**
+   * Its author.
+   */
+  readonly author: FeedbackAuthor;
+  /**
+   * When it was first saved, by the database clock.
+   */
+  readonly created_at: string;
+  /**
+   * The note, when one was saved.
+   */
+  readonly note?: string | null;
+  /**
+   * The selected result whose report holds the finding.
+   */
+  readonly result_id: VerificationResultId;
+  /**
+   * Starts at 1 and advances with every change.
+   */
+  readonly revision: number;
+  /**
+   * The finding assessed.
+   */
+  readonly target: FindingTarget;
+  /**
+   * When it last changed, by the database clock.
+   */
+  readonly updated_at: string;
+}
+
+/**
+ * The current feedback on one finding: the caller's own assessment and a
+ * page of other authors' assessments, oldest first.
+ */
+export interface FindingFeedbackPage {
+  /**
+   * The caller's own assessment; absent when it has none.
+   */
+  readonly mine?: FindingFeedback | null;
+  /**
+   * Continuation to the next page; absent on the last.
+   */
+  readonly next_cursor?: string | null;
+  /**
+   * Other authors' assessments on this page.
+   */
+  readonly others: readonly FindingFeedback[];
+}
+
+/**
+ * `GET /v1/verification/executions/{execution_id}/feedback` query.
+ */
+export interface FindingFeedbackQuery {
+  /**
+   * Opaque continuation from the previous page's `next_cursor`.
+   */
+  readonly cursor?: string | null;
+  /**
+   * The report-local finding ID.
+   */
+  readonly finding: string;
+  /**
+   * The fanout item holding the report, when the step fans out.
+   */
+  readonly item?: number | null;
+  /**
+   * Other authors' assessments per page, 1–100; 50 when omitted.
+   */
+  readonly limit?: number | null;
+  /**
+   * The step whose output holds the report.
+   */
+  readonly step: TaskId;
+}
+
+/**
+ * One selected report finding as the retained source places it.
+ */
+export interface FindingInspection {
+  /**
+   * Every anchor, in [`Finding::anchors`] order.
+   */
+  readonly anchors: readonly AnchorInspection[];
+  /**
+   * How a GitHub `COMMENT` review of the report prepares the finding.
+   */
+  readonly comment: CommentPlacement;
+  /**
+   * The report-local finding ID.
+   */
+  readonly id: string;
+}
+
+/**
+ * One finding of the report a completed execution's selected result holds:
+ * the report's producer step and fanout item, and the report-local finding
+ * ID. The same ID in another report or execution is another finding.
+ */
+export interface FindingTarget {
+  /**
+   * The report-local finding ID.
+   */
+  readonly finding: string;
+  /**
+   * The zero-based fanout item holding the report; absent for a step
+   * that does not fan out.
+   */
+  readonly item?: number | null;
+  /**
+   * The step whose output holds the report.
+   */
+  readonly step: TaskId;
 }
 
 /**
@@ -5491,6 +5861,11 @@ export interface InputWait {
    */
   readonly task_id: TaskId;
 }
+
+/**
+ * Why a details read carries no report inspection.
+ */
+export type InspectionUnavailableReason = "definition_unavailable";
 
 /**
  * OTel-canonical instrumentation scope.
@@ -9121,6 +9496,20 @@ export interface Relationships {
 export type RelativeArtifactPath = string;
 
 /**
+ * How to fix a finding.
+ */
+export interface Remediation {
+  /**
+   * What to change and why.
+   */
+  readonly explanation: string;
+  /**
+   * A replacement of one exact source range, or `null`.
+   */
+  readonly suggested_edit: SuggestedEdit | null;
+}
+
+/**
  * Bounded sequential repetition of one step's action.
  *
  * Each iteration and its step requirements settle before `until` is
@@ -9137,6 +9526,22 @@ export interface Repeat {
    */
   readonly until: Condition;
 }
+
+/**
+ * The step output, or fanout item of one, that held a report envelope.
+ */
+export interface ReportSource {
+  /**
+   * The zero-based fanout item; absent for a step that does not fan out.
+   */
+  readonly item?: number | null;
+  /**
+   * The step.
+   */
+  readonly step: TaskId;
+}
+
+export type ReportVersion = 1;
 
 /**
  * One Repository Card family, or one reachable repository without a Card.
@@ -9513,6 +9918,89 @@ export interface ResourceAnyOf {
  * object is a JSON Schema. Both serialize exactly as authored.
  */
 export type ResponseFormat = NamedResponseFormat | Readonly<Record<string, JsonValue>>;
+
+/**
+ * What a completed execution's selected result holds of a standard code
+ * review report, derived by the server at read time from
+ * [`select_report`] over its accepted final step outputs.
+ *
+ * It references retained outputs; it never copies a report or source
+ * payload, re-executes work or changes a verdict. A report's validity,
+ * ambiguity or absence describes review content only.
+ */
+export type ReviewInspection = ReviewInspectionNoRetainedEnvelope | ReviewInspectionSelected | ReviewInspectionInvalid | ReviewInspectionAmbiguous | ReviewInspectionUnavailable;
+
+/**
+ * More than one output holds an envelope, so none is the report.
+ */
+export interface ReviewInspectionAmbiguous {
+  /**
+   * Every candidate counted.
+   */
+  readonly candidates: number;
+  /**
+   * The first [`MAX_INSPECTED_SOURCES`] candidates, in step order.
+   */
+  readonly sources: readonly ReportSource[];
+  readonly state: "ambiguous";
+}
+
+/**
+ * Exactly one output holds an envelope that is not a usable report.
+ */
+export interface ReviewInspectionInvalid {
+  /**
+   * The problem, for a reader.
+   */
+  readonly message: string;
+  /**
+   * The stable [`ReportProblem::reason`].
+   */
+  readonly reason: string;
+  /**
+   * Where it is retained.
+   */
+  readonly source: ReportSource;
+  readonly state: "invalid";
+}
+
+/**
+ * No accepted successful output retains a report envelope. Capture may
+ * have omitted an authored report, so this never proves none was
+ * authored.
+ */
+export interface ReviewInspectionNoRetainedEnvelope {
+  readonly state: "no_retained_envelope";
+}
+
+/**
+ * Exactly one output holds a valid report: the step output, or fanout
+ * item of one, at `source` of the same details response.
+ */
+export interface ReviewInspectionSelected {
+  /**
+   * Each finding's retained source and GitHub comment placement, in
+   * report order.
+   */
+  readonly findings: readonly FindingInspection[];
+  /**
+   * Where the report is retained.
+   */
+  readonly source: ReportSource;
+  readonly state: "selected";
+}
+
+/**
+ * The server cannot inspect the result for a report now; generic
+ * details remain readable.
+ */
+export interface ReviewInspectionUnavailable {
+  /**
+   * Why.
+   */
+  readonly reason: InspectionUnavailableReason;
+  readonly state: "unavailable";
+}
 
 /**
  * `POST /v1/principals/{id}/revoke` body.
@@ -10823,6 +11311,33 @@ export interface SampleInput {
 export type SampleInputKind = "Pandas" | "Polars" | "Arrow" | "Numpy" | "Torch" | "Tf" | "Dict" | "List" | "Tuple" | "Str" | "None";
 
 /**
+ * `PUT /v1/verification/executions/{execution_id}/feedback` body: the
+ * caller's own assessment of one finding.
+ */
+export interface SaveFindingFeedbackRequest {
+  /**
+   * The assessment.
+   */
+  readonly assessment: FindingAssessment;
+  /**
+   * The revision of the caller's assessment this save replaces, as last
+   * read; absent for a first assessment. A save that changes the
+   * assessment or note is refused unless it is current; one identical to
+   * the current assessment returns it whatever this says.
+   */
+  readonly expected_revision?: number | null;
+  /**
+   * An optional plain-text note of at most [`MAX_FEEDBACK_NOTE_CHARS`]
+   * Unicode scalar values.
+   */
+  readonly note?: string | null;
+  /**
+   * The finding assessed.
+   */
+  readonly target: FindingTarget;
+}
+
+/**
  * Scalar type of one bound value.
  */
 export type ScalarType = "string" | "integer" | "float" | "boolean";
@@ -11045,6 +11560,11 @@ export interface SetMaintainerRequest {
 }
 
 /**
+ * A finding's impact. It describes the finding, not the verdict.
+ */
+export type Severity = "critical" | "high" | "medium" | "low";
+
+/**
  * SHA-256 digest as exactly 64 lowercase hexadecimal characters.
  */
 export type Sha256Hex = string;
@@ -11115,6 +11635,28 @@ export interface SortKeyWire {
    * Null placement.
    */
   readonly null_order: NullOrderWire;
+}
+
+/**
+ * An inclusive line range of one file at one commit.
+ */
+export interface SourceAnchor {
+  /**
+   * The commit whose content the lines index.
+   */
+  readonly commit: string;
+  /**
+   * Last line, inclusive, at least `start_line`.
+   */
+  readonly end_line: number;
+  /**
+   * Canonical repository-relative path.
+   */
+  readonly path: string;
+  /**
+   * First line, one-based.
+   */
+  readonly start_line: number;
 }
 
 /**
@@ -11576,7 +12118,8 @@ export interface StepResult {
    */
   readonly id: TaskId;
   /**
-   * The action output, when capture permits it.
+   * The action output, when capture permits it. A captured `null` is
+   * present as `null`; an absent field means no output was captured.
    */
   readonly output?: JsonValue;
   /**
@@ -11622,6 +12165,20 @@ export interface StoredArtifactEntry {
    * Stored byte length.
    */
   readonly size_bytes: number;
+}
+
+/**
+ * A suggested replacement of exactly one retained source range.
+ */
+export interface SuggestedEdit {
+  /**
+   * The range the replacement replaces.
+   */
+  readonly location: SourceAnchor;
+  /**
+   * The complete replacement text of that range.
+   */
+  readonly replacement: string;
 }
 
 /**
@@ -12267,6 +12824,13 @@ export interface VerificationDetails {
    */
   readonly outcome: OutcomeDetails;
   /**
+   * The server's inspection of the code review report `outcome.steps`
+   * hold: which output, if any, is the report and where retained source
+   * holds each finding anchor. Absent from a server that does not
+   * inspect reports; a client never infers the report itself.
+   */
+  readonly review?: ReviewInspection | null;
+  /**
    * The caller's application Run, when there is one.
    */
   readonly run_id?: RunId | null;
@@ -12426,6 +12990,15 @@ export interface VerificationResult {
    */
   readonly verifier: CardRef;
 }
+
+/**
+ * Durable identity of one canonical Verification Result.
+ *
+ * Minted for a completed execution's result: the row in
+ * `bifrost.verification.results` and every detail row join on
+ * (`data_tenant_id`, `result_id`), and the settled execution points at it.
+ */
+export type VerificationResultId = string;
 
 /**
  * Server-derived verification state projected onto `card.status`.

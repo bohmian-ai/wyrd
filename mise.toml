@@ -1367,6 +1367,10 @@ run = """
 set -Eeuo pipefail
 cargo build -p wyrd-server -p wyrd-cli
 scripts/dev/example-app.sh prepare
+# Without a real GitHub App (CONTRIBUTING.md), a local one serves the demo repository and one pull request.
+# A separate build: one with the server would unify the test harness's features into the development server.
+github=
+if [[ -z ${WYRD_GITHUB_APP_ID:-} ]]; then cargo build -p wyrd-testing --bin dev-github; github=1; fi
 # Each service runs in its own process group, so stopping one stops all of its children.
 # The app stops first so its telemetry drains into a still-running server.
 set -m
@@ -1388,6 +1392,18 @@ config=${WYRD_CONFIG_HOME:-${XDG_CONFIG_HOME:-$HOME/.config}/wyrd}
 credentials=$config/credentials.toml
 ui=http://127.0.0.1:${WYRD_UI_PORT:-3000}
 started=$(mktemp)
+if [[ -n $github ]]; then
+  settings=target/dev/github.env
+  rm -f "$settings"
+  scripts/dev/example-app.sh github "$settings" "$credentials" &
+  github=$!
+  pids+=($github)
+  until [[ -f $settings ]]; do
+    kill -0 "$github" 2>/dev/null || { echo "the local GitHub App exited before it was ready" >&2; exit 1; }
+    sleep 1
+  done
+  source "$settings"
+fi
 WYRD_CONFIG_PATH="$PWD/tests/fixtures/mockserver/server.toml" WYRD_KMS_BACKEND=memory WYRD_KMS_ACTIVE_KEY=dev scripts/postgres/dev-server.sh &
 server=$!
 pids+=($server)
@@ -1416,7 +1432,7 @@ done
 # A failed setup or batch leaves the server, UI and MockServer running for diagnosis.
 if scripts/dev/example-app.sh setup; then
   # Registers the demo repository for pull request review once GitHub covers it, then exits; never awaited below.
-  scripts/dev/example-app.sh register &
+  scripts/dev/example-app.sh register ${github:+--review 1} &
   review=$!
   scripts/dev/example-app.sh serve &
   app=$!
@@ -1435,7 +1451,11 @@ else
   batch="not sent: setup FAILED; the server, UI and MockServer are still running for diagnosis"
 fi
 if [[ -n $review ]]; then
-  reviews="registers bohmian-ai/wyrd-example-py once GitHub is connected (see CONTRIBUTING.md); its review lines report progress"
+  if [[ -n $github ]]; then
+    reviews="reviews pull request #1 of bohmian-ai/wyrd-example-py on the local GitHub App; its review lines print the pull request and report links"
+  else
+    reviews="registers bohmian-ai/wyrd-example-py once GitHub is connected (see CONTRIBUTING.md); its review lines report progress"
+  fi
 else
   reviews="not started: setup FAILED"
 fi

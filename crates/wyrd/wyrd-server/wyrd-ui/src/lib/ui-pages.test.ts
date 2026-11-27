@@ -508,6 +508,7 @@ import { EXECUTIONS, fixtureExecutor, PROMPT, SERVICE, stateExecutors, VERIFIER,
 import { readExecution, verifyInputs, verifyStep, writeExecution } from '$lib/verify-host';
 import { load as loadExecutionPage } from '../routes/t/[tenantKey]/verify/executions/[executionId]/+page.server';
 import ExecutionPage from '../routes/t/[tenantKey]/verify/executions/[executionId]/+page.svelte';
+import { PUT as saveFeedback } from '../routes/t/[tenantKey]/verify/executions/[executionId]/feedback/+server';
 import { load as loadCardDetail } from '../routes/t/[tenantKey]/cards/detail/+page.server';
 import CardDetail from '../routes/t/[tenantKey]/cards/detail/+page.svelte';
 import { load as loadVerify } from '../routes/t/[tenantKey]/verify/+page.server';
@@ -859,6 +860,77 @@ test('TASK-006: an execution page decides one exact approval occurrence once and
   fetched.mockRestore();
   page.unmount();
 });
+
+test('an execution page opens one finding from its URL and saves feedback on it once through the host', async () => {
+  // Setup: the link names the report and its `refund-window` finding; the reader saved `correct` at revision 2.
+  expect(writeExecution({ node: 'report', finding: 'refund-window' })).toBe('?node=report&finding=refund-window');
+  expect(readExecution('exec_1', new URLSearchParams('node=report&finding=refund-window'))).toEqual({ executionId: 'exec_1', node: 'report', finding: 'refund-window' });
+  // A later page of other reviewers keeps the server's cursor beside the finding it continues.
+  expect(writeExecution({ node: 'report', finding: 'refund-window', feedback: 'others/1' })).toBe('?node=report&finding=refund-window&feedback=others%2F1');
+  expect(readExecution('exec_1', new URLSearchParams('node=report&finding=refund-window&feedback=others%2F1'))).toEqual({ executionId: 'exec_1', node: 'report', finding: 'refund-window', feedback: 'others/1' });
+  host.executor = fixtureExecutor;
+  const url = new URL(`http://ui.test/t/acme/verify/executions/${EXECUTIONS.reviewed}?node=report&finding=refund-window`);
+  const loaded = { ...(await loadExecutionPage({ locals: { browserSession: { client: () => ({}), api: vi.fn() } }, params: { tenantKey: 'acme', executionId: EXECUTIONS.reviewed }, url, request: new Request(url) } as never)), tenant: { key: 'acme', name: 'Acme' } };
+  const page = render(ExecutionPage, { data: loaded } as never);
+  const feedback = () => page.container.querySelector('[data-finding="refund-window"] [data-feedback]') as HTMLElement;
+  expect((page.container.querySelector('[data-finding="refund-window"]') as HTMLDetailsElement).open).toBe(true);
+  expect(feedback().querySelector('[data-feedback-assessment]')).toHaveTextContent('Correct');
+  const answers: ((response: Response | Error) => void)[] = [];
+  const fetched = vi.spyOn(globalThis, 'fetch').mockImplementation(() => new Promise<Response>((resolve, reject) => answers.push((answer) => (answer instanceof Error ? reject(answer) : resolve(answer)))));
+  vi.mocked(invalidateAll).mockClear();
+
+  // One PUT names the exact finding, the kept note and the revision read; a second submit while it is pending sends nothing.
+  await fireEvent.click(within(feedback()).getByRole('button', { name: 'Change feedback' }));
+  await fireEvent.click(within(feedback()).getByRole('radio', { name: 'Incorrect' }));
+  await fireEvent.click(within(feedback()).getByRole('button', { name: 'Submit feedback' }));
+  await waitFor(() => expect(within(feedback()).getByRole('button', { name: /Submitting feedback/ })).toBeDisabled());
+  await fireEvent.submit(feedback().querySelector('form') as HTMLFormElement);
+  const sent = { method: 'PUT', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ target: { step: 'review', finding: 'refund-window' }, assessment: 'incorrect', note: 'Policy doc says 30.', expected_revision: 2 }) };
+  expect(fetched.mock.calls).toEqual([['/t/acme/verify/executions/exec_reviewed/feedback', sent]]);
+
+  // A stale revision is refused beside the kept form, and the feedback is read again.
+  answers[0](Response.json({ code: 'WYRD_VERIFICATION_409_FEEDBACK_CONFLICT', title: 'Feedback changed', status: 409 }, { status: 409 }));
+  await waitFor(() => expect(feedback()).toHaveTextContent('Your feedback on this finding changed since you read it.'));
+  expect(within(feedback()).getByRole('radio', { name: 'Incorrect' })).toBeChecked();
+  expect(invalidateAll).toHaveBeenCalledTimes(1);
+
+  // A save reports the stored revision and that nothing goes to GitHub.
+  await fireEvent.click(within(feedback()).getByRole('button', { name: 'Submit feedback' }));
+  answers[1](Response.json({ assessment: 'incorrect', revision: 3 }));
+  await waitFor(() => expect(feedback()).toHaveTextContent('Feedback saved (revision 3). It is not sent to GitHub.'));
+  expect(invalidateAll).toHaveBeenCalledTimes(2);
+
+  // A refused save is denied: the feedback stays readable and offers no save.
+  await fireEvent.click(within(feedback()).getByRole('button', { name: 'Change feedback' }));
+  await fireEvent.click(within(feedback()).getByRole('radio', { name: 'Correct' }));
+  await fireEvent.click(within(feedback()).getByRole('button', { name: 'Submit feedback' }));
+  answers[2](Response.json({ code: 'WYRD_PERMISSION_403_DENIED_RBAC', title: 'Permission denied', status: 403 }, { status: 403 }));
+  await waitFor(() => expect(feedback()).toHaveTextContent('WYRD_PERMISSION_403_DENIED_RBAC'));
+  expect(within(feedback()).queryByRole('button', { name: 'Submit feedback' })).toBeNull();
+  fetched.mockRestore();
+  page.unmount();
+});
+
+test('the feedback route forwards only a valid save of the session itself and relays the server answer', async () => {
+  const api = vi.fn(async () => Response.json({ revision: 1 }));
+  const event = (body: unknown) => ({ locals: { browserSession: { api } }, params: { tenantKey: 'acme', executionId: 'exec/1' }, request: new Request('http://ui.test/x', { method: 'PUT', body: JSON.stringify(body) }) }) as never;
+  const save = { target: { step: 'review', finding: 'refund-window' }, assessment: 'correct', note: 'ok', expected_revision: 1 };
+  expect(await (await saveFeedback(event(save))).json()).toEqual({ revision: 1 });
+  expect(api.mock.calls).toEqual([['PUT', '/verification/executions/exec%2F1/feedback', save]]);
+  // An unknown assessment, an over-long note or a field the operation does not take is refused here and never forwarded.
+  for (const bad of [{ ...save, assessment: 'maybe' }, { ...save, note: 'x'.repeat(2001) }, { ...save, execution_id: 'other' }, null]) {
+    const answer = await saveFeedback(event(bad));
+    expect(answer.status).toBe(400);
+    expect(await answer.json()).toMatchObject({ code: 'WYRD_SPEC_400_VALIDATION' });
+  }
+  expect(api).toHaveBeenCalledTimes(1);
+  // The server's stable problem is relayed with its status.
+  api.mockResolvedValueOnce(Response.json({ code: 'WYRD_VERIFICATION_409_FEEDBACK_CONFLICT', title: 'Feedback changed', status: 409 }, { status: 409 }));
+  const conflict = await saveFeedback(event(save));
+  expect(conflict.status).toBe(409);
+  expect(await conflict.json()).toMatchObject({ code: 'WYRD_VERIFICATION_409_FEEDBACK_CONFLICT' });
+});
+
 test('executions list, facets and charts read one population in bounded shared queries', async () => {
   const where = [{ column: 'status', value: 'completed' }, { column: 'verdict', value: null }];
   const context = () => {

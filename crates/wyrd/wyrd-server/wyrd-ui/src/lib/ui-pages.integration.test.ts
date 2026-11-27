@@ -5,6 +5,7 @@
  * evidence exported over stock OTLP. Nothing here mocks the server or the BFF.
  */
 import { execFileSync, spawn } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { closeSync, mkdtempSync, openSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { createServer as createHttpServer, request as httpRequest } from 'node:http';
 import { createServer } from 'node:net';
@@ -3072,6 +3073,272 @@ reviewing('TASK-006: an approver reads each waiting approval in the execution pa
   }
 });
 
+reviewing('a person reads a completed code review report in the execution page and assesses one finding through its form, and a viewer only reads it', async ({ server }) => {
+  // Setup: `reports-findings` ran directly for the `review-desk` Service; its `review` step answered one code review report with findings F-1 and F-2.
+  const tenant = server.tenantSlug;
+  const adminKey = server.bootstrapService(['admin'], 'feedback_ui_admin');
+  const viewerKey = server.bootstrapService(['viewer'], 'feedback_ui_viewer');
+  const admin = WyrdClient.connect({ credential: adminKey });
+  const cards = await Cards.connect({ client: admin });
+  const receipt = await cards.declareFromPath(fixture('cards/finding_feedback/review-desk.yaml'));
+  const bundle = mkdtempSync(join(tmpdir(), 'wyrd-ui-review-desk-'));
+  await cards.pull(receipt.root, bundle);
+  const root = declared(receipt);
+  const { key } = await runtimeAccount({ kind: 'Service', name: root.name });
+  const desk = WyrdState.fromPath(bundle, { client: WyrdClient.connect({ credential: key, workloadUid: root.uid }) });
+  await desk.startBifrost();
+  const { execution_id: executionId, outcome } = await desk.run('agent').observe.verify('reports-findings', { answer: 2 });
+  await desk.shutdown();
+  server.flushBifrost();
+  expect(outcome.verdict).toBe('passed');
+  const execution = await verify.Execution.connect(executionId, { client: admin });
+  const before = (await execution.details()).outcome;
+  const target = { step: 'review', finding: 'F-1' };
+  const feedbackUri = `${server.baseUrl}/v1/verification/executions/${executionId}/feedback`;
+  const asAdmin = async (init: RequestInit = {}): Promise<RequestInit> => ({ ...init, headers: { 'content-type': 'application/json', 'x-wyrd-access-token': `Bearer ${await admin.accessToken()}` } });
+  const feedback = async (): Promise<{ mine?: unknown; others: unknown[] }> => (await fetch(`${feedbackUri}?step=review&finding=F-1`, await asAdmin())).json();
+
+  buildUi();
+  const bff = await startBff(server.baseUrl);
+  const browser = await chromium.launch();
+  try {
+    const base = `${bff.url}/t/${tenant}`;
+    const opened = `${base}/verify/executions/${executionId}?node=report&finding=F-1`;
+    const page = await signIn(browser, bff.url, tenant, adminKey);
+
+    // The finding named in the link is the one open, with an empty form whose choice is required.
+    await page.goto(opened);
+    const finding = page.locator('[data-finding="F-1"]');
+    await expect.poll(() => finding.getAttribute('open')).not.toBeNull();
+    const form = finding.locator('[data-feedback-form]');
+    await form.getByRole('button', { name: 'Submit feedback' }).click();
+    expect(await form.getByRole('alert').textContent()).toContain('Choose an assessment before submitting.');
+    expect((await feedback()).mine).toBeUndefined();
+
+    // A first save is stored and read back after reload as revision 1, for this exact finding.
+    await form.getByLabel('Incorrect').check();
+    await form.getByLabel('Note (optional)').fill('Working is shown.');
+    await form.getByRole('button', { name: 'Submit feedback' }).click();
+    const saved = finding.locator('[data-feedback-saved]');
+    await expect.poll(() => saved.textContent(), { timeout: 30_000 }).toContain('revision 1');
+    await page.reload();
+    expect(await saved.locator('[data-feedback-assessment]').getAttribute('data-feedback-assessment')).toBe('incorrect');
+    expect(await saved.locator('[data-feedback-note]').textContent()).toBe('Working is shown.');
+    expect(await saved.locator('[data-feedback-target]').textContent()).toBe(`${executionId} · steps.review.output · F-1`);
+    await captureRepositories(page, 'execution-report-feedback-saved');
+
+    // Changing it names the revision read, so it becomes revision 2.
+    await finding.getByRole('button', { name: 'Change feedback' }).click();
+    await form.getByLabel('Correct', { exact: true }).check();
+    await form.getByRole('button', { name: 'Submit feedback' }).click();
+    await expect.poll(() => saved.textContent(), { timeout: 30_000 }).toContain('revision 2');
+
+    // Saved elsewhere meanwhile, a change from this stale page conflicts and overwrites nothing; a reload offers the newer value to correct.
+    const newer: unknown = await (await fetch(feedbackUri, await asAdmin({ method: 'PUT', body: JSON.stringify({ target, assessment: 'not_actionable', expected_revision: 2 }) }))).json();
+    await finding.getByRole('button', { name: 'Change feedback' }).click();
+    await form.getByLabel('Incorrect').check();
+    await form.getByRole('button', { name: 'Submit feedback' }).click();
+    await expect.poll(() => finding.textContent(), { timeout: 30_000 }).toContain('WYRD_VERIFICATION_409_FEEDBACK_CONFLICT');
+    expect((await feedback()).mine).toEqual(newer);
+    await page.reload();
+    expect(await saved.textContent()).toContain('revision 3');
+
+    // A viewer reads the assessment as another reviewer's. The server refuses the viewer's save, which stores nothing, and the form becomes read only.
+    const viewer = await signIn(browser, bff.url, tenant, viewerKey);
+    await viewer.goto(opened);
+    const theirs = viewer.locator('[data-finding="F-1"]');
+    await expect.poll(() => theirs.locator('[data-feedback-others]').textContent()).toContain('Not actionable');
+    await theirs.getByLabel('Correct', { exact: true }).check();
+    await theirs.getByRole('button', { name: 'Submit feedback' }).click();
+    await expect.poll(() => theirs.textContent(), { timeout: 30_000 }).toContain('WYRD_PERMISSION_403_DENIED_RBAC');
+    expect(await theirs.locator('[data-feedback-form]').count()).toBe(0);
+    expect(await theirs.locator('[data-feedback-readonly]').count()).toBe(1);
+    expect((await feedback()).others).toEqual([]);
+    await captureRepositories(viewer, 'execution-report-feedback-viewer');
+
+    // Fifty-one other reviewers assess F-1 and one assesses only F-2. The first page shows fifty; the server's cursor reaches the last, beside the reader's own; F-2's stays on F-2.
+    const assess = async (credential: string, body: unknown) => {
+      const reviewer = WyrdClient.connect({ credential });
+      const response = await fetch(feedbackUri, { method: 'PUT', body: JSON.stringify(body), headers: { 'content-type': 'application/json', 'x-wyrd-access-token': `Bearer ${await reviewer.accessToken()}` } });
+      expect(response.ok).toBe(true);
+    };
+    for (let index = 0; index < 51; index += 1) await assess(server.bootstrapService(['admin'], `feedback_ui_reviewer_${index}`), { target, assessment: 'correct', note: `reviewer ${index}` });
+    await assess(server.bootstrapService(['admin'], 'feedback_ui_rounding'), { target: { step: 'review', finding: 'F-2' }, assessment: 'incorrect', note: 'Only about rounding.' });
+    await page.goto(opened);
+    const others = finding.locator('[data-feedback-others]');
+    await expect.poll(() => others.locator('li').count()).toBe(50);
+    expect(await others.locator('.label').textContent()).toBe('Other reviewers · 50+');
+    expect(await others.textContent()).toContain('reviewer 0');
+    expect(await others.textContent()).not.toContain('reviewer 50');
+    await others.getByRole('button', { name: 'Next page of other reviewers' }).click();
+    await page.waitForURL((url) => url.searchParams.get('finding') === 'F-1' && url.searchParams.has('feedback'));
+    await expect.poll(() => others.locator('li').count()).toBe(1);
+    expect(await others.textContent()).toContain('reviewer 50');
+    expect(await others.getByRole('button', { name: 'Next page of other reviewers' }).count()).toBe(0);
+    expect(await finding.textContent()).not.toContain('Only about rounding.');
+    expect(await saved.textContent()).toContain('revision 3');
+    await page.goto(`${base}/verify/executions/${executionId}?node=report&finding=F-2`);
+    const rounding = page.locator('[data-finding="F-2"] [data-feedback-others]');
+    await expect.poll(() => rounding.locator('li').count()).toBe(1);
+    expect(await rounding.textContent()).toContain('Only about rounding.');
+
+    // A note of 1,500 astral characters typed into the form is saved and read back whole. 2,001 are refused before sending, keeping the draft and the saved note; 2,000 ordinary characters are at the bound and save.
+    await page.goto(opened);
+    await finding.getByRole('button', { name: 'Change feedback' }).click();
+    await form.getByLabel('Correct', { exact: true }).check();
+    const note = form.getByLabel('Note (optional)');
+    const type = async (text: string) => {
+      await note.fill('');
+      await note.focus();
+      await page.keyboard.insertText(text);
+    };
+    const astral = '\u{1F600}'.repeat(1500);
+    await type(astral);
+    await form.getByRole('button', { name: 'Submit feedback' }).click();
+    await expect.poll(() => saved.textContent(), { timeout: 30_000 }).toContain('revision 4');
+    await page.reload();
+    expect(await saved.locator('[data-feedback-note]').textContent()).toBe(astral);
+    await finding.getByRole('button', { name: 'Change feedback' }).click();
+    await type('\u{1F600}'.repeat(2001));
+    expect(await form.getByRole('alert').textContent()).toContain('The note is 2001 characters; the server keeps at most 2000.');
+    await form.getByRole('button', { name: 'Submit feedback' }).click();
+    expect([...(await note.inputValue())]).toHaveLength(2001);
+    expect((await feedback()).mine).toMatchObject({ note: astral, revision: 4 });
+    await type('a'.repeat(2000));
+    await form.getByRole('button', { name: 'Submit feedback' }).click();
+    await expect.poll(() => saved.textContent(), { timeout: 30_000 }).toContain('revision 5');
+    expect((await feedback()).mine).toMatchObject({ note: 'a'.repeat(2000), revision: 5 });
+
+    // An unknown finding is reported missing, and no other finding opens in its place.
+    await page.goto(`${base}/verify/executions/${executionId}?node=report&finding=F-9`);
+    await expect.poll(() => page.locator('[data-finding-missing]').count()).toBe(1);
+    expect(await page.locator('details.finding[data-finding][open]').count()).toBe(0);
+
+    // Feedback never changes the report or its verdict.
+    expect((await execution.details()).outcome).toEqual(before);
+  } finally {
+    await browser.close();
+    bff.stop();
+  }
+});
+
+reviewing('a person follows a pull request into its code review report, reads each finding with its retained source and unapplied suggestion, follows the producer step and returns to the finding and the pull request', async ({ server }) => {
+  // Setup: `acme/web` binds `pull-request-review` to pull requests. Pull request 7 changes src/handler.ts; the review step answers one report with F-1 (high, located, with evidence and a suggestion) and F-2 (low, no location).
+  const github = server.githubApp;
+  const FULL_NAME = 'acme/web';
+  github.addInstallation(101, [{ id: 1, fullName: FULL_NAME }]);
+  github.addUser('octo', [101]);
+  github.signIn('octo');
+  github.installTarget(101);
+  const [baseSha, headSha] = ['b1'.repeat(20), 'a1'.repeat(20)];
+  const USER = 'export function lookupUser(id: string): string {\n  return id;\n}\n';
+  const handler = (id: string) => `import { lookupUser } from "./user";\n\nexport const handle = (id: string) => lookupUser(${id});\n`;
+  const blob = (text: string) => createHash('sha1').update(`blob ${Buffer.byteLength(text)}\0${text}`).digest('hex');
+  const serve = (path: string, value: unknown) => github.serveRepository(1, path, Buffer.from(typeof value === 'string' ? value : JSON.stringify(value)));
+  const commit = (sha: string, tree: string, files: Record<string, string>) => {
+    serve(`/git/commits/${sha}`, { sha, tree: { sha: tree }, committer: { date: '2026-03-01T00:00:00Z' } });
+    for (const text of Object.values(files)) serve(`/git/blobs/${blob(text)}`, text);
+    serve(`/git/trees/${tree}?recursive=1`, { sha: tree, truncated: false, tree: Object.entries(files).map(([path, text]) => ({ path, mode: '100644', type: 'blob', sha: blob(text), size: Buffer.byteLength(text) })) });
+  };
+  serve('', { id: 1, full_name: FULL_NAME, default_branch: 'main', private: true });
+  serve('/pulls?state=closed&base=main&sort=updated&direction=desc&per_page=100&page=1', []);
+  serve('/branches/main', { name: 'main', commit: { sha: baseSha, commit: { tree: { sha: '71'.repeat(20) }, committer: { date: '2026-02-01T12:00:00Z' } } } });
+  commit(baseSha, '71'.repeat(20), { 'src/user.ts': USER, 'src/handler.ts': handler('id') });
+  commit(headSha, '81'.repeat(20), { 'src/user.ts': USER, 'src/handler.ts': handler('id.trim()') });
+  serve(`/compare/${baseSha}...${headSha}`, {
+    status: 'ahead', base_commit: { sha: baseSha }, merge_base_commit: { sha: baseSha }, commits: [{ sha: headSha }],
+    files: [{ filename: 'src/handler.ts', status: 'modified', sha: blob(handler('id.trim()')), patch: '@@ -1,3 +1,3 @@\n import { lookupUser } from "./user";\n \n-export const handle = (id: string) => lookupUser(id);\n+export const handle = (id: string) => lookupUser(id.trim());' }]
+  });
+  const tenant = server.tenantSlug;
+  const adminKey = server.bootstrapService(['admin'], 'pull_review_admin');
+  const admin = WyrdClient.connect({ credential: adminKey });
+  const cards = await Cards.connect({ client: admin });
+  buildUi();
+  const bff = await startBff(server.baseUrl);
+  const browser = await chromium.launch();
+  try {
+    const base = `${bff.url}/t/${tenant}`;
+    const page = await signIn(browser, bff.url, tenant, adminKey);
+    await page.context().grantPermissions(['clipboard-read', 'clipboard-write']);
+    await connectGithub(page, base);
+    const repository = (await declarePolicy(cards, github.host, FULL_NAME, 'reviewed')).name;
+    github.setPullRequest(1, 7, baseSha, headSha);
+    const set = await (await GithubConnection.connect({ client: admin })).reviewPullRequest({ host: github.host, repository_id: '1', number: 7 }, 'reviewed');
+    const [member] = set.executions;
+    expect((await (await verify.Execution.connect(member, { client: admin })).wait({ timeoutMs: 60_000 })).outcome.verdict).toBe('passed');
+
+    // The pull request lists its one review set member; its link opens that execution, and the report entry selects the report and reads details on demand.
+    const pull = `${base}/repositories/${repository}/pulls/7`;
+    const members = page.getByRole('region', { name: /^Members of review set/ }).locator('tbody tr');
+    await expect
+      .poll(async () => {
+        server.flushBifrost();
+        await page.goto(pull);
+        return members.count();
+      }, { timeout: 30_000, interval: 500 })
+      .toBe(1);
+    await members.first().getByRole('link').first().click();
+    const memberPage = `${base}/verify/executions/${member}`;
+    await page.waitForURL(memberPage);
+    await page.getByRole('button', { name: 'Code review report', exact: true }).click();
+    await page.waitForURL(`${memberPage}?node=report`);
+    const report = page.locator('[data-report]');
+    await expect.poll(() => report.locator('[data-report-summary]').textContent(), { timeout: 30_000 }).toContain('The handler trims ids but still compares them case-sensitively.');
+    expect(await report.locator('[data-count]').evaluateAll((all) => all.map((each) => [each.getAttribute('data-count'), each.querySelector('b')?.textContent]))).toEqual(
+      expect.arrayContaining([['high', '1'], ['low', '1']])
+    );
+    expect(await report.locator('[data-coverage]').getAttribute('data-coverage')).toBe('incomplete');
+    expect(await report.textContent()).toContain('Tests were not read.');
+
+    // F-1 opens with its located head line, its evidence and the unapplied replacement beside the retained current line.
+    const first = report.locator('[data-finding="F-1"]');
+    await first.locator('summary').first().click();
+    await page.waitForURL(`${memberPage}?node=report&finding=F-1`);
+    const located = first.locator('[data-anchor="location:src/handler.ts:3"]');
+    expect(await located.textContent()).toContain('lookupUser(id.trim())');
+    expect(await located.locator('[data-language-label]').textContent()).toBe('TypeScript');
+    expect(await located.locator('[data-anchor-placement]').textContent()).toBe('changed line');
+    expect(await first.locator('[data-anchor="evidence:src/user.ts:2"] [data-anchor-placement]').textContent()).toBe('context');
+    expect(await first.locator('[data-anchor="evidence:src/user.ts:2"]').textContent()).toContain('return id;');
+    const suggestion = first.locator('[data-suggestion]');
+    await suggestion.locator('summary').click();
+    expect(await suggestion.getByLabel('Current lines').textContent()).toContain('lookupUser(id.trim())');
+    expect(await suggestion.getByLabel('Suggested replacement').textContent()).toContain('id.trim().toLowerCase()');
+    expect(await first.locator('[data-on-github]').getAttribute('data-on-github')).toBe('inline');
+    const second = report.locator('[data-finding="F-2"]');
+    expect(await second.textContent()).toContain('No source location.');
+    expect(await second.getAttribute('open')).toBeNull();
+    await captureRepositories(page, 'execution-report-pull-request');
+
+    // The raw report value is the step's own JSON.
+    await report.locator('[data-raw] > summary').click();
+    expect(await report.locator('[data-raw]').textContent()).toContain('"id": "F-2"');
+
+    // The producer step opens the authored review step, and Back to finding returns to F-1 open.
+    await report.getByRole('button', { name: 'Producer step · review' }).click();
+    await expect.poll(() => page.locator('[data-node="step:review"]').getAttribute('aria-pressed')).toBe('true');
+    await page.getByRole('button', { name: 'Back to finding F-1' }).click();
+    await page.waitForURL(`${memberPage}?node=report&finding=F-1`);
+    await expect.poll(() => page.locator('[data-finding="F-1"]').getAttribute('open')).not.toBeNull();
+
+    // Reload and a copied link keep the same finding open; an unknown finding opens nothing in its place.
+    await page.reload();
+    await expect.poll(() => page.locator('[data-finding="F-1"]').getAttribute('open'), { timeout: 30_000 }).not.toBeNull();
+    await page.getByRole('button', { name: 'Copy link' }).click();
+    expect(await page.evaluate(() => navigator.clipboard.readText())).toBe(`${memberPage}?node=report&finding=F-1`);
+    await page.goto(`${memberPage}?node=report&finding=F-9`);
+    await expect.poll(() => page.locator('[data-finding-missing]').count(), { timeout: 30_000 }).toBe(1);
+    expect(await page.locator('details.finding[data-finding][open]').count()).toBe(0);
+
+    // The pull request on the page returns to the review set it reviewed.
+    await page.getByRole('button', { name: `${repository}#7` }).click();
+    await page.waitForURL(`${pull}?set=${set.generation}`);
+  } finally {
+    await browser.close();
+    bff.stop();
+  }
+});
+
 async function connectGithub(page: Page, base: string) {
   await page.goto(`${base}/settings/integrations/github`);
   await page.getByRole('button', { name: 'Connect GitHub' }).click();
@@ -3480,6 +3747,185 @@ reviewing('Alice is given payments in Settings and sees only payments in her bro
     vi.unstubAllEnvs();
     await browser.close();
     bff.stop();
+  }
+});
+
+reviewing('a pinned earlier review set member keeps its recorded GitHub delivery in the browser through reload, copy link and Back while the pull request moves on', async ({ server }) => {
+  // Setup: a Repository with a long name runs `ci-gate` on pull request 7. Head A is reviewed; head B supersedes it before it starts and passes once CI publishes.
+  const github = server.githubApp;
+  const FULL_NAME = 'acme/settlement-reconciliation-and-refund-eligibility';
+  github.addInstallation(101, [{ id: 1, fullName: FULL_NAME }]);
+  github.addUser('octo', [101]);
+  github.signIn('octo');
+  github.installTarget(101);
+  const tenant = server.tenantSlug;
+  const adminKey = server.bootstrapService(['admin'], 'pinned_delivery_admin');
+  const admin = WyrdClient.connect({ credential: adminKey });
+  const cards = await Cards.connect({ client: admin });
+  const principals = await Principals.connect({ client: admin });
+  // A loopback hop to the server whose read of one execution can answer as an unavailable or failing server would.
+  let fault: { path: string; status: number; code: string; title: string } | undefined;
+  const hop = createHttpServer((req, res) => {
+    if (fault && req.method === 'GET' && req.url?.split('?')[0] === fault.path)
+      return void res.writeHead(fault.status, { 'content-type': 'application/problem+json' }).end(JSON.stringify({ type: 'about:blank', title: fault.title, status: fault.status, code: fault.code, detail: fault.title }));
+    const upstream = httpRequest(new URL(req.url ?? '/', server.baseUrl), { method: req.method, headers: req.headers }, (answer) => {
+      res.writeHead(answer.statusCode ?? 502, answer.headers);
+      answer.pipe(res);
+    });
+    upstream.on('error', () => res.destroy());
+    const chunks: Buffer[] = [];
+    req.on('data', (chunk: Buffer) => chunks.push(chunk));
+    req.on('end', () => upstream.end(Buffer.concat(chunks)));
+  });
+  await new Promise<void>((resolve) => hop.listen(0, '127.0.0.1', resolve));
+  buildUi();
+  const bff = await startBff(`http://127.0.0.1:${(hop.address() as { port: number }).port}`);
+  const browser = await chromium.launch();
+  try {
+    const base = `${bff.url}/t/${tenant}`;
+    const page = await signIn(browser, bff.url, tenant, adminKey);
+    await connectGithub(page, base);
+    await cards.declareFromPath(fixture('cards/deferred_evidence/ci-gate.yaml'));
+    const repository = (await declarePolicy(cards, github.host, FULL_NAME, 'gated')).name;
+    const connection = await GithubConnection.connect({ client: admin });
+    const review = (key: string) => connection.reviewPullRequest({ host: github.host, repository_id: '1', number: 7 }, key);
+    github.setPullRequest(1, 7, 'b1'.repeat(20), 'a1'.repeat(20));
+    const earlier = await review('pinned-earlier');
+    github.setPullRequest(1, 7, 'b1'.repeat(20), 'b3'.repeat(20));
+    const later = await review('pinned-later');
+    const [member] = earlier.executions;
+    const newer = await verify.Execution.connect(later.executions[0], { client: admin });
+    await vi.waitFor(async () => expect((await newer.status()).waiting).toContain('ci'), { timeout: 30_000, interval: 200 });
+    await (await verify.Evidence.connect({ client: admin })).publish('ci', { status: 'green' }, { repository: FULL_NAME, commit: 'b3'.repeat(20) });
+    expect((await newer.wait({ timeoutMs: 30_000 })).outcome.verdict).toBe('passed');
+    await vi.waitFor(async () => expect((await newer.status()).github_delivery).toEqual({ status: 'delivered' }), { timeout: 30_000, interval: 200 });
+    const before = await (await verify.Execution.connect(member, { client: admin })).status();
+    expect([before.status, before.github_delivery]).toEqual(['cancelled', { status: 'pending' }]);
+
+    // The member's scheduling row is removed. A reader holds viewer on this Repository's family only: no Verifier or GitHub configuration grant.
+    server.removeSettledExecutionRow(member);
+    server.flushBifrost();
+    const viewerKey = async (name: string, family: string) =>
+      (await principals.createServicePrincipal({ name, assignments: [{ role: 'viewer', scope: { card: { family: { kind: 'Repository', name: family } } } }] })).credential;
+    const her = await signIn(browser, bff.url, tenant, await viewerKey('pinned-reader', repository));
+    await her.context().grantPermissions(['clipboard-read', 'clipboard-write']);
+    const pull = `${base}/repositories/${repository}/pulls/7`;
+    const pinned = `${pull}?set=${earlier.generation}`;
+    const memberPage = `${base}/verify/executions/${member}`;
+    const setRows = her.getByRole('navigation', { name: 'Review sets of #7' }).getByRole('link');
+    const members = her.getByRole('region', { name: /^Members of review set/ }).locator('tbody tr');
+    const delivery = her.locator('[data-github-delivery]');
+    /** The member page shows the execution's own recorded status and delivery: cancelled, pending, never queued. */
+    const showsRecorded = async (on: Page = her) => {
+      await expect.poll(() => on.locator('[data-execution-status]').getAttribute('data-execution-status'), { timeout: 30_000 }).toBe('cancelled');
+      expect(await on.locator('[data-github-delivery]').getAttribute('data-github-delivery')).toBe('pending');
+      expect(await on.locator('[data-github-delivery]').textContent()).not.toContain('queued');
+      expect(await on.getByRole('note', { name: 'Execution error' }).textContent()).toContain('Execution error');
+      expect(await on.locator('main').textContent()).toContain(`${repository}#7`);
+    };
+
+    // She opens the pull request: the latest set is current. She selects the earlier set, then its member.
+    await expect
+      .poll(
+        async () => {
+          server.flushBifrost();
+          await her.goto(pull);
+          return setRows.count();
+        },
+        { timeout: 30_000, interval: 500 }
+      )
+      .toBe(2);
+    expect(await setRows.first().getAttribute('aria-current')).toBe('true');
+    await setRows.nth(1).click();
+    await her.waitForURL(pinned);
+    await expect.poll(() => her.getByRole('status').textContent()).toContain('You are viewing earlier review set');
+    await expect.poll(() => members.count()).toBe(1);
+    await captureRepositories(her, 'pull-pinned-delivery');
+    await members.first().getByRole('link').first().click();
+    await her.waitForURL(memberPage);
+    await showsRecorded();
+    await captureRepositories(her, 'execution-pinned-delivery');
+
+    // While her page is open the pull request receives a new head. Refresh, reload and a copied link all keep the same execution and delivery.
+    github.setPullRequest(1, 7, 'b1'.repeat(20), 'c4'.repeat(20));
+    expect(github.deliverPullRequest(server.baseUrl, 101, 1, 7, 'synchronize')).toBe(202);
+    await her.getByRole('button', { name: 'Refresh' }).click();
+    await showsRecorded();
+    await her.reload();
+    await showsRecorded();
+    await her.getByRole('button', { name: 'Copy link' }).click();
+    const copied = await her.evaluate(() => navigator.clipboard.readText());
+    expect(copied).toBe(memberPage);
+    const another = await her.context().newPage();
+    await another.goto(copied);
+    await showsRecorded(another);
+    await another.close();
+    // Back returns to the earlier set, still pinned, though the plain link now follows the newest head.
+    await her.goBack();
+    await her.waitForURL(pinned);
+    await expect.poll(() => setRows.count(), { timeout: 30_000 }).toBe(3);
+    await expect.poll(() => setRows.nth(2).getAttribute('aria-current')).toBe('true');
+    await expect.poll(() => members.count()).toBe(1);
+
+    // From the keyboard alone: the member link opens on Enter, the pull request link on the page returns to its own pinned set.
+    await members.first().getByRole('link').first().focus();
+    await her.keyboard.press('Enter');
+    await her.waitForURL(memberPage);
+    await showsRecorded();
+    await her.getByRole('button', { name: `${repository}#7` }).focus();
+    await her.keyboard.press('Enter');
+    await her.waitForURL(pinned);
+
+    // On a phone by touch: the same pinned set and member, with nothing pushed off the side of the screen.
+    const phone = await browser.newContext({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true });
+    await phone.addCookies(await her.context().cookies());
+    const touch = await phone.newPage();
+    await touch.goto(pinned);
+    const touchMembers = touch.getByRole('region', { name: /^Members of review set/ }).locator('tbody tr');
+    await expect.poll(() => touchMembers.count(), { timeout: 30_000 }).toBe(1);
+    await touchMembers.first().getByRole('link').first().tap();
+    await touch.waitForURL(memberPage);
+    await showsRecorded(touch);
+    expect(await touch.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth)).toBeLessThanOrEqual(1);
+    await phone.close();
+
+    // While the server cannot show the execution's retained records, the page says so with its problem and shows no delivery; a failing server likewise. Neither is a provider outcome.
+    for (const [state, status, code, title] of [
+      ['unavailable', 503, 'WYRD_VALA_503_QUERY_VISIBILITY_UNAVAILABLE', 'Query visibility unavailable'],
+      ['error', 500, 'WYRD_SPEC_500_INTERNAL', 'Internal error']
+    ] as const) {
+      fault = { path: `/v1/verification/executions/${member}`, status, code, title };
+      await her.goto(memberPage);
+      await expect.poll(() => her.locator('main').textContent(), { timeout: 30_000 }).toContain(code);
+      expect(await delivery.count(), state).toBe(0);
+      expect(await her.locator('main').textContent(), state).not.toMatch(/GitHub delivery|failed|queued/);
+      await captureRepositories(her, `execution-pinned-${state}`);
+    }
+    fault = undefined;
+    await her.reload();
+    await showsRecorded();
+
+    // The newer, delivered execution, for comparison with the approved mock.
+    await her.goto(`${base}/verify/executions/${later.executions[0]}`);
+    await expect.poll(() => delivery.getAttribute('data-github-delivery'), { timeout: 30_000 }).toBe('delivered');
+    await captureRepositories(her, 'execution-delivered');
+
+    // A reader of another Repository family reads the member and the pinned set exactly as ones that never existed, with no provider detail.
+    const outsider = await signIn(browser, bff.url, tenant, await viewerKey('pinned-outsider', 'web'));
+    const opened = async (id: string) => {
+      await outsider.goto(`${base}/verify/executions/${id}`);
+      await expect.poll(() => outsider.locator('main').textContent(), { timeout: 30_000 }).toContain('WYRD_VERIFICATION_404_EXECUTION_NOT_FOUND');
+      return ((await outsider.locator('main').textContent()) ?? '').replaceAll(id, '');
+    };
+    expect(await opened(member)).toBe(await opened(`${member.slice(0, -4)}0000`));
+    expect(await outsider.locator('[data-github-delivery]').count()).toBe(0);
+    await outsider.goto(pinned);
+    await expect.poll(() => outsider.locator('main').textContent(), { timeout: 30_000 }).toContain('No review set is retained for this pull request.');
+    expect(await outsider.locator('main').textContent()).not.toMatch(/GitHub delivery|b1b1b1|a1a1a1/);
+  } finally {
+    await browser.close();
+    bff.stop();
+    hop.close();
   }
 });
 

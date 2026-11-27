@@ -452,18 +452,17 @@ impl Permission {
         };
         let actions: &[Action] = match (&self.scope, &self.resource) {
             (PermissionScope::All, _) => return Ok(()),
-            (PermissionScope::Bifrost(_), Resource::BifrostQuery)
-            | (PermissionScope::Card(_), Resource::Executions) => &[Action::Read],
+            (PermissionScope::Bifrost(_), Resource::BifrostQuery) => &[Action::Read],
             (PermissionScope::Bifrost(_), Resource::BifrostRecord) => &[Action::Write],
             (PermissionScope::Gateway(_), Resource::Gateway)
             | (PermissionScope::Tool(_), Resource::Tool) => &[Action::Invoke],
-            (PermissionScope::GithubConnection(_), Resource::GithubConnections) => {
-                &[Action::Read, Action::Write]
-            }
             (PermissionScope::Card(_), Resource::Cards) => {
                 &[Action::Read, Action::Write, Action::Delete]
             }
-            (PermissionScope::Card(_), Resource::Artifacts) => &[Action::Read, Action::Write],
+            (PermissionScope::GithubConnection(_), Resource::GithubConnections)
+            | (PermissionScope::Card(_), Resource::Artifacts | Resource::Executions) => {
+                &[Action::Read, Action::Write]
+            }
             (PermissionScope::Analytics(_), Resource::Analytics) => {
                 &[Action::Read, Action::Write, Action::ManageAccess]
             }
@@ -641,6 +640,18 @@ impl Permission {
         Self {
             resource: Resource::Executions,
             action: Action::Read,
+            scope: PermissionScope::Card(parent),
+        }
+    }
+
+    /// Record the caller's own feedback on executions whose trusted parent
+    /// is `parent`. Writing also requires [`Self::executions_read`] of the
+    /// same parent; it never lets one author revise another's feedback.
+    #[must_use]
+    pub const fn executions_write(parent: CardPermissionScope) -> Self {
+        Self {
+            resource: Resource::Executions,
+            action: Action::Write,
             scope: PermissionScope::Card(parent),
         }
     }

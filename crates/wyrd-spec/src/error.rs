@@ -2442,6 +2442,37 @@ pub enum WyrdError {
         /// Structured detail payload naming the occurrence's status.
         details: Value,
     },
+    /// The execution's selected result holds no valid code review report
+    /// with this finding: the report is missing, invalid, ambiguous or
+    /// unreadable, or names no such finding.
+    #[error("[WYRD_VERIFICATION_404_FINDING_NOT_FOUND] {message}")]
+    #[wyrd_error(
+        code = "WYRD_VERIFICATION_404_FINDING_NOT_FOUND",
+        status = 404,
+        title = "Verification finding not found",
+        remediation = "Read the execution's details: feedback targets a finding of its one valid retained report, by that report's producer step, fanout item and finding ID."
+    )]
+    VerificationFindingNotFound {
+        /// Human-readable error message.
+        message: String,
+        /// Structured detail payload naming the target.
+        details: Value,
+    },
+    /// The caller's feedback changed since the revision the save names, so
+    /// the save would overwrite newer feedback.
+    #[error("[WYRD_VERIFICATION_409_FEEDBACK_CONFLICT] {message}")]
+    #[wyrd_error(
+        code = "WYRD_VERIFICATION_409_FEEDBACK_CONFLICT",
+        status = 409,
+        title = "Verification feedback conflict",
+        remediation = "Read the finding's feedback again and save against its current revision, or keep the newer feedback."
+    )]
+    VerificationFeedbackConflict {
+        /// Human-readable error message.
+        message: String,
+        /// Structured detail payload naming the current revision.
+        details: Value,
+    },
     /// An agent check's provider failed after the check's own retry budget.
     #[error("[WYRD_VERIFICATION_502_DEPENDENCY_FAILED] {message}")]
     #[wyrd_error(
@@ -4543,6 +4574,8 @@ impl WyrdError {
             | Self::VerificationEvidenceConflict { message, details }
             | Self::VerificationApprovalNotFound { message, details }
             | Self::VerificationApprovalNotPending { message, details }
+            | Self::VerificationFindingNotFound { message, details }
+            | Self::VerificationFeedbackConflict { message, details }
             | Self::VerificationDependencyFailed { message, details }
             | Self::VerificationToolBudgetExceeded { message, details }
             | Self::VerificationExecutionTimedOut { message, details }

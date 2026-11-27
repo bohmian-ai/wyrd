@@ -192,6 +192,13 @@ pub use wyrd_spec::verification::execution::{
     VerificationDetails, VerificationOutcome, VerificationResult,
 };
 
+/// Where `VerificationDetails::review` finds a code review report and how
+/// each finding's anchors resolve against retained source.
+pub use wyrd_spec::verification::report::{
+    AnchorInspection, AnchorRole, AnchorSource, CommentPlacement, FindingInspection, ReportSource,
+    ReviewInspection,
+};
+
 /// The identity of one queued Verifier execution, as `submit` returns it and
 /// `Execution::connect` takes it.
 pub use wyrd_spec::ids::ExecutionId;

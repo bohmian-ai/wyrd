@@ -631,6 +631,56 @@ fn extraction_settles_before_workspace_release() {
     });
 }
 
+/// A dropped built-in call stops its task: the tool never runs and the
+/// session's tracked work settles while the tool is still waiting.
+///
+/// The call waits for `/work`, which the test holds. Dropping the call
+/// must abort the task it runs on, so the session settles at once, and
+/// releasing `/work` afterwards writes nothing.
+///
+/// # Panics
+/// Panics when the dropped call keeps its task, or writes once released.
+#[test]
+fn a_dropped_call_stops_its_task() {
+    wyrd_runtime::runtime().block_on(async {
+        let invocation = Arc::new(
+            invocation(
+                caller([Permission::tool_invoke_any()]),
+                HostedLimits::default(),
+            )
+            .await,
+        );
+        let workspace = Arc::clone(invocation.workspace().expect("workspace"));
+        let writer = workspace.writer().await;
+        {
+            let call = invocation.spawn(
+                BuiltinTool::FsWrite,
+                None,
+                json!({"path": "/work/late.txt", "content": "late"}),
+            );
+            tokio::pin!(call);
+            assert!(
+                tokio::time::timeout(Duration::from_millis(100), &mut call)
+                    .await
+                    .is_err(),
+                "the call waits for /work"
+            );
+            assert_eq!(invocation.work.len(), 1, "the call runs on its own task");
+        }
+        let work = invocation.work.clone();
+        work.close();
+        tokio::time::timeout(Duration::from_secs(5), work.wait())
+            .await
+            .expect("dropping the call stops its task");
+        drop(writer);
+        tokio::task::yield_now().await;
+        assert!(
+            !workspace.work_dir().join("late.txt").exists(),
+            "the dropped call never writes"
+        );
+    });
+}
+
 /// A `code.run` waiting for `/work` ends at its own Python deadline, not
 /// the attempt's.
 ///

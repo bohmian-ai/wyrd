@@ -26,6 +26,7 @@
     const input = intent.input as { generation?: string; execution_id?: string; card_ref?: CardRef };
     if (intent.name === 'review_set.open') return pullHref(base, data.name, data.number, input.generation);
     if (intent.name === 'record.open' && input.execution_id) return `${base}/verify/executions/${encodeURIComponent(input.execution_id)}`;
+    if (intent.name === 'report.open' && input.execution_id) return `${base}/verify/executions/${encodeURIComponent(input.execution_id)}?node=report`;
     if (intent.name !== 'card.open' || !input.card_ref) return undefined;
     return input.card_ref.kind === 'Repository' ? repositoryHref(base, input.card_ref) : `${base}/cards/detail${writeDetail(input.card_ref)}`;
   }

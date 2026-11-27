@@ -138,7 +138,7 @@
           {/each}
         </div>
         <div class="tabpanel" role="tabpanel">
-          <Code text={data.declaration} toml={declaration === 'toml'} />
+          <Code text={data.declaration} language={declaration === 'toml' ? 'toml' : 'yaml'} />
           {#if declaration === 'toml'}<p class="note small">Reconstructed from the Card: a projection of its bindings, not the file that was declared.</p>{/if}
           <p class="note small">Read-only. Change policy by editing the declaration and running wyrd declare.</p>
         </div>

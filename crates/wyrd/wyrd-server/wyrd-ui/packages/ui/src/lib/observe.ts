@@ -1522,7 +1522,6 @@ export const EXECUTION_MARKS: Readonly<Record<string, ExecutionMark>> = {
   'no drift': ['✓', 'no drift', 'ok'],
   drift: ['✕', 'drift', 'danger'],
   'not started': ['○', 'not started', 'muted'],
-  'not run': ['○', 'not run', 'muted'],
   'not finished': ['○', 'not finished', 'muted'],
   'not judged': ['○', 'not judged', 'muted'],
   approved: ['✓', 'approved', 'ok'],

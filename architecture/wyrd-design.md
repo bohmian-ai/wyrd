@@ -588,7 +588,9 @@ and `evidence` anchors (path, commit, inclusive line range) and an optional
 `remediation` with an optional `suggested_edit`. It takes no `data`. The
 report is ordinary step output: normal code may return the same envelope,
 authored requirements judge it like any other output, and its severities
-never decide a verdict. It is optional; only GitHub delivery reads it.
+never decide a verdict. It is optional; GitHub delivery and authorized execution
+inspection consume it. Inspection selects the same accepted successful final
+outputs as delivery and never makes the report a new execution outcome or store.
 
 `provider` names the Prompt's protocol family and the native destination; a
 custom name is an OpenAI-compatible Chat provider. It never names a gateway
@@ -2476,6 +2478,44 @@ private File associations, complete sanitized errors and replay identity. State
 loading reconstructs logical progress rather than replaying engine instructions.
 Unknown IDs are not found only after an authoritative read; unavailable required
 sources cause retryable failure. Existing result payload meanings stay unchanged.
+
+Completed details may include optional server-derived code-review inspection.
+Reuse canonical report selection, trusted executed Verifier fanout metadata and
+the retained-source validation shared with GitHub delivery. Reference the existing
+selected output and retained source ranges rather than copying payloads. Report
+selection is unique, no retained envelope, invalid, ambiguous or unavailable;
+no retained envelope does not establish whether a report was authored. A missing
+internal definition makes optional inspection unavailable without suppressing
+otherwise readable generic details or requiring a definition grant. Older details
+without the extension remain readable. Source commit/path/side/context offsets
+stay exact; unavailable source does not hide a readable report. Inspection never
+fetches live provider source, reruns verification or changes its verdict.
+
+Finding feedback is separate mutable control data, not verification outcome
+content. The verification service owns typed reads and conditional own-assessment
+writes over HTTP only; no SDK, CLI or MCP surface carries feedback. Store one current
+`correct`, `incorrect` or `not_actionable` assessment and optional plain-text note
+(up to 2,000 Unicode scalar values) per subject principal and exact tenant/
+execution/selected-result/report-producer/item/finding. Validate the target against
+the selected valid retained report; unknown, invalid or ambiguous targets refuse
+writes. Preserve subject/actor attribution and principal kind. Feedback never
+changes the report, authored verdict or GitHub delivery and supplies no threads,
+edit history, delete action or vote score.
+
+`wyrd-sql` owns `wyrd.verification_finding_feedback`, introduced by the new migration
+`20261125000000_verification_finding_feedback.sql`: tenant-qualified exact-target/
+author uniqueness, assessment/note, attribution, revision and database timestamps,
+with forced RLS. Store no copied source/report payload. Read under trusted-parent
+and sensitive-content authority; writing also requires `executions:write` on that
+parent and only updates the authenticated subject's assessment. After authorization,
+a save matching the current assessment/note returns its current receipt with no
+write, duplicate or revision increment, even with an old expected revision.
+Different values require the current revision; stale edits conflict and preserve
+newer feedback. The UI reads current state before another save. No idempotency
+ledger or separate retry service is needed. Feedback survives queue cleanup and
+author deactivation, remains attributable by ID and is retained until tenant
+deletion. Unavailable report evidence cannot expose orphan feedback as finding
+proof or allow new writes. No queue cascade or retention scheduler is introduced.
 
 Dedicated execution reads check current caller grants on the trusted retained
 authorization parent, plus explicit sensitive-content controls, without requiring

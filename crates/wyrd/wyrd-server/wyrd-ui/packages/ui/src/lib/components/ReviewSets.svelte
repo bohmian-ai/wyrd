@@ -112,7 +112,7 @@
         <div class="outs-wrap" role="region" aria-label="Members of review set {fmtShortId(set.generation)}" tabindex="-1">
           <table class="outs">
             <thead>
-              <tr><th scope="col">Execution</th><th scope="col">Verifier</th><th scope="col">Status</th><th scope="col">Verdict</th><th scope="col">Failed requirements</th></tr>
+              <tr><th scope="col">Execution</th><th scope="col">Verifier</th><th scope="col">Status</th><th scope="col">Verdict</th><th scope="col">Failed requirements</th><th scope="col">Review report</th></tr>
             </thead>
             <tbody>
               {#each set.members as member (member.execution_id)}
@@ -124,6 +124,7 @@
                   <td><div class="cellbox">{#if member.status}<StatusMark value={member.status} />{:else}<span class="muted">record not retained</span>{/if}</div></td>
                   <td><div class="cellbox">{#if member.verdict}<StatusMark value={member.verdict} badge />{:else}<span class="muted">none</span>{/if}</div></td>
                   <td><div class="cellbox">{#if member.failed.length}<span class="mono c-danger">{member.failed.join(', ')}</span>{:else}<span class="muted mono">—</span>{/if}</div></td>
+                  <td><div class="cellbox">{#if !member.status}<span class="muted mono">—</span>{:else if ['pending', 'running', 'retrying', 'waiting'].includes(member.status)}<span class="small muted">after it settles</span>{:else}{@render nav({ name: 'report.open', input: { execution_id: member.execution_id } }, 'Open review report')}{/if}</div></td>
                 </tr>
               {/each}
             </tbody>

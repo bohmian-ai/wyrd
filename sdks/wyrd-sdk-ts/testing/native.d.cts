@@ -15,6 +15,17 @@ export declare class NativeGithubAppMock {
   /** Make the install page select installation `id`. */
   installTarget(id: number): void
   /**
+   * Serve retained PR source from an installation repository's exact
+   * `GET` path, including its query, with a successful response.
+   *
+   * This projects the shared GitHub fixture's existing source reader;
+   * the bytes may contain JSON, a raw blob, or a repository archive.
+   *
+   * # Panics
+   * Panics only if the invariant HTTP success status cannot be represented.
+   */
+  serveRepository(repository: number, path: string, body: Buffer): void
+  /**
    * Make pull request `number` of `repository` open on `main` at
    * `base_sha` with head `head_sha` from the same repository, or a draft
    * or closed one, replacing any earlier state.
@@ -34,6 +45,27 @@ export declare class NativeGithubAppMock {
    * Panics when the mock holds no such pull request.
    */
   deliverPullRequest(serverBase: string, installation: number, repository: number, number: number, action: string): number
+  /**
+   * Answer the next Check run or review request whose method and path
+   * start with `request`, such as `POST /check-runs`, with `fault`:
+   * `refuse` answers `422` and applies nothing; `lose_answer` applies the
+   * write, then answers `504`, as when GitHub's answer never reaches Wyrd.
+   *
+   * # Errors
+   *
+   * Returns a napi error for any other `fault`.
+   */
+  failNextDeliveryRequest(request: string, fault: string): void
+  /**
+   * Hold the next Check run or review request starting with `request`
+   * until released, then answer it `502 Bad Gateway`.
+   */
+  stallNextDeliveryRequest(request: string): NativeHeldAnswer
+  /**
+   * Every Check run and review request GitHub received, as its method and
+   * path, in arrival order.
+   */
+  deliveryRequests(): Array<string>
   /** Every code, token and secret the mock issued, for leak assertions. */
   secrets(): Array<string>
 }
@@ -52,6 +84,14 @@ export declare class NativeGithubBrowser {
    * is too long.
    */
   open(url: string): NativeBrowserAnswer
+}
+
+/** One GitHub answer the mock holds until the journey releases it. */
+export declare class NativeHeldAnswer {
+  /** Resolve once the held request has arrived and its answer is fixed. */
+  arrived(): Promise<void>
+  /** Let the held answer go. */
+  release(): void
 }
 
 /**

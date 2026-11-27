@@ -12,6 +12,7 @@
   import { fmtBytes, fmtCardRef, fmtDuration, fmtShortId, fmtYaml } from '../format.js';
   import type { ExecutionInput } from '../schemas.js';
   import Code from './Code.svelte';
+  import CodeReviewReport from './CodeReviewReport.svelte';
   import ActionButton from './ActionButton.svelte';
   import ActionNote from './ActionNote.svelte';
   import EmptyState from './EmptyState.svelte';
@@ -21,25 +22,27 @@
 
   let { input, result, actions = {}, onaction }: VerificationExecutionProps & ActionProps = $props();
 
-  type Selection = Pick<ExecutionInput, 'node' | 'producer' | 'output' | 'details'>;
+  type Selection = Pick<ExecutionInput, 'node' | 'producer' | 'output' | 'details' | 'finding'>;
   type Producer = CardTypes.Producer;
 
   // The host owns selection through `input`; a choice shows at once and holds until the host answers with new props.
   let chosen = $state.raw<{ readonly from: ExecutionInput; readonly value: Selection }>();
   // While the host is still answering a selection, an older answer arriving does not replace the newer choice.
   const selection = $derived<Selection>(
-    chosen && (chosen.from === input || actions['execution.select']?.state === 'pending') ? chosen.value : { node: input.node, producer: input.producer, output: input.output, details: input.details }
+    chosen && (chosen.from === input || actions['execution.select']?.state === 'pending') ? chosen.value : { node: input.node, producer: input.producer, output: input.output, details: input.details, finding: input.finding }
   );
   /** Whether the loaded selection-specific parts (output body, members, accepted input, drift context) belong to the selection shown. */
   const current = $derived(
     selection.node === input.node &&
       selection.output === input.output &&
+      selection.finding === input.finding &&
       !selection.producer === !input.producer &&
       (!selection.producer || !input.producer || sameProducer({ step_id: '', ...selection.producer }, input.producer))
   );
   const loaded = $derived(current && result.state === 'populated' ? result.data : undefined);
+  /** Show `next`, keeping completed details and the open finding unless it names its own, so a step opened from a finding can return to it. */
   function select(next: Selection) {
-    const value = Object.fromEntries(Object.entries({ details: selection.details, ...next }).filter(([, each]) => each !== undefined && each !== false)) as Selection;
+    const value = Object.fromEntries(Object.entries({ details: selection.details, finding: selection.finding, ...next }).filter(([, each]) => each !== undefined && each !== false)) as Selection;
     chosen = { from: input, value };
     onaction?.({ name: 'execution.select', input: value });
   }
@@ -72,7 +75,7 @@
   const states = $derived(data && definition ? executionStates(definition.graph, data.status, items) : undefined);
   const declared = $derived(definition ? definition.graph.requirements.length + definition.graph.steps.reduce((sum, step) => sum + step.requirements.length, 0) : 0);
   const judged = $derived(new Set(data?.status.result?.outcome.requirements.map((each) => each.id)).size);
-  const [type, id] = $derived((selection.node ?? '').split(/:(.*)/s) as [keyof typeof WORDS | 'outputs' | '', string]);
+  const [type, id] = $derived((selection.node ?? '').split(/:(.*)/s) as [keyof typeof WORDS | 'outputs' | 'report' | '', string]);
 
   /** The authored block of the selected node, exactly as the spec carries it. */
   const block = $derived.by(() => {
@@ -158,7 +161,8 @@
   {@const shown = bounded(content)}
   <div class="field">
     <span class="label">{label}</span>
-    {#if code}<Code text={shown.text} />{:else}<pre>{shown.text}</pre>{/if}
+    <!-- A value is shown as JSON; text marked as code is YAML this page formatted. -->
+    {#if code}<Code text={shown.text} language={typeof content === 'string' ? 'yaml' : 'json'} />{:else}<pre>{shown.text}</pre>{/if}
     {#if shown.cut}<p class="hint">Preview stops at {fmtBytes(PREVIEW)}; {fmtBytes(shown.cut)} more is retained.</p>{/if}
   </div>
 {/snippet}
@@ -313,6 +317,7 @@
     <Panel title="Execution" note={status.execution_id}>
       {#snippet tools()}
         <button type="button" class="tool" aria-pressed={selection.node === 'outputs'} onclick={() => select({ node: 'outputs' })}>All retained outputs</button>
+        {#if status.result}<button type="button" class="tool" aria-pressed={type === 'report'} onclick={() => select({ node: 'report' })}>Code review report</button>{/if}
         <button type="button" class="tool" aria-pressed={!!selection.details} onclick={() => select({ ...selection, details: !selection.details })}>{selection.details ? 'Hide completed details' : 'Load completed details'}</button>
         {#if !settled(status.status)}
           <ActionButton label="Cancel execution" state={act('execution.cancel')} disabled={!onaction} onclick={() => off('execution.cancel') || onaction?.({ name: 'execution.cancel', input: { execution_id: status.execution_id } })} />
@@ -380,7 +385,7 @@
         {@render fact('Owner Card', status.owner_card_uid)}
       </dl>
       {#if status.error}
-        <p class="failure" role="note"><span aria-hidden="true">✕</span> {status.error.code}: {status.error.message}</p>
+        <p class="failure" role="note" aria-label="Execution error"><span aria-hidden="true">✕</span> <strong>Execution error</strong> {status.error.code}: {status.error.message}</p>
       {/if}
       {#if definition?.spec.description}<p class="description">{definition.spec.description}</p>{/if}
       <ActionNote state={act('card.open')} />
@@ -438,6 +443,21 @@
     {#if data.publications && data.publications.state !== 'empty'}{@render refused(data.publications, 'Retained outputs')}{/if}
     {#if data.details}{@render refused(data.details, 'Completed details')}{/if}
 
+    {#if selection.finding && type !== 'report'}
+      {@const back = selection.finding}
+      <p class="hint"><button type="button" class="open" onclick={() => select({ node: 'report', finding: back })}>Back to finding {back}</button></p>
+    {/if}
+    {#if type === 'report'}
+      <Panel title="Code review report" note="The report the server selects from this execution's completed step values">
+        {#if loaded?.details?.state === 'populated'}
+          <CodeReviewReport details={loaded.details.data} finding={selection.finding} feedback={loaded.feedback} {actions} {onaction} onselect={(next) => select({ ...next, producer: undefined, output: undefined, finding: next.finding })} />
+        {:else if loaded?.details?.state === 'empty'}
+          <p class="hint">{loaded.details.reason}</p>
+        {:else if !loaded}
+          <p class="hint" role="status">Reading the completed details…</p>
+        {/if}
+      </Panel>
+    {/if}
     {#if type === 'outputs'}
       <Panel title="All retained outputs" note="Every publication, each with the invocation that produced it">
         {#if outputs.length}
@@ -468,7 +488,7 @@
           <button type="button" class="open more" disabled={off('execution.page')} onclick={() => onaction?.({ name: 'execution.page', input: { publications: cursor } })}>Next page of outputs</button>
         {/if}
       </Panel>
-    {:else if type && id}
+    {:else if type && type !== 'report' && id}
       <Panel title="{WORDS[type]} {id}" note={type === 'req' ? 'Recorded judgment' : type === 'step' ? 'Recorded invocations' : type === 'task' ? 'Reported wait' : 'Recorded input'}>
         {#if type === 'input' && missing.includes(id)}
           {@const readers = [...waits].filter(([, slots]) => slots.includes(id)).map(([task]) => (definition?.graph.requirements.some((each) => each.id === task) ? `${task} is judged` : `${task} starts`))}
@@ -534,6 +554,12 @@
                   {@render fact('Tool calls', step.tool_calls?.length ? String(step.tool_calls.length) : undefined)}
                 </dl>
                 {#if step.provenance}{@render value('Executed by', fmtYaml(step.provenance), true)}{/if}
+                {#if step.output !== undefined}
+                  <p class="hint">Final step output · the completed step's captured value, separate from invocation publications.</p>
+                  {@render value('Final step output', step.output)}
+                {:else}
+                  <p class="hint">The completed record contains no captured step output.</p>
+                {/if}
               </div>
             {/each}
           {/if}
@@ -621,7 +647,7 @@
         {#if block !== undefined}
           <details>
             <summary>Declaration</summary>
-            <Code text={fmtYaml(block)} />
+            <Code text={fmtYaml(block)} language="yaml" />
           </details>
         {/if}
       </Panel>

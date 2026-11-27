@@ -52,7 +52,7 @@
   {#if set.note}<p class="note">{set.note}</p>{/if}
   <div class="outs-wrap">
     <table class="outs" data-testid="members">
-      <thead><tr><th scope="col">Execution</th><th scope="col">Verifier</th><th scope="col">Status</th><th scope="col">Verdict</th><th scope="col">Failed requirements</th></tr></thead>
+      <thead><tr><th scope="col">Execution</th><th scope="col">Verifier</th><th scope="col">Status</th><th scope="col">Verdict</th><th scope="col">Failed requirements</th><th scope="col">Review report</th></tr></thead>
       <tbody>
         {#each members as x (x.id)}
           <tr data-member={x.id}>
@@ -61,6 +61,8 @@
             <td class="cell"><div class="cellbox"><Lifecycle {x} part="status" /></div></td>
             <td class="cell"><div class="cellbox"><Lifecycle {x} part="verdict" /></div></td>
             <td class="cell"><div class="cellbox"><span class="mono c-danger">{failedOf(x).join(', ')}</span>{#if !failedOf(x).length}<span class="muted mono">—</span>{/if}</div></td>
+            <!-- No details are prefetched here: the report opens in the execution inspector, which states what it finds. -->
+            <td class="cell"><div class="cellbox">{#if ['pending', 'running'].includes(x.status)}<span class="small muted">after it settles</span>{:else}<a href={execHref(x.id, { sel: 'report:' })} data-report={x.id}>Open review report</a>{/if}</div></td>
           </tr>
         {/each}
       </tbody>

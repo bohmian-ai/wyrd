@@ -126,8 +126,8 @@ fn lookup_statement(
 const LOOKUP_HEAD: &str = "WITH hit AS (SELECT c.card_uid FROM unnest(";
 
 /// Push `SELECT` and the [`CardLookupRow`] columns of the Card aliased
-/// `card`: its row, then its first live sources inside `visible` through
-/// `card_relationships_target_idx` when `inbound`, else `NULL`.
+/// `card`: its row, then its first live sources inside `visible`, read in
+/// order from `card_relationships_inbound_page`, when `inbound`, else `NULL`.
 fn push_card_columns(
     qb: &mut QueryBuilder<Postgres>,
     inbound: bool,
@@ -146,7 +146,8 @@ fn push_card_columns(
     qb.push(
         "(SELECT coalesce(jsonb_agg(jsonb_build_array(kind, name, version, card_uid) \
            ORDER BY kind, name, version, card_uid), '[]'::jsonb) \
-         FROM (SELECT DISTINCT source.kind, source.name, source.version, source.card_uid \
+         FROM (SELECT relationship.source_kind AS kind, relationship.source_name AS name, \
+             relationship.source_version AS version, relationship.card_uid \
            FROM wyrd.card_relationships relationship \
            JOIN wyrd.cards source ON source.data_tenant_id = relationship.data_tenant_id \
             AND source.card_uid = relationship.card_uid \
@@ -156,9 +157,12 @@ fn push_card_columns(
     if let Some(visible) = visible {
         push_visible_as(qb, "source.", visible);
     }
-    qb.push(" ORDER BY 1, 2, 3, 4 LIMIT ")
-        .push_bind(i64::from(MAX_LOOKUP_INBOUND) + 1)
-        .push(") sources) AS inbound");
+    qb.push(
+        " ORDER BY relationship.source_kind, relationship.source_name, \
+         relationship.source_version, relationship.card_uid LIMIT ",
+    )
+    .push_bind(i64::from(MAX_LOOKUP_INBOUND) + 1)
+    .push(") sources) AS inbound");
 }
 
 /// The position and filters of one [`related_cards`] page.
@@ -184,10 +188,14 @@ pub struct RelatedQuery<'a> {
 /// statement.
 ///
 /// The root is matched as [`lookup_cards`] matches a ref, inside `visible`;
-/// an absent or hidden root relates to nothing. Its distinct edge ends are
-/// joined to their live Cards inside `visible` and kept to `kinds`, then
-/// ordered by kind, name, version and UID after `after`. Returns at most
-/// `limit + 1` rows.
+/// an absent or hidden root relates to nothing. Its edges are read as one
+/// keyset range in the related Card's (kind, name, version, UID) order,
+/// which each edge stores: inbound through `card_relationships_inbound_page`,
+/// outbound through `card_relationships_identity_unique`. `kinds` and
+/// `after` bound that range, so a page reads its own rows and no sort runs
+/// over the root's other edges. Each edge's live Card inside `visible` is
+/// joined by UID; an edge names one source and target pair at most once.
+/// Returns at most `limit + 1` rows.
 ///
 /// # Errors
 /// Returns `WYRD_REGISTRY_503_REGISTRY_UNAVAILABLE` when the read fails.
@@ -224,29 +232,37 @@ fn related_statement(prefix: &str, query: &RelatedQuery<'_>) -> QueryBuilder<Pos
     if let Some(visible) = query.visible {
         push_visible(&mut qb, visible);
     }
-    qb.push(if query.inbound {
-        " LIMIT 1), edge AS (SELECT DISTINCT relationship.card_uid FROM root \
-          JOIN wyrd.card_relationships relationship ON relationship.target_uid = root.card_uid) "
+    // The edge columns naming the related Card: its kind, name and version,
+    // then its UID, in page order.
+    let (end, related, identity) = if query.inbound {
+        ("target_uid", "card_uid", "source")
     } else {
-        " LIMIT 1), edge AS (SELECT DISTINCT relationship.target_uid AS card_uid FROM root \
-          JOIN wyrd.card_relationships relationship ON relationship.card_uid = root.card_uid) "
-    });
+        ("card_uid", "target_uid", "target")
+    };
+    qb.push(" LIMIT 1) ");
     push_card_columns(&mut qb, query.with_inbound, query.visible);
-    qb.push(
-        " FROM edge JOIN wyrd.cards card USING (card_uid) \
-         WHERE card.status NOT IN ('deleted', 'failed', 'expired')",
-    );
+    qb.push(format!(
+        " FROM wyrd.card_relationships relationship \
+         JOIN wyrd.cards card ON card.card_uid = relationship.{related} \
+         WHERE relationship.{end} = (SELECT card_uid FROM root) \
+           AND relationship.relation_kind = 'outbound' \
+           AND card.status NOT IN ('deleted', 'failed', 'expired')"
+    ));
     if !query.kinds.is_empty() {
         let kinds: Vec<&str> = query.kinds.iter().map(CardKind::wire_name).collect();
-        qb.push(" AND card.kind = ANY(")
+        qb.push(format!(" AND relationship.{identity}_kind = ANY("))
             .push_bind(kinds)
             .push("::text[])");
     }
     if let Some(visible) = query.visible {
         push_visible_as(&mut qb, "card.", visible);
     }
+    let key = format!(
+        "relationship.{identity}_kind, relationship.{identity}_name, \
+         relationship.{identity}_version, relationship.{related}"
+    );
     if let Some((kind, name, version, uid)) = &query.after {
-        qb.push(" AND (card.kind, card.name, card.version, card.card_uid) > (")
+        qb.push(format!(" AND ({key}) > ("))
             .push_bind(kind.clone())
             .push(", ")
             .push_bind(name.clone())
@@ -256,7 +272,7 @@ fn related_statement(prefix: &str, query: &RelatedQuery<'_>) -> QueryBuilder<Pos
             .push_bind(*uid)
             .push(")");
     }
-    qb.push(" ORDER BY card.kind, card.name, card.version, card.card_uid LIMIT ")
+    qb.push(format!(" ORDER BY {key} LIMIT "))
         .push_bind(i64::from(query.limit) + 1);
     qb
 }
@@ -673,8 +689,9 @@ mod pg_tests {
             &fixture,
             &format!(
                 "INSERT INTO wyrd.card_relationships (card_uid, data_tenant_id, target_kind, target_name, \
-                   target_version, target_uid) VALUES ('{agent}', $1, 'Service', 'checkout', '1.0.0', '{svc}'), \
-                   ('{spy}', $1, 'Service', 'checkout', '1.0.0', '{svc}')"
+                   target_version, target_uid, source_kind, source_name, source_version) \
+                 VALUES ('{agent}', $1, 'Service', 'checkout', '1.0.0', '{svc}', 'Agent', 'helper', '1.0.0'), \
+                   ('{spy}', $1, 'Service', 'checkout', '1.0.0', '{svc}', 'Agent', 'spy', '1.0.0')"
             ),
         )
         .await;
@@ -770,10 +787,12 @@ mod pg_tests {
                    spec_hash, status, sub_principal_id, act_principal_id) \
                  SELECT overlay(gen_random_uuid()::text placing '7' from 15 for 1)::uuid, $1, '{kind}', format('{prefix}-%s', lpad(i::text, 4, '0')), '1.0.0', \
                    '{{}}'::jsonb, 'h', 'active', gen_random_uuid(), gen_random_uuid() \
-                 FROM generate_series(0, {count} - 1) i RETURNING card_uid) \
+                 FROM generate_series(0, {count} - 1) i RETURNING card_uid, kind, name, version) \
                  INSERT INTO wyrd.card_relationships (card_uid, data_tenant_id, target_kind, target_name, \
-                   target_version, target_uid) \
-                 SELECT card_uid, $1, 'Any', 'target', '1.0.0', '{target}' FROM source"
+                   target_version, target_uid, source_kind, source_name, source_version) \
+                 SELECT source.card_uid, $1, target.kind, target.name, target.version, target.card_uid, \
+                   source.kind, source.name, source.version \
+                 FROM source, wyrd.cards target WHERE target.card_uid = '{target}'"
             ),
         )
         .await;
@@ -839,8 +858,8 @@ mod pg_tests {
     }
 
     /// More than 1,000 Cards related to one Prompt page in one statement
-    /// each: every source once in order with no replay, duplicate edges
-    /// collapsed, another version's sources apart, a high-degree source's
+    /// each: every source once in order with no replay, another version's
+    /// sources apart, a high-degree source's
     /// own inbound refs bounded, and scoped, hidden and missing roots and
     /// kind filters honoured.
     ///
@@ -870,16 +889,7 @@ mod pg_tests {
         .await;
         let agents = seed_sources(&fixture, "Agent", "agent", 1001, root).await;
         let pinned_newer = seed_sources(&fixture, "Agent", "later", 1, newer).await;
-        // A duplicate edge from the first Agent, and 120 Services referencing it.
-        superuser(
-            &fixture,
-            &format!(
-                "INSERT INTO wyrd.card_relationships (card_uid, data_tenant_id, target_kind, target_name, \
-                   target_version, target_uid) VALUES ('{}', $1, 'Prompt', 'root', '1.0.0', '{root}')",
-                agents[0]
-            ),
-        )
-        .await;
+        // 120 Services referencing the first Agent.
         let services = seed_sources(&fixture, "Service", "service", 120, agents[0]).await;
         let mut conn = TenantConn::acquire(fixture.app_pool(), fixture.data_tenant_id())
             .await
@@ -1136,15 +1146,15 @@ mod pg_tests {
             .collect()
     }
 
-    /// Over a tenant of 20,000 analyzed Data Cards and 6,000 relationships,
-    /// the Card read by reference and by UID probes one index whatever the
-    /// Card's fan-in, and a Data Card's Verifier pages, first and
-    /// continuation, probe the relationship target and Card indexes and
-    /// return one row past the page.
+    /// Over a tenant of 20,000 analyzed Data Cards, the Card read by
+    /// reference and by UID probes one index whatever the Card's fan-in, and
+    /// a Data Card's Verifier pages, first and continuation, are one range of
+    /// `card_relationships_inbound_page` with no sort: the page reads the
+    /// same 51 edges whether the Card has 1,121 edges or 10,000.
     ///
     /// # Panics
     /// Panics when seeding or `EXPLAIN` fails, or a plan scans a table
-    /// sequentially, misses its index or returns other rows.
+    /// sequentially, sorts, misses its index or reads other rows.
     #[tokio::test]
     async fn card_read_and_verifier_pages_probe_their_indexes() {
         let fixture = PgFixture::start().await.expect("fixture starts");
@@ -1177,7 +1187,8 @@ mod pg_tests {
         .await;
         seed_sources(&fixture, "Agent", "agent", 1001, data).await;
         let verifiers = seed_sources(&fixture, "Verifier", "verifier", 120, data).await;
-        seed_sources(&fixture, "Agent", "elsewhere", 5000, other).await;
+        seed_sources(&fixture, "Agent", "elsewhere", 9880, other).await;
+        let checks = seed_sources(&fixture, "Verifier", "check", 120, other).await;
         superuser(&fixture, "ANALYZE wyrd.cards").await;
         superuser(&fixture, "ANALYZE wyrd.card_relationships").await;
         let explain = "EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) ";
@@ -1212,43 +1223,63 @@ mod pg_tests {
         );
         assert_eq!(plan[0]["Plan"]["Actual Rows"], 1, "{plan}");
 
+        // The 1,121 edges of `orders` and the 10,000 of `events`.
         let orders = card_ref(CardKind::Data, "orders", "1.0.0");
-        let first = RelatedQuery {
-            card: &orders,
-            inbound: true,
-            kinds: &[CardKind::Verifier],
-            with_inbound: false,
-            after: None,
-            limit: 50,
-            visible: None,
-        };
-        let continuation = RelatedQuery {
-            after: Some((
-                "Verifier".to_owned(),
-                "verifier-0049".to_owned(),
-                "1.0.0".to_owned(),
-                verifiers[49],
-            )),
-            ..first.clone()
-        };
-        for page in [first, continuation] {
-            let (Json(plan),): (Json<Value>,) = related_statement(explain, &page)
-                .build_query_as()
-                .fetch_one(&mut **conn.transaction())
-                .await
-                .expect("Verifier page explains");
-            let indexes = probed_indexes(&plan);
-            assert!(indexes.contains(&"cards_identity_unique"), "{plan}");
-            assert!(indexes.contains(&"card_relationships_target_idx"), "{plan}");
-            // The related Verifiers join by UID or as the kind's index range.
-            assert!(
-                indexes.iter().any(|index| {
-                    ["cards_pkey", "cards_tenant_uid_unique", "idx_cards_kind"].contains(index)
-                }),
-                "{plan}"
-            );
-            assert_eq!(plan[0]["Plan"]["Actual Rows"], 51, "{plan}");
+        let events = card_ref(CardKind::Data, "events", "1.0.0");
+        let mut reads = Vec::new();
+        for (card, prefix, sources) in [
+            (&orders, "verifier", &verifiers),
+            (&events, "check", &checks),
+        ] {
+            let first = RelatedQuery {
+                card,
+                inbound: true,
+                kinds: &[CardKind::Verifier],
+                with_inbound: false,
+                after: None,
+                limit: 50,
+                visible: None,
+            };
+            let continuation = RelatedQuery {
+                after: Some((
+                    "Verifier".to_owned(),
+                    format!("{prefix}-0049"),
+                    "1.0.0".to_owned(),
+                    sources[49],
+                )),
+                ..first.clone()
+            };
+            for page in [first, continuation] {
+                let (Json(plan),): (Json<Value>,) = related_statement(explain, &page)
+                    .build_query_as()
+                    .fetch_one(&mut **conn.transaction())
+                    .await
+                    .expect("Verifier page explains");
+                let indexes = probed_indexes(&plan);
+                assert!(indexes.contains(&"cards_identity_unique"), "{plan}");
+                assert!(
+                    !nodes(&plan).iter().any(|node| node["Node Type"] == "Sort"
+                        || node["Node Type"] == "Incremental Sort"),
+                    "{plan}"
+                );
+                let edges: Vec<&Value> = nodes(&plan)
+                    .into_iter()
+                    .filter(|node| node["Relation Name"] == "card_relationships")
+                    .collect();
+                assert_eq!(edges.len(), 1, "{plan}");
+                assert_eq!(
+                    edges[0]["Index Name"], "card_relationships_inbound_page",
+                    "{plan}"
+                );
+                assert_eq!(plan[0]["Plan"]["Actual Rows"], 51, "{plan}");
+                reads.push(edges[0]["Actual Rows"].clone());
+            }
         }
+        assert_eq!(
+            reads,
+            [51, 51, 51, 51].map(Value::from),
+            "edges read per page"
+        );
     }
 
     /// A Card read by reference resolves the live row at an identity: a

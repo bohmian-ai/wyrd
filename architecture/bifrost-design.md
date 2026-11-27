@@ -2400,7 +2400,11 @@ each Card file completion, Card envelope write, and Card deletion stages one
 row (a retained Gateway capture object also stages a `gateway_capture` row,
 unreserved and unwaited like its capture record), keyed by `storage_path` and bound to its Card through `subject_card_uid`
 and `relative_path`, and a deletion row dominates every completion of that
-Card, earlier or later. Each row is staged on its own reserved outbox slot,
+Card, earlier or later. A Card file's intake row carries the principals of
+the user who declared the Card and started its upload, whichever path
+completes it (the completion request or Card activation), so a second
+completion is the same row and Scribe absorbs it as a replay; the completing
+caller's accountability stays in the audit log. Each row is staged on its own reserved outbox slot,
 so audit traffic cannot shed it. A completion returns only after Scribe
 acknowledges its own inventory row, waiting for the slot and the
 acknowledgement at most half the query deadline and otherwise

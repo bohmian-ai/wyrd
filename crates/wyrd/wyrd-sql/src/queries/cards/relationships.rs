@@ -64,12 +64,15 @@ pub async fn recheck_active_card_refs(
 /// Persist exact UID-bearing outbound references in the caller's registration transaction.
 ///
 /// Each edge stores the target's flat `kind`/`name`/`version` and its resolved
-/// UID; a repeated edge is a no-op. The helper never commits: the caller's
+/// UID, and the source Card's `kind`/`name`/`version`, read from the source
+/// row in the same statement, which inbound related pages are ordered by; a
+/// repeated edge is a no-op. The helper never commits: the caller's
 /// declaration transaction owns atomicity.
 ///
 /// # Errors
 /// Returns `WYRD_REGISTRY_422_UNRESOLVED_DEPENDENCY` for a reference without a
-/// resolved UID, and registry unavailability when an insert fails.
+/// resolved UID, and registry unavailability when an insert fails, including
+/// when `card_uid` names no Card.
 pub async fn persist_outbound_relationships(
     conn: &mut TenantConn<'_>,
     card_uid: &CardUid,
@@ -83,8 +86,12 @@ pub async fn persist_outbound_relationships(
         sqlx::query(
             "INSERT INTO wyrd.card_relationships \
                 (card_uid, data_tenant_id, relation_kind, target_kind, \
-                 target_name, target_version, target_uid) \
-             VALUES ($1, wyrd.current_tenant(), $2, $3, $4, $5, $6) \
+                 target_name, target_version, target_uid, \
+                 source_kind, source_name, source_version) \
+             SELECT $1, wyrd.current_tenant(), $2, $3, $4, $5, $6, \
+                    source.kind, source.name, source.version \
+               FROM (SELECT 1) one \
+               LEFT JOIN wyrd.cards source ON source.card_uid = $1 \
              ON CONFLICT DO NOTHING",
         )
         .bind(card_uid.as_uuid())

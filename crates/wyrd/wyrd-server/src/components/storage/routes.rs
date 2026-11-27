@@ -262,16 +262,50 @@ async fn complete(
     )
     .await?;
     let stored = &response.stored;
-    let fact = match owner {
-        UploadOwner::Card(card_uid) => {
-            completed_card_file(&state, caller.data_tenant_id, &upload_id, stored, card_uid)?
-        }
-        UploadOwner::File => completed_file(&state, &upload_id, stored)?,
+    let (fact, attribution) = match owner {
+        UploadOwner::Card(card_uid) => (
+            completed_card_file(
+                &state,
+                caller.data_tenant_id,
+                &upload_id,
+                stored,
+                card_uid.clone(),
+            )?,
+            card_upload_creator(&state, caller.data_tenant_id, &card_uid).await?,
+        ),
+        UploadOwner::File => (
+            completed_file(&state, &upload_id, stored)?,
+            caller.attribution(),
+        ),
     };
     ObjectInventory::new(&state)
-        .record(caller.data_tenant_id, caller.attribution(), &[fact])
+        .record(caller.data_tenant_id, attribution, &[fact])
         .await?;
     Ok(Json(response))
+}
+
+/// The principals that started Card `card_uid`'s uploads: the Card's
+/// creation attribution, since its declaration opens them and a replay
+/// re-mints the same uploads.
+///
+/// A Card upload's intake row is recorded under it whichever path completes
+/// the upload, this route or Card activation, so both writes are the same
+/// row and Scribe absorbs the second as a replay. Accountability for the
+/// completing caller stays in the audit log.
+///
+/// # Errors
+/// Returns the registry not-found or unavailable error of the Card read.
+pub(crate) async fn card_upload_creator(
+    state: &AppState,
+    tenant: wyrd_spec::DataTenantId,
+    card_uid: &CardUid,
+) -> Result<wyrd_spec::auth::Attribution, WyrdError> {
+    let mut conn = state.registry_tenant_conn(tenant).await?;
+    let card = wyrd_sql::queries::cards::get_card_by_uid(&mut conn, card_uid).await?;
+    conn.commit()
+        .await
+        .map_err(|_| WyrdError::registry_unavailable("card registry unavailable"))?;
+    Ok(card.attribution)
 }
 
 /// The inventory fact of upload `upload_id`'s completed File `stored`: the
@@ -307,7 +341,8 @@ pub(crate) fn completed_file(
 /// The inventory fact of upload `upload_id`'s completed Card file `stored`.
 ///
 /// The completion route and Card activation both complete Card uploads and
-/// both record through this one constructor, so either completion yields the
+/// both record through this one constructor, under the Card's
+/// [`card_upload_creator`] principals, so either completion yields the
 /// identical intake row and Scribe's intake fence absorbs the other.
 ///
 /// # Errors

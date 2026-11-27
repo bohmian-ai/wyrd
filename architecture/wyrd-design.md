@@ -3431,7 +3431,10 @@ authorized and audited as `card.read.lookup`. The MCP tool
 caller may read, each once, as lookup items ordered by kind, name, version
 and UID, with `next_cursor` for the rest. An absent or unreadable
 `card_ref` relates to nothing, so the page is empty. One SQL statement
-builds the page in the caller's tenant; it is authorized and
+builds the page in the caller's tenant as one keyset range of the edge
+table: each edge stores both ends' kind, name, version and UID, so the
+`kinds` filter and the cursor bound the range and a page reads its own rows,
+with no sort over the Card's other edges. It is authorized and
 audited as `card.read.related`. The MCP tool `cards.related` is the same
 read.
 

@@ -2763,8 +2763,13 @@ async fn complete_card_inner(
         )
         .await;
     }
-    if let Err(error) =
-        verify_card_manifests(state, caller, card_uid, &completion_state.manifests).await
+    if let Err(error) = verify_card_manifests(
+        state,
+        caller,
+        &completion_state.card,
+        &completion_state.manifests,
+    )
+    .await
     {
         if schedule_failures {
             schedule_client_reconciliation(
@@ -3002,7 +3007,9 @@ fn validate_card_completion_status(
 
 /// Verify every manifest against the server-owned storage state, complete
 /// each upload through the shared storage completion owner, and record every
-/// file in the object inventory before activation.
+/// file in the object inventory before activation, under `card`'s creation
+/// attribution, the principals that started its uploads, as the completion
+/// route records them.
 ///
 /// # Errors
 /// Returns the manifest verification and storage completion failures, and
@@ -3010,9 +3017,10 @@ fn validate_card_completion_status(
 async fn verify_card_manifests(
     state: &AppState,
     caller: &Caller,
-    card_uid: &CardUid,
+    card: &ParsedCardRow,
     manifests: &[CardManifestCompletionRow],
 ) -> Result<(), WyrdError> {
+    let card_uid = &card.card_uid;
     let mut facts = Vec::with_capacity(manifests.len());
     for manifest in manifests {
         verify_manifest_storage(state, caller, card_uid, manifest).await?;
@@ -3042,7 +3050,7 @@ async fn verify_card_manifests(
         )?);
     }
     ObjectInventory::new(state)
-        .record(caller.data_tenant_id, caller.attribution(), &facts)
+        .record(caller.data_tenant_id, card.attribution, &facts)
         .await
 }
 

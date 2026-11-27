@@ -3003,11 +3003,14 @@ async fn declaration_replay_remints_incomplete_upload_plan() {
 /// The production reconciler retries a missing artifact and activates the Card
 /// after the object becomes available; the client's upload completion,
 /// arriving after that activation already completed the upload, still
-/// succeeds.
+/// succeeds. Both completions record the upload's intake under the
+/// declaring user who started it, so they are the same row: the inventory
+/// keeps exactly one, attributed to that user and not to the reconciler.
 ///
 /// # Panics
-/// Panics when registration, the object write, reconciliation, or the late
-/// completion fails.
+/// Panics when registration, the object write, reconciliation, the late
+/// completion or the inventory read fails, or the inventory holds another
+/// row or attribution.
 #[tokio::test(flavor = "current_thread")]
 async fn card_reconciler_recovers_after_storage_retry() {
     let storage_root = tempfile::tempdir().expect("storage root creates");
@@ -3024,7 +3027,7 @@ async fn card_reconciler_recovers_after_storage_retry() {
         .start_bound()
         .await
         .expect("bound test server starts");
-    let Bootstrap::User { jwt, .. } = server
+    let Bootstrap::User { id: writer, jwt } = server
         .bootstrap_user("registry-reconciler-recovery", &["editor"])
         .await
         .expect("writer bootstraps")
@@ -3098,6 +3101,26 @@ async fn card_reconciler_recovers_after_storage_retry() {
             let status = response.status();
             let body = response_json(response).await;
             assert_eq!(status, StatusCode::OK, "{body}");
+            server
+                .flush_bifrost()
+                .await
+                .expect("inventory rows publish");
+            let rows = server
+                .retained_records(
+                    server.data_tenant_id(),
+                    format!(
+                        "SELECT CAST(sub_principal_id AS VARCHAR), CAST(act_principal_id AS VARCHAR) \
+                         FROM bifrost.storage.objects WHERE intake_id = '{upload_id}'"
+                    ),
+                )
+                .await
+                .expect("the inventory reads");
+            let writer = Some(writer.to_string());
+            assert_eq!(
+                rows,
+                vec![vec![writer.clone(), writer]],
+                "one intake row, the declarer's"
+            );
             server.shutdown().await.expect("test server shuts down");
             return;
         }
@@ -6109,8 +6132,10 @@ async fn card_read_statements_do_not_grow_with_referencing_cards() {
     .expect("referencing Agents seed");
     sqlx::query(
         "INSERT INTO wyrd.card_relationships \
-            (card_uid, data_tenant_id, target_kind, target_name, target_version, target_uid) \
-         SELECT uid, $2, 'Prompt', 'fan-in-prompt', '1.0.0', $3 FROM UNNEST($1::uuid[]) AS uid",
+            (card_uid, data_tenant_id, target_kind, target_name, target_version, target_uid, \
+             source_kind, source_name, source_version) \
+         SELECT card_uid, $2, 'Prompt', 'fan-in-prompt', '1.0.0', $3, kind, name, version \
+         FROM wyrd.cards WHERE card_uid = ANY($1::uuid[])",
     )
     .bind(&agents)
     .bind(server.data_tenant_id().as_uuid())

@@ -560,6 +560,31 @@ Commands (all under `mise exec -- scripts/postgres/with-test-postgres.sh --` whe
 | `env WYRD_UI_INTEGRATION=1 pnpm --dir crates/wyrd/wyrd-server/wyrd-ui test src/lib/ui-pages.integration.test.ts -t 'a dashboard reads every panel'` (after `ts:build`, `ts:build:testing`) | 1 passed, 42 skipped |
 | `cargo clippy -p wyrd-sql -p wyrd-server -p wyrd-client -p wyrd-cli -p wyrd-spec --all-targets -D warnings`; `mise run fmt`, `codegen:check`, `ui:check`, `ts:format`, `ts:lints`, `py:lints`, `py:typecheck`, `docs:check`, `check:tenant-isolation`; `git diff --check` | clean |
 
+## UIPERF r2 merge-hold: sharing reads after a write
+
+- Symptom: the full `pg_analytics::` suite failed about 1 run in 3. Each run failed a
+  different recipient read straight after a grant or revoke (404 vs 200, 200 vs 404,
+  an empty list); every test passed alone.
+- Evidence: temporary stderr events around the cache hit/miss, the notification and
+  the access commit showed, in every failing test, `access write committed rev=N`,
+  then the recipient's `authority hit rev=N-1` about 1 ms later, then `notified rev=N`
+  1–10 ms after that. An independent read-only diagnosis reached the same conclusion
+  from that trace and diff. The events were removed before commit.
+- Cause: a server's `AuthorityCache` learned its own access writes only from its own
+  `wyrd_authorization` NOTIFY. A request answered before that notification was
+  authorized against the pre-write snapshot.
+- Fix site: `AuthorityCache::observe` (`wyrd-auth/src/authority.rs`) is now public.
+  The analytics grant/revoke (`commit_access`) and principal access writes
+  (`commit_change`) call it with the revision they advanced, after commit. The next
+  request misses once and takes the shared read-through. Hits still issue no SQL,
+  and other replicas still learn the revision by NOTIFY.
+- Open, same class: these writers discard their revision and still rely on NOTIFY
+  in-process: the `wyrd-sql` user, service-account, API-key and revocation writers;
+  `wyrd-auth` roles, callback and issuance; and platform provisioning.
+- Before: 6 failing runs of 21 (runs 3, 4, 8, 10, 12, 21). After: 8 of 8 clean, with
+  `scripts/postgres/with-test-postgres.sh -- mise exec -- cargo nextest run --locked -p wyrd-server --run-ignored all --no-fail-fast -E 'test(/pg_analytics::/)'`.
+  The principal role journeys passed: `-E 'test(/pg_principal_roles::|components::principals::/)'`, 11/11.
+
 ## Verification and handoff
 
 Analytics SQL/server owners, real client journeys on shipped Rust/Python/TypeScript/MCP/CLI surfaces, and production UI browser runner.

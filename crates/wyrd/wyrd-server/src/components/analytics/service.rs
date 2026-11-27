@@ -1802,11 +1802,26 @@ impl<'a> Analytics<'a> {
             .await
             .map_err(internal)?;
         let access = Self::access_of(&mut conn, loaded, None).await?;
-        advance_authorization_revision(&mut conn)
+        self.commit_access(conn).await?;
+        Ok(access)
+    }
+
+    /// Advance the tenant's authorization revision, commit one access write,
+    /// and have this process's authority cache observe the revision, so the
+    /// write is visible to the next request this server answers.
+    ///
+    /// # Errors
+    /// Returns an internal error when either statement fails.
+    async fn commit_access(&self, mut conn: TenantConn<'_>) -> Result<(), WyrdErrorResponse> {
+        let revision = advance_authorization_revision(&mut conn)
             .await
             .map_err(internal)?;
         conn.commit().await.map_err(internal)?;
-        Ok(access)
+        self.state
+            .auth
+            .authority
+            .observe(self.caller.data_tenant_id, revision);
+        Ok(())
     }
 
     /// The assets among `assets` the subject already holds a grant on,
@@ -1878,10 +1893,7 @@ impl<'a> Analytics<'a> {
             }));
         }
         let access = Self::access_of(&mut conn, loaded, None).await?;
-        advance_authorization_revision(&mut conn)
-            .await
-            .map_err(internal)?;
-        conn.commit().await.map_err(internal)?;
+        self.commit_access(conn).await?;
         Ok(access)
     }
 

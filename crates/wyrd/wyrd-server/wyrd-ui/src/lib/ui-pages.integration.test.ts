@@ -22,6 +22,7 @@ import { loadExecution } from 'wyrd-ai-ui/loaders';
 import { nodeExecutor } from 'wyrd-ai-ui/node';
 import { declarePolicy, exportOtlp, nanos, seedSignals } from '$lib/ui-signals.integration';
 import { startFakeGoogle } from '$lib/fake-google.integration';
+import { FILE_PAGE, METRIC_PAGE, RUN_PAGE } from '$lib/experiment-host.svelte';
 
 vi.setConfig({ testTimeout: 300_000 });
 
@@ -5180,6 +5181,113 @@ test('an Experiment Card selects and compares real Runs, reuses them across its 
     await expect.poll(() => (server.flushBifrost(), direct.getByTestId('metric-window').textContent()), { timeout: 60_000 }).toContain('steps 1–2');
     await running.end();
     expect(reads.length).toBeGreaterThan(0);
+  } finally {
+    bff.stop();
+    hop.stop();
+  }
+});
+
+test('an Experiment Card sends the same reads for each interaction when its Runs, parameters, history and files grow', async ({ server, ui }) => {
+  const experiments = WyrdClient.connect({ serverUrl: ui.serverUrl, credential: ui.adminKey }).experiments;
+  type Size = { runs: number; parameters: number; steps: number; files: number; plots: number };
+  /** Records `runs` Runs of `name`; the newest also records hardware, `steps` loss points, `files` text files and `plots` images. */
+  const seed = async (name: string, size: Size) => {
+    let newest = '';
+    for (let index = 0; index < size.runs; index += 1) {
+      const rich = index === size.runs - 1;
+      newest = await experiments.withRun({ experiment: name, runName: `trial-${index}`, recordHardware: rich }, async (run) => {
+        run.logParameters(Object.fromEntries(Array.from({ length: size.parameters }, (_, at) => [`p${at}`, at + index])));
+        for (let step = 1; step <= (rich ? size.steps : 3); step += 1) run.logMetric({ name: 'loss', value: 1 / (step + index), step });
+        for (let at = 0; rich && at < size.files; at += 1) await run.logText(`notes ${at}`, { path: `notes/n${String(at).padStart(3, '0')}.txt` });
+        for (let at = 0; rich && at < size.plots; at += 1) await run.logPlot(PNG, { path: `plots/p${at}.png` });
+        return run.runId;
+      });
+    }
+    for (;;) {
+      server.flushBifrost();
+      const record = await experiments.getRun(newest);
+      if (record.recording === 'complete' && record.hardware.measurements?.length) return record;
+      await new Promise((resolve) => setTimeout(resolve, 250));
+    }
+  };
+  const small: Size = { runs: 2, parameters: 3, steps: 3, files: 2, plots: 1 };
+  const large: Size = { runs: 60, parameters: 40, steps: 250, files: 60, plots: 12 };
+  const seeded = { small: await seed('ui-size-small', small), large: await seed('ui-size-large', large) };
+
+  const hop = await requestLog(ui.serverUrl);
+  const bff = await startBff(hop.url);
+  try {
+    const page = await signIn(ui.browser, bff.url, TENANT, ui.adminKey);
+    const workspace = page.getByTestId('experiment-workspace');
+    const tab = async (id: string) => {
+      await workspace.locator(`a[data-tab="${id}"]`).click();
+      await expect.poll(() => workspace.getAttribute('data-view')).toBe(id);
+    };
+    /**
+     * Walks the Experiment through each locked page and returns, per interaction, the
+     * server requests it sent with ids and query strings elided. A direct `/healthz`
+     * before each interaction marks its start in the server trace.
+     */
+    const walk = async (record: typeof seeded.small, size: Size) => {
+      const sent: Record<string, string[]> = {};
+      const step = async (name: string, act: () => Promise<void>) => {
+        await fetch(`${ui.serverUrl}/healthz`);
+        const from = hop.seen.length;
+        await act();
+        sent[name] = hop.seen
+          .slice(from)
+          .map((each) => `${each.method} ${each.path.split('?')[0].replace(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f-]{19,}/g, '{id}')}`)
+          .sort();
+      };
+      const { experiment_ref: experiment } = record;
+      await step('open', async () => {
+        await page.goto(`${bff.url}/t/${TENANT}/cards/detail?kind=Experiment&name=${experiment.name}&version=${experiment.version}`);
+        await expect.poll(() => page.locator('tr[data-run]').count()).toBe(Math.min(size.runs, RUN_PAGE));
+        await expect.poll(() => page.getByTestId('selected-name').textContent()).toBe(`trial-${size.runs - 1}`);
+      });
+      await step('metrics', async () => {
+        await tab('metrics');
+        await expect.poll(() => page.getByTestId('metric-window').textContent()).toContain(`steps 1–${Math.min(size.steps, METRIC_PAGE)}`);
+      });
+      await step('parameters', async () => {
+        await tab('parameters');
+        await expect.poll(() => page.getByTestId('param-count').textContent()).toBe(`${size.parameters} of ${size.parameters}`);
+      });
+      await step('artifacts', async () => {
+        await tab('artifacts');
+        await expect.poll(() => page.getByTestId('file-count').textContent()).toContain(`${Math.min(size.files + size.plots, FILE_PAGE)} on this page`);
+      });
+      await step('file', async () => {
+        await page.locator('a[data-path="notes/n000.txt"]').click();
+        await expect.poll(() => page.getByTestId('text').textContent()).toContain('notes 0');
+      });
+      await step('plots', async () => {
+        await tab('plots');
+        const images = page.getByTestId('plots').locator('img');
+        await expect.poll(() => images.evaluateAll((all: HTMLImageElement[]) => all.filter((each) => each.naturalWidth === 1).length)).toBe(size.plots);
+      });
+      await step('hardware', async () => {
+        await tab('hardware');
+        await expect.poll(() => page.getByTestId('hw-charts').locator('figure').count()).toBeGreaterThan(0);
+      });
+      await step('lineage', async () => {
+        await tab('lineage');
+        await expect.poll(() => page.getByTestId('lineage').textContent()).toContain(`trial-${size.runs - 1}`);
+      });
+      return sent;
+    };
+
+    const reads = { small: await walk(seeded.small, small), large: await walk(seeded.large, large) };
+    // Each stored image is one thumbnail request, its BFF session read and its preview; every other read is the same at both sizes.
+    const thumbnails = (sent: Record<string, string[]>) => sent.plots.filter((each) => each === 'POST /v1/cards/preview').length;
+    expect([thumbnails(reads.small), thumbnails(reads.large)]).toEqual([small.plots, large.plots]);
+    for (const [sent, size] of [[reads.small, small], [reads.large, large]] as const) {
+      sent.plots = sent.plots.filter((each) => each !== 'POST /v1/cards/preview');
+      sent.plots.splice(sent.plots.indexOf('GET /auth/browser/session'), size.plots);
+    }
+    expect(reads.large).toEqual(reads.small);
+    expect(reads.small.open.filter((each) => each === 'POST /v1/experiments/runs/search')).toHaveLength(1);
+    for (const name of ['metrics', 'parameters', 'artifacts', 'file', 'plots', 'hardware', 'lineage']) expect(reads.small[name]).not.toContain('POST /v1/experiments/runs/search');
   } finally {
     bff.stop();
     hop.stop();

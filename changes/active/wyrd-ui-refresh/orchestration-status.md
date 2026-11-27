@@ -1,19 +1,16 @@
 # wyrd-ui-refresh orchestration status
 
-Snapshot: 2026-11-26, change branch `change/wyrd-ui-refresh` at 21a88d55d.
+Snapshot: 2026-11-27, change branch `change/wyrd-ui-refresh` at ca8ea8fcf.
 Maintainer rulings live at the end of `implementation-plan.md`; this file only
 tracks execution state.
 
 ## Current state
 
-TASK-010 passed review r3 and merged (`7d156e9c4`). The hold is lifted. Every
-paused task has a new implementer, which first commits the previous WIP and
-merges the change branch; the common brief is in the orchestrator scratchpad
-(`resume-rules.md`). TASK-002 waits for UNOWNED to merge.
-
-Six UIPERF reviews returned FIX_REQUIRED (records `21a88d55d`); each remediation
-is back with its implementer. Verifier result rows now carry `verifier_ref`
-(ruling `318526b63`): VERIFY produces it, TASK-001 deletes the UID enrichment.
+verification-workflow-ui merged (`5c678f69a`); UNOWNED passed r5 and merged
+(`ae8887d72`). PR-REVIEWS is in mid-task remediation M1 (11 findings,
+`review/uiperf-pr-reviews-m1/` in its worktree). VERIFY and PRINCIPALS are
+stopped pending the maintainer. TASK-002 merged the change branch and is in
+UIPERF review r1.
 
 ## TASK-010 Gateway cache remediation (merged)
 
@@ -29,14 +26,16 @@ is back with its implementer. Verifier result rows now carry `verifier_ref`
 | Task | Worktree / branch head | State | Next |
 |---|---|---|---|
 | 004, 006, 007, 009 | merged | PASS | none |
-| 001 Core pages | `wyrd-ui-refresh-TASK-001` b48a122d2 | Review r1 FIX_REQUIRED (FIND-TASK-001-18..22) | `uiperf-001-r1/TASK-001-R1-performance-closure.md`; -20 consumes VERIFY's `verifier_ref` |
-| 002 Observe | `wyrd-ui-refresh-TASK-002` bf04f2c1d, clean | Candidate reads Card descriptions with one `cards.lookup` | Review after UNOWNED merges (it needs `cards.lookup`) |
-| 003 Saved analytics | `wyrd-ui-refresh-TASK-003` e48371cea | Review r1 FIX_REQUIRED (FIND-TASK-003-17, -18) | bounded Share grant page, chart-picker continuation |
-| 005 Gateway | `wyrd-ui-refresh-TASK-005` a4504099e | Review r1 FIX_REQUIRED (FIND-TASK-005-9..12) | bounded model enumeration, selector continuation, percentile latency proof, budget facts after save |
+| 001 Core pages | `wyrd-ui-refresh-TASK-001` b48a122d2 | Review r1 FIX_REQUIRED (FIND-TASK-001-18..22) | waits on VERIFY for FIND-20 (`verifier_ref`) |
+| 002 Observe | `wyrd-ui-refresh-TASK-002` 15aa522e8 (merged change branch) | UIPERF review r1 running | merge on PASS |
+| 003 Saved analytics | merged | PASS | none |
+| 005 Gateway | merged | PASS | none |
 | 008 RUM | merged `26db70f9b` | UIPERF r3 PASS | none |
-| UNOWNED (`cards.lookup`, `cards.repositories`, `cards.related`) | `wyrd-ui-refresh-UIPERF-UNOWNED` f6d660ef2 | Review r2 FIX_REQUIRED (FIND-1, -4, -6, -7) | bounded root relationships, drop version-history dependency, Repository-policy latency, py lanes. Merges first |
-| VERIFY (UNOWNED 3, 4, 5, 11, 12, `verifier_ref`) | `wyrd-ui-refresh-UIPERF-VERIFY` a73ac5712 | Review r1 FIX_REQUIRED (UNOWNED-4, -5, -12, wyrd-spec `verifier_ref` contract, FIND-UIPERF-VERIFY-1) | `uiperf-verify-r1/UIPERF-VERIFY-R1-close-history-and-proof.md`, plus the shared SYSTEM lookup below |
-| PRINCIPALS (UNOWNED 8, 9, 13, 14) | `wyrd-ui-refresh-UIPERF-PRINCIPALS` bf52bb058 | Review r1 FIX_REQUIRED (FIND-1..4) | measurements, count assertions, client projections, no sealed credentials in Operator list |
+| 010 Gateway cache | merged `7d156e9c4` | r3 PASS | none |
+| PR-REVIEWS (UNOWNED 5, 11; `bifrost.github.pull_request_reviews`) | `wyrd-ui-refresh-UIPERF-PR-REVIEWS` | Mid-task M1 remediation: FIND-1,2,4-7,9-11 closed; FIND-3 sort boundary, FIND-8 handoff-acknowledged column, three oracle-lane failures in progress | Codex review, then merge |
+| UNOWNED (`cards.lookup`, `cards.repositories`, `cards.related`) | merged `ae8887d72` | r5 PASS | none |
+| VERIFY (UNOWNED 3, 4, 12, `verifier_ref`) | `wyrd-ui-refresh-UIPERF-VERIFY` 05c931ca3 | Stopped by maintainer | revert review-set hunks (superseded by PR-REVIEWS); keep Verify-page work; resume only when told |
+| PRINCIPALS (UNOWNED 8, 9, 13, 14) | `wyrd-ui-refresh-UIPERF-PRINCIPALS` f66167adf | Stopped by maintainer | Roles GROUP BY, settings-page measurements and caller pins; resume only when told |
 
 ## Process
 

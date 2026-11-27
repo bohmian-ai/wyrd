@@ -33,8 +33,8 @@ use crate::cases::{Case, Category, Selection};
 use crate::flags;
 use crate::levels::{self, Context};
 use crate::summary::{
-    self, CASE_PROTOCOL, CaseRecord, CaseStatus, Cleanup, PROTOCOL_VERSION, SWEEP_FILE,
-    SWEEP_PROTOCOL, SweepEntry, SweepMode, SweepRecord,
+    self, CASE_PROTOCOL, CaseRecord, CaseStatus, Cleanup, PROTOCOL_VERSION, SUMMARY_FILE,
+    SWEEP_FILE, SWEEP_PROTOCOL, SweepEntry, SweepMode, SweepRecord,
 };
 
 /// Where sweeps keep their records, under the repository root.
@@ -291,7 +291,8 @@ impl Sweep {
         }
     }
 
-    /// Copies the sweep record and its case records, never their artifact
+    /// Copies the sweep record, its case records and its [`SUMMARY_FILE`],
+    /// never their artifact
     /// directories, to `l1/<category>/<stamp>-<sha9>/` under
     /// [`HISTORY_DIRECTORY`], returning that directory. Every file is
     /// checked against [`HISTORY_FILE_LIMIT`] before anything is copied.
@@ -310,7 +311,7 @@ impl Sweep {
             .cases
             .iter()
             .filter_map(|entry| entry.record.as_deref())
-            .chain(std::iter::once(SWEEP_FILE))
+            .chain([SUMMARY_FILE, SWEEP_FILE])
             .collect();
         for name in &names {
             let path = self.directory.join(name);
@@ -973,20 +974,28 @@ pub async fn command(category: Category, arguments: &[String], root: &Path) -> u
 }
 
 /// Prints the sweep's summary table, rendered from the saved files as
-/// `capacity report` renders them, and returns the sweep's exit code.
+/// `capacity report` renders them, saves the same table as
+/// [`SUMMARY_FILE`] beside the sweep record, and returns the sweep's exit
+/// code: 2 when the table cannot be saved, since a sweep without its
+/// summary file is incomplete.
 pub fn print_summary(sweep: &Sweep, record: &SweepRecord) -> u8 {
     let path = sweep.directory.join(SWEEP_FILE);
-    match summary::report(&path) {
-        Ok(Some(table)) => println!("{table}"),
-        Ok(None) | Err(_) => {
-            println!(
-                "{}",
-                summary::render_sweep(record, &path.display().to_string(), &|name| {
-                    summary::read_case(&sweep.directory.join(name))
-                })
-            );
-        }
+    let table = match summary::report(&path) {
+        Ok(Some(table)) => table,
+        Ok(None) | Err(_) => summary::render_sweep(record, &path.display().to_string(), &|name| {
+            summary::read_case(&sweep.directory.join(name))
+        }),
+    };
+    println!("{table}");
+    let summary_path = sweep.directory.join(SUMMARY_FILE);
+    if let Err(error) = std::fs::write(&summary_path, format!("{table}\n")) {
+        eprintln!(
+            "INVALID: the sweep could not save its summary: {}: {error}",
+            summary_path.display()
+        );
+        return 2;
     }
+    println!("summary: {}", summary_path.display());
     record.exit_code()
 }
 
@@ -1592,7 +1601,8 @@ mod tests {
         );
     }
 
-    /// A clean, standard, routine, all-VALID sweep publishes its sweep and
+    /// A sweep saves its printed table as `summary.md`; a clean, standard,
+    /// routine, all-VALID sweep publishes that summary, its sweep and
     /// case records, without artifact directories or diagnostics, under
     /// `benchmarks/history/l1/<category>/<stamp>-<sha9>/`, once; a sweep
     /// chosen by `--cases`, profiled, paced, with an INVALID case or
@@ -1614,6 +1624,17 @@ mod tests {
         );
         let runtime = tokio::runtime::Runtime::new().expect("runtime");
         let (swept, _) = runtime.block_on(attempted_sweep(&sweep));
+        assert_eq!(super::print_summary(&sweep, &swept), 0);
+        assert_eq!(
+            std::fs::read_to_string(sweep.directory.join(summary::SUMMARY_FILE))
+                .expect("summary saved"),
+            format!(
+                "{}\n",
+                summary::report(&sweep.directory.join(summary::SWEEP_FILE))
+                    .expect("reads")
+                    .expect("a sweep")
+            )
+        );
         assert_eq!(
             swept.cases[0].status,
             CaseStatus::Valid,
@@ -1707,6 +1728,7 @@ mod tests {
             names,
             [
                 "01-writes-parquet-native-write-c1.json",
+                summary::SUMMARY_FILE,
                 summary::SWEEP_FILE
             ]
         );

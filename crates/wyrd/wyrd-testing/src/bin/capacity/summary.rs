@@ -39,6 +39,10 @@ pub const PROTOCOL_VERSION: u64 = 1;
 /// The file a sweep keeps its record in, beside its case records.
 pub const SWEEP_FILE: &str = "sweep.json";
 
+/// The file a sweep keeps its printed Markdown summary table in, beside
+/// [`SWEEP_FILE`], so the table never has to be transcribed from a terminal.
+pub const SUMMARY_FILE: &str = "summary.md";
+
 /// How a sweep measured.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]

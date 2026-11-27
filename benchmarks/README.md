@@ -118,7 +118,8 @@ shown as zero.
 ### The summary table
 
 A sweep ends with one Markdown table, printed with its coverage, mode and
-the saved sweep path. Paste it verbatim and put interpretation in prose
+the saved sweep path, and saved as `summary.md` beside `sweep.json`; a
+history entry carries the same file. Paste it verbatim and put interpretation in prose
 below it. It has one row per selected case in saved order. Bifrost reads
 add a Tier column after Case, and Verification shows its two latencies in
 their own columns:

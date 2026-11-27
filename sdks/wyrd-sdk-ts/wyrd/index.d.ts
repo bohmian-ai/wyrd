@@ -1483,13 +1483,14 @@ export declare class NativeRum {
    */
   application(name: string): Promise<NativeLifecycleResult>
   /**
-   * Lists the caller tenant's applications.
+   * Lists one page of the caller tenant's applications from a serialized
+   * `RumApplicationPage`.
    *
    * # Errors
    *
    * Returns a napi error only when the answer cannot be serialized.
    */
-  applications(): Promise<NativeLifecycleResult>
+  applications(pageJson: string): Promise<NativeLifecycleResult>
   /**
    * Deletes application `name`.
    *

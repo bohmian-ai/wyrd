@@ -31,9 +31,16 @@ class RumApplication(TypedDict):
     updated_at: str
 
 class RumApplicationList(TypedDict):
-    """The caller tenant's applications."""
+    """One page of the caller tenant's applications, by name."""
 
     applications: list[RumApplication]
+    next_after: str | None
+
+class RumApplicationPage(TypedDict, total=False):
+    """One keyset page of the application listing."""
+
+    after: str | None
+    limit: int | None
 
 class RumSdk(TypedDict):
     """The browser SDK that produced a batch."""
@@ -292,6 +299,7 @@ class RumPerformance(TypedDict):
     vitals: list[RumVitalSummary]
     resources: list[RumResourceSummary]
     sample_rates: list[float]
+    sample_rate_count: int
 
 class Rum:
     """Tenant-scoped browser RUM handle.
@@ -353,8 +361,17 @@ class Rum:
 
         """
         ...
-    def applications(self) -> RumApplicationList:
-        """List the caller tenant's applications."""
+    def applications(self, page: RumApplicationPage | None = None) -> RumApplicationList:
+        """List one page of the caller tenant's applications, by name.
+
+        Pass the answer's ``next_after`` as ``page["after"]`` for the next page.
+
+        Args:
+            page: the cursor and page size; omitted, the first 100 names.
+
+        Raises:
+            WyrdError: ``WYRD_RUM_400_INVALID_REQUEST`` when ``limit`` is outside 1..=500.
+        """
         ...
     def delete_application(self, name: str) -> None:
         """Delete application ``name``.

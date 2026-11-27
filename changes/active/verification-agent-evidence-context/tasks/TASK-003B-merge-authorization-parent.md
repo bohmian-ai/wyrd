@@ -1,7 +1,7 @@
 ---
 id: TASK-003B
 kind: integration
-status: review
+status: complete
 depends_on: [TASK-002, TASK-003A]
 ---
 

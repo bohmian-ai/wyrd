@@ -3,7 +3,7 @@ id: TASK-007
 kind: implementation
 status: proposed
 spec: SPEC-verification-agent-evidence-context
-spec_revision: 6
+spec_revision: 16
 requirements: [REQ-018, REQ-019, REQ-020]
 depends_on: [TASK-002, TASK-005]
 ---
@@ -15,6 +15,9 @@ the same task and pinned material, or fails explicitly when it cannot fit. All
 Agent loops use the same accounting policy; adapters differ only in token math.
 
 ## Flow and owners
+
+This handoff uses approved spec revision 16 and TASK-003B's integrated baseline,
+consumed through TASK-005. The compaction outcome and defaults are unchanged.
 
 Use [context contract](../spec.md#bound-active-agent-context),
 [shared accounting design](../design/remaining-mechanics.md#shared-context-accounting)
@@ -33,6 +36,17 @@ output/headroom, triggers, validates and recounts. Current usage belongs in
 invocation state, events in existing journal/observability. Actual provider usage
 continues to charge execution allowances, separately from preflight estimates.
 
+[Tool-discovery TASK-009](../../tool-discovery/tasks/TASK-009-compact-mcp-discovery.md)
+is the external execution predecessor for the revised hosted request surface;
+its revision-2 contract is approved and the task can start here without source
+UI completion or a merge. Its delivered output supplies the three controls,
+selected catalog and preserved exact dispatch/media/recording path. Consume its
+real search/describe/invoke exchanges; do not implement discovery again here.
+Ordinary SDK/local Agent loops retain their actual selected-tool representation.
+REQ-018 requires accounting for what each consumer really sends, not converting
+all local custom tools to a server-owned catalog. Public config/SDK/YAML coverage
+is explicitly required by REQ-018; no CLI/MCP convenience projection is inferred.
+
 Native compaction is preferred where supported; otherwise bounded same-model
 summary with tools disabled. Keep authoritative instructions/task/recent complete
 exchanges and retained original references, validate replacement before commit and
@@ -40,9 +54,21 @@ persist compatible continuation. Include public config/SDK/YAML projections,
 schemas/errors/docs and tests. Defaults stay 300000/compact/90 percent; no automatic
 model/route capacity discovery or user-selected compaction model.
 
-## Acceptance scenarios, in implementation order
+Compaction/recovery never mint credentials, widen accepted identity/tenant/
+delegation/authority or put credentials/KMS material into summaries or journals.
+REQ-010 in approved revision 16 matches the narrower security authority and the
+completed TASK-005 ruling: protected actions check accepted run authority through
+the existing owner, grant revocation takes effect at the next accepted run, and
+the running execution stays bounded by its deadline. Current external source
+availability/revocation remains independent. No new revocation mechanism or
+unresolved authority choice is introduced by this task.
 
-Append actual assertion locations, exact commands, RED/GREEN and limitations.
+## Acceptance scenarios and implementation evidence
+
+Add actual assertion locations, exact focused commands/results and limitations
+to these entries. Record observed pre-fix failures when available; no separate
+RED/GREEN cycle or forced scenario order is required. Reuse unchanged predecessor
+proof and run one focused affected verification set without overlapping lanes.
 
 1. **Apply one policy to the outgoing request** (REQ-018). Author/load default and
    overridden Agents through SDKs/YAML and run a small request through ordinary and
@@ -50,10 +76,12 @@ Append actual assertion locations, exact commands, RED/GREEN and limitations.
    ContextUsage values from different adapter fixtures: identical total/trigger/
    admission decisions result. Reject invalid settings/impossible reserves. Tier 1
    configuration/loop journeys plus Tier 3 pure shared-policy tests; current missing
-   policy/accounting should fail first.
+   policy/accounting must be distinguished from defaults that are merely authored
+   but never applied to the outgoing request.
 2. **Calculate the request actually sent** (REQ-018). Protocol fixtures prepare
    each existing supported adapter's request containing rendered instructions,
-   complete history, tool definitions, image content, response schema and hooks.
+   complete history, actual exposed tool definitions, inspected-schema results,
+   image content, response schema and hooks.
    Assert the adapter's exact/conservative input calculation describes that final
    representation, while common state/total/event handling stays shared. Unsupported
    calculation fails/limits explicitly; character-only media guesses cannot claim
@@ -81,11 +109,18 @@ Append actual assertion locations, exact commands, RED/GREEN and limitations.
    successful compaction per pending normal call. Allowances/deadlines do not reset
    and compaction usage is charged even when it fails. Tier 2 protocol/resource
    negative tests and public error assertions for both loop consumers.
+   Retained authority does not widen after compaction/recovery. Changing grants
+   during a run does not replace its accepted authority; a subsequent accepted
+   run observes grant revocation. Independently revoke an external source and
+   assert restoring saved conversation/source handles cannot bypass refusal or
+   send a further upstream request (REQ-010 and the owning security contract).
 6. **Inspect A, compact, recover, reread A** (REQ-020). Use TASK-005's real query/
    download/open output to inspect Run A, then cross the small test budget and
    persist native or fallback continuation. Finish Run B while recovering the
-   invocation. Reread A's retained image/next table page through the real tools;
-   assert actual media/cells, original identities/citations and no replay of
+   invocation. If compaction removed an inspected tool schema, rediscover it
+   within the selected catalog and reread A's retained image/next table page
+   through TASK-009's actual controls. Assert actual media/cells, original
+   identities/citations and no replay of
    completed side-effecting calls. A fresh explicit search may select B. Retention
    restrictions and provider-bound native state remain explicit. Tier 1 real
    tracking/storage/hosted/journal journey with deterministic provider fixtures,
@@ -98,6 +133,9 @@ hosted recovery/custody to existing server verification owners. Language config/
 lifetime proof stays with each SDK. Existing runners: `mise run test:skald`,
 `mise run test:wyrd`, `mise run test:bifrost:journey:server`,
 `mise run test:rust-sdk:journey`, `mise run py:test:integration`,
-`mise run ts:test:integration`. Record new focused selectors before RED. Run Rust
-format/lints/check:deps/codegen:check and changed Python/TS export/type checks.
+`mise run ts:test:integration`. Record new focused selectors after tests exist.
+These are owner/setup references, not a mandate to run every whole lane. Use
+focused affected selections, reuse unchanged passing proof, and avoid routine
+baselines or overlapping suites. Run Rust format/lints/check:deps/codegen:check
+and changed Python/TS export/type checks.
 No live provider spend is needed for this task's protocol proof.

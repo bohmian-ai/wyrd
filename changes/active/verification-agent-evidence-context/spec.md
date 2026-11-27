@@ -1,6 +1,6 @@
 ---
 id: SPEC-verification-agent-evidence-context
-revision: 9
+revision: 18
 status: approved
 ---
 
@@ -20,7 +20,74 @@ authorization, per-attempt MCP version resolution) and the TASK-003 line (tracki
 read ownership, TASK-003A schemas and table outputs). The two lines change
 disjoint requirements and both apply. Revision 9 adds no behavior and was approved
 by the maintainer on 2026-11-23. Earlier task and review records keep the revision
-number of the line they were written against; later work cites revision 9.
+number of the line they were written against.
+
+Revision 10 records the maintainer-directed authorization-parent alignment on
+2026-11-23, approved by the instruction to revise the remaining handoffs after
+the merge. Its original current-grant wording is corrected by revision 16:
+protected actions check accepted run authority through the owning
+[security contract](../../../architecture/wyrd-security-posture.md#permission-check),
+with grant revocation effective at the next accepted run. The fixed ceiling
+never widens. This aligns REQ-010 with the integrated parent without adding a feature,
+changing requirement IDs or introducing per-Experiment authorization. Remaining
+tasks retain revision 10's assignments except for TASK-008's revision 11 addition
+below; completed task/review records retain their historical revision references.
+
+Revision 11 adds the maintainer-requested independent live MLflow/MCP smoke
+scenario to REQ-021 on 2026-11-23. It records a real MLflow experiment, registers
+an external MCP server in Wyrd through an Mcp Card, and has an Agent-backed
+Verifier query and analyze the external experiment, metrics and plot. The
+request explicitly approves this additional scenario; native offline/live
+requirements and unrelated task assignments are unchanged.
+
+Revision 12 records the maintainer-approved complete Arrow C++ cast semantic
+port on 2026-11-24. The instruction to revise the remediation plan approves this
+direction: extend the existing Arrow Rust dispatcher, translate and execute the
+C++ cast cases, and verify the shared log_table integration. This replaces the
+fractional-only remediation; unrelated requirements and historical evidence are
+unchanged. See REQ-006 and the finalized schema-cast design.
+
+Revision 13 records one maintainer-approved exception to the revision 12 port
+on 2026-11-24: Arrow C++ `allow_invalid_utf8` lets a binary-to-string cast
+produce string arrays that fail full validation, which a Rust string array
+cannot soundly hold. Those conversions stay refused. See REQ-006.
+
+Revision 14 records four further maintainer-approved exceptions on 2026-11-25,
+found by the full cast audit after TASK-004-R9: non-nullable children holding
+nulls, C++ undefined float-to-Decimal64 shifts, temporal values beyond the
+representable day and zone range, and zone rules from the bundled time zone
+database. Each is listed in REQ-006; nothing else changes.
+
+Revision 15 records two further maintainer-approved exceptions on 2026-11-25,
+found while closing TASK-004-R10: FixedSizeList values outside the selected
+rows, and zoned timestamps far beyond the formattable years. Each is listed in
+REQ-006; nothing else changes.
+
+Revision 16 applies the maintainer's explicit instruction to reconcile REQ-010
+with the narrower security authority and the completed TASK-005 ruling. Protected
+actions use the accepted run authority through its deadline; grant revocation
+takes effect at the next accepted run. Current external source revocation remains
+an independent per-call check. No identity, permission, storage, source-selection,
+tracking, UI, compaction or smoke outcome is added or removed. The prior
+[approved revision 15](spec-revisions/revision-15.md) preserves historical task
+and review context. This correction is approved by the maintainer's instruction
+to apply it, not by a planning or implementation verdict.
+
+Revision 17 records the maintainer's explicit agreement and instruction on
+2026-11-26 to extend TASK-008 with an offline/live Artifact inspection smoke:
+one test per supported format, four Agent checks, and correlated Bifrost tool,
+span and gateway request/response payload evidence. The original native
+Experiment and independent MLflow journeys retain their OpenAI-only live scope.
+Other requirements and completed evidence are unchanged; the
+[approved revision 16](spec-revisions/revision-16.md) preserves prior context.
+
+Revision 18 records the maintainer's explicit agreement on 2026-11-26 to rename
+`bifrost.experiments.associations.card_uid` to `associated_card_uid`. Bare
+`card_uid` was the retired attribution column; every table now carries managed
+`subject_card_uid` and `workload_card_uid`, so the associated Card keeps a name
+that cannot read as the row's attribution. Only the column name and its Bloom
+entry change; the
+[approved revision 17](spec-revisions/revision-17.md) preserves prior context.
 
 Revision 7 (TASK-002 line) records the external-tool authorization and recording decision and was
 explicitly approved by the maintainer on 2026-11-21. Revision 6 was approved
@@ -199,6 +266,49 @@ use existing stable collision-safe identifier derivation. Return the ordinary
 resolved Bifrost table reference. No Data Card, destination override, publication
 ID, per-call snapshot or publication metadata table is introduced.
 
+Explicit-schema Arrow conversion in log_table uses the safe cast semantics of
+Apache Arrow C++ 24.0.0, ported as the complete cast operation into the managed
+Arrow Rust fork's existing dispatcher and kernels. The port includes the full
+reference operation's type dispatch, conversion options and evaluation semantics,
+not just fractional-to-integer checks. Existing Arrow Rust cast APIs and defaults
+remain compatible for other consumers; only this log_table conversion opts into
+the reference behavior in Wyrd. SDKs do not implement their own casts. Ported C++
+cases and identical-input reference comparisons establish conformance; existing
+SDK journeys establish delivery and completion behavior. This does not add SDK
+arguments, Bifrost-supported storage types, or unrelated C++ compute operations.
+One approved exception: a binary value that is not valid UTF-8 is refused
+(`Invalid`) on conversion to Utf8, LargeUtf8 or Utf8View even when
+`allow_invalid_utf8` is set, because Rust string arrays must hold valid UTF-8.
+The reference comparison reports these cases as approved exceptions, not as
+agreement; any other difference in those cases fails the comparison. log_table's
+SAFE conversion never sets the flag, so its behavior is unaffected.
+Four further approved exceptions, reported the same way:
+
+- A result whose non-nullable child (list or list-view item, map value, struct
+  field) would hold a null at a valid parent slot is refused (`Invalid`),
+  because Rust arrays cannot soundly hold it; Arrow C++ converts.
+- Float to Decimal64 where Arrow C++ shifts by 64 or more bits (undefined
+  behavior, e.g. `0.0001` to Decimal64(18,0)) returns the correctly rounded
+  value instead of the C++ result.
+- A timestamp whose local day lies outside the int32 range, or whose instant
+  lies outside the calendar range of the Rust date library (about ±262,143
+  years), is refused (`Invalid`) on conversion to a date or time instead of
+  returning the wrapped C++ value.
+- Named time zones resolve through the time zone database bundled with the
+  fork rather than the host's tzdata, so instants after the host database's
+  coverage or rule changes may localize differently; `localtime` is refused.
+
+Two further approved exceptions (revision 15), reported the same way:
+
+- A FixedSizeList cast converts only the child values its rows select. A child
+  value outside the selection (before a sliced array's offset, or past
+  `length * size`) is not converted, so an invalid one there does not refuse
+  the cast. Arrow C++ converts the whole child and refuses (`Invalid`). Rust
+  FixedSizeList arrays do not keep the unselected values.
+- A zoned timestamp whose instant lies far beyond the formattable years, where
+  Arrow C++ prints wrapped text (e.g. 2^62 seconds), is refused (`Invalid`) on
+  conversion to a string.
+
 Rows carry validated Experiment UID/name/version, managed Run ID and internal
 Run sequence; caller collisions with protected columns are refused. Native output
 layouts inherit Blooms on experiment_card_uid, experiment_name,
@@ -363,9 +473,14 @@ Before sending tool arguments, the invocation performs the ordinary exact
 permission check and non-blocking audit and enforces current source
 availability/revocation, destination policy and call limits. A denied or revoked
 source sends no upstream tool request and returns no source content. Bound
-definitions do not cache an authorization bypass. The accepted invocation
-authority is not refreshed from later grant changes; source revocation remains
-enforceable independently of those accepted grants.
+definitions do not cache an authorization bypass. The invocation retains its
+accepted identities and fixed permission ceiling across calls, compaction,
+retry and recovery. Each protected action checks that accepted run authority
+through the existing authorization owner; it does not replace it with later
+account or delegation grants. Later grants cannot widen accepted authority.
+Grant revocation takes effect at the next accepted run; an already accepted run
+remains bounded by its deadline. Current external source availability/revocation
+remains an independent per-call check and can refuse further upstream calls.
 
 ```yaml
 spec:
@@ -605,7 +720,7 @@ its own language.
 
 ### Connected smoke: publish, submit, wait, inspect
 
-**REQ-021 — One runnable journey in two modes.** Through public Python interfaces,
+**REQ-021 — Native review, provider/format inspection and external MLflow smoke.** Through public Python interfaces,
 register a review pipeline with one Agent (at most two), record two completed,
 read-visible experiment Runs with different tiny plot/table contents at the same
 logical paths (publish the downloadable table as an actual CSV/JSON Artifact,
@@ -637,12 +752,79 @@ until it passes or sweep other providers. Supply runnable owning smoke commands
 when implemented. Compaction proof stays in small-budget protocol journeys rather
 than expanding this paid smoke to a 300K request.
 
+An additional, independently selected live smoke provisions a real MLflow
+tracking service and a compatible external Streamable HTTP MCP server. Record
+a small completed experiment through MLflow's own SDK, including known metrics
+and a plot. Register the MCP endpoint in Wyrd through an ordinary Mcp Card and
+declare an Agent-backed Verifier using that exact registered tool source. Submit
+and wait through Wyrd's public queued verification flow. The Agent must query
+the external experiment/Run and metrics through MCP, consume actual plot content
+through the existing remote-content/reader path, and analyze both in a structured
+result with external source identities and citations. Do not import the external
+Run into native Wyrd tracking or substitute direct MLflow access by the Agent.
+
+This MLflow scenario has its own runnable live command and explicit selection;
+it is excluded from core integration tests, aggregate gates, default smoke and
+generic live-provider sweeps. Provider-key presence and the native live selector
+must not activate it. It uses the same bounded OpenAI gpt-6-luna policy as the
+native live smoke, without automatic paid retries or a second judge. Its setup
+documents pinned service versions, endpoint capabilities and cleanup. Missing
+plot access or incompatible transport is an explicit setup failure, never a
+metadata-only pass. Missing required live access is reported as unperformed,
+not passed. No new Wyrd MLflow adapter, stdio transport or credential scheme is
+introduced by this smoke.
+
+An additional runnable Python smoke example covers PNG, JPEG, GIF, TIFF, PDF,
+CSV, XLSX, text, Markdown, JSON, HTML, DOCX and PPTX Artifact inspection. Each
+format test uploads real bytes and registers one Verifier with four requirements,
+one Agent check per tool-capable request dialect: OpenAI Chat, OpenAI Responses,
+Anthropic Messages and Gemini GenerateContent. Cover image selections for
+PNG/JPEG/GIF/TIFF, image and text for PDF, table and text for CSV/XLSX, and text
+for the remaining formats. Unsupported tool/vision modes cannot count as passed
+inspection. This adds no provider capability or new credential mode.
+
+Each check discovers the selected tools, lists files, downloads the original to
+its own workspace and opens the returned path with the selected read kind.
+Submit and wait through the public queued verification API. Expected facts stay
+only in fixture content and independent assertions, never prompts, filenames,
+metadata or duplicate sources. Require each check's content-derived answer and
+valid source citation. Offline native provider mocks validate actual delivered
+content before answering; opt-in live mode runs the same cases against real
+models and checks their answers directly, without another LLM judge.
+
+Explicitly enable existing gateway payload capture for request and response.
+Through public Bifrost reads and bounded visibility waits, correlate execution,
+check, tool records, spans and gateway calls. Require successful download/open
+records with exact source identity and nonempty delivered output, followed by a
+captured request with the matching tool result and actual image media or selected
+text/cells. Resolve existing captured binary references and compare delivered
+bytes/digest and MIME type to the selected representation; rendered, cropped or
+downscaled images need not match the original file digest. Require the captured
+answer and final check result to contain the expected fact and citation.
+Missing/null payloads, metadata-only capture, unresolved binary references or
+tool spans without delivered content cannot pass. Reuse existing capture,
+redaction, storage and correlation owners; no payloads added to span attributes
+or second capture store. Capture proves the recorded gateway request, not an
+independent provider-side receipt.
+
+Dedicated offline/live selectors report outcomes per format, read kind and
+dialect. Credentials alone never activate live mode. Full live selection needs
+all three providers' credentials; partial selections report partial coverage,
+and missing access is unperformed rather than passed. Document supported model
+choices, bound calls/output and report measured usage/time per case. Clean up
+run-owned resources and restore capture changes. No automatic whole-journey paid
+retries, unrelated provider sweep, forced large compaction or implicit MLflow
+activation. Revising this packet does not run or authorize paid tests now.
+
 ## Public tracking interface appendix
 
 This appendix completes REQ-001–008 under the single-writer lifecycle. Python
-names are snake_case, TypeScript methods/options are camelCase, and wire fields remain snake_case. Shared typed records are projected
-as Python PyO3 classes and TypeScript value wrappers, with the input conveniences
-in REQ-003. No separate wrapper-owned recording engine is introduced.
+names are snake_case, TypeScript methods/options are camelCase, and wire fields
+remain snake_case. Python projects shared typed records, including read results,
+as PyO3 classes. TypeScript uses Metric/Parameter value wrappers and generated
+structural read types, with only the language overlays needed to preserve their
+values. The input conveniences in REQ-003 remain supported. No separate
+wrapper-owned recording engine is introduced.
 
 ### Start, resume and handle ownership
 
@@ -955,7 +1137,7 @@ Nullable sort fields use NULLS LAST. Replace generic tracking Bloom defaults wit
 - parameters: experiment_card_uid, run_id, name, value_string.
 - metrics: experiment_card_uid, run_id, name.
 - hardware: experiment_card_uid, run_id, name, producer_id, resource_key.
-- associations: experiment_card_uid, run_id, card_uid, card_name, logical_path.
+- associations: experiment_card_uid, run_id, associated_card_uid, card_name, logical_path.
 
 Native datasets add Experiment UID/name/version and internal run_sequence alongside
 managed run_id; their base identity Blooms are fixed in REQ-006. User columns and

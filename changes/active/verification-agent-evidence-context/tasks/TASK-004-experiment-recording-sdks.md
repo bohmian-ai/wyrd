@@ -14,6 +14,20 @@ A scientist uses an explicit Run handle in Python, Rust or TypeScript to record
 parameters/metrics, publish plots/tables and link Cards. Managed cleanup preserves
 training errors and optional hardware observation works through the shared client.
 
+Maintainer direction: the current Python and TypeScript integrations are rejected
+until they follow Wyrd's SDK conventions. Complete
+[TASK-004A](TASK-004A-standard-sdk-projections.md) before accepting this task or
+using those SDK projections as a delivered dependency. Existing results below
+remain historical execution evidence, not approval of the rejected API shape.
+
+Maintainer direction (2026-11-24): log_table remains rejected until
+[the revised R2](../review/task-004-r1-fc92e09b2-20261124/TASK-004-R2-preserve-partial-table-failure.md)
+implements the agreed shared ingestion design, extracts pure dtype mappings into
+existing wyrd-types, removes the rejected language-specific implementations and
+passes the required stale-logic source sweep. Reuse/extend existing tests; passing
+historical journeys alone does not establish deletion or shared ownership. This
+is approved implementation direction under the existing behavior contract.
+
 ## Flow and owners
 
 This handoff consumes TASK-003A under approved spec revision 10.

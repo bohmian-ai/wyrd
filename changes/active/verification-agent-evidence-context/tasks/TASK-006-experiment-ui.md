@@ -3,7 +3,7 @@ id: TASK-006
 kind: implementation
 status: proposed
 spec: SPEC-verification-agent-evidence-context
-spec_revision: 8
+spec_revision: 16
 requirements: [REQ-017]
 depends_on: [TASK-004, TASK-005]
 ---
@@ -13,6 +13,17 @@ depends_on: [TASK-004, TASK-005]
 A scientist opens the Experiment Card, compares recorded trials and inspects the
 selected Run's metrics, parameters, Artifacts, plots, hardware and lineage using
 the approved screens and real recording/inspection results.
+
+Contract baseline: [approved Experiment revision 16](../spec.md), REQ-017.
+Revisions 12–15 change the shared cast contract, not these approved UI outcomes;
+consume the completed recording/inspection behavior without replaying that work.
+
+Execution prerequisite: the maintainer-required branch integration and
+[tool-discovery TASK-009](../../tool-discovery/tasks/TASK-009-compact-mcp-discovery.md)
+precede this task. TASK-009 has its own approved revision-2 contract and
+execution prerequisites; it is not Experiment TASK-008. TASK-004/005 remain the actual data/reader inputs below.
+Keep the existing UI boundary: SDK/HTTP/BFF operations serve this browser
+journey; no CLI/MCP/SDK domain mirror is added solely for UI parity.
 
 ## Flow and owners
 
@@ -24,8 +35,8 @@ shared wyrd-ai-ui components and server-owned preview/reader endpoints; the mock
 presentation reference, not a second UI application to ship.
 
 TASK-004 supplies real SDK-published Runs, metrics, parameters, exact Card outputs
-and hardware/limitations using TASK-003A's revised core. Explicit approval of
-draft spec revision 8 remains prerequisite to implementation. Native table outputs are discovered on Run
+and hardware/limitations using TASK-003A's revised core under approved spec
+revision 16. Native table outputs are discovered on Run
 metadata and queried through Oracle by exact Run/version, not Artifact JSON paths.
 Use explicit optional date/filter/sort inputs and existing Observe/Verify URL/range
 patterns; the API adds no hidden time bound. No new UI range preset is mandated.
@@ -35,8 +46,12 @@ observation/name/producer/scope/resource/unit filters and required-column projec
 Use bounded ascending observed_at/run_sequence/record_ordinal pages, continuing
 after the last tuple; preserve producer/resource series and loaded ranges/gaps.
 get_run supplies enabled/limitation metadata, not sample arrays. No hardware-only
-endpoint or UI-owned store is added. TASK-005 supplies real bounded file/selection
-APIs and provenance. Consume their outputs through existing UI/BFF/client patterns rather
+endpoint or UI-owned store is added. TASK-005 supplies bounded reader/resource
+behavior and original provenance; its artifacts tools are Agent-only, not public
+MCP/HTTP/SDK endpoints. Reuse the underlying reader/resource owners through
+authenticated host/BFF/server executors for this UI journey. Do not expose an
+Agent workspace or route browser work through wyrd.tool merely to reuse a reader.
+Consume actual reader outputs through existing UI/BFF/client patterns rather
 than fixture-only data or browser-owned tracking logic. Reuse existing chart and
 syntax-coloring components; plot recorded points with no invented smoothing/noise.
 Preview presentation may differ from Agent content (isolated HTML/browser playback),
@@ -47,16 +62,26 @@ read refresh and bounded previews. Preserve source identity and authorization;
 unsupported/over-limit previews expose their limitation and original-download
 option. Fixture contents/private mock mechanics add no requirements.
 
-## Acceptance scenarios, in implementation order
+Use the integrated authenticated host/BFF loaders and server executors for tracking,
+Oracle queries and Artifact previews/downloads. Keep resource permission and
+tenant checks in their existing server owners, including denied-content paths;
+do not introduce browser-held integration secrets or a parallel permission path.
+The UI consumes current grants and existing tracking access semantics; it does
+not add per-Experiment authorization.
 
-Append actual assertion locations, exact commands, RED/GREEN and limitations.
+## Acceptance scenarios and implementation evidence
+
+Add actual assertion locations, exact focused commands/results and limitations
+to these entries. Record observed pre-fix failures when available; no separate
+RED/GREEN cycle or forced scenario order is required. Reuse unchanged predecessor
+proof and run one focused affected verification set without overlapping lanes.
 
 1. **Select a real recorded Run** (REQ-017). Record two different trials through
    TASK-004's public SDK, then load the Experiment Card in the actual host. Its
    overview/list and selected Run show those server identities and values. Pointer
    anywhere on a row or Enter/Space selects it; comparison checkbox/link actions
-   retain their independent behavior. Current fixture/authored-summary dependence
-   should fail first. Tier 1 real SDK → server → UI/browser journey, with focused
+   retain their independent behavior; assertions distinguish real recorded values
+   from fixture/authored-summary fallbacks. Tier 1 real SDK → server → UI/browser journey, with focused
    component interaction tests; compare against the approved mock visually.
 2. **Read and compare the selected trial** (REQ-017). For those same Runs, navigate
    metrics, parameters, plots, hardware and lineage. Recorded Run/name history and
@@ -95,7 +120,7 @@ Append actual assertion locations, exact commands, RED/GREEN and limitations.
 Use existing UI component/browser tests and real loader/executor integration, not
 only the mock selfcheck. `mise run ui:check` owns package/host types and component
 checks; use the repository's existing browser runner discovered under wyrd-ui for
-new real-server journeys and record its exact new selectors before RED. Backend
+new real-server journeys and record its exact new selectors after the tests exist. Backend
 reader behavior remains TASK-005 proof, but this task must demonstrate the UI uses
 its actual outputs. Run codegen:check if view contracts/generated examples change;
 SDK/backend checks only when those owners change. No restart of the stopped mock

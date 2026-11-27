@@ -1,7 +1,7 @@
 ---
 id: TASK-005
 kind: implementation
-status: proposed
+status: complete
 spec: SPEC-verification-agent-evidence-context
 spec_revision: 10
 requirements: [REQ-007, REQ-013, REQ-014, REQ-015, REQ-016]
@@ -13,6 +13,10 @@ depends_on: [TASK-002, TASK-003A, TASK-003B, TASK-004A]
 A review Agent finds a prior result independently of a PR, lists its files,
 downloads a selected original into /work and consumes actual bounded plot pixels
 or table cells. The same readers serve mounted, delayed-CI and external content.
+
+Review: **PASS** on `e4267375016073e74462c74babf1c6be0b6b669a`.
+All eight findings are closed; see the
+[final task verdict](../review/task-005-r3-e42673750-20261126/verdict.md).
 
 ## Flow and owners
 

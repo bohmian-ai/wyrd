@@ -1,7 +1,7 @@
 ---
 id: TASK-003B-R1
 kind: remediation
-status: review
+status: complete
 original_task: ../../tasks/TASK-003B-merge-authorization-parent.md
 review_base: 9b31998b280ab1b28b57bde6c34aaec8dd0cb48f
 review_candidate: a7d3a037f7e3893780252ef540bffa29de831d0e

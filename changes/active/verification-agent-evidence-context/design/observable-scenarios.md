@@ -7,7 +7,7 @@ Status: journeys/scenarios approved by the maintainer; not a specification, task
 | Scenario | User journey and observable outcome |
 |---|---|
 | Record and compare trials | A scientist opens two Runs in one Experiment through the first-class SDKs, records typed/dictionary parameters and step metrics, associates exact input/output Cards and publishes plots/tables. While a Run is active, reads and the approved UI show advancing steps without flush or end. Finishing records a terminal state and complete data becomes queryable. Both trials remain separately retrievable/comparable with the same producing provenance. |
-| Search and compare through optional filters | The scientist supplies or omits independent Run-date and metric-observation bounds, filters native parameters/Run associations, compares selected Runs by named metrics and requests top results with an explicit direction. Equivalent API and direct-SQL requests select the same population; UI date presets are explicit inputs. Missing metric values remain missing, obsolete observations do not satisfy latest-value filters, and chart windows never truncate completeness counts. These revised cases require the next spec amendment before task acceptance is changed. |
+| Search and compare through optional filters | The scientist supplies or omits independent Run-date and metric-observation bounds, filters native parameters/Run associations, compares selected Runs by named metrics and requests top results with an explicit direction. Equivalent API and direct-SQL requests select the same population; UI date presets are explicit inputs. Missing metric values remain missing, obsolete observations do not satisfy latest-value filters, and chart windows never truncate completeness counts. These cases are covered by the approved spec's REQ-007 and recorded-result read contract. |
 | Inspect mounted Artifacts | An Agent is given an existing exact Artifact mount. It lists files, opens a plot and reads selected prediction columns/rows. Its outgoing model request actually contains the selected image pixels and table values, and its result can cite those exact source locations. Reading metadata or receiving a path alone does not establish visual inspection. |
 | Discover and download independently of a PR | A later PR references a Model whose experiments were produced earlier. The Agent finds a related completed Run, lists its Artifact files, downloads a selected file into /work and opens it. The downloaded digest matches the selected file; the judgment retains both the reviewed PR identity and the earlier producing Run/commit. No matching experiment or insufficient provenance is reported honestly rather than fabricated as candidate-code validation. |
 | Consume newly published CI output | Review starts before its declared deferred plot/table input is available. Existing independent work can proceed; the waiting consumer resumes when the matching CI publication arrives and inspects that exact version. Another tenant, commit or input publication cannot replace it; timeout/conflict remain observable failures under existing rules. |
@@ -39,9 +39,10 @@ Use real SDK → WyrdTestServer/repository Postgres → shared server/Bifrost/st
 
 The single-writer Run lifecycle, standard external MCP startup/runtime registration,
 source selection, resource bounds and common Skald accounting are settled in spec
-revision 7. Draft revision 8 and the owning architecture now record the agreed
-tracking replacement, inherited identity Blooms and shared hardware sample reads;
-affected task implementation awaits explicit approval of that amended spec.
+revision 7 and carried into approved revision 10. The approved contract and
+owning architecture record the agreed tracking replacement, inherited identity
+Blooms, shared hardware sample reads and parent authorization alignment. The
+remaining handoffs have no outstanding draft-revision approval prerequisite.
 These scenarios guide the eight task acceptance lists; private reader,
 provider calculation and physical tuning decisions belong to implementation.
 No runtime evidence is claimed by this design document.
@@ -49,6 +50,22 @@ No runtime evidence is claimed by this design document.
 ## Maintainer-required executable review smoke
 
 The maintainer approved the journeys above and requires a runnable smoke patterned after sdks/wyrd-sdk-python/tests/smoke/test_verification_providers.py. This is an additional accepted verification outcome, not authorization to implement before spec/tasks.
+
+### Additional independent MLflow live journey
+
+Revision 11 adds TASK-008 scenario 5 at the maintainer's request. Provision real
+MLflow and an existing compatible external Streamable HTTP MCP server; record
+a small experiment with known metrics and a plot through MLflow's SDK; declare
+the endpoint in Wyrd as a versioned Mcp Card; then submit an Agent-backed Verifier
+that discovers the external Run, queries metrics and consumes the actual plot.
+Assert exact metric and visual facts, source citations and queued completion
+through real gpt-6-luna. No native Run import, direct Agent-side MLflow shortcut
+or fixture-only remote server can substitute. Its own explicit live selector and
+service setup keep it out of integration/default/generic provider smoke suites.
+Record the real MCP server's pinned version, transport and artifact capabilities
+before paid execution; the registration example is not proof of compatibility
+with an actual MLflow deployment. Setup, credential and unsupported-content
+failures are explicit, and live execution is never claimed when unperformed.
 
 ### Shared user journey in both modes
 
@@ -67,13 +84,13 @@ Concrete values are illustrative fixture proposals, not new production requireme
 
 Reuse WyrdTestServer, real repository Postgres/Bifrost/storage and the gateway deployment path with the existing native provider mock. No operator/provider credentials are required, even if present in the shell; credentials alone must never activate live mode. The local scripted provider drives the tool sequence and returns the fixture's structured report only after validating the actual request/result content and identities. Request inspection establishes plot media delivery (decoded bytes/digest or equivalent selected representation), table values, tool continuity and source selection. Report this as deterministic plumbing/contract verification, not proof that a mock model visually understood the plot. Reuse or minimally extend existing provider fixture behavior rather than introducing another fake tracking/storage implementation.
 
-### Opt-in live mode
+### Opt-in live mode for the native Experiment journey
 
 Run the same user journey/assertions against OpenAI gpt-6-luna only, through the real managed-credential/gateway deployment. Existing smoke conftest MODELS currently sets openai=gpt-6-luna; the new live lane must not accidentally sweep every provider or honor a model override that silently selects a more expensive model. It needs only a configured OpenAI credential, no Anthropic/Gemini/Jev keys. Explicit live selection with a missing OpenAI credential fails setup clearly. No credentials are printed or included in reports. Live enablement follows existing explicit smoke mode, rather than automatic selection by key presence.
 
 This mode establishes actual image/table interpretation using exact content assertions. Do not rerun until it happens to pass; a wrong structured answer fails with compact diagnostics sufficient to distinguish selection, delivery and interpretation failures. Provider protocol fixtures remain the deterministic coverage for failure cases and detailed call structure.
 
-### Live cost controls
+### Live cost controls for the native Experiment journey
 
 Use one Agent, one submitted review, two tiny completed tracking Runs, one small readable image/table per Run and no model calls while recording experiments. Prompt requests only the small answer contract; no narrative review, second LLM judge, provider parameterization or training/model registration workload. Apply bounded iterations/tool calls, small output limits and the lowest supported reasoning effort appropriate to this tool/vision task. Exact numeric ceilings should be set from a successful measured run during implementation, not guessed as evidence here. Capture aggregate provider requests, input/output tokens including reported reasoning usage, and elapsed time in the smoke result so cost regressions are visible. The explicitly selected live lane runs only this case and uses existing bounded transport retries; it never repeats an entire paid journey automatically for success.
 
@@ -86,6 +103,21 @@ Do not inflate this live smoke to 300K input or force an additional compaction s
 - mise.toml test:verification:smoke runs the credential-free provider case under repository Postgres. test:gateway:smoke:live currently sweeps tests/smoke. The new dedicated owning tasks/selection should follow that lifecycle while avoiding an all-provider paid run for this case. Commands must be delivered when implemented; no nonexistent task is represented as runnable now.
 
 No smoke implementation or live provider call was performed to record this design.
+
+## Provider/format Artifact smoke extension (2026-11-26)
+
+The preceding OpenAI-only, one-Agent and no-provider-parameterization restrictions
+apply to the native Experiment journey. The separate matrix in
+[TASK-008 scenarios 6–8](../tasks/TASK-008-experiment-review-smoke.md) uploads
+every supported Artifact format and uses four Agent checks per Verifier across
+Chat, Responses, Anthropic and Gemini request dialects. Exercise each supported
+read kind through upload → discover/list → download → workspace open → captured
+request → content-derived answer and citation. Run the same assertions offline
+and under dedicated live selection. Query correlated Bifrost tool records/spans
+and gateway request/response payloads, resolving retained binary references to
+verify delivered media. Reuse existing capture and resource owners. REQ-021 owns
+scope, cost controls and per-case outcomes; no live execution occurred while
+recording this extension.
 
 ## Approved external MCP registration extension
 

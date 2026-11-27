@@ -1,10 +1,58 @@
 # Experiment tracking, Artifact inspection and bounded Agent context
 
-Status: finalized. The maintainer approved spec revision 6 for decomposition on
+The maintainer agreed and requested the TASK-008 extension on 2026-11-26:
+one smoke test per supported Artifact format, one Verifier with four independent
+Agent requirements (OpenAI Chat, OpenAI Responses, Anthropic Messages, Gemini
+GenerateContent), and all supported read kinds in offline and explicitly selected
+live modes. Each check lists, downloads and opens the uploaded Artifact through
+the discovery controls. Bifrost tool records/spans correlate the execution;
+captured gateway request/response payloads and resolved binary references prove
+delivery, and independent facts/citations check the answer. Reuse existing capture
+policy/storage, restore fixture changes and report measured per-case live outcomes.
+Spec revision 17 and TASK-008 scenarios 6–8 record this approved extension; the
+original native Experiment and independent MLflow journeys keep their OpenAI-only
+live scope. No paid calls or production changes are part of this revision.
+
+Status: finalized for the agreed MCP/hosted-discovery transfer and remaining-task
+reconciliation. Previously finalized Experiment outcomes remain settled.
+The [integration research](mcp-integration-proposal.md) preserves branch evidence;
+the [hosted discovery design](hosted-tool-discovery.md) records the agreed fixed
+search/describe/invoke controls and supersedes explicit-selection-first advice.
+
+The maintainer authorized correction of the erroneous pre-discovery merge gate
+and stale grant-freshness wording. The transferred
+[TASK-009 packet](../../tool-discovery/tasks/README.md) uses approved discovery
+revision 2; Experiment revision 16 aligns REQ-010 to accepted-run authority.
+TASK-009 can start here without source UI TASK-008 completion/live proof or a
+source merge. Deliver it against the current catalog, then converge branches
+before Experiment TASK-006 and reconcile additional operations at integration.
+
+Protected calls retain accepted run authority to its deadline; grant revocation
+takes effect at the next accepted run. Current external source revocation remains
+independent. This matches the existing security owner and completed TASK-005
+ruling; the earlier contract contradiction is resolved. No production code or
+Git history changes are part of this document correction.
+
+The maintainer agreed the full log_table remediation and
+wyrd-types extraction on 2026-11-24 and requested the existing remediation
+packet be revised. Previously agreed unrelated decisions remain intact.
+
+The maintainer approved spec revision 6 for decomposition on
 2026-11-20. Two lines then revised [the spec](../spec.md) independently, each
 numbering its revisions 7 and 8: the TASK-002 line and the TASK-003 line. All four
 are approved, and revision 9 (approved 2026-11-23) integrates them without adding
-behavior. The existing [storage design](experiment-storage.md),
+behavior. Revision 10 records the maintainer-directed alignment with the merged
+authorization parent on 2026-11-23: retain accepted identities and the fixed
+permission ceiling. Revision 16 corrects its stale current-grant wording:
+protected actions check accepted run authority, with grant revocation effective
+at the next accepted run.
+TASK-004–007 retain this revision's unchanged feature outcomes.
+The maintainer subsequently requested one additional TASK-008 live scenario in
+revision 11: record in real MLflow, register its external MCP endpoint as an Mcp
+Card, and have a queued Agent-backed Verifier query and analyze metrics and plot
+content. It has its own opt-in command outside core integration/default smoke;
+unaffected task assignments remain unchanged.
+The existing [storage design](experiment-storage.md),
 [public interface](experiment-public-interface.md) and [Python example](python-run-example.md)
 carry the TASK-003A tracking direction.
 
@@ -26,6 +74,20 @@ The maintainer also agreed the TASK-002 external-tool authorization and recordin
 clarification on 2026-11-21; it is recorded below.
 
 ## Problem and outcome
+
+The maintainer rejected the current log_table implementation on 2026-11-24 and
+requested a full reuse proposal before it is added to remediation. The agreed
+constraints are one Rust source of truth in wyrd-client, thin language wrappers,
+reuse of existing framework adaptation and canonical Bifrost/queue delivery,
+and shared ExperimentRun ownership of correlation/completion. Separate language
+implementations and duplicated existing logic are rejection conditions.
+[Log-table remediation design](log-table-remediation.md) records the agreed
+flow, evidence, affected owners and closure proof. The maintainer also requires
+deletion of the rejected language-specific logic, reuse/extension of existing
+tests, and an independent review sweep for stale logic. The
+[revised R2](../review/task-004-r1-fc92e09b2-20261124/TASK-004-R2-preserve-partial-table-failure.md)
+carries this work; it replaces the earlier narrow partial-failure correction.
+This design/planning handoff performs no implementation.
 
 Data scientists publish results from notebooks, local development, CI or other
 systems, often independently of a PR. A review Agent needs to discover the right
@@ -164,7 +226,11 @@ Agreed extension:
   authority for the ordinary exact permission check and non-blocking audit, then
   enforce current source availability/revocation, destination policy and bounds.
   Only then send arguments through the existing MCP transport and integration
-  credentials. Do not refresh the execution's accepted grants or forward Wyrd tokens.
+  credentials. Retain the execution's accepted identities and fixed ceiling;
+  check accepted run authority through the shared owner. Later grants cannot
+  widen it; grant revocation takes effect at the next accepted run, bounded
+  by the running execution's deadline. Source revocation remains independent.
+  Never forward Wyrd tokens to the external server.
 - Record the external identity and existing arguments, recipient, delivered-output
   digest/bytes and error through the existing recording owner. A refused call sends
   no upstream request and returns no source content. Preserve typed media in the

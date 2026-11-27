@@ -401,12 +401,16 @@ FIND-7 are closed.
 The same scratch harness as r2 was run on `a71d0e441`, after rebuilding the SDK,
 the testing SDK, the server and `wyrd-ai-ui`. Each figure is a median of 5 runs.
 
-Card statements:
-- `by-ref` costs 5, the same as the r2 `omit_inbound` read, with no inbound
-  SELECT.
+Card statements, as the handler-span capture records them:
+- `by-ref` and `by-UID` each capture 6 statements: 5 Card data SELECTs (the
+  row, its manifest, its bindings, its drift baseline and its Repository
+  status) and the transaction's `COMMIT`. The capture records no `BEGIN`.
+  There is no inbound SELECT. The 5 data SELECTs match the r2 `omit_inbound`
+  read.
 - `pg_card_declaration_route::card_read_statements_do_not_grow_with_referencing_cards`
-  pins equal statement lists at 1 and 1001 referencing Agents, by reference and
-  by UID.
+  pins (6 statements, 5 data SELECTs) for each route separately, at 1 and at
+  1001 referencing Agents. It also pins equal statement lists across the two
+  sizes (r4 remediation).
 
 | Page | HTTP r2 / r3 | Waves r2 / r3 | Root `by-ref` bytes r2 / r3 | Median r2 / r3 |
 |---|---|---|---|---|
@@ -426,7 +430,7 @@ drift reads. Both are paged, and neither is a per-row read.
 
 | Finding | Test | What the assertion observes | Selector | Result |
 |---|---|---|---|---|
-| FIND-1 server statements | `pg_card_declaration_route::card_read_statements_do_not_grow_with_referencing_cards` | <ul><li>The captured statement lists for the `by-ref` and `by-uid` reads are equal at 1 and 1001 referencing Agents.</li><li>No statement reads `card_relationships` by `target_uid`.</li><li>The Card is equal at both sizes, with no `inbound` or `inbound_refs` key.</li></ul> | `R -p wyrd-server --test integration --run-ignored=all -E 'test(=pg_card_declaration_route::card_read_statements_do_not_grow_with_referencing_cards)'` | pass |
+| FIND-1 server statements | `pg_card_declaration_route::card_read_statements_do_not_grow_with_referencing_cards` | <ul><li>Each route, kept apart, captures exactly 6 statements, 5 of them Card data SELECTs, at 1 and at 1001 referencing Agents. An empty capture or an extra read fails.</li><li>The captured statement lists for the `by-ref` and `by-uid` reads are equal at 1 and 1001 referencing Agents.</li><li>No statement reads `card_relationships` by `target_uid`.</li><li>The Card is equal at both sizes, with no `inbound` or `inbound_refs` key.</li></ul> | `R -p wyrd-server --test integration --run-ignored=all -E 'test(=pg_card_declaration_route::card_read_statements_do_not_grow_with_referencing_cards)'` | pass |
 | FIND-1 EXPLAIN | wyrd-sql `card_read_and_verifier_pages_probe_their_indexes` | the index facts above, with the row counts and no Seq Scan on `cards` or `card_relationships` | `R -p wyrd-sql --lib -E 'test(=queries::cards::lookup::pg_tests::card_read_and_verifier_pages_probe_their_indexes)'` | pass |
 | Option A live row | wyrd-sql `card_read_by_reference_resolves_only_the_live_row` | <ul><li>A failed row and a live row at one identity resolve to the live UID.</li><li>An expired row is 404 by reference and readable by UID.</li></ul> | `R -p wyrd-sql --lib -E 'test(=queries::cards::lookup::pg_tests::card_read_by_reference_resolves_only_the_live_row)'` | pass |
 | Option A redeclare | the `pg_card_declaration_route::` suite and the Rust `authoring::multi_component_service_verifies_each_subject` and `authoring::declarations_match_files_and_keep_refusals` journeys, through `resolve_existing` | the declaration outcomes and replays | `R -p wyrd-server --test integration --run-ignored=all -E 'test(/^pg_card_declaration_route::/)'`; `R -p wyrd-ai --test integration -P journey --run-ignored=all -E 'test(=authoring::...)'` | 46 of 47 pass; 2 of 2 pass (see the note on the reconciler) |

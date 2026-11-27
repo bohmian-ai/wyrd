@@ -6034,14 +6034,22 @@ async fn flat_card_http_contract() {
 ///
 /// A Prompt referenced by one declared Agent is read by reference and by
 /// UID; 1000 more referencing Agents are then seeded and the reads repeat.
-/// Both reads issue the identical statements, none of them a read of the
-/// Cards referencing the Prompt, and return the identical Card with its
+/// Each route, at each size, captures exactly its pinned budget of
+/// statements and Card data SELECTs, so a lost capture or one extra read
+/// fails. Both reads issue the identical statements, none of them a read of
+/// the Cards referencing the Prompt, and return the identical Card with its
 /// outbound relationships only.
 ///
 /// # Panics
 /// Panics when the server, bootstrap, declaration, seeding, or a read fails,
-/// or the statements or Card differ between 1 and 1001 referencing Agents.
+/// a route misses its statement budget, or the statements or Card differ
+/// between 1 and 1001 referencing Agents.
 async fn card_read_statements_do_not_grow_with_referencing_cards() {
+    // Each route captures six statements: five Card data SELECTs (the row,
+    // its manifest, its bindings, its drift baseline and its Repository
+    // status) and the transaction's COMMIT; the capture records no BEGIN.
+    const BY_REF_BUDGET: (usize, usize) = (6, 5);
+    const BY_UID_BUDGET: (usize, usize) = (6, 5);
     let capture = StatementCapture::installed(&["get_card_by_ref_http", "get_card_http"]);
     let server = WyrdTestServer::start_in_process()
         .await
@@ -6092,9 +6100,13 @@ async fn card_read_statements_do_not_grow_with_referencing_cards() {
         "/v1/cards/by-ref?kind=Prompt&name=fan-in-prompt&version=1.0.0".to_owned(),
         format!("/v1/cards/by-uid/Prompt/{prompt_uid}"),
     ];
+    // Each route's captured statements, kept apart: every statement in its
+    // handler span, then the Card data SELECTs among them, which exclude the
+    // transaction and tenant-binding overhead every tenant connection adds.
     let read = || async {
         capture.take();
         let mut cards = Vec::new();
+        let mut statements = Vec::new();
         for uri in &uris {
             let request = Request::builder()
                 .method(Method::GET)
@@ -6107,9 +6119,25 @@ async fn card_read_statements_do_not_grow_with_referencing_cards() {
                 .expect("read responds");
             assert_eq!(response.status(), StatusCode::OK, "{uri}");
             cards.push(response_json(response).await["card"].clone());
+            statements.push(
+                capture
+                    .take()
+                    .into_iter()
+                    .map(|(_, sql)| sql)
+                    .collect::<Vec<String>>(),
+            );
         }
-        let statements: Vec<String> = capture.take().into_iter().map(|(_, sql)| sql).collect();
         (cards, statements)
+    };
+    let budget = |statements: &[String]| {
+        let reads = statements
+            .iter()
+            .filter(|sql| {
+                let sql = sql.trim_start().to_ascii_uppercase();
+                (sql.starts_with("SELECT") || sql.starts_with("WITH")) && sql.contains("WYRD.")
+            })
+            .count();
+        (statements.len(), reads)
     };
     let (one_cards, one_statements) = read().await;
 
@@ -6146,10 +6174,19 @@ async fn card_read_statements_do_not_grow_with_referencing_cards() {
     seed.commit().await.expect("seed commits");
     let (many_cards, many_statements) = read().await;
 
+    // (captured statements, Card data SELECTs) per route, at 1 and at 1001
+    // referencing Agents.
+    for (route, expected) in [("by-ref", BY_REF_BUDGET), ("by-UID", BY_UID_BUDGET)] {
+        let index = usize::from(route == "by-UID");
+        for statements in [&one_statements[index], &many_statements[index]] {
+            assert_eq!(budget(statements), expected, "{route}: {statements:#?}");
+        }
+    }
     assert_eq!(one_statements, many_statements);
     assert!(
         !one_statements
             .iter()
+            .flatten()
             .any(|sql| sql.contains("card_relationships") && sql.contains("target_uid =")),
         "{one_statements:#?}"
     );

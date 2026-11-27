@@ -1,6 +1,6 @@
 ---
 id: SPEC-wyrd-ui-refresh
-revision: 5
+revision: 6
 status: approved
 ---
 
@@ -584,3 +584,7 @@ Revision 5: approved by the maintainer on 2026-11-26. REQ-018 names the TASK-010
 Gateway coordination storage: per-server spend aggregates in `wyrd.gateway_usage_spend`
 replace the per-call `wyrd.gateway_accounting_entries` ledger, and a cache miss reads
 through instead of refusing a valid call.
+
+Revision 6: approved by the maintainer on 2026-11-26. Verifier result rows in
+Bifrost carry `verifier_ref` beside `verifier_card_uid`, and pages listing Verifier
+results read the Verifier name from the row instead of a registry lookup.

@@ -752,6 +752,10 @@ mod pg_tests {
     use wyrd_client::cards::CardSelector;
     use wyrd_client::config::ClientConfig;
     use wyrd_client::transport::{HttpTransport, ResolvedCredential};
+    use wyrd_server::components::storage::inventory::{
+        ObjectFact, ObjectInventory, ObjectOrigin, ObjectState,
+    };
+    use wyrd_spec::auth::Attribution;
     use wyrd_testing::Bootstrap;
     use wyrd_testing::principal::within_propagation;
 
@@ -1525,16 +1529,33 @@ mod pg_tests {
         assert!(!temp.path().join("size-mismatch").exists());
         std::fs::write(&artifact_path, b"cli-card-artifact").expect("artifact bytes restore");
 
-        // Corrupt the manifest path so it escapes its Card; a read refuses it
-        // rather than serving a path outside the Card.
-        sqlx::query(
-            "UPDATE wyrd.card_artifact_manifest SET relative_path = $1 WHERE card_uid = $2::uuid",
-        )
-        .bind("../escape")
-        .bind(&uid)
-        .execute(&superuser)
-        .await
-        .expect("manifest path corrupts");
+        // Record a completed inventory object whose path escapes its Card; a
+        // read refuses it rather than serving a path outside the Card.
+        ObjectInventory::new(server.state())
+            .record(
+                server.data_tenant_id(),
+                Attribution::unresolved(),
+                &[ObjectFact {
+                    storage_path: original_storage_path
+                        .trim_start_matches("wyrd://")
+                        .to_owned(),
+                    upload_id: None,
+                    backend: server.state().storage.backend().to_string(),
+                    sha256: Some(
+                        base64::engine::general_purpose::STANDARD
+                            .encode(sha2::Sha256::digest(b"cli-card-artifact")),
+                    ),
+                    size_bytes: 17,
+                    content_type: None,
+                    sse_marker: None,
+                    origin: ObjectOrigin::CardFile,
+                    card_uid: Some(uid.parse().expect("the Card uid parses")),
+                    relative_path: Some("../escape".to_owned()),
+                    state: ObjectState::Completed,
+                }],
+            )
+            .await
+            .expect("the escaping object records");
         let unsafe_path = run_cli_async_with_token!(
             &jwt,
             "pull",

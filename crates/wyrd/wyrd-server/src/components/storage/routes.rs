@@ -463,11 +463,11 @@ async fn local_blob(
 
 /// Create a signed or local download plan for a stored artifact.
 ///
-/// The artifact must be a completed file of the Card's manifest after
-/// card-read authorization.
+/// The artifact must be a completed file the object inventory records for
+/// the Card, after card-read authorization.
 ///
 /// # Errors
-/// Returns the authorization refusal, the Card and manifest lookup errors,
+/// Returns the authorization refusal, the Card and inventory lookup errors,
 /// and the storage service's planning errors.
 #[utoipa::path(
     post,

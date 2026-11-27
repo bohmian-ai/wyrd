@@ -6323,18 +6323,21 @@ async fn deleted_objects_survive_completion_replay() {
 }
 
 #[tokio::test(flavor = "current_thread")]
-/// Card reads never query the object inventory, whose reads stay
+/// Card file reads come from the object inventory alone, whose reads stay
 /// Card-scoped and never widened.
 ///
-/// With the next query armed to fail, listing, downloading, and reading the
-/// Card all succeed, and the failure still lands on the next inventory read;
-/// another tenant's inventory holds nothing of this Card; and a public append
-/// is refused.
+/// With the next query armed to fail, listing the Card's files fails with
+/// the inventory read's error; unarmed, listing, downloading, and reading the
+/// Card succeed. A deletion recorded only in the inventory, with the Card's
+/// PostgreSQL manifest unchanged, removes every file from listing and
+/// download; another tenant's inventory holds nothing of this Card; and a
+/// public append is refused.
 ///
 /// # Panics
-/// Panics when setup or a request fails, when a Card read fails or an
-/// inventory read misses the armed failure, or another tenant sees files.
-async fn card_reads_skip_the_inventory_and_its_reads_are_scoped() {
+/// Panics when setup or a request fails, when the armed failure misses the
+/// Card listing, when a manifest file survives an inventory deletion, or
+/// another tenant sees files.
+async fn card_reads_use_the_inventory_and_its_reads_are_scoped() {
     let prompt = declare_artifact_prompt("inventory-scoped").await;
     let server = &prompt.server;
 
@@ -6345,17 +6348,53 @@ async fn card_reads_skip_the_inventory_and_its_reads_are_scoped() {
         list_artifacts_request(&prompt.card_uid),
     )
     .await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY, "{body}");
+    assert!(
+        body.to_string()
+            .contains("WYRD_VALA_502_QUERY_STREAM_INCOMPLETE"),
+        "{body}"
+    );
+    let (status, body) = send_json(
+        server,
+        &prompt.jwt,
+        list_artifacts_request(&prompt.card_uid),
+    )
+    .await;
     assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body["artifacts"][0]["relative_path"], "prompt.txt",
+        "{body}"
+    );
     let (status, body) =
         send_json(server, &prompt.jwt, download_init_request(&prompt.card_uid)).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     let response = read_card(server, &prompt.jwt, "Prompt", prompt.card_uid.as_str()).await;
     assert_eq!(response.status(), StatusCode::OK);
-    let failed = ObjectInventory::new(server.state())
-        .card_objects(server.data_tenant_id(), &prompt.card_uid)
+
+    let (_, storage_path) = completed_upload(server, &prompt.card_uid).await;
+    ObjectInventory::new(server.state())
+        .record(
+            server.data_tenant_id(),
+            Attribution::unresolved(),
+            &[ObjectFact::deleted(
+                &prompt.card_uid,
+                storage_path,
+                "local".to_owned(),
+            )],
+        )
         .await
-        .expect_err("the armed failure lands on the inventory read");
-    assert_eq!(failed.code(), "WYRD_VALA_502_QUERY_STREAM_INCOMPLETE");
+        .expect("the deletion records");
+    let (status, body) = send_json(
+        server,
+        &prompt.jwt,
+        list_artifacts_request(&prompt.card_uid),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["artifacts"], serde_json::json!([]), "{body}");
+    let (status, body) =
+        send_json(server, &prompt.jwt, download_init_request(&prompt.card_uid)).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
 
     let foreign = server
         .seed_tenant("inventory-foreign")

@@ -108,8 +108,9 @@ struct CardListCursor {
 
 /// Load a fully hydrated Card by its tenant-scoped UID.
 ///
-/// Reads the row, inbound edges, artifact manifest, and owned verification
-/// binding IDs in one tenant transaction, then hydrates the immutable blob.
+/// Reads the row, inbound edges, and owned verification binding IDs in one
+/// tenant transaction, then the Card's completed files from the object
+/// inventory, and hydrates the immutable blob.
 ///
 /// # Errors
 /// Returns the registry not-found, unavailable, or integrity errors raised by
@@ -122,11 +123,10 @@ pub async fn get_card_by_uid(
     let mut conn = state.registry_tenant_conn(caller.data_tenant_id).await?;
     let row = sql_get_card_by_uid(&mut conn, card_uid).await?;
     let inbound = inbound_relationships(&mut conn, card_uid).await?;
-    let manifests = manifest_completion_rows(&mut conn, card_uid).await?;
     let verification = verification_status(&mut conn, card_uid).await?;
     let repository = repository_status(&mut conn, card_uid).await?;
     conn.commit().await.map_err(registry_db_error)?;
-    let files = card_files(&manifests)?;
+    let files = card_files(state, caller, card_uid).await?;
     hydrate_card(
         state,
         caller,
@@ -143,8 +143,9 @@ pub async fn get_card_by_uid(
 /// the completed files its hydration verified, so a reader of its files
 /// needs no second read.
 ///
-/// Reads the row, inbound edges, artifact manifest, and owned verification
-/// binding IDs in one tenant transaction, then hydrates the immutable blob.
+/// Reads the row, inbound edges, and owned verification binding IDs in one
+/// tenant transaction, then the Card's completed files from the object
+/// inventory, and hydrates the immutable blob.
 ///
 /// # Errors
 /// Returns the registry not-found, unavailable, or integrity errors raised by
@@ -163,11 +164,10 @@ pub async fn get_card_objects_by_ref(
     )
     .await?;
     let inbound = inbound_relationships(&mut conn, &row.card_uid).await?;
-    let manifests = manifest_completion_rows(&mut conn, &row.card_uid).await?;
     let verification = verification_status(&mut conn, &row.card_uid).await?;
     let repository = repository_status(&mut conn, &row.card_uid).await?;
     conn.commit().await.map_err(registry_db_error)?;
-    let files = card_files(&manifests)?;
+    let files = card_files(state, caller, &row.card_uid).await?;
     let response = hydrate_card(
         state,
         caller,
@@ -215,8 +215,9 @@ pub async fn get_card_spec_by_ref(
 
 /// Resolve and load the newest stable Active Card in one identity line.
 ///
-/// Reads the row, inbound edges, artifact manifest, and owned verification
-/// binding IDs in one tenant transaction, then hydrates the immutable blob.
+/// Reads the row, inbound edges, and owned verification binding IDs in one
+/// tenant transaction, then the Card's completed files from the object
+/// inventory, and hydrates the immutable blob.
 ///
 /// # Errors
 /// Returns the registry not-found, unavailable, or integrity errors raised by
@@ -231,11 +232,10 @@ pub async fn get_latest_card(
     let mut conn = state.registry_tenant_conn(caller.data_tenant_id).await?;
     let row = get_latest_card_by_range(&mut conn, kind, &name, &range).await?;
     let inbound = inbound_relationships(&mut conn, &row.card_uid).await?;
-    let manifests = manifest_completion_rows(&mut conn, &row.card_uid).await?;
     let verification = verification_status(&mut conn, &row.card_uid).await?;
     let repository = repository_status(&mut conn, &row.card_uid).await?;
     conn.commit().await.map_err(registry_db_error)?;
-    let files = card_files(&manifests)?;
+    let files = card_files(state, caller, &row.card_uid).await?;
     hydrate_card(
         state,
         caller,
@@ -343,12 +343,14 @@ pub async fn list_card_artifacts(
     card_uid: &CardUid,
     visible: Option<&[CardPermissionScope]>,
 ) -> Result<ArtifactInventoryResponse, WyrdError> {
-    let manifests = card_manifests(state, caller, card_uid, visible).await?;
-    let artifacts = card_files(&manifests)?.into_values().collect();
+    let artifacts = visible_card_files(state, caller, card_uid, visible)
+        .await?
+        .into_values()
+        .collect();
     Ok(ArtifactInventoryResponse { artifacts })
 }
 
-/// Resolve one completed file of a Card from its manifest.
+/// Resolve one completed file of a Card from the object inventory.
 ///
 /// A Card outside a scoped reader's `visible` objects is not found.
 ///
@@ -367,8 +369,8 @@ pub async fn card_file(
     relative_path: &str,
     visible: Option<&[CardPermissionScope]>,
 ) -> Result<StoredArtifactEntry, WyrdError> {
-    let manifests = card_manifests(state, caller, card_uid, visible).await?;
-    card_files(&manifests)?
+    visible_card_files(state, caller, card_uid, visible)
+        .await?
         .remove(relative_path)
         .ok_or_else(|| {
             WyrdStorageError::ObjectNotFound {
@@ -382,25 +384,26 @@ pub async fn card_file(
         })
 }
 
-/// Read a live Card's manifest in one tenant transaction.
+/// A live Card's completed files, once the Card exists in the caller's
+/// tenant and a scoped reader's `visible` reaches it.
 ///
 /// # Errors
-/// Returns the registry not-found or unavailable errors of the reads.
-async fn card_manifests(
+/// Returns the registry not-found or unavailable errors of the Card read
+/// and the errors of [`card_files`].
+async fn visible_card_files(
     state: &AppState,
     caller: &Caller,
     card_uid: &CardUid,
     visible: Option<&[CardPermissionScope]>,
-) -> Result<Vec<CardManifestCompletionRow>, WyrdError> {
+) -> Result<CardFiles, WyrdError> {
     let mut conn = state.registry_tenant_conn(caller.data_tenant_id).await?;
     let row = sql_get_card_by_uid(&mut conn, card_uid).await?;
     require_object(
         visible,
         &CardPermissionScope::version(row.kind, row.name, card_uid.clone()),
     )?;
-    let manifests = manifest_completion_rows(&mut conn, card_uid).await?;
     conn.commit().await.map_err(registry_db_error)?;
-    Ok(manifests)
+    card_files(state, caller, card_uid).await
 }
 
 /// Refuse the Card `required` names as not found when it is outside a scoped
@@ -440,33 +443,27 @@ pub(crate) fn conceal_absence(error: WyrdError) -> WyrdError {
 /// A Card's completed files by Card-relative path.
 pub(crate) type CardFiles = BTreeMap<String, StoredArtifactEntry>;
 
-/// Project a Card's completed files from its manifest rows.
+/// A Card's completed files, read from `bifrost.storage.objects`, the
+/// completed-object authority, after the caller's Card authorization.
 ///
-/// Card reads serve the files the Card declared and storage completed, read
-/// with the Card in one tenant transaction; `bifrost.storage.objects`
-/// records the same completions but is never on the Card read path.
+/// The Card's own recorded completions and deletion decide the files; its
+/// PostgreSQL manifest and upload state are never consulted, so a file is
+/// listed, hydrated, previewed or downloaded only once storage recorded it.
 ///
 /// # Errors
-/// Returns `WYRD_REGISTRY_400_INVALID_CARD_SPEC` when a stored manifest path
-/// no longer parses.
-fn card_files(manifests: &[CardManifestCompletionRow]) -> Result<CardFiles, WyrdError> {
-    manifests
-        .iter()
-        .filter(|manifest| manifest_ready_for_completion(manifest))
-        .map(|manifest| {
-            let relative_path = RelativeArtifactPath::new(&manifest.relative_path)
-                .map_err(|error| WyrdError::registry_invalid_card_spec(error.to_string()))?;
-            Ok((
-                manifest.relative_path.clone(),
-                StoredArtifactEntry {
-                    relative_path,
-                    sha256: manifest.expected_sha256.clone(),
-                    size_bytes: manifest.expected_size_bytes,
-                    content_type: manifest.content_type.clone(),
-                },
-            ))
-        })
-        .collect()
+/// Returns the errors of [`ObjectInventory::card_objects`], including
+/// `WYRD_VALA_503_QUERY_VISIBILITY_UNAVAILABLE` when the inventory cannot be
+/// read completely.
+async fn card_files(
+    state: &AppState,
+    caller: &Caller,
+    card_uid: &CardUid,
+) -> Result<CardFiles, WyrdError> {
+    Ok(ObjectInventory::new(state)
+        .executed_by(caller.executed_by)
+        .card_objects(caller.data_tenant_id, card_uid)
+        .await?
+        .files)
 }
 
 /// Rebuild the served Card from its immutable blob and live registry state.

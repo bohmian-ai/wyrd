@@ -5,7 +5,7 @@
 //! execution's pinned input slots. A file is read from the location its
 //! completed File upload recorded in the object inventory; an Artifact file
 //! is resolved through the registry's authorized, audited Card read and the
-//! manifest files its hydration verified. Each File's location
+//! inventory files its hydration verified. Each File's location
 //! and each Artifact's files are resolved once per execution, at admission,
 //! and reused by every later selection, read, and workspace; each Artifact
 //! use still makes its own audited `card:read` decision. Either read is
@@ -165,7 +165,7 @@ impl TenantEvidence {
     ///
     /// # Errors
     /// [`BlockError::Terminal`] for a descriptor that does not match the
-    /// manifest file.
+    /// inventory file.
     pub(super) fn published(
         &self,
         file: &PublicationFile,
@@ -658,7 +658,7 @@ impl TenantEvidence {
     ///
     /// Every use makes the caller's own audited `card:read` decision. The
     /// first resolves the Card through the registry's authorized read, so a
-    /// mismatched UID is refused, and keeps the manifest files its hydration
+    /// mismatched UID is refused, and keeps the inventory files its hydration
     /// verified; later uses in this execution reuse them.
     ///
     /// # Errors

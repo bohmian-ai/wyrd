@@ -5,9 +5,10 @@
 //! through [`ObjectInventory::record`], which stages the row on the process
 //! Scribe outbox and waits, within half the request timeout, for that row's
 //! own acknowledgement; no other producer waits on it. Card deletion records
-//! one `deleted` row the same way. Card reads never consult it: they serve
-//! files from the Card's PostgreSQL manifest. One Card's recorded objects read
-//! back through [`ObjectInventory::card_objects`], and one completed
+//! one `deleted` row the same way. It is the completed-object authority:
+//! Card file listing, hydration, previews and downloads read one Card's
+//! recorded objects through [`ObjectInventory::card_objects`], never the
+//! Card's PostgreSQL manifest or upload state, and one completed
 //! verification File resolves through [`ObjectInventory::file_object`], under
 //! a SYSTEM principal granted only this table, after the caller's domain
 //! authorization; an absent row is retryable readiness, never proof of
@@ -36,7 +37,7 @@ use wyrd_spec::error::WyrdError;
 use wyrd_spec::ids::CardUid;
 use wyrd_spec::registry::{RelativeArtifactPath, StoredArtifactEntry};
 use wyrd_spec::vala::BifrostError;
-use wyrd_spec::vala::api::BifrostQueryRequest;
+use wyrd_spec::vala::api::{BifrostQueryRequest, QueryTerminalOutcome};
 use wyrd_spec::vala::managed_columns::{RUN_ID, SUBJECT_CARD_UID, WORKLOAD_CARD_UID};
 use wyrd_sql::queries::auth::service_accounts::system_principal_id;
 use wyrd_storage::tenant_path::{self, ValidatedPath};
@@ -336,7 +337,8 @@ impl<'s> ObjectInventory<'s> {
     ///
     /// # Errors
     /// Returns `WYRD_VALA_503_QUERY_VISIBILITY_UNAVAILABLE` when the SYSTEM
-    /// principal or read authority is unavailable, and the query's own error
+    /// principal or read authority is unavailable or the read is degraded,
+    /// and the query's own error
     /// when it fails.
     async fn rows(
         &self,
@@ -385,6 +387,11 @@ impl<'s> ObjectInventory<'s> {
         match run.await {
             Err(error) if error.code() == TABLE_NOT_FOUND => {}
             Err(error) => return Err(error),
+            // A degraded cut may omit recorded rows, so a missing file or
+            // deletion would read as truth.
+            Ok(outcome) if outcome.terminal.outcome == QueryTerminalOutcome::Degraded => {
+                return Err(unavailable(&"the inventory read was degraded"));
+            }
             Ok(_) => {}
         }
         Ok(batches)

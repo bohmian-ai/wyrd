@@ -215,14 +215,15 @@ pub async fn stream_query(
     request: BifrostQueryRequest,
     edge_timer: Option<&EdgeTimer>,
 ) -> Result<OracleQueryStream, WyrdError> {
-    stream_scoped_query(state, caller, request, edge_timer, None).await
+    stream_scoped_query(state, caller, request, edge_timer, None, None).await
 }
 
-/// [`stream_query`] restricted to one exact Service population.
+/// [`stream_query`] restricted to one exact Service population and range.
 ///
 /// `population`, resolved by the caller from a Service Card the caller may
-/// read, rides on the Oracle context so every scan is restricted before
-/// joins and aggregation; `None` is exactly [`stream_query`].
+/// read, and `range`, a chart's resolved range, ride on the Oracle context
+/// so every scan is restricted before joins and aggregation; `None` for both
+/// is exactly [`stream_query`].
 ///
 /// # Errors
 ///
@@ -235,10 +236,13 @@ pub async fn stream_scoped_query(
     request: BifrostQueryRequest,
     edge_timer: Option<&EdgeTimer>,
     population: Option<wyrd_spec::analytics::ResolvedPopulation>,
+    range: Option<wyrd_spec::analytics::ResolvedRange>,
 ) -> Result<OracleQueryStream, WyrdError> {
     let authority = QueryAuthority::new(&state, &caller, "vala.query.sync", "vala.query");
     authority.admit_capability()?;
-    let context = oracle_context(&caller)?.scoped_to(population);
+    let context = oracle_context(&caller)?
+        .scoped_to(population)
+        .bounded_to(range);
     if let Some(edge_timer) = edge_timer {
         edge_timer.hand_off();
     }

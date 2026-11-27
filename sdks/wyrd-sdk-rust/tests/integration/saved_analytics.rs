@@ -2,6 +2,8 @@
 //! chart through `Analytics`, shares the dashboard with a teammate, and each
 //! of them runs it with their own data authority.
 
+use std::collections::BTreeMap;
+
 use secrecy::ExposeSecret as _;
 use wyrd_ai::WyrdError;
 use wyrd_ai::analytics::{
@@ -43,6 +45,7 @@ fn create(title: &str, definition: AnalyticsDefinition) -> CreateAnalyticsAssetR
         definition,
         association: None,
         provenance: None,
+        place_on_family_dashboard: false,
     }
 }
 
@@ -219,6 +222,7 @@ async fn engineer_saves_shares_and_runs_a_dashboard() {
                 revision: None,
                 panels: None,
                 selections: ExecutionSelections::default(),
+                variable_text: BTreeMap::new(),
             },
         )
         .await
@@ -234,7 +238,9 @@ async fn engineer_saves_shares_and_runs_a_dashboard() {
     let unsaved = teammate
         .execute_dashboard_definition(&ExecuteDashboardDefinitionRequest {
             definition,
+            batches: Vec::new(),
             selections: ExecutionSelections::default(),
+            family: false,
         })
         .await
         .expect("teammate runs the unsaved definition");

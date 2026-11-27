@@ -14,7 +14,7 @@
   import { Chart, EmptyState, fmtInstant, type ActionIntent, type ChartProps, type Problem } from 'wyrd-ai-ui';
   import { resolveRange } from 'wyrd-ai-ui/loaders';
   import { WyrdView } from 'wyrd-ai-ui/view';
-  import type { AssetAccessList, DashboardExecution } from 'wyrd-ai';
+  import type { AnalyticsAssetList, AnalyticsAssetSummary, AssetAccessList, DashboardExecution } from 'wyrd-ai';
   import { guidance } from '$lib/Entry.svelte';
   import { ICONS } from '$lib/icons';
   import Icon from '$lib/Icon.svelte';
@@ -49,7 +49,30 @@
   let title = $state<string | undefined>();
   const panels = $derived(draft ?? data.dashboard?.panels ?? []);
   const execution = $derived(data.execution && !('problem' in data.execution) ? (data.execution as DashboardExecution) : undefined);
-  const newer = $derived(updates(panels, data.charts ?? []));
+  /** The saved charts the picker offers: the first page read each time editing starts, never in view mode; each More charts appends the next page and keeps the earlier ones. */
+  let charts = $state<AnalyticsAssetSummary[]>([]);
+  let chartsCursor = $state<string | undefined>();
+  function readCharts(after: string | undefined, signal?: AbortSignal) {
+    const query = after ? `?${new URLSearchParams({ after })}` : '';
+    return fetch(`${page.url.pathname.replace(/[^/]+$/, '')}charts${query}`, { headers: { accept: 'application/json' }, signal })
+      .then(async (response) => {
+        if (!response.ok) return;
+        const listed = (await response.json()) as AnalyticsAssetList;
+        const known = new Set(charts.map((each) => each.id));
+        charts = [...charts, ...listed.assets.filter((chart) => !chart.archived_at && !known.has(chart.id))];
+        chartsCursor = listed.next_cursor ?? undefined;
+      })
+      .catch(() => {});
+  }
+  $effect(() => {
+    charts = [];
+    chartsCursor = undefined;
+    if (!editing) return;
+    const controller = new AbortController();
+    void readCharts(undefined, controller.signal);
+    return () => controller.abort();
+  });
+  const newer = $derived(updates(panels, charts));
 
   /** The viewer's range and selections, read from the query string; the load's execution answers the ones it ran with. */
   const ran = $derived(ranWith(here));
@@ -105,7 +128,14 @@
       .catch(() => {});
     return () => controller.abort();
   });
-  /** Grants and revokes answer with the current access list; nothing else on the page reloads. */
+  /** Append the next page of grants to the ones shown. */
+  async function moreGrants(after: string) {
+    const response = await fetch(`${page.url.pathname}/access?${new URLSearchParams({ after })}`, { headers: { accept: 'application/json' } });
+    const next = (await response.json()) as AssetAccessList | Problem;
+    if (!access || 'code' in access || 'code' in next) return void (access = next);
+    access = { ...next, grants: [...access.grants, ...next.grants] };
+  }
+  /** Grants and revokes answer with the current first page of the access list; nothing else on the page reloads. */
   const shared = () => async ({ result, update }: { result: { type: string; data?: Record<string, unknown> }; update: (options: { reset: boolean; invalidateAll: boolean }) => Promise<void> }) => {
     if (result.type === 'success' && result.data?.access) access = result.data.access as AssetAccessList;
     await update({ reset: result.type === 'success', invalidateAll: false });
@@ -126,7 +156,7 @@
 
   let adding = $state('');
   function addChart() {
-    const chart = data.charts?.find((each) => each.id === adding);
+    const chart = charts.find((each) => each.id === adding);
     if (chart) draft = addPanel(panels, chart);
     adding = '';
   }
@@ -289,12 +319,13 @@
             <label for="add-chart">Add a saved chart</label>
             <select id="add-chart" class="app-input" bind:value={adding} disabled={panels.length >= 24}>
               <option value="">Choose a chart…</option>
-              {#each data.charts ?? [] as each (each.id)}<option value={each.id}>{each.title} · r{each.revision}</option>{/each}
+              {#each charts as each (each.id)}<option value={each.id}>{each.title} · r{each.revision}</option>{/each}
             </select>
             <span class="hint">Placed at its current revision; later revisions never change this dashboard until you update the panel.</span>
           </div>
           <div class="ctl"><button class="app-control" type="button" disabled={!adding || panels.length >= 24} onclick={addChart}>Add</button></div>
         </div>
+        {#if chartsCursor}<div class="row"><button class="app-control" type="button" onclick={() => readCharts(chartsCursor)}>More charts</button><span class="muted small">{charts.length} charts listed, newest first; more are older.</span></div>{/if}
         <div class="row"><a class="app-control" href={withParam('drawer', 'chart')} data-sveltekit-noscroll><Icon d={ICONS.plus} />New chart</a><span class="muted small">Drag a panel's handle to move it and its corner to resize; arrow keys move, Shift+arrows resize.</span></div>
       </aside>
     {/if}
@@ -334,6 +365,7 @@
             </tbody>
           </table>
         </div>
+        {#if access.next_cursor}{@const cursor = access.next_cursor}<p><button class="app-control" type="button" onclick={() => moreGrants(cursor)}>More grants</button></p>{/if}
         <form id="grant" method="POST" action="?/grant" use:enhance={shared}>
           <div class="field">
             <label for="grant-kind">Share with</label>
@@ -429,9 +461,21 @@
     display: grid;
     gap: 16px;
   }
+  /*
+   * The editor sits beside the grid only while the grid keeps the 720px the
+   * view needs to stay editable; narrower, it wraps below at full width.
+   */
   .work.editing {
-    grid-template-columns: minmax(0, 1fr) 340px;
-    align-items: start;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: flex-start;
+  }
+  .work.editing > .grid {
+    flex: 999 1 720px;
+    min-width: 0;
+  }
+  .work.editing > .editor {
+    flex: 1 0 340px;
   }
   .editor .row {
     flex-wrap: wrap;
@@ -471,10 +515,5 @@
   :global(.drawer) form {
     display: grid;
     gap: 14px;
-  }
-  @media (max-width: 899px) {
-    .work.editing {
-      grid-template-columns: minmax(0, 1fr);
-    }
   }
 </style>

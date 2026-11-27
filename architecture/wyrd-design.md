@@ -2914,18 +2914,28 @@ projections.
   `WYRD_VALA_400_QUERY_POPULATION_UNSUPPORTED`; the check plans the query and
   runs nothing. Listing with `service_uid` reads a family's assets as viewed
   in that exact version, so a reader of the version alone sees them.
+- **Access.** `GET /v1/analytics/assets/{id}/access` answers the maintainer,
+  association and one page of at most 100 explicit grants in grant order;
+  `next_cursor` passed as `after` reads the next page. A grant or revoke
+  answers the first page after the change. Dependency checks read the
+  recipient's own grants on the dependencies, never a displayed page.
 - **Execution.** Every run reads through the ordinary Bifrost query service
   as the viewer, never the author. A Service-scoped run restricts every scan
   to the selected exact version's population
   ([Oracle](./bifrost-design.md#immutable-planning-and-source-authority)).
   Result-schema drift is reported in the outcome and never edits the
-  definition. A dashboard runs at most 24 panels, at most
+  definition. Every scan a dashboard or chart read makes is bounded to the
+  resolved range on its table's time column, so old partitions are never
+  read; a read touching a table without a time column is refused rather
+  than widened. A dashboard runs at most 24 panels, at most
   `MAX_CONCURRENT_PANEL_READS = 4` reads at once, deduplicating only reads
   identical in SQL, bindings and population within one request; nothing is
   cached across requests or viewers. Each panel carries its own outcome, so a
   refusal or failure never hides another panel. An unsaved definition
   (built-in or declared charts) runs the same way through
-  `POST /v1/analytics/dashboards/execute`, so one page load is one request.
+  `POST /v1/analytics/dashboards/execute`, so one page load is one request;
+  further `batches` of 24 and, with `family: true`, the Service family's
+  latest dashboard run in that same request under the same limit.
 - **Reopen.** `GET /v1/analytics/assets/{id}/query` returns a query or chart
   with the query it runs, a saved reference resolved to its pinned revision in
   the same read; the pinned target is authorized and audited like a direct

@@ -867,6 +867,7 @@ async fn shared_charts_run_as_each_viewer_and_platform_diagnostics_hold_no_brows
         .expect("author connects");
     let chart = author
         .create(&CreateAnalyticsAssetRequest {
+            place_on_family_dashboard: false,
             title: "browser events by kind".to_owned(),
             description: None,
             definition: AnalyticsDefinition::Chart(ChartDefinition {

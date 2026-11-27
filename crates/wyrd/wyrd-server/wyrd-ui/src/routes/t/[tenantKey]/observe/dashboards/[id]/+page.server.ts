@@ -1,19 +1,19 @@
 import { fail, redirect } from '@sveltejs/kit';
-import type { AnalyticsAsset, AnalyticsAssetList, AssetAccessList, DashboardExecution } from 'wyrd-ai';
+import type { AnalyticsAsset, AssetAccessList, DashboardExecution } from 'wyrd-ai';
 import { act, call, id, read, settle, signedIn } from '$lib/server/admin';
 import { reject } from '$lib/server/auth/session';
 import { safeProblem, upstreamProblem } from '$lib/server/problem';
-import { dashboardOf, executeBody, ranWith, readSelections, urlRange, type Selections } from '$lib/dashboards-host';
+import { dashboardOf, executeBody, ranWith, readSelections, urlRange } from '$lib/dashboards-host';
 import type { Actions, PageServerLoad } from './$types';
 
 /**
- * One dashboard as this session: its current revision, one execution of every
- * panel and the charts the picker offers, read concurrently. The execution is
- * one request; the server resolves pinned revisions and the range once, runs
- * at most four panel reads at a time and merges identical ones, each as this
- * viewer. Variables selected in the URL need the declarations to be typed, so
- * only then does the execution wait for the definition; otherwise all three
- * start together.
+ * One dashboard as this session in one request: the execution of every panel
+ * answers the revision it ran with its definition. The server resolves pinned
+ * revisions and the range once, types the URL's `var.*` text by the
+ * dashboard's declarations, runs at most four panel reads at a time and merges
+ * identical ones, each as this viewer. Only a refused execution reads the
+ * definition on its own, so the page can still show what it could not run.
+ * The chart picker is read only when editing, through `charts`.
  *
  * The URL is read untracked: the page replaces its range and selections
  * without reloading and runs them through `run`, and Edit, Duplicate, Share
@@ -22,32 +22,21 @@ import type { Actions, PageServerLoad } from './$types';
  */
 export const load: PageServerLoad = async ({ locals, params, url, request, untrack }) => {
   const session = signedIn(locals);
-  const path = `/analytics/assets/${id(params.id)}`;
   const search = untrack(() => new URLSearchParams(url.search));
-  const range = urlRange(search);
-  const asset = settle(read<AnalyticsAsset>(session, path));
-  const execute = (selections: Selections) =>
-    settle(
-      session.api('POST', `/analytics/dashboards/${id(params.id)}/execute`, executeBody(range, selections), request.signal).then(async (response) => {
-        if (!response.ok) reject(await upstreamProblem(response));
-        return (await response.json()) as DashboardExecution;
-      })
-    );
-  const charts = settle(read<AnalyticsAssetList>(session, '/analytics/assets?kind=chart'));
-  const typedLater = [...search.keys()].some((key) => key.startsWith('var.'));
-  const early = typedLater ? undefined : execute(readSelections(search, { default_range: { last: '1h' }, panels: [] }));
-  const [loaded, chartList] = await Promise.all([asset, charts]);
+  const variableText = Object.fromEntries([...search].filter(([name]) => name.startsWith('var.')).map(([name, value]) => [name.slice(4), value]));
+  const body = executeBody(urlRange(search), readSelections(search, { default_range: { last: '1h' }, panels: [] }));
+  const execution = await settle(
+    session.api('POST', `/analytics/dashboards/${id(params.id)}/execute`, { ...body, variable_text: variableText }, request.signal).then(async (response) => {
+      if (!response.ok) reject(await upstreamProblem(response));
+      return (await response.json()) as DashboardExecution;
+    })
+  );
+  const loaded = 'problem' in execution ? await settle(read<AnalyticsAsset>(session, `/analytics/assets/${id(params.id)}`)) : execution.asset;
+  if (!loaded) return { problem: safeProblem({ code: 'WYRD_ANALYTICS_404_ASSET_NOT_FOUND' }) };
   if ('problem' in loaded) return { problem: loaded.problem };
   const dashboard = dashboardOf(loaded);
   if (!dashboard) return { problem: safeProblem({ code: 'WYRD_ANALYTICS_404_ASSET_NOT_FOUND' }) };
-  const execution = await (early ?? execute(readSelections(search, dashboard)));
-  return {
-    asset: loaded,
-    dashboard,
-    execution,
-    ran: ranWith(search),
-    charts: 'problem' in chartList ? [] : chartList.assets.filter((chart) => !chart.archived_at)
-  };
+  return { asset: loaded, dashboard, execution, ran: ranWith(search) };
 };
 
 /** One required form field, trimmed. */
@@ -88,18 +77,18 @@ export const actions: Actions = {
     act(event, async (form, session) => {
       const kind = text(form, 'kind');
       const subject = kind === 'group' ? { group: { id: text(form, 'subject') } } : { principal: { id: text(form, 'subject'), kind } };
-      await call(session, 'POST', `/analytics/assets/${id(event.params.id)}/access`, {
+      const response = await call(session, 'POST', `/analytics/assets/${id(event.params.id)}/access`, {
         subject,
         level: text(form, 'level'),
         include_dependencies: form.get('include_dependencies') === 'on'
       });
-      return { done: 'Shared. It applies to their next request.', access: await read<AssetAccessList>(session, `/analytics/assets/${id(event.params.id)}/access`) };
+      return { done: 'Shared. It applies to their next request.', access: (await response.json()) as AssetAccessList };
     }),
   /** Revoke one explicit grant. */
   revoke: (event) =>
     act(event, async (form, session) => {
-      await call(session, 'DELETE', `/analytics/assets/${id(event.params.id)}/access/${id(text(form, 'binding_id'))}`);
-      return { done: 'Access revoked. It applies to their next request.', access: await read<AssetAccessList>(session, `/analytics/assets/${id(event.params.id)}/access`) };
+      const response = await call(session, 'DELETE', `/analytics/assets/${id(event.params.id)}/access/${id(text(form, 'binding_id'))}`);
+      return { done: 'Access revoked. It applies to their next request.', access: (await response.json()) as AssetAccessList };
     }),
   /** Save a new library chart; the editor then places it in the draft at revision 1. */
   chart: (event) =>

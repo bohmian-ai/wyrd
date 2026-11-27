@@ -166,6 +166,7 @@ WIRE_ROOTS = [
     "ExecuteDashboardRequest",
     "GrantAssetAccessRequest",
     "ListAnalyticsAssetsQuery",
+    "ListAssetAccessQuery",
     "SetMaintainerRequest",
     "UpdateAnalyticsAssetRequest",
 ]
@@ -206,6 +207,7 @@ SPLIT_REQUEST_ROOTS = {
     "ExecuteDashboardRequest",
     "GrantAssetAccessRequest",
     "ListAnalyticsAssetsQuery",
+    "ListAssetAccessQuery",
     "SetMaintainerRequest",
     "UpdateAnalyticsAssetRequest",
 }

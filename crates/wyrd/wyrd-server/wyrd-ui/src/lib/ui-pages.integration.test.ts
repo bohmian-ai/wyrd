@@ -16,7 +16,7 @@ import { chromium, type Browser, type Locator, type Page } from 'playwright';
 import { test as base, expect, vi } from 'vitest';
 import { AGREES, assistantTest, judgeReply } from '../../../../../../sdks/wyrd-sdk-ts/wyrd/tests/support/assistant';
 import { declared, fixture, groupExecution, runtimeAccount, scheduledResult, serverTest } from '../../../../../../sdks/wyrd-sdk-ts/wyrd/tests/support/server';
-import { Bifrost, Cards, GithubConnection, Principals, WyrdClient, WyrdState, verify } from 'wyrd-ai';
+import { Bifrost, Cards, GithubConnection, Principals, TableData, WyrdClient, WyrdState, verify } from 'wyrd-ai';
 import { z } from 'zod';
 import { loadExecution } from 'wyrd-ai-ui/loaders';
 import { nodeExecutor } from 'wyrd-ai-ui/node';
@@ -4954,5 +4954,234 @@ withConsole('the console saves signup settings and keeps the challenge secret', 
   } finally {
     await browser.close();
     bff.stop();
+  }
+});
+
+/**
+ * A loopback hop between a BFF and the server that records each request's
+ * method, path and JSON body, so a journey can count exactly what reached the
+ * server per interaction.
+ */
+async function requestLog(target: string) {
+  const seen: { method: string; path: string; body: unknown }[] = [];
+  const server = createHttpServer((req, res) => {
+    const chunks: Buffer[] = [];
+    req.on('data', (chunk: Buffer) => chunks.push(chunk));
+    req.on('end', () => {
+      const body = Buffer.concat(chunks);
+      let parsed: unknown;
+      try {
+        parsed = body.length ? JSON.parse(body.toString()) : undefined;
+      } catch {
+        parsed = undefined;
+      }
+      seen.push({ method: req.method ?? 'GET', path: req.url ?? '/', body: parsed });
+      const upstream = httpRequest(new URL(req.url ?? '/', target), { method: req.method, headers: req.headers }, (answer) => {
+        res.writeHead(answer.statusCode ?? 502, answer.headers);
+        answer.pipe(res);
+      });
+      res.once('close', () => upstream.destroy());
+      upstream.on('error', () => res.destroy());
+      upstream.end(body);
+    });
+  });
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address() as { port: number };
+  return {
+    url: `http://127.0.0.1:${port}`,
+    seen,
+    /** Requests so far whose `METHOD path` matches `pattern`. */
+    count: (pattern: RegExp) => seen.filter((each) => pattern.test(`${each.method} ${each.path}`)).length,
+    stop: () => server.close()
+  };
+}
+
+/** A one-pixel PNG. */
+const PNG = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==', 'base64');
+
+test('an Experiment Card selects and compares real Runs, reuses them across its pages and previews their stored files', async ({ server, ui }) => {
+  const client = WyrdClient.connect({ serverUrl: ui.serverUrl, credential: ui.adminKey });
+  const experiments = client.experiments;
+  const directory = mkdtempSync(join(tmpdir(), 'wyrd-ui-experiment-'));
+  const csv = 'step,auc\n1,0.9\n2,0.95\n';
+  writeFileSync(join(directory, 'report.csv'), csv);
+  writeFileSync(join(directory, 'report.html'), '<h1>Report</h1><script>parent.document.title = "escaped"</script>');
+  const training = new verify.Data('ui-training', {
+    interface: { kind: 'Parquet', meta: { compression: 'Snappy' } },
+    schema: { columns: [{ name: 'x', dtype: 'float64' }] },
+    stats: { row_count: 1, col_count: 1, byte_count: 1, sha256: 'c4f7700b380aff2662e88d034154d1890c33d3c12c8dda1a0ca9481f43bb9906' }
+  });
+
+  const baseline = await experiments.withRun({ experiment: 'ui-retention', runName: 'baseline', recordHardware: true }, async (run) => {
+    await run.logData(training, { role: 'input', context: 'training' });
+    run.logParameters({ lr: 0.1, depth: 3, optimizer: 'adam' });
+    for (const [step, value] of [[1, 0.5], [2, 0.4], [3, 0.3]] as const) run.logMetric({ name: 'loss', value, step });
+    await run.logPlot(PNG, { path: 'plots/loss.png' });
+    await run.logText('first notes', { path: 'notes/summary.txt' });
+    await run.logJson({ auc: 0.9, classes: [0, 1] }, { path: 'metrics/final.json' });
+    await run.logArtifact(join(directory, 'report.csv'), { path: 'reports/report.csv' });
+    await run.logArtifact(join(directory, 'report.html'), { path: 'reports/report.html' });
+    await run.logTable(new TableData(['actual', 'score'], [[1, 0.9], [0, 0.2], [1, 0.7]]), { name: 'predictions' });
+    return run.runId;
+  });
+  const wider = await experiments.withRun({ experiment: 'ui-retention', runName: 'wider' }, (run) => {
+    run.logParameters({ lr: 0.2, depth: 3, optimizer: 'adam' });
+    for (const [step, value] of [[1, 0.6], [2, 0.45], [3, 0.35]] as const) run.logMetric({ name: 'loss', value, step });
+    return run.runId;
+  });
+  const until = async (runId: string) => {
+    for (;;) {
+      server.flushBifrost();
+      const record = await experiments.getRun(runId);
+      if (record.recording === 'complete' && (runId !== baseline || record.hardware.measurements?.length)) return record;
+      await new Promise((resolve) => setTimeout(resolve, 250));
+    }
+  };
+  const [recorded, other] = [await until(baseline), await until(wider)];
+  const { experiment_ref: experiment } = recorded;
+  expect(recorded.parameters.lr).toEqual({ type: 'float', value: 0.1 });
+
+  const hop = await requestLog(ui.serverUrl);
+  const bff = await startBff(hop.url);
+  try {
+    const page = await signIn(ui.browser, bff.url, TENANT, ui.adminKey);
+    const loads: string[] = [];
+    const reads: string[] = [];
+    page.on('request', (request) => {
+      if (request.url().includes('__data.json')) loads.push(request.url());
+      if (request.url().endsWith('/cards/experiment') && request.method() === 'POST') reads.push(request.postData() ?? '');
+    });
+    const detail = `${bff.url}/t/${TENANT}/cards/detail?kind=Experiment&name=${experiment.name}&version=${experiment.version}`;
+    const workspace = page.getByTestId('experiment-workspace');
+    const searches = () => hop.count(/^POST \/v1\/experiments\/runs\/search$/);
+
+    // Scenario 1: the list shows both server Runs with their recorded values; the newest started is selected by default.
+    await page.goto(detail);
+    const row = (id: string) => page.locator(`tr[data-run="${id}"]`);
+    await expect.poll(() => row(baseline).textContent()).toContain('baseline');
+    expect(await row(baseline).textContent()).toContain('0.1');
+    expect(await row(wider).textContent()).toContain('0.35');
+    expect(await row(wider).getAttribute('aria-selected')).toBe('true');
+    expect(searches()).toBe(1);
+    expect(hop.count(/\/files|\/cards\/preview|\/v1\/query/)).toBe(0);
+    // Pointer anywhere on a row selects it; Enter on a focused row too; the comparison checkbox only compares.
+    await row(baseline).locator('td').nth(3).click();
+    await expect.poll(() => new URL(page.url()).searchParams.get('run')).toBe(baseline);
+    await expect.poll(() => page.getByTestId('selected-name').textContent()).toBe('baseline');
+    await row(wider).focus();
+    await page.keyboard.press('Enter');
+    await expect.poll(() => new URL(page.url()).searchParams.get('run')).toBe(wider);
+    await row(baseline).focus();
+    await page.keyboard.press(' ');
+    await expect.poll(() => new URL(page.url()).searchParams.get('run')).toBe(baseline);
+    await row(wider).getByRole('checkbox').check();
+    await expect.poll(() => new URL(page.url()).searchParams.get('cmp')).toBe(wider);
+    expect(new URL(page.url()).searchParams.get('run')).toBe(baseline);
+    await expect.poll(() => page.getByTestId('parameter-differences').textContent()).toMatch(/lr.*0\.1.*0\.2/s);
+    await expect.poll(() => page.getByTestId('identity').textContent()).toContain('ui-training');
+    expect(searches()).toBe(1);
+
+    // Scenario 2 and 6: each Run page reuses the listed Runs; no tab change rereads them or reruns the Card load.
+    const before = loads.length;
+    const tab = async (id: string) => {
+      await workspace.locator(`a[data-tab="${id}"]`).click();
+      await expect.poll(() => workspace.getAttribute('data-view')).toBe(id);
+    };
+    await tab('metrics');
+    await expect.poll(() => page.locator('[data-metric="loss"] td').nth(1).textContent()).toBe('0.3');
+    await page.locator('a.seg', { hasText: 'Table' }).click();
+    await expect.poll(() => page.getByTestId('metric-table').locator('tbody tr').count()).toBe(3);
+    expect(await page.getByTestId('metric-table').locator('tbody tr').nth(2).textContent()).toMatch(/3.*0\.3.*0\.35/s);
+    await page.locator('a.seg', { hasText: 'Chart' }).click();
+    await page.getByTestId('chart-plot').focus();
+    await expect.poll(() => page.getByTestId('chart-tooltip').textContent()).toMatch(/Step 3.*baseline: 0\.3.*wider: 0\.35/s);
+    expect(await page.getByTestId('live-status').textContent()).toContain('history is final');
+    const histories = hop.count(/\/metrics\/loss/);
+    await tab('parameters');
+    expect(await page.locator('tr[data-key="lr"]').getAttribute('data-differs')).toBe('true');
+    expect(await page.locator('tr[data-key="optimizer"]').textContent()).toMatch(/str.*adam.*str.*adam/s);
+    await page.getByTestId('only-diff').check();
+    await expect.poll(() => page.getByTestId('param-count').textContent()).toBe('1 of 3');
+
+    // Scenario 3: the directory lists the Run's stored files; only the selected one is read.
+    await tab('artifacts');
+    await expect.poll(() => page.getByTestId('tree').textContent()).toContain('loss.png');
+    expect(hop.count(/\/cards\/preview/)).toBe(0);
+    const open = async (path: string) => {
+      await page.locator(`a[data-path="${path}"]`).click();
+      await expect.poll(() => page.getByTestId('file-name').textContent()).toBe(path.split('/').pop());
+      await expect.poll(() => page.getByTestId('preview-body').getAttribute('data-state')).toBe('populated');
+    };
+    await open('plots/loss.png');
+    await expect.poll(() => page.getByTestId('image').evaluate((image: HTMLImageElement) => image.naturalWidth)).toBe(1);
+    await open('notes/summary.txt');
+    expect(await page.getByTestId('text').textContent()).toContain('first notes');
+    await open('metrics/final.json');
+    expect(await page.getByTestId('text').textContent()).toContain('0.9');
+    await open('reports/report.csv');
+    expect(await page.getByTestId('table').textContent()).toContain('0.95');
+    const href = (await page.getByTestId('download').getAttribute('href')) ?? '';
+    expect(await (await page.request.get(`${bff.url}${href}`)).text()).toBe(csv);
+    // Scenario 4: HTML renders in an inert sandbox, with its Source a toggle away.
+    await open('reports/report.html');
+    expect(await page.getByTestId('html-frame').getAttribute('sandbox')).toBe('');
+    expect(await page.title()).not.toBe('escaped');
+    await page.getByTestId('html-source').click();
+    expect(await page.getByTestId('text').textContent()).toContain('<script>');
+    expect(hop.count(/\/cards\/preview/)).toBe(5);
+    // A native table output is read for this Run alone.
+    await page.locator('a[data-table="predictions"]').click();
+    await expect.poll(() => page.getByTestId('output-rows').locator('tbody tr').count()).toBe(3);
+
+    // Plots lists the stored images and opens the exact file in Artifacts.
+    await tab('plots');
+    const thumb = page.getByTestId('plots').locator('img');
+    await expect.poll(() => thumb.evaluate((image: HTMLImageElement) => image.naturalWidth)).toBe(1);
+    await page.getByTestId('plots').getByRole('link').click();
+    await expect.poll(() => new URL(page.url()).searchParams.get('path')).toBe('plots/loss.png');
+    expect(new URL(page.url()).searchParams.get('view')).toBe('artifacts');
+
+    // Hardware draws the recorded measurements from one bounded query; a Run without recording says so.
+    await tab('hardware');
+    const measurement = recorded.hardware.measurements?.[0] ?? '';
+    await expect.poll(() => page.getByTestId('hw-charts').locator(`[data-measurement="${measurement}"]`).count()).toBe(1);
+    expect(hop.seen.filter((each) => each.path === '/v1/query' && /experiments\.hardware/.test(JSON.stringify(each.body))).length).toBe(1);
+
+    await tab('lineage');
+    await expect.poll(() => page.getByTestId('lineage').textContent()).toContain('ui-training');
+    expect(await page.getByTestId('evidence-note').textContent()).toContain('has not produced a Model');
+    expect(await page.getByTestId('table-outputs').textContent()).toContain('predictions');
+
+    expect(searches()).toBe(1);
+    expect(loads.length).toBe(before);
+    expect(hop.count(/\/metrics\/loss/)).toBe(histories);
+
+    // Back and Forward restore each page from the URL.
+    await page.goBack();
+    await expect.poll(() => workspace.getAttribute('data-view')).toBe('hardware');
+    await page.goForward();
+    await expect.poll(() => workspace.getAttribute('data-view')).toBe('lineage');
+
+    // A direct link reads its missing Runs once, by id.
+    const direct = await (await ui.browser.newContext({ storageState: await page.context().storageState() })).newPage();
+    const atLoad = searches();
+    await direct.goto(`${detail}&view=hardware&run=${wider}&cmp=${baseline}`);
+    await expect.poll(() => direct.getByTestId('hw-empty').textContent()).toContain('not enabled for wider');
+    expect(searches()).toBe(atLoad + 1);
+    expect((hop.seen.filter((each) => /runs\/search$/.test(each.path)).at(-1)?.body as { run_ids?: string[] }).run_ids).toEqual([baseline, wider].sort());
+    expect(await direct.getByTestId('scope').textContent()).toContain(other.run_id);
+
+    // Following a running Run shows a step logged after the page opened.
+    const running = await experiments.startRun({ experiment: 'ui-retention', runName: 'live' });
+    running.logMetric({ name: 'loss', value: 0.9, step: 1 });
+    await direct.goto(`${detail}&view=metrics&run=${running.runId}&live=1&mv=table`);
+    await expect.poll(() => (server.flushBifrost(), direct.getByTestId('metric-window').textContent()), { timeout: 60_000 }).toContain('steps 1–1');
+    running.logMetric({ name: 'loss', value: 0.8, step: 2 });
+    await expect.poll(() => (server.flushBifrost(), direct.getByTestId('metric-window').textContent()), { timeout: 60_000 }).toContain('steps 1–2');
+    await running.end();
+    expect(reads.length).toBeGreaterThan(0);
+  } finally {
+    bff.stop();
+    hop.stop();
   }
 });

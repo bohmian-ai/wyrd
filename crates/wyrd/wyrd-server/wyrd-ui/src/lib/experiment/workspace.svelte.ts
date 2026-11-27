@@ -6,7 +6,7 @@ import { untrack } from 'svelte';
 import type { Tone } from 'wyrd-ai-ui';
 import type { ExperimentRead, Loaded } from 'wyrd-ai-ui/loaders';
 import type { CardRef, CardTypes } from 'wyrd-ai';
-import type { ExperimentData, ExperimentState, TrackingPage } from '$lib/experiment-host.svelte';
+import { ExperimentData, type ExperimentState, type TrackingPage } from '$lib/experiment-host.svelte';
 
 /** One workspace, as each page reads it. */
 export interface Workspace {
@@ -27,13 +27,17 @@ export interface Workspace {
 /**
  * Hold `reads` while the calling page shows them: load the ones not yet
  * answered, and abort that work when the reads change or the page leaves,
- * so a superseded selection never writes. Call from a component's setup.
+ * so a superseded selection never writes. Reads are held by identity, not
+ * object: a recomputed but equal read keeps its work, so an answer that
+ * changes what a read is derived from never cancels and resends it. Call
+ * from a component's setup.
  */
 export function holdReads(data: () => ExperimentData, reads: () => readonly (ExperimentRead | undefined)[]): void {
+  const wanted = $derived(reads().filter((read): read is ExperimentRead => read !== undefined));
+  const identity = $derived(wanted.map(ExperimentData.key).join('\n'));
   $effect(() => {
+    if (!identity) return;
     const held = data();
-    const wanted = reads().filter((read): read is ExperimentRead => read !== undefined);
-    if (!wanted.length) return;
     const controller = new AbortController();
     untrack(() => void held.load(wanted, controller.signal));
     return () => controller.abort();

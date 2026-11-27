@@ -26,7 +26,7 @@
     type ExperimentState,
     type TrackingPage
   } from '$lib/experiment-host.svelte';
-  import { runTone, runLabel, type Workspace } from './workspace.svelte';
+  import { holdReads, runTone, runLabel, type Workspace } from './workspace.svelte';
   import Runs from './Runs.svelte';
   import Metrics from './Metrics.svelte';
   import Parameters from './Parameters.svelte';
@@ -59,13 +59,10 @@
   const selected = $derived(runId ? summaries.get(runId) : undefined);
   const compared = $derived(ui.cmp.flatMap((id) => summaries.get(id) ?? []));
 
-  $effect(() => {
-    const reads = [...(needsList ? [list] : []), ...(named ? [named] : [])];
-    if (!reads.length) return;
-    const controller = new AbortController();
-    untrack(() => void data.load(reads, controller.signal));
-    return () => controller.abort();
-  });
+  holdReads(
+    () => data,
+    () => [needsList ? list : undefined, named]
+  );
 
   // The one refresh owner: while followed, every held read that can change is reread, each after the last finished.
   $effect(() => {
@@ -108,9 +105,19 @@
   };
   /** Pages that compare Runs; the others describe the selected Run alone. */
   const comparable = $derived(ui.view === 'overview' || ui.view === 'metrics' || ui.view === 'parameters');
-  /** The selected Run's state: still loading, answered, or absent from this Experiment. */
+  /** A refused Runs read the selected Run depends on, shown as its own problem rather than as loading. */
+  const refused = $derived([needsList ? listed : undefined, namedHeld].find((held) => held?.state === 'denied' || held?.state === 'error'));
+  /** The selected Run's state: still loading, refused, answered, or absent from this Experiment. */
   const lookup = $derived(
-    selected ? 'found' : (named && namedHeld?.state !== 'populated') || (needsList && listed.state === 'loading') ? 'loading' : runId ? 'missing' : 'none'
+    selected
+      ? 'found'
+      : refused
+        ? 'refused'
+        : (named && namedHeld?.state !== 'populated') || (needsList && listed.state === 'loading')
+          ? 'loading'
+          : runId
+            ? 'missing'
+            : 'none'
   );
 </script>
 
@@ -163,6 +170,8 @@
 
   {#if ui.view === 'overview'}
     <Runs {ws} />
+  {:else if refused}
+    <EmptyState state={refused.state} problem={'problem' in refused ? refused.problem : undefined} />
   {:else if lookup === 'loading'}
     <EmptyState state="loading" title="Loading the selected Run" />
   {:else if lookup === 'missing'}

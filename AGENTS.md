@@ -200,6 +200,14 @@ Details: `agent_docs/rust.md`, `agent_docs/errors.md`,
   owner; its callers test only their own behavior. Do not re-prove a
   dependency's guarantees, pin implementation details, or add a case that
   would fail only alongside another test.
+- Reads have budgets. Each spec states, per page or endpoint, the HTTP
+  requests, SQL/Bifrost statements and sequential waves it may cost, and
+  those budgets do not grow with the number of rows. Every new or changed read
+  ships a `StatementCapture` test that pins its statement count at two sizes
+  (for example 1 and 50 rows), plus an EXPLAIN test against a large seeded table
+  showing it uses the intended index without a sort or full scan. Lists are
+  bounded and paged. Reviews reject any per-row read, including a "get one"
+  call made once per row in a list.
 - A new check must protect a property the compiler or a test cannot. Delete a
   check once the failure it prevents is unreachable, and say why.
 

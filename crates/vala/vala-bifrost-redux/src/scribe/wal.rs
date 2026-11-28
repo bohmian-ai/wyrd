@@ -2180,6 +2180,37 @@ struct SegmentOwners {
     /// generation retains the segment; the shard's own retirement of the
     /// segment clears it.
     appended: HashMap<PathBuf, BTreeSet<u8>>,
+    /// Bytes of every segment this writer appended to or retained, kept
+    /// until the file is deleted: the volume's retained WAL.
+    live: HashMap<PathBuf, u64>,
+}
+
+/// What the volume's WAL holds on disk, for the retained WAL cap.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RetainedWal {
+    /// Bytes of every segment not yet deleted.
+    pub(crate) bytes: u64,
+    /// The oldest segment some shard still needs; deleting it is what lets
+    /// every later released segment go.
+    pub(crate) oldest_owned: Option<PathBuf>,
+}
+
+/// The order segments were written in: writer epoch, then sequence.
+///
+/// A segment is `<epoch>/<lane>/<sequence>.wal`. A path that does not parse
+/// sorts first, so an unexpected file is treated as the oldest.
+fn segment_order(path: &Path) -> (i64, u64) {
+    let sequence = path
+        .file_stem()
+        .and_then(|stem| stem.to_str()?.parse().ok());
+    let epoch = path
+        .parent()
+        .and_then(Path::parent)
+        .and_then(|epoch| epoch.file_name()?.to_str()?.parse().ok());
+    match (epoch, sequence) {
+        (Some(epoch), Some(sequence)) => (epoch, sequence),
+        _ => (i64::MIN, 0),
+    }
 }
 
 impl SegmentOwners {
@@ -2189,7 +2220,14 @@ impl SegmentOwners {
     }
 
     /// Adds one reference to `path` held by `shard`.
+    ///
+    /// A segment this writer never appended to, such as one an earlier
+    /// writer left for replay, enters the retained bytes at its file size.
     fn retain(&mut self, path: &Path, shard: u8) {
+        if !self.live.contains_key(path) {
+            let bytes = std::fs::metadata(path).map_or(0, |metadata| metadata.len());
+            self.live.insert(path.to_path_buf(), bytes);
+        }
         let count = self
             .references
             .entry(path.to_path_buf())
@@ -2216,13 +2254,35 @@ impl SegmentOwners {
         }
     }
 
-    /// Records that `shard` has appended records to `path`.
-    fn appended(&mut self, path: &Path, shard: u8) {
+    /// Records that `shard` has appended `bytes` of records, plus any new
+    /// segment header, to `path`.
+    fn appended(&mut self, path: &Path, shard: u8, bytes: u64) {
+        let live = self.live.entry(path.to_path_buf()).or_default();
+        *live = live.saturating_add(bytes);
         if let Some(shards) = self.appended.get_mut(path) {
             shards.insert(shard);
         } else {
             self.appended
                 .insert(path.to_path_buf(), BTreeSet::from([shard]));
+        }
+    }
+
+    /// Forgets the bytes of `path` once its file is deleted.
+    fn deleted(&mut self, path: &Path) {
+        self.live.remove(path);
+    }
+
+    /// The volume's retained WAL bytes and its oldest segment a shard still
+    /// needs.
+    fn retained(&self) -> RetainedWal {
+        RetainedWal {
+            bytes: self.live.values().copied().fold(0, u64::saturating_add),
+            oldest_owned: self
+                .references
+                .keys()
+                .chain(self.appended.keys())
+                .min_by_key(|path| segment_order(path))
+                .cloned(),
         }
     }
 
@@ -2316,6 +2376,15 @@ impl WalHandle {
     /// non-empty generation exists.
     pub(crate) fn has_active_records(&self) -> bool {
         self.activity().records.load(Ordering::Acquire) > 0
+    }
+
+    /// Reports the shared volume's retained WAL; see [`WalWriter::retained`].
+    ///
+    /// # Errors
+    ///
+    /// As [`WalWriter::retained`].
+    pub(crate) fn retained(&self) -> Result<RetainedWal, ScribeError> {
+        self.writer.retained()
     }
 
     /// Fsyncs and closes the volume's current segment once this shard has
@@ -2845,7 +2914,11 @@ impl WalWriter {
             .map_err(|_| ScribeError::Internal {
                 detail: "WAL retirement reference lock poisoned".to_owned(),
             })?
-            .appended(segment.path(), shard_id);
+            .appended(
+                segment.path(),
+                shard_id,
+                new_segment_bytes.saturating_add(encoded_bytes),
+            );
         // The logical end, not the file length: a recycled file is longer.
         let prior_file_len = state.current_segment_size;
         let encoded_len = usize::try_from(encoded_bytes).map_err(|_| ScribeError::Internal {
@@ -2927,6 +3000,23 @@ impl WalWriter {
     #[must_use]
     pub fn segment_bytes(&self) -> u64 {
         self.segment_bytes
+    }
+
+    /// Reports the volume's retained WAL bytes and its oldest still-needed
+    /// segment, which the retained WAL cap compares and flushes against.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ScribeError::Internal`] when the retirement-reference lock
+    /// is poisoned.
+    pub(crate) fn retained(&self) -> Result<RetainedWal, ScribeError> {
+        Ok(self
+            .retirement_refs
+            .lock()
+            .map_err(|_| ScribeError::Internal {
+                detail: "WAL retirement reference lock poisoned".to_owned(),
+            })?
+            .retained())
     }
 
     /// Return the number of currently open fixed-shard WAL streams.
@@ -3342,6 +3432,12 @@ impl WalWriter {
         for path in self.cover_released(&closed)? {
             match self.retire_segment_file(&path) {
                 Ok(()) => {
+                    self.retirement_refs
+                        .lock()
+                        .map_err(|_| ScribeError::Internal {
+                            detail: "WAL retirement reference lock poisoned".to_owned(),
+                        })?
+                        .deleted(&path);
                     self.deferred_deletes
                         .lock()
                         .map_err(|_| ScribeError::Internal {

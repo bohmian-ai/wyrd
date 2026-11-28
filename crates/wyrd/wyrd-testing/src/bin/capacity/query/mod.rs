@@ -166,13 +166,13 @@ pub const SPLIT: [(WriteOp, f64); 3] = [
 const PARQUET_ENV: [(&str, &str); 1] = [("WYRD_MAX_FILE_RETENTION_TIME", "30")];
 
 /// Scribe's operator settings under which no `hot` row moves by itself:
-/// 16,384 MB memtable and on-disk rotation sizes and a 24-hour retention,
-/// so rows stage and publish only when the benchmark control asks. Only the
-/// `hot` reads use them, over a fixture loaded once before any window; a
-/// write workload under them would hold every row it writes in memory.
-pub const HOT_ENV: [(&str, &str); 3] = [
+/// a 16,384 MB memtable limit, which also derives a retained WAL cap and
+/// segment too large to flush or rotate, and a 24-hour retention, so rows
+/// stage and publish only when the benchmark control asks. Only the `hot`
+/// reads use them, over a fixture loaded once before any window; a write
+/// workload under them would hold every row it writes in memory.
+pub const HOT_ENV: [(&str, &str); 2] = [
     ("WYRD_MAX_FILE_SIZE_IN_MEMORY", "16384"),
-    ("WYRD_MAX_FILE_SIZE_ON_DISK", "16384"),
     ("WYRD_MAX_FILE_RETENTION_TIME", "86400"),
 ];
 

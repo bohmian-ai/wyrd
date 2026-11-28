@@ -280,8 +280,11 @@ async fn the_wal_cap_flushes_only_keys_pinning_the_oldest_segment() {
         let table = register_table(&server, tenant, BifrostNamespace::Datasets, &name).await;
         tables.push((name, table));
     }
-    let [(pinned_name, pinned), (busy_name, busy), (later_name, later)] =
-        <[(String, String); 3]>::try_from(tables).expect("three tables");
+    let [
+        (pinned_name, pinned),
+        (busy_name, busy),
+        (later_name, later),
+    ] = <[(String, String); 3]>::try_from(tables).expect("three tables");
 
     let pinned_rows: Vec<i64> = (0..100).collect();
     append_values(
@@ -296,7 +299,9 @@ async fn the_wal_cap_flushes_only_keys_pinning_the_oldest_segment() {
     let mut busy_rows = Vec::new();
     for batch in 0..BUSY_BATCHES {
         let values: Vec<i64> = (0..BUSY_ROWS)
-            .map(|row| (batch * BUSY_ROWS + row).wrapping_mul(0x9E37_79B9_7F4A_7C15_u64 as i64))
+            .map(|row| {
+                (batch * BUSY_ROWS + row).wrapping_mul(0x9E37_79B9_7F4A_7C15_u64.cast_signed())
+            })
             .collect();
         append_values(
             &client,
@@ -351,7 +356,11 @@ async fn the_wal_cap_flushes_only_keys_pinning_the_oldest_segment() {
     );
 
     busy_rows.sort_unstable();
-    for (table, rows) in [(&pinned, pinned_rows), (&busy, busy_rows), (&later, later_rows)] {
+    for (table, rows) in [
+        (&pinned, pinned_rows),
+        (&busy, busy_rows),
+        (&later, later_rows),
+    ] {
         assert_eq!(
             sorted_values(&client, table).await,
             rows,

@@ -6,10 +6,12 @@
 //!
 //! 1. **WAL segment** — encoded bytes in one volume WAL segment, and in one
 //!    shard's active generation, before the segment rolls and the shard
-//!    rotates. A fixed size, not an operator setting.
+//!    rotates. The server derives it as a [`WAL_RETAINED_SEGMENTS`] share of
+//!    the retained WAL cap; it is not an operator setting.
 //! 2. **Retained WAL cap** — total WAL bytes one volume keeps on disk before
 //!    the keys pinning its oldest segment flush (`WYRD_MAX_FILE_SIZE_ON_DISK`,
-//!    default four times the memtable limit).
+//!    default [`WAL_RETAINED_MEMTABLE_MULTIPLE`] times the total memtable
+//!    capacity).
 //! 3. **Active shard generation** — Arrow bytes one shard's memtable holds
 //!    before the shard rotates (`WYRD_MAX_FILE_SIZE_IN_MEMORY`). This is a
 //!    per-shard rotation limit, never a reservation and never an object-size
@@ -43,11 +45,16 @@ pub const DEFAULT_WAL_SEGMENT_BYTES: u64 = 512 * 1024 * 1024;
 pub const DEFAULT_GENERATION_ROTATION_BYTES: u64 = 512 * 1024 * 1024;
 /// Default maximum age of an active shard generation before rotation.
 pub const DEFAULT_GENERATION_MAX_AGE: Duration = Duration::from_mins(10);
-/// Multiple of the memtable limit that the retained WAL cap defaults to.
+/// Multiple of the total memtable capacity that the retained WAL cap
+/// defaults to.
 ///
 /// RocksDB's `max_total_wal_size` defaults to four times the total memtable
 /// capacity; the same ratio bounds replay to a few memtables of work.
 pub const WAL_RETAINED_MEMTABLE_MULTIPLE: u64 = 4;
+/// Segments one retained WAL cap holds; the server sizes a segment as this
+/// share of the cap, so flushing the keys pinning the oldest one frees a
+/// fixed fraction of it.
+pub const WAL_RETAINED_SEGMENTS: u64 = 4;
 /// Default encoded Parquet target for one assembled Scribe hot object.
 ///
 /// The server derives the real target as the smaller of this value and
@@ -86,9 +93,9 @@ pub struct ScribeGeometry {
     shard_count: usize,
     /// Encoded bytes in one WAL segment before rotation.
     wal_segment_bytes: u64,
-    /// Total WAL bytes one volume retains before the keys pinning its oldest
-    /// segment flush.
-    wal_retained_bytes: u64,
+    /// Explicit retained WAL cap; `None` derives it from the memtable
+    /// capacity.
+    wal_retained_bytes: Option<u64>,
     /// Arrow bytes one shard's memtable holds before the shard rotates.
     generation_rotation_bytes: u64,
     /// Maximum age of an active shard generation before rotation.
@@ -104,9 +111,10 @@ pub struct ScribeGeometry {
 impl ScribeGeometry {
     /// Validates and constructs one complete geometry.
     ///
-    /// The retained WAL cap starts at [`WAL_RETAINED_MEMTABLE_MULTIPLE`] times
-    /// the memtable limit; [`Self::with_wal_retained_bytes`] sets it
-    /// explicitly. Validation is total: every positive-valued field is checked, the shard
+    /// The retained WAL cap is derived, see [`Self::wal_retained_bytes`],
+    /// until [`Self::with_wal_retained_bytes`] sets it explicitly.
+    ///
+    /// Validation is total: every positive-valued field is checked, the shard
     /// count must fit the WAL header, and an early-seal size may not exceed the
     /// per-shard limit it is supposed to precede. A geometry that passes here
     /// cannot later produce a zero rotation limit or an early seal that fires
@@ -130,8 +138,7 @@ impl ScribeGeometry {
         let geometry = Self {
             shard_count,
             wal_segment_bytes,
-            wal_retained_bytes: generation_rotation_bytes
-                .saturating_mul(WAL_RETAINED_MEMTABLE_MULTIPLE),
+            wal_retained_bytes: None,
             generation_rotation_bytes,
             generation_max_age,
             seal_key_early_seal_bytes,
@@ -155,7 +162,8 @@ impl ScribeGeometry {
     fn check_positive(&self) -> Result<(), ScribeGeometryError> {
         let byte_fields = [
             ("wal_segment_bytes", self.wal_segment_bytes),
-            ("wal_retained_bytes", self.wal_retained_bytes),
+            // A derived cap is positive whenever its inputs are.
+            ("wal_retained_bytes", self.wal_retained_bytes.unwrap_or(1)),
             ("generation_rotation_bytes", self.generation_rotation_bytes),
             (
                 "staging_target_file_size_bytes",
@@ -290,7 +298,7 @@ impl ScribeGeometry {
         wal_retained_bytes: u64,
     ) -> Result<Self, ScribeGeometryError> {
         Self {
-            wal_retained_bytes,
+            wal_retained_bytes: Some(wal_retained_bytes),
             ..self
         }
         .validated()
@@ -359,9 +367,24 @@ impl ScribeGeometry {
 
     /// Returns the total WAL bytes one volume retains before the keys pinning
     /// its oldest segment flush.
+    ///
+    /// Unless set explicitly, it is [`Self::derived_wal_retained_bytes`] of
+    /// this geometry's shard count and memtable limit.
     #[must_use]
-    pub const fn wal_retained_bytes(&self) -> u64 {
-        self.wal_retained_bytes
+    pub fn wal_retained_bytes(&self) -> u64 {
+        self.wal_retained_bytes.unwrap_or_else(|| {
+            Self::derived_wal_retained_bytes(self.shard_count, self.generation_rotation_bytes)
+        })
+    }
+
+    /// The default retained WAL cap: [`WAL_RETAINED_MEMTABLE_MULTIPLE`] times
+    /// the total memtable capacity, `shard_count` shards of
+    /// `generation_rotation_bytes` each, saturating.
+    #[must_use]
+    pub fn derived_wal_retained_bytes(shard_count: usize, generation_rotation_bytes: u64) -> u64 {
+        generation_rotation_bytes
+            .saturating_mul(u64::try_from(shard_count).unwrap_or(u64::MAX))
+            .saturating_mul(WAL_RETAINED_MEMTABLE_MULTIPLE)
     }
 
     /// Returns the maximum age of an active shard generation.
@@ -569,6 +592,32 @@ mod tests {
             base.shard_generation_rotation_bytes()
         );
         assert_eq!(target_moved.generation_max_age(), base.generation_max_age());
+
+        // The derived retained WAL cap follows the total memtable capacity;
+        // an explicit cap stays put, and an explicit zero is refused by name.
+        let widened = base.with_shard_count(4).expect("four shards are valid");
+        assert_eq!(
+            widened.wal_retained_bytes(),
+            4 * 4 * base.shard_generation_rotation_bytes()
+        );
+        let capped = base
+            .with_wal_retained_bytes(64 * 1024 * 1024)
+            .expect("a small WAL cap is valid alone");
+        assert_eq!(
+            capped
+                .with_shard_count(4)
+                .expect("four shards are valid")
+                .wal_retained_bytes(),
+            64 * 1024 * 1024
+        );
+        assert_eq!(capped.wal_segment_bytes(), base.wal_segment_bytes());
+        assert_eq!(
+            base.with_wal_retained_bytes(0)
+                .expect_err("a zero WAL cap must refuse"),
+            ScribeGeometryError::Zero {
+                field: "wal_retained_bytes"
+            }
+        );
 
         assert_every_required_field_is_refused_at_zero();
         assert_per_key_controls_may_only_fire_earlier();

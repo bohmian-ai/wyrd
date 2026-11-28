@@ -54,6 +54,9 @@ pub enum SealTriggerReason {
     Age,
     /// Coordinated ingress-pressure seal toward the low-water mark.
     Pressure,
+    /// The volume's retained WAL passed its cap and this key pins the
+    /// oldest segment.
+    WalCap,
 }
 
 impl SealTriggerReason {
@@ -67,6 +70,7 @@ impl SealTriggerReason {
             Self::Size => "size",
             Self::Age => "age",
             Self::Pressure => "pressure",
+            Self::WalCap => "wal_cap",
         }
     }
 }

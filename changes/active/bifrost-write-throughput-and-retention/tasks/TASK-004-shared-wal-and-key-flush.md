@@ -172,8 +172,41 @@ rows exceeded the segment, so rotation, not a cap, flushed the quiet key; the
 1 MiB segment keeps shard 1 below its own rotation (0 shard-1 rotations in the
 RED trace). Same command form as the shared-lane RED.
 
-Still open in A: the rescoped cap GREEN, retirement by minimum unflushed
-position, restart and lost-response cases.
+WAL cap GREEN: the same command passes (about 6 s, 4 runs). Assertions:
+`shared_wal.rs:332` (the pinning key leaves the memtable), `:341` and `:355`
+(the later quiet key stays writable before and after the WAL shrinks), `:347`
+(the WAL drops under the cap), then exact SDK read-back of all three tables.
+`wal::SegmentOwners` tracks the live bytes per segment (removed on deletion)
+and reports the oldest segment still referenced or appended. On the existing
+1 s `FlushExpired` tick, `ShardOwner::wal_cap_keys` (shards.rs:2343) selects
+only keys whose `wal_segments` hold that segment once the live bytes exceed
+the cap, and flushes them through `flush_keys` under the new `wal_cap` trigger.
+That reuses the existing custody and retirement path; no new task, wait or
+setting. Owner test `shards::tests::the_wal_cap_selects_only_keys_pinning_the_oldest_segment`
+(shards.rs:12431) was written after the code, so it has no RED of its own.
+Mutation (select every writable key): the journey fails at `:355` and the owner
+test fails at `:12431`; both restored. The hot object target is unchanged: it
+stays `min(512 MiB, Forge target)` (`config.rs` test
+`scribe_geometry_is_derived_from_independent_configured_fields`).
+Reversible decisions:
+- Until B redefines `WYRD_MAX_FILE_SIZE_IN_MEMORY` as the pod budget, the
+  default cap is 4 × the total memtable capacity (shards × per-shard limit),
+  which becomes 4 × the budget as written once B lands.
+- A WAL segment is a quarter of the cap (512 MiB at defaults, unchanged).
+- The capacity harness's `HOT_ENV` drops `WYRD_MAX_FILE_SIZE_ON_DISK`. Its
+  16,384 MB memtable limit derives a cap and segment that never flush or
+  rotate, and its hot target moves from 1 GiB to 512 MiB under the authority
+  rule.
+Results:
+- `mise run test:bifrost:journey:scribe` 55/55.
+- `mise run test:bifrost:integration:redux` 1115/1115.
+- `wyrd-server` config tests 39/39 and `scribe::geometry` tests 2/2.
+- `cargo nextest run -p wyrd-testing --bin capacity` 116/116.
+- clippy (`-D warnings`) and fmt clean; `git diff --check` clean.
+TDD: PASS for this scenario; the journey RED came before production code.
+
+Still open in A: retirement by minimum unflushed position, restart and
+lost-response cases.
 
 ### B. A busy table does not force quiet tables to stage
 

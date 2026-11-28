@@ -900,6 +900,9 @@ struct ShardOwner {
     rotation_cohorts: VecDeque<ShardRotationCohort>,
     /// Encoded and uncompressed WAL segment target for this writer.
     wal_segment_bytes: u64,
+    /// Retained WAL bytes the volume may hold before this shard flushes its
+    /// keys pinning the oldest segment.
+    wal_retained_bytes: u64,
     /// Aggregate JSON-equivalent and Arrow generation target for this writer.
     ///
     /// Derived from the pod-wide active-generation budget divided across the
@@ -1176,6 +1179,7 @@ impl ScribeShardRuntime {
             hot_sources,
         } = config;
         let wal_segment_bytes = geometry.wal_segment_bytes();
+        let wal_retained_bytes = geometry.wal_retained_bytes();
         let generation_rotation_bytes = geometry.shard_generation_rotation_usize();
         let shard_count = geometry.shard_count();
         let mut set = ScribeShardSet::<ShardCommand>::new(shard_count);
@@ -1220,6 +1224,7 @@ impl ScribeShardRuntime {
                 pending_generations: PendingGenerationsByKey::new(),
                 rotation_cohorts: VecDeque::new(),
                 wal_segment_bytes,
+                wal_retained_bytes,
                 generation_rotation_bytes,
                 generation_started_at: std::time::Instant::now(),
                 active_json_bytes: 0,
@@ -2315,8 +2320,40 @@ impl ShardOwner {
     fn flush_expired(&mut self, now: std::time::Instant) -> Result<(), ScribeError> {
         let keys = self.memtable.expired_seal_keys_for_shard(self.id, now)?;
         self.flush_keys(keys, Some(SealTriggerReason::Age))?;
+        let keys = self.wal_cap_keys()?;
+        if !keys.is_empty() {
+            self.flush_keys(keys, Some(SealTriggerReason::WalCap))?;
+        }
         self.retry_pending();
         Ok(())
+    }
+
+    /// This shard's writable keys with records in the volume's oldest
+    /// still-needed segment, once the volume's retained WAL passes its cap.
+    ///
+    /// Flushing exactly these keys is what lets that segment, and every
+    /// released one behind it, be deleted; a key whose records are all in
+    /// later segments stays writable. Keys of other shards are their own
+    /// shard's to flush.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ScribeError::Internal`] when the WAL's retirement state is
+    /// poisoned.
+    fn wal_cap_keys(&self) -> Result<Vec<crate::scribe::seal_key::SealKey>, ScribeError> {
+        let retained = self.wal_handle.retained()?;
+        let Some(oldest) = retained.oldest_owned else {
+            return Ok(Vec::new());
+        };
+        if retained.bytes <= self.wal_retained_bytes {
+            return Ok(Vec::new());
+        }
+        Ok(self
+            .wal_segments
+            .iter()
+            .filter(|(_, segments)| segments.contains_key(&oldest))
+            .map(|(key, _)| key.clone())
+            .collect())
     }
 
     /// Flushes every active bucket owned by this shard.
@@ -8834,6 +8871,8 @@ mod tests {
             pending_generations: PendingGenerationsByKey::new(),
             rotation_cohorts: VecDeque::new(),
             wal_segment_bytes: crate::scribe::wal::WalConfig::default().segment_bytes,
+            wal_retained_bytes: crate::scribe::geometry::ScribeGeometry::default()
+                .wal_retained_bytes(),
             generation_rotation_bytes: crate::scribe::memtable::MEMTABLE_ROTATION_BYTES,
             generation_started_at: std::time::Instant::now(),
             active_json_bytes: 0,
@@ -12332,6 +12371,65 @@ mod tests {
         assert_eq!(token_after.seal_id, token_before.seal_id);
         assert_eq!(token_after.arrow_bytes, token_before.arrow_bytes);
         assert!(owner.memory_ownership.is_poisoned());
+    }
+
+    /// Over the retained WAL cap, a shard selects only its keys with records
+    /// in the volume's oldest still-needed segment.
+    ///
+    /// One key appends, its segment closes, and a second key appends into
+    /// the next segment. Under the cap nothing is selected; over it, only the
+    /// first key is, because flushing the second frees no old segment.
+    ///
+    /// # Panics
+    ///
+    /// Panics if an append fails, if a key is selected under the cap, or if
+    /// the selection over the cap is anything but the first key.
+    #[tokio::test]
+    async fn the_wal_cap_selects_only_keys_pinning_the_oldest_segment() {
+        let wal_root = tempfile::tempdir().expect("WAL directory");
+        let node = crate::scribe::stream_identity::NodeId::generate();
+        let stream = StreamIdentity::new(node, crate::scribe::stream_identity::WriterEpoch::new(1));
+        let wal = Arc::new(
+            WalWriter::new(
+                wal_root.path(),
+                *node.as_bytes(),
+                1,
+                crate::scribe::wal::WalConfig::default(),
+            )
+            .expect("WAL writer"),
+        );
+        let wal_handle = wal.handle_for_shard(0).expect("WAL handle");
+        let (mut owner, budget, _command_tx, _completion_tx, _pressure_tx) =
+            owner_for_completion_test_with_channels(Memtable::new(), &wal, wal_handle, stream);
+        let (pinning, later) = (owner_key(), owner_key());
+        for key in [&pinning, &later] {
+            let append = prepared_append_with_rows(
+                &budget,
+                key.clone(),
+                uuid::Uuid::now_v7(),
+                owner_prepared_batch(),
+            );
+            owner.process_group(vec![append]).await.expect("append");
+            owner
+                .wal_handle
+                .close_active_generation()
+                .expect("the segment closes");
+        }
+
+        let retained = owner.wal_handle.retained().expect("retained WAL");
+        assert!(retained.bytes > 0, "both segments are retained");
+        owner.wal_retained_bytes = retained.bytes;
+        assert!(
+            owner.wal_cap_keys().expect("selection").is_empty(),
+            "a volume at its cap flushes nothing"
+        );
+        owner.wal_retained_bytes = retained.bytes - 1;
+        let selected = owner.wal_cap_keys().expect("selection");
+        assert_eq!(
+            selected.iter().map(|key| key.tenant).collect::<Vec<_>>(),
+            vec![pinning.tenant],
+            "only the key pinning the oldest segment flushes"
+        );
     }
 
     /// Every partition of a batch keeps every WAL segment the batch wrote.

@@ -462,13 +462,16 @@ pub struct ScribeRuntimeConfig {
     /// value. Default 1.
     #[serde(default = "default_scribe_shard_count")]
     pub shard_count: usize,
-    /// Megabytes one shard's WAL segment holds before the shard rotates.
+    /// Megabytes of WAL one data volume retains before Scribe flushes the
+    /// keys pinning its oldest segment.
     ///
-    /// `WYRD_MAX_FILE_SIZE_ON_DISK` overrides the file value. Default 512. It
-    /// also caps the staging hot-object target, which is the smaller of this
-    /// and Forge's rewrite target.
-    #[serde(default = "default_scribe_max_file_size_on_disk")]
-    pub max_file_size_on_disk: u64,
+    /// `WYRD_MAX_FILE_SIZE_ON_DISK` overrides the file value. Unset, the cap
+    /// is four times the total memtable capacity, `shard_count` times
+    /// `max_file_size_in_memory`. It bounds disk use and replay time, sizes
+    /// WAL segments at a quarter of itself, and does not change the staging
+    /// hot-object target.
+    #[serde(default)]
+    pub max_file_size_on_disk: Option<u64>,
     /// Megabytes of Arrow one shard's memtable holds before the shard rotates.
     ///
     /// `WYRD_MAX_FILE_SIZE_IN_MEMORY` overrides the file value. Default 512.
@@ -1565,11 +1568,6 @@ fn default_scribe_shard_count() -> usize {
     vala_bifrost_redux::scribe::geometry::DEFAULT_SHARD_COUNT
 }
 
-/// Returns the default for [`ScribeRuntimeConfig::max_file_size_on_disk`].
-fn default_scribe_max_file_size_on_disk() -> u64 {
-    vala_bifrost_redux::scribe::geometry::DEFAULT_WAL_SEGMENT_BYTES / SCRIBE_MEGABYTE
-}
-
 /// Returns the default for [`ScribeRuntimeConfig::max_file_size_in_memory`].
 fn default_scribe_max_file_size_in_memory() -> u64 {
     vala_bifrost_redux::scribe::geometry::DEFAULT_GENERATION_ROTATION_BYTES / SCRIBE_MEGABYTE
@@ -1601,7 +1599,7 @@ impl Default for ScribeRuntimeConfig {
             outbox_capacity: default_outbox_capacity(),
             outbox_bytes: default_outbox_bytes(),
             shard_count: default_scribe_shard_count(),
-            max_file_size_on_disk: default_scribe_max_file_size_on_disk(),
+            max_file_size_on_disk: None,
             max_file_size_in_memory: default_scribe_max_file_size_in_memory(),
             max_file_retention_time: default_scribe_max_file_retention_time(),
             seal_key_early_seal_bytes: None,
@@ -1661,7 +1659,10 @@ impl ScribeRuntimeConfig {
                 "shard_count",
                 u64::try_from(self.shard_count).unwrap_or(u64::MAX),
             ),
-            ("max_file_size_on_disk", self.max_file_size_on_disk),
+            (
+                "max_file_size_on_disk",
+                self.max_file_size_on_disk.unwrap_or(1),
+            ),
             ("max_file_size_in_memory", self.max_file_size_in_memory),
             ("max_file_retention_time", self.max_file_retention_time),
         ];
@@ -1669,7 +1670,10 @@ impl ScribeRuntimeConfig {
             return Err(format!("scribe.{name} must be at least 1"));
         }
         for (name, megabytes) in [
-            ("max_file_size_on_disk", self.max_file_size_on_disk),
+            (
+                "max_file_size_on_disk",
+                self.max_file_size_on_disk.unwrap_or(1),
+            ),
             ("max_file_size_in_memory", self.max_file_size_in_memory),
         ] {
             if megabytes.checked_mul(SCRIBE_MEGABYTE).is_none() {
@@ -1740,9 +1744,12 @@ impl ScribeRuntimeConfig {
     /// This is the single conversion from operator-facing megabyte and
     /// second fields into the checked [`ScribeGeometry`] the Scribe runtime
     /// owns, so no caller can assemble an unvalidated geometry of its own.
-    /// The staging hot-object target is the smaller of
-    /// the on-disk file size and `forge_target_file_size_bytes`, Forge's
-    /// resolved rewrite target.
+    /// The retained WAL cap is `max_file_size_on_disk` when set, otherwise
+    /// four times the total memtable capacity, and one WAL segment is a
+    /// quarter of it: 512 MiB at the defaults. The staging hot-object target
+    /// is the smaller of the 512 MiB default and
+    /// `forge_target_file_size_bytes`, Forge's resolved rewrite target, and
+    /// never follows the cap.
     ///
     /// # Errors
     ///
@@ -1754,16 +1761,24 @@ impl ScribeRuntimeConfig {
         &self,
         forge_target_file_size_bytes: u64,
     ) -> Result<ScribeGeometry, ScribeGeometryError> {
-        let on_disk_bytes = self.max_file_size_on_disk.saturating_mul(SCRIBE_MEGABYTE);
+        use vala_bifrost_redux::scribe::geometry::{
+            DEFAULT_STAGING_TARGET_FILE_SIZE_BYTES, WAL_RETAINED_SEGMENTS,
+        };
+        let memtable_bytes = self.max_file_size_in_memory.saturating_mul(SCRIBE_MEGABYTE);
+        let retained_bytes = self.max_file_size_on_disk.map_or_else(
+            || ScribeGeometry::derived_wal_retained_bytes(self.shard_count, memtable_bytes),
+            |megabytes| megabytes.saturating_mul(SCRIBE_MEGABYTE),
+        );
         ScribeGeometry::new(
             self.shard_count,
-            on_disk_bytes,
-            self.max_file_size_in_memory.saturating_mul(SCRIBE_MEGABYTE),
+            retained_bytes / WAL_RETAINED_SEGMENTS,
+            memtable_bytes,
             Duration::from_secs(self.max_file_retention_time),
             self.seal_key_early_seal_bytes,
             self.seal_key_max_age_secs.map(Duration::from_secs),
-            on_disk_bytes.min(forge_target_file_size_bytes),
-        )
+            DEFAULT_STAGING_TARGET_FILE_SIZE_BYTES.min(forge_target_file_size_bytes),
+        )?
+        .with_wal_retained_bytes(retained_bytes)
     }
 
     /// Freezes the validated operator-selected limits passed to Gate and Scribe.
@@ -3487,11 +3502,8 @@ impl WyrdServerConfig {
         scribe.shard_count =
             parse_optional_env("WYRD_SCRIBE_SHARD_COUNT", Some(scribe.shard_count))?
                 .unwrap_or(scribe.shard_count);
-        scribe.max_file_size_on_disk = parse_optional_env(
-            "WYRD_MAX_FILE_SIZE_ON_DISK",
-            Some(scribe.max_file_size_on_disk),
-        )?
-        .unwrap_or(scribe.max_file_size_on_disk);
+        scribe.max_file_size_on_disk =
+            parse_optional_env("WYRD_MAX_FILE_SIZE_ON_DISK", scribe.max_file_size_on_disk)?;
         scribe.max_file_size_in_memory = parse_optional_env(
             "WYRD_MAX_FILE_SIZE_IN_MEMORY",
             Some(scribe.max_file_size_in_memory),
@@ -4682,7 +4694,7 @@ maintenance_interval_secs = 45
                 scribe.max_file_size_in_memory,
                 scribe.max_file_retention_time,
             ),
-            (2, 128, 64, 30)
+            (2, Some(128), 64, 30)
         );
         temp_env::with_vars(
             [
@@ -4707,7 +4719,7 @@ maintenance_interval_secs = 45
                         scribe.max_file_size_in_memory,
                         scribe.max_file_retention_time,
                     ),
-                    (8, 256, 32, 60)
+                    (8, Some(256), 32, 60)
                 );
                 config.validate().expect("positive targets validate");
             },
@@ -5467,7 +5479,7 @@ minimum_slots = 2
             vala_bifrost_redux::gate::limits::BIFROST_INGEST_REQUEST_LIMIT_BYTES
         );
         assert_eq!(cfg.shard_count, 1);
-        assert_eq!(cfg.max_file_size_on_disk, 512);
+        assert_eq!(cfg.max_file_size_on_disk, None);
         assert_eq!(cfg.max_file_size_in_memory, 512);
         assert_eq!(cfg.max_file_retention_time, 600);
         assert_eq!(cfg.seal_key_early_seal_bytes, None);
@@ -5484,9 +5496,12 @@ minimum_slots = 2
     /// # Panics
     ///
     /// Panics when a setting does not reach its geometry field, when the
-    /// staging target is not the smaller of the on-disk size and Forge's
-    /// target, or when a per-`SealKey` control is allowed to fire after its
-    /// shard would already have rotated.
+    /// retained WAL cap is not four total memtable capacities unless set
+    /// explicitly, when a segment is not a quarter of the cap, when the cap
+    /// moves the memtable limit or the staging target, when the
+    /// staging target is not the smaller of 512 MiB and Forge's target, or
+    /// when a per-`SealKey` control is allowed to fire after its shard would
+    /// already have rotated.
     #[test]
     fn scribe_geometry_is_derived_from_independent_configured_fields() {
         const MIB: u64 = 1024 * 1024;
@@ -5499,9 +5514,21 @@ minimum_slots = 2
         assert_eq!(geometry.wal_segment_bytes(), 512 * MIB);
         assert_eq!(geometry.generation_max_age(), Duration::from_mins(10));
         assert_eq!(geometry.staging_target_file_size_bytes(), 512 * MIB);
+        assert_eq!(geometry.wal_retained_bytes(), 4 * 512 * MIB);
 
-        // Staging assembles to the smaller of the on-disk size and Forge's
-        // target, whichever side is smaller.
+        // An explicit on-disk cap replaces the derived one and sizes the
+        // segments; the memtable limit and hot object target stay put.
+        config.max_file_size_on_disk = Some(64);
+        let capped = config
+            .scribe_geometry(1024 * MIB)
+            .expect("a small WAL cap is coherent");
+        assert_eq!(capped.wal_retained_bytes(), 64 * MIB);
+        assert_eq!(capped.wal_segment_bytes(), 16 * MIB);
+        assert_eq!(capped.shard_generation_rotation_bytes(), 512 * MIB);
+        assert_eq!(capped.staging_target_file_size_bytes(), 512 * MIB);
+        config.max_file_size_on_disk = None;
+
+        // Staging assembles to the smaller of 512 MiB and Forge's target.
         assert_eq!(
             config
                 .scribe_geometry(256 * MIB)
@@ -5510,7 +5537,8 @@ minimum_slots = 2
             256 * MIB
         );
 
-        // Each setting moves only its own geometry field.
+        // Each setting moves only its own geometry field; the derived cap and
+        // its segments follow the total memtable capacity.
         config.shard_count = 4;
         config.max_file_size_in_memory = 64;
         let narrowed = config
@@ -5518,7 +5546,8 @@ minimum_slots = 2
             .expect("a smaller memtable limit is still coherent");
         assert_eq!(narrowed.shard_count(), 4);
         assert_eq!(narrowed.shard_generation_rotation_bytes(), 64 * MIB);
-        assert_eq!(narrowed.wal_segment_bytes(), 512 * MIB);
+        assert_eq!(narrowed.wal_retained_bytes(), 4 * 4 * 64 * MIB);
+        assert_eq!(narrowed.wal_segment_bytes(), 4 * 64 * MIB);
         assert_eq!(narrowed.staging_target_file_size_bytes(), 512 * MIB);
 
         // A per-key control may only seal earlier than the shard it belongs to.
@@ -5633,10 +5662,10 @@ minimum_slots = 2
         assert_rejected!(persistence_cpu_threads, Some(0));
         assert_rejected!(wal_io_threads, 0);
         assert_rejected!(shard_count, 0);
-        assert_rejected!(max_file_size_on_disk, 0);
+        assert_rejected!(max_file_size_on_disk, Some(0));
         assert_rejected!(max_file_size_in_memory, 0);
         assert_rejected!(max_file_retention_time, 0);
-        assert_rejected!(max_file_size_on_disk, u64::MAX);
+        assert_rejected!(max_file_size_on_disk, Some(u64::MAX));
         assert_rejected!(max_file_size_in_memory, u64::MAX);
         assert_rejected!(ingest_request_bytes, 0);
         assert_rejected!(ingest_time_partitions, 0);

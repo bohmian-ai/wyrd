@@ -1,6 +1,312 @@
 # Wyrd UI refresh
 
-Status: finalized
+Status: exploring
+
+Closeout design resumed 2026-11-27 at the maintainer's request. The original
+page design below remains the baseline. The [closeout handoff](closeout-handoff.md)
+records prior settled decisions and identifies unapproved drafts; those drafts
+are research inputs, not implementation authority.
+
+The requested closeout is exactly three logical tasks, implemented sequentially
+in this core worktree, with supplemental implementation detail covering each
+page's query sources, SQL and SvelteKit rendering. It must explicitly dispose
+of existing branch work and inspect the PR-REVIEWS Oracle/Bifrost fixes and
+FIND-8. Discuss each proposed decision and piece of work individually with the
+maintainer; record it as agreed only after approval.
+
+Accepted-input query approved (maintainer: "Agree"): keep the execution-ID
+lookup of recorded inputs, select the clicked ordinary input by name, do not
+rerun extractors, and keep missing evidence honest. Session members retain
+their separate approved read.
+
+Maintainer added SvelteKit best practices and hover preloading. The shared
+[SQL/loading contract](closeout-001-sql/README.md#sveltekit-loading-and-hover-preloading)
+records authenticated route loads, real navigation links, existing framework
+hover preloading/reuse, bounded destination reads and no eager per-row fetching.
+src/app.html already enables hover preloading; member navigation currently uses
+buttons, which need navigation-link wiring to participate. Exact route selection
+may load on intentional hover; this refines earlier "on selection" scheduling
+without changing query semantics. No production code changed.
+
+Execution detail drift context/history approved (maintainer: "Agree"):
+use checkpoint-selected accepted results for both selected execution context
+and same-binding history. Keep two statements; history ends at the selected
+result finish time, sorts ended_at descending with execution-ID ties and
+returns at most 30 executions with recorded requirements. No UI recalculation,
+arbitrary time padding or new public result-ID field. Concrete queries are in
+[execution detail](closeout-001-sql/verify/execution.md).
+No production code changed.
+
+Execution detail session-source summaries approved (maintainer: "Agree"):
+when a graph input lists prior verifier executions supplying that input,
+replace per-row get_execution calls with one identity-scoped shared execution
+summary query, at most 50 IDs per page. Display ID/status/verdict in recorded
+source order, preserve missing evidence, and open members through ordinary
+execution detail. Larger frozen input lists are paged; evaluation semantics
+are unchanged. See [execution detail](closeout-001-sql/verify/execution.md).
+No production code changed.
+
+Execution detail metadata simplification approved (maintainer: "Agree"):
+completed executions reuse the returned exact Verifier/subject references for
+definition and Repository breadcrumb, with no extra input metadata query.
+Unfinished executions share one execution_inputs lookup of verifier_card_uid,
+subject_kind and subject_name between those consumers, then use the existing
+Card UID lookup. No PR metadata dependency, endpoint or cache is introduced.
+The SQL is recorded in [execution detail](closeout-001-sql/verify/execution.md).
+No production code changed.
+
+Verify overview PR enrichment approved (maintainer: "Agree"): use the flat
+GitHub PR metadata table joined on execution ID and Verifier UID only when a
+PR field/filter/group is needed; remove execution-input JSON derivation. PR
+facet counts use the same plain grouped query as other facets. An active PR
+filter applies to list, charts and facets; unfiltered reads avoid the join.
+Verification state remains independent of PR metadata. See
+[Verify overview](closeout-001-sql/verify/overview.md).
+No production code changed. Continue the page-by-page review with execution
+detail; its additional proposed reads remain unapproved.
+
+Verify overview independent loading approved (maintainer: "Agree"): list,
+each chart and each open facet render separately with local loading/errors;
+all sections share the resolved range/filters, obsolete results cannot replace
+new selections, and pagination refreshes only the list. Reuse existing
+SvelteKit/load/cancellation machinery without additional SQL or endpoints.
+See [Verify overview](closeout-001-sql/verify/overview.md).
+No production code changed.
+
+Verify overview facet loading approved (maintainer: "Agree"): Status and
+Verdict open/load by default; remaining facets load on expansion. A filter
+change refreshes rows, both charts and all open facets, invalidates closed
+facet results, and retains every active filter whether its facet is open or
+closed. Reuse existing loaders; no new endpoint or query shape. Initial budget
+is 5 Bifrost reads plus at most one batched Card lookup; all eight open facets
+retain the 11-Bifrost ceiling. The PR facet metadata query remains pending.
+No production code changed.
+
+Verify overview non-PR facet queries approved (maintainer: "Agree"): one
+GROUP BY/count per field with deterministic count/value order, LIMIT 11/show
+10, all active filters including the facet's own, and no list pagination.
+Keep selected values visible outside the top ten. A filter change refreshes
+rows, charts and facet counts together. Scheduling and PR enrichment remain
+pending; see [Verify overview](closeout-001-sql/verify/overview.md).
+No production code changed.
+
+Verify overview By Verifier chart approved (maintainer: "Agree"): retain the
+existing counts/totals/ranked SQL and top-three-plus-Other legend. Rank across
+the full filtered range so named series stay consistent between buckets; use
+range-start anchoring and the same population as rows/facets, independent of
+list pagination. The contract lives in
+[Verify overview](closeout-001-sql/verify/overview.md#agreed-by-verifier-chart-query).
+The hook's bucket-origin finding identifies the pending production change
+already covered by this approved contract; this design pass does not implement
+it. The other Observe findings conflict with recorded population/A3 rulings.
+No production code changed.
+
+Verify overview Executions chart approved (maintainer: "Agree"): count all
+matching executions per time bucket and recorded verdict, with the existing
+neutral "no verdict" label. Use the same range and typed predicates as the
+list, independent of its pagination; anchor at range start with at most 48
+buckets. The agreed SQL lives in
+[Verify overview](closeout-001-sql/verify/overview.md#agreed-executions-chart-query).
+No production code changed.
+
+Verify overview execution list approved (maintainer: "Agree. Follow our
+pagination standards"): list every matching execution under the selected
+range/filters, newest first with execution-ID ties, and use the existing shared
+cursor pagination instead of growing prefixes. Read 51/show 50; preserve
+existing supported sort/null/backward behavior. Record the contract in
+[Verify overview](closeout-001-sql/verify/overview.md). Other proposed overview
+changes remain pending; no production implementation is authorized here.
+
+SQL document organization (maintainer request):
+[closeout-001-sql/README.md](closeout-001-sql/README.md) is the canonical index,
+with one section folder and one file per reviewed page. Agreed SQL and pending
+proposals are distinguished in each page. The former combined Verify document
+is a redirect; Observe per-page research has moved into this structure. Cards
+and Home remain pending review; no missing queries have been invented.
+
+Current focus (maintainer update): define the concrete UI query design before
+writing closeout tasks, reviewed page by page. Observe follows the settled
+OpenObserve direction and must not be redesigned again. The active research
+covers Verify overview, execution detail and PR detail in
+[the page SQL index](closeout-001-sql/README.md), preserving previously approved/implemented work
+and identifying the remaining simplifications. The
+[foundation decision inventory](closeout.md#close-001-focused-decision-status-2026-11-27)
+remains the record for CLOSE-001; the three-task sequence is unchanged.
+
+Approved closeout grouping and order (maintainer, 2026-11-27):
+
+1. Storage and server foundations: inspect and retain the necessary PR-REVIEWS
+   Oracle/Bifrost fixes, resolve FIND-8, and establish server reads needed by pages.
+2. Observe and verification: simplify SQL and SvelteKit loading/rendering while
+   preserving the approved mocks.
+3. Cards, Home and settings: simplify remaining pages, then perform integrated
+   verification and the mock walkthrough.
+
+This approves grouping and sequence; individual implementation decisions remain
+subject to the one-at-a-time discussion above.
+
+FIND-8 disposition (maintainer, 2026-11-27): drop the dedicated PR-history
+acknowledgment column, partial index, recovery scanner, backfill and associated
+proof requirements. This supersedes the earlier approval of that recovery
+flow. Preserve existing queued-execution guarantees and remove compensating
+Scribe waits inside admission transactions. Ordinary pre-Scribe recording loss
+does not justify a special completeness guarantee for PR history; missing or
+incomplete evidence must be represented honestly. See
+[closeout.md](closeout.md#find-8-dedicated-history-recovery-dropped-2026-11-27).
+The maintainer confirmed nothing has shipped; there is no deployed PR data
+requiring a historical upgrade/backfill.
+
+Maintainer clarification, 2026-11-27: PR metadata belongs to the GitHub owner
+and is recorded asynchronously in Bifrost for the UI. PRs trigger ordinary
+queued verifier admission; no verifier-pipeline stage waits for PR metadata
+recording, publication, visibility or recovery. Remove the branch's
+generation-history ACK prerequisite, preserving ordinary queue guarantees.
+The detailed boundary is recorded in closeout.md.
+
+Explicit maintainer boundary: the verification engine is its own independent
+entity and is not coupled to PRs. PRs are one of several Verifier triggers.
+The GitHub integration owns PR semantics and uses ordinary queued admission;
+the engine does not own PR-specific orchestration, history state, recording
+prerequisites or recovery responsibilities. UI correlation by execution ID
+does not introduce an engine dependency.
+
+PR row model (maintainer: "yes", 2026-11-27): pull_request_reviews stores
+one plain row per PR-triggered verifier execution, with PR identity, review
+generation, verifier_card_uid and execution_id. The PR UI finds the latest
+review rows, then uses those IDs for ordinary verification reads. No nested
+member arrays or PR-specific verification logic. This supersedes the previously
+unsettled representation; remaining fields/keys/admission cases must be
+reconciled with the existing owner without silently adding requirements.
+
+CLOSE-001 follow-up (maintainer): agreed selective branch salvage, requested
+its exact list, and agreed reuse of ordinary verification reads with context.
+[PR-REVIEWS disposition and reader context](closeout-001-disposition.md)
+now identifies all 12 committed references and the dirty FIND-8 exclusions.
+Inspection confirms the core already has Bifrost query, the shared execution
+population and execution/detail readers. PR pages will obtain IDs from the
+flat metadata rows, then use a bounded verification set read; opening an
+execution remains ordinary execution inspection. No new verifier read API is
+needed for this model. The PR page SQL and composition remain CLOSE-002.
+No production code, branch or worktree was modified for this design update.
+
+CLOSE-001 disposition approved (maintainer: "agree"): the presented
+keep/adapt/exclude/defer list in closeout-001-disposition.md and reuse of
+existing verification reads are agreed. Keep the retained Oracle/storage/access
+behavior, adapt the metadata writer to flat rows, exclude FIND-8 and packed
+page assembly, and leave PR page composition to CLOSE-002. The remaining
+CLOSE-001 design detail is the complete flat-row column/key contract; this
+approval does not authorize a wholesale merge or production implementation.
+
+CLOSE-001 ordering agreed (maintainer: "agree"): no member_position column.
+Select the latest review by its recorded timestamp and display its independent
+Verifiers in stable name order, with existing execution identities for ties.
+The agent's binding-order ordinal proposal is withdrawn. This resolves the
+row-schema question; the page queries implementing the ordering belong to
+CLOSE-002. The earlier conditional willingness was not treated as approval.
+
+CLOSE-001 final schema proposed: [flat PR row contract](closeout-001-schema.md)
+records all 18 authored fields, unchanged shared/managed columns, nullability,
+logical row identity, daily partitions, five sort keys and fourteen creation
+Bloom defaults. It preserves existing generation metadata and exact CardRefs,
+promotes individual member data and scalar verifier_card_uid, and introduces
+neither a member array nor member_position. Existing admission records provide
+required execution/Verifier IDs for refused members too. This is proposed for
+approval, not an implemented table or approved PR-page query.
+
+CLOSE-001 admission_cause mapping agreed (maintainer: "ok. i agree"):
+retain the existing GitHub trigger assignment, frozen in admission pins and
+copied by the PR metadata writer. Webhook causes retain their action spelling;
+edited qualifies for a base change, and an explicit Wyrd request uses
+fresh_review. No cause inference or verification-engine logic is added.
+
+CLOSE-001 standards clarification requested: the maintainer rejected the
+shorthand "readable queries, fixed budget ceilings, existing test machinery
+and no endless review loops" as ambiguous. The concrete proposed replacement
+in [closeout.md](closeout.md#close-001-standards-wording--clarification-proposed-for-approval)
+defines built-in SQL boundaries, budget ceilings/evidence, existing test owners
+and contract-based review with a stop after two FIX_REQUIRED verdicts. It names
+the AGENTS/plan/packet edits, leaves shared skills/hooks untouched, and limits
+CLOSE-001 acceptance to storage/server owners. This clarification is proposed,
+not silently approved or implemented.
+
+Query-analysis reset (maintainer, 2026-11-27): redo the entire query analysis.
+Queries must be simple and readable. Nesting is earned only by demonstrated
+need; it is not the default for assembling UI data. Start from each page's
+journey and existing read owners. Verifier history uses filtered, time-bounded,
+paged verification reads; execution detail uses Verifier/execution identities.
+Repository/PR reads identify the PR and linked executions, then use ordinary
+verification reads. The agent's proposed nested `frozen_members` read model,
+UNNEST-based PR assembly and packed query recommendations are withdrawn and
+unapproved. The revised analysis must distinguish existing necessary semantics
+from optional machinery and present every proposed detail individually.
+
+Verify query research resumed at the maintainer's request:
+[Verify page contracts](closeout-001-sql/verify/README.md). Current owners confirm
+that overview facets/charts already share the approved execution source and
+completed details already load latest accepted outcomes without eager history.
+Remaining proposals are keyset host pagination instead of growing prefixes,
+open-facet/independent support loading, removal of session-member per-row reads,
+shared identity metadata and correct drift result selection. PR queries read
+flat metadata, a bounded execution summary set and selected requirement data;
+no new verifier API or result projection table. New behavior remains proposed.
+The local backend probe returned transport down; no new runtime proof is
+claimed and no production code changed.
+
+Verify query remediation (approved for implementation by the maintainer,
+2026-11-27): reuse the existing `execution_inputs`, `execution_events` and
+`results` tables. `schemas.ts::EXECUTIONS` now reduces lifecycle status and
+checkpoint-selected result ID in one event aggregation. Direct execution status,
+selected-result semantics and the existing one-hour supporting lookback remain
+unchanged; this work does not establish that padding as a new guarantee.
+
+`observe.ts::executionFacetQuery` counts each facet separately with ordinary
+`GROUP BY`, deterministic count/value ordering and `LIMIT 11`.
+`executionsBy` reads each chart separately; only the Verifier chart ranks and
+folds series to preserve the existing top-three-plus-other legend. The packed
+six-stage discovery query and its tagged-row decoder are removed. All reads
+reuse `SIGNALS.executions`, the same resolved input-recorded time window and
+the same typed predicates. Pagination remains confined to the list; its existing
+50-row increments and 500-row cap are unchanged. The WHERE display remains a
+read-only projection of selected filters. The maintainer's two separate chart
+panels are preserved.
+
+Read budget for the eight-facet Verify page: 11 Bifrost statements (one list,
+eight facets, two charts), followed by at most one batched Card lookup for
+Verifier names. No per-row reads. Initial rendering uses one page request and
+concurrent population reads, then the name lookup. Client filter navigation
+uses the page data request for rows, then `verify/support` for charts/facets and
+names under that exact resolved range; changing filters resets the list.
+The statement budget is pinned at 1 and 50 returned execution rows in
+`ui-pages.test.ts`. Repository/PR pages and the verification engine are outside
+this bounded implementation.
+
+Verification, 2026-11-27: `mise run ui:check` passed (196 tests; no Svelte or
+TypeScript diagnostics); `mise run codegen:check` and `git diff --check` passed.
+The focused real-server test passed with repository Postgres:
+`mise exec -- scripts/postgres/with-test-postgres.sh -- env WYRD_UI_INTEGRATION=1 WYRD_LOG=warn pnpm --dir crates/wyrd/wyrd-server/wyrd-ui test src/lib/ui-library.integration.test.ts -t 'Verify lists executions with and without a recorded result'`.
+It covers unfinished/cancelled/completed executions, selected outcomes,
+pagination, combined filters, chart/facet counts, top-series folding,
+tenant isolation, permission denial and supported hosts. The previous packed
+read's batch-count assertion was updated from three to five for the independently
+requested panels; authorization assertions remain intact. Live browser-session
+HTTP reads of `/t/dev/verify` and filtered `/verify/support` returned 200.
+Real Bifrost reads counted 830 executions across both charts and relevant
+facets; filtering to failed verdicts produced 50 matching executions and counts.
+
+Execution-detail follow-up (maintainer, 2026-11-27): return the latest
+checkpoint-selected result through the existing execution read. The proposed
+`include_invocations` API flag is withdrawn. No server, schema or SDK extension
+is needed. For a completed result with a readable definition, initial loading
+now requests only execution status/result and its exact Verifier Card; step
+attempts are read when a step or history page is selected. Unfinished work
+and navigation without a readable definition retain their existing progress
+reads. Completed details, publication contents and other selected context stay
+on demand. The supplied execution was verified as completed/passed with two
+requirements and no initial invocation-history request. `mise run ui:check`
+passed (196 tests, no type diagnostics). The focused real-server Verify test
+above was rerun and passed, including the new Node/MCP checks that opening a
+completed execution returns its selected result and exact subject using only
+the execution read and Verifier definition lookup. `git diff --check` passed.
 
 Backend research, 2026-11-25: [implementation proposal](backend.md) traces
 current Scribe acceptance/outbox, completed-object inventory, Gateway capture
@@ -557,3 +863,33 @@ source permissions. Acceptance groups are divided into smaller test-first cycles
 inside the same tasks. The [orchestrator plan](../implementation-plan.md) and
 task scenarios record these scheduling/proof corrections; no product design or
 specification revision is introduced.
+
+## Observe SQL revision for terabyte scale — 2026-11-27 (exploring)
+
+The proposal for Overview, Traces, Logs, Metrics and the stat strip at
+terabyte scale is in [observe-sql-revision.md](observe-sql-revision.md). It
+records page populations, read budgets and six implementation steps within
+closeout task 2. Revised after review: recommend retaining child-span trace
+membership (T1); specify start-time-aware sampled counter increases (M1);
+withdraw the incorrect histogram and row-limit shortcuts; preserve existing
+metric behavior pending explicit approval. It also records complete-group
+selection, selection invalidation and SSR/client independent loading. Approximate
+aggregates, lazy facets and every changed page/query remain proposals. Metrics
+needs concrete query approval before implementation. No production code changed
+for this revision. The maintainer subsequently approved T1 discovery: a Service
+filter finds traces containing that Service anywhere, including child spans.
+This does not approve new trace-summary calculations or concrete SQL.
+
+For M1, the maintainer agreed reset-aware counter differences, then requested
+OpenObserve-style rate semantics and the concrete SQL/reference proof as the
+last design step before implementation. [Counter rate handoff](observe-counter-rate.md)
+now records source/binds, rolling-window sizing and lookback, exact selection
+and chart statements, retained modes/legend output, bounded groups and read
+budgets. The [native comparison](observe-counter-rate-results.json) passes 63
+case/evaluation checks: 61 match the extracted pinned OpenObserve function;
+two preserve recorded-start resets and exact integer increases. It also proves
+top-20 complete groups at two fixture sizes using two statements. Existing
+support_desk.asks data exercised both source statements; final EXPLAIN exposes
+sorting/window/range-join costs, not a claim of terabyte latency. No production
+code or production tests changed for this proof. The handoff is ready for final
+counter approval and implementation; other metric query shapes are separate.

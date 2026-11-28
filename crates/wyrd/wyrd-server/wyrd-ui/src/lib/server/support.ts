@@ -44,7 +44,7 @@ export async function verifySupport(rail: FacetRailInput, context: LoadContext) 
   const { facets, charts } = await loadExecutionDiscovery(rail, context);
   const labels = await verifierLabels(shownVerifiers(facets, charts), context);
   const verifierChart = ranked(charts, labels);
-  return { facets, charts: { verdicts: charts.verdicts, verifiers: verifierChart.chart, verifierSeries: verifierChart.order }, labels };
+  return { facets, charts: { verdicts: charts.verdicts, verifiers: verifierChart.chart, verifierSeries: verifierChart.order, bucket: charts.bucket }, labels };
 }
 
 /**

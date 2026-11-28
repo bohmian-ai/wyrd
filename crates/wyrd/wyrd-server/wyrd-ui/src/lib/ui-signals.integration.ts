@@ -190,10 +190,10 @@ export const OVERVIEW_RANGE = { from: '2026-10-20T00:00:00.000Z', to: '2026-10-2
 /**
  * Observe Overview evidence over {@link OVERVIEW_RANGE}, as `apiKey`, then
  * published. `checkout` 1.0.0 in production sends nine root spans of 100 ms
- * at 01:00, each with a nested `checkout` server span and an `inventory`
- * child, the last root failing; its first trace is exported twice. `checkout`
- * v1.1.0 in staging sends one failing 1000 ms root at 03:00. `inventory`
- * never sends a root. `ledger` sends only logs (one ERROR, one INFO) and
+ * at 01:00, each with a nested internal `checkout` span and an `inventory`
+ * server span, the last root failing; the whole export is sent twice.
+ * `checkout` v1.1.0 in staging sends one failing 1000 ms root at 03:00.
+ * `inventory` never sends a root. `ledger` sends only logs (one ERROR, one INFO) and
  * `meter` only a metric point. Pooled root latency is p50 100 ms; a mean of
  * per-environment medians would read 550 ms.
  */
@@ -202,12 +202,12 @@ export async function seedOverview(server: { baseUrl: string; flushBifrost(): vo
     attributes: attrs({ 'service.name': service, 'service.version': version, 'deployment.environment': environment })
   });
   const scope = { name: 'wyrd-ui-overview' };
-  const span = (trace: string, spanId: string, parent: string, name: string, start: string, ms: number, code: number) => ({
+  const span = (trace: string, spanId: string, parent: string, name: string, start: string, ms: number, code: number, kind = 2) => ({
     traceId: trace,
     spanId,
     ...(parent ? { parentSpanId: parent } : {}),
     name,
-    kind: 2,
+    kind,
     startTimeUnixNano: nanos(start),
     endTimeUnixNano: String(BigInt(nanos(start)) + BigInt(ms) * 1_000_000n),
     status: { code, ...(code === 2 ? { message: `failed ${name}` } : {}) }
@@ -217,7 +217,7 @@ export async function seedOverview(server: { baseUrl: string; flushBifrost(): vo
   const production = Array.from({ length: 9 }, (_, n) => n);
   const checkout = production.flatMap((n) => [
     span(trace(n), `a${'0'.repeat(13)}${String(n).padStart(2, '0')}`, '', 'POST /checkout', second(n), 100, n === 8 ? 2 : 1),
-    span(trace(n), `b${'0'.repeat(13)}${String(n).padStart(2, '0')}`, `a${'0'.repeat(13)}${String(n).padStart(2, '0')}`, 'checkout.handle', second(n), 80, 1)
+    span(trace(n), `b${'0'.repeat(13)}${String(n).padStart(2, '0')}`, `a${'0'.repeat(13)}${String(n).padStart(2, '0')}`, 'checkout.handle', second(n), 80, 1, 1)
   ]);
   const inventory = production.map((n) => span(trace(n), `c${'0'.repeat(13)}${String(n).padStart(2, '0')}`, `b${'0'.repeat(13)}${String(n).padStart(2, '0')}`, 'GET /stock', second(n), 20, 1));
   const traces = {
@@ -228,8 +228,8 @@ export async function seedOverview(server: { baseUrl: string; flushBifrost(): vo
     ]
   };
   await exportOtlp(server, apiKey, '/v1/traces', traces);
-  // A retried export of the first trace's root: one observed root, never two requests.
-  await exportOtlp(server, apiKey, '/v1/traces', { resourceSpans: [{ resource: resource('checkout', '1.0.0', 'production'), scopeSpans: [{ scope, spans: [checkout[0]] }] }] });
+  // A retried export: Bifrost's batch fence keeps one copy, so the Overview never counts it twice.
+  await exportOtlp(server, apiKey, '/v1/traces', traces);
   const log = (severityNumber: number, severityText: string, at: string) => ({ timeUnixNano: nanos(at), observedTimeUnixNano: nanos(at), severityNumber, severityText, body: { stringValue: severityText } });
   await exportOtlp(server, apiKey, '/v1/logs', {
     resourceLogs: [{ resource: resource('ledger', 'v0.4.0', 'production'), scopeLogs: [{ scope, logRecords: [log(17, 'ERROR', '2026-10-20T02:00:00Z'), log(9, 'INFO', '2026-10-20T02:05:00Z')] }] }]

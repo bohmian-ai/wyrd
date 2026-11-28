@@ -3016,18 +3016,10 @@ test('execution loader reads each part once and keeps refusals apart', async () 
   const settled = fixtureRecording();
   const compact = partOf(await loadExecution({ executionId: EXECUTIONS.settled }, { executor: settled.executor }));
   // Outputs are read only for the outputs view or a selected step.
-  expect(reads(settled.calls)).toEqual(['verification.get_execution', 'cards.get_by_ref', 'verification.list_invocations']);
+  expect(reads(settled.calls)).toEqual(['verification.get_execution', 'cards.get_by_ref']);
+  expect(compact.status.result).toEqual(executionStatus[EXECUTIONS.settled].result);
+  expect(compact.invocations).toBeUndefined();
   expect(compact.publications).toBeUndefined();
-
-  // A Verifier without steps reads no progress once its result is recorded.
-  const verifier = verifiers['ticket-policy@1.1.0'];
-  const withoutSteps = { ...verifier, spec: { ...verifier.spec, steps: [] } };
-  const stepless = fixtureRecording((request) => {
-    if (request.op === 'cards.get_by_ref') return { ok: true, value: withoutSteps as never };
-  });
-  const judged = partOf(await loadExecution({ executionId: EXECUTIONS.settled, node: 'none' }, { executor: stepless.executor }));
-  expect(judged.invocations).toBeUndefined();
-  expect(reads(stepless.calls)).toEqual(['verification.get_execution', 'cards.get_by_ref']);
 
   // An execution that ran directly has no queued record: the server answers 404 for progress and outputs.
   const notQueued = { code: 'WYRD_VERIFICATION_404_EXECUTION_NOT_FOUND', title: 'Verification execution not found', status: 404 };
@@ -3489,7 +3481,6 @@ test('execution inspector shows recorded state, judgments and outputs as separat
   expect(roomy.nodes.map((each) => [each.key, each.height])).toEqual(bare.nodes.map((each) => [each.key, each.height]));
   for (const [index, each] of roomy.nodes.entries()) expect(each.width - bare.nodes[index].width, each.key).toBeGreaterThanOrEqual(0);
   expect(roomy.width).toBeGreaterThan(bare.width);
-  expect(node('step:score').querySelector('[data-status]')).toHaveTextContent('✓succeeded');
   expect(node('req:policy-followed').querySelector('[data-status]')).toHaveTextContent('✕failed');
   expect(shown.container).toHaveTextContent('Declared dependencies, marked with recorded state.');
 
@@ -3500,6 +3491,7 @@ test('execution inspector shows recorded state, judgments and outputs as separat
   // The host reloads with the selection, which reads the outputs.
   await shown.rerender({ ...(await load({ executionId: EXECUTIONS.settled, node: 'step:score' })), onaction });
   const step = () => within(shown.container).getByRole('region', { name: 'Step score' });
+  expect(node('step:score').querySelector('[data-status]')).toHaveTextContent('✓succeeded');
   // Every recorded invocation attempt is listed; the latest is shown until one is chosen.
   const attempts = () => within(step()).getAllByRole('radio');
   expect(attempts().map((each) => [each.textContent, each.getAttribute('aria-checked')])).toEqual([['attempt 1 · failed', 'false'], ['attempt 2 · succeeded', 'true']]);
@@ -3892,7 +3884,7 @@ test('an unavailable read, a refused progress read and context not yet retained 
 
   // Progress alone unavailable: its part names the problem; the recorded state, the graph and the outputs stay readable.
   const noProgress = fixtureRecording((request) => (request.op === 'verification.list_invocations' ? { ok: false, problem: unavailable } : undefined));
-  const partial = render(VerificationExecution, await loadExecution({ executionId: EXECUTIONS.settled }, { executor: noProgress.executor }));
+  const partial = render(VerificationExecution, await loadExecution({ executionId: EXECUTIONS.settled, node: 'step:score' }, { executor: noProgress.executor }));
   expect(partial.container.querySelector('[data-part="Recorded progress"]')).toHaveTextContent(unavailable.code);
   expect(partial.container.querySelector('[data-part="Retained outputs"], [data-part="Verifier definition"]')).toBeNull();
   expect(partial.container.querySelector('[data-execution-status]')).not.toBeNull();
@@ -3999,9 +3991,10 @@ test('an execution reads with one mark per recorded value, in one tone, on Verif
   expect(marks(facts)).toEqual([['■completed', 'ok'], ['✕failed', 'danger']]);
   // Its graph and inspector draw from the same mapping: a step, a requirement and its outcome.
   const node = (key: string) => page.container.querySelector(`[data-node="${key}"] [data-status]`) as Element;
-  expect(marks(node('step:score'))).toEqual([['✓succeeded', 'ok']]);
   expect(marks(node('req:policy-followed'))).toEqual([['✕failed', 'danger']]);
   expect(marks(page.getByRole('region', { name: 'Requirement policy-followed' }))).toContainEqual(['✕failed', 'danger']);
+  await page.rerender(await loadExecution({ executionId: EXECUTIONS.settled, node: 'step:score' }, { executor: fixtureExecutor }));
+  expect(marks(node('step:score'))).toEqual([['✓succeeded', 'ok']]);
   page.unmount();
 
   // Values only a graph records read the same way: inconclusive is muted, a skipped step and a requirement that did not apply recede.

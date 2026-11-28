@@ -73,6 +73,8 @@
   let view = $derived<QueryView>(data.state.view);
   let request = $derived(data.state.request);
   let schemaOpen = $state(false);
+  /** Whether a wide screen hides the schema sidebar so SQL and results take the full width. */
+  let schemaHidden = $state(false);
 
   /** Binds as many as the SQL references, missing ones null. */
   const shownBinds = $derived(Array.from({ length: bindCount(sql) }, (_, at) => binds[at] ?? null));
@@ -238,12 +240,12 @@
   const MISSING = 'WYRD_VALA_404_QUERY_PROFILE_NOT_FOUND';
 </script>
 
-<div class="ws">
+<div class="ws" class:wide={schemaHidden}>
   <!-- Below 900px the schema browser and examples fold behind this control so SQL and results get the full width. -->
   <button class="schema-toggle" type="button" aria-expanded={schemaOpen} aria-controls="query-schema" onclick={() => (schemaOpen = !schemaOpen)}>
     <span class="car" aria-hidden="true">{schemaOpen ? '▾' : '▸'}</span>Schema and examples<span class="vs">bifrost · {title}</span>
   </button>
-  <aside id="query-schema" class="schema" class:closed={!schemaOpen} aria-label="Schema browser">
+  <aside id="query-schema" class="schema" class:closed={!schemaOpen} class:hidden={schemaHidden} aria-label="Schema browser">
     <SchemaBrowser
       namespaces={namespaces(listing.tables)}
       problem={listing.problem}
@@ -265,6 +267,9 @@
 
   <section class="work" aria-label="Query">
     <header class="head">
+      <button class="btn rail" type="button" aria-expanded={!schemaHidden} aria-controls="query-schema" aria-label="Schema and examples" title={schemaHidden ? 'Show schema and examples' : 'Hide schema and examples'} onclick={() => (schemaHidden = !schemaHidden)}
+        ><span aria-hidden="true">{schemaHidden ? '»' : '«'}</span></button
+      >
       <h1>Query</h1>
       <span class="name">{title}</span>
       {#if data.state.back}<a class="back" href={data.state.back}>← Back</a>{/if}
@@ -871,6 +876,14 @@
   .schema-toggle {
     display: none;
   }
+  @media (min-width: 901px) {
+    .ws.wide {
+      grid-template-columns: minmax(0, 1fr);
+    }
+    .schema.hidden {
+      display: none;
+    }
+  }
   @media (max-width: 900px) {
     .ws {
       grid-template-columns: minmax(0, 1fr);
@@ -908,7 +921,8 @@
       border-right: 0;
       border-bottom: 1px solid var(--border);
     }
-    .schema.closed {
+    .schema.closed,
+    .rail {
       display: none;
     }
     .head {

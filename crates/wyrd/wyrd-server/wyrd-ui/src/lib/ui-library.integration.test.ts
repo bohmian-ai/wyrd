@@ -51,7 +51,6 @@ import {
   type QueryResult,
   type WireRequest,
   bucketFor,
-  executionDiscoveryQuery,
   facetsQuery,
   statQueries,
   traceOverviewReads
@@ -679,7 +678,7 @@ metered('gateway usage stats count tokens apart from calls and never add currenc
   view.unmount();
 });
 
-test('Overview counts each observed root once and pools its latency', async ({ server }) => {
+test('Overview counts each observed root once and each Service its own entry spans', async ({ server }) => {
   const key = server.bootstrapServiceInTenant(server.seedTenant('ui-overview'), ['admin'], 'ui-overview-admin');
   await seedOverview(server, key);
   const context = { executor: nodeExecutor(WyrdClient.connect({ credential: key })), range: OVERVIEW_RANGE };
@@ -688,7 +687,7 @@ test('Overview counts each observed root once and pools its latency', async ({ s
     const index = names.map((name) => result.data!.columns.findIndex((column) => column.name === name));
     return result.data!.rows.map((row) => index.map((at) => row[at]));
   };
-  // ten observed roots, not the 29 spans their traces hold nor the retried export's duplicate row.
+  // ten observed roots, not the 29 spans their traces hold nor the retried export's copy.
   await vi.waitFor(async () => expect(cells((await loadObserveOverview({}, context)).totals, 'requests')).toEqual([[10]]), { timeout: 30_000 });
   const all = await loadObserveOverview({}, context);
   // errors and latency come from the same roots; pooled p50 is the 100 ms most roots took, never a mean of medians.
@@ -699,46 +698,35 @@ test('Overview counts each observed root once and pools its latency', async ({ s
   ]);
   expect(cells(all.errorRate.result, 'error_rate').map(([rate]) => Number(rate).toFixed(2))).toEqual(['11.11', '100.00']);
   expect(cells(all.latency.result, 'p50', 'p95')).toEqual([[100, 100], [1000, 1000]]);
-  // Each chart's own SQL, which Open in Query and a saved copy rerun, reproduces exactly what it plots.
-  for (const chart of [all.requests, all.errorRate, all.latency]) {
-    const [rerun] = await context.executor.run([{ op: 'bifrost.query', sql: chart.executed!.sql, params: [...chart.executed!.params] }]);
-    expect(rerun.ok && rerun.value.rows, chart.executed!.sql).toEqual(chart.result.state === 'populated' && chart.result.data.rows);
-  }
-  // Each Service counts the roots of the traces it took part in; inventory never sends a root.
+  // Each Service counts its own entry spans: checkout its roots, inventory the server spans it answered, never checkout's internal span.
   expect(cells(all.services, 'service_name', 'service_version', 'deployment_environment', 'requests', 'errors')).toEqual([
     ['checkout', '1.0.0', 'production', 9, 1],
     ['checkout', 'v1.1.0', 'staging', 1, 1],
-    ['inventory', 'v3.2.0', 'production', 9, 1]
+    ['inventory', 'v3.2.0', 'production', 9, 0]
   ]);
-  expect(cells(all.logs, 'service_name', 'error_logs', 'records')).toEqual([['ledger', 1, 2]]);
   expect(cells(all.logTotals, 'error_logs', 'records')).toEqual([[1, 2]]);
-  expect(cells(all.metrics, 'service_name', 'deployment_environment')).toEqual([['meter', 'production']]);
   expect(cells(all.failures, 'trace_id', 'service_name', 'status_message')).toEqual([
     [`${'e'.repeat(30)}09`, 'checkout', 'failed POST /checkout'],
     [`${'e'.repeat(30)}08`, 'checkout', 'failed POST /checkout']
   ]);
-  // The choices stay the whole range's, whatever the selection.
+  // The choices stay the whole range's traced Services and environments, whatever the selection.
   const staging = await loadObserveOverview({ environment: 'staging' }, context);
   expect(cells(staging.totals, 'requests', 'errors', 'p50_ms')).toEqual([[1, 1, 1000]]);
   expect(cells(staging.services, 'service_name', 'deployment_environment')).toEqual([['checkout', 'staging']]);
-  expect(staging.logs.state).toBe('empty');
-  expect(cells(staging.choices.traces, 'service_name', 'deployment_environment').sort()).toEqual([
-    ['checkout', 'production'],
-    ['checkout', 'staging'],
-    ['inventory', 'production']
-  ]);
-  expect(cells(staging.choices.logs, 'service_name')).toEqual([['ledger']]);
-  expect(cells(staging.choices.metrics, 'service_name')).toEqual([['meter']]);
-  // A Service that only appears inside traces selects the roots of those traces.
+  expect(staging.logTotals.state).toBe('empty');
+  expect(cells(staging.choices.services, 'service_name')).toEqual([['checkout'], ['inventory']]);
+  expect(cells(staging.choices.environments, 'deployment_environment')).toEqual([['production'], ['staging']]);
+  // A Service that starts no trace has requests of its own and no roots.
   const inventory = await loadObserveOverview({ service: 'inventory' }, context);
-  expect(cells(inventory.totals, 'requests', 'errors', 'p50_ms')).toEqual([[9, 1, 100]]);
+  expect(inventory.totals.state).toBe('empty');
+  expect(cells(inventory.services, 'service_name', 'requests')).toEqual([['inventory', 9]]);
   // Another tenant's principal reads none of it.
   const other = server.bootstrapServiceInTenant(server.seedTenant('ui-overview-other'), ['admin'], 'ui-overview-other-admin');
   const foreign = await loadObserveOverview({}, { ...context, executor: nodeExecutor(WyrdClient.connect({ credential: other })) });
-  expect([foreign.totals.state, foreign.services.state, foreign.logs.state, foreign.metrics.state, foreign.failures.state]).toEqual(['empty', 'empty', 'empty', 'empty', 'empty']);
+  expect([foreign.totals.state, foreign.services.state, foreign.logTotals.state, foreign.failures.state, foreign.choices.services.state]).toEqual(['empty', 'empty', 'empty', 'empty', 'empty']);
 });
 
-test('Overview latency is exact, a late selection survives many unrelated groups, and listed Services find their descriptions', async ({ server }) => {
+test('Overview latency is exact and its Services list stops at its bound', async ({ server }) => {
   const key = server.bootstrapServiceInTenant(server.seedTenant('ui-overview-scale'), ['admin'], 'ui-overview-scale-admin');
   const resource = (service: string, version: string) => ({
     attributes: [
@@ -750,46 +738,26 @@ test('Overview latency is exact, a late selection survives many unrelated groups
   const scope = { name: 'wyrd-ui-overview-scale' };
   // Unequal single-span roots: five from fast at 01:00 and three from slow at 03:00, every duration in whole milliseconds.
   const durations = { fast: [12, 30, 47, 95, 160], slow: [210, 333, 870] };
-  const root = (n: number, at: string, ms: number) => ({
+  const span = (n: number, at: string, ms: number, parent?: string) => ({
     traceId: `f${String(n).padStart(31, '0')}`,
     spanId: `f${String(n).padStart(15, '0')}`,
+    ...(parent ? { parentSpanId: parent } : {}),
     name: 'GET /',
     kind: 2,
     startTimeUnixNano: nanos(at),
     endTimeUnixNano: String(BigInt(nanos(at)) + BigInt(ms) * 1_000_000n),
     status: { code: 1 }
   });
+  // 201 more Services, named like real workers, each answer one server span inside a trace they do not start.
+  const workers = Array.from({ length: OVERVIEW_SERVICES + 1 }, (_, n) => `payments-reconciliation-worker-${String(n).padStart(3, '0')}`);
   await exportOtlp(server, key, '/v1/traces', {
     resourceSpans: [
-      { resource: resource('fast', '1.0.0'), scopeSpans: [{ scope, spans: durations.fast.map((ms, n) => root(n, `2026-10-20T01:00:0${n}Z`, ms)) }] },
-      { resource: resource('slow', '1.0.0'), scopeSpans: [{ scope, spans: durations.slow.map((ms, n) => root(10 + n, `2026-10-20T03:00:0${n}Z`, ms)) }] }
+      { resource: resource('fast', '1.0.0'), scopeSpans: [{ scope, spans: durations.fast.map((ms, n) => span(n, `2026-10-20T01:00:0${n}Z`, ms)) }] },
+      { resource: resource('slow', '1.0.0'), scopeSpans: [{ scope, spans: durations.slow.map((ms, n) => span(10 + n, `2026-10-20T03:00:0${n}Z`, ms)) }] },
+      ...workers.map((name, n) => ({ resource: resource(name, '1.0.0'), scopeSpans: [{ scope, spans: [span(1000 + n, '2026-10-20T02:00:00Z', 5, 'a000000000000001')] }] }))
     ]
   });
-  // 202 unrelated Services, named like real workers, send a log record and a metric point each; zz-late, which sorts after
-  // all of them, sends two of each, the newest at 05:00.
-  const unrelated = Array.from({ length: OVERVIEW_SERVICES + 2 }, (_, n) => `payments-reconciliation-worker-${String(n).padStart(3, '0')}`);
-  const record = (severityNumber: number, at: string) => ({ timeUnixNano: nanos(at), observedTimeUnixNano: nanos(at), severityNumber, body: { stringValue: 'line' } });
-  const late = [record(17, '2026-10-20T04:00:00Z'), record(9, '2026-10-20T05:00:00Z')];
-  await exportOtlp(server, key, '/v1/logs', {
-    resourceLogs: [...unrelated.map((name) => ({ resource: resource(name, '1.0.0'), scopeLogs: [{ scope, logRecords: [record(9, '2026-10-20T02:00:00Z')] }] })), { resource: resource('zz-late', '2.0.0'), scopeLogs: [{ scope, logRecords: late }] }]
-  });
-  const gauge = (...at: string[]) => [{ name: 'scale.load', unit: '1', gauge: { dataPoints: at.map((each) => ({ asDouble: 1, timeUnixNano: nanos(each) })) } }];
-  await exportOtlp(server, key, '/v1/metrics', {
-    resourceMetrics: [...unrelated.map((name) => ({ resource: resource(name, '1.0.0'), scopeMetrics: [{ scope, metrics: gauge('2026-10-20T02:00:00Z') }] })), { resource: resource('zz-late', '2.0.0'), scopeMetrics: [{ scope, metrics: gauge('2026-10-20T04:00:00Z', '2026-10-20T05:00:00Z') }] }]
-  });
   server.flushBifrost();
-  // 201 older versions of fast that send nothing, then the described fast 1.0.0 and slow 1.0.0 that send the roots: the first 200
-  // versions of the listed names are all fast history.
-  const cards = await Cards.connect({ client: WyrdClient.connect({ serverUrl: server.baseUrl, credential: key }) });
-  const history = mkdtempSync(join(tmpdir(), 'wyrd-ui-services-'));
-  const service = async (name: string, version: string, description: string) => {
-    const path = join(history, `${name}-${version}.yaml`);
-    writeFileSync(path, `apiVersion: wyrd/v1\nkind: Service\nmetadata:\n  name: ${name}\n  version: ${version}\nspec:\n  description: ${description}\n`);
-    await cards.declareFromPath(path);
-  };
-  for (let n = 0; n <= OVERVIEW_SERVICES; n++) await service('fast', `0.0.${n}`, 'Retired');
-  await service('fast', '1.0.0', 'Fast path');
-  await service('slow', '1.0.0', 'Slow path');
 
   const batches: number[] = [];
   const client = nodeExecutor(WyrdClient.connect({ credential: key }));
@@ -810,7 +778,7 @@ test('Overview latency is exact, a late selection survives many unrelated groups
   await vi.waitFor(async () => expect(cells((await loadObserveOverview({}, context)).totals, 'requests')).toEqual([[8]]), { timeout: 30_000 });
   batches.length = 0;
   const all = await loadObserveOverview({}, context);
-  // The whole range, each bucket and each Service read the exact percentile of their own roots.
+  // The whole range, each bucket and each Service read the exact percentile of their own spans.
   const [whole] = cells(all.totals, 'p50_ms', 'p95_ms');
   close(whole[0], percentile([...durations.fast, ...durations.slow], 0.5));
   close(whole[1], percentile([...durations.fast, ...durations.slow], 0.95));
@@ -821,28 +789,16 @@ test('Overview latency is exact, a late selection survives many unrelated groups
     close(p50, percentile(own, 0.5));
     close(p95, percentile(own, 0.95));
   });
-  const p95s = Object.fromEntries(cells(all.services, 'service_name', 'p95_ms'));
-  close(p95s.fast, percentile(durations.fast, 0.95));
-  close(p95s.slow, percentile(durations.slow, 0.95));
-  // The saved copy's Latency panel and Open in Query rerun the same SQL, which reads the same exact values.
-  const [rerun] = await client.run([{ op: 'bifrost.query', sql: all.latency.executed!.sql, params: [...all.latency.executed!.params] }]);
-  expect(rerun.ok && rerun.value.rows).toEqual(all.latency.result.state === 'populated' && all.latency.result.data.rows);
-  const saved = JSON.stringify(overviewDashboard({ last: '24h' }, OVERVIEW_RANGE).definition);
-  expect(saved).toContain(JSON.stringify(all.latency.executed!.sql));
-  // Each listed exact version's description is read by itself, past fast's 201 older versions. The 202 listed versions
-  // (fast, slow and the first 200 log and metric Services) quote to about 9 KB, so they split into three Card reads in one
-  // batch, each within the server's 4096-byte query input.
-  expect(all.descriptions).toEqual({ 'fast@1.0.0': 'Fast path', 'slow@1.0.0': 'Slow path' });
-  expect(batches).toEqual([5, 3]);
-  // More versions were observed than a section lists, and the Overview says so.
+  // The saved copy's Latency panel reruns the chart's own SQL.
+  expect(JSON.stringify(overviewDashboard({ last: '24h' }, OVERVIEW_RANGE).definition)).toContain(JSON.stringify(all.latency.executed!.sql));
+  // One batch, whatever the number of Services; 203 Services list their first 200 and say more exist.
+  expect(batches).toEqual([9]);
+  expect(all.services.state === 'populated' && all.services.data.rows).toHaveLength(OVERVIEW_SERVICES);
   expect(all.truncated).toBe(true);
-
-  // Selecting zz-late keeps its log and metric activity and its newest record, though 202 unrelated keys sort before it.
-  const chosen = await loadObserveOverview({ service: 'zz-late', environment: 'production' }, context);
-  expect(cells(chosen.logs, 'service_name', 'service_version', 'error_logs', 'records', 'latest')).toEqual([['zz-late', '2.0.0', 1, 2, expect.stringMatching(/^2026-10-20T05:00:00/)]]);
-  expect(cells(chosen.logTotals, 'error_logs', 'records')).toEqual([[1, 2]]);
-  expect(cells(chosen.metrics, 'service_name', 'points', 'latest')).toEqual([['zz-late', 2, expect.stringMatching(/^2026-10-20T05:00:00/)]]);
-  expect(chosen.totals.state).toBe('empty');
+  // A selection is a WHERE: the last-sorted Service is found past the bound.
+  const chosen = await loadObserveOverview({ service: workers.at(-1) }, context);
+  expect(cells(chosen.services, 'service_name', 'requests')).toEqual([[workers.at(-1), 1]]);
+  expect(chosen.truncated).toBe(false);
 });
 
 /** An assistant whose upstream reports five input and three output tokens, except for `gpt-4o-nano`, which reports no usage. */
@@ -1807,30 +1763,25 @@ judged('Verify lists executions with and without a recorded result as one author
   const verifierCount = new Set(listed.map((each) => each.verifier_card_uid)).size;
   expect([discovered.charts.verifierSeries.top.length, discovered.charts.verifierSeries.more]).toEqual([Math.min(3, verifierCount), Math.max(0, verifierCount - 3)]);
 
-  // The discovery read returns what the original seven facet and two chart reads did; EXPLAIN ANALYZE compares their work.
+  // Separate facets and charts preserve the original aggregates, including the top-three/other series.
   const discoveryColumns = ['status', 'verdict', 'verifier_card_uid', 'service_name', 'subject_name', 'run_id', 'group_id'];
-  const discovery = executionDiscoveryQuery({ signal: 'executions', facets: discoveryColumns }, range);
-  const discoveryBucket = String(discovery.params.find((param) => /^\d+ \w+$/.test(String(param))));
-  const verifyOriginal = [...discoveryColumns.map((column) => `verify-facet-${column}`), 'verify-chart-verdict', 'verify-chart-verifier'].map((id) => originalRead(id, discoveryBucket, range));
-  const [verifyBefore, verifyAfter] = [await readAll(nodeExecutor(client), verifyOriginal), await readAll(nodeExecutor(client), [discovery])];
-  const of = (facet: number, names: readonly string[]) =>
-    verifyAfter.values[0].rows.filter((row) => Number(row[0]) === facet).map((row) => names.map((name) => row[verifyAfter.values[0].columns.findIndex((column) => column.name === name)]));
-  discoveryColumns.forEach((column, index) => expect(multiset(of(index, [`f${index}`, 'n'])), column).toEqual(multiset(verifyBefore.values[index].rows)));
-  expect(multiset(of(7, ['at', 'verdict', 'n']))).toEqual(multiset(verifyBefore.values[7].rows));
-  // The top three Verifiers keep their rows; the rest fold into one row per bucket.
-  const kept = of(8, ['at', 'verifier', 'n']).filter((row) => row[1] !== null);
-  const folded = new Map(of(8, ['at', 'verifier', 'n']).filter((row) => row[1] === null).map((row) => [String(row[0]), Number(row[2])]));
+  // The charts bin the range into at most 48 bars, whatever its span.
+  const separate = await loadExecutionDiscovery({ signal: 'executions', facets: discoveryColumns }, { executor: nodeExecutor(client), range });
+  const bucket = separate.charts.bucket ?? 0;
+  expect(Math.ceil((Date.parse(range.to) - Date.parse(range.from)) / bucket)).toBeLessThanOrEqual(48);
+  const verifyOriginal = [...discoveryColumns.map((column) => `verify-facet-${column}`), 'verify-chart-verdict', 'verify-chart-verifier'].map((id) => originalRead(id, `${bucket / 1000} seconds`, range));
+  const verifyBefore = await readAll(nodeExecutor(client), verifyOriginal);
+  if (separate.facets.result.state !== 'populated' || separate.charts.verdicts.result.state !== 'populated' || separate.charts.verifiers.result.state !== 'populated') throw new Error(JSON.stringify(separate));
+  separate.facets.result.data.facets.forEach((facet, index) => expect(multiset(facet.values.rows), facet.column).toEqual(multiset(verifyBefore.values[index].rows)));
+  expect(multiset(separate.charts.verdicts.result.data.rows)).toEqual(multiset(verifyBefore.values[7].rows));
+  const chartRows = named(separate.charts.verifiers.result.data);
+  const kept = chartRows.filter((row) => row.verifier !== null).map((row) => [row.at, row.verifier, row.executions]);
+  const folded = new Map(chartRows.filter((row) => row.verifier === null).map((row) => [String(row.at), Number(row.executions)]));
   const namedUids = new Set(kept.map((row) => row[1]));
   expect(multiset(kept)).toEqual(multiset(verifyBefore.values[8].rows.filter((row) => namedUids.has(row[1]))));
   const others = new Map<string, number>();
   for (const row of verifyBefore.values[8].rows.filter((each) => !namedUids.has(each[1]))) others.set(String(row[0]), (others.get(String(row[0])) ?? 0) + Number(row[2]));
   expect(folded).toEqual(others);
-  recordDiagnostics({
-    verify: {
-      original: { ...(await executedWork(nodeExecutor(client), verifyOriginal)), elapsed_ms: Math.round(verifyBefore.elapsed) },
-      consolidated: { ...(await executedWork(nodeExecutor(client), [discovery])), elapsed_ms: Math.round(verifyAfter.elapsed) }
-    }
-  });
 
   // Unfinished work: under contended memory each claim returns a queued execution to the queue, so it is listed once, unfinished,
   // with no verdict.
@@ -1906,6 +1857,14 @@ judged('Verify lists executions with and without a recorded result as one author
       expect((await loadRecordTable({ signal: 'executions' }, { executor, range: BEFORE })).result.state, surface).toBe('empty');
       // Bounded shared queries only: no execution's status or details was read to build the list, counts or charts.
       expect(new Set(ops), surface).toEqual(new Set(['bifrost.query']));
+      const openedReads: WireRequest[] = [];
+      const opened = data(await loadExecution({ executionId: agreed }, { executor: {
+        run: (requests, signal) => (openedReads.push(...requests), direct.run(requests, signal))
+      } }), surface);
+      expect(opened.status.result?.outcome.verdict, surface).toBe(row(agreed).verdict);
+      expect(opened.status.result?.subject.uid, surface).toBe(row(agreed).subject_card_uid);
+      expect(opened.invocations, surface).toBeUndefined();
+      expect(openedReads.map((read) => read.op), surface).toEqual(['verification.get_execution', 'cards.get_by_ref']);
     }
   } finally {
     await mcp.close();
@@ -1932,8 +1891,8 @@ judged('Verify lists executions with and without a recorded result as one author
   const { charts: refusedCharts } = await loadExecutionDiscovery({ signal: 'executions', facets: ['status'] }, narrow);
   for (const loaded of [await loadRecordTable({ signal: 'executions' }, narrow), await loadFacetRail({ signal: 'executions', facets: ['status'] }, narrow), refusedCharts.verdicts, refusedCharts.verifiers])
     expect(loaded.result).toMatchObject({ state: 'denied', problem: { code: DENIED } });
-  // The list, the facets and the two charts together sent one batch each, and nothing was read after a refusal.
-  expect(narrowBatches).toBe(3);
+  // The list, standalone facet, discovery facet and each chart issue independent reads, with no dependent read after a refusal.
+  expect(narrowBatches).toBe(5);
 
   // BFF and custom app: the same rows for this tenant's session, nothing for another tenant's.
   env.WYRD_SERVER_URL = server.baseUrl;

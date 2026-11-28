@@ -362,6 +362,20 @@ export async function loadFacetRail(input: FacetRailInput, context: LoadContext)
   if ('code' in range) return { input, result: { state: 'error', problem: range } };
   const predicate = await predicateFor(SIGNALS[input.signal].table, input.where_sql, context);
   if ('state' in predicate) return { input, result: predicate };
+  if (input.signal === 'executions') {
+    const columns = [...new Set(input.facets)];
+    const plans = columns.map((column) => executionFacetQuery(column, input, range, predicate.sql));
+    const reads = await context.executor.run(plans.map((plan) => query(plan.sql, plan.params, FACET_VALUES + 1)), context.signal);
+    const counts = new Map<string, QueryResult>();
+    for (const [index, read] of reads.entries()) {
+      if (!read.ok) return { input, result: failed(read.problem) };
+      counts.set(columns[index], read.value as QueryResult);
+    }
+    const facets = input.facets.map((column) => ({ column, values: counts.get(column)! }));
+    return { input, result: facets.every(({ values }) => values.rows.length === 0)
+      ? { state: 'empty', data: { facets }, reason: emptyList('executions', input.where) }
+      : { state: 'populated', data: { facets } } };
+  }
   const plan = facetsQuery(input, range, predicate.sql);
   const [read] = await context.executor.run([query(plan.sql, plan.params)], context.signal);
   if (!read.ok) return { input, result: failed(read.problem) };
@@ -1164,23 +1178,19 @@ export interface ObserveOverviewInput {
 }
 
 /**
- * Props of the Observe Overview. Each section loads, fails or is refused on
- * its own, so a signal the reader cannot read never blanks the others.
- * `requests`, `errorRate`, `latency`, `totals`, `services` and `failures`
- * read one population: the deduplicated root spans of the range whose trace
- * holds a span of the selection. `totals` is `requests, errors, error_rate,
- * p50_ms, p95_ms` over that whole population, pooled, never a mean of bucket
- * figures; it is `empty` when no root was observed. Each chart's `executed` is its own
- * portable SQL, which reproduces exactly what the chart plots, so Open in
- * Query and a saved copy rerun the chart rather than the shared read. `services` is one row per
- * `service_name, service_version, deployment_environment` whose spans the
- * selection holds: the roots of the traces it took part in, `requests,
- * errors, p95_ms`, and `latest`, its newest span, most errors first. `logs` and `metrics` are the
- * same rows of the selected log records (`error_logs, records, latest`) and
- * metric points (`points, latest`); `logTotals` is the selected log records'
- * `error_logs, records`. `failures` are the newest failed roots. `choices`
- * are each signal's `service_name, deployment_environment` pairs over the
- * whole range, whatever the selection, so a selection can always change.
+ * Props of the Observe Overview. Each section is one plain read and loads,
+ * fails or is refused on its own, so a signal the reader cannot read never
+ * blanks the others. `totals` is `requests, errors, error_rate, p50_ms,
+ * p95_ms` over the selected root spans of the range; it is `empty` when no
+ * root was observed. Each chart's `executed` is the SQL that answered it, so
+ * Open in Query and a saved copy rerun exactly what it plots. `services` is
+ * one row per `service_name, service_version, deployment_environment`
+ * counting that Service's entry spans (its server and consumer spans, and
+ * trace roots): `requests, errors, p95_ms`, most errors first. `logTotals`
+ * is the selected log records' `error_logs, records`. `failures` are the
+ * newest failed roots. `choices` are the distinct traced Services and
+ * environments of the whole range, whatever the selection, so a selection
+ * can always change.
  */
 export interface ObserveOverviewProps {
   readonly input: ObserveOverviewInput;
@@ -1191,24 +1201,16 @@ export interface ObserveOverviewProps {
   readonly errorRate: ChartProps;
   readonly latency: ChartProps;
   readonly totals: Loaded<QueryResult>;
-  readonly services: Loaded<QueryResult>;
-  readonly logs: Loaded<QueryResult>;
   readonly logTotals: Loaded<QueryResult>;
-  readonly metrics: Loaded<QueryResult>;
+  readonly services: Loaded<QueryResult>;
   readonly failures: Loaded<QueryResult>;
-  readonly choices: { readonly traces: Loaded<QueryResult>; readonly logs: Loaded<QueryResult>; readonly metrics: Loaded<QueryResult> };
-  /** Registered Service descriptions by `name@version`; a refused or failed Card read leaves it empty. */
-  readonly descriptions: Readonly<Record<string, string>>;
-  /** Whether a signal observed more Service versions than a section lists, so its rows or choices are the first `OVERVIEW_SERVICES`. */
+  readonly choices: { readonly services: Loaded<QueryResult>; readonly environments: Loaded<QueryResult> };
+  /** Whether more Service versions were observed than `services` lists. */
   readonly truncated: boolean;
 }
 
-/** Rows a per-Service section reads: 200 shown, the 201st only reports that more exist. */
+/** Service rows and selector choices the Overview lists; one more is read only to report that more exist. */
 export const OVERVIEW_SERVICES = 200;
-/** The server's query parser rejects input past 4096 bytes (`MAX_QUERY_INPUT_LEN` in wyrd-spec's query parser). */
-const MAX_FILTER_BYTES = 4096;
-/** The fixed text of a `name_version in [...]` filter around its quoted identities. */
-const FILTER_FRAME = 'name_version in []';
 /** Failed roots the Overview lists. */
 export const OVERVIEW_FAILURES = 6;
 /** Chart points the Overview keeps a range at or under, so its trends read at a glance. */
@@ -1236,112 +1238,62 @@ function overviewWhere(input: ObserveOverviewInput): Filter[] {
   ];
 }
 
-/** The identity of a Service row on every signal table. */
-const SERVICE_KEY = 'service_name, service_version, deployment_environment';
+/** A Service's entry spans: OTLP `SPAN_KIND_SERVER` (2) and `SPAN_KIND_CONSUMER` (5), and trace roots. */
+const ENTRY = `(kind IN (2, 5) OR ${ROOT})`;
+const ERRORS = `count(*) FILTER (WHERE status_code = ${STATUS_ERROR})`;
+const ERROR_RATE = `CAST(${ERRORS} AS DOUBLE) * 100 / nullif(count(*), 0) AS error_rate`;
+/** A duration percentile in milliseconds. */
+const P = (share: number) => `percentile_cont(duration_nano, ${share}) / 1e6`;
 
 /**
- * The selected roots, each root identity once: an export retried after a
- * lost answer stores its span twice, and a request is one root, not one row.
- * `where` already selects the roots of the range and selection.
- */
-function rootsOf(where: string): string {
-  const spans = SIGNALS.spans;
-  return (
-    `SELECT trace_id, span_id, min(${spans.time}) AS ${spans.time}, max(duration_nano) AS duration_nano, ` +
-    `max(CASE WHEN status_code = ${STATUS_ERROR} THEN 1 ELSE 0 END) AS failed, min(deployment_environment) AS deployment_environment ` +
-    `FROM ${spans.table} WHERE ${where} GROUP BY trace_id, span_id`
-  );
-}
-
-/** Pooled root-duration percentiles in milliseconds, over every root of the group. */
-const ROOT_P = (share: number) => `percentile_cont(duration_nano, ${share}) / 1e6`;
-/** The environment a root's chart series names; a root with none reads `unset`. */
-const ENVIRONMENT = "coalesce(deployment_environment, 'unset')";
-
-/**
- * The Overview reads. `charts` are the portable per-chart SQL a saved copy
- * reruns, binding `$1`/`$2` to the range and `$3` to the bucket, then the
- * selection. `roots` answers all three charts and the totals in one scan,
- * grouped by `GROUPING SETS ((at, environment), (at), ())`: `whole` is 1 on
- * the range row and `pooled` on every row not split by environment.
+ * The Overview reads, each a plain SELECT over one table. Chart SQL binds
+ * `$1`/`$2` to the range and `$3` to the bucket, then the selection, so a
+ * saved copy reruns it under its own range, bucket and variables.
  */
 export function overviewQueries(input: ObserveOverviewInput, range: AbsoluteRange, bucket: string) {
   const spans = SIGNALS.spans;
+  const logs = SIGNALS.logs;
   const where = overviewWhere(input);
-  const bucketed = () => {
+  const roots = () => Binds.over(spans.time, range).where([...where]).predicate(ROOT);
+  const chart = (select: string, group: string) => {
     const binds = Binds.over(spans.time, range);
     const bin = `date_bin(${binds.bind(bucket)}::interval, ${spans.time})`;
-    binds.where(where).roots(spans.table);
-    return { from: `(SELECT ${bin} AS at, ${ENVIRONMENT} AS environment, duration_nano, failed FROM (${rootsOf(binds.sql)}) AS roots) AS scoped`, params: binds.params };
+    binds.where(where).predicate(ROOT);
+    return { sql: `SELECT ${bin} AS at, ${select} FROM ${spans.table} WHERE ${binds.sql} GROUP BY ${group} ORDER BY ${group}`, params: binds.params };
   };
-  const chart = (select: string, group: string) => {
-    const { from, params } = bucketed();
-    return { sql: `SELECT ${group}, ${select} FROM ${from} GROUP BY ${group} ORDER BY ${group}`, params };
-  };
-  const rate = 'CAST(sum(failed) AS DOUBLE) * 100 / count(*) AS error_rate';
-  const all = bucketed();
-  const failures = Binds.over(spans.time, range).where(where).roots(spans.table);
-  // Every signal row is keyed by Service and environment, the selection's own columns, so one read per table
-  // serves both the selection's figures and the choices: the selection becomes a predicate on the key, not a WHERE.
-  // Selected keys sort ahead of the rest, so the row cap trims only choices before it trims the selection.
-  const keyed = (time: string) => {
-    const binds = Binds.over(time, range);
-    const window = binds.clauses[0];
-    const from = binds.clauses.length;
-    binds.where(where);
-    const chosen = binds.clauses.splice(from).join(' AND ') || 'TRUE';
-    return { binds, window, chosen };
-  };
-  const services = keyed(spans.time);
-  const perService = (table: string, time: string, select: (chosen: string) => string) => {
-    const { binds, chosen } = keyed(time);
-    return {
-      sql:
-        `SELECT grouping(service_name) AS whole, max(CASE WHEN ${chosen} THEN 1 ELSE 0 END) AS selected, ${SERVICE_KEY}, ${select(chosen)}, max(${time}) FILTER (WHERE ${chosen}) AS latest ` +
-        `FROM ${table} WHERE ${binds.sql} GROUP BY GROUPING SETS ((${SERVICE_KEY}), ()) ORDER BY whole DESC, selected DESC, ${SERVICE_KEY} LIMIT ${OVERVIEW_SERVICES + 2}`,
-      params: binds.params
-    };
+  const totals = roots();
+  const logTotals = Binds.over(logs.time, range).where(where);
+  const services = Binds.over(spans.time, range).where(where).predicate(ENTRY);
+  const failures = roots();
+  const distinct = (column: string) => {
+    const binds = Binds.over(spans.time, range);
+    return { sql: `SELECT DISTINCT ${column} FROM ${spans.table} WHERE ${binds.sql} AND ${column} IS NOT NULL ORDER BY ${column} LIMIT ${OVERVIEW_SERVICES + 1}`, params: binds.params };
   };
   return {
     charts: {
-      requests: chart('count(*) AS requests', 'at, environment'),
-      errorRate: chart(rate, 'at'),
-      latency: chart(`${ROOT_P(0.5)} AS p50, ${ROOT_P(0.95)} AS p95`, 'at')
+      requests: chart(`coalesce(deployment_environment, 'unset') AS environment, count(*) AS requests`, '1, 2'),
+      errorRate: chart(ERROR_RATE, '1'),
+      latency: chart(`${P(0.5)} AS p50, ${P(0.95)} AS p95`, '1')
     },
-    roots: {
-      sql:
-        `SELECT grouping(at) AS whole, grouping(environment) AS pooled, at, environment, count(*) AS requests, sum(failed) AS errors, ${rate}, ` +
-        `${ROOT_P(0.5)} AS p50, ${ROOT_P(0.95)} AS p95 FROM ${all.from} GROUP BY GROUPING SETS ((at, environment), (at), ()) ORDER BY whole, pooled, at, environment`,
-      params: all.params
-    },
+    totals: { sql: `SELECT count(*) AS requests, ${ERRORS} AS errors, ${ERROR_RATE}, ${P(0.5)} AS p50_ms, ${P(0.95)} AS p95_ms FROM ${spans.table} WHERE ${totals.sql}`, params: totals.params },
+    logTotals: { sql: `SELECT count(*) FILTER (WHERE severity_number >= 17) AS error_logs, count(*) AS records FROM ${logs.table} WHERE ${logTotals.sql}`, params: logTotals.params },
     services: {
       sql:
-        `SELECT max(p.selected) AS selected, p.service_name, p.service_version, p.deployment_environment, count(r.span_id) AS requests, sum(r.failed) AS errors, ` +
-        `percentile_cont(r.duration_nano, 0.95) / 1e6 AS p95_ms, max(p.latest) AS latest ` +
-        `FROM (SELECT trace_id, ${SERVICE_KEY}, CASE WHEN ${services.chosen} THEN 1 ELSE 0 END AS selected, max(${spans.time}) AS latest ` +
-        `FROM ${spans.table} WHERE ${services.binds.sql} GROUP BY trace_id, ${SERVICE_KEY}) AS p ` +
-        `LEFT JOIN (${rootsOf(`${services.window} AND ${ROOT}`)}) AS r ON r.trace_id = p.trace_id ` +
-        `GROUP BY p.service_name, p.service_version, p.deployment_environment ` +
-        `ORDER BY selected DESC, errors DESC NULLS LAST, p.service_name, p.service_version, p.deployment_environment LIMIT ${OVERVIEW_SERVICES + 1}`,
-      params: services.binds.params
+        `SELECT service_name, service_version, deployment_environment, count(*) AS requests, ${ERRORS} AS errors, ${P(0.95)} AS p95_ms ` +
+        `FROM ${spans.table} WHERE ${services.sql} GROUP BY service_name, service_version, deployment_environment ` +
+        `ORDER BY errors DESC, requests DESC, service_name, service_version, deployment_environment LIMIT ${OVERVIEW_SERVICES + 1}`,
+      params: services.params
     },
-    logs: perService(SIGNALS.logs.table, SIGNALS.logs.time, (chosen) => `count(*) FILTER (WHERE ${chosen} AND severity_number >= 17) AS error_logs, count(*) FILTER (WHERE ${chosen}) AS records`),
-    metrics: perService(SIGNALS.metrics.table, SIGNALS.metrics.time, (chosen) => `count(*) FILTER (WHERE ${chosen}) AS points`),
     failures: {
       sql:
-        `SELECT DISTINCT encode(trace_id, 'hex') AS trace_id, encode(span_id, 'hex') AS span_id, name, service_name, deployment_environment, ` +
+        `SELECT encode(trace_id, 'hex') AS trace_id, encode(span_id, 'hex') AS span_id, name, service_name, deployment_environment, ` +
         `${spans.time}, duration_nano / 1e6 AS duration_ms, status_message FROM ${spans.table} WHERE ${failures.sql} AND status_code = ${STATUS_ERROR} ` +
         `ORDER BY ${spans.time} DESC LIMIT ${OVERVIEW_FAILURES}`,
       params: failures.params
-    }
+    },
+    serviceChoices: distinct('service_name'),
+    environmentChoices: distinct('deployment_environment')
   };
-}
-
-/** The rows of `read` whose leading flag columns equal `flags`, keeping only `names`. */
-function flagged(read: QueryResult, flags: readonly number[], names: readonly string[]): QueryResult {
-  const at = names.map((name) => read.columns.findIndex((each) => each.name === name));
-  const rows = read.rows.filter((row) => flags.every((flag, index) => Number(row[index]) === flag)).map((row) => at.map((index) => row[index]));
-  return { columns: at.map((index) => read.columns[index]), rows, terminal: { ...read.terminal, row_count: rows.length } };
 }
 
 /** `read` as a section: populated with rows, else empty with why. */
@@ -1349,104 +1301,48 @@ function section(read: QueryResult, reason: string): Loaded<QueryResult> {
   return read.rows.length ? { state: 'populated', data: read } : { state: 'empty', data: read, reason };
 }
 
+/** The first `count` rows of `read`. */
+function first(read: QueryResult, count: number): QueryResult {
+  const rows = read.rows.slice(0, count);
+  return { ...read, rows, terminal: { ...read.terminal, row_count: rows.length } };
+}
+
 /**
- * Load the Observe Overview as the context's principal: one batch of five
- * independent Bifrost reads (the roots for every chart and the totals, the
- * Services, the logs, the metrics and the failures), then the Service Cards
- * of exactly the versions those reads list, by `name_version`, in one batch of
- * pages that each stay within 200 versions and 4096 filter bytes, for each row's description. Each signal's choices come from its own per-Service read, never
- * a read of their own. A refused or failed read stops only its own sections;
- * without Cards a row has no description.
+ * Load the Observe Overview as the context's principal: one batch of
+ * independent plain Bifrost reads, one per section, chart and selector. A
+ * refused or failed read stops only its own section.
  */
 export async function loadObserveOverview(input: ObserveOverviewInput, context: LoadContext & { readonly range: AbsoluteRange }): Promise<ObserveOverviewProps> {
   const { range } = context;
   const bucket = overviewBucket(range);
   const plans = overviewQueries(input, range, bucket);
   const read = (plan: { readonly sql: string; readonly params: readonly QueryParam[] }) => query(plan.sql, plan.params);
-  const [roots, services, logs, metrics, failures] = await context.executor.run(
-    [read(plans.roots), read(plans.services), read(plans.logs), read(plans.metrics), read(plans.failures)],
+  const [requests, errorRate, latency, totals, logTotals, services, failures, serviceChoices, environmentChoices] = await context.executor.run(
+    [plans.charts.requests, plans.charts.errorRate, plans.charts.latency, plans.totals, plans.logTotals, plans.services, plans.failures, plans.serviceChoices, plans.environmentChoices].map(read),
     context.signal
   );
-  const charts: Record<'requests' | 'errorRate' | 'latency', Extract<ChartInput, { type: 'timeseries' }>> = {
-    requests: { type: 'timeseries', title: 'Requests', sql: plans.charts.requests.sql, x: 'at', y: ['requests'], series: 'environment', range },
-    errorRate: { type: 'timeseries', title: 'Error rate', sql: plans.charts.errorRate.sql, x: 'at', y: ['error_rate'], unit: '%', range },
-    latency: { type: 'timeseries', title: 'Latency', sql: plans.charts.latency.sql, x: 'at', y: ['p50', 'p95'], unit: 'ms', range }
-  };
-  const chart = (name: keyof typeof charts, flags: readonly number[], names: readonly string[]): ChartProps => ({
-    input: charts[name],
-    executed: plans.charts[name],
-    result: roots.ok ? shapeChart(charts[name], flagged(roots.value, flags, names)) : failed(roots.problem)
+  const chart = (input: Extract<ChartInput, { type: 'timeseries' }>, answer: typeof requests, executed: Executed): ChartProps => ({
+    input,
+    executed,
+    result: answer.ok ? shapeChart(input, answer.value) : failed(answer.problem)
   });
-  const none = 'No root span was observed for this selection in the range.';
-  const totals: Loaded<QueryResult> = !roots.ok
-    ? failed(roots.problem)
-    : (() => {
-        const whole = flagged(roots.value, [1, 1], ['requests', 'errors', 'error_rate', 'p50', 'p95']);
-        const data = { ...whole, columns: whole.columns.map((column) => ({ ...column, name: { p50: 'p50_ms', p95: 'p95_ms' }[column.name] ?? column.name })) };
-        return Number(data.rows[0]?.[0] ?? 0) ? { state: 'populated', data } : { state: 'empty', data, reason: none };
-      })();
-  const key = SERVICE_KEY.split(', ');
-  // A per-Service read's key rows are the choices; those the selection counts are its rows.
-  const grouped = (read: typeof logs, count: string, names: readonly string[], reason: string, everything: string) => {
-    if (!read.ok) return { rows: failed(read.problem), totals: failed(read.problem), choices: failed(read.problem) };
-    const keys = flagged(read.value, [0], [...key, ...names, 'latest']);
-    const counted = keys.columns.findIndex((column) => column.name === count);
-    const rows = keys.rows.slice(0, OVERVIEW_SERVICES).filter((row) => Number(row[counted]) > 0);
-    return {
-      rows: section({ ...keys, rows, terminal: { ...keys.terminal, row_count: rows.length } }, reason),
-      totals: section(flagged(read.value, [1], names), reason),
-      choices: section(flagged(read.value, [0], ['service_name', 'deployment_environment']), everything)
-    };
-  };
-  const logRead = grouped(logs, 'records', ['error_logs', 'records'], 'No log record was observed for this selection in the range.', 'No log record in this range.');
-  const metricRead = grouped(metrics, 'points', ['points'], 'No metric point was observed for this selection in the range.', 'No metric point in this range.');
-  const loaded = (read: typeof roots, reason: string) => (read.ok ? section(read.value, reason) : failed(read.problem));
-  const logTotals = logRead.totals;
-  const serviceRows = services.ok
-    ? section(flagged({ ...services.value, rows: services.value.rows.slice(0, OVERVIEW_SERVICES) }, [1], [...key, 'requests', 'errors', 'p95_ms', 'latest']), 'No span was observed for this selection in the range.')
-    : failed(services.problem);
-  const listed = [serviceRows, logRead.rows, metricRead.rows].flatMap((read) => (read.state === 'populated' ? read.data.rows : []));
-  // Each listed exact version, `name@version`, looked up by itself: never its family's history.
-  const identities = [...new Set(listed.filter((row) => row[1] !== null).map((row) => `${row[0]}@${row[1]}`))];
-  const descriptions: Record<string, string> = {};
-  if (identities.length) {
-    // Greedy pages, each within the server's query input limit and the 200-Card list limit.
-    const quote = new TextEncoder();
-    const pages: { identities: string[]; bytes: number }[] = [];
-    for (const identity of identities) {
-      const quoted = JSON.stringify(identity);
-      const size = quote.encode(quoted).length;
-      const page = pages.at(-1);
-      if (page && page.identities.length < OVERVIEW_SERVICES && page.bytes + 2 + size <= MAX_FILTER_BYTES) {
-        page.identities.push(quoted);
-        page.bytes += 2 + size;
-      } else pages.push({ identities: [quoted], bytes: FILTER_FRAME.length + size });
-    }
-    const lists = pages.map((page) => ({ op: 'cards.list', kind: 'Service', include_prerelease: true, limit: page.identities.length, cursor: null, filter: `name_version in [${page.identities.join(', ')}]` }) as const);
-    for (const cards of await context.executor.run(lists, context.signal)) if (cards.ok) for (const card of cards.value.items) if (card.description) descriptions[`${card.name}@${card.version}`] = card.description;
-  }
-  // The Services read returns one row past the cap and each grouped read one key past it, plus its whole row.
-  const over = (read: typeof roots, count: number) => read.ok && read.value.rows.length > count;
+  const loaded = (answer: typeof requests, reason: string, count = OVERVIEW_SERVICES) => (answer.ok ? section(first(answer.value, count), reason) : failed(answer.problem));
+  // A whole-range aggregate always returns one row; it is empty when its `column` count is zero.
+  const counted = (answer: typeof requests, column: string, reason: string) =>
+    answer.ok && !Number(answer.value.rows[0]?.[columnIndex(answer.value, column)] ?? 0) ? { state: 'empty' as const, data: answer.value, reason } : loaded(answer, reason);
   return {
     input,
     range,
     bucket,
-    requests: chart('requests', [0, 0], ['at', 'environment', 'requests']),
-    errorRate: chart('errorRate', [0, 1], ['at', 'error_rate']),
-    latency: chart('latency', [0, 1], ['at', 'p50', 'p95']),
-    totals,
-    services: serviceRows,
-    logs: logRead.rows,
-    logTotals: logTotals.state === 'populated' && !Number(logTotals.data.rows[0][1]) ? { state: 'empty', data: logTotals.data, reason: 'No log record was observed.' } : logTotals,
-    metrics: metricRead.rows,
+    requests: chart({ type: 'timeseries', title: 'Requests', sql: plans.charts.requests.sql, x: 'at', y: ['requests'], series: 'environment', range }, requests, plans.charts.requests),
+    errorRate: chart({ type: 'timeseries', title: 'Error rate', sql: plans.charts.errorRate.sql, x: 'at', y: ['error_rate'], unit: '%', range }, errorRate, plans.charts.errorRate),
+    latency: chart({ type: 'timeseries', title: 'Latency', sql: plans.charts.latency.sql, x: 'at', y: ['p50', 'p95'], unit: 'ms', range }, latency, plans.charts.latency),
+    totals: counted(totals, 'requests', 'No root span was observed for this selection in the range.'),
+    logTotals: counted(logTotals, 'records', 'No log record was observed for this selection in the range.'),
+    services: loaded(services, 'No span was observed for this selection in the range.'),
     failures: loaded(failures, 'No failed root span in this range.'),
-    choices: {
-      traces: services.ok ? section(flagged(services.value, [], ['service_name', 'deployment_environment']), 'No span in this range.') : failed(services.problem),
-      logs: logRead.choices,
-      metrics: metricRead.choices
-    },
-    descriptions,
-    truncated: over(services, OVERVIEW_SERVICES) || over(logs, OVERVIEW_SERVICES + 1) || over(metrics, OVERVIEW_SERVICES + 1)
+    choices: { services: loaded(serviceChoices, 'No span in this range.'), environments: loaded(environmentChoices, 'No environment in this range.') },
+    truncated: services.ok && services.value.rows.length > OVERVIEW_SERVICES
   };
 }
 
@@ -1534,54 +1430,12 @@ export const EXECUTION_VERDICTS = ['passed', 'failed', 'inconclusive'] as const;
 /** How many Verifiers the Verifier chart keys by name; the rest share one series, so its key stays on one line. */
 export const NAMED_VERIFIERS = 3;
 
-/**
- * The Verify discovery read: every facet and both charts over the population
- * the list reads, under the same range and WHERE, as one grouping-set
- * aggregate that reads the population once. Its stages are sibling named
- * queries, each reading the one before it, so the statement nests no deeper
- * than the population.
- *
- * Rows carry a `facet` index: below the facet count, one facet's values as
- * {@link facetsQuery} ranks them; at the count, executions per bucket and
- * verdict, with no verdict as its own series; one past it, executions per
- * bucket and Verifier, the {@link NAMED_VERIFIERS} Verifiers with the most
- * executions over the whole range keyed by UID with their `place`, and every
- * other Verifier counted together under a null `verifier`. `verifiers`
- * is the number of Verifiers the range holds.
- */
-export function executionDiscoveryQuery(input: FacetRailInput, range: AbsoluteRange): Executed {
+/** One execution facet's bounded value counts, under the same range and WHERE as the rows and charts. */
+function executionFacetQuery(column: string, input: FacetRailInput, range: AbsoluteRange, predicate?: string): Executed {
   const { table, time } = SIGNALS.executions;
-  const binds = Binds.over(time, range);
-  const bucket = binds.bind(bucketFor(range));
-  binds.where(input.where);
-  const columns = [...new Set(input.facets)];
-  const facets = columns.length;
-  const values = columns.map((_, index) => `f${index}`);
-  const population =
-    `SELECT ${columns.join(', ')}, date_bin(${bucket}::interval, ${time}) AS at, coalesce(verdict, '${NO_VERDICT}') AS verdict_series, verifier_card_uid AS verifier ` +
-    `FROM ${table} WHERE ${binds.sql}`;
-  const facet = `CASE WHEN grouping(verdict_series) = 0 THEN ${facets} WHEN grouping(verifier) = 0 THEN ${facets + 1} ${columns
-    .slice(0, -1)
-    .map((column, index) => `WHEN grouping(${column}) = 0 THEN ${index} `)
-    .join('')}ELSE ${facets - 1} END`;
-  const grouped =
-    `SELECT ${facet} AS facet, ${columns.map((column, index) => `${column} AS ${values[index]}`).join(', ')}, at, verdict_series, verifier, count(*) AS n FROM population ` +
-    `GROUP BY GROUPING SETS (${[...columns.map((column) => `(${column})`), '(at, verdict_series)', '(at, verifier)'].join(', ')})`;
-  const all = `facet, ${values.join(', ')}, at, verdict_series, verifier, n`;
-  const ranked = `SELECT ${all}, row_number() OVER (PARTITION BY facet ORDER BY n DESC, ${values.join(', ')}) AS rank, sum(n) OVER (PARTITION BY facet, verifier) AS total FROM grouped`;
-  const placed = `SELECT ${all}, rank, dense_rank() OVER (PARTITION BY facet ORDER BY total DESC, verifier) AS place FROM ranked`;
-  const counted = `SELECT ${all}, rank, place, max(place) OVER (PARTITION BY facet) AS verifiers FROM placed`;
-  const verifierChart = `facet = ${facets + 1}`;
-  const kept =
-    `SELECT facet, ${values.join(', ')}, at, CASE WHEN facet = ${facets} THEN verdict_series END AS verdict, ` +
-    `CASE WHEN ${verifierChart} AND place <= ${NAMED_VERIFIERS} THEN verifier END AS verifier, CASE WHEN ${verifierChart} AND place <= ${NAMED_VERIFIERS} THEN place END AS place, ` +
-    `CASE WHEN ${verifierChart} THEN verifiers END AS verifiers, n FROM counted WHERE facet >= ${facets} OR rank <= ${FACET_VALUES + 1}`;
-  // Facet rows are already one per value; chart rows of the Verifiers past the named ones fold into one per bucket.
+  const binds = Binds.over(time, range).where(input.where).predicate(predicate);
   return {
-    sql:
-      `WITH ${Object.entries({ population, grouped, ranked, placed, counted, kept }).map(([name, stage]) => `${name} AS (${stage})`).join(', ')} ` +
-      `SELECT facet, ${values.join(', ')}, at, verdict, verifier, place, verifiers, sum(n) AS n FROM kept ` +
-      `GROUP BY facet, ${values.join(', ')}, at, verdict, verifier, place, verifiers ORDER BY facet, at, n DESC, ${values.join(', ')}, place`,
+    sql: `SELECT ${column} AS value, count(*) AS n FROM ${table} WHERE ${binds.sql} GROUP BY ${column} ORDER BY n DESC, value LIMIT ${FACET_VALUES + 1}`,
     params: binds.params
   };
 }
@@ -1591,67 +1445,72 @@ export interface ExecutionChartsProps {
   readonly verdicts: ChartProps;
   readonly verifiers: ChartProps;
   readonly verifierSeries: { readonly top: readonly string[]; readonly more: number };
+  /** Each bar's width in milliseconds, so the charts size their bars to the buckets the SQL drew; absent when the range is invalid. */
+  readonly bucket?: number;
 }
 
-/** Executions per bucket and `series` under the list's own range and WHERE: the chart's own portable SQL, which a Chart panel or Query reruns. */
-function executionsBy(series: string, input: { readonly where?: readonly Filter[] }, range: AbsoluteRange): Executed {
+/** How many bars a Verify timeline draws across its range, whatever the span, so a short range still reads as solid bars. */
+export const EXECUTION_BUCKETS = 48;
+
+/** The whole-second bucket that splits `range` into at most {@link EXECUTION_BUCKETS} bars. */
+function executionBucket(range: AbsoluteRange): number {
+  const span = Date.parse(range.to) - Date.parse(range.from);
+  return Math.max(1, Math.ceil(span / EXECUTION_BUCKETS / 1000)) * 1000;
+}
+
+/** Executions by verdict or Verifier, under the list's range and WHERE. Only the Verifier chart ranks series to keep its three named Verifiers and one other series. */
+function executionsBy(series: 'verdict' | 'verifier', input: FacetRailInput, range: AbsoluteRange): Executed {
   const { table, time } = SIGNALS.executions;
   const binds = Binds.over(time, range);
-  const bin = `date_bin(${binds.bind(bucketFor(range))}::interval, ${time})`;
+  const bin = `date_bin(${binds.bind(`${executionBucket(range) / 1000} seconds`)}::interval, ${time})`;
   binds.where(input.where);
-  return { sql: `SELECT ${bin} AS at, ${series}, count(*) AS executions FROM ${table} WHERE ${binds.sql} GROUP BY 1, 2 ORDER BY at`, params: binds.params };
-}
-
-/** The rows of one `facet` index of a discovery read as `columns`, renamed. */
-function discoveryRows(read: QueryResult, facet: number, columns: readonly [from: string, to: string][]): QueryResult {
-  const at = columns.map(([from]) => read.columns.findIndex((column) => column.name === from));
-  const rows = read.rows.filter((row) => Number(row[0]) === facet).map((row) => at.map((index) => row[index]));
-  return { columns: at.map((index, position) => ({ ...read.columns[index], name: columns[position][1] })), rows, terminal: { ...read.terminal, row_count: rows.length } };
-}
-
-/** Load the Verify facets and both charts in one read; its refusal refuses all three. */
-export async function loadExecutionDiscovery(input: FacetRailInput, context: LoadContext): Promise<{ readonly facets: FacetRailProps; readonly charts: ExecutionChartsProps }> {
-  const chart = (title: string, series: string, sql: string, range?: AbsoluteRange): ChartInput => ({ type: 'timeseries', title, sql, x: 'at', y: ['executions'], series, ...(range ? { range } : {}) });
-  const sqlOf = (series: string, range?: AbsoluteRange) => (range ? executionsBy(series, input, range).sql : '-');
-  const settled = (range: AbsoluteRange | undefined, verdicts: Loaded<QueryResult>, verifiers: Loaded<QueryResult>, verifierSeries: ExecutionChartsProps['verifierSeries'], executed?: Executed): ExecutionChartsProps => ({
-    verdicts: { input: chart('Executions', 'verdict', sqlOf(`coalesce(verdict, '${NO_VERDICT}') AS verdict`, range), range), ...(executed ? { executed } : {}), result: verdicts },
-    verifiers: { input: chart('By Verifier', 'verifier', sqlOf('verifier_card_uid AS verifier', range), range), ...(executed ? { executed } : {}), result: verifiers },
-    verifierSeries
-  });
-  const none = { top: [], more: 0 };
-  const range = rangeOf(input.range, context);
-  if ('code' in range) {
-    const result = { state: 'error', problem: range } as const;
-    return { facets: { input, result }, charts: settled(undefined, result, result, none) };
-  }
-  const plan = executionDiscoveryQuery(input, range);
-  const [read] = await context.executor.run([query(plan.sql, plan.params)], context.signal);
-  if (!read.ok) {
-    const result = failed(read.problem);
-    return { facets: { input, result }, charts: settled(range, result, result, none, plan) };
-  }
-  const value = read.value as QueryResult;
-  const columns = [...new Set(input.facets)];
-  const facets = input.facets.map((column) => ({ column, values: facetValues(value, columns, column, input) }));
-  const rail: FacetRailProps = facets.every(({ values }) => values.rows.length === 0)
-    ? { input, result: { state: 'empty', data: { facets }, reason: emptyList('executions') } }
-    : { input, result: { state: 'populated', data: { facets } } };
-  const verdicts = discoveryRows(value, columns.length, [['at', 'at'], ['verdict', 'verdict'], ['n', 'executions']]);
-  const verifiers = discoveryRows(value, columns.length + 1, [['at', 'at'], ['verifier', 'verifier'], ['n', 'executions']]);
-  const [place, verifier, counted] = ['place', 'verifier', 'verifiers'].map((name) => value.columns.findIndex((column) => column.name === name));
-  const chartRows = value.rows.filter((row) => Number(row[0]) === columns.length + 1);
-  const top = [...new Map(chartRows.filter((row) => row[place] !== null).map((row) => [Number(row[place]), String(row[verifier])])).entries()].sort(([a], [b]) => a - b).map(([, uid]) => uid);
-  const more = Math.max(0, Number(chartRows[0]?.[counted] ?? 0) - NAMED_VERIFIERS);
-  const verdictsInput = chart('Executions', 'verdict', executionsBy(`coalesce(verdict, '${NO_VERDICT}') AS verdict`, input, range).sql, range);
-  const verifiersInput = chart('By Verifier', 'verifier', executionsBy('verifier_card_uid AS verifier', input, range).sql, range);
-  return {
-    facets: rail,
-    charts: {
-      verdicts: { input: verdictsInput, executed: plan, result: shapeChart(verdictsInput, verdicts) },
-      verifiers: { input: verifiersInput, executed: plan, result: shapeChart(verifiersInput, verifiers) },
-      verifierSeries: { top, more }
-    }
+  if (series === 'verdict') return {
+    sql: `SELECT ${bin} AS at, coalesce(verdict, '${NO_VERDICT}') AS verdict, count(*) AS executions FROM ${table} WHERE ${binds.sql} GROUP BY 1, 2 ORDER BY at, verdict`,
+    params: binds.params
   };
+  const verifier = `CASE WHEN r.place <= ${NAMED_VERIFIERS} THEN c.verifier END`;
+  const place = `CASE WHEN r.place <= ${NAMED_VERIFIERS} THEN r.place END`;
+  return {
+    sql: `WITH counts AS (
+      SELECT ${bin} AS at, verifier_card_uid AS verifier, count(*) AS executions
+      FROM ${table} WHERE ${binds.sql} GROUP BY 1, 2
+    ), totals AS (
+      SELECT verifier, sum(executions) AS n FROM counts GROUP BY verifier
+    ), ranked AS (
+      SELECT verifier, row_number() OVER (ORDER BY n DESC, verifier) AS place,
+        count(*) OVER () AS verifiers FROM totals
+    )
+    SELECT c.at, ${verifier} AS verifier, ${place} AS place,
+      max(r.verifiers) AS verifiers, sum(c.executions) AS executions
+    FROM counts c JOIN ranked r ON r.verifier = c.verifier
+    GROUP BY c.at, ${verifier}, ${place} ORDER BY c.at, place`,
+    params: binds.params
+  };
+}
+
+/** Load independent execution facets and charts over the list's population; a failed panel leaves the others readable. */
+export async function loadExecutionDiscovery(input: FacetRailInput, context: LoadContext): Promise<{ readonly facets: FacetRailProps; readonly charts: ExecutionChartsProps }> {
+  const range = rangeOf(input.range, context);
+  const chart = async (title: string, series: 'verdict' | 'verifier'): Promise<ChartProps> => {
+    const plan = 'code' in range ? undefined : executionsBy(series, input, range);
+    const chartInput: ChartInput = { type: 'timeseries', title, sql: plan?.sql ?? '-', x: 'at', y: ['executions'], series, ...('code' in range ? {} : { range }) };
+    if (!plan) return { input: chartInput, result: { state: 'error', problem: range as Problem } };
+    const [read] = await context.executor.run([query(plan.sql, plan.params)], context.signal);
+    return { input: chartInput, executed: plan, result: read.ok ? shapeChart(chartInput, read.value as QueryResult) : failed(read.problem) };
+  };
+  const [facets, verdicts, verifiers] = await Promise.all([
+    loadFacetRail(input, context), chart('Executions', 'verdict'), chart('By Verifier', 'verifier')
+  ]);
+  const read = verifiers.result;
+  let verifierSeries: ExecutionChartsProps['verifierSeries'] = { top: [], more: 0 };
+  if (read.state === 'populated') {
+    const at = (name: string) => read.data.columns.findIndex((column) => column.name === name);
+    const [place, verifier, count] = ['place', 'verifier', 'verifiers'].map(at);
+    const named = read.data.rows.filter((row) => row[place] !== null);
+    const top = [...new Map(named.map((row) => [Number(row[place]), String(row[verifier])])).entries()].sort(([a], [b]) => a - b).map(([, uid]) => uid);
+    verifierSeries = { top, more: Math.max(0, Number(read.data.rows[0]?.[count] ?? 0) - NAMED_VERIFIERS) };
+  }
+  return { facets, charts: { verdicts, verifiers, verifierSeries, ...('code' in range ? {} : { bucket: executionBucket(range) }) } };
 }
 
 /** One side of a pull request as its admission pinned it. */

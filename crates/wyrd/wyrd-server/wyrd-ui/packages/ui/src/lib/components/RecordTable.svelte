@@ -73,7 +73,7 @@
 
   const TONES: Record<number, Tone> = { 0: 'neutral', 1: 'ok', 2: 'danger' };
   const NOUNS = { traces: ['trace', 'traces'], spans: ['span', 'spans'], logs: ['record', 'records'], metrics: ['point', 'points'], executions: ['execution', 'executions'] } as const;
-  /** An execution's outcome columns stay in view at the right while its identity columns scroll beneath them. */
+  /** An execution's outcome columns, Status and Verdict, keep a fixed width at the right of the row. */
   const pinned = (column: string) => (signal === 'executions' && (column === 'status' || column === 'verdict') ? `pin pin-${column}` : undefined);
   /** When an execution was accepted: the clock time alone within the last day, else the date too. */
   const recorded = (value: string) => (Date.now() - Date.parse(value) < 86_400_000 ? value.slice(11, 19) : text('recorded_at', value));
@@ -83,9 +83,6 @@
     const n = (verdict: string | null) => members.filter((row) => row[at] === verdict).length;
     return [counted(members.length), ...EXECUTION_VERDICTS.filter((verdict) => n(verdict)).map((verdict) => `${n(verdict)} ${verdict}`), ...(n(null) ? [`${n(null)} no verdict`] : [])].join(' · ');
   }
-  /** The executions table's `min-width` in its style: below it the table scrolls sideways and the foot says so. */
-  const EXECUTIONS_MIN = 880;
-  let width = $state(0);
   /** Groups the reader collapsed, by key. */
   let collapsed = $state.raw<ReadonlySet<string>>(new Set());
   const UNSETTLED = 'No result of this direct execution is retained.';
@@ -310,7 +307,6 @@
         class:wrap
         role="region"
         aria-label="{signal ?? 'Query'} rows"
-        bind:clientWidth={width}
         {onscroll}
         onmouseenter={() => (reading = true)}
         onmouseleave={(event) => (reading = event.currentTarget.scrollTop > 0)}
@@ -405,7 +401,7 @@
       </div>
       {#if more}
         <p class="foot">
-          <span>Showing {fmtCount(rows.rows.length)} of {fmtCount(more.total)} · {ordering}{#if width && width < EXECUTIONS_MIN}{' '}· scroll the table sideways for every column{/if}{#if !more.next && rows.rows.length < more.total}{' '}· narrow the range or filters to read older {noun}{/if}</span>
+          <span>Showing {fmtCount(rows.rows.length)} of {fmtCount(more.total)} · {ordering}{#if !more.next && rows.rows.length < more.total}{' '}· narrow the range or filters to read older {noun}{/if}</span>
           {#if more.next}<button type="button" class="next" onclick={more.next}>Show {Math.min(LIST_LIMIT, more.total - rows.rows.length)} more</button>{/if}
         </p>
       {:else if page}
@@ -697,29 +693,16 @@
   .null {
     color: var(--muted);
   }
+  /* The executions table fits its region: columns share the width and long values end in an ellipsis. */
   [data-signal='executions'] table {
-    min-width: 880px;
+    table-layout: fixed;
   }
   .pin {
-    position: sticky;
     width: 112px;
-    min-width: 112px;
     box-sizing: border-box;
-    background: var(--surface);
-  }
-  th.pin {
-    z-index: 2;
-  }
-  .pin-status {
-    right: 112px;
-    box-shadow: -1px 0 0 var(--border-soft);
   }
   .pin-verdict {
-    right: 0;
     text-align: right;
-  }
-  tr:hover .pin {
-    background: var(--surface-hover);
   }
   .ghead {
     display: flex;

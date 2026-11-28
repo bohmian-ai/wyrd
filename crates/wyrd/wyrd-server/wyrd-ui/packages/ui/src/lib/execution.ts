@@ -53,7 +53,7 @@ export interface DriftContext {
 export interface ExecutionData {
   readonly status: VerificationExecutionState;
   readonly definition: Part<ExecutionDefinition>;
-  /** Recorded progress, read only when the Verifier has steps or no result is recorded yet. */
+  /** Recorded progress, read for unfinished results, a selected step/history page, or navigation without a readable definition. */
   readonly invocations?: Part<CardTypes.InvocationPage>;
   /** Retained outputs, read only when the outputs or a step are selected. */
   readonly publications?: Part<CardTypes.PublicationPage>;
@@ -184,8 +184,9 @@ async function readPublication(
 /**
  * Load one exact execution. A refused or missing status ends the load with
  * that outcome and no further read. Otherwise the definition is read, the
- * invocation page only when the Verifier has steps, a step is selected or no
- * result is recorded yet, and the selection adds only what it names: the publication page for
+ * invocation page only when a step or history page is selected, no result
+ * is recorded yet, or the definition cannot name the recorded steps. The
+ * selection adds only what it names: the publication page for
  * the outputs or a step, completed details when asked for or the report is selected and the
  * execution has a result, the open finding's feedback, one publication, one source slot's members, the
  * accepted inputs, one drift requirement's recorded context, or a pull
@@ -216,9 +217,8 @@ export async function loadExecution(input: ExecutionInput, context: Context): Pr
         : one({ op: 'verification.get_execution_details', execution_id: id }).then((read) => part<CardTypes.VerificationDetails>(read));
   const [definition, invocations, publications, details, feedback, selected, members, inputs, drift, repository] = await Promise.all([
     defined,
-    // Step states come from recorded progress, and so do requirement states until a result is recorded. Without a readable definition, recorded progress is the only list of steps to select.
     defined.then(async (definition) => {
-      if (state.result && type !== 'step' && definition.state === 'populated' && !definition.data.graph.steps.length) return undefined;
+      if (state.result && type !== 'step' && !input.invocations && definition.state === 'populated') return undefined;
       const read = await one({ op: 'verification.list_invocations', execution_id: id, limit: EXECUTION_PAGE, ...(input.invocations ? { cursor: input.invocations } : {}) });
       return absent(read) ? undefined : part<CardTypes.InvocationPage>(read);
     }),

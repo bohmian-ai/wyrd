@@ -1,10 +1,10 @@
 <!--
-  The Observe Overview: what the tenant's Services did over one range, from
-  the traces, logs and metrics they sent. Requests, errors and latency count
-  observed root spans; a Service that sends no traces, or a signal the reader
-  cannot read, says so instead of reading zero. Every control and link is a
-  URL, so the selection survives reload, Back and a shared link, and each
-  signal opens over the same range, Service and environment.
+  The Observe Overview: what the tenant's traced Services did over one range.
+  Requests, errors and latency count observed root spans; each Service row
+  counts its own entry spans. A signal the reader cannot read says so instead
+  of reading zero. Every control and link is a URL, so the selection survives
+  reload, Back and a shared link, and each signal opens over the same range,
+  Service and environment.
 -->
 <script lang="ts">
   import '$lib/console.css';
@@ -19,14 +19,8 @@
   let { data, form }: PageProps = $props();
   const SIGNALS = { traces: 'Traces', logs: 'Logs', metrics: 'Metrics' } as const;
   const LABELS: Record<string, string> = { '1h': '1 hour', '6h': '6 hours', '24h': '24 hours', '7d': '7 days' };
-  /**
-   * How far a live signal's or Service's newest record may trail the newest
-   * record of the rest before it reads Delayed or stopped.
-   * ponytail: one fixed lag for every range; a per-signal ingest SLO from the server when one exists.
-   */
-  const LAG = 15 * 60_000;
   type Signal = keyof typeof SIGNALS;
-  type Row = { name: string; version: string | null; env: string | null; requests?: number; errors?: number; p95?: number; errorLogs?: number; latest: number; signals: Set<Signal> };
+  type Row = { name: string; version: string | null; env: string | null; requests: number; errors: number; p95?: number };
 
   const base = $derived(`/t/${encodeURIComponent(data.tenant.key)}`);
   const sel = $derived(data.selection);
@@ -37,63 +31,27 @@
     read?.state === 'populated' ? read.data.rows.map((row) => Object.fromEntries(read.data.columns.map((column, at) => [column.name, row[at]]))) : [];
   const unread = (read: Loaded<QueryResult> | undefined) => (read && (read.state === 'denied' || read.state === 'error') ? read : undefined);
   const why = (read: { state: string }) => (read.state === 'denied' ? 'Not readable' : 'Unavailable');
-  const key = (record: Record<string, unknown>) => JSON.stringify([record.service_name, record.service_version, record.deployment_environment]);
 
-  /** Traced rows in the server's order, then Services that send only logs, then only metrics. */
-  const rows = $derived.by(() => {
-    if (!ov) return [];
-    const composed = new Map<string, Row>();
-    const add = (record: Record<string, unknown>, signal: Signal) => {
-      const at = key(record);
-      const row = composed.get(at) ?? { name: String(record.service_name), version: (record.service_version as string | null) ?? null, env: (record.deployment_environment as string | null) ?? null, latest: 0, signals: new Set() };
-      row.signals.add(signal);
-      row.latest = Math.max(row.latest, parseInstant(record.latest));
-      if (signal === 'traces') Object.assign(row, { requests: Number(record.requests), errors: Number(record.errors ?? 0), p95: record.p95_ms === null ? undefined : Number(record.p95_ms) });
-      if (signal === 'logs') row.errorLogs = Number(record.error_logs);
-      composed.set(at, row);
-    };
-    for (const record of records(ov.services)) add(record, 'traces');
-    for (const record of records(ov.logs)) add(record, 'logs');
-    for (const record of records(ov.metrics)) add(record, 'metrics');
-    return [...composed.values()];
-  });
+  const rows = $derived<Row[]>(
+    records(ov?.services).map((record) => ({
+      name: String(record.service_name),
+      version: (record.service_version as string | null) ?? null,
+      env: (record.deployment_environment as string | null) ?? null,
+      requests: Number(record.requests),
+      errors: Number(record.errors ?? 0),
+      p95: record.p95_ms === null ? undefined : Number(record.p95_ms)
+    }))
+  );
   const totals = $derived(records(ov?.totals)[0]);
   const logTotals = $derived(records(ov?.logTotals)[0]);
-  const sections = $derived(ov ? [ov.totals, ov.logTotals, ov.metrics] : []);
-  const denied = $derived(sections.length > 0 && sections.every((each) => each.state === 'denied') ? (ov?.totals as { problem: { code: string } }) : undefined);
-  const down = $derived(!denied && sections.length > 0 && sections.every((each) => unread(each)) ? (unread(ov?.totals) as { problem: { code: string } }) : undefined);
-  const empty = $derived(ov !== undefined && Object.values(ov.choices).every((each) => each.state === 'empty'));
-  const untraced = $derived([...new Set(rows.filter((row) => !row.signals.has('traces')).map((row) => row.name))]);
-  const traced = $derived(new Set(rows.filter((row) => row.signals.has('traces')).map((row) => row.name)).size);
-  const logged = $derived(new Set(rows.filter((row) => row.signals.has('logs')).map((row) => row.name)).size);
+  const denied = $derived(ov?.totals.state === 'denied' ? ov.totals : undefined);
+  const down = $derived(ov?.totals.state === 'error' ? ov.totals : undefined);
+  const empty = $derived(ov?.choices.services.state === 'empty');
   const choices = $derived.by(() => {
-    const all = ov ? Object.values(ov.choices).flatMap((each) => records(each)) : [];
-    const sorted = (values: unknown[], chosen?: string) => [...new Set([...values.filter((each): each is string => typeof each === 'string'), ...(chosen ? [chosen] : [])])].sort();
-    return { services: sorted(all.map((each) => each.service_name), sel.service), environments: sorted(all.map((each) => each.deployment_environment), sel.environment) };
+    const listed = (read: Loaded<QueryResult> | undefined, column: string, chosen?: string) =>
+      [...new Set([...records(read).map((each) => each[column]).filter((each): each is string => typeof each === 'string'), ...(chosen ? [chosen] : [])])].sort();
+    return { services: listed(ov?.choices.services, 'service_name', sel.service), environments: listed(ov?.choices.environments, 'deployment_environment', sel.environment) };
   });
-  /** Each row's newest record per signal it sends, from that signal's own read. */
-  const seen = $derived.by(() => {
-    const at = new Map<string, number>();
-    if (ov) for (const [signal, read] of [['traces', ov.services], ['logs', ov.logs], ['metrics', ov.metrics]] as const) for (const record of records(read)) at.set(`${signal} ${key(record)}`, parseInstant(record.latest));
-    return at;
-  });
-  const signalLatest = (signal: Signal, row: Row) => seen.get(`${signal} ${JSON.stringify([row.name, row.version, row.env])}`) ?? 0;
-  /** Only a live preset can lag: an absolute range ends where the reader put it. */
-  const live = $derived(!sel.from);
-  const coverage = $derived.by(() => {
-    const each = (['traces', 'logs', 'metrics'] as const).map((signal) => {
-      const read = ov && { traces: ov.services, logs: ov.logs, metrics: ov.metrics }[signal];
-      const reporting = rows.filter((row) => row.signals.has(signal));
-      return { signal, unread: unread(read), reporting, latest: reporting.length ? Math.max(...reporting.map((row) => signalLatest(signal, row))) : undefined, silent: rows.filter((row) => !row.signals.has(signal)) };
-    });
-    const newest = Math.max(0, ...each.map((signal) => signal.latest ?? 0));
-    return each.map((signal) => ({ ...signal, delayed: live && signal.latest !== undefined && signal.latest < newest - LAG }));
-  });
-  const delayed = $derived(coverage.filter((each) => each.delayed));
-  const tracesThrough = $derived(coverage.find((each) => each.signal === 'traces' && each.delayed)?.latest);
-  /** A live row whose newest record trails its signals' newest record from any Service has stopped sending. */
-  const stopped = (row: Row) => live && [...row.signals].every((signal) => signalLatest(signal, row) < (coverage.find((each) => each.signal === signal)?.latest ?? 0) - LAG);
-  const halted = $derived(rows.filter(stopped));
 
   const here = (next: Partial<OverviewState>) => `?${writeOverview({ ...sel, ...next })}`;
   const pick = (field: 'service' | 'environment') => (event: Event) => goto(here({ [field]: (event.currentTarget as HTMLSelectElement).value || undefined }), { keepFocus: true, noScroll: true });
@@ -201,7 +159,6 @@
         <button class="app-control" type="submit" data-testid="save-dashboard">Save as dashboard</button>
       </form>
       <span class="freshness" data-testid="observe-freshness">
-        {#if delayed.length || halted.length}<span class="pill warn"><span class="g" aria-hidden="true">!</span>Partial</span>{/if}
         <span>{sel.from ? `${clock(ov.range.from).replace(' UTC', '')} to ${clock(ov.range.to)}` : `Last ${LABELS[sel.last]} to ${hhmm(Date.parse(ov.range.to))} UTC`}</span>
       </span>
     </div>
@@ -215,33 +172,21 @@
       </div>
     {:else if empty}
       <div class="card empty" data-testid="observe-empty">
-        <b>No telemetry in this range</b>
-        <p>Services appear here once they send OpenTelemetry traces, logs or metrics to this workspace with a <span class="mono">service.name</span>. Traffic, errors and latency come from traces; a service that sends only logs or metrics is listed without them.</p>
+        <b>No traces in this range</b>
+        <p>Services appear here once they send OpenTelemetry traces to this workspace with a <span class="mono">service.name</span>. Logs and metrics are on their own tabs.</p>
         <a class="app-control primary" href="{base}/observe">Send telemetry to Wyrd</a>
       </div>
-    {:else if !rows.length && !unread(ov.services) && !unread(ov.logs) && !unread(ov.metrics)}
+    {:else if !rows.length && !unread(ov.services)}
       <div class="card empty" data-testid="observe-no-match">
         <b>No service matches these filters</b>
         <p>Nothing was observed for {sel.service ?? 'any service'} in {sel.environment ?? 'any environment'} over this range. Choose another environment or service, or clear the filters.</p>
         <a class="app-control" href={here({ environment: undefined, service: undefined })}>Clear filters</a>
       </div>
     {:else}
-      {#if delayed.length || halted.length}
-        {@const current = coverage.filter((each) => !each.delayed && !each.unread && each.latest !== undefined).map((each) => SIGNALS[each.signal])}
-        <div class="note warn" data-testid="observe-partial">
-          <span class="g" aria-hidden="true">!</span>
-          <div class="grow">
-            {#each delayed as each (each.signal)}{SIGNALS[each.signal]} after {hhmm(each.latest ?? 0)} UTC have not arrived yet{each.signal === 'traces' ? ', so requests, errors and latency stop there; charts show the gap as missing, not zero' : ''}. {/each}
-            {#if delayed.length && current.length}{current.join(' and ')} {current.length === 1 ? 'is' : 'are'} current. {/if}
-            {#each halted as row (JSON.stringify([row.name, row.version, row.env]))}{row.name} in {row.env ?? 'no environment'} has sent nothing since {hhmm(row.latest)} UTC. {/each}
-          </div>
-        </div>
-      {/if}
 
       <div class="stats" data-testid="observe-stats">
         <div class="stat" data-testid="stat-requests">
-          {#if unread(ov.totals)}<span class="v">{why(ov.totals)}</span><span class="k mono">{unread(ov.totals)?.problem.code}</span>
-          {:else}<span class="v">{totals ? fmtCompact(Number(totals.requests)) : '—'}</span><span class="k">Requests · root spans{tracesThrough === undefined ? '' : ` · through ${hhmm(tracesThrough)} UTC`}</span>{/if}
+          <span class="v">{totals ? fmtCompact(Number(totals.requests)) : '—'}</span><span class="k">Requests · root spans</span>
         </div>
         <div class="stat" data-testid="stat-errors">
           <span class="v">{totals ? pct(totals.error_rate) : '—'}</span><span class="k">{totals ? `${fmtNumber(Number(totals.errors))} root spans with status Error` : 'No traces'}</span>
@@ -251,13 +196,8 @@
           {#if unread(ov.logTotals)}<span class="v">{why(ov.logTotals)}</span><span class="k mono">{unread(ov.logTotals)?.problem.code}</span>
           {:else}<span class="v">{logTotals ? fmtCompact(Number(logTotals.error_logs)) : '—'}</span><span class="k">{logTotals ? 'Error logs · severity ERROR or above' : 'No logs'}</span>{/if}
         </div>
-        <div class="stat" data-testid="stat-services"><span class="v">{rows.length}</span><span class="k">Services reporting any readable signal</span></div>
+        <div class="stat" data-testid="stat-services"><span class="v">{rows.length}</span><span class="k">Traced services</span></div>
       </div>
-      <p class="population muted small" data-testid="observe-population">
-        Requests, errors and latency count root spans, the entry span of each trace, from {traced} {traced === 1 ? 'service' : 'services'} that send traces. They are the sampled traces Wyrd received, not all traffic.
-        {#if untraced.length}{untraced.join(' and ')} {untraced.length === 1 ? 'sends' : 'send'} no traces and {untraced.length === 1 ? 'is' : 'are'} not counted in them.{/if}
-        Error logs come from {logged} {logged === 1 ? 'service' : 'services'} that send logs.
-      </p>
 
       {#if totals}
         <div class="grid3">
@@ -276,23 +216,22 @@
         <div class="tablewrap flat" role="region" aria-label="Services table" tabindex="0">
           <table>
             <thead>
-              <tr><th>Service</th><th>Environment</th><th class="right">Requests</th><th class="right">Errors</th><th class="right">Error rate</th><th class="right">p95</th><th class="right">Error logs</th><th>Last signal</th><th>Open</th></tr>
+              <tr><th>Service</th><th>Environment</th><th class="right">Requests</th><th class="right">Errors</th><th class="right">Error rate</th><th class="right">p95</th><th>Open</th></tr>
             </thead>
             <tbody>
+              {#if unread(ov.services)}
+                <tr><td colspan="7"><span class="unknown">{why(ov.services)}</span> <span class="mono">{unread(ov.services)?.problem.code}</span></td></tr>
+              {/if}
               {#each rows as row (JSON.stringify([row.name, row.version, row.env]))}
                 <tr data-service={row.name} data-env={row.env ?? ''}>
-                  <td class="svc"><a href={serviceHref(row)} data-testid="service-link">{row.name}</a>{#if row.version}{@const what = ov.descriptions[`${row.name}@${row.version}`]}<span class="muted small" data-testid="service-what">{#if what}{`${what} · `}{/if}<span class="mono">{row.version}</span></span>{/if}</td>
+                  <td class="svc"><a href={serviceHref(row)} data-testid="service-link">{row.name}</a>{#if row.version}<span class="muted small mono">{row.version}</span>{/if}</td>
                   <td>{row.env ?? '—'}</td>
-                  <td class="num">{#if row.requests !== undefined}{fmtNumber(row.requests)}{:else if unread(ov.services)}<span class="unknown">{why(ov.services)}</span>{:else}<span class="unknown">No traces</span>{/if}</td>
-                  <td class="num">{row.errors === undefined ? '—' : fmtNumber(row.errors)}</td>
-                  <td class="num">{row.requests ? pct(((row.errors ?? 0) * 100) / row.requests) : '—'}</td>
+                  <td class="num">{fmtNumber(row.requests)}</td>
+                  <td class="num">{fmtNumber(row.errors)}</td>
+                  <td class="num">{row.requests ? pct((row.errors * 100) / row.requests) : '—'}</td>
                   <td class="num">{row.p95 === undefined ? '—' : ms(row.p95)}</td>
-                  <td class="num">{#if row.errorLogs !== undefined}{fmtNumber(row.errorLogs)}{:else if unread(ov.logs)}<span class="unknown">{why(ov.logs)}</span>{:else}<span class="unknown">No logs</span>{/if}</td>
-                  <td class="nowrap">{#if stopped(row)}<span class="pill warn"><span class="g" aria-hidden="true">!</span>{ago(row.latest)}</span>{:else}<span class="muted">{ago(row.latest) === '0 min ago' ? 'now' : ago(row.latest)}</span>{/if}</td>
                   <td class="open">
-                    {#each ['traces', 'logs', 'metrics'] as const as signal (signal)}
-                      {#if row.signals.has(signal)}<a href={signalHref(signal, row)} data-testid="open-{signal}">{SIGNALS[signal]}</a>{/if}
-                    {/each}
+                    {#each ['traces', 'logs'] as const as signal (signal)}<a href={signalHref(signal, row)} data-testid="open-{signal}">{SIGNALS[signal]}</a>{/each}
                   </td>
                 </tr>
               {/each}
@@ -300,64 +239,34 @@
           </table>
         </div>
         <div class="cardfoot">
-          <span>Figures are root spans and log records; "No traces" or "No logs" means the service sends no such signal, not zero.</span>
-          {#if ov.truncated}<span data-testid="observe-truncated">More service versions were observed than listed: each signal lists its first {OVERVIEW_SERVICES}. Choose a service or environment to see the rest.</span>{/if}
+          <span>Each service counts its entry spans: its server and consumer spans, and the traces it starts.</span>
+          {#if ov.truncated}<span data-testid="observe-truncated">More service versions were observed than listed: the first {OVERVIEW_SERVICES} are shown. Choose a service or environment to see the rest.</span>{/if}
         </div>
       </section>
 
-      <div class="grid2 pair">
-        <section class="card" aria-labelledby="ob-failures">
-          <header><h2 id="ob-failures">Recent failures</h2><span class="muted small">root spans with status Error, newest first</span></header>
-          <ul class="failures" data-testid="observe-failures">
-            {#if unread(ov.failures)}
-              <li class="muted">{why(ov.failures)} <span class="mono">{unread(ov.failures)?.problem.code}</span></li>
+      <section class="card" aria-labelledby="ob-failures">
+        <header><h2 id="ob-failures">Recent failures</h2><span class="muted small">root spans with status Error, newest first</span></header>
+        <ul class="failures" data-testid="observe-failures">
+          {#if unread(ov.failures)}
+            <li class="muted">{why(ov.failures)} <span class="mono">{unread(ov.failures)?.problem.code}</span></li>
+          {:else}
+            {#each records(ov.failures) as failure (`${failure.trace_id} ${failure.span_id}`)}
+              {@const trace = String(failure.trace_id)}
+              <li>
+                <div class="what"><b>{failure.name}</b><span class="muted small">{failure.service_name} · {failure.deployment_environment ?? '—'} · {ago(parseInstant(failure.start_time_unix_nano))} · {ms(failure.duration_ms)}</span></div>
+                {#if failure.status_message}<div class="why"><span class="g" aria-hidden="true">✕</span>{failure.status_message}</div>{/if}
+                <div class="links">
+                  <a href={signalHref('traces', undefined, [], { trace })} data-testid="failure-trace">Trace</a>
+                  <a href={signalHref('logs', undefined, [{ column: 'trace_id', value: trace }])}>Logs</a>
+                  <span class="mono muted">{trace.slice(0, 8)}…</span>
+                </div>
+              </li>
             {:else}
-              {#each records(ov.failures) as failure (failure.trace_id)}
-                {@const trace = String(failure.trace_id)}
-                <li>
-                  <div class="what"><b>{failure.name}</b><span class="muted small">{failure.service_name} · {failure.deployment_environment ?? '—'} · {ago(parseInstant(failure.start_time_unix_nano))} · {ms(failure.duration_ms)}</span></div>
-                  {#if failure.status_message}<div class="why"><span class="g" aria-hidden="true">✕</span>{failure.status_message}</div>{/if}
-                  <div class="links">
-                    <a href={signalHref('traces', undefined, [], { trace })} data-testid="failure-trace">Trace</a>
-                    <a href={signalHref('logs', undefined, [{ column: 'trace_id', value: trace }])}>Logs</a>
-                    <span class="mono muted">{trace.slice(0, 8)}…</span>
-                  </div>
-                </li>
-              {:else}
-                <li class="muted">No failed root spans in this range{tracesThrough === undefined ? '' : ` received so far (traces through ${hhmm(tracesThrough)} UTC)`}.</li>
-              {/each}
-            {/if}
-          </ul>
-        </section>
-        <section class="card" aria-labelledby="ob-coverage">
-          <header><h2 id="ob-coverage">Signal coverage</h2><span class="muted small">for the services shown</span></header>
-          <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
-          <div class="tablewrap flat" role="region" aria-label="Signal coverage table" tabindex="0">
-            <table data-testid="observe-coverage">
-              <thead><tr><th>Signal</th><th class="right">Services</th><th>Latest record</th><th>Not reporting</th></tr></thead>
-              <tbody>
-                {#each coverage as each (each.signal)}
-                  <tr data-signal={each.signal}>
-                    <td><a href={signalHref(each.signal)}>{SIGNALS[each.signal]}</a></td>
-                    {#if each.unread}
-                      <td colspan="3"><span class="unknown">{why(each.unread)}</span> <span class="mono">{each.unread.problem.code}</span></td>
-                    {:else}
-                      <td class="num">{each.reporting.length} of {rows.length}</td>
-                      <td class="nowrap">
-                        {#if each.latest === undefined}<span class="unknown">None in range</span>
-                        {:else if each.delayed}<span class="pill warn"><span class="g" aria-hidden="true">!</span>Delayed</span> <span class="mono">{hhmm(each.latest)} UTC</span>
-                        {:else}<span class="mono">{hhmm(each.latest)} UTC</span>{/if}
-                      </td>
-                      <td class="small">{each.silent.map((row) => `${row.name} (${row.env ?? '—'})`).join(', ') || '—'}</td>
-                    {/if}
-                  </tr>
-                {/each}
-              </tbody>
-            </table>
-          </div>
-          <div class="cardfoot"><span>Rows count service versions per environment. A missing signal is unknown, never counted as zero.</span></div>
-        </section>
-      </div>
+              <li class="muted">No failed root spans in this range.</li>
+            {/each}
+          {/if}
+        </ul>
+      </section>
     {/if}
   {/if}
 </div>
@@ -374,21 +283,16 @@
   .seg a { white-space: nowrap; }
   .freshness { font: 12px var(--font-mono); color: var(--muted); display: flex; flex-wrap: wrap; gap: 4px 14px; align-items: center; }
   .num { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
-  .nowrap { white-space: nowrap; }
   .small { font-size: 12px; }
   .unknown { color: var(--muted); font-style: italic; }
   .cardfoot { padding: 8px 20px; border-top: 1px solid var(--border-soft); font: 11px var(--font-mono); color: var(--muted); overflow-wrap: anywhere; display: flex; flex-wrap: wrap; gap: 4px 12px; }
   .stat .k.mono { display: block; overflow-wrap: anywhere; }
   .flat { border: 0; border-radius: 0; }
-  .population { margin: -14px 0 20px; max-width: 920px; }
-  .grid2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(440px, 100%), 1fr)); gap: 16px; margin-bottom: 24px; }
   .grid3 { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(320px, 100%), 1fr)); gap: 16px; margin-bottom: 24px; }
-  .grid2 > .card { margin-bottom: 0; min-width: 0; }
   .grid3 > :global(.chart) { min-width: 0; }
   .svc a { font-weight: var(--weight-strong); }
   .svc a, .open a { color: var(--declare); text-decoration: none; }
   .svc > span { display: block; white-space: nowrap; }
-  .pair { align-items: start; }
   td { padding: 10px 16px; }
   .open { white-space: nowrap; }
   .open a + a { margin-left: 12px; }

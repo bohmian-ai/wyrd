@@ -173,7 +173,7 @@
   {#if 'problem' in verify}
     <EmptyState state="error" problem={verify.problem} />
   {:else}
-    <section class="panel overview" aria-label="Timelines" data-panel="charts">
+    <section class="overview" aria-label="Timelines" data-panel="charts">
       <header>
         <p class="h">Drag across either chart to zoom both</p>
         {#if zoomedIn && data.range}
@@ -184,13 +184,13 @@
       {#if support}
         <Updating pending={streamed.pending}>
           <div class="pair">
-            <Chart {...support.charts.verdicts} compact bars colors={VERDICTS} headline={counted(support.charts.verdicts)} {actions} onaction={onaction('Chart')} />
-            <Chart {...support.charts.verifiers} compact bars colors={key(support.charts.verifierSeries)} headline={counted(support.charts.verifiers)} {actions} onaction={onaction('Chart')} />
+            <div class="panel chart"><Chart {...support.charts.verdicts} compact bars bucket={support.charts.bucket} colors={VERDICTS} headline={counted(support.charts.verdicts)} {actions} onaction={onaction('Chart')} /></div>
+            <div class="panel chart"><Chart {...support.charts.verifiers} compact bars bucket={support.charts.bucket} colors={key(support.charts.verifierSeries)} headline={counted(support.charts.verifiers)} {actions} onaction={onaction('Chart')} /></div>
           </div>
         </Updating>
       {:else}
         <div class="pair">
-          <EmptyState state={streamed.problem ? 'error' : 'loading'} problem={streamed.problem} title={streamed.problem ? undefined : 'Reading the timelines'} />
+          <div class="panel chart"><EmptyState state={streamed.problem ? 'error' : 'loading'} problem={streamed.problem} title={streamed.problem ? undefined : 'Reading the timelines'} /></div>
         </div>
       {/if}
     </section>
@@ -308,6 +308,11 @@
     background: var(--surface);
   }
   .overview {
+    display: grid;
+    gap: 8px;
+  }
+  .chart {
+    min-width: 0;
     padding: 12px 14px;
   }
   .overview header {
@@ -387,27 +392,9 @@
     gap: 16px;
     align-items: start;
   }
-  /* Eight columns: tighter cells fit a wide screen; narrower, the table scrolls sideways. */
+  /* Eight columns: tighter cells leave each value more room. */
   [data-panel='list'] :global(:is(th, td)) {
     padding-inline: 8px;
-  }
-  /* Status and Verdict, the last two columns, stay in view while the rest scrolls sideways. */
-  [data-panel='list'] :global(:is(th, td):nth-last-child(-n + 2)) {
-    position: sticky;
-    right: 0;
-    background: var(--surface);
-  }
-  [data-panel='list'] :global(:is(th, td):last-child) {
-    box-sizing: border-box;
-    width: 116px;
-    min-width: 116px;
-  }
-  [data-panel='list'] :global(:is(th, td):nth-last-child(2)) {
-    right: 116px;
-  }
-  [data-panel='list'] :global(tr.group th) {
-    position: static;
-    width: auto;
   }
   @media (max-width: 720px) {
     .top,

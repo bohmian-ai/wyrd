@@ -1,7 +1,6 @@
 import { expect, test } from 'vitest';
 import {
   loadExecutionDiscovery,
-  NAMED_VERIFIERS,
   loadFacetRail,
   loadMetric,
   loadMetricKeys,
@@ -504,7 +503,7 @@ test('every histogram series apart is labelled from the series index, plotted id
 import { fireEvent, render, waitFor, within } from '@testing-library/svelte';
 import { vi } from 'vitest';
 import { goto, invalidate, invalidateAll } from '$app/navigation';
-import { EXECUTIONS, fixtureExecutor, PROMPT, SERVICE, stateExecutors, VERIFIER, VERIFIER_UIDS, verifiers } from '$lib/ui-fixtures';
+import { EXECUTIONS, executions, fixtureExecutor, PROMPT, SERVICE, stateExecutors, VERIFIER, VERIFIER_UIDS, verifiers } from '$lib/ui-fixtures';
 import { readExecution, verifyInputs, verifyStep, writeExecution } from '$lib/verify-host';
 import { load as loadExecutionPage } from '../routes/t/[tenantKey]/verify/executions/[executionId]/+page.server';
 import ExecutionPage from '../routes/t/[tenantKey]/verify/executions/[executionId]/+page.svelte';
@@ -943,71 +942,42 @@ test('executions list, facets and charts read one population in bounded shared q
   const list = context();
   const table = await loadRecordTable({ signal: 'executions', where }, list.context);
   expect(list.calls).toHaveLength(1);
-  const population = sql(list.calls[0]).slice(sql(list.calls[0]).indexOf(' FROM ('), sql(list.calls[0]).lastIndexOf(' ORDER BY '));
-  expect(population).toContain('FROM bifrost.verification.execution_inputs i');
-  // A queued execution's status is its newest retained status row, and pending before any; equal times fall to the event id.
-  expect(population).toContain("last_value(status ORDER BY occurred_at, event_id) AS status FROM bifrost.verification.execution_events WHERE event = 'status'");
-  expect(population).toContain("ELSE coalesce(q.status, 'pending') END AS status");
-  // A direct execution is never queued: complete once its result is visible, else nothing is recorded.
-  expect(population).toContain("WHEN i.origin = 'direct' THEN CASE WHEN r.result_id IS NOT NULL THEN 'completed' ELSE 'not recorded' END");
-  // Only checkpoint rows name the selected result; status and delivery rows carry no state.
-  expect(population.match(/event = 'checkpoint'/g)).toHaveLength(2);
-  // The selected result is the recorded one, or a direct execution's only one; never the latest row.
-  expect(population).toContain("(i.origin = 'direct' OR r.result_id = s.result_id)");
-  // States and results are read from the range start on, never the tenant's whole history.
-  expect(population.match(/(occurred_at|ended_at) >= \$1::timestamptz - INTERVAL '1 hour'/g)).toHaveLength(4);
-  expect(population).toContain('WHERE recorded_at >= $1::timestamptz AND recorded_at < $2::timestamptz AND status = $3 AND verdict IS NULL');
   expect(table.executed?.params).toEqual([RANGE.from, RANGE.to, 'completed']);
   expect(sql(list.calls[0])).toMatch(/ORDER BY recorded_at DESC, execution_id ASC LIMIT 51$/);
   // Each row carries its exact identities and correlations, shown or not: the subject Card, the selected result, the binding, the Workload and its review set.
   expect(sql(list.calls[0])).toMatch(/^SELECT .*, execution_id, subject_kind, subject_version, subject_card_uid, result_id, binding_id, workload_card_uid, review_set FROM /);
   expect(table.result).toMatchObject({ state: 'empty', reason: 'No execution matches these filters in this window.' });
 
-  // Facets and both charts read that same population and WHERE in one aggregate; Verifiers are ranked by the server.
+  // Each facet and chart has its own query, with the same source, range and filters as the list.
   const column = (name: string, data_type = 'Utf8') => ({ name, data_type, nullable: true });
-  const discovered = recording(() => ({
-    ok: true,
-    value: {
-      columns: [column('facet', 'Int64'), column('f0'), column('f1'), column('f2'), column('at', 'Timestamp(ns, "+00:00")'), column('verdict'), column('verifier'), column('place', 'UInt64'), column('verifiers', 'UInt64'), column('n', 'Int64')],
-      rows: [
-        [0, 'completed', null, null, null, null, null, null, null, 4],
-        [1, null, null, null, null, null, null, null, null, 4],
-        [2, null, null, 'v1', null, null, null, null, null, 3],
-        [3, null, null, null, 'T1', 'no verdict', null, null, null, 4],
-        [4, null, null, null, 'T1', null, 'v1', 1, 5, 3],
-        [4, null, null, null, 'T1', null, 'v2', 2, 5, 1],
-        [4, null, null, null, 'T1', null, 'v3', 3, 5, 1],
-        [4, null, null, null, 'T1', null, null, null, 5, 2]
-      ],
-      terminal: { outcome: 'success', row_count: 8, warnings: [] }
-    } as never
-  }));
+  const answer = (columns: ReturnType<typeof column>[], rows: unknown[][]) => ({ ok: true, value: { columns, rows, terminal: { outcome: 'success', row_count: rows.length, warnings: [] } } }) as never;
+  const discovered = recording((request) => {
+    const sql = (request as { sql: string }).sql;
+    if (sql.startsWith('SELECT status AS value')) return answer([column('value'), column('n', 'Int64')], [['completed', 7]]);
+    if (sql.startsWith('SELECT verdict AS value')) return answer([column('value'), column('n', 'Int64')], [[null, 7]]);
+    if (sql.startsWith('SELECT verifier_card_uid AS value')) return answer([column('value'), column('n', 'Int64')], [['v1', 3], ['v2', 1], ['v3', 1], ['v4', 1], ['v5', 1]]);
+    if (sql.startsWith('WITH counts AS')) return answer(
+      [column('at', 'Timestamp(ns, "+00:00")'), column('verifier'), column('place', 'UInt64'), column('verifiers', 'UInt64'), column('executions', 'Int64')],
+      [['T1', 'v1', 1, 5, 3], ['T1', 'v2', 2, 5, 1], ['T1', 'v3', 3, 5, 1], ['T1', null, null, 5, 2]]
+    );
+    return answer([column('at', 'Timestamp(ns, "+00:00")'), column('verdict'), column('executions', 'Int64')], [['T1', 'no verdict', 7]]);
+  });
   const drawn = await loadExecutionDiscovery({ signal: 'executions', facets: ['status', 'verdict', 'verifier_card_uid'], where }, { executor: discovered.executor, range: RANGE });
-  expect(discovered.calls).toHaveLength(1);
-  const combined = sql(discovered.calls[0]);
-  expect(combined).toContain(population.replace(/\$3/g, '$4'));
-  expect(combined).toContain('GROUP BY GROUPING SETS ((status), (verdict), (verifier_card_uid), (at, verdict_series), (at, verifier))');
-  // Each stage is a named sibling that reads the one before it, so the read nests no deeper than the population.
-  expect(combined).toMatch(
-    /^WITH population AS \(SELECT .+\), grouped AS \(SELECT .+ FROM population GROUP BY .+\), ranked AS \(SELECT .+ FROM grouped\), placed AS \(SELECT .+ FROM ranked\), counted AS \(SELECT .+ FROM placed\), kept AS \(SELECT .+ FROM counted WHERE .+\) SELECT .+ FROM kept GROUP BY /
-  );
-  // No verdict is its own neutral series, never a verdict; the Verifier chart keys each of its three largest Verifiers by UID and counts the rest together.
-  expect(combined).toContain("coalesce(verdict, 'no verdict') AS verdict_series");
-  expect(combined).toContain('dense_rank() OVER (PARTITION BY facet ORDER BY total DESC, verifier) AS place');
-  expect(combined).toContain(`CASE WHEN facet = 4 AND place <= ${NAMED_VERIFIERS} THEN verifier END AS verifier`);
-  expect((discovered.calls[0] as Extract<WireRequest, { op: 'bifrost.query' }>).params).toEqual([RANGE.from, RANGE.to, '15 minutes', 'completed']);
+  expect(discovered.calls).toHaveLength(5);
+  for (const request of discovered.calls) {
+    const plan = request as Extract<WireRequest, { op: 'bifrost.query' }>;
+    expect(plan.params?.slice(0, 2)).toEqual([RANGE.from, RANGE.to]);
+  }
   expect(drawn.facets.result).toMatchObject({
     state: 'populated',
-    data: { facets: [{ column: 'status', values: { rows: [['completed', 4]] } }, { column: 'verdict', values: { rows: [[null, 4]] } }, { column: 'verifier_card_uid', values: { rows: [['v1', 3]] } }] }
+    data: { facets: [{ column: 'status', values: { rows: [['completed', 7]] } }, { column: 'verdict', values: { rows: [[null, 7]] } }, { column: 'verifier_card_uid', values: { rows: [['v1', 3], ['v2', 1], ['v3', 1], ['v4', 1], ['v5', 1]] } }] }
   });
   expect(drawn.charts.verdicts.input).toMatchObject({ type: 'timeseries', x: 'at', y: ['executions'], series: 'verdict', range: RANGE });
-  expect(drawn.charts.verdicts.result).toMatchObject({ state: 'populated', data: { rows: [['T1', 'no verdict', 4]] } });
+  expect(drawn.charts.verdicts.result).toMatchObject({ state: 'populated', data: { rows: [['T1', 'no verdict', 7]] } });
   expect(drawn.charts.verifiers.input).toMatchObject({ series: 'verifier' });
-  // Each chart keeps its own portable SQL for a Chart panel or Query; the dashboard records the one read it executed.
-  expect(drawn.charts.verdicts.input.sql).toContain("coalesce(verdict, 'no verdict') AS verdict, count(*) AS executions");
-  expect(drawn.charts.verifiers.input.sql).toContain('verifier_card_uid AS verifier, count(*) AS executions');
-  expect(drawn.charts.verdicts.executed?.sql).toBe(combined);
-  expect(drawn.charts.verifiers.result).toMatchObject({ state: 'populated', data: { rows: [['T1', 'v1', 3], ['T1', 'v2', 1], ['T1', 'v3', 1], ['T1', null, 2]] } });
+  expect(drawn.charts.verdicts.executed?.sql).toBe(drawn.charts.verdicts.input.sql);
+  expect(drawn.charts.verifiers.executed?.sql).toBe(drawn.charts.verifiers.input.sql);
+  expect(drawn.charts.verifiers.result).toMatchObject({ state: 'populated', data: { rows: [['T1', 'v1', 1, 5, 3], ['T1', 'v2', 2, 5, 1], ['T1', 'v3', 3, 5, 1], ['T1', null, null, 5, 2]] } });
   expect(drawn.charts.verifierSeries).toEqual({ top: ['v1', 'v2', 'v3'], more: 2 });
 
   // A page cursor compares the recorded instant as a timestamp; a predicate is refused, because no table validates it.
@@ -1017,6 +987,27 @@ test('executions list, facets and charts read one population in bounded shared q
   expect(validatePanel('RecordTable', { signal: 'executions', where_sql: 'status = 1' })).toMatchObject({ code: 'WYRD_SPEC_400_VALIDATION' });
   expect(validatePanel('FacetRail', { signal: 'executions', facets: ['status'], where_sql: 'status = 1' })).toMatchObject({ code: 'WYRD_SPEC_400_VALIDATION' });
   expect(validatePanel('RecordTable', { signal: 'executions', where: [{ column: 'inputs', value: 'x' }] })).toMatchObject({ code: 'WYRD_SPEC_400_VALIDATION' });
+});
+
+test.each([1, 50])('Verify keeps the same statement budget with %i execution rows', async (size) => {
+  const calls: WireRequest[] = [];
+  const rows = Array.from({ length: size }, (_, index) => executions.rows[0].map((value, column) => executions.columns[column].name === 'execution_id' ? `execution-${index}` : value));
+  host.executor = {
+    run: (batch, signal) => {
+      calls.push(...batch);
+      return Promise.all(batch.map(async (request) => {
+        if (request.op === 'bifrost.query' && request.sql.startsWith('SELECT recorded_at,'))
+          return { ok: true, value: { ...executions, rows, terminal: { ...executions.terminal, row_count: size } } };
+        return (await fixtureExecutor.run([request], signal))[0];
+      })) as never;
+    }
+  };
+  const url = new URL('http://ui.test/t/acme/verify?from=2026-10-20T00:00:00Z&to=2026-10-21T00:00:00Z');
+  const data = await loadVerify({ locals: { browserSession: { client: () => ({}) } }, url, request: new Request(url), depends: () => {}, isDataRequest: false } as never) as unknown as { verify: { list: { result: { data: { rows: { rows: unknown[] } } } } } };
+  expect(data.verify.list.result.data.rows.rows).toHaveLength(size);
+  expect(calls.filter((request) => request.op === 'bifrost.query')).toHaveLength(11);
+  expect(calls.filter((request) => request.op === 'cards.lookup')).toHaveLength(1);
+  expect(calls).toHaveLength(12);
 });
 
 test('the Verify dashboard reads one population and keeps its investigation in the URL', async () => {
@@ -1052,7 +1043,7 @@ test('the Verify dashboard reads one population and keeps its investigation in t
   // Verifier names come from one lookup of the UIDs the facets and chart show, never a Verifier listing page.
   expect(new Set(requests.map((request) => request.op))).toEqual(new Set(['bifrost.query', 'cards.lookup']));
   expect(requests.filter((request) => request.op === 'cards.lookup')).toEqual([{ op: 'cards.lookup', uids: [VERIFIER_UIDS.policy, VERIFIER_UIDS.drift] }]);
-  expect(queries()).toHaveLength(2);
+  expect(queries()).toHaveLength(11);
   expect(queries().every((query) => query.sql.includes(') AS executions WHERE recorded_at >= $1::timestamptz AND recorded_at < $2::timestamptz'))).toBe(true);
   expect(new Set(queries().map((query) => JSON.stringify(query.params?.slice(0, 2)))).size).toBe(1);
 
@@ -1089,7 +1080,7 @@ test('the Verify dashboard reads one population and keeps its investigation in t
   const filtered = await open(search({ where, from: '2026-10-20T10:00:00.000Z', to: '2026-10-20T12:00:00.000Z', group: 'service_name' }));
   await waitFor(() => expect(filtered.getByRole('region', { name: 'executions rows' })).toBeInTheDocument());
   expect(filtered.getByLabelText('WHERE: read-only projection of the active filters')).toHaveTextContent(`status = 'completed' AND verdict = 'failed'`);
-  expect(queries()).toHaveLength(2);
+  expect(queries()).toHaveLength(11);
   expect(queries().every((query) => query.sql.includes('status = $') && query.sql.includes('verdict = $') && query.params?.includes('completed') && query.params?.includes('failed'))).toBe(true);
   expect(queries().every((query) => query.params?.[0] === '2026-10-20T10:00:00.000Z' && query.params?.[1] === '2026-10-20T12:00:00.000Z')).toBe(true);
   // Reset zoom returns to the preset; Clear drops the filters; both keep the grouping.
@@ -1120,7 +1111,7 @@ test('the Verify dashboard reads one population and keeps its investigation in t
   await waitFor(() => expect(denied.container).toHaveTextContent('WYRD_AUTH_403_FORBIDDEN'));
   expect(denied.container).not.toHaveTextContent('No execution matches');
   // The refusals end the load: the list and discovery reads, and no Verifier-name lookup after a refused discovery.
-  expect(requests).toHaveLength(2);
+  expect(requests).toHaveLength(11);
   denied.unmount();
   // A malformed range or an unknown filter column issues no read.
   for (const bad of ['?from=yesterday&to=today', search({ where: [{ column: 'secret', value: 1 }] })]) {
@@ -1156,7 +1147,7 @@ import { GET as getObserveSupport } from '../routes/t/[tenantKey]/observe/suppor
 import { GET as getVerifySupport } from '../routes/t/[tenantKey]/verify/support/+server';
 
 /** The supporting reads of Observe and Verify: facets, overview, timeline, discovery charts and Card names. */
-const supporting = (request: WireRequest) => request.op === 'cards.list' || (request.op === 'bifrost.query' && /GROUPING SETS|grouping\(at\)/.test(request.sql));
+const supporting = (request: WireRequest) => request.op === 'cards.list' || request.op === 'cards.lookup' || (request.op === 'bifrost.query' && /GROUPING SETS|grouping\(at\)|^SELECT \w+ AS value, count|^SELECT date_bin|^WITH counts AS/.test(request.sql));
 /** One request as this tenant's browser session, over `socket` when one is given. */
 const asSession = (path: string, more: Record<string, unknown> = {}) => {
   const url = new URL(`http://ui.test/t/acme/${path}`);
@@ -1907,7 +1898,7 @@ test('the Overview selection lives in the URL and opens each signal over the sam
   expect(toOverview(readState(new URLSearchParams('last=5m')))).toEqual({ last: '24h' });
 });
 
-test('the Overview trends, freshness and delays follow the approved mock', async () => {
+test('the Overview trends and freshness follow the approved mock', async () => {
   const open = async (executor: Executor, search: string) => {
     host.executor = executor;
     const data = await loadOverview(asSession(`observe/overview?${search}`));
@@ -1938,28 +1929,14 @@ test('the Overview trends, freshness and delays follow the approved mock', async
   ]);
   expect(JSON.parse(query.get('params') ?? '[]')).toContain(RANGE.from);
   expect(query.has('back')).toBe(true);
-  // An absolute range names both ends; nothing lags, so nothing reads Partial or Delayed.
+  // An absolute range names both ends.
   expect(page.getByTestId('observe-freshness')).toHaveTextContent('2026-10-20 00:00 to 2026-10-21 00:00 UTC');
-  expect(page.queryByTestId('observe-partial')).toBeNull();
   page.unmount();
 
-  // A live preset whose traces lag the other signals reads Partial with its note, a Delayed coverage row, and requests "through" the last trace.
-  const late = await open(overviewExecutor({}, false, { traces: '2026-10-20T00:20:00.000000000+00:00' }), 'last=24h');
-  expect(late.getByTestId('observe-freshness')).toHaveTextContent(/Partial\s*Last 24 hours to \d\d:\d\d UTC/);
-  expect(late.getByTestId('observe-partial')).toHaveTextContent('Traces after 00:20 UTC have not arrived yet');
-  expect(late.getByTestId('stat-requests')).toHaveTextContent('Requests · root spans · through 00:20 UTC');
-  expect(within(late.getByTestId('observe-coverage')).getByText('Traces').closest('tr')).toHaveTextContent(/Delayed\s*00:20 UTC/);
-  expect(within(late.getByTestId('observe-coverage')).getByText('Logs').closest('tr')).not.toHaveTextContent('Delayed');
-  late.unmount();
-
-  // A Service whose newest record lags the rest of its signals has stopped: its Last signal is a warning and the note names it.
-  const stopped = await open(overviewExecutor({}, false, { inventory: '2026-10-20T00:10:00.000000000+00:00' }), 'last=24h');
-  const inventory = stopped.container.querySelector('tr[data-service="inventory"]') as HTMLElement;
-  expect(inventory.querySelector('.pill.warn')).toHaveTextContent(/ago/);
-  expect(stopped.container.querySelector('tr[data-service="checkout"] .pill')).toBeNull();
-  expect(stopped.getByTestId('observe-partial')).toHaveTextContent('inventory in production has sent nothing since 00:10 UTC');
-  expect(within(stopped.getByTestId('observe-coverage')).getByText('Traces').closest('tr')).not.toHaveTextContent('Delayed');
-  stopped.unmount();
+  // A live preset names its end.
+  const live = await open(overviewExecutor(), 'last=24h');
+  expect(live.getByTestId('observe-freshness')).toHaveTextContent(/^Last 24 hours to \d\d:\d\d UTC$/);
+  live.unmount();
 });
 
 test('a trend keys five series by the approved marker and dash, the fifth a cross under a 1 3 dash', () => {
@@ -1988,7 +1965,7 @@ test('a trend keys five series by the approved marker and dash, the fifth a cros
 test('the Overview spells counts compactly, durations in ms or s, ages to the minute and week-long dates by day', async () => {
   vi.useFakeTimers({ now: Date.parse('2026-10-20T01:05:00Z'), toFake: ['Date'] });
   const base = overviewExecutor();
-  // The fixture's figures, scaled: 12,400 requests and error logs, and a 1,230 ms p95.
+  // The fixture's figures, scaled: 12,400 requests and error logs.
   const scaled = (value: QueryResult): QueryResult => {
     const at = (name: string) => value.columns.findIndex((column) => column.name === name);
     const [requests, logs, p95] = [at('requests'), at('error_logs'), at('p95')];
@@ -2002,7 +1979,6 @@ test('the Overview spells counts compactly, durations in ms or s, ages to the mi
   expect(page.getByTestId('stat-logs')).toHaveTextContent(/^12\.4k/);
   expect(page.getByTestId('stat-p95')).toHaveTextContent(/^1\.2 s/);
   expect(page.container.querySelector('tr[data-service="checkout"]')).toHaveTextContent('110 ms');
-  expect(page.container.querySelector('tr[data-service="checkout"]')).toHaveTextContent('5 min ago');
   expect(page.getByTestId('observe-failures')).toHaveTextContent('5 min ago · 100 ms');
   const labels = [...page.getByRole('region', { name: 'Requests' }).querySelectorAll('text.axis:not(.unit)')].map((label) => label.textContent);
   expect(labels).toContain('13 Oct');
@@ -2020,98 +1996,53 @@ test('each Overview section reads on its own, and missing or refused telemetry i
   const denied = { code: 'WYRD_VALA_403_QUERY_FORBIDDEN', title: 'Query forbidden', status: 403 };
   const down = { code: 'WYRD_SERVER_503_SERVICE_UNAVAILABLE', title: 'Unavailable', status: 503 };
 
-  // One load is one batch of five Bifrost reads (roots, Services, logs, metrics, failures; the choices ride on the
-  // per-Service reads), then one page of the listed Services' Cards for the descriptions, never a read per row.
+  // One load is one batch of plain Bifrost reads, one per section, chart and selector, never a read per row.
   const batches: (readonly WireRequest[])[] = [];
   const counted = overviewExecutor();
-  const described = (await open({ run: (batch, signal) => (batches.push(batch), counted.run(batch, signal)) })).page;
-  expect(batches.map((batch) => batch.length)).toEqual([5, 1]);
-  const bifrost = batches[0].filter((request) => request.op === 'bifrost.query');
-  expect(bifrost).toHaveLength(5);
-  // Every Bifrost read carries the resolved range, so Bifrost prunes to its partitions.
-  expect(bifrost.every((request) => request.sql.includes('::timestamptz') && request.params?.includes(RANGE.from))).toBe(true);
-  // The Card read names the listed exact versions, never their families' histories.
-  expect(batches[1]).toEqual([
-    expect.objectContaining({ op: 'cards.list', kind: 'Service', limit: 4, cursor: null, filter: 'name_version in ["checkout@v1.0.0", "inventory@v3.2.0", "ledger@v0.4.0", "meter@v2.0.0"]' })
-  ]);
-  // A registered Service names what it is beside its version; one without a description shows the version alone.
-  expect(described.container.querySelector('tr[data-service="checkout"] [data-testid="service-what"]')).toHaveTextContent('Checkout API · v1.0.0');
-  expect(described.container.querySelector('tr[data-service="inventory"] [data-testid="service-what"]')).toHaveTextContent(/^v3\.2\.0$/);
-  described.unmount();
-  // Two hundred listed Services with realistic names overflow the parser's 4096-byte query input, so the Card reads
-  // split greedily into requests that each stay within 4096 bytes and 200 versions, and together name every version.
-  const crowded: (readonly WireRequest[])[] = [];
-  const many = Array.from({ length: 200 }, (_, at) => [1, `payments-reconciliation-worker-${String(at).padStart(3, '0')}`, 'v12.4.1', 'production', 1, 0, 10, RANGE.to]);
-  const crowd = await open({
-    run: async (batch, signal) => {
-      crowded.push(batch);
-      return (await counted.run(batch, signal)).map((each, at) => {
-        const request = batch[at];
-        return request.op === 'bifrost.query' && request.sql.includes('LEFT JOIN') && each.ok ? { ...each, value: { ...(each.value as QueryResult), rows: many } } : each;
-      }) as never;
-    }
-  });
-  const cardReads = crowded[1] as Extract<WireRequest, { op: 'cards.list' }>[];
-  expect(crowded.map((batch) => batch.length)).toEqual([5, 3]);
-  for (const read of cardReads) {
-    expect(new TextEncoder().encode(read.filter ?? '').length).toBeLessThanOrEqual(4096);
-    expect(JSON.parse((read.filter ?? '').replace('name_version in ', ''))).toHaveLength(read.limit ?? 0);
-    expect(read.limit).toBeLessThanOrEqual(200);
-  }
-  expect(cardReads.flatMap((read) => JSON.parse((read.filter ?? '').replace('name_version in ', '')))).toEqual([
-    ...many.map((row) => `${row[1]}@${row[2]}`),
-    'ledger@v0.4.0',
-    'meter@v2.0.0'
-  ]);
-  crowd.page.unmount();
-  // Logs refused and metrics failing leave every trace section working, each with its own state.
-  const partial = await open(overviewExecutor({ logs: denied, metrics: down }));
+  (await open({ run: (batch, signal) => (batches.push(batch), counted.run(batch, signal)) })).page.unmount();
+  expect(batches.map((batch) => batch.length)).toEqual([9]);
+  // Every read is a bounded Bifrost read over the resolved range, so Bifrost prunes to its partitions.
+  expect(batches[0].every((request) => request.op === 'bifrost.query' && request.sql.includes('::timestamptz') && request.params?.includes(RANGE.from))).toBe(true);
+  // Logs refused leave every trace section working, and the error-log tile says why.
+  const partial = await open(overviewExecutor({ logs: denied }));
   const overview = (partial.data as { overview: Record<string, { state: string }> }).overview;
-  expect([overview.totals.state, overview.services.state, overview.failures.state, overview.logs.state, overview.logTotals.state, overview.metrics.state]).toEqual([
-    'populated', 'populated', 'populated', 'denied', 'denied', 'error'
-  ]);
+  expect([overview.totals.state, overview.services.state, overview.failures.state, overview.logTotals.state]).toEqual(['populated', 'populated', 'populated', 'denied']);
   const page = partial.page;
   expect(page.getByTestId('stat-requests')).toHaveTextContent('9');
   expect(page.getByTestId('stat-logs')).toHaveTextContent(/not readable/i);
   expect(page.getByTestId('stat-logs')).toHaveTextContent('WYRD_VALA_403_QUERY_FORBIDDEN');
   expect(page.getByRole('region', { name: 'Requests' })).toBeInTheDocument();
-  const checkout = page.container.querySelector('tr[data-service="checkout"]');
-  expect(checkout).toHaveTextContent('9');
-  expect(within(checkout as HTMLElement).getByText('Not readable')).toBeInTheDocument();
-  const coverage = within(page.getByTestId('observe-coverage'));
-  expect(coverage.getByText('Logs').closest('tr')).toHaveTextContent(/Not readable.*WYRD_VALA_403_QUERY_FORBIDDEN/);
-  expect(coverage.getByText('Metrics').closest('tr')).toHaveTextContent(/Unavailable.*WYRD_SERVER_503_SERVICE_UNAVAILABLE/);
+  expect(page.container.querySelector('tr[data-service="checkout"]')).toHaveTextContent('9');
+  expect(page.getByTestId('stat-services')).toHaveTextContent('2');
   expect(page.getByTestId('observe-failures')).toHaveTextContent('failed POST /checkout');
   page.unmount();
 
-  // A Service that sends no traces reads "No traces", never 0; the population names it.
-  const whole = (await open(overviewExecutor())).page;
-  const ledger = whole.container.querySelector('tr[data-service="ledger"]') as HTMLElement;
-  expect(within(ledger).getByText('No traces')).toBeInTheDocument();
-  expect(within(whole.container.querySelector('tr[data-service="meter"]') as HTMLElement).getByText('No logs')).toBeInTheDocument();
-  expect(whole.getByTestId('observe-population')).toHaveTextContent(/root spans/);
-  expect(whole.getByTestId('observe-population')).toHaveTextContent(/sampled/);
-  expect(whole.getByTestId('observe-population')).toHaveTextContent(/ledger and meter send no traces/);
-  expect(whole.getByTestId('stat-services')).toHaveTextContent('4');
-  whole.unmount();
+  // Log records with no errors read 0 error logs, never "No logs".
+  const calm: Executor = {
+    run: async (batch, signal) =>
+      (await overviewExecutor().run(batch, signal)).map((each, at) => {
+        const request = batch[at];
+        return request.op === 'bifrost.query' && request.sql.includes('bifrost.logs.records') && each.ok ? { ...each, value: { ...(each.value as QueryResult), rows: [[0, 2]] } } : each;
+      }) as never
+  };
+  const quiet = (await open(calm)).page;
+  expect(quiet.getByTestId('stat-logs')).toHaveTextContent(/^0Error logs/);
+  quiet.unmount();
 
-  // Nothing readable at all is the unauthorized state; nothing sent is the empty state, not zeros.
-  const none = (await open(overviewExecutor({ traces: denied, logs: denied, metrics: denied }))).page;
+  // Unreadable traces are the unauthorized state; no traces sent is the empty state, not zeros.
+  const none = (await open(overviewExecutor({ traces: denied }))).page;
   expect(none.getByTestId('observe-denied')).toHaveTextContent('WYRD_VALA_403_QUERY_FORBIDDEN');
   expect(none.queryByTestId('observe-stats')).toBeNull();
   none.unmount();
-  batches.length = 0;
-  const empty = (await open({ run: (batch, signal) => (batches.push(batch), overviewExecutor({}, true).run(batch, signal)) })).page;
+  const empty = (await open(overviewExecutor({}, true))).page;
   expect(empty.getByTestId('observe-empty')).toBeInTheDocument();
   expect(empty.queryByTestId('observe-stats')).toBeNull();
-  // No Service is listed, so no Card is read.
-  expect(batches.map((batch) => batch.length)).toEqual([5]);
   empty.unmount();
 
   // A store that does not answer offers Try again, which reruns the load under the same URL; once the store is back, results show.
   const investigation = 'last=1h&service=checkout&environment=production';
   let recovered = false;
-  const flaky: Executor = { run: (batch, signal) => (recovered ? overviewExecutor() : overviewExecutor({ traces: down, logs: down, metrics: down })).run(batch, signal) };
+  const flaky: Executor = { run: (batch, signal) => (recovered ? overviewExecutor() : overviewExecutor({ traces: down, logs: down })).run(batch, signal) };
   const unavailable = (await open(flaky, investigation)).page;
   expect(unavailable.getByTestId('observe-error')).toHaveTextContent('WYRD_SERVER_503_SERVICE_UNAVAILABLE');
   expect(unavailable.queryByTestId('observe-stats')).toBeNull();

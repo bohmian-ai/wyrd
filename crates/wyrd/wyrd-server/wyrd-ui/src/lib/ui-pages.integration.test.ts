@@ -748,7 +748,6 @@ test('Observe Overview investigates one population and opens each signal with it
   const tenant = 'ui-overview';
   const adminKey = server.bootstrapServiceInTenant(server.seedTenant(tenant), ['admin'], 'ui-overview-admin');
   await seedOverview(server, adminKey);
-  await (await Cards.connect({ client: WyrdClient.connect({ serverUrl: ui.serverUrl, credential: adminKey }) })).declareFromPath(fixture('cards/ui_cards/checkout-service.yaml'));
   const page = await signIn(ui.browser, ui.base, tenant, adminKey);
   const base = `/t/${tenant}`;
   const range = `from=${encodeURIComponent(OVERVIEW_RANGE.from)}&to=${encodeURIComponent(OVERVIEW_RANGE.to)}`;
@@ -765,13 +764,11 @@ test('Observe Overview investigates one population and opens each signal with it
   const tabs = page.getByTestId('observe-tabs');
   expect(await tabs.getByRole('link').allTextContents()).toEqual(['Overview', 'Logs', 'Metrics', 'Traces', 'Dashboards']);
 
-  // ten observed roots over the seeded range, pooled latency, and the population and sampling named.
+  // ten observed roots over the seeded range and three traced Service versions.
   await page.goto(overview);
   await expect.poll(() => stat('requests').textContent(), { timeout: 30_000 }).toBe('10');
   expect(await stat('errors').textContent()).toBe('20%');
-  expect(await page.getByTestId('observe-population').textContent()).toMatch(/root spans.*sampled/s);
-  expect(await page.getByTestId('observe-population').textContent()).toContain('ledger and meter send no traces');
-  expect(await page.locator('tr[data-service="ledger"]').textContent()).toContain('No traces');
+  expect(await stat('services').textContent()).toBe('3');
 
   // A chart opens its own SQL and binds in Query, and Back returns to the Overview.
   const requestsChart = page.getByRole('region', { name: 'Requests', exact: true });
@@ -812,7 +809,9 @@ test('Observe Overview investigates one population and opens each signal with it
   await expect.poll(() => stat('requests').textContent()).toBe('10');
   await page.getByLabel('Service', { exact: true }).selectOption('inventory');
   await page.waitForURL((url) => url.searchParams.get('service') === 'inventory');
-  await expect.poll(() => stat('requests').textContent()).toBe('9');
+  // inventory starts no trace: no root requests, and its own nine server spans in its row.
+  await expect.poll(() => stat('requests').textContent()).toBe('—');
+  expect(await page.locator('tr[data-service="inventory"] td.num').first().textContent()).toBe('9');
   await page.goBack();
   await expect.poll(() => stat('requests').textContent()).toBe('10');
 
@@ -841,13 +840,9 @@ test('Observe Overview investigates one population and opens each signal with it
   await expect.poll(() => stat('requests').textContent()).toBe('9');
   await page.goto(overview);
   await expect.poll(() => stat('requests').textContent()).toBe('10');
-  await page.locator('tr[data-service="ledger"]').getByTestId('open-logs').click();
+  await row.getByTestId('open-logs').click();
   await page.waitForURL((url) => url.searchParams.get('signal') === 'logs');
-  await expect.poll(() => page.locator('[data-panel="list"]').textContent(), { timeout: 30_000 }).toContain('ERROR');
-  await page.goBack();
-  await page.locator('tr[data-service="meter"]').getByTestId('open-metrics').click();
-  await page.waitForURL((url) => url.searchParams.get('signal') === 'metrics');
-  expect(JSON.parse(search().where)).toEqual([{ column: 'service_name', value: 'meter' }, { column: 'deployment_environment', value: 'production' }]);
+  expect(JSON.parse(search().where)).toEqual([{ column: 'service_name', value: 'checkout' }, { column: 'deployment_environment', value: 'production' }]);
   await page.goBack();
   // A recent failure opens its exact trace; a Service opens its exact Service Card version.
   await page.getByTestId('failure-trace').first().click();
@@ -855,8 +850,6 @@ test('Observe Overview investigates one population and opens each signal with it
   await expect.poll(() => page.getByRole('dialog').textContent(), { timeout: 30_000 }).toContain('POST /checkout');
   await page.goBack();
   expect(await row.getByTestId('service-link').getAttribute('href')).toBe(`${base}/cards/detail?kind=Service&name=checkout&version=1.0.0`);
-  // The registered Service names what it is beside its version, from the same page of Service Cards.
-  expect(await row.getByTestId('service-what').textContent()).toBe('Checkout API · 1.0.0');
 
   // Save as dashboard persists an editable copy through the shared analytics API; the built-in Overview is unchanged.
   const analytics = await Analytics.connect({ client: WyrdClient.connect({ serverUrl: ui.serverUrl, credential: adminKey }) });
@@ -895,7 +888,7 @@ test('Observe Overview investigates one population and opens each signal with it
   expect(await page.getByRole('region', { name: 'Requests', exact: true }).locator('svg.plot').count()).toBe(1);
   expect(await owned()).toEqual([copyId]);
 
-  // a principal that may read traces but not logs or metrics keeps every trace section, with the refusals named.
+  // a principal that may read traces but not logs keeps every trace section, with the refusal named.
   const tracesOnly = { resource: 'bifrost_query', action: 'read', scope: { bifrost: { schema: { catalog: 'bifrost', schema: 'traces' } } } };
   // Scoped keys live in the fixture tenant, whose own signals sit outside the seeded Overview range.
   await seedOverview(server, server.apiKey);
@@ -903,10 +896,7 @@ test('Observe Overview investigates one population and opens each signal with it
   await reader.goto(`${ui.base}/t/${server.tenantSlug}/observe/overview?${range}`);
   await expect.poll(() => reader.getByTestId('stat-requests').locator('.v').textContent(), { timeout: 30_000 }).toBe('10');
   expect(await reader.getByTestId('stat-logs').textContent()).toMatch(/not readable.*WYRD_VALA_403_QUERY_FORBIDDEN/is);
-  const coverage = reader.getByTestId('observe-coverage');
-  expect(await coverage.locator('tr[data-signal="logs"]').textContent()).toContain('Not readable');
-  expect(await coverage.locator('tr[data-signal="metrics"]').textContent()).toContain('Not readable');
-  expect(await coverage.locator('tr[data-signal="traces"]').textContent()).toContain('3 of 3');
+  expect(await reader.locator('tr[data-service="checkout"][data-env="production"]').textContent()).toContain('9');
   await reader.context().close();
 
   // both modes at every agreed width keep the composition inside the viewport.
@@ -918,7 +908,7 @@ test('Observe Overview investigates one population and opens each signal with it
       await expect.poll(() => stat('requests').textContent(), { timeout: 30_000 }).toBe('10');
       expect(await page.locator('.app-root').getAttribute('data-mode')).toBe(mode);
       expect(await page.evaluate(() => document.documentElement.scrollWidth), `${mode} ${width}`).toBeLessThanOrEqual(width);
-      for (const region of ['Services', 'Signal coverage']) expect(await page.getByRole('region', { name: region, exact: true }).isVisible()).toBe(true);
+      for (const region of ['Services', 'Recent failures']) expect(await page.getByRole('region', { name: region, exact: true }).isVisible()).toBe(true);
       if (process.env.WYRD_UI_CAPTURE_DIR) await page.screenshot({ path: join(process.env.WYRD_UI_CAPTURE_DIR, `overview-${mode}-${width}.png`), fullPage: true });
     }
   }
@@ -2353,8 +2343,13 @@ judged('the Verify dashboard filters, groups, brushes, pages, opens an execution
     await page.goBack();
     await expect.poll(async () => (await where.textContent())?.trim()).toBe("verdict = 'failed'");
 
-    // On a phone-width screen the page does not scroll sideways; the table scrolls inside its own region, and a facet still filters.
+    // The executions table fits its own region rather than scrolling sideways inside it.
+    const region = page.locator('[aria-label="executions rows"]');
+    await expect.poll(() => region.evaluate((el) => el.scrollWidth <= el.clientWidth)).toBe(true);
+
+    // On a phone-width screen the page does not scroll sideways, and a facet still filters.
     await page.setViewportSize({ width: 390, height: 844 });
+    await expect.poll(() => region.evaluate((el) => el.scrollWidth <= el.clientWidth)).toBe(true);
     await expect.poll(() => page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
     await rail.getByRole('button', { name: /completed/ }).click();
     await expect.poll(async () => (await where.textContent())?.trim()).toBe("verdict = 'failed' AND status = 'completed'");
@@ -6030,6 +6025,14 @@ test('the Query workbench browses the schema, runs one profiled query per Run, a
   await expect.poll(() => page.getByRole('status').first().textContent()).toBe('Cancelled; no result was kept.');
   expect(await page.getByRole('region', { name: 'Query rows' }).count()).toBe(0);
   await page.unrouteAll({ behavior: 'ignoreErrors' });
+
+  // On a wide screen the schema sidebar collapses so SQL and results take the full width, and opens again.
+  const sidebar = page.getByRole('button', { name: 'Schema and examples' });
+  await sidebar.click();
+  expect(await sidebar.getAttribute('aria-expanded')).toBe('false');
+  expect(await page.getByRole('tree', { name: 'bifrost tables' }).isVisible()).toBe(false);
+  await sidebar.click();
+  expect(await page.getByRole('tree', { name: 'bifrost tables' }).isVisible()).toBe(true);
 
   // At phone width the schema folds behind a keyboard disclosure, the editor resizes from the keyboard, and nothing overflows.
   await page.setViewportSize({ width: 390, height: 844 });

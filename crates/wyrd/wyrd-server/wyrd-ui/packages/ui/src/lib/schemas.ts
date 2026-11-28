@@ -273,15 +273,19 @@ const EXECUTIONS =
   "CASE WHEN i.origin = 'pull_request' THEN i.subject_name || '#' || (i.inputs ->> 'number') END AS pull_request, CASE WHEN i.origin = 'pull_request' THEN i.inputs ->> 'generation' END AS review_set, " +
   "CASE WHEN i.origin = 'pull_request' THEN i.inputs -> 'head' ->> 'sha' END AS head, CASE WHEN i.origin = 'pull_request' THEN i.subject_name || '@' || i.subject_version END AS policy, " +
   'r.result_id, r.verdict, r.ended_at, ' +
-  "CASE WHEN i.origin = 'direct' THEN CASE WHEN r.result_id IS NOT NULL THEN 'completed' ELSE 'not recorded' END ELSE coalesce(q.status, 'pending') END AS status " +
+  "CASE WHEN i.origin = 'direct' THEN CASE WHEN r.result_id IS NOT NULL THEN 'completed' ELSE 'not recorded' END ELSE coalesce(s.status, 'pending') END AS status " +
   'FROM bifrost.verification.execution_inputs i ' +
   // Rows of one instant have no recorded order; the event id only makes the choice repeatable.
-  "LEFT JOIN (SELECT execution_id, last_value(status ORDER BY occurred_at, event_id) AS status FROM bifrost.verification.execution_events WHERE event = 'status' " +
-  `AND occurred_at >= ${SINCE} GROUP BY execution_id) q ON q.execution_id = i.execution_id ` +
-  "LEFT JOIN (SELECT e.execution_id, e.value -> 'terminal' ->> 'result_id' AS result_id " +
-  'FROM bifrost.verification.execution_events e ' +
-  `JOIN (SELECT execution_id, max(sequence) AS sequence FROM bifrost.verification.execution_events WHERE event = 'checkpoint' AND occurred_at >= ${SINCE} GROUP BY execution_id) l ` +
-  `ON l.execution_id = e.execution_id AND l.sequence = e.sequence WHERE e.event = 'checkpoint' AND e.occurred_at >= ${SINCE}) s ON s.execution_id = i.execution_id ` +
+  `LEFT JOIN (
+    SELECT execution_id,
+      last_value(status ORDER BY occurred_at, event_id)
+        FILTER (WHERE event = 'status') AS status,
+      last_value(value -> 'terminal' ->> 'result_id' ORDER BY sequence, event_id)
+        FILTER (WHERE event = 'checkpoint') AS result_id
+    FROM bifrost.verification.execution_events
+    WHERE event IN ('status', 'checkpoint') AND occurred_at >= ${SINCE}
+    GROUP BY execution_id
+  ) s ON s.execution_id = i.execution_id ` +
   `LEFT JOIN bifrost.verification.results r ON r.execution_id = i.execution_id AND r.ended_at >= ${SINCE} AND (i.origin = 'direct' OR r.result_id = s.result_id)) AS executions`;
 
 /**

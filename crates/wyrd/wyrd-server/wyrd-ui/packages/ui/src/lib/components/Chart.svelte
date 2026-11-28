@@ -59,6 +59,7 @@
     format,
     headline,
     bars: stackBars = false,
+    bucket,
     colors = {},
     heading,
     note
@@ -74,6 +75,8 @@
       headline?: { value: string; detail?: string; tone?: string };
       note?: string;
       bars?: boolean;
+      /** The host's bucket width in milliseconds when its SQL bins differently from the range's default bucket. */
+      bucket?: number;
       colors?: Readonly<Record<string, string>>;
       heading?: Snippet;
     } = $props();
@@ -187,7 +190,7 @@
   const queried = $derived.by(() => {
     const range = input.range && 'from' in input.range ? input.range : undefined;
     const [x0, x1] = range ? [Date.parse(range.from), Date.parse(range.to)] : [NaN, NaN];
-    return range && x0 < x1 ? { x0, x1, bucket: bucketWidth(range) } : undefined;
+    return range && x0 < x1 ? { x0, x1, bucket: bucket ?? bucketWidth(range) } : undefined;
   });
   const bounds = $derived.by(() => {
     const ys = stacked ? columns.map((column) => column.total) : drawn.flatMap((line) => line.points.map((point) => point.y));

@@ -296,7 +296,7 @@
   {:else if current.signal === 'traces'}
     {#if support?.overview}
       {@const overview = support.overview}
-      <section class="panel overview" aria-label="Overview" data-panel="overview">
+      <section class="overview" aria-label="Overview" data-panel="overview">
         <header>
           <p class="h">Drag across any chart to zoom all three</p>
           {#if zoomedIn && data.range}
@@ -305,7 +305,7 @@
         </header>
         <Updating pending={streamed.pending}>
         <div class="trio">
-          <Chart
+          <div class="panel chart"><Chart
             {...overview.spans}
             input={{ ...overview.spans.input, title: 'Spans / min' }}
             compact
@@ -314,8 +314,8 @@
             headline={totals ? { value: fmtNumber(totals.spans / totals.minutes), detail: plural(totals.traces, 'trace') } : undefined}
             {actions}
             onaction={onaction('Chart')}
-          />
-          <Chart
+          /></div>
+          <div class="panel chart"><Chart
             {...overview.errors}
             compact
             bars
@@ -323,13 +323,13 @@
             headline={totals ? { value: fmtNumber(totals.errorTraces), detail: `${fmtNumber(totals.errorShare)}% of traces`, tone: 'var(--danger)' } : undefined}
             {actions}
             onaction={onaction('Chart')}
-          />
-          <Chart {...overview.duration} compact colors={DURATIONS} headline={totals ? { value: `p95 ${fmtDuration(totals.p95)}` } : undefined} {actions} onaction={onaction('Chart')} />
+          /></div>
+          <div class="panel chart"><Chart {...overview.duration} compact colors={DURATIONS} headline={totals ? { value: `p95 ${fmtDuration(totals.p95)}` } : undefined} {actions} onaction={onaction('Chart')} /></div>
         </div>
         </Updating>
       </section>
     {:else if !support}
-      <section class="panel overview" aria-label="Overview" data-panel="overview">
+      <section class="panel overview chart" aria-label="Overview" data-panel="overview">
         <EmptyState state={streamed.problem ? 'error' : 'loading'} problem={streamed.problem} title={streamed.problem ? undefined : 'Reading the overview'} />
       </section>
     {/if}
@@ -684,6 +684,11 @@
     background: var(--surface);
   }
   .overview {
+    display: grid;
+    gap: 8px;
+  }
+  .chart {
+    min-width: 0;
     padding: 12px 14px;
   }
   .overview header {

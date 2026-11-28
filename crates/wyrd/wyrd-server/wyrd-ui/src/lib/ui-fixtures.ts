@@ -409,18 +409,7 @@ function facetsFor(sql: string): QueryResult {
   const rows = columns.flatMap((column, index) =>
     facetRows(column, executions).map(([value, n]) => [index, ...columns.map((_, at) => (at === index ? value : null)), n])
   );
-  if (!sql.includes('AS verdict_series')) return result([col('facet', 'Int64'), ...columns.map((_, index) => col(`f${index}`)), col('n', 'Int64')], rows);
-  // The Verify discovery read: facets, then executions by verdict and by Verifier, ranked by their totals.
-  const blank = columns.map(() => null);
-  const place = (uid: unknown) => (uid === VERIFIER_UIDS.policy ? 1 : 2);
-  return result(
-    [col('facet', 'Int64'), ...columns.map((_, index) => col(`f${index}`)), col('at', NS), col('verdict'), col('verifier'), col('place', 'UInt64'), col('verifiers', 'UInt64'), col('n', 'Int64')],
-    [
-      ...rows.map(([facet, ...rest]) => [facet, ...rest.slice(0, -1), null, null, null, null, null, rest[rest.length - 1]]),
-      ...executionsByVerdict.rows.map(([at, verdict, n]) => [columns.length, ...blank, at, verdict, null, null, null, n]),
-      ...executionsByVerifier.rows.map(([at, uid, n]) => [columns.length + 1, ...blank, at, null, uid, place(uid), 2, n])
-    ]
-  );
+  return result([col('facet', 'Int64'), ...columns.map((_, index) => col(`f${index}`)), col('n', 'Int64')], rows);
 }
 /** A stat or overview read grouped per bucket and over the range: `buckets` rows, then one range row of 128 per value (cost: per currency). */
 function wholeFor(sql: string): QueryResult {
@@ -451,7 +440,12 @@ export function observeAnswer(sql: string): QueryResult | undefined {
   if (sql.startsWith('SELECT grouping(at) AS whole')) return wholeFor(sql);
   if (sql.includes('GROUPING SETS')) return facetsFor(sql);
   if (sql.includes(') AS executions')) {
-    if (sql.includes(' AS n FROM')) return facet;
+    const column = sql.match(/^SELECT (\w+) AS value, count\(\*\) AS n FROM /)?.[1];
+    if (column) return result([col('value'), col('n', 'Int64')], facetRows(column, true));
+    if (sql.startsWith('WITH counts AS (')) return result(
+      [col('at', NS), col('verifier'), col('place', 'UInt64'), col('verifiers', 'UInt64'), col('executions', 'Int64')],
+      executionsByVerifier.rows.map(([at, uid, n]) => [at, uid, uid === VERIFIER_UIDS.policy ? 1 : 2, 2, n])
+    );
     return sql.includes(' AS verdict, ') ? executionsByVerdict : sql.includes(' AS verifier, ') ? executionsByVerifier : executions;
   }
   if (sql === AUTHORED_SQL) return authored;
@@ -895,56 +889,43 @@ export const fixtureExecutor: Executor = {
 };
 
 /** The Overview signals a fixture read belongs to, by the table it scans. */
-type OverviewSignal = 'traces' | 'logs' | 'metrics';
+type OverviewSignal = 'traces' | 'logs';
 
 /**
  * The Observe Overview's reads over one 24-hour range: `checkout` sends nine
- * root spans in production, one failing; `inventory` takes part in the same
- * traces without a root; `ledger` sends only logs and `meter` only metrics.
- * Each signal named in `refuse` answers its reads with that problem instead,
- * and `empty` answers every read with no rows. `late.traces` moves every
- * trace record earlier than the logs and metrics, and `late.inventory` only
- * inventory's newest span.
+ * root spans in production, one failing, and `inventory` serves nine of its
+ * own; `ledger` sends logs. Each signal named in `refuse` answers its reads
+ * with that problem instead, and `empty` answers every read with no rows.
+ * `late` moves every trace record to that instant.
  */
-export function overviewExecutor(
-  refuse: Partial<Record<OverviewSignal, { code: string; title: string; status: number }>> = {},
-  empty = false,
-  late: { traces?: string; inventory?: string } = {}
-): Executor {
-  const at = '2026-10-20T01:00:00.000000000+00:00';
-  const traced = late.traces ?? at;
+export function overviewExecutor(refuse: Partial<Record<OverviewSignal, { code: string; title: string; status: number }>> = {}, empty = false, late?: string): Executor {
+  const at = late ?? '2026-10-20T01:00:00.000000000+00:00';
   const n = (name: string) => col(name, 'Int64');
   const f = (name: string) => col(name, 'Float64');
-  const key = [col('service_name'), col('service_version'), col('deployment_environment')];
+  const rows = (...each: unknown[][]) => (empty ? [] : each);
   const answer = (sql: string): QueryResult => {
-    if (sql.includes('GROUPING SETS ((at, environment)'))
-      return result(
-        [n('whole'), n('pooled'), col('at', NS), col('environment'), n('requests'), n('errors'), f('error_rate'), f('p50'), f('p95')],
-        empty ? [[1, 1, null, null, 0, null, null, null, null]] : [[0, 0, traced, 'production', 9, 1, 11.1, 100, 110], [0, 1, traced, null, 9, 1, 11.1, 100, 110], [1, 1, null, null, 9, 1, 11.1, 100, 110]]
-      );
-    if (sql.includes('LEFT JOIN'))
-      return result([n('selected'), ...key, n('requests'), n('errors'), f('p95_ms'), col('latest', NS)], empty ? [] : [[1, 'checkout', 'v1.0.0', 'production', 9, 1, 110, traced], [1, 'inventory', 'v3.2.0', 'production', 9, 1, 110, late.inventory ?? traced]]);
+    if (sql.includes('bifrost.logs.records')) return result([n('error_logs'), n('records')], [empty ? [0, 0] : [1, 2]]);
+    if (sql.startsWith('SELECT DISTINCT service_name')) return result([col('service_name')], rows(['checkout'], ['inventory']));
+    if (sql.startsWith('SELECT DISTINCT deployment_environment')) return result([col('deployment_environment')], rows(['production']));
+    if (sql.includes('AS environment')) return result([col('at', NS), col('environment'), n('requests')], rows([at, 'production', 9]));
+    if (sql.includes('AS p50,')) return result([col('at', NS), f('p50'), f('p95')], rows([at, 100, 110]));
+    if (sql.includes('AS at,')) return result([col('at', NS), f('error_rate')], rows([at, 11.1]));
+    if (sql.includes('AS p50_ms')) return result([n('requests'), n('errors'), f('error_rate'), f('p50_ms'), f('p95_ms')], [empty ? [0, 0, null, null, null] : [9, 1, 11.1, 100, 1200]]);
     if (sql.includes('status_message'))
       return result(
         [col('trace_id'), col('span_id'), col('name'), col('service_name'), col('deployment_environment'), col('start_time_unix_nano', NS), f('duration_ms'), col('status_message')],
-        empty ? [] : [['e'.repeat(30) + '08', 'a000000000000008', 'POST /checkout', 'checkout', 'production', at, 100, 'failed POST /checkout']]
+        rows(['e'.repeat(30) + '08', 'a000000000000008', 'POST /checkout', 'checkout', 'production', at, 100, 'failed POST /checkout'])
       );
-    const logs = sql.includes('bifrost.logs.records');
-    if (sql.includes('grouping(service_name)'))
-      return logs
-        ? result([n('whole'), ...key, n('error_logs'), n('records'), col('latest', NS)], empty ? [[1, null, null, null, 0, 0, null]] : [[1, null, null, null, 1, 2, at], [0, 'ledger', 'v0.4.0', 'production', 1, 2, at]])
-        : result([n('whole'), ...key, n('points'), col('latest', NS)], empty ? [[1, null, null, null, 0, null]] : [[1, null, null, null, 1, at], [0, 'meter', 'v2.0.0', 'production', 1, at]]);
+    if (sql.includes('GROUP BY service_name'))
+      return result([col('service_name'), col('service_version'), col('deployment_environment'), n('requests'), n('errors'), f('p95_ms')], rows(['checkout', 'v1.0.0', 'production', 9, 1, 110], ['inventory', 'v3.2.0', 'production', 9, 0, 20]));
     throw new Error(`overviewExecutor has no answer for ${sql}`);
   };
-  const signalOf = (sql: string): OverviewSignal => (sql.includes('bifrost.logs.records') ? 'logs' : sql.includes('bifrost.metrics') ? 'metrics' : 'traces');
   return {
     run: (requests) =>
       Promise.resolve(
         requests.map((request) => {
-          if (request.op === 'cards.list' && request.kind === 'Service')
-            return { ok: true, value: { items: empty ? [] : [{ name: 'checkout', version: 'v1.0.0', kind: 'Service', description: 'Checkout API' }], next_cursor: null } };
           if (request.op !== 'bifrost.query') return { ok: false, problem: { code: 'WYRD_SPEC_400_VALIDATION', title: 'Unexpected read', status: 400 } };
-          const problem = refuse[signalOf(request.sql)];
+          const problem = refuse[request.sql.includes('bifrost.logs.records') ? 'logs' : 'traces'];
           return problem ? { ok: false, problem } : { ok: true, value: answer(request.sql) };
         })
       ) as never

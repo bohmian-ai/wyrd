@@ -134,7 +134,8 @@ impl std::fmt::Display for WalLsn {
 pub struct SegmentHeader {
     /// Magic bytes: 0x57415257 ("WRAW" — Wyrd Redux Arrow Wal).
     pub magic: u32,
-    /// Format version (8 is the only accepted implementation).
+    /// Format version: 9 for segments this writer creates, 8 for older
+    /// per-shard segments that replay still reads.
     pub version: u16,
     /// Reserved field (must be zero).
     pub reserved: u16,
@@ -144,15 +145,30 @@ pub struct SegmentHeader {
     pub writer_epoch: i64,
     /// Monotonic segment sequence number per stream.
     pub seg_seq: u64,
-    /// Fixed pod-local shard that owns this segment.
+    /// WAL lane that owns this segment: the recorded shard of every record in
+    /// a v8 segment, and the volume's one lane (0) for v9 segments, whose
+    /// records each carry their own shard.
     pub shard_id: u8,
     /// CRC32C over the preceding 60 bytes.
     pub crc32c: u32,
 }
 
 const WAL_MAGIC: u32 = 0x5741_5257; // "WRAW"
-/// The only persisted WAL version accepted by this Scribe.
-const WAL_VERSION: u16 = 8;
+/// The WAL version this Scribe writes: records carry their recorded shard.
+const WAL_VERSION: u16 = 9;
+/// The older per-shard WAL version replay still reads; its records take
+/// their shard from the segment header.
+const WAL_VERSION_V8: u16 = 8;
+/// The one lane every shard of a volume appends to.
+///
+/// All shards share one segment chain so one sync covers every shard's
+/// waiting group; fences, the retirement frontier and free segments stay
+/// keyed by this lane, while each record names the shard that wrote it.
+const VOLUME_LANE: u8 = 0;
+/// Bit offset of the recorded shard inside a v9 record's flags word.
+const RECORD_SHARD_SHIFT: u32 = 16;
+/// The flag bits naming a v9 record's kind.
+const RECORD_KIND_MASK: u32 = 0xFFFF;
 const SEGMENT_HEADER_SIZE: usize = 64;
 #[cfg(test)]
 const APPEND_FRAME_MAGIC_V3: [u8; 4] = *b"SWF3";
@@ -402,7 +418,7 @@ impl SegmentHeader {
             });
         }
 
-        if version != WAL_VERSION {
+        if !matches!(version, WAL_VERSION | WAL_VERSION_V8) {
             return Err(ScribeError::UnsupportedWalVersion { version });
         }
 
@@ -449,6 +465,9 @@ pub struct WalRecord {
     pub slice_index: u32,
     /// Total slices in the batch's ordered slice set.
     pub slice_count: u32,
+    /// Shard that wrote a v9 record; `None` for a v8 record, whose shard is
+    /// its segment header's.
+    pub shard_id: Option<u8>,
     /// Self-describing slice payload.
     pub payload: Vec<u8>,
 }
@@ -474,6 +493,8 @@ struct DecodedWalRecordHeader {
     slice_index: u32,
     /// Closed slice-set cardinality.
     slice_count: u32,
+    /// Recorded shard of a v9 record, `None` for v8.
+    shard_id: Option<u8>,
     /// Checked payload length declared by the frame.
     payload_len: u32,
 }
@@ -816,7 +837,7 @@ fn append_prepared_borrowed(
     };
     let mut header = encode_record_header(
         prepared.lsn,
-        flags,
+        flags | (u32::from(prepared.shard_id.unwrap_or(VOLUME_LANE)) << RECORD_SHARD_SHIFT),
         tenant_id,
         prepared.batch_id,
         prepared.slice_index,
@@ -1190,6 +1211,7 @@ impl WalRecord {
             batch_id,
             slice_index,
             slice_count,
+            shard_id: None,
             payload,
         }
     }
@@ -1210,6 +1232,7 @@ impl WalRecord {
             batch_id,
             slice_index: slice_count,
             slice_count,
+            shard_id: None,
             payload: identity.encode().to_vec(),
         }
     }
@@ -1255,7 +1278,9 @@ impl WalRecord {
         buf.extend_from_slice(&RECORD_MAGIC);
         buf.extend_from_slice(&WAL_VERSION.to_le_bytes());
         buf.extend_from_slice(&RECORD_HEADER_SIZE_U16.to_le_bytes());
-        buf.extend_from_slice(&self.flags.to_le_bytes());
+        let flags =
+            self.flags | (u32::from(self.shard_id.unwrap_or(VOLUME_LANE)) << RECORD_SHARD_SHIFT);
+        buf.extend_from_slice(&flags.to_le_bytes());
         buf.extend_from_slice(&self.lsn.as_u64().to_le_bytes());
         buf.extend_from_slice(&self.tenant_id);
         buf.extend_from_slice(&self.batch_id);
@@ -1337,7 +1362,7 @@ impl WalRecord {
             });
         }
         let version = u16::from_le_bytes([header[8], header[9]]);
-        if version != WAL_VERSION {
+        if !matches!(version, WAL_VERSION | WAL_VERSION_V8) {
             return Err(ScribeError::UnsupportedWalVersion { version });
         }
         let header_len = u16::from_le_bytes([header[10], header[11]]);
@@ -1346,7 +1371,19 @@ impl WalRecord {
                 detail: "invalid WAL v8 record header length".to_owned(),
             });
         }
-        let flags = u32::from_le_bytes(header[12..16].try_into().expect("fixed record header"));
+        let mut flags = u32::from_le_bytes(header[12..16].try_into().expect("fixed record header"));
+        let mut shard_id = None;
+        if version == WAL_VERSION {
+            // A v9 record names its shard in bits 16..24; bits 24..32 stay zero.
+            let shard = flags >> RECORD_SHARD_SHIFT;
+            shard_id = u8::try_from(shard).ok();
+            if shard_id.is_none() {
+                return Err(ScribeError::Internal {
+                    detail: "invalid WAL v9 record shard".to_owned(),
+                });
+            }
+            flags &= RECORD_KIND_MASK;
+        }
         if !matches!(flags, RECORD_FLAG_SLICE | RECORD_FLAG_COMMIT) {
             return Err(ScribeError::Internal {
                 detail: "invalid WAL v8 record flags".to_owned(),
@@ -1390,6 +1427,7 @@ impl WalRecord {
             batch_id,
             slice_index,
             slice_count,
+            shard_id,
             payload_len,
         }))
     }
@@ -1445,6 +1483,7 @@ impl WalRecord {
             batch_id: header.batch_id,
             slice_index: header.slice_index,
             slice_count: header.slice_count,
+            shard_id: header.shard_id,
             payload,
         })
     }
@@ -2051,7 +2090,10 @@ pub struct WalWriter {
     /// Test-only sync fault injections shared across handles.
     #[cfg(any(test, feature = "test-support"))]
     faults: Arc<WalFaults>,
-    retirement_refs: Arc<Mutex<HashMap<PathBuf, usize>>>,
+    /// Which shards still need each segment; deletion waits for all of them.
+    retirement_refs: Arc<Mutex<SegmentOwners>>,
+    /// Each shard's appends since it last closed its active generation.
+    activity: Arc<Vec<ShardActivity>>,
     /// Released segments whose deletion has not yet succeeded.
     ///
     /// A path lands here when it was still the current segment or its removal
@@ -2122,6 +2164,99 @@ struct FreeSegments {
     reserved: usize,
 }
 
+/// The owners that keep one volume's shared segments on disk.
+///
+/// Every shard appends to the one volume lane, so a segment can hold several
+/// shards' records. A segment may be deleted only once no shard holds a
+/// reference and no shard still has unretained records in it.
+#[derive(Debug, Default)]
+struct SegmentOwners {
+    /// Retained references by segment, counted per owning shard, so one
+    /// shard's release never consumes another shard's reference.
+    references: HashMap<PathBuf, HashMap<u8, usize>>,
+    /// Shards with records in a segment they have not yet retired.
+    ///
+    /// An append registers its shard here under the lane lock, before any
+    /// generation retains the segment; the shard's own retirement of the
+    /// segment clears it.
+    appended: HashMap<PathBuf, BTreeSet<u8>>,
+}
+
+impl SegmentOwners {
+    /// Whether any shard still needs `path`.
+    fn owned(&self, path: &Path) -> bool {
+        self.references.contains_key(path) || self.appended.contains_key(path)
+    }
+
+    /// Adds one reference to `path` held by `shard`.
+    fn retain(&mut self, path: &Path, shard: u8) {
+        let count = self
+            .references
+            .entry(path.to_path_buf())
+            .or_default()
+            .entry(shard)
+            .or_default();
+        *count = count.saturating_add(1);
+    }
+
+    /// Drops one of `shard`'s references to `path`, or nothing when it holds none.
+    fn release(&mut self, path: &Path, shard: u8) {
+        let Some(owners) = self.references.get_mut(path) else {
+            return;
+        };
+        if let Some(count) = owners.get_mut(&shard) {
+            if *count > 1 {
+                *count -= 1;
+            } else {
+                owners.remove(&shard);
+            }
+        }
+        if owners.is_empty() {
+            self.references.remove(path);
+        }
+    }
+
+    /// Records that `shard` has appended records to `path`.
+    fn appended(&mut self, path: &Path, shard: u8) {
+        if let Some(shards) = self.appended.get_mut(path) {
+            shards.insert(shard);
+        } else {
+            self.appended
+                .insert(path.to_path_buf(), BTreeSet::from([shard]));
+        }
+    }
+
+    /// Records that `shard` is done with the records it appended to `path`.
+    fn retired(&mut self, path: &Path, shard: u8) {
+        if let Some(shards) = self.appended.get_mut(path) {
+            shards.remove(&shard);
+            if shards.is_empty() {
+                self.appended.remove(path);
+            }
+        }
+    }
+}
+
+/// One shard's share of the volume lane since it last closed a generation.
+///
+/// Shard rotation reads these instead of the shared segment's size, which
+/// every shard's appends grow.
+#[derive(Debug, Default)]
+struct ShardActivity {
+    /// Encoded record bytes the shard appended.
+    bytes: AtomicU64,
+    /// Records the shard appended.
+    records: AtomicU64,
+}
+
+impl ShardActivity {
+    /// Forgets the shard's appends once its generation closes.
+    fn reset(&self) {
+        self.bytes.store(0, Ordering::Release);
+        self.records.store(0, Ordering::Release);
+    }
+}
+
 #[derive(Debug, Default)]
 struct WalState {
     current_segment: Option<Arc<WalSegment>>,
@@ -2162,18 +2297,16 @@ impl WalHandle {
         self.writer.append_prepared(append)
     }
 
-    /// Returns this shard generation's current encoded WAL occupancy.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ScribeError::Internal`] when the fixed shard state is poisoned.
-    pub(crate) fn current_segment_bytes(&self) -> Result<u64, ScribeError> {
-        let state = self.writer.states[usize::from(self.shard_id)]
-            .lock()
-            .map_err(|_| ScribeError::Internal {
-                detail: "WAL state lock poisoned (current segment bytes)".to_owned(),
-            })?;
-        Ok(state.current_segment_size)
+    /// Returns the encoded WAL bytes this shard appended since its active
+    /// generation began; other shards' records in the shared segment do not
+    /// count.
+    pub(crate) fn current_segment_bytes(&self) -> u64 {
+        self.activity().bytes.load(Ordering::Acquire)
+    }
+
+    /// This handle's shard's appends since its last generation close.
+    fn activity(&self) -> &ShardActivity {
+        &self.writer.activity[usize::from(self.shard_id)]
     }
 
     /// Reports whether the current shard generation contains accepted WAL records.
@@ -2181,39 +2314,39 @@ impl WalHandle {
     /// This is intentionally separate from byte occupancy: a segment header is
     /// created before the first record, while rotation age applies only after a
     /// non-empty generation exists.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ScribeError::Internal`] when the fixed shard state is poisoned.
-    pub(crate) fn has_active_records(&self) -> Result<bool, ScribeError> {
-        let state = self.writer.states[usize::from(self.shard_id)]
-            .lock()
-            .map_err(|_| ScribeError::Internal {
-                detail: "WAL state lock poisoned (active record check)".to_owned(),
-            })?;
-        Ok(state.current_segment_records > 0)
+    pub(crate) fn has_active_records(&self) -> bool {
+        self.activity().records.load(Ordering::Acquire) > 0
     }
 
-    /// Fsyncs and closes this shard's non-empty active WAL generation.
+    /// Fsyncs and closes the volume's current segment once this shard has
+    /// records in its active generation.
     ///
     /// The returned segment is detached from the append stream but remains on
-    /// disk until the shard rotation cohort releases its sole retirement ref.
-    /// Empty streams return `None` and create no retirement owner.
+    /// disk until every shard holding records in it lets go. Closing the
+    /// shared segment ends this shard's generation: its next append starts a
+    /// new segment, so the cohort's segments never gain later records. Other
+    /// shards continue in that new segment. A shard with no active records
+    /// returns `None` and creates no retirement owner.
     ///
     /// # Errors
     ///
-    /// Returns the fixed-shard state-lock or segment-fsync error. The stream is
-    /// left open when fsync fails.
+    /// Returns the lane state-lock or segment-fsync error. The stream is left
+    /// open when fsync fails.
     pub(crate) fn close_active_generation(&self) -> Result<Option<WalSegmentRef>, ScribeError> {
-        let mut state = self.writer.states[usize::from(self.shard_id)]
+        let mut state = self.writer.states[usize::from(VOLUME_LANE)]
             .lock()
             .map_err(|_| ScribeError::Internal {
                 detail: "WAL state lock poisoned (close active generation)".to_owned(),
             })?;
+        if self.activity().records.load(Ordering::Acquire) == 0 {
+            return Ok(None);
+        }
         let Some(segment) = state.current_segment.as_ref() else {
+            self.activity().reset();
             return Ok(None);
         };
         if state.current_segment_records == 0 {
+            self.activity().reset();
             return Ok(None);
         }
         segment.trim(state.current_segment_size)?;
@@ -2222,6 +2355,7 @@ impl WalHandle {
         state.current_segment = None;
         state.current_segment_size = 0;
         state.current_segment_records = 0;
+        self.activity().reset();
         Ok(Some(reference))
     }
 
@@ -2251,7 +2385,7 @@ impl WalHandle {
     /// Returns the retirement-reference lock or segment-deletion error from
     /// the shared writer.
     pub(crate) fn retire_segments(&self, segments: &[WalSegmentRef]) -> Result<(), ScribeError> {
-        self.writer.retire_segments(segments)
+        self.writer.retire_segments(self.shard_id, segments)
     }
 
     /// Retains closed WAL segments for one pending immutable generation.
@@ -2261,7 +2395,7 @@ impl WalHandle {
     /// Returns the retirement-reference lock error, or the injected retention
     /// failure used by focused tests.
     pub(crate) fn retain_segments(&self, segments: &[WalSegmentRef]) -> Result<(), ScribeError> {
-        self.writer.retain_segments(segments)
+        self.writer.retain_segments(self.shard_id, segments)
     }
 
     /// Releases a reader pin, deleting the closed file only at a proven safe boundary.
@@ -2276,10 +2410,11 @@ impl WalHandle {
         delete_if_unreferenced: bool,
     ) -> Result<(), ScribeError> {
         self.writer
-            .release_replay_pin(segment, delete_if_unreferenced)
+            .release_replay_pin(self.shard_id, segment, delete_if_unreferenced)
     }
 
-    /// Closes this shard's current segment when no active bucket owns it.
+    /// Closes the volume's current segment when none of this shard's active
+    /// buckets own it.
     ///
     /// # Errors
     ///
@@ -2290,7 +2425,7 @@ impl WalHandle {
         active_paths: &HashSet<PathBuf>,
     ) -> Result<(), ScribeError> {
         self.writer
-            .close_segments_if_unowned(self.shard_id, segments, active_paths)
+            .close_segments_if_unowned(VOLUME_LANE, segments, active_paths)
     }
 }
 
@@ -2396,7 +2531,8 @@ impl WalWriter {
             ),
             #[cfg(any(test, feature = "test-support"))]
             faults: Arc::default(),
-            retirement_refs: Arc::new(Mutex::new(HashMap::new())),
+            retirement_refs: Arc::default(),
+            activity: Arc::new((0..=u8::MAX).map(|_| ShardActivity::default()).collect()),
             deferred_deletes: Arc::new(Mutex::new(BTreeSet::new())),
             frontiers: Arc::new(Mutex::new(HashMap::new())),
             frontier_advanced: Arc::new(tokio::sync::Notify::new()),
@@ -2420,7 +2556,8 @@ impl WalWriter {
             .join(self.writer_epoch.to_string())
     }
 
-    /// Directory holding one shard's segments of this stream.
+    /// Directory holding one lane's segments of this stream; this writer
+    /// appends only to [`VOLUME_LANE`]'s.
     fn shard_dir(&self, shard_id: usize) -> PathBuf {
         self.stream_dir().join(format!("shard-{shard_id:02}"))
     }
@@ -2543,6 +2680,7 @@ impl WalWriter {
             #[cfg(any(test, feature = "test-support"))]
             faults: Arc::clone(&self.faults),
             retirement_refs: Arc::clone(&self.retirement_refs),
+            activity: Arc::clone(&self.activity),
             deferred_deletes: Arc::clone(&self.deferred_deletes),
             frontiers: Arc::clone(&self.frontiers),
             frontier_advanced: Arc::clone(&self.frontier_advanced),
@@ -2669,12 +2807,13 @@ impl WalWriter {
             u64::try_from(prepared.encoded_len()?).map_err(|_| ScribeError::Internal {
                 detail: "encoded WAL record length does not fit accounting".to_owned(),
             })?;
-        let shard_id = usize::from(prepared.shard_id.unwrap_or(0));
-        let mut state = self.states[shard_id]
-            .lock()
-            .map_err(|_| ScribeError::Internal {
-                detail: "WAL state lock poisoned (append_prepared)".to_owned(),
-            })?;
+        let shard_id = prepared.shard_id.unwrap_or(VOLUME_LANE);
+        let mut state =
+            self.states[usize::from(VOLUME_LANE)]
+                .lock()
+                .map_err(|_| ScribeError::Internal {
+                    detail: "WAL state lock poisoned (append_prepared)".to_owned(),
+                })?;
         let rolls_segment = state.current_segment.is_some()
             && state.current_segment_records > 0
             && state.current_segment_size.saturating_add(encoded_bytes) > self.segment_bytes();
@@ -2697,12 +2836,16 @@ impl WalWriter {
             state.current_segment_size = 0;
             state.current_segment_records = 0;
         }
-        let segment = self.ensure_segment_locked(
-            &mut state,
-            u8::try_from(shard_id).map_err(|_| ScribeError::Internal {
-                detail: "invalid WAL shard index".to_owned(),
-            })?,
-        )?;
+        let segment = self.ensure_segment_locked(&mut state, VOLUME_LANE)?;
+        // Registered before the record lands, under the lane lock: once the
+        // segment rolls, another shard's retirement must still see this
+        // shard's unretained records in it.
+        self.retirement_refs
+            .lock()
+            .map_err(|_| ScribeError::Internal {
+                detail: "WAL retirement reference lock poisoned".to_owned(),
+            })?
+            .appended(segment.path(), shard_id);
         // The logical end, not the file length: a recycled file is longer.
         let prior_file_len = state.current_segment_size;
         let encoded_len = usize::try_from(encoded_bytes).map_err(|_| ScribeError::Internal {
@@ -2724,6 +2867,9 @@ impl WalWriter {
         };
         state.current_segment_size = state.current_segment_size.saturating_add(encoded_bytes);
         state.current_segment_records = state.current_segment_records.saturating_add(1);
+        let activity = &self.activity[usize::from(shard_id)];
+        activity.bytes.fetch_add(encoded_bytes, Ordering::AcqRel);
+        activity.records.fetch_add(1, Ordering::AcqRel);
         Ok(WalAppendResult {
             lsn,
             #[cfg(feature = "bench-support")]
@@ -2814,6 +2960,9 @@ impl WalWriter {
             state.current_segment = None;
             state.current_segment_size = 0;
             state.current_segment_records = 0;
+        }
+        for activity in self.activity.iter() {
+            activity.reset();
         }
         Ok(())
     }
@@ -2930,27 +3079,30 @@ impl WalWriter {
     ///
     /// Returns [`ScribeError::Internal`] when retirement ownership is poisoned
     /// or when a releasable segment cannot be deleted durably.
-    pub(crate) fn retire_segments(&self, segments: &[WalSegmentRef]) -> Result<(), ScribeError> {
+    ///
+    /// `shard` is done with these segments: one of its references to each is
+    /// released, along with its unretained-append claim. A segment becomes
+    /// releasable only once no shard needs it.
+    pub(crate) fn retire_segments(
+        &self,
+        shard: u8,
+        segments: &[WalSegmentRef],
+    ) -> Result<(), ScribeError> {
         let mut releasable = Vec::new();
-        let mut references = self
+        let mut owners = self
             .retirement_refs
             .lock()
             .map_err(|_| ScribeError::Internal {
                 detail: "WAL retirement reference lock poisoned".to_owned(),
             })?;
         for segment in segments {
-            let Some(count) = references.get_mut(&segment.path) else {
-                releasable.push(segment.path.clone());
-                continue;
-            };
-            if *count > 1 {
-                *count -= 1;
-            } else {
-                references.remove(&segment.path);
+            owners.release(&segment.path, shard);
+            owners.retired(&segment.path, shard);
+            if !owners.owned(&segment.path) {
                 releasable.push(segment.path.clone());
             }
         }
-        drop(references);
+        drop(owners);
         self.delete_closed_segments(&releasable)
     }
 
@@ -2960,7 +3112,11 @@ impl WalWriter {
     ///
     /// Returns [`ScribeError::Internal`] when the retirement-reference lock is
     /// poisoned or the focused retention-failure seam is armed.
-    pub(crate) fn retain_segments(&self, segments: &[WalSegmentRef]) -> Result<(), ScribeError> {
+    pub(crate) fn retain_segments(
+        &self,
+        shard: u8,
+        segments: &[WalSegmentRef],
+    ) -> Result<(), ScribeError> {
         #[cfg(test)]
         if WAL_FAIL_RETAIN.with(|flag| flag.replace(false)) {
             // Fail before touching any refcount so the caller observes state A
@@ -2969,15 +3125,14 @@ impl WalWriter {
                 detail: "forced WAL retention failure (test seam)".to_owned(),
             });
         }
-        let mut references = self
+        let mut owners = self
             .retirement_refs
             .lock()
             .map_err(|_| ScribeError::Internal {
                 detail: "WAL retirement reference lock poisoned".to_owned(),
             })?;
         for segment in segments {
-            let count = references.entry(segment.path.clone()).or_default();
-            *count = count.saturating_add(1);
+            owners.retain(&segment.path, shard);
         }
         Ok(())
     }
@@ -2990,27 +3145,19 @@ impl WalWriter {
     /// or a safe, closed segment cannot be deleted durably.
     fn release_replay_pin(
         &self,
+        lane: u8,
         segment: &WalSegmentRef,
         delete_if_unreferenced: bool,
     ) -> Result<(), ScribeError> {
-        let mut references = self
+        let mut owners = self
             .retirement_refs
             .lock()
             .map_err(|_| ScribeError::Internal {
                 detail: "WAL retirement reference lock poisoned".to_owned(),
             })?;
-        let mut releasable = false;
-        if let Some(count) = references.get_mut(&segment.path) {
-            if *count > 1 {
-                *count -= 1;
-            } else {
-                references.remove(&segment.path);
-                releasable = delete_if_unreferenced;
-            }
-        } else {
-            releasable = delete_if_unreferenced;
-        }
-        drop(references);
+        owners.release(&segment.path, lane);
+        let releasable = delete_if_unreferenced && !owners.owned(&segment.path);
+        drop(owners);
         if releasable {
             self.delete_closed_segments(std::slice::from_ref(&segment.path))?;
         }
@@ -3125,10 +3272,10 @@ impl WalWriter {
     /// Runs one deletion pass over `directories` only.
     ///
     /// `segments` join the shared deferred set; only deferred paths inside
-    /// `directories` are attempted, and only those directories' shards have
-    /// their current segment checked, so one shard's retirement never waits
-    /// on another shard's appends, headers, or manifest. A deferred path is
-    /// retried by the next pass over its own directory.
+    /// `directories` are attempted, and only those directories' lanes have
+    /// their current segment checked. A path some shard still owns stays
+    /// deferred. A deferred path is retried by the next pass over its own
+    /// directory.
     ///
     /// # Errors
     ///
@@ -3178,10 +3325,19 @@ impl WalWriter {
                 active.push(segment.path().to_path_buf());
             }
         }
+        // A deferred path can regain an owner after it was released: a shard
+        // that appended to it again, or another shard that still holds it.
+        let owners = self
+            .retirement_refs
+            .lock()
+            .map_err(|_| ScribeError::Internal {
+                detail: "WAL retirement reference lock poisoned".to_owned(),
+            })?;
         let closed = pending
             .into_iter()
-            .filter(|path| !active.contains(path))
+            .filter(|path| !active.contains(path) && !owners.owned(path))
             .collect::<Vec<_>>();
+        drop(owners);
         let mut first_error = None;
         for path in self.cover_released(&closed)? {
             match self.retire_segment_file(&path) {
@@ -4330,6 +4486,22 @@ mod tests {
             .expect("a segment sits in its shard-NN directory")
     }
 
+    /// The shard that appends `batch_id` for `key`, as the test append helpers
+    /// route it; WAL-tier tests retire as that shard.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the routed shard does not fit the record's shard byte.
+    fn appender(key: &SealKey, batch_id: [u8; 16]) -> u8 {
+        u8::try_from(crate::scribe::routing::shard_for(
+            key.tenant,
+            &key.table,
+            Uuid::from_bytes(batch_id),
+            crate::scribe::routing::TEST_SHARD_COUNT,
+        ))
+        .expect("test shard count fits a byte")
+    }
+
     /// A writer that accepts at most `limit` bytes per call and first plays
     /// back `script`, recording what it received and how many calls it took.
     struct ScriptedWriter {
@@ -5185,17 +5357,71 @@ mod tests {
         );
     }
 
-    /// One shard's retirement holds only its own directory's locks: while
-    /// shard A holds its frontier and free pool, as it does across its
-    /// manifest and directory syncs, shard B opens new segments and retires
-    /// its own.
+    /// A v9 record carries the shard that wrote it; a v8 segment, written
+    /// before records named their shard, still replays, its records taking
+    /// the segment header's shard.
     ///
     /// # Panics
     ///
-    /// Panics if shard B's append or retirement waits on shard A's locks, or
-    /// either shard's closed segment is not recycled.
+    /// Panics if either fixture cannot be written or decoded, or a record
+    /// reports a shard other than the one that wrote it.
     #[test]
-    fn a_shard_retires_while_another_shard_holds_its_retirement_locks() {
+    fn records_carry_their_shard_and_v8_segments_replay_under_their_header() {
+        let mut v9 = WalRecord::slice(WalLsn::new(0), [1; 16], [2; 16], 0, 1, b"v9".to_vec());
+        v9.shard_id = Some(5);
+        let decoded = WalRecord::decode_from(&mut io::Cursor::new(v9.encode(7)), 7)
+            .expect("v9 record decodes")
+            .expect("one record");
+        assert_eq!(decoded.shard_id, Some(5));
+        assert!(decoded.is_slice());
+
+        let temp_dir = TempDir::new().expect("temp dir");
+        let directory = temp_dir.path().join("node").join("1").join("shard-03");
+        std::fs::create_dir_all(&directory).expect("v8 shard directory");
+        let mut header = SegmentHeader::new([7; 16], 1, 0, 3);
+        header.version = WAL_VERSION_V8;
+        header.crc32c = header.compute_crc();
+        let path = directory.join("0.wal");
+        let tag = WalSegment::create(&path, header)
+            .expect("v8 segment")
+            .header()
+            .record_tag();
+        let mut bytes =
+            WalRecord::slice(WalLsn::new(0), [1; 16], [2; 16], 0, 1, b"v8".to_vec()).encode(tag);
+        bytes[8..10].copy_from_slice(&WAL_VERSION_V8.to_le_bytes());
+        let crc_at = bytes.len() - 4;
+        let crc = crc32c_hash(&bytes[..crc_at]);
+        bytes[crc_at..].copy_from_slice(&crc.to_le_bytes());
+        OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .and_then(|mut file| file.write_all(&bytes))
+            .expect("v8 record");
+
+        let mut seen = Vec::new();
+        WalReader::open_directory_unfiltered(temp_dir.path())
+            .expect("reader")
+            .for_each_stream_record(|_, lane, _, record| {
+                seen.push((lane, record.shard_id));
+                Ok(())
+            })
+            .expect("v8 replay");
+        assert_eq!(
+            seen,
+            vec![(3, None)],
+            "a v8 record takes its header's shard"
+        );
+    }
+
+    /// A segment several shards appended to stays on disk until every one of
+    /// them has retired it, whatever references the others released.
+    ///
+    /// # Panics
+    ///
+    /// Panics if an append or retirement fails, or the shared segment is
+    /// deleted while one appending shard has not retired it.
+    #[test]
+    fn a_shared_segment_waits_for_every_appending_shard() {
         let temp_dir = TempDir::new().expect("temp dir");
         let writer = WalWriter::new(
             temp_dir.path(),
@@ -5207,75 +5433,44 @@ mod tests {
         )
         .expect("writer");
         let key = test_seal_key(crate::test_support::tenant());
-        let shard = |batch: u8| {
-            crate::scribe::routing::shard_for(
-                key.tenant,
-                &key.table,
-                Uuid::from_bytes([batch; 16]),
-                crate::scribe::routing::TEST_SHARD_COUNT,
-            )
-        };
-        let (a, b) = (
-            0_u8,
-            (1..=u8::MAX)
-                .find(|batch| shard(*batch) != shard(0))
-                .expect("two shards"),
-        );
-        let append = |batch: u8, fill: u8| {
-            writer
-                .append_and_fsync_for_test(&key, [batch; 16], &[fill; 300])
-                .expect("append");
-        };
-        // Two records fill a segment, so four close segments 0 and 1.
-        for fill in 0..4 {
-            append(a, fill);
-            append(b, fill);
-        }
-        let first_segment = |batch: u8| {
-            let directory = writer.shard_dir(shard(batch));
-            WalReader::open_directory_unfiltered(temp_dir.path())
-                .expect("reader")
-                .segments
-                .iter()
-                .map(|segment| segment.reference())
-                .find(|segment| segment.path.parent() == Some(directory.as_path()))
-                .expect("closed segment")
-        };
-        let (a_first, b_first) = (first_segment(a), first_segment(b));
-        let a_directory = writer.shard_dir(shard(a));
-        let frontier = shard_entry(&writer.frontiers, &a_directory).expect("frontier entry");
-        let pool = shard_entry(&writer.free_segments, &a_directory).expect("pool entry");
-
-        let held = (
-            frontier.lock().expect("frontier"),
-            pool.lock().expect("pool"),
-        );
-        let (done, finished) = std::sync::mpsc::channel();
-        std::thread::scope(|scope| {
-            scope.spawn(|| {
+        let a = [0_u8; 16];
+        let b = (1..=u8::MAX)
+            .map(|batch| [batch; 16])
+            .find(|batch| appender(&key, *batch) != appender(&key, a))
+            .expect("two shards");
+        // Two records fill a segment, so A and B share segment 0, then 1.
+        for fill in 0..2 {
+            for batch in [a, b] {
                 writer
-                    .retire_segments(std::slice::from_ref(&b_first))
-                    .expect("retire B");
-                append(b, 4);
-                done.send(()).expect("test waits");
-            });
-            let reached = finished.recv_timeout(std::time::Duration::from_secs(10));
-            // Release before asserting, so a regression fails instead of
-            // leaving the blocked worker for the scope to join forever.
-            drop(held);
-            reached.expect("shard B retires and rolls while shard A holds its locks");
-        });
+                    .append_and_fsync_for_test(&key, batch, &[fill; 300])
+                    .expect("append");
+            }
+        }
+        let first = WalReader::open_directory_unfiltered(temp_dir.path())
+            .expect("reader")
+            .segments[0]
+            .reference();
+        writer
+            .retain_segments(appender(&key, a), std::slice::from_ref(&first))
+            .expect("A's generation retains the segment");
+
+        writer
+            .retire_segments(appender(&key, a), std::slice::from_ref(&first))
+            .expect("A retires");
+        writer
+            .retire_segments(appender(&key, a), std::slice::from_ref(&first))
+            .expect("an unmatched release from A");
         assert!(
-            !b_first.path.exists(),
-            "shard B recycled its closed segment"
+            first.path.exists(),
+            "B's unretained records keep the shared segment"
         );
 
         writer
-            .retire_segments(std::slice::from_ref(&a_first))
-            .expect("retire A");
+            .retire_segments(appender(&key, b), std::slice::from_ref(&first))
+            .expect("B retires");
         assert!(
-            a_first.path.with_extension("free").exists(),
-            "shard A recycles once released"
+            !first.path.exists(),
+            "the last appending shard's retirement releases the segment"
         );
     }
 
@@ -5306,7 +5501,10 @@ mod tests {
         let first = reader.segments[0].reference();
         let current = reader.segments.last().expect("current segment").reference();
         writer
-            .retire_segments(&[first.clone(), current.clone()])
+            .retire_segments(
+                appender(&test_seal_key(crate::test_support::tenant()), batch_id),
+                &[first.clone(), current.clone()],
+            )
             .expect("retire closed segment");
         assert!(!first.path.exists());
         assert!(current.path.exists());
@@ -5343,7 +5541,10 @@ mod tests {
         let reader = WalReader::open_directory_unfiltered(temp_dir.path()).expect("reader");
         let [zero, one, two] = [0, 1, 2].map(|index| reader.segments[index].reference());
         writer
-            .retain_segments(&[zero.clone(), one.clone(), two.clone()])
+            .retain_segments(
+                appender(&key, [1_u8; 16]),
+                &[zero.clone(), one.clone(), two.clone()],
+            )
             .expect("retain");
         let manifest = zero.path.with_file_name("manifest");
         let frontier = || {
@@ -5353,20 +5554,20 @@ mod tests {
         };
 
         writer
-            .retire_segments(std::slice::from_ref(&one))
+            .retire_segments(appender(&key, [1_u8; 16]), std::slice::from_ref(&one))
             .expect("release 1");
         assert!(one.path.exists(), "segment 1 waits for segment 0");
         assert_eq!(frontier(), None);
 
         writer
-            .retire_segments(std::slice::from_ref(&zero))
+            .retire_segments(appender(&key, [1_u8; 16]), std::slice::from_ref(&zero))
             .expect("release 0");
         assert_eq!(frontier(), Some(1));
         assert!(!zero.path.exists() && !one.path.exists());
         assert!(two.path.exists());
 
         writer
-            .retire_segments(std::slice::from_ref(&two))
+            .retire_segments(appender(&key, [1_u8; 16]), std::slice::from_ref(&two))
             .expect("release 2");
         assert_eq!(frontier(), Some(2));
         assert!(!two.path.exists());
@@ -5401,7 +5602,11 @@ mod tests {
         // A directory where the manifest's temporary file goes fails the write.
         std::fs::create_dir(zero.path.with_file_name("manifest.tmp")).expect("block manifest");
 
-        assert!(writer.retire_segments(std::slice::from_ref(&zero)).is_err());
+        assert!(
+            writer
+                .retire_segments(appender(&key, [1_u8; 16]), std::slice::from_ref(&zero))
+                .is_err()
+        );
         assert!(zero.path.exists(), "no persisted frontier, no deletion");
     }
 
@@ -5433,7 +5638,9 @@ mod tests {
         let reader = WalReader::open_directory_unfiltered(temp_dir.path()).expect("reader");
         let first = reader.segments[0].reference();
         let free = first.path.with_extension("free");
-        writer.retire_segments(&[first]).expect("retire");
+        writer
+            .retire_segments(appender(&key, [1_u8; 16]), &[first])
+            .expect("retire");
         assert!(free.exists(), "the retired segment waits for reuse");
 
         // E rolls into segment 2, recycled from segment 0: E overwrites A and
@@ -5527,6 +5734,7 @@ mod tests {
         // Use a fixed batch_id so all appends route to the same shard and
         // produce a contiguous sequence of segments on that shard's directory.
         let batch_id = [1u8; 16];
+        let shard = appender(&test_seal_key(crate::test_support::tenant()), batch_id);
         for index in 0u8..10 {
             writer
                 .append_and_fsync_for_test(
@@ -5539,18 +5747,18 @@ mod tests {
         let reader = WalReader::open_directory_unfiltered(temp_dir.path()).expect("reader");
         let first = reader.segments[0].reference();
         writer
-            .retain_segments(std::slice::from_ref(&first))
+            .retain_segments(shard, std::slice::from_ref(&first))
             .expect("retain first generation");
         writer
-            .retain_segments(std::slice::from_ref(&first))
+            .retain_segments(shard, std::slice::from_ref(&first))
             .expect("retain second generation");
 
         writer
-            .retire_segments(std::slice::from_ref(&first))
+            .retire_segments(shard, std::slice::from_ref(&first))
             .expect("first generation retires");
         assert!(first.path.exists());
         writer
-            .retire_segments(std::slice::from_ref(&first))
+            .retire_segments(shard, std::slice::from_ref(&first))
             .expect("second generation retires");
         assert!(!first.path.exists());
     }
@@ -5568,7 +5776,7 @@ mod tests {
     ///
     /// Panics if no later batch id routes to the same shard, which would mean
     /// the fixed shard count or routing function changed underneath this test.
-    fn co_sharded_batch_pair(seal_key: &SealKey, first: u8) -> ([u8; 16], [u8; 16], usize) {
+    fn co_sharded_batch_pair(seal_key: &SealKey, first: u8) -> ([u8; 16], [u8; 16], u8) {
         let first_batch = [first; 16];
         let shard = crate::scribe::routing::shard_for(
             seal_key.tenant,
@@ -5587,7 +5795,11 @@ mod tests {
                 ) == shard
             })
             .expect("a second batch routes to the same fixed shard");
-        (first_batch, second_batch, shard)
+        (
+            first_batch,
+            second_batch,
+            u8::try_from(shard).expect("test shard count fits a byte"),
+        )
     }
 
     /// A cancelled replay keeps a shared segment until a restart publishes its final group.
@@ -5620,7 +5832,7 @@ mod tests {
             )
             .expect("close shared segment");
         writer
-            .retain_segments(&[segment.clone(), segment.clone()])
+            .retain_segments(shard, &[segment.clone(), segment.clone()])
             .expect("retain both generation references");
         let writer = Arc::new(writer);
         let mut commits = 0_usize;
@@ -5634,7 +5846,7 @@ mod tests {
                     drop(memory);
                     if record.is_commit() {
                         commits = commits.saturating_add(1);
-                        writer.retire_segments(std::slice::from_ref(&segment))?;
+                        writer.retire_segments(shard, std::slice::from_ref(&segment))?;
                         return Err(ScribeError::Internal {
                             detail: "injected replay cancellation".to_owned(),
                         });
@@ -5676,7 +5888,7 @@ mod tests {
                     if record.is_commit() {
                         restart_commits = restart_commits.saturating_add(1);
                         if restart_commits == 2 {
-                            let wal = restarted.handle_for_shard(shard)?;
+                            let wal = restarted.handle_for_shard(usize::from(shard))?;
                             wal.retain_segments(std::slice::from_ref(&segment))?;
                             wal.retire_segments(std::slice::from_ref(&segment))?;
                             assert!(segment.path.exists(), "reader pin precedes final unlink");
@@ -5689,7 +5901,7 @@ mod tests {
         assert_eq!(restart_commits, 2, "restart recovers the unread group");
         assert!(!segment.path.exists(), "final EOF releases the segment pin");
         restarted
-            .handle_for_shard(shard)
+            .handle_for_shard(usize::from(shard))
             .expect("retry handle")
             .retire_segments(std::slice::from_ref(&segment))
             .expect("retirement retry is idempotent");
@@ -5708,7 +5920,7 @@ mod tests {
             WalConfig::new(16 * 1024 * 1024).expect("single-segment config"),
         )
         .expect("first writer");
-        let (first_batch, second_batch, _shard) = co_sharded_batch_pair(&seal_key, 3);
+        let (first_batch, second_batch, shard) = co_sharded_batch_pair(&seal_key, 3);
         for batch_id in [first_batch, second_batch] {
             writer
                 .append_and_commit_for_replay_test(&seal_key, batch_id, b"payload")
@@ -5744,7 +5956,10 @@ mod tests {
         );
         let mut manifest = crate::scribe::manifest::Manifest::new(stream);
         manifest.update_sealed_lsn(&seal_key, sealed_lsn);
-        let manifest_path = segment.path.with_file_name("manifest");
+        let manifest_path =
+            crate::scribe::replay::shard_manifest_path(temp_dir.path(), stream, shard);
+        std::fs::create_dir_all(manifest_path.parent().expect("shard directory"))
+            .expect("shard manifest directory");
         crate::scribe::manifest::write_atomic(&manifest_path, &manifest).expect("sealed manifest");
         assert_eq!(
             crate::scribe::manifest::read_manifest(&manifest_path)
@@ -5800,7 +6015,7 @@ mod tests {
         };
 
         let error = writer
-            .retire_segments(&[segment])
+            .retire_segments(VOLUME_LANE, &[segment])
             .expect_err("directory cannot be retired as a WAL file");
         assert!(error.to_string().contains("retirement failed"));
         assert!(
@@ -6000,7 +6215,7 @@ mod tests {
             .expect("segment")
             .reference();
         writer
-            .retire_segments(std::slice::from_ref(&segment))
+            .retire_segments(appender(&key, [3; 16]), std::slice::from_ref(&segment))
             .expect("current segment release");
         assert!(
             segment.path.exists(),
@@ -6019,7 +6234,9 @@ mod tests {
             .expect("writable shard directory");
         refused.expect_err("removal from a read-only directory fails");
         assert!(segment.path.exists());
-        writer.retire_segments(&[]).expect("retry pass");
+        writer
+            .retire_segments(VOLUME_LANE, &[])
+            .expect("retry pass");
         assert!(!segment.path.exists(), "the deferred deletion was retried");
     }
 

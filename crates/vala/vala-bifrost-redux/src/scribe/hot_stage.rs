@@ -1426,8 +1426,12 @@ mod tests {
         stage
             .retire_all(&key, &[StagedMemberId::new(5, 1)])
             .await
-            .expect("retirement without WAL");
-        assert!(!manifest(5).exists(), "a shard without WAL folds nothing");
+            .expect("retirement on the shared lane");
+        assert_eq!(
+            sealed(5),
+            Some(7),
+            "a shard whose records share the volume lane folds into its own manifest"
+        );
         assert_eq!(sealed(4), Some(90), "another shard's manifest is untouched");
     }
 

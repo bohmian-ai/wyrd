@@ -179,19 +179,37 @@ fn advance_lock(path: &Path) -> Arc<Mutex<()>> {
 ///
 /// Callers fold a durable fact (a staged record, a replay retirement) into
 /// the manifest before they remove the evidence that implied it. A manifest
-/// whose shard directory is absent has no WAL left to suppress, so nothing
-/// is written.
+/// whose stream directory is absent has no WAL left to suppress, so nothing
+/// is written. The shard directory is created when missing: every shard's
+/// records share one WAL lane, so a shard's manifest can be the only file in
+/// its directory.
 ///
 /// # Errors
-/// Returns [`ScribeError::Internal`] when the manifest cannot be read, parsed,
-/// or atomically replaced.
+/// Returns [`ScribeError::Internal`] when the shard directory cannot be
+/// created, or the manifest cannot be read, parsed, or atomically replaced.
 pub fn advance(
     path: &Path,
     stream: StreamIdentity,
     watermarks: impl IntoIterator<Item = (SealKey, WalLsn)>,
 ) -> Result<(), ScribeError> {
-    if path.parent().is_some_and(|parent| !parent.exists()) {
+    let Some(shard_dir) = path.parent() else {
         return Ok(());
+    };
+    if shard_dir
+        .parent()
+        .is_some_and(|stream_dir| !stream_dir.exists())
+    {
+        return Ok(());
+    }
+    if !shard_dir.exists() {
+        std::fs::create_dir_all(shard_dir)
+            .and_then(|()| match shard_dir.parent() {
+                Some(stream_dir) => File::open(stream_dir)?.sync_all(),
+                None => Ok(()),
+            })
+            .map_err(|error| ScribeError::Internal {
+                detail: format!("failed to create shard manifest directory: {error}"),
+            })?;
     }
     let lock = advance_lock(path);
     let _guard = lock.lock().unwrap_or_else(PoisonError::into_inner);

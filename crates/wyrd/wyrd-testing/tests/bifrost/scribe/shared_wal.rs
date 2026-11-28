@@ -8,8 +8,8 @@ use vala_bifrost_redux::scribe::geometry::ScribeGeometry;
 use wyrd_testing::WyrdTestServer;
 
 use super::support::{
-    append_values, register_table, sorted_values, start_scribe_server_with_geometry,
-    tenant_client, unique_table,
+    append_values, register_table, sorted_values, start_scribe_server_with_geometry, tenant_client,
+    unique_table,
 };
 
 /// Shards the pod runs: enough for random batch identities to reach several.
@@ -135,10 +135,11 @@ async fn multi_shard_writes_share_one_volume_wal_and_survive_restart() {
         "every shard must append to the volume's one WAL stream: {streams:?}"
     );
 
-    let server = server
-        .restart_bound(WyrdTestServer::builder().with_scribe_geometry_for_test(geometry()))
-        .await
-        .expect("the server restarts on its retained volume");
+    let server = Box::pin(
+        server.restart_bound(WyrdTestServer::builder().with_scribe_geometry_for_test(geometry())),
+    )
+    .await
+    .expect("the server restarts on its retained volume");
     for (tenant, table, mut rows) in expected {
         rows.sort_unstable();
         let client = tenant_client(&server, tenant).await;

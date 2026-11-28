@@ -2227,7 +2227,7 @@ impl ShardOwner {
             })?,
             wal_node_id: replayed.stream.node_id.as_uuid(),
             wal_writer_epoch: replayed.stream.writer_epoch.as_i64(),
-            wal_shard_id: i16::from(replayed.shard_id),
+            wal_shard_id: i16::from(replayed.wal_lane),
             wal_segment_sequence: i64::try_from(commit.segment_sequence).map_err(|_| {
                 ScribeError::Internal {
                     detail: "WAL replay segment sequence exceeds SQL bigint range".to_owned(),
@@ -4836,8 +4836,8 @@ impl ShardOwner {
         // writer predicate evaluates a non-empty WAL independently from the
         // complete memtable, so neither a fresh append nor an empty bucket set
         // may reset this generation's age or skip its WAL threshold.
-        let active_wal_bytes = self.wal_handle.current_segment_bytes()?;
-        let wal_has_records = self.wal_handle.has_active_records()?;
+        let active_wal_bytes = self.wal_handle.current_segment_bytes();
+        let wal_has_records = self.wal_handle.has_active_records();
         if stats.writable_buckets == 0 && !wal_has_records {
             return Ok(None);
         }
@@ -6981,12 +6981,7 @@ mod tests {
                 .writable_buckets,
             0
         );
-        assert!(
-            !owner
-                .wal_handle
-                .has_active_records()
-                .expect("fresh WAL state")
-        );
+        assert!(!owner.wal_handle.has_active_records());
         assert!(owner.generation_started_at > expired_at);
         owner
             .memtable
@@ -7043,29 +7038,15 @@ mod tests {
             .reserve_active(active_bytes)
             .expect("active memory ownership");
         let opened_at = owner.generation_started_at;
-        let wal_bytes = owner
-            .wal_handle
-            .current_segment_bytes()
-            .expect("open WAL bytes");
+        let wal_bytes = owner.wal_handle.current_segment_bytes();
 
         owner.handle_pressure_signal(PressureSignal {
             keys: vec![first.clone()],
         });
 
         assert_eq!(owner.generation_started_at, opened_at);
-        assert_eq!(
-            owner
-                .wal_handle
-                .current_segment_bytes()
-                .expect("same WAL bytes"),
-            wal_bytes
-        );
-        assert!(
-            owner
-                .wal_handle
-                .has_active_records()
-                .expect("open WAL generation")
-        );
+        assert_eq!(owner.wal_handle.current_segment_bytes(), wal_bytes);
+        assert!(owner.wal_handle.has_active_records());
         assert!(owner.rotation_cohorts.is_empty());
         assert_eq!(owner.memtable.row_count(&first).expect("sealed key"), 0);
         assert_eq!(owner.memtable.row_count(&second).expect("younger peer"), 1);
@@ -7255,6 +7236,7 @@ mod tests {
             stream,
             seal_key: owner_bad_binding_key(),
             shard_id: 0,
+            wal_lane: 0,
             data_records: Vec::new(),
             append_metas: Vec::new(),
             wal_segments: Vec::new(),
@@ -7396,6 +7378,7 @@ mod tests {
                     stream,
                     seal_key,
                     shard_id: 0,
+                    wal_lane: 0,
                     data_records: Vec::new(),
                     append_metas: Vec::new(),
                     wal_segments: Vec::new(),
@@ -8596,6 +8579,7 @@ mod tests {
             ),
             seal_key: key.clone(),
             shard_id: 0,
+            wal_lane: 0,
             data_records: vec![vec![1], vec![2], vec![3]],
             append_metas: vec![meta(canonical, 1), meta(retry, 3), meta(canonical, 5)],
             wal_segments: Vec::new(),
@@ -8747,6 +8731,7 @@ mod tests {
             stream,
             seal_key: key,
             shard_id: 0,
+            wal_lane: 0,
             data_records: Vec::new(),
             append_metas,
             wal_segments: Vec::new(),
@@ -11025,7 +11010,7 @@ mod tests {
         owner.generation_started_at = std::time::Instant::now()
             .checked_sub(owner.generation_max_age)
             .expect("expired owner generation");
-        assert!(owner.wal_handle.has_active_records().expect("active WAL"));
+        assert!(owner.wal_handle.has_active_records());
         assert!(owner.generation_started_at.elapsed() >= owner.generation_max_age);
         let append = prepared_append_for_group_test(&budget);
         owner.pending.fetch_add(1, Ordering::AcqRel);
@@ -11070,7 +11055,6 @@ mod tests {
             wal.handle_for_shard(0)
                 .expect("owner WAL handle")
                 .has_active_records()
-                .expect("fresh WAL generation")
         );
         assert_visible_rows_then_retire_and_shutdown(&key, &live, &command_tx, task).await;
     }

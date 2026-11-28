@@ -1,28 +1,33 @@
 //! Independent Scribe geometry controls.
 //!
-//! Scribe has five geometries that used to be conflated behind two numbers, so
+//! Scribe has six geometries that used to be conflated behind two numbers, so
 //! moving one silently moved another. Each is now a separate named field with
 //! one meaning:
 //!
-//! 1. **WAL segment** — encoded bytes in one shard's WAL segment before the
-//!    shard rotates (`WYRD_MAX_FILE_SIZE_ON_DISK`).
-//! 2. **Active shard generation** — Arrow bytes one shard's memtable holds
+//! 1. **WAL segment** — encoded bytes in one volume WAL segment, and in one
+//!    shard's active generation, before the segment rolls and the shard
+//!    rotates. A fixed size, not an operator setting.
+//! 2. **Retained WAL cap** — total WAL bytes one volume keeps on disk before
+//!    the keys pinning its oldest segment flush (`WYRD_MAX_FILE_SIZE_ON_DISK`,
+//!    default four times the memtable limit).
+//! 3. **Active shard generation** — Arrow bytes one shard's memtable holds
 //!    before the shard rotates (`WYRD_MAX_FILE_SIZE_IN_MEMORY`). This is a
 //!    per-shard rotation limit, never a reservation and never an object-size
 //!    promise.
-//! 3. **Per-`SealKey` early seal** — an optional size or age that rotates one key
+//! 4. **Per-`SealKey` early seal** — an optional size or age that rotates one key
 //!    *earlier* than its shard would. A key may seal earlier on size, age, or
 //!    pressure; it may never seal later.
-//! 4. **Parquet row group** — a soft 128 MiB estimated encoded-size target
+//! 5. **Parquet row group** — a soft 128 MiB estimated encoded-size target
 //!    over parquet-rs row-count defaults, owned by
 //!    [`crate::parquet::writer_properties`] and not restated here.
-//! 5. **Scribe hot object** — the staging assembly target, the smaller of the
-//!    WAL segment size and Forge's rewrite target.
+//! 6. **Scribe hot object** — the staging assembly target, the smaller of
+//!    [`DEFAULT_STAGING_TARGET_FILE_SIZE_BYTES`] and Forge's rewrite target;
+//!    independent of the retained WAL cap.
 //!
 //! The shard count (`WYRD_SCRIBE_SHARD_COUNT`) is carried here too because
 //! every shard applies the limits above independently.
 //!
-//! Forge's Iceberg rewrite target is a sixth geometry owned by `forge`, kept
+//! Forge's Iceberg rewrite target is a seventh geometry owned by `forge`, kept
 //! deliberately separate from all of the above.
 
 use std::time::Duration;
@@ -31,16 +36,22 @@ use std::time::Duration;
 pub const DEFAULT_SHARD_COUNT: usize = 1;
 /// Largest shard count the WAL segment header's one-byte shard id can name.
 pub const MAX_SHARD_COUNT: usize = 1 << u8::BITS;
-/// Default encoded bytes in one shard's WAL segment before the shard rotates.
+/// Encoded bytes in one volume WAL segment before it rolls, and in one shard's
+/// active generation before the shard rotates.
 pub const DEFAULT_WAL_SEGMENT_BYTES: u64 = 512 * 1024 * 1024;
 /// Default Arrow bytes one shard's memtable holds before the shard rotates.
 pub const DEFAULT_GENERATION_ROTATION_BYTES: u64 = 512 * 1024 * 1024;
 /// Default maximum age of an active shard generation before rotation.
 pub const DEFAULT_GENERATION_MAX_AGE: Duration = Duration::from_mins(10);
+/// Multiple of the memtable limit that the retained WAL cap defaults to.
+///
+/// RocksDB's `max_total_wal_size` defaults to four times the total memtable
+/// capacity; the same ratio bounds replay to a few memtables of work.
+pub const WAL_RETAINED_MEMTABLE_MULTIPLE: u64 = 4;
 /// Default encoded Parquet target for one assembled Scribe hot object.
 ///
-/// The server derives the real target as the smaller of the WAL segment size
-/// and Forge's rewrite target; with both defaults that is this value.
+/// The server derives the real target as the smaller of this value and
+/// Forge's rewrite target; with both defaults that is this value.
 pub const DEFAULT_STAGING_TARGET_FILE_SIZE_BYTES: u64 = 512 * 1024 * 1024;
 
 /// Startup refusal describing exactly which geometry value failed.
@@ -71,10 +82,13 @@ pub enum ScribeGeometryError {
 /// derived rotation limits with it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ScribeGeometry {
-    /// Number of shards, each with its own WAL stream and memtable.
+    /// Number of shards, each appending to the volume WAL with its own memtable.
     shard_count: usize,
     /// Encoded bytes in one WAL segment before rotation.
     wal_segment_bytes: u64,
+    /// Total WAL bytes one volume retains before the keys pinning its oldest
+    /// segment flush.
+    wal_retained_bytes: u64,
     /// Arrow bytes one shard's memtable holds before the shard rotates.
     generation_rotation_bytes: u64,
     /// Maximum age of an active shard generation before rotation.
@@ -90,7 +104,9 @@ pub struct ScribeGeometry {
 impl ScribeGeometry {
     /// Validates and constructs one complete geometry.
     ///
-    /// Validation is total: every positive-valued field is checked, the shard
+    /// The retained WAL cap starts at [`WAL_RETAINED_MEMTABLE_MULTIPLE`] times
+    /// the memtable limit; [`Self::with_wal_retained_bytes`] sets it
+    /// explicitly. Validation is total: every positive-valued field is checked, the shard
     /// count must fit the WAL header, and an early-seal size may not exceed the
     /// per-shard limit it is supposed to precede. A geometry that passes here
     /// cannot later produce a zero rotation limit or an early seal that fires
@@ -114,6 +130,8 @@ impl ScribeGeometry {
         let geometry = Self {
             shard_count,
             wal_segment_bytes,
+            wal_retained_bytes: generation_rotation_bytes
+                .saturating_mul(WAL_RETAINED_MEMTABLE_MULTIPLE),
             generation_rotation_bytes,
             generation_max_age,
             seal_key_early_seal_bytes,
@@ -137,6 +155,7 @@ impl ScribeGeometry {
     fn check_positive(&self) -> Result<(), ScribeGeometryError> {
         let byte_fields = [
             ("wal_segment_bytes", self.wal_segment_bytes),
+            ("wal_retained_bytes", self.wal_retained_bytes),
             ("generation_rotation_bytes", self.generation_rotation_bytes),
             (
                 "staging_target_file_size_bytes",
@@ -258,6 +277,25 @@ impl ScribeGeometry {
         .validated()
     }
 
+    /// Returns this geometry with an explicit retained WAL cap.
+    ///
+    /// An operator's `WYRD_MAX_FILE_SIZE_ON_DISK` overrides the derived
+    /// default here; nothing else about the geometry moves.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ScribeGeometryError::Zero`] when the cap is zero.
+    pub fn with_wal_retained_bytes(
+        self,
+        wal_retained_bytes: u64,
+    ) -> Result<Self, ScribeGeometryError> {
+        Self {
+            wal_retained_bytes,
+            ..self
+        }
+        .validated()
+    }
+
     /// Returns this geometry with a different shard count.
     ///
     /// Multi-lane tests need several shards while every limit stays exactly
@@ -317,6 +355,13 @@ impl ScribeGeometry {
     #[must_use]
     pub const fn wal_segment_bytes(&self) -> u64 {
         self.wal_segment_bytes
+    }
+
+    /// Returns the total WAL bytes one volume retains before the keys pinning
+    /// its oldest segment flush.
+    #[must_use]
+    pub const fn wal_retained_bytes(&self) -> u64 {
+        self.wal_retained_bytes
     }
 
     /// Returns the maximum age of an active shard generation.

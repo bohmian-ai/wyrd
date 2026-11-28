@@ -157,8 +157,23 @@ Postgres 474/474; `mise run test:bifrost:integration:redux` 1114/1114;
 `mise run test:bifrost:journey:scribe` 54/54; clippy clean. TDD: VIOLATED for
 this scenario — production code preceded its owner test.
 
-Still open in A: retirement by minimum unflushed position, the rescoped cap,
-restart and lost-response cases.
+WAL cap RED (before production behavior; the only prior change is the
+`ScribeGeometry::with_wal_retained_bytes` field and builder the case needs
+to compile): `shared_wal::the_wal_cap_flushes_only_keys_pinning_the_oldest_segment`
+(`shared_wal.rs:325`) failed with "the cap must flush the key pinning the
+oldest segment; the WAL holds 27318042 bytes against a 4194304-byte cap".
+Two shards, 1 MiB segments, a four-segment cap; batch ids are steered with
+the public `routing::shard_for` so one quiet key pins segment 0 on shard 1
+while a busy key writes about three caps on shard 0. Diagnosis of an earlier
+draft with 64 KiB segments, which passed once without a cap: shard 1 rotated
+on `wal_encoded` (`bifrost_scribe_flush_total{trigger="wal_encoded"}`, trace
+"rotation settled shard_id=1") because its share of `bifrost.system.audit_log`
+rows exceeded the segment, so rotation, not a cap, flushed the quiet key; the
+1 MiB segment keeps shard 1 below its own rotation (0 shard-1 rotations in the
+RED trace). Same command form as the shared-lane RED.
+
+Still open in A: the rescoped cap GREEN, retirement by minimum unflushed
+position, restart and lost-response cases.
 
 ### B. A busy table does not force quiet tables to stage
 

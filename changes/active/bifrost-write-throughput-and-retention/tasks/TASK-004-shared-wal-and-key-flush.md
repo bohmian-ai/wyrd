@@ -120,6 +120,22 @@ before changing routing.
 `…/shard-00`…`shard-03` (left 4, right 1). Command:
 `mise exec -- scripts/postgres/with-test-postgres.sh -- bash -lc 'mise run db:migrate:inner >/dev/null && cargo nextest run --locked -p wyrd-testing --test scribe -P journey --run-ignored=all -E "test(=shared_wal::multi_shard_writes_share_one_volume_wal_and_survive_restart)"'`.
 
+Shared lane GREEN (commit 01b2d619f): WAL v9 records carry the shard in flags
+bits 16..24, every shard appends to lane `shard-00`, and replay keys
+accumulators by recorded shard. Same command passes (3.0 s);
+`mise run test:bifrost:journey:scribe` 54/54;
+`mise run test:bifrost:integration:redux` 1112/1112; Scribe lib with Postgres
+(`… cargo nextest run -p vala-bifrost-redux --lib -E "test(/scribe::/)" --run-ignored=all`)
+473/473. Owner tests: `wal::tests::a_shared_segment_waits_for_every_appending_shard`
+(a shared segment is deleted only after every appending shard retires it) and
+`wal::tests::records_carry_their_shard_and_v8_segments_replay_under_their_header`.
+Deleted `a_shard_retires_while_another_shard_holds_its_retirement_locks`: it
+pinned per-shard directory independence, which REQ-021 removes. Fixed
+`manifest::advance`, which silently skipped a watermark when the shard's
+directory was absent (now creates it). Still open in A: the volume-wide
+two-slot pipeline (REQ-014/021), retirement by minimum unflushed position,
+the rescoped cap, restart and lost-response cases.
+
 ### B. A busy table does not force quiet tables to stage
 
 REQ-023–024. A caller submits SDK batches with distinct batch IDs for busy

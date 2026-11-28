@@ -591,6 +591,19 @@ rather than timing, proves that staged-run and directory fsyncs issue together
 before their WAL segment retires and that the claim record syncs only at
 formation and commit.
 
+*Evidence.* RED, observed before any production change:
+`staging::small_members_stage_as_footer_runs_and_publish_once_after_restart`
+(`crates/wyrd/wyrd-testing/tests/bifrost/scribe/staging.rs:96`) failed with
+"before any claim forms, every staged file is a Parquet run". The staging tree
+held `<key>/<shard>-<generation>/member.staged.json` records: two for the
+case's members, one for the audit-log key. A staged file counts as a run when
+it starts and ends with the Parquet magic `PAR1`, which is the authority's "no
+separate per-member record file", not a naming rule. Before that assertion, both
+below-target requests were acknowledged and staged while dwell held publication
+(`:79`). The case then restarts on the retained root, publishes the unclaimed
+runs as one object and reads back all 100 rows once. Command:
+`mise exec -- scripts/postgres/with-test-postgres.sh -- bash -lc 'mise run db:migrate:inner >/dev/null && cargo nextest run --locked -p wyrd-testing --test scribe -P journey --run-ignored=all -E "test(=staging::small_members_stage_as_footer_runs_and_publish_once_after_restart)"'`.
+
 ## Verification
 
 Ordered checkpoints preserve shared WAL → routing → independent flush → staging:

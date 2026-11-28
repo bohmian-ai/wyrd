@@ -311,6 +311,10 @@ pub struct ScribeImpl {
     /// Wakes test-tier observers after the owner enters draining.
     #[cfg(any(test, feature = "test-support"))]
     shutdown_draining_notify: tokio::sync::Notify,
+    /// Whether [`Self::request_pressure_seal`] holds its relief, so a journey
+    /// can observe the pod at the full memtable budget.
+    #[cfg(any(test, feature = "test-support"))]
+    pressure_seals_paused: AtomicBool,
     /// False while startup WAL recovery is active or has failed.
     recovery_ready: AtomicBool,
     /// Cooperative V1 recovery cancellation observed between WAL records and phases.
@@ -1260,6 +1264,8 @@ impl ScribeImpl {
             shutdown_notify: tokio::sync::Notify::new(),
             #[cfg(any(test, feature = "test-support"))]
             shutdown_draining_notify: tokio::sync::Notify::new(),
+            #[cfg(any(test, feature = "test-support"))]
+            pressure_seals_paused: AtomicBool::new(false),
             recovery_ready: AtomicBool::new(true),
             recovery_cancelled: Arc::new(AtomicBool::new(false)),
             persistence,
@@ -1293,6 +1299,7 @@ impl ScribeImpl {
             "closed",
             "invalid",
             "cleanup",
+            "memtable_budget",
         ] {
             metrics::counter!("bifrost_scribe_rejections_total", "reason" => reason).increment(0);
         }
@@ -1805,6 +1812,10 @@ impl ScribeImpl {
     /// persistence proceed asynchronously, and callers retry the reservation
     /// once (admission) or wait for the next tick (scanner).
     fn request_pressure_seal(&self) {
+        #[cfg(any(test, feature = "test-support"))]
+        if self.pressure_seals_paused.load(Ordering::Acquire) {
+            return;
+        }
         let snapshot = self.pressure_snapshot();
         let ingress =
             snapshot.pressure_release_bytes(self.pressure_config.ingress_high_water_percent);
@@ -1829,6 +1840,25 @@ impl ScribeImpl {
             "requesting coordinated ingress-pressure seal"
         );
         self.shards.request_pressure_flush(&victims);
+    }
+
+    /// Stops [`Self::request_pressure_seal`] from sealing until
+    /// [`Self::resume_pressure_seals_for_test`].
+    ///
+    /// Admission still measures the budget and still refuses at the full
+    /// budget; only the relief is held, on both admission and the lifecycle
+    /// tick. A journey can then observe the pod at the full budget, which a
+    /// concurrent audit write or tick would otherwise relieve first.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn pause_pressure_seals_for_test(&self) {
+        self.pressure_seals_paused.store(true, Ordering::Release);
+    }
+
+    /// Lets [`Self::request_pressure_seal`] seal again after
+    /// [`Self::pause_pressure_seals_for_test`].
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn resume_pressure_seals_for_test(&self) {
+        self.pressure_seals_paused.store(false, Ordering::Release);
     }
 
     /// Publish one coalescing lifecycle age tick to every shard owner.

@@ -6,8 +6,8 @@ use vala_bifrost_redux::scribe::geometry::{DEFAULT_GENERATION_MAX_AGE, ScribeGeo
 use wyrd_testing::WyrdTestServer;
 
 use super::support::{
-    append_values, endpoint_client, register_table, sorted_values,
-    start_scribe_server_with_geometry, tenant_key, unique_table,
+    INGEST_BUSY, append_values, endpoint_client, register_table, sorted_values,
+    start_scribe_server_with_geometry, tenant_key, unique_table, until_admitted,
 };
 
 /// Shards the pod runs before the restart: enough that random batch ids
@@ -45,6 +45,15 @@ const PRESSURE_SIXTEENTHS: [usize; 4] = [12, 14, 11, 13];
 /// Sixty-fourths of the budget the pod holds once the last pressure key
 /// writes: past 7/8 (56/64) with every key still below its own target.
 const PRESSURE_SIXTY_FOURTHS: usize = 59;
+
+/// Sixteenths of the hot target each full-budget key fills to: four of them,
+/// with the audit log's own writable key, leave less than one hot target of
+/// a four-target budget free.
+const FULL_BUDGET_SIXTEENTHS: usize = 12;
+
+/// Rows of the one request that fills the rest of the budget: its key is
+/// charged just under 1 MiB, below its own hot target.
+const FULL_BUDGET_TRIGGER_ROWS: usize = 5_000;
 
 /// The dwell the dwell case runs under: a key stays writable this long.
 const SHORT_DWELL: std::time::Duration = std::time::Duration::from_secs(4);
@@ -464,6 +473,96 @@ async fn a_quiet_key_flushes_on_its_own_dwell() {
         assert_eq!(
             sorted_values(&client, table).await,
             rows,
+            "{table} reads back exactly its acknowledged rows"
+        );
+    }
+    server.shutdown().await.expect("the server drains cleanly");
+}
+
+/// At the full memtable budget a write gets retryable pressure, and its retry
+/// is admitted once the pressure flush frees memory.
+///
+/// On one shard with a 1 MiB hot target and a 4 MiB budget, the case holds
+/// pressure seals so nothing relieves the pod while it fills: four tables at
+/// 12/16 of the target each, and a fifth with one [`FULL_BUDGET_TRIGGER_ROWS`]
+/// request, still below its own target, take the pod to the full budget. The
+/// next SDK request is refused with `WYRD_VALA_429_INGEST_BUSY`. Once seals
+/// run again, the retry's own refusal requests the pressure seal, and the
+/// retry of the same request is admitted. Every acknowledged row reads back
+/// exactly once.
+///
+/// # Panics
+///
+/// Panics when an append or read fails other than as asserted, when the pod
+/// does not reach the full budget, when the request at the full budget is
+/// admitted, when its retry is never admitted, or when a table reads back
+/// anything but its acknowledged rows.
+#[tokio::test]
+#[ignore = "requires Postgres and object storage"]
+async fn the_full_memtable_budget_refuses_writes_until_pressure_frees_memory() {
+    let server = start_scribe_server_with_geometry(pressure_geometry()).await;
+    let scribe = server.bifrost_scribe().expect("the server owns a Scribe");
+    // Audit writes and the lifecycle tick would relieve the pod first.
+    scribe.pause_pressure_seals_for_test();
+    let tenant = server.data_tenant_id();
+    let key = tenant_key(&server, tenant).await;
+    let client = endpoint_client(&server, &key);
+    let target = usize::try_from(HOT_TARGET_BYTES).expect("the hot target fits usize");
+    let budget = 4 * target;
+    let mut tables: Vec<(String, String, Vec<i64>)> = Vec::new();
+    for ordinal in 0..4 {
+        let name = unique_table(&format!("full_{ordinal}"));
+        let table = register_table(&server, tenant, BifrostNamespace::Datasets, &name).await;
+        let values = busy_values(ordinal);
+        let written = fill_to(
+            &server,
+            &client,
+            (&name, &table),
+            &values,
+            target / 16 * FULL_BUDGET_SIXTEENTHS,
+        )
+        .await;
+        tables.push((name, table, written));
+    }
+
+    let name = unique_table("full_trigger");
+    let table = register_table(&server, tenant, BifrostNamespace::Datasets, &name).await;
+    let values = busy_values(4)[..FULL_BUDGET_TRIGGER_ROWS].to_vec();
+    append_values(&client, &table, uuid::Uuid::now_v7(), &values)
+        .await
+        .expect("a request below the full budget is acknowledged");
+    let full = pod_writable_bytes(&server);
+    assert!(
+        full >= budget && writable_bytes(&server, &name) < target,
+        "one request below its own target fills the budget: {full} of {budget} bytes, {:?}",
+        buckets(&server, &name)
+    );
+    tables.push((name, table, values));
+
+    let (_, probe_table, probe_rows) = &mut tables[0];
+    let extra: Vec<i64> = (0..16).map(|row| -1 - row).collect();
+    let batch = uuid::Uuid::now_v7();
+    let refused = append_values(&client, probe_table, batch, &extra)
+        .await
+        .expect_err("a write at the full budget is refused");
+    assert_eq!(
+        refused.code(),
+        INGEST_BUSY,
+        "the full budget is retryable pressure: {refused:?}"
+    );
+    scribe.resume_pressure_seals_for_test();
+    until_admitted("the retry after the pressure flush", || {
+        append_values(&client, probe_table, batch, &extra)
+    })
+    .await;
+    probe_rows.extend(&extra);
+
+    for (_, table, values) in &tables {
+        let mut expected = values.clone();
+        expected.sort_unstable();
+        assert_eq!(
+            sorted_values(&client, table).await,
+            expected,
             "{table} reads back exactly its acknowledged rows"
         );
     }

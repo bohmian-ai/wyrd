@@ -468,7 +468,7 @@ pub struct ScribeRuntimeConfig {
     /// `WYRD_MAX_FILE_SIZE_ON_DISK` overrides the file value. Unset, the cap
     /// is four times `max_file_size_in_memory`, whatever the shard count. It
     /// bounds disk use and replay time, sizes
-    /// WAL segments at a quarter of itself, and does not change the staging
+    /// WAL segments at a sixteenth of itself, and does not change the staging
     /// hot-object target.
     #[serde(default)]
     pub max_file_size_on_disk: Option<u64>,
@@ -1744,7 +1744,7 @@ impl ScribeRuntimeConfig {
     /// owns, so no caller can assemble an unvalidated geometry of its own.
     /// The retained WAL cap is `max_file_size_on_disk` when set, otherwise
     /// four times the memtable budget, and one WAL segment is a
-    /// quarter of it: 2 GiB at the defaults. The staging hot-object target
+    /// sixteenth of it: 512 MiB at the defaults. The staging hot-object target
     /// is the smaller of the 512 MiB default and
     /// `forge_target_file_size_bytes`, Forge's resolved rewrite target, and
     /// never follows the cap.
@@ -5504,7 +5504,7 @@ minimum_slots = 2
     ///
     /// Panics when a setting does not reach its geometry field, when the
     /// retained WAL cap is not four memtable budgets unless set explicitly or
-    /// moves with the shard count, when a segment is not a quarter of the cap,
+    /// moves with the shard count, when a segment is not a sixteenth of the cap,
     /// when the cap moves the memtable budget or the staging target, when the
     /// staging target is not the smaller of 512 MiB and Forge's target, when a
     /// budget below four hot targets is accepted, or when a per-`SealKey`
@@ -5518,7 +5518,7 @@ minimum_slots = 2
             .expect("the defaults form a coherent geometry");
         assert_eq!(geometry.shard_count(), 1);
         assert_eq!(geometry.memtable_budget_bytes(), 2048 * MIB);
-        assert_eq!(geometry.wal_segment_bytes(), 2048 * MIB);
+        assert_eq!(geometry.wal_segment_bytes(), 512 * MIB);
         assert_eq!(geometry.generation_max_age(), Duration::from_mins(10));
         assert_eq!(geometry.staging_target_file_size_bytes(), 512 * MIB);
         assert_eq!(geometry.wal_retained_bytes(), 4 * 2048 * MIB);
@@ -5530,7 +5530,7 @@ minimum_slots = 2
             .scribe_geometry(1024 * MIB)
             .expect("a small WAL cap is coherent");
         assert_eq!(capped.wal_retained_bytes(), 64 * MIB);
-        assert_eq!(capped.wal_segment_bytes(), 16 * MIB);
+        assert_eq!(capped.wal_segment_bytes(), 4 * MIB);
         assert_eq!(capped.memtable_budget_bytes(), 2048 * MIB);
         assert_eq!(capped.staging_target_file_size_bytes(), 512 * MIB);
         config.max_file_size_on_disk = None;
@@ -5554,7 +5554,7 @@ minimum_slots = 2
         assert_eq!(widened.shard_count(), 4);
         assert_eq!(widened.memtable_budget_bytes(), 4096 * MIB);
         assert_eq!(widened.wal_retained_bytes(), 4 * 4096 * MIB);
-        assert_eq!(widened.wal_segment_bytes(), 4096 * MIB);
+        assert_eq!(widened.wal_segment_bytes(), 1024 * MIB);
         assert_eq!(widened.staging_target_file_size_bytes(), 512 * MIB);
 
         // Startup refuses a budget below four hot targets.

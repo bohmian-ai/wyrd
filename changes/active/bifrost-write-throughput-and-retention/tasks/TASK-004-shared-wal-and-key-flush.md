@@ -457,8 +457,12 @@ Pod memtable budget and startup refusal: GREEN.
   target. `shard_generation_rotation_usize` is deleted. The boot
   `immutable_limit_bytes` now holds two hot targets per staging worker
   instead of two per-shard rotation limits.
-- With the default derivation, a WAL segment is a quarter of the 8 GiB cap,
-  2 GiB. No authority fixes the segment size.
+- Maintainer decision after review: a WAL segment is a sixteenth of the cap
+  (`WAL_RETAINED_SEGMENTS` = 16), 512 MiB at the default 8 GiB, so each
+  retirement or cap flush moves a sixteenth of the cap rather than a quarter.
+  `config::tests::scribe_geometry_is_derived_from_independent_configured_fields`
+  asserts 512 MiB at the defaults, 4 MiB under a 64 MiB cap and 1 GiB under a
+  16 GiB cap (`wyrd-server` config tests 86/86).
 - Results: Scribe journeys 58/58, `test:bifrost:integration:redux`
   1106/1106, `wyrd-server` config tests green. clippy and fmt are clean.
 
@@ -536,10 +540,32 @@ Largest-first above 7/8 and retryable pressure at the full budget: GREEN.
   `scribe::geometry::tests::memtable_pressure_starts_past_seven_eighths_and_refusal_at_the_full_budget`
   and
   `scribe::ingress::tests::the_full_memtable_budget_refuses_writes_as_retryable_pressure`.
-- The full-budget refusal is proven at the owner tier, a mechanical deviation
-  from a journey case. The server's 1 s pressure tick relieves a pod past
-  7/8 between two requests, so a journey could not observe the refusal
-  deterministically.
+- Full-budget refusal journey case, required by maintainer review:
+  `key_flush::the_full_memtable_budget_refuses_writes_until_pressure_frees_memory`.
+  On a 4 MiB budget, four tables at 12/16 of the 1 MiB target and one
+  5,000-row request below its own target take the pod to the full budget; the
+  next SDK request gets `WYRD_VALA_429_INGEST_BUSY`; the same request's retry
+  is admitted once seals run, and every row reads back once. The case holds
+  pressure seals while it fills through the test-support
+  `ScribeImpl::pause_pressure_seals_for_test` / `resume_pressure_seals_for_test`
+  gate in `request_pressure_seal`, which covers both admission call sites and
+  the lifecycle tick. Production refusal already existed, so this case has no
+  RED of its own. Results: `key_flush::*` 4/4 on each of 3 runs.
+  - Diagnosis of the case's first three runs (all test sizing):
+    - **Symptom:** the fill froze `full_0` (13/16 prefill), then the trigger
+      fell short of the budget (530 KB against about 900 KB intended), then
+      the calibration requests crossed 7/8.
+    - **Evidence:** one `to_release=400` seal; the trigger key read
+      530,452–538,008 bytes; a `to_release=24276` seal on an audit admission.
+    - **Cause (read-only diagnostician):** a request is charged in steps.
+      Three stamped UUID-string columns grow buffers by doubling, and three
+      null columns carry a fixed 1,024-byte buffer each. Audit writes add
+      6–13 KB per request through the same admission. The trigger's own audit
+      write could also request the 7/8 seal before the probe arrived.
+      Production accounting, the 7/8 seal and the refusal are all correct.
+    - **Fix site:** the test, plus the test-support seal gate. A first gate on
+      the lifecycle tick alone was replaced by the gate in
+      `request_pressure_seal`.
 - Hot-path waits: admission adds one in-process governor lock read
   (`category_bytes`) per request, and a fire-and-forget seal request past 7/8.
   It adds no PostgreSQL, object-storage or Vault wait.
@@ -561,6 +587,13 @@ already filters per bucket by `is_age_expired`, so no production change was
 needed. Results: `key_flush::*` 3/3 on each of 3 runs, clippy clean.
 
 The flush half is complete.
+
+`bifrost_scribe_rejections_total{reason="memtable_budget"}` is kept as REQ-024's
+retryable pressure and is now zero-initialized with the other boot reasons
+(`ScribeImpl::install_boot_metrics`). The operations runbooks hold no list of
+Scribe rejection reasons to extend (`architecture/operations/runbooks.md`,
+`reliability-and-recovery.md`); adding one is an `architecture/` edit left to the
+maintainer.
 
 ### C. Accepted rows publish with fewer durable steps and recover after a crash
 

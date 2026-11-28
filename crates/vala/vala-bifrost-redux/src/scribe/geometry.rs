@@ -53,8 +53,10 @@ pub const DEFAULT_GENERATION_MAX_AGE: Duration = Duration::from_mins(10);
 pub const WAL_RETAINED_MEMTABLE_MULTIPLE: u64 = 4;
 /// Segments one retained WAL cap holds; the server sizes a segment as this
 /// share of the cap, so flushing the keys pinning the oldest one frees a
-/// fixed fraction of it.
-pub const WAL_RETAINED_SEGMENTS: u64 = 4;
+/// fixed, small fraction of it. Sixteen keep the default 8 GiB cap at
+/// 512 MiB segments, so one retirement or cap flush moves a sixteenth of the
+/// cap rather than a quarter.
+pub const WAL_RETAINED_SEGMENTS: u64 = 16;
 /// Default encoded Parquet target for one assembled Scribe hot object.
 ///
 /// The server derives the real target as the smaller of this value and

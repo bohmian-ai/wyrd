@@ -6,9 +6,10 @@ use uuid::Uuid;
 use vala_bifrost_redux::namespaces::BifrostNamespace;
 use vala_bifrost_redux::scribe::file_list_writer::PublicationFenceBarrier;
 use vala_bifrost_redux::scribe::geometry::{
-    DEFAULT_MEMTABLE_BUDGET_BYTES, DEFAULT_SHARD_COUNT, DEFAULT_STAGING_TARGET_FILE_SIZE_BYTES,
-    DEFAULT_WAL_SEGMENT_BYTES, ScribeGeometry,
+    DEFAULT_GENERATION_MAX_AGE, DEFAULT_MEMTABLE_BUDGET_BYTES, DEFAULT_SHARD_COUNT,
+    DEFAULT_STAGING_TARGET_FILE_SIZE_BYTES, DEFAULT_WAL_SEGMENT_BYTES, ScribeGeometry,
 };
+use vala_bifrost_redux::scribe::hot_stage::KEY_STAGED_MEMBER;
 use vala_bifrost_redux::scribe::persistence::PersistenceFaults;
 use wyrd_testing::WyrdTestServer;
 
@@ -273,4 +274,148 @@ async fn a_claim_interrupted_before_its_commit_publishes_once_after_restart() {
 #[ignore = "requires Postgres and object storage"]
 async fn an_uncertain_publication_is_reconciled_once_after_restart() {
     interrupted_publication_resumes_once_after_restart(Interrupted::AfterCommit).await;
+}
+
+/// Hot object target for the direct case: two requests of
+/// [`DIRECT_ROWS`] incompressible values reach it.
+const DIRECT_TARGET_BYTES: u64 = 1024 * 1024;
+
+/// WAL segment and memtable budget for the direct case: far above what it
+/// writes, so only the key's own target freezes it.
+const DIRECT_LARGE_BYTES: u64 = 256 * 1024 * 1024;
+
+/// Rows in one direct-case request: half the hot target of `i64` values.
+const DIRECT_ROWS: i64 = 65_536;
+
+/// Lists the staged runs whose footer facts name `table_name`.
+///
+/// # Panics
+///
+/// Panics when a staged run's footer cannot be read.
+fn runs_naming(data_root: &std::path::Path, table_name: &str) -> Vec<std::path::PathBuf> {
+    use parquet::file::reader::{FileReader as _, SerializedFileReader};
+    staged_files(data_root)
+        .into_iter()
+        .filter(|path| {
+            path.extension()
+                .is_some_and(|extension| extension == "parquet")
+        })
+        .filter(|path| {
+            let file = std::fs::File::open(path).expect("a staged run opens");
+            let reader = SerializedFileReader::new(file).expect("a staged run has a footer");
+            reader
+                .metadata()
+                .file_metadata()
+                .key_value_metadata()
+                .into_iter()
+                .flatten()
+                .filter(|entry| entry.key == KEY_STAGED_MEMBER)
+                .any(|entry| {
+                    entry
+                        .value
+                        .as_deref()
+                        .is_some_and(|facts| facts.contains(table_name))
+                })
+        })
+        .collect()
+}
+
+/// A key frozen at the hot object target publishes as its own claim, with no
+/// local run, and its rows stay readable once each across a restart.
+///
+/// Two requests fill one key to its 1 MiB target, so it freezes on size. The
+/// publication pauses at its fenced commit; at that moment no staged run names
+/// the table, because a target-size key is encoded straight from its frozen
+/// rows into the object it publishes. After the commit the rows read back once,
+/// and again after a restart.
+///
+/// # Panics
+///
+/// Panics when the server cannot start or restart, an append or read fails,
+/// the publication never reaches its commit, a staged run names the table, or
+/// a row is lost or duplicated.
+#[tokio::test]
+#[ignore = "requires Postgres and object storage"]
+async fn a_target_size_key_publishes_without_a_local_run() {
+    let data_root = tempfile::tempdir().expect("durable Bifrost data root");
+    let geometry = ScribeGeometry::for_memtable_budget(
+        DIRECT_LARGE_BYTES,
+        DIRECT_LARGE_BYTES,
+        DEFAULT_GENERATION_MAX_AGE,
+        DIRECT_TARGET_BYTES,
+    )
+    .expect("the direct geometry is valid");
+    let faults = PersistenceFaults::default();
+    let builder = || {
+        WyrdTestServer::builder()
+            .with_durable_bifrost_data_root(data_root.path().to_path_buf())
+            .with_scribe_geometry_for_test(geometry)
+            .with_scribe_persistence_faults_for_test(faults.clone())
+    };
+    let server = builder()
+        .start_bound()
+        .await
+        .expect("the pod starts on a durable data root");
+    let tenant = server.data_tenant_id();
+    let name = unique_table("direct_claim");
+    let barrier = PublicationFenceBarrier::for_table(&name);
+    faults.pause_next_publication(barrier.clone());
+    let table = register_table(&server, tenant, BifrostNamespace::Datasets, &name).await;
+    let key = tenant_key(&server, tenant).await;
+    let client = endpoint_client(&server, &key);
+
+    let mut expected = Vec::new();
+    for request in 0..2 {
+        let values: Vec<i64> = (0..DIRECT_ROWS)
+            .map(|row| {
+                (request * DIRECT_ROWS + row).wrapping_mul(0x9E37_79B9_7F4A_7C15_u64.cast_signed())
+            })
+            .collect();
+        append_values(&client, &table, Uuid::now_v7(), &values)
+            .await
+            .expect("the target-size request is acknowledged");
+        expected.extend_from_slice(&values);
+    }
+    expected.sort_unstable();
+    tokio::time::timeout(CLAIM_DEADLINE, barrier.wait_before_publication())
+        .await
+        .expect("the target-size key reaches its fenced commit");
+    let runs = runs_naming(data_root.path(), &name);
+    assert!(
+        runs.is_empty(),
+        "a target-size key publishes without a local run: {runs:?}"
+    );
+    barrier.release_before_publication();
+    tokio::time::timeout(CLAIM_DEADLINE, barrier.wait_after_publication())
+        .await
+        .expect("the fenced commit lands");
+    barrier.release_after_publication();
+    server.flush_bifrost().await.expect("the claim settles");
+    assert_eq!(
+        published_rows(&server, tenant, &name).await,
+        expected.len() as u64,
+        "the direct claim publishes every row once"
+    );
+    assert_eq!(sorted_values(&client, &table).await, expected);
+
+    let server = Box::pin(server.restart_bound(builder()))
+        .await
+        .expect("the pod restarts on its retained data root");
+    let key = tenant_key(&server, tenant).await;
+    let client = endpoint_client(&server, &key);
+    server
+        .flush_bifrost()
+        .await
+        .expect("nothing is left to publish");
+    assert_eq!(
+        published_rows(&server, tenant, &name).await,
+        expected.len() as u64,
+        "the restart publishes nothing again"
+    );
+    assert_eq!(
+        sorted_values(&client, &table).await,
+        expected,
+        "every accepted row reads back exactly once after the restart"
+    );
+    server.shutdown().await.expect("the server drains cleanly");
 }

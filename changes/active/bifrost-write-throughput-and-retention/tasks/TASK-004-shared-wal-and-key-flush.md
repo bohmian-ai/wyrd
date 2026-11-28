@@ -693,8 +693,18 @@ Footer runs and claim records (steps 1–3), GREEN:
     `--no-capture`) shows each case's claim id at `assemble_claim` before
     the restart and again after it, so the claim resumed as itself.
   - Command: `... -P journey --run-ignored=all -E "test(/staging::/)"`, 3/3.
-- Open in C: the mid-fsync-batch crash case (it needs step 5), direct upload
-  (step 4) and the batched fsync policy (step 5).
+- Direct upload (step 4) RED, observed before any production change:
+  - `staging::a_target_size_key_publishes_without_a_local_run` failed at
+    `staging.rs:384` with "a target-size key publishes without a local run",
+    naming `scribe-stage/<key>/0-1/artifact-00000.parquet`.
+  - Setup: two requests of 65,536 incompressible `i64` values fill one key to
+    its 1 MiB target (`ScribeGeometry::for_memtable_budget`, 256 MiB WAL
+    segment and budget). At the paused fenced commit
+    (`PublicationFenceBarrier`), a staged run whose footer facts name the
+    table still exists.
+  - Command: `... -P journey --run-ignored=all -E "test(=staging::a_target_size_key_publishes_without_a_local_run)"`.
+- Open in C: direct upload (step 4), the batched fsync policy (step 5), and
+  the mid-fsync-batch crash case, which needs step 5.
 
 ## Verification
 

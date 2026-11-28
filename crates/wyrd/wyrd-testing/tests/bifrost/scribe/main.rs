@@ -6,6 +6,7 @@ mod describe;
 mod fencing;
 mod horizontal_ingest;
 mod ingest_bounds;
+mod key_flush;
 mod lifecycle;
 mod qualification;
 mod recovery;

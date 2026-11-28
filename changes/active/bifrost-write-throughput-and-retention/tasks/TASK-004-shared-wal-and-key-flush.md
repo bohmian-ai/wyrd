@@ -274,6 +274,17 @@ routing (including recorded retry/replay destinations) and trigger selection
 (including largest-first) where cheaper than the journey. No duplicate
 per-case tier-2 proof is required.
 
+*Evidence.* RED, observed before any production change:
+`key_flush::a_busy_table_flushes_alone_on_its_own_shard_across_a_shard_count_change`
+(`crates/wyrd/wyrd-testing/tests/bifrost/scribe/key_flush.rs:138`) failed with
+"one shard must hold each key of key_busy_…, not one bucket per batch-id
+lane" (left 4, right 1): on four shards, 16 fresh batch ids of one table
+left one `SealKey` in four shard buckets. After the restart, the same case
+checks the flush half on one shard with a 1 MiB hot target: the busy key
+flushes on its own target, and the quiet key stays writable with nothing
+frozen. Command:
+`mise exec -- scripts/postgres/with-test-postgres.sh -- bash -lc 'mise run db:migrate:inner >/dev/null && cargo nextest run --locked -p wyrd-testing --test scribe -P journey --run-ignored=all -E "test(=key_flush::a_busy_table_flushes_alone_on_its_own_shard_across_a_shard_count_change)"'`.
+
 ### C. Accepted rows publish with fewer durable steps and recover after a crash
 
 REQ-025–027. A caller writes target-size and below-target batches through the

@@ -2,7 +2,9 @@
 
 use vala_bifrost_redux::namespaces::BifrostNamespace;
 
-use vala_bifrost_redux::scribe::geometry::{DEFAULT_GENERATION_ROTATION_BYTES, ScribeGeometry};
+use vala_bifrost_redux::scribe::geometry::{
+    DEFAULT_MEMTABLE_BUDGET_BYTES, DEFAULT_STAGING_TARGET_FILE_SIZE_BYTES, ScribeGeometry,
+};
 
 use super::support::{
     append_values, register_table, sorted_values, start_scribe_server_with_geometry, tenant_client,
@@ -52,10 +54,11 @@ const WAL_SEGMENT_BYTES: u64 = 64 * 1024;
 #[tokio::test]
 #[ignore = "requires Postgres and object storage"]
 async fn scribe_backpressure_disk_pressure_and_fairness_recover() {
-    let geometry = ScribeGeometry::for_uniform_shard_rotation(
+    let geometry = ScribeGeometry::for_memtable_budget(
         WAL_SEGMENT_BYTES,
-        usize::try_from(DEFAULT_GENERATION_ROTATION_BYTES).expect("rotation bytes fit usize"),
+        DEFAULT_MEMTABLE_BUDGET_BYTES,
         std::time::Duration::from_mins(1),
+        DEFAULT_STAGING_TARGET_FILE_SIZE_BYTES,
     )
     .expect("the scaled WAL segment size is a coherent geometry");
     let server = start_scribe_server_with_geometry(geometry).await;

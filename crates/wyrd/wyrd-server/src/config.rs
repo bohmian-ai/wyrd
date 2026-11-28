@@ -455,30 +455,33 @@ pub struct ScribeRuntimeConfig {
     /// calls are refused once reserved writes hold the rest. Default 1 GiB.
     #[serde(default = "default_outbox_bytes")]
     pub outbox_bytes: usize,
-    /// Number of Scribe shards, each with its own WAL and memtable.
+    /// Number of Scribe shards, each with its own memtable, appending to the
+    /// volume WAL.
     ///
-    /// Each shard syncs its own WAL, so more shards mean more syncs per
-    /// acknowledged request. `WYRD_SCRIBE_SHARD_COUNT` overrides the file
-    /// value. Default 1.
+    /// Shards supply CPU; they change no memory, disk, or object-size limit.
+    /// `WYRD_SCRIBE_SHARD_COUNT` overrides the file value. Default 1.
     #[serde(default = "default_scribe_shard_count")]
     pub shard_count: usize,
     /// Megabytes of WAL one data volume retains before Scribe flushes the
     /// keys pinning its oldest segment.
     ///
     /// `WYRD_MAX_FILE_SIZE_ON_DISK` overrides the file value. Unset, the cap
-    /// is four times the total memtable capacity, `shard_count` times
-    /// `max_file_size_in_memory`. It bounds disk use and replay time, sizes
+    /// is four times `max_file_size_in_memory`, whatever the shard count. It
+    /// bounds disk use and replay time, sizes
     /// WAL segments at a quarter of itself, and does not change the staging
     /// hot-object target.
     #[serde(default)]
     pub max_file_size_on_disk: Option<u64>,
-    /// Megabytes of Arrow one shard's memtable holds before the shard rotates.
+    /// Megabytes of writable Arrow every key of the pod may hold together.
     ///
-    /// `WYRD_MAX_FILE_SIZE_IN_MEMORY` overrides the file value. Default 512.
+    /// Above 7/8 of it the largest keys flush; at the full budget writes
+    /// receive retryable pressure. Startup refuses a budget below four hot
+    /// object targets. `WYRD_MAX_FILE_SIZE_IN_MEMORY` overrides the file
+    /// value. Default 2048.
     #[serde(default = "default_scribe_max_file_size_in_memory")]
     pub max_file_size_in_memory: u64,
-    /// Seconds a shard generation, or a staged member awaiting assembly, may
-    /// age before it rotates or assembles.
+    /// Seconds one key stays writable, or a staged member awaits assembly,
+    /// before it flushes or assembles.
     ///
     /// `WYRD_MAX_FILE_RETENTION_TIME` overrides the file value. Default 600.
     #[serde(default = "default_scribe_max_file_retention_time")]
@@ -1570,7 +1573,7 @@ fn default_scribe_shard_count() -> usize {
 
 /// Returns the default for [`ScribeRuntimeConfig::max_file_size_in_memory`].
 fn default_scribe_max_file_size_in_memory() -> u64 {
-    vala_bifrost_redux::scribe::geometry::DEFAULT_GENERATION_ROTATION_BYTES / SCRIBE_MEGABYTE
+    vala_bifrost_redux::scribe::geometry::DEFAULT_MEMTABLE_BUDGET_BYTES / SCRIBE_MEGABYTE
 }
 
 /// Returns the default for [`ScribeRuntimeConfig::max_file_retention_time`].
@@ -1640,7 +1643,8 @@ impl ScribeRuntimeConfig {
     /// bound is zero, a frozen cardinality bound exceeds its immutable V1 maximum, the
     /// configured request cannot be represented by tonic/WAL v4 framing, a
     /// shard count, file size, or retention time is zero or a size overflows
-    /// bytes, or the derived Scribe geometry is incoherent.
+    /// bytes. Geometry coherence depends on Forge's resolved target, so
+    /// [`Self::scribe_geometry`] refuses it separately.
     pub fn validate(&self) -> Result<(), String> {
         let thread_values = [
             ("coordination_threads", self.coordination_threads),
@@ -1707,12 +1711,6 @@ impl ScribeRuntimeConfig {
                 "scribe.ingest_request_bytes exceeds WAL v4 payload representability".to_owned(),
             );
         }
-        // The staging target only takes the smaller of two positive sizes, so
-        // Forge's default stands in for its separately validated override.
-        self.scribe_geometry(
-            vala_bifrost_redux::forge::ForgeConfig::default().default_target_file_size_bytes,
-        )
-        .map_err(|error| format!("scribe geometry configuration is invalid: {error}"))?;
         let ingest_values = [
             (
                 "ingest_time_partitions",
@@ -1745,8 +1743,8 @@ impl ScribeRuntimeConfig {
     /// second fields into the checked [`ScribeGeometry`] the Scribe runtime
     /// owns, so no caller can assemble an unvalidated geometry of its own.
     /// The retained WAL cap is `max_file_size_on_disk` when set, otherwise
-    /// four times the total memtable capacity, and one WAL segment is a
-    /// quarter of it: 512 MiB at the defaults. The staging hot-object target
+    /// four times the memtable budget, and one WAL segment is a
+    /// quarter of it: 2 GiB at the defaults. The staging hot-object target
     /// is the smaller of the 512 MiB default and
     /// `forge_target_file_size_bytes`, Forge's resolved rewrite target, and
     /// never follows the cap.
@@ -1754,8 +1752,8 @@ impl ScribeRuntimeConfig {
     /// # Errors
     ///
     /// Returns the [`ScribeGeometryError`] naming the geometry field that is
-    /// zero or out of range, or that would make a per-`SealKey` control fire
-    /// after its shard has already rotated. [`Self::validate`] refuses a
+    /// zero or out of range, a memtable budget below four hot object targets,
+    /// or a per-`SealKey` control that would fire after the key's own trigger. [`Self::validate`] refuses a
     /// megabyte size that overflows bytes; this conversion saturates.
     pub fn scribe_geometry(
         &self,
@@ -1766,7 +1764,7 @@ impl ScribeRuntimeConfig {
         };
         let memtable_bytes = self.max_file_size_in_memory.saturating_mul(SCRIBE_MEGABYTE);
         let retained_bytes = self.max_file_size_on_disk.map_or_else(
-            || ScribeGeometry::derived_wal_retained_bytes(self.shard_count, memtable_bytes),
+            || ScribeGeometry::derived_wal_retained_bytes(memtable_bytes),
             |megabytes| megabytes.saturating_mul(SCRIBE_MEGABYTE),
         );
         ScribeGeometry::new(
@@ -3831,10 +3829,19 @@ impl WyrdServerConfig {
                     message: "bifrost.oracle bounds must be positive and finite".to_owned(),
                 });
             }
+            let forge_target = self.forge.target_file_size_bytes.unwrap_or(
+                vala_bifrost_redux::forge::ForgeConfig::default().default_target_file_size_bytes,
+            );
             self.bifrost
                 .scribe
                 .validate()
                 .map_err(|message| ConfigError::Invalid { message })?;
+            self.bifrost
+                .scribe
+                .scribe_geometry(forge_target)
+                .map_err(|error| ConfigError::Invalid {
+                    message: format!("scribe geometry configuration is invalid: {error}"),
+                })?;
             self.validate_oracle_calibration()?;
         }
 
@@ -4682,7 +4689,7 @@ maintenance_interval_secs = 45
     fn file_target_environment_overrides_win_and_refuse_nonpositive_values() {
         let _guard = ENV_LOCK.lock().expect("environment test lock");
         let file = from_toml_str_with_dev_oracle_opt_in(
-            "[forge]\ntarget_file_size_bytes = 268435456\n\n[bifrost.scribe]\nshard_count = 2\nmax_file_size_on_disk = 128\nmax_file_size_in_memory = 64\nmax_file_retention_time = 30\n",
+            "[forge]\ntarget_file_size_bytes = 268435456\n\n[bifrost.scribe]\nshard_count = 2\nmax_file_size_on_disk = 128\nmax_file_size_in_memory = 1024\nmax_file_retention_time = 30\n",
         )
         .expect("file targets parse");
         assert_eq!(file.forge.target_file_size_bytes, Some(268_435_456));
@@ -4694,7 +4701,7 @@ maintenance_interval_secs = 45
                 scribe.max_file_size_in_memory,
                 scribe.max_file_retention_time,
             ),
-            (2, Some(128), 64, 30)
+            (2, Some(128), 1024, 30)
         );
         temp_env::with_vars(
             [
@@ -4704,7 +4711,7 @@ maintenance_interval_secs = 45
                 ),
                 ("WYRD_SCRIBE_SHARD_COUNT", Some("8")),
                 ("WYRD_MAX_FILE_SIZE_ON_DISK", Some("256")),
-                ("WYRD_MAX_FILE_SIZE_IN_MEMORY", Some("32")),
+                ("WYRD_MAX_FILE_SIZE_IN_MEMORY", Some("2048")),
                 ("WYRD_MAX_FILE_RETENTION_TIME", Some("60")),
             ],
             || {
@@ -4719,7 +4726,7 @@ maintenance_interval_secs = 45
                         scribe.max_file_size_in_memory,
                         scribe.max_file_retention_time,
                     ),
-                    (8, Some(256), 32, 60)
+                    (8, Some(256), 2048, 60)
                 );
                 config.validate().expect("positive targets validate");
             },
@@ -5480,7 +5487,7 @@ minimum_slots = 2
         );
         assert_eq!(cfg.shard_count, 1);
         assert_eq!(cfg.max_file_size_on_disk, None);
-        assert_eq!(cfg.max_file_size_in_memory, 512);
+        assert_eq!(cfg.max_file_size_in_memory, 2048);
         assert_eq!(cfg.max_file_retention_time, 600);
         assert_eq!(cfg.seal_key_early_seal_bytes, None);
         assert_eq!(cfg.seal_key_max_age_secs, None);
@@ -5496,12 +5503,12 @@ minimum_slots = 2
     /// # Panics
     ///
     /// Panics when a setting does not reach its geometry field, when the
-    /// retained WAL cap is not four total memtable capacities unless set
-    /// explicitly, when a segment is not a quarter of the cap, when the cap
-    /// moves the memtable limit or the staging target, when the
-    /// staging target is not the smaller of 512 MiB and Forge's target, or
-    /// when a per-`SealKey` control is allowed to fire after its shard would
-    /// already have rotated.
+    /// retained WAL cap is not four memtable budgets unless set explicitly or
+    /// moves with the shard count, when a segment is not a quarter of the cap,
+    /// when the cap moves the memtable budget or the staging target, when the
+    /// staging target is not the smaller of 512 MiB and Forge's target, when a
+    /// budget below four hot targets is accepted, or when a per-`SealKey`
+    /// control is allowed to fire after the key's own target.
     #[test]
     fn scribe_geometry_is_derived_from_independent_configured_fields() {
         const MIB: u64 = 1024 * 1024;
@@ -5510,21 +5517,21 @@ minimum_slots = 2
             .scribe_geometry(1024 * MIB)
             .expect("the defaults form a coherent geometry");
         assert_eq!(geometry.shard_count(), 1);
-        assert_eq!(geometry.shard_generation_rotation_bytes(), 512 * MIB);
-        assert_eq!(geometry.wal_segment_bytes(), 512 * MIB);
+        assert_eq!(geometry.memtable_budget_bytes(), 2048 * MIB);
+        assert_eq!(geometry.wal_segment_bytes(), 2048 * MIB);
         assert_eq!(geometry.generation_max_age(), Duration::from_mins(10));
         assert_eq!(geometry.staging_target_file_size_bytes(), 512 * MIB);
-        assert_eq!(geometry.wal_retained_bytes(), 4 * 512 * MIB);
+        assert_eq!(geometry.wal_retained_bytes(), 4 * 2048 * MIB);
 
         // An explicit on-disk cap replaces the derived one and sizes the
-        // segments; the memtable limit and hot object target stay put.
+        // segments; the memtable budget and hot object target stay put.
         config.max_file_size_on_disk = Some(64);
         let capped = config
             .scribe_geometry(1024 * MIB)
             .expect("a small WAL cap is coherent");
         assert_eq!(capped.wal_retained_bytes(), 64 * MIB);
         assert_eq!(capped.wal_segment_bytes(), 16 * MIB);
-        assert_eq!(capped.shard_generation_rotation_bytes(), 512 * MIB);
+        assert_eq!(capped.memtable_budget_bytes(), 2048 * MIB);
         assert_eq!(capped.staging_target_file_size_bytes(), 512 * MIB);
         config.max_file_size_on_disk = None;
 
@@ -5538,24 +5545,44 @@ minimum_slots = 2
         );
 
         // Each setting moves only its own geometry field; the derived cap and
-        // its segments follow the total memtable capacity.
+        // its segments follow the memtable budget, not the shard count.
         config.shard_count = 4;
-        config.max_file_size_in_memory = 64;
-        let narrowed = config
+        config.max_file_size_in_memory = 4096;
+        let widened = config
             .scribe_geometry(1024 * MIB)
-            .expect("a smaller memtable limit is still coherent");
-        assert_eq!(narrowed.shard_count(), 4);
-        assert_eq!(narrowed.shard_generation_rotation_bytes(), 64 * MIB);
-        assert_eq!(narrowed.wal_retained_bytes(), 4 * 4 * 64 * MIB);
-        assert_eq!(narrowed.wal_segment_bytes(), 4 * 64 * MIB);
-        assert_eq!(narrowed.staging_target_file_size_bytes(), 512 * MIB);
+            .expect("a larger memtable budget is still coherent");
+        assert_eq!(widened.shard_count(), 4);
+        assert_eq!(widened.memtable_budget_bytes(), 4096 * MIB);
+        assert_eq!(widened.wal_retained_bytes(), 4 * 4096 * MIB);
+        assert_eq!(widened.wal_segment_bytes(), 4096 * MIB);
+        assert_eq!(widened.staging_target_file_size_bytes(), 512 * MIB);
 
-        // A per-key control may only seal earlier than the shard it belongs to.
-        config.seal_key_early_seal_bytes = Some(65 * 1024 * 1024);
+        // Startup refuses a budget below four hot targets.
+        // The floor follows the resolved target: a smaller Forge target admits
+        // a smaller budget.
+        config.max_file_size_in_memory = 2047;
         let error = config
-            .validate()
-            .expect_err("an early seal above the shard memtable limit must be refused");
-        assert!(error.contains("seal_key_early_seal_bytes"), "{error}");
+            .scribe_geometry(1024 * MIB)
+            .expect_err("a budget below four hot targets must be refused");
+        assert!(
+            error.to_string().contains("memtable_budget_bytes"),
+            "{error}"
+        );
+        config.max_file_size_in_memory = 1024;
+        config
+            .scribe_geometry(256 * MIB)
+            .expect("four 256 MiB hot targets fit a 1 GiB budget");
+        config.max_file_size_in_memory = 2048;
+
+        // A per-key control may only seal earlier than the key's own target.
+        config.seal_key_early_seal_bytes = Some(513 * 1024 * 1024);
+        let error = config
+            .scribe_geometry(1024 * MIB)
+            .expect_err("an early seal above the hot target must be refused");
+        assert!(
+            error.to_string().contains("seal_key_early_seal_bytes"),
+            "{error}"
+        );
     }
 
     /// Omitted Scribe worker counts derive from the plan's capped effective

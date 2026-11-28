@@ -2942,10 +2942,11 @@ async fn start_scribe(
         ),
         resources,
         ingest_limits: vala_bifrost_redux::gate::limits::IngestLimits::default(),
-        geometry: vala_bifrost_redux::scribe::geometry::ScribeGeometry::for_uniform_shard_rotation(
+        geometry: vala_bifrost_redux::scribe::geometry::ScribeGeometry::for_memtable_budget(
             WalConfig::default().segment_bytes,
-            vala_bifrost_redux::scribe::memtable::MEMTABLE_ROTATION_BYTES,
+            vala_bifrost_redux::scribe::geometry::DEFAULT_MEMTABLE_BUDGET_BYTES,
             ScribePressureConfig::default().seal_max_age,
+            vala_bifrost_redux::scribe::geometry::DEFAULT_STAGING_TARGET_FILE_SIZE_BYTES,
         )
         .expect("fixture Scribe geometry"),
         staging_file_publisher: None,

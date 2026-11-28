@@ -23,8 +23,8 @@ const ROUTED_ROWS: i64 = 500;
 /// The hot object target after the restart: a busy key reaching it flushes.
 const HOT_TARGET_BYTES: u64 = 1024 * 1024;
 
-/// WAL segment and whole-shard rotation size after the restart: far above
-/// what the case writes, so only a key's own target can flush it.
+/// WAL segment and memtable budget after the restart: far above what the
+/// case writes, so only a key's own target can flush it.
 const LARGE_BYTES: u64 = 256 * 1024 * 1024;
 
 /// Rows in one busy request after the restart: half the hot target of
@@ -45,14 +45,14 @@ fn routed_geometry() -> ScribeGeometry {
 }
 
 /// The one-shard geometry the pod restarts with: a 1 MiB hot target and
-/// rotation, segment and memtable limits far above the case's writes.
+/// segment and memtable budget far above the case's writes.
 fn flush_geometry() -> ScribeGeometry {
-    ScribeGeometry::for_uniform_shard_rotation(
+    ScribeGeometry::for_memtable_budget(
         LARGE_BYTES,
-        usize::try_from(LARGE_BYTES).expect("the rotation size fits usize"),
+        LARGE_BYTES,
         DEFAULT_GENERATION_MAX_AGE,
+        HOT_TARGET_BYTES,
     )
-    .and_then(|geometry| geometry.with_staging_target_file_size_bytes(HOT_TARGET_BYTES))
     .expect("the flush geometry is valid")
 }
 
@@ -202,3 +202,4 @@ async fn a_busy_table_flushes_alone_on_its_own_shard_across_a_shard_count_change
     }
     server.shutdown().await.expect("the server drains cleanly");
 }
+

@@ -691,13 +691,14 @@ pub async fn compose_bifrost(
         // and a field added to only one of them compiles cleanly on the
         // all-features route while breaking the default-feature production
         // server. One initializer makes that divergence unrepresentable.
-        // The unstaged bound keeps two rotated generations waiting per staging
-        // worker, so staging never idles for lack of work, and never lets the
-        // backlog hold more than half the shared memory queries also use.
+        // The unstaged bound keeps two frozen hot-target keys waiting per
+        // staging worker, so staging never idles for lack of work, and never
+        // lets the backlog hold more than half the shared memory queries also
+        // use.
         let admission_defaults = AdmissionConfig {
             memory_limit_bytes: pod_memory_limit,
-            immutable_limit_bytes: geometry
-                .shard_generation_rotation_usize()
+            immutable_limit_bytes: usize::try_from(geometry.staging_target_file_size_bytes())
+                .unwrap_or(usize::MAX)
                 .saturating_mul(2)
                 .saturating_mul(scribe_workers.persistence_cpu_threads)
                 .min(pod_memory_limit / 2),

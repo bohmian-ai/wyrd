@@ -4,21 +4,20 @@
 //! moving one silently moved another. Each is now a separate named field with
 //! one meaning:
 //!
-//! 1. **WAL segment** — encoded bytes in one volume WAL segment, and in one
-//!    shard's active generation, before the segment rolls and the shard
-//!    rotates. The server derives it as a [`WAL_RETAINED_SEGMENTS`] share of
-//!    the retained WAL cap; it is not an operator setting.
+//! 1. **WAL segment** — encoded bytes in one volume WAL segment before it
+//!    rolls. The server derives it as a [`WAL_RETAINED_SEGMENTS`] share of the
+//!    retained WAL cap; it is not an operator setting.
 //! 2. **Retained WAL cap** — total WAL bytes one volume keeps on disk before
 //!    the keys pinning its oldest segment flush (`WYRD_MAX_FILE_SIZE_ON_DISK`,
-//!    default [`WAL_RETAINED_MEMTABLE_MULTIPLE`] times the total memtable
-//!    capacity).
-//! 3. **Active shard generation** — Arrow bytes one shard's memtable holds
-//!    before the shard rotates (`WYRD_MAX_FILE_SIZE_IN_MEMORY`). This is a
-//!    per-shard rotation limit, never a reservation and never an object-size
-//!    promise.
-//! 4. **Per-`SealKey` early seal** — an optional size or age that rotates one key
-//!    *earlier* than its shard would. A key may seal earlier on size, age, or
-//!    pressure; it may never seal later.
+//!    default [`WAL_RETAINED_MEMTABLE_MULTIPLE`] times the memtable budget).
+//! 3. **Memtable budget** — writable Arrow bytes every key of the pod may hold
+//!    together (`WYRD_MAX_FILE_SIZE_IN_MEMORY`). Above 7/8 of it the largest
+//!    keys flush, and at the full budget writes receive retryable pressure. It
+//!    must hold [`MEMTABLE_BUDGET_HOT_TARGETS`] hot objects. It is never a
+//!    reservation.
+//! 4. **Per-`SealKey` early seal** — an optional size or age that freezes one
+//!    key *earlier* than its own hot target or dwell would. It may never seal
+//!    later.
 //! 5. **Parquet row group** — a soft 128 MiB estimated encoded-size target
 //!    over parquet-rs row-count defaults, owned by
 //!    [`crate::parquet::writer_properties`] and not restated here.
@@ -26,8 +25,8 @@
 //!    [`DEFAULT_STAGING_TARGET_FILE_SIZE_BYTES`] and Forge's rewrite target;
 //!    independent of the retained WAL cap.
 //!
-//! The shard count (`WYRD_SCRIBE_SHARD_COUNT`) is carried here too because
-//! every shard applies the limits above independently.
+//! The shard count (`WYRD_SCRIBE_SHARD_COUNT`) is carried here too; it
+//! supplies CPU and changes none of the limits above.
 //!
 //! Forge's Iceberg rewrite target is a seventh geometry owned by `forge`, kept
 //! deliberately separate from all of the above.
@@ -38,15 +37,16 @@ use std::time::Duration;
 pub const DEFAULT_SHARD_COUNT: usize = 1;
 /// Largest shard count the WAL segment header's one-byte shard id can name.
 pub const MAX_SHARD_COUNT: usize = 1 << u8::BITS;
-/// Encoded bytes in one volume WAL segment before it rolls, and in one shard's
-/// active generation before the shard rotates.
+/// Encoded bytes in one volume WAL segment before it rolls.
 pub const DEFAULT_WAL_SEGMENT_BYTES: u64 = 512 * 1024 * 1024;
-/// Default Arrow bytes one shard's memtable holds before the shard rotates.
-pub const DEFAULT_GENERATION_ROTATION_BYTES: u64 = 512 * 1024 * 1024;
-/// Default maximum age of an active shard generation before rotation.
+/// Default writable Arrow bytes every key of the pod may hold together.
+pub const DEFAULT_MEMTABLE_BUDGET_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+/// Hot objects the memtable budget must hold, so the largest-first flush
+/// above 7/8 of it always has keys below their own target to choose from.
+pub const MEMTABLE_BUDGET_HOT_TARGETS: u64 = 4;
+/// Default dwell: how long one key stays writable before it flushes.
 pub const DEFAULT_GENERATION_MAX_AGE: Duration = Duration::from_mins(10);
-/// Multiple of the total memtable capacity that the retained WAL cap
-/// defaults to.
+/// Multiple of the memtable budget that the retained WAL cap defaults to.
 ///
 /// RocksDB's `max_total_wal_size` defaults to four times the total memtable
 /// capacity; the same ratio bounds replay to a few memtables of work.
@@ -86,23 +86,23 @@ pub enum ScribeGeometryError {
 ///
 /// Construct through [`ScribeGeometry::new`], which is the only place the fields
 /// are checked; a caller cannot assemble an unvalidated geometry and reach the
-/// derived rotation limits with it.
+/// derived flush limits with it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ScribeGeometry {
     /// Number of shards, each appending to the volume WAL with its own memtable.
     shard_count: usize,
-    /// Encoded bytes in one WAL segment before rotation.
+    /// Encoded bytes in one WAL segment before it rolls.
     wal_segment_bytes: u64,
     /// Explicit retained WAL cap; `None` derives it from the memtable
-    /// capacity.
+    /// budget.
     wal_retained_bytes: Option<u64>,
-    /// Arrow bytes one shard's memtable holds before the shard rotates.
-    generation_rotation_bytes: u64,
-    /// Maximum age of an active shard generation before rotation.
+    /// Writable Arrow bytes every key of the pod may hold together.
+    memtable_budget_bytes: u64,
+    /// How long one key stays writable before it flushes.
     generation_max_age: Duration,
-    /// Optional per-`SealKey` size that rotates one key earlier than its shard.
+    /// Optional per-`SealKey` size that freezes one key before its hot target.
     seal_key_early_seal_bytes: Option<usize>,
-    /// Optional per-`SealKey` age that rotates one key earlier than its shard.
+    /// Optional per-`SealKey` age that freezes one key before its dwell.
     seal_key_max_age: Option<Duration>,
     /// Encoded Parquet target for one assembled hot object.
     staging_target_file_size_bytes: u64,
@@ -115,21 +115,20 @@ impl ScribeGeometry {
     /// until [`Self::with_wal_retained_bytes`] sets it explicitly.
     ///
     /// Validation is total: every positive-valued field is checked, the shard
-    /// count must fit the WAL header, and an early-seal size may not exceed the
-    /// per-shard limit it is supposed to precede. A geometry that passes here
-    /// cannot later produce a zero rotation limit or an early seal that fires
-    /// after the shard would already have rotated.
+    /// count must fit the WAL header, the memtable budget must hold
+    /// [`MEMTABLE_BUDGET_HOT_TARGETS`] hot objects, and an early-seal control
+    /// may not fire after the key's own target or dwell.
     ///
     /// # Errors
     ///
     /// Returns [`ScribeGeometryError::Zero`] for a zero-valued required field,
     /// and [`ScribeGeometryError::Incoherent`] when the shard count exceeds
-    /// [`MAX_SHARD_COUNT`] or an early-seal control cannot fire before its
-    /// shard rotates.
+    /// [`MAX_SHARD_COUNT`], the budget is below four hot targets, or an
+    /// early-seal control cannot fire before the key's own trigger.
     pub fn new(
         shard_count: usize,
         wal_segment_bytes: u64,
-        generation_rotation_bytes: u64,
+        memtable_budget_bytes: u64,
         generation_max_age: Duration,
         seal_key_early_seal_bytes: Option<usize>,
         seal_key_max_age: Option<Duration>,
@@ -139,7 +138,7 @@ impl ScribeGeometry {
             shard_count,
             wal_segment_bytes,
             wal_retained_bytes: None,
-            generation_rotation_bytes,
+            memtable_budget_bytes,
             generation_max_age,
             seal_key_early_seal_bytes,
             seal_key_max_age,
@@ -152,8 +151,8 @@ impl ScribeGeometry {
 
     /// Refuses any geometry field that must be positive but was left at zero.
     ///
-    /// A zero here is never a "disabled" control: it would make a rotation
-    /// limit vanish, so each is rejected by name rather than defaulted.
+    /// A zero here is never a "disabled" control: it would make a flush
+    /// trigger vanish, so each is rejected by name rather than defaulted.
     ///
     /// # Errors
     ///
@@ -164,7 +163,7 @@ impl ScribeGeometry {
             ("wal_segment_bytes", self.wal_segment_bytes),
             // A derived cap is positive whenever its inputs are.
             ("wal_retained_bytes", self.wal_retained_bytes.unwrap_or(1)),
-            ("generation_rotation_bytes", self.generation_rotation_bytes),
+            ("memtable_budget_bytes", self.memtable_budget_bytes),
             (
                 "staging_target_file_size_bytes",
                 self.staging_target_file_size_bytes,
@@ -186,17 +185,18 @@ impl ScribeGeometry {
         Ok(())
     }
 
-    /// Refuses a geometry whose shard count or per-key controls cannot be served.
+    /// Refuses a geometry whose shard count, budget, or per-key controls cannot
+    /// be served.
     ///
     /// Runs after [`Self::check_positive`] so it can rely on every input being
-    /// positive and only has to judge the shard-count bound and the optional
-    /// per-key controls.
+    /// positive.
     ///
     /// # Errors
     ///
     /// Returns [`ScribeGeometryError::Incoherent`] when the shard count exceeds
-    /// what a WAL segment header can name, or when a per-`SealKey` control
-    /// would fire after its shard has already rotated, and
+    /// what a WAL segment header can name, when the memtable budget holds fewer
+    /// than [`MEMTABLE_BUDGET_HOT_TARGETS`] hot objects, or when a per-`SealKey`
+    /// control would fire after the key's own target or dwell, and
     /// [`ScribeGeometryError::Zero`] for a zero early-seal size.
     fn check_derived(&self) -> Result<(), ScribeGeometryError> {
         if self.shard_count > MAX_SHARD_COUNT {
@@ -208,19 +208,31 @@ impl ScribeGeometry {
                 ),
             });
         }
-        let shard_limit = self.generation_rotation_bytes;
+        let floor = self
+            .staging_target_file_size_bytes
+            .checked_mul(MEMTABLE_BUDGET_HOT_TARGETS);
+        if floor.is_none_or(|floor| self.memtable_budget_bytes < floor) {
+            return Err(ScribeGeometryError::Incoherent {
+                field: "memtable_budget_bytes",
+                detail: format!(
+                    "{} is below {MEMTABLE_BUDGET_HOT_TARGETS} hot object targets of {} bytes",
+                    self.memtable_budget_bytes, self.staging_target_file_size_bytes
+                ),
+            });
+        }
+        let key_target = self.staging_target_file_size_bytes;
         if let Some(early) = self.seal_key_early_seal_bytes {
             if early == 0 {
                 return Err(ScribeGeometryError::Zero {
                     field: "seal_key_early_seal_bytes",
                 });
             }
-            if u64::try_from(early).unwrap_or(u64::MAX) > shard_limit {
+            if u64::try_from(early).unwrap_or(u64::MAX) > key_target {
                 return Err(ScribeGeometryError::Incoherent {
                     field: "seal_key_early_seal_bytes",
                     detail: format!(
-                        "a key may only seal earlier than its shard, but {early} is above the \
-                         derived per-shard rotation limit of {shard_limit}"
+                        "a key may only seal earlier than its own target, but {early} is above \
+                         the hot object target of {key_target}"
                     ),
                 });
             }
@@ -231,35 +243,38 @@ impl ScribeGeometry {
         {
             return Err(ScribeGeometryError::Incoherent {
                 field: "seal_key_max_age",
-                detail: "a key may only seal earlier than its shard, never later".to_owned(),
+                detail: "a key may only seal earlier than its own dwell, never later".to_owned(),
             });
         }
         Ok(())
     }
 
-    /// Builds a default-shard-count geometry whose shards rotate at `shard_bytes`.
+    /// Builds a default-shard-count geometry from a WAL segment, a pod
+    /// memtable budget, a dwell, and a hot object target.
     ///
-    /// Embedded and test callers name the WAL segment, memtable, and age
-    /// limits directly. Every other field takes its production default;
-    /// [`Self::with_shard_count`] widens the shard topology.
+    /// Embedded and test callers name these four directly, together, because
+    /// the budget is only valid against the target it must hold four of.
+    /// Every other field takes its production default; [`Self::with_shard_count`]
+    /// widens the shard topology.
     ///
     /// # Errors
     ///
-    /// Returns the [`ScribeGeometryError`] naming the field that is zero or
-    /// that cannot produce a coherent per-shard rotation limit.
-    pub fn for_uniform_shard_rotation(
+    /// Returns the [`ScribeGeometryError`] naming the field that is zero, or
+    /// `memtable_budget_bytes` when it holds fewer than four hot targets.
+    pub fn for_memtable_budget(
         wal_segment_bytes: u64,
-        shard_bytes: usize,
+        memtable_budget_bytes: u64,
         generation_max_age: Duration,
+        staging_target_file_size_bytes: u64,
     ) -> Result<Self, ScribeGeometryError> {
         Self::new(
             DEFAULT_SHARD_COUNT,
             wal_segment_bytes,
-            u64::try_from(shard_bytes).unwrap_or(u64::MAX),
+            memtable_budget_bytes,
             generation_max_age,
             None,
             None,
-            DEFAULT_STAGING_TARGET_FILE_SIZE_BYTES,
+            staging_target_file_size_bytes,
         )
     }
 
@@ -333,33 +348,22 @@ impl ScribeGeometry {
         Ok(self)
     }
 
-    /// Returns the per-shard rotation limit as a `usize` byte count.
+    /// Returns the writable Arrow bytes every key of the pod may hold together.
     ///
-    /// Shard owners compare against in-memory sizes, so they need the limit in
-    /// the same width. A limit above `usize::MAX` saturates rather than
-    /// wrapping, which on a 64-bit target is unreachable.
+    /// It is a *limit*, not a reservation.
     #[must_use]
-    pub fn shard_generation_rotation_usize(&self) -> usize {
-        usize::try_from(self.shard_generation_rotation_bytes()).unwrap_or(usize::MAX)
+    pub const fn memtable_budget_bytes(&self) -> u64 {
+        self.memtable_budget_bytes
     }
 
-    /// Returns the memtable rotation limit every shard applies independently.
-    ///
-    /// It is a *limit*, not a reservation, and a shard that rotates at this
-    /// size makes no promise about the size of any object later assembled from
-    /// what it froze.
-    #[must_use]
-    pub const fn shard_generation_rotation_bytes(&self) -> u64 {
-        self.generation_rotation_bytes
-    }
-
-    /// Returns the number of shards, each with its own WAL stream and memtable.
+    /// Returns the number of shards, each appending to the volume WAL with its
+    /// own memtable.
     #[must_use]
     pub const fn shard_count(&self) -> usize {
         self.shard_count
     }
 
-    /// Returns the encoded WAL segment rotation target.
+    /// Returns the encoded WAL segment roll target.
     #[must_use]
     pub const fn wal_segment_bytes(&self) -> u64 {
         self.wal_segment_bytes
@@ -369,25 +373,21 @@ impl ScribeGeometry {
     /// its oldest segment flush.
     ///
     /// Unless set explicitly, it is [`Self::derived_wal_retained_bytes`] of
-    /// this geometry's shard count and memtable limit.
+    /// this geometry's memtable budget.
     #[must_use]
     pub fn wal_retained_bytes(&self) -> u64 {
-        self.wal_retained_bytes.unwrap_or_else(|| {
-            Self::derived_wal_retained_bytes(self.shard_count, self.generation_rotation_bytes)
-        })
+        self.wal_retained_bytes
+            .unwrap_or_else(|| Self::derived_wal_retained_bytes(self.memtable_budget_bytes))
     }
 
     /// The default retained WAL cap: [`WAL_RETAINED_MEMTABLE_MULTIPLE`] times
-    /// the total memtable capacity, `shard_count` shards of
-    /// `generation_rotation_bytes` each, saturating.
+    /// the memtable budget, saturating.
     #[must_use]
-    pub fn derived_wal_retained_bytes(shard_count: usize, generation_rotation_bytes: u64) -> u64 {
-        generation_rotation_bytes
-            .saturating_mul(u64::try_from(shard_count).unwrap_or(u64::MAX))
-            .saturating_mul(WAL_RETAINED_MEMTABLE_MULTIPLE)
+    pub const fn derived_wal_retained_bytes(memtable_budget_bytes: u64) -> u64 {
+        memtable_budget_bytes.saturating_mul(WAL_RETAINED_MEMTABLE_MULTIPLE)
     }
 
-    /// Returns the maximum age of an active shard generation.
+    /// Returns how long one key stays writable before it flushes.
     #[must_use]
     pub const fn generation_max_age(&self) -> Duration {
         self.generation_max_age
@@ -415,8 +415,8 @@ impl ScribeGeometry {
 impl Default for ScribeGeometry {
     /// Returns the production default geometry.
     ///
-    /// The defaults are one shard, 512 MiB on disk, 512 MiB in
-    /// memory, ten minutes of age, and a 512 MiB hot-object target.
+    /// The defaults are one shard, a 512 MiB WAL segment, a 2 GiB memtable
+    /// budget, ten minutes of dwell, and a 512 MiB hot-object target.
     ///
     /// # Panics
     ///
@@ -427,7 +427,7 @@ impl Default for ScribeGeometry {
         Self::new(
             DEFAULT_SHARD_COUNT,
             DEFAULT_WAL_SEGMENT_BYTES,
-            DEFAULT_GENERATION_ROTATION_BYTES,
+            DEFAULT_MEMTABLE_BUDGET_BYTES,
             DEFAULT_GENERATION_MAX_AGE,
             None,
             None,
@@ -472,13 +472,14 @@ mod tests {
     /// their inputs here rather than restating seven arguments per case.
     #[derive(Debug, Clone, Copy)]
     struct GeometryOverride {
-        /// Number of shards, each with its own WAL stream and memtable.
+        /// Number of shards, each appending to the volume WAL with its own
+        /// memtable.
         shard_count: usize,
-        /// Encoded bytes in one WAL segment before rotation.
+        /// Encoded bytes in one WAL segment before it rolls.
         wal_segment_bytes: u64,
-        /// Arrow bytes one shard's memtable holds before the shard rotates.
-        generation_rotation_bytes: u64,
-        /// Maximum age of an active shard generation before rotation.
+        /// Writable Arrow bytes every key of the pod may hold together.
+        memtable_budget_bytes: u64,
+        /// How long one key stays writable before it flushes.
         generation_max_age: Duration,
         /// Optional per-`SealKey` early-seal size.
         seal_key_early_seal_bytes: Option<usize>,
@@ -494,7 +495,7 @@ mod tests {
             Self {
                 shard_count: DEFAULT_SHARD_COUNT,
                 wal_segment_bytes: DEFAULT_WAL_SEGMENT_BYTES,
-                generation_rotation_bytes: DEFAULT_GENERATION_ROTATION_BYTES,
+                memtable_budget_bytes: DEFAULT_MEMTABLE_BUDGET_BYTES,
                 generation_max_age: DEFAULT_GENERATION_MAX_AGE,
                 seal_key_early_seal_bytes: None,
                 seal_key_max_age: None,
@@ -512,7 +513,7 @@ mod tests {
             ScribeGeometry::new(
                 self.shard_count,
                 self.wal_segment_bytes,
-                self.generation_rotation_bytes,
+                self.memtable_budget_bytes,
                 self.generation_max_age,
                 self.seal_key_early_seal_bytes,
                 self.seal_key_max_age,
@@ -524,21 +525,20 @@ mod tests {
     /// The five geometries move independently and each is bounded on its own.
     ///
     /// Independence means one knob moving leaves every other derived value
-    /// exactly where it was: a WAL segment is not a rotation limit, a rotation
-    /// limit is not an object-size promise, and an object target is neither.
+    /// exactly where it was: a WAL segment is not a memtable budget, a budget
+    /// is not an object-size promise, and an object target is neither.
     /// Bounded means *every* required field is refused at zero by its own name,
     /// not only the two the derivation happens to divide, and that both
-    /// per-`SealKey` controls may only fire earlier than the shard they precede.
+    /// per-`SealKey` controls may only fire earlier than the key's own trigger.
     /// The zero half walks the complete field inventory so a validator that
     /// stopped checking one field fails here rather than booting a pod whose
-    /// rotation limit silently vanished.
+    /// flush trigger silently vanished.
     ///
     /// # Panics
     ///
     /// Panics when changing one geometry moves another, when any required field
     /// is accepted at zero or is refused under another field's name, or when a
-    /// per-key control is allowed to fire after its shard would already have
-    /// rotated.
+    /// per-key control is allowed to fire after the key's own trigger.
     #[test]
     fn scribe_geometry_controls_are_independent_and_bounded() {
         let base = ScribeGeometry::default();
@@ -549,24 +549,24 @@ mod tests {
         let wal_moved = moved.build().expect("a smaller WAL segment is valid alone");
         assert_eq!(wal_moved.wal_segment_bytes(), 64 * 1024 * 1024);
         assert_eq!(
-            wal_moved.shard_generation_rotation_bytes(),
-            base.shard_generation_rotation_bytes()
+            wal_moved.memtable_budget_bytes(),
+            base.memtable_budget_bytes()
         );
         assert_eq!(
             wal_moved.staging_target_file_size_bytes(),
             base.staging_target_file_size_bytes()
         );
 
-        // Moving the memtable limit leaves the object target alone: a shard
-        // rotation limit is not an object-size promise.
+        // Moving the memtable budget leaves the object target alone: a budget
+        // is not an object-size promise.
         let mut moved = GeometryOverride::defaults();
-        moved.generation_rotation_bytes = 64 * 1024 * 1024;
+        moved.memtable_budget_bytes = 4 * 1024 * 1024 * 1024;
         let generation_moved = moved
             .build()
-            .expect("a smaller memtable limit is valid alone");
+            .expect("a larger memtable budget is valid alone");
         assert_ne!(
-            generation_moved.shard_generation_rotation_bytes(),
-            base.shard_generation_rotation_bytes()
+            generation_moved.memtable_budget_bytes(),
+            base.memtable_budget_bytes()
         );
         assert_eq!(
             generation_moved.staging_target_file_size_bytes(),
@@ -577,8 +577,8 @@ mod tests {
             base.wal_segment_bytes()
         );
 
-        // Moving the object target moves neither the WAL segment nor the shard
-        // rotation limit: the assembled object is the fifth, separate geometry.
+        // Moving the object target moves neither the WAL segment nor the
+        // memtable budget: the assembled object is a separate geometry.
         let target_moved = base
             .with_staging_target_file_size_bytes(64 * 1024 * 1024)
             .expect("a smaller object target is valid alone");
@@ -588,18 +588,12 @@ mod tests {
         );
         assert_eq!(target_moved.wal_segment_bytes(), base.wal_segment_bytes());
         assert_eq!(
-            target_moved.shard_generation_rotation_bytes(),
-            base.shard_generation_rotation_bytes()
+            target_moved.memtable_budget_bytes(),
+            base.memtable_budget_bytes()
         );
         assert_eq!(target_moved.generation_max_age(), base.generation_max_age());
 
-        // The derived retained WAL cap follows the total memtable capacity;
-        // an explicit cap stays put, and an explicit zero is refused by name.
-        let widened = base.with_shard_count(4).expect("four shards are valid");
-        assert_eq!(
-            widened.wal_retained_bytes(),
-            4 * 4 * base.shard_generation_rotation_bytes()
-        );
+        // An explicit cap stays put, and an explicit zero is refused by name.
         let capped = base
             .with_wal_retained_bytes(64 * 1024 * 1024)
             .expect("a small WAL cap is valid alone");
@@ -623,6 +617,71 @@ mod tests {
         assert_per_key_controls_may_only_fire_earlier();
     }
 
+    /// The memtable budget is pod-wide: it defaults to 2 GiB, sizes the
+    /// default WAL cap at four budgets whatever the shard count, and must hold
+    /// four hot objects.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the default budget or derived cap is wrong, when the cap
+    /// follows the shard count, or when a budget below four hot targets is
+    /// accepted or one exactly at it is refused.
+    #[test]
+    fn the_pod_memtable_budget_holds_four_hot_targets_and_sizes_the_wal_cap() {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        let base = ScribeGeometry::default();
+        assert_eq!(base.memtable_budget_bytes(), 2 * GIB);
+        assert_eq!(base.wal_retained_bytes(), 8 * GIB);
+        assert_eq!(
+            base.with_shard_count(16)
+                .expect("sixteen shards are valid")
+                .wal_retained_bytes(),
+            8 * GIB,
+            "the budget is pod-wide, so more shards do not widen the WAL cap"
+        );
+
+        let mut at_floor = GeometryOverride::defaults();
+        at_floor.memtable_budget_bytes = 4 * DEFAULT_STAGING_TARGET_FILE_SIZE_BYTES;
+        at_floor
+            .build()
+            .expect("a budget of exactly four hot targets is coherent");
+        let mut below = at_floor;
+        below.memtable_budget_bytes -= 1;
+        assert!(matches!(
+            below
+                .build()
+                .expect_err("a budget below four hot targets must refuse"),
+            ScribeGeometryError::Incoherent {
+                field: "memtable_budget_bytes",
+                ..
+            }
+        ));
+        assert!(
+            ScribeGeometry::default()
+                .with_staging_target_file_size_bytes(GIB)
+                .is_err(),
+            "raising the hot target above a quarter of the budget must refuse too"
+        );
+        assert!(
+            matches!(
+                ScribeGeometry::new(
+                    DEFAULT_SHARD_COUNT,
+                    DEFAULT_WAL_SEGMENT_BYTES,
+                    u64::MAX,
+                    DEFAULT_GENERATION_MAX_AGE,
+                    None,
+                    None,
+                    u64::MAX / 4 + 1,
+                ),
+                Err(ScribeGeometryError::Incoherent {
+                    field: "memtable_budget_bytes",
+                    ..
+                })
+            ),
+            "four hot targets past u64::MAX can never fit even the largest budget"
+        );
+    }
+
     /// One zeroed field and its expected refusal name.
     ///
     /// Named because the inventory is an array of function pointers: spelling
@@ -635,7 +694,7 @@ mod tests {
     /// Walking the complete inventory is what makes the bound a property of the
     /// validator rather than of the two fields a derivation happens to divide:
     /// a validator that stopped checking one field fails here instead of
-    /// booting a pod whose rotation limit silently vanished.
+    /// booting a pod whose flush trigger silently vanished.
     ///
     /// # Panics
     ///
@@ -649,8 +708,8 @@ mod tests {
         let zero_cases: [ZeroCase; 4] = [
             ("shard_count", |over| over.shard_count = 0),
             ("wal_segment_bytes", |over| over.wal_segment_bytes = 0),
-            ("generation_rotation_bytes", |over| {
-                over.generation_rotation_bytes = 0;
+            ("memtable_budget_bytes", |over| {
+                over.memtable_budget_bytes = 0;
             }),
             ("staging_target_file_size_bytes", |over| {
                 over.staging_target_file_size_bytes = 0;
@@ -667,7 +726,7 @@ mod tests {
             );
         }
 
-        // A zero generation age is a vanished rotation control, not a disabled
+        // A zero dwell is a vanished flush control, not a disabled
         // one, so it is refused by name alongside the byte-valued fields.
         let mut ageless = GeometryOverride::defaults();
         ageless.generation_max_age = Duration::ZERO;
@@ -681,21 +740,22 @@ mod tests {
         );
     }
 
-    /// Asserts each per-`SealKey` control may only fire earlier than its shard.
+    /// Asserts each per-`SealKey` control may only fire earlier than the key's
+    /// own target or dwell.
     ///
-    /// The per-key controls exist to seal a hot key ahead of the shard that
-    /// contains it. A control permitted to fire *after* its shard would already
-    /// have rotated is not an early seal at all, and one permitted at zero
-    /// would rotate every key on its first row, so both directions are refused
-    /// and the coherent interior is proven to be accepted.
+    /// A control permitted to fire *after* the key's own trigger is not an
+    /// early seal at all, and one permitted at zero would freeze every key on
+    /// its first row, so both directions are refused and the coherent interior
+    /// is proven to be accepted.
     ///
     /// # Panics
     ///
     /// Panics when a late or zero per-key control is admitted, or when a
-    /// control strictly inside its shard's own limit is refused.
+    /// control strictly inside the key's own trigger is refused.
     fn assert_per_key_controls_may_only_fire_earlier() {
-        // A key may seal earlier than its shard, never later — on size.
-        let ceiling = usize::try_from(DEFAULT_GENERATION_ROTATION_BYTES).expect("ceiling fits");
+        // A key may seal earlier than its own target, never later — on size.
+        let ceiling =
+            usize::try_from(DEFAULT_STAGING_TARGET_FILE_SIZE_BYTES).expect("ceiling fits");
         let mut late_size = GeometryOverride::defaults();
         late_size.seal_key_early_seal_bytes = Some(ceiling + 1);
         assert!(matches!(
@@ -705,17 +765,17 @@ mod tests {
                 ..
             }
         ));
-        // Exactly at the shard limit is the boundary that still fires with it.
+        // Exactly at the target is the boundary that still fires with it.
         let mut at_limit = GeometryOverride::defaults();
         at_limit.seal_key_early_seal_bytes = Some(ceiling);
         assert_eq!(
             at_limit
                 .build()
-                .expect("a seal exactly at the shard limit is coherent")
+                .expect("a seal exactly at the key's target is coherent")
                 .seal_key_early_seal_bytes(),
             Some(ceiling)
         );
-        // A zero early seal would rotate every key on its first row.
+        // A zero early seal would freeze every key on its first row.
         let mut zero_size = GeometryOverride::defaults();
         zero_size.seal_key_early_seal_bytes = Some(0);
         assert_eq!(
@@ -737,7 +797,7 @@ mod tests {
             assert!(
                 matches!(
                     over.build()
-                        .expect_err("a key may only seal earlier than its shard"),
+                        .expect_err("a key may only seal earlier than its dwell"),
                     ScribeGeometryError::Incoherent {
                         field: "seal_key_max_age",
                         ..
@@ -746,13 +806,13 @@ mod tests {
                 "a per-key age of {late_age:?} must be refused"
             );
         }
-        // An age strictly inside the shard's own is the control's whole point.
+        // An age strictly inside the dwell is the control's whole point.
         let mut early_age = GeometryOverride::defaults();
         early_age.seal_key_max_age = Some(DEFAULT_GENERATION_MAX_AGE / 2);
         assert_eq!(
             early_age
                 .build()
-                .expect("a key sealing earlier than its shard is coherent")
+                .expect("a key sealing earlier than its dwell is coherent")
                 .seal_key_max_age(),
             Some(DEFAULT_GENERATION_MAX_AGE / 2)
         );

@@ -108,11 +108,11 @@ pub struct ScribeWorkloadTenantV1 {
 /// refused here rather than silently producing a second geometry policy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScribeGeometryRecipeV1 {
-    /// Encoded bytes in one WAL segment before rotation.
+    /// Encoded bytes in one WAL segment before it rolls.
     pub wal_segment_bytes: u64,
-    /// Per-shard rotation limit every one of the sixteen lanes receives.
-    pub shard_rotation_bytes: u64,
-    /// Maximum age of an active shard generation, in milliseconds.
+    /// Writable Arrow bytes every key of the pod may hold together.
+    pub memtable_budget_bytes: u64,
+    /// How long one key stays writable before it flushes, in milliseconds.
     pub generation_max_age_millis: u64,
     /// Encoded Parquet target for one assembled hot object.
     pub staging_target_file_size_bytes: u64,
@@ -126,12 +126,12 @@ impl ScribeGeometryRecipeV1 {
     /// Returns the [`ScribeGeometryError`] naming the field the production
     /// validator refused.
     pub fn resolve(&self) -> Result<ScribeGeometry, ScribeGeometryError> {
-        ScribeGeometry::for_uniform_shard_rotation(
+        ScribeGeometry::for_memtable_budget(
             self.wal_segment_bytes,
-            usize::try_from(self.shard_rotation_bytes).unwrap_or(usize::MAX),
+            self.memtable_budget_bytes,
             Duration::from_millis(self.generation_max_age_millis),
-        )?
-        .with_staging_target_file_size_bytes(self.staging_target_file_size_bytes)
+            self.staging_target_file_size_bytes,
+        )
     }
 }
 
@@ -398,7 +398,7 @@ impl ScribeProductionWorkloadV1 {
             seed,
             geometry: ScribeGeometryRecipeV1 {
                 wal_segment_bytes: 4 * 1024 * 1024,
-                shard_rotation_bytes: 2 * 1024 * 1024,
+                memtable_budget_bytes: 32 * 1024 * 1024,
                 generation_max_age_millis: 60_000,
                 staging_target_file_size_bytes: 8 * 1024 * 1024,
             },

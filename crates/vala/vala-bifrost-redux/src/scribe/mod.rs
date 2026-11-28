@@ -630,15 +630,16 @@ impl ScribeEmbeddedConfig {
     ///
     /// # Panics
     ///
-    /// Panics when the embedded default rotation targets are not a coherent
-    /// geometry, which is a construction invariant rather than an input.
+    /// Panics when the embedded defaults are not a coherent geometry, which is
+    /// a construction invariant rather than an input.
     fn default_geometry(wal: &wal::WalWriter) -> geometry::ScribeGeometry {
-        geometry::ScribeGeometry::for_uniform_shard_rotation(
+        geometry::ScribeGeometry::for_memtable_budget(
             wal.segment_bytes(),
-            memtable::MEMTABLE_ROTATION_BYTES,
+            geometry::DEFAULT_MEMTABLE_BUDGET_BYTES,
             ScribePressureConfig::default().seal_max_age,
+            geometry::DEFAULT_STAGING_TARGET_FILE_SIZE_BYTES,
         )
-        .expect("the embedded default rotation targets form a coherent geometry")
+        .expect("the embedded defaults form a coherent geometry")
     }
 }
 
@@ -1342,12 +1343,13 @@ impl ScribeImpl {
         std::mem::forget(temp_dir);
 
         let resources = embedded_scribe_resources(admission_config);
-        let geometry = geometry::ScribeGeometry::for_uniform_shard_rotation(
+        let geometry = geometry::ScribeGeometry::for_memtable_budget(
             wal.segment_bytes(),
-            memtable::MEMTABLE_ROTATION_BYTES,
+            geometry::DEFAULT_MEMTABLE_BUDGET_BYTES,
             ScribePressureConfig::default().seal_max_age,
+            geometry::DEFAULT_STAGING_TARGET_FILE_SIZE_BYTES,
         )
-        .expect("the static test rotation targets form a coherent geometry");
+        .expect("the static test defaults form a coherent geometry");
         Self::build(ScribeBuildConfig {
             catalog: None,
             operator,
@@ -2162,14 +2164,13 @@ mod constructor_rotation_tests {
                 resources,
                 staging_file_publisher: None,
                 geometry_for_test: Some(
-                    geometry::ScribeGeometry::for_uniform_shard_rotation(
+                    geometry::ScribeGeometry::for_memtable_budget(
                         segment_bytes,
                         memtable_bytes,
                         max_age,
+                        scaled_target_bytes,
                     )
-                    .expect("nondefault geometry")
-                    .with_staging_target_file_size_bytes(scaled_target_bytes)
-                    .expect("scaled assembled-object target"),
+                    .expect("nondefault geometry"),
                 ),
             },
         )

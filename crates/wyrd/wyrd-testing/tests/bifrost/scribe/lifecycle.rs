@@ -6,7 +6,7 @@ use std::time::Duration;
 use uuid::Uuid;
 use vala_bifrost_redux::namespaces::BifrostNamespace;
 use vala_bifrost_redux::scribe::geometry::{
-    DEFAULT_GENERATION_ROTATION_BYTES, DEFAULT_SHARD_COUNT, DEFAULT_STAGING_TARGET_FILE_SIZE_BYTES,
+    DEFAULT_MEMTABLE_BUDGET_BYTES, DEFAULT_SHARD_COUNT, DEFAULT_STAGING_TARGET_FILE_SIZE_BYTES,
     DEFAULT_WAL_SEGMENT_BYTES, ScribeGeometry,
 };
 use vala_bifrost_redux::scribe::persistence::PersistenceFaults;
@@ -59,7 +59,7 @@ async fn scribe_publishes_idle_rows_on_its_own_clock() {
     let geometry = ScribeGeometry::new(
         DEFAULT_SHARD_COUNT,
         DEFAULT_WAL_SEGMENT_BYTES,
-        DEFAULT_GENERATION_ROTATION_BYTES,
+        DEFAULT_MEMTABLE_BUDGET_BYTES,
         RETENTION,
         None,
         None,
@@ -141,7 +141,7 @@ async fn scribe_publishes_due_claims_concurrently_within_the_claim_budget() {
     let geometry = ScribeGeometry::new(
         DEFAULT_SHARD_COUNT,
         DEFAULT_WAL_SEGMENT_BYTES,
-        DEFAULT_GENERATION_ROTATION_BYTES,
+        DEFAULT_MEMTABLE_BUDGET_BYTES,
         RETENTION,
         None,
         None,
@@ -298,7 +298,7 @@ async fn scribe_tick_retries_a_failed_due_claim() {
     let geometry = ScribeGeometry::new(
         DEFAULT_SHARD_COUNT,
         DEFAULT_WAL_SEGMENT_BYTES,
-        DEFAULT_GENERATION_ROTATION_BYTES,
+        DEFAULT_MEMTABLE_BUDGET_BYTES,
         RETENTION,
         None,
         None,
@@ -360,7 +360,7 @@ async fn scribe_tick_finishes_a_claim_that_failed_after_its_commit() {
     let geometry = ScribeGeometry::new(
         DEFAULT_SHARD_COUNT,
         DEFAULT_WAL_SEGMENT_BYTES,
-        DEFAULT_GENERATION_ROTATION_BYTES,
+        DEFAULT_MEMTABLE_BUDGET_BYTES,
         RETENTION,
         None,
         None,

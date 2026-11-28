@@ -431,9 +431,40 @@ Results:
   added.
 - clippy, fmt and `git diff --check`: clean.
 
+Pod memtable budget and startup refusal: GREEN.
+- `WYRD_MAX_FILE_SIZE_IN_MEMORY` is now the pod-wide budget, default 2048 MB
+  (`DEFAULT_MEMTABLE_BUDGET_BYTES` = 2 GiB). `ScribeGeometry::check_derived`
+  refuses a budget below `MEMTABLE_BUDGET_HOT_TARGETS` (4) × the hot target as
+  `Incoherent { field: "memtable_budget_bytes" }`, overflow included (checked
+  multiplication). The derived WAL cap is 4 × the budget (8 GiB), whatever the
+  shard count; this closes the A reversible decision above. A per-key early
+  seal is validated against the hot target, not a per-shard limit.
+- RED, before the geometry change:
+  `scribe::geometry::tests::the_pod_memtable_budget_holds_four_hot_targets_and_sizes_the_wal_cap`
+  failed with "left: 536870912, right: 2147483648". GREEN after it, together
+  with the existing geometry tests (3/3).
+- Startup refusal is proven at the owner tier, as a mechanical deviation from
+  a journey case: `WyrdTestServer` takes an already-validated geometry, so it
+  cannot boot an invalid one. `config::tests::scribe_geometry_is_derived_from_independent_configured_fields`
+  checks a 2047 MB budget is refused against a 512 MiB target, and that 1024 MB
+  is accepted against a 256 MiB Forge target. The geometry check moved out of
+  `ScribeRuntimeConfig::validate` into `Config::validate`, which knows the
+  resolved Forge target. Before, it validated against Forge's default, which
+  would refuse a valid budget under a smaller Forge target. Boot already
+  refuses through `scribe_geometry` with the resolved target.
+- `ScribeGeometry::for_uniform_shard_rotation` became `for_memtable_budget`,
+  which takes the hot target too, because a budget is only valid against its
+  target. `shard_generation_rotation_usize` is deleted. The boot
+  `immutable_limit_bytes` now holds two hot targets per staging worker
+  instead of two per-shard rotation limits.
+- With the default derivation, a WAL segment is a quarter of the 8 GiB cap,
+  2 GiB. No authority fixes the segment size.
+- Results: Scribe journeys 58/58, `test:bifrost:integration:redux`
+  1106/1106, `wyrd-server` config tests green. clippy and fmt are clean.
+
 Still open in the flush half:
-- The pod-wide memtable budget, with largest-first above 7/8, retryable
-  pressure at the full budget, and the startup refusal.
+- Largest-first above 7/8 of the budget, and retryable pressure at the full
+  budget.
 - The dwell journey case.
 
 ### C. Accepted rows publish with fewer durable steps and recover after a crash

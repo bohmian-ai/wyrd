@@ -6,7 +6,8 @@ use std::path::{Path, PathBuf};
 use vala_bifrost_redux::catalog::TableRef;
 use vala_bifrost_redux::namespaces::BifrostNamespace;
 use vala_bifrost_redux::scribe::geometry::{
-    DEFAULT_GENERATION_MAX_AGE, DEFAULT_GENERATION_ROTATION_BYTES, ScribeGeometry,
+    DEFAULT_GENERATION_MAX_AGE, DEFAULT_MEMTABLE_BUDGET_BYTES,
+    DEFAULT_STAGING_TARGET_FILE_SIZE_BYTES, ScribeGeometry,
 };
 use vala_bifrost_redux::scribe::routing::shard_for;
 use wyrd_spec::DataTenantId;
@@ -189,13 +190,14 @@ const SETTLE_DEADLINE: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// The two-shard geometry with [`CAP_SEGMENT_BYTES`] segments.
 ///
-/// Every other control is the production default: the memtable limit, age
+/// Every other control is the production default: the memtable budget, dwell
 /// and derived WAL cap stay far out of reach, so a quiet key stays writable.
 fn two_shard_geometry() -> ScribeGeometry {
-    ScribeGeometry::for_uniform_shard_rotation(
+    ScribeGeometry::for_memtable_budget(
         CAP_SEGMENT_BYTES,
-        usize::try_from(DEFAULT_GENERATION_ROTATION_BYTES).expect("the default fits usize"),
+        DEFAULT_MEMTABLE_BUDGET_BYTES,
         DEFAULT_GENERATION_MAX_AGE,
+        DEFAULT_STAGING_TARGET_FILE_SIZE_BYTES,
     )
     .and_then(|geometry| geometry.with_shard_count(CAP_SHARDS))
     .expect("the two-shard geometry is valid")

@@ -348,6 +348,25 @@ impl ScribeGeometry {
         Ok(self)
     }
 
+    /// Returns the writable bytes the largest keys must release once the pod's
+    /// `writable_bytes` pass 7/8 of the memtable budget, or `None` at or below
+    /// it.
+    ///
+    /// Releasing exactly the excess brings the pod back to 7/8, so pressure
+    /// freezes as few keys as it can and leaves the rest writable.
+    #[must_use]
+    pub fn memtable_pressure_release_bytes(&self, writable_bytes: usize) -> Option<usize> {
+        let high = usize::try_from(self.memtable_budget_bytes / 8 * 7).unwrap_or(usize::MAX);
+        writable_bytes.checked_sub(high).filter(|bytes| *bytes > 0)
+    }
+
+    /// Reports whether the pod's `writable_bytes` have reached the full
+    /// memtable budget, where writes receive retryable pressure.
+    #[must_use]
+    pub fn memtable_budget_full(&self, writable_bytes: usize) -> bool {
+        u64::try_from(writable_bytes).unwrap_or(u64::MAX) >= self.memtable_budget_bytes
+    }
+
     /// Returns the writable Arrow bytes every key of the pod may hold together.
     ///
     /// It is a *limit*, not a reservation.
@@ -615,6 +634,29 @@ mod tests {
 
         assert_every_required_field_is_refused_at_zero();
         assert_per_key_controls_may_only_fire_earlier();
+    }
+
+    /// Above 7/8 of the budget the pressure releases exactly the excess, and
+    /// writes are refused only from the full budget on.
+    ///
+    /// # Panics
+    ///
+    /// Panics when pressure starts at or below 7/8, releases anything but the
+    /// excess, or when the full budget is reported before it is reached.
+    #[test]
+    fn memtable_pressure_starts_past_seven_eighths_and_refusal_at_the_full_budget() {
+        let geometry = ScribeGeometry::default();
+        let budget = usize::try_from(geometry.memtable_budget_bytes()).expect("fits usize");
+        let high = budget / 8 * 7;
+        assert_eq!(geometry.memtable_pressure_release_bytes(0), None);
+        assert_eq!(geometry.memtable_pressure_release_bytes(high), None);
+        assert_eq!(geometry.memtable_pressure_release_bytes(high + 1), Some(1));
+        assert_eq!(
+            geometry.memtable_pressure_release_bytes(budget),
+            Some(budget - high)
+        );
+        assert!(!geometry.memtable_budget_full(budget - 1));
+        assert!(geometry.memtable_budget_full(budget));
     }
 
     /// The memtable budget is pod-wide: it defaults to 2 GiB, sizes the

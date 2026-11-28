@@ -290,13 +290,9 @@ pub struct ScribeImpl {
     pressure_config: ScribePressureConfig,
     /// Validated geometry this Scribe booted with.
     ///
-    /// The shard owners and the persistence runtime each received their own copy
-    /// of this value at start and enforce it from there, so nothing in the
-    /// serving path reads it back. It is retained only so a scaled production
-    /// test can assert through [`Self::geometry_for_test`] that the geometry it
-    /// configured is the one the pod actually booted with, and is therefore
-    /// compiled out of a production build.
-    #[cfg(any(test, feature = "test-support"))]
+    /// The shard owners and the persistence runtime each received their own
+    /// copy at start. Admission and the pressure scan read the pod memtable
+    /// budget from this one.
     geometry: geometry::ScribeGeometry,
     /// Bounded persistence CPU lane retained for replay and seal preparation.
     persistence_cpu: ScribePersistenceCpuPool,
@@ -1252,7 +1248,6 @@ impl ScribeImpl {
             memory,
             ingest_limits,
             pressure_config: ScribePressureConfig::new(75, 50, seal_max_age),
-            #[cfg(any(test, feature = "test-support"))]
             geometry,
             hot_sources,
             tail_captures: tail_rpc::RetainedCaptures::default(),
@@ -1795,23 +1790,28 @@ impl ScribeImpl {
         )
     }
 
-    /// Request a coordinated pressure seal that drains ingress toward low-water.
+    /// Request a coordinated pressure seal of the largest writable keys.
     ///
-    /// This is the single definition of the flush-first hysteresis, shared by
-    /// the admission path (`Scribe::prepare_and_dispatch`) and the periodic age
-    /// scanner (`Scribe::check_age`). It is a no-op below the high-water mark;
-    /// at or above it, it selects the largest writable buckets aggregated across
-    /// all shards (shard-count-invariant, via
+    /// This is the single definition of Scribe memory pressure, shared by the
+    /// admission path and the periodic age scanner (`Scribe::check_age`). Two
+    /// Scribe-owned sources ask for release: ingress at or above its
+    /// high-water mark drains toward low-water, and writable bytes past 7/8 of
+    /// the pod memtable budget drain back to 7/8. The larger request wins. It
+    /// is a no-op when neither asks. It selects the largest writable buckets
+    /// aggregated across all shards (shard-count-invariant, via
     /// [`memtable::Memtable::select_pressure_victims`]) sufficient to release
-    /// occupancy down to the low-water target, and fans a fire-and-forget flush
-    /// signal to their owners. It never blocks or busy-waits: freezing and
+    /// that many bytes, and fans a fire-and-forget flush signal to their
+    /// owners. It never blocks or busy-waits: freezing and
     /// persistence proceed asynchronously, and callers retry the reservation
     /// once (admission) or wait for the next tick (scanner).
-    fn request_pressure_seal_toward_low_water(&self) {
+    fn request_pressure_seal(&self) {
         let snapshot = self.pressure_snapshot();
-        let Some(to_release) =
-            snapshot.pressure_release_bytes(self.pressure_config.ingress_high_water_percent)
-        else {
+        let ingress =
+            snapshot.pressure_release_bytes(self.pressure_config.ingress_high_water_percent);
+        let budget = self.geometry.memtable_pressure_release_bytes(
+            snapshot.categories[memory::MemoryCategory::Active as usize],
+        );
+        let Some(to_release) = ingress.max(budget) else {
             return;
         };
         let candidates = self
@@ -1834,7 +1834,7 @@ impl ScribeImpl {
     /// Publish one coalescing lifecycle age tick to every shard owner.
     ///
     /// The ingress-pressure branch shares its hysteresis with admission through
-    /// `Scribe::request_pressure_seal_toward_low_water`: crossing the ingress
+    /// `Scribe::request_pressure_seal`: crossing the ingress
     /// high-water mark seals down toward low-water; below low-water it no-ops.
     /// The independent WAL-disk soft-pressure branch is unchanged.
     ///
@@ -1874,7 +1874,7 @@ impl ScribeImpl {
             emit_memtable_gauges(&stats);
         }
         self.shards.request_expired_flush(now);
-        self.request_pressure_seal_toward_low_water();
+        self.request_pressure_seal();
     }
 
     /// Return the current admission, lane, and shard health metrics.

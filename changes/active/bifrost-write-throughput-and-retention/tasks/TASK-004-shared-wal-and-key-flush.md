@@ -475,9 +475,83 @@ The RED was "the largest key must freeze past 7/8 of the budget". The key
 The command is the journey command with
 `-E "test(=key_flush::memory_pressure_freezes_the_largest_keys_first)"`.
 
+Memory pressure, first attempt: unexpected failure.
+- **Symptom:** after `ScribeGeometry::memtable_pressure_release_bytes` and
+  `ScribeImpl::refuse_at_memtable_budget` landed, the journey still failed
+  the same way. `pressure_1` held `writable_bytes: 943516` after 30 s.
+- **Evidence:** in the trace (`WYRD_LOG=info,vala_bifrost_redux::scribe=debug`),
+  every "governor tick snapshot" line after the writes reads
+  `active=3342114 … metadata=188343`. That is below 7/8 of 4 MiB
+  (3,670,016), so no "requesting coordinated" seal is logged.
+- **Cause (read-only diagnostician):** test sizing. The case sized keys by
+  extrapolating a 1,000-row probe, but `retained_arrow_bytes` charges whole
+  buffer allocations, so bytes per row vary with batch size (about 250 for
+  `pressure_1`, about 197 for the rest). The pod reached only 79.7% of the
+  budget, and nothing asserted that the last write crossed 7/8. The pressure
+  code correctly did nothing.
+- **Consequence for the RED above:** it never reached the threshold either,
+  so it is not a valid RED. It is superseded by the valid RED below.
+- **Fix site:** the test. Each key fills by measured writable bytes, and the
+  case asserts that the last key takes the pod past 7/8.
+
+Memory pressure, second attempt: unexpected failure, 3/3 runs.
+- **Symptom:** `key_flush.rs:323`, "below 7/8 of the budget nothing freezes".
+  `pressure_1` was frozen (`immutable_bytes: 931392`) while the four test
+  buckets summed to 3,318,084 bytes, under the 3,670,016 mark.
+- **Evidence:** one "requesting coordinated … seal trigger=\"pressure\"
+  to_release=3598 victims=1", so Active read about 3,673,614 bytes.
+- **Cause (second read-only diagnostician):** the budget counts every
+  writable key on the pod, including `bifrost.system.audit_log`. Each
+  permission-checked append adds an audit row, and the case's 64-row requests
+  produced 455 audit batches against 171 of its own. The audit key held the
+  remaining ~355 KB. Ledger and buckets agree. The seal fired correctly.
+- **Fix site:** the test, again. `pod_writable_bytes` sums every bucket of
+  the inspection snapshot, audit included, for the before-trigger check and the
+  trigger goal. `fill_to` sizes each request at half the remaining gap from
+  the bytes per row measured so far, so a key reaches its share in a few
+  requests and audit growth stays small. No production change was needed for
+  either failure.
+
+Largest-first above 7/8 and retryable pressure at the full budget: GREEN.
+- `ScribeGeometry::memtable_pressure_release_bytes(writable)` returns the
+  excess over 7/8 of the budget. `ScribeGeometry::memtable_budget_full`
+  reports the full budget. `ScribeImpl::request_pressure_seal` (renamed from
+  `request_pressure_seal_toward_low_water`) takes the larger of the ingress
+  release and the budget release over the pod's Active bytes. It reuses
+  `select_pressure_victims` (largest first) and `request_pressure_flush`, from
+  both admission and `check_age`. `refuse_at_memtable_budget` runs before
+  `AdmissionController::try_reserve`. Past 7/8 it requests the seal; at the
+  full budget it returns `IngestBusy` and records
+  `bifrost_scribe_rejections_total{reason="memtable_budget"}`, a new label
+  value beside `unstaged`, `cleanup` and `in_flight`. The geometry field on
+  `ScribeImpl` is no longer test-only.
+- Only Scribe-owned writable bytes (`MemoryCategory::Active`) drive the
+  budget. The existing `process_memory` refusal still covers memory Scribe
+  does not hold, so nothing flushes for it.
+- Valid RED (pressure files stashed, current test): "the largest key must
+  freeze past 7/8 of the budget", with `pressure_1` at
+  `writable_bytes: 920380, immutable_bytes: 0`. GREEN with them restored:
+  `key_flush::*` 2/2 on each of 3 runs.
+- Owner tests, written with the code, so no RED of their own:
+  `scribe::geometry::tests::memtable_pressure_starts_past_seven_eighths_and_refusal_at_the_full_budget`
+  and
+  `scribe::ingress::tests::the_full_memtable_budget_refuses_writes_as_retryable_pressure`.
+- The full-budget refusal is proven at the owner tier, a mechanical deviation
+  from a journey case. The server's 1 s pressure tick relieves a pod past
+  7/8 between two requests, so a journey could not observe the refusal
+  deterministically.
+- Hot-path waits: admission adds one in-process governor lock read
+  (`category_bytes`) per request, and a fire-and-forget seal request past 7/8.
+  It adds no PostgreSQL, object-storage or Vault wait.
+- Results: Scribe journeys 59/59, `test:bifrost:integration:redux`
+  1108/1108, clippy (test-support and default) clean, fmt and
+  `git diff --check` clean.
+- TDD: the journey's first two REDs were invalid fixture failures, recorded
+  above. The production pressure code was written before a valid RED existed.
+  The valid RED was then observed by stashing it. This is a TDD process
+  violation for this scenario.
+
 Still open in the flush half:
-- Largest-first above 7/8 of the budget, and retryable pressure at the full
-  budget.
 - The dwell journey case.
 
 ### C. Accepted rows publish with fewer durable steps and recover after a crash

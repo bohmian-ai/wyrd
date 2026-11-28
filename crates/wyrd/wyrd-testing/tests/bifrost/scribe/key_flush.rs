@@ -34,18 +34,17 @@ const BUSY_ROWS: i64 = 65_536;
 /// Busy requests after the restart: twice the hot target.
 const BUSY_BATCHES: i64 = 4;
 
-/// Rows the first pressure key writes to measure Scribe's memtable bytes
-/// per row, which include the columns Scribe adds.
-const PROBE_ROWS: i64 = 1_000;
+/// Bytes per row a pressure key assumes before it has measured its own.
+const PRESSURE_ROW_BYTES_GUESS: usize = 200;
 
-/// Sixteenths of the hot target each pressure key writes before the last
+/// Sixteenths of the hot target each pressure key holds before the last
 /// one, in write order: the largest is neither first nor last, so only
 /// largest-first selection names it. They hold 50/64 of the budget.
-const PRESSURE_SIXTEENTHS: [i64; 4] = [12, 14, 11, 13];
+const PRESSURE_SIXTEENTHS: [usize; 4] = [12, 14, 11, 13];
 
-/// Sixteenths the last pressure key writes, taking the memtable past 7/8 of
-/// its budget (59/64) while every key stays below its own target.
-const TRIGGER_SIXTEENTHS: i64 = 9;
+/// Sixty-fourths of the budget the pod holds once the last pressure key
+/// writes: past 7/8 (56/64) with every key still below its own target.
+const PRESSURE_SIXTY_FOURTHS: usize = 59;
 
 /// How long the case waits for the background owners to settle.
 const SETTLE_DEADLINE: std::time::Duration = std::time::Duration::from_secs(30);
@@ -228,14 +227,83 @@ async fn a_busy_table_flushes_alone_on_its_own_shard_across_a_shard_count_change
     server.shutdown().await.expect("the server drains cleanly");
 }
 
+/// Writable bytes `server` holds for the Datasets table `name`.
+fn writable_bytes(server: &WyrdTestServer, name: &str) -> usize {
+    buckets(server, name)
+        .iter()
+        .map(|bucket| bucket.writable_bytes)
+        .sum()
+}
+
+/// Writable bytes every key of `server` holds, the audit log's included:
+/// the memtable budget counts all of them.
+fn pod_writable_bytes(server: &WyrdTestServer) -> usize {
+    server
+        .scribe_inspection_snapshot()
+        .expect("the production Scribe is inspectable")
+        .memory_by_bucket
+        .iter()
+        .map(|bucket| bucket.writable_bytes)
+        .sum()
+}
+
+/// Appends rows of `values` to `table` until its writable bytes reach
+/// `goal`, and returns the rows written.
+///
+/// Each request is sized from the bytes per row measured so far, aiming at
+/// half the remaining gap, so a key reaches its share in a few requests:
+/// Scribe's charge per row varies with batch size, and every request also
+/// adds an audit row to the pod's memtable.
+///
+/// # Panics
+///
+/// Panics when an append fails, when `values` runs out first, or when the
+/// key reaches its own hot target.
+async fn fill_to(
+    server: &WyrdTestServer,
+    client: &wyrd_client::WyrdClient,
+    (name, table): (&str, &str),
+    values: &[i64],
+    goal: usize,
+) -> Vec<i64> {
+    let target = usize::try_from(HOT_TARGET_BYTES).expect("the hot target fits usize");
+    let mut written = 0;
+    loop {
+        let held = writable_bytes(server, name);
+        if held >= goal {
+            break;
+        }
+        let per_row = if written == 0 {
+            PRESSURE_ROW_BYTES_GUESS
+        } else {
+            held.div_ceil(written)
+        };
+        let rows = ((goal - held) / 2 / per_row).max(16);
+        let chunk = values
+            .get(written..written + rows)
+            .expect("the key has rows left to reach its share");
+        append_values(client, table, uuid::Uuid::now_v7(), chunk)
+            .await
+            .expect("every pressure request is acknowledged");
+        written += chunk.len();
+        assert!(
+            writable_bytes(server, name) < target,
+            "a pressure key stays below its own target: {:?}",
+            buckets(server, name)
+        );
+    }
+    values[..written].to_vec()
+}
+
 /// Writable keys past 7/8 of the pod memtable budget flush largest first,
 /// and only as many as bring it back under.
 ///
 /// On one shard with a 1 MiB hot target and a 4 MiB budget, four tables
-/// write between 11 and 14 sixteenths of the target each, the largest
-/// second, holding 50/64 of the budget: nothing freezes. A fifth table
-/// writes 9 sixteenths, taking the memtable to 59/64 with every key still
-/// below its own target. The 14-sixteenth key, neither the oldest nor the
+/// fill to between 11 and 14 sixteenths of the target each by measured
+/// writable bytes, the largest second. With the audit log's own writable
+/// key, the pod holds at most 7/8 of the budget: nothing freezes. A fifth
+/// table fills until the pod holds 59/64, with every key still below its
+/// own target. The 14-sixteenth key, neither the oldest nor the
 /// newest, freezes; the other four stay writable with nothing frozen. Every
 /// acknowledged row reads back exactly once.
 ///
@@ -251,68 +319,43 @@ async fn memory_pressure_freezes_the_largest_keys_first() {
     let tenant = server.data_tenant_id();
     let key = tenant_key(&server, tenant).await;
     let client = endpoint_client(&server, &key);
-    let sixteenths = PRESSURE_SIXTEENTHS
-        .iter()
-        .copied()
-        .chain([TRIGGER_SIXTEENTHS])
-        .collect::<Vec<_>>();
+    let target = usize::try_from(HOT_TARGET_BYTES).expect("the hot target fits usize");
+    let budget = 4 * target;
     let mut tables: Vec<(String, String, Vec<i64>)> = Vec::new();
-    let mut sixteenth_rows = None;
-    for (ordinal, size) in sixteenths.iter().enumerate() {
+    for (ordinal, sixteenths) in PRESSURE_SIXTEENTHS.iter().enumerate() {
         let name = unique_table(&format!("pressure_{ordinal}"));
         let table = register_table(&server, tenant, BifrostNamespace::Datasets, &name).await;
-        let mut values = busy_values(i64::try_from(ordinal).expect("ordinal fits i64"));
-        let mut written = 0;
-        if sixteenth_rows.is_none() {
-            let probe = values[..usize::try_from(PROBE_ROWS).expect("fits usize")].to_vec();
-            append_values(&client, &table, uuid::Uuid::now_v7(), &probe)
-                .await
-                .expect("the probe request is acknowledged");
-            let bytes = buckets(&server, &name)
-                .iter()
-                .map(|bucket| bucket.writable_bytes)
-                .sum::<usize>();
-            let per_row = u64::try_from(bytes)
-                .expect("fits u64")
-                .div_ceil(PROBE_ROWS.cast_unsigned());
-            written = probe.len();
-            sixteenth_rows =
-                Some(i64::try_from(HOT_TARGET_BYTES / 16 / per_row).expect("fits i64"));
-        }
-        let unit = sixteenth_rows.expect("the probe measured one sixteenth");
-        values.truncate(usize::try_from(size * unit).expect("rows fit usize"));
-        let rest = values[written..].to_vec();
-        if ordinal + 1 == sixteenths.len() {
-            let held = tables
-                .iter()
-                .flat_map(|(name, _, _)| buckets(&server, name))
-                .collect::<Vec<_>>();
-            let writable = held
-                .iter()
-                .map(|bucket| bucket.writable_bytes)
-                .sum::<usize>();
-            assert!(
-                held.iter().all(|bucket| bucket.immutable_bytes == 0)
-                    && writable < usize::try_from(7 * HOT_TARGET_BYTES / 2).expect("fits usize"),
-                "below 7/8 of the budget nothing freezes: {held:?}"
-            );
-        }
-        append_values(&client, &table, uuid::Uuid::now_v7(), &rest)
-            .await
-            .expect("every pressure request is acknowledged");
-        tables.push((name, table, values));
+        let values = busy_values(i64::try_from(ordinal).expect("ordinal fits i64"));
+        let written = fill_to(
+            &server,
+            &client,
+            (&name, &table),
+            &values,
+            target / 16 * sixteenths,
+        )
+        .await;
+        tables.push((name, table, written));
     }
-    let target = usize::try_from(HOT_TARGET_BYTES).expect("the hot target fits usize");
-    for (name, _, _) in &tables {
-        let held = buckets(&server, name);
-        assert!(
-            held.iter()
-                .map(|bucket| bucket.writable_bytes)
-                .sum::<usize>()
-                < target,
-            "every pressure key stays below its own target: {held:?}"
-        );
-    }
+    let held = tables
+        .iter()
+        .flat_map(|(name, _, _)| buckets(&server, name))
+        .collect::<Vec<_>>();
+    let before = pod_writable_bytes(&server);
+    assert!(
+        held.iter().all(|bucket| bucket.immutable_bytes == 0) && before <= budget / 8 * 7,
+        "below 7/8 of the budget ({before} of {budget} bytes) nothing freezes: {held:?}"
+    );
+
+    let name = unique_table("pressure_trigger");
+    let table = register_table(&server, tenant, BifrostNamespace::Datasets, &name).await;
+    let values = busy_values(i64::try_from(tables.len()).expect("ordinal fits i64"));
+    let goal = (budget / 64 * PRESSURE_SIXTY_FOURTHS).saturating_sub(before);
+    let written = fill_to(&server, &client, (&name, &table), &values, goal).await;
+    assert!(
+        before + writable_bytes(&server, &name) > budget / 8 * 7,
+        "the last pressure key takes the pod past 7/8 of the budget"
+    );
+    tables.push((name, table, written));
 
     let largest = &tables[1].0;
     let scribe = server.bifrost_scribe().expect("the server owns a Scribe");

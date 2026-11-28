@@ -342,8 +342,8 @@ async fn scribe_tick_retries_a_failed_due_claim() {
 /// A claim that fails after its commit landed is finished by the pod's own
 /// tick, frees its claim slot, and lets publication continue.
 ///
-/// The claim's fenced commit lands and every member records it as
-/// `Published`, then retirement fails before any member moves to cleanup.
+/// The claim's fenced commit lands and its claim record names it, then
+/// retirement fails before any member is removed.
 /// Nothing but the lifecycle tick runs: no flush, drain, or restart. The tick
 /// must finish the claim from its durable state without publishing its rows
 /// again, return its slot, and publish a second table written afterwards.

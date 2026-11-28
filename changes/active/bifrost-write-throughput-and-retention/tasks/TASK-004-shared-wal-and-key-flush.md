@@ -678,8 +678,23 @@ Footer runs and claim records (steps 1–3), GREEN:
   `Desk::start_with` sites in `sdks/wyrd-sdk-rust/tests/integration/verifier_orchestration.rs`.
   Following 199f0a1c5, `start_with` boxes its deployment start. No assertion
   changed.
-- Open in C: restart cases for uncertain publication and the mid-fsync-batch
-  crash, direct upload (step 4) and the batched fsync policy (step 5).
+- Restart cases, GREEN (written after the production change; the
+  journey's RED above came first):
+  - `staging::a_claim_interrupted_before_its_commit_publishes_once_after_restart`
+    (Unclaimed runs becoming Ready is covered by the first case.)
+  - `staging::an_uncertain_publication_is_reconciled_once_after_restart`
+    (`staging.rs`, `interrupted_publication_resumes_once_after_restart`)
+  - Mechanism: the lifecycle tick claims two dwelled members and pauses at
+    the existing `PublicationFenceBarrier`, before or after the fenced
+    commit, and the pod restarts on its retained root. Both cases publish
+    100 rows once as one object. After the commit, the published identities
+    (id, object key, checksum) equal the ones committed before the restart.
+  - The trace (`WYRD_LOG=info,vala_bifrost_redux::scribe=debug`,
+    `--no-capture`) shows each case's claim id at `assemble_claim` before
+    the restart and again after it, so the claim resumed as itself.
+  - Command: `... -P journey --run-ignored=all -E "test(/staging::/)"`, 3/3.
+- Open in C: the mid-fsync-batch crash case (it needs step 5), direct upload
+  (step 4) and the batched fsync policy (step 5).
 
 ## Verification
 

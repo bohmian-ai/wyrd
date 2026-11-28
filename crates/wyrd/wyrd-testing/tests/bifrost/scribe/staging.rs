@@ -1,7 +1,15 @@
 //! Staged custody: accepted rows stage as footer-described runs and publish once.
 
+use std::time::Duration;
+
 use uuid::Uuid;
 use vala_bifrost_redux::namespaces::BifrostNamespace;
+use vala_bifrost_redux::scribe::file_list_writer::PublicationFenceBarrier;
+use vala_bifrost_redux::scribe::geometry::{
+    DEFAULT_MEMTABLE_BUDGET_BYTES, DEFAULT_SHARD_COUNT, DEFAULT_STAGING_TARGET_FILE_SIZE_BYTES,
+    DEFAULT_WAL_SEGMENT_BYTES, ScribeGeometry,
+};
+use vala_bifrost_redux::scribe::persistence::PersistenceFaults;
 use wyrd_testing::WyrdTestServer;
 
 use super::support::{
@@ -119,4 +127,150 @@ async fn small_members_stage_as_footer_runs_and_publish_once_after_restart() {
         "every accepted row reads back exactly once"
     );
     server.shutdown().await.expect("the server drains cleanly");
+}
+
+/// Staging dwell short enough that the lifecycle tick claims the members
+/// itself, which is the publication a restart interrupts.
+const DWELL: Duration = Duration::from_secs(2);
+
+/// Upper bound on the tick claiming the members and reaching the barrier.
+const CLAIM_DEADLINE: Duration = Duration::from_secs(30);
+
+/// Where the lifecycle tick's publication is when the pod restarts.
+#[derive(Clone, Copy, Debug)]
+enum Interrupted {
+    /// The claim formed and its runs merged; nothing committed.
+    BeforeCommit,
+    /// The fenced file-list commit landed; the claim never learned it.
+    AfterCommit,
+}
+
+/// A publication interrupted by a restart, before or after its fenced commit,
+/// resumes from the claim's durable record and publishes every row once.
+///
+/// The lifecycle tick claims two staged members after the dwell and pauses at
+/// the publication barrier; the pod then restarts on its retained root. Before
+/// the commit, the restarted pod resumes the claim and publishes it as one
+/// object. After the commit, the publication is uncertain to the claim, and the
+/// restarted pod reconciles it against `file_list`: the committed objects are
+/// kept as they were, not published again.
+///
+/// # Panics
+///
+/// Panics when the server cannot start or restart, an append or read fails,
+/// the tick never reaches the barrier, or a row is lost, duplicated, or
+/// published under a second identity.
+async fn interrupted_publication_resumes_once_after_restart(interrupted: Interrupted) {
+    let data_root = tempfile::tempdir().expect("durable Bifrost data root");
+    let geometry = ScribeGeometry::new(
+        DEFAULT_SHARD_COUNT,
+        DEFAULT_WAL_SEGMENT_BYTES,
+        DEFAULT_MEMTABLE_BUDGET_BYTES,
+        DWELL,
+        None,
+        None,
+        DEFAULT_STAGING_TARGET_FILE_SIZE_BYTES,
+    )
+    .expect("default geometry with a short dwell is valid");
+    let faults = PersistenceFaults::default();
+    let builder = || {
+        WyrdTestServer::builder()
+            .with_durable_bifrost_data_root(data_root.path().to_path_buf())
+            .with_scribe_geometry_for_test(geometry)
+            .with_scribe_persistence_faults_for_test(faults.clone())
+    };
+    let server = builder()
+        .start_bound()
+        .await
+        .expect("the pod starts on a durable data root");
+    let tenant = server.data_tenant_id();
+    let name = unique_table("interrupted_claim");
+    let barrier = PublicationFenceBarrier::for_table(&name);
+    faults.pause_next_publication(barrier.clone());
+    let table = register_table(&server, tenant, BifrostNamespace::Datasets, &name).await;
+    let key = tenant_key(&server, tenant).await;
+    let client = endpoint_client(&server, &key);
+    let scribe = server.bifrost_scribe().expect("the pod owns a Scribe");
+    for rows in [(0..50).collect::<Vec<i64>>(), (50..100).collect()] {
+        append_values(&client, &table, Uuid::now_v7(), &rows)
+            .await
+            .expect("the small request is acknowledged");
+        scribe
+            .flush_writable_for_test()
+            .await
+            .expect("every writable bucket freezes");
+        await_persistence_drained(&scribe).await;
+    }
+    drop(scribe);
+
+    tokio::time::timeout(CLAIM_DEADLINE, barrier.wait_before_publication())
+        .await
+        .expect("the tick claims the dwelled members and reaches the commit");
+    let committed = match interrupted {
+        Interrupted::BeforeCommit => Vec::new(),
+        Interrupted::AfterCommit => {
+            barrier.release_before_publication();
+            tokio::time::timeout(CLAIM_DEADLINE, barrier.wait_after_publication())
+                .await
+                .expect("the fenced commit lands");
+            server
+                .published_hot_files_for_test(tenant, BifrostNamespace::Datasets.as_str(), &name)
+                .await
+                .expect("published hot files are inspectable")
+        }
+    };
+    let identity = |files: &[wyrd_testing::server::PublishedHotFileInspection]| {
+        files
+            .iter()
+            .map(|file| (file.id, file.object_key.clone(), file.file_checksum.clone()))
+            .collect::<Vec<_>>()
+    };
+
+    let server = Box::pin(server.restart_bound(builder()))
+        .await
+        .expect("the pod restarts on its retained data root");
+    let key = tenant_key(&server, tenant).await;
+    let client = endpoint_client(&server, &key);
+    server
+        .flush_bifrost()
+        .await
+        .expect("the interrupted claim finishes");
+    let published = server
+        .published_hot_files_for_test(tenant, BifrostNamespace::Datasets.as_str(), &name)
+        .await
+        .expect("published hot files are inspectable");
+    assert_eq!(
+        published.iter().map(|file| file.row_count).sum::<u64>(),
+        100,
+        "every accepted row publishes exactly once ({interrupted:?})"
+    );
+    assert_eq!(published.len(), 1, "the claim publishes as one object");
+    if matches!(interrupted, Interrupted::AfterCommit) {
+        assert_eq!(
+            identity(&published),
+            identity(&committed),
+            "the uncertain publication is reconciled, not published again"
+        );
+    }
+    assert_eq!(
+        sorted_values(&client, &table).await,
+        (0..100).collect::<Vec<i64>>(),
+        "every accepted row reads back exactly once"
+    );
+    server.shutdown().await.expect("the server drains cleanly");
+}
+
+/// A claim the restart interrupts before its commit resumes as itself.
+#[tokio::test]
+#[ignore = "requires Postgres and object storage"]
+async fn a_claim_interrupted_before_its_commit_publishes_once_after_restart() {
+    interrupted_publication_resumes_once_after_restart(Interrupted::BeforeCommit).await;
+}
+
+/// A publication whose commit landed but whose claim never recorded it is
+/// reconciled after the restart rather than published again.
+#[tokio::test]
+#[ignore = "requires Postgres and object storage"]
+async fn an_uncertain_publication_is_reconciled_once_after_restart() {
+    interrupted_publication_resumes_once_after_restart(Interrupted::AfterCommit).await;
 }

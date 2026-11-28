@@ -319,8 +319,7 @@ impl PersistenceFaults {
     }
 
     /// Fails the next claim publication after its fenced commit landed and
-    /// every member recorded it as `Published`, before any member moves to
-    /// cleanup.
+    /// its claim record names that commit, before any member is removed.
     pub fn fail_next_claim_retirement(&self) {
         self.claim_retirement.store(true, Ordering::Release);
     }

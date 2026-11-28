@@ -339,6 +339,27 @@ Ordered checkpoints preserve shared WAL → routing → independent flush → st
    normal whole-shard rotation. Run the full writes sweep at 8 shards and
    1 shard; save source identity, settings and records as A before key routing.
    Do not add a toggle or substitute old per-shard WAL results.
+
+   *Evidence (A recorded).* The tree was clean at 765d5e140 (journey A
+   GREEN, batch routing, whole-shard rotation). Default settings, plus
+   `WYRD_SCRIBE_SHARD_COUNT`. The commands are the two runner lines below,
+   run sequentially on one host. All 12 cases are VALID in both sweeps.
+   Records: `benchmarks/history/l1/bifrost-writes/20261128t053859033z-765d5e140`
+   (8 shards) and `…/20261128t061730763z-765d5e140` (1 shard); they are not
+   yet on `benchmark-records`. Rows/s, 8 shards vs 1 shard:
+
+   | Case | 8 shards | 1 shard |
+   |---|---|---|
+   | otlp-logs-c64 | 280,043 | 304,752 |
+   | otlp-logs-tenants-c64 | 165,911 | 143,705 |
+   | otlp-logs-skewed-c64 | 228,985 | 177,237 |
+   | otlp-spans-c64 | 315,380 | 396,348 |
+   | native-write-c64 | 2,578,777 | 2,470,171 |
+   | native-write-tables-c64 | 1,260,084 | 632,637 |
+
+   Every c1 case is faster at 1 shard: for example, otlp-logs-c1 runs at
+   33,763 at 8 shards and 45,230 at 1. The durable-ACK p99 for otlp-logs-c64
+   is about 538 ms at 8 shards and about 406 ms at 1.
 3. **B measurement, after journey B's routing half.** Repeat A's
    clean 8- and 1-shard sweeps as B before independent flush work. Compare
    otlp-logs-c64 rows/s at 8 shards, inspect Scribe.shard_wait, and obtain the

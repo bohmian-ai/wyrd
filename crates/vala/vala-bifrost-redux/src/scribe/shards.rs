@@ -2361,6 +2361,27 @@ impl ShardOwner {
             }
         }
 
+        let mut members = 0;
+        let flushed = self.flush_worked_keys(worked, trigger, &mut members);
+        if let Some(trigger) = trigger {
+            record_flush(trigger.as_label(), members);
+        }
+        flushed
+    }
+
+    /// Freezes and queues each of `worked` for [`Self::flush_keys`], counting
+    /// every fresh freeze in `members`, including those before a failure.
+    ///
+    /// # Errors
+    ///
+    /// Returns the first key's bucket, memory transfer, table binding, or WAL
+    /// retention failure; that key stays in `seal_retry`.
+    fn flush_worked_keys(
+        &mut self,
+        worked: Vec<crate::scribe::seal_key::SealKey>,
+        trigger: Option<SealTriggerReason>,
+        members: &mut usize,
+    ) -> Result<(), ScribeError> {
         for seal_key in worked {
             // A writable bucket is the fresh-seal path. With no writable bucket
             // the key is only worth touching when a stranded pending frozen
@@ -2392,6 +2413,7 @@ impl ShardOwner {
             let frozen = self.memtable.freeze(&seal_key)?;
             if has_rows && let Some(trigger) = trigger {
                 record_seal(trigger);
+                *members += 1;
             }
 
             if self.persistence.is_none() {
@@ -4727,9 +4749,10 @@ impl ShardOwner {
     /// installed immutable before the incoming group can append to fresh state.
     /// Only an owner with no dispatched group calls this, so no group is
     /// writing to, or waiting to insert into, the generation it closes.
-    /// Each rotation counts once in `bifrost_scribe_rotation_total{trigger}`
-    /// under the first threshold it crossed, so operators can see which
-    /// limit sizes a shard's generations.
+    /// Each rotation counts once in `bifrost_scribe_flush_total{trigger}`
+    /// under the first threshold it crossed, with the members it froze in
+    /// `bifrost_scribe_flush_members_total{trigger}`, so operators can see
+    /// which limit sizes a shard's generations.
     ///
     /// # Errors
     ///
@@ -4742,9 +4765,7 @@ impl ShardOwner {
         let Some(rotation_trigger) = self.rotation_trigger(group, (0, 0))? else {
             return Ok(());
         };
-        metrics::counter!("bifrost_scribe_rotation_total", "trigger" => rotation_trigger)
-            .increment(1);
-        let rotation_result = self.rotate_active_generation().await;
+        let rotation_result = self.rotate_active_generation(rotation_trigger).await;
         if let Err(error) = &rotation_result {
             tracing::warn!(
                 shard_id = self.id,
@@ -4866,7 +4887,7 @@ impl ShardOwner {
     /// Returns when WAL retention, atomic all-key freeze, accounting transfer,
     /// binding resolution, or queue construction fails. The incoming append has
     /// not started when this method is called.
-    async fn rotate_active_generation(&mut self) -> Result<(), ScribeError> {
+    async fn rotate_active_generation(&mut self, trigger: &'static str) -> Result<(), ScribeError> {
         // Resolve every member and prove the complete accounting transfer
         // before closing the only active WAL. Nothing below this point may
         // discover an ordinary retryable preparation failure after durable
@@ -4888,7 +4909,7 @@ impl ShardOwner {
         self.memory_ownership
             .preflight_move_active_to_immutable(active_bytes)?;
 
-        let result = self.rotate_active_generation_after_preflight().await;
+        let result = self.rotate_active_generation_after_preflight(trigger).await;
         if result.is_err() {
             // Once WAL close begins, retrying as a normal active generation
             // could duplicate cohort ownership. Preserve every durable file
@@ -4911,7 +4932,10 @@ impl ShardOwner {
     /// Returns a fail-stop error for WAL close/retention, all-key freeze,
     /// accounting transfer, or queue installation. The caller poisons
     /// readiness and leaves WAL/staged state intact for deterministic replay.
-    async fn rotate_active_generation_after_preflight(&mut self) -> Result<(), ScribeError> {
+    async fn rotate_active_generation_after_preflight(
+        &mut self,
+        trigger: &'static str,
+    ) -> Result<(), ScribeError> {
         let mut segment_refs = self
             .wal_segments
             .values()
@@ -4939,6 +4963,7 @@ impl ShardOwner {
         segment_refs.dedup_by(|left, right| left.path == right.path);
         self.wal_handle.retain_segments(&segment_refs)?;
         let frozen = self.memtable.freeze_all_nonempty()?;
+        record_flush(trigger, frozen.len());
         let frozen_bytes = frozen.iter().try_fold(0_usize, |total, member| {
             total
                 .checked_add(member.arrow_bytes)
@@ -6499,6 +6524,25 @@ fn record_seal(trigger: SealTriggerReason) {
     metrics::counter!("bifrost_scribe_seal_total", "trigger" => trigger.as_label()).increment(1);
 }
 
+/// Count one flush and the members it froze, labelled by its trigger.
+///
+/// A flush is one lifecycle decision: a whole-shard rotation under the
+/// threshold it crossed (`age`, `wal_encoded`, `wal_uncompressed`,
+/// `memtable_json`, `memtable_arrow`), or one selective seal pass (`size`,
+/// `age`, `pressure`). `bifrost_scribe_flush_total{trigger}` counts the
+/// decisions that froze at least one member and
+/// `bifrost_scribe_flush_members_total{trigger}` the members they froze, so
+/// their ratio is members per flush. A pass that froze nothing is not a
+/// flush. Neither counter carries tenant or table identity.
+fn record_flush(trigger: &'static str, members: usize) {
+    if members == 0 {
+        return;
+    }
+    metrics::counter!("bifrost_scribe_flush_total", "trigger" => trigger).increment(1);
+    metrics::counter!("bifrost_scribe_flush_members_total", "trigger" => trigger)
+        .increment(u64::try_from(members).unwrap_or(u64::MAX));
+}
+
 /// Count one seal-accounting failure so a stranded seal cannot be silent (D84).
 ///
 /// [`ShardOwner::handle_pressure_signal`] keeps a failed pressure flush
@@ -6813,7 +6857,7 @@ mod tests {
         let closes_before = owner.wal_io.close_submissions_for_test();
 
         owner
-            .rotate_active_generation()
+            .rotate_active_generation("age")
             .await
             .expect("automatic all-key rotation");
 

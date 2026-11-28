@@ -19,7 +19,7 @@ use async_trait::async_trait;
 use num_traits::ToPrimitive;
 use wyrd_testing::capacity::{Expected, NANOS_PER_MS, Population, Window};
 use wyrd_testing::experiment::{ExperimentError, Phase, Reading, Repetition, Role, Step, Workload};
-use wyrd_testing::release_server::LocalServer;
+use wyrd_testing::release_server::{LocalServer, Metrics};
 
 use crate::query::run::{
     Admission, Bench, OTLP_DRIVER_ROOT, OTLP_EXPORT_ROOT, Outcome, Sender, WRONG_RESULT, ask,
@@ -28,9 +28,8 @@ use crate::query::telemetry::{self, Telemetry};
 use crate::query::workload::{Case, Fixture, Rows, TABLE};
 use crate::query::{
     Experiment, Half, Lane, OTLP_DECODE_PHASE, PAIR, PHASE_STATISTICS, Read, Residence, SETTLED,
-    SPLIT, Scale, WRITE_EVENT_ROWS_PER_DAY, WRITE_FIXTURE_ROWS, WRITE_PHASES, WRITE_TENANTS,
-    WriteOp, client, clients, lanes, learn_span_layout, parquet_bytes, platform, read_op, start,
-    table_files,
+    SPLIT, Scale, WRITE_EVENT_ROWS_PER_DAY, WRITE_FIXTURE_ROWS, WRITE_PHASES, WriteOp, client,
+    clients, lanes, learn_span_layout, parquet_bytes, platform, read_op, start, table_files,
 };
 
 /// Concurrent writers loading the read fixture.
@@ -53,6 +52,9 @@ pub struct Isolated {
     experiment: Experiment,
     /// The fixture sizes it loads.
     scale: Scale,
+    /// The write paths a write experiment opens lanes and provisions
+    /// tenants and tables for: those its selected steps run.
+    writes: Vec<WriteOp>,
     /// The running server, once prepared.
     server: Option<LocalServer>,
     /// The query handle and exact answers, once prepared.
@@ -75,12 +77,13 @@ pub struct Isolated {
 
 impl Isolated {
     /// An unprepared `experiment` at `scale` keeping its server log under
-    /// `logs`.
-    pub fn new(logs: PathBuf, experiment: Experiment, scale: Scale) -> Self {
+    /// `logs`, writing through `writes` when it is a write experiment.
+    pub fn new(logs: PathBuf, experiment: Experiment, scale: Scale, writes: Vec<WriteOp>) -> Self {
         Self {
             logs,
             experiment,
             scale,
+            writes,
             server: None,
             bench: None,
             halves: Vec::new(),
@@ -150,7 +153,7 @@ impl Isolated {
             first: 0,
             rows: events,
         };
-        let loader = Sender::native(&client, TABLE, whole)
+        let loader = Sender::native(&client, &[TABLE], whole)
             .await
             .map_err(ExperimentError::workload)?;
         let generator = Telemetry {
@@ -370,7 +373,13 @@ impl Isolated {
         let population = Population::collect(server, &timings, &[cohort]).await;
         population.validate(&mut repetition, "measured");
         let driver = match write {
-            Some(WriteOp::Spans | WriteOp::WideSpans | WriteOp::Logs | WriteOp::TenantLogs) => {
+            Some(
+                WriteOp::Spans
+                | WriteOp::WideSpans
+                | WriteOp::Logs
+                | WriteOp::TenantLogs
+                | WriteOp::SkewedLogs,
+            ) => {
                 let owed = Expected {
                     boundary: OTLP_EXPORT_ROOT,
                     ..cohort
@@ -424,7 +433,8 @@ impl Isolated {
                     write.name()
                 ));
             }
-            if write != WriteOp::Native && outcome.wire_bytes == 0 {
+            if !matches!(write, WriteOp::Native | WriteOp::NativeTables) && outcome.wire_bytes == 0
+            {
                 repetition.invalid.push(format!(
                     "no `{}` OTLP wire byte was acknowledged in the window",
                     write.name()
@@ -435,7 +445,7 @@ impl Isolated {
             repetition.set("rows", Reading::count(rows));
             repetition.set("late_rows", Reading::count(outcome.late_rows));
             repetition.set("retained_mib", Reading::exact(inserted / MIB));
-            if write == WriteOp::Native {
+            if matches!(write, WriteOp::Native | WriteOp::NativeTables) {
                 for metric in ["wire_bytes", "wire_bytes_per_row"] {
                     repetition.set(
                         metric,
@@ -475,6 +485,31 @@ impl Isolated {
             repetition.set("published_bytes_per_row", per_row(PUBLISHED_BYTES));
             repetition.set("wal_syncs", Reading::exact(grew(WAL_SYNCS)));
             repetition.set("stage_syncs", Reading::exact(grew(STAGE_SYNCS)));
+            let flushes = grew(FLUSHES);
+            repetition.set("flushes", Reading::exact(flushes));
+            let members = grew(FLUSH_MEMBERS);
+            repetition.set("flush_members", Reading::exact(members));
+            repetition.set(
+                "members_per_flush",
+                if flushes > 0.0 {
+                    Reading::exact(members / flushes)
+                } else {
+                    Reading::missing("no Scribe flush ran in the window")
+                },
+            );
+            for (metric, triggers) in FLUSH_TRIGGERS {
+                let by_trigger = |stats: &Metrics| {
+                    let counts = stats.by_label(FLUSHES, "trigger");
+                    triggers
+                        .iter()
+                        .map(|trigger| counts.get(*trigger).copied().unwrap_or(0.0))
+                        .sum::<f64>()
+                };
+                repetition.set(
+                    metric,
+                    Reading::exact(by_trigger(&stopped) - by_trigger(&before)),
+                );
+            }
             repetition.set(
                 "memtable_backlog_mib",
                 Reading::exact(
@@ -516,6 +551,30 @@ const WAL_SYNCS: &str = "bifrost_scribe_wal_fsync_total";
 
 /// Scribe's counter of staged file and directory fsyncs.
 const STAGE_SYNCS: &str = "bifrost_scribe_stage_fsyncs_total";
+
+/// Scribe's counter of flushes, by the trigger that selected them.
+const FLUSHES: &str = "bifrost_scribe_flush_total";
+
+/// Scribe's counter of members those flushes froze, by trigger.
+const FLUSH_MEMBERS: &str = "bifrost_scribe_flush_members_total";
+
+/// Each `flushes_<trigger>` reading and the server trigger labels it sums:
+/// a whole-shard rotation's byte thresholds count as `size`.
+const FLUSH_TRIGGERS: [(&str, &[&str]); 4] = [
+    ("flushes_age", &["age"]),
+    (
+        "flushes_size",
+        &[
+            "size",
+            "wal_encoded",
+            "wal_uncompressed",
+            "memtable_json",
+            "memtable_arrow",
+        ],
+    ),
+    ("flushes_pressure", &["pressure"]),
+    ("flushes_wal_cap", &["wal_cap"]),
+];
 
 /// Bytes per MiB.
 pub const MIB: f64 = 1_048_576.0;
@@ -752,10 +811,10 @@ impl Workload for Isolated {
     /// rows already written stay in the server; nothing is retried.
     async fn prepare(&mut self) -> Result<(), ExperimentError> {
         std::fs::create_dir_all(&self.logs).map_err(ExperimentError::workload)?;
-        let tenants = if self.experiment.writes() {
-            WRITE_TENANTS
+        let (tenants, ops) = if self.experiment.writes() {
+            (WriteOp::tenants(&self.writes), self.writes.clone())
         } else {
-            1
+            (1, SPLIT.map(|(op, _)| op).to_vec())
         };
         let server = start(self.experiment.env(), tenants)
             .await
@@ -767,7 +826,7 @@ impl Workload for Isolated {
                 } else {
                     WRITE_FIXTURE_ROWS
                 };
-                lanes(&clients, &WriteOp::ALL, rows_per_day).await
+                lanes(&clients, &ops, rows_per_day).await
             }
             Err(error) => Err(error),
         };
@@ -790,7 +849,10 @@ impl Workload for Isolated {
             let rows = match op {
                 WriteOp::Spans => self.scale.spans,
                 WriteOp::Native | WriteOp::Logs => self.scale.storage,
-                WriteOp::WideSpans | WriteOp::TenantLogs => continue,
+                WriteOp::WideSpans
+                | WriteOp::TenantLogs
+                | WriteOp::SkewedLogs
+                | WriteOp::NativeTables => continue,
             };
             let stored = parquet_bytes(&root, op.table());
             let before = server.metrics().await.map_err(ExperimentError::workload)?;
@@ -816,7 +878,7 @@ impl Workload for Isolated {
             first: 0,
             rows: self.scale.standard,
         };
-        let loader = Sender::native(&client, TABLE, fixture)
+        let loader = Sender::native(&client, &[TABLE], fixture)
             .await
             .map_err(ExperimentError::workload)?;
         let loaded = loader

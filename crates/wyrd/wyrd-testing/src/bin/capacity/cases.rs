@@ -405,8 +405,10 @@ mod tests {
                 "otlp-logs-c64",
                 "otlp-logs-tenants-c1",
                 "otlp-logs-tenants-c64",
+                "otlp-logs-skewed-c64",
                 "native-write-c1",
                 "native-write-c64",
+                "native-write-tables-c64",
             ]
         );
         assert_eq!(
@@ -429,7 +431,7 @@ mod tests {
         let counts: Vec<(usize, usize)> = Category::ALL
             .map(|category| (category.routine().len(), category.cases().len()))
             .to_vec();
-        assert_eq!(counts, [(5, 14), (5, 8), (10, 10), (12, 35)]);
+        assert_eq!(counts, [(5, 14), (5, 8), (12, 14), (12, 35)]);
     }
 
     /// `--list-cases` names every exact selector once with its routine or

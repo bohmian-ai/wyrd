@@ -29,6 +29,7 @@ pub(crate) mod os;
 
 pub use os::{HostLoad, MemoryReadings, PEAK_SAMPLE_INTERVAL_MS, PeakSampler};
 
+use futures_util::{StreamExt as _, TryStreamExt as _};
 use secrecy::{ExposeSecret, SecretString};
 use tempfile::TempDir;
 
@@ -144,6 +145,11 @@ pub struct SetupTenant {
     pub api_key: SecretString,
 }
 
+/// `setup` processes [`LocalServer::start`] runs at once after the first,
+/// so a thousand-tenant fixture provisions without a thousand concurrent
+/// operator processes.
+const SETUP_CONCURRENCY: usize = 16;
+
 /// A running `wyrd-server` and the tenants its `setup` runs provisioned.
 ///
 /// Dropping it kills the process; [`LocalServer::stop`] is the clean exit.
@@ -170,8 +176,8 @@ impl LocalServer {
     /// The first `setup` initializes the platform root and discloses its
     /// credential; later runs present it as `WYRD_PLATFORM_CREDENTIAL`, as
     /// the guide tells an operator adding a tenant to do, and run
-    /// concurrently, since each provisions its own tenant through the
-    /// server. Tenants keep the order of `tenants`.
+    /// [`SETUP_CONCURRENCY`] at a time, since each provisions its own tenant
+    /// through the server. Tenants keep the order of `tenants`.
     ///
     /// # Errors
     ///
@@ -219,17 +225,25 @@ impl LocalServer {
         if server.platform.is_none() {
             server.platform = disclosed;
         }
-        let later = futures_util::future::try_join_all(rest.iter().map(|slug| {
-            setup_tenant(
-                binary,
-                &workdir,
-                &storage_url,
-                env,
-                slug,
-                server.platform.clone(),
-            )
-        }))
-        .await?;
+        // Collected first: a lazy `map` here makes the caller's future
+        // generic over the slice lifetime, which `Send` bounds reject.
+        let setups: Vec<_> = rest
+            .iter()
+            .map(|slug| {
+                setup_tenant(
+                    binary,
+                    &workdir,
+                    &storage_url,
+                    env,
+                    slug,
+                    server.platform.clone(),
+                )
+            })
+            .collect();
+        let later: Vec<_> = futures_util::stream::iter(setups)
+            .buffered(SETUP_CONCURRENCY)
+            .try_collect()
+            .await?;
         server
             .tenants
             .extend(later.into_iter().map(|(tenant, _)| tenant));

@@ -172,6 +172,26 @@ Ordered checkpoints preserve shared WAL → routing → independent flush → st
    named “flushes by trigger and members per flush”, through
    mise run test:benchmark:l1. This verifies harness evidence integrity, not
    performance, and is not a fourth journey or a separate RED cycle.
+
+   *Evidence (PASS).* Cases `otlp-logs-skewed` (even requests as `bench`,
+   odd requests over 1,000 small tenants in turn) and `native-write-tables`
+   (`bench` over 100 tables `events_ingest_000`…`_099`); `-c64` routine,
+   `-c1` targeted (`cases.tsv`). A case process provisions only the tenants
+   its selected steps need (`WriteOp::selected`/`WriteOp::tenants`; tenant
+   setup bounded at 16 concurrent). Server counters
+   `bifrost_scribe_flush_total{trigger}` and
+   `bifrost_scribe_flush_members_total{trigger}` (`shards.rs::record_flush`,
+   whole-shard rotation and selective seals) feed per-window case-record
+   readings `flushes`, `flush_members`, `members_per_flush`, `flushes_age`,
+   `flushes_size`, `flushes_pressure`, `flushes_wal_cap`
+   (`query/isolated.rs`, declared in `query/mod.rs`). The sweep report table
+   carries no Scribe readings today; the counters live in case records.
+   Proof: `mise exec -- cargo nextest run --locked -p wyrd-testing --bin capacity`
+   (116 passed, including
+   `query::tests::write_selection_provisions_only_the_selected_spread`);
+   `mise run test:benchmark:l1` PASS (685 s): the smoke runs
+   `native-write-c1,otlp-logs-skewed-c1,native-write-tables-c1` VALID and
+   asserts every window's flush readings (`tests/pg_tests.rs`).
 2. **A baseline, after journey A (REQ-028).** Once shared WAL, retirement and
    cap behavior are GREEN and the tree is clean, retain batch routing and
    normal whole-shard rotation. Run the full writes sweep at 8 shards and

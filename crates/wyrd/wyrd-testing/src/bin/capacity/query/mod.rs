@@ -118,6 +118,16 @@ pub const WRITE_EVENT_ROWS_PER_DAY: i64 = 86_400_000_000;
 /// over, so staging cost is measured per key, not only per row.
 pub const WRITE_TENANTS: usize = 100;
 
+/// Small tenants [`WriteOp::SkewedLogs`] sends every other request to, one
+/// in turn, beside the big `bench` tenant; [`WriteOp::tenants`] provisions
+/// them after `bench`, so [`WriteOp::TenantLogs`]' tenants are `bench` and
+/// the first [`WRITE_TENANTS`] less one.
+pub const SKEWED_SMALL_TENANTS: usize = 1_000;
+
+/// Tables of the `bench` tenant [`WriteOp::NativeTables`] spreads its native
+/// writes over, one request per table in turn.
+pub const WRITE_TABLES: usize = 100;
+
 /// Strict point-lookup p99 objective, milliseconds; equality misses.
 pub const POINT_P99_MS: f64 = 5.0;
 
@@ -391,26 +401,36 @@ pub enum WriteOp {
     /// request sent as the next tenant in turn, so every rotation freezes one
     /// staged member per tenant as a multi-tenant collector would.
     TenantLogs,
+    /// The [`Self::Logs`] records with every other request sent as the big
+    /// `bench` tenant and the rest as the next of [`SKEWED_SMALL_TENANTS`]
+    /// small tenants in turn: one hot key among many quiet ones.
+    SkewedLogs,
+    /// The [`Self::Native`] rows of one tenant spread over [`WRITE_TABLES`]
+    /// tables, each request written to the next table in turn.
+    NativeTables,
 }
 
 impl WriteOp {
     /// Every path, in L1 sweep order: native last, so no later path's
     /// warmup waits for its far larger backlog to publish.
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 7] = [
         Self::Spans,
         Self::WideSpans,
         Self::Logs,
         Self::TenantLogs,
+        Self::SkewedLogs,
         Self::Native,
+        Self::NativeTables,
     ];
 
-    /// The table this path writes, as `vala.<segment>.<name>`.
+    /// The table this path writes, as `vala.<segment>.<name>`; the first of
+    /// [`Self::NativeTables`]' tables shares the [`Self::Native`] prefix.
     #[must_use]
     pub const fn table(self) -> &'static str {
         match self {
-            Self::Native => workload::INGEST_TABLE,
+            Self::Native | Self::NativeTables => workload::INGEST_TABLE,
             Self::Spans | Self::WideSpans => telemetry::TABLE,
-            Self::Logs | Self::TenantLogs => "bifrost.logs.records",
+            Self::Logs | Self::TenantLogs | Self::SkewedLogs => "bifrost.logs.records",
         }
     }
 
@@ -423,6 +443,39 @@ impl WriteOp {
             Self::WideSpans => "otlp-spans-1k",
             Self::Logs => "otlp-logs",
             Self::TenantLogs => "otlp-logs-tenants",
+            Self::SkewedLogs => "otlp-logs-skewed",
+            Self::NativeTables => "native-write-tables",
+        }
+    }
+
+    /// The paths whose `-c1`, `-c64`, or `-peak` steps `steps` selects, in
+    /// [`Self::ALL`] order; every path when nothing is selected. A case
+    /// process provisions tenants and tables only for these paths.
+    #[must_use]
+    pub fn selected(steps: Option<&[String]>) -> Vec<Self> {
+        Self::ALL
+            .into_iter()
+            .filter(|op| {
+                steps.is_none_or(|steps| {
+                    steps.iter().any(|step| {
+                        step.strip_prefix(op.name())
+                            .is_some_and(|rest| matches!(rest, "-c1" | "-c64" | "-peak"))
+                    })
+                })
+            })
+            .collect()
+    }
+
+    /// The tenants a write experiment over `ops` provisions: `bench`, then
+    /// the small tenants the widest selected tenant spread needs.
+    #[must_use]
+    pub fn tenants(ops: &[Self]) -> usize {
+        if ops.contains(&Self::SkewedLogs) {
+            1 + SKEWED_SMALL_TENANTS
+        } else if ops.contains(&Self::TenantLogs) {
+            WRITE_TENANTS
+        } else {
+            1
         }
     }
 
@@ -437,9 +490,9 @@ impl WriteOp {
     #[must_use]
     pub const fn boundary(self) -> &'static str {
         match self {
-            Self::Native => "bifrost.gate.write",
+            Self::Native | Self::NativeTables => "bifrost.gate.write",
             Self::Spans | Self::WideSpans => "bifrost.otlp.traces",
-            Self::Logs | Self::TenantLogs => "bifrost.otlp.logs",
+            Self::Logs | Self::TenantLogs | Self::SkewedLogs => "bifrost.otlp.logs",
         }
     }
 
@@ -449,9 +502,9 @@ impl WriteOp {
     #[must_use]
     pub const fn decode_boundary(self) -> Option<&'static str> {
         match self {
-            Self::Native => None,
+            Self::Native | Self::NativeTables => None,
             Self::Spans | Self::WideSpans => Some("bifrost.otlp.traces.decode"),
-            Self::Logs | Self::TenantLogs => Some("bifrost.otlp.logs.decode"),
+            Self::Logs | Self::TenantLogs | Self::SkewedLogs => Some("bifrost.otlp.logs.decode"),
         }
     }
 }
@@ -551,7 +604,17 @@ pub fn plan(context: &Context<'_>, base: Declaration) -> std::result::Result<Pla
     let workload: Box<dyn wyrd_testing::experiment::Workload> =
         match (experiment, experiment.and_then(Experiment::ui_arm)) {
             (_, Some(arm)) => Box::new(ui::workload::Ui::new(logs, arm)),
-            (Some(experiment), None) => Box::new(isolated::Isolated::new(logs, experiment, scale)),
+            (Some(experiment), None) => {
+                let steps = crate::flags::list(&flags, "--steps", "step ids", |step| {
+                    Some(step.to_owned())
+                })?;
+                Box::new(isolated::Isolated::new(
+                    logs,
+                    experiment,
+                    scale,
+                    WriteOp::selected(steps.as_deref()),
+                ))
+            }
             (None, None) => Box::new(competing::Competing::new(logs, scale)),
         };
     Ok(Plan {
@@ -642,6 +705,8 @@ fn write_fixture() -> Value {
         "spans_1k": format!("spans-1k-live: the spans-live spans at about 1 KiB of OTLP wire each (Kubernetes and SDK resource attributes, twelve more span attributes, a prompt and a log event per span) into bifrost.traces.spans, {WRITE_EVENT_ROWS_PER_DAY} spans per day, ids distinct from spans-live, fresh ids every window"),
         "logs": format!("logs-live: bulky Kubernetes logs into bifrost.logs.records, {WRITE_EVENT_ROWS_PER_DAY} records per day, fresh ids every window"),
         "logs_tenants": format!("logs-tenants-live: the logs-live records into bifrost.logs.records of {WRITE_TENANTS} tenants, each request sent as the next tenant in turn, {WRITE_EVENT_ROWS_PER_DAY} records per day, fresh ids every window"),
+        "logs_skewed": format!("logs-skewed-live: the logs-live records into bifrost.logs.records, every other request as the big bench tenant and the rest as the next of {SKEWED_SMALL_TENANTS} small tenants in turn, {WRITE_EVENT_ROWS_PER_DAY} records per day, fresh ids every window"),
+        "native_tables": format!("native-tables-live: the native rows of the bench tenant into {WRITE_TABLES} tables {}_000 onwards, each request written to the next table in turn, {WRITE_EVENT_ROWS_PER_DAY} rows per day, fresh ids every window", workload::INGEST_TABLE),
     })
 }
 
@@ -792,6 +857,41 @@ fn isolated_metrics() -> Vec<Metric> {
             "stage_syncs",
             "syncs",
             "staged file and directory fsyncs (`bifrost_scribe_stage_fsyncs_total`) between the window open and its measured stop; write steps only",
+        ),
+        Metric::raw(
+            "flushes",
+            "flushes",
+            "Scribe flushes (`bifrost_scribe_flush_total`) between the window open and its measured stop: each lifecycle decision that froze at least one member, a whole-shard rotation or one selective seal pass; write steps only",
+        ),
+        Metric::raw(
+            "flush_members",
+            "members",
+            "members those flushes froze (`bifrost_scribe_flush_members_total`) between the window open and its measured stop; write steps only",
+        ),
+        Metric::raw(
+            "members_per_flush",
+            "members/flush",
+            "`flush_members` per `flushes` of the same window, missing when no flush ran; write steps only",
+        ),
+        Metric::raw(
+            "flushes_age",
+            "flushes",
+            "the window's `flushes` selected by age (`trigger=\"age\"`); write steps only",
+        ),
+        Metric::raw(
+            "flushes_size",
+            "flushes",
+            "the window's `flushes` selected by size: a key's own size, or a whole-shard rotation's WAL or memtable byte threshold (`trigger` `size`, `wal_encoded`, `wal_uncompressed`, `memtable_json`, `memtable_arrow`); write steps only",
+        ),
+        Metric::raw(
+            "flushes_pressure",
+            "flushes",
+            "the window's `flushes` selected by memory pressure (`trigger=\"pressure\"`); write steps only",
+        ),
+        Metric::raw(
+            "flushes_wal_cap",
+            "flushes",
+            "the window's `flushes` selected because their keys pinned the oldest WAL segment over the volume WAL cap (`trigger=\"wal_cap\"`); write steps only",
         ),
         Metric::raw(
             "memtable_backlog_mib",
@@ -1179,14 +1279,20 @@ fn l1_declaration(experiment: Experiment, mut base: Declaration) -> Declaration 
 /// Parquet c1 aggregates (~930 per 5 s against 1,000) and span trace
 /// lookups (~930), c1 native and OTLP spans writes (~150 and ~190 against
 /// 200; 1 KiB spans send fewer requests still), and c64 native writes
-/// (~1,090 against 1,000).
+/// (~1,090 against 1,000); the 100-table native case keeps native's
+/// windows.
 fn windowed(experiment: Experiment, id: &str, mut params: Value) -> Step {
     let long = match experiment {
         Experiment::Parquet => matches!(id, "small-aggregate-c1" | "span-trace-c1"),
         Experiment::WritesParquet => {
             matches!(
                 id,
-                "native-write-c1" | "otlp-spans-c1" | "otlp-spans-1k-c1" | "native-write-c64"
+                "native-write-c1"
+                    | "otlp-spans-c1"
+                    | "otlp-spans-1k-c1"
+                    | "native-write-c64"
+                    | "native-write-tables-c1"
+                    | "native-write-tables-c64"
             )
         }
         Experiment::Hot | Experiment::UiSql | Experiment::UiSql10x | Experiment::UiSqlLearned => {
@@ -1706,7 +1812,22 @@ async fn lanes(clients: &[WyrdClient], ops: &[WriteOp], rows_per_day: i64) -> Re
             WriteOp::Native => {
                 run::Sender::native(
                     client,
-                    workload::INGEST_TABLE,
+                    &[workload::INGEST_TABLE],
+                    workload::Fixture {
+                        first: 0,
+                        rows: rows_per_day,
+                    },
+                )
+                .await?
+            }
+            WriteOp::NativeTables => {
+                let tables: Vec<String> = (0..WRITE_TABLES)
+                    .map(|table| format!("{}_{table:03}", workload::INGEST_TABLE))
+                    .collect();
+                let tables: Vec<&str> = tables.iter().map(String::as_str).collect();
+                run::Sender::native(
+                    client,
+                    &tables,
                     workload::Fixture {
                         first: 0,
                         rows: rows_per_day,
@@ -1728,11 +1849,29 @@ async fn lanes(clients: &[WyrdClient], ops: &[WriteOp], rows_per_day: i64) -> Re
                 },
             ),
             WriteOp::TenantLogs => run::Sender::Logs(
-                run::Otlp::connect(clients).await?,
+                run::Otlp::connect(&clients[..WRITE_TENANTS.min(clients.len())]).await?,
                 logs::Logs {
                     records: rows_per_day,
                 },
             ),
+            WriteOp::SkewedLogs => {
+                // Request `n` presents `skewed[n % len]`: even slots are
+                // `bench`, odd slots each small tenant once per cycle.
+                let small = clients
+                    .get(1..)
+                    .filter(|small| !small.is_empty())
+                    .ok_or("the skewed case needs small tenants beside `bench`")?;
+                let skewed: Vec<WyrdClient> = small
+                    .iter()
+                    .flat_map(|tenant| [client.clone(), tenant.clone()])
+                    .collect();
+                run::Sender::Logs(
+                    run::Otlp::connect(&skewed).await?,
+                    logs::Logs {
+                        records: rows_per_day,
+                    },
+                )
+            }
         };
         lanes.push((*op, sender, Arc::new(AtomicI64::new(0))));
     }
@@ -1984,6 +2123,28 @@ mod tests {
         for case in WriteOp::ALL.map(WriteOp::name).into_iter().chain(reads) {
             assert!(wyrd_benchmark::CASES.contains(&case), "{case}");
         }
+    }
+
+    /// A case process opens lanes only for the paths its steps select and
+    /// provisions the tenants the widest of them spreads over; a path whose
+    /// name prefixes another's is not selected by the longer one's steps.
+    ///
+    /// # Panics
+    ///
+    /// Panics when a selection or tenant count drifts.
+    #[test]
+    fn write_selection_provisions_only_the_selected_spread() {
+        let steps = |ids: &[&str]| ids.iter().map(|id| (*id).to_owned()).collect::<Vec<_>>();
+        let only = WriteOp::selected(Some(&steps(&["otlp-logs-skewed-c1"])));
+        assert_eq!(only, [WriteOp::SkewedLogs]);
+        assert_eq!(WriteOp::tenants(&only), 1 + SKEWED_SMALL_TENANTS);
+        let tables = WriteOp::selected(Some(&steps(&["native-write-tables-peak"])));
+        assert_eq!(tables, [WriteOp::NativeTables]);
+        assert_eq!(WriteOp::tenants(&tables), 1);
+        let tenants = WriteOp::selected(Some(&steps(&["otlp-logs-tenants-c64", "otlp-logs-c1"])));
+        assert_eq!(tenants, [WriteOp::Logs, WriteOp::TenantLogs]);
+        assert_eq!(WriteOp::tenants(&tenants), WRITE_TENANTS);
+        assert_eq!(WriteOp::selected(None), WriteOp::ALL);
     }
 
     /// A table's stored bytes sum only its own Parquet objects, never a

@@ -170,12 +170,13 @@ impl Outcome {
 /// one OTLP collector service.
 #[derive(Clone)]
 pub enum Sender {
-    /// Native Arrow writes of `fixture` rows into `table`.
+    /// Native Arrow writes of `fixture` rows, request `n` into
+    /// `tables[n % tables.len()]`.
     Native {
-        /// The registered public writer.
+        /// The public writer every table is registered through.
         writer: Arc<Bifrost>,
-        /// The table written.
-        table: &'static str,
+        /// The tables written, one request per table in turn.
+        tables: Arc<[String]>,
         /// The rows' generator.
         fixture: Fixture,
     },
@@ -264,29 +265,26 @@ impl Otlp {
 }
 
 impl Sender {
-    /// A native writer of `fixture` rows into `table`, registered through
-    /// the public client.
+    /// A native writer of `fixture` rows into `tables`, each registered
+    /// through the public client in order; request `n` writes
+    /// `tables[n % tables.len()]`.
     ///
     /// # Errors
     ///
-    /// Returns the connection or registration failure.
-    pub async fn native(
-        client: &WyrdClient,
-        table: &'static str,
-        fixture: Fixture,
-    ) -> Result<Self> {
-        let writer = Bifrost::connect_with(
-            client,
-            BifrostOptions {
-                table: Some(TableConfig::from_arrow(table, workload::schema())?),
-                ..BifrostOptions::default()
-            },
-        )
-        .await?;
-        writer.register().await?;
+    /// Returns an error for an empty `tables`, or the connection or
+    /// registration failure.
+    pub async fn native(client: &WyrdClient, tables: &[&str], fixture: Fixture) -> Result<Self> {
+        if tables.is_empty() {
+            return Err("a native writer needs a table".into());
+        }
+        let writer = Bifrost::connect_with(client, BifrostOptions::default()).await?;
+        for table in tables {
+            writer.use_table(TableConfig::from_arrow(table, workload::schema())?);
+            writer.register().await?;
+        }
         Ok(Self::Native {
             writer: Arc::new(writer),
-            table,
+            tables: tables.iter().map(|table| (*table).to_owned()).collect(),
             fixture,
         })
     }
@@ -327,14 +325,15 @@ impl Sender {
         match self {
             Self::Native {
                 writer,
-                table,
+                tables,
                 fixture,
             } => {
                 let batch = fixture
                     .batch(first, last)
                     .map_err(|_| Refused::from("fixture".to_owned()))?;
+                let request = usize::try_from(first / self.request_rows()).unwrap_or_default();
                 writer
-                    .write_batch(table, &batch)
+                    .write_batch(&tables[request % tables.len()], &batch)
                     .await
                     .map_err(|error| Refused::native(code(&error)))?;
                 Ok(0)

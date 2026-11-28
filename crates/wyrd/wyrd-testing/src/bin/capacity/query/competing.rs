@@ -1003,7 +1003,7 @@ impl Competing {
             first: 0,
             rows: self.scale.heavy,
         };
-        let loaded = Sender::native(&client, TABLE, fixture)
+        let loaded = Sender::native(&client, &[TABLE], fixture)
             .await?
             .closed_loop(
                 &Arc::new(AtomicI64::new(0)),

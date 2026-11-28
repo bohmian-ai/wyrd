@@ -898,7 +898,11 @@ async fn l1_sweeps_isolate_and_record_cases() {
         "regenerated without artifacts"
     );
 
-    let written = sweep_of(&["--cases", "native-write-c1", "--allow-dirty"]);
+    let written = sweep_of(&[
+        "--cases",
+        "native-write-c1,otlp-logs-skewed-c1,native-write-tables-c1",
+        "--allow-dirty",
+    ]);
     let record = written
         .supervise(&interrupt, |case, n| {
             let sweep = &written;
@@ -906,18 +910,48 @@ async fn l1_sweeps_isolate_and_record_cases() {
             async move { sweep.attempt(case, n, interrupt).await }
         })
         .await;
-    assert_eq!(
-        record.cases[0].status,
-        CaseStatus::Valid,
-        "{:?}",
-        cases(&written)
-    );
+    for (entry, case) in record.cases.iter().zip(cases(&written)) {
+        let case = case.expect("a kept case record");
+        assert_eq!(
+            entry.status,
+            CaseStatus::Valid,
+            "{}: {:?}",
+            entry.selector,
+            case.reasons
+        );
+        let engine = case.record.as_ref().expect("engine record");
+        for window in &engine.steps[0].repetitions {
+            let flushes = window.reading("flushes").value;
+            let members = window.reading("flush_members").value;
+            assert!(
+                flushes.is_some() && members >= flushes,
+                "{}: flushes {flushes:?}, members {members:?}",
+                entry.selector
+            );
+            let by_trigger: Vec<Option<f64>> = [
+                "flushes_age",
+                "flushes_size",
+                "flushes_pressure",
+                "flushes_wal_cap",
+            ]
+            .map(|metric| window.reading(metric).value)
+            .to_vec();
+            assert!(
+                by_trigger.iter().all(Option::is_some)
+                    && by_trigger.iter().flatten().sum::<f64>() <= flushes.unwrap_or_default(),
+                "{}: {by_trigger:?} of {flushes:?}",
+                entry.selector
+            );
+        }
+    }
     let table = summary::report(&written.directory.join(summary::SWEEP_FILE))
         .expect("reads")
         .expect("a sweep");
     assert!(
         table.starts_with("L1 bifrost-writes sweep\n")
-            && table.contains("| native-write-c1 | VALID |"),
+            && table.contains("| native-write-c1 | VALID |")
+            && table.contains("| otlp-logs-skewed-c1 | VALID |")
+            && table.contains("| native-write-tables-c1 | VALID |"),
         "{table}"
     );
 

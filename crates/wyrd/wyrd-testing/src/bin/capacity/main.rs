@@ -1419,7 +1419,9 @@ mod tests {
                 "otlp-spans-1k-peak",
                 "otlp-logs-peak",
                 "otlp-logs-tenants-peak",
-                "native-write-peak"
+                "otlp-logs-skewed-peak",
+                "native-write-peak",
+                "native-write-tables-peak"
             ]
         );
         let windows = |declaration: &Declaration| -> Vec<(String, u64)> {
@@ -1442,7 +1444,9 @@ mod tests {
                 ("otlp-spans-c1".to_owned(), 10),
                 ("otlp-spans-1k-c1".to_owned(), 10),
                 ("native-write-c1".to_owned(), 10),
-                ("native-write-c64".to_owned(), 10)
+                ("native-write-c64".to_owned(), 10),
+                ("native-write-tables-c1".to_owned(), 10),
+                ("native-write-tables-c64".to_owned(), 10)
             ],
             "only steps a 5 s window leaves short of their sample floor declare 10 s"
         );
@@ -1796,6 +1800,12 @@ mod tests {
                     "published_bytes_per_row",
                     "wal_syncs",
                     "stage_syncs",
+                    "flushes",
+                    "flush_members",
+                    "flushes_age",
+                    "flushes_size",
+                    "flushes_pressure",
+                    "flushes_wal_cap",
                     "memtable_backlog_mib",
                     "staged_backlog_mib",
                 ],

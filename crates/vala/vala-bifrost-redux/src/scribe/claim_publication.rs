@@ -19,10 +19,10 @@ use crate::catalog::TenantTableBinding;
 use crate::contracts::ScribeError;
 use crate::parquet::object_uploader::VerifiedParquetObject;
 use crate::scribe::assembly::{ScribeAssemblyKey, StagedMemberId, StagingClaim};
-use crate::scribe::claim_assembly::{AssembledClaim, ClaimRuns};
 use crate::scribe::file_list_writer::{self, FileListCommitKey};
-use crate::scribe::hot_stage::{ClaimCommit, ScribeHotStage};
+use crate::scribe::hot_stage::{ClaimCommit, DirectMember, ScribeHotStage, StagedLsnRange};
 use crate::scribe::memory::PARQUET_TRANSFER_BUFFER_BYTES;
+use crate::scribe::parquet_writer::BoundedParquetArtifactSet;
 use crate::scribe::persistence::{
     ScribePublicationOutcome, ScribePublicationReconciler, ScribeStageMover,
 };
@@ -32,10 +32,14 @@ use crate::scribe::stream_identity::StreamIdentity;
 pub struct PublishClaimRequest<'a> {
     /// The claim whose members produced the objects.
     pub claim: &'a StagingClaim,
-    /// Runs gathered for the claim, carrying its WAL span.
-    pub runs: &'a ClaimRuns,
+    /// Union of the members' WAL ranges, which the objects make retirable.
+    pub wal: StagedLsnRange,
     /// Sealed objects the claim produced, in publication order.
-    pub assembled: &'a AssembledClaim,
+    pub artifacts: &'a BoundedParquetArtifactSet,
+    /// The member a direct claim publishes from the memtable, which has no
+    /// run to retire and whose authority the memtable releases once its Arrow
+    /// copy is retired.
+    pub direct: Option<&'a DirectMember>,
     /// Tenant-qualified physical binding the rows are published under.
     pub binding: &'a TenantTableBinding,
     /// Iceberg sort-order id the claim's table version writes under.
@@ -387,19 +391,15 @@ impl ClaimPublisher {
     ) -> Result<PublishedClaim, ScribeError> {
         let rows = file_list_writer::build_claim_inserts(
             request.claim.key(),
-            &request.assembled.artifacts,
+            request.artifacts,
             request.binding,
             request.sort_order_id,
-            request.runs.wal(),
+            request.wal,
         )?;
         let mut chunk = vec![0_u8; PARQUET_TRANSFER_BUFFER_BYTES];
         let (claims, verified) = self
             .mover
-            .stage_and_upload_candidate(
-                request.object_base,
-                &request.assembled.artifacts,
-                &mut chunk,
-            )
+            .stage_and_upload_candidate(request.object_base, request.artifacts, &mut chunk)
             .await?;
         validate_promotion_records(&rows, &verified)?;
         // The manifest records the stream that produced the rows, not the pod
@@ -467,7 +467,9 @@ impl ClaimPublisher {
     /// retires, rather than runs with no claim that would publish again. After
     /// every member's readers drain, the members are removed with one sync of
     /// their key directory, the record is removed, and their authority is
-    /// released.
+    /// released. A direct claim's generation keeps its `Published` authority:
+    /// its Arrow copy is still in the memtable, which releases the authority
+    /// when it retires that copy, so no reader sees the rows from both.
     ///
     /// # Errors
     ///
@@ -493,6 +495,7 @@ impl ClaimPublisher {
                 key,
                 claim,
                 &members,
+                request.direct,
                 ClaimCommit {
                     file_list_commit_key: format!(
                         "{}:{}:{}",
@@ -517,11 +520,14 @@ impl ClaimPublisher {
             self.await_lease_drain(key, *member).await?;
         }
         self.stage
-            .retire_claim(key, claim, &members)
+            .retire_claim(key, claim, &members, request.direct)
             .await
             .map_err(|error| ScribeError::Internal {
                 detail: format!("retire the published staged members of claim {claim}: {error}"),
             })?;
+        if request.direct.is_some() {
+            return Ok(());
+        }
         for member in members {
             self.release_authority(key, member)?;
         }
@@ -586,7 +592,7 @@ impl ClaimPublisher {
             self.await_lease_drain(key, *member).await?;
         }
         self.stage
-            .retire_claim(key, claim.id(), &members)
+            .retire_claim(key, claim.id(), &members, None)
             .await
             .map_err(|error| ScribeError::Internal {
                 detail: format!(

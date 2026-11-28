@@ -455,6 +455,37 @@ pub struct StagingClaim {
 }
 
 impl StagingClaim {
+    /// Builds the claim that publishes one target-size generation directly.
+    ///
+    /// The member never reaches the staging volume, so it occupies no encoded
+    /// staging bytes and never enters the ready index or the claim budget; its
+    /// identity is still derived from the key and the member, so a retry of the
+    /// same generation forms the same claim.
+    #[must_use]
+    pub fn direct(
+        key: ScribeAssemblyKey,
+        member: StagedMemberId,
+        raw_bytes: u64,
+        rows: u64,
+        ready_at: DateTime<Utc>,
+    ) -> Self {
+        let members = vec![ReadyMember {
+            id: member,
+            raw_bytes,
+            encoded_bytes: 0,
+            rows,
+            ready_at,
+        }];
+        Self {
+            id: StagingClaimId::derive(&key, &members),
+            key,
+            members,
+            encoded_bytes: 0,
+            rows,
+            cause: ClaimCause::Target,
+        }
+    }
+
     /// Returns the claim's derived identity.
     #[must_use]
     pub const fn id(&self) -> StagingClaimId {

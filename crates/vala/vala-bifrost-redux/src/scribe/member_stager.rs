@@ -72,6 +72,49 @@ pub struct StageMemberRequest<'a> {
     pub ready_at: DateTime<Utc>,
 }
 
+impl StageMemberRequest<'_> {
+    /// Returns the compatibility scope the frozen bucket's rows belong to.
+    #[must_use]
+    pub fn assembly_key(&self) -> ScribeAssemblyKey {
+        ScribeAssemblyKey::new(
+            self.frozen.seal_key.tenant,
+            self.frozen.seal_key.table.clone(),
+            crate::parquet::footer::schema_fingerprint(self.frozen.schema.as_ref()),
+            self.frozen.seal_key.table_version,
+            self.frozen.seal_key.partition.clone(),
+            StreamIdentity::new(self.origin.node_id, self.origin.writer_epoch),
+        )
+    }
+
+    /// Returns the member identity the origin names.
+    #[must_use]
+    pub const fn member(&self) -> StagedMemberId {
+        StagedMemberId::new(self.origin.shard, self.origin.generation)
+    }
+
+    /// Returns the frozen bucket's uncompressed Arrow bytes and rows.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ScribeError::Internal`] when either count exceeds `u64`.
+    pub fn raw_bytes_and_rows(&self) -> Result<(u64, u64), ScribeError> {
+        let internal = |detail: &str| ScribeError::Internal {
+            detail: detail.to_owned(),
+        };
+        let raw_bytes = u64::try_from(self.frozen.arrow_bytes)
+            .map_err(|_| internal("staged member raw size exceeds u64"))?;
+        let rows = self
+            .frozen
+            .batches
+            .iter()
+            .try_fold(0_u64, |total, batch| {
+                total.checked_add(u64::try_from(batch.num_rows()).ok()?)
+            })
+            .ok_or_else(|| internal("staged member row count exceeds u64"))?;
+        Ok((raw_bytes, rows))
+    }
+}
+
 /// Fsynced, preflighted runs waiting only for their directory entry to sync.
 ///
 /// Dropping a value of this type strands complete runs that recovery would
@@ -183,27 +226,11 @@ impl ScribeMemberStager {
     /// created or its residue removed, a member is already staged, encoding or
     /// its footer inspection fails, or a run cannot be fsynced or decoded.
     pub fn encode_runs(&self, request: StageMemberRequest<'_>) -> Result<StagedRuns, ScribeError> {
-        let key = ScribeAssemblyKey::new(
-            request.frozen.seal_key.tenant,
-            request.frozen.seal_key.table.clone(),
-            crate::parquet::footer::schema_fingerprint(request.frozen.schema.as_ref()),
-            request.frozen.seal_key.table_version,
-            request.frozen.seal_key.partition.clone(),
-            StreamIdentity::new(request.origin.node_id, request.origin.writer_epoch),
-        );
-        let member = StagedMemberId::new(request.origin.shard, request.origin.generation);
+        let key = request.assembly_key();
+        let member = request.member();
         let directory = self.stage.member_directory(&key, member);
         let internal = |detail: String| ScribeError::Internal { detail };
-        let raw_bytes = u64::try_from(request.frozen.arrow_bytes)
-            .map_err(|_| internal("staged member raw size exceeds u64".to_owned()))?;
-        let rows = request
-            .frozen
-            .batches
-            .iter()
-            .try_fold(0_u64, |total, batch| {
-                total.checked_add(u64::try_from(batch.num_rows()).ok()?)
-            })
-            .ok_or_else(|| internal("staged member row count exceeds u64".to_owned()))?;
+        let (raw_bytes, rows) = request.raw_bytes_and_rows()?;
         let facts = StagedMemberFacts::new(
             &key,
             member,
@@ -520,7 +547,10 @@ pub(crate) mod tests {
             "the size target counts the frozen bucket's raw Arrow bytes"
         );
 
-        let recovered = stage.recover().await.expect("scan after publication");
+        let recovered = stage
+            .recover(&std::collections::HashSet::new())
+            .await
+            .expect("scan after publication");
         let members = &recovered
             .get(member.key())
             .expect("the member recovers under its own assembly key")

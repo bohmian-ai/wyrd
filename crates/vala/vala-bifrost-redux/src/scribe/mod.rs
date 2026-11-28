@@ -2701,17 +2701,21 @@ impl ScribeImpl {
             });
         }
         if let Some(persistence) = &self.persistence {
-            let restored = persistence.restore_staging().await?;
+            // Publications reconcile first: a direct claim that crashed after
+            // its manifest became durable is settled by whether that
+            // publication committed, which staging recovery must know before
+            // it decides the claim's WAL range.
+            let reconciled = persistence.recover_staged_publications().await?;
+            tracing::debug!(
+                recovered = reconciled.len(),
+                stream = %self.stream,
+                "Scribe staged publications reconciled before WAL replay"
+            );
+            let restored = persistence.restore_staging(&reconciled).await?;
             tracing::debug!(
                 restored,
                 stream = %self.stream,
                 "Scribe staged members restored before WAL replay"
-            );
-            let recovered = persistence.recover_staged_publications().await?;
-            tracing::debug!(
-                recovered,
-                stream = %self.stream,
-                "Scribe staged publications reconciled before WAL replay"
             );
             persistence.restore_publication_revisions().await?;
             let resumed = persistence.resume_staging_claims().await?;

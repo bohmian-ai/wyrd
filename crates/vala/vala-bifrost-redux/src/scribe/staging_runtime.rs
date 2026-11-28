@@ -41,8 +41,11 @@ use crate::scribe::claim_assembly::{
 };
 use crate::scribe::claim_publication::{ClaimPublisher, PublishClaimRequest, PublishedClaim};
 use crate::scribe::hot_source::ScribeHotSourceRegistry;
-use crate::scribe::hot_stage::{RecoveredKey, ScribeHotStage, StagedMember};
+use crate::scribe::hot_stage::{
+    DirectMember, RecoveredKey, ScribeHotStage, StagedLsnRange, StagedMember, StagedMemberFacts,
+};
 use crate::scribe::member_stager::{ScribeMemberStager, StageMemberRequest, StagedRuns};
+use crate::scribe::parquet_writer::BoundedParquetArtifactSet;
 use crate::scribe::seal_key::ScribeClaimIdentity;
 use crate::scribe::stream_identity::StreamIdentity;
 
@@ -74,6 +77,30 @@ pub struct AssembleRequest<'a> {
     pub scratch_dir: &'a Path,
     /// Scribe capability that assembly charges materialized batches against.
     pub memory: crate::resources::ScribeResources,
+}
+
+/// One target-size generation published as its own claim, without a run.
+///
+/// Built before the generation is encoded, so its record can be formed first;
+/// it carries its own encoding context because the key may never stage a
+/// member this runtime would otherwise record one for.
+#[derive(Debug, Clone)]
+pub struct DirectClaim {
+    /// The one-member claim the generation publishes as.
+    claim: StagingClaim,
+    /// The member's facts and the object base its objects are sealed under.
+    member: DirectMember,
+    /// Schema, layout, and binding the generation is encoded and published
+    /// under.
+    context: ClaimContext,
+}
+
+impl DirectClaim {
+    /// Returns the one-member claim the generation publishes as.
+    #[must_use]
+    pub const fn claim(&self) -> &StagingClaim {
+        &self.claim
+    }
 }
 
 /// Why a claim could not be taken from the ready index.
@@ -599,7 +626,9 @@ impl ScribeStagingRuntime {
     /// torn members, so what is rebuilt here is the in-memory ownership those
     /// durable facts imply: members named by no claim re-enter the ready
     /// index, and members a claim without a commit names are restored as that
-    /// claim under its original identity.
+    /// claim under its original identity. `reconciled` names the object bases
+    /// startup publication recovery committed, which settles direct claims
+    /// that crashed between their durable manifest and their commit record.
     ///
     /// The volume governor's registration scan is the one charge for staged
     /// files that survived; restore never charges them again.
@@ -621,14 +650,18 @@ impl ScribeStagingRuntime {
     /// recovered, a member's binding, schema, or recipe cannot be
     /// reconstructed, the recovered layout contradicts the key, or the ready
     /// index refuses a duplicate member.
-    pub async fn restore(&self, pool: &OperatorPool) -> Result<usize, ScribeError> {
-        let recovered = self
-            .stage
-            .recover()
-            .await
-            .map_err(|error| ScribeError::Internal {
-                detail: format!("recover the staged namespace: {error}"),
-            })?;
+    pub async fn restore(
+        &self,
+        pool: &OperatorPool,
+        reconciled: &HashSet<String>,
+    ) -> Result<usize, ScribeError> {
+        let recovered =
+            self.stage
+                .recover(reconciled)
+                .await
+                .map_err(|error| ScribeError::Internal {
+                    detail: format!("recover the staged namespace: {error}"),
+                })?;
         let mut restored = 0;
         for (key, recovered) in recovered {
             self.restore_authorities(&key, &recovered)?;
@@ -846,7 +879,7 @@ impl ScribeStagingRuntime {
         request: AssembleRequest<'_>,
     ) -> Result<AssembledClaim, ScribeError> {
         let context = self.context_for(claim.key())?;
-        let object_base = claim_object_base(claim, request.runs, &context)?;
+        let object_base = claim_object_base(claim, request.runs.wal(), &context)?;
         let resources = request.memory.clone();
         let assembled = self.claims.encode(AssembleClaimRequest {
             runs: request.runs,
@@ -888,24 +921,179 @@ impl ScribeStagingRuntime {
         actor_stream: StreamIdentity,
     ) -> Result<PublishedClaim, ScribeError> {
         let context = self.context_for(claim.key())?;
-        let object_base = claim_object_base(claim, runs, &context)?;
+        let object_base = claim_object_base(claim, runs.wal(), &context)?;
         let published = self
             .publisher
             .publish(PublishClaimRequest {
                 claim,
-                runs,
-                assembled,
+                wal: runs.wal(),
+                artifacts: &assembled.artifacts,
+                direct: None,
                 binding: &context.binding,
                 sort_order_id: context.sort_order_id,
                 object_base: &object_base,
                 actor_stream,
             })
             .await?;
-        Self::record_committed_claim(assembled);
+        Self::record_committed_claim(&assembled.artifacts);
         #[cfg(any(test, feature = "test-support"))]
         self.record_published_claim(claim, &published);
         self.settle(claim.id())?;
         Ok(published)
+    }
+
+    /// Reports whether a frozen generation is large enough to publish as its
+    /// own direct claim rather than stage a run and wait for a merge.
+    #[must_use]
+    pub fn publishes_directly(&self, frozen: &crate::scribe::memtable::FrozenMemtable) -> bool {
+        u64::try_from(frozen.arrow_bytes).is_ok_and(|bytes| bytes >= self.target_object_bytes)
+    }
+
+    /// Describes one target-size generation as its own direct claim.
+    ///
+    /// Pure: nothing is written until [`Self::form_direct`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ScribeError::Internal`] when the bucket's counts overflow or
+    /// its object base cannot be derived.
+    pub fn direct_claim(
+        &self,
+        request: &StageMemberRequest<'_>,
+        context: ClaimContext,
+    ) -> Result<DirectClaim, ScribeError> {
+        let key = request.assembly_key();
+        let member = request.member();
+        let (raw_bytes, rows) = request.raw_bytes_and_rows()?;
+        let facts = StagedMemberFacts::new(
+            &key,
+            member,
+            request.origin.wal,
+            rows,
+            raw_bytes,
+            request.ready_at,
+        );
+        let claim = StagingClaim::direct(key, member, raw_bytes, rows, request.ready_at);
+        let object_base = claim_object_base(&claim, request.origin.wal, &context)?;
+        Ok(DirectClaim {
+            claim,
+            member: DirectMember { facts, object_base },
+            context,
+        })
+    }
+
+    /// Records a direct claim before its generation is encoded or uploaded.
+    ///
+    /// Returns `true` when an earlier attempt already recorded the claim's
+    /// commit, in which case [`Self::finish_direct`] completes it and nothing
+    /// is published again.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ScribeError::Internal`] when the record cannot be read,
+    /// contradicts the claim, or cannot be written durably.
+    pub async fn form_direct(&self, direct: &DirectClaim) -> Result<bool, ScribeError> {
+        let claim = &direct.claim;
+        let failed = |error: crate::scribe::hot_stage::HotStageError| ScribeError::Internal {
+            detail: format!("record direct claim {}: {error}", claim.id()),
+        };
+        if self
+            .stage
+            .claim_record(claim.key(), claim.id())
+            .await
+            .map_err(failed)?
+            .is_some_and(|record| record.commit().is_some())
+        {
+            return Ok(true);
+        }
+        self.stage
+            .form_claim(claim.key(), claim.id(), &[], Some(&direct.member))
+            .await
+            .map_err(failed)?;
+        Ok(false)
+    }
+
+    /// Encodes a direct claim's frozen generation into sealed objects.
+    ///
+    /// This is the blocking half and belongs on the persistence CPU lane.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ScribeError`] when the writer refuses the rows.
+    pub fn encode_direct(
+        &self,
+        direct: &DirectClaim,
+        frozen: &crate::scribe::memtable::FrozenMemtable,
+        scratch_dir: &Path,
+        memory: crate::resources::ScribeResources,
+    ) -> Result<BoundedParquetArtifactSet, ScribeError> {
+        crate::scribe::parquet_writer::encode_batch(
+            frozen,
+            &direct.context.binding,
+            crate::scribe::parquet_writer::ArtifactPlan {
+                scratch_dir,
+                object_base: &direct.member.object_base,
+                layout: &direct.context.layout,
+                first_ordinal: 0,
+                target_object_bytes: self.target_object_bytes,
+                tenant: frozen.seal_key.tenant,
+                member_facts: None,
+            },
+            memory,
+        )
+        .map(|encoded| encoded.artifacts)
+    }
+
+    /// Publishes a direct claim's sealed objects through the fenced commit.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ScribeError::Internal`] when publication fails or is
+    /// uncertain after reconciliation, or the commit cannot be recorded.
+    pub async fn publish_direct(
+        &self,
+        direct: &DirectClaim,
+        artifacts: &BoundedParquetArtifactSet,
+        actor_stream: StreamIdentity,
+    ) -> Result<PublishedClaim, ScribeError> {
+        let published = self
+            .publisher
+            .publish(PublishClaimRequest {
+                claim: &direct.claim,
+                wal: direct.member.facts.wal_range(),
+                artifacts,
+                direct: Some(&direct.member),
+                binding: &direct.context.binding,
+                sort_order_id: direct.context.sort_order_id,
+                object_base: &direct.member.object_base,
+                actor_stream,
+            })
+            .await?;
+        Self::record_committed_claim(artifacts);
+        #[cfg(any(test, feature = "test-support"))]
+        self.record_published_claim(&direct.claim, &published);
+        Ok(published)
+    }
+
+    /// Completes a direct claim whose commit an earlier attempt recorded.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ScribeError::Internal`] when the WAL range cannot be folded
+    /// or the record cannot be removed.
+    pub async fn finish_direct(&self, direct: &DirectClaim) -> Result<(), ScribeError> {
+        let claim = &direct.claim;
+        self.stage
+            .retire_claim(
+                claim.key(),
+                claim.id(),
+                &[direct.member.facts.member()],
+                Some(&direct.member),
+            )
+            .await
+            .map_err(|error| ScribeError::Internal {
+                detail: format!("finish committed direct claim {}: {error}", claim.id()),
+            })
     }
 
     /// Counts one committed claim and the objects it published.
@@ -916,8 +1104,8 @@ impl ScribeStagingRuntime {
     /// `bifrost_scribe_publication_bytes_total` describe committed output, not
     /// attempts. A claim reconciled after a lost commit response is counted
     /// once by the attempt that observed the commit.
-    fn record_committed_claim(assembled: &AssembledClaim) {
-        let artifacts = assembled.artifacts.as_slice();
+    fn record_committed_claim(artifacts: &BoundedParquetArtifactSet) {
+        let artifacts = artifacts.as_slice();
         metrics::counter!("bifrost_scribe_staging_claims_published_total").increment(1);
         metrics::counter!("bifrost_scribe_publication_files_total")
             .increment(u64::try_from(artifacts.len()).unwrap_or(u64::MAX));
@@ -1017,10 +1205,9 @@ impl std::fmt::Debug for ScribeStagingRuntime {
 /// UUID or the claim's WAL union is reversed.
 fn claim_object_base(
     claim: &StagingClaim,
-    runs: &ClaimRuns,
+    wal: StagedLsnRange,
     context: &ClaimContext,
 ) -> Result<String, ScribeError> {
-    let wal = runs.wal();
     Ok(ScribeClaimIdentity::new(
         &context.binding,
         claim.key().partition().clone(),
@@ -1253,9 +1440,13 @@ mod tests {
             "a claim under the target closes as one object"
         );
         assert!(
-            claim_object_base(&claim, &runs, &runtime.context_for(&key).expect("context"))
-                .expect("claim object base")
-                .contains(&claim.id().to_string()),
+            claim_object_base(
+                &claim,
+                runs.wal(),
+                &runtime.context_for(&key).expect("context")
+            )
+            .expect("claim object base")
+            .contains(&claim.id().to_string()),
             "objects are named after the claim that produced them"
         );
     }
@@ -1320,7 +1511,7 @@ mod tests {
         drop(runtime);
 
         let recovered = ScribeHotStage::new(stage_root)
-            .recover()
+            .recover(&HashSet::new())
             .await
             .expect("the staged namespace validates");
         let members = &recovered.get(&key).expect("the durable key survived").ready;
@@ -1808,7 +1999,7 @@ mod tests {
         member_ids: &[StagedMemberId],
     ) {
         stage
-            .form_claim(key, claim, member_ids)
+            .form_claim(key, claim, member_ids, None)
             .await
             .expect("the claim forms");
         stage
@@ -1816,6 +2007,7 @@ mod tests {
                 key,
                 claim,
                 member_ids,
+                None,
                 crate::scribe::hot_stage::ClaimCommit {
                     file_list_commit_key: "node:10:49".to_owned(),
                     published_object_identities: vec![format!("objects/{claim}/hot-0.parquet")],
@@ -1889,7 +2081,10 @@ mod tests {
             .expect("lazy pool")
             .into();
         assert_eq!(
-            recovered.restore(&pool).await.expect("claim recovers"),
+            recovered
+                .restore(&pool, &HashSet::new())
+                .await
+                .expect("claim recovers"),
             0,
             "a committed claim is retired, never republished"
         );
@@ -1923,7 +2118,13 @@ mod tests {
         key: &ScribeAssemblyKey,
         member_ids: &[StagedMemberId],
     ) {
-        assert!(stage.recover().await.expect("stage rescans").is_empty());
+        assert!(
+            stage
+                .recover(&HashSet::new())
+                .await
+                .expect("stage rescans")
+                .is_empty()
+        );
         for member in member_ids {
             assert!(
                 !stage.member_directory(key, *member).exists(),
@@ -2054,7 +2255,7 @@ mod tests {
             "a claim with no record publishes again"
         );
         stage
-            .form_claim(&key, claim.id(), &member_ids)
+            .form_claim(&key, claim.id(), &member_ids, None)
             .await
             .expect("the claim forms");
         assert!(
@@ -2111,6 +2312,7 @@ mod tests {
                 key,
                 *claim,
                 member_ids,
+                None,
                 crate::scribe::hot_stage::ClaimCommit {
                     file_list_commit_key: "node:10:49".to_owned(),
                     published_object_identities: vec![format!("objects/{claim}/hot-0.parquet")],
@@ -2229,7 +2431,10 @@ mod pg_tests {
         .await;
         drop(runtime);
 
-        let durable = stage.recover().await.expect("durable members");
+        let durable = stage
+            .recover(&HashSet::new())
+            .await
+            .expect("durable members");
         let durable = durable
             .values()
             .flat_map(|recovered| {
@@ -2268,7 +2473,7 @@ mod pg_tests {
         );
 
         let restored = replacement
-            .restore(database.operator_pool())
+            .restore(database.operator_pool(), &HashSet::new())
             .await
             .expect("staged namespace restores");
         assert_eq!(restored, durable_members);
@@ -2433,7 +2638,7 @@ mod pg_tests {
             config,
         );
         restarted
-            .restore(database.operator_pool())
+            .restore(database.operator_pool(), &HashSet::new())
             .await
             .expect("the stranded claim restores");
         let resumed = restarted
@@ -2450,7 +2655,13 @@ mod pg_tests {
         )
         .await
         .expect("the resumed claim publishes");
-        assert!(stage.recover().await.expect("stage rescans").is_empty());
+        assert!(
+            stage
+                .recover(&HashSet::new())
+                .await
+                .expect("stage rescans")
+                .is_empty()
+        );
         assert!(
             restarted
                 .resumable_claims()
@@ -2518,11 +2729,11 @@ mod pg_tests {
             config,
         );
         let restored = restarted
-            .restore(database.operator_pool())
+            .restore(database.operator_pool(), &HashSet::new())
             .await
             .expect("a key with finished-claim leftovers beside a live member restores");
         assert_eq!(restored, 1, "only the live member is restored");
-        let survivors = stage.recover().await.expect("stage rescans");
+        let survivors = stage.recover(&HashSet::new()).await.expect("stage rescans");
         let kept: Vec<_> = survivors
             .get(&key)
             .expect("the live member's key survives")

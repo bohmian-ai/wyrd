@@ -3013,8 +3013,8 @@ impl ShardOwner {
                 waiter,
             );
         }
-        let Some(member) = completion.staged else {
-            let detail = "persistence completion omitted its staged member".to_owned();
+        let Some(evidence) = completion.durable.take() else {
+            let detail = "persistence completion omitted its durable evidence".to_owned();
             return self.fail_persistence_completion(
                 &seal_key,
                 generation_id,
@@ -3024,7 +3024,7 @@ impl ShardOwner {
                 waiter,
             );
         };
-        if let Err(error) = self.memtable.complete_staged(generation_id, member) {
+        if let Err(error) = self.memtable.complete_durable(generation_id, evidence) {
             let detail = error.to_string();
             tracing::warn!(error = %error, generation_id, "shard persistence completion could not publish generation");
             return self.fail_persistence_completion(
@@ -3346,12 +3346,12 @@ impl ShardOwner {
             Self::send_waiter_error(waiter, error.clone());
             return Err(error);
         }
-        let Some(member) = completion.staged else {
-            let detail = "persistence completion omitted its staged member".to_owned();
+        let Some(evidence) = completion.durable else {
+            let detail = "persistence completion omitted its durable evidence".to_owned();
             Self::send_waiter_error(waiter, detail.clone());
             return Err(detail);
         };
-        if let Err(error) = self.memtable.complete_staged(generation_id, member) {
+        if let Err(error) = self.memtable.complete_durable(generation_id, evidence) {
             let detail = error.to_string();
             Self::send_waiter_error(waiter, detail.clone());
             return Err(detail);
@@ -6883,7 +6883,9 @@ mod tests {
             .handle_persistence_completion(
                 PersistenceCompletion {
                     generation_id: generations[1].generation_id,
-                    staged: Some(owner_staged_member(2)),
+                    durable: Some(crate::scribe::memtable::DurableEvidence::Staged(
+                        owner_staged_member(2),
+                    )),
                     wal_segments: Vec::new(),
                     arrow_bytes: generations[1].arrow_bytes,
                     replay_identity: None,
@@ -7096,7 +7098,9 @@ mod tests {
         let completion_result = owner.handle_persistence_completion(
             PersistenceCompletion {
                 generation_id: current.generation_id,
-                staged: Some(owner_staged_member(1)),
+                durable: Some(crate::scribe::memtable::DurableEvidence::Staged(
+                    owner_staged_member(1),
+                )),
                 wal_segments: Vec::new(),
                 arrow_bytes: current.arrow_bytes,
                 replay_identity: Some(advance_identity),
@@ -7504,7 +7508,9 @@ mod tests {
             .handle_persistence_completion(
                 PersistenceCompletion {
                     generation_id: retirement_generation.generation_id,
-                    staged: Some(owner_staged_member(1)),
+                    durable: Some(crate::scribe::memtable::DurableEvidence::Staged(
+                        owner_staged_member(1),
+                    )),
                     wal_segments: Vec::new(),
                     arrow_bytes: retirement_generation.arrow_bytes,
                     replay_identity: Some(retirement_identity),
@@ -8828,7 +8834,9 @@ mod tests {
             .handle_command(ShardCommand::PersistenceComplete {
                 completion: Box::new(PersistenceCompletion {
                     generation_id: generation.generation_id,
-                    staged: Some(owner_staged_member(1)),
+                    durable: Some(crate::scribe::memtable::DurableEvidence::Staged(
+                        owner_staged_member(1),
+                    )),
                     wal_segments: Vec::new(),
                     arrow_bytes: generation.arrow_bytes,
                     replay_identity: None,
@@ -10060,7 +10068,9 @@ mod tests {
             .handle_command(ShardCommand::PersistenceComplete {
                 completion: Box::new(PersistenceCompletion {
                     generation_id: crate::scribe::persistence::GenerationId(999),
-                    staged: Some(owner_staged_member(1)),
+                    durable: Some(crate::scribe::memtable::DurableEvidence::Staged(
+                        owner_staged_member(1),
+                    )),
                     wal_segments: Vec::new(),
                     arrow_bytes: 1,
                     replay_identity: None,

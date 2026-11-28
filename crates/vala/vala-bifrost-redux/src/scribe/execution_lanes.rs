@@ -1769,6 +1769,8 @@ pub(crate) enum ScribePersistenceCpuOp {
     StageMember(Box<StageMemberOp>),
     /// Merge one claim's staged runs into rolling sealed objects.
     AssembleClaim(Box<AssembleClaimOp>),
+    /// Encode one target-size generation into its direct claim's objects.
+    EncodeDirect(Box<EncodeDirectOp>),
     RestoreReplay {
         replayed: Box<ReplayedSealKey>,
     },
@@ -1833,12 +1835,29 @@ pub(crate) struct AssembleClaimOp {
     pub(crate) staging: std::sync::Arc<crate::scribe::staging_runtime::ScribeStagingRuntime>,
 }
 
+/// Move-only inputs for encoding one target-size generation into the sealed
+/// objects its direct claim publishes, without a local run.
+#[derive(Debug)]
+pub(crate) struct EncodeDirectOp {
+    /// Frozen generation encoded without retaining the shard actor.
+    pub(crate) frozen: Box<FrozenMemtable>,
+    /// The direct claim the objects are sealed for.
+    pub(crate) direct: Box<crate::scribe::staging_runtime::DirectClaim>,
+    /// Claim-owned output directory receiving the sealed objects.
+    pub(crate) scratch_dir: std::path::PathBuf,
+    /// Scribe capability charged for the batches the writer materializes.
+    pub(crate) memory: crate::resources::ScribeResources,
+    /// Pod-level owner of the staged lifecycle.
+    pub(crate) staging: std::sync::Arc<crate::scribe::staging_runtime::ScribeStagingRuntime>,
+}
+
 /// Results produced by [`ScribePersistenceCpuPool`].
 #[derive(Debug)]
 pub(crate) enum ScribePersistenceCpuResult {
     ReplayRestored(Box<FrozenMemtable>),
     MemberStaged(Box<crate::scribe::member_stager::StagedRuns>),
     ClaimAssembled(Box<crate::scribe::claim_assembly::AssembledClaim>),
+    DirectEncoded(Box<crate::scribe::parquet_writer::BoundedParquetArtifactSet>),
 }
 
 /// Executes one persistence operation after it has moved onto a Rayon worker.
@@ -1876,6 +1895,18 @@ fn execute_persistence_operation(
     match operation {
         ScribePersistenceCpuOp::StageMember(operation) => stage_member(*operation),
         ScribePersistenceCpuOp::AssembleClaim(operation) => assemble_claim(*operation),
+        ScribePersistenceCpuOp::EncodeDirect(operation) => {
+            let EncodeDirectOp {
+                frozen,
+                direct,
+                scratch_dir,
+                memory,
+                staging,
+            } = *operation;
+            staging
+                .encode_direct(&direct, &frozen, &scratch_dir, memory)
+                .map(|artifacts| ScribePersistenceCpuResult::DirectEncoded(Box::new(artifacts)))
+        }
         ScribePersistenceCpuOp::RestoreReplay { replayed } => {
             let frozen = crate::scribe::memtable::Memtable::decode_replayed(&replayed)?;
             Ok(ScribePersistenceCpuResult::ReplayRestored(Box::new(frozen)))

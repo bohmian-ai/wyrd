@@ -182,7 +182,7 @@ impl ClaimAssembler {
             detail: "a claim named no members to assemble".to_owned(),
         })?;
         self.stage
-            .form_claim(claim.key(), claim.id(), &members)
+            .form_claim(claim.key(), claim.id(), &members, None)
             .await
             .map_err(|error| ScribeError::Internal {
                 detail: format!("record the membership of claim {}: {error}", claim.id()),

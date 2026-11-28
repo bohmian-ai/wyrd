@@ -25,6 +25,11 @@
 //!   under its original identity, and every member it names must be complete;
 //!   a missing or torn one stops startup rather than publishing fewer rows than
 //!   the claim owns. A committed claim's survivors are retired.
+//! - **A direct claim publishes a target-size generation without a run.** Its
+//!   record carries the member's facts and object base instead. Committed, or
+//!   reconciled from its durable publication manifest, its WAL range is
+//!   folded; otherwise its record is a floor like a torn member, and replay
+//!   restores its rows.
 //! - **Anything it does not understand fails closed.** An unreadable claim
 //!   record, an unknown version, or facts that contradict their directory stop
 //!   startup with the WAL still authoritative.
@@ -437,6 +442,28 @@ pub struct ClaimCommit {
     pub published_object_identities: Vec<String>,
 }
 
+/// The one member a direct claim publishes straight from the memtable.
+///
+/// A direct claim has no run on the volume, so its record is the only local
+/// evidence of the member's WAL range and of where its objects were sealed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DirectMember {
+    /// Facts a run of the member would carry in its footer.
+    pub facts: StagedMemberFacts,
+    /// Object base the claim's objects are sealed and manifested under.
+    pub object_base: String,
+}
+
+impl DirectMember {
+    /// Whether `other` is this member re-formed by a retry: every durable fact
+    /// and the object base agree, and only the ready instant may differ.
+    fn is_retry_of(&self, other: &Self) -> bool {
+        let mut facts = other.facts.clone();
+        facts.ready_at = self.facts.ready_at;
+        self.facts == facts && self.object_base == other.object_base
+    }
+}
+
 /// One member a claim record names.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 struct ClaimMemberRef {
@@ -458,11 +485,24 @@ pub struct ClaimRecord {
     members: Vec<ClaimMemberRef>,
     /// The fenced commit, once it landed.
     commit: Option<ClaimCommit>,
+    /// The member a direct claim publishes without a local run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    direct: Option<DirectMember>,
 }
 
 impl ClaimRecord {
     /// Builds the record of one claim's membership.
-    fn new(claim: StagingClaimId, members: &[StagedMemberId], commit: Option<ClaimCommit>) -> Self {
+    ///
+    /// A direct claim names exactly its one member, so `members` is ignored
+    /// when `direct` is present.
+    fn new(
+        claim: StagingClaimId,
+        members: &[StagedMemberId],
+        direct: Option<&DirectMember>,
+        commit: Option<ClaimCommit>,
+    ) -> Self {
+        let direct_member = direct.map(|direct| [direct.facts.member()]);
+        let members = direct_member.as_ref().map_or(members, |member| &member[..]);
         Self {
             version: CLAIM_RECORD_VERSION,
             claim_id: claim.to_string(),
@@ -474,6 +514,7 @@ impl ClaimRecord {
                 })
                 .collect(),
             commit,
+            direct: direct.cloned(),
         }
     }
 
@@ -681,24 +722,52 @@ impl ScribeHotStage {
     /// record that names other members, or already names a commit, is a
     /// contradiction.
     ///
+    /// A direct claim is formed before its member is even encoded: until it
+    /// commits, its record is the floor that keeps recovery from folding a
+    /// later generation of the shard past rows only the WAL holds. A retry
+    /// re-forms over its own uncommitted record, whose facts differ only in
+    /// the ready instant.
+    ///
     /// # Errors
     ///
     /// Returns [`HotStageError::Invalid`] when an existing record contradicts
-    /// the membership, and [`HotStageError::Io`] or
+    /// the membership or the direct member's facts, and [`HotStageError::Io`] or
     /// [`HotStageError::Malformed`] for durable IO and decoding failures.
     pub async fn form_claim(
         &self,
         key: &ScribeAssemblyKey,
         claim: StagingClaimId,
         members: &[StagedMemberId],
+        direct: Option<&DirectMember>,
     ) -> Result<(), HotStageError> {
-        let record = ClaimRecord::new(claim, members, None);
+        let record = ClaimRecord::new(claim, members, direct, None);
         match self.claim_record(key, claim).await? {
             Some(existing) if existing == record => Ok(()),
+            Some(existing)
+                if existing.commit.is_none()
+                    && existing.members == record.members
+                    && match (&existing.direct, direct) {
+                        (Some(existing), Some(direct)) => existing.is_retry_of(direct),
+                        (None, None) => true,
+                        _ => false,
+                    } =>
+            {
+                Ok(())
+            }
             Some(_) => Err(HotStageError::Invalid {
                 name: claim_record_name(claim),
                 detail: "the claim is already recorded with other members or a commit".to_owned(),
             }),
+            None if direct.is_some() => {
+                // A key that only ever publishes directly has no member to
+                // have created its directory, so the record creates it and
+                // makes its entry in the root durable.
+                tokio::fs::create_dir_all(self.key_directory(key))
+                    .await
+                    .map_err(stage_io("create a staged key directory"))?;
+                self.write_claim_record(key, &record).await?;
+                self.sync_key_entry(key).await
+            }
             None => self.write_claim_record(key, &record).await,
         }
     }
@@ -714,9 +783,10 @@ impl ScribeHotStage {
         key: &ScribeAssemblyKey,
         claim: StagingClaimId,
         members: &[StagedMemberId],
+        direct: Option<&DirectMember>,
         commit: ClaimCommit,
     ) -> Result<(), HotStageError> {
-        self.write_claim_record(key, &ClaimRecord::new(claim, members, Some(commit)))
+        self.write_claim_record(key, &ClaimRecord::new(claim, members, direct, Some(commit)))
             .await
     }
 
@@ -797,7 +867,8 @@ impl ScribeHotStage {
     ///
     /// Every surviving member's WAL range is first folded into its shard
     /// manifest, because the runs are the last evidence that range is durable
-    /// and its WAL can outlive them. The member directories are removed and
+    /// and its WAL can outlive them; a direct claim's range is folded from
+    /// `direct`, the only evidence it has. The member directories are removed and
     /// their key directory synced once before the claim record is unlinked:
     /// a record that survived a crash names a committed claim whose leftovers
     /// recovery retires again, while runs that outlived their record would
@@ -819,9 +890,13 @@ impl ScribeHotStage {
         key: &ScribeAssemblyKey,
         claim: StagingClaimId,
         members: &[StagedMemberId],
+        direct: Option<&DirectMember>,
     ) -> Result<(), HotStageError> {
         let directory = self.key_directory(key);
-        let mut facts = Vec::new();
+        let mut facts: Vec<_> = direct
+            .map(|direct| (key.clone(), direct.facts.clone()))
+            .into_iter()
+            .collect();
         for member in members {
             let member_directory = self.member_directory(key, *member);
             if let Some(found) = scan_member_blocking(member_directory).await?.facts() {
@@ -908,6 +983,12 @@ impl ScribeHotStage {
     /// WAL cannot have retired, because retirement waits for a member and
     /// its predecessors to sync, so replay restores their rows.
     ///
+    /// A direct claim's record names no run. Committed, or among `reconciled`
+    /// (the publication identities whose durable manifests startup already
+    /// committed), its WAL range is folded; otherwise it is a floor on its
+    /// shard exactly like a torn member, because its rows are only in the
+    /// WAL. Either way its record is removed last.
+    ///
     /// Every kept member's WAL range is folded into its shard manifest before
     /// this returns, so WAL replay, which runs after it, skips the rows staged
     /// members already hold.
@@ -920,7 +1001,10 @@ impl ScribeHotStage {
     /// Returns the first refusal: an unreadable or contradictory claim record,
     /// a member named by two claims, a claim naming a missing or torn member,
     /// run facts that contradict their location, or durable IO failure.
-    pub async fn recover(&self) -> Result<HashMap<ScribeAssemblyKey, RecoveredKey>, HotStageError> {
+    pub async fn recover(
+        &self,
+        reconciled: &HashSet<String>,
+    ) -> Result<HashMap<ScribeAssemblyKey, RecoveredKey>, HotStageError> {
         let mut recovered: HashMap<ScribeAssemblyKey, RecoveredKey> = HashMap::new();
         let mut keys = match tokio::fs::read_dir(&self.root).await {
             Ok(entries) => entries,
@@ -935,7 +1019,8 @@ impl ScribeHotStage {
             if !is_directory(&entry).await? {
                 continue;
             }
-            self.recover_key(&entry.path(), &mut recovered).await?;
+            self.recover_key(&entry.path(), reconciled, &mut recovered)
+                .await?;
         }
         Ok(recovered)
     }
@@ -948,6 +1033,7 @@ impl ScribeHotStage {
     async fn recover_key(
         &self,
         directory: &Path,
+        reconciled: &HashSet<String>,
         recovered: &mut HashMap<ScribeAssemblyKey, RecoveredKey>,
     ) -> Result<(), HotStageError> {
         let mut claims = Vec::new();
@@ -992,6 +1078,8 @@ impl ScribeHotStage {
             }
         }
         let mut retired = Vec::new();
+        let mut published_direct = Vec::new();
+        let mut direct_floors = Vec::new();
         let mut kept = RecoveredKey {
             ready: Vec::new(),
             claims: Vec::new(),
@@ -1003,6 +1091,29 @@ impl ScribeHotStage {
                     detail: "the claim identity is not a 32-byte hex digest".to_owned(),
                 }
             })?;
+            if let Some(direct) = &record.direct {
+                let name = claim_record_name(claim);
+                let direct_key = direct.facts.assembly_key(&name)?;
+                if self.key_directory(&direct_key) != directory {
+                    return Err(HotStageError::Invalid {
+                        name,
+                        detail: "the direct claim names another key".to_owned(),
+                    });
+                }
+                if record.commit.is_some()
+                    || reconciled.contains(
+                        &crate::scribe::persistence::ScribeStageMover::publication_identity(
+                            &direct.object_base,
+                        ),
+                    )
+                {
+                    published_direct.push((direct_key, direct.facts.clone()));
+                } else {
+                    direct_floors.push(direct.facts.member());
+                }
+                retired.push((claim, record.members()));
+                continue;
+            }
             if record.commit.is_some() {
                 retired.push((claim, record.members()));
                 continue;
@@ -1028,11 +1139,15 @@ impl ScribeHotStage {
         // holds both; keeping the later one would fold a watermark past the
         // torn one's rows and replay would skip them.
         let mut torn_floor: HashMap<u16, u64> = HashMap::new();
-        for (member, (_, scan)) in &scans {
-            if !owner.contains_key(member) && matches!(scan, MemberScan::Torn { .. }) {
-                let floor = torn_floor.entry(member.shard()).or_insert(u64::MAX);
-                *floor = (*floor).min(member.generation());
-            }
+        let torn = scans
+            .iter()
+            .filter(|(member, (_, scan))| {
+                !owner.contains_key(*member) && matches!(scan, MemberScan::Torn { .. })
+            })
+            .map(|(member, _)| *member);
+        for member in torn.chain(direct_floors) {
+            let floor = torn_floor.entry(member.shard()).or_insert(u64::MAX);
+            *floor = (*floor).min(member.generation());
         }
         let behind_torn = |member: &StagedMemberId| {
             torn_floor
@@ -1058,8 +1173,15 @@ impl ScribeHotStage {
             .iter()
             .chain(kept.claims.iter().flat_map(|claim| &claim.members))
             .map(|member| (&member.key, &member.facts));
-        self.fold_into_manifests(survivors.chain(retiring.iter().map(|(key, facts)| (key, facts))))
-            .await?;
+        self.fold_into_manifests(
+            survivors.chain(
+                retiring
+                    .iter()
+                    .chain(&published_direct)
+                    .map(|(key, facts)| (key, facts)),
+            ),
+        )
+        .await?;
         let mut removed = false;
         for path in discarded {
             removed |= remove_directory(&path).await?;
@@ -1525,7 +1647,7 @@ mod tests {
         tear(&stage, &key, torn);
 
         let recovered = stage
-            .recover()
+            .recover(&HashSet::new())
             .await
             .expect("recovery discards torn members");
         let kept = &recovered[&key];
@@ -1557,11 +1679,14 @@ mod tests {
         let (key, first) = stage_member(&stage, tenant, 1, 1).await;
         let (_, second) = stage_member(&stage, tenant, 1, 2).await;
         stage
-            .form_claim(&key, claim(), &[first, second])
+            .form_claim(&key, claim(), &[first, second], None)
             .await
             .expect("the claim forms");
 
-        let recovered = stage.recover().await.expect("recovery joins the claim");
+        let recovered = stage
+            .recover(&HashSet::new())
+            .await
+            .expect("recovery joins the claim");
         let kept = &recovered[&key];
         assert!(kept.ready.is_empty(), "claimed members are not ready");
         assert_eq!(kept.claims.len(), 1);
@@ -1573,6 +1698,113 @@ mod tests {
                 .map(StagedMember::member)
                 .collect::<Vec<_>>(),
             vec![first, second]
+        );
+    }
+
+    /// An uncommitted direct claim is a floor on its shard: a later complete
+    /// generation behind it is discarded so replay restores both, while a
+    /// direct claim whose publication startup reconciled folds its WAL range.
+    /// Either way its record is removed.
+    ///
+    /// # Panics
+    ///
+    /// Panics when staging, formation, or recovery fails, recovery keeps a
+    /// member behind an unpublished direct claim, a reconciled one leaves its
+    /// WAL range unfolded, or a retry with other durable facts re-forms.
+    #[tokio::test]
+    async fn a_direct_claim_recovers_as_a_floor_until_its_publication_reconciles() {
+        let tenant = DataTenantId::new_v7();
+        let root = tempfile::tempdir().expect("staging root");
+        let wal_root = root.path().join("wal");
+        let stage = Arc::new(
+            ScribeHotStage::new(root.path().join("stage")).with_wal_root(wal_root.clone()),
+        );
+        let (key, later) = stage_member(&stage, tenant, 1, 2).await;
+        let direct = DirectMember {
+            facts: StagedMemberFacts::new(
+                &key,
+                StagedMemberId::new(1, 1),
+                StagedLsnRange { min: 10, max: 19 },
+                64,
+                1,
+                Utc::now(),
+            ),
+            object_base: "objects/direct".to_owned(),
+        };
+        let record = stage.key_directory(&key).join(claim_record_name(claim()));
+        let manifest = crate::scribe::replay::shard_manifest_path(
+            &wal_root,
+            StreamIdentity::new(key.node_id(), key.writer_epoch()),
+            1,
+        );
+        let stream_dir = manifest
+            .parent()
+            .and_then(Path::parent)
+            .expect("the manifest sits under its stream");
+        std::fs::create_dir_all(stream_dir).expect("the WAL stream directory exists");
+        let sealed = || {
+            crate::scribe::manifest::read_manifest(&manifest)
+                .expect("the manifest reads")
+                .and_then(|manifest| manifest.get_sealed_lsn(&key.seal_key()))
+        };
+
+        stage
+            .form_claim(&key, claim(), &[], Some(&direct))
+            .await
+            .expect("the direct claim forms");
+        let recovered = stage
+            .recover(&HashSet::new())
+            .await
+            .expect("recovery settles the direct claim");
+        assert!(
+            !recovered.contains_key(&key),
+            "nothing behind the floor is kept"
+        );
+        assert!(!stage.member_directory(&key, later).exists());
+        assert!(!record.exists(), "the settled record is removed");
+        assert_eq!(sealed(), None, "an unpublished direct claim folds nothing");
+
+        stage
+            .form_claim(&key, claim(), &[], Some(&direct))
+            .await
+            .expect("the direct claim forms again");
+        let retry = |wal_max| DirectMember {
+            facts: StagedMemberFacts::new(
+                &key,
+                StagedMemberId::new(1, 1),
+                StagedLsnRange {
+                    min: 10,
+                    max: wal_max,
+                },
+                64,
+                1,
+                Utc::now(),
+            ),
+            object_base: direct.object_base.clone(),
+        };
+        stage
+            .form_claim(&key, claim(), &[], Some(&retry(19)))
+            .await
+            .expect("a retry differing only in its ready instant re-forms");
+        assert!(
+            matches!(
+                stage.form_claim(&key, claim(), &[], Some(&retry(29))).await,
+                Err(HotStageError::Invalid { .. })
+            ),
+            "a retry naming another WAL range is refused"
+        );
+        let reconciled = HashSet::from([
+            crate::scribe::persistence::ScribeStageMover::publication_identity(&direct.object_base),
+        ]);
+        stage
+            .recover(&reconciled)
+            .await
+            .expect("recovery settles the reconciled claim");
+        assert!(!record.exists(), "the settled record is removed");
+        assert_eq!(
+            sealed(),
+            Some(crate::scribe::wal::WalLsn::new(19)),
+            "a reconciled direct claim folds its WAL range"
         );
     }
 
@@ -1590,7 +1822,7 @@ mod tests {
         let tenant = DataTenantId::new_v7();
         let (key, member) = stage_member(&stage, tenant, 1, 1).await;
         stage
-            .form_claim(&key, claim(), &[member])
+            .form_claim(&key, claim(), &[member], None)
             .await
             .expect("the claim forms");
         let record = stage.key_directory(&key).join(claim_record_name(claim()));
@@ -1598,14 +1830,14 @@ mod tests {
 
         std::fs::write(&record, b"{").expect("the record is overwritten");
         assert!(matches!(
-            stage.recover().await,
+            stage.recover(&HashSet::new()).await,
             Err(HotStageError::Malformed { .. })
         ));
 
         std::fs::write(&record, formed).expect("the record is restored");
         tear(&stage, &key, member);
         assert!(matches!(
-            stage.recover().await,
+            stage.recover(&HashSet::new()).await,
             Err(HotStageError::MissingMember { .. })
         ));
     }
@@ -1646,7 +1878,7 @@ mod tests {
 
         let before = syncs();
         stage
-            .form_claim(&key, claim(), &members)
+            .form_claim(&key, claim(), &members, None)
             .await
             .expect("the claim forms");
         assert_eq!(
@@ -1660,6 +1892,7 @@ mod tests {
                 &key,
                 claim(),
                 &members,
+                None,
                 ClaimCommit {
                     file_list_commit_key: "node:10:29".to_owned(),
                     published_object_identities: vec!["hot-0.parquet".to_owned()],
@@ -1674,7 +1907,7 @@ mod tests {
         );
         let before = syncs();
         stage
-            .retire_claim(&key, claim(), &members)
+            .retire_claim(&key, claim(), &members, None)
             .await
             .expect("the claim retires");
         assert_eq!(
@@ -1682,6 +1915,12 @@ mod tests {
             1,
             "retirement syncs the key directory once"
         );
-        assert!(stage.recover().await.expect("recovery rescans").is_empty());
+        assert!(
+            stage
+                .recover(&HashSet::new())
+                .await
+                .expect("recovery rescans")
+                .is_empty()
+        );
     }
 }

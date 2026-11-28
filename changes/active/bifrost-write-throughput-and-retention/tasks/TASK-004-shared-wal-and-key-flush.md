@@ -703,8 +703,54 @@ Footer runs and claim records (steps 1–3), GREEN:
     (`PublicationFenceBarrier`), a staged run whose footer facts name the
     table still exists.
   - Command: `... -P journey --run-ignored=all -E "test(=staging::a_target_size_key_publishes_without_a_local_run)"`.
-- Open in C: direct upload (step 4), the batched fsync policy (step 5), and
-  the mid-fsync-batch crash case, which needs step 5.
+- Direct upload (step 4), GREEN:
+  - The same command passes. A frozen key at or above the target
+    (`StagingRuntime::publishes_directly`) forms its durable claim record
+    first (`hot_stage.rs::form_claim` with a `DirectMember`). It then encodes
+    into claim scratch on the persistence CPU lane and awaits its predecessor.
+    Publication goes through the shared `ClaimPublisher::publish`, with no
+    local run and no merge. WAL custody and the immutable rows stay held until
+    `commit_retirement` releases the `Published` evidence.
+  - Diagnosis, `IngestBusy` (`reason="unstaged"`) on the case's second request:
+    - **Symptom:** the second `append_values` was refused while the first
+      request's direct claim was paused at the barrier.
+    - **Evidence:** the trace shows the first request (~6.6 MB raw with
+      attribution columns) freezing alone. Its direct claim holds ~15 MB
+      Immutable against the unstaged-admission limit
+      (`target × 2 × persistence threads`, `boot/mod.rs:698`, ≤ 8 MiB here).
+    - **Cause:** backpressure as specified. Direct rows held to the commit
+      count against unstaged admission.
+    - **Fix site:** the test, which now sends one target-size request.
+    - **Diagnostician** (fresh, read-only; given command, trace and diff):
+      same cause and fix site. It advised against raising the admission limit.
+      It noted that other tiny-target cases could hit the same limit if they
+      hold a direct claim. The Scribe journey binary shows none do (65/65 below).
+  - Owner test `hot_stage.rs::a_direct_claim_recovers_as_a_floor_until_its_publication_reconciles`.
+    It was written after the production code, so it has no RED. An
+    unreconciled direct record is a floor at its (shard, generation): a later
+    complete member on the shard is discarded and replay restores the rows.
+    Once its publication identity is reconciled, its facts fold into the
+    watermark and the record is removed. A re-formation that differs only in
+    its ready instant is accepted; one naming another WAL range is refused
+    (`DirectMember::is_retry_of`).
+  - Startup order: `recover_staged_publications` now runs before
+    `restore_staging` (`mod.rs`). The reconciled publication identities let
+    staging recovery tell a published direct claim from a floor.
+  - Direct restart cases, GREEN. They were written after the production change,
+    so their only RED is the direct case above:
+    - `staging::a_direct_claim_interrupted_before_its_commit_publishes_once_after_restart`
+    - `staging::an_uncertain_direct_publication_is_reconciled_once_after_restart`
+    - Both use the shared `interrupted_publication_resumes_once_after_restart`
+      helper, parameterized by `Shape`. After a restart at either side of the
+      fenced commit, every accepted row is published and read back once. After
+      the commit, the published identities equal the pre-restart ones.
+  - Commands:
+    - `scripts/postgres/with-test-postgres.sh -- bash -lc "mise run db:migrate:all:inner >/dev/null && cargo nextest run --locked -p wyrd-testing --test scribe -P journey --run-ignored=all --no-fail-fast -E 'test(/staging::/)'"`, 6/6.
+    - The full Scribe journey binary (`--test scribe -P journey --run-ignored=all`), 65/65.
+    - The Scribe lib lane (above), 459/459.
+    - `mise run fmt && mise run lints` and `git diff --check` are clean.
+- Open in C: the batched fsync policy (step 5) and the mid-fsync-batch crash
+  case, which needs step 5.
 
 ## Verification
 

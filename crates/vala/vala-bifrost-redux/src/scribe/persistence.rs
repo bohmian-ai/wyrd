@@ -1,5 +1,6 @@
 //! Bounded immutable-generation persistence for Scribe.
 
+use std::collections::HashSet;
 use std::path::Path;
 #[cfg(any(test, feature = "test-support"))]
 use std::sync::atomic::{AtomicBool, AtomicU64};
@@ -35,7 +36,7 @@ use crate::scribe::execution_lanes::{
 };
 use crate::scribe::file_list_writer;
 use crate::scribe::memory::{MemoryCategory, PARQUET_TRANSFER_BUFFER_BYTES};
-use crate::scribe::memtable::FrozenMemtable;
+use crate::scribe::memtable::{DurableEvidence, FrozenMemtable};
 use crate::scribe::parquet_writer::BoundedParquetArtifactSet;
 use crate::scribe::seal_key::SealKey;
 use crate::scribe::staging::{
@@ -50,6 +51,29 @@ use crate::scribe::wal::{ScribeAppendMeta, WalLsn, WalSegmentRef, WalWriter};
 /// Publishes the unlabeled persistence queue-depth gauge before workers accept jobs.
 fn register_idle_persistence_queue() {
     metrics::gauge!("bifrost_scribe_persistence_queue_depth").set(0.0);
+}
+
+/// Names where one immutable generation's rows came from.
+///
+/// # Errors
+///
+/// Returns [`ScribeError::Internal`] when the shard lane does not fit the
+/// staged member width.
+fn staged_origin(
+    generation: &ImmutableGeneration,
+) -> Result<crate::scribe::member_stager::StagedMemberOrigin, ScribeError> {
+    Ok(crate::scribe::member_stager::StagedMemberOrigin {
+        node_id: generation.stream.node_id,
+        writer_epoch: generation.stream.writer_epoch,
+        shard: u16::try_from(generation.shard_id).map_err(|_| ScribeError::Internal {
+            detail: "shard lane identity exceeds the staged member width".to_owned(),
+        })?,
+        generation: generation.generation_id.0,
+        wal: crate::scribe::hot_stage::StagedLsnRange {
+            min: generation.wal_lsn_min.as_u64(),
+            max: generation.wal_lsn_max.as_u64(),
+        },
+    })
 }
 
 /// Removes one claim's scratch directory after a known-unpublished terminal.
@@ -621,12 +645,13 @@ impl ImmutableGeneration {
 pub(crate) struct PersistenceCompletion {
     /// Generation identity reconciled by the owning shard.
     pub(crate) generation_id: GenerationId,
-    /// Durable staged member identity when staging succeeded.
+    /// What holds the generation's rows durably once persistence succeeded.
     ///
-    /// This, not a file-list key, is what the owning shard retires against: the
-    /// member's rows survive and are servable without the WAL behind them long
-    /// before the claim that publishes them is due.
-    pub(crate) staged: Option<crate::scribe::assembly::StagedMemberId>,
+    /// Usually a staged member, which is what the owning shard retires
+    /// against: the member's rows survive and are servable without the WAL
+    /// behind them long before the claim that publishes them is due. A
+    /// target-size generation is published directly instead.
+    pub(crate) durable: Option<DurableEvidence>,
     /// WAL segments retained until shard retirement.
     pub(crate) wal_segments: Vec<WalSegmentRef>,
     /// Arrow bytes released after the generation becomes retireable.
@@ -1311,7 +1336,9 @@ impl PersistenceRuntime {
     ///
     /// Runs before admission opens, so the members that survived the previous
     /// process are owned again before any new one is staged over them. A pod
-    /// without staging restores nothing and reports zero.
+    /// without staging restores nothing and reports zero. It runs after
+    /// [`Self::recover_staged_publications`], whose `reconciled` publications
+    /// settle the direct claims they belong to.
     ///
     /// # Errors
     ///
@@ -1319,7 +1346,10 @@ impl PersistenceRuntime {
     /// control pool to re-resolve write recipes with, and propagates the
     /// staged namespace's fail-closed recovery refusals unchanged. Startup
     /// stops rather than opening admission over evidence it cannot vouch for.
-    pub(crate) async fn restore_staging(&self) -> Result<usize, ScribeError> {
+    pub(crate) async fn restore_staging(
+        &self,
+        reconciled: &HashSet<String>,
+    ) -> Result<usize, ScribeError> {
         let Some(worker) = &self.worker else {
             return Ok(0);
         };
@@ -1332,16 +1362,17 @@ impl PersistenceRuntime {
             .ok_or_else(|| ScribeError::Internal {
                 detail: "Scribe staged recovery has no control pool for write recipes".to_owned(),
             })?;
-        staging.restore(pool).await
+        staging.restore(pool, reconciled).await
     }
 
-    /// Reconciles durable staged publications before WAL replay opens readiness.
+    /// Reconciles durable staged publications before WAL replay opens readiness
+    /// and returns the identity of every publication it committed.
     ///
     /// # Errors
     ///
     /// Returns an internal error when runtime recovery dependencies are absent
     /// or any manifest/upload/fenced publication/cleanup step fails closed.
-    pub(crate) async fn recover_staged_publications(&self) -> Result<usize, ScribeError> {
+    pub(crate) async fn recover_staged_publications(&self) -> Result<HashSet<String>, ScribeError> {
         let wal = self
             .recovery_wal
             .as_ref()
@@ -1621,7 +1652,7 @@ impl ScribeStageMover {
     }
 
     /// Derives the stable local publication-manifest identity for one member.
-    fn publication_identity(object_base: &str) -> String {
+    pub(crate) fn publication_identity(object_base: &str) -> String {
         format!(
             "publication-{}",
             hex::encode(Sha256::digest(object_base.as_bytes()))
@@ -1660,7 +1691,8 @@ impl ScribeStageMover {
         self.staging.cleanup_publication(publication_identity).await
     }
 
-    /// Reconciles all durable publication manifests before WAL replay/readiness.
+    /// Reconciles all durable publication manifests before WAL replay/readiness
+    /// and returns the identity of every publication it committed.
     ///
     /// # Errors
     ///
@@ -1675,24 +1707,21 @@ impl ScribeStageMover {
         &self,
         reconciler: &ScribePublicationReconciler,
         memory: &ScribeResources,
-    ) -> Result<usize, ScribeError> {
+    ) -> Result<HashSet<String>, ScribeError> {
         // Namespace-wide orphan classification and winner completion belong
         // only to startup recovery. Live workers perform per-identity election
         // so they cannot race recovery against another active attempt.
         let _transfer_owner = memory
             .try_reserve_maintenance(MemoryCategory::Persistence, PARQUET_TRANSFER_BUFFER_BYTES)?;
-        let mut recovered = 0_usize;
+        let mut recovered = HashSet::new();
         let mut chunk = vec![0_u8; PARQUET_TRANSFER_BUFFER_BYTES];
         let _recovered_stages = self.staging.recover(&mut chunk).await?;
         let publications = self.staging.recover_publications(&mut chunk).await?;
         for publication in publications {
+            let identity = publication.logical_identity.clone();
             self.recover_publication(reconciler, publication, &mut chunk)
                 .await?;
-            recovered = recovered
-                .checked_add(1)
-                .ok_or_else(|| ScribeError::Internal {
-                    detail: "recovered Scribe publication count overflow".to_owned(),
-                })?;
+            recovered.insert(identity);
         }
         Ok(recovered)
     }
@@ -2105,9 +2134,9 @@ impl PersistenceWorker {
             .ok()
             .and_then(|mut identity| identity.take());
         let completion = match result {
-            Ok(member) => PersistenceCompletion {
+            Ok(evidence) => PersistenceCompletion {
                 generation_id: generation.generation_id,
-                staged: Some(member),
+                durable: Some(evidence),
                 wal_segments: generation.wal_segments.clone(),
                 arrow_bytes: generation.arrow_bytes,
                 replay_identity,
@@ -2115,7 +2144,7 @@ impl PersistenceWorker {
             },
             Err(error) => PersistenceCompletion {
                 generation_id: generation.generation_id,
-                staged: None,
+                durable: None,
                 wal_segments: generation.wal_segments.clone(),
                 arrow_bytes: generation.arrow_bytes,
                 replay_identity,
@@ -2137,7 +2166,7 @@ impl PersistenceWorker {
         generation: &Arc<ImmutableGeneration>,
         job: &PersistenceJob,
         order: StagingOrder,
-    ) -> Result<crate::scribe::assembly::StagedMemberId, ScribeError> {
+    ) -> Result<DurableEvidence, ScribeError> {
         self.persist_once(generation, &job.binding, order).await
     }
 
@@ -2199,9 +2228,11 @@ impl PersistenceWorker {
         tracing::debug!(generation_id, "persistence job finished");
     }
 
-    /// Stages one generation durably and returns the member it became.
+    /// Makes one generation durable and returns what now holds its rows.
     ///
-    /// The ordering is the durable contract. The generation's rows are sorted,
+    /// A generation whose Arrow bytes reach the staging target publishes as
+    /// its own direct claim (see [`Self::publish_direct`]); every other one is
+    /// staged as a member. The ordering is the durable contract. The generation's rows are sorted,
     /// encoded, fsynced and preflighted onto the staging volume, the staged
     /// record that makes them a query source is published — which is what
     /// allows the WAL behind those rows to be retired, because the record's
@@ -2234,18 +2265,184 @@ impl PersistenceWorker {
         generation: &Arc<ImmutableGeneration>,
         binding: &TenantTableBinding,
         order: StagingOrder,
-    ) -> Result<crate::scribe::assembly::StagedMemberId, ScribeError> {
+    ) -> Result<DurableEvidence, ScribeError> {
         let generation_id = generation.generation_id.0;
         let frozen = generation.frozen_snapshot();
-        let staged = self
-            .stage_member(generation, binding, &frozen, order.predecessor)
-            .await;
-        let member = staged?;
+        let staging = self.staging()?;
+        let evidence = if staging.publishes_directly(&frozen) {
+            self.publish_direct(&staging, generation, binding, &frozen, order.predecessor)
+                .await?;
+            DurableEvidence::Published
+        } else {
+            DurableEvidence::Staged(
+                self.stage_member(generation, binding, &frozen, order.predecessor)
+                    .await?,
+            )
+        };
         if let Some(successor) = order.successor {
             let _ = successor.send(());
         }
-        tracing::debug!(generation_id, "generation is durable on the staging volume");
-        Ok(member)
+        tracing::debug!(generation_id, "generation is durable");
+        Ok(evidence)
+    }
+
+    /// Resolves the registered write recipe one frozen generation encodes
+    /// under.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ScribeError`] when the operator capability is absent or the
+    /// recipe cannot be resolved.
+    async fn resolve_recipe(
+        &self,
+        generation: &ImmutableGeneration,
+        binding: &TenantTableBinding,
+        frozen: &FrozenMemtable,
+    ) -> Result<crate::scribe::write_recipe::WriteRecipe, ScribeError> {
+        let recipe_started = std::time::Instant::now();
+        let recipe = crate::scribe::write_recipe::resolve_write_recipe(
+            self.operator_pool
+                .as_ref()
+                .ok_or_else(|| ScribeError::Internal {
+                    detail: "writer-v2 staging requires the operator control capability".to_owned(),
+                })?,
+            self.catalog.as_deref(),
+            binding,
+            &generation.seal_key,
+            &frozen.schema,
+        )
+        .await?;
+        record_persist_stage("resolve_recipe", recipe_started);
+        Ok(recipe)
+    }
+
+    /// Publishes one target-size generation as its own claim, without a run.
+    ///
+    /// The claim record is formed before anything is encoded, so a crash at
+    /// any later point leaves a floor that keeps recovery from folding a later
+    /// generation of the shard past rows only the WAL holds. The generation is
+    /// encoded into claim scratch and, once `predecessor` has made the
+    /// previous generation of the seal key durable, uploaded and committed
+    /// through the same fenced publication a merged claim uses; the claim's
+    /// WAL range is folded only after the commit is recorded. Until then the
+    /// generation stays pending, its Arrow copy serves its rows, and its WAL
+    /// is retained.
+    ///
+    /// A commit whose response was lost but which reconciled as committed is
+    /// complete: the generation is durable and its caller is told so, with a
+    /// warning, rather than retrying a publication that already landed.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ScribeError`] when the recipe, record, scratch, encode,
+    /// predecessor, transfer buffer, or fenced publication fails. The claim's
+    /// record survives a failure, and a retry of the generation re-forms the
+    /// same claim, so an uncertain publication is reconciled rather than
+    /// published as a new claim.
+    async fn publish_direct(
+        &self,
+        staging: &Arc<ScribeStagingRuntime>,
+        generation: &ImmutableGeneration,
+        binding: &TenantTableBinding,
+        frozen: &FrozenMemtable,
+        predecessor: Option<oneshot::Receiver<()>>,
+    ) -> Result<(), ScribeError> {
+        let recipe = self.resolve_recipe(generation, binding, frozen).await?;
+        let context = crate::scribe::staging_runtime::ClaimContext {
+            schema: Arc::clone(&frozen.schema),
+            layout: (*recipe.layout).clone(),
+            sort_order_id: recipe.sort_order_id,
+            binding: binding.clone(),
+        };
+        let direct = staging.direct_claim(
+            &crate::scribe::member_stager::StageMemberRequest {
+                frozen,
+                binding,
+                layout: &recipe.layout,
+                origin: staged_origin(generation)?,
+                memory: self.memory.clone(),
+                ready_at: chrono::Utc::now(),
+            },
+            context,
+        )?;
+        if staging.form_direct(&direct).await? {
+            return staging.finish_direct(&direct).await;
+        }
+        let claim = direct.claim();
+        let scratch = self
+            .output_scratch
+            .as_ref()
+            .ok_or_else(|| ScribeError::Internal {
+                detail: "Scribe output scratch is unavailable before direct publication".to_owned(),
+            })?
+            .create_scribe_claim(&claim.key().node_id().to_string(), &claim.id().to_string())
+            .map_err(|error| ScribeError::Internal {
+                detail: format!("Scribe direct claim scratch creation failed: {error}"),
+            })?;
+        tracing::debug!(claim = %claim.id(), stage = "encode_direct", "persist stage start");
+        let encode_started = std::time::Instant::now();
+        let encoded = self
+            .persistence_cpu
+            .submit(ScribePersistenceCpuOp::EncodeDirect(Box::new(
+                crate::scribe::execution_lanes::EncodeDirectOp {
+                    frozen: Box::new(frozen.clone()),
+                    direct: Box::new(direct.clone()),
+                    scratch_dir: scratch.path().to_path_buf(),
+                    memory: self.memory.clone(),
+                    staging: Arc::clone(staging),
+                },
+            )))
+            .await;
+        let mut artifacts = match encoded {
+            Ok(ScribePersistenceCpuResult::DirectEncoded(artifacts)) => *artifacts,
+            Ok(_) => {
+                discard_claim_scratch(scratch).await;
+                return Err(ScribeError::Internal {
+                    detail: "persistence lane returned the wrong direct encode result".to_owned(),
+                });
+            }
+            Err(error) => {
+                discard_claim_scratch(scratch).await;
+                return Err(error);
+            }
+        };
+        record_persist_stage("encode", encode_started);
+        artifacts.attach_scratch(scratch)?;
+        let published = async {
+            if let Some(predecessor) = predecessor {
+                let wait_started = std::time::Instant::now();
+                predecessor.await.map_err(|_| ScribeError::Internal {
+                    detail: "the previous generation of this seal key failed to stage".to_owned(),
+                })?;
+                record_persist_stage("predecessor_wait", wait_started);
+            }
+            // The upload's one transfer chunk is the only buffer publication owns.
+            let _transfer = self.memory.try_reserve_maintenance(
+                MemoryCategory::Persistence,
+                PARQUET_TRANSFER_BUFFER_BYTES,
+            )?;
+            staging
+                .publish_direct(&direct, &artifacts, self.actor_stream)
+                .await
+        }
+        .await;
+        // Disposable on both terminals, as for a merged claim: the uploaded
+        // object and its publication manifest are the recovery evidence.
+        artifacts.cleanup().await?;
+        let published = published?;
+        #[cfg(any(test, feature = "test-support"))]
+        self.faults.note_claim_published(&claim.key().table().name);
+        self.publish_staging_hint(claim.key());
+        if let Some(detail) = published.unacknowledged {
+            tracing::warn!(
+                operation = "scribe_direct_publication",
+                outcome = "reconciled",
+                claim = %claim.id(),
+                detail = %detail,
+                "Scribe direct publication lost its commit response and reconciled as committed"
+            );
+        }
+        Ok(())
     }
 
     /// Encodes and registers one frozen generation as a durable staged member.
@@ -2267,20 +2464,7 @@ impl PersistenceWorker {
         predecessor: Option<oneshot::Receiver<()>>,
     ) -> Result<crate::scribe::assembly::StagedMemberId, ScribeError> {
         let staging = self.staging()?;
-        let recipe_started = std::time::Instant::now();
-        let recipe = crate::scribe::write_recipe::resolve_write_recipe(
-            self.operator_pool
-                .as_ref()
-                .ok_or_else(|| ScribeError::Internal {
-                    detail: "writer-v2 staging requires the operator control capability".to_owned(),
-                })?,
-            self.catalog.as_deref(),
-            binding,
-            &generation.seal_key,
-            &frozen.schema,
-        )
-        .await?;
-        record_persist_stage("resolve_recipe", recipe_started);
+        let recipe = self.resolve_recipe(generation, binding, frozen).await?;
         tracing::debug!(
             generation_id = generation.generation_id.0,
             stage = "stage_member",
@@ -2296,21 +2480,7 @@ impl PersistenceWorker {
                     frozen: Box::new(frozen.clone()),
                     binding: binding.clone(),
                     recipe,
-                    origin: crate::scribe::member_stager::StagedMemberOrigin {
-                        node_id: generation.stream.node_id,
-                        writer_epoch: generation.stream.writer_epoch,
-                        shard: u16::try_from(generation.shard_id).map_err(|_| {
-                            ScribeError::Internal {
-                                detail: "shard lane identity exceeds the staged member width"
-                                    .to_owned(),
-                            }
-                        })?,
-                        generation: generation.generation_id.0,
-                        wal: crate::scribe::hot_stage::StagedLsnRange {
-                            min: generation.wal_lsn_min.as_u64(),
-                            max: generation.wal_lsn_max.as_u64(),
-                        },
-                    },
+                    origin: staged_origin(generation)?,
                     memory: self.memory.clone(),
                     staging: Arc::clone(&staging),
                 },
@@ -2319,6 +2489,7 @@ impl PersistenceWorker {
         {
             ScribePersistenceCpuResult::MemberStaged(staged) => *staged,
             ScribePersistenceCpuResult::ClaimAssembled(_)
+            | ScribePersistenceCpuResult::DirectEncoded(_)
             | ScribePersistenceCpuResult::ReplayRestored(_) => {
                 return Err(ScribeError::Internal {
                     detail: "persistence lane returned the wrong staging result".to_owned(),
@@ -2739,6 +2910,7 @@ impl PersistenceWorker {
         {
             ScribePersistenceCpuResult::ClaimAssembled(assembled) => *assembled,
             ScribePersistenceCpuResult::MemberStaged(_)
+            | ScribePersistenceCpuResult::DirectEncoded(_)
             | ScribePersistenceCpuResult::ReplayRestored(_) => {
                 return Err(ScribeError::Internal {
                     detail: "persistence lane returned the wrong assembly result".to_owned(),
@@ -3638,6 +3810,7 @@ mod tests {
             self.mover
                 .recover_publications(&self.reconciler, &self.memory)
                 .await
+                .map(|recovered| recovered.len())
         }
 
         /// Reads the actor node's `bifrost.traces.spans` revision row, if any.

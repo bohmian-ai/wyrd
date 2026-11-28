@@ -1071,12 +1071,27 @@ impl Memtable {
         seal_id: u64,
         member: crate::scribe::assembly::StagedMemberId,
     ) -> Result<(), ScribeError> {
+        self.complete_durable(seal_id, DurableEvidence::Staged(member))
+    }
+
+    /// Mark a prepared generation durable with `evidence` of what holds its
+    /// rows; see [`Self::complete_staged`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ScribeError::Internal`] when the immutable-generation lock is
+    /// poisoned or no generation carries `seal_id`.
+    pub fn complete_durable(
+        &self,
+        seal_id: u64,
+        evidence: DurableEvidence,
+    ) -> Result<(), ScribeError> {
         let mut immutable = self.immutable.write().map_err(|e| ScribeError::Internal {
             detail: format!("memtable immutable lock poisoned: {e}"),
         })?;
         for entries in immutable.values_mut() {
             if let Some(entry) = entries.iter_mut().find(|entry| entry.seal_id() == seal_id) {
-                entry.record_durable(DurableEvidence::Staged(member));
+                entry.record_durable(evidence);
                 return Ok(());
             }
         }
@@ -1235,12 +1250,32 @@ impl Memtable {
             retired.frozen.charge.hold(retained)?;
             immutable.retain(|_, values| !values.is_empty());
             drop(immutable);
-            drop(retired);
-            // The generation's authority is not released here. Dropping this
-            // Arrow copy is not a handover: the staged run is already
+            // A staged generation's authority is not released here. Dropping
+            // this Arrow copy is not a handover: the staged run is already
             // authoritative for these rows and stays so until the published
             // object replaces it, so the registry entry is released by the
             // publication owner once the member is retired from the volume.
+            // A directly published generation has no run; its rows were
+            // suppressed here only by its `Published` authority, so that
+            // authority leaves with this copy.
+            let published = matches!(
+                retired.state,
+                ImmutableState::Durable {
+                    evidence: DurableEvidence::Published,
+                    ..
+                }
+            );
+            let (seal_key, seal_id) = (retired.frozen.seal_key.clone(), retired.seal_id);
+            drop(retired);
+            if published && let Some(hot_sources) = &self.hot_sources {
+                hot_sources
+                    .release(&seal_key, self.ordinal(seal_id))
+                    .map_err(|error| ScribeError::Internal {
+                        detail: format!(
+                            "release published generation {seal_id} with its Arrow copy: {error}"
+                        ),
+                    })?;
+            }
             return Ok(token.wal_range);
         }
         Err(ScribeError::Internal {
@@ -1563,12 +1598,15 @@ impl MemtableBucket {
 /// Both variants are equally authoritative for retirement; they differ only in
 /// who serves the rows. A staged member is Parquet this pod fsynced,
 /// checksum-validated, and registered as a query source, and it becomes a
-/// published object later when its assembly claim is due. A published key names
-/// rows already in the fenced file list.
+/// published object later when its assembly claim is due.
 #[derive(Debug, Clone)]
 pub enum DurableEvidence {
     /// Rows are durable and servable as a staged member on this pod's volume.
     Staged(crate::scribe::assembly::StagedMemberId),
+    /// Rows are already in the fenced file list: the generation reached the
+    /// staging target and published as its own direct claim, so its
+    /// authority is released when its Arrow copy retires.
+    Published,
 }
 
 /// The lifecycle state of one immutable generation.

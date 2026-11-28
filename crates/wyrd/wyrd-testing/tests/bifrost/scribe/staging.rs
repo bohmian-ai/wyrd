@@ -146,11 +146,21 @@ enum Interrupted {
     AfterCommit,
 }
 
+/// Which kind of claim the restart interrupts.
+#[derive(Clone, Copy, Debug)]
+enum Shape {
+    /// Two small staged members the lifecycle tick claims after the dwell.
+    Staged,
+    /// One target-size generation published as its own direct claim.
+    Direct,
+}
+
 /// A publication interrupted by a restart, before or after its fenced commit,
 /// resumes from the claim's durable record and publishes every row once.
 ///
-/// The lifecycle tick claims two staged members after the dwell and pauses at
-/// the publication barrier; the pod then restarts on its retained root. Before
+/// A staged claim is two small members the lifecycle tick claims after the
+/// dwell; a direct claim is one target-size request. Either pauses at the
+/// publication barrier, and the pod then restarts on its retained root. Before
 /// the commit, the restarted pod resumes the claim and publishes it as one
 /// object. After the commit, the publication is uncertain to the claim, and the
 /// restarted pod reconciles it against `file_list`: the committed objects are
@@ -161,18 +171,29 @@ enum Interrupted {
 /// Panics when the server cannot start or restart, an append or read fails,
 /// the tick never reaches the barrier, or a row is lost, duplicated, or
 /// published under a second identity.
-async fn interrupted_publication_resumes_once_after_restart(interrupted: Interrupted) {
+async fn interrupted_publication_resumes_once_after_restart(
+    shape: Shape,
+    interrupted: Interrupted,
+) {
     let data_root = tempfile::tempdir().expect("durable Bifrost data root");
-    let geometry = ScribeGeometry::new(
-        DEFAULT_SHARD_COUNT,
-        DEFAULT_WAL_SEGMENT_BYTES,
-        DEFAULT_MEMTABLE_BUDGET_BYTES,
-        DWELL,
-        None,
-        None,
-        DEFAULT_STAGING_TARGET_FILE_SIZE_BYTES,
-    )
-    .expect("default geometry with a short dwell is valid");
+    let geometry = match shape {
+        Shape::Staged => ScribeGeometry::new(
+            DEFAULT_SHARD_COUNT,
+            DEFAULT_WAL_SEGMENT_BYTES,
+            DEFAULT_MEMTABLE_BUDGET_BYTES,
+            DWELL,
+            None,
+            None,
+            DEFAULT_STAGING_TARGET_FILE_SIZE_BYTES,
+        ),
+        Shape::Direct => ScribeGeometry::for_memtable_budget(
+            DIRECT_LARGE_BYTES,
+            DIRECT_LARGE_BYTES,
+            DEFAULT_GENERATION_MAX_AGE,
+            DIRECT_TARGET_BYTES,
+        ),
+    }
+    .expect("the geometry is valid");
     let faults = PersistenceFaults::default();
     let builder = || {
         WyrdTestServer::builder()
@@ -191,22 +212,36 @@ async fn interrupted_publication_resumes_once_after_restart(interrupted: Interru
     let table = register_table(&server, tenant, BifrostNamespace::Datasets, &name).await;
     let key = tenant_key(&server, tenant).await;
     let client = endpoint_client(&server, &key);
-    let scribe = server.bifrost_scribe().expect("the pod owns a Scribe");
-    for rows in [(0..50).collect::<Vec<i64>>(), (50..100).collect()] {
-        append_values(&client, &table, Uuid::now_v7(), &rows)
-            .await
-            .expect("the small request is acknowledged");
-        scribe
-            .flush_writable_for_test()
-            .await
-            .expect("every writable bucket freezes");
-        await_persistence_drained(&scribe).await;
-    }
-    drop(scribe);
+    let mut expected: Vec<i64> = match shape {
+        Shape::Staged => {
+            let scribe = server.bifrost_scribe().expect("the pod owns a Scribe");
+            for rows in [(0..50).collect::<Vec<i64>>(), (50..100).collect()] {
+                append_values(&client, &table, Uuid::now_v7(), &rows)
+                    .await
+                    .expect("the small request is acknowledged");
+                scribe
+                    .flush_writable_for_test()
+                    .await
+                    .expect("every writable bucket freezes");
+                await_persistence_drained(&scribe).await;
+            }
+            (0..100).collect()
+        }
+        Shape::Direct => {
+            let values: Vec<i64> = (0..DIRECT_ROWS)
+                .map(|row| row.wrapping_mul(0x9E37_79B9_7F4A_7C15_u64.cast_signed()))
+                .collect();
+            append_values(&client, &table, Uuid::now_v7(), &values)
+                .await
+                .expect("the target-size request is acknowledged");
+            values
+        }
+    };
+    expected.sort_unstable();
 
     tokio::time::timeout(CLAIM_DEADLINE, barrier.wait_before_publication())
         .await
-        .expect("the tick claims the dwelled members and reaches the commit");
+        .expect("the claim reaches its commit");
     let committed = match interrupted {
         Interrupted::BeforeCommit => Vec::new(),
         Interrupted::AfterCommit => {
@@ -242,10 +277,12 @@ async fn interrupted_publication_resumes_once_after_restart(interrupted: Interru
         .expect("published hot files are inspectable");
     assert_eq!(
         published.iter().map(|file| file.row_count).sum::<u64>(),
-        100,
-        "every accepted row publishes exactly once ({interrupted:?})"
+        expected.len() as u64,
+        "every accepted row publishes exactly once ({shape:?}, {interrupted:?})"
     );
-    assert_eq!(published.len(), 1, "the claim publishes as one object");
+    if matches!(shape, Shape::Staged) {
+        assert_eq!(published.len(), 1, "the claim publishes as one object");
+    }
     if matches!(interrupted, Interrupted::AfterCommit) {
         assert_eq!(
             identity(&published),
@@ -255,7 +292,7 @@ async fn interrupted_publication_resumes_once_after_restart(interrupted: Interru
     }
     assert_eq!(
         sorted_values(&client, &table).await,
-        (0..100).collect::<Vec<i64>>(),
+        expected,
         "every accepted row reads back exactly once"
     );
     server.shutdown().await.expect("the server drains cleanly");
@@ -265,7 +302,8 @@ async fn interrupted_publication_resumes_once_after_restart(interrupted: Interru
 #[tokio::test]
 #[ignore = "requires Postgres and object storage"]
 async fn a_claim_interrupted_before_its_commit_publishes_once_after_restart() {
-    interrupted_publication_resumes_once_after_restart(Interrupted::BeforeCommit).await;
+    interrupted_publication_resumes_once_after_restart(Shape::Staged, Interrupted::BeforeCommit)
+        .await;
 }
 
 /// A publication whose commit landed but whose claim never recorded it is
@@ -273,18 +311,39 @@ async fn a_claim_interrupted_before_its_commit_publishes_once_after_restart() {
 #[tokio::test]
 #[ignore = "requires Postgres and object storage"]
 async fn an_uncertain_publication_is_reconciled_once_after_restart() {
-    interrupted_publication_resumes_once_after_restart(Interrupted::AfterCommit).await;
+    interrupted_publication_resumes_once_after_restart(Shape::Staged, Interrupted::AfterCommit)
+        .await;
 }
 
-/// Hot object target for the direct case: two requests of
-/// [`DIRECT_ROWS`] incompressible values reach it.
+/// A direct claim the restart interrupts before its commit publishes its rows
+/// once, from its durable publication manifest, and replay does not restore
+/// them a second time.
+#[tokio::test]
+#[ignore = "requires Postgres and object storage"]
+async fn a_direct_claim_interrupted_before_its_commit_publishes_once_after_restart() {
+    interrupted_publication_resumes_once_after_restart(Shape::Direct, Interrupted::BeforeCommit)
+        .await;
+}
+
+/// A direct claim whose commit landed but was never recorded is reconciled
+/// after the restart, not published again.
+#[tokio::test]
+#[ignore = "requires Postgres and object storage"]
+async fn an_uncertain_direct_publication_is_reconciled_once_after_restart() {
+    interrupted_publication_resumes_once_after_restart(Shape::Direct, Interrupted::AfterCommit)
+        .await;
+}
+
+/// Hot object target for the direct case: one request of [`DIRECT_ROWS`]
+/// incompressible values, with the columns the server stamps on every row,
+/// passes it.
 const DIRECT_TARGET_BYTES: u64 = 1024 * 1024;
 
 /// WAL segment and memtable budget for the direct case: far above what it
 /// writes, so only the key's own target freezes it.
 const DIRECT_LARGE_BYTES: u64 = 256 * 1024 * 1024;
 
-/// Rows in one direct-case request: half the hot target of `i64` values.
+/// Rows in the direct-case request.
 const DIRECT_ROWS: i64 = 65_536;
 
 /// Lists the staged runs whose footer facts name `table_name`.
@@ -323,8 +382,9 @@ fn runs_naming(data_root: &std::path::Path, table_name: &str) -> Vec<std::path::
 /// A key frozen at the hot object target publishes as its own claim, with no
 /// local run, and its rows stay readable once each across a restart.
 ///
-/// Two requests fill one key to its 1 MiB target, so it freezes on size. The
-/// publication pauses at its fenced commit; at that moment no staged run names
+/// One request fills the key past its 1 MiB target, so it freezes on size. The
+/// publication pauses at its fenced commit, where its rows still hold
+/// immutable memory and so count against the unstaged bound; at that moment no staged run names
 /// the table, because a target-size key is encoded straight from its frozen
 /// rows into the object it publishes. After the commit the rows read back once,
 /// and again after a restart.
@@ -364,18 +424,12 @@ async fn a_target_size_key_publishes_without_a_local_run() {
     let key = tenant_key(&server, tenant).await;
     let client = endpoint_client(&server, &key);
 
-    let mut expected = Vec::new();
-    for request in 0..2 {
-        let values: Vec<i64> = (0..DIRECT_ROWS)
-            .map(|row| {
-                (request * DIRECT_ROWS + row).wrapping_mul(0x9E37_79B9_7F4A_7C15_u64.cast_signed())
-            })
-            .collect();
-        append_values(&client, &table, Uuid::now_v7(), &values)
-            .await
-            .expect("the target-size request is acknowledged");
-        expected.extend_from_slice(&values);
-    }
+    let mut expected: Vec<i64> = (0..DIRECT_ROWS)
+        .map(|row| row.wrapping_mul(0x9E37_79B9_7F4A_7C15_u64.cast_signed()))
+        .collect();
+    append_values(&client, &table, Uuid::now_v7(), &expected)
+        .await
+        .expect("the target-size request is acknowledged");
     expected.sort_unstable();
     tokio::time::timeout(CLAIM_DEADLINE, barrier.wait_before_publication())
         .await

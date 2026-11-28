@@ -1,42 +1,42 @@
-//! Durable local staging — the record that lets the WAL retire.
+//! Durable local staging — the runs and claim records that let the WAL retire.
 //!
 //! A frozen memtable bucket is the only copy of its rows outside the WAL. The
 //! WAL segments behind it may be retired exactly once something else holds
 //! those rows durably *and* can serve them to a reader. That "something else"
-//! is a staged member: one or more fsynced local sorted Parquet runs plus this
-//! module's [`StagedHotSourceRecordV1`], which records every fact recovery
-//! needs to rebuild the ready index and the live-tail source without consulting
-//! the WAL it authorized retiring.
+//! is a staged member: one or more fsynced local sorted Parquet runs whose
+//! footers carry every fact recovery needs — the complete assembly key, the
+//! generation ordinal, the WAL range, the member's rows and raw bytes — as one
+//! [`StagedMemberFacts`] value under [`KEY_STAGED_MEMBER`]. There is no
+//! separate per-member record file.
 //!
-//! Three properties make the record trustworthy enough to retire a WAL segment
-//! against:
+//! Membership of a claim is the one durable lifecycle fact, and it lives in
+//! one claim record per claim, written and synced at formation (before any
+//! merge) and again at commit. Members never change on disk between staging
+//! and retirement.
 //!
-//! - **It is never partially visible.** A record is written to a temporary
-//!   name, fsynced, renamed into place, and its directory fsynced. A reader or
-//!   a restart sees the whole record or no record; a `.tmp` file is by
-//!   construction incomplete and is the only thing recovery deletes.
-//! - **It is checked against the bytes it describes.** Validation re-stats
-//!   every run and compares exact length and SHA-256 before the member is
-//!   offered as a query source. A run that was truncated by a crash fails
-//!   closed with the WAL still authoritative rather than serving short reads.
-//! - **It fails closed on anything it does not understand.** An unknown
-//!   version is an operator-visible refusal, never an implicit upgrade. The
-//!   record format is unshipped, so there is exactly one version to read and
-//!   nothing to migrate from.
+//! Recovery joins the two:
 //!
-//! Member state moves forward only. A claim that is cancelled or interrupted
-//! does not send its members back to `Ready`: claim identity is derived from
-//! the member set, so the retry re-derives the same claim and resumes it. A
-//! back edge would let the same members be published under two identities.
+//! - **A member is valid only when it is complete.** Every run's footer must
+//!   read, name the same facts, and together hold exactly the member's rows. A
+//!   member with a torn or missing run footer is discarded: its WAL cannot
+//!   have retired, because retirement waits for the member's runs and
+//!   directories to sync, so replay restores its rows.
+//! - **A run named by no claim is Ready.** A claim without a commit resumes
+//!   under its original identity, and every member it names must be complete;
+//!   a missing or torn one stops startup rather than publishing fewer rows than
+//!   the claim owns. A committed claim's survivors are retired.
+//! - **Anything it does not understand fails closed.** An unreadable claim
+//!   record, an unknown version, or facts that contradict their directory stop
+//!   startup with the WAL still authoritative.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use chrono::{DateTime, Utc};
+use parquet::arrow::arrow_reader::{ArrowReaderMetadata, ArrowReaderOptions};
+use parquet::file::metadata::KeyValue;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest as _, Sha256};
-use tokio::io::AsyncReadExt as _;
 use uuid::Uuid;
 use wyrd_spec::ids::DataTenantId;
 use wyrd_spec::vala::api::PhysicalPartitionWire;
@@ -44,21 +44,30 @@ use wyrd_spec::vala::api::PhysicalPartitionWire;
 use crate::catalog::PhysicalPartition;
 use crate::catalog::TableRef;
 use crate::schema::fingerprint::SchemaFingerprint;
-use crate::scribe::assembly::{
-    ReadyMember, RecoveredMember, ScribeAssemblyKey, StagedMemberId, StagingClaimId,
-};
+use crate::scribe::assembly::{ReadyMember, ScribeAssemblyKey, StagedMemberId, StagingClaimId};
+use crate::scribe::hot_source::RunFooters;
 use crate::scribe::stream_identity::{NodeId, StreamIdentity, WriterEpoch};
 use crate::tables::AuditLogTable;
 use wyrd_spec::vala::ids::TableVersion;
 
-/// Only staged-record version this server reads or writes.
-const STAGED_RECORD_VERSION: u16 = 3;
-/// Largest staged record accepted during fail-closed recovery.
-const MAX_STAGED_RECORD_BYTES: u64 = 1024 * 1024;
-/// Bytes read per hash step when validating a run against its record.
-const RUN_VALIDATION_CHUNK_BYTES: usize = 256 * 1024;
+/// Footer key carrying a staged run's [`StagedMemberFacts`] as JSON.
+pub const KEY_STAGED_MEMBER: &str = "wyrd.bifrost.staged_member";
+/// Only staged-member facts version this server reads or writes.
+const STAGED_FACTS_VERSION: u16 = 1;
+/// Only claim-record version this server reads or writes.
+const CLAIM_RECORD_VERSION: u16 = 1;
+/// Largest claim record accepted during fail-closed recovery.
+const MAX_CLAIM_RECORD_BYTES: u64 = 1024 * 1024;
+/// Prefix of every claim record file inside a key directory.
+const CLAIM_RECORD_PREFIX: &str = "claim-";
+/// Suffix of a complete claim record.
+const CLAIM_RECORD_SUFFIX: &str = ".json";
+/// Suffix of the incomplete claim record a crash may leave behind.
+const CLAIM_TEMPORARY_SUFFIX: &str = ".json.tmp";
+/// Rows decoded by the bounded preflight that proves a run is readable.
+const PREFLIGHT_BATCH_ROWS: usize = 1_024;
 
-/// Why the staged namespace refused a write, a transition, or a recovery.
+/// Why the staged namespace refused a write, a read, or a recovery.
 #[derive(Debug, thiserror::Error)]
 pub enum HotStageError {
     /// Local durable IO failed.
@@ -69,66 +78,48 @@ pub enum HotStageError {
         /// Underlying failure detail, without payload or credential content.
         detail: String,
     },
-    /// A record could not be encoded or decoded.
-    #[error("Scribe staged record at `{name}` is not readable: {detail}")]
+    /// A claim record or a run's member facts could not be encoded or decoded.
+    #[error("Scribe staged file `{name}` is not readable: {detail}")]
     Malformed {
-        /// Record file name, without its absolute path.
+        /// File name, without its absolute path.
         name: String,
         /// Decoding failure detail.
         detail: String,
     },
-    /// A record declared a version this server does not implement.
+    /// A claim record or run declared a version this server does not implement.
     #[error(
-        "Scribe staged record at `{name}` declares version {found}, but this server reads only version {expected}. \
+        "Scribe staged file `{name}` declares version {found}, but this server reads only version {expected}. \
          Start the server binary that wrote this staging volume, or retire the volume with its WAL intact."
     )]
     UnknownVersion {
-        /// Record file name, without its absolute path.
+        /// File name, without its absolute path.
         name: String,
-        /// Version the record declared.
+        /// Version the file declared.
         found: u16,
         /// Version this server implements.
         expected: u16,
     },
-    /// A run's bytes contradict the record that describes them.
-    #[error(
-        "Scribe staged run `{run}` contradicts its record: expected {expected_bytes} bytes with digest {expected_digest}, found {actual_bytes} bytes with digest {actual_digest}"
-    )]
-    RunMismatch {
-        /// Run file name, without its absolute path.
-        run: String,
-        /// Bytes the record recorded.
-        expected_bytes: u64,
-        /// Bytes actually on disk.
-        actual_bytes: u64,
-        /// Lowercase hex digest the record recorded.
-        expected_digest: String,
-        /// Lowercase hex digest actually computed.
-        actual_digest: String,
-    },
-    /// A record described a run that is not present.
-    #[error("Scribe staged run `{run}` named by its record is missing")]
-    MissingRun {
-        /// Run file name, without its absolute path.
-        run: String,
-    },
-    /// A record carried facts that cannot form a valid member.
-    #[error("Scribe staged record at `{name}` is not a valid member: {detail}")]
+    /// Staged facts contradict each other, their location, or their claim.
+    #[error("Scribe staged file `{name}` is not a valid member: {detail}")]
     Invalid {
-        /// Record file name, without its absolute path.
+        /// File or directory name, without its absolute path.
         name: String,
-        /// What made the record invalid.
+        /// What made the staged state invalid.
         detail: String,
     },
-    /// A state transition tried to move a member backwards or sideways.
-    #[error("Scribe staged member cannot move from `{from}` to `{to}`")]
-    Backwards {
-        /// Current state label.
-        from: &'static str,
-        /// Refused state label.
-        to: &'static str,
+    /// A claim without a commit names a member that is not complete on disk.
+    #[error(
+        "Scribe staging claim {claim} names member shard {shard} generation {generation}, whose runs are missing or torn"
+    )]
+    MissingMember {
+        /// Claim identity naming the member.
+        claim: String,
+        /// Shard of the missing member.
+        shard: u16,
+        /// Generation of the missing member.
+        generation: u64,
     },
-    /// A transition named a member the staged namespace does not hold.
+    /// A read named a member the staged namespace does not hold complete.
     #[error("Scribe staged member shard {shard} generation {generation} is not staged")]
     UnknownMember {
         /// Shard named by the caller.
@@ -146,87 +137,7 @@ fn stage_io(operation: &'static str) -> impl Fn(std::io::Error) -> HotStageError
     }
 }
 
-/// Lifecycle position of one staged member.
-///
-/// The order of the variants is the order of the lifecycle. `Ready` members are
-/// claimable and readable; every later state is still readable, because a
-/// member remains the live-tail authority for its rows until the published
-/// object that replaces it is committed.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "state", rename_all = "snake_case")]
-pub enum StagedMemberState {
-    /// Durable, validated, query-registered, and available for assembly.
-    Ready,
-    /// Owned by one assembly claim whose membership is already durable.
-    Claimed {
-        /// Deterministic identity of the owning claim.
-        claim_id: String,
-    },
-    /// The owning claim is publishing; its SQL outcome may still be uncertain.
-    Publishing {
-        /// Deterministic identity of the owning claim.
-        claim_id: String,
-        /// Fenced publication operation reconciled against `file_list`.
-        operation_id: Uuid,
-    },
-    /// The claim committed: a published hot object now serves these rows, and
-    /// the member awaits the last staged-reader lease before deletion.
-    CleanupPending {
-        /// Deterministic identity of the Scribe claim that committed the rows.
-        claim_id: String,
-        /// Commit key of the fenced `file_list` transaction.
-        file_list_commit_key: String,
-        /// Object identities the claim published, in artifact-ordinal order.
-        published_object_identities: Vec<String>,
-        /// WAL ranges the published objects now own, used only to subtract
-        /// this member's rows from a pinned cut that already includes them.
-        persisted_lsn_ranges: Vec<StagedLsnRange>,
-    },
-}
-
-impl StagedMemberState {
-    /// Returns the durable Scribe claim identity carried after ownership begins.
-    #[must_use]
-    pub fn claim_id(&self) -> Option<&str> {
-        match self {
-            Self::Ready => None,
-            Self::Claimed { claim_id }
-            | Self::Publishing { claim_id, .. }
-            | Self::CleanupPending { claim_id, .. } => Some(claim_id),
-        }
-    }
-
-    /// Returns this state's position in the staged lifecycle.
-    const fn position(&self) -> u8 {
-        match self {
-            Self::Ready => 0,
-            Self::Claimed { .. } => 1,
-            Self::Publishing { .. } => 2,
-            Self::CleanupPending { .. } => 3,
-        }
-    }
-
-    /// Returns the fixed-cardinality label naming this state.
-    ///
-    /// Safe as a metric label: it carries no tenant, table, claim, or path.
-    #[must_use]
-    pub const fn label(&self) -> &'static str {
-        match self {
-            Self::Ready => "ready",
-            Self::Claimed { .. } => "claimed",
-            Self::Publishing { .. } => "publishing",
-            Self::CleanupPending { .. } => "cleanup_pending",
-        }
-    }
-
-    /// Reports whether the member is still available for assembly.
-    #[must_use]
-    pub const fn is_ready(&self) -> bool {
-        matches!(self, Self::Ready)
-    }
-}
-
-/// One inclusive WAL range a published object now owns.
+/// One inclusive WAL range a staged member or published claim covers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StagedLsnRange {
     /// Inclusive first WAL position.
@@ -235,57 +146,13 @@ pub struct StagedLsnRange {
     pub max: u64,
 }
 
-/// One fsynced local sorted run belonging to a staged member.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct StagedRunFile {
-    /// File name inside the member's staged directory.
-    file_name: String,
-    /// Exact encoded bytes of the run.
-    encoded_bytes: u64,
-    /// Exact rows the run carries.
-    rows: u64,
-    /// Lowercase hex SHA-256 of the run's bytes.
-    sha256: String,
-}
-
-impl StagedRunFile {
-    /// Records one run's exact durable facts.
-    #[must_use]
-    pub fn new(file_name: String, encoded_bytes: u64, rows: u64, sha256: [u8; 32]) -> Self {
-        Self {
-            file_name,
-            encoded_bytes,
-            rows,
-            sha256: hex(&sha256),
-        }
-    }
-
-    /// Returns the run's file name inside its member directory.
-    #[must_use]
-    pub fn file_name(&self) -> &str {
-        &self.file_name
-    }
-
-    /// Returns the run's exact encoded bytes.
-    #[must_use]
-    pub const fn encoded_bytes(&self) -> u64 {
-        self.encoded_bytes
-    }
-
-    /// Returns the run's exact row count.
-    #[must_use]
-    pub const fn rows(&self) -> u64 {
-        self.rows
-    }
-}
-
-/// Durable description of one staged member.
+/// Durable facts of one staged member, stamped into every one of its runs.
 ///
 /// Everything the ready index, the live-tail reader, and WAL retirement need is
-/// here, because at recovery time this record is all there is: the memtable is
+/// here, because at recovery time the runs are all there is: the memtable is
 /// gone and the WAL behind the member may already have been retired.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct StagedHotSourceRecordV1 {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StagedMemberFacts {
     /// Closed format version validated before any other field is trusted.
     version: u16,
     /// Tenant owning every row of the member; the system owner only for the
@@ -310,33 +177,32 @@ pub struct StagedHotSourceRecordV1 {
     generation: u64,
     /// Inclusive WAL range the member covers.
     wal_range: StagedLsnRange,
-    /// Fsynced sorted runs holding the rows, in sort order.
-    runs: Vec<StagedRunFile>,
+    /// Rows across every run of the member, which is what proves a recovered
+    /// member complete: a missing trailing run leaves fewer.
+    rows: u64,
     /// Uncompressed Arrow bytes the member's rows held in the memtable, which
     /// the assembler's size target counts.
     raw_bytes: u64,
-    /// Instant the member became durable and queryable.
+    /// Instant the member was staged, which orders dwell after a restart.
     ready_at: DateTime<Utc>,
-    /// Current lifecycle position.
-    state: StagedMemberState,
 }
 
-impl StagedHotSourceRecordV1 {
-    /// Describes one member that has just become durable.
+impl StagedMemberFacts {
+    /// Describes one member about to be encoded.
     ///
-    /// The record is built from the assembly key so the member's compatibility
+    /// The facts are built from the assembly key so the member's compatibility
     /// scope and the key the ready index uses can never disagree.
     #[must_use]
-    pub fn ready(
+    pub fn new(
         key: &ScribeAssemblyKey,
         member: StagedMemberId,
         wal_range: StagedLsnRange,
-        runs: Vec<StagedRunFile>,
+        rows: u64,
         raw_bytes: u64,
         ready_at: DateTime<Utc>,
     ) -> Self {
         Self {
-            version: STAGED_RECORD_VERSION,
+            version: STAGED_FACTS_VERSION,
             tenant: key.tenant(),
             table_fqn: key.table().fqn(),
             schema_fingerprint: hex(&key.schema_fingerprint().0),
@@ -347,11 +213,67 @@ impl StagedHotSourceRecordV1 {
             shard: member.shard(),
             generation: member.generation(),
             wal_range,
-            runs,
+            rows,
             raw_bytes,
             ready_at,
-            state: StagedMemberState::Ready,
         }
+    }
+
+    /// Renders the facts as the footer field every run of the member carries.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HotStageError::Malformed`] when the facts cannot be encoded.
+    pub fn key_value(&self) -> Result<KeyValue, HotStageError> {
+        let value = serde_json::to_string(self).map_err(|error| HotStageError::Malformed {
+            name: KEY_STAGED_MEMBER.to_owned(),
+            detail: error.to_string(),
+        })?;
+        Ok(KeyValue::new(KEY_STAGED_MEMBER.to_owned(), value))
+    }
+
+    /// Reads and version-checks the facts one run's footer carries.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HotStageError::Invalid`] when the footer carries no facts or
+    /// carries them twice, [`HotStageError::Malformed`] when they do not
+    /// decode, and [`HotStageError::UnknownVersion`] for another version.
+    fn from_footer(
+        name: &str,
+        footer: &parquet::file::metadata::FileMetaData,
+    ) -> Result<Self, HotStageError> {
+        let mut values = footer
+            .key_value_metadata()
+            .into_iter()
+            .flatten()
+            .filter(|field| field.key == KEY_STAGED_MEMBER);
+        let (Some(field), None) = (values.next(), values.next()) else {
+            return Err(HotStageError::Invalid {
+                name: name.to_owned(),
+                detail: "a staged run must carry its member facts exactly once".to_owned(),
+            });
+        };
+        let value = field.value.as_deref().unwrap_or_default();
+        let facts: Self =
+            serde_json::from_str(value).map_err(|error| HotStageError::Malformed {
+                name: name.to_owned(),
+                detail: error.to_string(),
+            })?;
+        if facts.version != STAGED_FACTS_VERSION {
+            return Err(HotStageError::UnknownVersion {
+                name: name.to_owned(),
+                found: facts.version,
+                expected: STAGED_FACTS_VERSION,
+            });
+        }
+        if facts.wal_range.min > facts.wal_range.max {
+            return Err(HotStageError::Invalid {
+                name: name.to_owned(),
+                detail: "the recorded WAL range is reversed".to_owned(),
+            });
+        }
+        Ok(facts)
     }
 
     /// Returns the member's immutable identity.
@@ -360,52 +282,24 @@ impl StagedHotSourceRecordV1 {
         StagedMemberId::new(self.shard, self.generation)
     }
 
-    /// Returns the member's current lifecycle position.
-    #[must_use]
-    pub const fn state(&self) -> &StagedMemberState {
-        &self.state
-    }
-
     /// Returns the inclusive WAL range the member covers.
     #[must_use]
     pub const fn wal_range(&self) -> StagedLsnRange {
         self.wal_range
     }
 
-    /// Returns the fsynced runs holding the member's rows, in sort order.
-    #[must_use]
-    pub fn runs(&self) -> &[StagedRunFile] {
-        &self.runs
-    }
-
-    /// Returns the summed encoded bytes across every run.
-    #[must_use]
-    pub fn encoded_bytes(&self) -> u64 {
-        self.runs
-            .iter()
-            .fold(0, |total, run| total.saturating_add(run.encoded_bytes))
-    }
-
-    /// Returns the summed rows across every run.
-    #[must_use]
-    pub fn rows(&self) -> u64 {
-        self.runs
-            .iter()
-            .fold(0, |total, run| total.saturating_add(run.rows))
-    }
-
     /// Rebuilds the assembly key this member belongs to.
     ///
-    /// Recovery has only the record, so the key is reconstructed from its
+    /// Recovery has only the runs, so the key is reconstructed from their
     /// recorded fields rather than from a live catalog lookup: a member staged
     /// under one table version must not silently merge into a claim written
     /// under another.
     ///
     /// # Errors
     ///
-    /// Returns [`HotStageError::Invalid`] when the table name, fingerprints, or
-    /// partition recorded in the file are not the canonical forms this server
-    /// writes.
+    /// Returns [`HotStageError::Invalid`] when the table name, fingerprint, or
+    /// partition are not the canonical forms this server writes, or the system
+    /// owner stages anything but the audit log.
     pub fn assembly_key(&self, name: &str) -> Result<ScribeAssemblyKey, HotStageError> {
         let invalid = |detail: String| HotStageError::Invalid {
             name: name.to_owned(),
@@ -442,37 +336,21 @@ impl StagedHotSourceRecordV1 {
             ),
         ))
     }
-
-    /// Projects the record into the value the ready index orders and claims.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`HotStageError::Invalid`] when the member carries no raw
-    /// bytes, no encoded bytes, or no rows, which cannot describe a frozen nonempty bucket.
-    pub fn ready_member(&self, name: &str) -> Result<ReadyMember, HotStageError> {
-        ReadyMember::new(
-            self.member(),
-            self.raw_bytes,
-            self.encoded_bytes(),
-            self.rows(),
-            self.ready_at,
-        )
-        .map_err(|error| HotStageError::Invalid {
-            name: name.to_owned(),
-            detail: error.to_string(),
-        })
-    }
 }
 
-/// One validated staged member and where its files live.
+/// One complete staged member and where its runs live.
 #[derive(Debug, Clone)]
 pub struct StagedMember {
-    /// Assembly key rebuilt from the record.
+    /// Assembly key rebuilt from the runs' facts.
     key: ScribeAssemblyKey,
-    /// Durable record describing the member.
-    record: StagedHotSourceRecordV1,
-    /// Directory holding the record and its runs.
-    directory: PathBuf,
+    /// Facts every run of the member carries.
+    facts: StagedMemberFacts,
+    /// Absolute run paths, in sort order.
+    runs: Vec<PathBuf>,
+    /// The runs' footers, in run order.
+    footers: Vec<ArrowReaderMetadata>,
+    /// Summed encoded bytes of every run on disk.
+    encoded_bytes: u64,
 }
 
 impl StagedMember {
@@ -482,38 +360,22 @@ impl StagedMember {
         &self.key
     }
 
-    /// Returns the durable record describing the member.
+    /// Returns the member's immutable identity.
     #[must_use]
-    pub const fn record(&self) -> &StagedHotSourceRecordV1 {
-        &self.record
+    pub const fn member(&self) -> StagedMemberId {
+        self.facts.member()
     }
 
-    /// Projects the member into what the assembler must restore for it.
-    ///
-    /// A published member is no longer assembly work — a hot object already
-    /// serves its rows and it is waiting only for reader leases — so it
-    /// restores nothing and returns `None`. Everything earlier restores either
-    /// as ready or as owned by the claim recorded on it.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`HotStageError::Invalid`] when the member carries no bytes or
-    /// rows, or when a recorded claim identity is not the exact form the
-    /// assembler renders.
-    pub fn recovered(&self) -> Result<Option<RecoveredMember>, HotStageError> {
-        let name = RECORD_FILE_NAME;
-        let member = self.record.ready_member(name)?;
-        let claim_id = match self.record.state() {
-            StagedMemberState::Ready => return Ok(Some(RecoveredMember::Ready(member))),
-            StagedMemberState::Claimed { claim_id }
-            | StagedMemberState::Publishing { claim_id, .. } => claim_id,
-            StagedMemberState::CleanupPending { .. } => return Ok(None),
-        };
-        let claim = StagingClaimId::from_hex(claim_id).ok_or_else(|| HotStageError::Invalid {
-            name: name.to_owned(),
-            detail: "the recorded claim identity is not a 32-byte hex digest".to_owned(),
-        })?;
-        Ok(Some(RecoveredMember::Claimed { claim, member }))
+    /// Returns the inclusive WAL range the member covers.
+    #[must_use]
+    pub const fn wal_range(&self) -> StagedLsnRange {
+        self.facts.wal_range
+    }
+
+    /// Returns the summed encoded bytes of the member's runs.
+    #[must_use]
+    pub const fn encoded_bytes(&self) -> u64 {
+        self.encoded_bytes
     }
 
     /// Returns absolute paths to the member's runs, in sort order.
@@ -522,21 +384,139 @@ impl StagedMember {
     /// returns bounded Arrow batches, and Oracle receives rows rather than a
     /// filesystem handle.
     #[must_use]
-    pub fn run_paths(&self) -> Vec<PathBuf> {
-        self.record
-            .runs
+    pub fn run_paths(&self) -> &[PathBuf] {
+        &self.runs
+    }
+
+    /// Returns the runs' footers, which size a scan of the runs.
+    #[must_use]
+    pub fn footers(&self) -> RunFooters {
+        RunFooters::new(self.footers.clone())
+    }
+
+    /// Projects the member into the value the ready index orders and claims.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HotStageError::Invalid`] when the member carries no raw
+    /// bytes, encoded bytes, or rows, which cannot describe a frozen nonempty
+    /// bucket.
+    pub fn ready_member(&self) -> Result<ReadyMember, HotStageError> {
+        ReadyMember::new(
+            self.member(),
+            self.facts.raw_bytes,
+            self.encoded_bytes,
+            self.facts.rows,
+            self.facts.ready_at,
+        )
+        .map_err(|error| HotStageError::Invalid {
+            name: KEY_STAGED_MEMBER.to_owned(),
+            detail: error.to_string(),
+        })
+    }
+}
+
+/// What one member directory holds.
+enum MemberScan {
+    /// Every run is present, readable, and together holds the member's rows.
+    Complete(StagedMember),
+    /// The member is not complete. `facts` is what any readable run names,
+    /// which is enough to fold its WAL range during retirement.
+    Torn {
+        /// Key and facts from the first readable run, when any run reads.
+        facts: Option<(ScribeAssemblyKey, StagedMemberFacts)>,
+    },
+}
+
+/// The commit facts a claim record carries once its fenced commit landed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClaimCommit {
+    /// Commit key of the fenced `file_list` transaction.
+    pub file_list_commit_key: String,
+    /// Object identities the claim published, in artifact-ordinal order.
+    pub published_object_identities: Vec<String>,
+}
+
+/// One member a claim record names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+struct ClaimMemberRef {
+    /// Shard that froze the member.
+    shard: u16,
+    /// Generation ordinal of that shard.
+    generation: u64,
+}
+
+/// The durable record of one claim's membership and, once committed, its
+/// publication.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClaimRecord {
+    /// Closed format version validated before any other field is trusted.
+    version: u16,
+    /// Deterministic claim identity, as lowercase hex.
+    claim_id: String,
+    /// Members the claim owns, in claim order.
+    members: Vec<ClaimMemberRef>,
+    /// The fenced commit, once it landed.
+    commit: Option<ClaimCommit>,
+}
+
+impl ClaimRecord {
+    /// Builds the record of one claim's membership.
+    fn new(claim: StagingClaimId, members: &[StagedMemberId], commit: Option<ClaimCommit>) -> Self {
+        Self {
+            version: CLAIM_RECORD_VERSION,
+            claim_id: claim.to_string(),
+            members: members
+                .iter()
+                .map(|member| ClaimMemberRef {
+                    shard: member.shard(),
+                    generation: member.generation(),
+                })
+                .collect(),
+            commit,
+        }
+    }
+
+    /// Returns the members the claim owns, in claim order.
+    #[must_use]
+    pub fn members(&self) -> Vec<StagedMemberId> {
+        self.members
             .iter()
-            .map(|run| self.directory.join(&run.file_name))
+            .map(|member| StagedMemberId::new(member.shard, member.generation))
             .collect()
     }
+
+    /// Returns the fenced commit, once it landed.
+    #[must_use]
+    pub const fn commit(&self) -> Option<&ClaimCommit> {
+        self.commit.as_ref()
+    }
+}
+
+/// One claim without a commit that recovery resumes under its identity.
+#[derive(Debug)]
+pub struct RecoveredClaim {
+    /// The claim's original identity.
+    pub claim: StagingClaimId,
+    /// Every member it names, complete, in claim order.
+    pub members: Vec<StagedMember>,
+}
+
+/// Everything recovery kept for one assembly key.
+#[derive(Debug)]
+pub struct RecoveredKey {
+    /// Members named by no claim.
+    pub ready: Vec<StagedMember>,
+    /// Claims without a commit.
+    pub claims: Vec<RecoveredClaim>,
 }
 
 /// Owner of the durable local staged-run namespace.
 ///
-/// One directory per assembly key, one directory per member inside it, one
-/// record file per member. The layout is derived from the key digest rather
-/// than from tenant or table names so no user-controlled string ever becomes a
-/// path component.
+/// One directory per assembly key, one directory per member inside it holding
+/// only that member's runs, and one record per claim beside them. The layout is
+/// derived from the key digest rather than from tenant or table names so no
+/// user-controlled string ever becomes a path component.
 #[derive(Debug, Clone)]
 pub struct ScribeHotStage {
     /// Root of the governed durable staging namespace.
@@ -544,11 +524,11 @@ pub struct ScribeHotStage {
     /// Key directories whose entry in `root` this process has synced.
     ///
     /// Key directories are created once and never removed, so one root sync
-    /// per key makes every later record under it reachable after a crash.
+    /// per key makes every later member under it reachable after a crash.
     /// Clones share the set because they share the root.
     synced_keys: Arc<Mutex<HashSet<[u8; 32]>>>,
-    /// WAL root whose shard manifests receive a staged record's WAL range
-    /// before the record is removed and at startup; `None` folds nothing.
+    /// WAL root whose shard manifests receive a member's WAL range before the
+    /// member is removed and at startup; `None` folds nothing.
     wal_root: Option<PathBuf>,
 }
 
@@ -563,10 +543,10 @@ impl ScribeHotStage {
         }
     }
 
-    /// Folds every staged record's WAL range into the shard manifests under
+    /// Folds every member's WAL range into the shard manifests under
     /// `wal_root` (see [`crate::scribe::manifest`]).
     ///
-    /// Staging writes no manifest: a live record is itself the evidence that
+    /// Staging writes no manifest: a live member is itself the evidence that
     /// its WAL range is durable. A production stage must fold, or replay
     /// would restore the rows of a published member whose WAL outlived it.
     #[must_use]
@@ -575,12 +555,12 @@ impl ScribeHotStage {
         self
     }
 
-    /// Raises each record's shard manifest to cover the record's WAL range.
+    /// Raises each member's shard manifest to cover the member's WAL range.
     ///
-    /// A record's shard staged its key's generations in order, so its range
-    /// maximum covers every earlier record of that key on that shard; the
-    /// watermark never reaches another shard's records, which keep their own
-    /// manifest.
+    /// The watermark is folded per recorded shard and seal key: a shard staged
+    /// its key's generations in order, so a member's range maximum covers every
+    /// earlier member of that key on that shard, and never reaches another
+    /// shard's members, which keep their own manifest.
     ///
     /// # Errors
     ///
@@ -588,7 +568,7 @@ impl ScribeHotStage {
     /// or a manifest cannot be advanced.
     async fn fold_into_manifests<'a>(
         &self,
-        records: impl IntoIterator<Item = (&'a ScribeAssemblyKey, &'a StagedHotSourceRecordV1)>,
+        members: impl IntoIterator<Item = (&'a ScribeAssemblyKey, &'a StagedMemberFacts)>,
     ) -> Result<(), HotStageError> {
         let Some(wal_root) = &self.wal_root else {
             return Ok(());
@@ -598,9 +578,9 @@ impl ScribeHotStage {
             detail,
         };
         let mut manifests: HashMap<PathBuf, (StreamIdentity, Vec<_>)> = HashMap::new();
-        for (key, record) in records {
+        for (key, facts) in members {
             let stream = StreamIdentity::new(key.node_id(), key.writer_epoch());
-            let shard = u8::try_from(record.member().shard())
+            let shard = u8::try_from(facts.shard)
                 .map_err(|_| fold_io("staged shard exceeds the WAL header width".to_owned()))?;
             manifests
                 .entry(crate::scribe::replay::shard_manifest_path(
@@ -610,7 +590,7 @@ impl ScribeHotStage {
                 .1
                 .push((
                     key.seal_key(),
-                    crate::scribe::wal::WalLsn::new(record.wal_range().max),
+                    crate::scribe::wal::WalLsn::new(facts.wal_range.max),
                 ));
         }
         if manifests.is_empty() {
@@ -634,58 +614,36 @@ impl ScribeHotStage {
         &self.root
     }
 
-    /// Returns the directory holding one member's record and runs.
-    ///
-    /// Runs are written here *before* the record, so the caller fsyncs its runs
-    /// into a directory that a scan will ignore until the record lands.
-    #[must_use]
-    pub fn member_directory(&self, key: &ScribeAssemblyKey, member: StagedMemberId) -> PathBuf {
-        self.root.join(hex(&key.digest())).join(format!(
-            "{}-{}",
-            member.shard(),
-            member.generation()
-        ))
+    /// Returns the directory holding every member and claim of one key.
+    fn key_directory(&self, key: &ScribeAssemblyKey) -> PathBuf {
+        self.root.join(hex(&key.digest()))
     }
 
-    /// Publishes one member's record, making the member visible to recovery.
+    /// Returns the directory holding one member's runs.
+    #[must_use]
+    pub fn member_directory(&self, key: &ScribeAssemblyKey, member: StagedMemberId) -> PathBuf {
+        self.key_directory(key)
+            .join(format!("{}-{}", member.shard(), member.generation()))
+    }
+
+    /// Makes one member's fsynced runs reachable after a crash.
     ///
-    /// The runs it names must already be fsynced in the member directory. The
-    /// record is written to `.tmp`, fsynced, renamed, and both the member and
-    /// key directories are fsynced, so a crash at any point leaves either no
-    /// record or a complete one. The first record this process publishes under
-    /// a key also fsyncs the staging root, so the key directory's own entry is
-    /// durable before any member in it is reported durable. This is the write
-    /// half of the first durable boundary: after it returns, the member's rows
-    /// survive without the WAL.
+    /// The runs and their member directory must already be fsynced; this
+    /// syncs the key directory, which holds the member directory's entry, and
+    /// the first time this process stages under a key also the staging root,
+    /// which holds the key directory's entry. This is the write half of the
+    /// first durable boundary: after it returns, the member's rows survive
+    /// without the WAL.
     ///
     /// # Errors
     ///
-    /// Returns [`HotStageError::Io`] for any local durable IO failure and
-    /// [`HotStageError::Malformed`] when the record cannot be encoded.
-    ///
-    /// # Cancellation
-    ///
-    /// Cancellation may leave a `.tmp` record, which recovery removes as a
-    /// proven incomplete temporary. It never leaves a partially visible record.
-    pub async fn publish_record(
-        &self,
-        key: &ScribeAssemblyKey,
-        record: &StagedHotSourceRecordV1,
-    ) -> Result<PathBuf, HotStageError> {
-        let directory = self.member_directory(key, record.member());
-        tokio::fs::create_dir_all(&directory)
-            .await
-            .map_err(stage_io("create the member directory"))?;
-        let final_path = write_record(&directory, record).await?;
-        if let Some(parent) = directory.parent() {
-            fsync_directory(parent).await?;
-        }
-        self.sync_key_entry(key).await?;
-        Ok(final_path)
+    /// Returns [`HotStageError::Io`] for any local durable IO failure.
+    pub async fn publish_member(&self, key: &ScribeAssemblyKey) -> Result<(), HotStageError> {
+        fsync_directory(&self.key_directory(key)).await?;
+        self.sync_key_entry(key).await
     }
 
-    /// Fsyncs the staging root the first time this process publishes under
-    /// `key`.
+    /// Fsyncs the staging root the first time this process stages under `key`.
     ///
     /// The key is marked only after the sync succeeds, so concurrent first
     /// publications may each sync the root but none returns before one sync
@@ -714,407 +672,655 @@ impl ScribeHotStage {
         Ok(())
     }
 
-    /// Moves one staged member forward to its next lifecycle state.
+    /// Records a claim's membership durably before any merge or upload.
     ///
-    /// The new record replaces the old one in the member's existing directory,
-    /// so durability needs only the record and that directory synced: the key
-    /// directory's entry for the member was made durable when the member was
-    /// first published and does not change. A crash leaves either the old
-    /// state or the new one, never neither.
-    ///
-    /// Only forward moves and exact idempotent replay are accepted. A cancelled
-    /// or interrupted claim keeps its members claimed: claim identity is derived from the member set, so
-    /// the retry re-derives the same claim and resumes it, while a back edge
-    /// would let one member's rows be published under two identities.
+    /// Membership is durable before the merge begins so an interrupted claim
+    /// resumes as itself: the claim identity is derived from its member set,
+    /// so a restart re-derives the same claim from the record. Forming an
+    /// already formed claim with the same members is an idempotent replay; a
+    /// record that names other members, or already names a commit, is a
+    /// contradiction.
     ///
     /// # Errors
     ///
-    /// Returns [`HotStageError::UnknownMember`] when no record is staged,
-    /// [`HotStageError::Backwards`] for a non-forward move, and
-    /// [`HotStageError::Io`] or [`HotStageError::Malformed`] for durable IO and
-    /// decoding failures.
-    pub async fn transition(
+    /// Returns [`HotStageError::Invalid`] when an existing record contradicts
+    /// the membership, and [`HotStageError::Io`] or
+    /// [`HotStageError::Malformed`] for durable IO and decoding failures.
+    pub async fn form_claim(
         &self,
         key: &ScribeAssemblyKey,
-        member: StagedMemberId,
-        next: StagedMemberState,
-    ) -> Result<StagedHotSourceRecordV1, HotStageError> {
-        let directory = self.member_directory(key, member);
-        let path = directory.join(RECORD_FILE_NAME);
-        let mut record = match read_record(&path).await {
-            Ok(record) => record,
-            Err(HotStageError::Io { .. }) if !path_exists(&path).await => {
-                return Err(HotStageError::UnknownMember {
-                    shard: member.shard(),
-                    generation: member.generation(),
-                });
-            }
-            Err(error) => return Err(error),
-        };
-        if next == record.state {
-            return Ok(record);
-        }
-        if next.position() <= record.state.position() {
-            return Err(HotStageError::Backwards {
-                from: record.state.label(),
-                to: next.label(),
-            });
-        }
-        record.state = next;
-        write_record(&directory, &record).await?;
-        Ok(record)
-    }
-
-    /// Removes one member's record and runs after publication and lease drain.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`HotStageError::Io`] when the directory cannot be removed.
-    ///
-    /// # Cancellation
-    ///
-    /// Cancellation may leave part of the member directory; repeating the
-    /// removal is safe because the record is deleted with it.
-    pub async fn retire(
-        &self,
-        key: &ScribeAssemblyKey,
-        member: StagedMemberId,
+        claim: StagingClaimId,
+        members: &[StagedMemberId],
     ) -> Result<(), HotStageError> {
-        self.retire_all(key, &[member]).await
+        let record = ClaimRecord::new(claim, members, None);
+        match self.claim_record(key, claim).await? {
+            Some(existing) if existing == record => Ok(()),
+            Some(_) => Err(HotStageError::Invalid {
+                name: claim_record_name(claim),
+                detail: "the claim is already recorded with other members or a commit".to_owned(),
+            }),
+            None => self.write_claim_record(key, &record).await,
+        }
     }
 
-    /// Removes every listed member of one key after publication and lease
-    /// drain, syncing their shared key directory once.
-    ///
-    /// Every member of a claim lives under the same key directory, so the
-    /// removals are made durable together by one sync of that directory after
-    /// the last one. Members already gone are skipped; when none was removed
-    /// nothing is synced.
-    ///
-    /// Every surviving member's WAL range is first folded into its shard
-    /// manifest, because the record is the last evidence that range is durable
-    /// and its WAL can outlive it.
-    ///
-    /// Each member's record is unlinked before the rest of its directory, so
-    /// an interrupted removal normally leaves a record-less directory, which
-    /// [`Self::recover`] deletes. A file system that persists the run unlinks
-    /// before the record unlink can still leave a `CleanupPending` record
-    /// without its runs, and recovery accepts that too (see [`Self::recover`]).
+    /// Records a claim's fenced commit before any of its members is removed.
     ///
     /// # Errors
     ///
-    /// Returns [`HotStageError::Io`] when a record cannot be read, a manifest
-    /// cannot be advanced, a record or directory cannot be removed, or the key
-    /// directory cannot be synced.
+    /// Returns [`HotStageError::Io`] or [`HotStageError::Malformed`] when the
+    /// record cannot be written durably.
+    pub async fn commit_claim(
+        &self,
+        key: &ScribeAssemblyKey,
+        claim: StagingClaimId,
+        members: &[StagedMemberId],
+        commit: ClaimCommit,
+    ) -> Result<(), HotStageError> {
+        self.write_claim_record(key, &ClaimRecord::new(claim, members, Some(commit)))
+            .await
+    }
+
+    /// Reads one claim's record, or `None` when none is durable.
     ///
-    /// # Cancellation
+    /// # Errors
     ///
-    /// Cancellation may leave some members, part of a member directory, or the
-    /// removals unsynced. Each removed member was already past its fenced
-    /// commit, so recovery retires any survivor again, and repeating the
-    /// removal is safe because absent records and directories are skipped.
-    pub async fn retire_all(
+    /// Returns [`HotStageError::Io`] when the record exists but cannot be
+    /// read, and [`HotStageError::Malformed`] or
+    /// [`HotStageError::UnknownVersion`] when it cannot be decoded.
+    pub async fn claim_record(
+        &self,
+        key: &ScribeAssemblyKey,
+        claim: StagingClaimId,
+    ) -> Result<Option<ClaimRecord>, HotStageError> {
+        let path = self.key_directory(key).join(claim_record_name(claim));
+        match tokio::fs::metadata(&path).await {
+            Ok(_) => read_claim_record(&path).await.map(Some),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(stage_io("stat a staging claim record")(error)),
+        }
+    }
+
+    /// Writes one claim record atomically into its key directory.
+    ///
+    /// The record goes to a temporary name, is fsynced, renamed over the final
+    /// name, and the key directory is fsynced so the rename is durable.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HotStageError::Io`] for any local durable IO failure and
+    /// [`HotStageError::Malformed`] when the record cannot be encoded.
+    async fn write_claim_record(
+        &self,
+        key: &ScribeAssemblyKey,
+        record: &ClaimRecord,
+    ) -> Result<(), HotStageError> {
+        let directory = self.key_directory(key);
+        let name = format!("{CLAIM_RECORD_PREFIX}{}", record.claim_id);
+        let final_path = directory.join(format!("{name}{CLAIM_RECORD_SUFFIX}"));
+        let temporary = directory.join(format!("{name}{CLAIM_TEMPORARY_SUFFIX}"));
+        let bytes = serde_json::to_vec(record).map_err(|error| HotStageError::Malformed {
+            name: name.clone(),
+            detail: error.to_string(),
+        })?;
+        tokio::fs::write(&temporary, &bytes)
+            .await
+            .map_err(stage_io("write a staging claim record"))?;
+        fsync_file(&temporary).await?;
+        tokio::fs::rename(&temporary, &final_path)
+            .await
+            .map_err(stage_io("rename a staging claim record into place"))?;
+        fsync_directory(&directory).await
+    }
+
+    /// Reports whether any of `members` still has a directory on the volume.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HotStageError::Io`] when a directory cannot be inspected.
+    pub async fn any_member_present(
         &self,
         key: &ScribeAssemblyKey,
         members: &[StagedMemberId],
-    ) -> Result<(), HotStageError> {
-        let mut records = Vec::with_capacity(members.len());
+    ) -> Result<bool, HotStageError> {
         for member in members {
-            if let Some(record) = self.surviving_record(key, *member).await? {
-                records.push(record);
+            if tokio::fs::try_exists(self.member_directory(key, *member))
+                .await
+                .map_err(stage_io("inspect a staged member directory"))?
+            {
+                return Ok(true);
             }
         }
-        self.fold_into_manifests(records.iter().map(|record| (key, record)))
-            .await?;
-        let mut removed = false;
-        for member in members {
-            let directory = self.member_directory(key, *member);
-            match tokio::fs::remove_file(directory.join(RECORD_FILE_NAME)).await {
-                Ok(()) => removed = true,
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(error) => return Err(stage_io("retire the member record")(error)),
-            }
-            match tokio::fs::remove_dir_all(&directory).await {
-                Ok(()) => removed = true,
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(error) => return Err(stage_io("retire the member directory")(error)),
-            }
-        }
-        if removed {
-            fsync_directory(&self.root.join(hex(&key.digest()))).await?;
-        }
-        Ok(())
+        Ok(false)
     }
 
-    /// Loads and validates exactly one member of one assembly key.
+    /// Removes a committed claim's members and then its record.
     ///
-    /// Assembly reads a claim's members individually rather than rescanning the
-    /// namespace, and it must read them through the same validation startup
-    /// uses: a run whose bytes no longer match its recorded digest must stop
-    /// the claim rather than reach a published object.
+    /// Every surviving member's WAL range is first folded into its shard
+    /// manifest, because the runs are the last evidence that range is durable
+    /// and its WAL can outlive them. The member directories are removed and
+    /// their key directory synced once before the claim record is unlinked:
+    /// a record that survived a crash names a committed claim whose leftovers
+    /// recovery retires again, while runs that outlived their record would
+    /// become Ready and publish twice. Members already gone are skipped.
     ///
     /// # Errors
     ///
-    /// Returns the same refusals as [`Self::recover`] for this member, and
-    /// [`HotStageError::Io`] when the member's record is absent, which means
-    /// the caller is holding a member this stage never published.
+    /// Returns [`HotStageError::Io`] when a run cannot be read, a manifest
+    /// cannot be advanced, a directory or record cannot be removed, or the key
+    /// directory cannot be synced, and the facts refusals of a member scan.
+    ///
+    /// # Cancellation
+    ///
+    /// Cancellation may leave some members, part of a member directory, or
+    /// the record. The claim already committed, so the next attempt or
+    /// startup retires the survivors again.
+    pub async fn retire_claim(
+        &self,
+        key: &ScribeAssemblyKey,
+        claim: StagingClaimId,
+        members: &[StagedMemberId],
+    ) -> Result<(), HotStageError> {
+        let directory = self.key_directory(key);
+        let mut facts = Vec::new();
+        for member in members {
+            let member_directory = self.member_directory(key, *member);
+            if let Some(found) = scan_member_blocking(member_directory).await?.facts() {
+                facts.push(found);
+            }
+        }
+        self.fold_into_manifests(facts.iter().map(|(key, facts)| (key, facts)))
+            .await?;
+        let mut removed = false;
+        for member in members {
+            removed |= remove_directory(&self.member_directory(key, *member)).await?;
+        }
+        if removed {
+            fsync_directory(&directory).await?;
+        }
+        match tokio::fs::remove_file(directory.join(claim_record_name(claim))).await {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(stage_io("remove a retired staging claim record")(error)),
+        }
+    }
+
+    /// Reports whether one member's directory already holds its complete runs.
+    ///
+    /// The stager asks this, on a blocking lane, before reclaiming a
+    /// directory as residue of a failed attempt.
+    ///
+    /// # Errors
+    ///
+    /// Returns the facts refusals of a member scan.
+    pub fn holds_member(
+        &self,
+        key: &ScribeAssemblyKey,
+        member: StagedMemberId,
+    ) -> Result<bool, HotStageError> {
+        Ok(matches!(
+            scan_member(&self.member_directory(key, member))?,
+            MemberScan::Complete(_)
+        ))
+    }
+
+    /// Loads and validates exactly one complete member of one assembly key.
+    ///
+    /// Assembly reads a claim's members individually rather than rescanning the
+    /// namespace, and it reads them through the same validation startup uses:
+    /// a run whose footer no longer reads or names other facts stops the claim
+    /// rather than reaching a published object.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HotStageError::UnknownMember`] when the member is absent or
+    /// incomplete, [`HotStageError::Invalid`] when it belongs to another key,
+    /// and the facts refusals of a member scan.
     pub async fn member(
         &self,
         key: &ScribeAssemblyKey,
         member: StagedMemberId,
     ) -> Result<StagedMember, HotStageError> {
         let directory = self.member_directory(key, member);
-        let path = directory.join(RECORD_FILE_NAME);
-        self.validate(&directory, &path).await
-    }
-
-    /// Reads one member's durable record, or `None` once retirement removed it.
-    ///
-    /// A claim whose fenced commit landed and whose retirement then failed is
-    /// finished by the publisher driving it, and what that publisher needs is
-    /// each member's lifecycle state, not its runs: retirement deletes those
-    /// runs whatever they contain, and a member still before its commit is
-    /// re-validated byte-for-byte when its claim is gathered again. Retirement
-    /// removes the record first, so an absent record is a member already past
-    /// its commit. The caller must hold the claim's exclusive drive, which is
-    /// what keeps the record from changing between this read and the caller's
-    /// next transition.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`HotStageError::Io`] when the record exists but cannot be read
-    /// and [`HotStageError::Malformed`] when it cannot be decoded.
-    pub async fn surviving_record(
-        &self,
-        key: &ScribeAssemblyKey,
-        member: StagedMemberId,
-    ) -> Result<Option<StagedHotSourceRecordV1>, HotStageError> {
-        let path = self.member_directory(key, member).join(RECORD_FILE_NAME);
-        match read_record(&path).await {
-            Ok(record) => Ok(Some(record)),
-            Err(HotStageError::Io { .. }) if !path_exists(&path).await => Ok(None),
-            Err(error) => Err(error),
+        match scan_member_blocking(directory).await? {
+            MemberScan::Complete(staged) if staged.key == *key && staged.member() == member => {
+                Ok(staged)
+            }
+            MemberScan::Complete(_) => Err(HotStageError::Invalid {
+                name: format!("{}-{}", member.shard(), member.generation()),
+                detail: "the member's runs name another key or generation".to_owned(),
+            }),
+            MemberScan::Torn { .. } => Err(HotStageError::UnknownMember {
+                shard: member.shard(),
+                generation: member.generation(),
+            }),
         }
     }
 
-    /// Scans and validates the whole staged namespace at startup.
+    /// Scans the whole staged namespace at startup and joins claims to runs.
     ///
-    /// Every record is decoded, version-checked, rebuilt into its assembly key,
-    /// and validated against the exact bytes of every run it names. Proven
-    /// incomplete temporaries are removed, and so is every member directory
-    /// without a record: staging writes the record last and retirement removes
-    /// it first, so such a directory is the leftover of an interrupted staging
-    /// or retirement and nothing names its runs. A `CleanupPending` record
-    /// whose runs are already gone is an interrupted retirement and is
-    /// returned for the caller to finish. Anything else that fails is returned
-    /// as an error so the caller keeps the WAL authoritative rather than
-    /// serving a member it cannot vouch for.
+    /// Per key directory: incomplete claim temporaries are removed; every
+    /// claim record is read, and one that does not read stops startup; every
+    /// member directory is scanned. A committed claim's surviving members have
+    /// their WAL ranges folded and are removed with the record. A claim without
+    /// a commit must find every member it names complete, or startup stops.
+    /// Members named by no claim are Ready when complete and discarded when
+    /// torn, together with every later generation of the same shard: their
+    /// WAL cannot have retired, because retirement waits for a member and
+    /// its predecessors to sync, so replay restores their rows.
+    ///
+    /// Every kept member's WAL range is folded into its shard manifest before
+    /// this returns, so WAL replay, which runs after it, skips the rows staged
+    /// members already hold.
     ///
     /// This is a startup scan: run while a member is being staged, it would
-    /// remove that member's runs before its record lands.
-    ///
-    /// Every recovered record's WAL range is folded into its shard manifest
-    /// before this returns, so WAL replay, which runs after it, skips the rows
-    /// staged members already hold.
-    ///
-    /// Members are returned grouped by assembly key so the caller can rebuild
-    /// the ready index in one pass.
+    /// discard that member's runs before they are complete.
     ///
     /// # Errors
     ///
-    /// Returns [`HotStageError::UnknownVersion`], [`HotStageError::Malformed`],
-    /// [`HotStageError::Invalid`], [`HotStageError::MissingRun`], or
-    /// [`HotStageError::RunMismatch`] on the first record that cannot be
-    /// vouched for, and [`HotStageError::Io`] for durable IO failures.
-    pub async fn recover(
-        &self,
-    ) -> Result<HashMap<ScribeAssemblyKey, Vec<StagedMember>>, HotStageError> {
-        let mut recovered: HashMap<ScribeAssemblyKey, Vec<StagedMember>> = HashMap::new();
+    /// Returns the first refusal: an unreadable or contradictory claim record,
+    /// a member named by two claims, a claim naming a missing or torn member,
+    /// run facts that contradict their location, or durable IO failure.
+    pub async fn recover(&self) -> Result<HashMap<ScribeAssemblyKey, RecoveredKey>, HotStageError> {
+        let mut recovered: HashMap<ScribeAssemblyKey, RecoveredKey> = HashMap::new();
         let mut keys = match tokio::fs::read_dir(&self.root).await {
             Ok(entries) => entries,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(recovered),
             Err(error) => return Err(stage_io("open the staged namespace")(error)),
         };
-        while let Some(key_entry) = keys
+        while let Some(entry) = keys
             .next_entry()
             .await
             .map_err(stage_io("read the staged namespace"))?
         {
-            if !is_directory(&key_entry).await? {
+            if !is_directory(&entry).await? {
                 continue;
             }
-            let mut members = match tokio::fs::read_dir(key_entry.path()).await {
-                Ok(entries) => entries,
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-                Err(error) => return Err(stage_io("open a staged key directory")(error)),
-            };
-            while let Some(member_entry) = members
-                .next_entry()
-                .await
-                .map_err(stage_io("read a staged key directory"))?
-            {
-                if !is_directory(&member_entry).await? {
-                    continue;
-                }
-                let directory = member_entry.path();
-                remove_if_present(&directory.join(TEMPORARY_RECORD_FILE_NAME)).await?;
-                let path = directory.join(RECORD_FILE_NAME);
-                if !path_exists(&path).await {
-                    // Runs without a record are what an interrupted staging or
-                    // retirement leaves: staging writes the record last and
-                    // retirement removes it first, so nothing names these runs.
-                    match tokio::fs::remove_dir_all(&directory).await {
-                        Ok(()) => {}
-                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                        Err(error) => {
-                            return Err(stage_io("remove a record-less member directory")(error));
-                        }
-                    }
-                    continue;
-                }
-                let member = self.validate(&directory, &path).await?;
-                recovered
-                    .entry(member.key.clone())
-                    .or_default()
-                    .push(member);
-            }
+            self.recover_key(&entry.path(), &mut recovered).await?;
         }
-        self.fold_into_manifests(
-            recovered
-                .values()
-                .flatten()
-                .map(|member| (&member.key, &member.record)),
-        )
-        .await?;
         Ok(recovered)
     }
 
-    /// Validates one record and the exact bytes of every run it names.
+    /// Recovers one key directory into `recovered`; see [`Self::recover`].
     ///
     /// # Errors
     ///
-    /// Returns the first refusal encountered; see [`Self::recover`].
-    async fn validate(&self, directory: &Path, path: &Path) -> Result<StagedMember, HotStageError> {
-        let record = read_record(path).await?;
-        let name = RECORD_FILE_NAME.to_owned();
-        if record.version != STAGED_RECORD_VERSION {
-            return Err(HotStageError::UnknownVersion {
-                name,
-                found: record.version,
-                expected: STAGED_RECORD_VERSION,
-            });
-        }
-        if record.runs.is_empty() {
-            return Err(HotStageError::Invalid {
-                name,
-                detail: "a staged member names no runs".to_owned(),
-            });
-        }
-        if record.wal_range.min > record.wal_range.max {
-            return Err(HotStageError::Invalid {
-                name,
-                detail: "the recorded WAL range is reversed".to_owned(),
-            });
-        }
-        let key = record.assembly_key(&name)?;
-        // A member is offered as a query source only after its bytes are proven
-        // to be the bytes the record describes. A `CleanupPending` member is
-        // not one: a published object serves its rows and its runs are being
-        // deleted, so a run already gone is an interrupted retirement that
-        // recovery finishes, not missing evidence.
-        let retiring = matches!(record.state, StagedMemberState::CleanupPending { .. });
-        for run in &record.runs {
-            match validate_run(&directory.join(&run.file_name), run).await {
-                Err(HotStageError::MissingRun { .. }) if retiring => {}
-                result => result?,
+    /// Returns the refusals described on [`Self::recover`].
+    async fn recover_key(
+        &self,
+        directory: &Path,
+        recovered: &mut HashMap<ScribeAssemblyKey, RecoveredKey>,
+    ) -> Result<(), HotStageError> {
+        let mut claims = Vec::new();
+        let mut scans = HashMap::new();
+        let mut entries = tokio::fs::read_dir(directory)
+            .await
+            .map_err(stage_io("open a staged key directory"))?;
+        while let Some(entry) = entries
+            .next_entry()
+            .await
+            .map_err(stage_io("read a staged key directory"))?
+        {
+            let path = entry.path();
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if is_directory(&entry).await? {
+                let member = parse_member_directory(&name)?;
+                scans.insert(member, (path.clone(), scan_member_blocking(path).await?));
+            } else if name.ends_with(CLAIM_TEMPORARY_SUFFIX) {
+                remove_file(&path).await?;
+            } else if name.starts_with(CLAIM_RECORD_PREFIX) && name.ends_with(CLAIM_RECORD_SUFFIX) {
+                claims.push(read_claim_record(&path).await?);
+            } else {
+                return Err(HotStageError::Invalid {
+                    name,
+                    detail: "the staged key directory holds an unknown file".to_owned(),
+                });
             }
         }
-        record.ready_member(&name)?;
-        Ok(StagedMember {
-            key,
-            record,
-            directory: directory.to_path_buf(),
-        })
+        let mut owner = HashMap::new();
+        for record in &claims {
+            for member in record.members() {
+                if owner.insert(member, record.claim_id.clone()).is_some() {
+                    return Err(HotStageError::Invalid {
+                        name: format!("{CLAIM_RECORD_PREFIX}{}", record.claim_id),
+                        detail: format!(
+                            "member {}-{} is named by two claims",
+                            member.shard(),
+                            member.generation()
+                        ),
+                    });
+                }
+            }
+        }
+        let mut retired = Vec::new();
+        let mut kept = RecoveredKey {
+            ready: Vec::new(),
+            claims: Vec::new(),
+        };
+        for record in claims {
+            let claim = StagingClaimId::from_hex(&record.claim_id).ok_or_else(|| {
+                HotStageError::Invalid {
+                    name: format!("{CLAIM_RECORD_PREFIX}{}", record.claim_id),
+                    detail: "the claim identity is not a 32-byte hex digest".to_owned(),
+                }
+            })?;
+            if record.commit.is_some() {
+                retired.push((claim, record.members()));
+                continue;
+            }
+            let mut members = Vec::with_capacity(record.members.len());
+            for member in record.members() {
+                match scans.remove(&member) {
+                    Some((_, MemberScan::Complete(staged))) => members.push(staged),
+                    _ => {
+                        return Err(HotStageError::MissingMember {
+                            claim: record.claim_id.clone(),
+                            shard: member.shard(),
+                            generation: member.generation(),
+                        });
+                    }
+                }
+            }
+            kept.claims.push(RecoveredClaim { claim, members });
+        }
+        // A generation encodes while its predecessor still stages and only
+        // registers once that predecessor did, so a complete member can sit
+        // behind a torn one on its shard. Neither registered, so the WAL still
+        // holds both; keeping the later one would fold a watermark past the
+        // torn one's rows and replay would skip them.
+        let mut torn_floor: HashMap<u16, u64> = HashMap::new();
+        for (member, (_, scan)) in &scans {
+            if !owner.contains_key(member) && matches!(scan, MemberScan::Torn { .. }) {
+                let floor = torn_floor.entry(member.shard()).or_insert(u64::MAX);
+                *floor = (*floor).min(member.generation());
+            }
+        }
+        let behind_torn = |member: &StagedMemberId| {
+            torn_floor
+                .get(&member.shard())
+                .is_some_and(|floor| member.generation() > *floor)
+        };
+        let mut retiring = Vec::new();
+        let mut discarded = Vec::new();
+        for (member, (path, scan)) in scans {
+            match (owner.contains_key(&member), scan) {
+                (false, MemberScan::Complete(_)) if behind_torn(&member) => discarded.push(path),
+                (false, MemberScan::Complete(staged)) => kept.ready.push(staged),
+                (false, MemberScan::Torn { .. }) => discarded.push(path),
+                (true, scan) => {
+                    retiring.extend(scan.facts());
+                    discarded.push(path);
+                }
+            }
+        }
+        let key = self.key_of(directory, &kept)?;
+        let survivors = kept
+            .ready
+            .iter()
+            .chain(kept.claims.iter().flat_map(|claim| &claim.members))
+            .map(|member| (&member.key, &member.facts));
+        self.fold_into_manifests(survivors.chain(retiring.iter().map(|(key, facts)| (key, facts))))
+            .await?;
+        let mut removed = false;
+        for path in discarded {
+            removed |= remove_directory(&path).await?;
+        }
+        if removed {
+            fsync_directory(directory).await?;
+        }
+        for (claim, _) in retired {
+            remove_file(&directory.join(claim_record_name(claim))).await?;
+        }
+        if let Some(key) = key {
+            recovered.insert(key, kept);
+        }
+        Ok(())
+    }
+
+    /// Returns the one key every kept member of a directory belongs to.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HotStageError::Invalid`] when kept members name different
+    /// keys or a key whose digest is not the directory's name.
+    fn key_of(
+        &self,
+        directory: &Path,
+        kept: &RecoveredKey,
+    ) -> Result<Option<ScribeAssemblyKey>, HotStageError> {
+        let mut members = kept
+            .ready
+            .iter()
+            .chain(kept.claims.iter().flat_map(|claim| &claim.members));
+        let Some(first) = members.next() else {
+            return Ok(None);
+        };
+        if members.any(|member| member.key != first.key)
+            || self.key_directory(&first.key) != directory
+        {
+            return Err(HotStageError::Invalid {
+                name: directory
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .unwrap_or_default(),
+                detail: "staged members contradict their key directory".to_owned(),
+            });
+        }
+        Ok(Some(first.key.clone()))
     }
 }
 
-/// Name of the one durable record file inside a member directory.
-pub(crate) const RECORD_FILE_NAME: &str = "member.staged.json";
-/// Name of the incomplete record a crash may leave behind.
-const TEMPORARY_RECORD_FILE_NAME: &str = "member.staged.json.tmp";
+impl MemberScan {
+    /// Returns the facts any readable run named, complete or not.
+    fn facts(self) -> Option<(ScribeAssemblyKey, StagedMemberFacts)> {
+        match self {
+            Self::Complete(member) => Some((member.key, member.facts)),
+            Self::Torn { facts } => facts,
+        }
+    }
+}
 
-/// Reads and decodes one staged record.
+/// Scans one member directory off the async runtime.
 ///
 /// # Errors
 ///
-/// Returns [`HotStageError::Io`] when the file cannot be read or exceeds the
-/// bounded record size, and [`HotStageError::Malformed`] when it cannot decode.
-async fn read_record(path: &Path) -> Result<StagedHotSourceRecordV1, HotStageError> {
+/// Returns the refusals of [`scan_member`].
+async fn scan_member_blocking(directory: PathBuf) -> Result<MemberScan, HotStageError> {
+    tokio::task::spawn_blocking(move || scan_member(&directory))
+        .await
+        .map_err(|error| HotStageError::Io {
+            operation: "scan a staged member",
+            detail: error.to_string(),
+        })?
+}
+
+/// Reads every run of one member directory and decides whether it is complete.
+///
+/// A run whose footer does not read is torn. Every readable run must carry the
+/// same facts, naming this directory's member, and a run's body must decode;
+/// together the runs must hold exactly the member's rows, and fewer means a
+/// run is missing. An absent directory is torn with no facts.
+///
+/// # Errors
+///
+/// Returns [`HotStageError::Invalid`], [`HotStageError::Malformed`], or
+/// [`HotStageError::UnknownVersion`] when readable runs carry contradictory
+/// or unreadable facts, more rows than their member, or an undecodable body,
+/// and [`HotStageError::Io`] when the directory cannot be listed.
+fn scan_member(directory: &Path) -> Result<MemberScan, HotStageError> {
+    let mut paths = match std::fs::read_dir(directory) {
+        Ok(entries) => entries
+            .map(|entry| entry.map(|entry| entry.path()))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(stage_io("list a staged member directory"))?,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(MemberScan::Torn { facts: None });
+        }
+        Err(error) => return Err(stage_io("open a staged member directory")(error)),
+    };
+    paths.sort();
+    let name = directory
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let mut facts: Option<StagedMemberFacts> = None;
+    let mut footers = Vec::with_capacity(paths.len());
+    let mut torn = paths.is_empty();
+    let mut encoded_bytes = 0_u64;
+    let mut rows = 0_u64;
+    for path in &paths {
+        let Ok(file) = std::fs::File::open(path) else {
+            torn = true;
+            continue;
+        };
+        let Ok(footer) = ArrowReaderMetadata::load(&file, ArrowReaderOptions::new()) else {
+            torn = true;
+            continue;
+        };
+        let run_facts = StagedMemberFacts::from_footer(&name, footer.metadata().file_metadata())?;
+        match &facts {
+            Some(existing) if *existing != run_facts => {
+                return Err(HotStageError::Invalid {
+                    name,
+                    detail: "the member's runs carry different facts".to_owned(),
+                });
+            }
+            Some(_) => {}
+            None => facts = Some(run_facts),
+        }
+        preflight(&name, file, footer.clone())?;
+        rows = rows.saturating_add(
+            u64::try_from(footer.metadata().file_metadata().num_rows()).unwrap_or_default(),
+        );
+        encoded_bytes = encoded_bytes.saturating_add(
+            std::fs::metadata(path)
+                .map_err(stage_io("stat a staged run"))?
+                .len(),
+        );
+        footers.push(footer);
+    }
+    let Some(facts) = facts else {
+        return Ok(MemberScan::Torn { facts: None });
+    };
+    let key = facts.assembly_key(&name)?;
+    if name != format!("{}-{}", facts.shard, facts.generation) {
+        return Err(HotStageError::Invalid {
+            name,
+            detail: "the runs name another member than their directory".to_owned(),
+        });
+    }
+    if rows > facts.rows {
+        return Err(HotStageError::Invalid {
+            name,
+            detail: format!("the runs hold {rows} rows of a {}-row member", facts.rows),
+        });
+    }
+    if torn || rows < facts.rows {
+        return Ok(MemberScan::Torn {
+            facts: Some((key, facts)),
+        });
+    }
+    Ok(MemberScan::Complete(StagedMember {
+        key,
+        facts,
+        runs: paths,
+        footers,
+        encoded_bytes,
+    }))
+}
+
+/// Proves one run's body decodes, bounded to one small batch.
+///
+/// # Errors
+///
+/// Returns [`HotStageError::Invalid`] when decoding fails or yields no rows.
+fn preflight(
+    name: &str,
+    file: std::fs::File,
+    footer: ArrowReaderMetadata,
+) -> Result<(), HotStageError> {
+    let invalid = |detail: String| HotStageError::Invalid {
+        name: name.to_owned(),
+        detail,
+    };
+    let batch = parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::new_with_metadata(
+        file, footer,
+    )
+    .with_batch_size(PREFLIGHT_BATCH_ROWS)
+    .build()
+    .map_err(|error| invalid(format!("start the staged run preflight: {error}")))?
+    .next()
+    .transpose()
+    .map_err(|error| invalid(format!("decode the staged run preflight: {error}")))?;
+    match batch {
+        Some(batch) if batch.num_rows() > 0 => Ok(()),
+        _ => Err(invalid("the staged run decoded no rows".to_owned())),
+    }
+}
+
+/// Parses a member directory name, `<shard>-<generation>`.
+///
+/// # Errors
+///
+/// Returns [`HotStageError::Invalid`] for any other name.
+fn parse_member_directory(name: &str) -> Result<StagedMemberId, HotStageError> {
+    name.split_once('-')
+        .and_then(|(shard, generation)| {
+            Some(StagedMemberId::new(
+                shard.parse().ok()?,
+                generation.parse().ok()?,
+            ))
+        })
+        .ok_or_else(|| HotStageError::Invalid {
+            name: name.to_owned(),
+            detail: "the staged key directory holds an unknown directory".to_owned(),
+        })
+}
+
+/// Returns a claim record's file name.
+fn claim_record_name(claim: StagingClaimId) -> String {
+    format!("{CLAIM_RECORD_PREFIX}{claim}{CLAIM_RECORD_SUFFIX}")
+}
+
+/// Reads and decodes one claim record.
+///
+/// # Errors
+///
+/// Returns [`HotStageError::Io`] when the file cannot be read,
+/// [`HotStageError::Malformed`] when it exceeds the bound or does not decode,
+/// and [`HotStageError::UnknownVersion`] for another version.
+async fn read_claim_record(path: &Path) -> Result<ClaimRecord, HotStageError> {
+    let name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
     let metadata = tokio::fs::metadata(path)
         .await
-        .map_err(stage_io("stat a staged record"))?;
-    if metadata.len() > MAX_STAGED_RECORD_BYTES {
+        .map_err(stage_io("stat a staging claim record"))?;
+    if metadata.len() > MAX_CLAIM_RECORD_BYTES {
         return Err(HotStageError::Malformed {
-            name: RECORD_FILE_NAME.to_owned(),
+            name,
             detail: format!(
-                "record is {} bytes, above the {MAX_STAGED_RECORD_BYTES}-byte bound",
+                "record is {} bytes, above the {MAX_CLAIM_RECORD_BYTES}-byte bound",
                 metadata.len()
             ),
         });
     }
     let bytes = tokio::fs::read(path)
         .await
-        .map_err(stage_io("read a staged record"))?;
-    serde_json::from_slice(&bytes).map_err(|error| HotStageError::Malformed {
-        name: RECORD_FILE_NAME.to_owned(),
-        detail: error.to_string(),
-    })
-}
-
-/// Confirms one run's exact length and digest against its recorded facts.
-///
-/// # Errors
-///
-/// Returns [`HotStageError::MissingRun`] when the run is absent,
-/// [`HotStageError::RunMismatch`] when its bytes contradict the record, and
-/// [`HotStageError::Io`] for read failures.
-async fn validate_run(path: &Path, run: &StagedRunFile) -> Result<(), HotStageError> {
-    let metadata = match tokio::fs::metadata(path).await {
-        Ok(metadata) => metadata,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return Err(HotStageError::MissingRun {
-                run: run.file_name.clone(),
-            });
-        }
-        Err(error) => return Err(stage_io("stat a staged run")(error)),
-    };
-    let mut file = tokio::fs::File::open(path)
-        .await
-        .map_err(stage_io("open a staged run"))?;
-    let mut hasher = Sha256::new();
-    let mut buffer = vec![0_u8; RUN_VALIDATION_CHUNK_BYTES];
-    loop {
-        let read = file
-            .read(&mut buffer)
-            .await
-            .map_err(stage_io("read a staged run"))?;
-        if read == 0 {
-            break;
-        }
-        hasher.update(&buffer[..read]);
-    }
-    let digest: [u8; 32] = hasher.finalize().into();
-    let digest = hex(&digest);
-    if metadata.len() != run.encoded_bytes || digest != run.sha256 {
-        return Err(HotStageError::RunMismatch {
-            run: run.file_name.clone(),
-            expected_bytes: run.encoded_bytes,
-            actual_bytes: metadata.len(),
-            expected_digest: run.sha256.clone(),
-            actual_digest: digest,
+        .map_err(stage_io("read a staging claim record"))?;
+    let record: ClaimRecord =
+        serde_json::from_slice(&bytes).map_err(|error| HotStageError::Malformed {
+            name: name.clone(),
+            detail: error.to_string(),
+        })?;
+    if record.version != CLAIM_RECORD_VERSION {
+        return Err(HotStageError::UnknownVersion {
+            name,
+            found: record.version,
+            expected: CLAIM_RECORD_VERSION,
         });
     }
-    Ok(())
+    Ok(record)
 }
 
 /// Reports whether a directory entry is itself a directory.
@@ -1130,54 +1336,30 @@ async fn is_directory(entry: &tokio::fs::DirEntry) -> Result<bool, HotStageError
         .is_dir())
 }
 
-/// Reports whether a path currently exists.
-async fn path_exists(path: &Path) -> bool {
-    tokio::fs::metadata(path).await.is_ok()
-}
-
-/// Removes a proven incomplete temporary, accepting restart-idempotent absence.
+/// Removes one file, accepting restart-idempotent absence.
 ///
 /// # Errors
 ///
 /// Returns [`HotStageError::Io`] for removal failures other than absence.
-async fn remove_if_present(path: &Path) -> Result<(), HotStageError> {
+async fn remove_file(path: &Path) -> Result<(), HotStageError> {
     match tokio::fs::remove_file(path).await {
         Ok(()) => Ok(()),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(stage_io("remove an incomplete staged temporary")(error)),
+        Err(error) => Err(stage_io("remove a staged file")(error)),
     }
 }
 
-/// Writes one member's record atomically into its existing directory.
-///
-/// The record goes to `.tmp`, is fsynced, renamed over the final name, and the
-/// member directory is fsynced so the rename is durable. A crash leaves either
-/// the previous record or the new one, plus at most a `.tmp` recovery removes.
-/// Returns the final record path.
+/// Removes one member directory, returning whether anything was removed.
 ///
 /// # Errors
 ///
-/// Returns [`HotStageError::Io`] for any local durable IO failure and
-/// [`HotStageError::Malformed`] when the record cannot be encoded.
-async fn write_record(
-    directory: &Path,
-    record: &StagedHotSourceRecordV1,
-) -> Result<PathBuf, HotStageError> {
-    let final_path = directory.join(RECORD_FILE_NAME);
-    let temporary = directory.join(TEMPORARY_RECORD_FILE_NAME);
-    let bytes = serde_json::to_vec(record).map_err(|error| HotStageError::Malformed {
-        name: RECORD_FILE_NAME.to_owned(),
-        detail: error.to_string(),
-    })?;
-    tokio::fs::write(&temporary, &bytes)
-        .await
-        .map_err(stage_io("write the staged record"))?;
-    fsync_file(&temporary).await?;
-    tokio::fs::rename(&temporary, &final_path)
-        .await
-        .map_err(stage_io("rename the staged record into place"))?;
-    fsync_directory(directory).await?;
-    Ok(final_path)
+/// Returns [`HotStageError::Io`] for removal failures other than absence.
+async fn remove_directory(path: &Path) -> Result<bool, HotStageError> {
+    match tokio::fs::remove_dir_all(path).await {
+        Ok(()) => Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(stage_io("remove a staged member directory")(error)),
+    }
 }
 
 /// Counter of every fsync the staged namespace issues, files and
@@ -1218,7 +1400,7 @@ async fn fsync_directory(path: &Path) -> Result<(), HotStageError> {
     Ok(())
 }
 
-/// Renders bytes as lowercase hex for durable records and path components.
+/// Renders bytes as lowercase hex for durable facts and path components.
 fn hex(bytes: &[u8; 32]) -> String {
     use std::fmt::Write as _;
 
@@ -1245,872 +1427,261 @@ fn unhex(value: &str) -> Option<[u8; 32]> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::catalog::layout::{TimeGranularity, TimePartition};
-    use crate::namespaces::BifrostNamespace;
-    use crate::tables::DomainTable as _;
+    use crate::catalog::TenantTableBinding;
+    use crate::scribe::member_stager::{
+        ScribeMemberStager, StageMemberRequest, StagedMemberOrigin, tests::frozen_member,
+    };
 
-    /// Builds one assembly key for the staged-namespace fixtures.
+    /// Stages one complete 64-row member of `tenant`'s fixture table at
+    /// `shard`/`generation`, returning its key and identity.
     ///
     /// # Panics
     ///
-    /// Panics when the fixed fixture literals do not resolve, which would be a
-    /// fixture bug rather than staged-namespace behavior.
-    fn fixture_key() -> ScribeAssemblyKey {
-        ScribeAssemblyKey::new(
-            DataTenantId::new_v7(),
-            TableRef::new(BifrostNamespace::Bifrost, "events"),
-            SchemaFingerprint([3; 32]),
-            TableVersion::INITIAL.next().expect("version 2"),
-            TimePartition::new(
-                TimeGranularity::Hour,
-                chrono::DateTime::from_timestamp(1_772_150_400, 0)
-                    .expect("a fixed representable instant"),
-            )
-            .expect("a fixed hour boundary")
-            .into(),
-            StreamIdentity::new(NodeId::new(Uuid::from_u128(11)), WriterEpoch::new(6)),
-        )
-    }
-
-    /// Writes one fsynced run into a member directory and describes it.
-    ///
-    /// # Panics
-    ///
-    /// Panics when the fixture run cannot be written.
-    async fn write_run(directory: &Path, file_name: &str, contents: &[u8]) -> StagedRunFile {
-        tokio::fs::create_dir_all(directory)
+    /// Panics when the member cannot encode or become durable.
+    async fn stage_member(
+        stage: &Arc<ScribeHotStage>,
+        tenant: DataTenantId,
+        shard: u16,
+        generation: u64,
+    ) -> (ScribeAssemblyKey, StagedMemberId) {
+        let frozen = frozen_member(tenant, 64);
+        let binding = TenantTableBinding::resolve((tenant, frozen.seal_key.table.clone()))
+            .expect("tenant binding");
+        let layout = crate::tables::hourly_test_layout(frozen.schema.as_ref());
+        let stager = ScribeMemberStager::new(Arc::clone(stage));
+        let wal = generation * 10;
+        let staged = stager
+            .encode_runs(StageMemberRequest {
+                frozen: &frozen,
+                binding: &binding,
+                layout: &layout,
+                origin: StagedMemberOrigin {
+                    node_id: NodeId::new(Uuid::from_u128(0x5eed)),
+                    writer_epoch: WriterEpoch::new(3),
+                    shard,
+                    generation,
+                    wal: StagedLsnRange {
+                        min: wal,
+                        max: wal + 9,
+                    },
+                },
+                memory: crate::resources::ScribeResources::for_test(),
+                ready_at: Utc::now(),
+            })
+            .expect("the member encodes");
+        let key = staged.key().clone();
+        let member = staged.member();
+        stager
+            .publish_ready(staged)
             .await
-            .expect("fixture member directory");
-        tokio::fs::write(directory.join(file_name), contents)
-            .await
-            .expect("fixture run writes");
-        let digest: [u8; 32] = Sha256::digest(contents).into();
-        StagedRunFile::new(file_name.to_owned(), contents.len() as u64, 4, digest)
+            .expect("the member becomes durable");
+        (key, member)
     }
 
-    /// Returns the fixed instant fixtures record as their ready time.
+    /// Tears one member the way a crash before its runs synced can: its first
+    /// run loses its tail, and with it the footer.
     ///
     /// # Panics
     ///
-    /// Panics when the fixed instant is not representable.
-    fn ready_at() -> DateTime<Utc> {
-        chrono::DateTime::from_timestamp(1_772_150_460, 0).expect("a fixed representable instant")
+    /// Panics when the member directory cannot be listed or truncated.
+    fn tear(stage: &ScribeHotStage, key: &ScribeAssemblyKey, member: StagedMemberId) {
+        let mut runs: Vec<_> = std::fs::read_dir(stage.member_directory(key, member))
+            .expect("member directory lists")
+            .map(|entry| entry.expect("member entry").path())
+            .collect();
+        runs.sort();
+        let run = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&runs[0])
+            .expect("run opens");
+        let length = run.metadata().expect("run stats").len();
+        run.set_len(length / 2).expect("run truncates");
     }
 
-    /// A published record survives a restart and rebuilds its own claim scope.
+    /// Returns a fixed claim identity for record fixtures.
+    fn claim() -> StagingClaimId {
+        StagingClaimId::from_hex(&"ab".repeat(32)).expect("a 32-byte hex identity")
+    }
+
+    /// A torn member is discarded at recovery, and so is every later
+    /// generation of its shard and key, while other shards keep theirs.
     ///
-    /// Recovery has no memtable and possibly no WAL, so everything the ready
-    /// index needs has to come back out of the record itself.
+    /// The later generation is complete, but it could only have registered
+    /// after the torn one, so the WAL still holds both; keeping it would fold
+    /// a watermark past the torn member's rows and replay would skip them.
     ///
     /// # Panics
     ///
-    /// Panics when a fixture write or recovery is refused.
+    /// Panics when staging or recovery fails, or recovery keeps a member
+    /// behind a torn one or drops one on another shard.
     #[tokio::test]
-    async fn a_staged_record_round_trips_and_rebuilds_its_assembly_key() {
-        let directory = tempfile::tempdir().expect("staging root");
-        let stage = ScribeHotStage::new(directory.path().join("hot-stage"));
-        let key = fixture_key();
-        let member = StagedMemberId::new(4, 12);
-        let run = write_run(
-            &stage.member_directory(&key, member),
-            "run-0.parquet",
-            b"sorted-run-bytes",
-        )
-        .await;
-        let record = StagedHotSourceRecordV1::ready(
-            &key,
-            member,
-            StagedLsnRange { min: 10, max: 42 },
-            vec![run],
-            64,
-            ready_at(),
-        );
-        stage
-            .publish_record(&key, &record)
-            .await
-            .expect("the record publishes");
+    async fn a_torn_member_is_discarded_with_every_later_generation_of_its_shard() {
+        let root = tempfile::tempdir().expect("staging root");
+        let stage = Arc::new(ScribeHotStage::new(root.path().join("stage")));
+        let tenant = DataTenantId::new_v7();
+        let (key, torn) = stage_member(&stage, tenant, 1, 1).await;
+        let (_, later) = stage_member(&stage, tenant, 1, 2).await;
+        let (_, other_shard) = stage_member(&stage, tenant, 2, 1).await;
+        tear(&stage, &key, torn);
 
         let recovered = stage
             .recover()
             .await
-            .expect("recovery validates the member");
-        assert_eq!(recovered.len(), 1);
-        let members = recovered
-            .get(&key)
-            .expect("the member recovers under its key");
-        assert_eq!(members.len(), 1);
-        let recovered_member = &members[0];
-        assert_eq!(recovered_member.record(), &record);
-        assert_eq!(recovered_member.key(), &key);
-        assert!(recovered_member.record().state().is_ready());
-        assert_eq!(recovered_member.record().wal_range().max, 42);
+            .expect("recovery discards torn members");
+        let kept = &recovered[&key];
         assert_eq!(
-            recovered_member.run_paths(),
-            vec![stage.member_directory(&key, member).join("run-0.parquet")]
+            kept.ready
+                .iter()
+                .map(StagedMember::member)
+                .collect::<Vec<_>>(),
+            vec![other_shard],
+            "only the other shard's member survives"
         );
-
-        let ready = recovered_member
-            .record()
-            .ready_member("member.staged.json")
-            .expect("the member projects into the ready index");
-        assert_eq!(ready.id(), member);
-        assert_eq!(ready.raw_bytes(), 64);
-        assert_eq!(ready.encoded_bytes(), 16);
-        assert_eq!(ready.ready_at(), ready_at());
+        for member in [torn, later] {
+            assert!(!stage.member_directory(&key, member).exists());
+        }
     }
 
-    /// A staged record's WAL range reaches its own shard's manifest at startup
-    /// and before retirement removes the record, and a shard without WAL folds
-    /// nothing.
+    /// A claim without a commit recovers under its original identity with
+    /// every member it names, and none of them is offered as ready.
     ///
     /// # Panics
     ///
-    /// Panics when a fixture write, recovery, retirement, or manifest read is
-    /// refused, or a manifest does not hold the expected watermark.
+    /// Panics when staging, formation, or recovery fails, or the claim
+    /// recovers with another identity or membership.
     #[tokio::test]
-    async fn staged_wal_ranges_fold_into_their_shard_manifest() {
-        let directory = tempfile::tempdir().expect("staging root");
-        let wal_root = directory.path().join("wal");
-        let stage =
-            ScribeHotStage::new(directory.path().join("hot-stage")).with_wal_root(wal_root.clone());
-        let key = fixture_key();
-        let stream = StreamIdentity::new(key.node_id(), key.writer_epoch());
-        let manifest =
-            |shard: u8| crate::scribe::replay::shard_manifest_path(&wal_root, stream, shard);
-        std::fs::create_dir_all(manifest(4).parent().expect("shard directory"))
-            .expect("shard 4 WAL directory");
-        let stage_member = |member: StagedMemberId, max: u64| {
-            let stage = &stage;
-            let key = &key;
-            async move {
-                let run = write_run(
-                    &stage.member_directory(key, member),
-                    "run-0.parquet",
-                    b"sorted-run-bytes",
-                )
-                .await;
-                let record = StagedHotSourceRecordV1::ready(
-                    key,
-                    member,
-                    StagedLsnRange { min: 1, max },
-                    vec![run],
-                    64,
-                    ready_at(),
-                );
-                stage
-                    .publish_record(key, &record)
-                    .await
-                    .expect("the record publishes");
-            }
-        };
-        let sealed = |shard: u8| {
-            crate::scribe::manifest::read_manifest(manifest(shard))
-                .expect("manifest read")
-                .and_then(|manifest| manifest.get_sealed_lsn(&key.seal_key()))
-                .map(crate::scribe::wal::WalLsn::as_u64)
-        };
-
-        stage_member(StagedMemberId::new(4, 12), 42).await;
-        assert_eq!(sealed(4), None, "staging writes no manifest");
-        stage.recover().await.expect("recovery");
-        assert_eq!(sealed(4), Some(42), "startup folds a live record");
-
-        stage_member(StagedMemberId::new(4, 13), 90).await;
+    async fn a_claim_without_a_commit_recovers_as_itself() {
+        let root = tempfile::tempdir().expect("staging root");
+        let stage = Arc::new(ScribeHotStage::new(root.path().join("stage")));
+        let tenant = DataTenantId::new_v7();
+        let (key, first) = stage_member(&stage, tenant, 1, 1).await;
+        let (_, second) = stage_member(&stage, tenant, 1, 2).await;
         stage
-            .retire_all(&key, &[StagedMemberId::new(4, 13)])
+            .form_claim(&key, claim(), &[first, second])
             .await
-            .expect("retirement");
-        assert_eq!(sealed(4), Some(90), "retirement folds before removal");
+            .expect("the claim forms");
 
-        stage_member(StagedMemberId::new(5, 1), 7).await;
-        stage
-            .retire_all(&key, &[StagedMemberId::new(5, 1)])
-            .await
-            .expect("retirement on the shared lane");
+        let recovered = stage.recover().await.expect("recovery joins the claim");
+        let kept = &recovered[&key];
+        assert!(kept.ready.is_empty(), "claimed members are not ready");
+        assert_eq!(kept.claims.len(), 1);
+        assert_eq!(kept.claims[0].claim, claim());
         assert_eq!(
-            sealed(5),
-            Some(7),
-            "a shard whose records share the volume lane folds into its own manifest"
-        );
-        assert_eq!(sealed(4), Some(90), "another shard's manifest is untouched");
-    }
-
-    /// A system-owner record decodes again, but only the audit log may use it.
-    ///
-    /// Audit publication freezes members under the system owner; recovery
-    /// must read them back instead of failing boot, while every other table
-    /// keeps refusing the system owner.
-    ///
-    /// # Panics
-    ///
-    /// Panics when the record cannot be encoded or decoded.
-    #[test]
-    fn a_system_owner_record_decodes_and_is_limited_to_the_audit_log() {
-        let key = fixture_key();
-        let mut record = StagedHotSourceRecordV1::ready(
-            &key,
-            StagedMemberId::new(4, 1),
-            StagedLsnRange { min: 1, max: 2 },
-            Vec::new(),
-            64,
-            ready_at(),
-        );
-        record.tenant = DataTenantId::SYSTEM_OWNER;
-        let bytes = serde_json::to_vec(&record).expect("the record encodes");
-        let decoded: StagedHotSourceRecordV1 =
-            serde_json::from_slice(&bytes).expect("a system-owner record decodes");
-        assert_eq!(decoded, record);
-        assert!(
-            decoded.assembly_key(RECORD_FILE_NAME).is_err(),
-            "a non-audit table refuses the system owner"
-        );
-
-        record.table_fqn = TableRef::new(BifrostNamespace::Audit, AuditLogTable::NAME).fqn();
-        assert!(
-            record.assembly_key(RECORD_FILE_NAME).is_ok(),
-            "the audit log admits the system owner"
+            kept.claims[0]
+                .members
+                .iter()
+                .map(StagedMember::member)
+                .collect::<Vec<_>>(),
+            vec![first, second]
         );
     }
 
-    /// An incomplete record and the runs it never named are removed and never
-    /// counted as a query source.
-    ///
-    /// A `.tmp` record was never renamed, so nothing ever depended on it. Runs
-    /// without a record are just as worthless: a member's WAL stays
-    /// authoritative for its rows until its record is published, so replay
-    /// stages those rows again.
+    /// Recovery stops on a claim that names a torn member and on a claim
+    /// record it cannot read, rather than publishing fewer rows than the
+    /// claim owns or guessing its membership.
     ///
     /// # Panics
     ///
-    /// Panics when a fixture write or recovery is refused.
+    /// Panics when recovery accepts either state.
     #[tokio::test]
-    async fn recovery_removes_incomplete_temporaries_and_keeps_the_wal_authoritative() {
-        let directory = tempfile::tempdir().expect("staging root");
-        let stage = ScribeHotStage::new(directory.path().join("hot-stage"));
-        let key = fixture_key();
-        let member = StagedMemberId::new(1, 1);
-        let member_directory = stage.member_directory(&key, member);
-        let _ = write_run(&member_directory, "run-0.parquet", b"orphaned").await;
-        tokio::fs::write(
-            member_directory.join("member.staged.json.tmp"),
-            b"{\"version\":1",
-        )
-        .await
-        .expect("fixture temporary writes");
-
-        let recovered = stage.recover().await.expect("recovery skips the temporary");
-        assert!(recovered.is_empty());
-        assert!(
-            !path_exists(&member_directory.join("member.staged.json.tmp")).await,
-            "a proven incomplete temporary is removed"
-        );
-        assert!(
-            !path_exists(&member_directory).await,
-            "runs no record names are removed with their directory"
-        );
-    }
-
-    /// A record this server does not understand fails closed with remediation.
-    ///
-    /// # Panics
-    ///
-    /// Panics when a fixture write succeeds where it should not, or recovery
-    /// unexpectedly succeeds.
-    #[tokio::test]
-    async fn recovery_fails_closed_on_an_unknown_record_version() {
-        let directory = tempfile::tempdir().expect("staging root");
-        let stage = ScribeHotStage::new(directory.path().join("hot-stage"));
-        let key = fixture_key();
-        let member = StagedMemberId::new(2, 3);
-        let member_directory = stage.member_directory(&key, member);
-        let run = write_run(&member_directory, "run-0.parquet", b"future-bytes").await;
-        let record = StagedHotSourceRecordV1::ready(
-            &key,
-            member,
-            StagedLsnRange { min: 1, max: 2 },
-            vec![run],
-            64,
-            ready_at(),
-        );
-        let mut encoded: serde_json::Value =
-            serde_json::to_value(&record).expect("the record encodes");
-        encoded["version"] = serde_json::json!(STAGED_RECORD_VERSION + 1);
-        tokio::fs::write(
-            member_directory.join("member.staged.json"),
-            serde_json::to_vec(&encoded).expect("the altered record encodes"),
-        )
-        .await
-        .expect("fixture record writes");
-
-        let error = stage
-            .recover()
-            .await
-            .expect_err("an unknown version is never silently upgraded");
-        assert!(
-            matches!(
-                error,
-                HotStageError::UnknownVersion {
-                    found,
-                    expected: STAGED_RECORD_VERSION,
-                    ..
-                } if found == STAGED_RECORD_VERSION + 1
-            ),
-            "unexpected refusal: {error}"
-        );
-    }
-
-    /// A run whose bytes contradict its record is never served.
-    ///
-    /// This is the check that makes the WAL-retirement boundary safe: a run
-    /// truncated by a crash after fsync of the record must not answer reads.
-    ///
-    /// # Panics
-    ///
-    /// Panics when a fixture write is refused or recovery unexpectedly passes.
-    #[tokio::test]
-    async fn recovery_fails_closed_when_a_run_contradicts_its_record() {
-        let directory = tempfile::tempdir().expect("staging root");
-        let stage = ScribeHotStage::new(directory.path().join("hot-stage"));
-        let key = fixture_key();
-        let member = StagedMemberId::new(7, 5);
-        let member_directory = stage.member_directory(&key, member);
-        let run = write_run(&member_directory, "run-0.parquet", b"complete-run").await;
-        let record = StagedHotSourceRecordV1::ready(
-            &key,
-            member,
-            StagedLsnRange { min: 3, max: 9 },
-            vec![run],
-            64,
-            ready_at(),
-        );
+    async fn recovery_fails_closed_on_a_torn_claim_member_or_an_unreadable_claim() {
+        let root = tempfile::tempdir().expect("staging root");
+        let stage = Arc::new(ScribeHotStage::new(root.path().join("stage")));
+        let tenant = DataTenantId::new_v7();
+        let (key, member) = stage_member(&stage, tenant, 1, 1).await;
         stage
-            .publish_record(&key, &record)
+            .form_claim(&key, claim(), &[member])
             .await
-            .expect("the record publishes");
-        tokio::fs::write(member_directory.join("run-0.parquet"), b"truncated")
-            .await
-            .expect("fixture truncation writes");
+            .expect("the claim forms");
+        let record = stage.key_directory(&key).join(claim_record_name(claim()));
+        let formed = std::fs::read(&record).expect("the claim record reads");
 
-        let error = stage
-            .recover()
-            .await
-            .expect_err("contradicted bytes are never served");
-        assert!(
-            matches!(
-                error,
-                HotStageError::RunMismatch {
-                    expected_bytes: 12,
-                    actual_bytes: 9,
-                    ..
-                }
-            ),
-            "unexpected refusal: {error}"
-        );
+        std::fs::write(&record, b"{").expect("the record is overwritten");
+        assert!(matches!(
+            stage.recover().await,
+            Err(HotStageError::Malformed { .. })
+        ));
 
-        tokio::fs::remove_file(member_directory.join("run-0.parquet"))
-            .await
-            .expect("fixture removal");
-        let missing = stage
-            .recover()
-            .await
-            .expect_err("a missing run is never served");
-        assert!(
-            matches!(missing, HotStageError::MissingRun { .. }),
-            "unexpected refusal: {missing}"
-        );
+        std::fs::write(&record, formed).expect("the record is restored");
+        tear(&stage, &key, member);
+        assert!(matches!(
+            stage.recover().await,
+            Err(HotStageError::MissingMember { .. })
+        ));
     }
 
-    /// The first record published under a key also syncs the staging root.
-    ///
-    /// A member's record is durable only if every directory entry on its path
-    /// is: the record in its member directory, the member directory in its key
-    /// directory, and the key directory in the staging root. Key directories
-    /// are created once and never removed, so the root is synced once per key
-    /// rather than on every publication.
+    /// A member costs two syncs to become durable, three for the first member
+    /// of a key; a claim record costs two at formation and two at commit;
+    /// retirement costs one shared sync, and nothing else syncs.
     ///
     /// # Panics
     ///
-    /// Panics when a fixture write or publication is refused, or when a
-    /// publication issues a different number of syncs.
+    /// Panics when a step fails or issues a different number of syncs.
     #[tokio::test(flavor = "current_thread")]
-    async fn the_first_record_of_a_key_syncs_the_staging_root_once() {
+    async fn a_claim_syncs_its_record_only_at_formation_and_commit() {
         let recorder = wyrd_bench::BenchmarkRecorder::default();
         let _guard = metrics::set_default_local_recorder(&recorder);
         let syncs = || {
             recorder
                 .snapshot()
                 .counters
-                .get(super::STAGE_FSYNCS_TOTAL)
+                .get(STAGE_FSYNCS_TOTAL)
                 .copied()
                 .unwrap_or(0)
         };
-        let directory = tempfile::tempdir().expect("staging root");
-        let stage = ScribeHotStage::new(directory.path().join("hot-stage"));
-        let key = fixture_key();
-        let mut costs = Vec::new();
-        for generation in 0..2 {
-            let member = StagedMemberId::new(1, generation);
-            let run = write_run(
-                &stage.member_directory(&key, member),
-                "run-0.parquet",
-                b"member-bytes",
-            )
-            .await;
-            let record = StagedHotSourceRecordV1::ready(
-                &key,
-                member,
-                StagedLsnRange { min: 1, max: 1 },
-                vec![run],
-                64,
-                ready_at(),
-            );
-            let before = syncs();
-            stage
-                .publish_record(&key, &record)
-                .await
-                .expect("the record publishes");
-            costs.push(syncs() - before);
-        }
+        let root = tempfile::tempdir().expect("staging root");
+        let stage = Arc::new(ScribeHotStage::new(root.path().join("stage")));
+        let tenant = DataTenantId::new_v7();
+        let before = syncs();
+        let (key, first) = stage_member(&stage, tenant, 1, 1).await;
+        let first_cost = syncs() - before;
+        let before = syncs();
+        let (_, second) = stage_member(&stage, tenant, 1, 2).await;
         assert_eq!(
-            costs,
-            vec![4, 3],
-            "the record, member, and key directories sync every time; the root only for a new key"
+            (first_cost, syncs() - before),
+            (2, 1),
+            "the key directory syncs per member, the root once per key"
         );
-    }
-
-    /// One claim's lifecycle costs two syncs per member per state and one
-    /// shared sync to retire them all.
-    ///
-    /// Each member's record is its own file in its own directory, so moving it
-    /// to a new state durably needs the record and that directory synced. The
-    /// key directory holding every member directory already names them, so a
-    /// state change never re-syncs it; retirement removes every member
-    /// directory from that one key directory and syncs it once.
-    ///
-    /// # Panics
-    ///
-    /// Panics when a fixture write, transition, or retirement is refused, or
-    /// when a step issues a different number of syncs.
-    #[tokio::test(flavor = "current_thread")]
-    async fn a_claim_costs_two_syncs_per_member_state_and_one_to_retire() {
-        /// Members in the fixture claim; more than one, so a per-member cost cannot
-        /// pass as a per-claim one.
-        const MEMBERS: u64 = 4;
-        let recorder = wyrd_bench::BenchmarkRecorder::default();
-        let _guard = metrics::set_default_local_recorder(&recorder);
-        let syncs = || {
-            recorder
-                .snapshot()
-                .counters
-                .get(super::STAGE_FSYNCS_TOTAL)
-                .copied()
-                .unwrap_or(0)
-        };
-        let directory = tempfile::tempdir().expect("staging root");
-        let stage = ScribeHotStage::new(directory.path().join("hot-stage"));
-        let key = fixture_key();
-        let members: Vec<StagedMemberId> = (0..MEMBERS)
-            .map(|generation| StagedMemberId::new(1, generation))
-            .collect();
-        for member in &members {
-            let run = write_run(
-                &stage.member_directory(&key, *member),
-                "run-0.parquet",
-                b"member-bytes",
-            )
-            .await;
-            let record = StagedHotSourceRecordV1::ready(
-                &key,
-                *member,
-                StagedLsnRange { min: 1, max: 1 },
-                vec![run],
-                64,
-                ready_at(),
-            );
-            stage
-                .publish_record(&key, &record)
-                .await
-                .expect("the record publishes");
-        }
+        let members = [first, second];
 
         let before = syncs();
-        for member in &members {
-            stage
-                .transition(
-                    &key,
-                    *member,
-                    StagedMemberState::Claimed {
-                        claim_id: "0011".to_owned(),
-                    },
-                )
-                .await
-                .expect("ready moves to claimed");
-        }
+        stage
+            .form_claim(&key, claim(), &members)
+            .await
+            .expect("the claim forms");
         assert_eq!(
             syncs() - before,
-            2 * MEMBERS,
-            "a state change syncs each member's record and directory, nothing more"
+            2,
+            "formation syncs the record and its directory"
         );
-
         let before = syncs();
         stage
-            .retire_all(&key, &members)
+            .commit_claim(
+                &key,
+                claim(),
+                &members,
+                ClaimCommit {
+                    file_list_commit_key: "node:10:29".to_owned(),
+                    published_object_identities: vec!["hot-0.parquet".to_owned()],
+                },
+            )
             .await
-            .expect("retirement removes every member");
+            .expect("the commit records");
+        assert_eq!(
+            syncs() - before,
+            2,
+            "the commit syncs the record and its directory"
+        );
+        let before = syncs();
+        stage
+            .retire_claim(&key, claim(), &members)
+            .await
+            .expect("the claim retires");
         assert_eq!(
             syncs() - before,
             1,
-            "retiring a claim's members syncs their shared key directory once"
+            "retirement syncs the key directory once"
         );
         assert!(stage.recover().await.expect("recovery rescans").is_empty());
-    }
-
-    /// Member state moves forward only, and retirement removes the member.
-    ///
-    /// # Panics
-    ///
-    /// Panics when a fixture write, transition, or recovery is refused.
-    #[tokio::test]
-    async fn member_state_moves_forward_only_until_retirement() {
-        let directory = tempfile::tempdir().expect("staging root");
-        let stage = ScribeHotStage::new(directory.path().join("hot-stage"));
-        let key = fixture_key();
-        let member = StagedMemberId::new(9, 2);
-        let run = write_run(
-            &stage.member_directory(&key, member),
-            "run-0.parquet",
-            b"member-bytes",
-        )
-        .await;
-        let record = StagedHotSourceRecordV1::ready(
-            &key,
-            member,
-            StagedLsnRange { min: 4, max: 4 },
-            vec![run],
-            64,
-            ready_at(),
-        );
-        stage
-            .publish_record(&key, &record)
-            .await
-            .expect("the record publishes");
-
-        let claim = StagedMemberState::Claimed {
-            claim_id: "0011".to_owned(),
-        };
-        let claimed = stage
-            .transition(&key, member, claim.clone())
-            .await
-            .expect("ready moves to claimed");
-        assert_eq!(claimed.state(), &claim);
-        assert!(!claimed.state().is_ready());
-
-        let replayed = stage
-            .transition(&key, member, claim.clone())
-            .await
-            .expect("exact durable transition replay is idempotent");
-        assert_eq!(replayed.state(), &claim);
-        // A different claim at the same state, or returning to ready, would let
-        // one member's rows be published under two identities.
-        let refused = stage
-            .transition(
-                &key,
-                member,
-                StagedMemberState::Claimed {
-                    claim_id: "0022".to_owned(),
-                },
-            )
-            .await
-            .expect_err("a contradictory same-state identity is refused");
-        assert!(
-            matches!(
-                refused,
-                HotStageError::Backwards {
-                    from: "claimed",
-                    to: "claimed"
-                }
-            ),
-            "unexpected refusal: {refused}"
-        );
-        let backwards = stage
-            .transition(&key, member, StagedMemberState::Ready)
-            .await
-            .expect_err("a claimed member never returns to ready");
-        assert!(
-            matches!(backwards, HotStageError::Backwards { to: "ready", .. }),
-            "unexpected refusal: {backwards}"
-        );
-    }
-
-    /// A published member recovers as published and retires exactly once.
-    ///
-    /// # Panics
-    ///
-    /// Panics when a fixture write, transition, or recovery is refused.
-    #[tokio::test]
-    async fn a_published_member_recovers_and_retires() {
-        let directory = tempfile::tempdir().expect("staging root");
-        let stage = ScribeHotStage::new(directory.path().join("hot-stage"));
-        let key = fixture_key();
-        let member = StagedMemberId::new(9, 2);
-        let run = write_run(
-            &stage.member_directory(&key, member),
-            "run-0.parquet",
-            b"member-bytes",
-        )
-        .await;
-        let record = StagedHotSourceRecordV1::ready(
-            &key,
-            member,
-            StagedLsnRange { min: 4, max: 4 },
-            vec![run],
-            64,
-            ready_at(),
-        );
-        stage
-            .publish_record(&key, &record)
-            .await
-            .expect("the record publishes");
-        stage
-            .transition(
-                &key,
-                member,
-                StagedMemberState::Claimed {
-                    claim_id: "0011".to_owned(),
-                },
-            )
-            .await
-            .expect("ready moves to claimed");
-
-        let published = stage
-            .transition(
-                &key,
-                member,
-                StagedMemberState::CleanupPending {
-                    claim_id: "0011".to_owned(),
-                    file_list_commit_key: "commit-1".to_owned(),
-                    published_object_identities: vec!["objects/hot-0.parquet".to_owned()],
-                    persisted_lsn_ranges: vec![StagedLsnRange { min: 4, max: 4 }],
-                },
-            )
-            .await
-            .expect("claimed moves forward to cleanup pending");
-        assert_eq!(published.state().label(), "cleanup_pending");
-
-        let recovered = stage
-            .recover()
-            .await
-            .expect("the published member recovers");
-        assert_eq!(
-            recovered
-                .get(&key)
-                .expect("the member recovers under its key")[0]
-                .record()
-                .state()
-                .label(),
-            "cleanup_pending"
-        );
-
-        stage
-            .retire(&key, member)
-            .await
-            .expect("retirement removes it");
-        assert!(
-            stage
-                .recover()
-                .await
-                .expect("recovery scans an empty root")
-                .is_empty()
-        );
-        let unknown = stage
-            .transition(
-                &key,
-                member,
-                StagedMemberState::CleanupPending {
-                    claim_id: "0011".to_owned(),
-                    file_list_commit_key: "commit-1".to_owned(),
-                    published_object_identities: vec!["hot/object.parquet".to_owned()],
-                    persisted_lsn_ranges: vec![StagedLsnRange { min: 1, max: 9 }],
-                },
-            )
-            .await
-            .expect_err("a retired member is unknown");
-        assert!(
-            matches!(
-                unknown,
-                HotStageError::UnknownMember {
-                    shard: 9,
-                    generation: 2
-                }
-            ),
-            "unexpected refusal: {unknown}"
-        );
-        stage
-            .retire(&key, member)
-            .await
-            .expect("retiring an absent member is idempotent");
-    }
-
-    /// An unsettled claim's members come back owned by that same claim.
-    ///
-    /// Restoring them as free would let a restarted pod take a second claim
-    /// over rows an interrupted publication may already have written.
-    ///
-    /// # Panics
-    ///
-    /// Panics when a fixture write, transition, or recovery is refused.
-    #[tokio::test]
-    async fn a_claimed_member_recovers_owned_by_its_claim() {
-        let directory = tempfile::tempdir().expect("staging root");
-        let stage = ScribeHotStage::new(directory.path().join("hot-stage"));
-        let key = fixture_key();
-        let member = StagedMemberId::new(6, 1);
-        let run = write_run(
-            &stage.member_directory(&key, member),
-            "run-0.parquet",
-            b"claimed-bytes",
-        )
-        .await;
-        let record = StagedHotSourceRecordV1::ready(
-            &key,
-            member,
-            StagedLsnRange { min: 8, max: 8 },
-            vec![run],
-            64,
-            ready_at(),
-        );
-        stage
-            .publish_record(&key, &record)
-            .await
-            .expect("the record publishes");
-        let claim_id = "a".repeat(64);
-        let claim = StagingClaimId::from_hex(&claim_id).expect("the fixture identity parses");
-        stage
-            .transition(
-                &key,
-                member,
-                StagedMemberState::Claimed {
-                    claim_id: claim_id.clone(),
-                },
-            )
-            .await
-            .expect("ready moves to claimed");
-
-        let recovered = stage.recover().await.expect("the claimed member recovers");
-        let staged = &recovered
-            .get(&key)
-            .expect("the member recovers under its key")[0];
-        assert_eq!(
-            staged.recovered().expect("the member projects"),
-            Some(RecoveredMember::Claimed {
-                claim,
-                member: staged
-                    .record()
-                    .ready_member("member.staged.json")
-                    .expect("the member projects into the ready index"),
-            })
-        );
-
-        // Publishing keeps the same ownership: the operation may still be
-        // uncertain, and the claim that wrote it is the one that reconciles it.
-        stage
-            .transition(
-                &key,
-                member,
-                StagedMemberState::Publishing {
-                    claim_id: claim_id.clone(),
-                    operation_id: Uuid::from_u128(5),
-                },
-            )
-            .await
-            .expect("claimed moves to publishing");
-        let recovered = stage
-            .recover()
-            .await
-            .expect("the publishing member recovers");
-        let staged = &recovered
-            .get(&key)
-            .expect("the member recovers under its key")[0];
-        assert!(matches!(
-            staged.recovered().expect("the member projects"),
-            Some(RecoveredMember::Claimed { .. })
-        ));
-
-        // Once published, a hot object serves the rows and the member is no
-        // longer assembly work.
-        stage
-            .transition(
-                &key,
-                member,
-                StagedMemberState::CleanupPending {
-                    claim_id,
-                    file_list_commit_key: "commit-1".to_owned(),
-                    published_object_identities: vec!["objects/hot-0.parquet".to_owned()],
-                    persisted_lsn_ranges: vec![StagedLsnRange { min: 8, max: 8 }],
-                },
-            )
-            .await
-            .expect("publishing moves to cleanup pending");
-        let recovered = stage
-            .recover()
-            .await
-            .expect("the published member recovers");
-        let staged = &recovered
-            .get(&key)
-            .expect("the member recovers under its key")[0];
-        assert_eq!(staged.recovered().expect("the member projects"), None);
-    }
-
-    /// A claim identity a record cannot have written refuses rather than resumes.
-    ///
-    /// # Panics
-    ///
-    /// Panics when a fixture write or recovery is refused.
-    #[tokio::test]
-    async fn a_malformed_claim_identity_refuses_recovery_projection() {
-        let directory = tempfile::tempdir().expect("staging root");
-        let stage = ScribeHotStage::new(directory.path().join("hot-stage"));
-        let key = fixture_key();
-        let member = StagedMemberId::new(3, 4);
-        let run = write_run(
-            &stage.member_directory(&key, member),
-            "run-0.parquet",
-            b"claimed-bytes",
-        )
-        .await;
-        let record = StagedHotSourceRecordV1::ready(
-            &key,
-            member,
-            StagedLsnRange { min: 2, max: 2 },
-            vec![run],
-            64,
-            ready_at(),
-        );
-        stage
-            .publish_record(&key, &record)
-            .await
-            .expect("the record publishes");
-        stage
-            .transition(
-                &key,
-                member,
-                StagedMemberState::Claimed {
-                    claim_id: "not-a-digest".to_owned(),
-                },
-            )
-            .await
-            .expect("ready moves to claimed");
-
-        let recovered = stage.recover().await.expect("the record itself is valid");
-        let staged = &recovered
-            .get(&key)
-            .expect("the member recovers under its key")[0];
-        let error = staged
-            .recovered()
-            .expect_err("an unrenderable claim identity is never resumed");
-        assert!(
-            matches!(error, HotStageError::Invalid { .. }),
-            "unexpected refusal: {error}"
-        );
     }
 }

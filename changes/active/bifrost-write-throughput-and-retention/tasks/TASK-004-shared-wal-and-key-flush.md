@@ -637,6 +637,50 @@ below-target requests were acknowledged and staged while dwell held publication
 runs as one object and reads back all 100 rows once. Command:
 `mise exec -- scripts/postgres/with-test-postgres.sh -- bash -lc 'mise run db:migrate:inner >/dev/null && cargo nextest run --locked -p wyrd-testing --test scribe -P journey --run-ignored=all -E "test(=staging::small_members_stage_as_footer_runs_and_publish_once_after_restart)"'`.
 
+Footer runs and claim records (steps 1–3), GREEN:
+- Same command: the journey passes. `key_flush::*` stays 4/4 in the same
+  run (`-E "test(/staging::|key_flush::/)"`, 5/5).
+- Owner tests in `hot_stage.rs`, written with the new design, so no RED of
+  their own:
+  - `a_torn_member_is_discarded_with_every_later_generation_of_its_shard`
+    (a torn N‑1 discards a complete N on its shard, because the watermark fold
+    would otherwise make replay skip N‑1's rows);
+  - `a_claim_without_a_commit_recovers_as_itself`;
+  - `recovery_fails_closed_on_a_torn_claim_member_or_an_unreadable_claim`;
+  - `a_claim_syncs_its_record_only_at_formation_and_commit` (claim record
+    syncs at formation and commit only; retirement adds one key-directory
+    sync).
+- Recovery tests re-expressed against claim records in `staging_runtime.rs`:
+  the three `a_claim_crashed_*` partial-removal cases, live-claim resume, the
+  committed-removal interruption, stranded publishing (pg) and leftovers (pg).
+  The record-state mixed-member test was deleted; partial removal covers it.
+- Scribe lib lane with Postgres: 459/459.
+  `mise exec -- scripts/postgres/with-test-postgres.sh -- bash -lc 'mise run db:migrate:inner >/dev/null && cargo nextest run --locked -p vala-bifrost-redux --lib --features test-support --no-fail-fast -E "test(/^scribe::/)"'`.
+- Single ready instant: the footer facts and the live registration now take
+  `ready_at` from `StageMemberRequest`, so a restored member keeps its live
+  age (`restored_stage_republishes_backlog` failed on the encode-time stamp
+  before this).
+- Diagnosis, `wal_closeout::*_rejection_emits_exact_owner_reason` (4 tests):
+  - **Symptom:** `tests/wal_closeout.rs:275` failed in all four.
+  - **Evidence:** a trace run shows only the identity-label assertion failing.
+    `install_boot_metrics` (ddbb70627) registers
+    `bifrost_scribe_rejections_total{reason="memtable_budget"}` at zero.
+  - **Cause:** the assertion rejects any rejection key containing `table`, a
+    substring of `memtable`. The label is a bounded reason, not identity.
+  - **Fix site:** `assert_rejection` only. The emitter
+    (`ingress.rs:1059`) and the other substring checks (`mod.rs`,
+    `execution_lanes.rs`, `shards.rs`) build no Scribe and were checked.
+  - **Diagnostician** (fresh, read-only; given command, trace and diff): same
+    cause and fix site. It proposed requiring each rejection key to carry
+    exactly one `reason` label. That is applied and is stricter than before.
+- `mise run lints` flagged `encode_batch` at 8 arguments; it now takes the
+  existing `ArtifactPlan`. It also flagged `clippy::large_futures` at the four
+  `Desk::start_with` sites in `sdks/wyrd-sdk-rust/tests/integration/verifier_orchestration.rs`.
+  Following 199f0a1c5, `start_with` boxes its deployment start. No assertion
+  changed.
+- Open in C: restart cases for uncertain publication and the mid-fsync-batch
+  crash, direct upload (step 4) and the batched fsync policy (step 5).
+
 ## Verification
 
 Ordered checkpoints preserve shared WAL → routing → independent flush → staging:

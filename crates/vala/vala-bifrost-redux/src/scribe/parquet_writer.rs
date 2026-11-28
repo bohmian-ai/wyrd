@@ -19,7 +19,7 @@ use arrow::datatypes::Schema;
 use arrow::record_batch::RecordBatch;
 use iceberg::writer::file_writer::variant_shredding::VariantLayout;
 use parquet::arrow::ArrowWriter;
-use parquet::file::metadata::RowGroupMetaData;
+use parquet::file::metadata::{KeyValue, RowGroupMetaData};
 use sha2::{Digest, Sha256};
 use wyrd_spec::DataTenantId;
 
@@ -31,7 +31,6 @@ use crate::parquet::footer::BifrostFooterIdentity;
 use crate::parquet::variant_residual::{VariantWriter, variant_residual_share};
 use crate::parquet::writer_properties::bifrost_writer_properties_with_metadata;
 use crate::resources::ScribeClaimScratch;
-use crate::scribe::geometry::DEFAULT_STAGING_TARGET_FILE_SIZE_BYTES;
 use crate::scribe::memtable::FrozenMemtable;
 use crate::scribe::wal::ScribeAppendMeta;
 use parquet::basic::{Compression, ZstdLevel};
@@ -240,29 +239,25 @@ pub struct RowGroupStats {
 /// `ScribeAppendMeta` list unmodified (threaded forward for 's seal
 /// transaction).
 ///
+/// `plan` names the artifacts' directory, identity, recipe, seal tenant, and
+/// footer facts; its tenant must match both the binding and the frozen seal
+/// key.
+///
 /// # Errors
 /// Returns [`ScribeError::Internal`] when the binding, sort keys, or Parquet
 /// encoding is invalid.
 pub(crate) fn encode_batch(
     frozen: &FrozenMemtable,
     binding: &TenantTableBinding,
-    seal_tenant: DataTenantId,
-    scratch_dir: &Path,
-    object_base: &str,
-    layout: &PhysicalLayout,
+    plan: ArtifactPlan<'_>,
     memory: crate::resources::ScribeResources,
 ) -> Result<ParquetEncoded, ScribeError> {
     ParquetBatchEncoder {
         frozen,
         binding,
-        seal_tenant,
         candidates: file_candidates(&frozen.batches),
-        first_ordinal: 0,
-        scratch_dir,
-        object_base,
-        layout,
+        plan,
         memory,
-        target_object_bytes: DEFAULT_STAGING_TARGET_FILE_SIZE_BYTES,
     }
     .encode()
 }
@@ -287,6 +282,9 @@ pub struct ArtifactPlan<'a> {
     pub target_object_bytes: u64,
     /// Authenticated tenant recorded in every sealed artifact's footer.
     pub tenant: DataTenantId,
+    /// Staged-member facts stamped into every artifact's footer; only a
+    /// member's local runs carry them.
+    pub member_facts: Option<&'a KeyValue>,
 }
 
 /// Encodes one claim's already ordered rows into rolling hot objects.
@@ -339,37 +337,16 @@ struct ParquetBatchEncoder<'a> {
     frozen: &'a FrozenMemtable,
     /// Tenant-qualified physical binding validated before materialization.
     binding: &'a TenantTableBinding,
-    /// Authenticated tenant recorded in every sealed artifact's footer.
-    seal_tenant: DataTenantId,
     /// Ordered whole-batch candidates owned by this operation.
     candidates: Vec<FileCandidate>,
-    /// First generation-global artifact ordinal assigned to this candidate.
-    first_ordinal: usize,
-    /// Generation-owned scratch directory for encoded artifacts.
-    scratch_dir: &'a Path,
-    /// Deterministic object identity prefix for artifact ordinals.
-    object_base: &'a str,
-    /// Registered physical write recipe governing sort order and Bloom columns.
-    layout: &'a PhysicalLayout,
+    /// Rolling rules, identity, seal tenant, and footer facts the artifacts
+    /// are written under.
+    plan: ArtifactPlan<'a>,
     /// Scribe capability charged for each sorted candidate while it is held.
     memory: crate::resources::ScribeResources,
-    /// Approximate encoded size at which one artifact closes and the next opens.
-    target_object_bytes: u64,
 }
 
-impl<'a> ParquetBatchEncoder<'a> {
-    /// Returns the rolling rules and identity this encoding writes under.
-    fn plan(&self) -> ArtifactPlan<'a> {
-        ArtifactPlan {
-            scratch_dir: self.scratch_dir,
-            object_base: self.object_base,
-            layout: self.layout,
-            first_ordinal: self.first_ordinal,
-            target_object_bytes: self.target_object_bytes,
-            tenant: self.seal_tenant,
-        }
-    }
-
+impl ParquetBatchEncoder<'_> {
     /// Executes validation, bounded materialization, and exact artifact encoding.
     ///
     /// # Errors
@@ -378,7 +355,7 @@ impl<'a> ParquetBatchEncoder<'a> {
     /// materialization failure, or an invalid encoded artifact.
     fn encode(self) -> Result<ParquetEncoded, ScribeError> {
         let mut roller = RollingArtifactWriter::new(
-            self.plan(),
+            self.plan,
             VariantPlan::Staged {
                 logical: Arc::clone(&self.frozen.schema),
             },
@@ -444,13 +421,13 @@ impl<'a> ParquetBatchEncoder<'a> {
         &self,
         candidate: FileCandidate,
     ) -> Result<RecordBatch, ScribeError> {
-        if self.binding.tenant != self.seal_tenant
+        if self.binding.tenant != self.plan.tenant
             || self.binding.tenant != self.frozen.seal_key.tenant
         {
             return Err(ScribeError::Internal {
                 detail: format!(
                     "tenant-table binding mismatch before encoding: binding tenant `{}`; seal tenant `{}`; frozen tenant `{}`",
-                    self.binding.tenant, self.seal_tenant, self.frozen.seal_key.tenant
+                    self.binding.tenant, self.plan.tenant, self.frozen.seal_key.tenant
                 ),
             });
         }
@@ -463,7 +440,7 @@ impl<'a> ParquetBatchEncoder<'a> {
             });
         }
         let sources = &self.frozen.batches[candidate.start..candidate.end];
-        let keys = sort_keys(&self.frozen.schema, self.layout)?;
+        let keys = sort_keys(&self.frozen.schema, self.plan.layout)?;
         let key_bytes = sources
             .iter()
             .flat_map(|batch| {
@@ -925,6 +902,9 @@ impl<'a> RollingArtifactWriter<'a> {
         {
             writer.append_key_value_metadata(field);
         }
+        if let Some(facts) = self.plan.member_facts {
+            writer.append_key_value_metadata(facts.clone());
+        }
         writer.close().map_err(|error| ScribeError::Internal {
             detail: format!("seal Scribe Parquet Parquet artifact: {error}"),
         })?;
@@ -1206,6 +1186,26 @@ fn extract_row_group_time_range(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::scribe::geometry::DEFAULT_STAGING_TARGET_FILE_SIZE_BYTES;
+
+    /// Plans a frozen-generation encode at the default staging target with no
+    /// member facts, the shape every encoder test writes under.
+    fn staged_plan<'a>(
+        tenant: DataTenantId,
+        scratch_dir: &'a Path,
+        object_base: &'a str,
+        layout: &'a PhysicalLayout,
+    ) -> ArtifactPlan<'a> {
+        ArtifactPlan {
+            scratch_dir,
+            object_base,
+            layout,
+            first_ordinal: 0,
+            target_object_bytes: DEFAULT_STAGING_TARGET_FILE_SIZE_BYTES,
+            tenant,
+            member_facts: None,
+        }
+    }
 
     /// Scribe objects differ from the shared recipe only in their Zstandard
     /// level.
@@ -1483,10 +1483,12 @@ mod tests {
         let encoded = encode_batch(
             frozen,
             binding,
-            tenant,
-            scratch.path(),
-            "s3://bucket/table/day=2026-07-14/scribe-test-0",
-            &layout,
+            staged_plan(
+                tenant,
+                scratch.path(),
+                "s3://bucket/table/day=2026-07-14/scribe-test-0",
+                &layout,
+            ),
             crate::resources::ScribeResources::for_test(),
         )
         .expect("Scribe Parquet encode");
@@ -1624,19 +1626,15 @@ mod tests {
         target_object_bytes: u64,
     ) -> Result<ParquetEncoded, ScribeError> {
         let layout = crate::tables::hourly_test_layout(frozen.schema.as_ref());
-        ParquetBatchEncoder {
+        encode_batch(
             frozen,
             binding,
-            seal_tenant: tenant,
-            candidates: file_candidates(&frozen.batches),
-            first_ordinal: 0,
-            scratch_dir,
-            object_base: "tenant/table/incompressible",
-            layout: &layout,
-            memory: crate::resources::ScribeResources::for_test(),
-            target_object_bytes,
-        }
-        .encode()
+            ArtifactPlan {
+                target_object_bytes,
+                ..staged_plan(tenant, scratch_dir, "tenant/table/incompressible", &layout)
+            },
+            crate::resources::ScribeResources::for_test(),
+        )
     }
 
     /// Reads one sealed artifact's row-group compressed sizes.
@@ -2247,10 +2245,12 @@ mod tests {
         let error = encode_batch(
             &frozen,
             &binding,
-            DataTenantId::new_v7(),
-            mismatch_scratch.path(),
-            "tenant/table/member",
-            &layout,
+            staged_plan(
+                DataTenantId::new_v7(),
+                mismatch_scratch.path(),
+                "tenant/table/member",
+                &layout,
+            ),
             crate::resources::ScribeResources::for_test(),
         )
         .expect_err("mismatched tenant must fail closed");
@@ -2357,10 +2357,12 @@ mod tests {
         let encoded = encode_batch(
             &frozen,
             &binding,
-            frozen.seal_key.tenant,
-            scratch.path(),
-            "s3://bucket/table/day=2026-07-14/scribe-test-0",
-            &layout,
+            staged_plan(
+                frozen.seal_key.tenant,
+                scratch.path(),
+                "s3://bucket/table/day=2026-07-14/scribe-test-0",
+                &layout,
+            ),
             crate::resources::ScribeResources::for_test(),
         )
         .expect("Scribe Parquet encode");
@@ -2484,10 +2486,12 @@ mod tests {
             let encoded = encode_batch(
                 &frozen,
                 &binding,
-                tenant,
-                scratch.path(),
-                "s3://bucket/table/day=2026-07-14/scribe-test-0",
-                &layout,
+                staged_plan(
+                    tenant,
+                    scratch.path(),
+                    "s3://bucket/table/day=2026-07-14/scribe-test-0",
+                    &layout,
+                ),
                 crate::resources::ScribeResources::for_test(),
             )
             .expect("Scribe Parquet encode");
@@ -2665,14 +2669,9 @@ mod tests {
         ParquetBatchEncoder {
             frozen,
             binding: &binding,
-            seal_tenant: tenant,
             candidates: vec![candidate],
-            first_ordinal: 0,
-            scratch_dir: Path::new("unused"),
-            object_base: "unused",
-            layout,
+            plan: staged_plan(tenant, Path::new("unused"), "unused", layout),
             memory: memory.clone(),
-            target_object_bytes: u64::MAX,
         }
         .prepare_sorted_candidate(candidate)
     }
@@ -3103,10 +3102,7 @@ mod tests {
         let error = encode_batch(
             &frozen,
             &binding,
-            seal_tenant,
-            scratch.path(),
-            "object",
-            &layout,
+            staged_plan(seal_tenant, scratch.path(), "object", &layout),
             crate::resources::ScribeResources::for_test(),
         )
         .unwrap_err();
@@ -3190,6 +3186,7 @@ mod tests {
             first_ordinal: 0,
             target_object_bytes: u64::MAX,
             tenant,
+            member_facts: None,
         }
     }
 

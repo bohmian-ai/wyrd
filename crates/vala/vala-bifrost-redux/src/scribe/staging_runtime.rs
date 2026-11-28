@@ -33,15 +33,15 @@ use crate::catalog::TenantTableBinding;
 use crate::catalog::layout::PhysicalLayout;
 use crate::contracts::ScribeError;
 use crate::scribe::assembly::{
-    AssemblyError, ClaimCause, ScribeAssemblyKey, StagingAssembler, StagingAssemblerConfig,
-    StagingBacklog, StagingClaim, StagingClaimId,
+    AssemblyError, ClaimCause, ReadyMember, RecoveredMember, ScribeAssemblyKey, StagingAssembler,
+    StagingAssemblerConfig, StagingBacklog, StagingClaim, StagingClaimId,
 };
 use crate::scribe::claim_assembly::{
     AssembleClaimRequest, AssembledClaim, ClaimAssembler, ClaimRuns,
 };
 use crate::scribe::claim_publication::{ClaimPublisher, PublishClaimRequest, PublishedClaim};
 use crate::scribe::hot_source::ScribeHotSourceRegistry;
-use crate::scribe::hot_stage::{ScribeHotStage, StagedMember, StagedMemberState};
+use crate::scribe::hot_stage::{RecoveredKey, ScribeHotStage, StagedMember};
 use crate::scribe::member_stager::{ScribeMemberStager, StageMemberRequest, StagedRuns};
 use crate::scribe::seal_key::ScribeClaimIdentity;
 use crate::scribe::stream_identity::StreamIdentity;
@@ -345,39 +345,27 @@ impl ScribeStagingRuntime {
         Ok(staged)
     }
 
-    /// Publishes the record that makes a staged member durable and claimable.
+    /// Makes a staged member's runs durable and claimable.
     ///
     /// Returning is the boundary the WAL retires against: the rows survive and
     /// are servable without the segments behind them. The member joins the
-    /// ready index only after that record exists, so a crash between the two
-    /// leaves a durable member that recovery re-registers rather than a claim
-    /// over rows no record names.
+    /// ready index only after its directory entry is synced, so a crash
+    /// between the two leaves complete runs that recovery restores as Ready
+    /// under the ready instant their footer facts carry.
     ///
     /// # Errors
     ///
-    /// Returns [`ScribeError::Internal`] when the record cannot be published
-    /// durably, the ready index is unavailable, or the member is already
+    /// Returns [`ScribeError::Internal`] when the member cannot be made
+    /// durable, the ready index is unavailable, or the member is already
     /// owned — registering it twice would publish its rows twice.
-    pub async fn register_member(
-        &self,
-        staged: StagedRuns,
-        ready_at: DateTime<Utc>,
-    ) -> Result<(), ScribeError> {
+    pub async fn register_member(&self, staged: StagedRuns) -> Result<(), ScribeError> {
         let key = staged.key().clone();
         let member = staged.member();
-        let runs = staged
-            .runs()
-            .iter()
-            .map(|run| {
-                self.stage
-                    .member_directory(&key, member)
-                    .join(run.file_name())
-            })
-            .collect();
+        let runs = staged.runs().to_vec();
         let bytes = staged.staged_bytes();
         let footers = staged.footers().clone();
         let wal = staged.wal();
-        let ready = self.stager.publish_ready(staged, ready_at).await?;
+        let ready = self.stager.publish_ready(staged).await?;
         {
             let mut assembly = self.lock_assembly()?;
             assembly
@@ -531,7 +519,7 @@ impl ScribeStagingRuntime {
     /// Finishes and settles one retried claim whose fenced commit already
     /// landed, returning `false` when it still has to publish.
     ///
-    /// The members' durable records decide (see
+    /// The claim's durable record decides (see
     /// [`ClaimPublisher::finish_committed`]); a committed claim's survivors are
     /// retired and its slot returns to the budget without republishing, so
     /// publication continues without a restart. Commit counters are not
@@ -605,22 +593,22 @@ impl ScribeStagingRuntime {
 
     /// Rebuilds the ready and claim indexes from what survived on the volume.
     ///
-    /// Startup runs this before admission opens. Every recovered member has
-    /// already been validated byte-for-byte by the staged namespace, so what is
-    /// rebuilt here is the in-memory ownership those durable facts imply: ready
-    /// members re-enter the ready index, members an unsettled claim owns are
-    /// restored as that claim, and published members restore nothing because a
-    /// hot object already serves their rows.
+    /// Startup runs this before admission opens. The staged namespace has
+    /// already joined claim records to complete runs (see
+    /// [`ScribeHotStage::recover`]), retired committed claims, and discarded
+    /// torn members, so what is rebuilt here is the in-memory ownership those
+    /// durable facts imply: members named by no claim re-enter the ready
+    /// index, and members a claim without a commit names are restored as that
+    /// claim under its original identity.
     ///
     /// The volume governor's registration scan is the one charge for staged
-    /// files that survived; restore never charges them again and only releases
-    /// the members it retires.
+    /// files that survived; restore never charges them again.
     ///
     /// Each key's encoding context is reconstructed from the same two
     /// authorities the members were staged under: the physical schema is read
     /// from the members' own Parquet runs, and the write recipe is re-resolved
     /// from the registry and then required to reproduce the exact key the
-    /// record carries. A registry that no longer produces that key is
+    /// runs' facts carry. A registry that no longer produces that key is
     /// contradictory lineage, not a recoverable difference, so the restore
     /// fails closed rather than merging durable rows under a recipe they were
     /// not written with.
@@ -630,9 +618,9 @@ impl ScribeStagingRuntime {
     /// # Errors
     ///
     /// Returns [`ScribeError::Internal`] when the staged namespace cannot be
-    /// recovered or validated, a member's binding, schema, or recipe cannot be
-    /// reconstructed, the recovered layout contradicts the key, the ready index
-    /// refuses a duplicate member.
+    /// recovered, a member's binding, schema, or recipe cannot be
+    /// reconstructed, the recovered layout contradicts the key, or the ready
+    /// index refuses a duplicate member.
     pub async fn restore(&self, pool: &OperatorPool) -> Result<usize, ScribeError> {
         let recovered = self
             .stage
@@ -642,139 +630,99 @@ impl ScribeStagingRuntime {
                 detail: format!("recover the staged namespace: {error}"),
             })?;
         let mut restored = 0;
-        for (key, members) in recovered {
-            self.restore_authorities(&key, &members)?;
-            let records = members.iter().map(StagedMember::record).collect::<Vec<_>>();
-            let terminal = self
-                .publisher
-                .recover_terminal_members(&key, &records)
-                .await?;
-            let mut members_to_restore = Vec::with_capacity(members.len());
-            let mut kept = Vec::with_capacity(members.len());
-            for member in &members {
-                if member
-                    .record()
-                    .state()
-                    .claim_id()
-                    .is_some_and(|claim| terminal.terminal_claims.contains(claim))
-                {
-                    continue;
+        for (key, recovered) in recovered {
+            self.restore_authorities(&key, &recovered)?;
+            let mut members = Vec::new();
+            for member in &recovered.ready {
+                members.push(RecoveredMember::Ready(ready_member(member)?));
+            }
+            for claim in &recovered.claims {
+                for member in &claim.members {
+                    members.push(RecoveredMember::Claimed {
+                        claim: claim.claim,
+                        member: ready_member(member)?,
+                    });
                 }
-                let recovered = member.recovered().map_err(|error| ScribeError::Internal {
-                    detail: format!("project a recovered staged member: {error}"),
+            }
+            let kept = recovered
+                .ready
+                .iter()
+                .chain(recovered.claims.iter().flat_map(|claim| &claim.members))
+                .collect::<Vec<_>>();
+            let context = self.restore_context(pool, &key, &kept).await?;
+            restored += members.len();
+            self.lock_assembly()?
+                .restore(&key, members)
+                .map_err(|error| ScribeError::Internal {
+                    detail: format!("restore a recovered staged key: {error}"),
                 })?;
-                let Some(recovered) = recovered else {
-                    continue;
-                };
-                members_to_restore.push(recovered);
-                kept.push(member);
-            }
-            if !members_to_restore.is_empty() {
-                let context = self.restore_context(pool, &key, &kept).await?;
-                restored += members_to_restore.len();
-                self.lock_assembly()?
-                    .restore(&key, members_to_restore)
-                    .map_err(|error| ScribeError::Internal {
-                        detail: format!("restore a recovered staged key: {error}"),
-                    })?;
-                self.contexts
-                    .lock()
-                    .map_err(|_| poisoned("staged claim context registry"))?
-                    .insert(key.clone(), context);
-            }
+            self.contexts
+                .lock()
+                .map_err(|_| poisoned("staged claim context registry"))?
+                .insert(key.clone(), context);
         }
         self.lock_assembly()?.backlog().publish();
         Ok(restored)
     }
 
-    /// Installs the durable authority of every member recovery kept.
+    /// Installs the staged-run authority of every member recovery kept.
     ///
-    /// A member recovered mid-publication is also marked as possibly
+    /// A member of a claim without a commit is also marked as possibly
     /// committed (see
-    /// [`crate::scribe::hot_source::ScribeHotSourceRegistry::begin_publication`]).
-    ///
-    /// A member still served from its staged runs is offered with the runs'
-    /// footers, read by [`crate::scribe::member_stager::preflight_run`]
-    /// exactly as staging reads them, so its scans are sized like any other
-    /// staged member's.
+    /// [`crate::scribe::hot_source::ScribeHotSourceRegistry::begin_publication`]):
+    /// an earlier process may have committed the claim without recording it,
+    /// so captures refuse the table until the resumed publication settles.
     ///
     /// # Errors
     ///
-    /// Returns [`ScribeError::Internal`] when a staged run fails its
-    /// preflight, or the registry refuses a restored authority, which means
-    /// two durable records claim the same generation.
+    /// Returns [`ScribeError::Internal`] when the registry refuses a restored
+    /// authority, which means two members claim the same generation.
     fn restore_authorities(
         &self,
         key: &ScribeAssemblyKey,
-        members: &[StagedMember],
+        recovered: &RecoveredKey,
     ) -> Result<(), ScribeError> {
         let Some(hot_sources) = &self.hot_sources else {
             return Ok(());
         };
         let seal_key = key.seal_key();
-        for member in members {
-            let id = member.record().member();
-            let wal = member.record().wal_range();
-            let authority = match member.record().state() {
-                StagedMemberState::CleanupPending {
-                    published_object_identities,
-                    ..
-                } => {
-                    if published_object_identities.is_empty() {
-                        return Err(ScribeError::Internal {
-                            detail: "recovered published member names no object identity"
-                                .to_owned(),
-                        });
-                    }
-                    crate::scribe::hot_source::HotAuthority::Published {
-                        object_keys: published_object_identities.clone(),
-                    }
-                }
-                StagedMemberState::Ready
-                | StagedMemberState::Claimed { .. }
-                | StagedMemberState::Publishing { .. } => {
-                    let runs = member.run_paths();
-                    let footers = runs
-                        .iter()
-                        .map(|run| crate::scribe::member_stager::preflight_run(run))
-                        .collect::<Result<Vec<_>, _>>()?;
-                    crate::scribe::hot_source::HotAuthority::StagedRun {
-                        member: id,
-                        runs,
-                        bytes: member.record().encoded_bytes(),
-                        footers: crate::scribe::hot_source::RunFooters::new(footers),
-                        wal: (
-                            crate::scribe::wal::WalLsn::new(wal.min),
-                            crate::scribe::wal::WalLsn::new(wal.max),
-                        ),
-                    }
-                }
+        let members = recovered.ready.iter().map(|member| (member, false)).chain(
+            recovered
+                .claims
+                .iter()
+                .flat_map(|claim| claim.members.iter().map(|member| (member, true))),
+        );
+        for (member, claimed) in members {
+            let id = member.member();
+            let wal = member.wal_range();
+            let authority = crate::scribe::hot_source::HotAuthority::StagedRun {
+                member: id,
+                runs: member.run_paths().to_vec(),
+                bytes: member.encoded_bytes(),
+                footers: member.footers(),
+                wal: (
+                    crate::scribe::wal::WalLsn::new(wal.min),
+                    crate::scribe::wal::WalLsn::new(wal.max),
+                ),
             };
             let generation =
                 crate::scribe::hot_source::GenerationOrdinal::new(id.shard(), id.generation());
-            let restored = hot_sources
+            hot_sources
                 .restore_durable(&seal_key, generation, authority)
                 .and_then(|()| {
-                    // An earlier process may have committed this member's
-                    // publication without recording it, so the catalog may
-                    // already serve its rows. Captures refuse the table until
-                    // the resumed publication settles the outcome.
-                    if matches!(
-                        member.record().state(),
-                        StagedMemberState::Publishing { .. }
-                    ) {
+                    if claimed {
                         hot_sources.begin_publication(&seal_key, &[generation])
                     } else {
                         Ok(())
                     }
-                });
-            restored.map_err(|error| ScribeError::Internal {
-                detail: format!(
-                    "restore the authority of staged member {}-{}: {error}",
-                    id.shard(),
-                    id.generation()
-                ),
-            })?;
+                })
+                .map_err(|error| ScribeError::Internal {
+                    detail: format!(
+                        "restore the authority of staged member {}-{}: {error}",
+                        id.shard(),
+                        id.generation()
+                    ),
+                })?;
         }
         Ok(())
     }
@@ -782,14 +730,12 @@ impl ScribeStagingRuntime {
     /// Reconstructs one recovered key's encoding context, or fails closed.
     ///
     /// The layout is re-resolved from the recipe the members' rows were
-    /// accepted under, which their record carries, against the logical schema
+    /// accepted under, which their footer facts carry, against the logical schema
     /// reconstructed from the runs' own (possibly shredded) layout, so a later
     /// Bloom or layout alteration never strands them.
     ///
-    /// `members` are the members restore keeps. The schema is read from their
-    /// runs only: a key can also hold the leftovers of a claim that already
-    /// committed, and restore has removed those members' runs by the time it
-    /// rebuilds the key. The run writer's footer identity keys are dropped from
+    /// `members` are the members restore keeps; the schema is read from their
+    /// runs. The run writer's footer identity and member-fact keys are dropped from
     /// the reconstructed schema, so a resumed claim seals the same bytes as the
     /// claim the live context assembled.
     ///
@@ -809,6 +755,7 @@ impl ScribeStagingRuntime {
             .iter()
             .flat_map(|member| member.run_paths())
             .next()
+            .cloned()
             .ok_or_else(|| ScribeError::Internal {
                 detail: "a recovered staged key names no run to read its schema from".to_owned(),
             })?;
@@ -821,6 +768,7 @@ impl ScribeStagingRuntime {
             crate::parquet::footer::KEY_SCHEMA,
             crate::parquet::footer::KEY_OBJECT,
             crate::parquet::footer::KEY_TENANT,
+            crate::scribe::hot_stage::KEY_STAGED_MEMBER,
         ] {
             schema.metadata.remove(key);
         }
@@ -872,8 +820,8 @@ impl ScribeStagingRuntime {
     ///
     /// # Errors
     ///
-    /// Returns [`ScribeError::Internal`] when a member's record is missing or
-    /// contradicts the bytes on the volume.
+    /// Returns [`ScribeError::Internal`] when a member's runs are missing or
+    /// incomplete, or its claim record cannot be written.
     pub async fn gather(&self, claim: &StagingClaim) -> Result<ClaimRuns, ScribeError> {
         self.claims.gather(claim).await
     }
@@ -1100,6 +1048,19 @@ fn take_refused(action: &str, error: AssemblyError) -> ClaimTakeError {
     }
 }
 
+/// Projects one recovered member into the value the ready index restores.
+///
+/// # Errors
+///
+/// Returns [`ScribeError::Internal`] when the member carries no bytes or rows.
+fn ready_member(member: &StagedMember) -> Result<ReadyMember, ScribeError> {
+    member
+        .ready_member()
+        .map_err(|error| ScribeError::Internal {
+            detail: format!("project a recovered staged member: {error}"),
+        })
+}
+
 /// Builds the failure describing one poisoned staged-lifecycle owner.
 ///
 /// A poisoned lock means a previous caller panicked while holding staged
@@ -1244,6 +1205,7 @@ mod tests {
                         wal: StagedLsnRange { min: 10, max: 19 },
                     },
                     memory: crate::resources::ScribeResources::for_test(),
+                    ready_at: chrono::Utc::now(),
                 },
                 ClaimContext {
                     schema: Arc::clone(&schema),
@@ -1256,7 +1218,7 @@ mod tests {
         assert_eq!(staged.member(), StagedMemberId::new(1, 7));
         let key = staged.key().clone();
         runtime
-            .register_member(staged, chrono::Utc::now())
+            .register_member(staged)
             .await
             .expect("member becomes durable and ready");
 
@@ -1340,6 +1302,7 @@ mod tests {
                         wal: StagedLsnRange { min: 30, max: 39 },
                     },
                     memory: crate::resources::ScribeResources::for_test(),
+                    ready_at: chrono::Utc::now(),
                 },
                 ClaimContext {
                     schema: Arc::clone(&schema),
@@ -1351,7 +1314,7 @@ mod tests {
             .expect("member stages");
         let key = staged.key().clone();
         runtime
-            .register_member(staged, chrono::Utc::now())
+            .register_member(staged)
             .await
             .expect("member becomes durable and ready");
         drop(runtime);
@@ -1360,24 +1323,17 @@ mod tests {
             .recover()
             .await
             .expect("the staged namespace validates");
-        let members = recovered.get(&key).expect("the durable key survived");
-        assert_eq!(members.len(), 1, "one member was staged under the key");
-        let member = &members[0];
-        assert!(
-            matches!(
-                member.recovered().expect("the member projects"),
-                Some(crate::scribe::assembly::RecoveredMember::Ready(ready))
-                    if ready.id() == StagedMemberId::new(3, 11)
-            ),
-            "an unclaimed durable member restores as ready"
+        let members = &recovered.get(&key).expect("the durable key survived").ready;
+        assert_eq!(
+            members.len(),
+            1,
+            "one unclaimed member was staged under the key"
         );
-        let run = member
-            .run_paths()
-            .into_iter()
-            .next()
-            .expect("the member names a run");
+        let member = &members[0];
+        assert_eq!(member.member(), StagedMemberId::new(3, 11));
+        let run = member.run_paths().first().expect("the member names a run");
         let on_disk =
-            crate::scribe::member_stager::preflight_run(&run).expect("the run carries its schema");
+            crate::scribe::member_stager::preflight_run(run).expect("the run carries its schema");
         assert_eq!(
             crate::parquet::footer::schema_fingerprint(on_disk.schema().as_ref()),
             key.schema_fingerprint(),
@@ -1432,6 +1388,7 @@ mod tests {
                             },
                         },
                         memory: crate::resources::ScribeResources::for_test(),
+                        ready_at: staged_at,
                     },
                     ClaimContext {
                         schema: Arc::clone(&schema),
@@ -1443,7 +1400,7 @@ mod tests {
                 .expect("member stages");
             keys.push(staged.key().clone());
             runtime
-                .register_member(staged, staged_at)
+                .register_member(staged)
                 .await
                 .expect("member becomes durable and ready");
         }
@@ -1531,6 +1488,7 @@ mod tests {
                         wal: StagedLsnRange { min: 10, max: 19 },
                     },
                     memory: crate::resources::ScribeResources::for_test(),
+                    ready_at: chrono::Utc::now(),
                 },
                 ClaimContext {
                     schema: Arc::clone(&schema),
@@ -1542,7 +1500,7 @@ mod tests {
             .expect("member stages");
         let key = staged.key().clone();
         runtime
-            .register_member(staged, chrono::Utc::now())
+            .register_member(staged)
             .await
             .expect("member becomes durable and ready");
 
@@ -1785,6 +1743,7 @@ mod tests {
                             },
                         },
                         memory: crate::resources::ScribeResources::for_test(),
+                        ready_at,
                     },
                     ClaimContext {
                         schema: Arc::clone(schema),
@@ -1797,70 +1756,11 @@ mod tests {
             key.get_or_insert_with(|| staged.key().clone());
             member_ids.push(staged.member());
             runtime
-                .register_member(staged, ready_at)
+                .register_member(staged)
                 .await
                 .expect("member becomes durable and ready");
         }
         (key.expect("one assembly key"), member_ids)
-    }
-
-    /// Leaves the claim's members in the mixed terminal states a crash can
-    /// strand: one still `Publishing` and three `CleanupPending`, each
-    /// carrying its own persisted LSN range.
-    ///
-    /// This is the exact shape recovery must retire without republishing, so
-    /// the states are written directly onto the stage rather than reached
-    /// through a publication that would also commit.
-    ///
-    /// # Panics
-    ///
-    /// Panics when the stage refuses any transition.
-    async fn drive_mixed_member_states(
-        stage: &ScribeHotStage,
-        key: &ScribeAssemblyKey,
-        member_ids: &[StagedMemberId],
-        claim_id: &str,
-    ) {
-        let objects = vec![format!("objects/{claim_id}/hot-0.parquet")];
-        stage
-            .transition(
-                key,
-                member_ids[0],
-                StagedMemberState::Publishing {
-                    claim_id: claim_id.to_owned(),
-                    operation_id: uuid::Uuid::from_u128(0xc01),
-                },
-            )
-            .await
-            .expect("first member remains publishing");
-        for (index, state) in [
-            StagedMemberState::CleanupPending {
-                claim_id: claim_id.to_owned(),
-                file_list_commit_key: "node:10:49".to_owned(),
-                published_object_identities: objects.clone(),
-                persisted_lsn_ranges: vec![StagedLsnRange { min: 20, max: 29 }],
-            },
-            StagedMemberState::CleanupPending {
-                claim_id: claim_id.to_owned(),
-                file_list_commit_key: "node:10:49".to_owned(),
-                published_object_identities: objects.clone(),
-                persisted_lsn_ranges: vec![StagedLsnRange { min: 30, max: 39 }],
-            },
-            StagedMemberState::CleanupPending {
-                claim_id: claim_id.to_owned(),
-                file_list_commit_key: "node:10:49".to_owned(),
-                published_object_identities: objects,
-                persisted_lsn_ranges: vec![StagedLsnRange { min: 40, max: 49 }],
-            },
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            stage
-                .transition(key, member_ids[index + 1], state)
-                .await
-                .expect("terminal member state persists");
-        }
     }
 
     /// Asserts recovery left no hot-source authority behind for any member of
@@ -1895,115 +1795,52 @@ mod tests {
         }
     }
 
-    /// A crash-split terminal claim recovers under its original Scribe identity.
+    /// Records `member_ids` as one committed claim, the durable state a crash
+    /// after the fenced commit and before any removal leaves.
     ///
     /// # Panics
     ///
-    /// Panics when the fixture cannot stage the claim, recovery derives a new
-    /// claim from its lone `Publishing` survivor, republishes through Postgres,
-    /// leaks staged bytes, or releases a restored authority more than once.
-    #[tokio::test]
-    async fn mixed_state_claim_recovery_retires_survivors_without_republication() {
-        let root = tempfile::tempdir().expect("runtime root");
-        let stage_root = root.path().join("stage");
-        let wal_root = root.path().join("member-wal");
-        for path in [&stage_root, &wal_root] {
-            std::fs::create_dir_all(path).expect("fixture directory");
-        }
-        let node_id = NodeId::new(uuid::Uuid::from_u128(0xc01));
-        let stage = Arc::new(ScribeHotStage::new(stage_root.clone()));
-        let runtime = ScribeStagingRuntime::new(
-            Arc::clone(&stage),
-            publisher(Arc::clone(&stage), &wal_root, node_id),
-            StagingAssemblerConfig::new(512 * 1024 * 1024, std::time::Duration::from_mins(5), 4)
-                .expect("assembler controls"),
-        );
-        let tenant = DataTenantId::new_v7();
-        let (key, member_ids) =
-            stage_durable_members(&runtime, tenant, node_id, 1..=4, chrono::Utc::now()).await;
-        let claim = runtime
-            .take_residue(&key, ClaimCause::Drain)
-            .expect("residue claim")
-            .expect("four members form one claim");
-        assert_eq!(claim.members().len(), 4);
-        let claim_id = claim.id().to_string();
-        drive_mixed_member_states(&stage, &key, &member_ids, &claim_id).await;
-        stage
-            .retire(&key, member_ids[3])
-            .await
-            .expect("one member retired before the crash");
-        drop(runtime);
-
-        let hot_sources = Arc::new(ScribeHotSourceRegistry::new());
-        let recovered = ScribeStagingRuntime::new(
-            Arc::clone(&stage),
-            publisher(Arc::clone(&stage), &wal_root, node_id),
-            StagingAssemblerConfig::new(512 * 1024 * 1024, std::time::Duration::from_mins(5), 4)
-                .expect("assembler controls"),
-        )
-        .with_hot_sources(Arc::clone(&hot_sources));
-        let pool: OperatorPool = sqlx::PgPool::connect_lazy("postgres://unused/unused")
-            .expect("lazy pool")
-            .into();
-        assert_eq!(
-            recovered
-                .restore(&pool)
-                .await
-                .expect("mixed claim recovers"),
-            0
-        );
-        assert!(
-            recovered
-                .resumable_claims()
-                .expect("claim index")
-                .is_empty()
-        );
-        assert!(stage.recover().await.expect("stage rescans").is_empty());
-        assert_no_restored_authority_survives(&hot_sources, &key, &member_ids);
-        assert_eq!(recovered.restore(&pool).await.expect("cleanup replays"), 0);
-    }
-
-    /// Moves every member of one claim to the state `state_for` names for it,
-    /// the way publication moves a claim through one batched step.
-    ///
-    /// # Panics
-    ///
-    /// Panics when the stage refuses any member's transition.
-    pub(super) async fn move_claim(
+    /// Panics when the stage refuses the formation or the commit.
+    pub(super) async fn commit_claim(
         stage: &ScribeHotStage,
         key: &ScribeAssemblyKey,
+        claim: StagingClaimId,
         member_ids: &[StagedMemberId],
-        state_for: impl Fn(&StagedMemberId) -> StagedMemberState,
     ) {
-        for member in member_ids {
-            stage
-                .transition(key, *member, state_for(member))
-                .await
-                .expect("member moves to the claim's next state");
-        }
+        stage
+            .form_claim(key, claim, member_ids)
+            .await
+            .expect("the claim forms");
+        stage
+            .commit_claim(
+                key,
+                claim,
+                member_ids,
+                crate::scribe::hot_stage::ClaimCommit {
+                    file_list_commit_key: "node:10:49".to_owned(),
+                    published_object_identities: vec![format!("objects/{claim}/hot-0.parquet")],
+                },
+            )
+            .await
+            .expect("the commit records");
     }
 
-    /// Crashes a four-member claim at one boundary between the batched steps
-    /// publication moves a claim through, then proves restart retires it.
+    /// Crashes a committed four-member claim inside its removal, then proves
+    /// restart retires it.
     ///
-    /// Publication moves every member durably to `CleanupPending`, then
-    /// removes them together. The fixture reproduces the durable state at the
-    /// chosen boundary with the same stage operations: all members in
-    /// `CleanupPending`, with the first `retired` members already
-    /// removed by one batched [`ScribeHotStage::retire_all`]. With
-    /// `half_removed`, the next two survivors are left the way a crash inside
-    /// one member's removal leaves it: one keeps its record but has lost its
-    /// runs, the other keeps its runs but has lost its record. Restart must
-    /// retire every survivor under the committed facts without republishing,
-    /// leave no claim to resume, no staged bytes, no member directory, and no
-    /// authority.
+    /// The claim record names the commit, and the first `retired` members are
+    /// already removed. With `half_removed`, the next two survivors are left
+    /// the way a crash inside one member's removal leaves it: one has lost a
+    /// run, the other every run. Restart must retire every survivor without
+    /// republishing, and leave no claim to resume, no member directory, no
+    /// claim record, and no authority.
     ///
     /// # Panics
     ///
     /// Panics when the fixture cannot stage or drive the claim, or when
-    /// recovery republishes, leaves a resumable claim, leaks staged bytes,
-    /// leaves a member directory, or leaves a restored authority alive.
-    async fn recovers_claim_interrupted_between_batched_states(retired: usize, half_removed: bool) {
+    /// recovery republishes, leaves a resumable claim, leaves a member
+    /// directory or claim record, or leaves a restored authority alive.
+    async fn recovers_claim_interrupted_inside_its_removal(retired: usize, half_removed: bool) {
         let root = tempfile::tempdir().expect("runtime root");
         let stage_root = root.path().join("stage");
         let wal_root = root.path().join("member-wal");
@@ -2028,42 +1865,17 @@ mod tests {
             .take_residue(&key, ClaimCause::Drain)
             .expect("residue claim")
             .expect("four members form one claim");
-        let claim_id = claim.id().to_string();
-        let objects = vec![format!("objects/{claim_id}/hot-0.parquet")];
-        let ranges = |member: &StagedMemberId| {
-            let shard = u64::from(member.shard());
-            vec![StagedLsnRange {
-                min: shard * 10,
-                max: shard * 10 + 9,
-            }]
-        };
-        move_claim(&stage, &key, &member_ids, |_| {
-            StagedMemberState::Publishing {
-                claim_id: claim_id.clone(),
-                operation_id: uuid::Uuid::from_u128(0xba7),
-            }
-        })
-        .await;
-        move_claim(&stage, &key, &member_ids, |member| {
-            StagedMemberState::CleanupPending {
-                claim_id: claim_id.clone(),
-                file_list_commit_key: "node:10:49".to_owned(),
-                published_object_identities: objects.clone(),
-                persisted_lsn_ranges: ranges(member),
-            }
-        })
-        .await;
-        stage
-            .retire_all(&key, &member_ids[..retired])
-            .await
-            .expect("members retired before the crash");
-        if half_removed {
-            half_remove(&stage.member_directory(&key, member_ids[retired]), true);
-            half_remove(
-                &stage.member_directory(&key, member_ids[retired + 1]),
-                false,
-            );
+        commit_claim(&stage, &key, claim.id(), &member_ids).await;
+        for member in &member_ids[..retired] {
+            std::fs::remove_dir_all(stage.member_directory(&key, *member))
+                .expect("members removed before the crash");
         }
+        if half_removed {
+            half_remove(&stage.member_directory(&key, member_ids[retired]), false);
+            half_remove(&stage.member_directory(&key, member_ids[retired + 1]), true);
+        }
+        let claim_id = claim.id();
+        drop(claim);
         drop(runtime);
 
         let hot_sources = Arc::new(ScribeHotSourceRegistry::new());
@@ -2086,6 +1898,14 @@ mod tests {
                 .resumable_claims()
                 .expect("claim index")
                 .is_empty()
+        );
+        assert!(
+            stage
+                .claim_record(&key, claim_id)
+                .await
+                .expect("the claim record reads")
+                .is_none(),
+            "the retired claim's record is removed"
         );
         assert_claim_fully_retired(&stage, &hot_sources, &key, &member_ids).await;
     }
@@ -2113,35 +1933,33 @@ mod tests {
         assert_no_restored_authority_survives(hot_sources, key, member_ids);
     }
 
-    /// Removes part of one member directory the way a crash inside its
-    /// removal can leave it: every run but not the record when `keep_record`,
-    /// otherwise only the record.
+    /// Removes runs from one member directory the way a crash inside its
+    /// removal can leave it: every run when `all`, otherwise only the first.
     ///
     /// # Panics
     ///
-    /// Panics when the directory cannot be listed or a file cannot be removed.
-    fn half_remove(directory: &Path, keep_record: bool) {
-        for entry in std::fs::read_dir(directory).expect("member directory lists") {
-            let path = entry.expect("member directory entry").path();
-            let is_record = path.file_name()
-                == Some(std::ffi::OsStr::new(
-                    crate::scribe::hot_stage::RECORD_FILE_NAME,
-                ));
-            if is_record != keep_record {
-                std::fs::remove_file(&path).expect("crash removes the file");
-            }
+    /// Panics when the directory cannot be listed or a run cannot be removed.
+    fn half_remove(directory: &Path, all: bool) {
+        let mut runs: Vec<_> = std::fs::read_dir(directory)
+            .expect("member directory lists")
+            .map(|entry| entry.expect("member directory entry").path())
+            .collect();
+        runs.sort();
+        let removed = if all { runs.len() } else { 1 };
+        for run in &runs[..removed] {
+            std::fs::remove_file(run).expect("crash removes the run");
         }
     }
 
-    /// A claim that crashed after every member moved to cleanup, before any
-    /// was removed, retires on restart.
+    /// A claim that crashed after recording its commit, before any member was
+    /// removed, retires on restart.
     ///
     /// # Panics
     ///
     /// Panics when recovery leaves the claim, its bytes, or its authority.
     #[tokio::test]
     async fn a_claim_crashed_after_its_cleanup_step_retires_on_restart() {
-        recovers_claim_interrupted_between_batched_states(0, false).await;
+        recovers_claim_interrupted_inside_its_removal(0, false).await;
     }
 
     /// A claim that crashed partway through its batched removal retires its
@@ -2152,12 +1970,12 @@ mod tests {
     /// Panics when recovery leaves the claim, its bytes, or its authority.
     #[tokio::test]
     async fn a_claim_crashed_inside_its_batched_removal_retires_on_restart() {
-        recovers_claim_interrupted_between_batched_states(2, false).await;
+        recovers_claim_interrupted_inside_its_removal(2, false).await;
     }
 
     /// A claim that crashed inside one member's removal — a member left with
-    /// its record but not its runs, another with its runs but not its record —
-    /// retires every survivor on restart instead of refusing to start.
+    /// some of its runs, another with none — retires every survivor on restart
+    /// instead of refusing to start.
     ///
     /// # Panics
     ///
@@ -2165,19 +1983,19 @@ mod tests {
     /// claim, its bytes, a member directory, or its authority.
     #[tokio::test]
     async fn a_claim_crashed_inside_one_member_removal_retires_on_restart() {
-        recovers_claim_interrupted_between_batched_states(1, true).await;
+        recovers_claim_interrupted_inside_its_removal(1, true).await;
     }
 
     /// A live claim refused inside its removal is finished by its next driver,
     /// without a restart and without republishing.
     ///
-    /// Four members are staged under a pod authority registry. Retried while
-    /// still `Claimed`, the claim is not finished: nothing proves a commit, so
-    /// it must publish again. The members are then moved through the commit to
-    /// `CleanupPending` with their authority on the published object, and the
-    /// removal is interrupted the way a refused attempt leaves it: one member
-    /// removed and released, one removed but still registered, one left
-    /// without its runs, one left whole. The retried claim must finish —
+    /// Four members are staged under a pod authority registry. Retried with no
+    /// claim record, and again with a record that names no commit, the claim
+    /// is not finished: nothing proves a commit, so it must publish again. The
+    /// record then names the commit with every authority on the published
+    /// object, and the removal is interrupted the way a refused attempt leaves
+    /// it: one member removed and released, one with no runs left but still
+    /// registered, one missing a run, one left whole. The retried claim must finish —
     /// every survivor retired, every authority released, its slot back in the
     /// budget — through the lazy, never-connected pool, which proves nothing
     /// was committed again.
@@ -2233,7 +2051,18 @@ mod tests {
                 .finish_committed(&claim)
                 .await
                 .expect("pre-commit claim reads"),
-            "a claim with no recorded commit publishes again"
+            "a claim with no record publishes again"
+        );
+        stage
+            .form_claim(&key, claim.id(), &member_ids)
+            .await
+            .expect("the claim forms");
+        assert!(
+            !runtime
+                .finish_committed(&claim)
+                .await
+                .expect("formed claim reads"),
+            "a claim whose record names no commit publishes again"
         );
 
         interrupt_committed_removal(&stage, &hot_sources, &key, &member_ids, &claim.id()).await;
@@ -2242,7 +2071,7 @@ mod tests {
                 .finish_committed(&claim)
                 .await
                 .expect("the committed claim finishes"),
-            "a claim whose members recorded the commit is finished, not republished"
+            "a claim whose record names the commit is finished, not republished"
         );
         drop(claim);
         assert!(runtime.resumable_claims().expect("claim index").is_empty());
@@ -2256,15 +2085,15 @@ mod tests {
 
     /// Leaves a claim the way a publication refused inside its removal does.
     ///
-    /// Every member is moved through `Publishing` and `CleanupPending` with its authority on the committed object, exactly as
-    /// publication orders it. Then only part of the removal happens: the first
-    /// member is removed and released, the second loses its record but keeps
-    /// its runs and authority, the third keeps its record but loses its runs,
-    /// and the fourth is untouched.
+    /// The claim record names the commit and every member's authority is on
+    /// the committed object, exactly as publication orders it. Then only part
+    /// of the removal happens: the first member is removed and released, the
+    /// second loses every run but keeps its authority, the third loses one
+    /// run, and the fourth is untouched.
     ///
     /// # Panics
     ///
-    /// Panics when the stage refuses a transition or removal, or the registry
+    /// Panics when the stage refuses the commit or removal, or the registry
     /// refuses an advance or release.
     async fn interrupt_committed_removal(
         stage: &ScribeHotStage,
@@ -2273,60 +2102,47 @@ mod tests {
         member_ids: &[StagedMemberId],
         claim: &StagingClaimId,
     ) {
-        let claim_id = claim.to_string();
-        let objects = vec![format!("objects/{claim_id}/hot-0.parquet")];
         let seal_key = key.seal_key();
         let ordinal = |member: &StagedMemberId| {
             crate::scribe::hot_source::GenerationOrdinal::new(member.shard(), member.generation())
         };
-        move_claim(stage, key, member_ids, |_| StagedMemberState::Publishing {
-            claim_id: claim_id.clone(),
-            operation_id: uuid::Uuid::from_u128(0xf1e),
-        })
-        .await;
+        stage
+            .commit_claim(
+                key,
+                *claim,
+                member_ids,
+                crate::scribe::hot_stage::ClaimCommit {
+                    file_list_commit_key: "node:10:49".to_owned(),
+                    published_object_identities: vec![format!("objects/{claim}/hot-0.parquet")],
+                },
+            )
+            .await
+            .expect("the commit records");
         for member in member_ids {
             hot_sources
                 .advance(
                     &seal_key,
                     ordinal(member),
                     crate::scribe::hot_source::HotAuthority::Published {
-                        object_keys: objects.clone(),
+                        object_keys: vec![format!("objects/{claim}/hot-0.parquet")],
                     },
                 )
                 .expect("authority moves to the committed object");
         }
-        let ranges = |member: &StagedMemberId| {
-            let shard = u64::from(member.shard());
-            vec![StagedLsnRange {
-                min: shard * 10,
-                max: shard * 10 + 9,
-            }]
-        };
-        move_claim(stage, key, member_ids, |member| {
-            StagedMemberState::CleanupPending {
-                claim_id: claim_id.clone(),
-                file_list_commit_key: "node:10:49".to_owned(),
-                published_object_identities: objects.clone(),
-                persisted_lsn_ranges: ranges(member),
-            }
-        })
-        .await;
-        stage
-            .retire_all(key, &member_ids[..1])
-            .await
+        std::fs::remove_dir_all(stage.member_directory(key, member_ids[0]))
             .expect("the refused attempt removed one member");
         hot_sources
             .release(&seal_key, ordinal(&member_ids[0]))
             .expect("and released its authority");
-        half_remove(&stage.member_directory(key, member_ids[1]), false);
-        half_remove(&stage.member_directory(key, member_ids[2]), true);
+        half_remove(&stage.member_directory(key, member_ids[1]), true);
+        half_remove(&stage.member_directory(key, member_ids[2]), false);
     }
 }
 
 /// Postgres-backed recovery proofs for the staged backlog gauges.
 #[cfg(test)]
 mod pg_tests {
-    use super::tests::{move_claim, publisher, runtime_schema, stage_durable_members};
+    use super::tests::{commit_claim, publisher, runtime_schema, stage_durable_members};
     use super::*;
     use crate::scribe::stream_identity::NodeId;
     use num_traits::ToPrimitive as _;
@@ -2414,12 +2230,20 @@ mod pg_tests {
         drop(runtime);
 
         let durable = stage.recover().await.expect("durable members");
-        let durable_bytes = durable
+        let durable = durable
             .values()
-            .flatten()
-            .map(|member| member.record().encoded_bytes())
+            .flat_map(|recovered| {
+                recovered
+                    .ready
+                    .iter()
+                    .chain(recovered.claims.iter().flat_map(|claim| &claim.members))
+            })
+            .collect::<Vec<_>>();
+        let durable_bytes = durable
+            .iter()
+            .map(|member| member.encoded_bytes())
             .sum::<u64>();
-        let durable_members = durable.values().map(Vec::len).sum::<usize>();
+        let durable_members = durable.len();
         assert_eq!(durable_members, 4);
 
         let replacement = ScribeStagingRuntime::new(
@@ -2527,15 +2351,14 @@ mod pg_tests {
             .await
     }
 
-    /// A claim whose members reached `Publishing` and whose commit never
-    /// landed publishes once a restarted runtime resumes it.
+    /// A claim whose record was formed and whose commit never landed
+    /// publishes once a restarted runtime resumes it.
     ///
     /// The first runtime's node holds no publication fence, so its fenced
-    /// transaction is refused after every member durably entered
-    /// `Publishing` — the state a crash between that step and the commit
-    /// leaves. A restarted runtime over the same namespace, now fenced,
-    /// restores the claim under its original identity and must carry it
-    /// through the commit rather than refusing to move its members.
+    /// transaction is refused after the claim record was formed — the state a
+    /// crash between formation and the commit leaves. A restarted runtime
+    /// over the same namespace, now fenced, restores the claim under its
+    /// original identity and must carry it through the commit.
     ///
     /// # Panics
     ///
@@ -2578,18 +2401,15 @@ mod pg_tests {
         publish_claim_once(&runtime, &claim, &root.path().join("scratch-0"), node_id)
             .await
             .expect_err("an unfenced node cannot commit the claim");
-        for member in &member_ids {
-            assert_eq!(
-                stage
-                    .member(&key, *member)
-                    .await
-                    .expect("member survives the refusal")
-                    .record()
-                    .state()
-                    .label(),
-                "publishing"
-            );
-        }
+        assert!(
+            stage
+                .claim_record(&key, claim.id())
+                .await
+                .expect("the claim record reads")
+                .is_some_and(|record| record.commit().is_none()),
+            "the refused claim stays formed without a commit"
+        );
+        assert_eq!(member_ids.len(), 2);
         drop(runtime);
 
         let superuser = database.superuser_pool().expect("superuser pool");
@@ -2642,7 +2462,7 @@ mod pg_tests {
     /// A key that holds a finished claim's leftovers beside a live member
     /// restores, and only the live member comes back.
     ///
-    /// The finished claim crashed after every member recorded the commit, so
+    /// The finished claim crashed after its record named the commit, so
     /// restore retires those members before it rebuilds the key. A live member
     /// staged afterwards under the same key must still restore: its encoding
     /// context has to come from runs restore keeps, never from runs it has
@@ -2682,19 +2502,7 @@ mod pg_tests {
             .take_residue(&key, ClaimCause::Drain)
             .expect("residue claim")
             .expect("four members form one claim");
-        let claim_id = claim.id().to_string();
-        move_claim(&stage, &key, &finished, |member| {
-            StagedMemberState::CleanupPending {
-                claim_id: claim_id.clone(),
-                file_list_commit_key: "node:10:49".to_owned(),
-                published_object_identities: vec![format!("objects/{claim_id}/hot-0.parquet")],
-                persisted_lsn_ranges: vec![crate::scribe::hot_stage::StagedLsnRange {
-                    min: u64::from(member.shard()) * 10,
-                    max: u64::from(member.shard()) * 10 + 9,
-                }],
-            }
-        })
-        .await;
+        commit_claim(&stage, &key, claim.id(), &finished).await;
         let (live_key, live) =
             stage_durable_members(&runtime, tenant, node_id, 5..=5, chrono::Utc::now()).await;
         assert_eq!(
@@ -2718,8 +2526,9 @@ mod pg_tests {
         let kept: Vec<_> = survivors
             .get(&key)
             .expect("the live member's key survives")
+            .ready
             .iter()
-            .map(|member| member.record().member())
+            .map(StagedMember::member)
             .collect();
         assert_eq!(kept, live, "the finished claim's members are retired");
         assert_eq!(restarted.ready_keys().expect("ready index"), vec![key]);

@@ -23,7 +23,7 @@ use crate::contracts::ScribeError;
 use crate::scribe::assembly::{StagingClaim, StagingClaimId};
 use crate::scribe::claim_merge::StagedRunMerge;
 use crate::scribe::claim_sample::ClaimVariantSample;
-use crate::scribe::hot_stage::{ScribeHotStage, StagedLsnRange, StagedMemberState};
+use crate::scribe::hot_stage::{ScribeHotStage, StagedLsnRange};
 use crate::scribe::parquet_writer::{
     ArtifactPlan, BoundedParquetArtifactSet, RowGroupStats, encode_ordered_claim,
 };
@@ -131,21 +131,26 @@ impl ClaimAssembler {
         Self { stage }
     }
 
-    /// Re-validates every member of a claim and returns its runs in merge order.
+    /// Re-validates every member of a claim, records the claim's membership
+    /// durably, and returns its runs in merge order.
     ///
     /// Validation is not redundant with the assembler's ready index: the index
-    /// records what was true when the member became ready, while this proves the
-    /// bytes are still exactly those the record names at the moment they are
-    /// about to be published under a new identity.
+    /// records what was true when the member became ready, while this proves
+    /// the runs still read as exactly that member at the moment they are about
+    /// to be published under a new identity. The claim record is written and
+    /// synced once, after validation and before any merge, so an interrupted
+    /// claim resumes as itself; re-forming a claim already recorded with the
+    /// same members is an idempotent replay.
     ///
     /// # Errors
     ///
-    /// Returns [`ScribeError::Internal`] when a member's record is missing or
-    /// unreadable, a run contradicts its recorded length or digest, or the
-    /// member's record disagrees with the claim's key.
+    /// Returns [`ScribeError::Internal`] when a member is missing, incomplete,
+    /// or belongs to another key, or the claim record cannot be written or
+    /// contradicts an existing one.
     pub async fn gather(&self, claim: &StagingClaim) -> Result<ClaimRuns, ScribeError> {
         let mut runs = Vec::new();
         let mut wal: Option<StagedLsnRange> = None;
+        let mut members = Vec::with_capacity(claim.members().len());
         for member in claim.members() {
             let staged = self
                 .stage
@@ -158,24 +163,15 @@ impl ClaimAssembler {
                         member.id().generation()
                     ),
                 })?;
-            if staged.key() != claim.key() {
-                return Err(ScribeError::Internal {
-                    detail: format!(
-                        "staged member {}-{} belongs to another assembly key",
-                        member.id().shard(),
-                        member.id().generation()
-                    ),
-                });
-            }
-            let staged = self.own_member(claim, staged).await?;
-            let member_wal = staged.record().wal_range();
+            let member_wal = staged.wal_range();
             wal = Some(
                 wal.map_or(member_wal, |span: StagedLsnRange| StagedLsnRange {
                     min: span.min.min(member_wal.min),
                     max: span.max.max(member_wal.max),
                 }),
             );
-            runs.extend(staged.run_paths());
+            runs.extend_from_slice(staged.run_paths());
+            members.push(member.id());
         }
         if runs.is_empty() {
             return Err(ScribeError::Internal {
@@ -185,72 +181,18 @@ impl ClaimAssembler {
         let wal = wal.ok_or_else(|| ScribeError::Internal {
             detail: "a claim named no members to assemble".to_owned(),
         })?;
+        self.stage
+            .form_claim(claim.key(), claim.id(), &members)
+            .await
+            .map_err(|error| ScribeError::Internal {
+                detail: format!("record the membership of claim {}: {error}", claim.id()),
+            })?;
         Ok(ClaimRuns {
             claim: claim.id(),
             runs,
             rows: claim.rows(),
             wal,
         })
-    }
-
-    /// Records the claim's durable ownership of one member before any merge.
-    ///
-    /// Membership is durable before the merge begins so an interrupted claim
-    /// resumes as itself: the claim identity is derived from its member set, so
-    /// a restart re-derives the same claim and finds its members already owned
-    /// rather than free to join a different one.
-    ///
-    /// A member this claim already owns is left as it is, which is what makes
-    /// the gather idempotent across a retry.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ScribeError::Internal`] when the member is owned by another
-    /// claim, has already been published, or the durable transition fails.
-    async fn own_member(
-        &self,
-        claim: &StagingClaim,
-        staged: crate::scribe::hot_stage::StagedMember,
-    ) -> Result<crate::scribe::hot_stage::StagedMember, ScribeError> {
-        let member = staged.record().member();
-        let claim_id = claim.id().to_string();
-        match staged.record().state() {
-            StagedMemberState::Ready => {}
-            StagedMemberState::Claimed { claim_id: owner }
-            | StagedMemberState::Publishing {
-                claim_id: owner, ..
-            } if *owner == claim_id => return Ok(staged),
-            state => {
-                return Err(ScribeError::Internal {
-                    detail: format!(
-                        "staged member {}-{} is {} and cannot join this claim",
-                        member.shard(),
-                        member.generation(),
-                        state.label()
-                    ),
-                });
-            }
-        }
-        self.stage
-            .transition(claim.key(), member, StagedMemberState::Claimed { claim_id })
-            .await
-            .map_err(|error| ScribeError::Internal {
-                detail: format!(
-                    "record the claim's ownership of staged member {}-{}: {error}",
-                    member.shard(),
-                    member.generation()
-                ),
-            })?;
-        self.stage
-            .member(claim.key(), member)
-            .await
-            .map_err(|error| ScribeError::Internal {
-                detail: format!(
-                    "reload staged member {}-{} after claiming it: {error}",
-                    member.shard(),
-                    member.generation()
-                ),
-            })
     }
 
     /// Merges the gathered runs and encodes them into rolling hot objects.
@@ -286,6 +228,7 @@ impl ClaimAssembler {
                 first_ordinal: 0,
                 target_object_bytes: request.target_object_bytes,
                 tenant: request.tenant,
+                member_facts: None,
             },
             &request.memory,
             variant_layout.clone(),
@@ -420,6 +363,7 @@ mod tests {
                         },
                     },
                     memory: crate::resources::ScribeResources::for_test(),
+                    ready_at,
                 })
                 .expect("member stages");
             assert_eq!(
@@ -428,7 +372,7 @@ mod tests {
             );
             key = Some(member.key().clone());
             let ready = stager
-                .publish_ready(member, ready_at)
+                .publish_ready(member)
                 .await
                 .expect("member publishes ready");
             assembler

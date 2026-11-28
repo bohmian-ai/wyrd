@@ -2337,7 +2337,7 @@ impl PersistenceWorker {
             record_persist_stage("predecessor_wait", wait_started);
         }
         let register_started = std::time::Instant::now();
-        staging.register_member(staged, chrono::Utc::now()).await?;
+        staging.register_member(staged).await?;
         record_persist_stage("register_member", register_started);
         Ok(member)
     }

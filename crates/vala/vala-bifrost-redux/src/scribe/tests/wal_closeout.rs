@@ -272,12 +272,17 @@ fn assert_rejection(recorder: &wyrd_bench::BenchmarkRecorder, reason: &str, coun
             .is_some_and(|value| value.abs() <= f64::EPSILON),
         "the public ingress owner must drain after rejection"
     );
-    assert!(!snapshot.counters.keys().any(|key| {
-        key.starts_with("bifrost_scribe_rejections_total")
-            && ["tenant", "table", "path", "request", "node", "error", "sql"]
-                .iter()
-                .any(|forbidden| key.contains(forbidden))
-    }));
+    assert!(
+        snapshot
+            .counters
+            .keys()
+            .filter(|key| key.starts_with("bifrost_scribe_rejections_total"))
+            .all(|key| key
+                .strip_prefix("bifrost_scribe_rejections_total{reason=\"")
+                .and_then(|rest| rest.strip_suffix("\"}"))
+                .is_some_and(|value| !value.contains(['"', ',', '=']))),
+        "a rejection counter carries only its bounded reason label"
+    );
 }
 
 /// Assert every admitted request settled and released its ingress memory.

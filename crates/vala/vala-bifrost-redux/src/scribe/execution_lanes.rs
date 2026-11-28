@@ -1934,6 +1934,7 @@ fn stage_member(operation: StageMemberOp) -> Result<ScribePersistenceCpuResult, 
                 layout: &recipe.layout,
                 origin,
                 memory,
+                ready_at: chrono::Utc::now(),
             },
             context,
         )

@@ -28,20 +28,19 @@ const ROWS_PER_REQUEST: usize = 12_000;
 /// Public ingest requests the case sends.
 ///
 /// 624,000 rows of 1 KiB payload is about 610 MiB, which is the target plus
-/// enough surplus that qualification must close one object at the target and
-/// leave a smaller residue object behind rather than rolling exactly once.
+/// enough surplus that the key must freeze once on its own target and leave a
+/// smaller residue behind rather than publishing exactly once.
 const REQUESTS: usize = 52;
 
-/// The production default geometry closes a real 512 MiB object.
+/// The production default geometry publishes a real target-size object.
 ///
 /// Everything else in the suite proves Scribe publishes the right rows. This
 /// owner proves it publishes them into the right *physical* shape at the
-/// production geometry: staged members accumulate past the 512 MiB staging
-/// target, the assembly merges them, and the rolling writer closes one object
-/// at or above the target with many row groups in its footer and leaves the
-/// surplus as a smaller residue object. The geometry is untouched — a scaled
-/// target could roll an object at any size and would prove nothing about the
-/// shipped one.
+/// production geometry: the key freezes on its own 512 MiB target (raw Arrow
+/// bytes) before any explicit flush, that member publishes as the largest
+/// object with many row groups in its footer, and the surplus publishes as a
+/// smaller residue object. The geometry is untouched — a scaled target could
+/// freeze at any size and would prove nothing about the shipped one.
 ///
 /// The evidence is deliberately the durable evidence: the fenced `file_list`
 /// row, the promotion record committed with it, and the exact rows a public
@@ -49,8 +48,9 @@ const REQUESTS: usize = 52;
 ///
 /// # Panics
 ///
-/// Panics when an append or read fails, when no published object reaches the
-/// production target, when qualification leaves no residue, when the object is
+/// Panics when an append or read fails, when the key does not freeze on the
+/// production target before the explicit flush, when qualification leaves no
+/// residue, when the object is
 /// a single row group, when a promotion record disagrees with the row that
 /// names it, or when the read-back is not exactly what was acknowledged.
 #[tokio::test]
@@ -77,6 +77,22 @@ async fn scribe_512_mib_physical_object_qualifies() {
         expected.extend_from_slice(&values);
     }
 
+    let target = usize::try_from(DEFAULT_STAGING_TARGET_FILE_SIZE_BYTES)
+        .expect("the production target fits usize");
+    let snapshot = server
+        .scribe_inspection_snapshot()
+        .expect("Scribe ownership is inspectable");
+    let writable: usize = super::support::journey_buckets(&snapshot)
+        .iter()
+        .filter(|bucket| bucket.seal_key.table.name == name)
+        .map(|bucket| bucket.writable_bytes)
+        .sum();
+    assert!(
+        writable < target,
+        "a key past the production target must freeze on its own size before any explicit flush; \
+         {writable} bytes are still writable"
+    );
+
     // A physical 512 MiB assembly can outlast the harness's general 60s flush
     // bound; keep this qualification bounded without cancelling a live claim.
     let scribe = server.bifrost_scribe().expect("the server owns Scribe");
@@ -97,17 +113,14 @@ async fn scribe_512_mib_physical_object_qualifies() {
     let sizes: Vec<u64> = published.iter().map(|file| file.file_size).collect();
     let qualifying = published
         .iter()
-        .find(|file| file.file_size >= DEFAULT_STAGING_TARGET_FILE_SIZE_BYTES)
-        .unwrap_or_else(|| {
-            panic!(
-                "no published object reached the production {DEFAULT_STAGING_TARGET_FILE_SIZE_BYTES}-byte staging target; sizes were {sizes:?}"
-            )
-        });
+        .max_by_key(|file| file.row_count)
+        .expect("at least two objects published");
     assert!(
         published
             .iter()
-            .any(|file| file.file_size < DEFAULT_STAGING_TARGET_FILE_SIZE_BYTES),
-        "qualification must leave the surplus as a residue object; sizes were {sizes:?}"
+            .filter(|file| file.id != qualifying.id)
+            .all(|file| file.row_count < qualifying.row_count),
+        "the target-size member must publish as the largest object, above its residue; sizes were {sizes:?}"
     );
 
     // Footer evidence: the qualifying object is a real multi-row-group object

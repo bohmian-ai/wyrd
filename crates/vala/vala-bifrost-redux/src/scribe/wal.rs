@@ -723,21 +723,6 @@ impl PreparedWalAppend {
             })
     }
 
-    /// Returns the exact uncompressed v8 packet payload length.
-    ///
-    /// This includes the self-describing seal-key, schema, and Arrow fields
-    /// that are part of the durable packet. Rotation must use this value
-    /// rather than a JSON proxy so live projection and replay apply identical
-    /// packet semantics.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ScribeError::Internal`] when a self-describing field exceeds
-    /// its v8 width or checked packet-length arithmetic overflows.
-    pub(crate) fn uncompressed_len(&self) -> Result<usize, ScribeError> {
-        self.payload_len()
-    }
-
     /// Returns the exact payload length without materializing the payload.
     ///
     /// # Errors
@@ -2092,8 +2077,6 @@ pub struct WalWriter {
     faults: Arc<WalFaults>,
     /// Which shards still need each segment; deletion waits for all of them.
     retirement_refs: Arc<Mutex<SegmentOwners>>,
-    /// Each shard's appends since it last closed its active generation.
-    activity: Arc<Vec<ShardActivity>>,
     /// Released segments whose deletion has not yet succeeded.
     ///
     /// A path lands here when it was still the current segment or its removal
@@ -2190,8 +2173,8 @@ struct SegmentOwners {
 pub(crate) struct RetainedWal {
     /// Bytes of every segment not yet deleted.
     pub(crate) bytes: u64,
-    /// The oldest segment some shard still needs; deleting it is what lets
-    /// every later released segment go.
+    /// The oldest segment on disk, when some shard still needs it; deleting
+    /// it is what lets every later released segment go.
     pub(crate) oldest_owned: Option<PathBuf>,
 }
 
@@ -2272,17 +2255,22 @@ impl SegmentOwners {
         self.live.remove(path);
     }
 
-    /// The volume's retained WAL bytes and its oldest segment a shard still
-    /// needs.
+    /// The volume's retained WAL bytes and its oldest segment, when a shard
+    /// still needs it.
+    ///
+    /// While the oldest segment on disk is released and only awaits deletion,
+    /// no key pins it and flushing any key would free nothing, so none is
+    /// named.
     fn retained(&self) -> RetainedWal {
+        let oldest = self
+            .live
+            .keys()
+            .chain(self.references.keys())
+            .chain(self.appended.keys())
+            .min_by_key(|path| segment_order(path));
         RetainedWal {
             bytes: self.live.values().copied().fold(0, u64::saturating_add),
-            oldest_owned: self
-                .references
-                .keys()
-                .chain(self.appended.keys())
-                .min_by_key(|path| segment_order(path))
-                .cloned(),
+            oldest_owned: oldest.filter(|path| self.owned(path)).cloned(),
         }
     }
 
@@ -2294,26 +2282,6 @@ impl SegmentOwners {
                 self.appended.remove(path);
             }
         }
-    }
-}
-
-/// One shard's share of the volume lane since it last closed a generation.
-///
-/// Shard rotation reads these instead of the shared segment's size, which
-/// every shard's appends grow.
-#[derive(Debug, Default)]
-struct ShardActivity {
-    /// Encoded record bytes the shard appended.
-    bytes: AtomicU64,
-    /// Records the shard appended.
-    records: AtomicU64,
-}
-
-impl ShardActivity {
-    /// Forgets the shard's appends once its generation closes.
-    fn reset(&self) {
-        self.bytes.store(0, Ordering::Release);
-        self.records.store(0, Ordering::Release);
     }
 }
 
@@ -2357,27 +2325,6 @@ impl WalHandle {
         self.writer.append_prepared(append)
     }
 
-    /// Returns the encoded WAL bytes this shard appended since its active
-    /// generation began; other shards' records in the shared segment do not
-    /// count.
-    pub(crate) fn current_segment_bytes(&self) -> u64 {
-        self.activity().bytes.load(Ordering::Acquire)
-    }
-
-    /// This handle's shard's appends since its last generation close.
-    fn activity(&self) -> &ShardActivity {
-        &self.writer.activity[usize::from(self.shard_id)]
-    }
-
-    /// Reports whether the current shard generation contains accepted WAL records.
-    ///
-    /// This is intentionally separate from byte occupancy: a segment header is
-    /// created before the first record, while rotation age applies only after a
-    /// non-empty generation exists.
-    pub(crate) fn has_active_records(&self) -> bool {
-        self.activity().records.load(Ordering::Acquire) > 0
-    }
-
     /// Reports the shared volume's retained WAL; see [`WalWriter::retained`].
     ///
     /// # Errors
@@ -2388,34 +2335,28 @@ impl WalHandle {
     }
 
     /// Fsyncs and closes the volume's current segment once this shard has
-    /// records in its active generation.
+    /// records in it, so a test can hold several closed segments.
     ///
     /// The returned segment is detached from the append stream but remains on
-    /// disk until every shard holding records in it lets go. Closing the
-    /// shared segment ends this shard's generation: its next append starts a
-    /// new segment, so the cohort's segments never gain later records. Other
-    /// shards continue in that new segment. A shard with no active records
-    /// returns `None` and creates no retirement owner.
+    /// disk until every shard holding records in it lets go; the next append
+    /// starts a new segment. A shard with no records in the segment returns
+    /// `None`.
     ///
     /// # Errors
     ///
     /// Returns the lane state-lock or segment-fsync error. The stream is left
     /// open when fsync fails.
-    pub(crate) fn close_active_generation(&self) -> Result<Option<WalSegmentRef>, ScribeError> {
+    #[cfg(test)]
+    pub(crate) fn close_segment_for_test(&self) -> Result<Option<WalSegmentRef>, ScribeError> {
         let mut state = self.writer.states[usize::from(VOLUME_LANE)]
             .lock()
             .map_err(|_| ScribeError::Internal {
-                detail: "WAL state lock poisoned (close active generation)".to_owned(),
+                detail: "WAL state lock poisoned (close segment)".to_owned(),
             })?;
-        if self.activity().records.load(Ordering::Acquire) == 0 {
-            return Ok(None);
-        }
         let Some(segment) = state.current_segment.as_ref() else {
-            self.activity().reset();
             return Ok(None);
         };
         if state.current_segment_records == 0 {
-            self.activity().reset();
             return Ok(None);
         }
         segment.trim(state.current_segment_size)?;
@@ -2424,7 +2365,6 @@ impl WalHandle {
         state.current_segment = None;
         state.current_segment_size = 0;
         state.current_segment_records = 0;
-        self.activity().reset();
         Ok(Some(reference))
     }
 
@@ -2601,7 +2541,6 @@ impl WalWriter {
             #[cfg(any(test, feature = "test-support"))]
             faults: Arc::default(),
             retirement_refs: Arc::default(),
-            activity: Arc::new((0..=u8::MAX).map(|_| ShardActivity::default()).collect()),
             deferred_deletes: Arc::new(Mutex::new(BTreeSet::new())),
             frontiers: Arc::new(Mutex::new(HashMap::new())),
             frontier_advanced: Arc::new(tokio::sync::Notify::new()),
@@ -2749,7 +2688,6 @@ impl WalWriter {
             #[cfg(any(test, feature = "test-support"))]
             faults: Arc::clone(&self.faults),
             retirement_refs: Arc::clone(&self.retirement_refs),
-            activity: Arc::clone(&self.activity),
             deferred_deletes: Arc::clone(&self.deferred_deletes),
             frontiers: Arc::clone(&self.frontiers),
             frontier_advanced: Arc::clone(&self.frontier_advanced),
@@ -2956,9 +2894,6 @@ impl WalWriter {
         };
         state.current_segment_size = state.current_segment_size.saturating_add(encoded_bytes);
         state.current_segment_records = state.current_segment_records.saturating_add(1);
-        let activity = &self.activity[usize::from(shard_id)];
-        activity.bytes.fetch_add(encoded_bytes, Ordering::AcqRel);
-        activity.records.fetch_add(1, Ordering::AcqRel);
         Ok(WalAppendResult {
             lsn,
             #[cfg(feature = "bench-support")]
@@ -3066,9 +3001,6 @@ impl WalWriter {
             state.current_segment = None;
             state.current_segment_size = 0;
             state.current_segment_records = 0;
-        }
-        for activity in self.activity.iter() {
-            activity.reset();
         }
         Ok(())
     }
@@ -4660,6 +4592,39 @@ mod tests {
 
     fn pieces() -> [&'static [u8]; 4] {
         [b"head", b"", b"payload", b"crc!"]
+    }
+
+    /// A released segment still on disk counts toward the cap but names no
+    /// key to flush: flushing the next segment's keys would free nothing, so
+    /// the cap waits for the deletion.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the retained bytes omit the undeleted segment or if a later
+    /// segment is offered while the oldest awaits deletion.
+    #[test]
+    fn a_released_segment_awaiting_deletion_names_no_segment_to_flush() {
+        let (old, recent) = (Path::new("1/00/0.wal"), Path::new("1/00/1.wal"));
+        let mut owners = SegmentOwners::default();
+        owners.appended(old, 0, 10);
+        owners.appended(recent, 1, 5);
+        owners.retired(old, 0);
+
+        assert_eq!(
+            owners.retained(),
+            RetainedWal {
+                bytes: 15,
+                oldest_owned: None,
+            }
+        );
+        owners.deleted(old);
+        assert_eq!(
+            owners.retained(),
+            RetainedWal {
+                bytes: 5,
+                oldest_owned: Some(recent.to_path_buf()),
+            }
+        );
     }
 
     /// A writer that takes everything receives the whole record in one call,

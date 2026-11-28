@@ -731,47 +731,6 @@ impl Memtable {
         Ok(frozen)
     }
 
-    /// Atomically freezes every non-empty writable key in stable identity order.
-    ///
-    /// The writable and immutable locks are held across the complete swap, so
-    /// readers observe either the old active generation or every new immutable
-    /// member. No Arrow batch or lease is duplicated.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ScribeError::Internal`] when either memtable lock is poisoned.
-    pub(crate) fn freeze_all_nonempty(&self) -> Result<Vec<FrozenMemtable>, ScribeError> {
-        let mut writable = self
-            .writable
-            .write()
-            .map_err(|error| ScribeError::Internal {
-                detail: format!("memtable writable lock poisoned: {error}"),
-            })?;
-        let mut immutable = self
-            .immutable
-            .write()
-            .map_err(|error| ScribeError::Internal {
-                detail: format!("memtable immutable lock poisoned: {error}"),
-            })?;
-        let mut buckets: Vec<_> = writable
-            .drain()
-            .filter(|(_, bucket)| bucket.row_count != 0)
-            .collect();
-        buckets.sort_by_key(|(key, _)| key.to_string());
-        let mut frozen = Vec::with_capacity(buckets.len());
-        for (key, bucket) in buckets {
-            let seal_id = self.allocate_seal_id(&key)?;
-            let member = bucket.freeze(seal_id, self.shard_id);
-            self.register_hot_source(&key, seal_id)?;
-            immutable
-                .entry(key)
-                .or_default()
-                .push(ImmutableEntry::pending(member.clone()));
-            frozen.push(member);
-        }
-        Ok(frozen)
-    }
-
     /// Get the current row count for a seal-key.
     ///
     /// # Errors
@@ -4998,95 +4957,6 @@ pub(crate) mod tests {
         )
     }
 
-    /// Automatic rotation snapshots every non-empty key in stable order and
-    /// leaves the active generation empty for the incoming unit.
-    #[test]
-    fn automatic_rotation_swaps_all_keys_before_incoming_unit() {
-        let memtable = Memtable::new();
-        let first = make_test_seal_key();
-        let second = SealKey::new(
-            first.tenant,
-            TableRef::new(BifrostNamespace::Bifrost, "spans"),
-            first.partition.clone(),
-        );
-        memtable
-            .insert(&first, make_test_meta(1), make_test_batch(1))
-            .expect("first active member");
-        memtable
-            .insert(&second, make_test_meta(2), make_test_batch(1))
-            .expect("second active member");
-
-        let frozen = memtable
-            .freeze_all_nonempty()
-            .expect("atomic all-key freeze");
-        assert_eq!(frozen.len(), 2);
-        assert!(
-            frozen
-                .windows(2)
-                .all(|pair| pair[0].seal_key.to_string() < pair[1].seal_key.to_string())
-        );
-        assert_eq!(memtable.stats().expect("cohort stats").writable_buckets, 0);
-        assert_eq!(
-            memtable
-                .stats()
-                .expect("cohort stats")
-                .immutable_generations,
-            2
-        );
-        memtable
-            .insert(&first, make_test_meta(3), make_test_batch(1))
-            .expect("incoming unit enters fresh generation");
-        assert_eq!(memtable.row_count(&first).expect("fresh active rows"), 1);
-        assert_eq!(
-            memtable.row_count(&second).expect("old key stays frozen"),
-            0
-        );
-    }
-
-    /// Proves a rotation cohort snapshots every non-empty active key exactly once.
-    ///
-    /// Empty buckets are excluded, while every populated key is returned in the
-    /// stable cohort and removed from the active generation before new ingress.
-    #[test]
-    fn cohort_snapshot_contains_every_nonempty_seal_key() {
-        let memtable = Memtable::new();
-        let first = make_test_seal_key();
-        let second = SealKey::new(
-            first.tenant,
-            TableRef::new(BifrostNamespace::Bifrost, "metrics"),
-            first.partition.clone(),
-        );
-        let empty = SealKey::new(
-            first.tenant,
-            TableRef::new(BifrostNamespace::Bifrost, "empty"),
-            first.partition.clone(),
-        );
-        for (key, lsn) in [(&first, 1), (&second, 2)] {
-            memtable
-                .insert(key, make_test_meta(lsn), make_test_batch(1))
-                .expect("populate cohort member");
-        }
-        memtable.writable.write().expect("writable lock").insert(
-            empty.clone(),
-            MemtableBucket::new(empty, make_test_batch(1).schema()),
-        );
-
-        let cohort = memtable.freeze_all_nonempty().expect("cohort snapshot");
-        let mut actual = cohort
-            .iter()
-            .map(|member| member.seal_key.to_string())
-            .collect::<Vec<_>>();
-        actual.sort();
-        let mut expected = [first.to_string(), second.to_string()];
-        expected.sort();
-        assert_eq!(actual, expected);
-        assert_eq!(cohort.len(), 2, "each populated key appears once");
-        assert_eq!(
-            memtable.stats().expect("post-snapshot stats").writable_rows,
-            0
-        );
-    }
-
     /// A provider cut suppresses exactly the generations a durable member serves.
     ///
     /// Publication is a fact about a generation, not about a WAL interval. WAL
@@ -5377,50 +5247,6 @@ pub(crate) mod tests {
         );
     }
 
-    /// Expired bucket discovery feeds the complete non-empty memtable freeze primitive.
-    ///
-    /// # Panics
-    ///
-    /// Panics if age discovery misses the expired key or the complete freeze
-    /// omits a younger peer. Owner WAL and clock behavior is proved in `shards`.
-    #[test]
-    fn expired_bucket_discovery_feeds_complete_nonempty_freeze() {
-        let memtable = Memtable::new();
-        let seal_key = make_test_seal_key();
-
-        let batch = make_test_batch(1);
-        memtable
-            .insert(&seal_key, make_test_meta(0), batch)
-            .expect("insert");
-
-        let mut buckets = memtable.writable.write().expect("writable lock");
-        buckets.get_mut(&seal_key).expect("bucket").first_insert_at = Instant::now()
-            .checked_sub(ACTIVE_GENERATION_MAX_AGE)
-            .expect("test clock supports age offset");
-        drop(buckets);
-
-        assert!(
-            memtable.should_seal(&seal_key).expect("should_seal"),
-            "600s active age triggers rotation"
-        );
-        let second = SealKey::new(
-            seal_key.tenant,
-            TableRef::new(BifrostNamespace::Bifrost, "age_peer"),
-            seal_key.partition,
-        );
-        memtable
-            .insert(&second, make_test_meta(1), make_test_batch(1))
-            .expect("younger peer");
-        let frozen = memtable
-            .freeze_all_nonempty()
-            .expect("whole-shard age swap");
-        assert_eq!(frozen.len(), 2, "age rotation includes the younger peer");
-        assert_eq!(
-            memtable.stats().expect("post-age stats").writable_buckets,
-            0
-        );
-    }
-
     /// Test-only retirement reports only bytes from generations it removed.
     ///
     /// A `PendingCommit` generation is ineligible and is excluded from the sweep.
@@ -5584,14 +5410,14 @@ pub(crate) mod tests {
         assert!(memtable.should_seal(&key).expect("should_seal"));
     }
 
-    /// Every seal cause and whole-generation rotation preserve a nonzero lane.
+    /// Every seal cause preserves a nonzero lane.
     ///
     /// # Panics
     ///
-    /// Panics when size, age, pressure, or full rotation rewrites the bound
-    /// shard identity or registers a different hot-source ordinal.
+    /// Panics when size, age, or pressure rewrites the bound shard identity or
+    /// registers a different hot-source ordinal.
     #[test]
-    fn nonzero_shard_survives_size_age_pressure_and_full_rotation() {
+    fn nonzero_shard_survives_size_age_and_pressure() {
         const SHARD: usize = 7;
         let exercise = |rotation_bytes: usize, max_age: Duration| {
             let registry = Arc::new(crate::scribe::hot_source::ScribeHotSourceRegistry::new());
@@ -5646,21 +5472,6 @@ pub(crate) mod tests {
                 .shard_id,
             SHARD
         );
-
-        let (_, rotation) = exercise(usize::MAX, Duration::from_mins(1));
-        let peer = SealKey::new(
-            key.tenant,
-            TableRef::new(BifrostNamespace::Bifrost, "nonzero-peer"),
-            key.partition.clone(),
-        );
-        for (candidate, lsn) in [(&key, 4), (&peer, 5)] {
-            rotation
-                .insert(candidate, make_test_meta(lsn), make_test_batch(1))
-                .expect("rotation member inserts");
-        }
-        let cohort = rotation.freeze_all_nonempty().expect("full rotation");
-        assert_eq!(cohort.len(), 2);
-        assert!(cohort.iter().all(|member| member.shard_id == SHARD));
     }
 
     /// Two revisions of one partition can hold the same generation ordinal:

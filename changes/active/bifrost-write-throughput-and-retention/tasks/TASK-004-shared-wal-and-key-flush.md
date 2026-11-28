@@ -345,6 +345,97 @@ Results:
 - clippy (`-p vala-bifrost-redux -p wyrd-testing --all-targets`), fmt and
   `git diff --check`: clean.
 
+Flush half, size target and removal of whole-shard rotation: GREEN.
+- A key's own target is the hot object target
+  (`geometry.staging_target_file_size_bytes()`, in memtable bytes).
+  `ShardOwner::flush_keys_at_target` freezes each touched key that reached it,
+  alone, after its group's acknowledgement. A failure stays in `seal_retry`.
+  The journey now passes `key_flush.rs:179`: the busy key flushes, and the
+  quiet key on the same shard stays writable with nothing frozen.
+- Whole-shard rotation is deleted, along with everything that existed only to
+  support it:
+  - `ShardRotationProjection`, the rotate/close paths, the owner's generation
+    clock and byte fields, and `GroupPipeline::rotating`.
+  - `ScribeWalIoOp::CloseActiveGeneration`, `WalHandle::close_active_generation`
+    and the WAL's per-shard activity counters. A test-only
+    `close_segment_for_test` takes the place of the close.
+  - `Memtable::freeze_all_nonempty`.
+- Group dispatch is now synchronous; it no longer awaits anything.
+- Ten tests that asserted whole-shard rotation were deleted. Their subject no
+  longer exists, and per-key size, age and pressure are covered by the
+  journey and the existing memtable and owner tests:
+  - In `shards.rs`: `automatic_rotation_ors_all_projected_writer_thresholds`,
+    `distinct_wal_and_memtable_thresholds_drive_owner_rotation`,
+    `root_admission_is_distinct_from_shard_rotation`,
+    `shard_owner_rotation_swaps_complete_generation_before_fresh_append`,
+    `automatic_age_rotation_is_whole_shard_below_high_water`,
+    `shard_owner_owns_one_wal_memtable_age_and_mailbox` and
+    `a_group_needing_rotation_waits_for_the_dispatched_group`.
+  - In `memtable.rs`: `automatic_rotation_swaps_all_keys_before_incoming_unit`,
+    `cohort_snapshot_contains_every_nonempty_seal_key` and
+    `expired_bucket_discovery_feeds_complete_nonempty_freeze`.
+- Two tests kept their key-level assertions and dropped the whole-shard ones:
+  - `selective_pressure_freezes_only_its_chosen_key`, which no longer checks
+    the generation clock or the WAL.
+  - `nonzero_shard_survives_size_age_and_pressure`, which drops the
+    full-rotation tail.
+
+Diagnosis: two journeys failed after rotation was removed (traces with
+`WYRD_LOG=info,vala_bifrost_redux::scribe=debug`). A read-only diagnostician
+received only the commands, the traces and the diff, and agreed on both
+causes.
+
+1. `shared_wal::the_wal_cap_flushes_only_keys_pinning_the_oldest_segment`
+   - **Symptom:** the test failed at `:356`, "shrinking the WAL must not
+     flush a key that pins no old segment".
+   - **Evidence:** all 5 flushes are `trigger="wal_cap"`. The busy key's
+     generation covering `47.wal` commits. 37 ms later the cap flushes the
+     later quiet key, which is the only record in `48.wal`.
+   - **Cause:** `SegmentOwners::retained` counts released but undeleted
+     segments in `bytes`, yet leaves them out of `oldest_owned`. The cap
+     therefore names the next segment's keys, and flushing them frees
+     nothing. Whole-shard rotation used to retire the busy shard's segments
+     about every 1 MiB, which hid this.
+   - **Fix site:** `SegmentOwners::retained`, the only source behind
+     `WalHandle::retained` / `WalWriter::retained` and the only production
+     consumer, `wal_cap_keys`. It now names the oldest segment on disk only
+     while a shard still needs it.
+   - **Proof:** RED, then GREEN, owner test
+     `scribe::wal::tests::a_released_segment_awaiting_deletion_names_no_segment_to_flush`.
+     RED was "left: oldest_owned: Some(\"1/00/1.wal\"), right: None".
+     `shared_wal::*` plus `key_flush::*`: 4/4 on each of 3 runs.
+2. `qualification::scribe_512_mib_physical_object_qualifies`
+   - **Symptom:** the test failed at `:102`, "no published object reached
+     the production 536870912-byte staging target; sizes were [457240900,
+     185392835]".
+   - **Evidence:** a single `trigger="size"` freeze forms its own claim.
+   - **Cause:** the key now freezes at 512 MiB of raw Arrow, which encodes to
+     457 MB. The test's expectation of an object of at least 512 MiB
+     *encoded* conflicts with the authority. `bifrost-design.md` says "a
+     target-size frozen key uploads directly; smaller ready members drain
+     once their summed raw (uncompressed Arrow) bytes reach it", and REQ-024
+     says "its own bytes reaching the hot object target".
+   - **Fix site:** the test.
+   - **Re-expression:** before the explicit flush, the key must already have
+     frozen at the production target (writable bytes below the target). The
+     largest object holds more rows than every residue. The footer,
+     promotion-record, checksum, exactly-once and resource assertions are
+     unchanged.
+
+TDD: the size-target journey RED (`:179`) preceded the change. The WAL-cap
+owner test RED preceded its fix.
+
+Results:
+- Scribe journey binary: 58/58.
+- `test:bifrost:integration:redux`: 1105/1105. That is 1114 − 10 deleted + 1
+  added.
+- clippy, fmt and `git diff --check`: clean.
+
+Still open in the flush half:
+- The pod-wide memtable budget, with largest-first above 7/8, retryable
+  pressure at the full budget, and the startup refusal.
+- The dwell journey case.
+
 ### C. Accepted rows publish with fewer durable steps and recover after a crash
 
 REQ-025–027. A caller writes target-size and below-target batches through the

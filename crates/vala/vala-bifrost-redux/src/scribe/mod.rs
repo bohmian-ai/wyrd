@@ -2109,10 +2109,6 @@ mod constructor_rotation_tests {
         .expect("embedded Scribe");
         assert_eq!(wal.segment_bytes(), segment_bytes);
         assert_eq!(
-            scribe.shards.rotation_thresholds_for_test(),
-            (segment_bytes, memtable::MEMTABLE_ROTATION_BYTES)
-        );
-        assert_eq!(
             scribe.pressure_config.seal_max_age,
             ScribePressureConfig::default().seal_max_age
         );
@@ -2180,8 +2176,8 @@ mod constructor_rotation_tests {
         .with_ingest_limits_for_test(ingest_limits);
 
         assert_eq!(
-            scribe.shards.rotation_thresholds_for_test(),
-            (segment_bytes, memtable_bytes)
+            scribe.geometry_for_test().wal_segment_bytes(),
+            segment_bytes
         );
         assert_eq!(scribe.pressure_config.seal_max_age, max_age);
         assert_eq!(

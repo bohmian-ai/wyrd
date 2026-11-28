@@ -379,33 +379,6 @@ fn merge_replay_cohort(
     (plan, retain, absorbed_indices.into_iter().collect())
 }
 
-/// Complete projected facts for one pre-append shard rotation decision.
-#[derive(Debug, Clone, Copy)]
-struct ShardRotationProjection {
-    /// Existing plus incoming encoded WAL bytes.
-    wal_encoded: u64,
-    /// Existing plus incoming uncompressed WAL payload bytes.
-    wal_uncompressed: u64,
-    /// Existing plus incoming JSON-equivalent memtable bytes.
-    memtable_json: usize,
-    /// Existing plus incoming Arrow memtable bytes.
-    memtable_arrow: usize,
-    /// Whether the complete shard generation reached its age bound.
-    age_expired: bool,
-}
-
-impl ShardRotationProjection {
-    /// Reports whether any whole-writer rotation predicate fires.
-    #[must_use]
-    fn should_rotate(self, wal_target: u64, memtable_target: usize) -> bool {
-        self.wal_encoded > wal_target
-            || self.wal_uncompressed > wal_target
-            || self.memtable_json > memtable_target
-            || self.memtable_arrow > memtable_target
-            || self.age_expired
-    }
-}
-
 impl ShardRotationCohort {
     /// Marks one member terminal and reports whether the sole WAL owner may retire.
     fn complete_member(&mut self, seal_id: u64) -> bool {
@@ -892,23 +865,9 @@ struct ShardOwner {
     pending_generations: PendingGenerationsByKey,
     /// Whole-shard automatic rotations that solely own closed WAL retirement.
     rotation_cohorts: VecDeque<ShardRotationCohort>,
-    /// Encoded and uncompressed WAL segment target for this writer.
-    wal_segment_bytes: u64,
     /// Retained WAL bytes the volume may hold before this shard flushes its
     /// keys pinning the oldest segment.
     wal_retained_bytes: u64,
-    /// Aggregate JSON-equivalent and Arrow generation target for this writer.
-    ///
-    /// Derived from the pod-wide active-generation budget divided across the
-    /// fixed sixteen shards and capped by the per-shard ceiling, so every shard
-    /// carries the same limit and none of them is a reservation.
-    generation_rotation_bytes: usize,
-    /// Monotonic start of the complete active shard generation.
-    generation_started_at: std::time::Instant,
-    /// JSON-equivalent bytes inserted into the current active generation.
-    active_json_bytes: usize,
-    /// Maximum lifetime of the complete active shard generation.
-    generation_max_age: std::time::Duration,
     /// At most one synchronous replay chunk advanced one generation at a time.
     replay_chunk: Option<ReplayChunkOwner>,
     /// Seal keys whose `flush_keys` attempt failed after the freeze but before
@@ -1030,9 +989,6 @@ pub(crate) struct ScribeShardRuntime {
     /// Owner acknowledgements received through the graceful flush path.
     #[cfg(any(test, feature = "test-support"))]
     shutdown_flush_completions: AtomicUsize,
-    /// Boot-selected WAL and memtable rotation targets shared by all owners.
-    #[cfg(test)]
-    rotation_thresholds: (u64, usize),
 }
 
 /// Configuration supplied to [`ScribeShardRuntime::start`].
@@ -1172,9 +1128,9 @@ impl ScribeShardRuntime {
             memory_ownership,
             hot_sources,
         } = config;
-        let wal_segment_bytes = geometry.wal_segment_bytes();
         let wal_retained_bytes = geometry.wal_retained_bytes();
-        let generation_rotation_bytes = geometry.shard_generation_rotation_usize();
+        let key_target_bytes =
+            usize::try_from(geometry.staging_target_file_size_bytes()).unwrap_or(usize::MAX);
         let shard_count = geometry.shard_count();
         let mut set = ScribeShardSet::<ShardCommand>::new(shard_count);
         let receivers = set.take_receivers().unwrap_or_default();
@@ -1203,7 +1159,7 @@ impl ScribeShardRuntime {
             });
             let (_, pressure_receiver) = &pressure_channels[id];
             let memtable = Arc::new(
-                Memtable::new_with_config(generation_rotation_bytes, seal_max_age)
+                Memtable::new_with_config(key_target_bytes, seal_max_age)
                     .with_hot_sources(id, Arc::clone(&hot_sources)),
             );
             memtables.push(Arc::clone(&memtable));
@@ -1217,12 +1173,7 @@ impl ScribeShardRuntime {
                 synced_not_inserted: HashMap::new(),
                 pending_generations: PendingGenerationsByKey::new(),
                 rotation_cohorts: VecDeque::new(),
-                wal_segment_bytes,
                 wal_retained_bytes,
-                generation_rotation_bytes,
-                generation_started_at: std::time::Instant::now(),
-                active_json_bytes: 0,
-                generation_max_age: seal_max_age,
                 replay_chunk: None,
                 seal_retry: HashSet::new(),
                 retained_generations: HashMap::new(),
@@ -1281,15 +1232,7 @@ impl ScribeShardRuntime {
             committed,
             #[cfg(any(test, feature = "test-support"))]
             shutdown_flush_completions: AtomicUsize::new(0),
-            #[cfg(test)]
-            rotation_thresholds: (wal_segment_bytes, generation_rotation_bytes),
         })
-    }
-
-    /// Returns the exact boot-selected owner thresholds for constructor tests.
-    #[cfg(test)]
-    pub(crate) const fn rotation_thresholds_for_test(&self) -> (u64, usize) {
-        self.rotation_thresholds
     }
 
     /// Returns the shard lane that owns one tenant/table in this runtime's
@@ -1619,14 +1562,17 @@ impl ShardOwner {
             if !detached {
                 self.drain_mailbox().await;
             }
-            if self.dispatch_next().await {
-                continue;
+            if let Some(held) = self.due_group() {
+                #[cfg(test)]
+                self.hold_preparation_for_test().await;
+                if self.dispatch_due(&held) {
+                    continue;
+                }
             }
             if self.shutting_down
                 && self.scheduler.is_empty()
                 && self.pending.load(Ordering::Acquire) == 0
                 && self.pipeline.is_idle()
-                && self.pipeline.rotating.is_none()
                 && self.pipeline.deferred.is_empty()
             {
                 break;
@@ -3959,8 +3905,6 @@ struct GroupMeta {
     identities: Vec<BatchIdentity>,
     /// Admitted requests the group still counts in the drain count.
     requests: usize,
-    /// JSON-equivalent and Arrow bytes the group adds when it inserts.
-    pending_bytes: (usize, usize),
     /// When the group was dispatched.
     cycle: Instant,
 }
@@ -4060,9 +4004,6 @@ struct GroupPipeline {
     older: Option<DispatchedGroup>,
     /// The group dispatched after `older`.
     newer: Option<DispatchedGroup>,
-    /// A collected group that needs a generation rotation, waiting for the
-    /// dispatched groups to settle.
-    rotating: Option<Vec<PreparedAppend>>,
     /// Control commands waiting for the dispatched groups to settle.
     deferred: VecDeque<ShardCommand>,
     /// Layouts the dispatched groups chose.
@@ -4091,20 +4032,6 @@ impl GroupPipeline {
             .into_iter()
             .flatten()
             .any(|group| matches!(group.stage, GroupStage::Writing(_)))
-    }
-
-    /// JSON-equivalent and Arrow bytes the dispatched groups have written but
-    /// not inserted.
-    fn pending_bytes(&self) -> (usize, usize) {
-        [&self.older, &self.newer]
-            .into_iter()
-            .flatten()
-            .fold((0, 0), |(json, arrow), group| {
-                (
-                    json.saturating_add(group.meta.pending_bytes.0),
-                    arrow.saturating_add(group.meta.pending_bytes.1),
-                )
-            })
     }
 
     /// Batch identities the dispatched groups own, which the other slot must
@@ -4212,7 +4139,7 @@ impl ShardOwner {
     #[cfg(test)]
     async fn process_group(&mut self, group: Vec<PreparedAppend>) -> Result<(), ScribeError> {
         self.pending.fetch_add(group.len(), Ordering::AcqRel);
-        self.dispatch_group(group).await?;
+        self.dispatch_group(group)?;
         let mut result = Ok(());
         while self.pipeline.is_running() {
             if let Some(settled) = self.advance_pipeline().await {
@@ -4234,9 +4161,9 @@ impl ShardOwner {
     ///
     /// Returns the retry, rotation, sizing, or preparation error; the group's
     /// accepted requests are released before it returns.
-    async fn dispatch_group(&mut self, group: Vec<PreparedAppend>) -> Result<(), ScribeError> {
+    fn dispatch_group(&mut self, group: Vec<PreparedAppend>) -> Result<(), ScribeError> {
         let requests = group.len();
-        let dispatched = self.start_group(group).await;
+        let dispatched = self.start_group(group);
         if dispatched.is_err() {
             self.release_requests(requests);
         }
@@ -4247,18 +4174,15 @@ impl ShardOwner {
     ///
     /// # Errors
     ///
-    /// Returns the retry, rotation, sizing, or preparation error.
-    async fn start_group(&mut self, group: Vec<PreparedAppend>) -> Result<(), ScribeError> {
+    /// Returns the retry, sizing, or preparation error.
+    fn start_group(&mut self, group: Vec<PreparedAppend>) -> Result<(), ScribeError> {
         let cycle = Instant::now();
         for append in &group {
             append.profile.shard_wait.add_elapsed(append.prepared_at);
         }
         record_group_size("requests", group.len());
         if self.pipeline.is_idle() {
-            let rotating = Instant::now();
             self.retry_retained_post_commit()?;
-            self.rotate_before_append_if_needed(&group).await?;
-            record_group_stage("rotate", rotating.elapsed());
             self.pipeline.layouts.clear();
         }
         let requests = group.len();
@@ -4266,7 +4190,6 @@ impl ShardOwner {
             .iter()
             .map(|append| (append.tenant(), append.table().clone(), append.batch_id()))
             .collect();
-        let (_, pending_json, pending_arrow) = Self::incoming_generation_bytes(&group)?;
         let mut layouts = std::mem::take(&mut self.pipeline.layouts);
         let planned = self.plan_group_write(group, &mut layouts);
         self.pipeline.layouts = layouts;
@@ -4293,7 +4216,6 @@ impl ShardOwner {
             meta: GroupMeta {
                 identities,
                 requests,
-                pending_bytes: (pending_json, pending_arrow),
                 cycle,
             },
             stage,
@@ -4321,7 +4243,6 @@ impl ShardOwner {
             || self.pressure_receiver.has_changed().unwrap_or(false)
             || self.pipeline.is_writing()
             || self.pipeline.newer.is_some()
-            || (self.pipeline.rotating.is_some() && !self.pipeline.is_idle())
     }
 
     /// The collecting group's deadline, while a dispatch could act on it.
@@ -4338,29 +4259,50 @@ impl ShardOwner {
 
     /// Dispatches the next collected group when the pipeline allows one.
     ///
-    /// A group dispatches only while no group writes the WAL, a slot is free,
-    /// and no lifecycle barrier waits for the dispatched groups to settle.
-    /// A group that needs a rotation beside an older group waits in the
-    /// second slot until the older group settles. Returns whether the owner
-    /// changed state.
-    async fn dispatch_next(&mut self) -> bool {
+    /// Returns whether the owner changed state; see [`Self::due_group`].
+    #[cfg(test)]
+    fn dispatch_next(&mut self) -> bool {
+        self.due_group()
+            .is_some_and(|held| self.dispatch_due(&held))
+    }
+
+    /// Returns the identities the next group must skip once a group is due.
+    ///
+    /// A group is due only while no group writes the WAL, a slot is free, no
+    /// lifecycle barrier waits for the dispatched groups to settle, and the
+    /// collection policy closes the group.
+    fn due_group(&mut self) -> Option<HashSet<BatchIdentity>> {
         if self.dispatch_held() {
-            return false;
-        }
-        if let Some(group) = self.pipeline.rotating.take() {
-            self.dispatch_logged(group).await;
-            return true;
+            return None;
         }
         let overlapping = !self.pipeline.is_idle();
         let held = self.pipeline.held_identities();
-        if !self.pipeline.collection.due(
-            self.scheduler.eligible(&held, COLLECTION_TARGET),
-            overlapping,
-            tokio::time::Instant::now(),
-        ) {
+        self.pipeline
+            .collection
+            .due(
+                self.scheduler.eligible(&held, COLLECTION_TARGET),
+                overlapping,
+                tokio::time::Instant::now(),
+            )
+            .then_some(held)
+    }
+
+    /// Pops and dispatches the due group, skipping `held` identities.
+    ///
+    /// Returns whether a group dispatched.
+    fn dispatch_due(&mut self, held: &HashSet<BatchIdentity>) -> bool {
+        let group = self.scheduler.pop_group(held);
+        self.scheduler.record_closed(&group);
+        if group.is_empty() {
             return false;
         }
-        #[cfg(test)]
+        self.dispatch_logged(group);
+        true
+    }
+
+    /// Waits on the test's preparation hold, when one is installed.
+    #[cfg(test)]
+    async fn hold_preparation_for_test(&self) {
         if let Some((reached, release)) = &self.preparation_hold {
             let _ = reached.send(());
             release
@@ -4369,38 +4311,11 @@ impl ShardOwner {
                 .expect("the preparation hold stays open")
                 .forget();
         }
-        let mut group = self.scheduler.pop_group(&held);
-        self.scheduler.record_closed(&group);
-        if group.is_empty() {
-            return false;
-        }
-        if overlapping {
-            match self.rotation_trigger(&group, self.pipeline.pending_bytes()) {
-                Ok(None) => {}
-                Ok(Some(rotation_trigger)) => {
-                    tracing::debug!(
-                        shard_id = self.id,
-                        rotation_trigger,
-                        "Scribe shard group waits for dispatched groups before rotation"
-                    );
-                    self.pipeline.rotating = Some(group);
-                    return true;
-                }
-                Err(error) => {
-                    Self::notify_prepared_error(&mut group, &error);
-                    self.release_requests(group.len());
-                    self.log_group_failure(&error);
-                    return true;
-                }
-            }
-        }
-        self.dispatch_logged(group).await;
-        true
     }
 
     /// Dispatches one group and reports a refused dispatch.
-    async fn dispatch_logged(&mut self, group: Vec<PreparedAppend>) {
-        if let Err(error) = self.dispatch_group(group).await {
+    fn dispatch_logged(&mut self, group: Vec<PreparedAppend>) {
+        if let Err(error) = self.dispatch_group(group) {
             self.log_group_failure(&error);
         }
     }
@@ -4631,7 +4546,6 @@ impl ShardOwner {
             }
         };
         let state = post_commit.into_state();
-        let _ = touched_keys;
         let publishing = Instant::now();
         self.record_committed(&state);
         // Inspection readers observe the rows before any writer sees its ACK.
@@ -4644,7 +4558,34 @@ impl ShardOwner {
         Self::acknowledge_visible(state, &stages);
         record_group_stage("ack", acknowledging.elapsed());
         record_group_stage("cycle", cycle.elapsed());
+        self.flush_keys_at_target(touched_keys);
         Ok(())
+    }
+
+    /// Freezes each of `touched` whose own writable bytes reached the hot
+    /// object target, after the group that grew it acknowledged.
+    ///
+    /// A key flushes alone on its own target: every other key of the shard
+    /// stays writable. A failed flush leaves the key in `seal_retry` for the
+    /// next lifecycle signal, and is logged rather than failing a group that
+    /// already acknowledged.
+    fn flush_keys_at_target(&mut self, touched: HashSet<crate::scribe::seal_key::SealKey>) {
+        let mut targets = Vec::new();
+        for key in touched {
+            match self.memtable.should_seal_reason(&key) {
+                Ok(Some(SealTriggerReason::Size)) => targets.push(key),
+                Ok(_) => {}
+                Err(error) => {
+                    tracing::warn!(shard_id = self.id, error = %error, "Scribe key target check failed");
+                }
+            }
+        }
+        if targets.is_empty() {
+            return;
+        }
+        if let Err(error) = self.flush_keys(targets, Some(SealTriggerReason::Size)) {
+            tracing::warn!(shard_id = self.id, error = %error, "Scribe key target flush failed");
+        }
     }
 
     /// Records the written group's slices, rows, logical bytes, and WAL
@@ -4747,343 +4688,6 @@ impl ShardOwner {
         }
         self.publish_snapshot();
         Self::acknowledge_visible(state, &stages);
-        Ok(())
-    }
-
-    /// Applies the complete-writer projected OR before any incoming WAL mutation.
-    ///
-    /// Existing non-empty state rotates when encoded or uncompressed WAL,
-    /// aggregate JSON-equivalent or Arrow ownership, or generation age reaches
-    /// its configured target. The old WAL is closed and every active key is
-    /// installed immutable before the incoming group can append to fresh state.
-    /// Only an owner with no dispatched group calls this, so no group is
-    /// writing to, or waiting to insert into, the generation it closes.
-    /// Each rotation counts once in `bifrost_scribe_flush_total{trigger}`
-    /// under the first threshold it crossed, with the members it froze in
-    /// `bifrost_scribe_flush_members_total{trigger}`, so operators can see
-    /// which limit sizes a shard's generations.
-    ///
-    /// # Errors
-    ///
-    /// Returns a sizing, WAL close/retention, memtable, binding, or accounting
-    /// error before the incoming group mutates WAL.
-    async fn rotate_before_append_if_needed(
-        &mut self,
-        group: &[PreparedAppend],
-    ) -> Result<(), ScribeError> {
-        let Some(rotation_trigger) = self.rotation_trigger(group, (0, 0))? else {
-            return Ok(());
-        };
-        let rotation_result = self.rotate_active_generation(rotation_trigger).await;
-        if let Err(error) = &rotation_result {
-            tracing::warn!(
-                shard_id = self.id,
-                rotation_trigger,
-                error = %error,
-                "Scribe shard generation rotation failed"
-            );
-        }
-        rotation_result
-    }
-
-    /// Sums one group's encoded WAL, uncompressed (JSON-equivalent), and
-    /// Arrow bytes, the amounts its WAL write and insertion add to the active
-    /// generation.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ScribeError::Internal`] when a slice's WAL length cannot be
-    /// read or a total overflows.
-    fn incoming_generation_bytes(
-        group: &[PreparedAppend],
-    ) -> Result<(usize, usize, usize), ScribeError> {
-        let mut incoming_encoded = 0_usize;
-        let mut incoming_uncompressed = 0_usize;
-        let mut incoming_arrow = 0_usize;
-        for append in group {
-            let PreparedSliceSet::Materialized(slices) = &append.slices;
-            for slice in slices {
-                incoming_encoded = incoming_encoded
-                    .checked_add(slice.wal_append.encoded_len()?)
-                    .ok_or_else(|| ScribeError::Internal {
-                        detail: "projected encoded WAL bytes overflow".to_owned(),
-                    })?;
-                incoming_uncompressed = incoming_uncompressed
-                    .checked_add(slice.wal_append.uncompressed_len()?)
-                    .ok_or_else(|| ScribeError::Internal {
-                        detail: "projected uncompressed WAL bytes overflow".to_owned(),
-                    })?;
-                incoming_arrow = incoming_arrow
-                    .checked_add(slice.memtable_bytes)
-                    .ok_or_else(|| ScribeError::Internal {
-                        detail: "projected aggregate Arrow bytes overflow".to_owned(),
-                    })?;
-            }
-        }
-        Ok((incoming_encoded, incoming_uncompressed, incoming_arrow))
-    }
-
-    /// Names the first writer threshold `group` would cross, or `None` when
-    /// the active generation needs no rotation before it.
-    ///
-    /// `pending` holds the JSON-equivalent and Arrow bytes that dispatched
-    /// groups have written to the WAL but not yet inserted. Their encoded WAL
-    /// bytes already count in the active segment, so each byte is projected
-    /// exactly once.
-    ///
-    /// # Errors
-    ///
-    /// Returns a memtable, WAL sizing, or overflow error.
-    fn rotation_trigger(
-        &self,
-        group: &[PreparedAppend],
-        pending: (usize, usize),
-    ) -> Result<Option<&'static str>, ScribeError> {
-        let stats = self.memtable.stats()?;
-        // A selectively sealed key can leave this generation with no writable
-        // bucket while its WAL still contains accepted records.  Upstream's
-        // writer predicate evaluates a non-empty WAL independently from the
-        // complete memtable, so neither a fresh append nor an empty bucket set
-        // may reset this generation's age or skip its WAL threshold.
-        let active_wal_bytes = self.wal_handle.current_segment_bytes();
-        let wal_has_records = self.wal_handle.has_active_records();
-        if stats.writable_buckets == 0 && !wal_has_records {
-            return Ok(None);
-        }
-        let (incoming_encoded, incoming_uncompressed, incoming_arrow) =
-            Self::incoming_generation_bytes(group)?;
-        let (pending_json, pending_arrow) = pending;
-        let active_json = self.active_json_bytes.saturating_add(pending_json);
-        let encoded =
-            active_wal_bytes.saturating_add(u64::try_from(incoming_encoded).unwrap_or(u64::MAX));
-        let uncompressed = u64::try_from(active_json)
-            .unwrap_or(u64::MAX)
-            .saturating_add(u64::try_from(incoming_uncompressed).unwrap_or(u64::MAX));
-        let projected_json = active_json.saturating_add(incoming_uncompressed);
-        let projected_arrow = stats
-            .writable_bytes
-            .saturating_add(pending_arrow)
-            .saturating_add(incoming_arrow);
-        let age_expired =
-            wal_has_records && self.generation_started_at.elapsed() >= self.generation_max_age;
-        let projection = ShardRotationProjection {
-            wal_encoded: encoded,
-            wal_uncompressed: uncompressed,
-            memtable_json: projected_json,
-            memtable_arrow: projected_arrow,
-            age_expired,
-        };
-        if !projection.should_rotate(self.wal_segment_bytes, self.generation_rotation_bytes) {
-            return Ok(None);
-        }
-        Ok(Some(if projection.age_expired {
-            "age"
-        } else if projection.wal_encoded > self.wal_segment_bytes {
-            "wal_encoded"
-        } else if projection.wal_uncompressed > self.wal_segment_bytes {
-            "wal_uncompressed"
-        } else if projection.memtable_json > self.generation_rotation_bytes {
-            "memtable_json"
-        } else {
-            "memtable_arrow"
-        }))
-    }
-
-    /// Closes and queues one complete non-empty shard generation as a cohort.
-    ///
-    /// # Errors
-    ///
-    /// Returns when WAL retention, atomic all-key freeze, accounting transfer,
-    /// binding resolution, or queue construction fails. The incoming append has
-    /// not started when this method is called.
-    async fn rotate_active_generation(&mut self, trigger: &'static str) -> Result<(), ScribeError> {
-        // Resolve every member and prove the complete accounting transfer
-        // before closing the only active WAL. Nothing below this point may
-        // discover an ordinary retryable preparation failure after durable
-        // ownership has moved away from the active generation.
-        let keys = self.memtable.active_seal_keys_for_shard(self.id)?;
-        let mut active_bytes = 0_usize;
-        for key in &keys {
-            crate::catalog::TenantTableBinding::resolve((key.tenant, key.table.clone())).map_err(
-                |error| ScribeError::Internal {
-                    detail: error.to_string(),
-                },
-            )?;
-            active_bytes = active_bytes
-                .checked_add(self.memtable.writable_bytes(key)?)
-                .ok_or_else(|| ScribeError::Internal {
-                    detail: "automatic rotation active-byte preflight overflow".to_owned(),
-                })?;
-        }
-        self.memory_ownership
-            .preflight_move_active_to_immutable(active_bytes)?;
-
-        let result = self.rotate_active_generation_after_preflight(trigger).await;
-        if result.is_err() {
-            // Once WAL close begins, retrying as a normal active generation
-            // could duplicate cohort ownership. Preserve every durable file
-            // and frozen member, fail-stop admission, and let startup replay
-            // reconstruct the sole owner from WAL v8.
-            self.memory_ownership.poison();
-        }
-        result
-    }
-
-    /// Completes an automatic rotation after all retryable preparation passed.
-    ///
-    /// The active WAL generation closes, and an unread closed cohort retires,
-    /// on the WAL IO lane: both fsync, and this owner runs on an async worker.
-    /// The owner awaits each before freezing, so no append reaches the closing
-    /// generation.
-    ///
-    /// # Errors
-    ///
-    /// Returns a fail-stop error for WAL close/retention, all-key freeze,
-    /// accounting transfer, or queue installation. The caller poisons
-    /// readiness and leaves WAL/staged state intact for deterministic replay.
-    async fn rotate_active_generation_after_preflight(
-        &mut self,
-        trigger: &'static str,
-    ) -> Result<(), ScribeError> {
-        let mut segment_refs = self
-            .wal_segments
-            .values()
-            .flat_map(|segments| segments.values().map(|segment| segment.reference()))
-            .collect::<Vec<_>>();
-        let ScribeWalIoResult::GenerationClosed(closed) = self
-            .wal_io
-            .submit(ScribeWalIoOp::CloseActiveGeneration {
-                wal: self.wal_handle.clone(),
-            })
-            .await?
-        else {
-            return Err(ScribeError::Internal {
-                detail: "WAL IO lane returned the wrong generation close result".to_owned(),
-            });
-        };
-        if let Some(closed) = closed
-            && !segment_refs
-                .iter()
-                .any(|segment| segment.path == closed.path)
-        {
-            segment_refs.push(closed);
-        }
-        segment_refs.sort_by(|left, right| left.path.cmp(&right.path));
-        segment_refs.dedup_by(|left, right| left.path == right.path);
-        self.wal_handle.retain_segments(&segment_refs)?;
-        let frozen = self.memtable.freeze_all_nonempty()?;
-        record_flush(trigger, frozen.len());
-        let frozen_bytes = frozen.iter().try_fold(0_usize, |total, member| {
-            total
-                .checked_add(member.arrow_bytes)
-                .ok_or_else(|| ScribeError::Internal {
-                    detail: "automatic rotation frozen-byte total overflow".to_owned(),
-                })
-        })?;
-        self.memory_ownership
-            .move_active_to_immutable(frozen_bytes)?;
-        // A selective seal can already be waiting or retained against the
-        // segment being closed.  Its segment reference is informational only:
-        // the closed cohort is the unique retirement owner and must retain it
-        // until every still-needed member completes.
-        let mut pending_member_seal_ids = frozen
-            .iter()
-            .map(|member| member.seal_id)
-            .collect::<BTreeSet<_>>();
-        for pending in self.pending_generations.values().flatten() {
-            if pending
-                .generation
-                .wal_segments
-                .iter()
-                .any(|member| segment_refs.iter().any(|closed| closed.path == member.path))
-            {
-                pending_member_seal_ids.insert(pending.generation.generation_id.0);
-            }
-        }
-        for (generation_id, retained) in &self.retained_generations {
-            if retained
-                .wal_segments
-                .iter()
-                .any(|member| segment_refs.iter().any(|closed| closed.path == member.path))
-            {
-                pending_member_seal_ids.insert(*generation_id);
-            }
-        }
-        let cohort_member_count = pending_member_seal_ids.len();
-        if pending_member_seal_ids.is_empty() {
-            // Nothing froze and no pending or retained generation reads these
-            // segments, so no member will ever complete a cohort over them. A
-            // cohort installed here would hold the retention reference taken
-            // above forever: the closed bytes would never become deletable and
-            // WAL disk pressure could never clear. Release the reference
-            // instead, which is exactly what a terminal cohort would have done.
-            // Like a terminal cohort's, the physical retirement runs in the
-            // background, so rotation waits only for the close above.
-            self.cleanup.retire(segment_refs.clone());
-        } else {
-            self.rotation_cohorts.push_back(ShardRotationCohort {
-                shard_id: self.id,
-                wal_segments: segment_refs.clone(),
-                pending_member_seal_ids,
-            });
-        }
-        tracing::debug!(
-            shard_id = self.id,
-            shard_generation = ?segment_refs.first().map(|segment| &segment.path),
-            cohort_id = ?segment_refs.first().map(|segment| &segment.path),
-            cohort_member_count,
-            terminal = true,
-            outcome = "rotated",
-            "Scribe shard generation rotation settled"
-        );
-        self.wal_segments.clear();
-        for member in frozen {
-            self.queue_prepared_rotated_generation(&member, &segment_refs)?;
-        }
-        self.generation_started_at = std::time::Instant::now();
-        self.active_json_bytes = 0;
-        Ok(())
-    }
-
-    /// Installs one preflighted cohort member without repeating accounting.
-    ///
-    /// # Errors
-    ///
-    /// Returns an internal error only if the preflighted binding unexpectedly
-    /// becomes invalid; the rotation owner treats that contradiction as
-    /// fail-stop and retains the WAL for replay.
-    fn queue_prepared_rotated_generation(
-        &mut self,
-        frozen: &crate::scribe::memtable::FrozenMemtable,
-        segment_refs: &[crate::scribe::wal::WalSegmentRef],
-    ) -> Result<(), ScribeError> {
-        let seal_key = &frozen.seal_key;
-        let binding =
-            crate::catalog::TenantTableBinding::resolve((seal_key.tenant, seal_key.table.clone()))
-                .map_err(|error| ScribeError::Internal {
-                    detail: error.to_string(),
-                })?;
-        let generation = Arc::new(ImmutableGeneration::from_frozen(
-            frozen,
-            (seal_key.tenant, seal_key.table.clone()),
-            self.stream,
-            segment_refs.to_vec(),
-            self.wal_handle.clone(),
-        ));
-        let queue = self
-            .pending_generations
-            .entry(seal_key.clone())
-            .or_default();
-        queue.push_back(PendingGeneration {
-            generation,
-            binding,
-            submitted: false,
-            retry_scheduled: false,
-            replay_response: None,
-            replay_owned: false,
-            successor: None,
-        });
-        self.submit_ready(seal_key);
         Ok(())
     }
 
@@ -6244,10 +5848,6 @@ impl ShardOwner {
             detail: "durable slice rows were lost before visibility".to_owned(),
         })?;
         let row_count = rows.num_rows();
-        let payload_len =
-            usize::try_from(slice.payload_len).map_err(|_| ScribeError::Internal {
-                detail: "WAL payload length does not fit shard accounting".to_owned(),
-            })?;
         self.memtable
             .insert_with_layout(
                 &slice.seal_key,
@@ -6280,7 +5880,6 @@ impl ShardOwner {
             .increment(u64::try_from(row_count).unwrap_or(u64::MAX));
         metrics::counter!("bifrost_scribe_memtable_bytes_inserted_total")
             .increment(u64::try_from(slice.memtable_bytes).unwrap_or(u64::MAX));
-        self.active_json_bytes = self.active_json_bytes.saturating_add(payload_len);
         touched_keys.insert(slice.seal_key.clone());
         self.synced_not_inserted.remove(&AppendSliceId {
             batch_id: uuid::Uuid::from_bytes(slice.batch_id),
@@ -6294,17 +5893,10 @@ impl ShardOwner {
 
     /// Inserts WAL-synced slices into this owner's memtable and clears retry state.
     ///
-    /// Before each insert, the owner seals a non-empty bucket that the incoming
-    /// slice would push past its rotation target. This bounds every
-    /// multi-append generation while preserving the existing single-append
-    /// oversized-generation behavior.
-    ///
     /// # Errors
     ///
-    /// Returns [`ScribeError`] when writable-bucket inspection or insertion
-    /// fails. A required pre-insert flush also propagates failures from bucket
-    /// freezing or generation preparation, table binding, WAL retention, and
-    /// active-to-immutable accounting transfer.
+    /// Returns [`ScribeError`] when insertion fails; the remaining slices'
+    /// active reservations are released first.
     #[cfg(test)]
     fn insert_group(
         &mut self,
@@ -6554,333 +6146,15 @@ mod tests {
     use chrono::NaiveDate;
     use std::sync::Arc;
 
-    /// Every projected writer threshold independently triggers the same atomic
-    /// whole-shard rotation decision, while a projection below all bounds does not.
-    #[test]
-    fn automatic_rotation_ors_all_projected_writer_thresholds() {
-        let wal_target = 100;
-        let memtable_target = 200;
-        let below = ShardRotationProjection {
-            wal_encoded: 100,
-            wal_uncompressed: 100,
-            memtable_json: 200,
-            memtable_arrow: 200,
-            age_expired: false,
-        };
-        assert!(!below.should_rotate(wal_target, memtable_target));
-        for projection in [
-            ShardRotationProjection {
-                wal_encoded: 101,
-                ..below
-            },
-            ShardRotationProjection {
-                wal_uncompressed: 101,
-                ..below
-            },
-            ShardRotationProjection {
-                memtable_json: 201,
-                ..below
-            },
-            ShardRotationProjection {
-                memtable_arrow: 201,
-                ..below
-            },
-            ShardRotationProjection {
-                age_expired: true,
-                ..below
-            },
-        ] {
-            assert!(projection.should_rotate(wal_target, memtable_target));
-        }
-    }
-
-    /// Distinct WAL and memtable thresholds independently rotate the real shard owner.
-    ///
-    /// Each case keeps the other threshold deliberately unreachable, proving
-    /// configuration propagation cannot accidentally collapse the two values.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the isolated WAL, memtable, root ownership, or owner rotation
-    /// cannot be constructed and settled for either threshold case.
-    #[tokio::test]
-    async fn distinct_wal_and_memtable_thresholds_drive_owner_rotation() {
-        for (wal_target, memtable_target) in [(1, usize::MAX), (u64::MAX, 1)] {
-            let key = owner_key();
-            let memtable = Memtable::new();
-            memtable
-                .insert(&key, owner_meta(&key), owner_batch())
-                .expect("seed threshold member");
-            let active_bytes = memtable.stats().expect("active statistics").writable_bytes;
-            let wal_root = tempfile::tempdir().expect("WAL directory");
-            let node = crate::scribe::stream_identity::NodeId::generate();
-            let stream =
-                StreamIdentity::new(node, crate::scribe::stream_identity::WriterEpoch::new(1));
-            let wal = Arc::new(
-                WalWriter::new(
-                    wal_root.path(),
-                    *node.as_bytes(),
-                    1,
-                    crate::scribe::wal::WalConfig::default(),
-                )
-                .expect("WAL writer"),
-            );
-            wal.append_and_commit_on_shard_for_replay_test(&key, 0, [1; 16], b"data")
-                .expect("owner WAL append");
-            let wal_handle = wal.handle_for_shard(0).expect("WAL handle");
-            let (mut owner, _budget) =
-                owner_for_completion_test_with_budget(memtable, &wal, wal_handle, stream);
-            owner.wal_segment_bytes = wal_target;
-            owner.generation_rotation_bytes = memtable_target;
-            owner
-                .memory_ownership
-                .reserve_active(active_bytes)
-                .expect("active memory ownership");
-
-            owner
-                .rotate_before_append_if_needed(&[])
-                .await
-                .expect("threshold rotates owner");
-
-            assert_eq!(owner.rotation_cohorts.len(), 1);
-            assert_eq!(
-                owner
-                    .memtable
-                    .stats()
-                    .expect("rotated statistics")
-                    .writable_buckets,
-                0
-            );
-        }
-    }
-
-    /// Root refusal and automatic owner rotation remain independent actions.
-    ///
-    /// # Panics
-    ///
-    /// Panics if root occupation changes the owner rotation predicate or an
-    /// owner threshold crossing prevents an otherwise valid root reservation.
-    #[test]
-    fn root_admission_is_distinct_from_shard_rotation() {
-        let wal_root = tempfile::tempdir().expect("WAL directory");
-        let node = crate::scribe::stream_identity::NodeId::generate();
-        let stream = StreamIdentity::new(node, crate::scribe::stream_identity::WriterEpoch::new(1));
-        let wal = Arc::new(
-            WalWriter::new(
-                wal_root.path(),
-                *node.as_bytes(),
-                1,
-                crate::scribe::wal::WalConfig::default(),
-            )
-            .expect("WAL writer"),
-        );
-        let wal_handle = wal.handle_for_shard(0).expect("WAL handle");
-        let (mut owner, budget) =
-            owner_for_completion_test_with_budget(Memtable::new(), &wal, wal_handle, stream);
-        owner.wal_segment_bytes = 100;
-        owner.generation_rotation_bytes = 200;
-        let root_ceiling = budget.ingress_limit_bytes();
-        let occupied = budget
-            .try_reserve_maintenance(MemoryCategory::Raw, root_ceiling)
-            .expect("occupy root admission");
-        assert!(
-            !ShardRotationProjection {
-                wal_encoded: 0,
-                wal_uncompressed: 0,
-                memtable_json: 0,
-                memtable_arrow: 0,
-                age_expired: false,
-            }
-            .should_rotate(owner.wal_segment_bytes, owner.generation_rotation_bytes)
-        );
-        assert!(matches!(
-            budget.try_reserve_maintenance(MemoryCategory::Raw, 1),
-            Err(ScribeError::IngestBusy { .. })
-        ));
-        drop(occupied);
-        assert!(
-            ShardRotationProjection {
-                wal_encoded: 101,
-                wal_uncompressed: 0,
-                memtable_json: 0,
-                memtable_arrow: 0,
-                age_expired: false,
-            }
-            .should_rotate(owner.wal_segment_bytes, owner.generation_rotation_bytes)
-        );
-        drop(
-            budget
-                .try_reserve_maintenance(MemoryCategory::Raw, 1)
-                .expect("root remains independently available"),
-        );
-    }
-
-    /// Executes the real owner-level rotation swap for a multi-key generation.
-    ///
-    /// # Panics
-    ///
-    /// Panics when isolated owners cannot be built or the all-key rotation does
-    /// not preserve one complete cohort before admitting a fresh generation.
-    #[tokio::test]
-    async fn shard_owner_rotation_swaps_complete_generation_before_fresh_append() {
-        let first = owner_key();
-        let second = SealKey::new(
-            first.tenant,
-            TableRef::new(BifrostNamespace::Bifrost, "owner-test-second"),
-            first.partition.clone(),
-        );
-        let memtable = Memtable::new();
-        for key in [&first, &second] {
-            memtable
-                .insert(key, owner_meta(key), owner_batch())
-                .expect("seed active cohort member");
-        }
-        let active_bytes = memtable.stats().expect("active statistics").writable_bytes;
-        let wal_root = tempfile::tempdir().expect("WAL directory");
-        let node = crate::scribe::stream_identity::NodeId::generate();
-        let stream = StreamIdentity::new(node, crate::scribe::stream_identity::WriterEpoch::new(1));
-        let wal = Arc::new(
-            WalWriter::new(
-                wal_root.path(),
-                *node.as_bytes(),
-                1,
-                crate::scribe::wal::WalConfig::default(),
-            )
-            .expect("WAL writer"),
-        );
-        let wal_handle = wal.handle_for_shard(0).expect("shard WAL handle");
-        let (mut owner, _budget) =
-            owner_for_completion_test_with_budget(memtable, &wal, wal_handle, stream);
-        owner
-            .memory_ownership
-            .reserve_active(active_bytes)
-            .expect("active memory ownership");
-        let closes_before = owner.wal_io.close_submissions_for_test();
-
-        owner
-            .rotate_active_generation("age")
-            .await
-            .expect("automatic all-key rotation");
-
-        assert_eq!(
-            owner.wal_io.close_submissions_for_test(),
-            closes_before + 1,
-            "the WAL generation closes on the WAL IO lane, not the owner's async worker"
-        );
-        let stats = owner.memtable.stats().expect("rotated statistics");
-        assert_eq!(stats.writable_buckets, 0);
-        assert_eq!(stats.immutable_generations, 2);
-        assert_eq!(owner.rotation_cohorts.len(), 1);
-        assert_eq!(
-            owner
-                .rotation_cohorts
-                .front()
-                .expect("rotation cohort")
-                .pending_member_seal_ids
-                .len(),
-            2
-        );
-        assert_eq!(owner.pending_generations.len(), 2);
-        owner
-            .memtable
-            .insert(&first, owner_meta(&first), owner_batch())
-            .expect("incoming unit enters fresh generation");
-        assert_eq!(owner.memtable.row_count(&first).expect("fresh rows"), 1);
-        assert_eq!(owner.memtable.row_count(&second).expect("frozen rows"), 0);
-    }
-
-    /// Automatic age expiry closes the real owner WAL and swaps every key into
-    /// one cohort before the next unit enters a fresh generation.
-    ///
-    /// # Panics
-    ///
-    /// Panics when the isolated owner cannot append its WAL records, transfer
-    /// active ownership, rotate all keys, reset its clock, or admit fresh state.
-    #[tokio::test]
-    async fn automatic_age_rotation_is_whole_shard_below_high_water() {
-        let first = owner_key();
-        let second = SealKey::new(
-            first.tenant,
-            TableRef::new(BifrostNamespace::Bifrost, "age-owner-peer"),
-            first.partition.clone(),
-        );
-        let memtable = Memtable::new();
-        for key in [&first, &second] {
-            memtable
-                .insert(key, owner_meta(key), owner_batch())
-                .expect("seed owner member");
-        }
-        let active_bytes = memtable.stats().expect("active stats").writable_bytes;
-        let wal_root = tempfile::tempdir().expect("WAL directory");
-        let node = crate::scribe::stream_identity::NodeId::generate();
-        let stream = StreamIdentity::new(node, crate::scribe::stream_identity::WriterEpoch::new(1));
-        let wal = Arc::new(
-            WalWriter::new(
-                wal_root.path(),
-                *node.as_bytes(),
-                1,
-                crate::scribe::wal::WalConfig::default(),
-            )
-            .expect("WAL writer"),
-        );
-        for key in [&first, &second] {
-            wal.append_and_commit_on_shard_for_replay_test(key, 0, [1; 16], b"data")
-                .expect("owner WAL append");
-        }
-        let wal_handle = wal.handle_for_shard(0).expect("WAL handle");
-        let (mut owner, _budget) =
-            owner_for_completion_test_with_budget(memtable, &wal, wal_handle, stream);
-        owner
-            .memory_ownership
-            .reserve_active(active_bytes)
-            .expect("active memory ownership");
-        owner.generation_started_at = std::time::Instant::now()
-            .checked_sub(owner.generation_max_age)
-            .expect("clock supports expired generation");
-        let expired_at = owner.generation_started_at;
-
-        owner
-            .rotate_before_append_if_needed(&[])
-            .await
-            .expect("automatic age owner rotation");
-
-        assert_eq!(owner.rotation_cohorts.len(), 1);
-        assert_eq!(
-            owner
-                .rotation_cohorts
-                .front()
-                .expect("age cohort")
-                .pending_member_seal_ids
-                .len(),
-            2
-        );
-        assert_eq!(
-            owner
-                .memtable
-                .stats()
-                .expect("rotated stats")
-                .writable_buckets,
-            0
-        );
-        assert!(!owner.wal_handle.has_active_records());
-        assert!(owner.generation_started_at > expired_at);
-        owner
-            .memtable
-            .insert(&first, owner_meta(&first), owner_batch())
-            .expect("incoming unit enters fresh owner generation");
-        assert_eq!(owner.memtable.row_count(&first).expect("fresh row"), 1);
-        assert_eq!(owner.memtable.row_count(&second).expect("frozen peer"), 0);
-    }
-
-    /// Selective pressure freezes only its chosen key while preserving the
-    /// automatic owner clock and open WAL generation identity.
+    /// Selective pressure freezes only its chosen key and leaves its peer
+    /// writable.
     ///
     /// # Panics
     ///
     /// Panics when selective pressure cannot transfer the chosen key or when it
-    /// resets the owner generation, closes the WAL, or freezes the younger peer.
+    /// freezes the peer.
     #[test]
-    fn selective_pressure_can_seal_younger_key_without_resetting_shard_generation() {
+    fn selective_pressure_freezes_only_its_chosen_key() {
         let first = owner_key();
         let second = SealKey::new(
             first.tenant,
@@ -6917,17 +6191,11 @@ mod tests {
             .memory_ownership
             .reserve_active(active_bytes)
             .expect("active memory ownership");
-        let opened_at = owner.generation_started_at;
-        let wal_bytes = owner.wal_handle.current_segment_bytes();
 
         owner.handle_pressure_signal(PressureSignal {
             keys: vec![first.clone()],
         });
 
-        assert_eq!(owner.generation_started_at, opened_at);
-        assert_eq!(owner.wal_handle.current_segment_bytes(), wal_bytes);
-        assert!(owner.wal_handle.has_active_records());
-        assert!(owner.rotation_cohorts.is_empty());
         assert_eq!(owner.memtable.row_count(&first).expect("sealed key"), 0);
         assert_eq!(owner.memtable.row_count(&second).expect("younger peer"), 1);
         assert_eq!(
@@ -8768,13 +8036,8 @@ mod tests {
             synced_not_inserted: HashMap::new(),
             pending_generations: PendingGenerationsByKey::new(),
             rotation_cohorts: VecDeque::new(),
-            wal_segment_bytes: crate::scribe::wal::WalConfig::default().segment_bytes,
             wal_retained_bytes: crate::scribe::geometry::ScribeGeometry::default()
                 .wal_retained_bytes(),
-            generation_rotation_bytes: crate::scribe::memtable::MEMTABLE_ROTATION_BYTES,
-            generation_started_at: std::time::Instant::now(),
-            active_json_bytes: 0,
-            generation_max_age: crate::scribe::memtable::ACTIVE_GENERATION_MAX_AGE,
             replay_chunk: None,
             seal_retry: HashSet::new(),
             retained_generations: HashMap::new(),
@@ -10819,144 +10082,6 @@ mod tests {
         assert!(visibility_error.contains("generation"));
     }
 
-    /// Proves the staged generation left the live read, then retires it.
-    ///
-    /// The read goes through the same memtable cut live reads take, with a
-    /// narrow required-column projection, while the owner task runs. A
-    /// generation whose persistence completion carried a staged member has
-    /// handed its rows to that member: the staged source is their single
-    /// authority from that moment, and a live read that still served the
-    /// retained Arrow copy would double every one of those rows for any reader
-    /// that consults both. Retirement and shutdown then run as mailbox
-    /// commands, so the owner task must terminate on its own.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the cut fails, if a mailbox send or response fails, if the
-    /// live read still serves the staged generation, or if the owner task does
-    /// not join.
-    async fn assert_visible_rows_then_retire_and_shutdown(
-        key: &SealKey,
-        live: &Memtable,
-        command_tx: &mpsc::Sender<ShardCommand>,
-        task: tokio::task::JoinHandle<()>,
-    ) {
-        let visible = live
-            .readable_batches_for_range(
-                key.tenant,
-                &key.table,
-                key.partition.time(),
-                key.partition.time(),
-                &crate::scribe::tail_rpc::tests::named_fields(["value"]),
-            )
-            .expect("visible owner rows");
-        assert!(
-            visible.is_empty(),
-            "a staged generation's rows belong to its staged member, not to the owner's Arrow copy"
-        );
-        let (retire_response, retire_result) = tokio::sync::oneshot::channel();
-        command_tx
-            .send(ShardCommand::RetireCommitted {
-                response: retire_response,
-            })
-            .await
-            .expect("retirement command mailbox");
-        retire_result
-            .await
-            .expect("retirement response")
-            .expect("committed generation retirement");
-        command_tx
-            .send(ShardCommand::Shutdown)
-            .await
-            .expect("owner shutdown mailbox");
-        task.await.expect("owner task");
-    }
-
-    /// Proves one real shard owner drives WAL, age, memtable, and both mailbox
-    /// transitions for one generation from age expiry through visible rows.
-    #[tokio::test]
-    async fn shard_owner_owns_one_wal_memtable_age_and_mailbox() {
-        let key = owner_key();
-        let memtable = Memtable::new();
-        memtable
-            .insert(&key, owner_meta(&key), owner_batch())
-            .expect("owner insert");
-        let active_bytes = memtable.stats().expect("owner stats").writable_bytes;
-        let wal_root = tempfile::tempdir().expect("WAL directory");
-        let node = crate::scribe::stream_identity::NodeId::generate();
-        let stream = StreamIdentity::new(node, crate::scribe::stream_identity::WriterEpoch::new(1));
-        let wal = Arc::new(
-            WalWriter::new(
-                wal_root.path(),
-                *node.as_bytes(),
-                1,
-                crate::scribe::wal::WalConfig::default(),
-            )
-            .expect("WAL writer"),
-        );
-        wal.append_and_commit_on_shard_for_replay_test(&key, 0, [1; 16], b"data")
-            .expect("owner WAL append");
-        let wal_handle = wal.handle_for_shard(0).expect("owner WAL handle");
-        let (mut owner, budget, command_tx, completion_tx, _pressure_tx) =
-            owner_for_completion_test_with_channels(memtable, &wal, wal_handle, stream);
-        owner
-            .memory_ownership
-            .reserve_active(active_bytes)
-            .expect("active memory ownership");
-        let (persistence, mut persistence_rx) = PersistenceRuntime::bounded_for_test(1);
-        owner.persistence = Some(Arc::new(persistence.clone()));
-        owner.generation_started_at = std::time::Instant::now()
-            .checked_sub(owner.generation_max_age)
-            .expect("expired owner generation");
-        assert!(owner.wal_handle.has_active_records());
-        assert!(owner.generation_started_at.elapsed() >= owner.generation_max_age);
-        let append = prepared_append_for_group_test(&budget);
-        owner.pending.fetch_add(1, Ordering::AcqRel);
-
-        let live = Arc::clone(&owner.memtable);
-        let task = tokio::spawn(owner.run());
-        command_tx
-            .send(ShardCommand::Append(Box::new(append)))
-            .await
-            .expect("append command mailbox");
-        let job = tokio::time::timeout(std::time::Duration::from_secs(1), persistence_rx.recv())
-            .await
-            .expect("age rotation queued persistence job")
-            .expect("owner persistence job");
-        assert!(!job.generation.rows.is_empty());
-
-        let generation = Arc::clone(&job.generation);
-        let (visibility_result, visibility_rx) = tokio::sync::oneshot::channel();
-        completion_tx
-            .send(ShardCommand::PersistenceComplete {
-                completion: Box::new(PersistenceCompletion {
-                    generation_id: generation.generation_id,
-                    staged: Some(owner_staged_member(1)),
-                    wal_segments: generation.wal_segments.clone(),
-                    arrow_bytes: generation.arrow_bytes,
-                    replay_identity: None,
-                    error: None,
-                }),
-                waiter: None,
-                visibility_result,
-            })
-            .await
-            .expect("completion mailbox");
-        visibility_rx
-            .await
-            .expect("completion response")
-            .expect("generation publication");
-        persistence.complete_for_test(generation.arrow_bytes);
-        drop(job);
-
-        assert!(
-            wal.handle_for_shard(0)
-                .expect("owner WAL handle")
-                .has_active_records()
-        );
-        assert_visible_rows_then_retire_and_shutdown(&key, &live, &command_tx, task).await;
-    }
-
     #[test]
     fn persistence_completion_returns_to_owning_shard() {
         let key = owner_key();
@@ -11234,10 +10359,7 @@ mod tests {
     /// Panics if the group does not dispatch, sync and start fencing.
     async fn fencing_head(owner: &mut ShardOwner, group: Vec<PreparedAppend>) {
         owner.pending.fetch_add(group.len(), Ordering::AcqRel);
-        owner
-            .dispatch_group(group)
-            .await
-            .expect("the head dispatches");
+        owner.dispatch_group(group).expect("the head dispatches");
         assert!(owner.advance_pipeline().await.is_none(), "the head syncs");
         assert!(matches!(
             owner.pipeline.older.as_ref().map(|group| &group.stage),
@@ -11367,7 +10489,7 @@ mod tests {
 
         queue_eligible(&mut owner, 1);
         assert!(
-            !owner.dispatch_next().await,
+            !owner.dispatch_next(),
             "held retries do not complete the eligible group"
         );
         let deadline = owner
@@ -11377,7 +10499,7 @@ mod tests {
             .expect("the first eligible request starts the deadline");
         tokio::time::advance(COLLECTION_WAIT / 2).await;
         queue_eligible(&mut owner, 5);
-        assert!(!owner.dispatch_next().await, "a short group keeps waiting");
+        assert!(!owner.dispatch_next(), "a short group keeps waiting");
         assert_eq!(
             owner.pipeline.collection.deadline(),
             Some(deadline),
@@ -11386,7 +10508,7 @@ mod tests {
 
         queue_eligible(&mut owner, COLLECTION_TARGET + 2);
         assert!(
-            owner.dispatch_next().await,
+            owner.dispatch_next(),
             "eligible requests at the target dispatch"
         );
         let group = &owner
@@ -11435,7 +10557,7 @@ mod tests {
             other_key,
             uuid::Uuid::now_v7(),
         ));
-        assert!(!owner.dispatch_next().await, "a short group waits");
+        assert!(!owner.dispatch_next(), "a short group waits");
         let deadline = owner
             .collection_wake()
             .expect("the short group arms its deadline");
@@ -11447,7 +10569,7 @@ mod tests {
             .await;
         tokio::time::advance(COLLECTION_WAIT * 2).await;
         assert!(
-            !owner.dispatch_next().await,
+            !owner.dispatch_next(),
             "the waiting command holds dispatch past the deadline"
         );
         assert_eq!(
@@ -11492,7 +10614,7 @@ mod tests {
             eligible,
         ));
         assert!(
-            !owner.dispatch_next().await,
+            !owner.dispatch_next(),
             "held retries do not complete the eligible group"
         );
 
@@ -11505,7 +10627,7 @@ mod tests {
             .expect("the predecessor is acknowledged")
             .expect("the predecessor commits");
         assert!(
-            owner.dispatch_next().await,
+            owner.dispatch_next(),
             "the predecessor's completion dispatches the short group at once"
         );
         let group = &owner
@@ -12308,7 +11430,7 @@ mod tests {
             owner.process_group(vec![append]).await.expect("append");
             owner
                 .wal_handle
-                .close_active_generation()
+                .close_segment_for_test()
                 .expect("the segment closes");
         }
 
@@ -12980,7 +12102,6 @@ mod tests {
             let mut appends = appends.into_iter();
             owners[0]
                 .dispatch_group(vec![appends.next().expect("shard 0 append")])
-                .await
                 .expect("shard 0 dispatches");
             tokio::time::timeout(DEADLOCK_BOUND, synced)
                 .await
@@ -12990,7 +12111,6 @@ mod tests {
             for (owner, append) in owners[1..].iter_mut().zip(appends) {
                 owner
                     .dispatch_group(vec![append])
-                    .await
                     .expect("a waiting shard dispatches");
             }
             drop(release_io);
@@ -13814,63 +12934,6 @@ mod tests {
                 "every request's charge was released or moved into the memtable"
             );
             assert_eq!(fixture.fenced(&ids).await, 2);
-        }
-
-        /// A group that would cross the generation threshold beside a
-        /// dispatched group waits for it to settle, and the generation
-        /// rotates before the group writes.
-        ///
-        /// # Panics
-        ///
-        /// Panics if the waiting group writes before the older group is
-        /// acknowledged or before the rotation closes the generation.
-        #[tokio::test]
-        async fn a_group_needing_rotation_waits_for_the_dispatched_group() {
-            let (fixture, mut owner, budget, command_tx) = PipelineFixture::start().await;
-            owner.generation_rotation_bytes = 1;
-            let ids = [uuid::Uuid::now_v7(), uuid::Uuid::now_v7()];
-            let blocker = fixture.hold_fence(ids[0]).await;
-            let (appends, mut acks) = acked_group_for_key(&budget, &fixture.key, &ids);
-            let mut appends = appends.into_iter();
-            let wal_io = owner.wal_io.clone();
-            owner.pending.fetch_add(2, Ordering::AcqRel);
-            let task = tokio::spawn(owner.run());
-
-            submit(&command_tx, appends.next().into_iter().collect()).await;
-            fixture.fence_blocked().await;
-            let (synced, release_io) = wal_io.hold_next_sync_for_test();
-            submit(&command_tx, appends.collect()).await;
-            blocker.rollback().await.expect("release the fence");
-            tokio::time::timeout(DEADLOCK_BOUND, synced)
-                .await
-                .expect("the waiting group syncs")
-                .expect("the held sync reports");
-            assert!(
-                acks[0].try_recv().is_ok(),
-                "the older group is acknowledged before the waiting group writes"
-            );
-            assert_eq!(
-                wal_io.close_submissions_for_test(),
-                1,
-                "the generation rotates before the waiting group writes"
-            );
-            drop(release_io);
-            settled(&mut acks[1], "the waiting group")
-                .await
-                .expect("the waiting group commits");
-            assert_eq!(
-                transient_bytes(&budget),
-                0,
-                "every request's charge was released or moved into the memtable"
-            );
-            command_tx
-                .send(ShardCommand::Shutdown)
-                .await
-                .expect("shutdown mailbox");
-            tokio::time::timeout(DEADLOCK_BOUND, task)
-                .await
-                .expect("the owner drains")
-                .expect("owner task");
         }
 
         /// A pressure seal that arrives while a group fences waits for the

@@ -34,7 +34,7 @@ routine sweep, in declared order:
 |---|---|
 | `mise run benchmark:l1:verification` | `direct-verify-c1`, `direct-verify-c64`, `direct-verify-r3000`, `direct-verify-python-r3000`, `direct-verify-typescript-r3000` |
 | `mise run benchmark:l1:gateway` | `buffered-1kib-capture-metadata.c1`, `buffered-1kib-capture-metadata.c64`, `streamed-1kib-capture-metadata.c64`, `buffered-64kib-capture-metadata.c64`, `buffered-64kib-capture-payload.c64` |
-| `mise run benchmark:l1:bifrost-writes` | the eight `writes-parquet` cases: `otlp-spans`, `otlp-spans-1k`, `otlp-logs` and `native-write` at `-c1` and `-c64` |
+| `mise run benchmark:l1:bifrost-writes` | the ten `writes-parquet` cases: `otlp-spans`, `otlp-spans-1k`, `otlp-logs`, `otlp-logs-tenants` (the `otlp-logs` records spread over 100 tenants, one request per tenant in turn) and `native-write` at `-c1` and `-c64` |
 | `mise run benchmark:l1:bifrost-reads` | `point-memtable-c1`, `point-memtable-c64`, `point-staged-c1`, `point-c1`, `point-c64`, `full-scan-c1`, `span-trace-c64`, the Variant filters `span-shredded-c1` and `span-long-tail-c1`, and `ui-sql/memtable-ui-c8`, `ui-sql/staged-ui-c8`, `ui-sql/published-ui-c8` |
 
 Every other registered case is **targeted**: it runs only when selected,

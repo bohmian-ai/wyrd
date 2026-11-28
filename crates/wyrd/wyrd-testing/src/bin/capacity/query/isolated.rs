@@ -28,8 +28,9 @@ use crate::query::telemetry::{self, Telemetry};
 use crate::query::workload::{Case, Fixture, Rows, TABLE};
 use crate::query::{
     Experiment, Half, Lane, OTLP_DECODE_PHASE, PAIR, PHASE_STATISTICS, Read, Residence, SETTLED,
-    SPLIT, Scale, WRITE_EVENT_ROWS_PER_DAY, WRITE_FIXTURE_ROWS, WRITE_PHASES, WriteOp, client,
-    lanes, learn_span_layout, parquet_bytes, platform, read_op, start, table_files,
+    SPLIT, Scale, WRITE_EVENT_ROWS_PER_DAY, WRITE_FIXTURE_ROWS, WRITE_PHASES, WRITE_TENANTS,
+    WriteOp, client, clients, lanes, learn_span_layout, parquet_bytes, platform, read_op, start,
+    table_files,
 };
 
 /// Concurrent writers loading the read fixture.
@@ -369,7 +370,7 @@ impl Isolated {
         let population = Population::collect(server, &timings, &[cohort]).await;
         population.validate(&mut repetition, "measured");
         let driver = match write {
-            Some(WriteOp::Spans | WriteOp::WideSpans | WriteOp::Logs) => {
+            Some(WriteOp::Spans | WriteOp::WideSpans | WriteOp::Logs | WriteOp::TenantLogs) => {
                 let owed = Expected {
                     boundary: OTLP_EXPORT_ROOT,
                     ..cohort
@@ -751,17 +752,22 @@ impl Workload for Isolated {
     /// rows already written stay in the server; nothing is retried.
     async fn prepare(&mut self) -> Result<(), ExperimentError> {
         std::fs::create_dir_all(&self.logs).map_err(ExperimentError::workload)?;
-        let server = start(self.experiment.env())
+        let tenants = if self.experiment.writes() {
+            WRITE_TENANTS
+        } else {
+            1
+        };
+        let server = start(self.experiment.env(), tenants)
             .await
             .map_err(ExperimentError::workload)?;
-        let senders = match client(&server) {
-            Ok(client) => {
+        let senders = match clients(&server) {
+            Ok(clients) => {
                 let rows_per_day = if self.experiment.writes() {
                     WRITE_EVENT_ROWS_PER_DAY
                 } else {
                     WRITE_FIXTURE_ROWS
                 };
-                lanes(&client, &WriteOp::ALL, rows_per_day).await
+                lanes(&clients, &WriteOp::ALL, rows_per_day).await
             }
             Err(error) => Err(error),
         };
@@ -784,7 +790,7 @@ impl Workload for Isolated {
             let rows = match op {
                 WriteOp::Spans => self.scale.spans,
                 WriteOp::Native | WriteOp::Logs => self.scale.storage,
-                WriteOp::WideSpans => continue,
+                WriteOp::WideSpans | WriteOp::TenantLogs => continue,
             };
             let stored = parquet_bytes(&root, op.table());
             let before = server.metrics().await.map_err(ExperimentError::workload)?;

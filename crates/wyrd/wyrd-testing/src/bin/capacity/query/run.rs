@@ -206,22 +206,28 @@ pub struct Otlp {
     channels: Arc<[Channel]>,
     /// The index of the channel this handle sends on.
     slot: usize,
-    /// The client whose bearer every export presents.
-    client: WyrdClient,
+    /// The tenant clients whose bearers the exports present, one per
+    /// request in turn, as one collector forwarding many tenants' telemetry.
+    clients: Arc<[WyrdClient]>,
 }
 
 impl Otlp {
-    /// Opens [`OTLP_CONNECTIONS`] connections to `client`'s gRPC endpoint,
-    /// each established before this returns.
+    /// Opens [`OTLP_CONNECTIONS`] connections to the gRPC endpoint of
+    /// `clients`, each established before this returns; request `n`
+    /// presents the bearer of `clients[n % clients.len()]`.
     ///
     /// # Errors
     ///
-    /// Returns the endpoint or connection failure.
-    pub async fn connect(client: &WyrdClient) -> Result<Self> {
+    /// Returns an error for an empty `clients`, or the endpoint or
+    /// connection failure.
+    pub async fn connect(clients: &[WyrdClient]) -> Result<Self> {
+        let first = clients
+            .first()
+            .ok_or("an OTLP collector needs a tenant client")?;
         Ok(Self {
-            channels: channels(client.grpc_url(), OTLP_CONNECTIONS).await?,
+            channels: channels(first.grpc_url(), OTLP_CONNECTIONS).await?,
             slot: 0,
-            client: client.clone(),
+            clients: clients.into(),
         })
     }
 
@@ -240,14 +246,15 @@ impl Otlp {
         self.channels[self.slot].clone()
     }
 
-    /// The `x-wyrd-access-token` value of the client's current bearer.
+    /// The `x-wyrd-access-token` value of the current bearer of the tenant
+    /// client that sends `request`.
     ///
     /// # Errors
     ///
     /// Returns `bearer` when no bearer can be exchanged.
-    async fn token(&self) -> std::result::Result<String, String> {
-        let bearer = self
-            .client
+    async fn token(&self, request: i64) -> std::result::Result<String, String> {
+        let tenant = usize::try_from(request).unwrap_or_default() % self.clients.len();
+        let bearer = self.clients[tenant]
             .auth()
             .bearer()
             .await
@@ -339,7 +346,7 @@ impl Sender {
                 let encoded = body.encoded_len();
                 observation.since("build", started);
                 let started = observation.now();
-                let token = otlp.token().await?;
+                let token = otlp.token(first / self.request_rows()).await?;
                 observation.since("token", started);
                 let request = authorized(body, &token)?;
                 let started = observation.now();
@@ -362,7 +369,7 @@ impl Sender {
                 let encoded = body.encoded_len();
                 observation.since("build", started);
                 let started = observation.now();
-                let token = otlp.token().await?;
+                let token = otlp.token(first / self.request_rows()).await?;
                 observation.since("token", started);
                 let request = authorized(body, &token)?;
                 let started = observation.now();
@@ -377,7 +384,7 @@ impl Sender {
                 Ok(accepted(encoded, rejected)?)
             }
             Self::Ui(otlp, journey) => {
-                let token = otlp.token().await?;
+                let token = otlp.token(first / self.request_rows()).await?;
                 let channel = otlp.channel();
                 let (encoded, rejected) = match journey.export(first) {
                     Export::Spans(body) => (

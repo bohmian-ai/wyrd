@@ -1057,13 +1057,13 @@ impl Workload for Competing {
     /// [`Workload::finish`] stops it; nothing is retried.
     async fn prepare(&mut self) -> Result<(), ExperimentError> {
         std::fs::create_dir_all(&self.logs).map_err(ExperimentError::workload)?;
-        let server = start(&PARQUET_ENV)
+        let server = start(&PARQUET_ENV, 1)
             .await
             .map_err(ExperimentError::workload)?;
         let senders = match client(&server) {
             Ok(client) => {
                 lanes(
-                    &client,
+                    std::slice::from_ref(&client),
                     &SPLIT.map(|(op, _)| op),
                     crate::query::WRITE_EVENT_ROWS_PER_DAY,
                 )

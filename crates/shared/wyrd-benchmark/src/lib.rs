@@ -116,6 +116,7 @@ pub const CASES: &[&str] = &[
     "otlp-spans",
     "otlp-spans-1k",
     "otlp-logs",
+    "otlp-logs-tenants",
     "direct-verify",
     "direct-verify-model",
     "queued-verify",

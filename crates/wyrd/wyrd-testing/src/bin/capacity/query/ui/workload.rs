@@ -570,11 +570,13 @@ impl Workload for Ui {
     /// of them.
     async fn prepare(&mut self) -> Result<(), ExperimentError> {
         std::fs::create_dir_all(&self.logs).map_err(ExperimentError::workload)?;
-        let server = start(&HOT_ENV).await.map_err(ExperimentError::workload)?;
+        let server = start(&HOT_ENV, 1)
+            .await
+            .map_err(ExperimentError::workload)?;
         let client = client(&server).map_err(ExperimentError::workload);
         self.server = Some(server);
         let client = client?;
-        let otlp = run::Otlp::connect(&client)
+        let otlp = run::Otlp::connect(std::slice::from_ref(&client))
             .await
             .map_err(ExperimentError::workload)?;
         if self.learned {

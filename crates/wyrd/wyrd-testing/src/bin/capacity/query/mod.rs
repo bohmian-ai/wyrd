@@ -35,6 +35,7 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicI64;
 use std::time::{Duration, Instant};
 
+use secrecy::SecretString;
 use serde_json::{Value, json};
 use wyrd_client::config::ClientConfig;
 use wyrd_client::{GlobalConfig, Platform, WyrdClient};
@@ -111,6 +112,11 @@ pub const WRITE_FIXTURE_ROWS: i64 = 2_000_000;
 /// traffic's near-current timestamps do, instead of sweeping a synthetic day
 /// that splits every shard generation into one staged member per hour.
 pub const WRITE_EVENT_ROWS_PER_DAY: i64 = 86_400_000_000;
+
+/// Tenants a write experiment's server provisions, the `bench` tenant first:
+/// the tenant-and-table keys [`WriteOp::TenantLogs`] spreads its records
+/// over, so staging cost is measured per key, not only per row.
+pub const WRITE_TENANTS: usize = 100;
 
 /// Strict point-lookup p99 objective, milliseconds; equality misses.
 pub const POINT_P99_MS: f64 = 5.0;
@@ -381,12 +387,22 @@ pub enum WriteOp {
     WideSpans,
     /// OTLP bulky Kubernetes logs into `bifrost.logs.records`.
     Logs,
+    /// The [`Self::Logs`] records spread over [`WRITE_TENANTS`] tenants, each
+    /// request sent as the next tenant in turn, so every rotation freezes one
+    /// staged member per tenant as a multi-tenant collector would.
+    TenantLogs,
 }
 
 impl WriteOp {
     /// Every path, in L1 sweep order: native last, so no later path's
     /// warmup waits for its far larger backlog to publish.
-    pub const ALL: [Self; 4] = [Self::Spans, Self::WideSpans, Self::Logs, Self::Native];
+    pub const ALL: [Self; 5] = [
+        Self::Spans,
+        Self::WideSpans,
+        Self::Logs,
+        Self::TenantLogs,
+        Self::Native,
+    ];
 
     /// The table this path writes, as `vala.<segment>.<name>`.
     #[must_use]
@@ -394,7 +410,7 @@ impl WriteOp {
         match self {
             Self::Native => workload::INGEST_TABLE,
             Self::Spans | Self::WideSpans => telemetry::TABLE,
-            Self::Logs => "bifrost.logs.records",
+            Self::Logs | Self::TenantLogs => "bifrost.logs.records",
         }
     }
 
@@ -406,6 +422,7 @@ impl WriteOp {
             Self::Spans => "otlp-spans",
             Self::WideSpans => "otlp-spans-1k",
             Self::Logs => "otlp-logs",
+            Self::TenantLogs => "otlp-logs-tenants",
         }
     }
 
@@ -422,7 +439,7 @@ impl WriteOp {
         match self {
             Self::Native => "bifrost.gate.write",
             Self::Spans | Self::WideSpans => "bifrost.otlp.traces",
-            Self::Logs => "bifrost.otlp.logs",
+            Self::Logs | Self::TenantLogs => "bifrost.otlp.logs",
         }
     }
 
@@ -434,7 +451,7 @@ impl WriteOp {
         match self {
             Self::Native => None,
             Self::Spans | Self::WideSpans => Some("bifrost.otlp.traces.decode"),
-            Self::Logs => Some("bifrost.otlp.logs.decode"),
+            Self::Logs | Self::TenantLogs => Some("bifrost.otlp.logs.decode"),
         }
     }
 }
@@ -624,6 +641,7 @@ fn write_fixture() -> Value {
         "spans": format!("spans-live: GenAI/HTTP spans into bifrost.traces.spans, {WRITE_EVENT_ROWS_PER_DAY} spans per day, fresh ids every window"),
         "spans_1k": format!("spans-1k-live: the spans-live spans at about 1 KiB of OTLP wire each (Kubernetes and SDK resource attributes, twelve more span attributes, a prompt and a log event per span) into bifrost.traces.spans, {WRITE_EVENT_ROWS_PER_DAY} spans per day, ids distinct from spans-live, fresh ids every window"),
         "logs": format!("logs-live: bulky Kubernetes logs into bifrost.logs.records, {WRITE_EVENT_ROWS_PER_DAY} records per day, fresh ids every window"),
+        "logs_tenants": format!("logs-tenants-live: the logs-live records into bifrost.logs.records of {WRITE_TENANTS} tenants, each request sent as the next tenant in turn, {WRITE_EVENT_ROWS_PER_DAY} records per day, fresh ids every window"),
     })
 }
 
@@ -1578,8 +1596,31 @@ fn competing_declaration(
 ///
 /// Returns the client configuration failure.
 fn client(server: &LocalServer) -> Result<WyrdClient> {
+    tenant_client(server.api_key())
+}
+
+/// One public client per tenant `server` provisioned, in setup order, so the
+/// first is [`client`]'s `bench` tenant.
+///
+/// # Errors
+///
+/// Returns the first client configuration failure.
+fn clients(server: &LocalServer) -> Result<Vec<WyrdClient>> {
+    server
+        .tenants()
+        .iter()
+        .map(|tenant| tenant_client(&tenant.api_key))
+        .collect()
+}
+
+/// A public client presenting one tenant's setup `credential`.
+///
+/// # Errors
+///
+/// Returns the client configuration failure.
+fn tenant_client(credential: &SecretString) -> Result<WyrdClient> {
     Ok(WyrdClient::with_config(ClientConfig {
-        credential: Some(server.api_key().clone()),
+        credential: Some(credential.clone()),
         ..ClientConfig::from_global_with_overrides(&GlobalConfig::default(), Some(SERVER_URL), None)
     })?)
 }
@@ -1628,14 +1669,19 @@ async fn platform(server: &LocalServer) -> Result<Platform> {
     Ok(Platform::connect_with(&client).await?)
 }
 
-/// Starts the release server with Scribe settings `settings`.
+/// Starts the release server with Scribe settings `settings` and `tenants`
+/// tenants: `bench`, then `bench-001` onwards.
 ///
 /// # Errors
 ///
 /// Returns the binary lookup or start failure.
-async fn start(settings: &[(&str, &str)]) -> Result<LocalServer> {
+async fn start(settings: &[(&str, &str)], tenants: usize) -> Result<LocalServer> {
     let binary = wyrd_testing::capacity::release_binary()?;
-    Ok(LocalServer::start(&binary, &["bench"], settings).await?)
+    let slugs: Vec<String> = std::iter::once("bench".to_owned())
+        .chain((1..tenants).map(|tenant| format!("bench-{tenant:03}")))
+        .collect();
+    let slugs: Vec<&str> = slugs.iter().map(String::as_str).collect();
+    Ok(LocalServer::start(&binary, &slugs, settings).await?)
 }
 
 /// One write path's sender and the cursor every later window continues.
@@ -1651,8 +1697,9 @@ pub type Lane = (WriteOp, run::Sender, Arc<AtomicI64>);
 ///
 /// Returns the native writer's connection or registration failure, or the
 /// OTLP connection failure.
-async fn lanes(client: &WyrdClient, ops: &[WriteOp], rows_per_day: i64) -> Result<Vec<Lane>> {
-    let otlp = run::Otlp::connect(client).await?;
+async fn lanes(clients: &[WyrdClient], ops: &[WriteOp], rows_per_day: i64) -> Result<Vec<Lane>> {
+    let client = clients.first().ok_or("the server provisioned no tenant")?;
+    let otlp = run::Otlp::connect(std::slice::from_ref(client)).await?;
     let mut lanes = Vec::new();
     for op in ops {
         let sender = match op {
@@ -1676,6 +1723,12 @@ async fn lanes(client: &WyrdClient, ops: &[WriteOp], rows_per_day: i64) -> Resul
             ),
             WriteOp::Logs => run::Sender::Logs(
                 otlp.clone(),
+                logs::Logs {
+                    records: rows_per_day,
+                },
+            ),
+            WriteOp::TenantLogs => run::Sender::Logs(
+                run::Otlp::connect(clients).await?,
                 logs::Logs {
                     records: rows_per_day,
                 },

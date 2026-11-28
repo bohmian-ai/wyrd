@@ -169,7 +169,9 @@ impl LocalServer {
     ///
     /// The first `setup` initializes the platform root and discloses its
     /// credential; later runs present it as `WYRD_PLATFORM_CREDENTIAL`, as
-    /// the guide tells an operator adding a tenant to do.
+    /// the guide tells an operator adding a tenant to do, and run
+    /// concurrently, since each provisions its own tenant through the
+    /// server. Tenants keep the order of `tenants`.
     ///
     /// # Errors
     ///
@@ -201,47 +203,36 @@ impl LocalServer {
         .await?;
         let mut server = Self::serve(binary, root, &storage_url, env).await?;
 
-        let operator = |program: &Path| operator(program, &workdir, &storage_url, env);
-
-        for slug in tenants {
-            let mut setup = operator(binary);
-            setup.args([
-                "setup",
-                "--tenant",
-                slug,
-                "--admin-username",
-                BENCH_ADMIN_USERNAME,
-                "--admin-password-stdin",
-            ]);
-            if let Some(credential) = &server.platform {
-                setup.env("WYRD_PLATFORM_CREDENTIAL", credential.expose_secret());
-            }
-            let printed = OperatorRun::spawn(
-                &mut setup,
-                &workdir.join(format!("setup-{slug}.stderr")),
-                Some(BENCH_ADMIN_PASSWORD),
-            )?
-            .finish()
-            .await?;
-            let field = |name: &str| {
-                printed
-                    .lines()
-                    .find_map(|line| line.strip_prefix(name))
-                    .map(|value| value.trim().to_owned())
-                    .ok_or_else(|| format!("`wyrd-server setup --tenant {slug}` printed no {name}"))
-            };
-            if server.platform.is_none() {
-                server.platform = printed
-                    .lines()
-                    .find(|line| line.starts_with("wyrd_global_"))
-                    .map(|line| SecretString::from(line.to_owned()));
-            }
-            server.tenants.push(SetupTenant {
-                slug: (*slug).to_owned(),
-                tenant_id: field("tenant_id: ")?,
-                api_key: SecretString::from(field("admin_credential: ")?),
-            });
+        let Some((first, rest)) = tenants.split_first() else {
+            return Ok(server);
+        };
+        let (tenant, disclosed) = setup_tenant(
+            binary,
+            &workdir,
+            &storage_url,
+            env,
+            first,
+            server.platform.clone(),
+        )
+        .await?;
+        server.tenants.push(tenant);
+        if server.platform.is_none() {
+            server.platform = disclosed;
         }
+        let later = futures_util::future::try_join_all(rest.iter().map(|slug| {
+            setup_tenant(
+                binary,
+                &workdir,
+                &storage_url,
+                env,
+                slug,
+                server.platform.clone(),
+            )
+        }))
+        .await?;
+        server
+            .tenants
+            .extend(later.into_iter().map(|(tenant, _)| tenant));
         Ok(server)
     }
 
@@ -760,6 +751,64 @@ impl Metrics {
         sorted.sort_by(|a, b| a.0.total_cmp(&b.0));
         sorted
     }
+}
+
+/// Runs `wyrd-server setup` for tenant `slug` against the serving replica,
+/// presenting `platform` as `WYRD_PLATFORM_CREDENTIAL` once one is known.
+///
+/// Returns the provisioned tenant and the platform credential this run
+/// disclosed, which only the deployment's first `setup` prints.
+///
+/// # Errors
+///
+/// Returns an error when `setup` fails or prints no tenant id or admin
+/// credential.
+async fn setup_tenant(
+    binary: &Path,
+    workdir: &Path,
+    storage_url: &str,
+    env: &[(&str, &str)],
+    slug: &str,
+    platform: Option<SecretString>,
+) -> Result<(SetupTenant, Option<SecretString>)> {
+    let mut setup = operator(binary, workdir, storage_url, env);
+    setup.args([
+        "setup",
+        "--tenant",
+        slug,
+        "--admin-username",
+        BENCH_ADMIN_USERNAME,
+        "--admin-password-stdin",
+    ]);
+    if let Some(credential) = &platform {
+        setup.env("WYRD_PLATFORM_CREDENTIAL", credential.expose_secret());
+    }
+    let printed = OperatorRun::spawn(
+        &mut setup,
+        &workdir.join(format!("setup-{slug}.stderr")),
+        Some(BENCH_ADMIN_PASSWORD),
+    )?
+    .finish()
+    .await?;
+    let field = |name: &str| {
+        printed
+            .lines()
+            .find_map(|line| line.strip_prefix(name))
+            .map(|value| value.trim().to_owned())
+            .ok_or_else(|| format!("`wyrd-server setup --tenant {slug}` printed no {name}"))
+    };
+    let disclosed = printed
+        .lines()
+        .find(|line| line.starts_with("wyrd_global_"))
+        .map(|line| SecretString::from(line.to_owned()));
+    Ok((
+        SetupTenant {
+            slug: slug.to_owned(),
+            tenant_id: field("tenant_id: ")?,
+            api_key: SecretString::from(field("admin_credential: ")?),
+        },
+        disclosed,
+    ))
 }
 
 /// A command running `program` as the operator would: in `workdir`,

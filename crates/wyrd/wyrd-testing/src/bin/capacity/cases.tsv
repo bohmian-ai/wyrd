@@ -31,6 +31,8 @@ bifrost-writes	writes-parquet	otlp-spans-1k-c1	routine
 bifrost-writes	writes-parquet	otlp-spans-1k-c64	routine
 bifrost-writes	writes-parquet	otlp-logs-c1	routine
 bifrost-writes	writes-parquet	otlp-logs-c64	routine
+bifrost-writes	writes-parquet	otlp-logs-tenants-c1	routine
+bifrost-writes	writes-parquet	otlp-logs-tenants-c64	routine
 bifrost-writes	writes-parquet	native-write-c1	routine
 bifrost-writes	writes-parquet	native-write-c64	routine
 bifrost-reads	hot	point-memtable-c1	routine

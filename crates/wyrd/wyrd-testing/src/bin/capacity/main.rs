@@ -1418,6 +1418,7 @@ mod tests {
                 "otlp-spans-peak",
                 "otlp-spans-1k-peak",
                 "otlp-logs-peak",
+                "otlp-logs-tenants-peak",
                 "native-write-peak"
             ]
         );

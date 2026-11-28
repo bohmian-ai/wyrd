@@ -205,8 +205,47 @@ Results:
 - clippy (`-D warnings`) and fmt clean; `git diff --check` clean.
 TDD: PASS for this scenario; the journey RED came before production code.
 
-Still open in A: retirement by minimum unflushed position, restart and
-lost-response cases.
+Retirement, restart and lost-response proof (existing behavior; regression
+journey, no RED expected):
+`shared_wal::retirement_waits_for_the_oldest_unflushed_key_across_an_abrupt_restart`.
+- Setup: two shards and 1 MiB segments. A quiet key on shard 1 writes the
+  first segment. A busy key on shard 0 writes 24 requests, so its
+  generations reach durable staging while its newest generation and the
+  quiet key stay accepted but outside custody.
+- Retention: an awaited retirement pass (new test-support seam
+  `ScribeImpl::retire_committed_for_test`, the age tick's pass awaited) keeps
+  every segment from the quiet key's position onward (`shared_wal.rs:458`).
+- Restart: the pod is terminated without a drain. The replacement reads both
+  tables exactly once.
+- Lost responses: resending the replayed quiet request and a staged busy
+  request under their original batch ids, from the same credential, is
+  acknowledged and adds no row.
+- Positive control: once the quiet key is flushed, the same pass deletes the
+  segment it pinned.
+- Mutation: with segment ownership ignored and the frontier prefix skipped in
+  `delete_closed_segments_in`, the journey fails at `:458`. Either guard alone
+  survives because the other one still holds; restored.
+- Diagnosis (test defect): the first retry returned `BatchConflict`.
+  Symptom: `shared_wal.rs`, the retry after the restart. Evidence: the trace
+  shows `sub_principal_id` and `act_principal_id` digests differing
+  (`3339e124…` → `a19726b0…`) and the fence comparison logging
+  `divergent=["slice_set_digest", …]`. Cause: `tenant_client` creates a new
+  service principal per call, and the batch identity includes the writer.
+  Fix site: the test now creates one key (`tenant_key` + `endpoint_client`).
+  An independent diagnostician confirmed that production is correct and no
+  other caller is affected.
+- Recovery-required receipts: covered by existing proof, now running on the
+  shared WAL lane: `lifecycle::restart_restores_accepted_rows_after_handed_off_receipts_are_deleted`,
+  `lifecycle::staged_rows_restore_and_retire_once_after_their_receipt_is_deleted`
+  and `lifecycle::a_restart_serves_reads_while_its_first_receipt_sweep_is_blocked`
+  (within `mise run test:bifrost:journey:scribe` 55/55). Limitation: these run
+  on one shard; receipt handoff is per batch and does not depend on the shard
+  count.
+- Results: the `shared_wal::` journeys pass 3/3 on each of two consecutive
+  runs; clippy is clean.
+- TDD: NOT_APPLICABLE (existing behavior, regression proof).
+
+Journey A: GREEN. Next is baseline A.
 
 ### B. A busy table does not force quiet tables to stage
 

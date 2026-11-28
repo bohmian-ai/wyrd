@@ -1659,6 +1659,20 @@ impl ScribeImpl {
         self.shards.flush_all().await.map(|_| ())
     }
 
+    /// Run one committed-generation retirement pass on every shard and wait
+    /// for its physical WAL cleanup.
+    ///
+    /// The same pass the age tick starts, awaited, so a case can assert what
+    /// retirement kept without timing a background tick.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ScribeError`] when a shard has stopped or cannot run the pass.
+    #[cfg(any(test, feature = "test-support"))]
+    pub async fn retire_committed_for_test(&self) -> Result<(), ScribeError> {
+        self.shards.retire_committed().await
+    }
+
     /// Returns the physical schema of the Variant layout this process learned
     /// for `tenant`'s `table` at any version, or `None` while it stays cold.
     #[must_use]

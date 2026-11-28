@@ -12,9 +12,11 @@ use vala_bifrost_redux::scribe::routing::shard_for;
 use wyrd_spec::DataTenantId;
 use wyrd_testing::WyrdTestServer;
 
+use wyrd_testing::bifrost::{BifrostClusterSpec, WyrdTestCluster};
+
 use super::support::{
-    append_values, register_table, sorted_values, start_scribe_server_with_geometry, tenant_client,
-    unique_table,
+    append_values, await_persistence_drained, endpoint_client, register_table, sorted_values,
+    start_scribe_server_with_geometry, tenant_client, tenant_key, unique_table,
 };
 
 /// Shards the pod runs: enough for random batch identities to reach several.
@@ -184,19 +186,33 @@ const BUSY_BATCHES: i64 = 24;
 /// How long the case waits for the background owners to settle.
 const SETTLE_DEADLINE: std::time::Duration = std::time::Duration::from_secs(30);
 
-/// The two-shard geometry with a four-segment retained WAL cap.
+/// The two-shard geometry with [`CAP_SEGMENT_BYTES`] segments.
 ///
-/// Every other control is the production default: the memtable limit and
-/// age stay far out of reach, so only the cap can flush a quiet key.
-fn cap_geometry() -> ScribeGeometry {
+/// Every other control is the production default: the memtable limit, age
+/// and derived WAL cap stay far out of reach, so a quiet key stays writable.
+fn two_shard_geometry() -> ScribeGeometry {
     ScribeGeometry::for_uniform_shard_rotation(
         CAP_SEGMENT_BYTES,
         usize::try_from(DEFAULT_GENERATION_ROTATION_BYTES).expect("the default fits usize"),
         DEFAULT_GENERATION_MAX_AGE,
     )
     .and_then(|geometry| geometry.with_shard_count(CAP_SHARDS))
-    .and_then(|geometry| geometry.with_wal_retained_bytes(CAP_RETAINED_BYTES))
-    .expect("the cap geometry is valid")
+    .expect("the two-shard geometry is valid")
+}
+
+/// The two-shard geometry with a four-segment retained WAL cap, so only the
+/// cap can flush a quiet key.
+fn cap_geometry() -> ScribeGeometry {
+    two_shard_geometry()
+        .with_wal_retained_bytes(CAP_RETAINED_BYTES)
+        .expect("the cap geometry is valid")
+}
+
+/// The incompressible values of busy request `batch`: half a segment each.
+fn busy_values(batch: i64) -> Vec<i64> {
+    (0..BUSY_ROWS)
+        .map(|row| (batch * BUSY_ROWS + row).wrapping_mul(0x9E37_79B9_7F4A_7C15_u64.cast_signed()))
+        .collect()
 }
 
 /// A fresh batch id the batch router sends to `shard` for `tenant`'s `name`.
@@ -298,11 +314,7 @@ async fn the_wal_cap_flushes_only_keys_pinning_the_oldest_segment() {
 
     let mut busy_rows = Vec::new();
     for batch in 0..BUSY_BATCHES {
-        let values: Vec<i64> = (0..BUSY_ROWS)
-            .map(|row| {
-                (batch * BUSY_ROWS + row).wrapping_mul(0x9E37_79B9_7F4A_7C15_u64.cast_signed())
-            })
-            .collect();
+        let values = busy_values(batch);
         append_values(
             &client,
             &busy,
@@ -368,4 +380,138 @@ async fn the_wal_cap_flushes_only_keys_pinning_the_oldest_segment() {
         );
     }
     server.shutdown().await.expect("the server drains cleanly");
+}
+
+/// A segment stays on disk while any key still holds an unflushed record in
+/// it, and an abrupt restart at that boundary reads every acknowledged row
+/// exactly once, including retries of requests whose responses were lost.
+///
+/// A quiet table on one shard writes one request into the volume's first
+/// segment. A busy table on the other shard then writes many segments and
+/// rotates its generations into durable staged custody, which makes its
+/// records retirement-eligible; its newest generation stays writable, accepted
+/// but not yet in custody. Retirement still keeps every segment from the
+/// first one on, because the quiet key's earliest unflushed position is
+/// there. The pod then stops without a drain, so the replacement replays the
+/// retained WAL beside the restored staged runs. Each table reads back once,
+/// and resending a quiet and a busy request under their original batch ids,
+/// as a client that lost the responses would, adds nothing.
+///
+/// # Panics
+///
+/// Panics when the cluster cannot start, stop or restart the pod, when an
+/// append, retry or read fails, when a segment the quiet key pins is deleted,
+/// or when a table reads back anything but its acknowledged rows once.
+#[tokio::test]
+#[ignore = "requires Postgres and object storage"]
+async fn retirement_waits_for_the_oldest_unflushed_key_across_an_abrupt_restart() {
+    let mut cluster = WyrdTestCluster::start_spec(
+        BifrostClusterSpec::one_mixed().with_scribe_geometry_for_test(two_shard_geometry()),
+    )
+    .await
+    .expect("the one-pod mixed cluster starts");
+    let tenant = cluster.data_tenant_id();
+    let (quiet_name, busy_name) = (unique_table("retire_quiet"), unique_table("retire_busy"));
+    let quiet_batch = batch_on(tenant, &quiet_name, QUIET_SHARD);
+    let quiet_rows: Vec<i64> = (0..100).collect();
+    let busy_batches: Vec<uuid::Uuid> = (0..BUSY_BATCHES)
+        .map(|_| batch_on(tenant, &busy_name, BUSY_SHARD))
+        .collect();
+    let mut busy_rows = Vec::new();
+
+    let (node, key, quiet, busy, pinned) = {
+        let server = cluster.server(0).expect("the mixed pod is running");
+        let quiet = register_table(server, tenant, BifrostNamespace::Datasets, &quiet_name).await;
+        let busy = register_table(server, tenant, BifrostNamespace::Datasets, &busy_name).await;
+        // One credential across the restart: a batch's identity includes its
+        // writer, so a retry is the same batch only from the same principal.
+        let key = tenant_key(server, tenant).await;
+        let client = endpoint_client(server, &key);
+        let root = server.scribe_wal_root_for_test().expect("a WAL root");
+        append_values(&client, &quiet, quiet_batch, &quiet_rows)
+            .await
+            .expect("the quiet request is acknowledged");
+        let pinned = wal_segments(root);
+        for (batch, batch_id) in (0..).zip(&busy_batches) {
+            let values = busy_values(batch);
+            append_values(&client, &busy, *batch_id, &values)
+                .await
+                .expect("every busy request is acknowledged");
+            busy_rows.extend_from_slice(&values);
+        }
+
+        let scribe = server.bifrost_scribe().expect("the pod owns a Scribe");
+        await_persistence_drained(&scribe).await;
+        let written = wal_segments(root);
+        scribe
+            .retire_committed_for_test()
+            .await
+            .expect("the busy key's durable generations retire");
+        assert!(
+            writable_bytes(server, &quiet_name) > 0,
+            "nothing may flush the quiet key in this case"
+        );
+        // The quiet key's earliest unflushed position is in the first
+        // segment, so nothing from there on may retire.
+        let retained = wal_segments(root);
+        for segment in &written {
+            assert!(
+                retained.contains(segment),
+                "{segment:?} is at or after the quiet key's unflushed record in {pinned:?} and \
+                 must not retire"
+            );
+        }
+        (server.node_id(), key, quiet, busy, pinned)
+    };
+
+    let roots = cluster
+        .terminate_node_abruptly_for_test(node)
+        .await
+        .expect("the pod is terminated without a drain");
+    cluster
+        .restart_terminated_node_at_new_address(node, roots)
+        .await
+        .expect("a replacement pod restarts on the retained roots");
+    let server = cluster.server(0).expect("the replacement pod is running");
+    let client = endpoint_client(server, &key);
+    busy_rows.sort_unstable();
+    for (table, rows) in [(&quiet, &quiet_rows), (&busy, &busy_rows)] {
+        assert_eq!(
+            &sorted_values(&client, table).await,
+            rows,
+            "{table} reads back exactly its acknowledged rows after the abrupt restart"
+        );
+    }
+
+    append_values(&client, &quiet, quiet_batch, &quiet_rows)
+        .await
+        .expect("a lost-response retry of the replayed quiet request is acknowledged");
+    append_values(&client, &busy, busy_batches[0], &busy_values(0))
+        .await
+        .expect("a lost-response retry of a staged busy request is acknowledged");
+    for (table, rows) in [(&quiet, &quiet_rows), (&busy, &busy_rows)] {
+        assert_eq!(
+            &sorted_values(&client, table).await,
+            rows,
+            "a retried accepted request adds no row to {table}"
+        );
+    }
+
+    // Once the quiet key is in custody the same pass retires what it pinned.
+    assert!(!pinned.is_empty(), "the quiet request wrote a segment");
+    let scribe = server.bifrost_scribe().expect("the pod owns a Scribe");
+    scribe
+        .flush_writable_for_test()
+        .await
+        .expect("every writable bucket freezes");
+    await_persistence_drained(&scribe).await;
+    scribe
+        .retire_committed_for_test()
+        .await
+        .expect("the quiet key's durable generation retires");
+    let retained = wal_segments(server.scribe_wal_root_for_test().expect("a WAL root"));
+    assert!(
+        pinned.iter().all(|segment| !retained.contains(segment)),
+        "segments the flushed quiet key pinned must retire: {pinned:?} in {retained:?}"
+    );
 }

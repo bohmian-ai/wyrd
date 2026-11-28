@@ -46,6 +46,12 @@ const PRESSURE_SIXTEENTHS: [usize; 4] = [12, 14, 11, 13];
 /// writes: past 7/8 (56/64) with every key still below its own target.
 const PRESSURE_SIXTY_FOURTHS: usize = 59;
 
+/// The dwell the dwell case runs under: a key stays writable this long.
+const SHORT_DWELL: std::time::Duration = std::time::Duration::from_secs(4);
+
+/// How much later the young dwell key first writes than the old one.
+const DWELL_GAP: std::time::Duration = std::time::Duration::from_secs(2);
+
 /// How long the case waits for the background owners to settle.
 const SETTLE_DEADLINE: std::time::Duration = std::time::Duration::from_secs(30);
 
@@ -388,6 +394,76 @@ async fn memory_pressure_freezes_the_largest_keys_first() {
         assert_eq!(
             sorted_values(&client, table).await,
             expected,
+            "{table} reads back exactly its acknowledged rows"
+        );
+    }
+    server.shutdown().await.expect("the server drains cleanly");
+}
+
+/// A key flushes on its own dwell, not on another key's.
+///
+/// On one shard with a [`SHORT_DWELL`] dwell and every size limit far out of
+/// reach, an old table writes once and a young table writes [`DWELL_GAP`]
+/// later. The old key freezes once its own dwell passes, while the young key,
+/// half a dwell younger, stays writable with nothing frozen. Both tables read
+/// back exactly their acknowledged rows.
+///
+/// # Panics
+///
+/// Panics when an append or read fails, when the old key never freezes, when
+/// the young key freezes with it, or when a table reads back anything but its
+/// acknowledged rows.
+#[tokio::test]
+#[ignore = "requires Postgres and object storage"]
+async fn a_quiet_key_flushes_on_its_own_dwell() {
+    let geometry = ScribeGeometry::for_memtable_budget(
+        LARGE_BYTES,
+        LARGE_BYTES,
+        SHORT_DWELL,
+        HOT_TARGET_BYTES,
+    )
+    .expect("the dwell geometry is valid");
+    let server = start_scribe_server_with_geometry(geometry).await;
+    let tenant = server.data_tenant_id();
+    let key = tenant_key(&server, tenant).await;
+    let client = endpoint_client(&server, &key);
+    let (old_name, young_name) = (unique_table("dwell_old"), unique_table("dwell_young"));
+    let old = register_table(&server, tenant, BifrostNamespace::Datasets, &old_name).await;
+    let young = register_table(&server, tenant, BifrostNamespace::Datasets, &young_name).await;
+
+    let old_rows: Vec<i64> = (0..100).collect();
+    append_values(&client, &old, uuid::Uuid::now_v7(), &old_rows)
+        .await
+        .expect("the old request is acknowledged");
+    // The gap is the scenario: the two keys must differ in age.
+    tokio::time::sleep(DWELL_GAP).await;
+    let young_rows: Vec<i64> = (100..200).collect();
+    append_values(&client, &young, uuid::Uuid::now_v7(), &young_rows)
+        .await
+        .expect("the young request is acknowledged");
+
+    let scribe = server.bifrost_scribe().expect("the server owns a Scribe");
+    let deadline = tokio::time::Instant::now() + SETTLE_DEADLINE;
+    while writable_bytes(&server, &old_name) > 0 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the old key must flush on its own dwell: {:?}",
+            buckets(&server, &old_name)
+        );
+        scribe.check_age(std::time::Instant::now());
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    let young_held = buckets(&server, &young_name);
+    assert!(
+        young_held.iter().any(|bucket| bucket.writable_bytes > 0)
+            && young_held.iter().all(|bucket| bucket.immutable_bytes == 0),
+        "a key younger than its dwell stays writable: {young_held:?}"
+    );
+
+    for (table, rows) in [(&old, old_rows), (&young, young_rows)] {
+        assert_eq!(
+            sorted_values(&client, table).await,
+            rows,
             "{table} reads back exactly its acknowledged rows"
         );
     }

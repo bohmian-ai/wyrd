@@ -551,8 +551,16 @@ Largest-first above 7/8 and retryable pressure at the full budget: GREEN.
   The valid RED was then observed by stashing it. This is a TDD process
   violation for this scenario.
 
-Still open in the flush half:
-- The dwell journey case.
+Dwell: GREEN on existing behavior, so there is no RED.
+`key_flush::a_quiet_key_flushes_on_its_own_dwell` (`key_flush.rs`) runs one
+shard with a 4 s dwell, all size limits out of reach. An old table writes, and
+a young table writes 2 s later. The old key freezes once its own dwell passes,
+while the young key stays writable with nothing frozen. Both tables read back
+exactly their rows. The case passed on its first run: `Memtable::expired_seal_keys_for_shard`
+already filters per bucket by `is_age_expired`, so no production change was
+needed. Results: `key_flush::*` 3/3 on each of 3 runs, clippy clean.
+
+The flush half is complete.
 
 ### C. Accepted rows publish with fewer durable steps and recover after a crash
 

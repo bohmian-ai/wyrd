@@ -442,6 +442,56 @@ Ordered checkpoints preserve shared WAL → routing → independent flush → st
    need for conditional hot-key spreading to the maintainer before implementing
    it; do not silently expand this task. Profiled diagnostics do not replace
    clean measurements. Then complete journey B's flush half and journey C.
+
+   *Evidence (B recorded).* The tree was clean at e918f90bb (key routing,
+   whole-shard rotation). Same commands and settings as A. All 12 cases are
+   VALID in both sweeps. Records:
+   `benchmarks/history/l1/bifrost-writes/20261128t072916976z-e918f90bb`
+   (8 shards) and `…/20261128t080607029z-e918f90bb` (1 shard); they are not
+   yet on `benchmark-records`. Rows/s, B against A:
+
+   | Case | 8 shards A → B | 1 shard A → B |
+   |---|---|---|
+   | otlp-logs-c64 | 280,043 → 224,566 (−19.8%) | 304,752 → 330,506 |
+   | otlp-logs-tenants-c64 | 165,911 → 171,816 | 143,705 → 123,880 |
+   | otlp-logs-skewed-c64 | 228,985 → 212,492 | 177,237 → 166,156 |
+   | otlp-spans-c64 | 315,380 → 301,468 | 396,348 → 404,704 |
+   | native-write-c64 | 2,578,777 → 2,097,845 | 2,470,171 → 2,773,642 |
+   | native-write-tables-c64 | 1,260,084 → 1,905,317 | 632,637 → 635,317 |
+
+   Loss: otlp-logs-c64 at 8 shards is 19.8% below A.
+
+   Saturation: no. In B's otlp-logs-c64 case record (8 shards), per window:
+
+   | Window | shard_wait p50 / p99 (ms) | Scribe phase p50 / p99 (ms) |
+   |---|---|---|
+   | 1 | 28.2 / 261 | 88.0 / 418 |
+   | 2 | 33.2 / 322 | 110.4 / 514 |
+   | 3 | 29.6 / 268 | 91.9 / 562 |
+
+   shard_wait is about a third of Scribe time, not most of it. A's shard_wait
+   p50 was 21–27 ms. What grew is `wal_append` p50, from about 3 ms to
+   10.7 ms. The one table's appends now come from one shard, where
+   batch-inclusive routing spread them over 8.
+
+   Owner busy time comes from one profiled run:
+   `WYRD_SCRIBE_SHARD_COUNT=8 mise run benchmark:l1:bifrost-writes -- --cases otlp-logs-c64 --profile cpu`
+   (VALID, diagnostic, `target/benchmarks/l1/bifrost-writes/20261128t084343273z`).
+   - Shard owners are tasks on the `wyrd-scribe-ingest` runtime, not pinned
+     threads.
+   - Counting on-CPU samples at 1 ms whose stack holds a `ShardOwner` frame
+     gives 71.3 CPU-s over the 121.8 s capture, which includes warmup. That
+     is 58.5% of one core for all 8 owners together.
+   - The case has one key, so the one owning shard is at most about 59% busy.
+   - The busiest Scribe ingest thread was 23% busy.
+   - Sample counts agree with the record's server CPU (about 6.5 cores
+     against 5.5 measured).
+   - samply's `threadCPUDelta` tracks wall time here, so it was not used.
+
+   Decision: there is loss without saturation, so the task keeps key routing.
+   Hot-key spreading is not needed by this rule. At 1 shard, B is up on
+   otlp-logs-c64 (+8.5%) and native-write-c64 (+12.3%). The 8-shard
+   single-key loss is reported to the maintainer.
 4. **Correctness and wait audit.** Complete the focused regressions, full
    test:bifrost surface proof, harness lane, format/lints, boundary checks and
    applicable read/sustained-load qualification below. Record each added/moved

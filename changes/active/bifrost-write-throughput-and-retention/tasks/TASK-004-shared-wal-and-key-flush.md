@@ -285,6 +285,66 @@ flushes on its own target, and the quiet key stays writable with nothing
 frozen. Command:
 `mise exec -- scripts/postgres/with-test-postgres.sh -- bash -lc 'mise run db:migrate:inner >/dev/null && cargo nextest run --locked -p wyrd-testing --test scribe -P journey --run-ignored=all -E "test(=key_flush::a_busy_table_flushes_alone_on_its_own_shard_across_a_shard_count_change)"'`.
 
+Routing half GREEN. `routing::shard_for(tenant, table, shard_count)` hashes
+only the tenant and canonical table FQN. `ScribeShardSet::lane_for` and
+`shard_for`, and the ingress caller, route by key. Replay still dispatches by
+recorded shard modulo the running count (`execution_lanes.rs`), unchanged.
+The same journey now passes `key_flush.rs:138` (one bucket per key on four
+shards). After the restart to one shard, the retry of a pre-restart batch
+under its original id is acknowledged (`:153`). The journey then fails at
+`:179`, "the busy key must flush on its own hot target" (writable 60,933,168
+bytes, immutable 0). That is the flush half's expected RED, before any flush
+change. The owner test
+`routing::tests::scribe_routing_is_a_key_function_that_reaches_every_lane`
+covers lane range, key equality, the tenant and namespace inputs, and that
+128 tables reach all 16 lanes. It was written with the routing change, so it
+has no RED of its own; the journey RED came first.
+
+Tests that steered keys onto lanes by batch id were re-expressed, not
+weakened:
+- Replay and owner tests that need one key on two lanes, as after a
+  shard-count change, now record explicit shard ids through
+  `WalWriter::append_and_commit_on_shard_for_replay_test`. These are
+  `replay_watermark_covers_only_its_own_shard`,
+  `replay_restores_multi_shard_seal_key_to_recorded_lanes` (which now asserts
+  that the replayed lane set equals the written one), and the shard-0 owner
+  tests.
+- `a_shared_segment_waits_for_every_appending_shard` uses two tables on
+  different shards.
+- The journeys choose table names per shard (`shared_wal.rs::name_on`).
+- `routing_reaches_every_lane_and_multi_key_owner` was deleted. It duplicated
+  the routing owner test, and two keys sharing a lane is pigeonhole.
+- REQ-023 forbids one table's memtable spreading across shards. So
+  `cross_shard.rs`, renamed to
+  `scribe_multi_shard_generations_publish_packed_objects_once`, dropped its
+  spread and cross-shard-member assertions. It keeps exact-once, fewest-row-group
+  packing for every object, and the idempotent second pass on four shards.
+  Its only caller of `published_scribe_claims_for_test` went with it.
+
+Diagnosis, WAL cap journey (`shared_wal.rs:242`, `NotFound` on 1 of 2 traced
+runs, `WYRD_LOG=info,vala_bifrost_redux::scribe=debug`):
+- **Symptom:** `wal_bytes` panicked "a WAL segment is readable: NotFound" in
+  the shrink loop (`:345`).
+- **Evidence:** the trace shows 36 retirements during polling. `wal_bytes`
+  lists segments with `read_dir`, then calls `metadata` on each.
+- **Cause:** a segment is retired between the listing and the `metadata`
+  call.
+- **Fix site:** `wal_bytes`, which serves all of its callers (`:335`, `:345`,
+  `:349`). A segment that has disappeared counts as 0 bytes; any other error
+  still panics.
+- **Diagnostician:** agreed on the cause and fix site, and found no Scribe
+  defect. It noted the same list-then-read pattern in `write_read.rs:1268`
+  and `server/owner_inspection.rs:260`, where it is not reached while
+  segments retire.
+
+Results:
+- `test:bifrost:integration:redux`: 1114/1114.
+- Scribe journey binary: 56/58. The 2 failures were key_flush `:179`
+  (expected) and the WAL-cap race, since fixed.
+- `shared_wal::*` plus `cross_shard::*`: 4/4 on each of 3 runs.
+- clippy (`-p vala-bifrost-redux -p wyrd-testing --all-targets`), fmt and
+  `git diff --check`: clean.
+
 ### C. Accepted rows publish with fewer durable steps and recover after a crash
 
 REQ-025–027. A caller writes target-size and below-target batches through the

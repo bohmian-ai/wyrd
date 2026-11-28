@@ -1188,8 +1188,8 @@ fn count_rows(data: &[u8]) -> usize {
 /// Merge an incoming per-shard replay state for the same seal key into the
 /// accumulated result map.
 ///
-/// When the same seal key was written across multiple shards (as is normal
-/// under batch-spread routing), this function is called once per contributing
+/// When the same seal key was written across multiple shards (as after a
+/// shard-count change), this function is called once per contributing
 /// shard. After merging, the two parallel append vectors (`data_records`,
 /// `append_metas`) are sorted by [`WalLsn`] so that the caller always
 /// observes appends in their original temporal order. Pod-global
@@ -1428,7 +1428,7 @@ mod tests {
         let mut manifest = crate::scribe::manifest::Manifest::new(stream);
         manifest.update_sealed_lsn(&first_key, crate::scribe::wal::WalLsn::new(0));
         write_shard_manifest(
-            shard_manifest_path(temp_dir.path(), stream, test_shard(&first_key, [1; 16])),
+            shard_manifest_path(temp_dir.path(), stream, test_shard(&first_key)),
             &manifest,
         )
         .expect("manifest");
@@ -1442,12 +1442,11 @@ mod tests {
         );
     }
 
-    /// Returns the test-routing shard lane `batch_id` of `key` is written to.
-    fn test_shard(key: &SealKey, batch_id: [u8; 16]) -> u8 {
+    /// Returns the test-routing shard lane `key` is written to.
+    fn test_shard(key: &SealKey) -> u8 {
         u8::try_from(crate::scribe::routing::shard_for(
             key.tenant,
             &key.table,
-            uuid::Uuid::from_bytes(batch_id),
             crate::scribe::routing::TEST_SHARD_COUNT,
         ))
         .expect("test shard lane fits the WAL header")
@@ -1455,14 +1454,15 @@ mod tests {
 
     /// One lane's watermark never hides another lane's records of the same key.
     ///
-    /// Every lane draws LSNs from the stream's shared counter, so a second
-    /// lane's earlier record of the key sits below the first lane's staged
+    /// A key's records sit on two lanes after a shard-count change. Every
+    /// lane draws LSNs from the stream's shared counter, so the other lane's
+    /// earlier record of the key sits below the first lane's staged
     /// watermark; replay must still restore it.
     ///
     /// # Panics
     ///
-    /// Panics when the fixture cannot route two batches to distinct lanes, or
-    /// when replay drops the unstaged lane's record or restores the staged one.
+    /// Panics when replay drops the unstaged lane's record or restores the
+    /// staged one.
     #[test]
     fn replay_watermark_covers_only_its_own_shard() {
         let temp_dir = TempDir::new().expect("temp dir");
@@ -1475,16 +1475,12 @@ mod tests {
             WalConfig::default(),
         )
         .expect("writer");
-        let unstaged = [1_u8; 16];
-        let unstaged_shard = test_shard(&key, unstaged);
-        let staged = (2_u8..=u8::MAX)
-            .map(|byte| [byte; 16])
-            .find(|batch| test_shard(&key, *batch) != unstaged_shard)
-            .expect("a batch on another lane");
-        wal.append_and_commit_for_replay_test(&key, unstaged, b"unstaged")
+        let unstaged_shard = test_shard(&key);
+        let staged_shard = (unstaged_shard + 1) % 2;
+        wal.append_and_commit_on_shard_for_replay_test(&key, unstaged_shard, [1; 16], b"unstaged")
             .expect("unstaged lane append");
         let staged_lsn = wal
-            .append_and_commit_for_replay_test(&key, staged, b"staged")
+            .append_and_commit_on_shard_for_replay_test(&key, staged_shard, [2; 16], b"staged")
             .expect("staged lane append");
         let stream = crate::scribe::stream_identity::StreamIdentity::new(
             node_id,
@@ -1493,7 +1489,7 @@ mod tests {
         let mut manifest = crate::scribe::manifest::Manifest::new(stream);
         manifest.update_sealed_lsn(&key, staged_lsn);
         write_shard_manifest(
-            shard_manifest_path(temp_dir.path(), stream, test_shard(&key, staged)),
+            shard_manifest_path(temp_dir.path(), stream, staged_shard),
             &manifest,
         )
         .expect("staged lane manifest");
@@ -1533,29 +1529,12 @@ mod tests {
                 crate::test_support::day_partition(2026, 7, day),
             )
         });
-        let mut batch_ids = Vec::new();
+        let batch_ids = [[1_u8; 16], [2; 16], [3; 16]];
         let target_shard = crate::scribe::routing::shard_for(
             tenant,
             &keys[0].table,
-            uuid::Uuid::from_bytes([0; 16]),
             crate::scribe::routing::TEST_SHARD_COUNT,
         );
-        for candidate in 0_u128..10_000 {
-            let id = uuid::Uuid::from_u128(candidate);
-            if crate::scribe::routing::shard_for(
-                tenant,
-                &keys[0].table,
-                id,
-                crate::scribe::routing::TEST_SHARD_COUNT,
-            ) == target_shard
-            {
-                batch_ids.push(*id.as_bytes());
-                if batch_ids.len() == keys.len() {
-                    break;
-                }
-            }
-        }
-        assert_eq!(batch_ids.len(), keys.len());
         let first_lsn = writer
             .append_and_commit_for_replay_test(&keys[0], batch_ids[0], b"committed-a")
             .expect("committed A");
@@ -2768,7 +2747,6 @@ mod tests {
         let shard_id = u8::try_from(crate::scribe::routing::shard_for(
             tenant,
             &seal_key.table,
-            uuid::Uuid::nil(),
             crate::scribe::routing::TEST_SHARD_COUNT,
         ))
         .expect("fixed shard count fits u8");

@@ -2502,28 +2502,6 @@ impl WyrdTestServer {
         .await
     }
 
-    /// Return every claim this pod's Scribe has published, in commit order.
-    ///
-    /// Each entry names the objects one committed claim produced and the
-    /// distinct shard lanes its contributing members were frozen on. Neither
-    /// the `file_list` row nor its promotion record carries that binding, so
-    /// this is how a harness proves a published object is the product of a real
-    /// cross-shard merge rather than inferring it from object counts.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when this server owns no Scribe.
-    pub fn published_scribe_claims_for_test(
-        &self,
-    ) -> Result<
-        Vec<vala_bifrost_redux::scribe::staging_runtime::PublishedClaimObservation>,
-        WyrdTestServerError,
-    > {
-        self.bifrost_scribe()
-            .map(|scribe| scribe.published_claims_for_test())
-            .ok_or_else(|| WyrdTestServerError::Start("server owns no Scribe".to_owned()))
-    }
-
     /// Report the staged backlog of one logical table, or of the whole pod
     /// when `table_name` is `None`, from the Scribe staging owner.
     ///

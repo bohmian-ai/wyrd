@@ -509,18 +509,12 @@ impl<T> ScribeShardSet<T> {
         }
     }
 
-    /// Return the canonical shard for one authenticated batch.
+    /// Return the canonical shard for one authenticated tenant/table.
     ///
-    /// The `batch_id` is included in the routing key so a retried batch lands
-    /// on the same lane that holds its dedup state.
+    /// Every batch of the table, a retry included, lands on this shard.
     #[must_use]
-    pub fn shard_for(
-        &self,
-        tenant: DataTenantId,
-        table: &TableRef,
-        batch_id: uuid::Uuid,
-    ) -> &ScribeShard<T> {
-        &self.shards[shard_for(tenant, table, batch_id, self.shards.len())]
+    pub fn shard_for(&self, tenant: DataTenantId, table: &TableRef) -> &ScribeShard<T> {
+        &self.shards[shard_for(tenant, table, self.shards.len())]
     }
 
     /// Return a sender by its fixed shard number.
@@ -1298,18 +1292,14 @@ impl ScribeShardRuntime {
         self.rotation_thresholds
     }
 
-    /// Returns the shard lane that owns one batch in this runtime's topology.
+    /// Returns the shard lane that owns one tenant/table in this runtime's
+    /// topology.
     ///
     /// Admission attributes memory to this lane and [`Self::try_send`]
     /// dispatches to it, so both read the one running shard count.
     #[must_use]
-    pub(crate) fn lane_for(
-        &self,
-        tenant: DataTenantId,
-        table: &TableRef,
-        batch_id: uuid::Uuid,
-    ) -> usize {
-        shard_for(tenant, table, batch_id, self.senders.len())
+    pub(crate) fn lane_for(&self, tenant: DataTenantId, table: &TableRef) -> usize {
+        shard_for(tenant, table, self.senders.len())
     }
 
     /// Returns the number of running shard owners.
@@ -1372,7 +1362,7 @@ impl ScribeShardRuntime {
         if self.closed.load(Ordering::Acquire) {
             return Err(ScribeError::IngressClosed);
         }
-        let shard = self.lane_for(append.tenant, &append.table, append.batch_id);
+        let shard = self.lane_for(append.tenant, &append.table);
         let table_name = append.table.fqn();
         if let Some(memory) = append.memory.as_mut() {
             memory.transfer_category(MemoryCategory::Queued)?;
@@ -1433,8 +1423,8 @@ impl ScribeShardRuntime {
 
     /// Fan out a pressure-flush signal to every shard owner.
     ///
-    /// Under batch-spread routing a seal key may have buckets on any subset of
-    /// the sixteen shard lanes, so the pressure signal is broadcast to all
+    /// After a shard-count change, replay can leave a seal key with buckets on
+    /// more than one lane, so the pressure signal is broadcast to all
     /// shards. Each shard flushes from its own locally-held bucket set; shards
     /// with no bucket for a given key no-op (existing empty-bucket skip in
     /// `flush_keys`).
@@ -6635,8 +6625,7 @@ mod tests {
                 )
                 .expect("WAL writer"),
             );
-            let batch_id = batch_id_for_owner(&key, 0);
-            wal.append_and_commit_for_replay_test(&key, *batch_id.as_bytes(), b"data")
+            wal.append_and_commit_on_shard_for_replay_test(&key, 0, [1; 16], b"data")
                 .expect("owner WAL append");
             let wal_handle = wal.handle_for_shard(0).expect("WAL handle");
             let (mut owner, _budget) =
@@ -6663,76 +6652,6 @@ mod tests {
                 0
             );
         }
-    }
-
-    /// Routing reaches every lane of a sixteen-lane topology while distinct keys
-    /// can share one complete shard owner.
-    ///
-    /// # Panics
-    ///
-    /// Panics if deterministic routing cannot reach every fixed lane or two
-    /// tenant-qualified keys cannot be colocated under one owner.
-    #[test]
-    fn routing_reaches_every_lane_and_multi_key_owner() {
-        let tenant = DataTenantId::new_v7();
-        let first = TableRef::new(BifrostNamespace::Bifrost, "routing-first");
-        let second = TableRef::new(BifrostNamespace::Bifrost, "routing-second");
-        let mut reached = BTreeSet::new();
-        let mut colocated = None;
-        for value in 1_u128..100_000 {
-            let batch_id = uuid::Uuid::from_u128(value);
-            let first_lane = shard_for(
-                tenant,
-                &first,
-                batch_id,
-                crate::scribe::routing::TEST_SHARD_COUNT,
-            );
-            reached.insert(first_lane);
-            assert_eq!(
-                first_lane,
-                shard_for(
-                    tenant,
-                    &first,
-                    batch_id,
-                    crate::scribe::routing::TEST_SHARD_COUNT
-                )
-            );
-            if colocated.is_none() {
-                let second_id = uuid::Uuid::from_u128(value.saturating_add(100_000));
-                if shard_for(
-                    tenant,
-                    &second,
-                    second_id,
-                    crate::scribe::routing::TEST_SHARD_COUNT,
-                ) == first_lane
-                {
-                    colocated = Some((first_lane, batch_id, second_id));
-                }
-            }
-            if reached.len() == crate::scribe::routing::TEST_SHARD_COUNT && colocated.is_some() {
-                break;
-            }
-        }
-        assert_eq!(reached.len(), crate::scribe::routing::TEST_SHARD_COUNT);
-        let (owner, first_id, second_id) = colocated.expect("two keys share one owner");
-        assert_eq!(
-            shard_for(
-                tenant,
-                &first,
-                first_id,
-                crate::scribe::routing::TEST_SHARD_COUNT
-            ),
-            owner
-        );
-        assert_eq!(
-            shard_for(
-                tenant,
-                &second,
-                second_id,
-                crate::scribe::routing::TEST_SHARD_COUNT
-            ),
-            owner
-        );
     }
 
     /// Root refusal and automatic owner rotation remain independent actions.
@@ -6870,25 +6789,6 @@ mod tests {
         assert_eq!(owner.memtable.row_count(&second).expect("frozen rows"), 0);
     }
 
-    /// Chooses a stable batch identity that routes one key to the requested owner.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the fixed routing function cannot reach the requested lane.
-    fn batch_id_for_owner(key: &SealKey, owner: usize) -> uuid::Uuid {
-        (1_u128..100_000)
-            .map(uuid::Uuid::from_u128)
-            .find(|batch_id| {
-                shard_for(
-                    key.tenant,
-                    &key.table,
-                    *batch_id,
-                    crate::scribe::routing::TEST_SHARD_COUNT,
-                ) == owner
-            })
-            .expect("fixed routing reaches requested owner")
-    }
-
     /// Automatic age expiry closes the real owner WAL and swaps every key into
     /// one cohort before the next unit enters a fresh generation.
     ///
@@ -6924,8 +6824,7 @@ mod tests {
             .expect("WAL writer"),
         );
         for key in [&first, &second] {
-            let batch_id = batch_id_for_owner(key, 0);
-            wal.append_and_commit_for_replay_test(key, *batch_id.as_bytes(), b"data")
+            wal.append_and_commit_on_shard_for_replay_test(key, 0, [1; 16], b"data")
                 .expect("owner WAL append");
         }
         let wal_handle = wal.handle_for_shard(0).expect("WAL handle");
@@ -7008,8 +6907,7 @@ mod tests {
             .expect("WAL writer"),
         );
         for key in [&first, &second] {
-            let batch_id = batch_id_for_owner(key, 0);
-            wal.append_and_commit_for_replay_test(key, *batch_id.as_bytes(), b"data")
+            wal.append_and_commit_on_shard_for_replay_test(key, 0, [1; 16], b"data")
                 .expect("owner WAL append");
         }
         let wal_handle = wal.handle_for_shard(0).expect("WAL handle");
@@ -10996,8 +10894,7 @@ mod tests {
             )
             .expect("WAL writer"),
         );
-        let batch_id = batch_id_for_owner(&key, 0);
-        wal.append_and_commit_for_replay_test(&key, *batch_id.as_bytes(), b"data")
+        wal.append_and_commit_on_shard_for_replay_test(&key, 0, [1; 16], b"data")
             .expect("owner WAL append");
         let wal_handle = wal.handle_for_shard(0).expect("owner WAL handle");
         let (mut owner, budget, command_tx, completion_tx, _pressure_tx) =
@@ -11855,21 +11752,20 @@ mod tests {
         assert!(scheduler.is_empty());
     }
 
-    /// Verify that shard lookup is bounded within the fixed topology for any batch.
+    /// Verify that shard lookup is bounded within the fixed topology for any key.
     #[test]
     fn routing_uses_canonical_table_reference() {
         let set = ScribeShardSet::<Item>::new(16);
         let table = TableRef::new(BifrostNamespace::Bifrost, "events");
-        let batch_id = uuid::Uuid::new_v4();
-        assert!(set.shard_for(DataTenantId::new_v7(), &table, batch_id).id < 16);
+        assert!(set.shard_for(DataTenantId::new_v7(), &table).id < 16);
     }
 
     /// Proves that a snapshot fan-out merges results from multiple shards.
     ///
     /// Each shard's `Snapshot` command returns the writable buckets on that lane.
-    /// After batch-spread routing places two distinct batches on two different
-    /// shards (different `batch_id` hashes), a pod-global snapshot must include
-    /// both contributions.  This test exercises the merge loop inside
+    /// After a shard-count change, replay can leave one key's earlier batches
+    /// on a lane other than the one new batches route to, so a pod-global
+    /// snapshot must include both contributions.  This test exercises the merge loop inside
     /// `ScribeShardRuntime::snapshot` without a full network round-trip.
     ///
     /// The test uses two `ShardMemtableSnapshot` values constructed from two
@@ -11899,7 +11795,7 @@ mod tests {
         let wal_handle_a = wal.handle_for_shard(0).expect("WAL handle shard 0");
         let owner_a = owner_for_completion_test(memtable_a, &wal, wal_handle_a, stream);
 
-        // Shard 7 holds one batch for the same `key` (simulating a different batch_id route).
+        // Shard 7 holds one batch for the same `key` (replayed from an earlier shard count).
         let memtable_b = Memtable::new();
         memtable_b
             .insert(&key, owner_meta(&key), owner_batch())

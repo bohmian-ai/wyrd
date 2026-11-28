@@ -827,9 +827,9 @@ impl Memtable {
 
     /// Snapshot all active seal-keys held by this shard's memtable.
     ///
-    /// Under batch-spread routing a shard may hold buckets for any (tenant,
-    /// table) combination, so this method returns every bucket the shard
-    /// actually holds rather than filtering by a recomputed routing key.
+    /// After a shard-count change, replay can leave a shard holding buckets
+    /// its key no longer routes to, so this method returns every bucket the
+    /// shard actually holds rather than filtering by a recomputed routing key.
     ///
     /// # Errors
     /// Returns [`ScribeError::Internal`] if the bucket lock is poisoned.
@@ -845,9 +845,9 @@ impl Memtable {
 
     /// Snapshot age-expired buckets held by this shard's memtable.
     ///
-    /// Under batch-spread routing a shard may hold buckets for any (tenant,
-    /// table) combination. This method returns all age-expired buckets the
-    /// shard actually holds rather than filtering by a recomputed routing key.
+    /// After a shard-count change, replay can leave a shard holding buckets
+    /// its key no longer routes to. This method returns all age-expired
+    /// buckets the shard actually holds rather than filtering by a recomputed routing key.
     ///
     /// # Errors
     /// Returns [`ScribeError::Internal`] if the writable bucket lock is poisoned.
@@ -5528,8 +5528,8 @@ pub(crate) mod tests {
     /// Victim selection depends only on the aggregated candidate set, never on
     /// how a seal-key's buckets were partitioned across shards.
     ///
-    /// This pins the D83 shard-count invariance: T35 batch-spread routing
-    /// scatters one seal-key's buckets over 16 shards, and the pressure path
+    /// A shard-count change can leave one seal-key's buckets on several
+    /// shards after replay, and the pressure path
     /// flattens every shard's `pressure_candidates` before selecting. Whether
     /// the same three buckets arrive as one list or split across four shard
     /// sub-lists (one empty), the flattened selection is identical.

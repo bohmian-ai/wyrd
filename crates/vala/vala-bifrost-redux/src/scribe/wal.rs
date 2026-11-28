@@ -2789,6 +2789,30 @@ impl WalWriter {
         batch_id: [u8; 16],
         data_payload: &[u8],
     ) -> Result<WalLsn, ScribeError> {
+        let shard_id = u8::try_from(crate::scribe::routing::shard_for(
+            seal_key.tenant,
+            &seal_key.table,
+            crate::scribe::routing::TEST_SHARD_COUNT,
+        ))
+        .expect("fixed shard count fits in u8");
+        self.append_and_commit_on_shard_for_replay_test(seal_key, shard_id, batch_id, data_payload)
+    }
+
+    /// Append, commit, and fsync one one-slice batch recorded under
+    /// `shard_id`, for replay tests that need one key on two lanes, as after
+    /// a shard-count change.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ScribeError`] when either append or the terminal fsync fails.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn append_and_commit_on_shard_for_replay_test(
+        &self,
+        seal_key: &SealKey,
+        shard_id: u8,
+        batch_id: [u8; 16],
+        data_payload: &[u8],
+    ) -> Result<WalLsn, ScribeError> {
         let mut prepared =
             PreparedWalAppend::new(WalLsn::ZERO, batch_id, Bytes::copy_from_slice(data_payload))
                 .for_slice(seal_key.clone(), [0; 32]);
@@ -2802,15 +2826,7 @@ impl WalWriter {
             })?;
         prepared = prepared
             .with_logical_data_identity(ContentHasher::digest(data_payload), logical_data_len);
-        prepared.shard_id = Some(
-            u8::try_from(crate::scribe::routing::shard_for(
-                seal_key.tenant,
-                &seal_key.table,
-                uuid::Uuid::from_bytes(batch_id),
-                crate::scribe::routing::TEST_SHARD_COUNT,
-            ))
-            .expect("fixed shard count fits in u8"),
-        );
+        prepared.shard_id = Some(shard_id);
         let shard_id = prepared.shard_id;
         let mut logical = crate::scribe::preprocess::LogicalBatchDigest::new();
         logical.push_slice(
@@ -3079,7 +3095,6 @@ impl WalWriter {
             u8::try_from(crate::scribe::routing::shard_for(
                 seal_key.tenant,
                 &seal_key.table,
-                uuid::Uuid::from_bytes(decoded.batch_id),
                 crate::scribe::routing::TEST_SHARD_COUNT,
             ))
             .expect("fixed shard count fits in u8"),
@@ -3101,7 +3116,6 @@ impl WalWriter {
         let shard_id = u8::try_from(crate::scribe::routing::shard_for(
             seal_key.tenant,
             &seal_key.table,
-            uuid::Uuid::nil(),
             crate::scribe::routing::TEST_SHARD_COUNT,
         ))
         .expect("fixed shard count fits in u8");
@@ -3127,7 +3141,6 @@ impl WalWriter {
             u8::try_from(crate::scribe::routing::shard_for(
                 seal_key.tenant,
                 &seal_key.table,
-                uuid::Uuid::from_bytes(batch_id),
                 crate::scribe::routing::TEST_SHARD_COUNT,
             ))
             .expect("fixed shard count fits in u8"),
@@ -4582,17 +4595,16 @@ mod tests {
             .expect("a segment sits in its shard-NN directory")
     }
 
-    /// The shard that appends `batch_id` for `key`, as the test append helpers
-    /// route it; WAL-tier tests retire as that shard.
+    /// The shard that appends every batch of `key`, as the test append
+    /// helpers route it; WAL-tier tests retire as that shard.
     ///
     /// # Panics
     ///
     /// Panics when the routed shard does not fit the record's shard byte.
-    fn appender(key: &SealKey, batch_id: [u8; 16]) -> u8 {
+    fn appender(key: &SealKey) -> u8 {
         u8::try_from(crate::scribe::routing::shard_for(
             key.tenant,
             &key.table,
-            Uuid::from_bytes(batch_id),
             crate::scribe::routing::TEST_SHARD_COUNT,
         ))
         .expect("test shard count fits a byte")
@@ -5528,17 +5540,26 @@ mod tests {
             },
         )
         .expect("writer");
-        let key = test_seal_key(crate::test_support::tenant());
-        let a = [0_u8; 16];
-        let b = (1..=u8::MAX)
-            .map(|batch| [batch; 16])
-            .find(|batch| appender(&key, *batch) != appender(&key, a))
-            .expect("two shards");
+        let a = test_seal_key(crate::test_support::tenant());
+        let b = (0..u8::MAX)
+            .map(|table| {
+                SealKey::new(
+                    a.tenant,
+                    TableRef::new(BifrostNamespace::Bifrost, format!("wal-test-{table}")),
+                    a.partition.clone(),
+                )
+            })
+            .find(|key| appender(key) != appender(&a))
+            .expect("a table on another shard");
         // Two records fill a segment, so A and B share segment 0, then 1.
         for fill in 0..2 {
-            for batch in [a, b] {
+            for (batch, key) in [&a, &b].into_iter().enumerate() {
                 writer
-                    .append_and_fsync_for_test(&key, batch, &[fill; 300])
+                    .append_and_fsync_for_test(
+                        key,
+                        [u8::try_from(batch).expect("two keys"); 16],
+                        &[fill; 300],
+                    )
                     .expect("append");
             }
         }
@@ -5547,14 +5568,14 @@ mod tests {
             .segments[0]
             .reference();
         writer
-            .retain_segments(appender(&key, a), std::slice::from_ref(&first))
+            .retain_segments(appender(&a), std::slice::from_ref(&first))
             .expect("A's generation retains the segment");
 
         writer
-            .retire_segments(appender(&key, a), std::slice::from_ref(&first))
+            .retire_segments(appender(&a), std::slice::from_ref(&first))
             .expect("A retires");
         writer
-            .retire_segments(appender(&key, a), std::slice::from_ref(&first))
+            .retire_segments(appender(&a), std::slice::from_ref(&first))
             .expect("an unmatched release from A");
         assert!(
             first.path.exists(),
@@ -5562,7 +5583,7 @@ mod tests {
         );
 
         writer
-            .retire_segments(appender(&key, b), std::slice::from_ref(&first))
+            .retire_segments(appender(&b), std::slice::from_ref(&first))
             .expect("B retires");
         assert!(
             !first.path.exists(),
@@ -5598,7 +5619,7 @@ mod tests {
         let current = reader.segments.last().expect("current segment").reference();
         writer
             .retire_segments(
-                appender(&test_seal_key(crate::test_support::tenant()), batch_id),
+                appender(&test_seal_key(crate::test_support::tenant())),
                 &[first.clone(), current.clone()],
             )
             .expect("retire closed segment");
@@ -5637,10 +5658,7 @@ mod tests {
         let reader = WalReader::open_directory_unfiltered(temp_dir.path()).expect("reader");
         let [zero, one, two] = [0, 1, 2].map(|index| reader.segments[index].reference());
         writer
-            .retain_segments(
-                appender(&key, [1_u8; 16]),
-                &[zero.clone(), one.clone(), two.clone()],
-            )
+            .retain_segments(appender(&key), &[zero.clone(), one.clone(), two.clone()])
             .expect("retain");
         let manifest = zero.path.with_file_name("manifest");
         let frontier = || {
@@ -5650,20 +5668,20 @@ mod tests {
         };
 
         writer
-            .retire_segments(appender(&key, [1_u8; 16]), std::slice::from_ref(&one))
+            .retire_segments(appender(&key), std::slice::from_ref(&one))
             .expect("release 1");
         assert!(one.path.exists(), "segment 1 waits for segment 0");
         assert_eq!(frontier(), None);
 
         writer
-            .retire_segments(appender(&key, [1_u8; 16]), std::slice::from_ref(&zero))
+            .retire_segments(appender(&key), std::slice::from_ref(&zero))
             .expect("release 0");
         assert_eq!(frontier(), Some(1));
         assert!(!zero.path.exists() && !one.path.exists());
         assert!(two.path.exists());
 
         writer
-            .retire_segments(appender(&key, [1_u8; 16]), std::slice::from_ref(&two))
+            .retire_segments(appender(&key), std::slice::from_ref(&two))
             .expect("release 2");
         assert_eq!(frontier(), Some(2));
         assert!(!two.path.exists());
@@ -5700,7 +5718,7 @@ mod tests {
 
         assert!(
             writer
-                .retire_segments(appender(&key, [1_u8; 16]), std::slice::from_ref(&zero))
+                .retire_segments(appender(&key), std::slice::from_ref(&zero))
                 .is_err()
         );
         assert!(zero.path.exists(), "no persisted frontier, no deletion");
@@ -5735,7 +5753,7 @@ mod tests {
         let first = reader.segments[0].reference();
         let free = first.path.with_extension("free");
         writer
-            .retire_segments(appender(&key, [1_u8; 16]), &[first])
+            .retire_segments(appender(&key), &[first])
             .expect("retire");
         assert!(free.exists(), "the retired segment waits for reuse");
 
@@ -5830,7 +5848,7 @@ mod tests {
         // Use a fixed batch_id so all appends route to the same shard and
         // produce a contiguous sequence of segments on that shard's directory.
         let batch_id = [1u8; 16];
-        let shard = appender(&test_seal_key(crate::test_support::tenant()), batch_id);
+        let shard = appender(&test_seal_key(crate::test_support::tenant()));
         for index in 0u8..10 {
             writer
                 .append_and_fsync_for_test(
@@ -5859,45 +5877,6 @@ mod tests {
         assert!(!first.path.exists());
     }
 
-    /// Finds two batch ids that route to the same fixed shard.
-    ///
-    /// Segment-pin behavior is only observable when two replay groups land in
-    /// one segment, which requires both batches to route to the same shard.
-    /// Search from `first + 1` upward so the pair is deterministic for a given
-    /// seal key rather than depending on hash luck.
-    ///
-    /// Returns both batch ids and the shard they share.
-    ///
-    /// # Panics
-    ///
-    /// Panics if no later batch id routes to the same shard, which would mean
-    /// the fixed shard count or routing function changed underneath this test.
-    fn co_sharded_batch_pair(seal_key: &SealKey, first: u8) -> ([u8; 16], [u8; 16], u8) {
-        let first_batch = [first; 16];
-        let shard = crate::scribe::routing::shard_for(
-            seal_key.tenant,
-            &seal_key.table,
-            uuid::Uuid::from_bytes(first_batch),
-            crate::scribe::routing::TEST_SHARD_COUNT,
-        );
-        let second_batch = (first.saturating_add(1)..=u8::MAX)
-            .map(|value| [value; 16])
-            .find(|batch_id| {
-                crate::scribe::routing::shard_for(
-                    seal_key.tenant,
-                    &seal_key.table,
-                    uuid::Uuid::from_bytes(*batch_id),
-                    crate::scribe::routing::TEST_SHARD_COUNT,
-                ) == shard
-            })
-            .expect("a second batch routes to the same fixed shard");
-        (
-            first_batch,
-            second_batch,
-            u8::try_from(shard).expect("test shard count fits a byte"),
-        )
-    }
-
     /// A cancelled replay keeps a shared segment until a restart publishes its final group.
     #[test]
     fn replay_segment_pin_preserves_unread_group_across_restart() {
@@ -5911,7 +5890,7 @@ mod tests {
             WalConfig::new(16 * 1024 * 1024).expect("single-segment config"),
         )
         .expect("first writer");
-        let (first_batch, second_batch, shard) = co_sharded_batch_pair(&seal_key, 1);
+        let (first_batch, second_batch, shard) = ([1; 16], [2; 16], appender(&seal_key));
         for batch_id in [first_batch, second_batch] {
             writer
                 .append_and_commit_for_replay_test(&seal_key, batch_id, b"payload")
@@ -6016,7 +5995,7 @@ mod tests {
             WalConfig::new(16 * 1024 * 1024).expect("single-segment config"),
         )
         .expect("first writer");
-        let (first_batch, second_batch, shard) = co_sharded_batch_pair(&seal_key, 3);
+        let (first_batch, second_batch, shard) = ([3; 16], [4; 16], appender(&seal_key));
         for batch_id in [first_batch, second_batch] {
             writer
                 .append_and_commit_for_replay_test(&seal_key, batch_id, b"payload")
@@ -6311,7 +6290,7 @@ mod tests {
             .expect("segment")
             .reference();
         writer
-            .retire_segments(appender(&key, [3; 16]), std::slice::from_ref(&segment))
+            .retire_segments(appender(&key), std::slice::from_ref(&segment))
             .expect("current segment release");
         assert!(
             segment.path.exists(),

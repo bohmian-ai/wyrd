@@ -511,8 +511,8 @@ pub struct ImmutableGeneration {
     pub stream: StreamIdentity,
     /// Pod-local shard lane that owns this generation.
     ///
-    /// Used for approximate memory-accounting attribution under batch-spread
-    /// routing. The originating shard is the lane that froze the writable bucket.
+    /// Used for approximate memory-accounting attribution. The originating
+    /// shard is the lane that froze the writable bucket.
     pub shard_id: usize,
     /// Inclusive minimum WAL LSN.
     pub wal_lsn_min: WalLsn,

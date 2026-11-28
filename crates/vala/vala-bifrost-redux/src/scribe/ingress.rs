@@ -473,11 +473,9 @@ impl ScribeImpl {
         self.resize_after_pressure_seal(&mut memory, held_bytes, &frame.table.name)?;
         let binding = Self::construct_physical_binding(binding_facts, frame.principal.tenant_id)?;
         let table = binding.table_ref.fqn();
-        let shard = self.shards.lane_for(
-            frame.principal.tenant_id,
-            &binding.table_ref,
-            frame.batch_id,
-        );
+        let shard = self
+            .shards
+            .lane_for(frame.principal.tenant_id, &binding.table_ref);
         let reservation = self.admission.try_reserve(table)?;
         memory.attach_shard(shard)?;
         #[cfg(any(test, feature = "test-support"))]

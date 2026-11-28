@@ -72,8 +72,9 @@ fn stream_directories(server: &WyrdTestServer) -> BTreeSet<PathBuf> {
 /// Concurrent writes that land on several shards share one volume WAL stream,
 /// and every acknowledged row reads back exactly once after a restart.
 ///
-/// Two tables of two tenants each receive [`BATCHES`] concurrent requests
-/// under fresh batch ids, so batch routing spreads both over the shards. Each
+/// Two tables of two tenants, named so their keys route to two different
+/// shards, each receive [`BATCHES`] concurrent requests under fresh batch
+/// ids. Each
 /// request is acknowledged only after its group's sync and fence. The WAL on
 /// disk is then one stream: every segment lives in the volume's one stream
 /// directory, never in a directory per shard, which is what lets one sync
@@ -96,8 +97,8 @@ async fn multi_shard_writes_share_one_volume_wal_and_survive_restart() {
         .await
         .expect("the second tenant is seeded");
     let mut cases = Vec::new();
-    for tenant in [first, second] {
-        let name = unique_table("shared_wal");
+    for (shard, tenant) in [first, second].into_iter().enumerate() {
+        let name = name_on(tenant, "shared_wal", shard, SHARD_COUNT);
         let table = register_table(&server, tenant, BifrostNamespace::Datasets, &name).await;
         cases.push((tenant, table));
     }
@@ -133,7 +134,7 @@ async fn multi_shard_writes_share_one_volume_wal_and_survive_restart() {
         .count();
     assert!(
         occupied > 1,
-        "batch routing must spread the writes over shards, not {occupied}"
+        "the two keys must write to their two shards, not {occupied}"
     );
     let streams = stream_directories(&server);
     assert_eq!(
@@ -215,29 +216,33 @@ fn busy_values(batch: i64) -> Vec<i64> {
         .collect()
 }
 
-/// A fresh batch id the batch router sends to `shard` for `tenant`'s `name`.
-fn batch_on(tenant: DataTenantId, name: &str, shard: usize) -> uuid::Uuid {
-    let table = TableRef::new(BifrostNamespace::Datasets, name);
+/// A fresh Datasets table name, starting with `prefix`, whose `tenant` key
+/// routes to `shard` of `shard_count`: every batch of a key lands on one
+/// shard.
+fn name_on(tenant: DataTenantId, prefix: &str, shard: usize, shard_count: usize) -> String {
     loop {
-        let batch_id = uuid::Uuid::now_v7();
-        if shard_for(tenant, &table, batch_id, CAP_SHARDS) == shard {
-            return batch_id;
+        let name = unique_table(prefix);
+        let table = TableRef::new(BifrostNamespace::Datasets, &name);
+        if shard_for(tenant, &table, shard_count) == shard {
+            return name;
         }
     }
 }
 
-/// Encoded bytes of every WAL segment under `root`.
+/// Encoded bytes of every WAL segment under `root`; a segment retired
+/// between the listing and its read counts as none.
 ///
 /// # Panics
 ///
-/// Panics when a segment's metadata cannot be read.
+/// Panics when a listed segment's metadata cannot be read for any reason
+/// but its retirement.
 fn wal_bytes(root: &Path) -> u64 {
     wal_segments(root)
         .iter()
-        .map(|segment| {
-            std::fs::metadata(segment)
-                .expect("a WAL segment is readable")
-                .len()
+        .map(|segment| match std::fs::metadata(segment) {
+            Ok(metadata) => metadata.len(),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => 0,
+            Err(error) => panic!("a WAL segment is readable: {error}"),
         })
         .sum()
 }
@@ -291,50 +296,36 @@ async fn the_wal_cap_flushes_only_keys_pinning_the_oldest_segment() {
         .expect("a WAL root")
         .to_path_buf();
     let mut tables = Vec::new();
-    for prefix in ["wal_cap_pinned", "wal_cap_busy", "wal_cap_later"] {
-        let name = unique_table(prefix);
+    for (prefix, shard) in [
+        ("wal_cap_pinned", QUIET_SHARD),
+        ("wal_cap_busy", BUSY_SHARD),
+        ("wal_cap_later", QUIET_SHARD),
+    ] {
+        let name = name_on(tenant, prefix, shard, CAP_SHARDS);
         let table = register_table(&server, tenant, BifrostNamespace::Datasets, &name).await;
         tables.push((name, table));
     }
-    let [
-        (pinned_name, pinned),
-        (busy_name, busy),
-        (later_name, later),
-    ] = <[(String, String); 3]>::try_from(tables).expect("three tables");
+    let [(pinned_name, pinned), (_, busy), (later_name, later)] =
+        <[(String, String); 3]>::try_from(tables).expect("three tables");
 
     let pinned_rows: Vec<i64> = (0..100).collect();
-    append_values(
-        &client,
-        &pinned,
-        batch_on(tenant, &pinned_name, QUIET_SHARD),
-        &pinned_rows,
-    )
-    .await
-    .expect("the pinning request is acknowledged");
+    append_values(&client, &pinned, uuid::Uuid::now_v7(), &pinned_rows)
+        .await
+        .expect("the pinning request is acknowledged");
 
     let mut busy_rows = Vec::new();
     for batch in 0..BUSY_BATCHES {
         let values = busy_values(batch);
-        append_values(
-            &client,
-            &busy,
-            batch_on(tenant, &busy_name, BUSY_SHARD),
-            &values,
-        )
-        .await
-        .expect("every busy request is acknowledged");
+        append_values(&client, &busy, uuid::Uuid::now_v7(), &values)
+            .await
+            .expect("every busy request is acknowledged");
         busy_rows.extend_from_slice(&values);
     }
 
     let later_rows: Vec<i64> = (1_000..1_100).collect();
-    append_values(
-        &client,
-        &later,
-        batch_on(tenant, &later_name, QUIET_SHARD),
-        &later_rows,
-    )
-    .await
-    .expect("the later quiet request is acknowledged");
+    append_values(&client, &later, uuid::Uuid::now_v7(), &later_rows)
+        .await
+        .expect("the later quiet request is acknowledged");
 
     let scribe = server.bifrost_scribe().expect("the server owns a Scribe");
     let deadline = tokio::time::Instant::now() + SETTLE_DEADLINE;
@@ -411,12 +402,13 @@ async fn retirement_waits_for_the_oldest_unflushed_key_across_an_abrupt_restart(
     .await
     .expect("the one-pod mixed cluster starts");
     let tenant = cluster.data_tenant_id();
-    let (quiet_name, busy_name) = (unique_table("retire_quiet"), unique_table("retire_busy"));
-    let quiet_batch = batch_on(tenant, &quiet_name, QUIET_SHARD);
+    let (quiet_name, busy_name) = (
+        name_on(tenant, "retire_quiet", QUIET_SHARD, CAP_SHARDS),
+        name_on(tenant, "retire_busy", BUSY_SHARD, CAP_SHARDS),
+    );
+    let quiet_batch = uuid::Uuid::now_v7();
     let quiet_rows: Vec<i64> = (0..100).collect();
-    let busy_batches: Vec<uuid::Uuid> = (0..BUSY_BATCHES)
-        .map(|_| batch_on(tenant, &busy_name, BUSY_SHARD))
-        .collect();
+    let busy_batches: Vec<uuid::Uuid> = (0..BUSY_BATCHES).map(|_| uuid::Uuid::now_v7()).collect();
     let mut busy_rows = Vec::new();
 
     let (node, key, quiet, busy, pinned) = {

@@ -99,11 +99,26 @@ every acknowledged or canonically accepted row is read exactly once, unfenced
 attempts stay absent, and recovery-required receipts remain protected. Use the
 existing custody path here; general size/dwell/memory independence follows B.
 
+*Maintainer decisions (recorded before production changes).* Each SLICE and
+COMMIT record carries its recorded shard ID under a WAL version bump; older
+per-shard segments keep replaying from their segment headers (spec.md REQ-023
+"maps recorded shard IDs"; the pod-local record layout is implementation-owned).
+REQ-014 is followed as written: the volume writer has two group slots and one
+group fence at a time, the group holding every shard's waiting work; the A
+baseline measures whether that limits throughput.
+
 Tier 1, SDK → WyrdTestServer + repository Postgres → SDK, owned by the Scribe
 journey suite. Separate per-shard WALs make shared-sync coverage RED. A focused
 owner unit test covers WAL-cap pinning-key selection more cheaply; do not add
 per-case tier-2 tests that repeat the journey. Capture baseline A after GREEN,
 before changing routing.
+
+*Evidence.* RED observed before production changes:
+`shared_wal::multi_shard_writes_share_one_volume_wal_and_survive_restart`
+(`crates/wyrd/wyrd-testing/tests/bifrost/scribe/shared_wal.rs:132`) failed with
+"every shard must append to the volume's one WAL stream": four directories
+`…/shard-00`…`shard-03` (left 4, right 1). Command:
+`mise exec -- scripts/postgres/with-test-postgres.sh -- bash -lc 'mise run db:migrate:inner >/dev/null && cargo nextest run --locked -p wyrd-testing --test scribe -P journey --run-ignored=all -E "test(=shared_wal::multi_shard_writes_share_one_volume_wal_and_survive_restart)"'`.
 
 ### B. A busy table does not force quiet tables to stage
 

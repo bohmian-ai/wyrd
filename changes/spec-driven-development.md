@@ -348,7 +348,7 @@ remediates: []
 - outcome, scope, existing owner and missing behavior;
 - the agreed approach and relevant design references;
 - inputs and their actual sources, outputs and their consumers;
-- an ordered acceptance scenario list mapped once to approved obligations;
+- an ordered list of user-journey scenarios mapped once to approved obligations;
 - credible verification at the required test tier, with the test owner and
   existing runner; exact commands for existing tests named in the task;
 - applicable owner lanes, boundary and format/lint checks;
@@ -362,22 +362,30 @@ output a dependency supplies; do not add placeholder tasks for existing
 capabilities or fabricate inputs to hide a missing connection.
 
 Use the smallest readable structure and enough of the agreed approach to
-execute without rediscovering the solution. Order behavioral acceptance
-scenarios for test-first implementation, beginning with the smallest observable
-behavior and then adding required variants and failure cases. Each scenario
-references its approved requirement or governing authority and states:
+execute without rediscovering the solution. Group the task's changes into
+user-journey scenarios: one actor's goal followed from real input through the
+delivered flow to the result that actor observes, covering every agreed change
+the journey crosses. Write one scenario per distinct user outcome; a change
+with no user outcome of its own belongs to the journey it serves. Each
+scenario references its approved requirements or governing authority and
+states:
 
-- starting state and real input, with its source;
-- actor and action or trigger;
-- expected result or state transition, and required absence of side effects;
-- the test owner, tier, and actual consumer path exercised; and
-- the missing behavior that should make the test fail before production changes.
+- the actor, starting state, and real input, with its source;
+- the trigger;
+- the expected result, and required absence of side effects;
+- its cases: required variants and negative, tenancy, concurrency, restart and
+  lifecycle cases, which stay inside the journey rather than becoming scenarios;
+- the journey test's owner, tier and consumer path, and any focused owner test
+  that protects distinct behavior more cheaply; and
+- for a journey that changes existing behavior, the missing behavior that
+  should make the journey fail before production changes.
 
 Include these details only as needed to make the scenario unambiguous. A
-scenario is one test-first cycle, not a separate task or new requirement.
-Leave exact new test names, private mechanics and useful refactoring to
-implementation. Static or already-correct behavior needs appropriate proof,
-not manufactured tests.
+scenario is a user journey, not a separate task, a single unit test, or a new
+requirement. Benchmarks, measurements and closeout runs are verification
+steps, not scenarios. Leave exact new test names, private mechanics and useful
+refactoring to implementation. Static or already-correct behavior needs
+appropriate proof, not manufactured tests.
 
 Maintain one acceptance list through planning and implementation. Implementers
 add proof references and results to its existing entries, preserving required
@@ -439,17 +447,23 @@ test through its focused command.
 
 ## TDD execution
 
-Execute one scenario at a time:
+Execute one journey at a time:
 
-1. **RED** — add or select one test, run its exact focused command, and confirm
-   it fails for the expected missing behavior rather than setup, compilation,
-   or an unrelated defect. Record the exact command and expected failure before
-   writing production code for that scenario.
-2. **GREEN** — implement the minimum cohesive behavior that satisfies the new
-   test, then run the new test and the relevant previously green tests.
+1. **RED** — when the journey changes or fixes existing behavior, add or select
+   its test, run its exact focused command, and confirm it fails for the
+   expected missing behavior rather than setup, compilation, or an unrelated
+   defect. Record the exact command and expected failure before writing
+   production code for that journey. Completely new work, where the only
+   possible failure is that the capability does not exist yet, skips RED:
+   write the journey test alongside the code and report TDD as
+   `NOT_APPLICABLE`.
+2. **GREEN** — implement the minimum cohesive behavior. Add a focused owner
+   test, RED then GREEN, only where it protects distinct behavior at a cheaper
+   tier than the journey test. The journey is GREEN when its test and its cases
+   pass; run the relevant previously green tests.
 3. **REFACTOR** — improve the implementation when the passing behavior exposes
    a clearer repository-native design; keep the tests green.
-4. Repeat for the next scenario.
+4. Repeat for the next journey.
 5. **VERIFY** — run the broader module-, crate-, family-, integration-, journey-,
    codegen-, format-, lint-, and boundary checks required by `AGENTS.md` for the
    touched surface.
@@ -463,8 +477,8 @@ may use a credible non-runtime proof; do not add meaningless tests solely to
 imitate TDD.
 
 Report behavioral verification separately from TDD compliance (`PASS`,
-`VIOLATED`, or `NOT_APPLICABLE`). Production written before its failing test is
-a process violation; disclose the affected scenarios and resume test-first work
+`VIOLATED`, or `NOT_APPLICABLE`). Production written before its failing test, on a
+journey that changes existing behavior, is a process violation; disclose the affected scenarios and resume test-first work
 for the remaining scenarios. Later mutation checks may prove assertion
 strength, but cannot establish test-first execution. Do not undo correct code
 or manufacture historical RED evidence. Verified behavior does not erase the

@@ -78,14 +78,19 @@ task instructions prevent that, return `BLOCKED` with the task conflict and rout
 to `$wyrd-plan` without manufacturing a product approval. A necessary change to
 approved behavior or a material boundary routes to `$wyrd-spec` instead.
 
-For non-trivial behavior, work one observable scenario at a time:
+For non-trivial behavior, work one user-journey scenario at a time:
 
-1. add or select the next scenario's smallest test, run its exact focused
-   command, and record the expected missing-behavior failure before writing
-   production code for that scenario; setup or compilation failures are not RED;
-2. implement enough production behavior to pass it;
+1. when the journey changes or fixes existing behavior, add or select its test,
+   run its exact focused command, and record the expected missing-behavior
+   failure before writing production code for that journey; setup or
+   compilation failures are not RED. For completely new work, where the only
+   possible failure is that the capability does not exist yet, write the
+   journey test alongside the code and record TDD as `NOT_APPLICABLE`;
+2. add a focused owner test, RED then GREEN, only where it protects distinct
+   behavior at a cheaper tier than the journey test; continue until the journey
+   test and its cases pass;
 3. refactor only when needed for the task or repository rules; and
-4. continue until the acceptance criteria are covered.
+4. continue until every journey is covered.
 
 Do not implement speculative requirements, optional improvements, or non-goals.
 Simplicity rules, including Ponytail and minimal-diff modes, govern how an
@@ -135,8 +140,8 @@ the shared task/spec correction rules; do not invent another obligation.
 
 ## Delegate by acceptance scenario
 
-A subagent receives the verbatim task text and the acceptance entries it
-owns, plus the repository rules for its write set, never a paraphrase. It
+A subagent receives the verbatim task text and the journeys or owner pieces
+it owns, plus the repository rules for its write set, never a paraphrase. It
 returns evidence for those entries; verify the assertions or inspect the cited
 non-runtime proof, as appropriate, before accepting its work.
 
@@ -158,8 +163,8 @@ documentation and structural constraints need appropriate proof, not artificial
 RED failures.
 
 Report behavioral verification and TDD compliance separately. If production code
-preceded its failing test, record the affected scenarios as a TDD process
-violation and resume test-first work for remaining scenarios. Later mutation
+preceded its failing test on a journey that changes existing behavior, record
+the affected scenarios as a TDD process violation and resume test-first work for remaining scenarios. Later mutation
 checks may establish assertion strength but cannot establish test-first
 execution. Do not undo correct code or manufacture historical RED evidence.
 

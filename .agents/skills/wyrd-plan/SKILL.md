@@ -1,6 +1,6 @@
 ---
 name: wyrd-plan
-description: Turn an approved Wyrd spec and finalized design into bounded tasks with observable behavioral scenarios ordered for test-first implementation, without adding requirements.
+description: Turn an approved Wyrd spec and finalized design into bounded tasks with user-journey scenarios ordered for test-first implementation, without adding requirements.
 ---
 
 # Wyrd Plan
@@ -65,7 +65,8 @@ Use the smallest structure that conveys:
 - the existing owner, missing behavior and implementation approach carried
   forward from the design;
 - inputs and their actual sources, outputs and their consumers;
-- an ordered acceptance scenario list mapped once to the approved obligations;
+- an ordered list of user-journey scenarios mapped once to the approved
+  obligations;
 - credible verification at the required test tier; and
 - any real dependency or material blocker.
 
@@ -81,18 +82,26 @@ An input comes from existing repository behavior or an identified predecessor
 task's output. State which output a dependency supplies; do not add placeholder
 tasks for capabilities that already exist or fabricate inputs to hide a gap.
 
-Order behavioral acceptance scenarios for test-first implementation. Start with
-the smallest observable behavior, then add the required variants and failure
-cases. For each scenario, reference its approved requirement or governing
-authority and state the starting state, real input and source, actor or
-trigger, expected result or state transition, and required absence of side
-effects. Identify the test tier and actual consumer path, and what missing
-behavior should make the test fail before production changes. Group
-equivalent cases without hiding required negative, concurrency, tenancy or
-lifecycle coverage. Each scenario is one test-first cycle, not a separate task.
-Do not prescribe private implementation steps or predict refactoring. For
-static or already-correct behavior, name the appropriate proof without
-manufacturing tests or production changes.
+Group the task's changes into user-journey scenarios. A scenario is one
+actor's goal followed from real input through the delivered flow to the result
+that actor observes, covering every agreed change the journey crosses. Write
+one scenario per distinct user outcome; a change with no user outcome of its
+own belongs to the journey it serves. Required variants, negative, tenancy,
+concurrency, restart and lifecycle cases are cases inside their journey, not
+separate scenarios. Order journeys so the first can drive implementation
+before later ones are added.
+
+For each journey, reference its approved requirements or governing authority
+and state the actor, starting state, real input and source, trigger, expected
+result and required absence of side effects, and its cases. Identify the
+journey test's tier and consumer path, any focused owner test that protects
+distinct behavior more cheaply, and
+for a journey that changes existing behavior, what missing behavior should make
+it fail before production changes; completely new work needs no forced RED.
+Benchmarks, measurements and closeout runs are verification steps, not
+scenarios. Do not prescribe private implementation steps or predict
+refactoring. For static or already-correct behavior, name the appropriate proof
+without manufacturing tests or production changes.
 
 This list is also the implementation evidence record: the implementer adds
 actual assertion locations, focused commands, observed RED failures, GREEN

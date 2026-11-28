@@ -34,6 +34,19 @@ const BUSY_ROWS: i64 = 65_536;
 /// Busy requests after the restart: twice the hot target.
 const BUSY_BATCHES: i64 = 4;
 
+/// Rows the first pressure key writes to measure Scribe's memtable bytes
+/// per row, which include the columns Scribe adds.
+const PROBE_ROWS: i64 = 1_000;
+
+/// Sixteenths of the hot target each pressure key writes before the last
+/// one, in write order: the largest is neither first nor last, so only
+/// largest-first selection names it. They hold 50/64 of the budget.
+const PRESSURE_SIXTEENTHS: [i64; 4] = [12, 14, 11, 13];
+
+/// Sixteenths the last pressure key writes, taking the memtable past 7/8 of
+/// its budget (59/64) while every key stays below its own target.
+const TRIGGER_SIXTEENTHS: i64 = 9;
+
 /// How long the case waits for the background owners to settle.
 const SETTLE_DEADLINE: std::time::Duration = std::time::Duration::from_secs(30);
 
@@ -54,6 +67,18 @@ fn flush_geometry() -> ScribeGeometry {
         HOT_TARGET_BYTES,
     )
     .expect("the flush geometry is valid")
+}
+
+/// The one-shard geometry for memory pressure: a 1 MiB hot target and the
+/// smallest budget startup accepts, four of them.
+fn pressure_geometry() -> ScribeGeometry {
+    ScribeGeometry::for_memtable_budget(
+        LARGE_BYTES,
+        4 * HOT_TARGET_BYTES,
+        DEFAULT_GENERATION_MAX_AGE,
+        HOT_TARGET_BYTES,
+    )
+    .expect("the pressure geometry is valid")
 }
 
 /// The incompressible values of busy request `batch`.
@@ -203,3 +228,125 @@ async fn a_busy_table_flushes_alone_on_its_own_shard_across_a_shard_count_change
     server.shutdown().await.expect("the server drains cleanly");
 }
 
+/// Writable keys past 7/8 of the pod memtable budget flush largest first,
+/// and only as many as bring it back under.
+///
+/// On one shard with a 1 MiB hot target and a 4 MiB budget, four tables
+/// write between 11 and 14 sixteenths of the target each, the largest
+/// second, holding 50/64 of the budget: nothing freezes. A fifth table
+/// writes 9 sixteenths, taking the memtable to 59/64 with every key still
+/// below its own target. The 14-sixteenth key, neither the oldest nor the
+/// newest, freezes; the other four stay writable with nothing frozen. Every
+/// acknowledged row reads back exactly once.
+///
+/// # Panics
+///
+/// Panics when an append or read fails, when a key freezes below 7/8 of the
+/// budget, when the largest key never freezes, when any other key freezes
+/// with it, or when a table reads back anything but its acknowledged rows.
+#[tokio::test]
+#[ignore = "requires Postgres and object storage"]
+async fn memory_pressure_freezes_the_largest_keys_first() {
+    let server = start_scribe_server_with_geometry(pressure_geometry()).await;
+    let tenant = server.data_tenant_id();
+    let key = tenant_key(&server, tenant).await;
+    let client = endpoint_client(&server, &key);
+    let sixteenths = PRESSURE_SIXTEENTHS
+        .iter()
+        .copied()
+        .chain([TRIGGER_SIXTEENTHS])
+        .collect::<Vec<_>>();
+    let mut tables: Vec<(String, String, Vec<i64>)> = Vec::new();
+    let mut sixteenth_rows = None;
+    for (ordinal, size) in sixteenths.iter().enumerate() {
+        let name = unique_table(&format!("pressure_{ordinal}"));
+        let table = register_table(&server, tenant, BifrostNamespace::Datasets, &name).await;
+        let mut values = busy_values(i64::try_from(ordinal).expect("ordinal fits i64"));
+        let mut written = 0;
+        if sixteenth_rows.is_none() {
+            let probe = values[..usize::try_from(PROBE_ROWS).expect("fits usize")].to_vec();
+            append_values(&client, &table, uuid::Uuid::now_v7(), &probe)
+                .await
+                .expect("the probe request is acknowledged");
+            let bytes = buckets(&server, &name)
+                .iter()
+                .map(|bucket| bucket.writable_bytes)
+                .sum::<usize>();
+            let per_row = u64::try_from(bytes)
+                .expect("fits u64")
+                .div_ceil(PROBE_ROWS.cast_unsigned());
+            written = probe.len();
+            sixteenth_rows =
+                Some(i64::try_from(HOT_TARGET_BYTES / 16 / per_row).expect("fits i64"));
+        }
+        let unit = sixteenth_rows.expect("the probe measured one sixteenth");
+        values.truncate(usize::try_from(size * unit).expect("rows fit usize"));
+        let rest = values[written..].to_vec();
+        if ordinal + 1 == sixteenths.len() {
+            let held = tables
+                .iter()
+                .flat_map(|(name, _, _)| buckets(&server, name))
+                .collect::<Vec<_>>();
+            let writable = held
+                .iter()
+                .map(|bucket| bucket.writable_bytes)
+                .sum::<usize>();
+            assert!(
+                held.iter().all(|bucket| bucket.immutable_bytes == 0)
+                    && writable < usize::try_from(7 * HOT_TARGET_BYTES / 2).expect("fits usize"),
+                "below 7/8 of the budget nothing freezes: {held:?}"
+            );
+        }
+        append_values(&client, &table, uuid::Uuid::now_v7(), &rest)
+            .await
+            .expect("every pressure request is acknowledged");
+        tables.push((name, table, values));
+    }
+    let target = usize::try_from(HOT_TARGET_BYTES).expect("the hot target fits usize");
+    for (name, _, _) in &tables {
+        let held = buckets(&server, name);
+        assert!(
+            held.iter()
+                .map(|bucket| bucket.writable_bytes)
+                .sum::<usize>()
+                < target,
+            "every pressure key stays below its own target: {held:?}"
+        );
+    }
+
+    let largest = &tables[1].0;
+    let scribe = server.bifrost_scribe().expect("the server owns a Scribe");
+    let deadline = tokio::time::Instant::now() + SETTLE_DEADLINE;
+    while buckets(&server, largest)
+        .iter()
+        .any(|bucket| bucket.writable_bytes > 0)
+    {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the largest key must freeze past 7/8 of the budget: {:?}",
+            buckets(&server, largest)
+        );
+        scribe.check_age(std::time::Instant::now());
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    scribe.check_age(std::time::Instant::now());
+    for (name, _, _) in tables.iter().filter(|(name, _, _)| name != largest) {
+        let held = buckets(&server, name);
+        assert!(
+            held.iter().any(|bucket| bucket.writable_bytes > 0)
+                && held.iter().all(|bucket| bucket.immutable_bytes == 0),
+            "a smaller key stays writable once the largest frees enough: {held:?}"
+        );
+    }
+
+    for (_, table, values) in &tables {
+        let mut expected = values.clone();
+        expected.sort_unstable();
+        assert_eq!(
+            sorted_values(&client, table).await,
+            expected,
+            "{table} reads back exactly its acknowledged rows"
+        );
+    }
+    server.shutdown().await.expect("the server drains cleanly");
+}

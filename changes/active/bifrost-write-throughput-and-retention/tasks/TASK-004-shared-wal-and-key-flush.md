@@ -462,6 +462,19 @@ Pod memtable budget and startup refusal: GREEN.
 - Results: Scribe journeys 58/58, `test:bifrost:integration:redux`
   1106/1106, `wyrd-server` config tests green. clippy and fmt are clean.
 
+Memory pressure RED, before any pressure change:
+`key_flush::memory_pressure_freezes_the_largest_keys_first` (`key_flush.rs`)
+uses one shard, a 1 MiB target and a 4 MiB budget. Four tables write 12, 14,
+11 and 13 sixteenths of the target, with the largest second. They hold 50/64
+of the budget and nothing freezes. A fifth table writes 9 sixteenths, which
+makes 59/64. The case sizes the keys from a 1,000-row probe of measured
+memtable bytes per row. The first run used a 16 bytes/row constant. Every key
+then froze on its own target, which is a fixture calibration failure, not RED.
+The RED was "the largest key must freeze past 7/8 of the budget". The key
+`pressure_1` held `writable_bytes: 943516, immutable_bytes: 0` after 30 s.
+The command is the journey command with
+`-E "test(=key_flush::memory_pressure_freezes_the_largest_keys_first)"`.
+
 Still open in the flush half:
 - Largest-first above 7/8 of the budget, and retryable pressure at the full
   budget.

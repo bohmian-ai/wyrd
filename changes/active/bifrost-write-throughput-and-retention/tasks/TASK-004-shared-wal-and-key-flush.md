@@ -132,9 +132,33 @@ accumulators by recorded shard. Same command passes (3.0 s);
 Deleted `a_shard_retires_while_another_shard_holds_its_retirement_locks`: it
 pinned per-shard directory independence, which REQ-021 removes. Fixed
 `manifest::advance`, which silently skipped a watermark when the shard's
-directory was absent (now creates it). Still open in A: the volume-wide
-two-slot pipeline (REQ-014/021), retirement by minimum unflushed position,
-the rescoped cap, restart and lost-response cases.
+directory was absent (now creates it).
+
+Volume pipeline GREEN (REQ-014/021): `scribe/shards/volume.rs::VolumeWriter`
+owns the volume's two slots; it merges every shard group waiting when its
+producer is free, writes each part's SLICE/COMMIT records, issues one sync,
+then one fence per tenant across parts (`fence_group` now takes parts). The
+next volume group fences only after every part of the older one settled, so
+post-fence insertion failure still stops later fencing. Shards keep their
+admission-side slot bookkeeping (identity exclusion, layout pins, publish/ACK
+order) and dispatch their younger group once the older is durable; write,
+sync and fence execution moved to the volume owner. Each volume part is one
+shard group (≤ 64 requests); a volume group holds at most one part per shard.
+Owner test `shards::tests::pg_tests::one_sync_and_fence_cover_every_shard_waiting_for_the_volume_writer`
+(shards.rs, assertions on sync count and fence `xmin`): two shards waiting
+behind a held sync are covered by exactly one sync and one tenant transaction;
+mutation (one part per volume group) fails it with 3 syncs vs 2. Diagnosis:
+`group_commit_crash_between_sync_and_fence_restores_nothing` failed
+("a group's fences commit atomically") because dropping the owner no longer
+cancels a fence running in the writer task; independent diagnostician
+confirmed; production aborts the writer with the shard tasks, so the test now
+aborts the owner's writer task as part of its crash. Results: Scribe lib with
+Postgres 474/474; `mise run test:bifrost:integration:redux` 1114/1114;
+`mise run test:bifrost:journey:scribe` 54/54; clippy clean. TDD: VIOLATED for
+this scenario — production code preceded its owner test.
+
+Still open in A: retirement by minimum unflushed position, the rescoped cap,
+restart and lost-response cases.
 
 ### B. A busy table does not force quiet tables to stage
 

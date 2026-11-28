@@ -39,6 +39,16 @@ use crate::scribe::routing::shard_for;
 use crate::scribe::stream_identity::StreamIdentity;
 use crate::scribe::wal::{WalHandle, WalWriter};
 
+mod volume;
+
+use volume::{VolumePart, VolumeSender, VolumeVerdict, VolumeWriter};
+
+/// Every segment one group wrote, under each seal key that must retain it.
+type KeyedSegments = Vec<(
+    crate::scribe::seal_key::SealKey,
+    Arc<crate::scribe::wal::WalSegment>,
+)>;
+
 type WalSegmentsByKey = HashMap<
     crate::scribe::seal_key::SealKey,
     HashMap<std::path::PathBuf, Arc<crate::scribe::wal::WalSegment>>,
@@ -929,6 +939,9 @@ struct ShardOwner {
     retained_commit_ambiguity: Option<GroupWalState>,
     /// The bounded two-group write pipeline.
     pipeline: GroupPipeline,
+    /// The volume writer this shard's groups are written, synced, and fenced
+    /// through.
+    volume: VolumeSender,
     /// This shard's memtable. Only this task writes it; live reads share it
     /// through [`ScribeShardRuntime::snapshot`] under the memtable's own locks.
     memtable: Arc<Memtable>,
@@ -965,6 +978,10 @@ struct ShardOwner {
     /// One-shot retirement release fault used only by deterministic owner tests.
     #[cfg(test)]
     fail_next_retirement_release: bool,
+    /// The isolated test owner's volume writer task, which a crash test
+    /// aborts together with the owner.
+    #[cfg(test)]
+    volume_task: Option<tokio::task::JoinHandle<()>>,
     /// Pauses each group preparation until a test releases it: the sender
     /// reports that preparation was reached, then preparation takes one
     /// permit. Deterministic coordinator-ordering tests only.
@@ -1168,9 +1185,9 @@ impl ScribeShardRuntime {
         let pending = Arc::new(AtomicUsize::new(0));
         let drained = Arc::new(Notify::new());
         let committed = Arc::new(crate::scribe::committed_batches::CommittedBatches::default());
-        let mut tasks = Vec::with_capacity(shard_count);
+        let mut tasks = Vec::with_capacity(shard_count + 1);
         let mut memtables = Vec::with_capacity(shard_count);
-        let abort_handles = Mutex::new(Vec::with_capacity(shard_count));
+        let abort_handles = Mutex::new(Vec::with_capacity(shard_count + 1));
         let pressure_channels = (0..shard_count)
             .map(|_| watch::channel(None))
             .collect::<Vec<_>>();
@@ -1181,6 +1198,7 @@ impl ScribeShardRuntime {
         let snapshots = (0..shard_count)
             .map(|_| Arc::new(Mutex::new(ShardMemtableSnapshot::default())))
             .collect::<Vec<_>>();
+        let (volume, volume_writer) = VolumeWriter::new();
         for (id, receiver) in receivers.into_iter().enumerate() {
             let wal_handle = wal.handle_for_shard(id).unwrap_or_else(|error| {
                 panic!("fixed shard WAL handle must be constructible: {error}")
@@ -1211,6 +1229,7 @@ impl ScribeShardRuntime {
                 retained_generations: HashMap::new(),
                 retained_commit_ambiguity: None,
                 pipeline: GroupPipeline::default(),
+                volume: volume.clone(),
                 memtable: Arc::clone(&memtable),
                 persistence_cpu: persistence_cpu.clone(),
                 ingress_cpu: ingress_cpu.clone(),
@@ -1230,6 +1249,8 @@ impl ScribeShardRuntime {
                 #[cfg(test)]
                 fail_next_retirement_release: false,
                 #[cfg(test)]
+                volume_task: None,
+                #[cfg(test)]
                 preparation_hold: None,
             };
             let task = runtime.spawn(owner.run());
@@ -1239,6 +1260,15 @@ impl ScribeShardRuntime {
                 .push(task.abort_handle());
             tasks.push(task);
         }
+        drop(volume);
+        // Listed last: it exits once every owner dropped its sender, so a
+        // graceful join reaches it after the owners.
+        let task = runtime.spawn(volume_writer.run());
+        abort_handles
+            .lock()
+            .expect("Scribe shard abort-handle registry must not be poisoned at startup")
+            .push(task.abort_handle());
+        tasks.push(task);
         Arc::new(Self {
             senders,
             memtables,
@@ -3835,6 +3865,7 @@ struct PlannedGroupWrite {
 }
 
 /// The shared lanes one group's WAL stage owns clones of.
+#[derive(Clone)]
 struct GroupWalLane {
     /// Ordered WAL IO lane.
     wal_io: ScribeWalIoPool,
@@ -3846,17 +3877,12 @@ struct GroupWalLane {
     ownership: ScribeOwnership,
 }
 
-/// What a finished WAL stage hands back to the coordinator.
+/// What the volume writer hands back once a group's WAL stage finished.
 struct WrittenGroup {
     /// Every segment the group wrote, under each seal key that must retain it.
-    segments: Vec<(
-        crate::scribe::seal_key::SealKey,
-        Arc<crate::scribe::wal::WalSegment>,
-    )>,
+    segments: KeyedSegments,
     /// The stage's outcome.
     result: WalStageResult,
-    /// The group's stage timers.
-    stages: GroupStages,
 }
 
 /// Outcome of one WAL stage.
@@ -3864,16 +3890,17 @@ enum WalStageResult {
     /// The group failed before any WAL record: its waiters already have the
     /// error and its reservations are released.
     Refused(ScribeError),
-    /// The SLICE records were written; `synced` says whether the COMMIT
-    /// records were written and every touched segment synced.
-    Written {
+    /// The SLICE records were written, but writing the COMMIT records or the
+    /// volume group's sync failed.
+    Unsynced {
         /// The written group.
         state: Box<GroupWalState>,
-        /// The group's batch commits, for its fence.
-        commits: Vec<GroupCommit>,
-        /// The COMMIT write and sync outcome.
-        synced: Result<(), ScribeError>,
+        /// The COMMIT write or sync failure.
+        error: ScribeError,
     },
+    /// The group is durable and the volume writer holds it for its fence;
+    /// the receiver yields the verdict.
+    Durable(tokio::sync::oneshot::Receiver<VolumeVerdict>),
 }
 
 /// What a finished fence stage hands back to the coordinator.
@@ -3888,19 +3915,10 @@ struct FencedGroup {
 
 /// The stage one dispatched group is in.
 enum GroupStage {
-    /// Its WAL write and sync are running.
+    /// The volume writer is writing and syncing it.
     Writing(StageFuture<WrittenGroup>),
-    /// Durable and waiting for the older group to settle before fencing.
-    Synced {
-        /// The durable group.
-        state: Box<GroupWalState>,
-        /// The group's batch commits.
-        commits: Vec<GroupCommit>,
-        /// The group's stage timers.
-        stages: GroupStages,
-    },
-    /// Its tenant fences are running.
-    Fencing(StageFuture<FencedGroup>),
+    /// Durable; the volume writer fences it once older volume groups settle.
+    Fencing(StageFuture<VolumeVerdict>),
     /// Held for restart recovery after the shard failed closed.
     Retained {
         /// The group, kept with its charges and waiters until restart.
@@ -3941,8 +3959,8 @@ enum GroupSlot {
 enum StageDone {
     /// A WAL stage finished.
     Written(WrittenGroup),
-    /// A fence stage finished.
-    Fenced(FencedGroup),
+    /// The volume writer decided a durable group.
+    Fenced(VolumeVerdict),
 }
 
 /// What woke the shard coordinator.
@@ -4003,8 +4021,10 @@ impl GroupCollection {
 
 /// The shard's bounded two-group write pipeline.
 ///
-/// At most two groups are dispatched. One WAL stage runs at a time, and only
-/// the older group fences or publishes, so groups settle in dispatch order.
+/// At most two groups are dispatched to the volume writer, which writes,
+/// syncs, and fences them together with other shards' groups. The shard
+/// dispatches its younger group only once its older group is durable, and
+/// only the older group publishes, so groups settle in dispatch order.
 /// Control commands that mutate the generation wait in `deferred` until no
 /// group is dispatched.
 #[derive(Default)]
@@ -4229,11 +4249,19 @@ impl ShardOwner {
             ingress_cpu: self.ingress_cpu.clone(),
             ownership: self.memory_ownership.clone(),
         };
-        let stage = GroupStage::Writing(std::sync::Mutex::new(Box::pin(Self::write_and_sync(
+        let (written, outcome) = tokio::sync::oneshot::channel();
+        self.volume.submit(VolumePart {
             lane,
-            planned?,
-            GroupStages::default(),
-        ))));
+            plan: planned?,
+            postgres: self.control_postgres.clone(),
+            written,
+        });
+        let stage = GroupStage::Writing(std::sync::Mutex::new(Box::pin(async move {
+            outcome.await.unwrap_or_else(|_| WrittenGroup {
+                segments: Vec::new(),
+                result: WalStageResult::Refused(ScribeError::IngressClosed),
+            })
+        })));
         let group = DispatchedGroup {
             meta: GroupMeta {
                 identities,
@@ -4385,22 +4413,20 @@ impl ShardOwner {
     /// Applies one completed stage on the coordinator.
     ///
     /// A finished WAL stage registers every segment it wrote, then either
-    /// waits durable in its slot or settles as refused. A finished fence
-    /// settles the oldest group. Either way the younger group moves into the
-    /// freed oldest slot and fences once durable. Returns the result of a
-    /// group that settled or was retained.
+    /// waits in its slot for the volume writer's fence verdict or settles as
+    /// refused. A fenced group settles and reports back to the volume writer,
+    /// which then lets the next volume group fence; a group the volume
+    /// writer could not fence stays retained. The younger group moves into a
+    /// freed oldest slot. Returns the result of a group that settled or was
+    /// retained.
     fn finish_stage(
         &mut self,
         slot: GroupSlot,
-        mut meta: GroupMeta,
+        meta: GroupMeta,
         done: StageDone,
     ) -> Option<Result<(), ScribeError>> {
         let result = match done {
-            StageDone::Written(WrittenGroup {
-                segments,
-                result,
-                stages,
-            }) => {
+            StageDone::Written(WrittenGroup { segments, result }) => {
                 for (seal_key, segment) in segments {
                     self.wal_segments
                         .entry(seal_key)
@@ -4413,117 +4439,73 @@ impl ShardOwner {
                         self.release_requests(meta.requests);
                         Some(Err(error))
                     }
-                    WalStageResult::Written {
-                        mut state,
-                        synced: Err(error),
-                        ..
-                    } => {
+                    WalStageResult::Unsynced { mut state, error } => {
                         if self.memory_ownership.is_poisoned() {
-                            self.release_requests(std::mem::take(&mut meta.requests));
-                            self.pipeline.place(
-                                slot,
-                                DispatchedGroup {
-                                    meta,
-                                    stage: GroupStage::Retained { _charged: state },
-                                },
-                            );
+                            self.retain_group(slot, meta, state);
                         } else {
                             self.refuse_group(&mut state, &error);
                             self.release_requests(meta.requests);
                         }
                         Some(Err(error))
                     }
-                    WalStageResult::Written {
-                        state,
-                        commits,
-                        synced: Ok(()),
-                    } => {
-                        self.pipeline.place(
-                            slot,
-                            DispatchedGroup {
-                                meta,
-                                stage: GroupStage::Synced {
-                                    state,
-                                    commits,
-                                    stages,
-                                },
-                            },
-                        );
+                    WalStageResult::Durable(verdict) => {
+                        let stage =
+                            GroupStage::Fencing(std::sync::Mutex::new(Box::pin(async move {
+                                verdict.await.unwrap_or(VolumeVerdict::Lost)
+                            })));
+                        self.pipeline.place(slot, DispatchedGroup { meta, stage });
                         None
                     }
                 }
             }
-            StageDone::Fenced(fenced) => {
-                let result = self.complete_fenced_group(meta.cycle, fenced);
-                self.release_requests(meta.requests);
+            StageDone::Fenced(VolumeVerdict::Fenced { fenced, settled }) => {
+                let result = if self.retry_retained_post_commit().is_err() {
+                    self.retain_group(slot, meta, fenced.state);
+                    Err(ScribeError::Internal {
+                        detail: "the shard failed closed before this fenced group could insert"
+                            .to_owned(),
+                    })
+                } else {
+                    let result = self.complete_fenced_group(meta.cycle, fenced);
+                    self.release_requests(meta.requests);
+                    result
+                };
+                let _ = settled.send(());
                 Some(result)
+            }
+            StageDone::Fenced(VolumeVerdict::Unfenced { state }) => {
+                self.retain_group(slot, meta, state);
+                Some(Err(ScribeError::Internal {
+                    detail: "the shard failed closed before this durable group could fence"
+                        .to_owned(),
+                }))
+            }
+            StageDone::Fenced(VolumeVerdict::Lost) => {
+                self.release_requests(meta.requests);
+                Some(Err(ScribeError::IngressClosed))
             }
         };
         if self.pipeline.older.is_none() {
             self.pipeline.older = self.pipeline.newer.take();
         }
-        let retained = self.start_oldest_fence();
         if self.pipeline.is_idle() {
             self.pipeline.layouts.clear();
         }
-        result.or(retained)
+        result
     }
 
-    /// Starts the oldest group's fence once it is durable.
-    ///
-    /// A retained post-COMMIT insertion settles first. When the shard has
-    /// failed closed, the durable group stays unfenced and charged for
-    /// restart recovery instead; its requests leave the drain count and its
-    /// waiters are not answered. Returns that retention as an error.
-    fn start_oldest_fence(&mut self) -> Option<Result<(), ScribeError>> {
-        if !matches!(
-            self.pipeline.older,
-            Some(DispatchedGroup {
-                stage: GroupStage::Synced { .. },
-                ..
-            })
-        ) {
-            return None;
-        }
-        let allowed =
-            !self.memory_ownership.is_poisoned() && self.retry_retained_post_commit().is_ok();
-        let DispatchedGroup { mut meta, stage } = self.pipeline.older.take()?;
-        let GroupStage::Synced {
-            mut state,
-            commits,
-            stages,
-        } = stage
-        else {
-            self.pipeline.older = Some(DispatchedGroup { meta, stage });
-            return None;
-        };
-        if !allowed {
-            self.release_requests(std::mem::take(&mut meta.requests));
-            self.pipeline.older = Some(DispatchedGroup {
+    /// Keeps one group charged in `slot` for restart recovery after the
+    /// shard failed closed: its requests leave the drain count and its
+    /// waiters are not answered.
+    fn retain_group(&mut self, slot: GroupSlot, mut meta: GroupMeta, state: Box<GroupWalState>) {
+        self.release_requests(std::mem::take(&mut meta.requests));
+        self.pipeline.place(
+            slot,
+            DispatchedGroup {
                 meta,
                 stage: GroupStage::Retained { _charged: state },
-            });
-            return Some(Err(ScribeError::Internal {
-                detail: "the shard failed closed before this durable group could fence".to_owned(),
-            }));
-        }
-        let postgres = self.control_postgres.clone();
-        let ownership = self.memory_ownership.clone();
-        let fencing = Box::pin(async move {
-            let fence = stages.fence.timer();
-            let result = Self::fence_group(postgres, &ownership, &mut state, commits).await;
-            fence.done();
-            FencedGroup {
-                state,
-                stages,
-                result,
-            }
-        });
-        self.pipeline.older = Some(DispatchedGroup {
-            meta,
-            stage: GroupStage::Fencing(std::sync::Mutex::new(fencing)),
-        });
-        None
+            },
+        );
     }
 
     /// Refuses one failed group: releases its active reservations and sends
@@ -5156,33 +5138,36 @@ impl ShardOwner {
         }))
     }
 
-    /// Appends one v8 COMMIT record per complete batch, then syncs once.
+    /// Appends one COMMIT record per complete batch after the group's SLICE
+    /// records, without syncing them.
     ///
-    /// The group's SLICE records are written but not yet synced when this
-    /// starts. Every complete batch's COMMIT is appended after them; one sync
-    /// then covers every segment the group's SLICE and COMMIT records touched,
-    /// so no fence, and therefore no ACK, can precede durability. A crash
-    /// during the sync may persist any subset of the group's blocks; replay
-    /// ends the shard chain at the first bad record, which the absent fences
-    /// prove unacknowledged. Every segment the group wrote is pushed onto
-    /// `segments` under every seal key the group touched before the sync is
-    /// submitted. The COMMIT appends accrue to `stages.commit`, the sync to
-    /// `stages.sync`. Returns each committed batch's prepared index, identity,
-    /// segment header, and COMMIT LSN for [`Self::fence_group`].
+    /// The volume writer's one sync then covers every segment the returned
+    /// map names, together with every other part of its volume group, so no
+    /// fence, and therefore no ACK, can precede durability. A crash during
+    /// that sync may persist any subset of the records; replay ends the chain
+    /// at the first bad record, which the absent fences prove
+    /// unacknowledged. Every segment the group wrote is pushed onto
+    /// `segments` under every seal key the group touched. The COMMIT appends
+    /// accrue to `stages.commit`. Returns each committed batch's prepared
+    /// index, identity, segment header, and COMMIT LSN for
+    /// [`Self::fence_group`], with the segments the sync must cover.
     ///
     /// # Errors
     ///
     /// Returns [`ScribeError`] when a batch is incomplete, its digest cannot
-    /// be prepared, or the WAL lane cannot append or fsync the COMMIT records.
-    async fn write_and_sync_commits(
+    /// be prepared, or the WAL lane cannot append the COMMIT records.
+    async fn write_commits(
         lane: &GroupWalLane,
         state: &mut GroupWalState,
         stages: &GroupStages,
-        segments: &mut Vec<(
-            crate::scribe::seal_key::SealKey,
-            Arc<crate::scribe::wal::WalSegment>,
-        )>,
-    ) -> Result<Vec<GroupCommit>, ScribeError> {
+        segments: &mut KeyedSegments,
+    ) -> Result<
+        (
+            Vec<GroupCommit>,
+            HashMap<std::path::PathBuf, Arc<crate::scribe::wal::WalSegment>>,
+        ),
+        ScribeError,
+    > {
         let commit = stages.commit.timer();
         let mut commits = Vec::with_capacity(state.prepared.len());
         let mut group_segments = std::mem::take(&mut state.touched);
@@ -5249,17 +5234,16 @@ impl ShardOwner {
                 segments.push((slice.seal_key.clone(), Arc::clone(segment)));
             }
         }
-        let sync = stages.sync.timer();
-        Self::sync_group(lane, &group_segments).await?;
-        sync.done();
-        Ok(commits)
+        Ok((commits, group_segments))
     }
 
     /// Commits each synced batch's `PostgreSQL` identity fence, one tenant
     /// transaction at a time and in group order.
     ///
-    /// Only the oldest dispatched group runs this, so fences commit in group
-    /// order across the shard. A batch a fence accepted under another table
+    /// `states` are the parts of one volume group, one per shard, and each
+    /// commit names the part it belongs to, so one tenant transaction covers
+    /// that tenant's batches from every shard. Only the oldest volume group
+    /// runs this, so fences commit in group order across the volume. A batch a fence accepted under another table
     /// version holds its tenant's fresh fences rolled back while its waiter
     /// proves it identical under that version; only then are the remaining
     /// fences offered again, in group order. A crash after the sync but
@@ -5277,18 +5261,19 @@ impl ShardOwner {
     async fn fence_group(
         postgres: Option<Arc<ValaPostgres>>,
         ownership: &ScribeOwnership,
-        state: &mut GroupWalState,
-        commits: Vec<GroupCommit>,
+        states: &mut [&mut GroupWalState],
+        commits: Vec<(usize, GroupCommit)>,
     ) -> Result<(), ScribeError> {
         let Some(postgres) = postgres else {
             return Ok(());
         };
         let mut fences = Vec::<(
             DataTenantId,
-            Vec<usize>,
+            Vec<(usize, usize)>,
             Vec<(ScribeBatchCommit, DateTime<Utc>)>,
         )>::new();
-        for (index, identity, header, commit_lsn) in commits {
+        for (part, (index, identity, header, commit_lsn)) in commits {
+            let state = &mut *states[part];
             state.fenced.push((
                 index,
                 identity.logical_digest,
@@ -5308,16 +5293,16 @@ impl ShardOwner {
                 .find(|(tenant, _, _)| *tenant == append.tenant)
             {
                 Some((_, indices, offered)) => {
-                    indices.push(index);
+                    indices.push((part, index));
                     offered.push(fence);
                 }
-                None => fences.push((append.tenant, vec![index], vec![fence])),
+                None => fences.push((append.tenant, vec![(part, index)], vec![fence])),
             }
         }
         let mut accepted_earlier = false;
         for (tenant, indices, offered) in fences {
             let fenced =
-                Self::fence_tenant(&postgres, ownership, state, tenant, indices, offered).await;
+                Self::fence_tenant(&postgres, ownership, states, tenant, indices, offered).await;
             match fenced {
                 Ok(accepted) => accepted_earlier |= accepted,
                 Err(error) => {
@@ -5349,9 +5334,9 @@ impl ShardOwner {
     async fn fence_tenant(
         postgres: &ValaPostgres,
         ownership: &ScribeOwnership,
-        state: &mut GroupWalState,
+        states: &mut [&mut GroupWalState],
         tenant: DataTenantId,
-        mut indices: Vec<usize>,
+        mut indices: Vec<(usize, usize)>,
         mut offered: Vec<(ScribeBatchCommit, DateTime<Utc>)>,
     ) -> Result<bool, ScribeError> {
         use vala_sql::queries::scribe_batch_commits::ScribeBatchCommitResolution;
@@ -5369,7 +5354,9 @@ impl ShardOwner {
             if !refused.is_empty() {
                 refused_batches += refused.len();
                 for &position in &refused {
-                    let append = &mut state.prepared[indices[position]];
+                    let (part, index) = indices[position];
+                    let state = &mut *states[part];
+                    let append = &mut state.prepared[index];
                     Self::refuse_conflict(append);
                     let batch_id = *append.batch_id.as_bytes();
                     state.conflicted.insert(batch_id);
@@ -5398,7 +5385,9 @@ impl ShardOwner {
                 break resolved;
             }
             for &(position, version) in &unproved {
-                let append = &mut state.prepared[indices[position]];
+                let (part, index) = indices[position];
+                let state = &mut *states[part];
+                let append = &mut state.prepared[index];
                 Self::verify_accepted_retry(append, version).await?;
                 let batch_id = *append.batch_id.as_bytes();
                 state.accepted_under.insert(batch_id, version);
@@ -5412,7 +5401,8 @@ impl ShardOwner {
                 break Vec::new();
             }
         };
-        for (index, resolution) in indices.into_iter().zip(resolved) {
+        for ((part, index), resolution) in indices.into_iter().zip(resolved) {
+            let state = &mut *states[part];
             let append = &state.prepared[index];
             let batch_id = *append.batch_id.as_bytes();
             match resolution {
@@ -5648,7 +5638,7 @@ impl ShardOwner {
     /// carries the choices of every dispatched group that has not settled,
     /// so a group overlapping an older one converts its slices into the
     /// layouts the older group's insertion will install. The returned plan
-    /// is owned work for [`Self::write_and_sync`].
+    /// is owned work for the volume writer.
     ///
     /// # Errors
     ///
@@ -5745,48 +5735,6 @@ impl ShardOwner {
         })
     }
 
-    /// Runs one group's WAL stage as owned work: converts, writes the SLICE
-    /// records, appends one COMMIT per complete batch, and syncs every
-    /// segment the group touched.
-    ///
-    /// The coordinator keeps polling other work while this runs; the only
-    /// shared state it touches is the WAL lane and the memory governor, which
-    /// both serialize their own updates. Every segment the group wrote is
-    /// returned for the coordinator to register, whatever the outcome.
-    async fn write_and_sync(
-        lane: GroupWalLane,
-        plan: PlannedGroupWrite,
-        stages: GroupStages,
-    ) -> WrittenGroup {
-        let mut segments = Vec::new();
-        let write = stages.write.timer();
-        let written = Self::write_slices(&lane, plan, &mut segments).await;
-        write.done();
-        let result = match written {
-            Err(error) => WalStageResult::Refused(error),
-            Ok(mut state) => {
-                match Self::write_and_sync_commits(&lane, &mut state, &stages, &mut segments).await
-                {
-                    Ok(commits) => WalStageResult::Written {
-                        state: Box::new(state),
-                        commits,
-                        synced: Ok(()),
-                    },
-                    Err(error) => WalStageResult::Written {
-                        state: Box::new(state),
-                        commits: Vec::new(),
-                        synced: Err(error),
-                    },
-                }
-            }
-        };
-        WrittenGroup {
-            segments,
-            result,
-            stages,
-        }
-    }
-
     /// Converts a planned group's slices and writes them in one WAL IO
     /// operation.
     ///
@@ -5804,10 +5752,7 @@ impl ShardOwner {
     async fn write_slices(
         lane: &GroupWalLane,
         plan: PlannedGroupWrite,
-        segments: &mut Vec<(
-            crate::scribe::seal_key::SealKey,
-            Arc<crate::scribe::wal::WalSegment>,
-        )>,
+        segments: &mut KeyedSegments,
     ) -> Result<GroupWalState, ScribeError> {
         let PlannedGroupWrite {
             started,
@@ -8846,6 +8791,17 @@ mod tests {
         (owner, budget)
     }
 
+    /// Starts a volume writer for one isolated test owner on the current
+    /// runtime; outside a runtime the writer is dropped, so a group submitted
+    /// to it is refused as closed.
+    fn test_volume() -> (VolumeSender, Option<tokio::task::JoinHandle<()>>) {
+        let (volume, writer) = VolumeWriter::new();
+        let task = Handle::try_current()
+            .ok()
+            .map(|runtime| runtime.spawn(writer.run()));
+        (volume, task)
+    }
+
     /// Builds an isolated owner and returns its command/completion mailbox sender.
     fn owner_for_completion_test_with_channels(
         memtable: Memtable,
@@ -8866,6 +8822,7 @@ mod tests {
             crate::scribe::embedded_scribe_resources(crate::scribe::AdmissionConfig::default());
         let _ = wal;
         let wal_io = ScribeWalIoPool::new(1);
+        let (volume, volume_task) = test_volume();
         let owner = ShardOwner {
             id: 0,
             receiver,
@@ -8886,6 +8843,7 @@ mod tests {
             retained_generations: HashMap::new(),
             retained_commit_ambiguity: None,
             pipeline: GroupPipeline::default(),
+            volume,
             memtable: Arc::new(memtable),
             persistence_cpu: ScribePersistenceCpuPool::new(1),
             ingress_cpu: ScribeIngressCpuPool::new(1),
@@ -8903,6 +8861,7 @@ mod tests {
             drained: Arc::new(Notify::new()),
             committed: Arc::default(),
             fail_next_retirement_release: false,
+            volume_task,
             preparation_hold: None,
         };
         (owner, budget, command_tx, completion_tx, pressure_tx)
@@ -10635,7 +10594,10 @@ mod tests {
                 waited.expect("last fence blocks on the held key");
             }
         }
+        let volume = owner.volume_task.take().expect("the owner's volume writer");
         drop(owner);
+        volume.abort();
+        let _ = volume.await;
         blocker.rollback().await.expect("release the fence key");
         for ack in acks {
             assert!(ack.await.is_err(), "no batch may ACK before the crash");
@@ -12959,6 +12921,131 @@ mod tests {
                 .await
                 .expect("owner drains and stops")
                 .expect("owner task");
+        }
+
+        /// Groups that several shards submit while the volume writer is busy
+        /// become one volume group: one sync makes them durable and one
+        /// tenant transaction fences them.
+        ///
+        /// Three owners on different shards share one WAL writer, WAL lane,
+        /// and volume writer. Shard 0's group is durable with its sync result
+        /// held, so the writer's producer stays busy while shards 1 and 2
+        /// submit. Once the hold is released, both waiting groups are written
+        /// and synced together, and their fences share one `PostgreSQL`
+        /// transaction.
+        ///
+        /// # Panics
+        ///
+        /// Panics if the held sync never reports, the waiting groups take
+        /// more than one sync or more than one fence transaction, a group
+        /// does not acknowledge, or its rows are not visible on its shard.
+        #[tokio::test]
+        async fn one_sync_and_fence_cover_every_shard_waiting_for_the_volume_writer() {
+            let (fixture, first, budget, _command_tx) = PipelineFixture::start().await;
+            let wal = Arc::clone(&fixture.writers[0]);
+            let wal_io = first.wal_io.clone();
+            let (volume, writer) = VolumeWriter::new();
+            let writer = tokio::spawn(writer.run());
+            let stream = StreamIdentity::new(
+                fixture.node,
+                crate::scribe::stream_identity::WriterEpoch::new(1),
+            );
+            let mut owners = vec![first];
+            let mut budgets = vec![budget];
+            for shard in 1..3 {
+                let wal_handle = wal.handle_for_shard(shard).expect("WAL handle");
+                let (owner, budget, _, _, _) = owner_for_completion_test_with_channels(
+                    Memtable::new(),
+                    &wal,
+                    wal_handle,
+                    stream,
+                );
+                owners.push(owner);
+                budgets.push(budget);
+            }
+            for (shard, owner) in owners.iter_mut().enumerate() {
+                owner.id = shard;
+                owner.wal_io = wal_io.clone();
+                owner.volume = volume.clone();
+                owner.control_postgres = Some(Arc::new(fixture.database.vala_postgres().clone()));
+                owner.pending.fetch_add(1, Ordering::AcqRel);
+            }
+            drop(volume);
+            let batch_ids: Vec<uuid::Uuid> = (0..3).map(|_| uuid::Uuid::now_v7()).collect();
+            let (appends, mut acks): (Vec<_>, Vec<_>) = budgets
+                .iter()
+                .zip(&batch_ids)
+                .map(|(budget, batch_id)| {
+                    let (mut append, mut ack) =
+                        acked_group_for_key(budget, &fixture.key, &[*batch_id]);
+                    (append.remove(0), ack.remove(0))
+                })
+                .unzip();
+
+            let (synced, release_io) = wal_io.hold_next_sync_for_test();
+            let mut appends = appends.into_iter();
+            owners[0]
+                .dispatch_group(vec![appends.next().expect("shard 0 append")])
+                .await
+                .expect("shard 0 dispatches");
+            tokio::time::timeout(DEADLOCK_BOUND, synced)
+                .await
+                .expect("shard 0's group syncs")
+                .expect("the held sync reports");
+            let syncs = wal_io.sync_submissions_for_test();
+            for (owner, append) in owners[1..].iter_mut().zip(appends) {
+                owner
+                    .dispatch_group(vec![append])
+                    .await
+                    .expect("a waiting shard dispatches");
+            }
+            drop(release_io);
+            for owner in &mut owners {
+                while owner.pipeline.is_running() {
+                    if let Some(settled) =
+                        tokio::time::timeout(DEADLOCK_BOUND, owner.advance_pipeline())
+                            .await
+                            .expect("the group settles")
+                    {
+                        settled.expect("the group commits");
+                    }
+                }
+            }
+
+            for (shard, ack) in acks.iter_mut().enumerate() {
+                let completion = ack
+                    .try_recv()
+                    .expect("every group acknowledged")
+                    .expect("every group commits");
+                assert!(completion.first_commit, "shard {shard} commits its batch");
+                assert_eq!(
+                    visible_rows(&owners[shard].memtable),
+                    1,
+                    "shard {shard} shows its row"
+                );
+            }
+            assert_eq!(
+                wal_io.sync_submissions_for_test(),
+                syncs + 1,
+                "one sync covers both waiting shards' groups"
+            );
+            let transactions: i64 = sqlx::query_scalar(
+                "SELECT count(DISTINCT xmin::text) FROM vala.scribe_batch_commits \
+                 WHERE batch_id = ANY($1)",
+            )
+            .bind(batch_ids[1..].to_vec())
+            .fetch_one(&fixture.superuser)
+            .await
+            .expect("fence transactions");
+            assert_eq!(
+                transactions, 1,
+                "one tenant transaction fences both shards' batches"
+            );
+            drop(owners);
+            tokio::time::timeout(DEADLOCK_BOUND, writer)
+                .await
+                .expect("the volume writer stops once every shard is gone")
+                .expect("volume writer task");
         }
 
         /// Competing tenants and tables share one shard's two-slot pipeline:

@@ -37,10 +37,11 @@ concurrency, tenancy and lifecycle cases visible. Add a missing required case
 only with its contract reference, without expanding approved scope.
 
 Apply the shared ambiguous-wording rule before interpreting unclear behavior.
-Resolve reversible private choices yourself. If the spec and owning authority
-leave materially different behavioral readings, report the exact wording,
-competing interpretations, and smallest decision needed; continue unaffected
-work. Do not guess, omit required behavior, or invent a promise to close the gap.
+Approved documents settle more than they state: a mechanism required to deliver
+an approved behavior is implied by it. When wording seems to allow two
+readings, take the one that the narrowest owner, the design note and the stated
+outcome support, record it as an interpretation in task evidence, and continue.
+Do not omit required behavior or invent a promise to close a gap.
 
 One test may prove several acceptance observations, and one observation may
 need several forms of evidence. Cite shared proof once and refer to it from
@@ -98,11 +99,23 @@ obligation is met, never whether it is met.
 Do not weaken tests, hide gate failures, add sleeps for synchronization, mock
 away required behavior, or hand-edit generated artifacts.
 
-Stop with `SPEC_REVISION_REQUIRED` only when correctness requires changing an
-approved outcome, public or persisted contract, architectural boundary,
-cross-service or concurrency semantics, security or tenancy rule,
-compatibility requirement, or another expensive-to-reverse decision. Otherwise
-resolve repository-local details and continue.
+The plan's decisions are made; implementing them is your job. Before raising
+any question, search the spec, design notes, owning architecture and task for
+the answer. If they state or imply it, follow it, cite the line in task
+evidence, and continue. You own every mechanism behind an approved outcome:
+private types, algorithms, internal and pod-local on-disk formats (WAL
+records, manifests, staging files) provided existing data still recovers, and
+the order of work.
+
+Stop with `SPEC_REVISION_REQUIRED` when task or packet text contradicts
+`architecture/`, a locked decision, or repository rules on a boundary, or when
+no reading consistent with the approved documents exists and closing the gap
+would change an approved outcome or number, an architectural boundary, a
+public or wire contract, a PostgreSQL schema or migration, a cross-service
+contract, or a security or tenancy rule. Never edit `architecture/` to match
+code written in the same change. The report names the
+documents searched, why none settles it, and your recommended choice; continue
+every unaffected journey before returning.
 
 ## Diagnose unexpected failures
 
@@ -191,8 +204,7 @@ passes. An unproven case is work to finish, not itself a blocker. Continue
 in-scope recovery and unaffected work; return `BLOCKED` only when no in-scope
 solution remains without unavailable authority or a task correction, naming
 the open requirement references and exact impediment. Return
-`SPEC_REVISION_REQUIRED` when closing one needs clarification of approved
-behavior or an expensive-to-reverse decision. A goal, stop hook, or completion
+`SPEC_REVISION_REQUIRED` only under the stop rule in Implement. A goal, stop hook, or completion
 pressure never justifies a `PASS`. Return the status with the task path,
 behavioral verification status, TDD compliance (`PASS`, `VIOLATED`, or
 `NOT_APPLICABLE`), material risk, and diff or commit reference. `IMPLEMENTED`

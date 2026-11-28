@@ -120,7 +120,7 @@ declaration and refuses anything else with no registration residue. A row's
 physical partition is its complete typed tuple — partition spec id, time
 partition, then each extra value — and a null value is a distinct partition,
 never an alias of a literal, another type, or another spec. Every storage tier
-keys rows by that tuple: seal keys, WAL records, staged manifests, promotion
+keys rows by that tuple: seal keys, WAL records, staged-run footers, promotion
 records, and `vala.file_list.partition_dimensions`, which records it beside
 independent time bounds.
 
@@ -730,8 +730,8 @@ Bifrost uses explicit authority transitions:
 ```text
 accepted append
   -> WAL-fsynced and batch-fenced active rows
-  -> immutable rows owned by a closed shard cohort
-  -> fsynced, validated, query-registered staged runs
+  -> independently frozen keys backed by the shared volume WAL
+  -> fsynced, validated, query-registered staged runs or WAL-backed direct claims
   -> committed published Scribe hot objects
   -> Iceberg promotion snapshot
   -> Forge rewrite snapshot
@@ -740,6 +740,8 @@ accepted append
 An append acknowledgement means the WAL append and batch fence are durable and
 the exact rows and their recorded table version are authoritative in Scribe.
 It does not wait for local Parquet, object publication, Iceberg promotion, or compaction.
+Target-size frozen keys publish directly without a local run; their WAL remains
+recoverable until publication commits or is reconciled.
 
 Deferred evidence publication and approval decisions are the verification
 producers whose caller waits. A publication's positive receipt is returned
@@ -828,33 +830,40 @@ Each Scribe pod runs a configured number of shards (`WYRD_SCRIBE_SHARD_COUNT`,
 default 1, at most 256). The routing key is:
 
 ```text
-hash(data_tenant_id, canonical_table, wyrd_batch_id)
+hash(data_tenant_id, canonical_table)
 ```
 
-reduced modulo the shard count. Distinct batches for one table use all shards;
-retries use the recorded shard. Each shard owns a bounded mailbox, its own WAL
-stream, memtable buckets, and cohort state. Shards are a pod-local concurrency
-topology, not tenant partitions or table reservations. Replay maps a recorded
-shard onto the running count, so the count may change across restarts.
+reduced modulo the shard count. All new batches for one tenant/table use one
+shard; retries use their recorded shard. Each shard owns a bounded mailbox and
+memtable buckets. Shards supply pod-local CPU capacity, not tenant partitions,
+table reservations, or separate disk sync capacity. Replay maps recorded shard
+IDs onto the running count, so the count may change across restarts.
 
-Each shard syncs only its own WAL, so one group's sync covers only that
-shard's requests. More shards therefore mean more syncs per acknowledged
-request, which lowers throughput wherever a durable sync is expensive; the
-default of one shard maximizes sync coverage. A WAL sync covers every append
-that finished before it began, appends continue while it runs, and a sync
-whose appends an earlier sync already covered issues no `fdatasync`. A shard
-holds one WAL IO worker for each blocking append and sync, so boot runs at
-least one WAL IO worker per shard.
+All shards on a data volume submit encoded SLICE and COMMIT records to one WAL
+writer. Its two-slot pipeline shares group commit across shards: one sync covers
+waiting work from multiple shards, while fences remain per tenant and group.
+A WAL sync covers every append that finished before it began, appends continue
+while it runs, and a sync whose appends an earlier sync already covered issues
+no `fdatasync`. The volume writer owns the blocking WAL IO workers. Deployment
+uses one volume; multiple volumes, when required, each have one WAL.
 
-Each shard rotates its WAL and memtable together when the WAL reaches
-`WYRD_MAX_FILE_SIZE_ON_DISK` (MiB), the memtable reaches
-`WYRD_MAX_FILE_SIZE_IN_MEMORY` (MiB), or the generation reaches
-`WYRD_MAX_FILE_RETENTION_TIME` (seconds). Each trigger reads its own counter;
-no byte is charged to two triggers. WAL disk is provisioned rather than
-tracked: WAL and Scribe staging are durable, not disposable scratch, and
-charge no process scratch ledger, and an out-of-space write surfaces as
-retryable `507` pressure. Memory stays under the global admission governor
-because it competes with queries and hosted verification.
+Each key freezes independently on its own size target, its own dwell, memory
+pressure selecting the largest keys first, or WAL-cap pressure selecting only
+keys pinning the oldest segment. There is no whole-shard rotation.
+A key's own size target is the hot object target. `WYRD_MAX_FILE_SIZE_IN_MEMORY`
+(MiB) is the pod-wide memtable budget: above 7/8 of it the largest keys flush,
+and at the full budget writes receive retryable pressure. Startup refuses a
+budget below 4 × the hot object target. `WYRD_MAX_FILE_SIZE_ON_DISK` (MiB) caps
+total retained WAL bytes per volume, 4 × the memtable budget unless set
+explicitly; exceeding it flushes those pinning keys without freezing unrelated
+keys. Each
+key tracks its earliest unflushed WAL position. A segment retires only after
+the minimum of those positions passes it and replacement custody is durable.
+WAL and Scribe staging are durable, not disposable scratch, and charge no
+process scratch ledger. Disk is provisioned; an out-of-space write surfaces as
+retryable `507` pressure, never permission to discard acknowledged evidence.
+Memory stays under the global admission governor because it competes with
+queries and hosted verification.
 
 Shard owners, reconciliation, staging, assembly, and persistence run on one
 dedicated Scribe Tokio runtime separated from request serving. One non-cloneable
@@ -891,12 +900,13 @@ The principal size boundaries are independent:
 
 | Boundary | Rule |
 |---|---|
-| WAL segment | `WYRD_MAX_FILE_SIZE_ON_DISK`, 512 MiB default per shard WAL file |
-| Active shard generation | `WYRD_MAX_FILE_SIZE_IN_MEMORY`, 512 MiB default per shard, plus age and pressure |
+| Retained volume WAL | `WYRD_MAX_FILE_SIZE_ON_DISK`, default 4 × the memtable budget (8 GiB) total per volume; flush only keys pinning the oldest segment |
+| Memtable budget | `WYRD_MAX_FILE_SIZE_IN_MEMORY`, 2 GiB default per pod; largest keys flush above 7/8, writes receive retryable pressure at the full budget; at least 4 × the hot object target |
+| Active key | flushes at the hot object target, its own dwell, largest-first memory pressure, or WAL-cap pressure |
 | Ingest request | one `scribe.ingest_request_bytes` wire ceiling, 16 MiB default |
 | Ingest expanded data | derived 4x the wire ceiling (64 MiB default), enforced before WAL; no row cap |
 | Parquet row group | soft 128 MiB encoded target; a single large accepted row fits a group of its own |
-| Scribe hot object | `min(WYRD_MAX_FILE_SIZE_ON_DISK, Forge target)`: a key's ready members drain once their summed raw (uncompressed Arrow) bytes reach it, or at dwell, with bounded residue; output objects roll at the same value in encoded bytes |
+| Scribe hot object | `min(512 MiB, Forge target)`, independent of the WAL cap: a target-size frozen key uploads directly; smaller ready members drain once their summed raw (uncompressed Arrow) bytes reach it, or at dwell, with bounded residue; output objects roll at the same value in encoded bytes |
 | Forge rewrite output | the target the table's definition stores: its registered compaction target, else the deployment default of approximately 1 GiB (`WYRD_BIFROST_FORGE_TARGET_FILE_SIZE_BYTES`) resolved at creation |
 
 Ingest has exactly one size setting. The wire ceiling bounds encoded request
@@ -905,10 +915,10 @@ Arrow memory plus managed columns (and, for OTLP, the projected output) before
 anything is appended to the WAL. A request above either ceiling is refused
 with `PayloadTooLarge`. Row count is not a limit.
 
-The generation maximum age and staging maximum dwell are each 600 seconds by
-default. Configuration validates checked arithmetic and proves that one maximum
-ingress envelope, one complete table lifecycle vector, one immutable rotation,
-and the independent merge and upload workspaces fit before serving. It never
+The per-key dwell (`WYRD_MAX_FILE_RETENTION_TIME`) and staging maximum dwell
+are each 600 seconds by default. Configuration validates checked arithmetic and
+proves that one maximum ingress envelope, one complete table lifecycle vector,
+one immutable key flush, and the independent merge and upload workspaces fit before serving. It never
 derives tenant or table cardinality from shard count.
 
 ### Append, rotation, and staging
@@ -925,8 +935,9 @@ validate and split by canonical physical partition
   -> acknowledgement
 ```
 
-A shard commits admitted requests in groups, with at most two groups
-dispatched at once. Each group writes every SLICE record, appends each
+The volume WAL writer commits admitted requests from all shards in groups,
+with exactly two bounded slots covering collection, preparation and dispatched
+ownership. Each group writes every SLICE record, appends each
 complete batch's COMMIT record, and makes both durable with one sync over every
 segment it touched before it records the batch fences. One group writes the WAL
 at a time, and only the older group fences, inserts, publishes or acknowledges,
@@ -937,18 +948,27 @@ holds 32 eligible requests or until 1 ms after its first eligible request; that
 deadline never resets, and the predecessor's completion ends the wait. The 32
 is a soft target: the group still drains every ready eligible request up to the
 existing byte and 64-request limits. Requests a dispatched group's identity
-holds back are not eligible and never end the wait. An idle shard dispatches at
-once, and the shard services a ready group completion before it prepares the
+holds back are not eligible and never end the wait. An idle writer dispatches at
+once, and the writer services a ready group completion before it prepares the
 next group or routes more than one bounded mailbox chunk. A tenant, table and batch id a dispatched group owns is
 skipped by the other slot until it settles, keeping that table's FIFO while
-other tables proceed. Control commands, pressure seals and a group that needs a
-generation rotation wait until no group is dispatched, and no group dispatches
-while they wait; shutdown drains dispatched groups. A synced but unfenced group
+other tables proceed. Control commands and per-key flush or pressure mutations
+that need a barrier stop slot replenishment, settle dispatched ownership, then mutate the affected
+key through its owner; shutdown drains dispatched groups. Pending key bytes
+are projected exactly once before later WAL mutation. Both slots and conversion
+ownership stay charged through global, tenant and table accounting until
+settlement or transfer. Preserve FlushAll queue semantics; cancellation never
+abandons submitted IO. A synced but unfenced group
 stays provisional. When a later tenant's fence fails after an earlier tenant's
-fences in the same group were accepted, the shard fails closed and retains both
-groups for restart recovery. Each tenant's group uses one multi-row INSERT in
-its existing
-tenant transaction, then one batched SELECT for conflicting identities if
+fences in the same group were accepted, the writer stops dispatch and later
+fencing, drains submitted IO and retains both slots and their charges for
+fail-closed restart recovery. Unresolved acceptance and post-fence insertion
+failure retain the same ownership. A known failure with no accepted or uncertain
+batches drains IO, refuses affected waiters and releases settled ownership;
+normal per-batch conflicts retain rollback/reoffer behavior. A later failure
+never undoes an earlier group's visibility or ACK.
+
+Each tenant's group uses one multi-row INSERT in its existing tenant transaction, then one batched SELECT for conflicting identities if
 needed. Classify each batch by full durable key in original group order;
 RETURNING order is not input order. A contradictory duplicate rolls back that
 tenant group's fresh rows. Retain the scheduler's repeated-identity guard.
@@ -957,6 +977,9 @@ a fresh tenant transaction, retries identical absent fences, and poisons on
 unavailable/contradictory authority. RLS, group ownership and transaction
 counts do not change. Versioning adds no normal-ingest PostgreSQL call.
 No request is acknowledged before WAL sync and its durable fence commit.
+Accepted rows and inspection visibility are published and the committed mirror
+is updated before success ACK. WAL-group sync is the only fsync on the append
+hot path; staging, publication, audit and cleanup add no ACK wait or normal SQL.
 Each deferred evidence acceptance is its own batch whose id derives from its
 source, input, and subscriber, so the first fenced batch keeps the evidence,
 an identical retry replays it, and different content for the same id is the
@@ -1001,44 +1024,45 @@ may touch at most 32 distinct complete partition tuples of its table, a
 repeated tuple counting once; a request touching more is refused whole with the
 existing invalid-frame error before WAL append or fence and stores nothing.
 
-Each shard projects WAL bytes, Arrow and metadata ownership, age, and resource
-pressure before append. Rotation closes the shard generation when any validated
-limit requires it. The active memtable remains separated by exact
-`SealKey { tenant, table, table_version, physical_partition }`. Rotation
-freezes each nonempty
-bucket independently; no file or sort may mix tenants, tables, layouts, or
-physical partitions.
+Each shard projects pending Arrow and metadata ownership, key age, and resource
+pressure before append. The active memtable remains separated by exact
+`SealKey { tenant, table, table_version, physical_partition }`. A key freezes
+when its own bytes reach the target, its own age reaches dwell, memory pressure
+selects it largest-first, or it pins the oldest segment under WAL-cap pressure.
+A quiet key stays writable when another key flushes. No file or sort may mix
+tenants, tables, versions, layouts, or physical partitions.
 
-Frozen members follow this monotonic lifecycle:
+A frozen key already at the hot object target is encoded and uploaded as its
+own claim without a local run or merge. Smaller members pass from immutable
+Arrow through local-run preparation to Ready. `ScribeHotStage` bounded-sorts
+each member into one immutable Parquet run: each bounded candidate's order is
+computed from its sort-key columns alone, and each payload column is gathered
+once from the candidate's source batches into the sorted output, so the
+unsorted payload is never concatenated first.
 
-```text
-ImmutableArrow
-  -> PreparingLocalRun
-  -> Ready
-  -> Claimed
-  -> Publishing
-  -> CleanupPending
-  -> Retired
-```
+The run's footer key-value metadata carries its facts, including the complete
+seal key, generation ordinal, raw bytes and WAL coverage; there is no separate
+per-member record file or durable per-member claim/publication lifecycle.
+The table version reconstructs layout from retained native metadata, never a
+copied recipe or current Blooms. The complete seal key and generation ordinal
+remain distinct through live capture; two versions sharing an ordinal must
+both be selected exactly once. Staging verifies checksum/schema/layout/footer,
+performs a bounded read preflight, and registers the run as live-tail authority.
 
-`ScribeHotStage` bounded-sorts a member into immutable local Parquet runs:
-each bounded candidate's order is computed from its sort-key columns alone,
-and each payload column is gathered once from the candidate's source batches
-into the sorted output, so the unsorted payload is never concatenated first.
-It
-fsyncs the file, manifest, and directory, verifies checksum/schema/layout/footer,
-performs a bounded read preflight, and registers it as live-tail authority. The
-shared cohort WAL retires only after every member reaches that boundary.
-The staged manifest/context carries the table version and reconstructs its
-layout from retained native metadata, never a copied recipe or current Blooms.
-Its complete seal key and generation ordinal remain distinct through live
-capture; two versions sharing an ordinal must both be selected exactly once.
-Definite pre-registration failure returns to immutable Arrow; uncertain state
-keeps WAL and local evidence for reconciliation.
+Staged-run and directory fsyncs are issued together, once before the WAL segment
+they replace retires. Until that boundary, retained WAL protects the rows; a
+crash interrupting the sync batch recovers from WAL. Retirement follows the
+minimum unflushed position across all keys on the volume and requires durable
+replacement custody. Direct claims retain WAL custody until publication commits
+or is reconciled. Definite pre-registration failure returns to immutable Arrow;
+uncertain state keeps WAL and local evidence for reconciliation. Claim records
+sync at formation and commit; the lifecycle introduces no other fsync and never
+uses `syncfs`. Acknowledged evidence survives a VM or host crash.
 
 ### Assembly and publication
 
-`StagingAssembler` claims complete ready members under the exact key:
+`StagingAssembler` claims complete compatible ready runs, or a target-size
+frozen key for direct upload, under the exact key:
 
 ```text
 (tenant, table, table_version, physical_partition, node_id, writer_epoch)
@@ -1047,7 +1071,11 @@ keeps WAL and local evidence for reconciliation.
 Claims may combine compatible members across generations and shards on the same
 node. The table version supplies definition compatibility; no parallel layout
 fingerprint or recipe digest participates. Membership is deterministic and
-durable before merge; one member cannot be split across claims and a later member cannot join an existing claim.
+durable in one claim record written and synced at formation, before merge or
+upload. One member cannot be split across claims and a later member cannot
+join an existing claim. The same record is written and synced at commit;
+member lifecycle transitions do not rewrite durable per-member state. A direct
+claim encodes and uploads its key without a local run or merge.
 
 `ParquetBatchEncoder` performs a bounded external merge in canonical
 `PhysicalLayout` order; rows that tie on every layout key keep claim-member
@@ -1056,7 +1084,7 @@ deterministic without a per-row tie-breaker column. It writes Parquet row groups
 closes immutable hot objects around the 512 MiB whole-file target. The claim
 trigger counts raw bytes: each staged member records the uncompressed Arrow
 bytes its frozen bucket held, and a key is claimed once those sum to the target,
-matching how memtable rotation measures size. Counting encoded bytes instead
+matching how per-key flush measures size. Counting encoded bytes instead
 would hold a well-compressing table until dwell. A completed row group is
 indivisible, and a smaller object is valid for dwell, partition close,
 pressure, drain, or final residue. The 512 MiB target is independent of WAL,
@@ -1066,17 +1094,21 @@ active-memory, row-group, and Forge output geometry.
 bounded lane, and atomically commits `file_list` plus lineage evidence under
 the publication fence. Promotion evidence carries the same table version,
 complete typed partition and exact writer-derived Iceberg `DataFile`; no
-current-property reconstruction may relabel a staged output. Staged runs remain
-authoritative until that transaction is
-committed or reconciled as identical. New cuts then use the published object;
-existing staged-reader leases finish before local deletion.
+current-property reconstruction may relabel a staged output. The
+`publication_operation_id` derives only from the claim ID. Uncertain publication
+is reconciled against `file_list` under that original identity, never retried
+as a new claim. Staged runs, or retained WAL for a direct claim, remain
+authoritative until that transaction is committed or reconciled as identical.
+New cuts then use the published object; existing staged-reader leases finish
+before local deletion. Direct claims retain immutable live-tail rows until that
+authority transition; Oracle does not scan their WAL.
 
 A server built with the `bench` cargo feature, which only the benchmark
 build enables, adds `POST /platform/benchmark/scribe/stage` (`stage_writable`,
 `{"rows_staged": n}`) and `POST /platform/benchmark/scribe/publish`
 (`flush_staged`, `{"claims_published": n}`). Both run this process's
 production transitions for every tenant it holds, so a benchmark places its
-fixture without waiting on rotation or retention. They are serialized per
+fixture without waiting on key dwell or retention. They are serialized per
 replica, require the platform administrator's `tenant_suspend` permission, are
 audited as `platform.authz` without blocking, and are not OpenAPI operations.
 A shipped server has neither route.
@@ -1095,9 +1127,12 @@ byte limit; the query's execution memory pool governs what execution retains.
 Open fragment streams own their source references until completion or drop; no
 independent tail timeout can end an otherwise active query.
 
-Startup replays WAL using the recorded shard ID, validates staged files and
-manifests, rebuilds source and claim indexes, and reconciles publishing
-operation IDs against `file_list` before opening admission. Unknown codec/table
+Startup replays the volume WAL, mapping recorded shard IDs onto the running
+count, validates staged runs and footer metadata, and joins durable claim
+records to runs to rebuild source and claim indexes. A run named by no claim
+is Ready; a claim without a commit resumes under its original identity.
+Uncertain publication is reconciled against `file_list` using the
+claim-derived `publication_operation_id` before opening admission. Unknown codec/table
 versions, unmappable legacy evidence, checksum mismatch,
 contradictory lineage or ambiguous authority fail closed. WAL SLICE and COMMIT
 bind the same table version and retain per-attempt CRC, ordinal/count, terminal
@@ -1119,37 +1154,38 @@ receipt expiry. Load the safe frontier below before interpreting missing receipt
 so expired winning fences cannot resurrect old losing attempts. No abort record,
 truncation workaround or second per-batch replay ledger is introduced.
 
-A shard keeps up to two retired WAL files and overwrites them as its next
-segments, so appends reuse allocated blocks rather than growing a file. Every
-record carries its segment's sequence tag; a record left from a file's earlier
-use therefore reads as the end of the segment, and an acknowledged COMMIT
-beyond it fails replay closed. Each shard's WAL directory holds a manifest of
-per-seal-key watermarks at or below which replay skips that shard's records.
-Staging does not write it, because a live staged record is itself the evidence
-for its WAL range: the range is folded into its own shard's manifest before
-retirement removes the record and once at startup before replay, and a replay
-retirement folds its watermark before its segments retire. A watermark never
-spans shards: every shard draws LSNs from the stream's one counter and
-`file_list` rows carry no shard.
+A volume writer keeps up to two retired WAL files and overwrites them as its
+next segments, so appends reuse allocated blocks rather than growing a file.
+Every record carries its segment's sequence tag; a record left from a file's
+earlier use therefore reads as the end of the segment, and an acknowledged
+COMMIT beyond it fails replay closed. The volume WAL directory holds recovery
+metadata for per-seal-key watermarks in that volume's WAL coordinates, at or
+below which replay skips covered records. Footer coverage and claim commit records supply replacement-custody evidence; fold
+that coverage into the volume's recovery metadata before deleting its
+supporting evidence and at startup before replay. A replay retirement folds
+its watermark before its segments retire. Watermarks never mix volume streams;
+shard remapping does not change recorded WAL coordinates, and `file_list` rows
+carry no shard.
 Because SLICE and COMMIT records share one sync, a crash may leave a complete
-but invalid record in a shard's unsynced tail. Replay ends that shard's chain
-at the first such record in its last segment, as it does a torn tail, only
-when durable fence/checkpoint authority establishes that no acknowledged COMMIT
-depends on that tail. Receipt expiry must preserve this check through the safe
-frontier below. A bad record preceding an acknowledged COMMIT, in an earlier
-segment, or without sufficient recovery authority fails closed.
+but invalid record in the volume's unsynced tail. Replay ends that stream's
+chain at the first such record in its last segment, as it does a torn tail,
+only when durable fence/checkpoint authority establishes that no acknowledged
+COMMIT depends on that tail. Receipt expiry must preserve this check through
+the safe frontier below. A bad record preceding an acknowledged COMMIT, in an
+earlier segment, or without sufficient recovery authority fails closed.
 
 ### Receipt handoff and cleanup
 
-The existing local shard manifest additionally holds a monotonic recovery-safe
-frontier qualified by node, writer epoch and shard. It covers a contiguous prefix
-of closed segments only after every accepted batch touching that prefix has all
-its slices in fsynced, validated, recoverable staged/published custody. Crossing
+The volume WAL recovery metadata additionally holds a monotonic recovery-safe
+frontier qualified by node, writer epoch and volume stream. It covers a
+contiguous prefix of closed segments only after every accepted batch touching
+that prefix has all its slices in durable replacement custody: synced,
+validated, recoverable staged runs or committed/reconciled publication. Crossing
 batches, earlier gaps and unresolved ownership block advancement. Persist this
-frontier through the existing atomic manifest mechanism before receipt deletion
-or disposal of its supporting evidence. Per-seal-key maxima, file absence and
-successful retirement calls are not proof of a safe whole-shard prefix. Replay,
-stage-record retirement and torn-tail checks retain the evidence needed to
+frontier through the existing atomic recovery-metadata mechanism before
+receipt deletion or disposal of its supporting evidence. Per-seal-key maxima, file absence and
+successful retirement calls are not proof of a safe volume-stream prefix. Replay,
+run/claim cleanup and torn-tail checks retain the evidence needed to
 protect acknowledged data after individual receipts disappear. Offline streams
 never acquire a frontier by timeout.
 
@@ -1157,10 +1193,10 @@ One bounded background Scribe cleaner per process, on the existing runtime,
 receives coalesced custody/count wakes and periodic age wakes. Missed notifications
 are recovered from durable state; full channels cannot block ingestion. Tenant SQL
 deletes in bounded batches only when a receipt is outside recent age/count history
-and its current canonical stream/shard terminal COMMIT segment is at or below that
+and its current canonical volume-stream terminal COMMIT segment is at or below that
 stream's persisted safe frontier. Recheck canonical coordinates so a stale candidate
-cannot delete a replacement acceptance. The shard loop and ACK never await
-cleanup or run its SQL; Forge does not own receipt cleanup.
+cannot delete a replacement acceptance. The volume writer, shard loops and ACK
+never await cleanup or run its SQL; Forge does not own receipt cleanup.
 
 The existing admission owner checks local cleanup health, alongside existing
 workload, memory, in-flight and unstaged pressure. Startup is cleanup-unverified:
@@ -1189,11 +1225,12 @@ fresh writes while INSERT still works. A permanently abandoned node's local-only
 accepted custody requires recovery or an explicit decommission/data-loss decision,
 never expiry by timeout.
 
-Shutdown closes admission and mailboxes, rotates nonempty generations, stages
-immutable ownership, and drains admitted work within the server deadline. It
-publishes nothing: staged members below their object target stay staged, and
-the next process on that staging volume restores and publishes them. Unsettled work retains exact replay evidence. Shutdown
-never deletes WAL or staged files merely to meet a deadline.
+Shutdown closes admission and mailboxes, drains submitted volume-writer work,
+freezes nonempty keys independently, and stages immutable ownership within the
+server deadline. It publishes nothing: staged members below their object target
+stay staged, and the next process on that staging volume restores and publishes
+them. Unsettled work retains exact replay evidence. Shutdown never deletes WAL
+or staged files merely to meet a deadline.
 
 ## Query: Oracle
 

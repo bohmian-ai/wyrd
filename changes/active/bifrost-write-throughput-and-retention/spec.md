@@ -1,29 +1,41 @@
 ---
 id: SPEC-bifrost-write-throughput-and-retention
-revision: 4
+revision: 5
 status: approved
 ---
 
-# Bounded Scribe write pipelining
+# Shared Scribe WAL and independent key flushing
 
 ## Problem and agreement
 
-The serial shard loop leaves later WAL work waiting while an earlier group
-awaits PostgreSQL acceptance. Interleave consecutive groups to keep writes
-progressing during that wait, preserving durable completion and recovery.
+Scribe currently freezes every nonempty key on a shard when one shard-wide
+limit fires. Many tenants and tables therefore create many tiny staged members,
+each paying encoding, lifecycle and fsync costs. Adding shards also splits WAL
+group commit. A busy table can repeatedly force a quiet table to stage a few KiB.
 
-The maintainer agreed to the [pipeline proposal](design/pipeline-implementation-proposal.md)
-and explicitly requested this aligned specification and one implementation task.
-Revision 4 records that agreement. It replaces the earlier serial scheduling and
-benchmark-per-scenario delivery direction. Previous retention and CPU work is
-existing context, not work to repeat in this pipeline task. Its contracts remain
-protected by [Bifrost authority](../../../architecture/bifrost-design.md).
-The prior packet is retained under `review/revision-3-packet/` as historical evidence,
-not executable planning; its relative links retain their original packet context.
+The finalized agreement is in design/write-path-redesign.md, introduced by
+design/notes.md. One WAL per data volume keeps group commit whole while shards
+supply CPU capacity. Keys accumulate independently and flush for their own size,
+age or resource pressure. Target-size keys upload directly; smaller keys use
+sorted runs and one durable record per publication claim. This removes the
+cause of excessive members as well as reducing each remaining member's cost.
 
-## Required behavior
+The maintainer approved revision 5, including the authority revisions below.
+Those architecture revisions are enacted in architecture/bifrost-design.md
+and its related operations contracts. The maintainer requested one task for the
+whole redesign. TASK-003 remains untouched
+as revision-4 history; the new task does not repeat the existing pipeline work.
+The earlier retention and CPU work remains existing context and protected
+behavior, not new implementation scope. Historical packets stay under
+review/revision-3-packet/.
 
-**REQ-014 — Repeated bounded overlap.** Each shard has exactly two group slots,
+## Retained pipeline and acceptance behavior
+
+The following revision-4 obligations remain, with two-slot WAL ownership moved
+to the volume writer and generation barriers applied to affected keys. The
+original pipeline approach is described in design/pipeline-implementation-proposal.md.
+
+**REQ-014 — Repeated bounded overlap.** The volume WAL writer has exactly two group slots,
 including collection/preparation, one ordered WAL producer and one tenant-fencing
 operation at a time. After N is synced, N+1 can write and sync while N fences.
 After N settles, reuse its slot for subsequent groups whenever eligible input and
@@ -64,10 +76,10 @@ attempts. Never undo a prior group's visibility or ACK because a later group fai
 
 **REQ-018 — Lifecycle and resource barriers.** Charge both slots and conversion
 ownership through existing global/tenant/table accounting until actual settlement
-or transfer. Project pending generation bytes exactly once before later WAL
-mutation. When rotation, selective sealing or pressure-driven generation mutation
+or transfer. Project pending key bytes exactly once before later WAL
+mutation. When a per-key flush or pressure-driven key mutation
 requires a barrier, stop replenishing slots, settle dispatched ownership, then
-mutate the generation through the existing owner. Shutdown drains submitted work
+mutate that key through the existing owner. Shutdown drains submitted work
 and preserves unresolved durable ownership for restart. Preserve existing FlushAll
 queue semantics. Client cancellation and event-loop selection must not abandon
 submitted operations. Receipt cleanup and recovery-safe frontier advancement
@@ -81,42 +93,177 @@ quiet host is required for these tests. This establishes the pipeline's ability
 to increase throughput by removing serial dependencies under controlled stage
 blocking; it does not establish measured production throughput or CPU gains.
 
-**REQ-020 — Maintainer-run benchmark is the final closeout step.** After all
-implementation, correctness, journey and required format/lint checks are complete,
-leave the task at verification complete, performance pending. The maintainer
-independently runs `mise run benchmark:l1:bifrost-writes` as the last required
-execution step. All eight routine cases must be VALID. Compare matching cases
-only against [the designated baseline](design/l1-baseline-74034459d.md), with
-repeatable concurrent-write improvement beyond observed variation and no repeatable
-regression in single-client behavior, CPU efficiency or existing read protections.
-Do not require intermediate benchmarks or a fresh baseline run before implementation.
-Earlier metrics, latency claims and numerical targets are excluded. Mixed,
-incompatible or inconclusive results leave qualification pending; a VALID exit
-alone does not establish improvement. Recording and reviewing the final evidence
-may follow the run; no additional implementation gate follows it. Required read
-or sustained-load qualification, where applicable, occurs before this final run.
+## Write-path redesign requirements
+
+**REQ-021 — Shared volume WAL.** All shards on one data volume submit encoded
+SLICE and COMMIT records to one WAL writer. Its reused two-slot pipeline performs
+one sync covering waiting work from multiple shards; adding CPU shards does not
+split group commit into per-shard WAL streams. Fences remain per tenant and per
+group. Single-volume delivery comes first; multiple volumes are deferred until
+a deployment asks for them, with one WAL per volume.
+
+**REQ-022 — Retirement and WAL cap.** Each key tracks its earliest unflushed WAL
+position. A segment may retire only after the minimum of those positions passes
+it and replacement custody is durable. WYRD_MAX_FILE_SIZE_ON_DISK is rescoped
+to total WAL bytes per volume, with no replacement setting; it defaults to
+4 × the memtable budget (8 GiB) and an explicit value overrides that. When that
+cap is exceeded, flush only the keys pinning the oldest segment, rather than all keys
+on a shard. This bounds retained WAL and replay work through flushing; it does
+not authorize dropping acknowledged evidence. Existing recovery-safe receipt
+handoff and cleanup remain protected across the ownership change.
+
+**REQ-023 — Key routing.** Route by hash(data_tenant_id, canonical_table) modulo
+the configured shard count. All new batches for one tenant/table use one shard
+and one key's memtable is not replicated across shards. Retries retain their
+recorded shard; replay maps recorded shard IDs onto the running shard count.
+Shard count supplies CPU capacity rather than separate disk sync capacity.
+
+**REQ-024 — Independent flush triggers.** Remove whole-shard rotation. A key
+freezes on the first of its own bytes reaching the hot object target (512 MiB),
+its own age reaching the dwell (600 seconds by default), memory pressure
+selecting the largest keys first, or WAL-cap pressure selecting the
+oldest-segment pinning keys. WYRD_MAX_FILE_SIZE_IN_MEMORY is the pod-wide
+memtable budget, 2 GiB by default: above 7/8 of it the largest keys flush, and
+at the full budget writes receive retryable pressure. Startup refuses a budget
+below 4 × the hot object target. A quiet
+key does not freeze just because another key reaches its trigger. Preserve
+ScribeAdmission and the exact tenant/table/version/physical-partition separation;
+key routing does not relax compatible-run or publication boundaries.
+
+**REQ-025 — Direct target-size publication.** A frozen key already at the
+existing hot object target is encoded and uploaded as its own claim without a
+local run or merge. Append ACK does not await that upload. Preserve durable
+custody until publication commits or is reconciled; an upload alone is not
+publication authority. The hot object target does not change when the WAL
+setting is rescoped.
+
+**REQ-026 — Footer runs and claim records.** A smaller frozen member becomes one
+sorted Parquet run with its facts in footer key-value metadata, without a
+separate per-member record file. Compatible members of one key still merge at
+publication. One durable claim record per claim is written at claim formation
+and at commit, replacing per-member lifecycle rewrites. Recovery joins claims
+to runs: an unclaimed run is Ready; a claim without a commit resumes under its
+original identity. Reconcile uncertain publication against file_list using
+publication_operation_id derived only from the claim ID. Do not duplicate or
+lose accepted rows across either recovery path.
+
+**REQ-027 — Portable fsync policy.** Sync the WAL group before ACK; it is the only
+fsync on the append hot path. Issue staged-run and directory fsyncs together,
+once before the WAL segments they replace retire. Sync the durable claim record
+at claim formation and commit. No other fsync is introduced by the lifecycle.
+A crash interrupting the staging fsync batch before WAL retirement must leave
+acknowledged evidence recoverable from its retained WAL. Acknowledged evidence
+survives a VM or host crash; neither fsync-off nor platform-specific syncfs is
+permitted.
+
+**REQ-028 — Sequenced hot-key decision.** After shared WAL, while batch routing
+still applies, measure A using the full writes sweep at 8 shards and at 1 shard
+on clean trees. After key routing, repeat both runs as B, without adding a
+routing toggle. Compare otlp-logs-c64 rows/s at 8 shards; inspect Scribe.shard_wait
+and one profiled B run's owning shard thread busy time. Hot-key spreading is
+needed only if B is more than 10% below A and B shows shard saturation: owner
+thread near 100% busy or shard_wait occupying most request time. Otherwise keep
+key routing and record the evidence. Spreading remains outside this task's
+implementation scope until that measurement justifies it. The conditional
+design is spreading only a key whose admitted rate exceeds one shard's measured
+capacity over k shards by batch ID, multiplying only that key's members by k.
+
+**REQ-029 — Connected verification and closeout.** Exercise crash recovery for
+minimum-unflushed-position retirement, uncommitted claims, unclaimed runs and
+interrupted staging fsync before WAL retirement through test:bifrost. Preserve
+the existing single-key otlp-logs-c64 and uniform otlp-logs-tenants-c64 cases;
+add one big tenant plus 1,000 small tenants and one tenant with 100 tables.
+Case records include rotations by trigger and members per rotation. Measure
+single-tenant/many-table and skewed traffic against the single-key result, and
+uniform traffic against its current cost; do not invent an additional numerical
+performance threshold. Closeout requires a wait list of every PostgreSQL,
+Scribe, object-storage or Vault wait added or moved, with none beyond the
+sanctioned append WAL sync and fence, and a full clean writes sweep, every case
+VALID, compared with the newest same-experiment, same-host record in
+benchmarks/history/. Profiled, partial, smoke or dirty runs cannot replace it.
+
+REQ-020's designated pipeline baseline and prohibition on intermediate
+benchmarks are superseded for this redesign by REQ-028–029. The closeout sweep
+remains the maintainer-run last required execution step after correctness,
+journeys and format/lint checks; recording and reviewing its evidence may follow.
+Retain repeatable concurrent-write improvement beyond observed variation and
+no repeatable regression in single-client behavior, CPU efficiency or existing
+read protections. Required read or sustained-load qualification, where
+applicable, precedes the final sweep. A VALID exit alone does not establish
+improvement. Mixed,
+incompatible or inconclusive evidence leaves performance qualification pending.
 
 ## Scope and implementation flow
 
-Extend the existing shard coordinator and GroupWalState; split WAL durability
-from fence resolution and visibility. Reuse the WAL IO lane and existing SQL
-owner, retaining pending operations across coordinator polls. No duplicate
-process_group loops, generic pipeline framework, new runtime, deeper pipeline,
-extra shards, cross-group sync aggregation, WAL-only acceptance, public knobs,
-wire/storage format changes or independent resource ledger.
+Delivery order is shared WAL, key routing, per-key flush, then staging and
+publication. The A baseline is taken between the first two; B follows key
+routing. The shared-WAL increment includes minimum-position retirement and
+WAL-cap pinning-key flushes from design step 1, using the existing custody
+path. The later per-key-flush increment removes whole-shard rotation for the
+normal size, dwell and memory-pressure triggers. A therefore includes the
+shared WAL and its cap, while retaining batch routing and the old normal
+rotation triggers. Extend the existing WAL writer pipeline, shard/memtable owners,
+ScribeHotStage, StagingAssembler and persistence/recovery path. Per-shard WALs
+cannot let one sync cover multiple shards, so shared writer ownership changes;
+reuse the existing IO pipeline rather than adding duplicate orchestration.
 
-Implementation owns helper layout and test hook shape. Update affected owning
-architecture language from serial scheduling to bounded overlap while retaining
-acceptance, custody and cleanup contracts. No redesign of retention or the prior
-CPU optimization work is authorized.
+One key's decode, insert, sort and encode are limited to one shard's CPU; the
+A/B determines whether that cost warrants a later spreading change. Uniform
+many-key traffic still has members limited by available memory divided among
+keys; lower member cost is the expected improvement, not unlimited capacity.
 
-## Acceptance and delivery
+Production object storage remains GCS, S3 or Azure; local disk holds WAL and
+staging. Forge, Oracle live-tail reads, file_list shape, the hot object target,
+public routing toggles and unrequested multiple-volume deployment are excluded.
+No migration is proposed. Existing tenancy, admission, retry, accepted-only
+recovery, receipt-retention and custody guarantees remain mandatory. Neither
+append ACK nor producer recording gains a staging, publication, audit or
+cleanup wait. Private helpers, module layout and fixtures remain implementation
+choices.
 
-Exactly one task implements REQ-014–020 in ordered test-first scenarios: overlap,
-collection/identity, failure/lifecycle, connected journeys and deferred closeout.
-The task maintains the single scenario evidence list. Existing acceptance,
-tenancy, recovery and permission safeguards remain mandatory.
+## Enacted authority revisions
 
-Revision 4 is approved by the maintainer's explicit agreement and instruction to
-write the aligned specification and plan. It authorizes planning, not automatic
-implementation, staging or commits.
+The maintainer approved these revisions with revision 5. They are enacted as
+current authority in architecture/bifrost-design.md; related operations contracts
+use the same custody and recovery model.
+
+- Durability and visibility: independently frozen keys use the shared volume
+  WAL, with staged runs or direct claims leading to published objects. ACK
+  remains at WAL sync plus batch fence and visibility.
+- Ingest: Scribe / Shards and hierarchical ownership: routing is
+  hash(data_tenant_id, canonical_table), with recorded-shard retries and replay
+  mapping. All shards share one WAL and two-slot writer per data volume.
+  WYRD_MAX_FILE_SIZE_ON_DISK caps total WAL per volume; only keys pinning the
+  oldest segment flush under that cap. The size-boundary table distinguishes
+  the volume WAL, active key and unchanged independent hot object target;
+  age is per-key dwell, not shard-generation age.
+- Ingest: Scribe / Append, rotation, and staging: keys flush on own size, own
+  dwell, largest-first memory pressure or oldest-segment WAL-cap pressure;
+  there is no whole-shard rotation. Smaller members use sorted Parquet runs
+  with footer metadata and no separate per-member record. Retirement follows
+  the minimum unflushed position and durable replacement custody. WAL-group
+  sync before ACK is the only hot-path fsync; staged runs and directories sync
+  together before their segment retires, and claim records sync at formation
+  and commit. No other lifecycle fsync or syncfs is introduced.
+- Ingest: Scribe / Assembly and publication: target-size keys encode and upload
+  directly without a local run or merge; compatible smaller runs merge. One
+  durable claim record owns membership and commit state, preserving fenced
+  file_list publication and claim-derived publication_operation_id.
+- Ingest: Scribe / Live tail, recovery, and shutdown: volume-WAL recovery maps
+  recorded shards, joins footer runs and claim records, restores unclaimed
+  runs as Ready, and resumes uncommitted claims under their original identity.
+  Canonical acceptance, uncertain-publication reconciliation and Oracle
+  live-tail behavior remain intact.
+- Ingest: Scribe / Receipt handoff and cleanup: custody and safe frontiers use
+  volume-stream coordinates; shutdown freezes keys independently. Retry
+  limits, safe deletion and cleanup health remain unchanged.
+
+## Acceptance and approval
+
+The single new task carries the ordered test-first scenarios against these IDs.
+Retained behavior needs focused regression proof where the redesign touches it;
+existing pipeline behavior is reused rather than reimplemented. The hot-key A/B is the only
+remaining conditional design decision. The WAL-cap setting and delivery order
+are settled. The maintainer approved revision 5 and the proposed architecture
+revisions; those authority revisions are enacted. Affected implementation may
+proceed under TASK-004.

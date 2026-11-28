@@ -302,8 +302,8 @@ closed. The manifest is stored beside the immutable artifact and contains:
 - public schema/stub digest;
 - ordered Wyrd and Vala migration-registry digests;
 - configuration-schema digest;
-- Bifrost RPC, peer-context, WAL, staged-manifest, Parquet-layout, and Iceberg
-  operation versions;
+- Bifrost RPC, peer-context, WAL, staged-run footer, claim-record, Parquet-layout,
+  and Iceberg operation versions;
 - minimum and maximum compatible peer/application versions for each contract;
 - irreversible-format boundary; and
 - provenance signature and verification identity.

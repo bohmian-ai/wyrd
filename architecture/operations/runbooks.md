@@ -68,8 +68,9 @@ accepts the identified exposure window. Otherwise remain fenced.
    grants, RLS policies, system tenant, and role separation.
 2. Walk every retained Iceberg ref and prove that referenced metadata,
    manifests, data files, and delete files exist with the expected identity.
-3. Attach Scribe volumes to their recorded node identities; replay WAL and
-   staged manifests and reconcile publication operations without admission.
+3. Attach Scribe volumes to their recorded node identities; replay WAL,
+   reconstruct custody from staged-run footers and claim records, and reconcile
+   publication operations without admission.
 4. Reconcile Forge tasks, attempts, operation IDs, uncertain commits,
    retention watermarks, and cleanup cursors from catalog evidence.
 5. Rebuild only disposable indexes and caches.
@@ -86,9 +87,10 @@ cross-tenant evidence, or ambiguous publication is a no-go.
 
 ### Classify
 
-Identify the stable node ID, all sixteen shard generations, last valid WAL
-frame and batch fence, immutable cohorts, staged manifests, active Scribe query
-streams, publication claims, `file_list` rows, and object operations. Classify each
+Identify the stable node ID, volume WAL stream and recorded shard identities,
+last valid WAL frame and batch fence, independently frozen keys, staged-run
+footers, durable claim records, active Scribe query streams, `file_list` rows,
+and object operations. Classify each
 claim as definitely unpublished, committed, or uncertain. A missing volume is
 node loss, not an empty restart.
 
@@ -97,9 +99,14 @@ node loss, not an empty restart.
 1. Remove the node's Scribe role from routing and stop new admission.
 2. If the volume is available, attach it only to the recorded node identity,
    verify encryption and filesystem integrity, truncate only a WAL tail class
-   explicitly permitted by the WAL format, and replay by recorded shard.
-3. Validate every staged run's checksum, schema, layout, footer, and cohort
-   coverage before using it or retiring WAL.
+   explicitly permitted by the WAL format, and replay the volume WAL, mapping
+   recorded shards onto the running count.
+3. Validate every staged run's checksum, schema, layout, footer and WAL
+   coverage, and join claim records to runs. An unclaimed run is Ready; an
+   uncommitted claim resumes its original identity. Retire a volume WAL segment
+   only after the minimum unflushed key position passes it and replacement
+   custody is durable. An interrupted staging sync batch recovers from retained
+   WAL.
 4. Reconcile deterministic publication operations against exact object and
    `file_list` evidence. Never create a new identity for an uncertain PUT.
 5. Rebuild the live-tail registry and confirm that every acknowledged row has

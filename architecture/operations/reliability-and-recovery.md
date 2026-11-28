@@ -170,12 +170,15 @@ fabricate task completion to make health checks pass.
 ## Scribe failure boundaries
 
 - Acknowledgement requires WAL append/fsync and the durable batch fence.
-- A frozen cohort's WAL retires only after every member is a final-fsynced,
-  validated, query-registered staged run.
+- A volume WAL segment retires only after the minimum unflushed key position
+  passes it and replacement custody is durable: staged runs and directories
+  synced together, or committed/reconciled publication for direct claims.
 - Staged runs are authoritative live-tail inputs until publication and pinned-
   reader release make deletion safe.
-- Restart dispatches WAL by recorded shard identity and reconstructs dedup,
-  cohort, stage, claim, and publication state before admission.
+- Restart maps recorded shard identities onto the running count, replays the
+  shared volume WAL, and reconstructs accepted keys, footer runs and claim
+  records before admission. Unclaimed runs are Ready; uncommitted claims resume
+  under their original identities.
 - Object PUT followed by uncertain SQL settlement is reconciled from
   deterministic claim identity and object evidence. It is not blindly retried
   under a new identity.

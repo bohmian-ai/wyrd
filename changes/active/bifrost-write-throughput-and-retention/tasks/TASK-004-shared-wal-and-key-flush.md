@@ -1,0 +1,240 @@
+---
+id: TASK-004
+status: proposed
+spec: SPEC-bifrost-write-throughput-and-retention
+spec_revision: 5
+approval: approved
+obligations: REQ-014–019, REQ-021–029
+dependencies: existing revision-4 pipeline
+---
+
+# Shared volume WAL and independent key flushing
+
+## Outcome and approval boundary
+
+A busy tenant/table accumulates and flushes its own data without repeatedly
+freezing quiet keys. More shards supply CPU while sharing one volume's group
+commit. Target-size keys publish directly; small members pay one sorted-run
+cost and share durable publication state through their claim.
+
+This is the one proposed task for the whole redesign. It implements
+approved revision 5 under the enacted authority revisions in
+architecture/bifrost-design.md and the related operations contracts.
+TASK-003 is unchanged and is not reopened or reimplemented.
+
+The finalized source is design/write-path-redesign.md: Proposed implementation
+steps 1–5, Hot-key test, Verification, and Settled questions. Delivery stays
+shared WAL → key routing → per-key flush → staging. A/B runs occur at the
+routing boundary; there is no public routing switch. As design step 1
+specifies, the shared-WAL increment includes retirement and
+cap-triggered pinning-key flushes through the existing custody path. General
+size/dwell/memory independence and removal of whole-shard rotation remain the
+third increment. A includes the shared WAL/cap but retains batch routing and
+normal shard-wide rotation. The current hot target,
+Forge, Oracle live-tail behavior and file_list shape remain unchanged. No
+migration, new setting or multiple-volume deployment is proposed.
+Conditional hot-key spreading needs the measurement decision before scope grows.
+
+## Existing owners and connected flow
+
+The existing implementation is in crates/vala/vala-bifrost-redux/src/scribe/:
+shards.rs owns routing, scheduling, GroupWalState and generation rotation;
+wal.rs owns WAL IO; memtable.rs and geometry.rs own mutable data and triggers;
+member_stager.rs and hot_stage.rs own staged custody; assembly.rs,
+claim_assembly.rs, staging_runtime.rs and persistence.rs own claims,
+publication and restart. Keep ScribeAdmission as the resource owner.
+
+Per-shard WAL pipelines cannot share a single sync across shards. Move the
+existing writer pipeline to volume ownership rather than adding a second
+coordinator. The current cohort-wide rotation forces unrelated keys to stage;
+change that owner to independent flush selection. Extend the current stage and
+claim owners to footer metadata and per-claim durability instead of layering
+another lifecycle beside them. Private layout and test-support seams remain
+implementation-owned.
+
+Inputs are authenticated production ingest batches and existing table metadata,
+admission and recorded retry/replay identities. Shards submit encoded records
+to the shared writer. Durable accepted rows feed the owning memtable; its frozen
+keys feed either direct claims or sorted runs. Claim records and runs supply
+restart ownership; persistence supplies existing fenced file_list publication
+and lineage. Recovery, receipt cleanup and existing query source selection
+consume that custody through their current paths. Acknowledgement remains at
+WAL sync plus batch fence and visibility, before downstream staging/publication.
+
+Internal tests belong to the existing redux owners and integration target.
+Connected caller/restart journeys belong in
+crates/wyrd/wyrd-testing/tests/bifrost/scribe/ using the existing server/cluster
+fixtures and real repository Postgres. Existing Bifrost Rust, Python,
+TypeScript and MCP/HTTP journeys remain the surface regression proof; do not
+multiply internal routing tests into every SDK. Benchmark cases and case-record
+readings belong to the existing capacity harness in
+crates/wyrd/wyrd-testing/src/bin/capacity/ and its benchmark report owners.
+
+## Ordered scenarios and implementation evidence
+
+Each journey has one observed RED before its production changes, then GREEN
+for all its cases. Record assertion locations, actual focused commands, RED
+failures, GREEN results and limitations in that journey. All three change
+existing behavior; none skips RED. Existing safeguards need regression proof,
+not manufactured failures. Follow the verification checkpoints below between
+increments; journey B remains open across its routing measurement.
+
+### A. Writes from many shards share one durable acknowledgement and survive restart
+
+REQ-014–019, REQ-021–022. A caller uses the SDK to submit concurrent batches
+for multiple tenant/table keys to WyrdTestServer on one real WAL volume with
+repository Postgres, then reads through the SDK after restart. Start under
+existing batch routing. The production coordinator must share one sync across
+shards while each ACK completes after its own fence and visibility, independently
+of later unrelated IO. Use deterministic boundaries to prove repeated two-slot
+reuse and later writes during earlier fencing; retain ordering, conflict,
+bounded-ownership and partial-failure regressions without reimplementing them.
+
+Cases cover retirement against the minimum unflushed WAL position, including
+accepted ownership not yet in durable replacement custody; exceeding the
+rescoped WYRD_MAX_FILE_SIZE_ON_DISK (default 4 × the memtable budget) flushes
+only keys pinning the oldest segment. Other keys stay writable. The hot object target stays unchanged.
+Restart at custody/retirement boundaries and after lost-response acceptance:
+every acknowledged or canonically accepted row is read exactly once, unfenced
+attempts stay absent, and recovery-required receipts remain protected. Use the
+existing custody path here; general size/dwell/memory independence follows B.
+
+Tier 1, SDK → WyrdTestServer + repository Postgres → SDK, owned by the Scribe
+journey suite. Separate per-shard WALs make shared-sync coverage RED. A focused
+owner unit test covers WAL-cap pinning-key selection more cheaply; do not add
+per-case tier-2 tests that repeat the journey. Capture baseline A after GREEN,
+before changing routing.
+
+### B. A busy table does not force quiet tables to stage
+
+REQ-023–024. A caller submits SDK batches with distinct batch IDs for busy
+and quiet tenant/table keys to WyrdTestServer + repository Postgres, then reads
+the accepted rows through the SDK, including after restart with a changed
+shard count. In the routing half, one tenant/table reaches one shard, retries
+keep their recorded shard, and replay maps recorded shards onto the running
+count. Preserve tenant isolation and negative retry coverage. Measure B at
+this boundary before implementing independent flush triggers.
+
+In the flush half, production ingest makes the busy key reach its own target
+while a quiet key on the same shard stays writable and unstaged. Exercise the
+quiet key's own dwell (default 600 seconds) and Scribe-owned memory pressure
+with differently sized keys: only eligible keys freeze, largest first above
+7/8 of the pod-wide WYRD_MAX_FILE_SIZE_IN_MEMORY budget (2 GiB default), with
+retryable pressure at the full budget and startup refusal below 4 × the hot
+object target. Preserve exact tenant/table/version/physical-partition
+boundaries, admission, accounting transfer, barriers and shutdown/drain
+semantics; do not flush to relieve memory Scribe does not own.
+
+Tier 1, SDK → WyrdTestServer + repository Postgres → SDK, owned by the Scribe
+journey suite. One journey RED exposes batch-inclusive routing and whole-shard
+rotation; complete GREEN after both halves. Focused owner unit tests cover
+routing (including recorded retry/replay destinations) and trigger selection
+(including largest-first) where cheaper than the journey. No duplicate
+per-case tier-2 proof is required.
+
+### C. Accepted rows publish with fewer durable steps and recover after a crash
+
+REQ-025–027. A caller writes target-size and below-target batches through the
+SDK to WyrdTestServer + repository Postgres, exercises production flush and
+publication, then reads through the SDK before and after restart. Target-size
+keys encode and upload directly as claims without a local run or merge.
+Smaller members form sorted Parquet runs with footer facts and no record file;
+compatible runs of one key merge, with one durable claim record written at
+formation and commit. Hold publication
+to show ACK independence and retained custody; add no caller wait or publication
+identity.
+
+Restart cases cover an unclaimed run becoming Ready, a claim without commit
+resuming its original identity, uncertain publication reconciled against
+file_list under the claim-derived publication_operation_id, and a crash midway
+through the staging fsync batch recovered from retained WAL. Each returns all
+accepted rows exactly once without premature retirement. Retain the existing
+stranded-claim regression through its focused command below.
+
+Tier 1, SDK → WyrdTestServer + repository Postgres → SDK, owned by the Scribe
+journey suite using real local custody and the existing storage fixture.
+Per-member record files make this journey RED. Reuse the connected journey's
+observations rather than adding tier-2 tests that re-prove its cases. The
+journey cannot observe fsync ordering, so one focused owner test in the staging
+owner (member_stager.rs / hot_stage.rs), using deterministic IO boundaries
+rather than timing, proves that staged-run and directory fsyncs issue together
+before their WAL segment retires and that the claim record syncs only at
+formation and commit.
+
+## Verification
+
+Ordered checkpoints preserve shared WAL → routing → independent flush → staging:
+
+1. **Harness prerequisite (REQ-029).** Before measurements, extend the existing
+   capacity harness with the skewed one-big-plus-1,000-small-tenants case and
+   one-tenant × 100-tables case. Retain otlp-logs-c64 and
+   otlp-logs-tenants-c64. Cover the cases and case-record/report counters,
+   named “flushes by trigger and members per flush”, through
+   mise run test:benchmark:l1. This verifies harness evidence integrity, not
+   performance, and is not a fourth journey or a separate RED cycle.
+2. **A baseline, after journey A (REQ-028).** Once shared WAL, retirement and
+   cap behavior are GREEN and the tree is clean, retain batch routing and
+   normal whole-shard rotation. Run the full writes sweep at 8 shards and
+   1 shard; save source identity, settings and records as A before key routing.
+   Do not add a toggle or substitute old per-shard WAL results.
+3. **B measurement, after journey B's routing half.** Repeat A's
+   clean 8- and 1-shard sweeps as B before independent flush work. Compare
+   otlp-logs-c64 rows/s at 8 shards, inspect Scribe.shard_wait, and obtain the
+   owning shard thread's busy time from one profiled B run. Spreading is needed
+   only when B is more than 10% below A and B shows shard saturation: owner
+   thread near 100% busy or shard_wait occupying most request time.
+   Without both loss and saturation,
+   retain key routing and record the evidence. With both, return the measured
+   need for conditional hot-key spreading to the maintainer before implementing
+   it; do not silently expand this task. Profiled diagnostics do not replace
+   clean measurements. Then complete journey B's flush half and journey C.
+4. **Correctness and wait audit.** Complete the focused regressions, full
+   test:bifrost surface proof, harness lane, format/lints, boundary checks and
+   applicable read/sustained-load qualification below. Record each added/moved
+   wait and its sanctioned boundary before PASS; append's WAL sync and batch
+   fence remain the only foreground durability waits.
+5. **Closeout sweep.** The maintainer runs the full clean writes
+   sweep as the last required execution step. Compare with the newest matching
+   experiment/host record in benchmarks/history/, recording the effect of
+   tenant/table shape and remaining uniform-key cost without a new threshold.
+   Retain improvement beyond observed variation and single-client, CPU and read
+   regression protections. All cases must be VALID; VALID alone is insufficient
+   to prove improvement. Mixed or inconclusive evidence leaves performance
+   pending. Recording and reviewing evidence may follow.
+
+### Runners
+
+Run Cargo-backed checks sequentially. No commands in this section have been
+executed by this plan. For newly added tests, record their actual exact nextest
+commands in their scenario before RED; do not invent test names now. Use the
+existing Postgres setup wrapper for dependency-backed focused tests.
+
+The existing stranded-claim regression is in staging_runtime.rs::pg_tests:
+
+```sh
+mise exec -- scripts/postgres/with-test-postgres.sh -- cargo nextest run --locked -p vala-bifrost-redux --lib -P journey --run-ignored=all -E 'test(=scribe::staging_runtime::pg_tests::a_claim_stranded_in_publishing_publishes_after_restart)'
+```
+
+Focused owner runners are mise run test:bifrost:integration:redux and
+mise run test:bifrost:journey:scribe. Completed correctness uses mise run
+test:bifrost, including the existing language and MCP/HTTP surfaces. Run
+mise run test:benchmark:l1 for changed case/record/report machinery, mise run
+fmt and mise run lints, and the affected dependency/tenant boundary checks
+mise run check:deps and mise run check:tenant-isolation. Run git diff --check
+and inspect the final diff. No broad gate or unrelated benchmark is required.
+
+The design's bench:l1:bifrost-writes spelling refers to the existing canonical
+mise task benchmark:l1:bifrost-writes. Use these full sweep commands at A and B,
+with the same settings and host, separately and sequentially:
+
+```sh
+WYRD_SCRIBE_SHARD_COUNT=8 mise run benchmark:l1:bifrost-writes
+WYRD_SCRIBE_SHARD_COUNT=1 mise run benchmark:l1:bifrost-writes
+```
+
+The one diagnostic B run uses the supported --profile cpu flag after --.
+Inspect benchmark:l1:bifrost-writes -- --list-cases before selecting any
+existing case; no synthetic selectors or new routing mode. The final closeout
+command is mise run benchmark:l1:bifrost-writes on a clean tree with the
+qualification settings recorded. Never substitute --allow-dirty, partial
+coverage or profiling for that full VALID run.

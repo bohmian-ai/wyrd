@@ -1,7 +1,15 @@
 # Bifrost write throughput and bounded retry history
 
-Status: finalized — maintainer agreed to bounded write pipelining and requested
-aligned specification and one-task planning; implementation is not started
+Status: finalized — the write-path redesign in
+[write-path-redesign.md](write-path-redesign.md) is ready for specification;
+the pipeline work below is unchanged
+
+## Write-path redesign (finalized)
+
+[write-path-redesign.md](write-path-redesign.md) proposes a shared WAL per
+volume, key-routed shards, per-key flush, direct upload, one claim record per
+claim and batched staging fsyncs. A sequenced A/B on `otlp-logs-c64` decides
+whether hot keys need spreading. It needs a spec revision before any code.
 
 ## Current agreed handoff
 

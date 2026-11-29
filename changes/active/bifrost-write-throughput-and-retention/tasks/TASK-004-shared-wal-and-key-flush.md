@@ -1277,7 +1277,7 @@ Ordered checkpoints preserve shared WAL → routing → independent flush → st
      change alters the experiment, so the A and B records (30 s dwell) are
      not like-for-like comparisons for the closeout sweep.
 
-   *Closeout evidence (performance PENDING).* The remaining drift was
+   *Closeout evidence (performance FAIL for many tenants).* The remaining drift was
    resolved in TASK-004-R1 Part 2.
    - **A re-run:** A was re-run at 10 s dwell as `765d5e140` +
      `64b7f8b25` (commit `85676d9f1`), from a clean worktree, using the
@@ -1341,11 +1341,20 @@ Ordered checkpoints preserve shared WAL → routing → independent flush → st
      3% in native-write-tables-c64 and 19% in otlp-logs-skewed-c64.
    - **Read protection:** not measured. The writes sweep has no read case,
      and this task ran no read benchmark.
-   - **Verdict:** mixed evidence leaves performance pending. Three things
-     remain open:
-     - the possible otlp-logs-skewed-c64 regression;
-     - the flat result for tenant spreading;
-     - read regression protection, which was not measured.
+   - **Verdict: FAIL.** The redesign's throughput objective is that spreading
+     writes over many tenants or tables does not cut throughput. It holds for
+     tables: 100 tables run at 1.25× a single key. It fails for tenants:
+     100 tenants run at 0.51× and the skewed tenant mix at 0.52×, both no
+     better than A, and skewed is 21% slower. Read regression protection was
+     not measured.
+   - **Suspected cause (not yet measured):** `shards.rs::fence_group` commits
+     a group's fences one tenant at a time. Each tenant awaits its own
+     `postgres.tenant_conn(tenant)` transaction in turn. With two WAL group
+     slots (REQ-014), the next group cannot fence until those serial
+     per-tenant transactions finish. Many tables in one tenant need one
+     transaction, which matches tables passing and tenants failing.
+     `architecture/bifrost-design.md:844` keeps fences per tenant and group,
+     so one cross-tenant transaction is outside the approved design.
 
 ### Runners
 

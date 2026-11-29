@@ -69,6 +69,9 @@ const CLAIM_RECORD_PREFIX: &str = "claim-";
 const CLAIM_RECORD_SUFFIX: &str = ".json";
 /// Suffix of the incomplete claim record a crash may leave behind.
 const CLAIM_TEMPORARY_SUFFIX: &str = ".json.tmp";
+/// Suffix of a member directory whose runs are written but not yet
+/// registered; recovery deletes it, because the WAL still holds its rows.
+const PENDING_MEMBER_SUFFIX: &str = ".pending";
 /// Rows decoded by the bounded preflight that proves a run is readable.
 const PREFLIGHT_BATCH_ROWS: usize = 1_024;
 
@@ -667,19 +670,51 @@ impl ScribeHotStage {
             .join(format!("{}-{}", member.shard(), member.generation()))
     }
 
+    /// Returns the directory a member's runs are written into before it
+    /// registers.
+    ///
+    /// A later generation of a key encodes while an earlier one may not have
+    /// written anything yet. Under its final name a complete member would be
+    /// recovered as Ready and fold a watermark past the earlier generation's
+    /// rows, which only the WAL holds. Under this name recovery deletes it.
+    #[must_use]
+    pub fn pending_member_directory(
+        &self,
+        key: &ScribeAssemblyKey,
+        member: StagedMemberId,
+    ) -> PathBuf {
+        self.key_directory(key).join(format!(
+            "{}-{}{PENDING_MEMBER_SUFFIX}",
+            member.shard(),
+            member.generation()
+        ))
+    }
+
     /// Makes one member's fsynced runs reachable after a crash.
     ///
-    /// The runs and their member directory must already be fsynced; this
-    /// syncs the key directory, which holds the member directory's entry, and
-    /// the first time this process stages under a key also the staging root,
-    /// which holds the key directory's entry. This is the write half of the
+    /// The runs and their pending directory must already be fsynced. The
+    /// pending directory takes the member's final name, and the key directory,
+    /// which holds that entry, is synced, as is the staging root the first time
+    /// this process stages under a key. Callers register a key's generations
+    /// in order, so a member under its final name implies every earlier
+    /// generation of its key registered first. This is the write half of the
     /// first durable boundary: after it returns, the member's rows survive
     /// without the WAL.
     ///
     /// # Errors
     ///
     /// Returns [`HotStageError::Io`] for any local durable IO failure.
-    pub async fn publish_member(&self, key: &ScribeAssemblyKey) -> Result<(), HotStageError> {
+    pub async fn publish_member(
+        &self,
+        key: &ScribeAssemblyKey,
+        member: StagedMemberId,
+    ) -> Result<(), HotStageError> {
+        tokio::fs::rename(
+            self.pending_member_directory(key, member),
+            self.member_directory(key, member),
+        )
+        .await
+        .map_err(stage_io("name a staged member"))?;
         fsync_directory(&self.key_directory(key)).await?;
         self.sync_key_entry(key).await
     }
@@ -1049,6 +1084,10 @@ impl ScribeHotStage {
             let path = entry.path();
             let name = entry.file_name().to_string_lossy().into_owned();
             if is_directory(&entry).await? {
+                if name.ends_with(PENDING_MEMBER_SUFFIX) {
+                    remove_directory(&path).await?;
+                    continue;
+                }
                 let member = parse_member_directory(&name)?;
                 scans.insert(member, (path.clone(), scan_member_blocking(path).await?));
             } else if name.ends_with(CLAIM_TEMPORARY_SUFFIX) {
@@ -1158,16 +1197,29 @@ impl ScribeHotStage {
         let mut discarded = Vec::new();
         for (member, (path, scan)) in scans {
             match (owner.contains_key(&member), scan) {
-                (false, MemberScan::Complete(_)) if behind_torn(&member) => discarded.push(path),
+                (false, MemberScan::Complete(_)) if behind_torn(&member) => {
+                    discarded.push((member, path));
+                }
                 (false, MemberScan::Complete(staged)) => kept.ready.push(staged),
-                (false, MemberScan::Torn { .. }) => discarded.push(path),
+                (false, MemberScan::Torn { .. }) => discarded.push((member, path)),
                 (true, scan) => {
                     retiring.extend(scan.facts());
-                    discarded.push(path);
+                    discarded.push((member, path));
                 }
             }
         }
+        // Latest generation first: a crash partway through must never leave a
+        // later member without the torn floor that discarded it.
+        discarded.sort_unstable_by_key(|(member, _)| {
+            std::cmp::Reverse((member.shard(), member.generation()))
+        });
         let key = self.key_of(directory, &kept)?;
+        if let Some(key) = &key {
+            // The fold below lets replay skip the kept members' rows, so their
+            // entries must be durable first.
+            fsync_directory(directory).await?;
+            self.sync_key_entry(key).await?;
+        }
         let survivors = kept
             .ready
             .iter()
@@ -1183,7 +1235,7 @@ impl ScribeHotStage {
         )
         .await?;
         let mut removed = false;
-        for path in discarded {
+        for (_, path) in discarded {
             removed |= remove_directory(&path).await?;
         }
         if removed {

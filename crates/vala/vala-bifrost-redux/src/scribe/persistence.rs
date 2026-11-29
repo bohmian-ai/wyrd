@@ -198,9 +198,23 @@ pub struct PersistenceFaults {
         Arc<Mutex<Option<crate::scribe::file_list_writer::PublicationFenceBarrier>>>,
     /// Claim-publication progress a test can await instead of polling.
     claim_probe: Arc<watch::Sender<ClaimPublicationProbe>>,
+    /// Member-staging progress a test can await instead of polling.
+    stage_probe: Arc<watch::Sender<StagePersistenceProbe>>,
     /// Logical table the claim faults and the published-claim probe select;
     /// `None` selects every table.
     target_table: Arc<Mutex<Option<String>>>,
+}
+
+/// Member-staging progress observed through [`PersistenceFaults`].
+#[cfg(any(test, feature = "test-support"))]
+#[derive(Debug, Clone, Copy, Default)]
+struct StagePersistenceProbe {
+    /// Whether the next selected generation stops before it stages.
+    hold_next: bool,
+    /// Generations stopped before staging; they never resume.
+    held: usize,
+    /// Generations whose runs are durable and that wait for their predecessor.
+    awaiting_predecessor: usize,
 }
 
 /// Claim-publication progress observed through [`PersistenceFaults`].
@@ -290,6 +304,53 @@ impl PersistenceFaults {
         self.claim_probe.send_modify(|probe| probe.held += 1);
         let _ = probe.wait_for(|probe| !probe.hold).await;
         self.claim_probe.send_modify(|probe| probe.held -= 1);
+    }
+
+    /// Stops the next generation of the selected table before it creates its
+    /// member directory, for good: the hold never releases, so the generation
+    /// leaves nothing on the volume and only the WAL holds its rows, as when
+    /// the process dies with the generation still queued.
+    pub fn hold_next_stage_for_test(&self) {
+        self.stage_probe.send_modify(|probe| probe.hold_next = true);
+    }
+
+    /// Waits until a generation is stopped by [`Self::hold_next_stage_for_test`].
+    pub async fn wait_for_held_stage_for_test(&self) {
+        let mut probe = self.stage_probe.subscribe();
+        let _ = probe.wait_for(|probe| probe.held > 0).await;
+    }
+
+    /// Waits until at least `count` generations of selected tables have
+    /// durable runs and wait for their predecessor to register.
+    pub async fn wait_for_predecessor_waits_for_test(&self, count: usize) {
+        let mut probe = self.stage_probe.subscribe();
+        let _ = probe
+            .wait_for(|probe| probe.awaiting_predecessor >= count)
+            .await;
+    }
+
+    /// Stops a selected generation for good while the one-shot hold is armed.
+    async fn pass_stage_hold(&self, table_name: &str) {
+        if !self.targets(table_name) {
+            return;
+        }
+        let mut taken = false;
+        self.stage_probe.send_if_modified(|probe| {
+            taken = std::mem::take(&mut probe.hold_next);
+            probe.held += usize::from(taken);
+            taken
+        });
+        if taken {
+            std::future::pending::<()>().await;
+        }
+    }
+
+    /// Records a selected generation waiting for its predecessor to register.
+    fn note_predecessor_wait(&self, table_name: &str) {
+        if self.targets(table_name) {
+            self.stage_probe
+                .send_modify(|probe| probe.awaiting_predecessor += 1);
+        }
     }
 
     /// Records that a publisher waited for a claim another publication drives.
@@ -2472,6 +2533,10 @@ impl PersistenceWorker {
         );
         let staged_started = std::time::Instant::now();
         #[cfg(any(test, feature = "test-support"))]
+        self.faults
+            .pass_stage_hold(&generation.seal_key.table.name)
+            .await;
+        #[cfg(any(test, feature = "test-support"))]
         let _encode_guard = self.faults.begin_encode().await;
         let staged = match self
             .persistence_cpu
@@ -2501,6 +2566,9 @@ impl PersistenceWorker {
         let member = staged.member();
         if let Some(predecessor) = predecessor {
             let wait_started = std::time::Instant::now();
+            #[cfg(any(test, feature = "test-support"))]
+            self.faults
+                .note_predecessor_wait(&generation.seal_key.table.name);
             predecessor.await.map_err(|_| ScribeError::Internal {
                 detail: "the previous generation of this seal key failed to stage".to_owned(),
             })?;

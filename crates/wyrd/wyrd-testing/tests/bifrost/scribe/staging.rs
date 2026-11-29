@@ -146,6 +146,90 @@ enum Interrupted {
     AfterCommit,
 }
 
+/// A crash that leaves a key's later generation staged while an earlier one
+/// exists only in the WAL loses no row.
+///
+/// Two staging workers let a key's generations stage together. The first
+/// generation is held before it creates anything on the staging volume, and
+/// the second encodes and syncs its runs and then waits for it. The pod restarts in that state. After the restart every accepted
+/// row of both requests reads back exactly once.
+///
+/// # Panics
+///
+/// Panics when the server cannot start or restart, an append or read fails,
+/// either generation never reaches its held state, or a row is lost or
+/// duplicated.
+#[tokio::test]
+#[ignore = "requires Postgres and object storage"]
+async fn a_later_generation_staged_before_an_unstaged_one_loses_no_row_after_restart() {
+    let data_root = tempfile::tempdir().expect("durable Bifrost data root");
+    let faults = PersistenceFaults::default();
+    let builder = || {
+        WyrdTestServer::builder()
+            .with_durable_bifrost_data_root(data_root.path().to_path_buf())
+            .with_scribe_persistence_faults_for_test(faults.clone())
+            .with_scribe_persistence_cpu_threads_for_test(2)
+    };
+    let server = builder()
+        .start_bound()
+        .await
+        .expect("the pod starts on a durable data root");
+    let tenant = server.data_tenant_id();
+    let name = unique_table("unstaged_predecessor");
+    faults.target_table_for_test(name.clone());
+    faults.hold_next_stage_for_test();
+    let table = register_table(&server, tenant, BifrostNamespace::Datasets, &name).await;
+    let key = tenant_key(&server, tenant).await;
+    let client = endpoint_client(&server, &key);
+    let scribe = server.bifrost_scribe().expect("the pod owns a Scribe");
+    append_values(
+        &client,
+        &table,
+        Uuid::now_v7(),
+        &(0..50).collect::<Vec<i64>>(),
+    )
+    .await
+    .expect("the first request is acknowledged");
+    scribe
+        .flush_writable_for_test()
+        .await
+        .expect("the first generation freezes");
+    tokio::time::timeout(CLAIM_DEADLINE, faults.wait_for_held_stage_for_test())
+        .await
+        .expect("the first generation is held before it stages");
+    append_values(
+        &client,
+        &table,
+        Uuid::now_v7(),
+        &(50..100).collect::<Vec<i64>>(),
+    )
+    .await
+    .expect("the second request is acknowledged");
+    scribe
+        .flush_writable_for_test()
+        .await
+        .expect("the second generation freezes");
+    tokio::time::timeout(
+        CLAIM_DEADLINE,
+        faults.wait_for_predecessor_waits_for_test(1),
+    )
+    .await
+    .expect("the second generation stages and waits for the first");
+    drop(scribe);
+
+    let server = Box::pin(server.restart_bound(builder()))
+        .await
+        .expect("the pod restarts on its retained data root");
+    let key = tenant_key(&server, tenant).await;
+    let client = endpoint_client(&server, &key);
+    assert_eq!(
+        sorted_values(&client, &table).await,
+        (0..100).collect::<Vec<i64>>(),
+        "every accepted row of both generations reads back exactly once"
+    );
+    server.shutdown().await.expect("the server drains cleanly");
+}
+
 /// Which kind of claim the restart interrupts.
 #[derive(Clone, Copy, Debug)]
 enum Shape {

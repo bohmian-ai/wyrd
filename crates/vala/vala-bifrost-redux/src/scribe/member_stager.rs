@@ -128,7 +128,8 @@ pub struct StagedRuns {
     member: StagedMemberId,
     /// Inclusive WAL range the runs cover.
     wal: StagedLsnRange,
-    /// Absolute paths of the sorted runs, in sort order.
+    /// Absolute paths the sorted runs take once the member registers, in sort
+    /// order; until then they sit in its pending directory.
     runs: Vec<std::path::PathBuf>,
     /// The runs' footers in run order, read by their preflight.
     footers: RunFooters,
@@ -208,12 +209,13 @@ impl ScribeMemberStager {
     /// Sorts, encodes, fsyncs, and preflights one frozen bucket's runs.
     ///
     /// This is the blocking half and belongs on the persistence CPU lane. It
-    /// writes into the member directory rather than ephemeral scratch, so the
-    /// bytes that were validated are the bytes recovery reads; every run's
-    /// footer carries the member's [`StagedMemberFacts`], which is all
-    /// recovery needs. A failed or crashed attempt leaves an incomplete member,
-    /// which recovery discards and the next attempt for the same member
-    /// removes before encoding.
+    /// writes into the member's pending directory rather than ephemeral
+    /// scratch, so the bytes that were validated are the bytes recovery reads;
+    /// every run's footer carries the member's [`StagedMemberFacts`], which is
+    /// all recovery needs. The directory takes the member's name only when
+    /// [`Self::publish_ready`] registers it. A failed or crashed attempt leaves
+    /// a pending directory, which recovery deletes and the next attempt for
+    /// the same member removes before encoding.
     ///
     /// Re-encoding a member whose runs are complete is refused rather than
     /// silently overwriting them: they are the authority a WAL segment may
@@ -228,7 +230,8 @@ impl ScribeMemberStager {
     pub fn encode_runs(&self, request: StageMemberRequest<'_>) -> Result<StagedRuns, ScribeError> {
         let key = request.assembly_key();
         let member = request.member();
-        let directory = self.stage.member_directory(&key, member);
+        let directory = self.stage.pending_member_directory(&key, member);
+        let named = self.stage.member_directory(&key, member);
         let internal = |detail: String| ScribeError::Internal { detail };
         let (raw_bytes, rows) = request.raw_bytes_and_rows()?;
         let facts = StagedMemberFacts::new(
@@ -256,13 +259,15 @@ impl ScribeMemberStager {
                     member.generation()
                 )));
             }
-            match std::fs::remove_dir_all(&directory) {
-                Ok(()) => {}
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(error) => {
-                    return Err(internal(format!(
-                        "remove the incomplete staged member residue: {error}"
-                    )));
+            for residue in [&named, &directory] {
+                match std::fs::remove_dir_all(residue) {
+                    Ok(()) => {}
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => {
+                        return Err(internal(format!(
+                            "remove the incomplete staged member residue: {error}"
+                        )));
+                    }
                 }
             }
             std::fs::create_dir_all(&directory)
@@ -296,7 +301,11 @@ impl ScribeMemberStager {
                     .ok_or_else(|| internal("staged member size exceeds u64".to_owned()))?;
                 fsync_file(&artifact.scratch_path)?;
                 footers.push(preflight_run(&artifact.scratch_path)?);
-                runs.push(artifact.scratch_path.clone());
+                let file = artifact
+                    .scratch_path
+                    .file_name()
+                    .ok_or_else(|| internal("a staged run has no file name".to_owned()))?;
+                runs.push(named.join(file));
             }
             encoded.artifacts.retain_for_reconciliation();
             fsync_directory(&directory)?;
@@ -327,7 +336,7 @@ impl ScribeMemberStager {
     /// synced or the member carries no bytes or rows.
     pub async fn publish_ready(&self, staged: StagedRuns) -> Result<ReadyMember, ScribeError> {
         self.stage
-            .publish_member(&staged.key)
+            .publish_member(&staged.key, staged.member)
             .await
             .map_err(|error| ScribeError::Internal {
                 detail: format!("make the staged member durable: {error}"),
@@ -679,7 +688,7 @@ pub(crate) mod tests {
             .encode_runs(request())
             .expect("the abandoned attempt encodes");
         let stray = stage
-            .member_directory(abandoned.key(), abandoned.member())
+            .pending_member_directory(abandoned.key(), abandoned.member())
             .join("stray.partial");
         std::fs::write(&stray, b"partial").expect("residue from a failed attempt");
 

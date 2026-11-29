@@ -749,6 +749,66 @@ Footer runs and claim records (steps 1–3), GREEN:
     - The full Scribe journey binary (`--test scribe -P journey --run-ignored=all`), 65/65.
     - The Scribe lib lane (above), 459/459.
     - `mise run fmt && mise run lints` and `git diff --check` are clean.
+- An unstaged predecessor loses no row (restart case found while reading
+  steps 1–3):
+  - RED: `staging::a_later_generation_staged_before_an_unstaged_one_loses_no_row_after_restart`
+    failed at `staging.rs:212` with "every accepted row of both generations
+    reads back exactly once". Only rows 50..99 read back.
+    - Setup: two persistence threads let generations stage together. The
+      key's first generation is held for good before it creates anything
+      (`PersistenceFaults::hold_next_stage_for_test`). The second syncs its
+      runs and waits for it (`wait_for_predecessor_waits_for_test`). The pod
+      then restarts.
+    - The first run, on one thread, never reached the second generation: the
+      held job occupied the only worker (`effective_cpu=4` in the trace). Pinning
+      two threads (`with_scribe_persistence_cpu_threads_for_test(2)`) was a setup
+      change; no assertion changed.
+  - Diagnosis:
+    - **Symptom:** rows 0..49 are lost after the restart.
+    - **Evidence:**
+      - `member_stager.rs` wrote the runs under the member's final name and
+        fsynced them before the predecessor wait (`persistence.rs`,
+        `stage_member`).
+      - After the restart the trace shows `staged members restored ... restored=1`.
+      - `recover_key` kept the complete later member, because an absent
+        predecessor sets no floor.
+      - `fold_into_manifests` folded its `wal_range.max`, and replay skipped
+        LSN 0 (`replay.rs:729-731`).
+    - **Cause:** a complete member that never registered was
+      indistinguishable from a registered one. Recovery cannot detect the gap:
+      nothing durable records an absent generation, and a key's generations
+      have gaps normally.
+    - **Fix site:** the stage step and `ScribeHotStage::publish_member`.
+    - **Diagnostician** (fresh, read-only; given command, trace and diff):
+      - Same cause and fix site; the test is a valid reproduction (the
+        restart aborted both workers, `aborted_persistence=2`).
+      - Same root cause on other paths: recovery's discard order, folding
+        before the kept entries are durable, and any predecessor that has
+        written nothing yet.
+      - It noted the torn-floor rule becomes redundant. It is kept: removing
+        it is outside this fix.
+  - Fix:
+    - Runs are written to `<shard>-<generation>.pending`.
+      `publish_member` renames the directory to its final name only at
+      registration, after the predecessor wait, then syncs the key
+      directory as before. No fsync or wait is added.
+    - Recovery deletes pending directories before it parses member names.
+    - Recovery discards latest generation first. Ascending order would
+      reopen the hole: a crash after deleting a torn N could leave N+1 alone.
+    - Recovery syncs the key directory and root entry before folding any
+      kept member.
+  - Mechanical deviation: the reviewer asked for an owner test.
+    - The observation it asks for (both batches' rows exactly once after
+      recover and replay) needs WAL replay through the Postgres fence path.
+      The Scribe journey suite exercises that for real.
+    - Discard order and the pre-fold sync are cited from source
+      (`hot_stage.rs`, `recover_key`). Proving that against power loss needs
+      a disk fault injector, which does not exist.
+  - GREEN, `scripts/postgres/with-test-postgres.sh -- bash -lc "mise run db:migrate:all:inner >/dev/null && cargo nextest run --locked -p vala-bifrost-redux --lib --features test-support --no-fail-fast -E 'test(/^scribe::/)' && cargo nextest run --locked -p wyrd-testing --test scribe -P journey --run-ignored=all --no-fail-fast"`:
+    - Scribe lib lane 460/460.
+    - Scribe journey binary 68/68.
+    - fmt, lints and `git diff --check` are clean.
+  - TDD: PASS. The RED came before the fix.
 - Open in C: the batched fsync policy (step 5) and the mid-fsync-batch crash
   case, which needs step 5.
 

@@ -1,7 +1,9 @@
-//! Seeded, stratified Variant sample of one claim's staged runs.
+//! Seeded, stratified Variant sample of one claim's rows.
 //!
 //! A claim's final objects all share one Variant layout, chosen before the
-//! writer opens. [`ClaimVariantSample`] reads the claim's local runs twice:
+//! writer opens. An assembled claim's rows are its local runs; a direct
+//! claim's are its frozen batches, read in memory. [`ClaimVariantSample`]
+//! reads the claim's rows twice:
 //! pass 1 reads only `sub_principal_id` to count each subject's rows,
 //! pass 2 reads `sub_principal_id` and the Variant columns and offers every row to
 //! the fork's [`VariantSampler`], which keeps a row when its seeded hash falls
@@ -15,7 +17,7 @@
 //! reconstructed or encoded to be sampled.
 //!
 //! The seed is the claim identity and a row's position is its position across
-//! the runs in claim order, so a re-run claim picks the same sample.
+//! the runs or batches in claim order, so a re-run claim picks the same sample.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -34,24 +36,47 @@ use crate::scribe::claim_assembly::MERGE_BATCH_ROWS;
 use crate::scribe::claim_merge::shaped_batch_rows;
 use crate::scribe::memory::{MemoryCategory, retained_arrow_bytes};
 
-/// One claim's runs and the seed that makes its Variant sample reproducible.
+/// One claim's rows and the seed that makes its Variant sample reproducible.
 pub struct ClaimVariantSample<'a> {
-    /// The claim's staged runs in claim order; row positions follow this order.
-    runs: &'a [PathBuf],
-    /// Logical schema every run carries.
+    /// The claim's rows in claim order; row positions follow this order.
+    rows: ClaimRows<'a>,
+    /// Logical schema every run or batch carries.
     schema: &'a Schema,
     /// First eight bytes of the claim identity.
     seed: u64,
+}
+
+/// Where a sampled claim's rows live.
+enum ClaimRows<'a> {
+    /// An assembled claim's staged runs on local disk.
+    Runs(&'a [PathBuf]),
+    /// A direct claim's frozen batches, already charged to the memtable
+    /// budget, so sampling them reserves nothing more.
+    Frozen(&'a [RecordBatch]),
 }
 
 impl<'a> ClaimVariantSample<'a> {
     /// Plans the sample of `runs`, seeded by `claim`.
     #[must_use]
     pub fn new(claim: StagingClaimId, runs: &'a [PathBuf], schema: &'a Schema) -> Self {
+        Self::of(claim, ClaimRows::Runs(runs), schema)
+    }
+
+    /// Plans the sample of a direct claim's frozen `batches`, seeded by `claim`.
+    ///
+    /// The batches may be shredded with their generation's layout; the
+    /// sampler reads them as decoded, exactly like a shredded run.
+    #[must_use]
+    pub fn frozen(claim: StagingClaimId, batches: &'a [RecordBatch], schema: &'a Schema) -> Self {
+        Self::of(claim, ClaimRows::Frozen(batches), schema)
+    }
+
+    /// Seeds the sample of `rows` from the first eight bytes of `claim`.
+    fn of(claim: StagingClaimId, rows: ClaimRows<'a>, schema: &'a Schema) -> Self {
         let mut seed = [0_u8; 8];
         seed.copy_from_slice(&claim.as_bytes()[..8]);
         Self {
-            runs,
+            rows,
             schema,
             seed: u64::from_le_bytes(seed),
         }
@@ -123,11 +148,13 @@ impl<'a> ClaimVariantSample<'a> {
         Ok(sampler.layout())
     }
 
-    /// Reads `columns` of every run in claim order and visits each batch in its physical layout.
+    /// Reads `columns` of every run or frozen batch in claim order and visits each batch in its physical layout.
     ///
-    /// Each batch's footer-shaped estimate is reserved from `memory` twice
+    /// Each run batch's footer-shaped estimate is reserved from `memory` twice
     /// over before it is decoded, a bound covering the batch and the
     /// sampler's work beside it, and held until the next batch replaces it.
+    /// Frozen batches are visited whole and in place; `visit` reads the
+    /// columns it needs by name.
     ///
     /// # Errors
     ///
@@ -140,8 +167,12 @@ impl<'a> ClaimVariantSample<'a> {
         columns: &[impl AsRef<str>],
         mut visit: impl FnMut(&RecordBatch) -> Result<(), ScribeError>,
     ) -> Result<(), ScribeError> {
+        let runs = match self.rows {
+            ClaimRows::Runs(runs) => runs,
+            ClaimRows::Frozen(batches) => return batches.iter().try_for_each(visit),
+        };
         let mut lease = memory.try_reserve_maintenance(MemoryCategory::Persistence, 0)?;
-        for run in self.runs {
+        for run in runs {
             let (mut reader, workspace) = self.run_reader(run, columns)?;
             loop {
                 lease.resize_maintenance(workspace)?;

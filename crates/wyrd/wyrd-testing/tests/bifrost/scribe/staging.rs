@@ -552,7 +552,11 @@ async fn a_target_size_key_publishes_without_a_local_run() {
         .published_hot_files_for_test(tenant, BifrostNamespace::Datasets.as_str(), &name)
         .await
         .expect("published hot files are inspectable");
-    assert_eq!(objects.len(), 1, "a direct claim publishes exactly one object");
+    assert_eq!(
+        objects.len(),
+        1,
+        "a direct claim publishes exactly one object"
+    );
     assert_eq!(
         objects[0].row_count,
         expected.len() as u64,

@@ -255,11 +255,42 @@ pub(crate) fn encode_batch(
     ParquetBatchEncoder {
         frozen,
         binding,
-        candidates: file_candidates(&frozen.batches),
         plan,
         memory,
     }
     .encode()
+}
+
+/// Encodes a direct claim's frozen generation as one globally sorted final object.
+///
+/// The generation is ordered once over all of its rows, reading only the
+/// sort-key columns, and its payload is gathered in that order in bounded
+/// chunks of one encoder candidate's rows, each written into the same final
+/// object in `variant_layout`, the claim's sampled layout. `plan` must name
+/// [`ArtifactPlan::SINGLE_OBJECT`]: a freeze overshoots its target by at most
+/// one request, so the object stays near the target, and there is no local
+/// run or merge.
+///
+/// # Errors
+///
+/// Returns [`ScribeError::Internal`] when the binding, sort keys, gather,
+/// Variant conversion, or Parquet encoding is invalid, and
+/// [`ScribeError::IngestBusy`] when the shared root cannot hold the order and
+/// one chunk.
+pub(crate) fn encode_single_object(
+    frozen: &FrozenMemtable,
+    binding: &TenantTableBinding,
+    plan: ArtifactPlan<'_>,
+    memory: crate::resources::ScribeResources,
+    variant_layout: VariantLayout,
+) -> Result<(BoundedParquetArtifactSet, Vec<RowGroupStats>), ScribeError> {
+    ParquetBatchEncoder {
+        frozen,
+        binding,
+        plan,
+        memory,
+    }
+    .encode_single_object(variant_layout)
 }
 
 /// Everything a rolling artifact writer needs that is not the rows themselves.
@@ -285,6 +316,11 @@ pub struct ArtifactPlan<'a> {
     /// Staged-member facts stamped into every artifact's footer; only a
     /// member's local runs carry them.
     pub member_facts: Option<&'a KeyValue>,
+}
+
+impl ArtifactPlan<'_> {
+    /// Object target that never rolls: a direct claim publishes exactly one object.
+    pub const SINGLE_OBJECT: u64 = u64::MAX;
 }
 
 /// Encodes one claim's already ordered rows into rolling hot objects.
@@ -337,8 +373,6 @@ struct ParquetBatchEncoder<'a> {
     frozen: &'a FrozenMemtable,
     /// Tenant-qualified physical binding validated before materialization.
     binding: &'a TenantTableBinding,
-    /// Ordered whole-batch candidates owned by this operation.
-    candidates: Vec<FileCandidate>,
     /// Rolling rules, identity, seal tenant, and footer facts the artifacts
     /// are written under.
     plan: ArtifactPlan<'a>,
@@ -360,8 +394,8 @@ impl ParquetBatchEncoder<'_> {
                 logical: Arc::clone(&self.frozen.schema),
             },
         );
-        for candidate in &self.candidates {
-            let sorted_batch = self.prepare_sorted_candidate(*candidate)?;
+        for candidate in file_candidates(&self.frozen.batches) {
+            let sorted_batch = self.prepare_sorted_candidate(candidate)?;
             roller.append_charged_batch(&self.memory, &sorted_batch)?;
             roller.seal_open_artifact()?;
         }
@@ -401,26 +435,91 @@ impl ParquetBatchEncoder<'_> {
             })
     }
 
-    /// Validates physical identity and gathers the candidate's rows in sort order.
-    ///
-    /// Only the sort-key columns are concatenated across the candidate's
-    /// stored batches; their order maps back to each row's source batch and
-    /// position, and every payload column is gathered once, straight into the
-    /// sorted output. While the keys, positions, and output are built they
-    /// hold one persistence lease sized to all three, so a candidate that
-    /// cannot fit is refused before anything is allocated. The output is
-    /// charged again, exactly, while it is written.
+    /// Encodes the whole generation as one final object; see [`encode_single_object`].
     ///
     /// # Errors
     ///
-    /// Returns [`ScribeError::Internal`] when identity, sort-key resolution,
-    /// key materialization, sorting, or the gather fails, and
-    /// [`ScribeError::IngestBusy`] when the shared root cannot hold the
-    /// working memory.
+    /// Returns any [`Self::sort_order`], [`Self::gather`], Variant
+    /// conversion, or writer error.
+    fn encode_single_object(
+        self,
+        variant_layout: VariantLayout,
+    ) -> Result<(BoundedParquetArtifactSet, Vec<RowGroupStats>), ScribeError> {
+        let rows = self.frozen.batches.iter().map(RecordBatch::num_rows).sum();
+        let whole = FileCandidate {
+            start: 0,
+            end: self.frozen.batches.len(),
+            rows,
+        };
+        let chunk_rows = FILE_CANDIDATE_TARGET_ROWS.min(rows.max(1));
+        let chunk_bytes = self.output_bytes(whole).saturating_mul(chunk_rows) / rows.max(1);
+        let (_working, positions) = self.sort_order(whole, chunk_bytes)?;
+        let logical = Arc::clone(&self.frozen.schema);
+        let physical = variant_layout
+            .physical_schema(&logical)
+            .map_err(|error| variant_error(&error))?;
+        let converts = self.frozen.batches.first().is_some_and(|batch| {
+            crate::schema::SchemaFingerprint::from_arrow_schema_exact(batch.schema_ref())
+                != crate::schema::SchemaFingerprint::from_arrow_schema_exact(&physical)
+        });
+        let mut roller = RollingArtifactWriter::new(
+            self.plan,
+            VariantPlan::Final {
+                layout: variant_layout,
+                logical: Arc::clone(&logical),
+            },
+        );
+        for chunk in positions.chunks(chunk_rows) {
+            let mut sorted = self.gather(whole, chunk)?;
+            if converts {
+                sorted = crate::schema::logical_batch(&sorted, &logical).map_err(|detail| {
+                    ScribeError::Internal {
+                        detail: format!("reconstruct a shredded frozen generation: {detail}"),
+                    }
+                })?;
+            }
+            roller.append_charged_batch(&self.memory, &sorted)?;
+        }
+        let (artifacts, row_group_stats) = roller.finish()?;
+        Ok((
+            BoundedParquetArtifactSet::encoded(artifacts)?,
+            row_group_stats,
+        ))
+    }
+
+    /// Validates physical identity and gathers the candidate's rows in sort order.
+    ///
+    /// # Errors
+    ///
+    /// Returns any [`Self::sort_order`] or [`Self::gather`] error.
     fn prepare_sorted_candidate(
         &self,
         candidate: FileCandidate,
     ) -> Result<RecordBatch, ScribeError> {
+        let (_working, positions) = self.sort_order(candidate, self.output_bytes(candidate))?;
+        self.gather(candidate, &positions)
+    }
+
+    /// Validates physical identity and orders the candidate's rows by the layout's sort keys.
+    ///
+    /// Only the sort-key columns are concatenated across the candidate's
+    /// stored batches; their order maps back to each row's source batch and
+    /// position. While the keys, positions, and `output_bytes` of gathered
+    /// output are built they hold one persistence lease sized to all three,
+    /// returned with the positions, so a candidate that cannot fit is refused
+    /// before anything is allocated. Gathered output is charged again,
+    /// exactly, while it is written.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ScribeError::Internal`] when identity, sort-key resolution,
+    /// key materialization, or sorting fails, and [`ScribeError::IngestBusy`]
+    /// when the shared root cannot hold the working memory.
+    fn sort_order(
+        &self,
+        candidate: FileCandidate,
+        output_bytes: usize,
+    ) -> Result<(crate::resources::ScribeMemoryLease, Vec<(usize, usize)>), ScribeError> {
         if self.binding.tenant != self.plan.tenant
             || self.binding.tenant != self.frozen.seal_key.tenant
         {
@@ -450,15 +549,12 @@ impl ParquetBatchEncoder<'_> {
             .sum::<usize>();
         let position_bytes =
             candidate.rows * (std::mem::size_of::<u32>() + std::mem::size_of::<(usize, usize)>());
-        let _working = self.memory.try_reserve_maintenance(
+        let working = self.memory.try_reserve_maintenance(
             crate::scribe::memory::MemoryCategory::Persistence,
             key_bytes
                 .saturating_add(position_bytes)
-                .saturating_add(self.output_bytes(candidate)),
+                .saturating_add(output_bytes),
         )?;
-        let materialize = |error: arrow::error::ArrowError| ScribeError::Internal {
-            detail: format!("failed to gather frozen memtable in sort order: {error}"),
-        };
         let columns = keys
             .iter()
             .map(|&(index, options)| {
@@ -472,8 +568,8 @@ impl ParquetBatchEncoder<'_> {
                 })
             })
             .collect::<Result<Vec<_>, arrow::error::ArrowError>>()
-            .map_err(materialize)?;
-        let order = lexsort_to_indices(&columns, None).map_err(materialize)?;
+            .map_err(gather_error)?;
+        let order = lexsort_to_indices(&columns, None).map_err(gather_error)?;
         drop(columns);
         let starts = sources
             .iter()
@@ -492,10 +588,33 @@ impl ParquetBatchEncoder<'_> {
                 (batch, row - starts[batch])
             })
             .collect::<Vec<_>>();
-        let sorted = interleave_record_batch(&sources.iter().collect::<Vec<_>>(), &positions)
-            .map_err(materialize)?;
-        debug_assert_eq!(sorted.num_rows(), candidate.rows);
-        Ok(sorted)
+        debug_assert_eq!(positions.len(), candidate.rows);
+        Ok((working, positions))
+    }
+
+    /// Gathers one slice of a candidate's sort order into a dense batch.
+    ///
+    /// `positions` index the candidate's stored batches, as
+    /// [`Self::sort_order`] returned them.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ScribeError::Internal`] when the gather fails.
+    fn gather(
+        &self,
+        candidate: FileCandidate,
+        positions: &[(usize, usize)],
+    ) -> Result<RecordBatch, ScribeError> {
+        let sources = &self.frozen.batches[candidate.start..candidate.end];
+        interleave_record_batch(&sources.iter().collect::<Vec<_>>(), positions)
+            .map_err(gather_error)
+    }
+}
+
+/// Describes an Arrow failure while ordering or gathering a frozen generation.
+fn gather_error(error: arrow::error::ArrowError) -> ScribeError {
+    ScribeError::Internal {
+        detail: format!("failed to gather frozen memtable in sort order: {error}"),
     }
 }
 
@@ -2669,7 +2788,6 @@ mod tests {
         ParquetBatchEncoder {
             frozen,
             binding: &binding,
-            candidates: vec![candidate],
             plan: staged_plan(tenant, Path::new("unused"), "unused", layout),
             memory: memory.clone(),
         }

@@ -1013,13 +1013,17 @@ impl ScribeStagingRuntime {
         Ok(false)
     }
 
-    /// Encodes a direct claim's frozen generation into sealed objects.
+    /// Encodes a direct claim's frozen generation into its one sealed final object.
     ///
-    /// This is the blocking half and belongs on the persistence CPU lane.
+    /// This is the blocking half and belongs on the persistence CPU lane. The
+    /// object's Variant layout is sampled from the frozen batches before the
+    /// writer opens, the rows are sorted once over the whole generation, and
+    /// a successful encode refreshes the process's advisory layout for the
+    /// claim's exact tenant, table, and version, as assembly does.
     ///
     /// # Errors
     ///
-    /// Returns [`ScribeError`] when the writer refuses the rows.
+    /// Returns [`ScribeError`] when the sample or the writer refuses the rows.
     pub fn encode_direct(
         &self,
         direct: &DirectClaim,
@@ -1027,7 +1031,13 @@ impl ScribeStagingRuntime {
         scratch_dir: &Path,
         memory: crate::resources::ScribeResources,
     ) -> Result<BoundedParquetArtifactSet, ScribeError> {
-        crate::scribe::parquet_writer::encode_batch(
+        let variant_layout = crate::scribe::claim_sample::ClaimVariantSample::frozen(
+            direct.claim.id(),
+            &frozen.batches,
+            &direct.context.schema,
+        )
+        .layout(&memory)?;
+        let (artifacts, _) = crate::scribe::parquet_writer::encode_single_object(
             frozen,
             &direct.context.binding,
             crate::scribe::parquet_writer::ArtifactPlan {
@@ -1035,13 +1045,21 @@ impl ScribeStagingRuntime {
                 object_base: &direct.member.object_base,
                 layout: &direct.context.layout,
                 first_ordinal: 0,
-                target_object_bytes: self.target_object_bytes,
+                target_object_bytes: crate::scribe::parquet_writer::ArtifactPlan::SINGLE_OBJECT,
                 tenant: frozen.seal_key.tenant,
                 member_facts: None,
             },
-            memory,
-        )
-        .map(|encoded| encoded.artifacts)
+            memory.clone(),
+            variant_layout.clone(),
+        )?;
+        let key = direct.claim.key();
+        memory.variant_layouts().install(
+            &memory,
+            (key.tenant(), key.table().clone(), key.table_version()),
+            Arc::clone(&direct.context.schema),
+            variant_layout,
+        );
+        Ok(artifacts)
     }
 
     /// Publishes a direct claim's sealed objects through the fenced commit.
@@ -2391,11 +2409,9 @@ mod tests {
         );
         assert!(runtime.publishes_directly(frozen));
         let layout = crate::tables::hourly_test_layout(frozen.schema.as_ref());
-        let binding = TenantTableBinding::resolve((
-            frozen.seal_key.tenant,
-            frozen.seal_key.table.clone(),
-        ))
-        .expect("tenant binding");
+        let binding =
+            TenantTableBinding::resolve((frozen.seal_key.tenant, frozen.seal_key.table.clone()))
+                .expect("tenant binding");
         let direct = runtime
             .direct_claim(
                 &StageMemberRequest {
@@ -2429,13 +2445,12 @@ mod tests {
     /// Reads every row of one sealed object in file order.
     fn read_object(path: &Path) -> RecordBatch {
         let file = std::fs::File::open(path).expect("sealed object");
-        let batches =
-            parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(file)
-                .expect("object reader")
-                .build()
-                .expect("object batches")
-                .collect::<Result<Vec<_>, _>>()
-                .expect("object rows");
+        let batches = parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(file)
+            .expect("object reader")
+            .build()
+            .expect("object batches")
+            .collect::<Result<Vec<_>, _>>()
+            .expect("object rows");
         arrow::compute::concat_batches(&batches[0].schema(), &batches).expect("object batch")
     }
 
@@ -2464,7 +2479,11 @@ mod tests {
         let (_root, artifacts) =
             encode_direct_at_raw_size(&frozen, &crate::resources::ScribeResources::for_test());
 
-        assert_eq!(artifacts.len(), 1, "a direct claim publishes exactly one object");
+        assert_eq!(
+            artifacts.len(),
+            1,
+            "a direct claim publishes exactly one object"
+        );
         let object = read_object(&artifacts[0].scratch_path);
         let times = object
             .column(0)
@@ -2518,7 +2537,12 @@ mod tests {
 
         assert_eq!(artifacts.len(), 1);
         let object = read_object(&artifacts[0].scratch_path);
-        let DataType::Struct(storage) = object.schema().field_with_name("v").expect("v").data_type().clone()
+        let DataType::Struct(storage) = object
+            .schema()
+            .field_with_name("v")
+            .expect("v")
+            .data_type()
+            .clone()
         else {
             panic!("Variant storage is a struct");
         };
@@ -2534,7 +2558,6 @@ mod tests {
             "the learned layout is installed for later generations"
         );
     }
-
 }
 
 /// Postgres-backed recovery proofs for the staged backlog gauges.
@@ -2940,5 +2963,4 @@ mod pg_tests {
         assert_eq!(kept, live, "the finished claim's members are retired");
         assert_eq!(restarted.ready_keys().expect("ready index"), vec![key]);
     }
-
 }

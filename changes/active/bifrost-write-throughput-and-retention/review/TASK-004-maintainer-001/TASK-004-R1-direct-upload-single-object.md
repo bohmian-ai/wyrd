@@ -299,7 +299,8 @@ FIND-TASK-004-M2; checkpoint 5 closure of the parent obligations. Keep the
      to be responsible. Its CPU work runs on the background persistence lane,
      and these native rows carry no Variant, so sampling is inert.
    - **Fix site:** none established. Changing the encoder, dwell or warmup is
-     not supported by this evidence. Steps 3–4 wait for the maintainer.
+     not supported by this evidence. The maintainer accepted the c1 spread as
+     existing fsync-bound variance, and steps 3–4 proceeded.
      The `enc_MiB/s` sampler column does not count direct-encode bytes.
 
 3. Re-run baseline A at `765d5e140` with `64b7f8b25` applied, from a clean
@@ -311,6 +312,13 @@ FIND-TASK-004-M2; checkpoint 5 closure of the parent obligations. Keep the
    WYRD_SCRIBE_SHARD_COUNT=1 mise run benchmark:l1:bifrost-writes
    ```
 
+   *Evidence:* worktree `../wyrd-baseline-a`, branch `baseline-a-dwell10`,
+   commit `85676d9f1`. The `64b7f8b25` cherry-pick conflicted only in the
+   TASK-004 document, and the baseline kept its version. The code applied
+   cleanly. Both sweeps exited 0, with 12/12 VALID:
+   - 8 shards: `20261129t155415635z-85676d9f1`;
+   - 1 shard: `20261129t162844933z-85676d9f1`.
+
 4. Run checkpoint 5's full clean writes sweep exactly as TASK-004 checkpoint 5
    and Runners specify, as the last required execution step:
 
@@ -320,6 +328,12 @@ FIND-TASK-004-M2; checkpoint 5 closure of the parent obligations. Keep the
 
    Record the qualification settings. Every case must be VALID. Do not
    substitute `--allow-dirty`, partial coverage or profiling for this run.
+
+   *Evidence:* the sweep ran on a clean tree at `05e951243` with default
+   settings (8 shards, 10 s dwell). It exited 0 with 12/12 VALID. Record
+   `20261129t170327902z-05e951243`. The comparison and verdict are recorded
+   in TASK-004 checkpoint 5 under “Closeout evidence”: performance stays
+   pending.
 
 Record checkpoint 5 evidence in place in TASK-004 according to its existing
 text: compare with the newest matching experiment/host record in
@@ -333,6 +347,42 @@ Reconcile TASK-004's acceptance list. Finish with the `$wyrd-implement` status
 for both TASK-004 and TASK-004-R1: IMPLEMENTED, BLOCKED or
 SPEC_REVISION_REQUIRED, reporting TDD separately. Independent task review stays
 maintainer-initiated; this task does not run it.
+
+## Follow-up (maintainer-requested, independent of this task's closure)
+
+Profile why write CPU efficiency falls from c1 to c64. The two should
+ideally match.
+
+At 1 shard (B, record 20261128t080607029z), CPU µs per row from c1 to c64:
+
+| Case | c1 → c64 | Change |
+|---|---|---|
+| logs | 17.9 → 25.9 | +45% |
+| spans | 19.8 → 24.9 | +26% |
+| 1 KiB spans | 35.2 → 52.6 | +50% |
+| native | 1.03 → 1.57 | +52% |
+
+For logs, MiB per CPU-second falls from 67.9 to 45.7. Requests are the same
+size at c1 and c64: 512 OTLP rows and 16,384 native rows.
+
+Already ruled out:
+- group commit;
+- retries or errors;
+- tracing export;
+- late rows;
+- heap sampling;
+- "c1 never flushes".
+
+Candidates:
+1. Concurrency overhead (`execution_lanes.rs:461`, `recorder.rs:175`).
+2. More maintenance per row (`claim_merge.rs:230`).
+3. Accounting (`capacity.rs:163`).
+
+Settle it on a tree without temporary diagnostic logging with this command:
+
+```sh
+mise run benchmark:l1:bifrost-writes -- --cases otlp-logs-c1,otlp-logs-c64 --profile cpu
+```
 
 ## Exclusions
 

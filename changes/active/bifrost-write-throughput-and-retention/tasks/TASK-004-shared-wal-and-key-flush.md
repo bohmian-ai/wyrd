@@ -712,6 +712,11 @@ Footer runs and claim records (steps 1–3), GREEN:
     Publication goes through the shared `ClaimPublisher::publish`, with no
     local run and no merge. WAL custody and the immutable rows stay held until
     `commit_retirement` releases the `Published` evidence.
+  - One object per direct claim (FIND-TASK-004-M1): at first this encoder
+    sealed one object per 102,400-row candidate, sorted each candidate only
+    within itself and wrote no final Variant layout. TASK-004-R1 corrected
+    this. Its Part 1 holds the RED/GREEN evidence: two owner tests and this
+    journey, raised to 131,072 rows, asserting exactly one published object.
   - Diagnosis, `IngestBusy` (`reason="unstaged"`) on the case's second request:
     - **Symptom:** the second `append_values` was refused while the first
       request's direct claim was paused at the barrier.
@@ -1271,6 +1276,76 @@ Ordered checkpoints preserve shared WAL → routing → independent flush → st
      None rises monotonically. Spans keeps window-to-window variance. The
      change alters the experiment, so the A and B records (30 s dwell) are
      not like-for-like comparisons for the closeout sweep.
+
+   *Closeout evidence (performance PENDING).* The remaining drift was
+   resolved in TASK-004-R1 Part 2.
+   - **A re-run:** A was re-run at 10 s dwell as `765d5e140` +
+     `64b7f8b25` (commit `85676d9f1`), from a clean worktree, using the
+     two runner lines. All 12 cases were VALID in both:
+     - 8 shards: `20261129t155415635z-85676d9f1`;
+     - 1 shard: `20261129t162844933z-85676d9f1`.
+   - **Closeout sweep:** `mise run benchmark:l1:bifrost-writes`, run on a
+     clean tree at `05e951243`. Settings are the defaults: 8 shards, the
+     writes experiment's 10 s dwell, no overrides, and only
+     `WYRD_METRICS_BENCHMARK_SNAPSHOT=1` in the server environment. All 12
+     cases are VALID. Record: `20261129t170327902z-05e951243`.
+   - **Records:** all three are under
+     `benchmarks/history/l1/bifrost-writes/` and on local `benchmark-records`.
+
+   The table compares the closeout with the newest matching record, A at
+   8 shards. Rows/s are in thousands with repetitions in brackets; CPU is
+   server ms per 1k rows; p99 is durable ACK in ms.
+
+   | Case | A rows/s (reps) | Closeout rows/s (reps) | Δ | CPU A → closeout | p99 A → closeout |
+   |---|---|---|---|---|---|
+   | otlp-spans-c1 | 30.4 (31, 31, 30) | 29.4 (29, 30, 29) | −3% | 20.5 → 19.5 | 46 → 43 |
+   | otlp-spans-c64 | 325 (297, 334, 345) | 390 (381, 363, 425) | +20% | 24.0 → 22.5 | 353 → 282 |
+   | otlp-spans-1k-c1 | 22.1 (23, 21, 22) | 22.8 (23, 22, 23) | +3% | 36.0 → 30.8 | — |
+   | otlp-spans-1k-c64 | 228 (218, 240, 228) | 265 (256, 277, 261) | +16% | 52.5 → 43.7 | 457 → 297 |
+   | otlp-logs-c1 | 31.4 (31, 31, 32) | 30.9 (31, 31, 30) | −2% | 18.5 → 15.0 | — |
+   | otlp-logs-c64 | 213 (229, 199, 213) | 339 (296, 355, 365) | +59% | 23.1 → 20.6 | 733 → 295 |
+   | otlp-logs-tenants-c1 | 21.2 (20, 22, 22) | 21.9 (21, 23, 22) | +3% | 77.6 → 45.1 | — |
+   | otlp-logs-tenants-c64 | 183 (186, 176, 185) | 173 (165, 181, 173) | −5% | 35.9 → 28.2 | 448 → 465 |
+   | otlp-logs-skewed-c64 | 225 (229, 223, 224) | 178 (194, 173, 166) | −21% | 30.4 → 36.2 | 313 → 400 |
+   | native-write-c1 | 641 (535, 736, 651) | 964 (854, 1019, 1019) | +50% | 1.08 → 0.61 | 117 → 67 |
+   | native-write-c64 | 2,348 (1957, 2528, 2560) | 2,326 (2524, 2338, 2117) | −1% | 1.52 → 0.86 | 1494 → 342 |
+   | native-write-tables-c64 | 1,158 (1079, 1075, 1320) | 2,902 (2898, 2935, 2874) | +151% | 1.79 → 1.85 | 1030 → 786 |
+
+   - **Improvement beyond observed variation:** the repetition ranges do
+     not overlap for:
+     - otlp-spans-c64, otlp-spans-1k-c64 and otlp-logs-c64;
+     - native-write-tables-c64.
+
+     native-write-c1 also improves. As TASK-004-R1 records, its rows/s
+     follows WAL fsync latency, and earlier records spread from 0.82 to 1.38
+     in r3/r1, so its gain is not counted.
+   - **Tenant/table shape:** spreading rows over 100 tables gains the most:
+     native-write-tables-c64 runs 1.25× the single-table case, where A ran
+     0.49×. Spreading over tenants does not gain:
+     - otlp-logs-tenants-c64 is −5%, with repetitions overlapping A's;
+     - otlp-logs-skewed-c64 is −21%, its repetitions below A's range, with
+       19% more CPU per row and a 400 ms p99.
+
+     skewed-c64 varies widely across records. Its repetitions ranged from
+     147k to 245k rows/s over 20261128's records, and A at 1 shard gave
+     188/189/183k. The regression against A at 8 shards is likely but not
+     established.
+   - **Remaining uniform-key cost:** B's 8-shard single-key loss
+     (otlp-logs-c64 −19.8% A → B) is gone. The closeout is +59% over A at
+     8 shards and +17% over A at 1 shard (288.7k). A many-tenant logs key
+     set still runs at about half the single-key rate: 173k and 178k against
+     339k. It also costs 37–76% more CPU per row. No threshold is applied.
+   - **Single-client protection:** holds. Every OTLP c1 case is within
+     ±3% of A with overlapping repetitions, and its CPU per row is lower.
+   - **CPU protection:** CPU per row is lower in 10 of 12 cases. It rises
+     3% in native-write-tables-c64 and 19% in otlp-logs-skewed-c64.
+   - **Read protection:** not measured. The writes sweep has no read case,
+     and this task ran no read benchmark.
+   - **Verdict:** mixed evidence leaves performance pending. Three things
+     remain open:
+     - the possible otlp-logs-skewed-c64 regression;
+     - the flat result for tenant spreading;
+     - read regression protection, which was not measured.
 
 ### Runners
 

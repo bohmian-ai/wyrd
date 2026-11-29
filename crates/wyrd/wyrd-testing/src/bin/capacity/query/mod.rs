@@ -161,9 +161,11 @@ pub const SPLIT: [(WriteOp, f64); 3] = [
 ];
 
 /// Scribe's operator settings that publish every row as Parquet: default
-/// sizes, so writes roll production-sized objects, and a 30 s retention so
-/// the residue publishes.
-const PARQUET_ENV: [(&str, &str); 1] = [("WYRD_MAX_FILE_RETENTION_TIME", "30")];
+/// sizes, so writes roll production-sized objects, and a 10 s retention so
+/// the residue publishes. Every key starts empty at once, so the first
+/// dwell-driven staging wave lands together; a retention well inside the
+/// 30 s warmup keeps that wave and its drain out of the measured windows.
+const PARQUET_ENV: [(&str, &str); 1] = [("WYRD_MAX_FILE_RETENTION_TIME", "10")];
 
 /// Scribe's operator settings under which no `hot` row moves by itself:
 /// a 16,384 MB memtable limit, which also derives a retained WAL cap and
@@ -2023,14 +2025,14 @@ mod tests {
         assert_eq!(
             limits(&PARQUET_ENV, None),
             json!(
-                "server defaults on the whole host except WYRD_MAX_FILE_RETENTION_TIME=30; no resource quota"
+                "server defaults on the whole host except WYRD_MAX_FILE_RETENTION_TIME=10; no resource quota"
             )
         );
         let sharded = limits(&PARQUET_ENV, Some("4"));
         assert_eq!(
             sharded,
             json!(
-                "server defaults on the whole host except WYRD_MAX_FILE_RETENTION_TIME=30, WYRD_SCRIBE_SHARD_COUNT=4; no resource quota"
+                "server defaults on the whole host except WYRD_MAX_FILE_RETENTION_TIME=10, WYRD_SCRIBE_SHARD_COUNT=4; no resource quota"
             )
         );
         assert_ne!(sharded, limits(&PARQUET_ENV, None));

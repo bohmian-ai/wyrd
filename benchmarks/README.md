@@ -259,7 +259,7 @@ What each engine covers:
     - `writes-parquet`: 2M-row OTLP spans of about 340 B (`otlp-spans`)
       and about 1 KiB (`otlp-spans-1k`) of wire each, OTLP logs, and
       native writes under the production rotation and
-      a 30 s retention, complete at their durable acknowledgement with no
+      a 10 s retention, complete at their durable acknowledgement with no
       wait for publication. Each path after the first starts once every
       earlier row has published, outside every window, so no path's server
       CPU pays another path's backlog; native runs last because its backlog

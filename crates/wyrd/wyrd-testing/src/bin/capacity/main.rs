@@ -1512,8 +1512,8 @@ mod tests {
         assert!(
             writes.controls["limits"]
                 .as_str()
-                .is_some_and(|limits| limits.contains("WYRD_MAX_FILE_RETENTION_TIME=30")),
-            "writes-parquet runs the production rotation with a 30 s retention"
+                .is_some_and(|limits| limits.contains("WYRD_MAX_FILE_RETENTION_TIME=10")),
+            "writes-parquet runs the production rotation with a 10 s retention"
         );
         assert!(applies(&writes, "point-p99-slo").is_empty());
         for (bifrost, point) in [(&hot, "point-memtable-c64"), (&parquet, "point-c64")] {

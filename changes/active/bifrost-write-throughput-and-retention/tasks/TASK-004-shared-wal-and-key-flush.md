@@ -1249,6 +1249,27 @@ Ordered checkpoints preserve shared WAL → routing → independent flush → st
      defect is that the harness treats elapsed warmup as steady state.
    - **Fix site:** the shared `Isolated` write lifecycle, before measured
      repetitions. It serves every write case, so no per-case fix.
+   - **Fix:** the writes experiment's staging dwell (`PARQUET_ENV`) is now
+     10 s. The first synchronized wave and its drain now fall inside the
+     30 s warmup, and publication runs continuously after it.
+     - The shared L1 case clock is unchanged. `benchmarks/README.md` fixes
+       it for every category, and `Declaration` validity enforces it.
+     - The limits text, the `main.rs` limits assertion and
+       `benchmarks/README.md` now state 10 s.
+     - Ruled out: fresh WAL segments. A segment-directory watch shows
+       recycled segments in use before repetition 1.
+   - **Fix evidence** (`--allow-dirty` trials, 10 s dwell; r3/r1, against
+     the 30 s ratios above):
+
+     | Case | Trial records | r3/r1 |
+     |---|---|---|
+     | `native-write-tables-c64` | 20261129t130439740z, then 20261129t131447876z | 1.06, 0.96 |
+     | `otlp-logs-tenants-c64` | 20261129t130439740z, 20261129t131142182z, then 20261129t131447876z | 1.30, 0.99, 1.09 |
+     | `otlp-spans-c64` | 20261129t131447876z (387k, 557k, 420k rows/s) | 1.09 |
+
+     None rises monotonically. Spans keeps window-to-window variance. The
+     change alters the experiment, so the A and B records (30 s dwell) are
+     not like-for-like comparisons for the closeout sweep.
 
 ### Runners
 

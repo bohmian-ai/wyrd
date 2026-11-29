@@ -135,14 +135,55 @@ names are left to implementation.
    set the target to its raw size. Expect exactly one artifact, every row and
    physical sort order. Today this produces two artifacts. This focused owner
    test proves physical ordering without the journey's sorting readback helper.
+
+   *Evidence:* `scribe::staging_runtime::tests::a_direct_claim_publishes_one_globally_sorted_object`
+   (`staging_runtime.rs`; batches of odd then even event times, target equal
+   to the generation's raw bytes). RED (commit `9a68756ed`): `a direct claim
+   publishes exactly one object`, left 2, right 1. GREEN after `7d2dc8332`:
+   one object whose event times read back in file order as `0..131_072`.
 2. **Owner test — Variant layout.** Give a cold key a consistent Variant
    shape. Expect the final object to be shredded. Today it is canonical.
    Keep this focused proof with the direct encoding owner and existing sampler.
+
+   *Evidence:* `scribe::staging_runtime::tests::a_direct_claim_shreds_its_object_with_a_sampled_layout`
+   (2,000 canonical rows of `{"status":n,"route":"api"}`, empty layout
+   cache). RED (`9a68756ed`): `the final object is shredded with the claim's
+   sampled layout`. GREEN after `7d2dc8332`: the object's `v` storage has
+   `typed_value`, and the process layout cache holds the learned layout for
+   the table (the install at `encode_direct`).
 3. **Journey — one published object without a local run.** Extend
    `crates/wyrd/wyrd-testing/tests/bifrost/scribe/staging.rs:483::a_target_size_key_publishes_without_a_local_run`.
    Raise its row count above 102,400 and assert one published object through
    the existing SDK → WyrdTestServer + repository Postgres → SDK journey.
    The current multi-candidate direct encoder supplies RED for object count.
+
+   *Evidence:* the journey now writes 131,072 rows in two requests (32,768,
+   then 98,304) under a test-specific 16 MiB target (`ONE_OBJECT_TARGET_BYTES`),
+   so the key freezes once, on the second request, holding two stored batches
+   that span two encoder candidates. It asserts no staged run names the table at
+   the paused commit, `objects.len() == 1` and that object's row count.
+   The shared `DIRECT_TARGET_BYTES`/`DIRECT_ROWS` remain for the other direct
+   case. RED (`9a68756ed`): `a direct claim publishes exactly one object`,
+   left 2, right 1, after the no-local-run assertion passed. GREEN after
+   `7d2dc8332` (2.96 s).
+
+   *Diagnosis (fixture, before RED):*
+   - **Symptom:** the first sizing (65,536 + 65,536 rows, 1 MiB target) and
+     then 32,768 + 98,304 rows at 1 MiB failed at the second append with
+     `IngestBusy`.
+   - **Evidence:** with `WYRD_LOG=info,vala_bifrost_redux=debug`, the first
+     request already froze generation 1 and entered `encode_direct`, and
+     `bifrost_scribe_rejections_total{reason="unstaged"}` counted the refusals.
+     The identity trace shows `sub_principal_id` and `act_principal_id` at
+     1,310,724 bytes each for 32,768 rows.
+   - **Cause:** the stamped managed columns make one 32,768-row request retain
+     about 7.6 MB, above the 1 MiB target. Its paused publication then held
+     immutable bytes at the unstaged bound (`admission.rs:143`), so the
+     second request was refused.
+   - **Fix site:** this test's geometry only. A read-only Codex
+     diagnostician, given the command, trace and diff, reached the same cause
+     and fix site, and recommended asserting the object count before indexing
+     it. Both were applied.
 
 ### Verification
 
@@ -160,6 +201,15 @@ dependency-backed focused tests. The existing journey's exact command is:
 mise exec -- scripts/postgres/with-test-postgres.sh -- cargo nextest run --locked -p wyrd-testing --test scribe -P journey --run-ignored=all -E 'test(=staging::a_target_size_key_publishes_without_a_local_run)'
 ```
 
+Exact selectors used:
+
+```sh
+mise exec -- cargo nextest run --locked -p vala-bifrost-redux --lib -E 'test(=scribe::staging_runtime::tests::a_direct_claim_publishes_one_globally_sorted_object) | test(=scribe::staging_runtime::tests::a_direct_claim_shreds_its_object_with_a_sampled_layout)'
+```
+
+Both owner tests need a Tokio runtime for the lazy publisher pool, so they are
+`#[tokio::test]`. They need no Postgres, so they run without the wrapper.
+
 Run Cargo-backed checks sequentially, following TASK-004's Runners:
 
 ```sh
@@ -170,6 +220,29 @@ mise run lints
 mise run check:deps
 git diff --check
 ```
+
+*Evidence (after `7d2dc8332`, sequentially):*
+- `test:bifrost:integration:redux`: 1101/1101 passed.
+- `test:bifrost:journey:scribe`: 67 passed, 1 skipped.
+- `lints`, `check:deps` and `git diff --check`: clean.
+- `fmt`: no changes.
+
+*Reuse:*
+- `prepare_sorted_candidate` is now `sort_order` plus `gather`. The staged
+  path calls both once per candidate with the same lease as before.
+- `encode_single_object` orders the whole generation once and gathers
+  `FILE_CANDIDATE_TARGET_ROWS` chunks. One lease covers sort-key bytes,
+  4 + 16 position bytes per row and one chunk's share of the output bytes.
+  Each chunk is written into one `RollingArtifactWriter` with
+  `VariantPlan::Final` and `ArtifactPlan::SINGLE_OBJECT`.
+- A generation shredded in a layout other than the sampled one is
+  reconstructed with the existing `schema::logical_batch` before the writer
+  shreds it, as the claim merge does. The writer itself is unchanged.
+- `ClaimVariantSample::frozen` visits frozen batches in place without a
+  reservation.
+- The layout-cache install is assembly's call.
+- The publisher, direct selection, claim formation, WAL custody, staged path
+  and memtable are untouched.
 
 ## Part 2 — Retention / drift, then close TASK-004
 

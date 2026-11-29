@@ -2339,6 +2339,202 @@ mod tests {
         half_remove(&stage.member_directory(key, member_ids[1]), true);
         half_remove(&stage.member_directory(key, member_ids[2]), false);
     }
+
+    /// Freezes one generation of `batches` for `tenant` under their shared schema.
+    fn frozen_generation(tenant: DataTenantId, batches: Vec<RecordBatch>) -> FrozenMemtable {
+        let schema = batches[0].schema();
+        let arrow_bytes = batches
+            .iter()
+            .map(crate::scribe::memory::retained_arrow_bytes)
+            .sum();
+        FrozenMemtable {
+            seal_id: 1,
+            seal_key: SealKey::new(
+                tenant,
+                TableRef::new(BifrostNamespace::Bifrost, "staged_runtime"),
+                crate::test_support::day_partition(2026, 7, 14),
+            ),
+            shard_id: 1,
+            schema,
+            batches: batches.into(),
+            statistics: Arc::default(),
+            metas: vec![],
+            opened_at: std::time::Instant::now(),
+            closed_at: std::time::Instant::now(),
+            arrow_bytes,
+            charge: Arc::default(),
+        }
+    }
+
+    /// Encodes `frozen` as a direct claim with the target set to its raw size.
+    ///
+    /// Returns the scratch the sealed objects live in and the objects.
+    fn encode_direct_at_raw_size(
+        frozen: &FrozenMemtable,
+        memory: &crate::resources::ScribeResources,
+    ) -> (tempfile::TempDir, BoundedParquetArtifactSet) {
+        let root = tempfile::tempdir().expect("runtime root");
+        let stage_root = root.path().join("stage");
+        let wal_root = root.path().join("member-wal");
+        let scratch = root.path().join("objects");
+        for path in [&stage_root, &wal_root, &scratch] {
+            std::fs::create_dir_all(path).expect("fixture directory");
+        }
+        let node_id = NodeId::new(uuid::Uuid::from_u128(0xd1ec));
+        let stage = Arc::new(ScribeHotStage::new(stage_root));
+        let target = u64::try_from(frozen.arrow_bytes).expect("raw size fits u64");
+        let runtime = ScribeStagingRuntime::new(
+            Arc::clone(&stage),
+            publisher(stage, &wal_root, node_id),
+            StagingAssemblerConfig::new(target, std::time::Duration::from_mins(5), 4)
+                .expect("assembler controls"),
+        );
+        assert!(runtime.publishes_directly(frozen));
+        let layout = crate::tables::hourly_test_layout(frozen.schema.as_ref());
+        let binding = TenantTableBinding::resolve((
+            frozen.seal_key.tenant,
+            frozen.seal_key.table.clone(),
+        ))
+        .expect("tenant binding");
+        let direct = runtime
+            .direct_claim(
+                &StageMemberRequest {
+                    frozen,
+                    binding: &binding,
+                    layout: &layout,
+                    origin: StagedMemberOrigin {
+                        node_id,
+                        writer_epoch: WriterEpoch::new(1),
+                        shard: 1,
+                        generation: 7,
+                        wal: StagedLsnRange { min: 10, max: 19 },
+                    },
+                    memory: memory.clone(),
+                    ready_at: chrono::Utc::now(),
+                },
+                ClaimContext {
+                    schema: Arc::clone(&frozen.schema),
+                    layout: layout.clone(),
+                    sort_order_id: crate::catalog::layout::BIFROST_SORT_ORDER_ID,
+                    binding: binding.clone(),
+                },
+            )
+            .expect("direct claim");
+        let artifacts = runtime
+            .encode_direct(&direct, frozen, &scratch, memory.clone())
+            .expect("direct claim encodes");
+        (root, artifacts)
+    }
+
+    /// Reads every row of one sealed object in file order.
+    fn read_object(path: &Path) -> RecordBatch {
+        let file = std::fs::File::open(path).expect("sealed object");
+        let batches =
+            parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(file)
+                .expect("object reader")
+                .build()
+                .expect("object batches")
+                .collect::<Result<Vec<_>, _>>()
+                .expect("object rows");
+        arrow::compute::concat_batches(&batches[0].schema(), &batches).expect("object batch")
+    }
+
+    /// A target-size key whose rows span two candidates publishes one object in sort order.
+    ///
+    /// The two stored batches hold 65,536 even and 65,536 odd event times, so
+    /// the key's sort order interleaves them and neither batch is a sorted
+    /// slice of the object.
+    #[tokio::test]
+    async fn a_direct_claim_publishes_one_globally_sorted_object() {
+        let schema = runtime_schema();
+        let batch = |parity: i64| {
+            RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![Arc::new(
+                    TimestampMicrosecondArray::from_iter_values(
+                        (0..65_536_i64).map(|row| row * 2 + parity),
+                    )
+                    .with_timezone("+00:00"),
+                )],
+            )
+            .expect("fixture batch")
+        };
+        let frozen = frozen_generation(DataTenantId::new_v7(), vec![batch(1), batch(0)]);
+
+        let (_root, artifacts) =
+            encode_direct_at_raw_size(&frozen, &crate::resources::ScribeResources::for_test());
+
+        assert_eq!(artifacts.len(), 1, "a direct claim publishes exactly one object");
+        let object = read_object(&artifacts[0].scratch_path);
+        let times = object
+            .column(0)
+            .as_any()
+            .downcast_ref::<TimestampMicrosecondArray>()
+            .expect("event times");
+        assert_eq!(
+            times.values().to_vec(),
+            (0..131_072_i64).collect::<Vec<_>>(),
+            "the object holds every row in physical sort order"
+        );
+    }
+
+    /// A cold target-size key with a consistent Variant shape publishes a shredded object.
+    ///
+    /// No layout is cached for the table, so the generation is canonical; the
+    /// object's layout comes from the claim's own sample, and the process
+    /// learns it for later generations.
+    #[tokio::test]
+    async fn a_direct_claim_shreds_its_object_with_a_sampled_layout() {
+        let json: arrow::array::ArrayRef = Arc::new(arrow::array::StringArray::from_iter_values(
+            (0..2_000).map(|row| format!(r#"{{"status":{row},"route":"api"}}"#)),
+        ));
+        let variant: arrow::array::ArrayRef = parquet_variant_compute::json_to_variant(&json)
+            .expect("valid JSON")
+            .into();
+        let variant = arrow::compute::cast(&variant, &wyrd_types::variant::variant_storage_type())
+            .expect("Variant storage casts to the stored shape");
+        let batch = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![
+                Field::new(
+                    "event_time",
+                    DataType::Timestamp(TimeUnit::Microsecond, Some("+00:00".into())),
+                    false,
+                ),
+                wyrd_types::variant::variant_field("v", true),
+            ])),
+            vec![
+                Arc::new(
+                    TimestampMicrosecondArray::from_iter_values(0..2_000).with_timezone("+00:00"),
+                ),
+                variant,
+            ],
+        )
+        .expect("variant batch");
+        let tenant = DataTenantId::new_v7();
+        let frozen = frozen_generation(tenant, vec![batch]);
+        let memory = crate::resources::ScribeResources::for_test();
+
+        let (_root, artifacts) = encode_direct_at_raw_size(&frozen, &memory);
+
+        assert_eq!(artifacts.len(), 1);
+        let object = read_object(&artifacts[0].scratch_path);
+        let DataType::Struct(storage) = object.schema().field_with_name("v").expect("v").data_type().clone()
+        else {
+            panic!("Variant storage is a struct");
+        };
+        assert!(
+            storage.find("typed_value").is_some(),
+            "the final object is shredded with the claim's sampled layout"
+        );
+        assert!(
+            memory
+                .variant_layouts()
+                .physical_for_test(tenant, &frozen.seal_key.table)
+                .is_some(),
+            "the learned layout is installed for later generations"
+        );
+    }
+
 }
 
 /// Postgres-backed recovery proofs for the staged backlog gauges.
@@ -2744,4 +2940,5 @@ mod pg_tests {
         assert_eq!(kept, live, "the finished claim's members are retired");
         assert_eq!(restarted.ready_keys().expect("ready index"), vec![key]);
     }
+
 }

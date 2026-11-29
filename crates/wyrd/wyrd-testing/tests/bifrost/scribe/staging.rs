@@ -430,6 +430,20 @@ const DIRECT_LARGE_BYTES: u64 = 256 * 1024 * 1024;
 /// Rows in the direct-case request.
 const DIRECT_ROWS: i64 = 65_536;
 
+/// Rows the one-object direct case writes: more than one 102,400-row encoder
+/// candidate, so a key encoded candidate by candidate would publish several
+/// objects.
+const ONE_OBJECT_ROWS: i64 = 2 * DIRECT_ROWS;
+
+/// Rows of the one-object case's first request, which stays under
+/// [`ONE_OBJECT_TARGET_BYTES`] so the key freezes only on the second.
+const ONE_OBJECT_FIRST_ROWS: usize = 32_768;
+
+/// Hot object target for the one-object case: above the first request's
+/// retained bytes with the stamped columns (about 7.6 MB) and below both
+/// requests' (about 30 MB).
+const ONE_OBJECT_TARGET_BYTES: u64 = 16 * 1024 * 1024;
+
 /// Lists the staged runs whose footer facts name `table_name`.
 ///
 /// # Panics
@@ -463,21 +477,23 @@ fn runs_naming(data_root: &std::path::Path, table_name: &str) -> Vec<std::path::
         .collect()
 }
 
-/// A key frozen at the hot object target publishes as its own claim, with no
-/// local run, and its rows stay readable once each across a restart.
+/// A key frozen at the hot object target publishes as one object of its own
+/// claim, with no local run, and its rows stay readable once each across a
+/// restart.
 ///
-/// One request fills the key past its 1 MiB target, so it freezes on size. The
+/// Two requests fill the key past its 16 MiB target, so it freezes on size
+/// holding two stored batches whose rows span two encoder candidates. The
 /// publication pauses at its fenced commit, where its rows still hold
 /// immutable memory and so count against the unstaged bound; at that moment no staged run names
 /// the table, because a target-size key is encoded straight from its frozen
-/// rows into the object it publishes. After the commit the rows read back once,
-/// and again after a restart.
+/// rows into the one object it publishes. After the commit the rows read back
+/// once, and again after a restart.
 ///
 /// # Panics
 ///
 /// Panics when the server cannot start or restart, an append or read fails,
-/// the publication never reaches its commit, a staged run names the table, or
-/// a row is lost or duplicated.
+/// the publication never reaches its commit, a staged run names the table,
+/// the claim publishes more than one object, or a row is lost or duplicated.
 #[tokio::test]
 #[ignore = "requires Postgres and object storage"]
 async fn a_target_size_key_publishes_without_a_local_run() {
@@ -486,7 +502,7 @@ async fn a_target_size_key_publishes_without_a_local_run() {
         DIRECT_LARGE_BYTES,
         DIRECT_LARGE_BYTES,
         DEFAULT_GENERATION_MAX_AGE,
-        DIRECT_TARGET_BYTES,
+        ONE_OBJECT_TARGET_BYTES,
     )
     .expect("the direct geometry is valid");
     let faults = PersistenceFaults::default();
@@ -508,12 +524,15 @@ async fn a_target_size_key_publishes_without_a_local_run() {
     let key = tenant_key(&server, tenant).await;
     let client = endpoint_client(&server, &key);
 
-    let mut expected: Vec<i64> = (0..DIRECT_ROWS)
+    let mut expected: Vec<i64> = (0..ONE_OBJECT_ROWS)
         .map(|row| row.wrapping_mul(0x9E37_79B9_7F4A_7C15_u64.cast_signed()))
         .collect();
-    append_values(&client, &table, Uuid::now_v7(), &expected)
-        .await
-        .expect("the target-size request is acknowledged");
+    let (first, second) = expected.split_at(ONE_OBJECT_FIRST_ROWS);
+    for request in [first, second] {
+        append_values(&client, &table, Uuid::now_v7(), request)
+            .await
+            .expect("the request is acknowledged");
+    }
     expected.sort_unstable();
     tokio::time::timeout(CLAIM_DEADLINE, barrier.wait_before_publication())
         .await
@@ -529,8 +548,13 @@ async fn a_target_size_key_publishes_without_a_local_run() {
         .expect("the fenced commit lands");
     barrier.release_after_publication();
     server.flush_bifrost().await.expect("the claim settles");
+    let objects = server
+        .published_hot_files_for_test(tenant, BifrostNamespace::Datasets.as_str(), &name)
+        .await
+        .expect("published hot files are inspectable");
+    assert_eq!(objects.len(), 1, "a direct claim publishes exactly one object");
     assert_eq!(
-        published_rows(&server, tenant, &name).await,
+        objects[0].row_count,
         expected.len() as u64,
         "the direct claim publishes every row once"
     );

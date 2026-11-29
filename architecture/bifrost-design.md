@@ -841,7 +841,8 @@ IDs onto the running count, so the count may change across restarts.
 
 All shards on a data volume submit encoded SLICE and COMMIT records to one WAL
 writer. Its two-slot pipeline shares group commit across shards: one sync covers
-waiting work from multiple shards, while fences remain per tenant and group.
+waiting work from multiple shards, and each group fences in one PostgreSQL
+transaction across its tenants.
 A WAL sync covers every append that finished before it began, appends continue
 while it runs, and a sync whose appends an earlier sync already covered issues
 no `fdatasync`. The volume writer owns the blocking WAL IO workers. Deployment
@@ -959,23 +960,30 @@ are projected exactly once before later WAL mutation. Both slots and conversion
 ownership stay charged through global, tenant and table accounting until
 settlement or transfer. Preserve FlushAll queue semantics; cancellation never
 abandons submitted IO. A synced but unfenced group
-stays provisional. When a later tenant's fence fails after an earlier tenant's
-fences in the same group were accepted, the writer stops dispatch and later
-fencing, drains submitted IO and retains both slots and their charges for
-fail-closed restart recovery. Unresolved acceptance and post-fence insertion
-failure retain the same ownership. A known failure with no accepted or uncertain
+stays provisional. A fence transaction commits all of its batches or none, so
+an operational failure never leaves some of a group's tenants accepted and
+others failed. Unresolved acceptance and post-fence insertion failure stop
+dispatch and later fencing, drain submitted IO and retain both slots and their
+charges for fail-closed restart recovery. A known failure with no accepted or uncertain
 batches drains IO, refuses affected waiters and releases settled ownership;
 normal per-batch conflicts retain rollback/reoffer behavior. A later failure
 never undoes an earlier group's visibility or ACK.
 
-Each tenant's group uses one multi-row INSERT in its existing tenant transaction, then one batched SELECT for conflicting identities if
-needed. Classify each batch by full durable key in original group order;
-RETURNING order is not input order. A contradictory duplicate rolls back that
-tenant group's fresh rows. Retain the scheduler's repeated-identity guard.
-One COMMIT per tenant remains; an ambiguous result uses batched resolution in
-a fresh tenant transaction, retries identical absent fences, and poisons on
-unavailable/contradictory authority. RLS, group ownership and transaction
-counts do not change. Versioning adds no normal-ingest PostgreSQL call.
+Each group records the fences of all its batches, across every tenant, in one
+operator-session transaction: one multi-row INSERT, then one batched SELECT for
+conflicting identities if needed, then one COMMIT. Every row names its batch's
+authenticated tenant as `data_tenant_id`, every statement names
+`data_tenant_id` explicitly, and each waiter receives only its own batch's
+outcome. Without a conflict or ambiguous commit a group uses exactly one fence
+transaction, whatever its tenant count. Classify each batch by full durable key
+in original group order; RETURNING order is not input order. A contradictory
+duplicate refuses only its own batch: it rolls back the group's transaction and
+the group's other batches are re-offered together in one new transaction.
+Retain the scheduler's repeated-identity guard. An ambiguous result uses one
+batched resolution for the group in a fresh operator transaction, retries
+identical absent fences, and poisons on unavailable/contradictory authority.
+Group ownership does not change, and tenant reads of fences stay on
+`TenantConn`. Versioning adds no normal-ingest PostgreSQL call.
 No request is acknowledged before WAL sync and its durable fence commit.
 Accepted rows and inspection visibility are published and the committed mirror
 is updated before success ACK. WAL-group sync is the only fsync on the append

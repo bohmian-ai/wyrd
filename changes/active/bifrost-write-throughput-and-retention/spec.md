@@ -1,6 +1,6 @@
 ---
 id: SPEC-bifrost-write-throughput-and-retention
-revision: 5
+revision: 6
 status: approved
 ---
 
@@ -29,6 +29,13 @@ The earlier retention and CPU work remains existing context and protected
 behavior, not new implementation scope. Historical packets stay under
 review/revision-3-packet/.
 
+Revision 6, approved by the maintainer, changes how a WAL group fences in PostgreSQL. Checkpoint 5
+showed 100-tenant uniform traffic at 0.51× the single-key rate because each
+group opened one fence transaction per tenant. Revision 6 fences each group
+with one transaction covering all its tenants (REQ-030); the decision and
+evidence are in design/group-fence.md. Revision 5 requirements stay approved
+except where revision 6 amends REQ-014, REQ-016, REQ-017 and REQ-021.
+
 ## Retained pipeline and acceptance behavior
 
 The following revision-4 obligations remain, with two-slot WAL ownership moved
@@ -36,7 +43,7 @@ to the volume writer and generation barriers applied to affected keys. The
 original pipeline approach is described in design/pipeline-implementation-proposal.md.
 
 **REQ-014 — Repeated bounded overlap.** The volume WAL writer has exactly two group slots,
-including collection/preparation, one ordered WAL producer and one tenant-fencing
+including collection/preparation, one ordered WAL producer and one group-fencing
 operation at a time. After N is synced, N+1 can write and sync while N fences.
 After N settles, reuse its slot for subsequent groups whenever eligible input and
 resources permit. Only the oldest group may fence or publish visibility. Two
@@ -57,7 +64,7 @@ no intentional delay. These are private initial constants, not public options.
 
 **REQ-016 — Identity and durable acceptance.** Exclude an in-flight
 `(tenant, table, batch_id)` from the other slot until its owner settles, preserving
-per-table FIFO while other eligible tables proceed. Keep batched tenant SQL,
+per-table FIFO while other eligible tables proceed. Keep the batched group fence (REQ-030),
 retained-version comparisons, conflict classification and cross-pod PostgreSQL
 arbitration. Success requires synced SLICE/COMMIT segments, accepted fencing and
 visibility. A synced but unfenced attempt remains provisional. No additional
@@ -66,9 +73,9 @@ normal ACK-path SQL, sync or cleanup wait is introduced.
 **REQ-017 — Explicit failure ownership.** A known failure with no accepted or
 uncertain batches drains submitted IO, refuses affected waiters and releases
 settled ownership before allowing progress. Normal per-batch conflicts retain
-existing rollback/reoffer behavior. If earlier tenants accepted before a later
-tenant operational failure, or bounded SQL reconciliation cannot resolve
-acceptance, stop dispatch and later fencing, retain both slots and charges,
+rollback/reoffer behavior, now at group scope (REQ-030). A fence transaction
+commits all its batches or none, so a group never holds some tenants accepted and others failed. If
+bounded SQL reconciliation cannot resolve a group's acceptance, stop dispatch and later fencing, retain both slots and charges,
 drain submitted IO and use existing fail-closed restart recovery. Apply the
 same retained-ownership rule to post-fence insertion failure. Recovery restores
 canonical accepted batches, including lost responses, and suppresses unfenced
@@ -98,8 +105,8 @@ blocking; it does not establish measured production throughput or CPU gains.
 **REQ-021 — Shared volume WAL.** All shards on one data volume submit encoded
 SLICE and COMMIT records to one WAL writer. Its reused two-slot pipeline performs
 one sync covering waiting work from multiple shards; adding CPU shards does not
-split group commit into per-shard WAL streams. Fences remain per tenant and per
-group. Single-volume delivery comes first; multiple volumes are deferred until
+split group commit into per-shard WAL streams. Each group fences in one
+PostgreSQL transaction (REQ-030). Single-volume delivery comes first; multiple volumes are deferred until
 a deployment asks for them, with one WAL per volume.
 
 **REQ-022 — Retirement and WAL cap.** Each key tracks its earliest unflushed WAL
@@ -193,6 +200,37 @@ applicable, precedes the final sweep. A VALID exit alone does not establish
 improvement. Mixed,
 incompatible or inconclusive evidence leaves performance qualification pending.
 
+**REQ-030 — One fence transaction per group.** After a group's WAL sync, Scribe
+records the fences of every batch in the group, across all its tenants, in one
+PostgreSQL transaction: one multi-row insert, at most one batched read of
+conflicting identities, and one commit. Without a conflict or an ambiguous
+commit, a group uses exactly one fence transaction whether it carries one
+tenant or many; this prevents fence cost, and so acknowledgement latency, from
+growing with tenant count.
+
+- Tenancy: the transaction runs on the audited operator session. Each fence
+  row's `data_tenant_id` is the authenticated tenant of its batch, and every
+  statement names `data_tenant_id` explicitly. The fence returns only each
+  batch's own outcome (committed, idempotent replay or conflict) to that batch's
+  waiter; no tenant's fence row is returned to, or classified for, another
+  tenant's request. Tenant-scoped fence reads elsewhere stay on `TenantConn`.
+  The operator use is confined to the fence owner and declared to the
+  tenant-isolation check like the existing operator reads.
+- Conflicts: classification stays per batch by full durable key, in original
+  group order, under the batch's retained table version. A contradictory
+  duplicate refuses only its own batch: it rolls back the group's transaction,
+  and the group's other batches, from every tenant, are re-offered together in
+  one new transaction. They are never refused because of it.
+- Ambiguity and failure: an ambiguous commit result is resolved by one batched
+  read for the whole group in a fresh operator transaction; identical absent
+  fences are retried and unavailable or contradictory authority poisons, as
+  today. Each fence transaction commits all of its batches or none, so an
+  operational failure never leaves some of a group's tenants accepted and
+  others failed (the partial-acceptance case of REQ-017).
+- Waits: the append path still waits only on the WAL sync and this one fence
+  commit, both sanctioned. No migration, new table, column, policy or function
+  is added; the existing `operator_access` policy admits the write.
+
 ## Scope and implementation flow
 
 Delivery order is shared WAL, key routing, per-key flush, then staging and
@@ -258,6 +296,28 @@ use the same custody and recovery model.
   volume-stream coordinates; shutdown freezes keys independently. Retry
   limits, safe deletion and cleanup health remain unchanged.
 
+## Enacted authority revisions (revision 6)
+
+The maintainer approved these with revision 6; they are enacted.
+
+- architecture/bifrost-design.md, Shards and hierarchical ownership (line 844):
+  "while fences remain per tenant and group" becomes "and each group fences in
+  one PostgreSQL transaction across its tenants".
+- architecture/bifrost-design.md, Append, rotation, and staging (lines 971–977):
+  each group's fences use one multi-row INSERT and at most one batched conflict
+  SELECT in one operator-session transaction with one COMMIT, rows naming their
+  batch's authenticated tenant; a contradictory duplicate refuses only its own
+  batch; ambiguity uses batched resolution in a fresh operator transaction.
+  "One COMMIT per tenant remains" and "RLS, group ownership and transaction
+  counts do not change" are replaced. The sentence on a later tenant's fence
+  failing after earlier tenants' acceptance (lines 960–963) is removed, since a
+  group's fences commit together.
+- architecture/wyrd-security-posture.md, tenant transaction section (after
+  line 1241): name the Scribe group fence as a confined operator-session write
+  of server-authored control rows for authenticated tenants, beside the
+  existing Scribe WAL-stream operator reads; it is not a general RLS bypass and
+  returns no tenant's rows to another tenant.
+
 ## Acceptance and approval
 
 The single new task carries the ordered test-first scenarios against these IDs.
@@ -267,3 +327,19 @@ remaining conditional design decision. The WAL-cap setting and delivery order
 are settled. The maintainer approved revision 5 and the proposed architecture
 revisions; those authority revisions are enacted. Affected implementation may
 proceed under TASK-004.
+
+Revision 6 acceptance, delivered as a TASK-004 remediation task:
+
+- A journey with many tenants in one WAL group: every batch is acknowledged and
+  visible to its own tenant only, and the group used one fence transaction.
+- A contradictory duplicate from one tenant in a mixed group refuses that batch
+  only; other tenants' batches in the group are acknowledged.
+- An ambiguous group commit resolves every batch to its true outcome; an
+  unresolvable one poisons and recovers through restart as today.
+- A tenant reading fences through `TenantConn` still sees only its own rows.
+- otlp-logs-tenants-c64 and the skewed case (one big tenant plus 1,000 small
+  tenants, REQ-029) are re-measured on a clean full
+  writes sweep and compared with the single-key case and with record
+  `20261129t170327902z-05e951243`. Pass bar, approved with revision 6:
+  otlp-logs-tenants-c64 reaches at least 0.9× the single-key otlp-logs-c64
+  rows/s in the same clean sweep, every case VALID.

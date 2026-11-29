@@ -1242,6 +1242,14 @@ commit/rollback ownership. The exception is confined to those owner methods,
 not arbitrary raw connections, extra statements or new bypasses. Other tenant
 work continues through TenantConn.
 
+The Scribe group fence is a confined operator-session write, beside Scribe's
+WAL-stream operator reads. After a WAL group syncs, one `OperatorPool`
+transaction records `vala.scribe_batch_commits` control rows for every batch in
+the group. Each row's tenant is its batch's authenticated tenant, every
+statement names `data_tenant_id`, and each waiter receives only its own batch's
+outcome, never another tenant's row. It is not a general RLS bypass; tenant
+reads of fences stay on TenantConn.
+
 Postgres enforces only tenant isolation and table-local invariants that hold
 for every login. Wyrd's RBAC is the single permission model: migrations add no
 per-command, per-column, or per-login permissions, and Wyrd creates no role and

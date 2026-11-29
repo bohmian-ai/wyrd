@@ -1005,6 +1005,12 @@ async fn staged_rows_restore_and_retire_once_after_their_receipt_is_deleted() {
         append_values(&client, &table, batch_id, &rows)
             .await
             .expect("the batch is acknowledged");
+        // The append's audit decision shares the WAL segment, so it lands
+        // before the freeze and is staged with the batch.
+        server
+            .settle_bifrost_outbox()
+            .await
+            .expect("the outbox settles");
         let scribe = server.bifrost_scribe().expect("the pod owns a Scribe");
         scribe
             .flush_writable_for_test()

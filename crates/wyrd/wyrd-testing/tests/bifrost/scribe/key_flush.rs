@@ -39,12 +39,14 @@ const PRESSURE_ROW_BYTES_GUESS: usize = 200;
 
 /// Sixteenths of the hot target each pressure key holds before the last
 /// one, in write order: the largest is neither first nor last, so only
-/// largest-first selection names it. They hold 50/64 of the budget.
-const PRESSURE_SIXTEENTHS: [usize; 4] = [12, 14, 11, 13];
+/// largest-first selection names it. They hold 41/64 of the budget, which
+/// leaves room under 7/8 for the audit log key their requests fill.
+const PRESSURE_SIXTEENTHS: [usize; 4] = [9, 14, 8, 10];
 
 /// Sixty-fourths of the budget the pod holds once the last pressure key
-/// writes: past 7/8 (56/64) with every key still below its own target.
-const PRESSURE_SIXTY_FOURTHS: usize = 59;
+/// writes: past 7/8 (56/64) with every key still below its own target, and
+/// the last key smaller than the largest.
+const PRESSURE_SIXTY_FOURTHS: usize = 57;
 
 /// Sixteenths of the hot target each full-budget key fills to: four of them,
 /// with the audit log's own writable key, leave less than one hot target of
@@ -314,10 +316,11 @@ async fn fill_to(
 /// and only as many as bring it back under.
 ///
 /// On one shard with a 1 MiB hot target and a 4 MiB budget, four tables
-/// fill to between 11 and 14 sixteenths of the target each by measured
-/// writable bytes, the largest second. With the audit log's own writable
-/// key, the pod holds at most 7/8 of the budget: nothing freezes. A fifth
-/// table fills until the pod holds 59/64, with every key still below its
+/// fill to between 8 and 14 sixteenths of the target each by measured
+/// writable bytes, the largest second. Every request also adds an audit row;
+/// once the outbox settles, the audit log's own writable key is counted too,
+/// and the pod holds at most 7/8 of the budget: nothing freezes. A fifth
+/// table fills until the pod holds 57/64, with every key still below its
 /// own target. The 14-sixteenth key, neither the oldest nor the
 /// newest, freezes; the other four stay writable with nothing frozen. Every
 /// acknowledged row reads back exactly once.
@@ -351,6 +354,10 @@ async fn memory_pressure_freezes_the_largest_keys_first() {
         .await;
         tables.push((name, table, written));
     }
+    server
+        .settle_bifrost_outbox()
+        .await
+        .expect("every request's audit row reaches Scribe");
     let held = tables
         .iter()
         .flat_map(|(name, _, _)| buckets(&server, name))

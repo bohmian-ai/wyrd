@@ -20,7 +20,7 @@
 //! Version 8 is the only accepted format. Earlier segment versions are rejected
 //! before replay.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::{File, OpenOptions};
 use std::io::{self, IoSlice, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -105,6 +105,10 @@ pub(crate) fn arm_retain_failure_for_test() {
 pub struct WalLsn(u64);
 
 impl WalLsn {
+    /// A bound above every LSN an epoch assigns: retiring below it releases
+    /// every append a shard made.
+    pub(crate) const END: Self = Self(u64::MAX);
+
     /// Construct a WAL LSN from a raw u64.
     #[must_use]
     pub const fn new(value: u64) -> Self {
@@ -2157,12 +2161,14 @@ struct SegmentOwners {
     /// Retained references by segment, counted per owning shard, so one
     /// shard's release never consumes another shard's reference.
     references: HashMap<PathBuf, HashMap<u8, usize>>,
-    /// Shards with records in a segment they have not yet retired.
+    /// Shards with records in a segment they have not yet retired, with
+    /// each shard's newest LSN there.
     ///
     /// An append registers its shard here under the lane lock, before any
-    /// generation retains the segment; the shard's own retirement of the
-    /// segment clears it.
-    appended: HashMap<PathBuf, BTreeSet<u8>>,
+    /// generation retains the segment. The shard's own retirement clears it
+    /// only when the retirement covers that newest LSN: a retirement queued
+    /// before a later append must not release the later append's records.
+    appended: HashMap<PathBuf, BTreeMap<u8, WalLsn>>,
     /// Bytes of every segment this writer appended to or retained, kept
     /// until the file is deleted: the volume's retained WAL.
     live: HashMap<PathBuf, u64>,
@@ -2238,16 +2244,17 @@ impl SegmentOwners {
     }
 
     /// Records that `shard` has appended `bytes` of records, plus any new
-    /// segment header, to `path`.
-    fn appended(&mut self, path: &Path, shard: u8, bytes: u64) {
+    /// segment header, to `path`, the newest at `lsn`.
+    fn appended(&mut self, path: &Path, shard: u8, bytes: u64, lsn: WalLsn) {
         let live = self.live.entry(path.to_path_buf()).or_default();
         *live = live.saturating_add(bytes);
-        if let Some(shards) = self.appended.get_mut(path) {
-            shards.insert(shard);
-        } else {
-            self.appended
-                .insert(path.to_path_buf(), BTreeSet::from([shard]));
-        }
+        let newest = self
+            .appended
+            .entry(path.to_path_buf())
+            .or_default()
+            .entry(shard)
+            .or_insert(lsn);
+        *newest = (*newest).max(lsn);
     }
 
     /// Forgets the bytes of `path` once its file is deleted.
@@ -2274,10 +2281,13 @@ impl SegmentOwners {
         }
     }
 
-    /// Records that `shard` is done with the records it appended to `path`.
-    fn retired(&mut self, path: &Path, shard: u8) {
+    /// Records that `shard` is done with the records it appended to `path`
+    /// below `below`; a newer append keeps its claim.
+    fn retired(&mut self, path: &Path, shard: u8, below: WalLsn) {
         if let Some(shards) = self.appended.get_mut(path) {
-            shards.remove(&shard);
+            if shards.get(&shard).is_some_and(|newest| *newest < below) {
+                shards.remove(&shard);
+            }
             if shards.is_empty() {
                 self.appended.remove(path);
             }
@@ -2397,6 +2407,25 @@ impl WalHandle {
         self.writer.retire_segments(self.shard_id, segments)
     }
 
+    /// Releases this handle's references as [`Self::retire_segments`] does,
+    /// but each segment's append claim only for appends below its bound.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::retire_segments`].
+    pub(crate) fn retire_segments_below(
+        &self,
+        segments: &[(WalSegmentRef, WalLsn)],
+    ) -> Result<(), ScribeError> {
+        self.writer.retire_segments_below(self.shard_id, segments)
+    }
+
+    /// The LSN the volume's next append receives; every later append's LSN
+    /// is at least this.
+    pub(crate) fn next_lsn(&self) -> WalLsn {
+        WalLsn::new(self.writer.next_lsn.load(Ordering::Acquire))
+    }
+
     /// Retains closed WAL segments for one pending immutable generation.
     ///
     /// # Errors
@@ -2420,21 +2449,6 @@ impl WalHandle {
     ) -> Result<(), ScribeError> {
         self.writer
             .release_replay_pin(self.shard_id, segment, delete_if_unreferenced)
-    }
-
-    /// Closes the volume's current segment when none of this shard's active
-    /// buckets own it.
-    ///
-    /// # Errors
-    ///
-    /// Returns the writer state-lock or segment synchronization error.
-    pub(crate) fn close_segments_if_unowned(
-        &self,
-        segments: &[WalSegmentRef],
-        active_paths: &HashSet<PathBuf>,
-    ) -> Result<(), ScribeError> {
-        self.writer
-            .close_segments_if_unowned(VOLUME_LANE, segments, active_paths)
     }
 }
 
@@ -2872,6 +2886,7 @@ impl WalWriter {
                 segment.path(),
                 shard_id,
                 new_segment_bytes.saturating_add(encoded_bytes),
+                lsn,
             );
         // The logical end, not the file length: a recycled file is longer.
         let prior_file_len = state.current_segment_size;
@@ -3116,12 +3131,35 @@ impl WalWriter {
     /// or when a releasable segment cannot be deleted durably.
     ///
     /// `shard` is done with these segments: one of its references to each is
-    /// released, along with its unretained-append claim. A segment becomes
-    /// releasable only once no shard needs it.
+    /// released, along with its whole unretained-append claim. A segment
+    /// becomes releasable only once no shard needs it.
     pub(crate) fn retire_segments(
         &self,
         shard: u8,
         segments: &[WalSegmentRef],
+    ) -> Result<(), ScribeError> {
+        let segments = segments
+            .iter()
+            .map(|segment| (segment.clone(), WalLsn::END))
+            .collect::<Vec<_>>();
+        self.retire_segments_below(shard, &segments)
+    }
+
+    /// Retires as [`Self::retire_segments`] does, releasing each segment's
+    /// append claim only when `shard`'s newest append there is below the
+    /// segment's bound.
+    ///
+    /// The shard owner bounds a retirement by the LSN its oldest unregistered
+    /// append can have, because the retirement runs later in the background:
+    /// an append made after it was planned keeps its segment owned.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::retire_segments`].
+    pub(crate) fn retire_segments_below(
+        &self,
+        shard: u8,
+        segments: &[(WalSegmentRef, WalLsn)],
     ) -> Result<(), ScribeError> {
         let mut releasable = Vec::new();
         let mut owners = self
@@ -3130,9 +3168,9 @@ impl WalWriter {
             .map_err(|_| ScribeError::Internal {
                 detail: "WAL retirement reference lock poisoned".to_owned(),
             })?;
-        for segment in segments {
+        for (segment, below) in segments {
             owners.release(&segment.path, shard);
-            owners.retired(&segment.path, shard);
+            owners.retired(&segment.path, shard, *below);
             if !owners.owned(&segment.path) {
                 releasable.push(segment.path.clone());
             }
@@ -3197,77 +3235,6 @@ impl WalWriter {
             self.delete_closed_segments(std::slice::from_ref(&segment.path))?;
         }
         Ok(())
-    }
-
-    /// Close a current segment after its final active bucket is detached.
-    ///
-    /// The segment remains on disk while its immutable generation is pending;
-    /// the normal grace-period retirement then removes it. Closing here avoids
-    /// retaining a low-volume current file forever when no later append causes
-    /// a size rollover.
-    ///
-    /// Only `shard_id`'s state is locked: a segment belongs to the one shard
-    /// that wrote it, and locking every shard would wait behind other shards'
-    /// appends and fsyncs.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ScribeError::Internal`] when `shard_id` has no WAL state or its
-    /// lock is poisoned, or returns the segment synchronization error before
-    /// ownership is cleared.
-    pub(crate) fn close_segments_if_unowned(
-        &self,
-        shard_id: u8,
-        segments: &[WalSegmentRef],
-        active_paths: &HashSet<PathBuf>,
-    ) -> Result<(), ScribeError> {
-        let candidates = segments
-            .iter()
-            .map(|segment| segment.path.clone())
-            .filter(|path| !active_paths.contains(path))
-            .collect::<HashSet<_>>();
-        if candidates.is_empty() {
-            return Ok(());
-        }
-        let mut state = self
-            .states
-            .get(usize::from(shard_id))
-            .ok_or_else(|| ScribeError::Internal {
-                detail: format!("WAL has no shard {shard_id} (close segment)"),
-            })?
-            .lock()
-            .map_err(|_| ScribeError::Internal {
-                detail: "WAL state lock poisoned (close segment)".to_owned(),
-            })?;
-        let Some(segment) = state.current_segment.as_ref() else {
-            return Ok(());
-        };
-        if !candidates.contains(segment.path()) {
-            return Ok(());
-        }
-        segment.trim(state.current_segment_size)?;
-        segment.sync_data()?;
-        let closed = segment.path().to_path_buf();
-        state.current_segment = None;
-        state.current_segment_size = 0;
-        state.current_segment_records = 0;
-        drop(state);
-        // A segment released while it was still current waits in the
-        // deferred set for a pass over its directory. An idle shard may run
-        // no further retirement, so the close runs that pass itself.
-        let deferred = self
-            .deferred_deletes
-            .lock()
-            .map_err(|_| ScribeError::Internal {
-                detail: "WAL deferred deletion lock poisoned".to_owned(),
-            })?
-            .contains(&closed);
-        match closed.parent() {
-            Some(directory) if deferred => {
-                self.delete_closed_segments_in(&BTreeSet::from([directory.to_path_buf()]), &[])
-            }
-            _ => Ok(()),
-        }
     }
 
     /// Deletes released segments plus earlier deferred deletions in the same
@@ -3353,10 +3320,33 @@ impl WalWriter {
             if !directories.contains(&self.shard_dir(shard_id)) {
                 continue;
             }
-            let state = state.lock().map_err(|_| ScribeError::Internal {
+            let mut state = state.lock().map_err(|_| ScribeError::Internal {
                 detail: "WAL state lock poisoned (retire_segments)".to_owned(),
             })?;
-            if let Some(segment) = &state.current_segment {
+            let Some(segment) = state.current_segment.clone() else {
+                continue;
+            };
+            // A released current segment that no shard owns any more holds
+            // only retired records: the volume is idle on it. It is detached
+            // as a size rollover would detach it, so it can be deleted and
+            // the frontier can pass it. Ownership is read under the lane
+            // lock, the order an append takes both locks, so an append either
+            // registered first and keeps it current, or lands in the next
+            // segment.
+            let idle = pending.iter().any(|path| path == segment.path())
+                && !self
+                    .retirement_refs
+                    .lock()
+                    .map_err(|_| ScribeError::Internal {
+                        detail: "WAL retirement reference lock poisoned".to_owned(),
+                    })?
+                    .owned(segment.path());
+            if idle {
+                segment.trim(state.current_segment_size)?;
+                state.current_segment = None;
+                state.current_segment_size = 0;
+                state.current_segment_records = 0;
+            } else {
                 active.push(segment.path().to_path_buf());
             }
         }
@@ -4511,22 +4501,6 @@ mod tests {
 
     use crate::namespaces::BifrostNamespace;
 
-    /// Returns the shard that wrote `segment`, read from its `shard-NN` directory.
-    ///
-    /// # Panics
-    ///
-    /// Panics when the segment does not sit in a `shard-NN` directory.
-    fn shard_of(segment: &WalSegmentRef) -> u8 {
-        segment
-            .path
-            .parent()
-            .and_then(|directory| directory.file_name())
-            .and_then(|name| name.to_str())
-            .and_then(|name| name.strip_prefix("shard-"))
-            .and_then(|shard| shard.parse().ok())
-            .expect("a segment sits in its shard-NN directory")
-    }
-
     /// The shard that appends every batch of `key`, as the test append
     /// helpers route it; WAL-tier tests retire as that shard.
     ///
@@ -4606,9 +4580,9 @@ mod tests {
     fn a_released_segment_awaiting_deletion_names_no_segment_to_flush() {
         let (old, recent) = (Path::new("1/00/0.wal"), Path::new("1/00/1.wal"));
         let mut owners = SegmentOwners::default();
-        owners.appended(old, 0, 10);
-        owners.appended(recent, 1, 5);
-        owners.retired(old, 0);
+        owners.appended(old, 0, 10, WalLsn::new(0));
+        owners.appended(recent, 1, 5, WalLsn::new(1));
+        owners.retired(old, 0, WalLsn::END);
 
         assert_eq!(
             owners.retained(),
@@ -4625,6 +4599,28 @@ mod tests {
                 oldest_owned: Some(recent.to_path_buf()),
             }
         );
+    }
+
+    /// A retirement planned before a shard's later append to the same
+    /// segment leaves that append's claim: the segment stays owned until a
+    /// retirement covers the newer LSN.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the stale retirement releases the newer append, or the
+    /// covering one does not.
+    #[test]
+    fn a_stale_retirement_keeps_a_newer_appends_claim() {
+        let segment = Path::new("1/00/0.wal");
+        let mut owners = SegmentOwners::default();
+        owners.appended(segment, 0, 10, WalLsn::new(3));
+        owners.appended(segment, 0, 10, WalLsn::new(7));
+
+        owners.retired(segment, 0, WalLsn::new(5));
+        assert!(owners.owned(segment), "LSN 7 is not retired below 5");
+
+        owners.retired(segment, 0, WalLsn::new(8));
+        assert!(!owners.owned(segment), "a retirement below 8 covers LSN 7");
     }
 
     /// A writer that takes everything receives the whole record in one call,
@@ -5764,43 +5760,6 @@ mod tests {
     }
 
     #[test]
-    fn low_volume_current_segment_closes_when_last_bucket_detaches() {
-        let temp_dir = TempDir::new().expect("temp dir");
-        let writer =
-            WalWriter::new(temp_dir.path(), [12_u8; 16], 1, WalConfig::default()).expect("writer");
-        let seal_key = test_seal_key(crate::test_support::tenant());
-        writer
-            .append_and_fsync_for_test(&seal_key, [1_u8; 16], b"data")
-            .expect("append");
-
-        let reader = WalReader::open_directory_unfiltered(temp_dir.path()).expect("reader");
-        assert_eq!(reader.segments.len(), 1);
-        let current = reader
-            .segments
-            .first()
-            .expect("one current segment")
-            .reference();
-        writer
-            .close_segments_if_unowned(
-                shard_of(&current),
-                std::slice::from_ref(&current),
-                &std::collections::HashSet::new(),
-            )
-            .expect("close current segment");
-        assert!(current.path.exists(), "grace retirement owns deletion");
-
-        writer
-            .append_and_fsync_for_test(&seal_key, [2_u8; 16], b"data")
-            .expect("append after close");
-        let reopened = WalReader::open_directory_unfiltered(temp_dir.path()).expect("reader");
-        assert_eq!(reopened.read_all_records().expect("records").len(), 2);
-        assert!(
-            reopened.segments.len() >= 2,
-            "closed segment must not be reused"
-        );
-    }
-
-    #[test]
     fn segment_retirement_waits_for_every_generation_reference() {
         let temp_dir = TempDir::new().expect("temp dir");
         let writer = WalWriter::new(
@@ -5864,13 +5823,6 @@ mod tests {
         let reader = WalReader::open_directory_unfiltered(temp_dir.path()).expect("reader");
         assert_eq!(reader.segments.len(), 1, "both groups share one segment");
         let segment = reader.segments[0].reference();
-        writer
-            .close_segments_if_unowned(
-                shard_of(&segment),
-                std::slice::from_ref(&segment),
-                &std::collections::HashSet::new(),
-            )
-            .expect("close shared segment");
         writer
             .retain_segments(shard, &[segment.clone(), segment.clone()])
             .expect("retain both generation references");
@@ -5983,13 +5935,6 @@ mod tests {
             .map(|record| record.lsn)
             .max()
             .expect("terminal commit LSN");
-        writer
-            .close_segments_if_unowned(
-                shard_of(&segment),
-                std::slice::from_ref(&segment),
-                &std::collections::HashSet::new(),
-            )
-            .expect("close shared segment");
         let stream = crate::scribe::stream_identity::StreamIdentity::new(
             node,
             crate::scribe::stream_identity::WriterEpoch::new(1),
@@ -6185,59 +6130,16 @@ mod tests {
         }
     }
 
-    /// Closing one shard's unowned segment touches only that shard's state.
+    /// A released segment survives a failed deletion and is removed by the
+    /// next retirement pass.
     ///
-    /// Every other shard's state lock is poisoned, standing in for a shard
-    /// busy in its own append or fsync; the close must neither wait on nor
-    /// fail over any of them, and must detach the segment from its own shard.
-    ///
-    /// # Panics
-    ///
-    /// Panics if setup fails, the close fails, or the segment stays current.
-    #[test]
-    fn closing_an_unowned_segment_locks_only_its_own_shard() {
-        let temp_dir = TempDir::new().expect("temp dir");
-        let key = test_seal_key(crate::test_support::tenant());
-        let writer =
-            WalWriter::new(temp_dir.path(), [24; 16], 1, WalConfig::default()).expect("writer");
-        writer
-            .append_and_fsync_for_test(&key, [4; 16], b"data")
-            .expect("append");
-        let segment = WalReader::open_directory_unfiltered(temp_dir.path())
-            .expect("reader")
-            .segments
-            .first()
-            .expect("segment")
-            .reference();
-        let own = shard_of(&segment);
-        for (shard, state) in writer.states.iter().enumerate() {
-            if shard != usize::from(own) {
-                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    let _held = state.lock().expect("unpoisoned state");
-                    panic!("poison another shard's WAL state");
-                }));
-            }
-        }
-
-        writer
-            .close_segments_if_unowned(own, std::slice::from_ref(&segment), &HashSet::new())
-            .expect("the close ignores every other shard's state");
-
-        let state = writer.states[usize::from(own)].lock().expect("own state");
-        assert!(
-            state.current_segment.is_none(),
-            "the segment is detached from its shard"
-        );
-    }
-
-    /// A released segment survives a skipped or failed deletion and is
-    /// removed by the next retirement pass.
+    /// The segment is the idle volume's current one, so its release detaches
+    /// it for deletion.
     ///
     /// # Panics
     ///
-    /// Panics if releasing the current segment deletes it, if closing it does
-    /// not attempt the deferred deletion, if a failed removal forgets the
-    /// path, or if a later empty pass leaves it on disk.
+    /// Panics if the release from a read-only directory succeeds or loses the
+    /// file, or if a later empty pass leaves it on disk.
     #[test]
     fn released_segment_deletion_retries_until_it_succeeds() {
         use std::os::unix::fs::PermissionsExt;
@@ -6254,22 +6156,10 @@ mod tests {
             .first()
             .expect("segment")
             .reference();
-        writer
-            .retire_segments(appender(&key), std::slice::from_ref(&segment))
-            .expect("current segment release");
-        assert!(
-            segment.path.exists(),
-            "the current segment is never deleted"
-        );
         let shard_dir = segment.path.parent().expect("shard directory");
         std::fs::set_permissions(shard_dir, std::fs::Permissions::from_mode(0o500))
             .expect("read-only shard directory");
-        // Closing the deferred segment runs its directory's deletion pass.
-        let refused = writer.close_segments_if_unowned(
-            shard_of(&segment),
-            std::slice::from_ref(&segment),
-            &HashSet::new(),
-        );
+        let refused = writer.retire_segments(appender(&key), std::slice::from_ref(&segment));
         std::fs::set_permissions(shard_dir, std::fs::Permissions::from_mode(0o700))
             .expect("writable shard directory");
         refused.expect_err("removal from a read-only directory fails");

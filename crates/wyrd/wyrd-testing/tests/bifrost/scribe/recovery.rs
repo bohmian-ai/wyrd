@@ -190,6 +190,12 @@ async fn variant_staging_restores_and_publishes_once() {
             !acknowledged.is_empty(),
             "the acknowledgement is WAL-backed"
         );
+        // The append's audit decision shares the WAL segment, so it lands
+        // before the freeze and is staged with the run.
+        server
+            .settle_bifrost_outbox()
+            .await
+            .expect("the outbox settles");
         scribe
             .flush_writable_for_test()
             .await

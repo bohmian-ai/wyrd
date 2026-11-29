@@ -2241,17 +2241,9 @@ pub(crate) enum ScribeWalIoOp {
     },
     RetireWal {
         wal: WalHandle,
-        segments: Vec<WalSegmentRef>,
-    },
-    /// Closes the shard's current segment when it is one of `segments` and
-    /// no active bucket owned it at submission, as a size rollover would.
-    CloseSegmentsIfUnowned {
-        /// Fixed shard WAL handle whose current segment may close.
-        wal: WalHandle,
-        /// Segments of the generation that just entered persistence.
-        segments: Vec<WalSegmentRef>,
-        /// Segments active buckets owned when the generation was submitted.
-        active_paths: std::collections::HashSet<PathBuf>,
+        /// Segments to release, each with the bound below which the shard's
+        /// appends to it are retired.
+        segments: Vec<(WalSegmentRef, crate::scribe::wal::WalLsn)>,
     },
 }
 
@@ -2284,8 +2276,8 @@ pub(crate) enum ScribeWalIoResult {
 
 /// One shard's coalescing WAL cleanup backlog.
 ///
-/// The shard owner hands off unowned-segment closes and physical retirement
-/// here and never waits for them. At most one batch per shard runs at a time;
+/// The shard owner hands off physical retirement here and never waits for
+/// it. At most one batch per shard runs at a time;
 /// everything handed off while it runs merges into the next batch, so a slow
 /// disk grows one batch's segment list instead of the number of waiting
 /// tasks. Retirement segments are concatenated, never deduplicated: each one
@@ -2302,12 +2294,8 @@ pub(crate) struct ScribeWalCleanup {
 /// Work handed to a [`ScribeWalCleanup`] and not yet taken by a batch.
 #[derive(Debug, Default)]
 struct WalCleanupBacklog {
-    /// Segments to close when no active bucket owns them.
-    close: Vec<WalSegmentRef>,
-    /// The newest active-path snapshot; older ones are only staler.
-    active_paths: std::collections::HashSet<PathBuf>,
-    /// WAL references to release, one per entry.
-    retire: Vec<WalSegmentRef>,
+    /// WAL references to release, one per entry, each with its append bound.
+    retire: Vec<(WalSegmentRef, crate::scribe::wal::WalLsn)>,
     /// Callers answered once the batch holding their request finishes.
     waiters: Vec<oneshot::Sender<Result<(), ScribeError>>>,
     /// Whether a batch task is running; it drains the backlog before exiting.
@@ -2317,7 +2305,7 @@ struct WalCleanupBacklog {
 impl WalCleanupBacklog {
     /// Whether no work or waiter is left for a batch.
     fn is_empty(&self) -> bool {
-        self.close.is_empty() && self.retire.is_empty() && self.waiters.is_empty()
+        self.retire.is_empty() && self.waiters.is_empty()
     }
 }
 
@@ -2331,27 +2319,17 @@ impl ScribeWalCleanup {
         }
     }
 
-    /// Closes `segments` in the background if no active bucket owns them.
-    ///
-    /// A stale `active_paths` snapshot is safe: closing a segment an append
-    /// has since reached acts as a size rollover would.
-    pub(crate) fn close_if_unowned(
-        &self,
-        segments: &[WalSegmentRef],
-        active_paths: std::collections::HashSet<PathBuf>,
-    ) {
-        self.enqueue(|backlog| {
-            backlog.close.extend_from_slice(segments);
-            backlog.active_paths = active_paths;
-        });
-    }
-
-    /// Releases one WAL reference per segment in the background.
-    pub(crate) fn retire(&self, segments: Vec<WalSegmentRef>) {
+    /// Releases one WAL reference per segment in the background, and the
+    /// shard's append claims below `below`.
+    pub(crate) fn retire(&self, segments: Vec<WalSegmentRef>, below: crate::scribe::wal::WalLsn) {
         if segments.is_empty() {
             return;
         }
-        self.enqueue(|backlog| backlog.retire.extend(segments));
+        self.enqueue(|backlog| {
+            backlog
+                .retire
+                .extend(segments.into_iter().map(|segment| (segment, below)));
+        });
     }
 
     /// Answers `response` once every cleanup handed off before this call has
@@ -2404,15 +2382,6 @@ impl ScribeWalCleanup {
                 backlog.running = true;
                 batch
             };
-            if !batch.close.is_empty() {
-                self.lane
-                    .run_background(ScribeWalIoOp::CloseSegmentsIfUnowned {
-                        wal: self.wal.clone(),
-                        segments: batch.close,
-                        active_paths: batch.active_paths,
-                    })
-                    .await;
-            }
             if !batch.retire.is_empty() {
                 self.lane
                     .run_background(ScribeWalIoOp::RetireWal {
@@ -2483,8 +2452,6 @@ pub(crate) enum WalHoldKind {
     Sync,
     /// [`ScribeWalIoOp::RetireWal`].
     Retire,
-    /// [`ScribeWalIoOp::CloseSegmentsIfUnowned`].
-    CloseUnowned,
 }
 
 #[cfg(test)]
@@ -2495,10 +2462,6 @@ impl WalHoldKind {
             (self, operation),
             (Self::Sync, ScribeWalIoOp::SyncWal { .. })
                 | (Self::Retire, ScribeWalIoOp::RetireWal { .. })
-                | (
-                    Self::CloseUnowned,
-                    ScribeWalIoOp::CloseSegmentsIfUnowned { .. }
-                )
         )
     }
 }
@@ -2852,16 +2815,9 @@ fn execute_wal_io(
             fences.as_ref(),
         ),
         ScribeWalIoOp::RetireWal { wal, segments } => {
-            wal.retire_segments(&segments)?;
+            wal.retire_segments_below(&segments)?;
             Ok(ScribeWalIoResult::Completed)
         }
-        ScribeWalIoOp::CloseSegmentsIfUnowned {
-            wal,
-            segments,
-            active_paths,
-        } => wal
-            .close_segments_if_unowned(&segments, &active_paths)
-            .map(|()| ScribeWalIoResult::Completed),
     }
 }
 
@@ -4387,12 +4343,12 @@ mod tests {
         let (first, second) = (shard(0), shard(1));
         let (reached, release) = lane.hold_next_for_test(WalHoldKind::Retire);
 
-        first.retire(vec![segment("first.wal")]);
+        first.retire(vec![segment("first.wal")], crate::scribe::wal::WalLsn::END);
         tokio::time::timeout(BOUND, reached)
             .await
             .expect("the first retirement runs")
             .expect("the hold reports");
-        second.retire(vec![segment("second.wal")]);
+        second.retire(vec![segment("second.wal")], crate::scribe::wal::WalLsn::END);
         tokio::task::yield_now().await;
         assert_eq!(
             lane.retire_submissions_for_test(),
@@ -4443,13 +4399,13 @@ mod tests {
         );
         let (reached, release) = lane.hold_next_for_test(WalHoldKind::Retire);
 
-        cleanup.retire(vec![segment("held.wal")]);
+        cleanup.retire(vec![segment("held.wal")], crate::scribe::wal::WalLsn::END);
         tokio::time::timeout(BOUND, reached)
             .await
             .expect("the first batch runs")
             .expect("the hold reports");
         for name in ["a.wal", "b.wal", "c.wal"] {
-            cleanup.retire(vec![segment(name)]);
+            cleanup.retire(vec![segment(name)], crate::scribe::wal::WalLsn::END);
             // Let any task a hand-off spawned take its work before the next.
             tokio::task::yield_now().await;
         }

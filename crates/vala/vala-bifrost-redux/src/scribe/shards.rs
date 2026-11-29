@@ -2625,23 +2625,6 @@ impl ShardOwner {
             Err(PersistenceSubmitError::Closed(job)) => Some((job, true)),
         };
         let Some((mut job, closed)) = refused else {
-            let active_paths = self
-                .wal_segments
-                .values()
-                .flat_map(|segments| segments.keys().cloned())
-                .collect::<HashSet<_>>();
-            // The close trims and fsyncs, so it runs on the WAL IO lane, not
-            // on this owner's async worker. An append that lands in the
-            // segment before it closes only makes this close act as a size
-            // rollover would: that bucket still owns the closed segment.
-            if generation
-                .wal_segments
-                .iter()
-                .any(|segment| !active_paths.contains(&segment.path))
-            {
-                self.cleanup
-                    .close_if_unowned(&generation.wal_segments, active_paths);
-            }
             return true;
         };
         if let Some(previous) = index
@@ -2809,6 +2792,7 @@ impl ShardOwner {
     /// [`Self::retire_committed_generation`]; retirements already started
     /// keep running.
     fn start_retirement(&mut self) -> Result<(), ScribeError> {
+        let below = self.registered_wal_bound();
         let generation_ids = self
             .retained_generations
             .keys()
@@ -2818,9 +2802,26 @@ impl ShardOwner {
             let Some(retained) = self.retire_committed_generation(generation_id)? else {
                 continue;
             };
-            self.cleanup.retire(retained.wal_segments);
+            self.cleanup.retire(retained.wal_segments, below);
         }
         Ok(())
+    }
+
+    /// The LSN below which every append this shard made has registered its
+    /// segments with an owner here.
+    ///
+    /// A group still writing may append at or above its dispatch floor
+    /// without any owner here knowing the segment yet; any later group
+    /// appends at or above the volume's current next LSN. Retirement runs in
+    /// the background, so it releases only append claims below this bound.
+    fn registered_wal_bound(&self) -> crate::scribe::wal::WalLsn {
+        [&self.pipeline.older, &self.pipeline.newer]
+            .into_iter()
+            .flatten()
+            .filter(|group| matches!(group.stage, GroupStage::Writing(_)))
+            .map(|group| group.meta.wal_floor)
+            .min()
+            .unwrap_or_else(|| self.wal_handle.next_lsn())
     }
 
     /// Releases one committed generation's governed immutable and memtable ownership once.
@@ -3907,6 +3908,9 @@ struct GroupMeta {
     requests: usize,
     /// When the group was dispatched.
     cycle: Instant,
+    /// The volume's next LSN when the group was dispatched: no append it
+    /// makes has a lower one.
+    wal_floor: crate::scribe::wal::WalLsn,
 }
 
 /// One group occupying a pipeline slot.
@@ -4193,6 +4197,7 @@ impl ShardOwner {
         let mut layouts = std::mem::take(&mut self.pipeline.layouts);
         let planned = self.plan_group_write(group, &mut layouts);
         self.pipeline.layouts = layouts;
+        let wal_floor = self.wal_handle.next_lsn();
         let lane = GroupWalLane {
             wal_io: self.wal_io.clone(),
             wal: self.wal_handle.clone(),
@@ -4217,6 +4222,7 @@ impl ShardOwner {
                 identities,
                 requests,
                 cycle,
+                wal_floor,
             },
             stage,
         };
@@ -6690,84 +6696,6 @@ mod tests {
             .await
             .expect("the released retirement finishes");
         assert_eq!(owner.wal_io.retire_submissions_for_test(), 1);
-    }
-
-    /// Submitting a generation whose segment no active bucket owns closes
-    /// that segment on the WAL IO lane rather than trimming and syncing it on
-    /// the owner's async worker.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the close does not reach the WAL IO lane, the submission
-    /// waits for it, or it does not finish once released.
-    #[tokio::test]
-    async fn submitting_a_generation_closes_its_unowned_segment_on_the_wal_lane() {
-        const BOUND: std::time::Duration = std::time::Duration::from_secs(10);
-        let key = owner_key();
-        let memtable = Memtable::new();
-        memtable
-            .insert(&key, owner_meta(&key), owner_batch())
-            .expect("owner insert");
-        let frozen = memtable.freeze(&key).expect("owner freeze");
-        let wal_root = tempfile::tempdir().expect("WAL directory");
-        let node = crate::scribe::stream_identity::NodeId::generate();
-        let stream = StreamIdentity::new(node, crate::scribe::stream_identity::WriterEpoch::new(1));
-        let wal = Arc::new(
-            WalWriter::new(
-                wal_root.path(),
-                *node.as_bytes(),
-                1,
-                crate::scribe::wal::WalConfig::default(),
-            )
-            .expect("WAL writer"),
-        );
-        let wal_handle = wal.handle_for_shard(0).expect("WAL handle");
-        let mut generation =
-            Arc::try_unwrap(owner_generation(&key, &frozen, stream, wal_handle.clone()))
-                .expect("sole generation owner");
-        generation.wal_segments = vec![crate::scribe::wal::WalSegmentRef {
-            path: wal_root.path().join("0.wal"),
-        }];
-        let generation = Arc::new(generation);
-        let mut owner = owner_for_completion_test(memtable, &wal, wal_handle, stream);
-        let (persistence, mut persistence_rx) = PersistenceRuntime::bounded_for_test(1);
-        owner.persistence = Some(Arc::new(persistence));
-        let binding = crate::catalog::TenantTableBinding::resolve((key.tenant, key.table.clone()))
-            .expect("test binding");
-        owner.pending_generations.insert(
-            key.clone(),
-            VecDeque::from([PendingGeneration {
-                generation: Arc::clone(&generation),
-                binding,
-                submitted: false,
-                retry_scheduled: false,
-                replay_response: None,
-                replay_owned: false,
-                successor: None,
-            }]),
-        );
-        let (reached, release) = owner
-            .wal_io
-            .hold_next_for_test(crate::scribe::execution_lanes::WalHoldKind::CloseUnowned);
-
-        owner.flush_all().expect("explicit flush");
-        let job = persistence_rx.recv().await.expect("submitted job");
-        assert_eq!(job.generation.generation_id, generation.generation_id);
-        tokio::time::timeout(BOUND, reached)
-            .await
-            .expect("the close runs on the WAL IO lane")
-            .expect("the hold reports");
-        assert!(
-            tokio::time::timeout(std::time::Duration::from_millis(50), owner.wal_io.drain())
-                .await
-                .is_err(),
-            "the submission returned while the close is still held"
-        );
-
-        drop(release);
-        tokio::time::timeout(BOUND, owner.wal_io.drain())
-            .await
-            .expect("the released close finishes");
     }
 
     /// A seal key's generations stage concurrently but publish in order.

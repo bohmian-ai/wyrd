@@ -12,8 +12,8 @@ use chrono::{DateTime, Utc};
 use tokio::runtime::Handle;
 use tokio::sync::Notify;
 use tokio::sync::{mpsc, watch};
-use vala_sql::ValaPostgres;
 use vala_sql::queries::scribe_batch_commits::ScribeBatchCommit;
+use vala_sql::{OperatorPool, ValaPostgres};
 use wyrd_spec::ids::DataTenantId;
 
 use crate::catalog::TableRef;
@@ -911,8 +911,11 @@ struct ShardOwner {
     wal_io: ScribeWalIoPool,
     /// Optional immutable-generation persistence runtime.
     persistence: Option<Arc<PersistenceRuntime>>,
-    /// Vala SQL pool retained only by the production batch-control fence.
+    /// Tenant-scoped Vala SQL pool used by WAL replay.
     control_postgres: Option<Arc<ValaPostgres>>,
+    /// Operator session that fences this shard's groups; absent in WAL-only
+    /// tests, where a group is accepted on its synced WAL alone.
+    fence_operator: Option<OperatorPool>,
     /// Completion sender routed back to this owner's command mailbox.
     completion_tx: mpsc::Sender<ShardCommand>,
     /// Typed WAL stream identity for generations and replay.
@@ -1017,8 +1020,11 @@ pub(crate) struct ScribeShardStartConfig {
     pub(crate) wal_io: ScribeWalIoPool,
     /// Optional immutable-generation persistence runtime.
     pub(crate) persistence: Option<Arc<PersistenceRuntime>>,
-    /// Tenant-scoped SQL owner used to fence durable public batch ACKs.
+    /// Tenant-scoped SQL owner used by WAL replay.
     pub(crate) control_postgres: Option<Arc<ValaPostgres>>,
+    /// Operator session that fences each WAL group's batches across its
+    /// tenants in one transaction; absent in WAL-only tests.
+    pub(crate) fence_operator: Option<OperatorPool>,
     /// Typed pod stream identity.
     pub(crate) stream: StreamIdentity,
     /// Shared active/immutable memory ledger.
@@ -1124,6 +1130,7 @@ impl ScribeShardRuntime {
             wal_io,
             persistence,
             control_postgres,
+            fence_operator,
             stream,
             memory_ownership,
             hot_sources,
@@ -1187,6 +1194,7 @@ impl ScribeShardRuntime {
                 wal_io: wal_io.clone(),
                 persistence: persistence.clone(),
                 control_postgres: control_postgres.clone(),
+                fence_operator: fence_operator.clone(),
                 completion_tx: senders[id].sender.clone(),
                 stream,
                 cleanup: ScribeWalCleanup::new(wal_io.clone(), wal_handle.clone()),
@@ -4208,7 +4216,7 @@ impl ShardOwner {
         self.volume.submit(VolumePart {
             lane,
             plan: planned?,
-            postgres: self.control_postgres.clone(),
+            fences: self.fence_operator.clone(),
             written,
         });
         let stage = GroupStage::Writing(std::sync::Mutex::new(Box::pin(async move {
@@ -4874,41 +4882,38 @@ impl ShardOwner {
         Ok((commits, group_segments))
     }
 
-    /// Commits each synced batch's `PostgreSQL` identity fence, one tenant
-    /// transaction at a time and in group order.
+    /// Commits every synced batch's `PostgreSQL` identity fence, across all
+    /// the group's tenants, in one operator transaction.
     ///
     /// `states` are the parts of one volume group, one per shard, and each
-    /// commit names the part it belongs to, so one tenant transaction covers
-    /// that tenant's batches from every shard. Only the oldest volume group
-    /// runs this, so fences commit in group order across the volume. A batch a fence accepted under another table
-    /// version holds its tenant's fresh fences rolled back while its waiter
+    /// commit names the part it belongs to, so one transaction covers every
+    /// tenant's batches from every shard and fence cost does not grow with the
+    /// tenant count. Only the oldest volume group runs this, so fences commit
+    /// in group order across the volume. A batch a fence accepted under another
+    /// table version holds the group's fresh fences rolled back while its waiter
     /// proves it identical under that version; only then are the remaining
     /// fences offered again, in group order. A crash after the sync but
     /// before a fence leaves an unfenced COMMIT that replay and a same-ID
-    /// retry settle exactly once. Without a control database the group is
+    /// retry settle exactly once. Without an operator session the group is
     /// accepted on its synced WAL alone.
     ///
     /// # Errors
     ///
     /// Returns [`ScribeError`] when a fence cannot be built, a
     /// batch-control fence fails, or a batch accepted under another table
-    /// version is not proved identical. A tenant's failure after an earlier
-    /// tenant's fences were accepted poisons `ownership`, so the group is
-    /// retained for restart recovery rather than refused.
+    /// version is not proved identical. The group's fences commit together or
+    /// not at all, so no tenant of a group is accepted while another fails.
     async fn fence_group(
-        postgres: Option<Arc<ValaPostgres>>,
+        operator: Option<&OperatorPool>,
         ownership: &ScribeOwnership,
         states: &mut [&mut GroupWalState],
         commits: Vec<(usize, GroupCommit)>,
     ) -> Result<(), ScribeError> {
-        let Some(postgres) = postgres else {
+        let Some(operator) = operator else {
             return Ok(());
         };
-        let mut fences = Vec::<(
-            DataTenantId,
-            Vec<(usize, usize)>,
-            Vec<(ScribeBatchCommit, DateTime<Utc>)>,
-        )>::new();
+        let mut indices = Vec::with_capacity(commits.len());
+        let mut offered = Vec::with_capacity(commits.len());
         for (part, (index, identity, header, commit_lsn)) in commits {
             let state = &mut *states[part];
             state.fenced.push((
@@ -4917,71 +4922,42 @@ impl ShardOwner {
                 identity.slice_count,
                 state.durable[identity.first_index].seal_key.table_version,
             ));
-            let append = &state.prepared[index];
-            let fence = Self::batch_commit_fence(
-                append,
+            offered.push(Self::batch_commit_fence(
+                &state.prepared[index],
                 &state.durable[identity.first_index],
                 &identity,
                 &header,
                 commit_lsn,
-            )?;
-            match fences
-                .iter_mut()
-                .find(|(tenant, _, _)| *tenant == append.tenant)
-            {
-                Some((_, indices, offered)) => {
-                    indices.push((part, index));
-                    offered.push(fence);
-                }
-                None => fences.push((append.tenant, vec![(part, index)], vec![fence])),
-            }
+            )?);
+            indices.push((part, index));
         }
-        let mut accepted_earlier = false;
-        for (tenant, indices, offered) in fences {
-            let fenced =
-                Self::fence_tenant(&postgres, ownership, states, tenant, indices, offered).await;
-            match fenced {
-                Ok(accepted) => accepted_earlier |= accepted,
-                Err(error) => {
-                    if accepted_earlier {
-                        tracing::error!(
-                            tenant = %tenant,
-                            error = %error,
-                            "Scribe tenant fence failed after an earlier tenant's fences were accepted"
-                        );
-                        ownership.poison();
-                    }
-                    return Err(error);
-                }
-            }
-        }
-        Ok(())
+        Self::fence_batches(operator, ownership, states, indices, offered).await
     }
 
-    /// Commits one tenant's fences from a synced group, settling batches an
-    /// earlier attempt or another table version already holds. Returns
-    /// whether any of the tenant's batches is accepted.
+    /// Commits a synced group's fences, across every tenant, in one
+    /// transaction, settling batches an earlier attempt or another table
+    /// version already holds.
+    ///
+    /// A conflicted or version-held batch rolls the transaction back; the
+    /// remaining batches are then offered again together, so a refused batch
+    /// never refuses another tenant's.
     ///
     /// # Errors
     ///
-    /// Returns [`ScribeError`] when the tenant's fences fail or a batch
-    /// accepted under another table version is not proved identical; none
-    /// of the tenant's fresh fences is then durable unless the failure is an
-    /// unresolved COMMIT, which poisons `ownership`.
-    async fn fence_tenant(
-        postgres: &ValaPostgres,
+    /// Returns [`ScribeError`] when the fences fail or a batch accepted under
+    /// another table version is not proved identical; none of the group's
+    /// fresh fences is then durable unless the failure is an unresolved
+    /// COMMIT, which poisons `ownership`.
+    async fn fence_batches(
+        operator: &OperatorPool,
         ownership: &ScribeOwnership,
         states: &mut [&mut GroupWalState],
-        tenant: DataTenantId,
         mut indices: Vec<(usize, usize)>,
         mut offered: Vec<(ScribeBatchCommit, DateTime<Utc>)>,
-    ) -> Result<bool, ScribeError> {
+    ) -> Result<(), ScribeError> {
         use vala_sql::queries::scribe_batch_commits::ScribeBatchCommitResolution;
-        let offered_batches = indices.len();
-        let mut refused_batches = 0;
         let resolved = loop {
-            let resolved =
-                Self::commit_batch_control_fences(ownership, postgres, tenant, &offered).await?;
+            let resolved = Self::commit_batch_control_fences(ownership, operator, &offered).await?;
             let refused: Vec<usize> = resolved
                 .iter()
                 .enumerate()
@@ -4989,7 +4965,6 @@ impl ShardOwner {
                 .map(|(position, _)| position)
                 .collect();
             if !refused.is_empty() {
-                refused_batches += refused.len();
                 for &position in &refused {
                     let (part, index) = indices[position];
                     let state = &mut *states[part];
@@ -5062,7 +5037,7 @@ impl ShardOwner {
             );
             state.spent_batch_ids.insert(batch_id);
         }
-        Ok(refused_batches < offered_batches)
+        Ok(())
     }
     /// Asks one append's waiter to prove it is the batch a durable fence
     /// accepted under `version`, while its tenant group's fresh fences stay
@@ -5183,22 +5158,22 @@ impl ShardOwner {
         Ok((commit, ingested_at))
     }
 
-    /// Commits or durably reconciles one tenant's WAL batch-control fences
-    /// from one group commit in a single `PostgreSQL` transaction.
+    /// Commits or durably reconciles one WAL group's batch-control fences in a
+    /// single `PostgreSQL` operator transaction.
     ///
-    /// Every fence in `offered` belongs to `tenant`. One statement records them
-    /// all in one tenant transaction, so the group pays one INSERT and one
-    /// COMMIT instead of one of each per batch. `ingested_at` is each batch's admission instant, the value
+    /// `offered` may span tenants; each fence names its batch's authenticated
+    /// tenant. One statement records them all, so the group pays one INSERT and
+    /// one COMMIT whatever its batch and tenant counts. `ingested_at` is each batch's admission instant, the value
     /// stamped on its rows as `wyrd_ingested_at`; the fence stores it
     /// unchanged. The result holds, per fence and in order, its durable
     /// resolution: whether the batch was already committed by an earlier
     /// attempt and must not become visible again. When any fence names
     /// another accepting table version, the transaction is dropped without
-    /// COMMIT, so none of the tenant's fresh fences is durable until the
+    /// COMMIT, so none of the group's fresh fences is durable until the
     /// caller proves or refuses that batch and offers the rest again.
     ///
     /// A `PostgreSQL` COMMIT error is always ambiguous. The method then opens
-    /// a fresh tenant transaction and resolves every fence in one read by
+    /// a fresh operator transaction and resolves every fence in one read by
     /// comparing its durable identity fields. When every fence resolves, the result is
     /// returned; when any is absent, the method retries the identical inserts,
     /// which reclassify the fences that did land. An unavailable or
@@ -5214,8 +5189,7 @@ impl ShardOwner {
     /// retain the group until restart.
     async fn commit_batch_control_fences(
         ownership: &ScribeOwnership,
-        postgres: &ValaPostgres,
-        tenant: DataTenantId,
+        operator: &OperatorPool,
         offered: &[(ScribeBatchCommit, DateTime<Utc>)],
     ) -> Result<
         Vec<vala_sql::queries::scribe_batch_commits::ScribeBatchCommitResolution>,
@@ -5226,7 +5200,7 @@ impl ShardOwner {
         };
         loop {
             let connecting = Instant::now();
-            let mut conn = postgres.tenant_conn(tenant).await?;
+            let mut conn = operator.begin_platform_audited().await?;
             record_group_stage("fence_conn", connecting.elapsed());
             let recorded = record(&mut conn, offered).await?;
             if recorded.iter().any(|resolution| {
@@ -5242,7 +5216,7 @@ impl ShardOwner {
                 return Ok(recorded);
             }
 
-            let mut reconciliation = match postgres.tenant_conn(tenant).await {
+            let mut reconciliation = match operator.begin_platform_audited().await {
                 Ok(conn) => conn,
                 Err(error) => {
                     ownership.poison();
@@ -7833,6 +7807,7 @@ mod tests {
         let (mut owner, _budget, _command_tx, _completion_tx, _pressure_tx) =
             owner_for_completion_test_with_channels(Memtable::new(), &wal, wal_handle, stream);
         owner.control_postgres = Some(Arc::new(database.vala_postgres().clone()));
+        owner.fence_operator = Some(database.operator_pool().clone());
 
         assert_eq!(
             owner
@@ -7985,6 +7960,7 @@ mod tests {
             wal_io: wal_io.clone(),
             persistence: None,
             control_postgres: None,
+            fence_operator: None,
             completion_tx: completion_tx.clone(),
             stream,
             cleanup: ScribeWalCleanup::new(wal_io.clone(), wal_handle.clone()),
@@ -9688,6 +9664,7 @@ mod tests {
             let (mut owner, budget, command_tx, _completion_tx, _pressure_tx) =
                 owner_for_completion_test_with_channels(Memtable::new(), &wal, wal_handle, stream);
             owner.control_postgres = Some(Arc::clone(&postgres));
+            owner.fence_operator = Some(database.operator_pool().clone());
             (owner, budget, command_tx, wal, stream)
         };
 
@@ -9822,6 +9799,7 @@ mod tests {
             let (mut owner, budget) =
                 owner_for_completion_test_with_budget(Memtable::new(), &wal, wal_handle, stream);
             owner.control_postgres = Some(Arc::clone(&postgres));
+            owner.fence_operator = Some(database.operator_pool().clone());
             let spent = uuid::Uuid::now_v7();
             let fresh = vec![uuid::Uuid::now_v7(), uuid::Uuid::now_v7()];
             sqlx::query(
@@ -11705,29 +11683,10 @@ mod tests {
                         stream,
                     );
                 owner.control_postgres = Some(Arc::new(self.database.vala_postgres().clone()));
+                owner.fence_operator = Some(self.database.operator_pool().clone());
                 self.pressure.push(pressure);
                 self.writers.push(Arc::clone(&wal));
                 (owner, budget, command_tx, wal, stream)
-            }
-
-            /// Makes every later fence insert for `tenant` fail with a known
-            /// SQL error before COMMIT.
-            async fn refuse_fences_of(&self, tenant: DataTenantId) {
-                // A uuid renders as hex digits and hyphens only.
-                sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
-                    "CREATE FUNCTION public.refuse_tenant_fence() RETURNS trigger \
-                     LANGUAGE plpgsql AS $$ BEGIN \
-                     IF NEW.data_tenant_id = '{}'::uuid THEN \
-                     RAISE EXCEPTION 'injected fence failure'; END IF; \
-                     RETURN NEW; END $$; \
-                     CREATE TRIGGER refuse_tenant_fence BEFORE INSERT \
-                     ON vala.scribe_batch_commits FOR EACH ROW \
-                     EXECUTE FUNCTION public.refuse_tenant_fence();",
-                    tenant.as_uuid()
-                )))
-                .execute(&self.superuser)
-                .await
-                .expect("install the fence failure");
             }
 
             /// Holds `batch_id`'s fence key in an uncommitted transaction, so the
@@ -12022,6 +11981,7 @@ mod tests {
                 owner.wal_io = wal_io.clone();
                 owner.volume = volume.clone();
                 owner.control_postgres = Some(Arc::new(fixture.database.vala_postgres().clone()));
+                owner.fence_operator = Some(fixture.database.operator_pool().clone());
                 owner.pending.fetch_add(1, Ordering::AcqRel);
             }
             drop(volume);
@@ -12408,123 +12368,6 @@ mod tests {
                 .await
                 .expect("the owner drains")
                 .expect("owner task");
-        }
-
-        /// When an earlier tenant's fence commits and a later tenant's fence
-        /// in the same group then fails, the shard fails closed: no waiter of
-        /// the group is answered, the younger group that synced meanwhile
-        /// never fences, and a restart restores exactly the accepted batch.
-        ///
-        /// The older group holds one batch for each of two tenants, and the
-        /// second tenant's fence insert is made to fail. The first tenant's
-        /// fence key is held while the younger group writes and syncs, then
-        /// released, so the first commits before the second fails. Refusing the group would tell the first tenant its accepted
-        /// batch failed.
-        ///
-        /// # Panics
-        ///
-        /// Panics if the younger group cannot sync during the older fence,
-        /// the shard does not fail closed, any waiter is answered, the
-        /// younger group fences, or restart restores anything but the
-        /// accepted batch.
-        #[tokio::test]
-        async fn a_later_tenant_fence_failure_after_an_earlier_commit_fails_closed() {
-            let (mut fixture, mut owner, budget, command_tx) = PipelineFixture::start().await;
-            let other_tenant = fixture
-                .database
-                .seed_additional_tenant("pipeline-other")
-                .await
-                .expect("second tenant");
-            let other_key = SealKey::new(
-                other_tenant,
-                fixture.key.table.clone(),
-                crate::test_support::day_partition(2026, 7, 24),
-            );
-            let accepted = uuid::Uuid::now_v7();
-            let refused = uuid::Uuid::now_v7();
-            let younger = uuid::Uuid::now_v7();
-            fixture.refuse_fences_of(other_tenant).await;
-            let blocker = fixture.hold_fence(accepted).await;
-            let (first, mut first_ack) = acked_group_for_key(&budget, &fixture.key, &[accepted]);
-            let (second, mut second_ack) = acked_group_for_key(&budget, &other_key, &[refused]);
-            let (third, mut third_ack) = acked_group_for_key(&budget, &fixture.key, &[younger]);
-            for append in first.into_iter().chain(second) {
-                owner.scheduler.push(append);
-            }
-            let ownership = owner.memory_ownership.clone();
-            let wal_io = owner.wal_io.clone();
-            owner.pending.fetch_add(3, Ordering::AcqRel);
-            let task = tokio::spawn(owner.run());
-
-            fixture.fence_blocked().await;
-            let (synced, release_io) = wal_io.hold_next_sync_for_test();
-            command_tx
-                .send(ShardCommand::Append(Box::new(
-                    third.into_iter().next().expect("younger group"),
-                )))
-                .await
-                .expect("append mailbox");
-            tokio::time::timeout(DEADLOCK_BOUND, synced)
-                .await
-                .expect("the younger group syncs while the older group fences")
-                .expect("the held sync reports");
-            blocker
-                .rollback()
-                .await
-                .expect("release the first tenant's fence");
-            let failed_closed = async {
-                while !ownership.is_poisoned() {
-                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-                }
-            };
-            tokio::time::timeout(DEADLOCK_BOUND, failed_closed)
-                .await
-                .expect("the shard fails closed");
-            assert!(
-                transient_bytes(&budget) > 0,
-                "the retained groups keep their charge"
-            );
-            drop(release_io);
-            command_tx
-                .send(ShardCommand::Shutdown)
-                .await
-                .expect("shutdown mailbox");
-            tokio::time::timeout(DEADLOCK_BOUND, task)
-                .await
-                .expect("the owner drains its submitted IO")
-                .expect("owner task");
-
-            for (name, ack) in [
-                ("accepted", &mut first_ack[0]),
-                ("refused", &mut second_ack[0]),
-                ("younger", &mut third_ack[0]),
-            ] {
-                assert!(
-                    matches!(
-                        ack.try_recv(),
-                        Err(tokio::sync::oneshot::error::TryRecvError::Closed)
-                    ),
-                    "the {name} batch's waiter is left for restart recovery"
-                );
-            }
-            assert_eq!(
-                fixture.fenced(&[accepted]).await,
-                1,
-                "the first tenant's fence is durable"
-            );
-            assert_eq!(
-                fixture.fenced(&[refused, younger]).await,
-                0,
-                "neither the failed tenant nor the younger group fences"
-            );
-
-            let (mut restarted, budget, command_tx, wal, stream) = fixture.open(2);
-            replay_into_owner(&mut restarted, &wal, stream, command_tx, &budget).await;
-            assert_eq!(
-                visible_rows(&restarted.memtable),
-                1,
-                "restart restores exactly the accepted batch"
-            );
         }
 
         /// An older group whose fence COMMIT is ambiguous and whose fresh

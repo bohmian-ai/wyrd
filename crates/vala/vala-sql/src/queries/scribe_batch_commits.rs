@@ -1,7 +1,11 @@
-//! Tenant-scoped durable Scribe batch-commit control state.
+//! Durable Scribe batch-commit control state.
 //!
 //! The owner records the fsynced v4 WAL identity in the caller-owned
-//! [`TenantConn`] transaction. A batch commit evaluates no principal
+//! [`TenantConn`] transaction. Scribe fences a whole WAL group, across every
+//! tenant in it, in one operator transaction
+//! ([`OperatorPool::begin_platform_audited`]); every statement here names
+//! `data_tenant_id` explicitly, so the same statements stay tenant-exact under a
+//! tenant-bound transaction, where RLS also applies. A batch commit evaluates no principal
 //! permission, so it is lineage only and appends no audit event.
 //!
 //! The fence also records when Wyrd ingested the batch. [`ingest_instant`]
@@ -55,12 +59,14 @@ pub struct ScribeBatchCommit {
     pub request_id: uuid::Uuid,
 }
 
-/// Tenant-visible durable identity loaded after an idempotency conflict.
+/// Durable identity loaded after an idempotency conflict.
 #[derive(Debug, sqlx::FromRow)]
 struct ExistingScribeBatchCommit {
-    /// Persisted canonical logical table FQN, half of the lookup key.
+    /// Persisted owning tenant, the first part of the lookup key.
+    data_tenant_id: uuid::Uuid,
+    /// Persisted canonical logical table FQN, part of the lookup key.
     logical_table_fqn: String,
-    /// Persisted batch identity, the other half of the lookup key.
+    /// Persisted batch identity, the last part of the lookup key.
     batch_id: uuid::Uuid,
     /// Persisted accepting table version; `None` for a fence recorded before
     /// versions existed, which no offered version matches.
@@ -258,20 +264,19 @@ pub async fn resolve_replay(
 
 /// Resolves an uncertain transaction outcome against the durable batch fences.
 ///
-/// One tenant-scoped read loads every offered fence's durable row, and each
-/// is classified by comparing every persisted WAL, slice-set, and request
+/// One read loads every offered fence's durable row by tenant, table, and
+/// batch id, and each is classified by comparing every persisted WAL, slice-set, and request
 /// field. Key presence alone never proves that the caller's batch committed.
 /// The result holds one resolution per offered fence, in offered order.
 ///
 /// # Errors
 ///
-/// Returns [`SqlError`] when a fence's tenant differs from `conn` or the
-/// lookup is unavailable.
+/// Returns [`SqlError`] when the lookup is unavailable or a durable fence
+/// cannot be classified.
 pub async fn resolve<'a>(
     conn: &mut TenantConn<'_>,
     commits: impl Iterator<Item = &'a ScribeBatchCommit> + Clone,
 ) -> Result<Vec<ScribeBatchCommitResolution>, SqlError> {
-    require_tenant(conn, commits.clone())?;
     let existing = load(conn, commits.clone()).await?;
     commits
         .map(|commit| match find(&existing, commit) {
@@ -569,9 +574,10 @@ pub async fn ingest_instant(conn: &mut TenantConn<'_>) -> Result<DateTime<Utc>, 
         .map_err(SqlError::from)
 }
 
-/// Records one tenant group's Scribe commits, or classifies their conflicts.
+/// Records one WAL group's Scribe commits, or classifies their conflicts.
 ///
-/// The caller commits the supplied tenant transaction. One statement inserts
+/// The caller commits the supplied transaction: an operator transaction for a
+/// group spanning tenants, whose rows each carry their own batch's tenant. One statement inserts
 /// every offered fence; fences the insert did not create are classified by
 /// one more read in the same transaction, and an all-fresh group needs none.
 /// Each fence resolves in offered order: a first observation is
@@ -594,26 +600,26 @@ pub async fn ingest_instant(conn: &mut TenantConn<'_>) -> Result<DateTime<Utc>, 
 ///
 /// # Errors
 ///
-/// Returns [`SqlError`] when a fence's tenant does not match `conn` or the
-/// insert fails.
+/// Returns [`SqlError`] when the insert fails, or a tenant-bound `conn` is
+/// offered another tenant's fence, which RLS refuses.
 pub async fn record(
     conn: &mut TenantConn<'_>,
     commits: &[(ScribeBatchCommit, DateTime<Utc>)],
 ) -> Result<Vec<ScribeBatchCommitResolution>, SqlError> {
-    require_tenant(conn, commits.iter().map(|(commit, _)| commit))?;
-    let inserted: Vec<(String, uuid::Uuid)> = sqlx::query_as(
+    let inserted: Vec<(uuid::Uuid, String, uuid::Uuid)> = sqlx::query_as(
         "INSERT INTO vala.scribe_batch_commits \
          (data_tenant_id, logical_table_fqn, batch_id, slice_set_digest, slice_count, \
           wal_node_id, wal_writer_epoch, wal_shard_id, wal_segment_sequence, \
           wal_lsn_min, wal_lsn_max, request_id, ingested_at, table_version) \
-         SELECT wyrd.current_tenant(), offered.* \
-           FROM unnest($1::text[], $2::uuid[], $3::bytea[], $4::integer[], $5::uuid[], \
-                       $6::bigint[], $7::smallint[], $8::bigint[], $9::bigint[], \
-                       $10::bigint[], $11::uuid[], $12::timestamptz[], \
-                       $13::bigint[]) AS offered \
+         SELECT * \
+           FROM unnest($1::uuid[], $2::text[], $3::uuid[], $4::bytea[], $5::integer[], \
+                       $6::uuid[], $7::bigint[], $8::smallint[], $9::bigint[], \
+                       $10::bigint[], $11::bigint[], $12::uuid[], $13::timestamptz[], \
+                       $14::bigint[]) AS offered \
          ON CONFLICT (data_tenant_id, logical_table_fqn, batch_id) DO NOTHING \
-         RETURNING logical_table_fqn, batch_id",
+         RETURNING data_tenant_id, logical_table_fqn, batch_id",
     )
+    .bind(column(commits, |c| c.tenant.as_uuid()))
     .bind(column(commits, |c| c.logical_table_fqn.clone()))
     .bind(column(commits, |c| c.batch_id))
     .bind(column(commits, |c| c.slice_set_digest.to_vec()))
@@ -637,8 +643,10 @@ pub async fn record(
         .map(|(commit, _)| {
             returned
                 .iter()
-                .position(|(fqn, batch_id)| {
-                    *fqn == commit.logical_table_fqn && *batch_id == commit.batch_id
+                .position(|(tenant, fqn, batch_id)| {
+                    *tenant == commit.tenant.as_uuid()
+                        && *fqn == commit.logical_table_fqn
+                        && *batch_id == commit.batch_id
                 })
                 .map(|position| returned.swap_remove(position))
                 .is_some()
@@ -662,7 +670,7 @@ pub async fn record(
                 return Ok(ScribeBatchCommitResolution::Committed);
             }
             let existing = find(&existing, commit).ok_or_else(|| {
-                invariant("scribe batch commit conflict was not visible through TenantConn")
+                invariant("scribe batch commit conflict was not visible to its transaction")
             })?;
             classify(existing, commit)
         })
@@ -698,24 +706,30 @@ pub async fn newest_wal_fence(
         .map_err(SqlError::from)
 }
 
-/// Loads the tenant-visible durable fences of `commits` in one read, without
-/// interpreting identity.
+/// Loads the durable fences of `commits`, keyed by tenant, table, and batch id,
+/// in one read without interpreting identity.
 ///
 /// # Errors
 ///
-/// Returns [`SqlError`] when PostgreSQL cannot execute the tenant-scoped read.
+/// Returns [`SqlError`] when PostgreSQL cannot execute the read.
 async fn load<'a>(
     conn: &mut TenantConn<'_>,
     commits: impl Iterator<Item = &'a ScribeBatchCommit> + Clone,
 ) -> Result<Vec<ExistingScribeBatchCommit>, SqlError> {
     sqlx::query_as(
-        "SELECT logical_table_fqn, batch_id, table_version, slice_set_digest, slice_count, \
-                wal_node_id, \
+        "SELECT data_tenant_id, logical_table_fqn, batch_id, table_version, slice_set_digest, \
+                slice_count, wal_node_id, \
                 wal_writer_epoch, wal_shard_id, wal_segment_sequence, wal_lsn_min, \
                 wal_lsn_max, request_id \
            FROM vala.scribe_batch_commits \
-          WHERE (logical_table_fqn, batch_id) IN \
-                (SELECT * FROM unnest($1::text[], $2::uuid[]))",
+          WHERE (data_tenant_id, logical_table_fqn, batch_id) IN \
+                (SELECT * FROM unnest($1::uuid[], $2::text[], $3::uuid[]))",
+    )
+    .bind(
+        commits
+            .clone()
+            .map(|commit| commit.tenant.as_uuid())
+            .collect::<Vec<_>>(),
     )
     .bind(
         commits
@@ -729,13 +743,15 @@ async fn load<'a>(
     .map_err(SqlError::from)
 }
 
-/// Finds the durable fence `existing` holds for `commit`'s table and batch.
+/// Finds the durable fence `existing` holds for `commit`'s tenant, table, and batch.
 fn find<'a>(
     existing: &'a [ExistingScribeBatchCommit],
     commit: &ScribeBatchCommit,
 ) -> Option<&'a ExistingScribeBatchCommit> {
     existing.iter().find(|row| {
-        row.logical_table_fqn == commit.logical_table_fqn && row.batch_id == commit.batch_id
+        row.data_tenant_id == commit.tenant.as_uuid()
+            && row.logical_table_fqn == commit.logical_table_fqn
+            && row.batch_id == commit.batch_id
     })
 }
 
@@ -782,23 +798,6 @@ fn classify(
     Ok(ScribeBatchCommitResolution::Conflicted)
 }
 
-/// Refuses a fence offered for a tenant other than `conn`'s.
-///
-/// # Errors
-///
-/// Returns [`SqlError::InvariantViolation`] for the first foreign fence.
-fn require_tenant<'a>(
-    conn: &TenantConn<'_>,
-    mut commits: impl Iterator<Item = &'a ScribeBatchCommit>,
-) -> Result<(), SqlError> {
-    if commits.any(|commit| commit.tenant != conn.data_tenant_id()) {
-        return Err(invariant(
-            "scribe batch commit tenant does not match TenantConn",
-        ));
-    }
-    Ok(())
-}
-
 /// Projects one fence field of every offered fence as a bindable array.
 fn column<T>(
     commits: &[(ScribeBatchCommit, DateTime<Utc>)],
@@ -837,6 +836,7 @@ mod tests {
             request_id: uuid::Uuid::now_v7(),
         };
         let existing = ExistingScribeBatchCommit {
+            data_tenant_id: commit.tenant.as_uuid(),
             logical_table_fqn: commit.logical_table_fqn.clone(),
             batch_id: commit.batch_id,
             table_version: Some(commit.table_version.get()),

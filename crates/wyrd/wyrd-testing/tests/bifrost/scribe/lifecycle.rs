@@ -581,8 +581,7 @@ async fn scribe_shutdown_drains_or_preserves_replay() {
 /// A complete WAL attempt whose batch was never accepted restores no rows
 /// after an abrupt restart, on an ordinary table as on a domain table.
 ///
-/// One batch is accepted. While the tenant role cannot record batch
-/// receipts, a second batch is written to the WAL and refused, so its
+/// One batch is accepted. While batch receipts cannot be recorded, a second batch is written to the WAL and refused, so its
 /// producer never sees an acknowledgement. After the pod is terminated and
 /// replaced on its retained roots, only the accepted rows read back.
 ///
@@ -615,10 +614,7 @@ async fn replay_restores_only_accepted_batches() {
         append_values(&client, &table, Uuid::now_v7(), &accepted)
             .await
             .expect("the first append is acknowledged");
-        sqlx::query("REVOKE INSERT ON vala.scribe_batch_commits FROM wyrd_tenant")
-            .execute(&pool)
-            .await
-            .expect("receipt recording is revoked");
+        refuse_fence_inserts(&pool, true).await;
         let refused = append_values(
             &client,
             &table,
@@ -626,10 +622,7 @@ async fn replay_restores_only_accepted_batches() {
             &(100..124).collect::<Vec<_>>(),
         )
         .await;
-        sqlx::query("GRANT INSERT ON vala.scribe_batch_commits TO wyrd_tenant")
-            .execute(&pool)
-            .await
-            .expect("receipt recording is granted again");
+        refuse_fence_inserts(&pool, false).await;
         assert!(
             refused.is_err(),
             "an unrecorded batch is never acknowledged"
@@ -711,10 +704,7 @@ async fn restart_restores_accepted_rows_after_handed_off_receipts_are_deleted() 
         append_values(&client, &table, wal_only_batch, &wal_only)
             .await
             .expect("the WAL-only append is acknowledged");
-        sqlx::query("REVOKE INSERT ON vala.scribe_batch_commits FROM wyrd_tenant")
-            .execute(&pool)
-            .await
-            .expect("receipt recording is revoked");
+        refuse_fence_inserts(&pool, true).await;
         let refused = append_values(
             &client,
             &table,
@@ -722,10 +712,7 @@ async fn restart_restores_accepted_rows_after_handed_off_receipts_are_deleted() 
             &(100..124).collect::<Vec<_>>(),
         )
         .await;
-        sqlx::query("GRANT INSERT ON vala.scribe_batch_commits TO wyrd_tenant")
-            .execute(&pool)
-            .await
-            .expect("receipt recording is granted again");
+        refuse_fence_inserts(&pool, false).await;
         assert!(
             refused.is_err(),
             "an unrecorded batch is never acknowledged"
@@ -1059,6 +1046,24 @@ async fn staged_rows_restore_and_retire_once_after_their_receipt_is_deleted() {
         .shutdown()
         .await
         .expect("the cluster drains cleanly");
+}
+
+/// Makes every batch fence insert fail while `refused`, whichever role
+/// records it, then restores recording.
+async fn refuse_fence_inserts(pool: &sqlx::PgPool, refused: bool) {
+    let statement = if refused {
+        "CREATE FUNCTION public.refuse_fence_insert() RETURNS trigger \
+         LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'injected fence failure'; END $$; \
+         CREATE TRIGGER refuse_fence_insert BEFORE INSERT ON vala.scribe_batch_commits \
+         FOR EACH ROW EXECUTE FUNCTION public.refuse_fence_insert();"
+    } else {
+        "DROP TRIGGER refuse_fence_insert ON vala.scribe_batch_commits; \
+         DROP FUNCTION public.refuse_fence_insert();"
+    };
+    sqlx::raw_sql(statement)
+        .execute(pool)
+        .await
+        .expect("toggle fence insert refusal");
 }
 
 /// Appends a torn record to the WAL segment holding `batch_id`'s COMMIT, as an

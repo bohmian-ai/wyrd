@@ -1220,6 +1220,7 @@ impl ScribeImpl {
                 wal_io: wal_io.clone(),
                 persistence: persistence.clone(),
                 control_postgres: control_postgres.clone(),
+                fence_operator: fence_operator.clone(),
                 stream,
                 memory_ownership,
                 hot_sources: Arc::clone(&hot_sources),

@@ -4,8 +4,8 @@
 //! A shard collects and plans a group, then submits it here as one part. The
 //! writer merges every part waiting when its producer is free into one volume
 //! group: each part's SLICE and COMMIT records are written, one sync covers
-//! them all, and one fence stage commits every tenant's batch fences across
-//! the parts. Each shard then inserts, publishes, and acknowledges its own
+//! them all, and one fence transaction commits every tenant's batch fences
+//! across the parts. Each shard then inserts, publishes, and acknowledges its own
 //! part and reports it settled. Only the oldest volume group fences, and the
 //! next one fences only after every part of the older group settled, so a
 //! post-fence insertion failure stops later fencing.
@@ -17,7 +17,7 @@ use std::sync::Arc;
 
 use futures_util::future::join_all;
 use tokio::sync::{mpsc, oneshot};
-use vala_sql::ValaPostgres;
+use vala_sql::OperatorPool;
 
 use super::{
     FencedGroup, GroupCommit, GroupWalLane, GroupWalState, PlannedGroupWrite, ShardOwner,
@@ -32,8 +32,8 @@ pub(super) struct VolumePart {
     pub(super) lane: GroupWalLane,
     /// The planned group.
     pub(super) plan: PlannedGroupWrite,
-    /// The control database that fences the part, absent in WAL-only tests.
-    pub(super) postgres: Option<Arc<ValaPostgres>>,
+    /// The operator session that fences the part, absent in WAL-only tests.
+    pub(super) fences: Option<OperatorPool>,
     /// Receives the part's WAL outcome.
     pub(super) written: oneshot::Sender<WrittenGroup>,
 }
@@ -86,8 +86,8 @@ struct DurablePart {
     stages: GroupStages,
     /// The shard's lanes; the memory governor says whether fencing may run.
     lane: GroupWalLane,
-    /// The control database that fences the part.
-    postgres: Option<Arc<ValaPostgres>>,
+    /// The operator session that fences the part.
+    fences: Option<OperatorPool>,
     /// Receives the part's verdict.
     verdict: oneshot::Sender<VolumeVerdict>,
 }
@@ -264,7 +264,7 @@ impl VolumeWriter {
                         commits: part.commits,
                         stages: part.stages,
                         lane: part.lane,
-                        postgres: part.postgres,
+                        fences: part.fences,
                         verdict,
                     });
                     WalStageResult::Durable(receiver)
@@ -289,7 +289,7 @@ impl VolumeWriter {
         let VolumePart {
             lane,
             plan,
-            postgres,
+            fences,
             written,
         } = part;
         let stages = GroupStages::default();
@@ -310,7 +310,7 @@ impl VolumeWriter {
         match ShardOwner::write_commits(&lane, &mut state, &stages, &mut segments).await {
             Ok((commits, touched)) => Some(WrittenPart {
                 lane,
-                postgres,
+                fences,
                 written,
                 stages,
                 state,
@@ -328,10 +328,11 @@ impl VolumeWriter {
         }
     }
 
-    /// Commits every tenant's fences across the durable parts, answers each
+    /// Commits every tenant's fences across the durable parts in one
+    /// transaction, answers each
     /// part with its verdict, and waits for every part to settle.
     async fn fence(mut parts: Vec<DurablePart>) {
-        let postgres = parts.iter().find_map(|part| part.postgres.clone());
+        let fences = parts.iter().find_map(|part| part.fences.clone());
         let ownership = parts[0].lane.ownership.clone();
         let fencing = std::time::Instant::now();
         let mut commits = Vec::new();
@@ -346,7 +347,8 @@ impl VolumeWriter {
             .iter_mut()
             .map(|part| &mut *part.state)
             .collect::<Vec<_>>();
-        let result = ShardOwner::fence_group(postgres, &ownership, &mut states, commits).await;
+        let result =
+            ShardOwner::fence_group(fences.as_ref(), &ownership, &mut states, commits).await;
         drop(states);
         for part in &parts {
             part.stages.fence.add_elapsed(fencing);
@@ -377,8 +379,8 @@ impl VolumeWriter {
 struct WrittenPart {
     /// The shard's lanes.
     lane: GroupWalLane,
-    /// The control database that fences the part.
-    postgres: Option<Arc<ValaPostgres>>,
+    /// The operator session that fences the part.
+    fences: Option<OperatorPool>,
     /// Receives the part's WAL outcome.
     written: oneshot::Sender<WrittenGroup>,
     /// The part's stage timers.

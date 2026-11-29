@@ -1206,6 +1206,50 @@ Ordered checkpoints preserve shared WAL → routing → independent flush → st
    to prove improvement. Mixed or inconclusive evidence leaves performance
    pending. Recording and reviewing evidence may follow.
 
+   *Precondition diagnosis (repetition drift), before the sweep:*
+   - **Symptom:** in many-key c64 write cases, per-repetition rows/s
+     differs across the three measured repetitions; single-key and c1 cases
+     stay within 5%. Ratios r3/r1 over sweeps 20261128t061730763z,
+     20261128t072916976z and 20261128t080607029z:
+     - `native-write-tables-c64`: 1.30, 1.91 and 1.71;
+     - `otlp-logs-tenants-c64`: 1.15, 1.39 and 1.33;
+     - `otlp-spans-c64`: 1.19, 1.28 and 1.12.
+
+     A targeted `mise run benchmark:l1:bifrost-writes -- --cases
+     native-write-tables-c64` (record 20261129t121925851z) gives 1.380M,
+     1.153M and 1.622M rows/s.
+   - **Evidence:** the server's `/benchmark/snapshot` was sampled every 2 s
+     during that run.
+     - **Warmup:** the memtable sits at the pressure ceiling, and every flush
+       is pressure-triggered. Ingest runs at about 3.6M rows/s while staging
+       grows from 272 to 3,253 MiB with zero published files.
+     - **About 36 s:** publication starts. Mean WAL fsync goes from about
+       110 ms to 400–500 ms, and ingest falls to about 1M rows/s.
+     - **Repetitions:** staging drains from 3.4 GiB to 0.9 GiB, and
+       published files per repetition go 44, then 66, then 97. The repetitions
+       therefore measure three different background states.
+   - **Cause** (Codex diagnostician, read-only; the prompt gave command,
+     trace and diff only):
+     - The write setup starts an empty server and returns without
+       conditioning the pipeline (`query/isolated.rs:812`).
+     - The shared L1 clock runs a fixed 30 s warmup straight into three
+       measurements (`experiment.rs:220`, `experiment.rs:2625`).
+     - Under many-key pressure, keys freeze below target
+       (`scribe/mod.rs:1814`) and become staged members
+       (`persistence.rs:2333`). These publish only at the raw-byte target or
+       at staging dwell (`persistence.rs:983`, `assembly.rs:1099`). The
+       parquet experiment sets that dwell to 30 s
+       (`query/mod.rs:166` `PARQUET_ENV`).
+     - Every key starts empty at the same instant, so the first dwell wave
+       lands at the start of repetition 1. Its backlog drains through the
+       repetitions.
+
+     Pressure freezing, dwell assembly and durable staging match
+     `architecture/bifrost-design.md`. No Scribe defect is shown. The
+     defect is that the harness treats elapsed warmup as steady state.
+   - **Fix site:** the shared `Isolated` write lifecycle, before measured
+     repetitions. It serves every write case, so no per-case fix.
+
 ### Runners
 
 Run Cargo-backed checks sequentially. No commands in this section have been

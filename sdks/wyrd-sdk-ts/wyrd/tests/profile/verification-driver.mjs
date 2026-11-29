@@ -81,10 +81,18 @@ export class Heap {
     this.session = new Session();
   }
 
-  /** Starts sampling every managed allocation, collected ones included, and the addon's native ones. */
-  async start() {
+  /**
+   * Starts sampling managed allocations, collected ones included, and the addon's native ones.
+   *
+   * V8 samples about once per `samplingInterval` allocated bytes (32 KiB by default), at random,
+   * so a short workload can record no sample unless the interval is small.
+   *
+   * @param {number} [samplingInterval] mean bytes between samples; V8's default when omitted.
+   */
+  async start(samplingInterval) {
     this.session.connect();
     await this.session.post("HeapProfiler.startSampling", {
+      samplingInterval,
       includeObjectsCollectedByMajorGC: true,
       includeObjectsCollectedByMinorGC: true,
     });

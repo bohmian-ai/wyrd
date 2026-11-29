@@ -565,7 +565,8 @@ function components(snapshot: Snapshot, boundary: string): string[] {
 test("benchmark heap capture holds real conversion work", async ({ desk }) => {
   const directory = mkdtempSync(join(tmpdir(), "wyrd-profile-"));
   const heap = new Heap();
-  await heap.start();
+  // One verification allocates too little for V8's default random 32 KiB sampling to be sure of a sample.
+  await heap.start(1);
   const outcome = materialize(await reviewNow(desk, review("Refunds follow our policy.", 500)));
   const stem = join(directory, "heap-typescript-step");
   const captured = await heap.capture(stem);

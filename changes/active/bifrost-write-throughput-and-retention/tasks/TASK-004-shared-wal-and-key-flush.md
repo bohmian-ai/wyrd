@@ -1160,6 +1160,35 @@ Ordered checkpoints preserve shared WAL → routing → independent flush → st
    - Result: the full oracle binary passes 70/70; the peak was 291
      connections, and the run took 366 s against 356 s before.
 
+   `test:bifrost`, second run: 7/8 lanes. Every Rust lane passed. The one
+   failure was TypeScript:
+
+   `verifier-building-blocks.test.ts` "benchmark heap capture holds real
+   conversion work":
+   - **Symptom:** `:578`, "the sampling profile holds allocations: expected 0
+     to be greater than 0". It passed in the first lane run and 5/5 alone.
+   - **Cause:** `Heap.start` (`tests/profile/verification-driver.mjs`) left
+     V8's sampling interval at its default. V8 samples about once per 32 KiB
+     allocated, at random intervals, so one verification can record no
+     sample. The helper's comment claimed it sampled every allocation.
+   - **Diagnostician** (Codex): the same cause, at `Heap.start` and this
+     test. It said to keep the benchmark driver's default and not to retry or
+     serialize the lane.
+   - Fix, test-only: `Heap.start` takes an optional sampling interval and its
+     comment is corrected. This test samples every byte. The benchmark
+     driver is unchanged.
+   - Result: the TypeScript lane passes 23 files, 210 tests (3 skipped), and
+     the test alone passes 3/3. `ts:typecheck` and `ts:format` are clean.
+
+   With that fix, `test:bifrost` passes every lane:
+   - Rust lanes pass as follows: Scribe journeys 67 plus 1 skipped, oracle
+     70, forge 24, server 66, mcp 52, otlp 21, and
+     `test:bifrost:integration:redux` 1099.
+   - The other lanes pass too, including Python (228 passed, 2 skipped)
+     and TypeScript (above).
+   - The test fixes are in commits 234773622 and ba2c8d0b1, plus the
+     TypeScript heap-capture fix.
+
    Runs:
    - `scripts/postgres/with-test-postgres.sh -- bash -lc "mise run db:migrate:all:inner >/dev/null && cargo nextest run --locked -p vala-bifrost-redux --lib --features test-support --no-fail-fast -E 'test(/^scribe::/)' && cargo nextest run --locked -p wyrd-testing --test scribe -P journey --run-ignored=all --no-fail-fast"`
      passes: Scribe lib 459/459, Scribe journeys 68/68.

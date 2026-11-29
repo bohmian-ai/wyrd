@@ -128,6 +128,15 @@ threads-required = 'num-test-threads'
 filter = 'package(wyrd-testing) and binary(server) and test(=observe_ingest::sustained_hundred_feature_drift_lands_exactly_once_with_flat_client_bytes)'
 threads-required = 'num-test-threads'
 
+# Each analytical-lifecycle journey boots six servers, so it holds about six
+# journeys' worth of Postgres connections. Four of them starting together with
+# their siblings reached max_connections, and SQLx reports the refused
+# connections as pool timeouts. Reserving half the slots lets at most two run
+# at once, with no other journey beside them.
+[[profile.journey.overrides]]
+filter = 'package(wyrd-testing) and binary(oracle) and test(/^analytical_lifecycle::/)'
+threads-required = 3
+
 # Every Bifrost peer cluster gives its pods the canonical public, gRPC, and
 # peer ports on distinct loopback addresses starting at 127.0.0.2, as a real
 # deployment does. Two clusters alive together therefore bind the same sockets

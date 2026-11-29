@@ -1132,6 +1132,34 @@ Ordered checkpoints preserve shared WAL → routing → independent flush → st
      strict. The timed-out variant still fails.
    - The 8 `production_closeout::` journeys pass 8/8 on each of 6 runs.
 
+   `oracle capacity::heterogeneous_oracles_ignore_historical_admission_rows`:
+   - **Symptom:** "pool timed out while waiting for an open connection" at
+     `capacity.rs:935`. It failed in 3 of 4 full oracle-binary runs, once
+     with `analytical_lifecycle::pg_analytical_stale_attempt_and_sibling_graph_cannot_emit_or_cancel`.
+     It passed alone, and the `capacity::` group passed 3/3 alone.
+   - **Evidence:**
+     - It failed during fixture setup, before either pod booted.
+     - At the same instant, the six-node journey's pods timed out too.
+     - A `pg_stat_activity` sampler on a full run showed 398 client
+       backends against `max_connections=400`, while only one or two were
+       active and none waited on a lock. That was at startup, when the four
+       six-node `analytical_lifecycle` journeys ran beside their siblings.
+   - **Cause:** the journey profile budgets six concurrent tests on the
+     assumption of one server each (`.config/nextest.toml`). Each
+     `analytical_lifecycle` journey boots six (`BifrostClusterSpec::six_capacity`),
+     and each server opens its own pools. Together they exhausted Postgres
+     connections, and SQLx retries `too_many_connections` until its
+     acquire deadline. The pool config, the fan-out and the scheduling are
+     unchanged against `main`.
+   - **Diagnostician** (Codex): the same cause, at the nextest journey
+     profile. It proposed reserving every slot for each oracle journey.
+     The narrower fix below targets only the six-server journeys.
+   - Fix: a journey override gives the four `analytical_lifecycle::`
+     journeys `threads-required = 3`. At most two of them run at once, and
+     nothing else runs beside them.
+   - Result: the full oracle binary passes 70/70; the peak was 291
+     connections, and the run took 366 s against 356 s before.
+
    Runs:
    - `scripts/postgres/with-test-postgres.sh -- bash -lc "mise run db:migrate:all:inner >/dev/null && cargo nextest run --locked -p vala-bifrost-redux --lib --features test-support --no-fail-fast -E 'test(/^scribe::/)' && cargo nextest run --locked -p wyrd-testing --test scribe -P journey --run-ignored=all --no-fail-fast"`
      passes: Scribe lib 459/459, Scribe journeys 68/68.

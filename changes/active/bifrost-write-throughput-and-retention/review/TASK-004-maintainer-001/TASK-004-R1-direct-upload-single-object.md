@@ -262,6 +262,46 @@ FIND-TASK-004-M2; checkpoint 5 closure of the parent obligations. Keep the
    If either case still drifts, diagnose from that trace using
    Symptom/Evidence/Cause/Fix site and return to the maintainer before changing
    anything.
+   *Evidence (HEAD `78da629d1`, clean tree, all VALID, exit 0):*
+
+   | Case | Record | rows/s per repetition | r3/r1 |
+   |---|---|---|---|
+   | `otlp-logs-tenants-c64` | 20261129t152850434z | 188,092, 187,747, 196,229 | 1.04 |
+   | `native-write-c1` | 20261129t152535878z | 755,546, 845,085, 1,009,785 | 1.34 |
+   | `native-write-c1` (repeat) | 20261129t153148959z | 909,901, 1,021,250, 1,009,686 | 1.11 |
+
+   In the c1 trace, each size freeze publishes one object (one per freeze,
+   zero staged bytes, persistence queue <= 1). The tenants case no longer
+   drifts.
+
+   *Diagnosis (native-write-c1), returned to the maintainer before any change:*
+   - **Symptom:** the per-repetition rows/s of `native-write-c1` differ:
+     1.34 and then 1.11. Only the first run rises monotonically.
+   - **Evidence:**
+     - In both 2 s snapshot traces, ingest tracks mean WAL fsync. Slow
+       windows run at about 400 krows/s with 18–24 ms fsync; fast windows run
+       at about 1.1–1.2M rows/s with about 5 ms.
+     - The capacity reports agree. In run 1, the native-request WAL-sync
+       phase falls from 11.09 to 9.64 to 7.52 ms, and shard wait from 3.13 to
+       2.51 to 1.43 ms. In run 2, physical WAL fsync is 7.93, 6.72 and
+       6.68 ms. Neither run has busy retries or pressure freezes.
+     - Earlier c1 records, before and after direct upload, already spread
+       from 0.82 to 1.38 in r3/r1: 20261127t181019840z 0.82,
+       20261128t053859033z 1.38, 20261128t061730763z 0.95,
+       20261128t072916976z 0.85, 20261128t080607029z 1.01. So the premise
+       that c1 was stable before direct upload does not hold.
+   - **Cause:** a single closed-loop client (`query/run.rs:436`) waits on
+     every append's WAL `sync_data` (`wal.rs:1913`), so its rows/s follows
+     WAL durability latency. A read-only Codex diagnostician, given the
+     command, traces, history and diff, found no code defect. Why fsync was
+     slower in those windows is unproven: device or writeback contention,
+     scheduling, or background object writes. The direct encoder is not shown
+     to be responsible. Its CPU work runs on the background persistence lane,
+     and these native rows carry no Variant, so sampling is inert.
+   - **Fix site:** none established. Changing the encoder, dwell or warmup is
+     not supported by this evidence. Steps 3–4 wait for the maintainer.
+     The `enc_MiB/s` sampler column does not count direct-encode bytes.
+
 3. Re-run baseline A at `765d5e140` with `64b7f8b25` applied, from a clean
    worktree. The existing A records used 30 s dwell and are not like-for-like.
    Use the same settings and host and the parent's sequential sweep commands:

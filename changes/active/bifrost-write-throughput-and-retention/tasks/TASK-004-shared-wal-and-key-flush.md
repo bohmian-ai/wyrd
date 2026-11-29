@@ -600,7 +600,8 @@ maintainer.
 REQ-025–027. A caller writes target-size and below-target batches through the
 SDK to WyrdTestServer + repository Postgres, exercises production flush and
 publication, then reads through the SDK before and after restart. Target-size
-keys encode and upload directly as claims without a local run or merge.
+keys encode and upload directly as claims without a local run or merge;
+a direct claim publishes exactly one object.
 Smaller members form sorted Parquet runs with footer facts and no record file;
 compatible runs of one key merge, with one durable claim record written at
 formation and commit. Hold publication

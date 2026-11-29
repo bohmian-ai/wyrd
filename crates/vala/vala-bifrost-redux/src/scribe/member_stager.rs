@@ -198,12 +198,42 @@ impl StagedRuns {
 pub struct ScribeMemberStager {
     /// Durable staged namespace owning member directories and records.
     stage: Arc<ScribeHotStage>,
+    /// Test seam entered before every staged fsync; an error fails that sync.
+    #[cfg(test)]
+    sync_probe: Option<SyncProbe>,
+}
+
+/// Test seam a staged fsync passes through before it syncs `path`.
+#[cfg(test)]
+#[derive(Clone)]
+pub(crate) struct SyncProbe(pub(crate) Arc<SyncProbeFn>);
+
+/// What a [`SyncProbe`] runs before a staged fsync of the given path.
+#[cfg(test)]
+type SyncProbeFn = dyn Fn(&Path) -> std::io::Result<()> + Send + Sync;
+
+#[cfg(test)]
+impl std::fmt::Debug for SyncProbe {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("SyncProbe")
+    }
 }
 
 impl ScribeMemberStager {
     /// Binds the stager to the pod's durable staged namespace.
     pub const fn new(stage: Arc<ScribeHotStage>) -> Self {
-        Self { stage }
+        Self {
+            stage,
+            #[cfg(test)]
+            sync_probe: None,
+        }
+    }
+
+    /// Routes every staged fsync through `probe` first.
+    #[cfg(test)]
+    pub(crate) fn with_sync_probe(mut self, probe: SyncProbe) -> Self {
+        self.sync_probe = Some(probe);
+        self
     }
 
     /// Sorts, encodes, fsyncs, and preflights one frozen bucket's runs.
@@ -215,7 +245,9 @@ impl ScribeMemberStager {
     /// all recovery needs. The directory takes the member's name only when
     /// [`Self::publish_ready`] registers it. A failed or crashed attempt leaves
     /// a pending directory, which recovery deletes and the next attempt for
-    /// the same member removes before encoding.
+    /// the same member removes before encoding. The runs' and the directory's
+    /// fsyncs are issued together, and the runs are preflighted only after
+    /// every one of them succeeded.
     ///
     /// Re-encoding a member whose runs are complete is refused rather than
     /// silently overwriting them: they are the authority a WAL segment may
@@ -295,11 +327,20 @@ impl ScribeMemberStager {
             let mut runs = Vec::with_capacity(encoded.artifacts.len());
             let mut footers = Vec::with_capacity(encoded.artifacts.len());
             let mut staged_bytes = 0_u64;
+            self.sync_together(
+                encoded
+                    .artifacts
+                    .iter()
+                    .map(|artifact| (artifact.scratch_path.as_path(), fsync_file as SyncFn))
+                    .chain(std::iter::once((
+                        directory.as_path(),
+                        fsync_directory as SyncFn,
+                    ))),
+            )?;
             for artifact in &encoded.artifacts {
                 staged_bytes = staged_bytes
                     .checked_add(artifact.file_size)
                     .ok_or_else(|| internal("staged member size exceeds u64".to_owned()))?;
-                fsync_file(&artifact.scratch_path)?;
                 footers.push(preflight_run(&artifact.scratch_path)?);
                 let file = artifact
                     .scratch_path
@@ -308,7 +349,6 @@ impl ScribeMemberStager {
                 runs.push(named.join(file));
             }
             encoded.artifacts.retain_for_reconciliation();
-            fsync_directory(&directory)?;
             Ok((runs, footers, staged_bytes))
         })?;
         crate::scribe::persistence::record_persist_stage("sync_runs", sync_started);
@@ -351,6 +391,57 @@ impl ScribeMemberStager {
         .map_err(|error| ScribeError::Internal {
             detail: format!("staged member is not a claimable ready member: {error}"),
         })
+    }
+}
+
+/// One staged fsync: a run's contents or a directory's entries.
+type SyncFn = fn(&Path) -> Result<(), ScribeError>;
+
+impl ScribeMemberStager {
+    /// Issues one member's run and directory fsyncs together and waits for
+    /// all of them.
+    ///
+    /// Each sync runs on its own scoped thread, so the member pays roughly one
+    /// sync's latency rather than the sum. Every sync is joined before the
+    /// first error is returned, so a failed member leaves no sync in flight.
+    ///
+    /// # Errors
+    ///
+    /// Returns the first [`ScribeError::Internal`] of a failed sync.
+    fn sync_together<'a>(
+        &self,
+        syncs: impl Iterator<Item = (&'a Path, SyncFn)>,
+    ) -> Result<(), ScribeError> {
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = syncs
+                .map(|(path, fsync)| scope.spawn(move || self.sync(path, fsync)))
+                .collect();
+            handles
+                .into_iter()
+                .map(|handle| {
+                    handle.join().unwrap_or_else(|_| {
+                        Err(ScribeError::Internal {
+                            detail: "a staged fsync panicked".to_owned(),
+                        })
+                    })
+                })
+                .fold(Ok(()), Result::and)
+        })
+    }
+
+    /// Runs one staged fsync, through the test seam when one is installed.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ScribeError::Internal`] when the seam or the sync fails.
+    fn sync(&self, path: &Path, fsync: SyncFn) -> Result<(), ScribeError> {
+        #[cfg(test)]
+        if let Some(SyncProbe(probe)) = &self.sync_probe {
+            probe(path).map_err(|error| ScribeError::Internal {
+                detail: format!("fsync a staged path: {error}"),
+            })?;
+        }
+        fsync(path)
     }
 }
 
@@ -659,6 +750,89 @@ pub(crate) mod tests {
             refusal.to_string().contains("already occupies"),
             "refusal names the durable collision: {refusal}"
         );
+    }
+
+    /// Holds every staged fsync until `expected` of them have started, so
+    /// syncs issued one after another never all start and the first fails.
+    fn rendezvous(expected: usize) -> SyncProbe {
+        let started = Arc::new((std::sync::Mutex::new(0_usize), std::sync::Condvar::new()));
+        SyncProbe(Arc::new(move |_: &Path| {
+            let (count, all_started) = &*started;
+            let mut count = count.lock().expect("sync probe count");
+            *count += 1;
+            all_started.notify_all();
+            let (count, timeout) = all_started
+                .wait_timeout_while(count, std::time::Duration::from_secs(5), |count| {
+                    *count < expected
+                })
+                .expect("sync probe wait");
+            if timeout.timed_out() {
+                return Err(std::io::Error::other(format!(
+                    "only {count} of {expected} staged syncs started together"
+                )));
+            }
+            Ok(())
+        }))
+    }
+
+    /// A member's run and directory fsyncs are issued together, and the
+    /// member is named, and so registrable, only once every one of them
+    /// succeeded. A failed sync leaves nothing under the member's name, so no
+    /// staged evidence exists to retire the WAL against.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the syncs do not start together, a failed sync still
+    /// stages the member, or the member does not publish after its syncs.
+    #[tokio::test]
+    async fn a_members_syncs_are_issued_together_and_gate_its_name() {
+        let root = tempfile::tempdir().expect("staged root");
+        let stage_root = root.path().join("stage");
+        std::fs::create_dir_all(&stage_root).expect("staged namespace");
+        let stage = Arc::new(ScribeHotStage::new(stage_root));
+        let tenant = DataTenantId::new_v7();
+        let frozen = frozen_member(tenant, 64);
+        let binding = TenantTableBinding::resolve((tenant, frozen.seal_key.table.clone()))
+            .expect("tenant binding");
+        let layout = crate::tables::hourly_test_layout(frozen.schema.as_ref());
+        let request = || StageMemberRequest {
+            frozen: &frozen,
+            binding: &binding,
+            layout: &layout,
+            origin: origin(),
+            memory: crate::resources::ScribeResources::for_test(),
+            ready_at: chrono::DateTime::from_timestamp(1_800_000_000, 0).expect("fixture instant"),
+        };
+
+        let failing = ScribeMemberStager::new(Arc::clone(&stage)).with_sync_probe(SyncProbe(
+            Arc::new(|path: &Path| {
+                if path.is_dir() {
+                    Err(std::io::Error::other("injected directory sync failure"))
+                } else {
+                    Ok(())
+                }
+            }),
+        ));
+        let refusal = failing
+            .encode_runs(request())
+            .expect_err("a failed sync fails staging");
+        assert!(refusal.to_string().contains("injected"), "{refusal}");
+
+        // One small member writes one run: its sync and the directory's.
+        let stager = ScribeMemberStager::new(Arc::clone(&stage)).with_sync_probe(rendezvous(2));
+        let staged = stager
+            .encode_runs(request())
+            .expect("the run and directory syncs start together");
+        let (key, member) = (staged.key().clone(), staged.member());
+        assert!(
+            !stage.member_directory(&key, member).exists(),
+            "a member is not under its name before it registers"
+        );
+        stager
+            .publish_ready(staged)
+            .await
+            .expect("the synced member publishes");
+        assert!(stage.holds_member(&key, member).expect("member scan"));
     }
 
     /// An attempt that left an incomplete member leaves only residue: the WAL

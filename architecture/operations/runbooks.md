@@ -120,6 +120,24 @@ capacity is healthy, and append/replay/live-tail journeys pass. Missing
 acknowledged authority, contradictory lineage, tenant mismatch, or corrupt
 non-tail WAL is a no-go and invokes full restore or incident escalation.
 
+## Scribe write pressure at the memtable budget
+
+A rising `bifrost_scribe_rejections_total{reason="memtable_budget"}` means
+writes reached the pod's full memtable budget (`WYRD_MAX_FILE_SIZE_IN_MEMORY`)
+and were refused with retryable pressure, before any WAL or mailbox mutation.
+No acknowledged row is affected and clients retry. Above 7/8 of the budget the
+largest keys already flush, so sustained refusals mean flushing and staging
+are not keeping up with admission.
+
+1. Compare the rejection rate with Scribe persistence progress: queue depth
+   and staged or published members per second. A stalled persistence queue is
+   a staging or publication failure; follow its own evidence.
+2. If persistence is healthy and saturated, the pod is under-provisioned for
+   its write rate. Add Scribe replicas or raise the memtable budget within the
+   pod memory limit. The budget must stay at least 4 × the hot object target.
+3. The counter starts at zero on every boot; refusals that stop once load
+   falls need no action.
+
 ## Scribe outbox or Oracle peer failure
 
 ### Scribe outbox path

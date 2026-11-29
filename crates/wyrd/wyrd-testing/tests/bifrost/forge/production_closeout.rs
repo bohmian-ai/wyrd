@@ -146,10 +146,7 @@ impl GeometryProfile {
     /// Scaled default: the same geometry two orders of magnitude smaller.
     const FAST: Self = Self {
         // One round carries the same multiple of the target as production
-        // does, but in fewer, larger requests: a staging claim closes on the
-        // smallest member prefix whose bytes reach the target, and the merged
-        // object re-encodes a fraction below that sum. Coarse members keep the
-        // crossing object above the target instead of a fraction under it.
+        // does, in fewer, larger requests.
         rows_per_request: 940,
         requests_per_flush: 6,
         scribe_target_bytes: 4 * 1024 * 1024,
@@ -1328,12 +1325,12 @@ async fn compaction_geometry_exact_rows_and_non_destructive_second_pass() {
         .expect("physical Scribe inputs");
     let sizes: Vec<_> = hot.iter().map(|file| file.file_size).collect();
     eprintln!("Scribe physical bytes: {sizes:?}");
+    // A key freezes on its raw Arrow bytes and encodes smaller, so no input
+    // has to reach the target on disk. The inputs together must exceed one
+    // declared output, so the rewrite has real geometry to balance.
     assert!(
-        hot.iter()
-            .filter(|file| file.file_size >= workload.profile.scribe_target_bytes)
-            .count()
-            >= 2,
-        "multiple inputs at the selected staging target required: {sizes:?}"
+        hot.len() >= 2 && sizes.iter().sum::<u64>() > target,
+        "several inputs exceeding the declared target {target} together required: {sizes:?}"
     );
     workload.expected = canonical_order(workload.expected);
     assert_eq!(
@@ -2418,19 +2415,27 @@ impl LeaderJourney {
         assert!(failures.is_empty(), "{failures:?}");
     }
 
-    /// Returns every attempt error except a stopping node's pre-effect
-    /// [`ForgeError::Shutdown`].
+    /// Returns every attempt error except the two a stopping node reports.
     ///
     /// A node the journey stops seals the tenant's `audit_log` rows during its
-    /// drain, so it can be promoting that table as it stops. The attempt it
-    /// abandons before any durable effect is released for a successor, which
-    /// is a clean stop rather than a failure.
+    /// drain, so it can be promoting that table as it stops. An attempt it
+    /// abandons before submitting the commit returns [`ForgeError::Shutdown`]
+    /// and is released for a successor. One whose commit the stop interrupts
+    /// returns the cancelled-commit reconciliation error, and its operation
+    /// is reconciled by identity rather than recommitted. Only a stop cancels
+    /// a commit, so neither error occurs in a journey that stops no node.
     fn failures(&self) -> Vec<String> {
-        let shutdown = ForgeError::Shutdown.to_string();
+        let stopped = [
+            ForgeError::Shutdown.to_string(),
+            ForgeError::Reconciliation {
+                detail: "Scribe promotion commit was cancelled with unknown acceptance".to_owned(),
+            }
+            .to_string(),
+        ];
         self.observer
             .returned_errors()
             .into_iter()
-            .filter(|error| *error != shutdown)
+            .filter(|error| !stopped.contains(error))
             .collect()
     }
 

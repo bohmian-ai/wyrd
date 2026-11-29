@@ -809,8 +809,47 @@ Footer runs and claim records (steps 1–3), GREEN:
     - Scribe journey binary 68/68.
     - fmt, lints and `git diff --check` are clean.
   - TDD: PASS. The RED came before the fix.
-- Open in C: the batched fsync policy (step 5) and the mid-fsync-batch crash
-  case, which needs step 5.
+- Batched staging fsync (step 5, REQ-027):
+  - RED: `member_stager::tests::a_members_syncs_are_issued_together_and_gate_its_name`
+    failed at `member_stager.rs:781` with "the run and directory syncs start
+    together: Internal { detail: \"fsync a staged path: only 1 of 2 staged
+    syncs started together\" }". The runs and the member directory synced
+    one after another.
+    - The test injects a sync probe (`MemberStager::with_sync_probe`). A
+      two-party rendezvous releases only when both syncs have started, and an
+      injected directory-sync failure must fail `encode_runs`. No timing is
+      used; the rendezvous times out after 5 s only to fail instead of hang.
+    - The final directory name must be absent before `publish_ready`, and
+      present (`holds_member`) after it.
+  - Fix: `MemberStager::sync_together` issues every run sync and the
+    directory sync of one member at once on scoped threads, joins them all,
+    and returns the first failure. A panicking sync becomes an internal
+    error. Promotion to the final name still happens only after every sync
+    succeeds and after the predecessor registers.
+  - GREEN: the same test passes, along with the Scribe lib lane and the
+    Scribe journey binary, both with the command above.
+  - TDD: PASS.
+- Mid-fsync-batch crash: covered by
+  `staging::a_later_generation_staged_before_an_unstaged_one_loses_no_row_after_restart`.
+  - The pod restarts while generation N+1's runs are synced under their
+    `.pending` name and N has written nothing. A crash part-way through
+    N+1's sync batch leaves the same durable state: an unnamed `.pending`
+    directory and an unretired WAL.
+  - Recovery deletes pending directories before it parses members, so N+1's
+    rows come back from the retained WAL. All 100 rows read back once, so the
+    WAL was not retired early.
+  - The journey cannot tell which of the member's syncs finished. That does
+    not matter, because recovery discards every pending directory.
+- `memtable_budget` refusals: the runbook entry "Scribe write pressure at the
+  memtable budget" (`architecture/operations/runbooks.md`) was approved by the
+  maintainer.
+- 8-shard re-measure after step 5:
+  `WYRD_SCRIBE_SHARD_COUNT=8 mise run benchmark:l1:bifrost-writes -- --cases otlp-logs-c64`.
+  - VALID at 257,443 rows/s: 8.1% below A (280,043) and 14.6% above B
+    (224,566).
+  - Within the 10% bound, so no further wait analysis is required.
+  - Record: `target/benchmarks/l1/bifrost-writes/20261129t013339598z`. It is
+    targeted, so it is not published to history.
 
 ## Verification
 
@@ -935,6 +974,172 @@ Ordered checkpoints preserve shared WAL → routing → independent flush → st
    applicable read/sustained-load qualification below. Record each added/moved
    wait and its sanctioned boundary before PASS; append's WAL sync and batch
    fence remain the only foreground durability waits.
+
+   *Evidence.*
+
+   Wait list. Every PostgreSQL, Scribe, object-storage or Vault wait that
+   this task adds or moves on the append path:
+
+   | Wait | Where | Sanctioned boundary |
+   |---|---|---|
+   | One group sync covering every shard's waiting work | volume writer, `wal.rs` append + `SyncWal` | the append's WAL fsync |
+   | One group fence per volume group: one transaction per tenant across every shard's part, and the next group fences only after every shard settles | `shards.rs` `fence_tenant` path, `shards/volume.rs` | the batch fence commit |
+   | Refusal at the full memtable budget | `ScribeImpl::refuse_at_memtable_budget`, before any WAL or mailbox mutation | none needed: no IO or wait, a retryable refusal |
+
+   Waits that do not apply or were removed:
+   - Staging, the claim and publication fsyncs, and direct upload are
+     background persistence work, after acknowledgement.
+   - No PostgreSQL, object-storage or Vault wait was added to append.
+   - Removed: the unowned-segment close.
+   - Snapshot locks are cloned on admission past 7/8 of the budget
+     (`mod.rs`, pressure seal request). That is memory work in process, not
+     an IO wait.
+
+   Removed wait, the unowned-segment close:
+   - **Symptom:** a wait audit found an fsync on the append path that is not
+     sanctioned.
+   - **Evidence:**
+     - `ShardOwner::submit_at` (`shards.rs`) built `active_paths` from its
+       own buckets only.
+     - `WalWriter::close_segments_if_unowned` (`wal.rs`) then trimmed,
+       `sync_data()`ed and cleared the shared volume's current segment
+       under the one append lock.
+   - **Cause:** with one volume WAL, a segment is shared by every shard. One
+     shard's flush closed the segment the others were still appending to.
+     Every append waited behind that fsync, and the next append created a
+     segment.
+   - **Diagnostician** (Codex, read-only): confirmed the cause and the fix
+     site. It recommended removing the path.
+   - First fix: the close path was deleted. 8 Scribe journeys then failed.
+     - Retirement never deletes a current segment, so an idle volume kept
+       its last segment forever.
+     - The persisted frontier never passed it, so receipt cleanup stalled
+       (`write_read.rs:1228`, `recovery.rs:125`, `lifecycle.rs:940/1174/1260`).
+     - Idle reclamation is required behaviour, and the journeys pin it.
+   - **Diagnostician** (Codex, read-only; given the command, trace and
+     diff) found two things:
+     - The cause: retirement lost its only way to detach an idle segment.
+     - A race: an owner's retirement runs later in the background, and it
+       cleared that shard's append claim unconditionally. A stale
+       retirement could therefore free a segment that holds a newer append
+       still waiting to register. Deferred deletion after a rollover already
+       had this race, and detaching would widen it.
+   - Fix:
+     - `WalWriter::delete_closed_segments_in` detaches the current segment
+       when a pass releases it and `SegmentOwners::owned` reports that no
+       shard holds it.
+     - It takes the state lock and then the owners lock, the order append
+       uses.
+     - It trims the way a rollover does, which syncs only a recycled file.
+     - Deletion still goes through the persisted frontier.
+     - Append claims carry each shard's newest LSN in the segment.
+       `ShardOwner::registered_wal_bound` bounds each retirement by the
+       lowest dispatch floor of a group still writing, or by the volume's
+       next LSN. A claim is cleared only below that bound
+       (`WalWriter::retire_segments_below`).
+     - Replay paths keep releasing whole claims (`WalLsn::END`); their
+       segments belong to an earlier epoch.
+   - Owner test: `wal::tests::a_stale_retirement_keeps_a_newer_appends_claim`.
+     It is pure ownership logic. The interleaving cannot be reached
+     deterministically from a journey. The test was written with the fix, so
+     it has no RED.
+   - Deleted tests, whose behaviour was removed:
+     - `low_volume_current_segment_closes_when_last_bucket_detaches`;
+     - `closing_an_unowned_segment_locks_only_its_own_shard`;
+     - `submitting_a_generation_closes_its_unowned_segment_on_the_wal_lane`.
+   - Re-expressed tests:
+     - `released_segment_deletion_retries_until_it_succeeds`: the release
+       now detaches the idle segment, and the failed removal retries.
+     - The two replay-pin tests no longer close first.
+   - Two journeys still failed after the fix. Diagnostician (Codex): each
+     froze before the append's audit decision reached Scribe. The `audit_log`
+     bucket then legitimately held the shared segment. An owner probe showed
+     `active=[("audit_log", [".../0.wal"])]`.
+     - Fix, test-only: settle the outbox (`settle_bifrost_outbox`) before the
+       freeze in `recovery::variant_staging_restores_and_publishes_once` and
+       `lifecycle::staged_rows_restore_and_retire_once_after_their_receipt_is_deleted`.
+     - The deletion assertions are unchanged.
+     - A rollover that skipped the ownership check was tried and reverted.
+       It did not fix them, and it would have added new-segment creation to
+       the append path.
+   - TDD: NOT_APPLICABLE for the deletion, which only removes a wait. The 8
+     journeys are its regression proof: they failed before the
+     retirement-side detach and pass with it.
+
+   Intermittent `key_flush::memory_pressure_freezes_the_largest_keys_first`:
+   - **Symptom:** it failed in 2 of 3 full-suite runs at `key_flush.rs:359`,
+     "below 7/8 … nothing freezes", with `pressure_1` frozen. It passed 6 of 6
+     runs alone.
+   - **Evidence:** writable plus frozen bytes were 3,694,884, above the
+     3,670,016-byte threshold. The four keys held 3,288,836 bytes. The audit
+     log key held about 406 KB.
+   - **Cause:** the fixture filled 50/64 of the budget and left 393 KB under
+     7/8. Every request's audit row lands asynchronously, so the audit key
+     could pass that headroom. The relief that followed was correct.
+   - **Diagnostician** (Codex): the same cause. Freezing because pressure was
+     crossed is promised. "Nothing froze because writable bytes are low now"
+     is not.
+   - Fix, test-only:
+     - The keys fill [9, 14, 8, 10] sixteenths (41/64), and the trigger
+       fills to 57/64.
+     - The outbox settles before the below-7/8 measurement, so the audit key
+       is counted.
+     - Relief stays live through setup, so every admission still checks
+       pressure and freezes nothing.
+     - The largest key (14/16) still exceeds the trigger key (about 640 KB)
+       and the audit key.
+   - Commit c08a40563.
+
+   `test:bifrost`, first run: 7/8 lanes; three failures.
+
+   `forge production_closeout::compaction_geometry_exact_rows_and_non_destructive_second_pass`:
+   - **Symptom:** it failed on every run at `production_closeout.rs:1331`,
+     "multiple inputs at the selected staging target required:
+     [3881653, 1943011, 3881088, 1943011]". The staging target is 4 MiB.
+   - **Evidence:** the trace shows two `encode_direct` publications from
+     size-triggered freezes, followed by smaller drained members.
+   - **Cause:** this is the qualification test's cause again (C, above). A
+     key freezes when its raw Arrow bytes reach the target, and it encodes
+     smaller. The test required at least two inputs of at least the target in
+     *encoded* bytes, which `bifrost-design.md` does not promise.
+   - **Diagnostician** (Codex): the behaviour complies with the authority,
+     and the fix belongs in the test. The test should require several inputs
+     that together exceed the declared Forge target. It should not pin a
+     per-file Scribe minimum or exact sizes.
+   - Fix, test-only: the assertion is now "at least two inputs, whose sum
+     exceeds the declared target". The FAST profile comment no longer
+     describes member-prefix assembly. The exact-row, manifest, old-object
+     and second-pass assertions are unchanged.
+
+   `forge production_closeout::empty_maintenance_restart_protects_orphans`:
+   - **Symptom:** it failed once in the lane at `production_closeout.rs:2418`
+     with ["Forge reconciliation failed: Scribe promotion commit was
+     cancelled with unknown acceptance"]. It passed when rerun.
+   - **Evidence:** the trace shows the stopping leader's
+     `scribe_promotion` attempt failing at its shutdown, between "Forge worker
+     stopped" and "leader term revoked".
+   - **Cause:** `commit_promotion` (`forge/scribe_promotion.rs`) returns
+     `Shutdown` when the stop comes before the commit is submitted, and
+     returns the unknown-acceptance reconciliation error when the stop races
+     the commit. That error is correct: the operation keeps its identity and
+     is reconciled, never recommitted. `LeaderJourney::failures` let through
+     only `Shutdown`, so whichever way the race went decided the result.
+   - **Diagnostician** (Codex): the same cause. The fix belongs in the
+     test's error accounting. Production must not report an unknown
+     acceptance as a clean `Shutdown`.
+   - Fix, test-only: `failures` also lets through the cancelled-commit error.
+     Only a stop cancels a commit, so a journey that stops no node is still
+     strict. The timed-out variant still fails.
+   - The 8 `production_closeout::` journeys pass 8/8 on each of 6 runs.
+
+   Runs:
+   - `scripts/postgres/with-test-postgres.sh -- bash -lc "mise run db:migrate:all:inner >/dev/null && cargo nextest run --locked -p vala-bifrost-redux --lib --features test-support --no-fail-fast -E 'test(/^scribe::/)' && cargo nextest run --locked -p wyrd-testing --test scribe -P journey --run-ignored=all --no-fail-fast"`
+     passes: Scribe lib 459/459, Scribe journeys 68/68.
+   - A second run of `-E 'test(/key_flush::|recovery::|lifecycle::/)'`
+     passes 23/23.
+   - The stranded-claim regression (Runners command) passes.
+   - `mise run check:deps`, `mise run check:tenant-isolation`, `mise run fmt`,
+     `mise run lints` and `git diff --check` are clean.
 5. **Closeout sweep.** The maintainer runs the full clean writes
    sweep as the last required execution step. Compare with the newest matching
    experiment/host record in benchmarks/history/, recording the effect of

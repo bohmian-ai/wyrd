@@ -88,10 +88,13 @@ scenario lists with additional scope.
 
 ### Ambiguous wording
 
-Consult the approved spec and owning authority first. Resolve reversible
-private coding choices autonomously. If reasonable interpretations change
-observable behavior, required coverage, or a material boundary, report the
-exact wording, competing interpretations, and smallest decision needed to the
+Consult the approved spec, design notes and owning authority first. Resolve
+reversible private coding choices autonomously. When those documents support
+one reading (the narrowest owner, the design note and the stated outcome agree),
+take it, record it as an interpretation in the task evidence, and continue. Only
+when no reading fits them and the choice changes observable behavior, required
+coverage, or a material boundary, report the exact wording, competing
+interpretations, the smallest decision needed and a recommendation to the
 caller; continue unaffected work. Correct unclear task wording through
 `wyrd-plan` when the approved behavior is settled. An unresolved ambiguity in
 approved behavior requires `SPEC_REVISION_REQUIRED` and explicit clarification

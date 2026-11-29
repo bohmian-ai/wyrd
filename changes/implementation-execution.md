@@ -99,7 +99,11 @@ remain prohibited.
 
 ### Material
 
-Stop before implementation when correctness requires:
+A decision the approved spec, design notes or owning architecture already
+make, state or imply is not material, even when it touches persisted pod-local
+formats, recovery, or ownership inside the approved design. Implement it and
+cite the source. Stop before implementation only when correctness requires an
+undecided:
 
 - changing a public, wire, generated, or persisted contract;
 - adding or changing a migration or destructive data behavior;
@@ -134,7 +138,8 @@ contract, file list or test inventory already visible in the task and diff.
 Do not rewrite the objective, requirement or decision IDs, required behavior,
 public or persisted contracts, security semantics, material architecture or
 ownership boundaries, prohibited material boundaries, or acceptance criteria.
-Stop for a material decision when one must change.
+Stop for a material decision only when one must change and the approved
+documents do not already decide it.
 
 ## Failure routing
 

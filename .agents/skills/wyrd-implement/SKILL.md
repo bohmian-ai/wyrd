@@ -5,9 +5,11 @@ description: Implement and verify one bounded Wyrd task or review-produced remed
 
 # Wyrd Implement
 
-Implement one task, prove it, and inspect the final diff. Own reversible local
-technical decisions. Do not expand the task into another implementation plan.
-Return the result to the caller. Do not spawn acceptance checkers or reviewers,
+Implement one whole task, prove it, record the evidence in the task file, and
+inspect the final diff. The design and plan are approved; your job is to carry
+them out, not to re-decide them. Own every technical decision inside them. Do
+not expand the task into another implementation plan. Return to the caller once,
+when the task is done or a stop rule below applies. Do not spawn acceptance checkers or reviewers,
 invoke task/change review, or automatically launch a review workflow. The
 maintainer initiates reviews; diagnosticians investigate failures only.
 
@@ -116,6 +118,22 @@ contract, or a security or tenancy rule. Never edit `architecture/` to match
 code written in the same change. The report names the
 documents searched, why none settles it, and your recommended choice; continue
 every unaffected journey before returning.
+
+## Keep going
+
+Your job is the whole task: every assigned journey and checkpoint implemented,
+proven, and recorded in the task file, then one return. Recording evidence in
+the task file is part of each step, not a step that waits for anyone. Do not
+return to list remaining work, confirm a plan the task already states, or ask
+permission for a step it already orders.
+
+A redesign replaces an approved design decision or the approach a journey's
+task text names. It is not a redesign to fix a regression your own change
+caused, to restore required behavior that change broke, to choose a mechanism
+inside the approved design, or to fix a lane you turned red. Diagnose those,
+fix them at the root cause, record the diagnosis, and continue. Stop for a
+redesign only when the approved approach itself cannot meet a requirement;
+the report names the failed approach, the evidence, and your recommendation.
 
 ## Diagnose unexpected failures
 

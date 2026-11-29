@@ -146,4 +146,27 @@ signatures and fixtures, all PASS.
 - Wait list: the append path still waits only on the WAL group sync and one
   group fence commit (both sanctioned). The fence's connection moved from the
   Vala tenant pool to the operator pool; no wait was added.
-- Pending: the maintainer-run clean full writes sweep and its 0.9× pass bar.
+- Closeout sweep: `mise run benchmark:l1:bifrost-writes` at `36d230051`,
+  clean, all 12 cases VALID; record
+  `20261129t213518488z-36d230051` (committed on `benchmark-records`).
+  `capacity compare` against `20261129t170327902z-05e951243` refuses L1
+  records ("schema_version is missing"), so the comparison is not available.
+  The summary tables give these rows/s:
+  - otlp-logs-tenants-c64 258665.9 vs otlp-logs-c64 374286.0 = 0.69×.
+    **Pass bar: FAIL** (needs 0.9×). Checkpoint 5 was 173073.4 vs 338611.5,
+    or 0.51×.
+  - otlp-logs-skewed-c64: 248644.2 (was 177741.0).
+  - c1 cases: otlp-logs-c1 31225.9 (was 30892.7) and otlp-logs-tenants-c1
+    23247.7 (was 21900.3). No regression.
+  - native-write-tables-c64: 3050791.6 (was 2902491.6).
+- `capacity report`, tenants-c64 vs logs-c64. The fence gap is closed: group
+  fence p50 is about 2.92 ms vs 3.28 ms, and phase_visibility p50 is 5.89 ms
+  vs 5.49 ms. The residual gap is before the fence:
+  - group sync stage p50: about 33.2 ms vs 18.1 ms.
+  - phase_shard_wait p50: 31.7 ms vs 16.0 ms.
+  - pressure flushes: median 317 vs 0, with members_per_flush 1.647 vs 1.
+  - stage_syncs: 1937 vs 184.
+  - staged backlog: 525 MiB vs 0.137 MiB.
+  - convert p50: about 7.07 ms vs 4.73 ms.
+- Status: the implementation is verified. REQ-030's throughput outcome is
+  FAIL, which leaves the 0.9× objective open.

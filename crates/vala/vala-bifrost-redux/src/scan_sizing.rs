@@ -229,7 +229,7 @@ impl ScanScope {
     /// Parquet column chunk whose top-level column is covered, and a memtable
     /// batch's covered columns.
     #[must_use]
-    fn covers(&self, column: &str) -> bool {
+    pub(crate) fn covers(&self, column: &str) -> bool {
         self.columns.is_empty() || self.columns.iter().any(|name| name == column)
     }
 }

@@ -19,22 +19,20 @@ use arrow::compute::lexsort_to_indices;
 use arrow::datatypes::Schema;
 use arrow::record_batch::RecordBatch;
 use iceberg::writer::file_writer::variant_shredding::VariantLayout;
-use parquet::arrow::ArrowWriter;
-use parquet::file::metadata::{KeyValue, RowGroupMetaData};
 use sha2::{Digest, Sha256};
 use wyrd_spec::DataTenantId;
+use wyrd_spec::vala::ids::TableVersion;
 
 use crate::catalog::TenantTableBinding;
 use crate::catalog::layout::PhysicalLayout;
 use crate::catalog::layout::TimePrecision;
+use crate::catalog::physical_partition::PhysicalPartition;
 use crate::contracts::ScribeError;
-use crate::parquet::footer::BifrostFooterIdentity;
-use crate::parquet::variant_residual::{VariantWriter, variant_residual_share};
-use crate::parquet::writer_properties::bifrost_writer_properties_with_metadata;
+use crate::parquet::variant_residual::VariantWriter;
+use crate::scribe::hot_stage::StagedMemberFacts;
 use crate::scribe::memtable::FrozenMemtable;
 use crate::scribe::wal::ScribeAppendMeta;
-use parquet::basic::{Compression, ZstdLevel};
-use parquet::file::properties::WriterProperties;
+use crate::vortex::{BifrostVortexWriter, SealedObjectV1, VORTEX_EXTENSION};
 
 /// Target rows for one whole-batch file candidate.
 const FILE_CANDIDATE_TARGET_ROWS: usize = 100 * 1024;
@@ -264,11 +262,15 @@ pub struct ArtifactPlan<'a> {
     pub first_ordinal: usize,
     /// Approximate encoded size at which one artifact closes and the next opens.
     pub target_object_bytes: u64,
-    /// Authenticated tenant recorded in every sealed artifact's footer.
+    /// Authenticated tenant recorded in every sealed artifact's seal.
     pub tenant: DataTenantId,
-    /// Staged-member facts stamped into every artifact's footer; only a
+    /// Table version whose definition accepted the rows, bound in every seal.
+    pub table_version: TableVersion,
+    /// Exact physical partition of every row, bound in every seal.
+    pub partition: &'a PhysicalPartition,
+    /// Staged-member facts stamped into every artifact's seal; only a
     /// member's local runs carry them.
-    pub member_facts: Option<&'a KeyValue>,
+    pub member_facts: Option<&'a StagedMemberFacts>,
 }
 
 impl ArtifactPlan<'_> {
@@ -519,8 +521,8 @@ impl Drop for RemoteObjectSink {
 
 /// The byte sink one open artifact's encoder writes into.
 enum ArtifactSink {
-    /// A local staged run, synced in bounded steps.
-    Local(BufWriter<SyncingFile>),
+    /// A local staged run, synced in bounded steps, and its path.
+    Local(BufWriter<SyncingFile>, PathBuf),
     /// A final object streamed into object storage.
     Remote(Box<RemoteObjectSink>),
 }
@@ -533,7 +535,7 @@ impl Write for ArtifactSink {
     /// Returns the underlying write error.
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
         match self {
-            Self::Local(file) => file.write(buf),
+            Self::Local(file, _) => file.write(buf),
             Self::Remote(sink) => sink.write(buf),
         }
     }
@@ -545,7 +547,7 @@ impl Write for ArtifactSink {
     /// Returns the underlying flush error.
     fn flush(&mut self) -> std::io::Result<()> {
         match self {
-            Self::Local(file) => file.flush(),
+            Self::Local(file, _) => file.flush(),
             Self::Remote(sink) => sink.flush(),
         }
     }
@@ -916,8 +918,6 @@ struct OpenArtifact {
     ordinal: u16,
     /// Deterministic committed object identity stamped into the footer.
     object_identity: String,
-    /// Local file receiving the row groups; `None` for a streamed object.
-    local_path: Option<PathBuf>,
     /// Logical Arrow schema every appended row group must carry.
     ///
     /// The footer identity and fingerprint are taken from this schema, so a
@@ -927,35 +927,12 @@ struct OpenArtifact {
     ///
     /// A batch already in this schema is written as is, never shredded again.
     physical: crate::schema::SchemaFingerprint,
-    /// Open Parquet encoder owning the local or remote sink.
-    writer: ArrowWriter<ArtifactSink>,
+    /// Writing facts the seal binds, which re-inspection verifies.
+    object: SealedObjectV1,
+    /// Open Vortex encoder owning the local or remote sink.
+    writer: BifrostVortexWriter<ArtifactSink>,
     /// Rows appended so far across every batch.
     rows: usize,
-}
-
-/// Zstandard level of every Parquet object Scribe writes, staged or final.
-///
-/// Scribe encodes each row twice before Forge sees it (staged run, then the
-/// assembled claim) on the write path's CPU, so it trades some object size for
-/// cheaper compression; Forge rewrites keep the shared recipe's level.
-const SCRIBE_PARQUET_ZSTD_LEVEL: i32 = 1;
-
-/// The shared Bifrost writer recipe at [`SCRIBE_PARQUET_ZSTD_LEVEL`].
-///
-/// Only the compression level differs from the shared recipe: schema
-/// metadata, dictionaries, statistics, Bloom filters and row-group sizing are
-/// unchanged, so Scribe objects read exactly like Forge objects.
-///
-/// # Panics
-///
-/// Panics only if the compile-time constant level stops being valid.
-fn scribe_writer_properties(time_column: &str, bloom_columns: &[String]) -> WriterProperties {
-    bifrost_writer_properties_with_metadata(Vec::new(), time_column, bloom_columns)
-        .into_builder()
-        .set_compression(Compression::ZSTD(
-            ZstdLevel::try_new(SCRIBE_PARQUET_ZSTD_LEVEL).expect("zstd level 1 is valid"),
-        ))
-        .build()
 }
 
 /// Appends ordered batches to one artifact and rolls at the object target.
@@ -979,8 +956,6 @@ struct RollingArtifactWriter<'a> {
     row_group_stats: Vec<RowGroupStats>,
     /// Variant layout every artifact is opened with, chosen before the writer opens.
     variants: VariantPlan,
-    /// Persistence reservation for the open artifact's buffered row group.
-    buffered: Option<crate::resources::ScribeMemoryLease>,
     /// Capability charged for a streamed object's part buffers.
     memory: crate::resources::ScribeResources,
 }
@@ -1032,7 +1007,6 @@ impl<'a> RollingArtifactWriter<'a> {
             artifacts: Vec::new(),
             row_group_stats: Vec::new(),
             variants,
-            buffered: None,
             memory: memory.clone(),
         }
     }
@@ -1041,11 +1015,9 @@ impl<'a> RollingArtifactWriter<'a> {
     ///
     /// The batch is a Wyrd-owned copy (sorted candidate or merge output), so it
     /// holds a Scribe lease for exactly its distinct allocations while the
-    /// encoder writes it. The open artifact's buffered row group is charged
-    /// too: before the write its reservation grows by the batch's bytes —
-    /// the encoder's copy, or the shredded copy it encodes — and afterwards it
-    /// settles to the encoder's reported buffer, reaching zero once the
-    /// artifact seals.
+    /// encoder writes it. The encoder charges its own buffers to Scribe
+    /// persistence memory as it allocates them, so nothing else is settled
+    /// here.
     ///
     /// # Errors
     ///
@@ -1060,28 +1032,7 @@ impl<'a> RollingArtifactWriter<'a> {
         let bytes = crate::scribe::memory::retained_arrow_bytes(batch);
         let _held = memory
             .try_reserve_maintenance(crate::scribe::memory::MemoryCategory::Persistence, bytes)?;
-        let buffered = self
-            .open
-            .as_ref()
-            .map_or(0, |open| open.writer.memory_size());
-        let lease =
-            match self.buffered.as_mut() {
-                Some(lease) => lease,
-                None => self.buffered.insert(memory.try_reserve_maintenance(
-                    crate::scribe::memory::MemoryCategory::Persistence,
-                    0,
-                )?),
-            };
-        lease.resize_maintenance(buffered.saturating_add(bytes))?;
-        self.append_ordered_batch(batch)?;
-        let buffered = self
-            .open
-            .as_ref()
-            .map_or(0, |open| open.writer.memory_size());
-        if let Some(lease) = self.buffered.as_mut() {
-            lease.resize_maintenance(buffered)?;
-        }
-        Ok(())
+        self.append_ordered_batch(batch)
     }
 
     /// Writes one already ordered batch and rolls if the object target is met.
@@ -1145,11 +1096,7 @@ impl<'a> RollingArtifactWriter<'a> {
                 .map_err(|error| variant_error(&error))?;
             &shredded
         };
-        open.writer
-            .write(batch)
-            .map_err(|error| ScribeError::Internal {
-                detail: format!("write Scribe Parquet batch: {error}"),
-            })?;
+        open.writer.write(batch).map_err(vortex_error)?;
         open.rows = open.rows.saturating_add(ordered_batch.num_rows());
         Ok(())
     }
@@ -1166,8 +1113,8 @@ impl<'a> RollingArtifactWriter<'a> {
         let written = open
             .writer
             .bytes_written()
-            .saturating_add(open.writer.in_progress_size());
-        if u64::try_from(written).unwrap_or(u64::MAX) >= self.plan.target_object_bytes {
+            .saturating_add(open.writer.buffered_bytes());
+        if written >= self.plan.target_object_bytes {
             self.seal_open_artifact()?;
         }
         Ok(())
@@ -1189,26 +1136,18 @@ impl<'a> RollingArtifactWriter<'a> {
             detail: "Scribe Parquet artifact ordinal exceeds u16".to_owned(),
         })?;
         self.next_ordinal = self.next_ordinal.saturating_add(1);
-        let object_identity = format!("{}-{ordinal:05}.parquet", self.plan.object_base);
-        let (local_path, sink) = match self.plan.destination {
+        let object_identity = format!("{}-{ordinal:05}.{VORTEX_EXTENSION}", self.plan.object_base);
+        let sink = match self.plan.destination {
             ArtifactDestination::Local(directory) => {
-                let path = directory.join(format!("artifact-{ordinal:05}.parquet"));
+                let path = directory.join(format!("artifact-{ordinal:05}.{VORTEX_EXTENSION}"));
                 let file = std::fs::File::create(&path).map_err(|error| ScribeError::Internal {
                     detail: format!("create Scribe Parquet scratch artifact: {error}"),
                 })?;
-                (
-                    Some(path),
-                    ArtifactSink::Local(BufWriter::new(SyncingFile::new(file))),
-                )
+                ArtifactSink::Local(BufWriter::new(SyncingFile::new(file)), path)
             }
-            ArtifactDestination::Remote(remote) => (
-                None,
-                ArtifactSink::Remote(Box::new(RemoteObjectSink::open(
-                    remote,
-                    &object_identity,
-                    &self.memory,
-                )?)),
-            ),
+            ArtifactDestination::Remote(remote) => ArtifactSink::Remote(Box::new(
+                RemoteObjectSink::open(remote, &object_identity, &self.memory)?,
+            )),
         };
         let (schema, physical) = match &self.variants {
             VariantPlan::Staged { logical } => (Arc::clone(logical), group.schema()),
@@ -1221,38 +1160,45 @@ impl<'a> RollingArtifactWriter<'a> {
         };
         let physical_fingerprint =
             crate::schema::SchemaFingerprint::from_arrow_schema_exact(&physical);
-        let writer = ArrowWriter::try_new(
+        let object = SealedObjectV1::new(
+            &object_identity,
+            self.plan.table_version,
+            self.plan.partition,
+            self.plan.layout,
+        );
+        let writer = BifrostVortexWriter::try_new(
             sink,
-            physical,
-            Some(scribe_writer_properties(
-                self.plan.layout.time_column(),
-                self.plan.layout.bloom_columns(),
-            )),
+            &physical,
+            object.clone(),
+            Arc::new(crate::resources::PersistenceBudget(self.memory.clone())),
         )
-        .map_err(|error| ScribeError::Internal {
-            detail: format!("create Scribe Parquet Parquet encoder: {error}"),
-        })?;
+        .map_err(vortex_error)?;
         Ok(OpenArtifact {
             ordinal,
             object_identity,
-            local_path,
             schema,
             physical: physical_fingerprint,
+            object,
             writer,
             rows: 0,
         })
     }
 
-    /// Seals the open artifact, stamping its footer identity.
+    /// Seals the open artifact, binding its seal to the tenant, the object's
+    /// writing facts and, for a staged run, its member facts.
+    ///
+    /// A local run is re-opened and its seal read back; a streamed object's
+    /// seal and footer are the ones the encoder wrote. Either seal must bind
+    /// the facts the artifact was opened for.
     ///
     /// Sealing with nothing open is the ordinary boundary case — a candidate
     /// whose last batch already reached the target — and is not an error.
     ///
     /// # Errors
     ///
-    /// Returns [`ScribeError::Internal`] when the object identity is empty, the
-    /// Parquet artifact cannot be sealed or measured, the sealed file is empty,
-    /// or footer inspection or checksumming refuses it.
+    /// Returns [`ScribeError::Internal`] when the artifact cannot be sealed or
+    /// measured, the sealed file is empty, its seal does not verify, or its
+    /// footer has no Iceberg projection.
     fn seal_open_artifact(&mut self) -> Result<(), ScribeError> {
         let Some(open) = self.open.take() else {
             return Ok(());
@@ -1260,58 +1206,67 @@ impl<'a> RollingArtifactWriter<'a> {
         let OpenArtifact {
             ordinal,
             object_identity,
-            local_path,
             schema,
-            mut writer,
+            object,
+            writer,
             rows,
             ..
         } = open;
-        for field in BifrostFooterIdentity::new(schema.as_ref(), &object_identity, self.plan.tenant)
-            .map_err(|detail| ScribeError::Internal { detail })?
-            .key_values()
-        {
-            writer.append_key_value_metadata(field);
-        }
-        if let Some(facts) = self.plan.member_facts {
-            writer.append_key_value_metadata(facts.clone());
-        }
-        let written = writer.finish().map_err(|error| ScribeError::Internal {
-            detail: format!("seal Scribe Parquet Parquet artifact: {error}"),
-        })?;
-        let (metadata, checksum, file_size) = match (writer.inner_mut(), &local_path) {
-            (ArtifactSink::Local(file), Some(path)) => {
+        let staged_member = self
+            .plan
+            .member_facts
+            .map(serde_json::to_string)
+            .transpose()
+            .map_err(|error| ScribeError::Internal {
+                detail: format!("encode the staged member facts: {error}"),
+            })?;
+        let (summary, written, sink) = writer
+            .finish(self.plan.tenant, staged_member)
+            .map_err(vortex_error)?;
+        let (local_path, footer, seal, checksum, file_size) = match sink {
+            ArtifactSink::Local(mut file, path) => {
                 file.flush().map_err(|error| ScribeError::Internal {
-                    detail: format!("flush Scribe Parquet scratch artifact: {error}"),
+                    detail: format!("flush Scribe Vortex scratch artifact: {error}"),
                 })?;
-                let file_size = std::fs::metadata(path)
+                drop(file);
+                let file_size = std::fs::metadata(&path)
                     .map_err(|error| ScribeError::Internal {
-                        detail: format!("stat Scribe Parquet scratch artifact: {error}"),
+                        detail: format!("stat Scribe Vortex scratch artifact: {error}"),
                     })?
                     .len();
-                (read_footer(path)?, checksum_file(path)?, file_size)
+                let sealed = crate::vortex::SealedRun::open(
+                    &path,
+                    self.plan.tenant,
+                    Arc::new(crate::resources::PersistenceBudget(self.memory.clone())),
+                )
+                .map_err(vortex_error)?;
+                let checksum = checksum_file(&path)?;
+                (
+                    Some(path),
+                    sealed.footer().clone(),
+                    sealed.seal().clone(),
+                    checksum,
+                    file_size,
+                )
             }
-            (ArtifactSink::Remote(sink), None) => {
+            ArtifactSink::Remote(mut sink) => {
                 let (checksum, file_size) = sink.complete()?;
-                (Arc::new(written), checksum, file_size)
-            }
-            _ => {
-                return Err(ScribeError::Internal {
-                    detail: "a Scribe artifact's sink contradicts its destination".to_owned(),
-                });
+                (None, summary.footer().clone(), written, checksum, file_size)
             }
         };
-        drop(writer);
         if file_size == 0 {
             return Err(ScribeError::Internal {
-                detail: "Scribe Parquet sealed artifact is empty".to_owned(),
+                detail: "Scribe Vortex sealed artifact is empty".to_owned(),
             });
         }
+        seal.verify(&object, schema.as_ref())
+            .map_err(seal_refusal)?;
         let evidence = inspect_sealed_artifact(
-            metadata,
+            &footer,
             schema.as_ref(),
             &object_identity,
             self.plan.layout.time_column(),
-            self.plan.tenant,
+            rows,
             file_size,
         )?;
         let SealedArtifactEvidence {
@@ -1391,65 +1346,40 @@ fn sort_keys(
         .collect()
 }
 
-/// What re-reading one sealed artifact's footer proved about it.
+/// What one sealed artifact's footer proved about it.
 ///
-/// The writer re-opens every artifact it seals, so this is the one place that
-/// holds the parsed footer. Both the live-tail statistics and the promotion
-/// metrics are taken from that single read rather than from two passes that
-/// could disagree.
+/// The live-tail statistics and the promotion metrics are taken from the one
+/// footer rather than from two passes that could disagree.
 struct SealedArtifactEvidence {
-    /// Per-row-group time-column statistics in write order.
+    /// The object's time-column statistics; a Vortex object is one group.
     row_group_stats: Vec<RowGroupStats>,
     /// Iceberg-ready metrics for the whole object.
     data_file_metrics: crate::scribe::promotion::ScribeDataFileV1,
-    /// Lowercase hex Wyrd schema fingerprint the footer carries.
+    /// Lowercase hex Wyrd schema fingerprint the seal carries.
     schema_fingerprint: String,
     /// Share of the object's Variant bytes left in residual `value` leaves.
     variant_residual_share: Option<f64>,
 }
 
-/// Parses the footer of one local sealed artifact.
+/// Returns everything one sealed artifact's footer proves.
+///
+/// The footer must record the time column's exact interval unless every
+/// time value is null; the interval is widened to epoch microseconds through
+/// the column's precision, so a nanosecond column yields the same
+/// conservative interval every other reader derives.
 ///
 /// # Errors
-/// Returns an internal persistence error when the file cannot be opened or its
-/// Parquet metadata does not parse.
-fn read_footer(path: &Path) -> Result<Arc<parquet::file::metadata::ParquetMetaData>, ScribeError> {
-    use parquet::file::reader::{FileReader, SerializedFileReader};
-
-    let file = std::fs::File::open(path).map_err(|error| ScribeError::Internal {
-        detail: format!("open sealed Scribe Parquet artifact: {error}"),
-    })?;
-    let reader = SerializedFileReader::new(file).map_err(|e| ScribeError::Internal {
-        detail: format!("failed to parse Parquet metadata: {e}"),
-    })?;
-    Ok(Arc::new(reader.metadata().clone()))
-}
-
-/// Validates one sealed artifact and returns everything its footer proves.
 ///
-/// `metadata` is the footer re-read from a local run, or, for a streamed
-/// object, the footer the encoder wrote. The footer must carry this
-/// artifact's schema fingerprint and object identity, and give every row
-/// group time-column statistics. Row-group and
-/// footer sizes are not checked: they follow from soft writer targets, and a
-/// large accepted row is valid data rather than a defect.
-///
-/// # Errors
-/// Returns an internal persistence error for unreadable Parquet metadata, a
-/// footer identity that contradicts the expected schema or object, a row
-/// group with missing statistics, or a footer whose Iceberg projection is not
-/// representable.
+/// Returns [`ScribeError::Internal`] when the schema has no time column or
+/// the footer has no Iceberg projection.
 fn inspect_sealed_artifact(
-    metadata: Arc<parquet::file::metadata::ParquetMetaData>,
+    footer: &vortex::file::Footer,
     expected_schema: &Schema,
     expected_object_identity: &str,
     time_column: &str,
-    tenant: DataTenantId,
+    row_count: usize,
     file_size: u64,
 ) -> Result<SealedArtifactEvidence, ScribeError> {
-    BifrostFooterIdentity::new(expected_schema, expected_object_identity, tenant)
-        .and_then(|identity| identity.verify(metadata.file_metadata()))
-        .map_err(|detail| ScribeError::Internal { detail })?;
     let precision = expected_schema
         .field_with_name(time_column)
         .ok()
@@ -1457,73 +1387,43 @@ fn inspect_sealed_artifact(
         .ok_or_else(|| ScribeError::Internal {
             detail: format!("artifact schema has no time column {time_column}"),
         })?;
-    let mut row_group_stats = Vec::new();
-
-    for rg in metadata.row_groups() {
-        row_group_stats.push(extract_row_group_time_range(rg, time_column, precision)?);
-    }
-
-    let data_file_metrics = derive_data_file_metrics(
+    let interval = crate::vortex::evidence::time_interval(footer, time_column);
+    let data_file = crate::vortex::evidence::iceberg_data_file(
         expected_schema,
-        Arc::clone(&metadata),
+        footer,
         expected_object_identity,
         file_size,
-    )?;
+    )
+    .map_err(vortex_error)?;
     Ok(SealedArtifactEvidence {
-        row_group_stats,
-        data_file_metrics,
+        row_group_stats: vec![RowGroupStats {
+            row_count,
+            min_event_time: interval.map(|(min, _)| precision.floor_micros(min)),
+            max_event_time: interval.map(|(_, max)| precision.ceil_micros(max)),
+        }],
+        data_file_metrics: crate::scribe::promotion::ScribeDataFileV1::from_data_file(&data_file)?,
         schema_fingerprint: hex::encode(
             crate::schema::SchemaFingerprint::from_arrow_schema_exact(expected_schema).0,
         ),
-        variant_residual_share: variant_residual_share(&metadata, expected_schema),
+        variant_residual_share: crate::vortex::evidence::variant_residual_share(
+            footer,
+            expected_schema,
+        ),
     })
 }
 
-/// Projects one sealed artifact's closed footer into Iceberg-ready metrics.
-///
-/// The projection is the managed Iceberg writer's own footer-to-`DataFile`
-/// conversion, so the per-column sizes, counts, and bounds Scribe persists are
-/// exactly the ones a catalog promoter would compute from the same object.
-/// Field ids are the ones Scribe stamped from the registered Iceberg table at
-/// ingress, which the conversion adopts unchanged, so the ids in this
-/// projection are the table's own rather than a private numbering. A schema
-/// without ids — only the catalog-less engine seam writes one — falls back to
-/// Iceberg's automatic assignment.
-///
-/// # Errors
-///
-/// Returns [`ScribeError::Internal`] when the Arrow schema has no Iceberg
-/// projection, the footer cannot be converted, or the resulting file carries a
-/// bound with no binary single-value serialization.
-fn derive_data_file_metrics(
-    expected_schema: &Schema,
-    metadata: Arc<parquet::file::metadata::ParquetMetaData>,
-    object_identity: &str,
-    file_size: u64,
-) -> Result<crate::scribe::promotion::ScribeDataFileV1, ScribeError> {
-    let iceberg_schema = crate::tables::iceberg_schema_for(expected_schema).map_err(|error| {
-        ScribeError::Internal {
-            detail: format!("sealed artifact schema has no Iceberg projection: {error}"),
-        }
-    })?;
-    let written = usize::try_from(file_size).map_err(|_| ScribeError::Internal {
-        detail: "sealed artifact size exceeds address space".to_owned(),
-    })?;
-    let data_file = iceberg::writer::file_writer::ParquetWriter::parquet_to_data_file_builder(
-        Arc::new(iceberg_schema),
-        metadata,
-        written,
-        object_identity.to_owned(),
-        std::collections::HashMap::new(),
-    )
-    .map_err(|error| ScribeError::Internal {
-        detail: format!("sealed artifact footer has no Iceberg projection: {error}"),
-    })?
-    .build()
-    .map_err(|error| ScribeError::Internal {
-        detail: format!("sealed artifact footer does not assemble a data file: {error}"),
-    })?;
-    crate::scribe::promotion::ScribeDataFileV1::from_data_file(&data_file)
+/// Maps a refused Bifrost Vortex seal to a Scribe internal error.
+fn seal_refusal(refusal: crate::vortex::SealRefusal) -> ScribeError {
+    ScribeError::Internal {
+        detail: format!("sealed Scribe Vortex artifact: {refusal}"),
+    }
+}
+
+/// Maps a Bifrost Vortex format failure to a Scribe internal error.
+fn vortex_error(error: crate::vortex::VortexFormatError) -> ScribeError {
+    ScribeError::Internal {
+        detail: format!("Scribe Vortex artifact: {error}"),
+    }
 }
 
 /// Computes the required object checksum without retaining the file in memory.
@@ -1541,43 +1441,6 @@ fn checksum_file(path: &Path) -> Result<String, ScribeError> {
         }
     })?;
     Ok(hex::encode(hasher.finalize()))
-}
-
-/// Extracts one row group's row count and inclusive time-column interval.
-///
-/// The interval is read from the footer's typed `INT64` statistics of the
-/// top-level `time_column` leaf and narrowed to epoch microseconds through
-/// `precision`, so a nanosecond column yields the same conservative interval
-/// every other reader derives.
-///
-/// # Errors
-/// Returns [`ScribeError::Internal`] when the row count is negative or the
-/// time column is absent from the row group or carries no `INT64` statistics.
-fn extract_row_group_time_range(
-    rg: &RowGroupMetaData,
-    time_column: &str,
-    precision: TimePrecision,
-) -> Result<RowGroupStats, ScribeError> {
-    let row_count = usize::try_from(rg.num_rows()).map_err(|_| ScribeError::Internal {
-        detail: format!("row group has invalid num_rows: {}", rg.num_rows()),
-    })?;
-    let time_col = rg
-        .columns()
-        .iter()
-        .find(|col| col.column_descr().path().parts() == [time_column])
-        .ok_or_else(|| ScribeError::Internal {
-            detail: format!("time column {time_column} not found in row group"),
-        })?;
-    let Some(parquet::file::statistics::Statistics::Int64(stats)) = time_col.statistics() else {
-        return Err(ScribeError::Internal {
-            detail: format!("time column {time_column} has no INT64 statistics"),
-        });
-    };
-    Ok(RowGroupStats {
-        row_count,
-        min_event_time: stats.min_opt().map(|min| precision.floor_micros(*min)),
-        max_event_time: stats.max_opt().map(|max| precision.ceil_micros(*max)),
-    })
 }
 
 #[cfg(test)]

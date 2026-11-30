@@ -179,9 +179,7 @@ impl VortexReaderFactory for TenantVortexReaderFactory {
             }
             refusal @ SealRefusal::Invalid(_) => DataFusionError::External(Box::new(refusal)),
         })?;
-        storage_schema(seal.schema())
-            .map(Some)
-            .map_err(|error| DataFusionError::External(Box::new(error)))
+        Ok(Some(storage_schema(seal.schema())))
     }
 }
 

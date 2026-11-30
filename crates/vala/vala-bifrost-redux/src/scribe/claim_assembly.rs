@@ -17,8 +17,10 @@ use std::sync::Arc;
 
 use arrow::datatypes::SchemaRef;
 use wyrd_spec::DataTenantId;
+use wyrd_spec::vala::ids::TableVersion;
 
 use crate::catalog::layout::PhysicalLayout;
+use crate::catalog::physical_partition::PhysicalPartition;
 use crate::contracts::ScribeError;
 use crate::scribe::assembly::{StagingClaim, StagingClaimId};
 use crate::scribe::claim_merge::StagedRunMerge;
@@ -96,8 +98,13 @@ pub struct AssembleClaimRequest<'a> {
     /// Scribe capability that assembly charges materialized batches against.
     pub memory: crate::resources::ScribeResources,
     /// Authenticated tenant of the claim's table binding, recorded in every
-    /// emitted object's footer.
+    /// emitted object's seal.
     pub tenant: DataTenantId,
+    /// Table version of the claim's assembly key, bound in every seal.
+    pub table_version: TableVersion,
+    /// Exact physical partition of the claim's assembly key, bound in every
+    /// seal.
+    pub partition: &'a PhysicalPartition,
 }
 
 /// One claim's sealed objects, ready for upload and fenced publication.
@@ -209,9 +216,13 @@ impl ClaimAssembler {
     /// cannot open or decode a run, encoding refuses a batch or cannot seal an object, or the written
     /// rows are not exactly the rows the claim promised.
     pub fn encode(&self, request: AssembleClaimRequest<'_>) -> Result<AssembledClaim, ScribeError> {
-        let variant_layout =
-            ClaimVariantSample::new(request.runs.claim, request.runs.runs(), &request.schema)
-                .layout(&request.memory)?;
+        let variant_layout = ClaimVariantSample::new(
+            request.runs.claim,
+            request.runs.runs(),
+            request.tenant,
+            &request.schema,
+        )
+        .layout(&request.memory)?;
         let mut merge = StagedRunMerge::open(
             request.runs.runs(),
             Arc::clone(&request.schema),
@@ -229,6 +240,8 @@ impl ClaimAssembler {
                 first_ordinal: 0,
                 target_object_bytes: request.target_object_bytes,
                 tenant: request.tenant,
+                table_version: request.table_version,
+                partition: request.partition,
                 member_facts: None,
             },
             &request.memory,

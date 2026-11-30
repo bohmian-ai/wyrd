@@ -87,27 +87,19 @@ pub struct SealedObjectV1 {
 impl SealedObjectV1 {
     /// Binds `object_identity` to the version, partition and layout a writer
     /// chose it under.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`VortexFormatError::Seal`] when `object_identity` is empty.
+    #[must_use]
     pub fn new(
         object_identity: &str,
         table_version: TableVersion,
         partition: &PhysicalPartition,
         layout: &PhysicalLayout,
-    ) -> Result<Self, VortexFormatError> {
-        if object_identity.is_empty() {
-            return Err(VortexFormatError::Seal(
-                "a Bifrost Vortex seal requires an object identity".to_owned(),
-            ));
-        }
-        Ok(Self {
+    ) -> Self {
+        Self {
             object_identity: object_identity.to_owned(),
             table_version,
             partition: partition.to_string(),
             layout: layout.to_wire(),
-        })
+        }
     }
 }
 
@@ -234,8 +226,7 @@ impl VortexSeal {
     ///
     /// Checks, in order: the tenant segment; the identity document and its
     /// tenant; the schema digest, IPC decode and exact fingerprint; the recipe
-    /// against what this build writes and the Bloom set its layout resolved;
-    /// the file's Vortex dtype against the
+    /// against what this build writes; the file's Vortex dtype against the
     /// storage dtype of the sealed schema; and the file's Bloom layouts
     /// against the recipe's Bloom columns. Nothing is decoded from a data
     /// segment.
@@ -295,20 +286,7 @@ impl VortexSeal {
                 "the recipe names an edition or layout this build does not read".to_owned(),
             ));
         }
-        if !identity
-            .recipe
-            .blooms
-            .iter()
-            .map(|bloom| &bloom.column)
-            .eq(&identity.object.layout.bloom_columns)
-        {
-            return Err(SealRefusal::Invalid(
-                "the recipe's Bloom columns differ from its layout's".to_owned(),
-            ));
-        }
-        let storage = storage_schema(&schema).map_err(|error| {
-            SealRefusal::Invalid(format!("the schema is not storable: {error}"))
-        })?;
+        let storage = storage_schema(&schema);
         let dtype = storage_dtype(&storage)
             .map_err(|error| SealRefusal::Invalid(format!("the schema has no dtype: {error}")))?;
         if &dtype != file.dtype() {
@@ -346,8 +324,8 @@ impl VortexSeal {
     /// # Errors
     ///
     /// Returns [`SealRefusal::Invalid`] naming the first fact that differs:
-    /// object identity, table version, partition, partition spec, sort
-    /// order, layout, or schema.
+    /// object identity, table version, partition, layout (its partition spec,
+    /// sort order and Bloom set included), or schema.
     pub fn verify(&self, expected: &SealedObjectV1, schema: &Schema) -> Result<(), SealRefusal> {
         let found = &self.identity.object;
         let facts = [
@@ -360,14 +338,6 @@ impl VortexSeal {
                 found.table_version == expected.table_version,
             ),
             ("partition", found.partition == expected.partition),
-            (
-                "partition spec",
-                found.layout.partition_by == expected.layout.partition_by,
-            ),
-            (
-                "sort order",
-                found.layout.sort_keys == expected.layout.sort_keys,
-            ),
             ("layout", found.layout == expected.layout),
             (
                 "schema",

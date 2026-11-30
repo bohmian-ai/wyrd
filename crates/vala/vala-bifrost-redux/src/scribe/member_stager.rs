@@ -20,17 +20,18 @@
 
 use std::path::Path;
 use std::sync::Arc;
+
 use wyrd_runtime::resources::CpuLanes;
+use wyrd_spec::DataTenantId;
 
 use chrono::{DateTime, Utc};
-use parquet::arrow::arrow_reader::{ArrowReaderMetadata, ArrowReaderOptions};
 
 use crate::catalog::TenantTableBinding;
 use crate::catalog::layout::PhysicalLayout;
 use crate::contracts::ScribeError;
 use crate::scribe::assembly::{ReadyMember, ScribeAssemblyKey, StagedMemberId};
 use crate::scribe::geometry::DEFAULT_STAGING_TARGET_FILE_SIZE_BYTES;
-use crate::scribe::hot_source::RunFooters;
+use crate::scribe::hot_source::{RunFooter, RunFooters};
 use crate::scribe::hot_stage::{ScribeHotStage, StagedLsnRange, StagedMemberFacts};
 use crate::scribe::memtable::FrozenMemtable;
 use crate::scribe::stream_identity::{NodeId, StreamIdentity, WriterEpoch};
@@ -245,9 +246,7 @@ impl ScribeMemberStager {
             rows,
             raw_bytes,
             request.ready_at,
-        )
-        .key_value()
-        .map_err(|error| internal(format!("encode the staged member facts: {error}")))?;
+        );
         // Directory preparation and the preflight wait on the disk, so they
         // run off the CPU lane the persistence job holds; only encoding
         // keeps it.
@@ -289,9 +288,11 @@ impl ScribeMemberStager {
                 first_ordinal: 0,
                 target_object_bytes: DEFAULT_STAGING_TARGET_FILE_SIZE_BYTES,
                 tenant: request.frozen.seal_key.tenant,
+                table_version: key.table_version(),
+                partition: key.partition(),
                 member_facts: Some(&facts),
             },
-            request.memory,
+            request.memory.clone(),
         )?;
         crate::scribe::persistence::record_persist_stage("encode", encode_started);
         let (runs, footers, staged_bytes) = CpuLanes::off_lane(|| -> Result<_, ScribeError> {
@@ -303,7 +304,11 @@ impl ScribeMemberStager {
                     .checked_add(artifact.file_size)
                     .ok_or_else(|| internal("staged member size exceeds u64".to_owned()))?;
                 let path = artifact.local_file()?;
-                footers.push(preflight_run(path)?);
+                footers.push(preflight_run(
+                    path,
+                    key.tenant(),
+                    Arc::new(crate::resources::PersistenceBudget(request.memory.clone())),
+                )?);
                 let file = path
                     .file_name()
                     .ok_or_else(|| internal("a staged run has no file name".to_owned()))?;
@@ -380,42 +385,36 @@ fn run_object_base(key: &ScribeAssemblyKey, member: StagedMemberId) -> String {
 /// Proves one encoded run decodes before it is offered as a query source,
 /// and returns the footer the proof read.
 ///
-/// The preflight is bounded to one small batch: it exists to catch a run that
-/// is structurally sealed but undecodable, not to re-read the member. The
-/// footer, with its Arrow schema, is kept in [`RunFooters`] so the Scribe
-/// listing sizes the run's scans without reading it again. Staging runs it on
-/// every new run and boot recovery on every recovered one, so every staged
-/// run is offered with its footer.
+/// The run is opened through its seal for `tenant`. The preflight is bounded
+/// to one small batch: it exists to catch a run that is structurally sealed
+/// but undecodable, not to re-read the member. The footer, with the sealed
+/// schema, is kept in [`RunFooters`] so the Scribe listing sizes the run's
+/// scans without reading it again. Staging runs it on every new run, so every
+/// staged run is offered with its footer.
 ///
 /// # Errors
 ///
-/// Returns [`ScribeError::Internal`] when the run cannot be opened, its footer
-/// cannot be read, decoding fails, or it yields no rows.
-pub(crate) fn preflight_run(path: &Path) -> Result<ArrowReaderMetadata, ScribeError> {
-    let file = std::fs::File::open(path).map_err(|error| ScribeError::Internal {
-        detail: format!("open the staged run for preflight: {error}"),
-    })?;
-    let footer = ArrowReaderMetadata::load(&file, ArrowReaderOptions::new()).map_err(|error| {
-        ScribeError::Internal {
-            detail: format!("read the staged run footer: {error}"),
-        }
-    })?;
-    let mut reader =
-        parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::new_with_metadata(
-            file,
-            footer.clone(),
-        )
-        .with_batch_size(PREFLIGHT_BATCH_ROWS)
-        .build()
-        .map_err(|error| ScribeError::Internal {
-            detail: format!("start the staged run preflight read: {error}"),
-        })?;
-    let batch = reader
+/// Returns [`ScribeError::Internal`] when the run cannot be opened, its seal
+/// refuses `tenant`, decoding fails, or it yields no rows.
+pub(crate) fn preflight_run(
+    path: &Path,
+    tenant: DataTenantId,
+    budget: Arc<dyn vortex::buffer::AllocationBudget>,
+) -> Result<RunFooter, ScribeError> {
+    let refuse = |error: crate::vortex::VortexFormatError| ScribeError::Internal {
+        detail: format!("preflight the staged run: {error}"),
+    };
+    let sealed = crate::vortex::SealedRun::open(path, tenant, budget).map_err(refuse)?;
+    let footer = RunFooter {
+        footer: sealed.footer().clone(),
+        schema: Arc::clone(sealed.seal().schema()),
+    };
+    let batch = sealed
+        .into_batches(None, PREFLIGHT_BATCH_ROWS)
+        .map_err(refuse)?
         .next()
         .transpose()
-        .map_err(|error| ScribeError::Internal {
-            detail: format!("decode the staged run preflight batch: {error}"),
-        })?
+        .map_err(refuse)?
         .ok_or_else(|| ScribeError::Internal {
             detail: "staged run decoded no rows".to_owned(),
         })?;

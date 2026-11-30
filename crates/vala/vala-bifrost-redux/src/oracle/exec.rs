@@ -2511,9 +2511,8 @@ pub(super) mod tests {
             write_grouped_fixture(&schema, &[service_block(&schema, "checkout", 0, ROWS)]);
         let filter = col("value").eq(lit(TARGET));
 
-        let (mut groups, skipped) = hot_file_plan(&published, &schema, Some(&filter))
-            .select_pages(vec![0])
-            .expect("page selection");
+        let (mut groups, skipped) =
+            hot_file_plan(&published, &schema, Some(&filter)).select_pages(vec![0]);
         let Some((0, Some(selection))) = groups.pop().filter(|_| groups.is_empty()) else {
             panic!("the sorted column's page index excludes pages of group 0 alone");
         };
@@ -2546,9 +2545,7 @@ pub(super) mod tests {
         })
         .sum();
         assert_eq!(matching, 1, "the selection must keep the matching row");
-        let (groups, none_skipped) = hot_file_plan(&published, &schema, None)
-            .select_pages(vec![0])
-            .expect("page selection");
+        let (groups, none_skipped) = hot_file_plan(&published, &schema, None).select_pages(vec![0]);
         assert!(
             groups == vec![(0, None)] && none_skipped == 0,
             "an empty conjunction leaves the reader unchanged"

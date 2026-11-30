@@ -25,16 +25,18 @@ use std::path::{Path, PathBuf};
 use arrow::array::{AsArray, RecordBatch};
 use arrow::datatypes::{DataType, Schema};
 use iceberg::writer::file_writer::variant_shredding::{VariantLayout, VariantSampler};
-use parquet::arrow::ProjectionMask;
-use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+use std::sync::Arc;
+
+use wyrd_spec::DataTenantId;
 use wyrd_spec::vala::SUB_PRINCIPAL_ID;
 
 use crate::contracts::ScribeError;
-use crate::resources::ScribeResources;
+use crate::resources::{PersistenceBudget, ScribeResources};
 use crate::scribe::assembly::StagingClaimId;
 use crate::scribe::claim_assembly::MERGE_BATCH_ROWS;
 use crate::scribe::claim_merge::shaped_batch_rows;
 use crate::scribe::memory::{MemoryCategory, retained_arrow_bytes};
+use crate::vortex::{SealedBatches, SealedRun};
 
 /// One claim's rows and the seed that makes its Variant sample reproducible.
 pub struct ClaimVariantSample<'a> {
@@ -48,18 +50,24 @@ pub struct ClaimVariantSample<'a> {
 
 /// Where a sampled claim's rows live.
 enum ClaimRows<'a> {
-    /// An assembled claim's staged runs on local disk.
-    Runs(&'a [PathBuf]),
+    /// An assembled claim's staged runs on local disk, sealed for the
+    /// claim's tenant.
+    Runs(&'a [PathBuf], DataTenantId),
     /// A direct claim's frozen batches, already charged to the memtable
     /// budget, so sampling them reserves nothing more.
     Frozen(&'a [RecordBatch]),
 }
 
 impl<'a> ClaimVariantSample<'a> {
-    /// Plans the sample of `runs`, seeded by `claim`.
+    /// Plans the sample of `runs`, sealed for `tenant`, seeded by `claim`.
     #[must_use]
-    pub fn new(claim: StagingClaimId, runs: &'a [PathBuf], schema: &'a Schema) -> Self {
-        Self::of(claim, ClaimRows::Runs(runs), schema)
+    pub fn new(
+        claim: StagingClaimId,
+        runs: &'a [PathBuf],
+        tenant: DataTenantId,
+        schema: &'a Schema,
+    ) -> Self {
+        Self::of(claim, ClaimRows::Runs(runs, tenant), schema)
     }
 
     /// Plans the sample of a direct claim's frozen `batches`, seeded by `claim`.
@@ -167,13 +175,13 @@ impl<'a> ClaimVariantSample<'a> {
         columns: &[impl AsRef<str>],
         mut visit: impl FnMut(&RecordBatch) -> Result<(), ScribeError>,
     ) -> Result<(), ScribeError> {
-        let runs = match self.rows {
-            ClaimRows::Runs(runs) => runs,
+        let (runs, tenant) = match self.rows {
+            ClaimRows::Runs(runs, tenant) => (runs, tenant),
             ClaimRows::Frozen(batches) => return batches.iter().try_for_each(visit),
         };
         let mut lease = memory.try_reserve_maintenance(MemoryCategory::Persistence, 0)?;
         for run in runs {
-            let (mut reader, workspace) = self.run_reader(run, columns)?;
+            let (mut reader, workspace) = self.run_reader(run, tenant, memory, columns)?;
             loop {
                 lease.resize_maintenance(workspace)?;
                 let Some(batch) = reader.next() else {
@@ -189,51 +197,38 @@ impl<'a> ClaimVariantSample<'a> {
         Ok(())
     }
 
-    /// Opens one run projected to the named top-level columns.
+    /// Opens one run, its seal proved for `tenant`, projected to the named
+    /// top-level columns.
     ///
-    /// Shredding rewrites a column's storage but never adds or reorders
-    /// top-level fields, so each logical field is one Parquet root column at
-    /// the same index in every run, shredded or not. Batches are shaped by the
-    /// projected columns' footer width; the returned workspace is twice the
-    /// bytes one batch may hold.
+    /// A run decodes in its sealed logical schema whatever Variant layout it
+    /// stores, so each logical field is the column at the same index in
+    /// every run. Batches are shaped by the projected columns' footer width;
+    /// the returned workspace is twice the bytes one batch may hold.
     ///
     /// # Errors
     ///
-    /// Returns [`ScribeError::Internal`] when the run cannot be opened or its
-    /// reader cannot be built.
+    /// Returns [`ScribeError::Internal`] when the run cannot be opened, its
+    /// seal refuses `tenant`, or its reader cannot be built.
     fn run_reader(
         &self,
         run: &Path,
+        tenant: DataTenantId,
+        memory: &ScribeResources,
         columns: &[impl AsRef<str>],
-    ) -> Result<
-        (
-            parquet::arrow::arrow_reader::ParquetRecordBatchReader,
-            usize,
-        ),
-        ScribeError,
-    > {
-        let file = std::fs::File::open(run).map_err(|error| ScribeError::Internal {
-            detail: format!("open the staged run for Variant sampling: {error}"),
-        })?;
-        let builder = ParquetRecordBatchReaderBuilder::try_new(file).map_err(|error| {
-            ScribeError::Internal {
-                detail: format!("build the staged run Variant sampling reader: {error}"),
-            }
-        })?;
+    ) -> Result<(SealedBatches, usize), ScribeError> {
+        let refuse = |error: crate::vortex::VortexFormatError| ScribeError::Internal {
+            detail: format!("read the staged run for Variant sampling: {error}"),
+        };
+        let sealed = SealedRun::open(run, tenant, Arc::new(PersistenceBudget(memory.clone())))
+            .map_err(refuse)?;
         let roots: Vec<usize> = columns
             .iter()
             .filter_map(|name| self.schema.index_of(name.as_ref()).ok())
             .collect();
-        let (batch_rows, row_bytes) =
-            shaped_batch_rows(builder.metadata(), Some(&roots), MERGE_BATCH_ROWS);
-        let mask = ProjectionMask::roots(builder.parquet_schema(), roots);
-        let reader = builder
-            .with_projection(mask)
-            .with_batch_size(batch_rows)
-            .build()
-            .map_err(|error| ScribeError::Internal {
-                detail: format!("start the staged run Variant sampling read: {error}"),
-            })?;
+        let (batch_rows, row_bytes) = shaped_batch_rows(&sealed, Some(&roots), MERGE_BATCH_ROWS);
+        let reader = sealed
+            .into_batches(Some(&roots), batch_rows)
+            .map_err(refuse)?;
         Ok((
             reader,
             batch_rows.saturating_mul(row_bytes).saturating_mul(2),

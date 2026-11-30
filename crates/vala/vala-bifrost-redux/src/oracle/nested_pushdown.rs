@@ -9,7 +9,6 @@
 use std::sync::Arc;
 
 use arrow::datatypes::SchemaRef;
-use datafusion::common::internal_err;
 use datafusion::datasource::physical_plan::parquet::{
     ParquetAccessPlan, ParquetFileMetrics, PerFileParquetReadInput, PerFileParquetReadPlan,
     PerFileParquetReadPlanner, RowGroupAccess, RowGroupAccessPlanFilter,
@@ -114,27 +113,26 @@ impl FileReadPlan {
     /// Returns each row group still read with its row-group-local access —
     /// `None` to read the whole group, or the selection over exactly that
     /// group's rows when a page inside it was skipped — and the number of
-    /// rows of `row_groups` no longer read.
+    /// rows of `row_groups` no longer read. `DataFusion` validates that each
+    /// selection covers exactly its group when the access plan is prepared.
     ///
-    /// # Errors
+    /// # Panics
     ///
-    /// Returns a `DataFusion` internal error when a group's page selection
-    /// does not cover exactly that group's rows.
-    pub(super) fn select_pages(
-        &self,
-        row_groups: Vec<usize>,
-    ) -> DataFusionResult<(Vec<KeptRowGroup>, usize)> {
-        let group_rows =
-            |group: usize| usize::try_from(self.metadata.row_group(group).num_rows()).unwrap_or(0);
+    /// Panics when the Parquet metadata records a negative row count.
+    pub(super) fn select_pages(&self, row_groups: Vec<usize>) -> (Vec<KeptRowGroup>, usize) {
+        let group_rows = |group: usize| {
+            usize::try_from(self.metadata.row_group(group).num_rows())
+                .expect("Parquet metadata row counts are non-negative")
+        };
         let total = row_groups
             .iter()
             .map(|&group| group_rows(group))
             .sum::<usize>();
         let Some(pages) = self.plan.page_predicate.as_deref() else {
-            return Ok((
+            return (
                 row_groups.into_iter().map(|group| (group, None)).collect(),
                 0,
-            ));
+            );
         };
         let access = pages.prune_plan_with_page_index(
             self.access(&row_groups),
@@ -154,18 +152,12 @@ impl FileReadPlan {
                     kept.push((index, None));
                 }
                 RowGroupAccess::Selection(selection) => {
-                    let covered = selection.row_count() + selection.skipped_row_count();
-                    if covered != rows {
-                        return internal_err!(
-                            "row group {index} has {rows} rows but its page selection covers {covered}"
-                        );
-                    }
                     kept_rows += selection.row_count();
                     kept.push((index, Some(selection)));
                 }
             }
         }
-        Ok((kept, total.saturating_sub(kept_rows)))
+        (kept, total.saturating_sub(kept_rows))
     }
 }
 

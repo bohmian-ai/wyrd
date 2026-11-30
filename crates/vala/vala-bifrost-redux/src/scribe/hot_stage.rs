@@ -39,8 +39,6 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use chrono::{DateTime, Utc};
-use parquet::arrow::arrow_reader::{ArrowReaderMetadata, ArrowReaderOptions};
-use parquet::file::metadata::KeyValue;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 use wyrd_spec::ids::DataTenantId;
@@ -50,7 +48,7 @@ use crate::catalog::PhysicalPartition;
 use crate::catalog::TableRef;
 use crate::schema::fingerprint::SchemaFingerprint;
 use crate::scribe::assembly::{ReadyMember, ScribeAssemblyKey, StagedMemberId, StagingClaimId};
-use crate::scribe::hot_source::RunFooters;
+use crate::scribe::hot_source::{RunFooter, RunFooters};
 use crate::scribe::stream_identity::{NodeId, StreamIdentity, WriterEpoch};
 use crate::tables::AuditLogTable;
 use wyrd_spec::vala::ids::TableVersion;
@@ -227,42 +225,20 @@ impl StagedMemberFacts {
         }
     }
 
-    /// Renders the facts as the footer field every run of the member carries.
+    /// Reads and version-checks the facts one run's seal carries.
     ///
     /// # Errors
     ///
-    /// Returns [`HotStageError::Malformed`] when the facts cannot be encoded.
-    pub fn key_value(&self) -> Result<KeyValue, HotStageError> {
-        let value = serde_json::to_string(self).map_err(|error| HotStageError::Malformed {
-            name: KEY_STAGED_MEMBER.to_owned(),
-            detail: error.to_string(),
-        })?;
-        Ok(KeyValue::new(KEY_STAGED_MEMBER.to_owned(), value))
-    }
-
-    /// Reads and version-checks the facts one run's footer carries.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`HotStageError::Invalid`] when the footer carries no facts or
-    /// carries them twice, [`HotStageError::Malformed`] when they do not
-    /// decode, and [`HotStageError::UnknownVersion`] for another version.
-    fn from_footer(
-        name: &str,
-        footer: &parquet::file::metadata::FileMetaData,
-    ) -> Result<Self, HotStageError> {
-        let mut values = footer
-            .key_value_metadata()
-            .into_iter()
-            .flatten()
-            .filter(|field| field.key == KEY_STAGED_MEMBER);
-        let (Some(field), None) = (values.next(), values.next()) else {
+    /// Returns [`HotStageError::Invalid`] when the seal carries no facts,
+    /// [`HotStageError::Malformed`] when they do not decode, and
+    /// [`HotStageError::UnknownVersion`] for another version.
+    fn from_seal(name: &str, seal: &crate::vortex::VortexSeal) -> Result<Self, HotStageError> {
+        let Some(value) = seal.identity().staged_member.as_deref() else {
             return Err(HotStageError::Invalid {
                 name: name.to_owned(),
-                detail: "a staged run must carry its member facts exactly once".to_owned(),
+                detail: "a staged run must carry its member facts".to_owned(),
             });
         };
-        let value = field.value.as_deref().unwrap_or_default();
         let facts: Self =
             serde_json::from_str(value).map_err(|error| HotStageError::Malformed {
                 name: name.to_owned(),
@@ -356,7 +332,7 @@ pub struct StagedMember {
     /// Absolute run paths, in sort order.
     runs: Vec<PathBuf>,
     /// The runs' footers, in run order.
-    footers: Vec<ArrowReaderMetadata>,
+    footers: Vec<RunFooter>,
     /// Summed encoded bytes of every run on disk.
     encoded_bytes: u64,
 }
@@ -1517,19 +1493,16 @@ fn scan_member(directory: &Path) -> Result<MemberScan, HotStageError> {
         .unwrap_or_default();
     let mut facts: Option<StagedMemberFacts> = None;
     let mut footers = Vec::with_capacity(paths.len());
+    let budget = crate::vortex::uncharged();
     let mut torn = paths.is_empty();
     let mut encoded_bytes = 0_u64;
     let mut rows = 0_u64;
     for path in &paths {
-        let Ok(file) = std::fs::File::open(path) else {
+        let Ok(sealed) = crate::vortex::SealedRun::open_recovered(path, Arc::clone(&budget)) else {
             torn = true;
             continue;
         };
-        let Ok(footer) = ArrowReaderMetadata::load(&file, ArrowReaderOptions::new()) else {
-            torn = true;
-            continue;
-        };
-        let run_facts = StagedMemberFacts::from_footer(&name, footer.metadata().file_metadata())?;
+        let run_facts = StagedMemberFacts::from_seal(&name, sealed.seal())?;
         match &facts {
             Some(existing) if *existing != run_facts => {
                 return Err(HotStageError::Invalid {
@@ -1540,10 +1513,12 @@ fn scan_member(directory: &Path) -> Result<MemberScan, HotStageError> {
             Some(_) => {}
             None => facts = Some(run_facts),
         }
-        preflight(&name, file, footer.clone())?;
-        rows = rows.saturating_add(
-            u64::try_from(footer.metadata().file_metadata().num_rows()).unwrap_or_default(),
-        );
+        let footer = RunFooter {
+            footer: sealed.footer().clone(),
+            schema: Arc::clone(sealed.seal().schema()),
+        };
+        rows = rows.saturating_add(footer.footer.row_count());
+        preflight(&name, sealed)?;
         encoded_bytes = encoded_bytes.saturating_add(
             std::fs::metadata(path)
                 .map_err(stage_io("stat a staged run"))?
@@ -1586,24 +1561,17 @@ fn scan_member(directory: &Path) -> Result<MemberScan, HotStageError> {
 /// # Errors
 ///
 /// Returns [`HotStageError::Invalid`] when decoding fails or yields no rows.
-fn preflight(
-    name: &str,
-    file: std::fs::File,
-    footer: ArrowReaderMetadata,
-) -> Result<(), HotStageError> {
+fn preflight(name: &str, sealed: crate::vortex::SealedRun) -> Result<(), HotStageError> {
     let invalid = |detail: String| HotStageError::Invalid {
         name: name.to_owned(),
         detail,
     };
-    let batch = parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::new_with_metadata(
-        file, footer,
-    )
-    .with_batch_size(PREFLIGHT_BATCH_ROWS)
-    .build()
-    .map_err(|error| invalid(format!("start the staged run preflight: {error}")))?
-    .next()
-    .transpose()
-    .map_err(|error| invalid(format!("decode the staged run preflight: {error}")))?;
+    let batch = sealed
+        .into_batches(None, PREFLIGHT_BATCH_ROWS)
+        .map_err(|error| invalid(format!("start the staged run preflight: {error}")))?
+        .next()
+        .transpose()
+        .map_err(|error| invalid(format!("decode the staged run preflight: {error}")))?;
     match batch {
         Some(batch) if batch.num_rows() > 0 => Ok(()),
         _ => Err(invalid("the staged run decoded no rows".to_owned())),

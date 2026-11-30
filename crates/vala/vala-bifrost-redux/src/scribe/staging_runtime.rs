@@ -824,7 +824,12 @@ impl ScribeStagingRuntime {
             .ok_or_else(|| ScribeError::Internal {
                 detail: "a recovered staged key names no run to read its schema from".to_owned(),
             })?;
-        let physical = Arc::clone(crate::scribe::member_stager::preflight_run(&run)?.schema());
+        let physical = crate::scribe::member_stager::preflight_run(
+            &run,
+            key.tenant(),
+            crate::vortex::uncharged(),
+        )?
+        .schema;
         let mut schema =
             crate::schema::logical_schema(&physical).map_err(|detail| ScribeError::Internal {
                 detail: format!("reconstruct a recovered staged run's logical schema: {detail}"),
@@ -922,6 +927,8 @@ impl ScribeStagingRuntime {
             target_object_bytes: self.target_object_bytes,
             memory: request.memory,
             tenant: context.binding.tenant,
+            table_version: claim.key().table_version(),
+            partition: claim.key().partition(),
         })?;
         let key = claim.key();
         resources.variant_layouts().install(
@@ -1099,6 +1106,8 @@ impl ScribeStagingRuntime {
                 first_ordinal: 0,
                 target_object_bytes: crate::scribe::parquet_writer::ArtifactPlan::SINGLE_OBJECT,
                 tenant: frozen.seal_key.tenant,
+                table_version: frozen.seal_key.table_version,
+                partition: &frozen.seal_key.partition,
                 member_facts: None,
             },
             memory.clone(),

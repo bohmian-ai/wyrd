@@ -292,6 +292,21 @@ impl Allowances {
         persist_seconds: 20,
     };
 
+    /// The envelope of `steps` measured steps run one after another on one
+    /// prepared workload: setup and teardown once, and each step's warmup,
+    /// measurement, drain and persist allowances once per step.
+    #[must_use]
+    pub const fn for_steps(self, steps: u64) -> Self {
+        Self {
+            setup_seconds: self.setup_seconds,
+            warmup_seconds: self.warmup_seconds * steps,
+            measurement_seconds: self.measurement_seconds * steps,
+            drain_seconds: self.drain_seconds * steps,
+            teardown_seconds: self.teardown_seconds,
+            persist_seconds: self.persist_seconds * steps,
+        }
+    }
+
     /// The whole envelope, seconds.
     #[must_use]
     pub const fn total(self) -> u64 {
@@ -1194,7 +1209,8 @@ impl Verdict {
     }
 
     /// VALID when `reasons` is empty, else INVALID.
-    fn of(reasons: &[Reason]) -> Self {
+    #[must_use]
+    pub fn of(reasons: &[Reason]) -> Self {
         if reasons.is_empty() {
             Self::Valid
         } else {
@@ -2131,6 +2147,11 @@ impl Owned {
 /// its in-flight requests took to drain after the stop.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PhaseWindow {
+    /// The measured step the window belongs to, so a run of several steps
+    /// can be charged step by step; empty in records kept before windows
+    /// named their step.
+    #[serde(default)]
+    pub step: String,
     /// The phase label, such as `warmup` or `repetition-2`.
     pub phase: String,
     /// Seconds of admission, at most the declared length.
@@ -2241,9 +2262,10 @@ impl Lifecycle {
         Duration::try_from_secs_f64(text.trim().parse().ok()?).ok()
     }
 
-    /// Charges one `phase` call of declared `length` that returned after
-    /// `elapsed`: admission up to `length`, the rest to the drain.
-    fn window(&mut self, phase: Phase, length: Duration, elapsed: Duration) {
+    /// Charges one `phase` call of `step`, of declared `length`, that
+    /// returned after `elapsed`: admission up to `length`, the rest to the
+    /// drain.
+    fn window(&mut self, step: &str, phase: Phase, length: Duration, elapsed: Duration) {
         let admitted = elapsed.min(length).as_secs_f64();
         let drained = elapsed.saturating_sub(length).as_secs_f64();
         if phase == Phase::Warmup {
@@ -2253,10 +2275,43 @@ impl Lifecycle {
         }
         self.drain_seconds += drained;
         self.windows.push(PhaseWindow {
+            step: step.to_owned(),
             phase: phase.label().to_owned(),
             admitted_seconds: admitted,
             drained_seconds: drained,
         });
+    }
+
+    /// This ledger as one of its steps saw it, judged against that step's
+    /// `allowances`: only `step`'s windows, its warmup, measurement and
+    /// drain recomputed from them, and the shared setup, teardown, persist,
+    /// owned processes and outstanding work unchanged. A run that measured
+    /// several steps on one prepared workload judges each step's phases
+    /// with this; the shared drain spent outside every window (the final
+    /// outstanding read and host sample) stays with the whole run.
+    #[must_use]
+    pub fn for_step(&self, step: &str, allowances: Allowances) -> Self {
+        let windows: Vec<PhaseWindow> = self
+            .windows
+            .iter()
+            .filter(|window| window.step == step)
+            .cloned()
+            .collect();
+        let admitted = |warmup: bool| -> f64 {
+            windows
+                .iter()
+                .filter(|window| (window.phase == Phase::Warmup.label()) == warmup)
+                .map(|window| window.admitted_seconds)
+                .sum()
+        };
+        Self {
+            allowances,
+            warmup_seconds: admitted(true),
+            measurement_seconds: admitted(false),
+            drain_seconds: windows.iter().map(|window| window.drained_seconds).sum(),
+            windows,
+            ..self.clone()
+        }
     }
 
     /// Charges `elapsed` of stopping and reaping the case's processes to
@@ -2660,7 +2715,7 @@ where
                 )
                 .await;
                 if let Some(ledger) = &mut lifecycle {
-                    ledger.window(phase, length, opened.elapsed());
+                    ledger.window(&step.id, phase, length, opened.elapsed());
                 }
                 match phase_bounded(called, lifecycle.as_ref(), "drain and capture") {
                     Ok(Ok(mut repetition)) => {

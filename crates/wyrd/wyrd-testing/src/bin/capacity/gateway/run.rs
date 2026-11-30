@@ -32,7 +32,7 @@ use wyrd_testing::experiment::{ExperimentError, Phase, Reading, Repetition, Step
 use wyrd_testing::gateway_capture::{FIXTURE_ROOT, PacedUpstream, Pacing};
 use wyrd_testing::release_server::{LocalServer, Metrics};
 
-use crate::gateway::capacity::{MISS_AFTER, Schedule, open_loop};
+use crate::gateway::capacity::{Driven, MISS_AFTER, Schedule, open_loop};
 use crate::gateway::workload::{
     ATTEMPT_ROOT, CALL_ROOT, Caller, CapturePolicy, HEAD_ROOT, Outcome, PREFIXES, Shape, Tenant,
     Timed, call, http,
@@ -172,6 +172,17 @@ impl Samples {
         self.first_event_us.extend(other.first_event_us);
         for (key, count) in other.errors {
             *self.errors.entry(key).or_default() += count;
+        }
+    }
+
+    /// Counts every arrival the open-loop scheduler dropped, missed or
+    /// capped, as an error, so a paced window that could not hold its rate
+    /// fails its `no-errors` criterion instead of being judged at it.
+    fn count_unsent(&mut self, driven: &Driven) {
+        for (reason, count) in [("missed", driven.missed), ("capped", driven.capped)] {
+            if count > 0 {
+                *self.errors.entry(reason.to_owned()).or_default() += count;
+            }
         }
     }
 
@@ -923,11 +934,7 @@ async fn paced(
     })
     .await;
     let mut total = std::mem::take(&mut *samples.lock().unwrap_or_else(PoisonError::into_inner));
-    for (reason, count) in [("missed", driven.missed), ("capped", driven.capped)] {
-        if count > 0 {
-            *total.errors.entry(reason.to_owned()).or_default() += count;
-        }
-    }
+    total.count_unsent(&driven);
     Ok(total)
 }
 
@@ -969,6 +976,7 @@ mod tests {
         Observed, PHASE_SECONDS, PHASES, QUEUE_DELAY_SECONDS, STREAM_END, STREAM_HEAD, Samples,
         WAIT_SECONDS, WAITS,
     };
+    use crate::gateway::capacity::Driven;
 
     /// A cumulative `_seconds` histogram series `name` with `labels` holding
     /// `samples` nanoseconds.
@@ -1415,5 +1423,32 @@ mod tests {
             exact(&stream.reading("diagnostic.phase.relay.count")),
             Some(1_000.0)
         );
+    }
+
+    /// A flooded paced window counts every missed and capped arrival as an
+    /// error beside the calls that failed, and a window that sent every
+    /// arrival adds none.
+    ///
+    /// # Panics
+    ///
+    /// Panics when an unsent arrival is not an error or a sent one is.
+    #[test]
+    fn unsent_arrivals_count_as_errors() {
+        let mut flooded = Samples::default();
+        flooded.errors.insert("timed_out".to_owned(), 2);
+        flooded.count_unsent(&Driven {
+            missed: 5,
+            capped: 3,
+            ..Driven::default()
+        });
+        assert_eq!(flooded.error_count(), 10);
+        assert_eq!(flooded.errors["missed"], 5);
+        assert_eq!(flooded.errors["capped"], 3);
+        let mut held = Samples::default();
+        held.count_unsent(&Driven {
+            sent: 100,
+            ..Driven::default()
+        });
+        assert!(held.errors.is_empty(), "{:?}", held.errors);
     }
 }

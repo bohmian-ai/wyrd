@@ -33,7 +33,7 @@ use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 
 use crate::query::telemetry::Telemetry;
 use crate::query::{
-    HOT_ENV, WRITE_FIXTURE_ROWS, client, learn_span_layout, platform, start, table_files,
+    HOT_ENV, WRITE_FIXTURE_ROWS, learn_span_layout, platform, start, table_files, tenant_client,
 };
 
 /// How long seeded calls and verifications may take to become visible.
@@ -65,8 +65,12 @@ pub struct Ui {
     journey: Journey,
     /// Whether the server learns a span layout before the journey loads.
     learned: bool,
-    /// The running server, once prepared.
-    server: Option<LocalServer>,
+    /// The running server, once prepared: its own, or one it shares with
+    /// the workload that started it.
+    server: Option<Arc<LocalServer>>,
+    /// The index of the server's tenant the journey loads into and is
+    /// queried as.
+    tenant: usize,
     /// The public query handle, once prepared.
     queries: Option<Arc<Bifrost>>,
     /// Every statement, bound and answered, once prepared.
@@ -92,6 +96,7 @@ impl Ui {
             journey,
             learned: arm.learned,
             server: None,
+            tenant: 0,
             queries: None,
             bound: Arc::new(Vec::new()),
             pages: Arc::default(),
@@ -107,7 +112,7 @@ impl Ui {
     ///
     /// Returns a workload error before [`Workload::prepare`].
     fn prepared(&self) -> Result<(&LocalServer, Arc<Bifrost>), ExperimentError> {
-        match (&self.server, &self.queries) {
+        match (self.server.as_deref(), &self.queries) {
             (Some(server), Some(queries)) => Ok((server, Arc::clone(queries))),
             _ => Err(ExperimentError::workload("the workload was not prepared")),
         }
@@ -184,7 +189,8 @@ impl Ui {
     }
 
     /// Seeds the gateway calls and verifications ([`seed::seed`]), waits
-    /// until every one is visible to `queries`, then counts the spans the
+    /// until every one, and each submitted execution's `completed` status
+    /// event, is visible to `queries`, then counts the spans the
     /// journey and seeding hold together, returning the seeded window.
     ///
     /// # Errors
@@ -201,8 +207,11 @@ impl Ui {
             .server
             .as_ref()
             .ok_or_else(|| ExperimentError::workload("the server is not started"))?;
-        let [setup] = server.tenants() else {
-            return Err(ExperimentError::workload("setup provisioned one tenant"));
+        let Some(setup) = server.tenants().get(self.tenant) else {
+            return Err(ExperimentError::workload(format!(
+                "setup provisioned no tenant {}",
+                self.tenant
+            )));
         };
         let window = seed::seed(setup, client, &self.logs)
             .await
@@ -225,16 +234,23 @@ impl Ui {
         loop {
             let calls = count("bifrost.gateway.calls").await?;
             let results = count("bifrost.verification.results").await?;
+            let completed = count(
+                "(SELECT DISTINCT execution_id FROM bifrost.verification.execution_events \
+                 WHERE event = 'status' AND status = 'completed')",
+            )
+            .await?;
             if calls == i64::from(seed::CALLS)
                 && results == i64::from(seed::DIRECT + seed::SUBMITTED)
+                && completed >= i64::from(seed::SUBMITTED)
             {
                 break;
             }
             if Instant::now() >= deadline {
                 return Err(ExperimentError::workload(format!(
-                    "after {VISIBLE_WAIT:?} {calls} of {} calls and {results} of {} results are visible",
+                    "after {VISIBLE_WAIT:?} {calls} of {} calls, {results} of {} results and {completed} of {} completed statuses are visible",
                     seed::CALLS,
-                    seed::DIRECT + seed::SUBMITTED
+                    seed::DIRECT + seed::SUBMITTED,
+                    seed::SUBMITTED
                 )));
             }
             tokio::time::sleep(Duration::from_millis(200)).await;
@@ -290,6 +306,141 @@ impl Ui {
             .map_err(ExperimentError::workload)?;
         self.spans += LEARNING_SPANS;
         Ok(())
+    }
+
+    /// Exports the journey into tenant `tenant` of the started `server`,
+    /// which this workload keeps (sharing it when its starter keeps a
+    /// clone), reconciles each table's rows, then binds and answers every
+    /// catalog statement in catalog order, keeping each answer as its
+    /// reference.
+    ///
+    /// # Errors
+    ///
+    /// Returns a workload error for a missing tenant, an export or
+    /// reconciliation failure, or any catalog statement that fails; every
+    /// statement is still tried first, so the error names all of them.
+    pub async fn load(
+        &mut self,
+        server: Arc<LocalServer>,
+        tenant: usize,
+    ) -> Result<(), ExperimentError> {
+        let credential = server
+            .tenants()
+            .get(tenant)
+            .map(|setup| setup.api_key.clone())
+            .ok_or_else(|| {
+                ExperimentError::workload(format!("setup provisioned no tenant {tenant}"))
+            });
+        self.server = Some(server);
+        self.tenant = tenant;
+        let client = tenant_client(&credential?).map_err(ExperimentError::workload)?;
+        let otlp = run::Otlp::connect(std::slice::from_ref(&client))
+            .await
+            .map_err(ExperimentError::workload)?;
+        if self.learned {
+            self.learn(&otlp).await?;
+        }
+        let exports = self.journey.exports();
+        let loaded = Sender::Ui(otlp, self.journey)
+            .closed_loop(
+                &Arc::new(AtomicI64::new(0)),
+                exports,
+                LOADERS,
+                Admission::default(),
+            )
+            .await;
+        if loaded.error_count() > 0 || loaded.rows != exports.cast_unsigned() {
+            return Err(ExperimentError::workload(format!(
+                "the journey exported {} of {exports} requests with errors {:?}",
+                loaded.rows, loaded.errors
+            )));
+        }
+        let queries = Arc::new(Bifrost::query_only(&client));
+        for (table, rows) in self.tables() {
+            let (counted, _) = ask(&queries, &format!("SELECT count(*) AS n FROM {table}"), &[])
+                .await
+                .map_err(ExperimentError::workload)?;
+            let counted = counted
+                .column("n")
+                .first()
+                .copied()
+                .flatten()
+                .map(str::to_owned);
+            if counted != Some(rows.to_string()) {
+                return Err(ExperimentError::workload(format!(
+                    "{table} holds {counted:?} rows, the journey exported {rows}"
+                )));
+            }
+        }
+        let window = self.seed(&client, &queries).await?;
+        let catalog = Catalog::frozen().map_err(ExperimentError::workload)?;
+        let mut bound: Vec<Bound> = Vec::new();
+        let mut failed = Vec::new();
+        for statement in catalog.queries {
+            let params = resolve(&statement, &bound, &window).map_err(ExperimentError::workload)?;
+            let expected = match ask(&queries, &statement.sql, &params).await {
+                Ok((answer, _)) => answer,
+                Err(code) => {
+                    tracing::warn!(id = %statement.id, %code, "ui-sql reference failed");
+                    failed.push(format!("{} ({code})", statement.id));
+                    continue;
+                }
+            };
+            tracing::info!(
+                id = %statement.id,
+                rows = expected.rows.len(),
+                columns = ?expected.columns.iter().map(|column| format!("{}:{}", column.name, column.data_type)).collect::<Vec<_>>(),
+                first = ?expected.rows.first(),
+                "ui-sql reference"
+            );
+            if let Err(problem) = seed::check(&statement.id, &expected, self.journey) {
+                failed.push(problem);
+            }
+            bound.push(Bound {
+                statement,
+                params,
+                expected,
+            });
+        }
+        if !failed.is_empty() {
+            return Err(ExperimentError::workload(format!(
+                "every catalog statement must answer what the fixture holds; failed: {}",
+                failed.join(", ")
+            )));
+        }
+        self.pages = Arc::new(PAGES.map(|page| {
+            (0..bound.len())
+                .filter(|index| bound[*index].statement.family == page)
+                .collect()
+        }));
+        self.bound = Arc::new(bound);
+        self.queries = Some(queries);
+        Ok(())
+    }
+
+    /// Asks the first page ([`PAGES`]) once, unlabelled and outside every
+    /// window, every answer checked, and returns its client milliseconds:
+    /// the cold page a step reports before its warmup.
+    ///
+    /// # Errors
+    ///
+    /// Returns a workload error before [`Ui::load`], or the page's first
+    /// failure code.
+    pub async fn cold(&self) -> Result<f64, ExperimentError> {
+        let (_, queries) = self.prepared()?;
+        let mut statements = vec![Vec::new(); self.bound.len()];
+        let sent = Instant::now();
+        bundle(
+            &queries,
+            &self.bound,
+            &self.pages[0],
+            &AtomicU64::new(0),
+            Admission::default(),
+            &mut statements,
+        )
+        .await
+        .map_err(|code| ExperimentError::workload(format!("the cold page failed with {code}")))?;
+        Ok(sent.elapsed().as_secs_f64() * 1e3)
     }
 
     /// Each table the journey writes and the rows it holds there.
@@ -558,106 +709,19 @@ fn resolve(
 
 #[async_trait]
 impl Workload for Ui {
-    /// Starts the server under the `hot` settings, exports the journey,
-    /// reconciles each table's rows, then binds and answers every catalog
-    /// statement in catalog order, keeping each answer as its reference.
+    /// Starts the server under the `hot` settings with one tenant and loads
+    /// the journey into it ([`Ui::load`]).
     ///
     /// # Errors
     ///
-    /// Returns a workload error for an uncreatable log directory, a server,
-    /// export or reconciliation failure, or any catalog statement that
-    /// fails; every statement is still tried first, so the error names all
-    /// of them.
+    /// Returns a workload error for an uncreatable log directory, a server
+    /// start failure, or a [`Ui::load`] failure.
     async fn prepare(&mut self) -> Result<(), ExperimentError> {
         std::fs::create_dir_all(&self.logs).map_err(ExperimentError::workload)?;
         let server = start(&HOT_ENV, 1)
             .await
             .map_err(ExperimentError::workload)?;
-        let client = client(&server).map_err(ExperimentError::workload);
-        self.server = Some(server);
-        let client = client?;
-        let otlp = run::Otlp::connect(std::slice::from_ref(&client))
-            .await
-            .map_err(ExperimentError::workload)?;
-        if self.learned {
-            self.learn(&otlp).await?;
-        }
-        let exports = self.journey.exports();
-        let loaded = Sender::Ui(otlp, self.journey)
-            .closed_loop(
-                &Arc::new(AtomicI64::new(0)),
-                exports,
-                LOADERS,
-                Admission::default(),
-            )
-            .await;
-        if loaded.error_count() > 0 || loaded.rows != exports.cast_unsigned() {
-            return Err(ExperimentError::workload(format!(
-                "the journey exported {} of {exports} requests with errors {:?}",
-                loaded.rows, loaded.errors
-            )));
-        }
-        let queries = Arc::new(Bifrost::query_only(&client));
-        for (table, rows) in self.tables() {
-            let (counted, _) = ask(&queries, &format!("SELECT count(*) AS n FROM {table}"), &[])
-                .await
-                .map_err(ExperimentError::workload)?;
-            let counted = counted
-                .column("n")
-                .first()
-                .copied()
-                .flatten()
-                .map(str::to_owned);
-            if counted != Some(rows.to_string()) {
-                return Err(ExperimentError::workload(format!(
-                    "{table} holds {counted:?} rows, the journey exported {rows}"
-                )));
-            }
-        }
-        let window = self.seed(&client, &queries).await?;
-        let catalog = Catalog::frozen().map_err(ExperimentError::workload)?;
-        let mut bound: Vec<Bound> = Vec::new();
-        let mut failed = Vec::new();
-        for statement in catalog.queries {
-            let params = resolve(&statement, &bound, &window).map_err(ExperimentError::workload)?;
-            let expected = match ask(&queries, &statement.sql, &params).await {
-                Ok((answer, _)) => answer,
-                Err(code) => {
-                    tracing::warn!(id = %statement.id, %code, "ui-sql reference failed");
-                    failed.push(format!("{} ({code})", statement.id));
-                    continue;
-                }
-            };
-            tracing::info!(
-                id = %statement.id,
-                rows = expected.rows.len(),
-                columns = ?expected.columns.iter().map(|column| format!("{}:{}", column.name, column.data_type)).collect::<Vec<_>>(),
-                first = ?expected.rows.first(),
-                "ui-sql reference"
-            );
-            if let Err(problem) = seed::check(&statement.id, &expected, self.journey) {
-                failed.push(problem);
-            }
-            bound.push(Bound {
-                statement,
-                params,
-                expected,
-            });
-        }
-        if !failed.is_empty() {
-            return Err(ExperimentError::workload(format!(
-                "every catalog statement must answer what the fixture holds; failed: {}",
-                failed.join(", ")
-            )));
-        }
-        self.pages = Arc::new(PAGES.map(|page| {
-            (0..bound.len())
-                .filter(|index| bound[*index].statement.family == page)
-                .collect()
-        }));
-        self.bound = Arc::new(bound);
-        self.queries = Some(queries);
-        Ok(())
+        self.load(Arc::new(server), 0).await
     }
     /// Reads the server's outstanding publication and maintenance work
     /// ([`LocalServer::outstanding`]) before teardown; none before the
@@ -665,7 +729,7 @@ impl Workload for Ui {
     async fn outstanding(
         &mut self,
     ) -> std::result::Result<Option<serde_json::Value>, ExperimentError> {
-        match &self.server {
+        match self.server.as_deref() {
             Some(server) => server
                 .outstanding()
                 .await
@@ -678,20 +742,21 @@ impl Workload for Ui {
     /// The server's PID, once it runs.
     fn processes(&self) -> Vec<u32> {
         self.server
-            .as_ref()
+            .as_deref()
             .and_then(LocalServer::pid)
             .into_iter()
             .collect()
     }
 
     fn heap_profile_url(&self) -> Option<String> {
-        self.server.as_ref().map(LocalServer::heap_profile_url)
+        self.server.as_deref().map(LocalServer::heap_profile_url)
     }
 
     /// Runs one closed-loop window of `step`'s clients in its residence,
     /// each cycling through every page from its own offset, placing the
     /// rows there first, outside every window, when the residence changes;
-    /// reads the pooled server and client latency and each page's and page
+    /// a step naming no residence reads the rows where they are. Reads the
+    /// pooled server and client latency and each page's and page
     /// statement's client latency.
     ///
     /// # Errors
@@ -706,11 +771,21 @@ impl Workload for Ui {
     ) -> Result<Repetition, ExperimentError> {
         let residence = step
             .text("residence")
-            .and_then(|name| RESIDENCES.into_iter().find(|known| *known == name))
-            .ok_or_else(|| {
-                ExperimentError::workload(format!("step {} names no residence", step.id))
-            })?;
-        if residence != self.placed {
+            .map(|name| {
+                RESIDENCES
+                    .into_iter()
+                    .find(|known| *known == name)
+                    .ok_or_else(|| {
+                        ExperimentError::workload(format!(
+                            "step {} names no known residence `{name}`",
+                            step.id
+                        ))
+                    })
+            })
+            .transpose()?;
+        if let Some(residence) = residence
+            && residence != self.placed
+        {
             self.place(residence).await?;
         }
         let clients = step
@@ -823,7 +898,14 @@ impl Workload for Ui {
         ] {
             repetition.set(id, Reading::percentile(&outcome.latencies_us, q, 1e3));
         }
-        repetition.set("first_request_ms", Reading::exact(self.first_ms));
+        repetition.set(
+            "first_request_ms",
+            if residence.is_some() {
+                Reading::exact(self.first_ms)
+            } else {
+                Reading::missing("the step reads the rows where they are, after no placement")
+            },
+        );
         let latencies = std::mem::take(
             &mut *latencies
                 .lock()
@@ -865,7 +947,8 @@ impl Workload for Ui {
         Ok(repetition)
     }
 
-    /// Stops the server and keeps its log.
+    /// Stops the server and keeps its log; a server shared with the
+    /// workload that started it is only released, for that one to stop.
     ///
     /// # Errors
     ///
@@ -873,7 +956,7 @@ impl Workload for Ui {
     /// log cannot be copied.
     async fn finish(&mut self) -> Result<(), ExperimentError> {
         self.queries = None;
-        let Some(server) = self.server.take() else {
+        let Some(server) = self.server.take().and_then(Arc::into_inner) else {
             return Ok(());
         };
         server

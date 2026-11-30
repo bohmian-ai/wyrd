@@ -7,7 +7,10 @@
 //! server its span layout, then loads its two [`Half`]s and stages the
 //! first through the benchmark control; `parquet` also
 //! loads each write path's storage sample, settles everything once, and
-//! reads the settled-state facts before any window.
+//! reads the settled-state facts before any window. `production` loads
+//! the events and spans and, through its [`Ui`] on its own tenant, the UI
+//! journey once under production settings, then asks each step's one cold
+//! request and records the layout around every step, never moving a row.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -25,11 +28,13 @@ use crate::query::run::{
     Admission, Bench, OTLP_DRIVER_ROOT, OTLP_EXPORT_ROOT, Outcome, Sender, WRONG_RESULT, ask,
 };
 use crate::query::telemetry::{self, Telemetry};
+use crate::query::ui::{self, workload::Ui};
 use crate::query::workload::{Case, Fixture, Rows, TABLE};
 use crate::query::{
-    Experiment, Half, Lane, OTLP_DECODE_PHASE, PAIR, PHASE_STATISTICS, Read, Residence, SETTLED,
-    SPLIT, Scale, WRITE_EVENT_ROWS_PER_DAY, WRITE_FIXTURE_ROWS, WRITE_PHASES, WriteOp, client,
-    clients, lanes, learn_span_layout, parquet_bytes, platform, read_op, start, table_files,
+    Experiment, Half, Lane, OTLP_DECODE_PHASE, PAIR, PHASE_STATISTICS, PRODUCTION_UI,
+    PRODUCTION_UI_TENANT, Read, Residence, SETTLED, SPLIT, Scale, WRITE_EVENT_ROWS_PER_DAY,
+    WRITE_FIXTURE_ROWS, WRITE_PHASES, WriteOp, client, clients, lanes, learn_span_layout,
+    parquet_bytes, platform, read_op, start, table_files,
 };
 
 /// Concurrent writers loading the read fixture.
@@ -44,6 +49,9 @@ pub const INSERTED: &str = "bifrost_scribe_memtable_bytes_inserted_total";
 /// The outcome every judged Bifrost server timing has.
 pub const SUCCESS: &str = "success";
 
+/// The statement and exact answer a read asks for each sequence number.
+type Question = Arc<dyn Fn(u64) -> (String, Rows) + Send + Sync>;
+
 /// The L1 server, its fixture, and the shared cursors of every closed loop.
 pub struct Isolated {
     /// Where the server log is kept.
@@ -57,8 +65,13 @@ pub struct Isolated {
     writes: Vec<WriteOp>,
     /// Tenants [`WriteOp::TenantLogs`] spreads its records over.
     tenants: usize,
-    /// The running server, once prepared.
-    server: Option<LocalServer>,
+    /// The running server, once prepared; `production`'s [`Ui`] shares it.
+    server: Option<Arc<LocalServer>>,
+    /// `production`'s UI journey and page step, once loaded.
+    ui: Option<Ui>,
+    /// The current `production` step's cold request and layout before it,
+    /// read before its warmup and set on each of its windows.
+    opening: Option<(String, Repetition)>,
     /// The query handle and exact answers, once prepared.
     bench: Option<Arc<Bench>>,
     /// Each loaded `hot` half's events questions and exact answers.
@@ -95,6 +108,8 @@ impl Isolated {
             writes,
             tenants,
             server: None,
+            ui: None,
+            opening: None,
             bench: None,
             halves: Vec::new(),
             senders: Vec::new(),
@@ -232,6 +247,211 @@ impl Isolated {
         Ok(())
     }
 
+    /// The bench that asks `read` and the statement and exact answer it
+    /// asks for each sequence number: the events questions of the whole
+    /// fixture or of one `hot` half, a span trace lookup, or a span filter.
+    ///
+    /// # Errors
+    ///
+    /// Returns a workload error when the fixture `read` needs was not
+    /// loaded.
+    fn questions(&self, read: Read) -> Result<(Arc<Bench>, Question), ExperimentError> {
+        let bench = self
+            .bench
+            .as_ref()
+            .ok_or_else(|| ExperimentError::workload("the read fixture was not loaded"))?;
+        Ok(match read {
+            Read::Events(case) => {
+                let asker = Arc::clone(bench);
+                (
+                    Arc::clone(bench),
+                    Arc::new(move |sequence| asker.question(case, sequence)),
+                )
+            }
+            Read::HalfEvents(case, half) => {
+                let (_, half_bench) = self
+                    .halves
+                    .iter()
+                    .find(|(loaded, _)| *loaded == half)
+                    .ok_or_else(|| {
+                        ExperimentError::workload(format!("the {half:?} half was not loaded"))
+                    })?;
+                let asker = Arc::clone(half_bench);
+                (
+                    Arc::clone(half_bench),
+                    Arc::new(move |sequence| asker.question(case, sequence)),
+                )
+            }
+            Read::Trace => {
+                let spans = self.spans;
+                (
+                    Arc::clone(bench),
+                    Arc::new(move |sequence| Telemetry::trace_lookup(spans, sequence)),
+                )
+            }
+            Read::Shredded | Read::LongTail | Read::HalfShredded(_) | Read::HalfLongTail(_) => {
+                let (_, question) = self
+                    .filters
+                    .iter()
+                    .find(|(filter, _)| *filter == read)
+                    .cloned()
+                    .ok_or_else(|| ExperimentError::workload("the span fixture was not loaded"))?;
+                (Arc::clone(bench), Arc::new(move |_| question.clone()))
+            }
+        })
+    }
+
+    /// Prepares `production` on its started server: loads [`Scale::spans`]
+    /// spans and the [`Scale::standard`] events fixture into the first
+    /// tenant through the production ingest paths, each load checked
+    /// exact, then the default UI journey into [`PRODUCTION_UI_TENANT`]
+    /// ([`Ui::load`]). Nothing is staged, published or waited for.
+    ///
+    /// # Errors
+    ///
+    /// Returns a workload error for an unprepared workload, a load that ran
+    /// short or with errors, or a [`Ui::load`] failure.
+    async fn prepare_production(&mut self) -> Result<(), ExperimentError> {
+        let server = Arc::clone(
+            self.server
+                .as_ref()
+                .ok_or_else(|| ExperimentError::workload("the server did not start"))?,
+        );
+        let client = client(&server).map_err(ExperimentError::workload)?;
+        self.load_spans(0, self.scale.spans).await?;
+        self.spans = self.scale.spans;
+        let fixture = Fixture {
+            first: 0,
+            rows: self.scale.standard,
+        };
+        let loader = Sender::native(&client, &[TABLE], fixture)
+            .await
+            .map_err(ExperimentError::workload)?;
+        let loaded = loader
+            .closed_loop(
+                &Arc::new(AtomicI64::new(0)),
+                fixture.rows,
+                LOADERS,
+                Admission::default(),
+            )
+            .await;
+        if loaded.error_count() > 0 || loaded.rows != fixture.rows.cast_unsigned() {
+            return Err(ExperimentError::workload(format!(
+                "the read fixture loaded {} of {} rows with errors {:?}",
+                loaded.rows, fixture.rows, loaded.errors
+            )));
+        }
+        let cases: Vec<Case> = self
+            .experiment
+            .reads()
+            .iter()
+            .filter_map(|(_, read, _)| match read {
+                Read::Events(case) => Some(*case),
+                _ => None,
+            })
+            .collect();
+        self.bench = Some(Arc::new(Bench::new(&client, fixture, &cases)));
+        self.filters = vec![
+            (Read::Shredded, Telemetry::shredded_filter(self.spans)),
+            (Read::LongTail, Telemetry::long_tail_filter(self.spans)),
+        ];
+        let mut journey = Ui::new(self.logs.clone(), ui::Arm::DEFAULT);
+        journey.load(server, PRODUCTION_UI_TENANT).await?;
+        self.ui = Some(journey);
+        Ok(())
+    }
+
+    /// Asks `step`'s read once, unlabelled and outside every window, its
+    /// answer checked, with a statement no earlier request asked, and
+    /// returns its client milliseconds.
+    ///
+    /// # Errors
+    ///
+    /// Returns a workload error for a step naming no read, an unloaded
+    /// fixture, or the request's failure code.
+    async fn cold(&self, step: &Step) -> Result<f64, ExperimentError> {
+        let op = step.text("op").unwrap_or_default();
+        let read = read_op(op).ok_or_else(|| {
+            ExperimentError::workload(format!("step `{}` names no read `{op}`", step.id))
+        })?;
+        let (bench, question) = self.questions(read)?;
+        let (sql, expected) = question(self.sequence.fetch_add(1, Ordering::Relaxed));
+        let sent = Instant::now();
+        ask(&bench.queries(), sql, &expected)
+            .await
+            .map_err(|code| {
+                ExperimentError::workload(format!("the cold request failed with {code}"))
+            })?;
+        Ok(sent.elapsed().as_secs_f64() * 1e3)
+    }
+
+    /// Runs one `production` window of `step`: its read's closed loop
+    /// ([`Isolated::closed`]) or the UI page step ([`Ui`]'s), on rows
+    /// wherever the load left them. Before the warmup it reads the layout
+    /// and asks the step's one cold request; every window then carries
+    /// both and the layout read after it.
+    ///
+    /// # Errors
+    ///
+    /// Returns a workload error for an unprepared workload, a failed cold
+    /// request, a scrape failure, or the window's own failure.
+    async fn production(
+        &mut self,
+        step: &Step,
+        phase: Phase,
+        window: Duration,
+    ) -> Result<Repetition, ExperimentError> {
+        let server = Arc::clone(
+            self.server
+                .as_ref()
+                .ok_or_else(|| ExperimentError::workload("the workload was not prepared"))?,
+        );
+        let page = step.text("op") == Some(PRODUCTION_UI.0);
+        if phase == Phase::Warmup {
+            let mut opening = Repetition::default();
+            Residence::read(&server)
+                .await
+                .map_err(ExperimentError::workload)?
+                .set(&mut opening, "layout_before");
+            let cold = if page {
+                self.ui
+                    .as_ref()
+                    .ok_or_else(|| ExperimentError::workload("the UI journey was not loaded"))?
+                    .cold()
+                    .await?
+            } else {
+                self.cold(step).await?
+            };
+            opening.set("cold_ms", Reading::exact(cold));
+            self.opening = Some((step.id.clone(), opening));
+        }
+        let mut repetition = if page {
+            self.ui
+                .as_mut()
+                .ok_or_else(|| ExperimentError::workload("the UI journey was not loaded"))?
+                .measure(step, phase, window)
+                .await?
+        } else {
+            self.closed(step, phase, window).await?
+        };
+        match &self.opening {
+            Some((id, opening)) if *id == step.id => {
+                repetition.metrics.extend(opening.metrics.clone());
+            }
+            _ => {
+                return Err(ExperimentError::workload(format!(
+                    "step `{}` measured before its cold request",
+                    step.id
+                )));
+            }
+        }
+        Residence::read(&server)
+            .await
+            .map_err(ExperimentError::workload)?
+            .set(&mut repetition, "layout_after");
+        Ok(repetition)
+    }
+
     /// Runs one closed-loop window of `step` for `window` and reads its
     /// server timings, client diagnostics, and server and driver usage.
     ///
@@ -300,52 +520,12 @@ impl Isolated {
         let work = async {
             match (read, write) {
                 (Some(read), _) => {
-                    let bench = self.bench.as_ref().ok_or_else(|| {
-                        ExperimentError::workload("the read fixture was not loaded")
-                    })?;
-                    let outcome = match read {
-                        Read::Events(case) => {
-                            bench.drive(case, clients, admission, &self.sequence).await
-                        }
-                        Read::HalfEvents(case, half) => {
-                            let (_, bench) = self
-                                .halves
-                                .iter()
-                                .find(|(loaded, _)| *loaded == half)
-                                .ok_or_else(|| {
-                                    ExperimentError::workload(format!(
-                                        "the {half:?} half was not loaded"
-                                    ))
-                                })?;
-                            bench.drive(case, clients, admission, &self.sequence).await
-                        }
-                        Read::Trace => {
-                            let spans = self.spans;
-                            bench
-                                .drive_with(clients, admission, &self.sequence, move |sequence| {
-                                    Telemetry::trace_lookup(spans, sequence)
-                                })
-                                .await
-                        }
-                        Read::Shredded
-                        | Read::LongTail
-                        | Read::HalfShredded(_)
-                        | Read::HalfLongTail(_) => {
-                            let (_, question) = self
-                                .filters
-                                .iter()
-                                .find(|(filter, _)| *filter == read)
-                                .cloned()
-                                .ok_or_else(|| {
-                                    ExperimentError::workload("the span fixture was not loaded")
-                                })?;
-                            bench
-                                .drive_with(clients, admission, &self.sequence, move |_| {
-                                    question.clone()
-                                })
-                                .await
-                        }
-                    };
+                    let (bench, question) = self.questions(read)?;
+                    let outcome = bench
+                        .drive_with(clients, admission, &self.sequence, move |sequence| {
+                            question(sequence)
+                        })
+                        .await;
                     Ok((outcome, None))
                 }
                 (None, Some((write, sender, cursor))) => Ok((
@@ -802,6 +982,8 @@ impl Workload for Isolated {
     /// experiment's fixtures and computes the exact answers; a write
     /// experiment loads nothing more.
     ///
+    /// `production` starts under production settings with a second tenant
+    /// for the UI journey and runs [`Isolated::prepare_production`].
     /// `hot` runs [`Isolated::prepare_hot`]. `parquet` loads [`Scale::spans`]
     /// spans, then the standard events fixture of [`Scale::standard`] rows;
     /// it first loads [`Scale::storage`]
@@ -826,6 +1008,8 @@ impl Workload for Isolated {
                 WriteOp::tenants(&self.writes, self.tenants),
                 self.writes.clone(),
             )
+        } else if self.experiment == Experiment::Production {
+            (PRODUCTION_UI_TENANT + 1, vec![WriteOp::Spans])
         } else {
             (1, SPLIT.map(|(op, _)| op).to_vec())
         };
@@ -843,10 +1027,13 @@ impl Workload for Isolated {
             }
             Err(error) => Err(error),
         };
-        self.server = Some(server);
+        self.server = Some(Arc::new(server));
         self.senders = senders.map_err(ExperimentError::workload)?;
         if self.experiment.writes() {
             return Ok(());
+        }
+        if self.experiment == Experiment::Production {
+            return self.prepare_production().await;
         }
         if self.experiment == Experiment::Hot {
             return self.prepare_hot().await;
@@ -948,17 +1135,19 @@ impl Workload for Isolated {
     /// The server's PID, once it runs.
     fn processes(&self) -> Vec<u32> {
         self.server
-            .as_ref()
+            .as_deref()
             .and_then(LocalServer::pid)
             .into_iter()
             .collect()
     }
 
     fn heap_profile_url(&self) -> Option<String> {
-        self.server.as_ref().map(LocalServer::heap_profile_url)
+        self.server.as_deref().map(LocalServer::heap_profile_url)
     }
 
     /// Runs one closed-loop window of `step`; a warmup runs the same work.
+    /// A `production` step also reads its cold request and layout
+    /// ([`Isolated::production`]).
     ///
     /// # Errors
     ///
@@ -971,11 +1160,14 @@ impl Workload for Isolated {
         phase: Phase,
         window: Duration,
     ) -> Result<Repetition, ExperimentError> {
+        if self.experiment == Experiment::Production {
+            return self.production(step, phase, window).await;
+        }
         self.closed(step, phase, window).await
     }
 
-    /// Drops the senders and queries, then stops the server and keeps its
-    /// log. The stop runs inside this future: `SIGTERM`, a bounded
+    /// Drops the senders, queries and `production`'s UI journey, then stops
+    /// the server and keeps its log. The stop runs inside this future: `SIGTERM`, a bounded
     /// wait that yields while the server drains, and the log copy.
     ///
     /// # Errors
@@ -987,9 +1179,14 @@ impl Workload for Isolated {
         self.senders.clear();
         self.bench = None;
         self.halves.clear();
+        if let Some(mut journey) = self.ui.take() {
+            journey.finish().await?;
+        }
         let Some(server) = self.server.take() else {
             return Ok(());
         };
+        let server = Arc::into_inner(server)
+            .ok_or_else(|| ExperimentError::workload("the server is still shared at teardown"))?;
         server
             .stop(&self.logs.join("server.log"))
             .await

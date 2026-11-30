@@ -578,10 +578,10 @@ mod tests {
         script: Script,
     ) -> crate::summary::CaseRecord {
         let case = category.case(selector).expect("registered");
-        let arguments = case.plan_arguments(&[]);
+        let arguments = crate::cases::Case::plan_arguments(&[case], &[]);
         let rest: Vec<&str> = arguments[1..].iter().map(String::as_str).collect();
         let mut declaration = declare(category.engine(), Level::One, &rest, HOST, &repository());
-        sweep::narrow(&mut declaration, case.id, category.allowances(), false).expect("narrows");
+        sweep::narrow(&mut declaration, &[case.id], case.allowances(), false).expect("narrows");
         let (record, _) = execute(declaration, script).await;
         crate::summary::CaseRecord {
             protocol: crate::summary::CASE_PROTOCOL.to_owned(),
@@ -631,49 +631,87 @@ mod tests {
         let sweep = sweep::Sweep::new(selection, &arguments, root, false);
         let pending = Arc::new(Mutex::new(std::collections::VecDeque::from(records)));
         let record = sweep
-            .supervise(&CancellationToken::new(), |_, _| {
+            .supervise(&CancellationToken::new(), |unit, _| {
                 let pending = Arc::clone(&pending);
                 async move {
-                    pending
-                        .lock()
-                        .expect("pending")
-                        .pop_front()
-                        .expect("a record")
+                    let mut pending = pending.lock().expect("pending");
+                    unit.iter()
+                        .map(|_| pending.pop_front().expect("a record"))
+                        .collect()
                 }
             })
             .await;
         (sweep, record)
     }
 
-    /// A lookup's scaling reading, printed when the sweep ran both of its
-    /// cases, is the `c64` rate over 64 times the `c1` rate and names each
-    /// case with its rate.
+    /// `script` plus the cold request and layout every `production` window
+    /// carries: a 40 ms cold request, and 2 staged runs and no published
+    /// object before, 1 published 8 MiB object and nothing staged after.
+    fn as_loaded(mut script: Script) -> Script {
+        Box::new(move |step, phase, repetition| {
+            script(step, phase, repetition);
+            repetition.set("cold_ms", Reading::exact(40.0));
+            for (prefix, members, objects) in
+                [("layout_before", 2.0, 0.0), ("layout_after", 0.0, 1.0)]
+            {
+                repetition.set(&format!("{prefix}.memtable_mib"), Reading::exact(4.0));
+                repetition.set(&format!("{prefix}.staged_members"), Reading::exact(members));
+                repetition.set(
+                    &format!("{prefix}.staged_mib"),
+                    Reading::exact(members * 3.0),
+                );
+                repetition.set(
+                    &format!("{prefix}.published_objects"),
+                    Reading::exact(objects),
+                );
+                repetition.set(
+                    &format!("{prefix}.published_mib"),
+                    Reading::exact(objects * 8.0),
+                );
+                repetition.set(
+                    &format!("{prefix}.published_object_max_mib"),
+                    if objects > 0.0 {
+                        Reading::exact(8.0)
+                    } else {
+                        Reading::missing("no Parquet object is published")
+                    },
+                );
+            }
+        })
+    }
+
+    /// The `production` cases run as one unit after one load, yet each
+    /// keeps its own row: tier `as loaded`, its cold request and its layout
+    /// before and after. A lookup's scaling reading, printed when the sweep
+    /// ran both of its cases, is the `c64` rate over 64 times the `c1` rate
+    /// and names each case with its rate.
     ///
     /// # Panics
     ///
-    /// Panics when the reading is missing or names its rates as cases.
+    /// Panics when a row, the cold or layout cell, or the reading is
+    /// missing or names its rates as cases.
     #[tokio::test(start_paused = true)]
-    async fn derived_scaling_names_its_cases_and_rates() {
+    async fn as_loaded_rows_and_derived_scaling_name_their_cases() {
         let root = tempfile::tempdir().expect("root");
         let records = vec![
             case_record(
                 Category::BifrostReads,
-                "point-memtable-c1",
+                "production/point-c1",
                 None,
-                case_script("queries", 300.0, 0.0, 1_000_000),
+                as_loaded(case_script("queries", 300.0, 0.0, 1_000_000)),
             )
             .await,
             case_record(
                 Category::BifrostReads,
-                "point-memtable-c64",
+                "production/point-c64",
                 None,
-                case_script("queries", 9_600.0, 0.0, 1_000_000),
+                as_loaded(case_script("queries", 9_600.0, 0.0, 1_000_000)),
             )
             .await,
         ];
         let (sweep, _) = saved_sweep(
             Category::BifrostReads,
-            &["--cases", "point-memtable-c1,point-memtable-c64"],
+            &["--cases", "production/point-c1,production/point-c64"],
             root.path(),
             records,
         )
@@ -681,9 +719,30 @@ mod tests {
         let printed = crate::summary::report(&sweep.directory.join(crate::summary::SWEEP_FILE))
             .expect("reads")
             .expect("a sweep");
+        let read_rows: Vec<&str> = printed
+            .lines()
+            .filter(|line| line.starts_with("| ") && !line.starts_with("| Case"))
+            .collect();
+        for (row, selector, record) in [
+            (0, "production/point-c1", "01-production-point-c1.json"),
+            (1, "production/point-c64", "02-production-point-c64.json"),
+        ] {
+            assert!(
+                read_rows[row].starts_with(&format!("| {selector} | as loaded | VALID |")),
+                "{}",
+                read_rows[row]
+            );
+            assert!(
+                read_rows[row].ends_with(&format!(
+                    "| 40.000 ms | memtable 4.0 → 4.0 MiB; staged 2 → 0 members, 6.0 → 0.0 MiB; published 0 → 1 objects, 0.0 → 8.0 MiB, largest ? → 8.0 MiB | none | {record} |"
+                )),
+                "{}",
+                read_rows[row]
+            );
+        }
         assert!(
             printed.contains(
-                "- point-memtable-scaling: 0.500 (Q64 / (64 × Q1)) from `point-memtable-c64` (320.0 queries/s) and `point-memtable-c1` (10.0 queries/s)\n"
+                "- point-as-loaded-scaling: 0.500 (Q64 / (64 × Q1)) from `point-c64` (320.0 queries/s) and `point-c1` (10.0 queries/s)\n"
             ),
             "{printed}"
         );
@@ -802,7 +861,7 @@ mod tests {
 
         let mut invalid = case_record(
             Category::BifrostReads,
-            "point-c64",
+            "parquet/point-c64",
             None,
             case_script("queries", 30_000.0, 0.0, 1_000_000),
         )
@@ -813,7 +872,7 @@ mod tests {
         let reads = vec![
             case_record(
                 Category::BifrostReads,
-                "full-scan-c1",
+                "parquet/full-scan-c1",
                 None,
                 case_script("queries", 300.0, 0.0, 40_000_000),
             )
@@ -831,7 +890,7 @@ mod tests {
             Category::BifrostReads,
             &[
                 "--cases",
-                "full-scan-c1,ui-sql/staged-ui-c8,point-c64,point-c1",
+                "parquet/full-scan-c1,ui-sql/staged-ui-c8,parquet/point-c64,parquet/point-c1",
             ],
             root.path(),
             reads,
@@ -845,14 +904,14 @@ mod tests {
         );
         assert!(
             printed_reads.contains(
-                "\n| Case | Tier | Status | Throughput | Server CPU per unit | Headline latency | Target | Record |\n"
+                "\n| Case | Tier | Status | Throughput | Server CPU per unit | Headline latency | Cold request | Layout before → after | Target | Record |\n"
             ),
             "{printed_reads}"
         );
         let read_rows = rows(&printed_reads);
         assert!(
             read_rows[0].starts_with(
-                "| full-scan-c1 | published | VALID | 10.0 queries/s | 50.000 ms/query | server query p95: ("
+                "| parquet/full-scan-c1 | published | VALID | 10.0 queries/s | 50.000 ms/query | server query p95: ("
             ),
             "{}",
             read_rows[0]
@@ -866,11 +925,11 @@ mod tests {
         );
         assert_eq!(
             read_rows[2],
-            "| point-c64 | published | INVALID: window 2: wrong \\| answer | — | — | — | — | 03-parquet-point-c64.json |",
+            "| parquet/point-c64 | published | INVALID: window 2: wrong \\| answer | — | — | — | — | — | — | 03-parquet-point-c64.json |",
         );
         assert_eq!(
             read_rows[3],
-            "| point-c1 | published | NOT RUN: not started: cleanup of `point-c64` could not be confirmed within its teardown allowance | — | — | — | — | unavailable |"
+            "| parquet/point-c1 | published | NOT RUN: not started: cleanup of `parquet/point-c64` could not be confirmed within its teardown allowance | — | — | — | — | — | — | unavailable |"
         );
         assert!(
             printed_reads.contains(
@@ -1189,11 +1248,11 @@ mod tests {
         for category in Category::ALL {
             for case in category.cases() {
                 let narrowed = || {
-                    let arguments = case.plan_arguments(&[]);
+                    let arguments = crate::cases::Case::plan_arguments(&[case], &[]);
                     let rest: Vec<&str> = arguments[1..].iter().map(String::as_str).collect();
                     let mut declaration =
                         declare(category.engine(), Level::One, &rest, HOST, &root);
-                    sweep::narrow(&mut declaration, case.id, category.allowances(), false)
+                    sweep::narrow(&mut declaration, &[case.id], case.allowances(), false)
                         .expect("narrows");
                     if let Some(timing) = declaration.controls.get_mut("timing") {
                         timing["timer_resolution_ns"] = json!("measured on this host");
@@ -1212,10 +1271,7 @@ mod tests {
                     case.selector()
                 );
                 assert_eq!(declaration.experiment, case.family, "{}", case.selector());
-                assert_eq!(
-                    declaration.timing,
-                    Level::case_timing(category.allowances())
-                );
+                assert_eq!(declaration.timing, Level::case_timing(case.allowances()));
                 assert_eq!(declaration.selection, None);
                 assert!(
                     declaration
@@ -1235,7 +1291,7 @@ mod tests {
             }
         }
         let mut undeclared = declare(Engine::Gateway, Level::One, &[], HOST, &root);
-        assert!(sweep::narrow(&mut undeclared, "point-c1", Allowances::L1, false).is_err());
+        assert!(sweep::narrow(&mut undeclared, &["point-c1"], Allowances::L1, false).is_err());
     }
 
     /// V10: each engine's default L1 declaration is complete, uses the
@@ -1270,8 +1326,8 @@ mod tests {
             query::Experiment::ALL
                 .map(query::Experiment::name)
                 .as_slice(),
-            ["writes-parquet", "hot", "parquet", "ui-sql"],
-            "a complete Bifrost L1 suite is four records"
+            ["writes-parquet", "production", "hot", "parquet", "ui-sql"],
+            "a complete Bifrost L1 suite is five records"
         );
         let ui = query::Experiment::parse("ui-sql")
             .map(|ui| experiment(ui, &[], HOST))

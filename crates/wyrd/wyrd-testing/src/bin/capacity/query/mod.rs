@@ -15,7 +15,9 @@
 //!   spans, and OTLP logs writes under the Parquet Scribe settings, each
 //!   repetition a full window of fresh identities; `hot` reads 10M events and 1M spans held in memtables;
 //!   `parquet` reads them published as Parquet, with span Bloom, shredding,
-//!   and pruning checks and each write path's storage ratio.
+//!   and pruning checks and each write path's storage ratio; `production`
+//!   loads them and the UI journey once under production settings and reads
+//!   whatever layout that left, recording it before and after each query.
 //! - **L2, `competing`** ([`competing`]): the heavy 100M-row fixture with
 //!   Forge compaction on, one stateful step whose every repetition runs open
 //!   loop mixed ingest at a rate calibrated from the newest compatible L1
@@ -35,6 +37,7 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicI64;
 use std::time::{Duration, Instant};
 
+use num_traits::ToPrimitive;
 use secrecy::SecretString;
 use serde_json::{Value, json};
 use wyrd_client::config::ClientConfig;
@@ -42,7 +45,7 @@ use wyrd_client::{GlobalConfig, Platform, WyrdClient};
 use wyrd_testing::capacity::Population;
 use wyrd_testing::experiment::{
     Criterion, Declaration, Derive, Direction, Engine, HISTORY_DIRECTORY, Level, Metric, Mode, Op,
-    Reason, Record, Role, Status, Step, Verdict, WINDOW_SECONDS,
+    Reading, Reason, Record, Repetition, Role, Status, Step, Verdict, WINDOW_SECONDS,
 };
 use wyrd_testing::release_server::{LocalServer, SERVER_URL};
 
@@ -178,10 +181,15 @@ pub const HOT_ENV: [(&str, &str); 2] = [
     ("WYRD_MAX_FILE_RETENTION_TIME", "86400"),
 ];
 
-/// The three Bifrost L1 experiments, each its own record, verdict, and
-/// L1 budget.
+/// The Bifrost L1 experiments, each its own record, verdict, and L1
+/// budget.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Experiment {
+    /// The routine reads: one load of the events, spans and UI journey
+    /// fixtures through the production write path under production
+    /// settings, then each query against whatever layout that load left,
+    /// with no tier forced and nothing waited for.
+    Production,
     /// Native, OTLP spans, and OTLP logs writes under the `parquet` Scribe
     /// settings, whose windows
     /// pay for the staging and publication they cause; nothing waits for
@@ -203,9 +211,15 @@ pub enum Experiment {
 }
 
 impl Experiment {
-    /// The experiments the routine Bifrost sweep's cases belong to, in the
-    /// order it runs them.
-    pub const ALL: [Self; 4] = [Self::WritesParquet, Self::Hot, Self::Parquet, Self::UiSql];
+    /// The experiments the routine Bifrost sweeps' cases belong to, then
+    /// the forced-tier read experiments their targeted cases run.
+    pub const ALL: [Self; 5] = [
+        Self::WritesParquet,
+        Self::Production,
+        Self::Hot,
+        Self::Parquet,
+        Self::UiSql,
+    ];
 
     /// The extended experiments, whose cases are all targeted: never part of
     /// the routine Bifrost sweep.
@@ -216,6 +230,7 @@ impl Experiment {
     pub const fn name(self) -> &'static str {
         match self {
             Self::WritesParquet => "writes-parquet",
+            Self::Production => "production",
             Self::Hot => "hot",
             Self::Parquet => "parquet",
             Self::UiSql => "ui-sql",
@@ -241,7 +256,7 @@ impl Experiment {
             Self::UiSql => Some(ui::Arm::DEFAULT),
             Self::UiSql10x => Some(ui::Arm::TEN_X),
             Self::UiSqlLearned => Some(ui::Arm::LEARNED),
-            Self::WritesParquet | Self::Hot | Self::Parquet => None,
+            Self::WritesParquet | Self::Production | Self::Hot | Self::Parquet => None,
         }
     }
 
@@ -251,9 +266,11 @@ impl Experiment {
         matches!(self, Self::WritesParquet)
     }
 
-    /// The Scribe settings the server runs with.
+    /// The Scribe settings the server runs with: none for
+    /// [`Self::Production`], which runs production defaults.
     const fn env(self) -> &'static [(&'static str, &'static str)] {
         match self {
+            Self::Production => &[],
             Self::WritesParquet | Self::Parquet => &PARQUET_ENV,
             Self::Hot | Self::UiSql | Self::UiSql10x | Self::UiSqlLearned => &HOT_ENV,
         }
@@ -263,6 +280,7 @@ impl Experiment {
     const fn reads(self) -> &'static [(&'static str, Read, &'static [u64])] {
         match self {
             Self::WritesParquet | Self::UiSql | Self::UiSql10x | Self::UiSqlLearned => &[],
+            Self::Production => &PRODUCTION_READS,
             Self::Hot => &HOT_READS,
             Self::Parquet => &PARQUET_READS,
         }
@@ -386,6 +404,22 @@ const PARQUET_READS: [(&str, Read, &[u64]); 6] = [
     ("span-shredded", Read::Shredded, &ONE),
     ("span-long-tail", Read::LongTail, &ONE),
 ];
+
+/// The 64-client count alone.
+const MANY: [u64; 1] = [PAIR[1]];
+
+/// The `production` read steps, in the order they run, before its UI page
+/// step ([`PRODUCTION_UI`]).
+const PRODUCTION_READS: [(&str, Read, &[u64]); 5] = [
+    ("point", Read::Events(workload::Case::Selective), &PAIR),
+    ("full-scan", Read::Events(workload::Case::FullScan), &ONE),
+    ("span-trace", Read::Trace, &MANY),
+    ("span-shredded", Read::Shredded, &ONE),
+    ("span-long-tail", Read::LongTail, &ONE),
+];
+
+/// The `production` UI page step's op, and its client count.
+pub const PRODUCTION_UI: (&str, u64) = ("ui-sql", 8);
 
 /// The ingest paths an experiment writes through.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -779,6 +813,9 @@ fn limits(settings: &[(&str, &str)], shards: Option<&str>) -> Value {
         .map(|(name, value)| format!("{name}={value}"))
         .chain(shards.map(|shards| format!("{SHARD_COUNT}={shards}")))
         .collect();
+    if settings.is_empty() {
+        return json!("server defaults on the whole host; no resource quota");
+    }
     json!(format!(
         "server defaults on the whole host except {}; no resource quota",
         settings.join(", ")
@@ -1160,6 +1197,7 @@ fn l1_declaration(experiment: Experiment, mut base: Declaration, tenants: usize)
             let arm = experiment.ui_arm().unwrap_or(ui::Arm::DEFAULT);
             return ui::declare(base, isolated_metrics(), limits, arm);
         }
+        Experiment::Production => return production_declaration(base, limits),
     };
     question.clone_into(&mut base.question);
     base.variables.insert("clients".to_owned(), json!(PAIR));
@@ -1301,6 +1339,143 @@ fn l1_declaration(experiment: Experiment, mut base: Declaration, tenants: usize)
     base
 }
 
+/// The tenant the `production` UI journey loads into, beside the events
+/// and spans of the first tenant: its own tenant keeps the journey's row
+/// counts and answers apart from the larger fixtures.
+pub const PRODUCTION_UI_TENANT: usize = 1;
+
+/// Each layout reading's name, unit and what it reads, recorded before
+/// and after every `production` step as `layout_before.<name>` and
+/// `layout_after.<name>` ([`Residence::set`]).
+const LAYOUT: [(&str, &str, &str); 8] = [
+    (
+        "memtable_rows",
+        "rows",
+        "rows resident in active and immutable memtables; the server exports no resident row gauge, so it is always unavailable",
+    ),
+    (
+        "memtable_mib",
+        "MiB",
+        "Arrow MiB in active and immutable memtables (`bifrost_scribe_active_memtable_bytes` + `bifrost_scribe_immutable_memtable_bytes`)",
+    ),
+    (
+        "staged_members",
+        "members",
+        "durable staged members not yet published (`bifrost_scribe_staging_live_members`)",
+    ),
+    (
+        "staged_mib",
+        "MiB",
+        "encoded MiB of those staged members (`bifrost_scribe_staging_live_bytes`)",
+    ),
+    (
+        "published_objects",
+        "objects",
+        "published Parquet objects in the store, every table and tenant",
+    ),
+    ("published_mib", "MiB", "the summed size of those objects"),
+    (
+        "published_object_min_mib",
+        "MiB",
+        "the smallest published object",
+    ),
+    (
+        "published_object_max_mib",
+        "MiB",
+        "the largest published object",
+    ),
+];
+
+/// The `production` declaration over `base` under the server's `limits`:
+/// one load of the `parquet` events and spans fixtures into the first
+/// tenant and the default `ui-sql` journey into
+/// [`PRODUCTION_UI_TENANT`], through the production write path under
+/// production settings, then each [`PRODUCTION_READS`] step and the
+/// [`PRODUCTION_UI`] page step in order against whatever layout the load
+/// left. Every step also reports its one cold request and the layout before
+/// and after it; each step is judged on errors and exact answers, the
+/// 64-client point lookup on its p99 target, and the page step on its p95
+/// sample floor.
+fn production_declaration(mut base: Declaration, limits: Value) -> Declaration {
+    let journey = ui::Arm::DEFAULT.journey;
+    "With 10M events rows and 1M spans, and the UI journey, loaded once through the production write path under production settings, with no tier forced and nothing waited for, what does each query cost the server per CPU-second with every answer exact, how long does its first, cold request take, and where were the rows before and after it?".clone_into(&mut base.question);
+    base.variables.insert("clients".to_owned(), json!(PAIR));
+    base.controls.insert(
+        "fixture".to_owned(),
+        json!({
+            "read": "standard-10m-as-loaded: 10,000,000 events rows in bifrost.datasets.events of tenant `bench`",
+            "spans": format!("spans-1m-as-loaded: {} spans of the spans-2m generator into bifrost.traces.spans of tenant `bench`", Scale::FULL.spans),
+            "journey": journey,
+            "journey_tenant": "bench-001",
+            "placement": "loaded once before any step through the production ingest paths under production settings; no stage, publish or compaction is forced and nothing waits for publication, so publication and Forge may move rows during the steps; each step records the layout before and after it",
+        }),
+    );
+    base.controls.insert("limits".to_owned(), limits);
+    base.controls.insert(
+        "workload".to_owned(),
+        json!("closed-loop public-client clients, one step at a time in declared order, each step first asking one cold request outside every window: Bifrost SQL events point lookups and full scans, span `trace_id` lookups and `attributes ->>` filters on a shredded and a long-tail key, then the original UI pages cycled by 8 clients; every answer checked exactly"),
+    );
+    base.controls.insert(
+        "corpus".to_owned(),
+        json!({ "sha256": ui::corpus_digest() }),
+    );
+    base.metrics = ui::page_metrics(isolated_metrics());
+    base.metrics.push(Metric::raw(
+        "cold_ms",
+        "ms",
+        "diagnostic: client, the step's one cold request (one page for UI steps) from sent to its answer checked, before the step's warmup; network and client included",
+    ));
+    for when in ["before", "after"] {
+        for (name, unit, description) in LAYOUT {
+            base.metrics.push(Metric::raw(
+                &format!("layout_{when}.{name}"),
+                unit,
+                &format!(
+                    "diagnostic: {when} the step ({}), {description}",
+                    if when == "before" {
+                        "before its cold request"
+                    } else {
+                        "after this window"
+                    }
+                ),
+            ));
+        }
+    }
+    let mut reads = Vec::new();
+    for (op, _, clients) in PRODUCTION_READS {
+        for clients in clients {
+            let id = format!("{op}-c{clients}");
+            base.steps.push(windowed(
+                Experiment::Production,
+                &id,
+                json!({ "op": op, "clients": clients }),
+            ));
+            reads.push(id);
+        }
+    }
+    let (op, clients) = PRODUCTION_UI;
+    let page = format!("{op}-c{clients}");
+    base.steps.push(Step::measured(
+        &page,
+        json!({ "op": op, "clients": clients }),
+    ));
+    let measured: Vec<String> = reads.iter().cloned().chain([page.clone()]).collect();
+    base.criteria = vec![
+        Criterion::every("no-errors", "errors", &measured, Op::Le, 0.0),
+        Criterion::every("exact-answers", "wrong_results", &measured, Op::Le, 0.0),
+        Criterion::limit(
+            "point-p99-slo",
+            "p99_ms",
+            &[format!("{}-c64", PRODUCTION_READS[0].0)],
+            Op::Lt,
+            POINT_P99_MS,
+        )
+        .percentile(99),
+        Criterion::every("p95-samples", "p95_ms", &[page], Op::Ge, 0.0).percentile(95),
+    ];
+    base
+}
+
 /// The measured step `id` of `experiment` with `params`, declaring the
 /// 10 s window of a step whose 5 s L1 window would leave under 1.25 times
 /// its latency percentile's sample floor at TASK-005's observed rates:
@@ -1323,9 +1498,11 @@ fn windowed(experiment: Experiment, id: &str, mut params: Value) -> Step {
                     | "native-write-tables-c64"
             )
         }
-        Experiment::Hot | Experiment::UiSql | Experiment::UiSql10x | Experiment::UiSqlLearned => {
-            false
-        }
+        Experiment::Production
+        | Experiment::Hot
+        | Experiment::UiSql
+        | Experiment::UiSql10x
+        | Experiment::UiSqlLearned => false,
     };
     if long {
         params[WINDOW_SECONDS] = json!(10);
@@ -1919,14 +2096,16 @@ struct Residence {
     memtable_bytes: f64,
     /// Durable staged members not yet published.
     staged_members: f64,
+    /// Encoded bytes of those staged members.
+    staged_bytes: f64,
     /// Claims taken but not yet published.
     outstanding_claims: f64,
-    /// Published Parquet objects in the store.
-    published_files: u64,
+    /// Each published Parquet object's size in the store, in bytes.
+    published: Vec<u64>,
 }
 
 impl Residence {
-    /// Reads the server's memtable, staging, and claim gauges and counts the
+    /// Reads the server's memtable, staging, and claim gauges and the
     /// store's Parquet objects.
     ///
     /// # Errors
@@ -1938,9 +2117,45 @@ impl Residence {
             memtable_bytes: metrics.sum("bifrost_scribe_active_memtable_bytes", &[])
                 + metrics.sum("bifrost_scribe_immutable_memtable_bytes", &[]),
             staged_members: metrics.sum("bifrost_scribe_staging_live_members", &[]),
+            staged_bytes: metrics.sum("bifrost_scribe_staging_live_bytes", &[]),
             outstanding_claims: metrics.sum("bifrost_scribe_staging_outstanding_claims", &[]),
-            published_files: parquet_files(&server.storage_dir()),
+            published: parquet(&server.storage_dir())
+                .into_iter()
+                .map(|(_, bytes)| bytes)
+                .collect(),
         })
+    }
+
+    /// Sets this layout on `repetition` as each [`LAYOUT`] reading under
+    /// `prefix` (`layout_before` or `layout_after`): exact gauges and
+    /// object sizes, the size extremes missing when nothing is published,
+    /// and memtable rows always missing, since no gauge reads them.
+    fn set(&self, repetition: &mut Repetition, prefix: &str) {
+        let mib = |bytes: f64| Reading::exact(bytes / isolated::MIB);
+        let size = |extreme: Option<&u64>| {
+            extreme.map_or_else(
+                || Reading::missing("no Parquet object is published"),
+                |bytes| mib(bytes.to_f64().unwrap_or(f64::MAX)),
+            )
+        };
+        let readings = [
+            Reading::missing("the server exports no resident memtable row gauge"),
+            mib(self.memtable_bytes),
+            Reading::exact(self.staged_members),
+            mib(self.staged_bytes),
+            Reading::count(self.published.len() as u64),
+            mib(self
+                .published
+                .iter()
+                .sum::<u64>()
+                .to_f64()
+                .unwrap_or(f64::MAX)),
+            size(self.published.iter().min()),
+            size(self.published.iter().max()),
+        ];
+        for ((name, ..), reading) in LAYOUT.iter().zip(readings) {
+            repetition.set(&format!("{prefix}.{name}"), reading);
+        }
     }
 
     /// Whether every row is published: nothing in a memtable, staged, or
@@ -1949,7 +2164,7 @@ impl Residence {
         self.memtable_bytes == 0.0
             && self.staged_members == 0.0
             && self.outstanding_claims == 0.0
-            && self.published_files > 0
+            && !self.published.is_empty()
     }
 
     /// Waits until every written row is published as Parquet, polling every
@@ -1977,7 +2192,7 @@ impl Residence {
                     residence.memtable_bytes / f64::from(1 << 20),
                     residence.staged_members,
                     residence.outstanding_claims,
-                    residence.published_files
+                    residence.published.len()
                 )
                 .into());
             }
@@ -2002,11 +2217,6 @@ pub fn table_files(root: &Path, table: &str) -> Vec<std::path::PathBuf> {
 fn segment(table: &str) -> String {
     let name = table.strip_prefix("bifrost.").unwrap_or(table);
     format!("/{}/", name.replace('.', "/"))
-}
-
-/// Counts the Parquet objects under the `file://` store rooted at `root`.
-fn parquet_files(root: &Path) -> u64 {
-    parquet(root).len() as u64
 }
 
 /// Sums the sizes of `table`'s Parquet objects under the `file://` store

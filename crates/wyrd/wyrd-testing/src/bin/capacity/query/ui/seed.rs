@@ -10,6 +10,8 @@ use std::time::Duration;
 use chrono::{DurationRound as _, TimeDelta, Utc};
 use futures_util::{StreamExt as _, TryStreamExt as _, stream};
 use serde_json::json;
+use tokio::time::Instant;
+use wyrd_client::verify::Submission;
 use wyrd_client::{Gateway, WyrdClient};
 use wyrd_spec::vala::api::QueryParam;
 use wyrd_spec::verification::VerificationVerdict;
@@ -39,13 +41,21 @@ pub const COST: f64 = 0.000_054;
 /// Direct verifications driven; each records a result at once.
 pub const DIRECT: u32 = 60;
 
-/// Submitted verifications driven; each completes in the background.
+/// Submitted verifications driven; each completes in the background, and
+/// [`seed`] waits until it has.
 pub const SUBMITTED: u32 = 40;
+
+/// How long the submitted verifications may take to finish, from the
+/// start of seeding: one bound inside the load allowance.
+const SETTLED_WAIT: Duration = Duration::from_secs(60);
 
 /// Drives [`CALLS`] priced gateway calls and [`DIRECT`] direct and
 /// [`SUBMITTED`] submitted assertion verifications, every odd one
 /// failing, in `setup`'s tenant through `admin` and the public clients,
-/// both at once, keeping provisioning files under `logs`. Returns the
+/// both at once, keeping provisioning files under `logs`. Each submitted
+/// verification is polled ([`Execution::wait_until`]) until it finishes,
+/// within [`SETTLED_WAIT`], so every execution is settled before any
+/// statement is checked. Returns the
 /// one-hour window, from the minute seeding began, that the statements
 /// over these rows bind instead of the journey's hour, since the server
 /// stamps them when it does the work.
@@ -53,7 +63,8 @@ pub const SUBMITTED: u32 = 40;
 /// # Errors
 ///
 /// Returns a provisioning, policy or client failure, a call not answered,
-/// or a direct verdict other than the expected one.
+/// a direct verdict other than the expected one, or a submitted
+/// verification not queued or not finished within [`SETTLED_WAIT`].
 pub async fn seed(
     setup: &SetupTenant,
     admin: &WyrdClient,
@@ -118,6 +129,7 @@ pub async fn seed(
         .buffer_unordered(IN_FLIGHT)
         .try_collect::<()>();
     let state = &verification.states[0];
+    let settled = Instant::now() + SETTLED_WAIT;
     let verifications = stream::iter(0..DIRECT + SUBMITTED)
         .map(|sequence| async move {
             let sequence = u64::from(sequence);
@@ -126,11 +138,18 @@ pub async fn seed(
                 .map_err(|error| error.to_string())?;
             let observe = run.observe();
             if sequence >= u64::from(DIRECT) {
-                return observe
+                let submitted = observe
                     .submit(ASSERT_VERIFIER, context(sequence))
                     .await
+                    .map_err(|error| error.to_string())?;
+                let Submission::Queued(execution) = submitted else {
+                    return Err(format!("verification {sequence} queued no execution"));
+                };
+                return execution
+                    .wait_until(settled)
+                    .await
                     .map(drop)
-                    .map_err(|error| error.to_string());
+                    .map_err(|error| format!("verification {sequence} did not finish: {error}"));
             }
             let verdict = observe
                 .verify(ASSERT_VERIFIER, context(sequence))
@@ -182,9 +201,10 @@ pub enum Known {
 
 /// What statement `id` must answer over driven or journey rows: the
 /// seeded statements here, the journey's from [`Journey::known`]; empty
-/// for a statement no count is known for. Every execution is `completed`
-/// or `pending`: the server records no `status` event, so the `waiting`
-/// filter answers no row.
+/// for a statement no count is known for. [`seed`] waits until every
+/// submitted execution finished and the UI workload until each one's
+/// `completed` status event is visible, so every execution reads
+/// `completed` and the `waiting` filter answers no row.
 #[must_use]
 pub fn known(id: &str, journey: Journey) -> Vec<Known> {
     let executions = DIRECT + SUBMITTED;
@@ -211,8 +231,8 @@ pub fn known(id: &str, journey: Journey) -> Vec<Known> {
         "stat-cost-buckets" => vec![Known::Sum("value", calls * COST)],
         "verify-list" => vec![Known::Rows(51)],
         "verify-facet-status" => vec![
-            Known::Cells("value", cells(&["completed", "pending"])),
-            Known::Cells("n", cells(&[&DIRECT.to_string(), &SUBMITTED.to_string()])),
+            Known::Cells("value", cells(&["completed"])),
+            Known::Cells("n", cells(&[&executions.to_string()])),
         ],
         "verify-facet-verdict" => vec![
             Known::Cells("value", cells(&["failed", "passed"])),

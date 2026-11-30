@@ -2630,17 +2630,35 @@ impl ScribeImpl {
 
     /// Freezes every active bucket and waits until each is a durable staged member.
     ///
-    /// This is the first half of [`Self::flush_staged`] taken on its own: it
-    /// publishes nothing, so a caller can read rows served by staged runs
-    /// before anything publishes them. Shards freeze one after another, so only
-    /// rows acknowledged before the call are guaranteed to move. Returns the
-    /// writable rows it froze.
+    /// This is the freeze of [`Self::flush_staged`] taken on its own, under a
+    /// staging hold ([`crate::scribe::staging_runtime::ScribeStagingRuntime::hold_staging`]):
+    /// every generation it freezes stages as a member, even one at or above
+    /// the direct-publication floor, so it publishes nothing and a caller can
+    /// read rows served by staged runs before anything publishes them. Shards
+    /// freeze one after another, so only rows acknowledged before the call are
+    /// guaranteed to move. Returns the writable rows it froze.
     ///
     /// # Errors
     ///
     /// Returns [`ScribeError`] when a shard cannot freeze its writable
     /// generations; those rows stay appendable and WAL-authoritative.
     pub async fn stage_writable(&self) -> Result<usize, ScribeError> {
+        let staging = self
+            .persistence
+            .as_ref()
+            .and_then(|persistence| persistence.staging_runtime());
+        let _held = staging.as_deref().map(|staging| staging.hold_staging());
+        self.freeze_writable().await
+    }
+
+    /// Freezes every active bucket and waits until each is durable: a staged
+    /// member, or a direct claim once it reaches the direct floor.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ScribeError`] when a shard cannot freeze its writable
+    /// generations; those rows stay appendable and WAL-authoritative.
+    async fn freeze_writable(&self) -> Result<usize, ScribeError> {
         let rows = self.shards.flush_all().await?;
         self.shards.drain().await;
         if let Some(persistence) = &self.persistence {
@@ -2672,7 +2690,7 @@ impl ScribeImpl {
     /// retirement pass. Members that did not publish stay durable and staged
     /// and the WAL stays authoritative for their rows, so the caller may retry.
     pub async fn flush_staged(&self) -> Result<usize, ScribeError> {
-        self.stage_writable().await?;
+        self.freeze_writable().await?;
         let Some(persistence) = &self.persistence else {
             return Ok(0);
         };

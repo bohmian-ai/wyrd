@@ -74,6 +74,16 @@ static CASES: LazyLock<Vec<Case>> = LazyLock::new(|| {
         .collect()
 });
 
+/// The family whose selected cases share one case process: one server
+/// loads the fixture once through the production write path, then each
+/// selected query runs against the layout that load produced.
+pub const SHARED_FAMILY: &str = "production";
+
+/// The setup allowance of the shared load, seconds: the two per-case setup
+/// allowances it replaces (the `parquet` events and spans load and the
+/// `ui-sql` journey load), 2 x 240 s.
+pub const LOAD_SECONDS: u64 = 480;
+
 /// Flags a category command accepts beside `--cases` and `--profile`.
 const SWITCHES: [&str; 2] = ["--list-cases", "--allow-dirty"];
 
@@ -234,6 +244,29 @@ impl Case {
             > 1
     }
 
+    /// Whether the case shares one case process with the other selected
+    /// [`SHARED_FAMILY`] cases instead of running alone.
+    #[must_use]
+    pub fn shared(&self) -> bool {
+        self.family == SHARED_FAMILY
+    }
+
+    /// The phase allowances one case is judged against: its category's,
+    /// except that a shared case's setup is the shared load's
+    /// [`LOAD_SECONDS`].
+    #[must_use]
+    pub fn allowances(&self) -> Allowances {
+        let allowances = self.category.allowances();
+        if self.shared() {
+            Allowances {
+                setup_seconds: LOAD_SECONDS,
+                ..allowances
+            }
+        } else {
+            allowances
+        }
+    }
+
     /// The case's exact selector: its id, or `family/id` when the id
     /// recurs within the category.
     #[must_use]
@@ -246,18 +279,45 @@ impl Case {
     }
 
     /// The command line, after the program name, of the engine plan that
-    /// declares exactly this case: `l1 <engine> [family] --steps <id>`
-    /// with the forwarded `flags`. Every selection of the case produces the
-    /// same plan arguments.
+    /// declares exactly the cases of `unit`, one family's, in run order:
+    /// `l1 <engine> [family] --steps <id,...>` with the forwarded `flags`.
+    /// Every selection of a case alone produces the same plan arguments.
+    ///
+    /// # Panics
+    ///
+    /// Panics when `unit` is empty, which [`Case::units`] never yields.
     #[must_use]
-    pub fn plan_arguments(&self, flags: &[String]) -> Vec<String> {
+    pub fn plan_arguments(unit: &[Self], flags: &[String]) -> Vec<String> {
+        let first = unit.first().expect("a unit holds at least one case");
         let mut arguments = vec!["capacity".to_owned()];
-        if self.category.engine() == Engine::Bifrost {
-            arguments.push(self.family.to_owned());
+        if first.category.engine() == Engine::Bifrost {
+            arguments.push(first.family.to_owned());
         }
-        arguments.extend(["--steps".to_owned(), self.id.to_owned()]);
+        let ids: Vec<&str> = unit.iter().map(|case| case.id).collect();
+        arguments.extend(["--steps".to_owned(), ids.join(",")]);
         arguments.extend(flags.iter().cloned());
         arguments
+    }
+
+    /// The case processes a sweep of `cases` starts, in run order: every
+    /// shared case runs in the one unit placed where the first of them was
+    /// selected, in selection order, and every other case runs alone.
+    #[must_use]
+    pub fn units(cases: &[Self]) -> Vec<Vec<Self>> {
+        let mut units: Vec<Vec<Self>> = Vec::new();
+        let mut shared: Option<usize> = None;
+        for case in cases {
+            match shared {
+                Some(unit) if case.shared() => units[unit].push(*case),
+                _ => {
+                    if case.shared() {
+                        shared = Some(units.len());
+                    }
+                    units.push(vec![*case]);
+                }
+            }
+        }
+        units
     }
 }
 
@@ -275,7 +335,9 @@ pub enum Request {
 pub struct Selection {
     /// The category.
     pub category: Category,
-    /// The selected cases, in the order they run.
+    /// The selected cases, in the order they run: selection order, except
+    /// that every shared case runs where the first of them was selected
+    /// ([`Case::units`]).
     pub cases: Vec<Case>,
     /// Whether `--cases` selected them; otherwise the routine sweep.
     pub explicit: bool,
@@ -288,7 +350,8 @@ pub struct Selection {
 
 /// Reads a category command line (program name first, then the flags
 /// after the category): `--list-cases`, or a sweep of the routine cases or
-/// of exactly the `--cases` selection, in the requested order.
+/// of exactly the `--cases` selection, in the requested order with the
+/// shared cases together ([`Case::units`]).
 ///
 /// # Errors
 ///
@@ -341,9 +404,10 @@ pub fn resolve(category: Category, arguments: &[String]) -> Result<Request, Stri
         }
     }
     let explicit = selected.is_some();
+    let cases = selected.unwrap_or_else(|| category.routine());
     Ok(Request::Sweep(Selection {
         category,
-        cases: selected.unwrap_or_else(|| category.routine()),
+        cases: Case::units(&cases).concat(),
         explicit,
         profile,
         forwarded,
@@ -427,24 +491,19 @@ mod tests {
         assert_eq!(
             selectors(&sweep(Category::BifrostReads, &[])),
             [
-                "point-memtable-c1",
-                "point-memtable-c64",
-                "point-staged-c1",
-                "point-c1",
-                "point-c64",
-                "full-scan-c1",
-                "span-trace-c64",
-                "span-shredded-c1",
-                "span-long-tail-c1",
-                "ui-sql/memtable-ui-c8",
-                "ui-sql/staged-ui-c8",
-                "ui-sql/published-ui-c8",
+                "production/point-c1",
+                "production/point-c64",
+                "production/full-scan-c1",
+                "production/span-trace-c64",
+                "production/span-shredded-c1",
+                "production/span-long-tail-c1",
+                "ui-sql-c8",
             ]
         );
         let counts: Vec<(usize, usize)> = Category::ALL
             .map(|category| (category.routine().len(), category.cases().len()))
             .to_vec();
-        assert_eq!(counts, [(5, 14), (5, 8), (12, 14), (12, 35)]);
+        assert_eq!(counts, [(5, 14), (5, 8), (12, 14), (7, 42)]);
     }
 
     /// `--list-cases` names every exact selector once with its routine or
@@ -456,17 +515,19 @@ mod tests {
             Ok(Request::List)
         );
         let listed = Category::BifrostReads.list();
-        assert!(listed.starts_with("bifrost-reads L1 cases (12 routine, 23 targeted)\n"));
-        assert!(listed.contains("span-shredded-c1\tparquet\troutine\n"));
+        assert!(listed.starts_with("bifrost-reads L1 cases (7 routine, 35 targeted)\n"));
+        assert!(listed.contains("production/span-shredded-c1\tproduction\troutine\n"));
+        assert!(listed.contains("ui-sql-c8\tproduction\troutine\n"));
+        assert!(listed.contains("parquet/span-shredded-c1\tparquet\ttargeted\n"));
         assert!(
             !listed.contains("otlp-spans-c1"),
             "writes are their own category"
         );
-        assert!(listed.contains("ui-sql/memtable-ui-c8\tui-sql\troutine\n"));
+        assert!(listed.contains("ui-sql/memtable-ui-c8\tui-sql\ttargeted\n"));
         assert!(listed.contains("ui-sql-10x/memtable-ui-c8\tui-sql-10x\ttargeted\n"));
         assert!(listed.contains("ui-sql-learned/published-ui-c1\tui-sql-learned\ttargeted\n"));
         assert!(listed.contains("small-aggregate-staged-c1\thot\ttargeted\n"));
-        assert!(listed.contains("point-c1\tparquet\troutine\n"));
+        assert!(listed.contains("parquet/point-c1\tparquet\ttargeted\n"));
         for category in Category::ALL {
             let listed = category.list();
             for case in category.cases() {
@@ -503,13 +564,17 @@ mod tests {
             Category::BifrostReads,
             &[
                 "--cases",
-                "ui-sql-10x/staged-ui-c1,point-c64,hot/point-staged-c1",
+                "ui-sql-10x/staged-ui-c1,parquet/point-c64,hot/point-staged-c1",
             ],
         );
         assert!(selection.explicit);
         assert_eq!(
             selectors(&selection),
-            ["ui-sql-10x/staged-ui-c1", "point-c64", "point-staged-c1"]
+            [
+                "ui-sql-10x/staged-ui-c1",
+                "parquet/point-c64",
+                "point-staged-c1"
+            ]
         );
         let verification = sweep(
             Category::Verification,
@@ -608,7 +673,7 @@ mod tests {
             sweep(Category::BifrostWrites, rest)
                 .cases
                 .into_iter()
-                .map(|case| (case.selector(), case.plan_arguments(&[])))
+                .map(|case| (case.selector(), super::Case::plan_arguments(&[case], &[])))
                 .collect::<Vec<_>>()
         };
         let alone = plans(&["--cases", "otlp-logs-c64"]);
@@ -629,5 +694,38 @@ mod tests {
         for other in [&subset, &reversed, &routine] {
             assert_eq!(of(other), of(&alone));
         }
+    }
+
+    /// Shared cases run together where the first of them was selected, in
+    /// selection order, as one plan over their steps; every other case
+    /// keeps its place and runs alone.
+    #[test]
+    fn shared_cases_run_as_one_unit() {
+        let selection = sweep(
+            Category::BifrostReads,
+            &[
+                "--cases",
+                "production/point-c64,hot/point-staged-c1,ui-sql-c8",
+            ],
+        );
+        assert_eq!(
+            selectors(&selection),
+            ["production/point-c64", "ui-sql-c8", "point-staged-c1"]
+        );
+        let units = super::Case::units(&selection.cases);
+        assert_eq!(units.len(), 2);
+        assert_eq!(
+            super::Case::plan_arguments(&units[0], &[]),
+            ["capacity", "production", "--steps", "point-c64,ui-sql-c8"]
+        );
+        assert_eq!(
+            super::Case::plan_arguments(&units[1], &[]),
+            ["capacity", "hot", "--steps", "point-staged-c1"]
+        );
+        assert_eq!(units[0][0].allowances().setup_seconds, super::LOAD_SECONDS);
+        assert_eq!(
+            units[1][0].allowances(),
+            Category::BifrostReads.allowances()
+        );
     }
 }

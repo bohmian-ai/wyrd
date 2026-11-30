@@ -16,7 +16,7 @@ mise run bench:l2:bifrost            # Level 2, one engine
 mise run bench:l2:verification
 mise run bench:l2:gateway
 mise run bench:smoke                 # every L2 plan at smoke scale
-mise run test:benchmark:l1           # the L1 sweep harness smoke
+mise run test:benchmark:l1           # one L1 smoke case per category
 mise run bench:results               # every history record as one HTML page
 ```
 
@@ -35,15 +35,15 @@ routine sweep, in declared order:
 | `mise run benchmark:l1:verification` | `direct-verify-c1`, `direct-verify-c64`, `direct-verify-r3000`, `direct-verify-python-r3000`, `direct-verify-typescript-r3000` |
 | `mise run benchmark:l1:gateway` | `buffered-1kib-capture-metadata.c1`, `buffered-1kib-capture-metadata.c64`, `streamed-1kib-capture-metadata.c64`, `buffered-64kib-capture-metadata.c64`, `buffered-64kib-capture-payload.c64` |
 | `mise run benchmark:l1:bifrost-writes` | the twelve `writes-parquet` cases: `otlp-spans`, `otlp-spans-1k`, `otlp-logs`, `otlp-logs-tenants` (the `otlp-logs` records spread over 50 tenants by default, `-- --tenants <n>` to change it, one request per tenant in turn) and `native-write` at `-c1` and `-c64`, plus `otlp-logs-skewed-c64` (every other request as one big tenant, the rest over 1,000 small tenants in turn) and `native-write-tables-c64` (one tenant's native rows over 100 tables in turn); their `-c1` variants are targeted |
-| `mise run benchmark:l1:bifrost-reads` | `point-memtable-c1`, `point-memtable-c64`, `point-staged-c1`, `point-c1`, `point-c64`, `full-scan-c1`, `span-trace-c64`, the Variant filters `span-shredded-c1` and `span-long-tail-c1`, and `ui-sql/memtable-ui-c8`, `ui-sql/staged-ui-c8`, `ui-sql/published-ui-c8` |
+| `mise run benchmark:l1:bifrost-reads` | the seven `production` cases, after one shared load: `point-c1`, `point-c64`, `full-scan-c1`, `span-trace-c64`, the Variant filters `span-shredded-c1` and `span-long-tail-c1`, and the UI pages `ui-sql-c8` |
 
 Every other registered case is **targeted**: it runs only when selected,
 through the same lifecycle and report. Targeted cases include the Python
 and TypeScript closed-loop Verification cases, the intermediate Rust client
 counts `direct-verify-c4`, `-c16` and `-c32`, the Agent-only
-`direct-verify-model-c1` and `-c64`, the single-client Gateway shapes, the
-other hot and Parquet read shapes (including the memtable and staged
-Variant filters), the single-client UI pages, and the
+`direct-verify-model-c1` and `-c64`, the single-client Gateway shapes, every
+forced-tier read (the `hot` and `parquet` families, including the memtable
+and staged Variant filters), every `ui-sql` page, and the
 `ui-sql-10x` and `ui-sql-learned` families. Arguments go after `--`:
 
 - `--list-cases` prints every exact selector with its family and its
@@ -52,8 +52,10 @@ Variant filters), the single-client UI pages, and the
   nothing.
 - `--cases <id>[,<id>...]` runs exactly those cases in the given order. A
   Bifrost id that recurs across families takes its family:
-  `ui-sql-10x/staged-ui-c8`; `family/id` is always accepted. An unknown,
-  ambiguous or repeated selector fails before any case starts.
+  `parquet/point-c1`, `ui-sql-10x/staged-ui-c8`; `family/id` is always
+  accepted. An unknown, ambiguous or repeated selector fails before any
+  case starts. Selected `production` cases run together after one load, at
+  the position of the first of them.
 - `--profile cpu|heap|both` attaches the profilers to the routine sweep or
   to a selection. The summary marks every reading diagnostic.
 - `--allow-dirty` records a dirty source (see [Source](#source)); Gateway's
@@ -77,6 +79,24 @@ declared fixture and only its own clients, whether it runs alone, in a
 subset, or in the routine sweep, so its declaration never depends on what
 else was selected.
 
+The `production` reads are the exception: the selected ones share one
+`capacity` process, PostgreSQL, server and load. The load writes the
+standard events fixture and the spans into one tenant through the native
+and OTLP ingest paths, and the default UI journey into a second tenant
+(`bench-001`), each checked exact, under production settings: no stage or
+publish benchmark route, no forced Forge compaction and no wait for
+publication. The queries then run one at a time on whatever layout the
+load and the server's own publication and maintenance produce; nothing
+moves a row. Each query asks one **cold** request before its warmup,
+timed by the client on a statement no earlier request asked and kept out of
+every window, and reads the **layout** (memtable bytes, staged runs and
+bytes, published Parquet object count, total, smallest and largest) before
+that request and after each of its windows. Queries never write, so no
+query changes another's data. The forced-tier `hot`, `parquet` and
+`ui-sql` cases keep their own per-case lifecycle, and their
+`/platform/benchmark/scribe/stage` route stages every frozen key whatever
+its size, so it publishes nothing.
+
 ### The case clock
 
 | Phase | Maximum | Bifrost writes |
@@ -91,6 +111,14 @@ else was selected.
 
 Bifrost writes cases run the longer clock so several memtable flush cycles
 land inside the measured windows; every other category runs 590 s.
+
+The shared `production` reads run one envelope: setup, which holds the one
+load, at most 480 s, then each selected query's warmup, measurement, drain
+and persistence allowances, and one 60 s teardown. Each query's record is
+judged against its own warmup, windows and drains and the shared setup and
+teardown, so the seven routine queries run within 480 + 7 × 290 + 60 s
+(2,570 s). The 480 s load allowance is not yet verified on the supported
+benchmark hosts.
 
 These are maximum allowances, not sleeps, enforced as absolute deadlines;
 nothing renews one after a window. Each window stop freezes the completed
@@ -108,7 +136,10 @@ validity: the supervisor confirms that every owned process (identified by
 PID and start time), container, volume, network and the storage root is
 gone. A failed case is followed by the next once its cleanup is confirmed;
 when cleanup cannot be confirmed within the teardown allowance, the sweep
-stops and records every later case `NOT RUN`.
+stops and records every later case `NOT RUN`. Among the `production` cases,
+a query that fails a check or floor is INVALID on its own row while the
+others stand; a failed load, or a query the shared process never reached,
+is `NOT RUN`.
 
 The full-size phase timings are not yet verified on the supported
 benchmark hosts.
@@ -138,12 +169,14 @@ their own columns:
 | Column | Content |
 |---|---|
 | Case | The exact selector |
-| Tier | Bifrost reads only: `memtable`, `staged` or `published`, the storage tier the case queries |
+| Tier | Bifrost reads only: `memtable`, `staged` or `published`, the storage tier the case forces before it queries, or `as loaded` for a `production` case, whose rows stay wherever the load left them |
 | Status | `VALID`, `VALID (diagnostic)` when profiled, `INVALID: <reason>`, or `NOT RUN: <reason>` |
 | Throughput | Verifications/s, requests/s, acknowledged rows/s, queries/s, or UI pages/s |
 | Server CPU per unit | Server process CPU milliseconds (user and system, background work included) per verification, request, query or page, or per 1,000 rows for writes, with three decimals |
 | Server overhead p99, Client round trip p99 | Verification only, in place of Headline latency: each as its bucket interval with the pooled sample count |
 | Headline latency | Gateway added overhead p99; Bifrost writes durable ACK p99; Bifrost reads server query p99 (p95 for `full-scan-c1`) or UI client page p99; labelled, as its bucket interval with the pooled sample count |
+| Cold request | Bifrost reads only: the client milliseconds of the `production` case's one cold request; `n/a: forced tier` otherwise |
+| Layout before → after | Bifrost reads only: memtable MiB, staged runs and MiB, published objects, MiB and largest object, before the cold request and after the last window; `?` where a reading is unavailable, such as the largest object before anything is published; `n/a: forced tier` otherwise |
 | Input | Bifrost writes only: OTLP input MiB/s and input MiB per server CPU-second; `unavailable` for native writes, whose input bytes are not measured |
 | Target | `none`: previous performance targets do not apply to L1 cases |
 | Record | The case record's file beside the sweep record, or `unavailable` |
@@ -151,7 +184,8 @@ their own columns:
 INVALID and NOT RUN rows carry their reasons and no performance cells.
 Bifrost writes sweeps add each write path's peak rows/s, and reads sweeps
 each lookup's 64-client scaling, `Q64 / (64 × Q1)`, derived from the
-selected cases. A
+selected cases (`point-as-loaded-scaling` for the `production` point
+queries). A
 derived reading is printed only when the sweep selected both of its cases;
 one whose input is not VALID says which, and none ever starts a case.
 
@@ -248,6 +282,17 @@ configuration declares server limits.
   published Parquet byte of it, input over stored; its `storage_ratio`, which
   native also reports, is published Parquet bytes over retained Arrow bytes.
   Both exclude WAL, staging, and catalog bytes.
+- **Cold request and layout.** A `production` read's `cold_ms` is the
+  client's time for its one request before the warmup: from sending it
+  until the checked answer returns, network and decoding included. The
+  server's benchmark phase labels are a closed set, so the server does not
+  time it apart; it lands in no window's server histogram. The layout
+  readings, `layout_before.*` before the cold request and `layout_after.*`
+  after each window, are the server's gauges and the object store's
+  listing: memtable bytes, staged members and bytes, and each published
+  Parquet object's size. They are server-wide, over every table and tenant;
+  `memtable_rows` is recorded missing, since the server exports no resident
+  memtable row gauge.
 - The `timing` control records the method, precision, range, series bounds,
   the server's benchmark snapshot setting, and the host's measured timer
   resolution. Operator span export stays disabled.
@@ -500,7 +545,13 @@ target/benchmarks/l1/<category>/<sweep start>/NN-<family>-<case>.json
 ```
 
 A case record embeds the engine record of exactly that case with its
-lifecycle, and is compact: provenance, configuration, every window's
+lifecycle, and is compact. The `production` reads share one case process,
+artifacts directory `NN-production/` and engine record; the supervisor keeps
+one case record per query from it, holding only that query's step,
+criteria and reasons and a lifecycle charged with that query's windows and
+drains beside the shared setup and teardown, with its own verdict. Its
+windows carry `cold_ms` and the layout readings. A case record is otherwise
+compact: provenance, configuration, every window's
 readings, the aggregate, sample counts, bucket bounds, status and reasons.
 Neither record holds the window histograms the aggregate was pooled from or
 the raw timing snapshots. Those snapshots are local diagnostics, kept

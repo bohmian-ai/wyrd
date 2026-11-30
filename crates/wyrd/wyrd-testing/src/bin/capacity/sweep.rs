@@ -13,6 +13,13 @@
 //! and records the outcome in the [`SweepRecord`]. A case whose cleanup
 //! cannot be confirmed within its teardown allowance stops the sweep: every
 //! later case is recorded NOT RUN.
+//!
+//! The shared cases ([`Case::shared`]) are the exception: one case process
+//! loads their fixture once and runs every selected one of them in turn, so
+//! the supervisor starts it once and splits its engine record into one case
+//! record per case, each judged against that case's own allowances. A
+//! shared case the process never started, such as every one after a failed
+//! load, is recorded NOT RUN.
 
 use std::future::Future;
 use std::io::Write as _;
@@ -24,7 +31,7 @@ use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use wyrd_testing::experiment::{
     Allowances, Declaration, HISTORY_DIRECTORY, Level, Lifecycle, Mode, Options, Owned, Profiling,
-    Record, StepKind, Verdict, run,
+    Record, StepKind, Timing, Verdict, run,
 };
 use wyrd_testing::profile::{ProfileMode, SAMPLY, SYMBOLS};
 use wyrd_testing::release_server::HostLoad;
@@ -136,29 +143,35 @@ impl Sweep {
         }
     }
 
-    /// Runs every case through `launch` in order, keeping each case record
-    /// and the sweep record after every case, and returns the sweep record.
-    /// A case whose cleanup is not confirmed stops admission: every later
-    /// case is NOT RUN with the reason. An interrupt does the same.
+    /// Runs every case through `launch` in order, one case process per
+    /// unit ([`Case::units`]) with the run position of its first case,
+    /// keeping each case record and the sweep record after every case, and
+    /// returns the sweep record. `launch` returns one case record per case
+    /// of its unit, in order. A shared case its process never started is
+    /// NOT RUN with its record's reasons. A case whose cleanup is not
+    /// confirmed stops admission: every later case is NOT RUN with the
+    /// reason. An interrupt does the same.
     pub async fn supervise<F, Fut>(
         &self,
         interrupt: &CancellationToken,
         mut launch: F,
     ) -> SweepRecord
     where
-        F: FnMut(Case, usize) -> Fut,
-        Fut: Future<Output = CaseRecord>,
+        F: FnMut(Vec<Case>, usize) -> Fut,
+        Fut: Future<Output = Vec<CaseRecord>>,
     {
         let started_at = Utc::now();
         let mut entries: Vec<SweepEntry> = Vec::new();
         let mut stopped: Option<String> = None;
-        for (index, case) in self.cases.iter().enumerate() {
-            let n = index + 1;
+        let mut n = 1;
+        for unit in Case::units(&self.cases) {
+            let first = n;
+            n += unit.len();
             if stopped.is_none() && interrupt.is_cancelled() {
                 stopped = Some("the sweep was interrupted before it started".to_owned());
             }
             if let Some(reason) = &stopped {
-                entries.push(SweepEntry {
+                entries.extend(unit.iter().map(|case| SweepEntry {
                     selector: case.selector(),
                     family: case.family.to_owned(),
                     case: case.id.to_owned(),
@@ -166,41 +179,51 @@ impl Sweep {
                     record: None,
                     reasons: vec![reason.clone()],
                     persist_seconds: None,
-                });
+                }));
                 continue;
             }
+            let selectors: Vec<String> = unit.iter().map(Case::selector).collect();
             eprintln!(
-                "l1 {}: case {n}/{} {}",
+                "l1 {}: case {first}/{} {}",
                 self.category.name(),
                 self.cases.len(),
-                case.selector()
+                selectors.join(", ")
             );
-            let record = launch(*case, n).await;
-            let kept = self.keep_case(&format!("{}.json", Self::name(n, case)), &record);
-            let entry = summary::entry(
-                case,
-                &record,
-                kept,
-                case.category.allowances().persist_seconds,
-            );
-            eprintln!(
-                "l1 {}: {} {}",
-                self.category.name(),
-                case.selector(),
-                entry.status.label()
-            );
-            if !record.cleanup.confirmed {
-                stopped = Some(format!(
-                    "not started: cleanup of `{}` could not be confirmed within its teardown allowance",
-                    case.selector()
-                ));
-            }
-            entries.push(entry);
-            if let Err(error) = self.keep_sweep(&self.record(started_at, entries.clone())) {
-                eprintln!(
-                    "l1 {}: the sweep record could not be kept: {error}",
-                    self.category.name()
+            let records = launch(unit.clone(), first).await;
+            for (offset, (case, record)) in unit.iter().zip(records).enumerate() {
+                let kept = self.keep_case(
+                    &format!("{}.json", Self::name(first + offset, case)),
+                    &record,
                 );
+                let mut entry =
+                    summary::entry(case, &record, kept, case.allowances().persist_seconds);
+                if case.shared()
+                    && record
+                        .record
+                        .as_ref()
+                        .is_some_and(|engine| !started(engine, case.id))
+                {
+                    entry.status = CaseStatus::NotRun;
+                }
+                eprintln!(
+                    "l1 {}: {} {}",
+                    self.category.name(),
+                    case.selector(),
+                    entry.status.label()
+                );
+                if !record.cleanup.confirmed {
+                    stopped = Some(format!(
+                        "not started: cleanup of `{}` could not be confirmed within its teardown allowance",
+                        case.selector()
+                    ));
+                }
+                entries.push(entry);
+                if let Err(error) = self.keep_sweep(&self.record(started_at, entries.clone())) {
+                    eprintln!(
+                        "l1 {}: the sweep record could not be kept: {error}",
+                        self.category.name()
+                    );
+                }
             }
         }
         let record = self.record(started_at, entries);
@@ -358,20 +381,37 @@ impl Sweep {
         Ok(destination)
     }
 
-    /// Runs case `case`, the `n`th, as its own process under the PostgreSQL
-    /// wrapper and returns its case record: started only when its Compose
+    /// Runs `unit`, one case or the shared cases ([`Case::units`]) whose
+    /// first is the `n`th, as one process under the PostgreSQL wrapper and
+    /// returns one case record per case: started only when its Compose
     /// project does not yet exist, stopped when it has not begun teardown
-    /// by its category's cutoff (setup through drain: 510 s, 900 s for
-    /// writes), then confirmed gone (processes, containers, volumes and
-    /// storage root). Teardown has one deadline, the category's teardown
-    /// allowance from when it began (announced by the case before it stops
-    /// a process, else the cutoff, an interrupt or the process ending)
-    /// within the envelope less persistence. Process stop, wrapper disposal, any
+    /// by its envelope's cutoff (setup through drain: 510 s, 900 s for
+    /// writes; a unit's setup once plus each case's warmup, measurement
+    /// and drain), then confirmed gone (processes, containers, volumes and
+    /// storage root). Teardown has one deadline, the teardown allowance
+    /// from when it began (announced by the case before it stops a process,
+    /// else the cutoff, an interrupt or the process ending) within the
+    /// envelope less persistence. Process stop, wrapper disposal, any
     /// forced stop and confirmation all consume it; cleanup finished after
-    /// it is recorded but never confirmed.
-    pub async fn attempt(&self, case: Case, n: usize, interrupt: &CancellationToken) -> CaseRecord {
-        let allowances = case.category.allowances();
-        let name = Self::name(n, &case);
+    /// it is recorded but never confirmed. Each shared case's record holds
+    /// the engine record narrowed to its own step ([`narrowed`]).
+    ///
+    /// # Panics
+    ///
+    /// Panics when `unit` is empty, which [`Case::units`] never yields.
+    pub async fn attempt(
+        &self,
+        unit: &[Case],
+        n: usize,
+        interrupt: &CancellationToken,
+    ) -> Vec<CaseRecord> {
+        let case = *unit.first().expect("a unit holds at least one case");
+        let allowances = case.allowances().for_steps(unit.len() as u64);
+        let name = if case.shared() {
+            format!("{n:02}-{}", case.family)
+        } else {
+            Self::name(n, &case)
+        };
         let artifacts = self.directory.join(&name);
         let storage = artifacts.join("tmp");
         let record_path = artifacts.join("engine-record.json");
@@ -404,18 +444,23 @@ impl Sweep {
         if !cleanup.preexisting.is_empty() {
             reasons.push("the case's resources existed before it started".to_owned());
             cleanup.confirmed = false;
-            return self.finished(case, started_at, None, cleanup, reasons);
+            return unit
+                .iter()
+                .map(|case| {
+                    self.finished(*case, started_at, None, cleanup.clone(), reasons.clone())
+                })
+                .collect();
         }
+        let selectors: Vec<String> = unit
+            .iter()
+            .map(|case| format!("{}/{}", case.family, case.id))
+            .collect();
         let mut command = tokio::process::Command::new(self.root.join(POSTGRES));
         command
             .current_dir(&self.root)
             .arg("--")
             .arg(&self.program)
-            .args([
-                "case",
-                self.category.name(),
-                &format!("{}/{}", case.family, case.id),
-            ])
+            .args(["case", self.category.name(), &selectors.join(",")])
             .arg("--record")
             .arg(&record_path)
             .arg("--artifacts")
@@ -509,7 +554,7 @@ impl Sweep {
             .or_else(|| announced(Instant::now()))
             .unwrap_or_else(Instant::now);
         let deadline = ends(began);
-        let mut record = match Record::read(&record_path) {
+        let record = match Record::read(&record_path) {
             Ok(record) => Some(record),
             Err(error) => {
                 reasons.push(format!("the case process kept no engine record: {error}"));
@@ -526,29 +571,42 @@ impl Sweep {
         cleanup.seconds = done.saturating_duration_since(began).as_secs_f64();
         cleanup.confirmed = surviving.is_empty() && done < deadline;
         cleanup.surviving = surviving;
-        if let Some(lifecycle) = record.as_mut().and_then(|record| record.lifecycle.as_mut()) {
-            lifecycle.teardown_seconds = cleanup.seconds;
-            for overrun in lifecycle.overruns() {
-                if !record_has(&reasons, &overrun.message) {
-                    reasons.push(overrun.message);
-                }
-            }
-        } else if record.is_some() {
-            reasons.push("the engine record has no case lifecycle".to_owned());
-        }
-        if !cleanup.confirmed {
+        let unconfirmed = (!cleanup.confirmed).then(|| {
             let left = if cleanup.surviving.is_empty() {
                 format!("it finished at {:.1}s", second(done))
             } else {
                 cleanup.surviving.join("; ")
             };
-            reasons.push(format!(
+            format!(
                 "cleanup was not confirmed within the {}s teardown allowance ending at {:.1}s: {left}",
                 allowances.teardown_seconds,
                 second(deadline)
-            ));
-        }
-        self.finished(case, started_at, record, cleanup, reasons)
+            )
+        });
+        unit.iter()
+            .map(|case| {
+                let mut record = if case.shared() {
+                    record.as_ref().map(|record| narrowed(record, case))
+                } else {
+                    record.clone()
+                };
+                let mut reasons = reasons.clone();
+                if let Some(lifecycle) =
+                    record.as_mut().and_then(|record| record.lifecycle.as_mut())
+                {
+                    lifecycle.teardown_seconds = cleanup.seconds;
+                    for overrun in lifecycle.overruns() {
+                        if !record_has(&reasons, &overrun.message) {
+                            reasons.push(overrun.message);
+                        }
+                    }
+                } else if record.is_some() {
+                    reasons.push("the engine record has no case lifecycle".to_owned());
+                }
+                reasons.extend(unconfirmed.clone());
+                self.finished(*case, started_at, record, cleanup.clone(), reasons)
+            })
+            .collect()
     }
 
     /// The case record of `case` from what its attempt observed.
@@ -596,6 +654,54 @@ impl Sweep {
             cleanup,
         }
     }
+}
+
+/// The engine record of a shared case process as `case` saw it: only its
+/// step and the criteria judging it, the run-level validity reasons that
+/// concern no other step, and its lifecycle charged with its own windows
+/// against its own allowances ([`Lifecycle::for_step`]), whose overruns the
+/// supervisor judges in place of the run's whole-envelope ones. The verdict
+/// is recomputed from what remains, so another case's failure never
+/// invalidates this one.
+fn narrowed(record: &Record, case: &Case) -> Record {
+    let mut record = record.clone();
+    record.steps.retain(|step| step.id == case.id);
+    record
+        .criteria
+        .criteria
+        .retain(|criterion| criterion.steps.iter().any(|step| step == case.id));
+    for criterion in &mut record.criteria.criteria {
+        criterion.steps = vec![case.id.to_owned()];
+    }
+    record.validity.reasons.retain(|reason| {
+        reason.code != OVERRUN && reason.step.as_deref().is_none_or(|step| step == case.id)
+    });
+    record.lifecycle = record
+        .lifecycle
+        .map(|lifecycle| lifecycle.for_step(case.id, case.allowances()));
+    record.reasons = record
+        .validity
+        .reasons
+        .iter()
+        .chain(record.steps.iter().flat_map(|step| &step.reasons))
+        .cloned()
+        .collect();
+    record.verdict = Verdict::of(&record.reasons);
+    record
+}
+
+/// The reason code of a lifecycle phase over its allowance
+/// ([`Lifecycle::overruns`]).
+const OVERRUN: &str = "phase.overrun";
+
+/// Whether the shared case process that kept `record` started step `id`:
+/// whether it charged any warmup or window of it. A record without a
+/// lifecycle counts as started, so its absence is judged, never hidden.
+fn started(record: &Record, id: &str) -> bool {
+    record
+        .lifecycle
+        .as_ref()
+        .is_none_or(|lifecycle| lifecycle.windows.iter().any(|window| window.step == id))
 }
 
 /// Whether `reasons` already holds `message`.
@@ -770,24 +876,30 @@ async fn confirm(
     }
 }
 
-/// Narrows the engine's `declaration` to exactly case step `id`: only that
-/// measured step and the criteria that judge it, full coverage of it, on
-/// the case clock of the `phases` envelope, or the harness smoke clock when
-/// `smoke`.
+/// Narrows the engine's `declaration` to exactly case steps `ids`, in that
+/// order: only those measured steps and the criteria that judge them, full
+/// coverage of them, each step on the case clock of the per-case `phases`
+/// (or the harness smoke clock when `smoke`) inside one envelope that
+/// charges setup and teardown once and every other phase once per step
+/// ([`Allowances::for_steps`]).
 ///
 /// # Errors
 ///
-/// Returns a message when the engine declares no measured step `id`.
+/// Returns a message when the engine declares no measured step of one of
+/// `ids`.
 pub fn narrow(
     declaration: &mut Declaration,
-    id: &str,
+    ids: &[&str],
     phases: Allowances,
     smoke: bool,
 ) -> Result<(), String> {
     declaration
         .steps
-        .retain(|step| step.id == id && step.kind == StepKind::Measured);
-    if declaration.steps.is_empty() {
+        .retain(|step| ids.contains(&step.id.as_str()) && step.kind == StepKind::Measured);
+    if let Some(id) = ids
+        .iter()
+        .find(|id| !declaration.steps.iter().any(|step| step.id == **id))
+    {
         return Err(format!(
             "the {} `{}` declaration has no measured step `{id}`",
             declaration.engine.name(),
@@ -795,16 +907,28 @@ pub fn narrow(
         ));
     }
     declaration
-        .criteria
-        .retain(|criterion| criterion.steps.iter().any(|step| step == id));
+        .steps
+        .sort_by_key(|step| ids.iter().position(|id| *id == step.id));
+    declaration.criteria.retain(|criterion| {
+        criterion
+            .steps
+            .iter()
+            .any(|step| ids.contains(&step.as_str()))
+    });
     for criterion in &mut declaration.criteria {
-        criterion.steps = vec![id.to_owned()];
+        criterion.steps.retain(|step| ids.contains(&step.as_str()));
     }
     declaration.selection = None;
-    declaration.timing = if smoke {
+    let timing = if smoke {
         Level::case_smoke_timing()
     } else {
         Level::case_timing(phases)
+    };
+    let envelope = timing.phases.unwrap_or(phases).for_steps(ids.len() as u64);
+    declaration.timing = Timing {
+        budget_seconds: envelope.total(),
+        phases: Some(envelope),
+        ..timing
     };
     declaration.mode = if smoke { Mode::Smoke } else { Mode::Full };
     Ok(())
@@ -823,11 +947,13 @@ const CASE_VALUED: [&str; 5] = [
     "--tenants",
 ];
 
-/// `capacity case <category> <family/id> --record <path> --artifacts <dir>
-/// --started <unix-ms> [--profile <mode>] [--smoke] [--allow-dirty] [--pace
-/// <rate>] [--tenants <n>]`: runs exactly one case's engine plan on the case clock, keeps
-/// its engine record at `--record`, and exits with its verdict. Only the
-/// supervisor starts it, under the PostgreSQL wrapper.
+/// `capacity case <category> <family/id[,family/id...]> --record <path>
+/// --artifacts <dir> --started <unix-ms> [--profile <mode>] [--smoke]
+/// [--allow-dirty] [--pace <rate>] [--tenants <n>]`: runs exactly one
+/// case's engine plan, or one plan over several shared cases of one family,
+/// on the case clock, keeps its engine record at `--record`, and exits with
+/// its verdict. Only the supervisor starts it, under the PostgreSQL
+/// wrapper.
 pub async fn case(arguments: &[String], root: &Path) -> u8 {
     match Box::pin(run_case(arguments, root)).await {
         Ok(code) => code,
@@ -842,14 +968,30 @@ pub async fn case(arguments: &[String], root: &Path) -> u8 {
 ///
 /// # Errors
 ///
-/// Returns a message for a malformed command line, an undeclared case, or
-/// a record that cannot be kept.
+/// Returns a message for a malformed command line, an undeclared case,
+/// several cases that are not shared cases of one family, or a record that
+/// cannot be kept.
 async fn run_case(arguments: &[String], root: &Path) -> Result<u8, String> {
     let category = arguments
         .get(2)
         .and_then(|name| Category::parse(name))
         .ok_or("expected a category")?;
-    let case = category.case(arguments.get(3).ok_or("expected a case selector")?)?;
+    let unit = arguments
+        .get(3)
+        .ok_or("expected a case selector")?
+        .split(',')
+        .map(|selector| category.case(selector))
+        .collect::<Result<Vec<Case>, String>>()?;
+    let [case, ..] = unit[..] else {
+        return Err("expected a case selector".to_owned());
+    };
+    if unit.len() > 1
+        && !unit
+            .iter()
+            .all(|other| other.shared() && other.family == case.family)
+    {
+        return Err("only shared cases of one family run in one case process".to_owned());
+    }
     let rest: Vec<String> = arguments
         .iter()
         .take(1)
@@ -879,7 +1021,7 @@ async fn run_case(arguments: &[String], root: &Path) -> Result<u8, String> {
         }
     }
     crate::start_benchmark()?;
-    let plan_arguments = case.plan_arguments(&forwarded);
+    let plan_arguments = Case::plan_arguments(&unit, &forwarded);
     let context = Context {
         level: Level::One,
         arguments: &plan_arguments,
@@ -887,7 +1029,8 @@ async fn run_case(arguments: &[String], root: &Path) -> Result<u8, String> {
     };
     let mut plan = crate::plan(category.engine(), &context)?;
     levels::select(&mut plan.declaration, &plan_arguments)?;
-    narrow(&mut plan.declaration, case.id, category.allowances(), smoke)?;
+    let ids: Vec<&str> = unit.iter().map(|case| case.id).collect();
+    narrow(&mut plan.declaration, &ids, case.allowances(), smoke)?;
     let interrupt = CancellationToken::new();
     let interrupted = interrupt.clone();
     tokio::spawn(async move {
@@ -918,10 +1061,11 @@ async fn run_case(arguments: &[String], root: &Path) -> Result<u8, String> {
     }
     std::fs::write(&record_path, bytes)
         .map_err(|error| format!("{}: {error}", record_path.display()))?;
+    let selectors: Vec<String> = unit.iter().map(Case::selector).collect();
     eprintln!(
         "l1 {} {}: {}",
         category.name(),
-        case.selector(),
+        selectors.join(", "),
         record.verdict.label()
     );
     Ok(record.exit_code())
@@ -963,10 +1107,10 @@ pub async fn command(category: Category, arguments: &[String], root: &Path) -> u
         }
     });
     let record = sweep
-        .supervise(&interrupt, |case, n| {
+        .supervise(&interrupt, |unit, n| {
             let sweep = &sweep;
             let interrupt = &interrupt;
-            async move { sweep.attempt(case, n, interrupt).await }
+            async move { sweep.attempt(&unit, n, interrupt).await }
         })
         .await;
     let code = print_summary(&sweep, &record);
@@ -1086,15 +1230,16 @@ mod tests {
         );
         let launched = Arc::new(Mutex::new(Vec::new()));
         let record = sweep
-            .supervise(&CancellationToken::new(), |case, n| {
+            .supervise(&CancellationToken::new(), |unit, n| {
                 let launched = Arc::clone(&launched);
                 async move {
+                    let case = unit[0];
                     launched.lock().expect("launched").push(case.id);
-                    match n {
+                    vec![match n {
                         1 => attempted(&case, Verdict::Invalid, &["setup failed"], true),
                         2 => attempted(&case, Verdict::Invalid, &["teardown hung"], false),
                         _ => attempted(&case, Verdict::Valid, &[], true),
-                    }
+                    }]
                 }
             })
             .await;
@@ -1208,10 +1353,10 @@ mod tests {
         let interrupt = CancellationToken::new();
         let launched = Arc::new(Mutex::new(0));
         let record = sweep
-            .supervise(&interrupt, |case, n| {
+            .supervise(&interrupt, |unit, n| {
                 *launched.lock().expect("launched") += 1;
                 let interrupt = &interrupt;
-                async move { sweep.attempt(case, n, interrupt).await }
+                async move { sweep.attempt(&unit, n, interrupt).await }
             })
             .await;
         let launched = *launched.lock().expect("launched");
@@ -1303,7 +1448,7 @@ mod tests {
         std::fs::write(&fixture, serde_json::to_vec(&record).expect("json")).expect("fixture");
         let sweep = faked(
             root.path(),
-            "point-c1",
+            "parquet/point-c1",
             &format!(
                 "gate teardown; announce 500; passed teardown\n\
                  gate record; cp '{}' \"$record\"; passed record\n\
@@ -1357,7 +1502,7 @@ mod tests {
         let root = tempfile::tempdir().expect("root");
         let sweep = faked(
             root.path(),
-            "point-c1,point-c64",
+            "parquet/point-c1,parquet/point-c64",
             "trap 'exit 0' TERM\n\
              gate teardown; announce 500; passed teardown\n\
              gate never",
@@ -1412,7 +1557,7 @@ mod tests {
         std::fs::write(&fixture, serde_json::to_vec(&record).expect("json")).expect("fixture");
         let sweep = faked(
             root.path(),
-            "point-c1,point-c64",
+            "parquet/point-c1,parquet/point-c64",
             &format!(
                 "trap 'gate exit; passed exit; exit 0' TERM\n\
                  gate teardown; announce 490; passed teardown\n\
@@ -1478,7 +1623,7 @@ mod tests {
         std::fs::write(&fixture, serde_json::to_vec(&record).expect("json")).expect("fixture");
         let sweep = faked(
             root.path(),
-            "point-c1,point-c64",
+            "parquet/point-c1,parquet/point-c64",
             &format!("announce 0; cp '{}' \"$record\"", fixture.display()),
             "exit 0",
         );
@@ -1501,6 +1646,90 @@ mod tests {
             "{:?}",
             case.reasons
         );
+    }
+
+    /// The `production` cases run as one case process, yet each row stands
+    /// alone: a query whose check failed is INVALID on its own row while
+    /// the one before it stays VALID, and a load that failed before any
+    /// window leaves every row NOT RUN.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the unit launches more than once or a row takes another
+    /// case's status.
+    #[test]
+    fn shared_cases_judge_their_own_rows() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .start_paused(true)
+            .build()
+            .expect("runtime");
+        let case = runtime.block_on(crate::tests::case_record(
+            Category::BifrostReads,
+            "production/point-c1",
+            None,
+            crate::tests::case_script("queries", 300.0, 0.0, 1_000_000),
+        ));
+        assert_eq!(case.verdict, Verdict::Valid, "{:?}", case.reasons);
+        let mut record = case.record.expect("an engine record");
+        let mut step = record.steps[0].clone();
+        step.id = "point-c64".to_owned();
+        record.steps.push(step);
+        let lifecycle = record.lifecycle.as_mut().expect("a lifecycle");
+        lifecycle.owned.clear();
+        let windows: Vec<_> = lifecycle
+            .windows
+            .iter()
+            .cloned()
+            .map(|mut window| {
+                window.step = "point-c64".to_owned();
+                window
+            })
+            .collect();
+        lifecycle.windows.extend(windows);
+        let mut wrong =
+            wyrd_testing::experiment::Reason::new("answer.wrong", "window 2: wrong answer");
+        wrong.step = Some("point-c64".to_owned());
+        record.validity.reasons.push(wrong);
+        let mut unloaded = record.clone();
+        unloaded
+            .lifecycle
+            .as_mut()
+            .expect("a lifecycle")
+            .windows
+            .clear();
+
+        let runtime = tokio::runtime::Runtime::new().expect("runtime");
+        for (engine, expected) in [
+            (record, [CaseStatus::Valid, CaseStatus::Invalid]),
+            (unloaded, [CaseStatus::NotRun, CaseStatus::NotRun]),
+        ] {
+            let root = tempfile::tempdir().expect("root");
+            let fixture = root.path().join("fixture.json");
+            std::fs::write(&fixture, serde_json::to_vec(&engine).expect("json")).expect("fixture");
+            let sweep = faked(
+                root.path(),
+                "production/point-c1,production/point-c64",
+                &format!("cp '{}' \"$record\"", fixture.display()),
+                "exit 0",
+            );
+            let (swept, launched) = runtime.block_on(attempted_sweep(&sweep));
+            assert_eq!(launched, 1, "one load serves the unit");
+            assert_eq!(
+                swept
+                    .cases
+                    .iter()
+                    .map(|entry| entry.status)
+                    .collect::<Vec<_>>(),
+                expected,
+                "{:?}",
+                swept
+                    .cases
+                    .iter()
+                    .map(|entry| &entry.reasons)
+                    .collect::<Vec<_>>()
+            );
+        }
     }
 
     /// A case's kept window snapshots (timing, scan, counter and gauge) go
@@ -1546,7 +1775,7 @@ mod tests {
         std::fs::write(&fixture, serde_json::to_vec(&record).expect("json")).expect("fixture");
         let sweep = faked(
             root.path(),
-            "point-c1",
+            "parquet/point-c1",
             &format!("cp '{}' \"$record\"", fixture.display()),
             "exit 0",
         );
@@ -1633,7 +1862,7 @@ mod tests {
         std::fs::write(&fixture, serde_json::to_vec(&record).expect("json")).expect("fixture");
         let mut sweep = faked(
             root.path(),
-            "point-c1",
+            "parquet/point-c1",
             &format!("cp '{}' \"$record\"", fixture.display()),
             "exit 0",
         );
@@ -1775,7 +2004,7 @@ mod tests {
         let root = tempfile::tempdir().expect("root");
         let sweep = faked(
             root.path(),
-            "point-c1,point-c64",
+            "parquet/point-c1,parquet/point-c64",
             "trap '' TERM\nexec sleep 600",
             "exec sleep 600",
         );
@@ -1828,7 +2057,7 @@ mod tests {
             std::fs::write(&fixture, serde_json::to_vec(&record).expect("json")).expect("fixture");
             let sweep = faked(
                 root.path(),
-                "point-c1,point-c64",
+                "parquet/point-c1,parquet/point-c64",
                 &format!(
                     "gate teardown; announce 500; cp '{}' \"$record\"; passed teardown\n\
                      gate exit; passed exit",
@@ -1878,8 +2107,8 @@ mod tests {
         let interrupt = CancellationToken::new();
         interrupt.cancel();
         let record = sweep
-            .supervise(&interrupt, |case, _| async move {
-                attempted(&case, Verdict::Valid, &[], true)
+            .supervise(&interrupt, |unit, _| async move {
+                vec![attempted(&unit[0], Verdict::Valid, &[], true)]
             })
             .await;
         assert!(

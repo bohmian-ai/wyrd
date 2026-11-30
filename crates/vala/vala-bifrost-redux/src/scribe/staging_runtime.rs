@@ -20,6 +20,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::ops::Deref;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use arrow::datatypes::SchemaRef;
@@ -223,6 +224,22 @@ impl Drop for DrivenClaim {
     }
 }
 
+/// An open [`ScribeStagingRuntime::hold_staging`]: while it lives, every
+/// frozen generation stages as a member. Dropping it, including on
+/// cancellation, restores the direct floor.
+#[must_use = "the hold ends when it is dropped"]
+pub struct StagingHold<'a> {
+    /// The runtime whose direct publication the hold suspends.
+    runtime: &'a ScribeStagingRuntime,
+}
+
+impl Drop for StagingHold<'_> {
+    /// Closes the hold; the last one restores direct publication.
+    fn drop(&mut self) {
+        self.runtime.staging_holds.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 /// Owner of one pod's staged members, ready index, and claim lifecycle.
 pub struct ScribeStagingRuntime {
     /// Durable staged namespace this pod recovers and serves from.
@@ -241,6 +258,10 @@ pub struct ScribeStagingRuntime {
     contexts: Mutex<HashMap<ScribeAssemblyKey, ClaimContext>>,
     /// Approximate encoded size at which one published object closes.
     target_object_bytes: u64,
+    /// Open [`StagingHold`]s: while any is open every frozen generation
+    /// stages as a member, whatever its size, so the benchmark stage control
+    /// publishes nothing. Production never opens one.
+    staging_holds: AtomicUsize,
     /// Pod-wide authority registry, when this runtime belongs to a pod.
     ///
     /// Staging and publication are the two moments a generation's rows change
@@ -292,6 +313,7 @@ impl ScribeStagingRuntime {
             drivers: Arc::default(),
             contexts: Mutex::new(HashMap::new()),
             target_object_bytes: config.target_file_size_bytes(),
+            staging_holds: AtomicUsize::new(0),
             hot_sources: None,
             catalog: None,
             #[cfg(any(test, feature = "test-support"))]
@@ -958,10 +980,25 @@ impl ScribeStagingRuntime {
     /// every active key at the full target (many tenants) freezes keys below
     /// it; staging those would encode every row twice, while one object of a
     /// quarter target or more is already large enough to publish on its own.
+    ///
+    /// While a [`StagingHold`] is open no generation publishes directly, so
+    /// every one it freezes stages as a member.
     #[must_use]
     pub fn publishes_directly(&self, frozen: &crate::scribe::memtable::FrozenMemtable) -> bool {
-        u64::try_from(frozen.arrow_bytes)
-            .is_ok_and(|bytes| bytes >= self.target_object_bytes.div_ceil(4))
+        self.staging_holds.load(Ordering::Acquire) == 0
+            && u64::try_from(frozen.arrow_bytes)
+                .is_ok_and(|bytes| bytes >= self.target_object_bytes.div_ceil(4))
+    }
+
+    /// Opens a hold under which every frozen generation stages as a member
+    /// rather than publishing directly, until the returned hold drops.
+    ///
+    /// Only the benchmark stage control ([`crate::scribe::Scribe::stage_writable`])
+    /// opens one, for the freeze and drain it waits on, so its "publish
+    /// nothing" contract holds for keys above the direct floor. Holds nest.
+    pub fn hold_staging(&self) -> StagingHold<'_> {
+        self.staging_holds.fetch_add(1, Ordering::AcqRel);
+        StagingHold { runtime: self }
     }
 
     /// Describes one target-size generation as its own direct claim.
@@ -2426,6 +2463,13 @@ mod tests {
             StagingAssemblerConfig::new(target, std::time::Duration::from_mins(5), 4)
                 .expect("assembler controls"),
         );
+        {
+            let _held = runtime.hold_staging();
+            assert!(
+                !runtime.publishes_directly(frozen),
+                "a staging hold stages every frozen generation, whatever its size"
+            );
+        }
         assert!(runtime.publishes_directly(frozen));
         let layout = crate::tables::hourly_test_layout(frozen.schema.as_ref());
         let binding =

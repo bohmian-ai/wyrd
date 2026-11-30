@@ -1156,6 +1156,14 @@ impl PersistenceRuntime {
         self.drained.notify_waiters();
     }
 
+    /// The pod's staging runtime, or `None` when this runtime has no worker
+    /// or was provisioned without staging.
+    pub(crate) fn staging_runtime(&self) -> Option<Arc<ScribeStagingRuntime>> {
+        self.worker
+            .as_ref()
+            .and_then(|worker| worker.staging.clone())
+    }
+
     /// Waits for queued persistence jobs after [`Self::close`] has run.
     ///
     /// Dropping this future leaves worker ownership in the runtime so the

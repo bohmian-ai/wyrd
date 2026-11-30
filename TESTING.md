@@ -180,8 +180,9 @@ lane instead; Bifrost-only pull requests run `verify:bifrost`.
 Performance is measured by opt-in benchmark experiments, never by a test lane,
 `gate`, or CI: `mise run benchmark:l1:<category>` and
 `mise run bench:l2:<engine>` for `bifrost`, `verification`, and `gateway`.
-`mise run test:benchmark:l1` is the harness lane for the L1 sweep path: short
-smoke sweeps that check workflow and evidence integrity, never performance.
+`mise run test:benchmark:l1` is the harness lane for the L1 sweep path: one
+smoke-scale case per category must run VALID, keep its records, and clean up.
+It checks the workflow, never performance.
 `benchmarks/README.md` explains levels, verdicts, records, baselines, and
 how reviewed same-method references are qualified and promoted.
 

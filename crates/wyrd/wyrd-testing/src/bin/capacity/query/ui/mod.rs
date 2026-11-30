@@ -92,7 +92,7 @@ impl Arm {
 #[must_use]
 pub fn declare(
     mut base: Declaration,
-    mut metrics: Vec<Metric>,
+    metrics: Vec<Metric>,
     limits: Value,
     arm: Arm,
 ) -> Declaration {
@@ -128,6 +128,34 @@ pub fn declare(
             "source_revision": catalog.as_ref().map(|catalog| catalog.source_revision.clone()).unwrap_or_default(),
         }),
     );
+    base.metrics = page_metrics(metrics);
+    base.steps = RESIDENCES
+        .into_iter()
+        .flat_map(|residence| {
+            CLIENTS.map(|clients| {
+                Step::measured(
+                    &format!("{residence}-ui-c{clients}"),
+                    json!({ "residence": residence, "clients": clients }),
+                )
+            })
+        })
+        .collect();
+    let ids: Vec<String> = base.steps.iter().map(|step| step.id.clone()).collect();
+    base.criteria = vec![
+        Criterion::every("no-errors", "errors", &ids, Op::Le, 0.0),
+        Criterion::every("exact-answers", "wrong_results", &ids, Op::Le, 0.0),
+        Criterion::every("p95-samples", "p95_ms", &ids, Op::Ge, 0.0).percentile(95),
+    ];
+    base
+}
+
+/// The Bifrost read `metrics` with the readings a UI page step adds: the
+/// first statement after a placement, the memtable rows and bytes live
+/// reads examined per query, and each page's and page statement's client
+/// latency and sample count.
+#[must_use]
+pub fn page_metrics(mut metrics: Vec<Metric>) -> Vec<Metric> {
+    let catalog = Catalog::frozen();
     metrics.push(Metric::raw(
         "first_request_ms",
         "ms",
@@ -157,25 +185,7 @@ pub fn declare(
             ));
         }
     }
-    base.metrics = metrics;
-    base.steps = RESIDENCES
-        .into_iter()
-        .flat_map(|residence| {
-            CLIENTS.map(|clients| {
-                Step::measured(
-                    &format!("{residence}-ui-c{clients}"),
-                    json!({ "residence": residence, "clients": clients }),
-                )
-            })
-        })
-        .collect();
-    let ids: Vec<String> = base.steps.iter().map(|step| step.id.clone()).collect();
-    base.criteria = vec![
-        Criterion::every("no-errors", "errors", &ids, Op::Le, 0.0),
-        Criterion::every("exact-answers", "wrong_results", &ids, Op::Le, 0.0),
-        Criterion::every("p95-samples", "p95_ms", &ids, Op::Ge, 0.0).percentile(95),
-    ];
-    base
+    metrics
 }
 
 /// The frozen catalog: SQL, binds, builder inputs, dependencies and the UI

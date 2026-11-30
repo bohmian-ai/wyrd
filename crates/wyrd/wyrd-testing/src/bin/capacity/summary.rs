@@ -25,7 +25,7 @@ use wyrd_testing::experiment::{
 };
 use wyrd_testing::profile::ProfileMode;
 
-use crate::cases::{Case, Category};
+use crate::cases::{Case, Category, SHARED_FAMILY};
 
 /// The protocol id a case record carries.
 pub const CASE_PROTOCOL: &str = "wyrd-l1-case";
@@ -382,15 +382,19 @@ impl Headline {
                     Input::Otlp
                 },
             },
-            (Category::BifrostReads, family) if family.starts_with("ui-sql") => Self {
-                work: "requests",
-                unit: "pages/s",
-                noun: "page",
-                cpu: ("ms/page", 1e3),
-                latency: "client_p99_ms",
-                label: "client page p99",
-                input: Input::None,
-            },
+            (Category::BifrostReads, family)
+                if family.starts_with("ui-sql") || case.starts_with("ui-sql") =>
+            {
+                Self {
+                    work: "requests",
+                    unit: "pages/s",
+                    noun: "page",
+                    cpu: ("ms/page", 1e3),
+                    latency: "client_p99_ms",
+                    label: "client page p99",
+                    input: Input::None,
+                }
+            }
             (Category::BifrostReads, _) if case.starts_with("full-scan") => Self {
                 work: "queries",
                 unit: "queries/s",
@@ -417,7 +421,7 @@ impl Headline {
 /// Tier (reads only) and Status: [`cells`] fills exactly these. Verification
 /// shows its server overhead and client round trip in their own columns;
 /// every other category names its one latency inside the Headline latency
-/// cell.
+/// cell. Reads also show the as-loaded cases' cold request and layout.
 fn columns(category: Option<Category>) -> &'static [&'static str] {
     match category {
         Some(Category::Verification) => &[
@@ -434,7 +438,15 @@ fn columns(category: Option<Category>) -> &'static [&'static str] {
             "Input",
             "Target",
         ],
-        Some(Category::Gateway | Category::BifrostReads) | None => &[
+        Some(Category::BifrostReads) => &[
+            "Throughput",
+            "Server CPU per unit",
+            "Headline latency",
+            "Cold request",
+            "Layout before → after",
+            "Target",
+        ],
+        Some(Category::Gateway) | None => &[
             "Throughput",
             "Server CPU per unit",
             "Headline latency",
@@ -444,10 +456,13 @@ fn columns(category: Option<Category>) -> &'static [&'static str] {
 }
 
 /// The storage tier a Bifrost read case queries, from its registry
-/// identity: `hot` cases and UI pages name `memtable` or `staged` in
-/// their id, and everything else reads published Parquet.
+/// identity: [`SHARED_FAMILY`] cases read wherever the load left the rows,
+/// `hot` cases and UI pages name `memtable` or `staged` in their id, and
+/// everything else reads published Parquet.
 fn tier(family: &str, case: &str) -> &'static str {
-    if family == "parquet" {
+    if family == SHARED_FAMILY {
+        "as loaded"
+    } else if family == "parquet" {
         "published"
     } else if case.contains("memtable") {
         "memtable"
@@ -507,8 +522,54 @@ fn aggregate(record: &Record) -> Option<&Repetition> {
         .and_then(|step| step.aggregate.as_ref())
 }
 
+/// The cold request and layout cells of an as-loaded read case, from its
+/// first and last measured windows: each window carries the step's one
+/// cold request and the layout read before its warmup, and the last also
+/// the layout after it. A forced-tier case measures neither.
+fn opening(case: &CaseRecord, record: &Record) -> [String; 2] {
+    if case.family != SHARED_FAMILY {
+        return ["n/a: forced tier".to_owned(), "n/a: forced tier".to_owned()];
+    }
+    let windows = record
+        .steps
+        .iter()
+        .find(|step| step.status == Status::Measured)
+        .map(|step| step.repetitions.as_slice())
+        .unwrap_or_default();
+    let (Some(first), Some(last)) = (windows.first(), windows.last()) else {
+        return [
+            "unavailable: no measured window".to_owned(),
+            "unavailable: no measured window".to_owned(),
+        ];
+    };
+    let span = |id: &str, decimals: usize| {
+        let value = |window: &Repetition, prefix: &str| {
+            exact(&window.reading(&format!("{prefix}.{id}")))
+                .map_or_else(|_| "?".to_owned(), |value| format!("{value:.decimals$}"))
+        };
+        format!(
+            "{} → {}",
+            value(first, "layout_before"),
+            value(last, "layout_after")
+        )
+    };
+    [
+        fixed(exact(&first.reading("cold_ms")), 3, "ms"),
+        format!(
+            "memtable {} MiB; staged {} members, {} MiB; published {} objects, {} MiB, largest {} MiB",
+            span("memtable_mib", 1),
+            span("staged_members", 0),
+            span("staged_mib", 1),
+            span("published_objects", 0),
+            span("published_mib", 1),
+            span("published_object_max_mib", 1),
+        ),
+    ]
+}
+
 /// The performance cells of a VALID case's row: throughput, CPU per unit,
-/// headline latency, input when the category has the column, and target.
+/// headline latency, a read's cold request and layout ([`opening`]),
+/// input when the category has the column, and target.
 fn cells(category: Category, case: &CaseRecord) -> Vec<String> {
     let headline = Headline::of(category, &case.family, &case.case);
     let width = columns(Some(category)).len();
@@ -544,6 +605,9 @@ fn cells(category: Category, case: &CaseRecord) -> Vec<String> {
         row.extend([latency, interval(&aggregate.reading("client_p99_ms"))]);
     } else {
         row.push(format!("{}: {latency}", headline.label));
+    }
+    if category == Category::BifrostReads {
+        row.extend(opening(case, record));
     }
     match headline.input {
         Input::None => {}
@@ -714,7 +778,7 @@ fn glossary(category: Option<Category>) -> String {
     ];
     if category == Some(Category::BifrostReads) {
         lines.push(
-            "- **Tier**: where the queried rows live: `memtable` (in server memory, not yet flushed), `staged` (flushed to fsynced local staged runs, not yet published) or `published` (Parquet in the table's object storage).",
+            "- **Tier**: where the queried rows live: `memtable` (in server memory, not yet flushed), `staged` (flushed to fsynced local staged runs, not yet published) or `published` (Parquet in the table's object storage), each forced before the case; `as loaded` (the `production` cases) is wherever the one production load left them, never moved.",
         );
     }
     lines.extend([
@@ -740,6 +804,8 @@ fn glossary(category: Option<Category>) -> String {
             "  - *server query p99*: per query, the server's time from the request's arrival at its outermost HTTP middleware until the query's final result frame is handed to the response body: authentication, planning, execution and encoding. Network transfer and client decoding are excluded.",
             "  - *server query p95*: the same boundary at p95, for `full-scan`, whose windows hold too few queries for a p99.",
             "  - *client page p99* (UI SQL): per UI page (traces, verification, logs or metrics), the driver's time from sending the page's first statement until its last answer arrived; independent statements run concurrently, then those that use their results. A page is several queries, and the network and client are included, so it is larger than one query's latency.",
+            "- **Cold request**: `production` cases only: the client's time for the step's one request asked before its warmup, on a statement no earlier request asked; it is not part of any window. Forced-tier cases read `n/a`.",
+            "- **Layout before → after**: `production` cases only: the server's memtable bytes, staged runs and bytes, and published Parquet objects, total bytes and largest object, read before the step's cold request and after its last window. They are server-wide over every table and tenant, and memtable rows are not measured.",
             "- **Variant reads**: both count, over the same published spans, the spans matching one `attributes` key. `span-shredded` filters `region`, a key on at least 10% of spans that the server stores in its own typed column; `span-long-tail` filters a `custom.*` key on about 0.1% of spans, which stays in the Variant's encoded remainder and is decoded per row. Their difference is the cost of reading a key from the remainder instead of its own column, for two different keys.",
         ]),
         None => {}
@@ -848,6 +914,12 @@ fn derived(category: Category, sweep: &SweepRecord, valid: &[CaseRecord]) -> Vec
                 "point-memtable-c64",
             ),
             ("parquet", "point-scaling", "point-c1", "point-c64"),
+            (
+                SHARED_FAMILY,
+                "point-as-loaded-scaling",
+                "point-c1",
+                "point-c64",
+            ),
             (
                 "parquet",
                 "span-trace-scaling",

@@ -622,22 +622,6 @@ impl Bench {
         (case.sql(self.fixture, sequence), expected)
     }
 
-    /// Runs `clients` closed-loop clients of `case` under `admission`, each
-    /// taking the next statement from the shared `sequence`.
-    pub async fn drive(
-        self: &Arc<Self>,
-        case: Case,
-        clients: usize,
-        admission: Admission,
-        sequence: &Arc<AtomicU64>,
-    ) -> Outcome {
-        let bench = Arc::clone(self);
-        self.drive_with(clients, admission, sequence, move |next| {
-            bench.question(case, next)
-        })
-        .await
-    }
-
     /// Runs `clients` closed-loop clients until `admission` stops, each
     /// asking, under its labels, the statement and exact answer `question`
     /// gives the next value of the shared `sequence`; an answer after the

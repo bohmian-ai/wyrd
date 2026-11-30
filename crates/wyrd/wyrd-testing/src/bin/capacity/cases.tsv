@@ -2,7 +2,8 @@
 # per category (routine cases first, in the order the routine sweep runs
 # them): category, family, case id, routine or targeted. The capacity
 # driver compiles it in for selection; `scripts/benchmarks/l1.sh` reads it
-# for `--list-cases` without building the driver.
+# for `--list-cases` without building the driver. The `production` cases
+# share one case process: one load, then each query in this order.
 verification	direct-verify	direct-verify-c1	routine
 verification	direct-verify	direct-verify-c64	routine
 verification	direct-verify	direct-verify-r3000	routine
@@ -39,18 +40,25 @@ bifrost-writes	writes-parquet	native-write-c1	routine
 bifrost-writes	writes-parquet	native-write-c64	routine
 bifrost-writes	writes-parquet	native-write-tables-c1	targeted
 bifrost-writes	writes-parquet	native-write-tables-c64	routine
-bifrost-reads	hot	point-memtable-c1	routine
-bifrost-reads	hot	point-memtable-c64	routine
-bifrost-reads	hot	point-staged-c1	routine
-bifrost-reads	parquet	point-c1	routine
-bifrost-reads	parquet	point-c64	routine
-bifrost-reads	parquet	full-scan-c1	routine
-bifrost-reads	parquet	span-trace-c64	routine
-bifrost-reads	parquet	span-shredded-c1	routine
-bifrost-reads	parquet	span-long-tail-c1	routine
-bifrost-reads	ui-sql	memtable-ui-c8	routine
-bifrost-reads	ui-sql	staged-ui-c8	routine
-bifrost-reads	ui-sql	published-ui-c8	routine
+bifrost-reads	production	point-c1	routine
+bifrost-reads	production	point-c64	routine
+bifrost-reads	production	full-scan-c1	routine
+bifrost-reads	production	span-trace-c64	routine
+bifrost-reads	production	span-shredded-c1	routine
+bifrost-reads	production	span-long-tail-c1	routine
+bifrost-reads	production	ui-sql-c8	routine
+bifrost-reads	hot	point-memtable-c1	targeted
+bifrost-reads	hot	point-memtable-c64	targeted
+bifrost-reads	hot	point-staged-c1	targeted
+bifrost-reads	parquet	point-c1	targeted
+bifrost-reads	parquet	point-c64	targeted
+bifrost-reads	parquet	full-scan-c1	targeted
+bifrost-reads	parquet	span-trace-c64	targeted
+bifrost-reads	parquet	span-shredded-c1	targeted
+bifrost-reads	parquet	span-long-tail-c1	targeted
+bifrost-reads	ui-sql	memtable-ui-c8	targeted
+bifrost-reads	ui-sql	staged-ui-c8	targeted
+bifrost-reads	ui-sql	published-ui-c8	targeted
 bifrost-reads	hot	small-aggregate-memtable-c1	targeted
 bifrost-reads	hot	small-aggregate-staged-c1	targeted
 bifrost-reads	hot	span-shredded-memtable-c1	targeted

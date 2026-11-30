@@ -2486,11 +2486,12 @@ pub(super) mod tests {
             write_grouped_fixture(&schema, &[service_block(&schema, "checkout", 0, ROWS)]);
         let filter = col("value").eq(lit(TARGET));
 
-        let (groups, selection, skipped) = hot_file_plan(&published, &schema, Some(&filter))
+        let (mut groups, skipped) = hot_file_plan(&published, &schema, Some(&filter))
             .select_pages(vec![0])
             .expect("page selection");
-        assert_eq!(groups, vec![0]);
-        let selection = selection.expect("the sorted column's page index excludes pages");
+        let Some((0, Some(selection))) = groups.pop().filter(|_| groups.is_empty()) else {
+            panic!("the sorted column's page index excludes pages of group 0 alone");
+        };
         let kept = selection.row_count();
         assert!(
             kept > 0 && kept < usize::try_from(ROWS).expect("fixture rows fit usize"),
@@ -2503,6 +2504,7 @@ pub(super) mod tests {
                 .with_page_index_policy(parquet::file::metadata::PageIndexPolicy::Optional),
         )
         .expect("reader builder")
+        .with_row_groups(vec![0])
         .with_row_selection(selection)
         .build()
         .expect("selected reader")
@@ -2519,11 +2521,11 @@ pub(super) mod tests {
         })
         .sum();
         assert_eq!(matching, 1, "the selection must keep the matching row");
-        let (groups, unchanged, none_skipped) = hot_file_plan(&published, &schema, None)
+        let (groups, none_skipped) = hot_file_plan(&published, &schema, None)
             .select_pages(vec![0])
             .expect("page selection");
         assert!(
-            groups == vec![0] && unchanged.is_none() && none_skipped == 0,
+            groups == vec![(0, None)] && none_skipped == 0,
             "an empty conjunction leaves the reader unchanged"
         );
         assert_eq!(

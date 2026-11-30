@@ -19,8 +19,12 @@ use datafusion::physical_expr::PhysicalExpr;
 use datafusion::physical_expr::projection::ProjectionExprs;
 use datafusion::physical_expr_adapter::DefaultPhysicalExprAdapterFactory;
 use datafusion::physical_plan::metrics::ExecutionPlanMetricsSet;
-use parquet::arrow::arrow_reader::{ArrowReaderMetadata, RowSelection, RowSelector};
+use parquet::arrow::arrow_reader::{ArrowReaderMetadata, RowSelection};
 use parquet::file::metadata::ParquetMetaData;
+
+/// One row group a page-pruned read keeps: its index, and the selection over
+/// exactly its own rows when a page inside it was skipped.
+pub(super) type KeptRowGroup = (usize, Option<RowSelection>);
 
 /// One Parquet file's read plan from `DataFusion`'s shared per-file planner.
 ///
@@ -107,28 +111,30 @@ impl FileReadPlan {
     /// Narrows `row_groups` to the pages whose page index may satisfy the
     /// filter.
     ///
-    /// Returns the row groups still read, the row selection over exactly those
-    /// groups when any page inside them was skipped, and the number of rows of
-    /// `row_groups` no longer read.
+    /// Returns each row group still read with its row-group-local access —
+    /// `None` to read the whole group, or the selection over exactly that
+    /// group's rows when a page inside it was skipped — and the number of
+    /// rows of `row_groups` no longer read.
     ///
     /// # Errors
     ///
-    /// Returns the `DataFusion` error raised when the pruned access plan
-    /// cannot be turned into a row selection.
+    /// Returns a `DataFusion` internal error when a group's page selection
+    /// does not cover exactly that group's rows.
     pub(super) fn select_pages(
         &self,
         row_groups: Vec<usize>,
-    ) -> DataFusionResult<(Vec<usize>, Option<RowSelection>, usize)> {
+    ) -> DataFusionResult<(Vec<KeptRowGroup>, usize)> {
+        let group_rows =
+            |group: usize| usize::try_from(self.metadata.row_group(group).num_rows()).unwrap_or(0);
+        let total = row_groups
+            .iter()
+            .map(|&group| group_rows(group))
+            .sum::<usize>();
         let Some(pages) = self.plan.page_predicate.as_deref() else {
-            return Ok((row_groups, None, 0));
-        };
-        let rows = |groups: &[usize]| {
-            groups
-                .iter()
-                .map(|&group| {
-                    usize::try_from(self.metadata.row_group(group).num_rows()).unwrap_or(0)
-                })
-                .sum::<usize>()
+            return Ok((
+                row_groups.into_iter().map(|group| (group, None)).collect(),
+                0,
+            ));
         };
         let access = pages.prune_plan_with_page_index(
             self.access(&row_groups),
@@ -137,43 +143,29 @@ impl FileReadPlan {
             &self.metadata,
             &self.file_metrics,
         );
-        let kept_groups = access.row_group_indexes();
-        // The file-level selection over the kept groups, built only when a
-        // page inside them was skipped; every partial group must select over
-        // exactly its own rows.
-        let accesses = access.into_inner();
-        let mut selection = accesses
-            .iter()
-            .any(|group| matches!(group, RowGroupAccess::Selection(_)))
-            .then(Vec::new);
-        if let Some(selectors) = selection.as_mut() {
-            for (index, (group, meta)) in accesses
-                .into_iter()
-                .zip(self.metadata.row_groups())
-                .enumerate()
-            {
-                let group_rows = usize::try_from(meta.num_rows()).unwrap_or(0);
-                match group {
-                    RowGroupAccess::Skip => {}
-                    RowGroupAccess::Scan => selectors.push(RowSelector::select(group_rows)),
-                    RowGroupAccess::Selection(partial) => {
-                        if partial.row_count() + partial.skipped_row_count() != group_rows {
-                            return internal_err!(
-                                "row group {index} has {group_rows} rows but its page selection covers {}",
-                                partial.row_count() + partial.skipped_row_count()
-                            );
-                        }
-                        selectors.extend(Vec::<RowSelector>::from(partial));
+        let mut kept = Vec::new();
+        let mut kept_rows = 0_usize;
+        for (index, group) in access.into_inner().into_iter().enumerate() {
+            let rows = group_rows(index);
+            match group {
+                RowGroupAccess::Skip => {}
+                RowGroupAccess::Scan => {
+                    kept_rows += rows;
+                    kept.push((index, None));
+                }
+                RowGroupAccess::Selection(selection) => {
+                    let covered = selection.row_count() + selection.skipped_row_count();
+                    if covered != rows {
+                        return internal_err!(
+                            "row group {index} has {rows} rows but its page selection covers {covered}"
+                        );
                     }
+                    kept_rows += selection.row_count();
+                    kept.push((index, Some(selection)));
                 }
             }
         }
-        let selection = selection.map(RowSelection::from);
-        let kept_rows = selection
-            .as_ref()
-            .map_or_else(|| rows(&kept_groups), RowSelection::row_count);
-        let skipped = rows(&row_groups).saturating_sub(kept_rows);
-        Ok((kept_groups, selection, skipped))
+        Ok((kept, total.saturating_sub(kept_rows)))
     }
 }
 

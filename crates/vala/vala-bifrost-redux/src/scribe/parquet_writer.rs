@@ -702,11 +702,12 @@ struct OpenArtifact {
     rows: usize,
 }
 
-/// Zstandard level of every Parquet object Scribe writes, staged or final.
+/// Zstandard level of every final Parquet object Scribe writes.
 ///
-/// Scribe encodes each row twice before Forge sees it (staged run, then the
-/// assembled claim) on the write path's CPU, so it trades some object size for
-/// cheaper compression; Forge rewrites keep the shared recipe's level.
+/// Scribe encodes the rows of a small member twice before Forge sees them
+/// (staged run, then the assembled claim) on the write path's CPU, so it
+/// trades some object size for cheaper compression; Forge rewrites keep the
+/// shared recipe's level.
 const SCRIBE_PARQUET_ZSTD_LEVEL: i32 = 1;
 
 /// The shared Bifrost writer recipe at [`SCRIBE_PARQUET_ZSTD_LEVEL`].
@@ -724,6 +725,20 @@ fn scribe_writer_properties(time_column: &str, bloom_columns: &[String]) -> Writ
         .set_compression(Compression::ZSTD(
             ZstdLevel::try_new(SCRIBE_PARQUET_ZSTD_LEVEL).expect("zstd level 1 is valid"),
         ))
+        .build()
+}
+
+/// The Scribe writer recipe for a staged run: the same, uncompressed.
+///
+/// A staged run lives on the pod's local disk only until its claim merges
+/// it, and the merge reads every page back. Compressing it would cost a
+/// Zstandard encode here and a decode in the merge for bytes that are never
+/// uploaded, while sort order, dictionaries, statistics and Bloom filters,
+/// which keep live-tail reads of the run pruned, are unchanged.
+fn staged_run_writer_properties(time_column: &str, bloom_columns: &[String]) -> WriterProperties {
+    scribe_writer_properties(time_column, bloom_columns)
+        .into_builder()
+        .set_compression(Compression::UNCOMPRESSED)
         .build()
 }
 
@@ -970,10 +985,14 @@ impl<'a> RollingArtifactWriter<'a> {
         };
         let physical_fingerprint =
             crate::schema::SchemaFingerprint::from_arrow_schema_exact(&physical);
+        let properties = match &self.variants {
+            VariantPlan::Staged { .. } => staged_run_writer_properties,
+            VariantPlan::Final { .. } => scribe_writer_properties,
+        };
         let writer = ArrowWriter::try_new(
             BufWriter::new(SyncingFile::new(file)),
             physical,
-            Some(scribe_writer_properties(
+            Some(properties(
                 self.plan.layout.time_column(),
                 self.plan.layout.bloom_columns(),
             )),
@@ -1327,18 +1346,20 @@ mod tests {
     }
 
     /// Scribe objects differ from the shared recipe only in their Zstandard
-    /// level.
+    /// level, and staged runs are uncompressed.
     #[test]
     fn scribe_objects_use_their_zstd_level_and_otherwise_the_shared_recipe() {
         use parquet::schema::types::ColumnPath;
         let scribe = scribe_writer_properties("event_time", &[]);
         let shared = bifrost_writer_properties_with_metadata(Vec::new(), "event_time", &[]);
+        let staged = staged_run_writer_properties("event_time", &[]);
         for column in ["event_time", "body"] {
             let column = ColumnPath::from(column);
             assert_eq!(
                 scribe.compression(&column),
                 Compression::ZSTD(ZstdLevel::try_new(1).expect("level 1"))
             );
+            assert_eq!(staged.compression(&column), Compression::UNCOMPRESSED);
             assert_eq!(
                 scribe.dictionary_enabled(&column),
                 shared.dictionary_enabled(&column)
@@ -3119,7 +3140,8 @@ mod tests {
     }
 
     /// A real sealed file proves the writer recipe on its own footer rather
-    /// than on the builder that produced it: the low-cardinality
+    /// than on the builder that produced it: a staged run is uncompressed, the
+    /// low-cardinality
     /// `service` column encodes through a dictionary, `event_time`
     /// encodes as `DELTA_BINARY_PACKED` with no dictionary page, and every row
     /// decodes back exactly as written.
@@ -3152,6 +3174,11 @@ mod tests {
         for group in metadata.row_groups() {
             for column in group.columns() {
                 let name = column.column_path().string();
+                assert_eq!(
+                    column.compression(),
+                    parquet::basic::Compression::UNCOMPRESSED,
+                    "a staged run stores {name} uncompressed"
+                );
                 let encodings = column.encodings().collect::<Vec<_>>();
                 if name == "service" {
                     saw_dictionary = true;

@@ -70,6 +70,9 @@ url = { workspace = true }
 datafusion = { workspace = true, features = ["variant"] }
 datafusion-datasource = { workspace = true }
 datafusion-proto = { workspace = true }
+vortex = { workspace = true }
+vortex-datafusion = { workspace = true }
+vortex-wyrd = { workspace = true }
 object_store = { workspace = true }
 crc32c = { workspace = true }
 rustix = { workspace = true }

@@ -268,20 +268,26 @@ parquet-variant-compute = { package = "bohmian-parquet-variant-compute", version
 parquet-variant-json = { package = "bohmian-parquet-variant-json", version = "60.2.0" }
 # Pinned PR source preparation, repository snapshots and review context selection.
 bohmian-code-review-pipeline = { git = "https://github.com/bohmian-ai/bohmian-code-review", rev = "9046d1035538df8dfb661f826b102316ee6d0b4e" }
-iceberg = { git = "file:///home/thorrester/Documents/GitHub/iceberg-rust", rev = "d1293e413e659823178ed5105c5f272165a838d8" }
+iceberg = { git = "file:///home/thorrester/Documents/GitHub/iceberg-rust", rev = "9850dfd7161fb7f654ad6ef02625142775ad5189" }
 # The fork's SQL catalog is on the workspace's sqlx 0.9, so one sqlx is linked.
-iceberg-catalog-sql = { git = "file:///home/thorrester/Documents/GitHub/iceberg-rust", rev = "d1293e413e659823178ed5105c5f272165a838d8" }
-iceberg-datafusion = { git = "file:///home/thorrester/Documents/GitHub/iceberg-rust", rev = "d1293e413e659823178ed5105c5f272165a838d8" }
+iceberg-catalog-sql = { git = "file:///home/thorrester/Documents/GitHub/iceberg-rust", rev = "9850dfd7161fb7f654ad6ef02625142775ad5189" }
+iceberg-datafusion = { git = "file:///home/thorrester/Documents/GitHub/iceberg-rust", rev = "9850dfd7161fb7f654ad6ef02625142775ad5189" }
 # The managed compaction core Forge plans and rewrites through. It resolves the
 # same iceberg revision and the same DataFusion 56 / Arrow 60.2 line as the
 # workspace, so embedding it adds no second native universe. The revision is
 # literal and must never be a branch: a moved core would silently change
 # selection, grouping, delete application, and output identity underneath Forge.
-iceberg-compaction-core = { git = "file:///home/thorrester/Documents/GitHub/iceberg-compaction", rev = "1feca4f551b4c04cd4d684158873eebded9e958d" }
+iceberg-compaction-core = { git = "file:///home/thorrester/Documents/GitHub/iceberg-compaction", rev = "f06b5efd0c9ba6e066eee134db5a2c1eb9b4e196" }
 # Oracle's distributed query planner and worker runtime over the one shared
 # native DataFusion 56 universe. The Wyrd fork carries the DataFusion 56 and
 # Arrow 60.2 port plus its worker cleanup and metrics changes.
 datafusion-distributed = { git = "file:///home/thorrester/Documents/GitHub/datafusion-distributed", rev = "7f0aa22cb7904c08c263ec1e7a146f112609db73" }
+# Vortex 0.95.0 with the Wyrd fork's owned Variant/List/Bloom layouts, the
+# opener validation callback and the Variant expression converter. The
+# crates.io patches below put it on the same DataFusion 56 / Arrow 60.2 graph.
+vortex = { git = "file:///home/thorrester/Documents/GitHub/vortex", rev = "ddf5ecf79db2c77e1bbdb5206e0bbc7e24fb2744", default-features = false, features = ["files", "parquet-variant", "zstd", "tokio", "object_store"] }
+vortex-datafusion = { git = "file:///home/thorrester/Documents/GitHub/vortex", rev = "ddf5ecf79db2c77e1bbdb5206e0bbc7e24fb2744" }
+vortex-wyrd = { git = "file:///home/thorrester/Documents/GitHub/vortex", rev = "ddf5ecf79db2c77e1bbdb5206e0bbc7e24fb2744" }
 
 # The Wyrd DataFusion fork (56.0.0 plus nested-field access, UDF input
 # requirements, nested statistics pruning, the Variant functions, the per-file

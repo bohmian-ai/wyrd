@@ -560,7 +560,7 @@ pub(crate) mod tests {
                 nan_value_counts: std::collections::BTreeMap::new(),
                 lower_bounds: std::collections::BTreeMap::new(),
                 upper_bounds: std::collections::BTreeMap::new(),
-                split_offsets: vec![4],
+                split_offsets: Some(vec![4]),
             },
         )
     }

@@ -2336,7 +2336,7 @@ mod tests {
                 nan_value_counts: BTreeMap::new(),
                 lower_bounds: BTreeMap::new(),
                 upper_bounds: BTreeMap::new(),
-                split_offsets: vec![4],
+                split_offsets: Some(vec![4]),
             },
         )
     }

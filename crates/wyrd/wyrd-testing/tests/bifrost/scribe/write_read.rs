@@ -401,7 +401,7 @@ fn publication_shape<'a>(
                 partition_spec_id: file.partition.spec_id,
                 sort_order_id: file.sort_order_id,
                 record_count: file.data_file.record_count,
-                row_groups: file.data_file.split_offsets.len(),
+                row_groups: file.data_file.split_offsets.as_ref().map_or(0, Vec::len),
                 value_counts: file.data_file.value_counts.clone(),
                 null_value_counts: file.data_file.null_value_counts.clone(),
             });

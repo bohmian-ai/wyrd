@@ -2380,23 +2380,21 @@ mod tests {
             metrics.file_size_in_bytes, on_disk_len,
             "the promotion record states the bytes actually on disk"
         );
+        let split_offsets = metrics
+            .split_offsets
+            .as_deref()
+            .expect("a Parquet object carries split offsets");
         assert_eq!(
-            metrics.split_offsets.len(),
+            split_offsets.len(),
             row_groups,
             "one split offset per row group the footer holds"
         );
         assert!(
-            metrics
-                .split_offsets
-                .windows(2)
-                .all(|pair| pair[0] < pair[1]),
+            split_offsets.windows(2).all(|pair| pair[0] < pair[1]),
             "split offsets must ascend so a reader can bound a group"
         );
         assert!(
-            metrics
-                .split_offsets
-                .first()
-                .is_some_and(|first| *first >= 0),
+            split_offsets.first().is_some_and(|first| *first >= 0),
             "a split offset is a position inside the object"
         );
         assert!(
@@ -2541,9 +2539,13 @@ mod tests {
         let metrics = &artifact.data_file_metrics;
         assert_eq!(metrics.record_count, footer_rows);
         assert_eq!(metrics.file_size_in_bytes, artifact.file_size);
-        assert_eq!(metrics.split_offsets.len(), metadata.num_row_groups());
+        let split_offsets = metrics
+            .split_offsets
+            .as_deref()
+            .expect("a Parquet object carries split offsets");
+        assert_eq!(split_offsets.len(), metadata.num_row_groups());
         assert_eq!(
-            metrics.split_offsets[0],
+            split_offsets[0],
             metadata.row_group(0).file_offset().unwrap_or(4)
         );
         for (field_id, size) in &metrics.column_sizes {

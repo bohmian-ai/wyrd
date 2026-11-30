@@ -113,8 +113,10 @@ pub struct ScribeDataFileV1 {
     pub lower_bounds: BTreeMap<i32, ScribeColumnBoundV1>,
     /// Upper bound per Iceberg field id.
     pub upper_bounds: BTreeMap<i32, ScribeColumnBoundV1>,
-    /// Ascending row-group offsets within the object.
-    pub split_offsets: Vec<i64>,
+    /// Ascending row-group offsets within a Parquet object; absent for a
+    /// Vortex object, which has no row groups.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub split_offsets: Option<Vec<i64>>,
 }
 
 impl ScribeDataFileV1 {
@@ -162,7 +164,7 @@ impl ScribeDataFileV1 {
             nan_value_counts: sorted_counts(data_file.nan_value_counts()),
             lower_bounds: sorted_bounds(data_file.lower_bounds())?,
             upper_bounds: sorted_bounds(data_file.upper_bounds())?,
-            split_offsets,
+            split_offsets: Some(split_offsets),
         })
     }
 }
@@ -300,7 +302,7 @@ impl ScribePublishedHotFileV1 {
             .nan_value_counts(counts_map(&self.data_file.nan_value_counts))
             .lower_bounds(bounds_map(&self.data_file.lower_bounds)?)
             .upper_bounds(bounds_map(&self.data_file.upper_bounds)?)
-            .split_offsets(Some(self.data_file.split_offsets.clone()))
+            .split_offsets(self.data_file.split_offsets.clone())
             .partition_spec_id(partition.spec_id())
             .sort_order_id(self.sort_order_id);
         builder.build().map_err(|error| ScribeError::Internal {
@@ -491,7 +493,7 @@ mod tests {
                             .expect("upper bound"),
                     ),
                 ]),
-                split_offsets: vec![4],
+                split_offsets: Some(vec![4]),
             },
         )
     }
@@ -543,7 +545,33 @@ mod tests {
         );
         assert_eq!(
             rebuilt.split_offsets(),
-            Some(original.data_file.split_offsets.as_slice())
+            original.data_file.split_offsets.as_deref()
+        );
+    }
+
+    /// A record for an object with no row-group split offsets, as a Vortex
+    /// object has, decodes, re-encodes without the field, and rebuilds a data
+    /// file that carries none.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the record does not decode, the field reappears, or the
+    /// rebuilt file carries split offsets.
+    #[test]
+    fn promotion_record_without_split_offsets_round_trips_and_rebuilds() {
+        let mut encoded = record().to_json().expect("record encodes");
+        encoded["data_file"]
+            .as_object_mut()
+            .expect("data file object")
+            .remove("split_offsets");
+        let decoded = ScribePublishedHotFileV1::from_json(&encoded).expect("record decodes");
+        assert_eq!(decoded.to_json().expect("record re-encodes"), encoded);
+        assert_eq!(
+            decoded
+                .data_file()
+                .expect("data file rebuilds")
+                .split_offsets(),
+            None
         );
     }
 

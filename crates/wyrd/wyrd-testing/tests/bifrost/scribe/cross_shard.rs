@@ -129,7 +129,12 @@ async fn scribe_multi_shard_generations_publish_packed_objects_once() {
     );
 
     for file in &published {
-        let offsets = &file.promotion_record.data_file.split_offsets;
+        let offsets = file
+            .promotion_record
+            .data_file
+            .split_offsets
+            .as_deref()
+            .expect("a Parquet object carries split offsets");
         assert!(
             offsets.windows(2).all(|pair| pair[0] < pair[1]),
             "row-group offsets must be strictly ascending in {}: {offsets:?}",

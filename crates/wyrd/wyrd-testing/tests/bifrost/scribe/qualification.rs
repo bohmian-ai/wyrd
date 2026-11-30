@@ -125,22 +125,24 @@ async fn scribe_512_mib_physical_object_qualifies() {
 
     // Footer evidence: the qualifying object is a real multi-row-group object
     // whose split offsets ascend inside the file it was sealed as.
-    let data_file = &qualifying.promotion_record.data_file;
+    let split_offsets = qualifying
+        .promotion_record
+        .data_file
+        .split_offsets
+        .as_deref()
+        .expect("a Parquet object carries split offsets");
     assert!(
-        data_file.split_offsets.len() > 1,
+        split_offsets.len() > 1,
         "a qualifying object must carry many row groups, not {}",
-        data_file.split_offsets.len()
+        split_offsets.len()
     );
     assert!(
-        data_file
-            .split_offsets
-            .windows(2)
-            .all(|pair| pair[0] < pair[1]),
+        split_offsets.windows(2).all(|pair| pair[0] < pair[1]),
         "row-group split offsets must ascend: {:?}",
-        data_file.split_offsets
+        split_offsets
     );
     assert!(
-        data_file.split_offsets.last().is_some_and(
+        split_offsets.last().is_some_and(
             |offset| u64::try_from(*offset).is_ok_and(|offset| offset < qualifying.file_size)
         ),
         "every row group must start inside the sealed object"

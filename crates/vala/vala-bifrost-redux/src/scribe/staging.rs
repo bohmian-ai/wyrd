@@ -1,14 +1,12 @@
-//! Crash-recoverable local staging and single-mover election for Scribe artifacts.
+//! Crash-recoverable publication manifests for Scribe catalog convergence.
 
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
-use sha2::{Digest as _, Sha256};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use uuid::Uuid;
 
 use crate::contracts::ScribeError;
-use crate::parquet::object_uploader::ParquetObjectIdentity;
 use crate::scribe::file_list_writer::FileListArtifactInsert;
 use crate::scribe::promotion::ScribePublishedHotFileV1;
 use crate::scribe::stream_identity::StreamIdentity;
@@ -19,44 +17,15 @@ const PUBLICATION_MANIFEST_VERSION: u8 = 3;
 /// Maximum durable metadata accepted during fail-closed startup recovery.
 const MAX_PUBLICATION_MANIFEST_BYTES: u64 = 16 * 1024 * 1024;
 
-/// Manifest-fixed claim owned by the one elected Scribe mover.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub(crate) struct StagedArtifactClaim {
-    /// Stable logical member and artifact ordinal identity.
-    pub(crate) logical_identity: String,
-    /// Unique local encoding attempt elected for this identity.
-    pub(crate) attempt_id: Uuid,
-    /// Finalized local Parquet path retained through catalog publication.
-    pub(crate) staged_path: PathBuf,
-    /// Deterministic remote key fixed before election.
-    pub(crate) object_key: String,
-    /// Manifest-fixed SHA-256 digest.
-    pub(crate) sha256: [u8; 32],
-    /// Manifest-fixed byte length.
-    pub(crate) length: u64,
-}
-
-/// Durable attempt facts written before competing persistors elect a winner.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-struct AttemptManifest {
-    /// Stable logical member and artifact ordinal identity.
-    logical_identity: String,
-    /// Unique encoding attempt identity.
-    attempt_id: Uuid,
-    /// Deterministic remote object key.
-    object_key: String,
-    /// Manifest-fixed SHA-256 digest.
-    sha256: [u8; 32],
-    /// Manifest-fixed byte length.
-    length: u64,
-}
-
 /// Durable generation/member transaction facts required for catalog reconciliation.
+///
+/// Rows carry each streamed object's key, length and SHA-256, so recovery
+/// needs no local copy of the object.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct PublicationManifest {
     /// Closed manifest format version validated before any external side effect.
     version: u8,
-    /// Stable generation/member identity shared by every artifact winner.
+    /// Stable generation/member identity shared by every published object.
     logical_identity: String,
     /// Fenced actor node authorized to publish the rows.
     actor_node_id: Uuid,
@@ -64,8 +33,6 @@ struct PublicationManifest {
     actor_writer_epoch: i64,
     /// Deterministically ordered file-list rows published as one transaction.
     rows: Vec<DurableFileListRow>,
-    /// Elected local artifacts retained until catalog convergence.
-    claims: Vec<StagedArtifactClaim>,
 }
 
 /// Versioned staging projection of one canonical typed file-list insert.
@@ -189,28 +156,17 @@ pub(crate) struct RecoveredPublication {
     pub(crate) actor_stream: StreamIdentity,
     /// Exact deterministic file-list rows.
     pub(crate) rows: Vec<FileListArtifactInsert>,
-    /// Finalized local winners retained through publication.
-    pub(crate) claims: Vec<StagedArtifactClaim>,
 }
 
-/// Outcome of atomic local-stage election.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) enum StageElection {
-    /// This attempt created the winner marker and owns the mover lifecycle.
-    Winner(StagedArtifactClaim),
-    /// Another attempt already owns the logical stage; this attempt was cleaned locally.
-    ExistingWinner(StagedArtifactClaim),
-}
-
-/// Owner of Scribe's durable local stage namespace.
+/// Owner of Scribe's durable local publication-manifest namespace.
 #[derive(Clone, Debug)]
 pub(crate) struct ScribeStaging {
-    /// WAL-root-relative namespace containing attempt, winner, and publication files.
+    /// WAL-root-relative namespace containing publication manifests.
     root: PathBuf,
 }
 
 impl ScribeStaging {
-    /// Creates the local stage owner under the WAL recovery root.
+    /// Creates the manifest owner under the WAL recovery root.
     ///
     /// The namespace is not capacity-governed: a full device surfaces as the
     /// failing file operation's own IO error.
@@ -220,278 +176,7 @@ impl ScribeStaging {
         }
     }
 
-    /// Copies one encoded attempt with bounded caller storage, fsyncs its manifest,
-    /// and atomically elects one mover for the logical artifact.
-    ///
-    /// # Errors
-    ///
-    /// Returns an internal error for unsafe identities or any local durable IO failure.
-    ///
-    /// # Cancellation
-    ///
-    /// Cancellation may leave an fsynced attempt, winner marker, or temporary
-    /// stage. Recovery uses those durable boundaries to finish the elected rename;
-    /// losing attempts remain safe to remove on a later election.
-    pub(crate) async fn stage_and_elect(
-        &self,
-        logical_identity: &str,
-        source: &Path,
-        object_key: &ParquetObjectIdentity,
-        sha256: [u8; 32],
-        length: u64,
-        chunk: &mut [u8],
-    ) -> Result<StageElection, ScribeError> {
-        if chunk.is_empty() || !safe_component(logical_identity) {
-            return Err(ScribeError::Internal {
-                detail: "invalid Scribe stage identity".to_owned(),
-            });
-        }
-        tokio::fs::create_dir_all(&self.root)
-            .await
-            .map_err(stage_io("create staged namespace"))?;
-        let attempt_id = Uuid::new_v4();
-        let prefix = format!("{logical_identity}.{attempt_id}");
-        let temporary = self.root.join(format!("{prefix}.par.tmp"));
-        let manifest_path = self.root.join(format!("{prefix}.attempt.json"));
-        let manifest = AttemptManifest {
-            logical_identity: logical_identity.to_owned(),
-            attempt_id,
-            object_key: object_key.as_str().to_owned(),
-            sha256,
-            length,
-        };
-        copy_fsynced(source, &temporary, sha256, length, chunk).await?;
-        sync_directory(&self.root).await?;
-        write_manifest_fsynced(&manifest_path, &manifest).await?;
-        sync_directory(&self.root).await?;
-
-        let winner_path = self.root.join(format!("{logical_identity}.winner"));
-        match tokio::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&winner_path)
-            .await
-        {
-            Ok(mut winner) => {
-                winner
-                    .write_all(
-                        manifest_path
-                            .file_name()
-                            .and_then(|name| name.to_str())
-                            .ok_or_else(|| ScribeError::Internal {
-                                detail: "Scribe attempt manifest has no stable filename".to_owned(),
-                            })?
-                            .as_bytes(),
-                    )
-                    .await
-                    .map_err(stage_io("write winner marker"))?;
-                winner
-                    .sync_all()
-                    .await
-                    .map_err(stage_io("fsync winner marker"))?;
-                sync_directory(&self.root).await?;
-                let finalized = self.root.join(format!("{prefix}.parquet"));
-                tokio::fs::rename(&temporary, &finalized)
-                    .await
-                    .map_err(stage_io("finalize elected stage"))?;
-                sync_directory(&self.root).await?;
-                Ok(StageElection::Winner(claim(&manifest, finalized)))
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-                remove_if_present(&temporary).await?;
-                remove_if_present(&manifest_path).await?;
-                sync_directory(&self.root).await?;
-                Ok(StageElection::ExistingWinner(
-                    self.load_winner(&winner_path, chunk).await?,
-                ))
-            }
-            Err(error) => Err(stage_io("elect Scribe stage")(error)),
-        }
-    }
-
-    /// Recovers elected stages and classifies every incomplete local attempt.
-    ///
-    /// # Errors
-    ///
-    /// Returns an internal error when its caller supplies no governed buffer, a
-    /// winner or attempt manifest is missing, or finalized bytes contradict the
-    /// manifest's exact length or SHA-256.
-    ///
-    /// # Cancellation
-    ///
-    /// Pre-manifest temporary files are proven orphans and removed. Complete
-    /// manifests without a winner re-enter the same create-new election; elected
-    /// attempts finish rename, and non-winning attempts remove only their own
-    /// files. Cancellation retains every unresolved durable boundary for retry.
-    pub(crate) async fn recover(
-        &self,
-        chunk: &mut [u8],
-    ) -> Result<Vec<StagedArtifactClaim>, ScribeError> {
-        if chunk.is_empty() {
-            return Err(ScribeError::Internal {
-                detail: "Scribe stage recovery requires a governed buffer".to_owned(),
-            });
-        }
-        let mut claims = Vec::new();
-        let mut entries = match tokio::fs::read_dir(&self.root).await {
-            Ok(entries) => entries,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(claims),
-            Err(error) => return Err(stage_io("scan staged namespace")(error)),
-        };
-        let mut paths = Vec::new();
-        while let Some(entry) = entries
-            .next_entry()
-            .await
-            .map_err(stage_io("scan stage entry"))?
-        {
-            paths.push(entry.path());
-        }
-        paths.sort();
-
-        let winner_paths = paths
-            .iter()
-            .filter(|path| path.extension().and_then(|value| value.to_str()) == Some("winner"))
-            .cloned()
-            .collect::<Vec<_>>();
-        for winner_path in &winner_paths {
-            claims.push(self.load_winner(winner_path, chunk).await?);
-        }
-
-        let manifest_paths = paths
-            .iter()
-            .filter(|path| {
-                path.file_name()
-                    .and_then(|name| name.to_str())
-                    .is_some_and(|name| name.ends_with(".attempt.json"))
-            })
-            .cloned()
-            .collect::<Vec<_>>();
-        for manifest_path in &manifest_paths {
-            let manifest = read_attempt_manifest(manifest_path).await?;
-            validate_attempt_manifest_path(&manifest, manifest_path)?;
-            let winner_path = self
-                .root
-                .join(format!("{}.winner", manifest.logical_identity));
-            let winner_names_manifest = winner_paths.iter().any(|path| path == &winner_path)
-                && tokio::fs::read_to_string(&winner_path)
-                    .await
-                    .map_err(stage_io("read winner marker during orphan classification"))?
-                    == manifest_path
-                        .file_name()
-                        .and_then(|name| name.to_str())
-                        .ok_or_else(|| ScribeError::Internal {
-                            detail: "attempt manifest lacks a safe filename".to_owned(),
-                        })?;
-            if winner_names_manifest {
-                continue;
-            }
-            match self
-                .elect_recovered_manifest(&manifest, manifest_path, chunk)
-                .await?
-            {
-                Some(claim) => claims.push(claim),
-                None => {
-                    self.cleanup_recovered_attempt(&manifest, manifest_path)
-                        .await?;
-                }
-            }
-        }
-
-        for path in paths {
-            let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
-                continue;
-            };
-            let is_attempt_payload = name.ends_with(".par.tmp") || name.ends_with(".parquet");
-            if !is_attempt_payload {
-                continue;
-            }
-            let manifest_name = if let Some(prefix) = name.strip_suffix(".par.tmp") {
-                format!("{prefix}.attempt.json")
-            } else if let Some(prefix) = name.strip_suffix(".parquet") {
-                format!("{prefix}.attempt.json")
-            } else {
-                continue;
-            };
-            if tokio::fs::metadata(self.root.join(manifest_name))
-                .await
-                .is_err()
-            {
-                self.remove_recovered_bytes(&path).await?;
-            }
-        }
-        sync_directory(&self.root).await?;
-        claims.sort_by(|left, right| left.logical_identity.cmp(&right.logical_identity));
-        claims.dedup_by(|left, right| left.logical_identity == right.logical_identity);
-        Ok(claims)
-    }
-
-    /// Re-enters create-new election for one fsynced pre-election manifest.
-    ///
-    /// Returns `Some` for the winner and `None` when another attempt already won.
-    ///
-    /// # Errors
-    ///
-    /// Returns an internal error when winner creation, fsync, or elected rename fails.
-    async fn elect_recovered_manifest(
-        &self,
-        manifest: &AttemptManifest,
-        manifest_path: &Path,
-        chunk: &mut [u8],
-    ) -> Result<Option<StagedArtifactClaim>, ScribeError> {
-        let winner_path = self
-            .root
-            .join(format!("{}.winner", manifest.logical_identity));
-        let manifest_name = manifest_path
-            .file_name()
-            .and_then(|name| name.to_str())
-            .ok_or_else(|| ScribeError::Internal {
-                detail: "recovered attempt manifest lacks a safe filename".to_owned(),
-            })?;
-        match tokio::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&winner_path)
-            .await
-        {
-            Ok(mut winner) => {
-                winner
-                    .write_all(manifest_name.as_bytes())
-                    .await
-                    .map_err(stage_io("write recovered winner marker"))?;
-                winner
-                    .sync_all()
-                    .await
-                    .map_err(stage_io("fsync recovered winner marker"))?;
-                sync_directory(&self.root).await?;
-                Ok(Some(self.load_winner(&winner_path, chunk).await?))
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Ok(None),
-            Err(error) => Err(stage_io("elect recovered Scribe stage")(error)),
-        }
-    }
-
-    /// Removes one proven non-winning attempt's exact local files.
-    ///
-    /// # Errors
-    ///
-    /// Returns an internal error when removal or fsync fails.
-    async fn cleanup_recovered_attempt(
-        &self,
-        manifest: &AttemptManifest,
-        manifest_path: &Path,
-    ) -> Result<(), ScribeError> {
-        let prefix = format!("{}.{}", manifest.logical_identity, manifest.attempt_id);
-        for path in [
-            self.root.join(format!("{prefix}.par.tmp")),
-            self.root.join(format!("{prefix}.parquet")),
-            manifest_path.to_path_buf(),
-        ] {
-            self.remove_recovered_bytes(&path).await?;
-        }
-        sync_directory(&self.root).await
-    }
-
-    /// Removes one exact recovered path inside the stage namespace.
+    /// Removes one exact namespace path and fsyncs the namespace.
     ///
     /// # Errors
     ///
@@ -508,14 +193,15 @@ impl ScribeStaging {
 
     /// Atomically persists the complete generation/member publication transaction.
     ///
-    /// The manifest is written only after every artifact has won or joined the
-    /// same local election. It precedes upload, so an ambiguous PUT or process
-    /// loss can be reconciled without reconstructing Arrow state.
+    /// The manifest is written after every object of the claim has been
+    /// streamed and its remote length confirmed, and before the fenced catalog
+    /// commit, so a process loss between the two reconciles without
+    /// reconstructing Arrow state.
     ///
     /// # Errors
     ///
-    /// Returns an internal error when publication facts contradict elected
-    /// artifacts or the durable atomic write/fsync sequence fails.
+    /// Returns an internal error when publication facts contradict the
+    /// generation identity or the durable atomic write/fsync sequence fails.
     ///
     /// # Cancellation
     ///
@@ -526,16 +212,14 @@ impl ScribeStaging {
         logical_identity: &str,
         actor_stream: StreamIdentity,
         rows: &[FileListArtifactInsert],
-        claims: &[StagedArtifactClaim],
     ) -> Result<(), ScribeError> {
-        validate_publication(logical_identity, actor_stream, rows, claims)?;
+        validate_publication(logical_identity, actor_stream, rows)?;
         let manifest = PublicationManifest {
             version: PUBLICATION_MANIFEST_VERSION,
             logical_identity: logical_identity.to_owned(),
             actor_node_id: actor_stream.node_id.as_uuid(),
             actor_writer_epoch: actor_stream.writer_epoch.as_i64(),
             rows: rows.iter().map(DurableFileListRow::from).collect(),
-            claims: claims.to_vec(),
         };
         let final_path = self
             .root
@@ -573,6 +257,9 @@ impl ScribeStaging {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => return Err(stage_io("stat Scribe publication manifest")(error)),
         }
+        tokio::fs::create_dir_all(&self.root)
+            .await
+            .map_err(stage_io("create Scribe publication namespace"))?;
         write_bytes_fsynced(&temporary_path, &manifest_bytes).await?;
         sync_directory(&self.root).await?;
         tokio::fs::rename(&temporary_path, &final_path)
@@ -583,26 +270,22 @@ impl ScribeStaging {
 
     /// Loads and validates every durable publication before startup readiness.
     ///
+    /// Any other file in the namespace (an interrupted manifest write, or a
+    /// local object copy, attempt manifest or winner marker left by an older
+    /// release) is unreferenced and removed.
+    ///
     /// # Errors
     ///
-    /// Returns an internal error for a missing caller-owned governed buffer, an
-    /// unknown version, malformed JSON, unsafe identity, missing finalized
-    /// artifact, or contradictory row, digest, length, ordinal, or
-    /// actor-fence facts.
+    /// Returns an internal error for an unknown version, malformed JSON,
+    /// unsafe identity, or contradictory row, ordinal or actor-fence facts.
     ///
     /// # Cancellation
     ///
-    /// Cancellation stops the scan without mutating staged artifacts or
-    /// publication manifests; the full validation pass is safe to retry.
+    /// Cancellation stops the scan; every removal is idempotent and the full
+    /// validation pass is safe to retry.
     pub(crate) async fn recover_publications(
         &self,
-        chunk: &mut [u8],
     ) -> Result<Vec<RecoveredPublication>, ScribeError> {
-        if chunk.is_empty() {
-            return Err(ScribeError::Internal {
-                detail: "Scribe publication recovery requires a governed buffer".to_owned(),
-            });
-        }
         let mut recovered = Vec::new();
         let mut entries = match tokio::fs::read_dir(&self.root).await {
             Ok(entries) => entries,
@@ -615,19 +298,12 @@ impl ScribeStaging {
             .map_err(stage_io("scan publication manifest entry"))?
         {
             let path = entry.path();
-            if path
-                .file_name()
-                .and_then(|name| name.to_str())
-                .is_some_and(|name| name.ends_with(".publication.tmp"))
-            {
-                self.remove_recovered_bytes(&path).await?;
-                continue;
-            }
             if !path
                 .file_name()
                 .and_then(|name| name.to_str())
                 .is_some_and(|name| name.ends_with(".publication.json"))
             {
+                self.remove_recovered_bytes(&path).await?;
                 continue;
             }
             let bytes = read_bounded_publication_manifest(&path).await?;
@@ -649,53 +325,15 @@ impl ScribeStaging {
                 .into_iter()
                 .map(FileListArtifactInsert::try_from)
                 .collect::<Result<Vec<_>, _>>()?;
-            validate_publication(
-                &manifest.logical_identity,
-                actor_stream,
-                &rows,
-                &manifest.claims,
-            )?;
-            for claim in &manifest.claims {
-                verify_staged_artifact(&claim.staged_path, claim.sha256, claim.length, chunk)
-                    .await?;
-            }
+            validate_publication(&manifest.logical_identity, actor_stream, &rows)?;
             recovered.push(RecoveredPublication {
                 logical_identity: manifest.logical_identity,
                 actor_stream,
                 rows,
-                claims: manifest.claims,
             });
         }
         recovered.sort_by(|left, right| left.logical_identity.cmp(&right.logical_identity));
         Ok(recovered)
-    }
-
-    /// Removes only a finalized local stage after durable catalog convergence.
-    ///
-    /// # Errors
-    ///
-    /// Returns an internal error when exact local cleanup or parent fsync fails.
-    ///
-    /// # Cancellation
-    ///
-    /// Cancellation may leave a subset of exact local files removed. Repeating
-    /// cleanup is safe because absence is accepted and staged-byte retirement
-    /// occurs only after the namespace fsync completes.
-    pub(crate) async fn cleanup_published(
-        &self,
-        claim: &StagedArtifactClaim,
-    ) -> Result<(), ScribeError> {
-        for path in [
-            claim.staged_path.clone(),
-            self.root.join(format!(
-                "{}.{}.attempt.json",
-                claim.logical_identity, claim.attempt_id
-            )),
-            self.root.join(format!("{}.winner", claim.logical_identity)),
-        ] {
-            self.remove_recovered_bytes(&path).await?;
-        }
-        Ok(())
     }
 
     /// Removes a converged generation/member publication manifest.
@@ -723,47 +361,6 @@ impl ScribeStaging {
                 .join(format!("{logical_identity}.publication.json")),
         )
         .await
-    }
-
-    /// Resolves one durable winner marker into its finalized claim.
-    ///
-    /// # Errors
-    ///
-    /// Returns an internal error when the marker or manifest is unsafe,
-    /// unreadable, malformed, cannot complete its elected rename, or when the
-    /// finalized bytes contradict their manifest length or SHA-256.
-    ///
-    /// # Cancellation
-    ///
-    /// Cancellation may interrupt the rename/fsync sequence, but preserves the
-    /// winner and attempt manifest needed to retry the same recovery.
-    async fn load_winner(
-        &self,
-        winner_path: &Path,
-        chunk: &mut [u8],
-    ) -> Result<StagedArtifactClaim, ScribeError> {
-        let manifest_name = tokio::fs::read_to_string(winner_path)
-            .await
-            .map_err(stage_io("read winner marker"))?;
-        if !safe_component(&manifest_name) {
-            return Err(ScribeError::Internal {
-                detail: "winner marker references an unsafe manifest".to_owned(),
-            });
-        }
-        let manifest_path = self.root.join(manifest_name);
-        let manifest = read_attempt_manifest(&manifest_path).await?;
-        validate_attempt_manifest_path(&manifest, &manifest_path)?;
-        let prefix = format!("{}.{}", manifest.logical_identity, manifest.attempt_id);
-        let temporary = self.root.join(format!("{prefix}.par.tmp"));
-        let finalized = self.root.join(format!("{prefix}.parquet"));
-        if tokio::fs::metadata(&finalized).await.is_err() {
-            tokio::fs::rename(&temporary, &finalized)
-                .await
-                .map_err(stage_io("recover elected stage rename"))?;
-            sync_directory(&self.root).await?;
-        }
-        verify_staged_artifact(&finalized, manifest.sha256, manifest.length, chunk).await?;
-        Ok(claim(&manifest, finalized))
     }
 }
 
@@ -795,62 +392,24 @@ async fn read_bounded_publication_manifest(path: &Path) -> Result<Vec<u8>, Scrib
     Ok(bytes)
 }
 
-/// Reads one bounded attempt manifest during startup classification.
-///
-/// # Errors
-///
-/// Returns an internal error when the file cannot be read within the shared
-/// durable-metadata bound or its JSON shape is invalid.
-async fn read_attempt_manifest(path: &Path) -> Result<AttemptManifest, ScribeError> {
-    let bytes = read_bounded_publication_manifest(path).await?;
-    serde_json::from_slice(&bytes).map_err(|error| ScribeError::Internal {
-        detail: format!("decode Scribe attempt manifest: {error}"),
-    })
-}
-
-/// Proves an attempt manifest's durable filename matches its embedded identity.
-///
-/// # Errors
-///
-/// Returns an internal error for unsafe identity components or a filename that
-/// does not equal `<logical>.<attempt>.attempt.json`.
-fn validate_attempt_manifest_path(
-    manifest: &AttemptManifest,
-    path: &Path,
-) -> Result<(), ScribeError> {
-    let expected = format!(
-        "{}.{}.attempt.json",
-        manifest.logical_identity, manifest.attempt_id
-    );
-    if !safe_component(&manifest.logical_identity)
-        || path.file_name().and_then(|name| name.to_str()) != Some(expected.as_str())
-    {
-        return Err(ScribeError::Internal {
-            detail: "attempt manifest path contradicts its embedded identity".to_owned(),
-        });
-    }
-    Ok(())
-}
-
 /// Validates one generation/member transaction without performing IO.
 ///
 /// # Errors
 ///
-/// Returns [`ScribeError::Internal`] when the publication is incomplete, uses
-/// an unsafe identity, exceeds the durable ordinal range, contradicts an
-/// elected artifact, or crosses generation, member, or actor-fence identity.
+/// Returns [`ScribeError::Internal`] when the publication is empty, uses an
+/// unsafe identity, exceeds the durable ordinal range, or crosses generation,
+/// member, or actor-fence identity.
 fn validate_publication(
     logical_identity: &str,
     actor_stream: StreamIdentity,
     rows: &[FileListArtifactInsert],
-    claims: &[StagedArtifactClaim],
 ) -> Result<(), ScribeError> {
-    if !safe_component(logical_identity) || rows.is_empty() || rows.len() != claims.len() {
+    if !safe_component(logical_identity) || rows.is_empty() {
         return Err(ScribeError::Internal {
             detail: "incomplete Scribe generation publication manifest".to_owned(),
         });
     }
-    for (ordinal, (row, claim)) in rows.iter().zip(claims).enumerate() {
+    for (ordinal, row) in rows.iter().enumerate() {
         let expected_ordinal = i16::try_from(ordinal).map_err(|_| ScribeError::Internal {
             detail: "Scribe publication ordinal exceeds durable range".to_owned(),
         })?;
@@ -860,14 +419,6 @@ fn validate_publication(
             Some("node identity")
         } else if row.writer_epoch != actor_stream.writer_epoch.as_i64() {
             Some("writer epoch")
-        } else if row.file_path != claim.object_key {
-            Some("object key")
-        } else if row.file_checksum != hex::encode(claim.sha256) {
-            Some("object checksum")
-        } else if row.file_size != i64::try_from(claim.length).unwrap_or(-1) {
-            Some("object length")
-        } else if !claim.logical_identity.starts_with(logical_identity) {
-            Some("logical identity")
         } else {
             None
         };
@@ -896,150 +447,6 @@ fn validate_publication(
     Ok(())
 }
 
-/// Builds the public claim from one validated durable attempt manifest.
-fn claim(manifest: &AttemptManifest, staged_path: PathBuf) -> StagedArtifactClaim {
-    StagedArtifactClaim {
-        logical_identity: manifest.logical_identity.clone(),
-        attempt_id: manifest.attempt_id,
-        staged_path,
-        object_key: manifest.object_key.clone(),
-        sha256: manifest.sha256,
-        length: manifest.length,
-    }
-}
-
-/// Copies and hashes one exact local artifact before manifest publication.
-///
-/// # Errors
-///
-/// Returns an internal error for source/destination IO, length overflow, or a
-/// copied length or SHA-256 digest that contradicts the manifest expectation.
-///
-/// # Cancellation
-///
-/// Cancellation may leave an incomplete temporary stage. Because no winner
-/// references it yet, a retry or losing-attempt cleanup can safely replace it.
-async fn copy_fsynced(
-    source: &Path,
-    destination: &Path,
-    expected_sha256: [u8; 32],
-    expected_len: u64,
-    chunk: &mut [u8],
-) -> Result<(), ScribeError> {
-    let mut input = tokio::fs::File::open(source)
-        .await
-        .map_err(stage_io("open encoded stage"))?;
-    let mut output = tokio::fs::File::create(destination)
-        .await
-        .map_err(stage_io("create attempt stage"))?;
-    let mut written = 0_u64;
-    let mut digest = Sha256::new();
-    loop {
-        let read = input
-            .read(chunk)
-            .await
-            .map_err(stage_io("read encoded stage"))?;
-        if read == 0 {
-            break;
-        }
-        output
-            .write_all(&chunk[..read])
-            .await
-            .map_err(stage_io("write attempt stage"))?;
-        digest.update(&chunk[..read]);
-        written = written
-            .checked_add(read as u64)
-            .ok_or_else(|| ScribeError::Internal {
-                detail: "Scribe staged length overflow".to_owned(),
-            })?;
-    }
-    let actual_sha256: [u8; 32] = digest.finalize().into();
-    if written != expected_len || actual_sha256 != expected_sha256 {
-        return Err(ScribeError::Internal {
-            detail: "Scribe staged bytes contradict manifest".to_owned(),
-        });
-    }
-    output
-        .sync_all()
-        .await
-        .map_err(stage_io("fsync attempt stage"))
-}
-
-/// Re-streams one finalized stage through the caller-owned bounded buffer.
-///
-/// The verifier proves both manifest dimensions before an elected claim can
-/// become visible to a mover or startup publication recovery.
-///
-/// # Errors
-///
-/// Returns an internal error when the artifact cannot be read, the buffer is
-/// empty, its length overflows, or its exact length or SHA-256 contradicts the
-/// manifest.
-///
-/// # Cancellation
-///
-/// Cancellation does not mutate the finalized artifact or its durable markers;
-/// a later recovery retries the complete verification before returning a claim.
-async fn verify_staged_artifact(
-    path: &Path,
-    expected_sha256: [u8; 32],
-    expected_len: u64,
-    chunk: &mut [u8],
-) -> Result<(), ScribeError> {
-    if chunk.is_empty() {
-        return Err(ScribeError::Internal {
-            detail: "Scribe stage verification requires a governed buffer".to_owned(),
-        });
-    }
-    let mut input = tokio::fs::File::open(path)
-        .await
-        .map_err(stage_io("open finalized stage for verification"))?;
-    let mut read_bytes = 0_u64;
-    let mut digest = Sha256::new();
-    loop {
-        let read = input
-            .read(chunk)
-            .await
-            .map_err(stage_io("read finalized stage for verification"))?;
-        if read == 0 {
-            break;
-        }
-        digest.update(&chunk[..read]);
-        read_bytes = read_bytes
-            .checked_add(read as u64)
-            .ok_or_else(|| ScribeError::Internal {
-                detail: "Scribe staged verification length overflow".to_owned(),
-            })?;
-    }
-    let actual_sha256: [u8; 32] = digest.finalize().into();
-    if read_bytes != expected_len || actual_sha256 != expected_sha256 {
-        return Err(ScribeError::Internal {
-            detail: "Scribe finalized stage bytes contradict manifest".to_owned(),
-        });
-    }
-    Ok(())
-}
-
-/// Writes and fsyncs one attempt manifest.
-///
-/// # Errors
-///
-/// Returns an internal error when serialization, creation, writing, or fsync fails.
-///
-/// # Cancellation
-///
-/// Cancellation may leave an incomplete unreferenced manifest; election does
-/// not expose it until the subsequent winner marker is durably created.
-async fn write_manifest_fsynced<T: Serialize>(
-    path: &Path,
-    manifest: &T,
-) -> Result<(), ScribeError> {
-    let bytes = serde_json::to_vec(manifest).map_err(|error| ScribeError::Internal {
-        detail: format!("encode Scribe attempt manifest: {error}"),
-    })?;
-    write_bytes_fsynced(path, &bytes).await
-}
-
 /// Writes and fsyncs one already bounded manifest representation.
 ///
 /// # Errors
@@ -1053,13 +460,13 @@ async fn write_manifest_fsynced<T: Serialize>(
 async fn write_bytes_fsynced(path: &Path, bytes: &[u8]) -> Result<(), ScribeError> {
     let mut file = tokio::fs::File::create(path)
         .await
-        .map_err(stage_io("create attempt manifest"))?;
+        .map_err(stage_io("create publication manifest"))?;
     file.write_all(bytes)
         .await
-        .map_err(stage_io("write attempt manifest"))?;
+        .map_err(stage_io("write publication manifest"))?;
     file.sync_all()
         .await
-        .map_err(stage_io("fsync attempt manifest"))
+        .map_err(stage_io("fsync publication manifest"))
 }
 
 /// Fsyncs the staging directory after a namespace mutation.
@@ -1157,289 +564,24 @@ pub(crate) mod tests {
             },
         )
     }
-    use sha2::Sha256;
+    use sha2::{Digest as _, Sha256};
 
     use super::*;
-
-    /// Proves one competing attempt wins and restart reconstructs the same mover claim.
-    #[tokio::test]
-    async fn staged_publication_race_has_one_mover_and_recovers_every_manifest_boundary() {
-        let directory = tempfile::tempdir().expect("stage root");
-        let source = directory.path().join("source.parquet");
-        let content = b"one immutable candidate";
-        tokio::fs::write(&source, content)
-            .await
-            .expect("source write");
-        let staging = ScribeStaging::new(directory.path());
-        let identity =
-            ParquetObjectIdentity::new("tenant/table/artifact.parquet").expect("object key");
-        let digest = Sha256::digest(content).into();
-        let first = staging
-            .stage_and_elect(
-                "member-0",
-                &source,
-                &identity,
-                digest,
-                content.len() as u64,
-                &mut [0_u8; 3],
-            )
-            .await
-            .expect("first election");
-        let second = staging
-            .stage_and_elect(
-                "member-0",
-                &source,
-                &identity,
-                digest,
-                content.len() as u64,
-                &mut [0_u8; 5],
-            )
-            .await
-            .expect("second election");
-        assert!(matches!(first, StageElection::Winner(_)));
-        assert!(matches!(second, StageElection::ExistingWinner(_)));
-        let recovered = staging
-            .recover(&mut [0_u8; 3])
-            .await
-            .expect("restart recovery");
-        assert_eq!(recovered.len(), 1);
-        assert_eq!(
-            tokio::fs::read(&recovered[0].staged_path)
-                .await
-                .expect("stage read"),
-            content
-        );
-        staging
-            .cleanup_published(&recovered[0])
-            .await
-            .expect("post-publication cleanup");
-        assert!(
-            staging
-                .recover(&mut [0_u8; 3])
-                .await
-                .expect("empty recovery")
-                .is_empty()
-        );
-    }
-
-    /// Proves a same-length source mutation fails before it can elect a winner.
-    ///
-    /// # Panics
-    ///
-    /// Panics when isolated filesystem setup fails, a contradictory copy creates
-    /// a winner marker, or recovery cannot reclaim its unreferenced temporary.
-    #[tokio::test]
-    async fn same_length_source_mutation_fails_before_election_and_is_reclaimable() {
-        let directory = tempfile::tempdir().expect("stage root");
-        let source = directory.path().join("source.parquet");
-        let expected = b"original bytes";
-        let mutated = b"mutated! bytes";
-        assert_eq!(expected.len(), mutated.len(), "same-length fixture");
-        tokio::fs::write(&source, mutated)
-            .await
-            .expect("mutated source write");
-        let staging = ScribeStaging::new(directory.path());
-        let identity =
-            ParquetObjectIdentity::new("tenant/table/artifact.parquet").expect("object key");
-
-        let result = staging
-            .stage_and_elect(
-                "member-0",
-                &source,
-                &identity,
-                Sha256::digest(expected).into(),
-                expected.len() as u64,
-                &mut [0_u8; 3],
-            )
-            .await;
-        assert!(result.is_err(), "contradictory source must fail");
-        assert!(!staging.root.join("member-0.winner").exists());
-        assert!(
-            staging
-                .recover(&mut [0_u8; 3])
-                .await
-                .expect("reclaim contradictory temporary")
-                .is_empty()
-        );
-        assert!(!staging.root.join("member-0.winner").exists());
-    }
-
-    /// Proves recovery rejects a same-length corrupted finalized winner claim.
-    ///
-    /// # Panics
-    ///
-    /// Panics when isolated filesystem setup fails, staging does not elect a
-    /// winner, or recovery returns a claim for contradictory finalized bytes.
-    #[tokio::test]
-    async fn same_length_corrupted_finalized_winner_fails_recovery_without_claim() {
-        let directory = tempfile::tempdir().expect("stage root");
-        let source = directory.path().join("source.parquet");
-        let content = b"trusted stage";
-        let corrupt = b"corrupt stage";
-        assert_eq!(content.len(), corrupt.len(), "same-length fixture");
-        tokio::fs::write(&source, content)
-            .await
-            .expect("source write");
-        let staging = ScribeStaging::new(directory.path());
-        let identity =
-            ParquetObjectIdentity::new("tenant/table/artifact.parquet").expect("object key");
-        let claim = match staging
-            .stage_and_elect(
-                "member-0",
-                &source,
-                &identity,
-                Sha256::digest(content).into(),
-                content.len() as u64,
-                &mut [0_u8; 3],
-            )
-            .await
-            .expect("stage winner")
-        {
-            StageElection::Winner(claim) => claim,
-            StageElection::ExistingWinner(_) => panic!("fresh stage must elect a winner"),
-        };
-        tokio::fs::write(&claim.staged_path, corrupt)
-            .await
-            .expect("corrupt finalized stage");
-
-        assert!(staging.recover(&mut [0_u8; 3]).await.is_err());
-        assert!(
-            claim.staged_path.exists(),
-            "failed recovery retains evidence"
-        );
-        assert!(staging.root.join("member-0.winner").exists());
-    }
-
-    /// Proves the four crash cuts classify only pre-manifest data as
-    /// orphan and complete every manifest-backed winner lifecycle.
-    ///
-    /// # Panics
-    ///
-    /// Panics when isolated filesystem setup fails or recovery deletes a
-    /// manifest-backed attempt, retains an orphan, or fails to finish rename.
-    #[tokio::test]
-    async fn recovery_covers_pre_manifest_manifest_election_and_rename_crash_cuts() {
-        let content = b"crash boundary candidate";
-        let digest: [u8; 32] = Sha256::digest(content).into();
-        for boundary in 0_u8..4 {
-            let directory = tempfile::tempdir().expect("stage root");
-            let staging = ScribeStaging::new(directory.path());
-            tokio::fs::create_dir_all(&staging.root)
-                .await
-                .expect("stage namespace");
-            let logical_identity = "member-0";
-            let attempt_id = Uuid::now_v7();
-            let prefix = format!("{logical_identity}.{attempt_id}");
-            let temporary = staging.root.join(format!("{prefix}.par.tmp"));
-            let finalized = staging.root.join(format!("{prefix}.parquet"));
-            let manifest_path = staging.root.join(format!("{prefix}.attempt.json"));
-            let winner_path = staging.root.join(format!("{logical_identity}.winner"));
-            let source = directory.path().join("source.parquet");
-            tokio::fs::write(&source, content)
-                .await
-                .expect("source write");
-            copy_fsynced(
-                &source,
-                &temporary,
-                digest,
-                content.len() as u64,
-                &mut [0_u8; 4],
-            )
-            .await
-            .expect("temporary stage");
-            if boundary >= 1 {
-                write_manifest_fsynced(
-                    &manifest_path,
-                    &AttemptManifest {
-                        logical_identity: logical_identity.to_owned(),
-                        attempt_id,
-                        object_key: "tenant/table/candidate.parquet".to_owned(),
-                        sha256: digest,
-                        length: content.len() as u64,
-                    },
-                )
-                .await
-                .expect("attempt manifest");
-            }
-            if boundary >= 2 {
-                tokio::fs::write(
-                    &winner_path,
-                    manifest_path
-                        .file_name()
-                        .expect("manifest filename")
-                        .to_str()
-                        .expect("UTF-8 manifest filename"),
-                )
-                .await
-                .expect("winner marker");
-                tokio::fs::File::open(&winner_path)
-                    .await
-                    .expect("open winner")
-                    .sync_all()
-                    .await
-                    .expect("fsync winner");
-            }
-            if boundary >= 3 {
-                tokio::fs::rename(&temporary, &finalized)
-                    .await
-                    .expect("finalized rename");
-            }
-            sync_directory(&staging.root).await.expect("boundary fsync");
-
-            let recovered = staging
-                .recover(&mut [0_u8; 4])
-                .await
-                .expect("restart recovery");
-            if boundary == 0 {
-                assert!(recovered.is_empty());
-                assert!(!temporary.exists());
-            } else {
-                assert_eq!(recovered.len(), 1, "boundary {boundary}");
-                assert_eq!(
-                    tokio::fs::read(&recovered[0].staged_path)
-                        .await
-                        .expect("winner bytes"),
-                    content
-                );
-                assert!(!temporary.exists());
-                assert!(finalized.exists());
-            }
-        }
-    }
 
     /// Proves restart loads a typed publication transaction without Arrow replay.
     ///
     /// # Panics
     ///
-    /// Panics when staging, election, or persisting or recovering the manifest
-    /// fails, or recovery does not return exactly the one publication with its
-    /// writer stream and the staged object key.
+    /// Panics when persisting or recovering the manifest fails, recovery does
+    /// not return exactly the one publication with its writer stream and object
+    /// key, or an unreferenced namespace file survives recovery.
     #[tokio::test]
     async fn publication_manifest_recovers_rows_and_source_fence_fail_closed() {
         let directory = tempfile::tempdir().expect("stage root");
-        let source = directory.path().join("source.parquet");
         let content = b"durable publication candidate";
-        tokio::fs::write(&source, content)
-            .await
-            .expect("source write");
         let staging = ScribeStaging::new(directory.path());
         let object_key = "tenant/table/generation.parquet";
-        let identity = ParquetObjectIdentity::new(object_key).expect("object key");
         let digest: [u8; 32] = Sha256::digest(content).into();
-        let claim = match staging
-            .stage_and_elect(
-                "generation-7-artifact-0",
-                &source,
-                &identity,
-                digest,
-                content.len() as u64,
-                &mut [0_u8; 8],
-            )
-            .await
-            .expect("stage election")
-        {
-            StageElection::Winner(claim) | StageElection::ExistingWinner(claim) => claim,
-        };
         let node_id = Uuid::now_v7();
         let actor = StreamIdentity::new(
             crate::scribe::stream_identity::NodeId::new(node_id),
@@ -1480,16 +622,21 @@ pub(crate) mod tests {
             ),
         }];
         staging
-            .persist_publication("generation-7", actor, &rows, &[claim])
+            .persist_publication("generation-7", actor, &rows)
             .await
             .expect("publication manifest");
+        let legacy_copy = staging.root.join("generation-7-artifact-0.winner");
+        tokio::fs::write(&legacy_copy, b"older release")
+            .await
+            .expect("legacy namespace file");
 
         let recovered = staging
-            .recover_publications(&mut [0_u8; 8])
+            .recover_publications()
             .await
             .expect("publication recovery");
         assert_eq!(recovered.len(), 1);
         assert_eq!(recovered[0].actor_stream, actor);
         assert_eq!(recovered[0].rows[0].file_path, object_key);
+        assert!(!legacy_copy.exists(), "unreferenced namespace file removed");
     }
 }

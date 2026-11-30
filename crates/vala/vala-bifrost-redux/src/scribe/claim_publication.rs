@@ -21,7 +21,6 @@ use crate::parquet::object_uploader::VerifiedParquetObject;
 use crate::scribe::assembly::{ScribeAssemblyKey, StagedMemberId, StagingClaim};
 use crate::scribe::file_list_writer::{self, FileListCommitKey};
 use crate::scribe::hot_stage::{ClaimCommit, DirectMember, ScribeHotStage, StagedLsnRange};
-use crate::scribe::memory::PARQUET_TRANSFER_BUFFER_BYTES;
 use crate::scribe::parquet_writer::BoundedParquetArtifactSet;
 use crate::scribe::persistence::{
     ScribePublicationOutcome, ScribePublicationReconciler, ScribeStageMover,
@@ -78,7 +77,7 @@ pub struct PublishedClaim {
 pub struct ClaimPublisher {
     /// Durable staged namespace holding the members being replaced.
     stage: Arc<ScribeHotStage>,
-    /// Local election, publication manifest, and verified upload owner.
+    /// Publication manifest and streamed-object owner.
     mover: ScribeStageMover,
     /// Fenced `file_list` transaction owner.
     reconciler: ScribePublicationReconciler,
@@ -100,6 +99,16 @@ impl ClaimPublisher {
             reconciler,
             hot_sources: None,
         }
+    }
+
+    /// Returns the object storage this publisher's final objects stream into.
+    ///
+    /// # Panics
+    ///
+    /// Panics when called outside a Tokio runtime.
+    #[must_use]
+    pub(crate) fn remote_objects(&self) -> crate::scribe::parquet_writer::RemoteObjects {
+        self.mover.remote_objects()
     }
 
     /// Binds the authority registry whose staged leases cleanup must respect.
@@ -354,9 +363,9 @@ impl ClaimPublisher {
 
     /// Publishes one assembled claim and retires its contributing members.
     ///
-    /// Every step before the fenced commit is repeatable: staging elects the
-    /// same local winner, upload converges the same verified object, and the
-    /// publication manifest names the same rows. An uncertain commit therefore
+    /// Every step before the fenced commit is repeatable: the objects were
+    /// streamed to their deterministic unpublished keys, which a retry writes
+    /// again, and the publication manifest names the same rows. An uncertain commit therefore
     /// leaves the members claimed and the WAL authoritative, which is what a
     /// retry needs to resume the identical publication.
     ///
@@ -381,8 +390,9 @@ impl ClaimPublisher {
     ///
     /// # Cancellation
     ///
-    /// Cancellation before the commit leaves elected stages, uploaded objects,
-    /// and a publication manifest as deterministic recovery evidence.
+    /// Cancellation before the commit leaves uploaded unpublished objects and
+    /// possibly a publication manifest, which restart discards when the rows
+    /// never committed.
     /// Cancellation after it leaves members published and their local files
     /// present; retirement is idempotent and resumes.
     pub async fn publish(
@@ -396,11 +406,7 @@ impl ClaimPublisher {
             request.sort_order_id,
             request.wal,
         )?;
-        let mut chunk = vec![0_u8; PARQUET_TRANSFER_BUFFER_BYTES];
-        let (claims, verified) = self
-            .mover
-            .stage_and_upload_candidate(request.object_base, request.artifacts, &mut chunk)
-            .await?;
+        let verified = ScribeStageMover::streamed_objects(request.artifacts)?;
         validate_promotion_records(&rows, &verified)?;
         // The manifest records the stream that produced the rows, not the pod
         // writing it. They are the same stream for a publication this pod also
@@ -416,7 +422,6 @@ impl ClaimPublisher {
                     request.claim.key().writer_epoch(),
                 ),
                 &rows,
-                &claims,
             )
             .await?;
         self.mark_publication(&request, true)?;
@@ -451,7 +456,7 @@ impl ClaimPublisher {
         self.advance_published(&request, &object_identities, outcome.publication_revision)?;
         self.retire_members(&request, &outcome.commit_key, &object_identities)
             .await?;
-        self.mover.cleanup_published(&claims).await?;
+        self.mover.cleanup_published(request.object_base).await?;
         Ok(PublishedClaim {
             commit_key: outcome.commit_key,
             object_identities,

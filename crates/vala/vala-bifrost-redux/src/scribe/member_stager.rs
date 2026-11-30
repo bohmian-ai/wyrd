@@ -283,7 +283,7 @@ impl ScribeMemberStager {
             request.frozen,
             request.binding,
             crate::scribe::parquet_writer::ArtifactPlan {
-                scratch_dir: &directory,
+                destination: crate::scribe::parquet_writer::ArtifactDestination::Local(&directory),
                 object_base: &object_base,
                 layout: request.layout,
                 first_ordinal: 0,
@@ -302,14 +302,13 @@ impl ScribeMemberStager {
                 staged_bytes = staged_bytes
                     .checked_add(artifact.file_size)
                     .ok_or_else(|| internal("staged member size exceeds u64".to_owned()))?;
-                footers.push(preflight_run(&artifact.scratch_path)?);
-                let file = artifact
-                    .scratch_path
+                let path = artifact.local_file()?;
+                footers.push(preflight_run(path)?);
+                let file = path
                     .file_name()
                     .ok_or_else(|| internal("a staged run has no file name".to_owned()))?;
                 runs.push(named.join(file));
             }
-            encoded.artifacts.retain_for_reconciliation();
             Ok((runs, footers, staged_bytes))
         })?;
         Ok(StagedRuns {

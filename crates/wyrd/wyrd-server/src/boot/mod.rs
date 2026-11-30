@@ -595,14 +595,6 @@ pub async fn compose_bifrost(
                 ServerBootError::Scribe("Scribe role fence exceeds the WAL epoch range".to_owned())
             })?),
         );
-        let scribe_output_volume = bifrost_resources
-            .scribe()
-            .and_then(|resources| resources.output_scratch())
-            .ok_or_else(|| {
-                ServerBootError::Scribe(
-                    "live Scribe role requires a registered output scratch root".to_owned(),
-                )
-            })?;
         let configured_geometry = scribe_config
             .scribe_geometry(
                 resolve_forge_config(&forge_runtime)
@@ -724,8 +716,7 @@ pub async fn compose_bifrost(
             ServerBootError::Scribe(
                 "Scribe publication requires the platform operator pool".to_owned(),
             )
-        })?)
-        .with_output_scratch(scribe_output_volume);
+        })?);
         #[cfg(feature = "test-support")]
         let persistence = persistence.with_test_faults(
             test_controls

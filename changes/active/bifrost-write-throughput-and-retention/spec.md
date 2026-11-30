@@ -1,6 +1,6 @@
 ---
 id: SPEC-bifrost-write-throughput-and-retention
-revision: 8
+revision: 9
 status: approved
 ---
 
@@ -389,6 +389,35 @@ realistic pod rather than on the whole bench host. Per-vCPU readings divide by
 <n>`, default 50 (was a fixed 100). The 0.9× bar of REQ-029 is judged at this
 shape and the default tenant count. Enacted in benchmarks/README.md (case
 isolation paragraph, the writes category row, the throughput definition).
+
+## Revision 9 (maintainer-directed)
+
+Approved by the maintainer after the 16 vCPU / 32 GiB, 50-tenant run measured
+0.80×. The pod's memtable cannot hold every tenant key at the 512 MiB hot
+target, so each key froze below it and was encoded twice (staged run, then
+merged object). OpenObserve pays the same double encode; ClickHouse instead
+writes each flush once as its own part and merges in the background. Scribe
+follows ClickHouse with a floor suited to object storage:
+
+- **Direct floor.** A frozen key whose raw bytes reach a quarter of the hot
+  object target (128 MiB at the default) publishes as its own direct claim,
+  encoded once; smaller keys still stage and merge. Forge compaction merges
+  the smaller hot objects later, off the write path.
+- **Streaming publication.** Every final hot object streams from the encoder
+  into a multipart upload, hashed as it is written; there is no local object
+  file, local copy or upload re-read. A completed upload is confirmed by the
+  remote length; a failed or ambiguous completion fails the attempt and the
+  claim retry rewrites the unpublished key. A full read-back verifies only a
+  committed publication found at restart. The publication manifest names the
+  file-list rows only. A publication not committed at restart is discarded
+  and its claim resumes from its staged runs or retained WAL, which stay
+  authoritative until commit.
+
+The 0.9× bar of REQ-029 still applies at 50 tenants; a 200-tenant run is
+recorded to show where keys fall below the floor. `benchmark:l1:bifrost-reads`
+is run to measure the read impact of the smaller hot objects. Enacted in
+architecture/bifrost-design.md (Append, rotation, and staging; the size-boundary
+table's Scribe hot object row; Assembly and publication).
 
 ## Acceptance and approval
 

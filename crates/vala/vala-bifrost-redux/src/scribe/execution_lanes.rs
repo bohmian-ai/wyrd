@@ -1827,8 +1827,8 @@ pub(crate) struct AssembleClaimOp {
     pub(crate) claim: Box<crate::scribe::assembly::StagingClaim>,
     /// Runs gathered and re-validated for that claim.
     pub(crate) runs: Box<crate::scribe::claim_assembly::ClaimRuns>,
-    /// Claim-owned output directory receiving the sealed objects.
-    pub(crate) scratch_dir: std::path::PathBuf,
+    /// Object storage the sealed objects stream into.
+    pub(crate) remote: crate::scribe::parquet_writer::RemoteObjects,
     /// Scribe capability charged for the batches the writer materializes.
     pub(crate) memory: crate::resources::ScribeResources,
     /// Pod-level owner holding the schema and layout the claim merges under.
@@ -1843,8 +1843,8 @@ pub(crate) struct EncodeDirectOp {
     pub(crate) frozen: Box<FrozenMemtable>,
     /// The direct claim the objects are sealed for.
     pub(crate) direct: Box<crate::scribe::staging_runtime::DirectClaim>,
-    /// Claim-owned output directory receiving the sealed objects.
-    pub(crate) scratch_dir: std::path::PathBuf,
+    /// Object storage the sealed object streams into.
+    pub(crate) remote: crate::scribe::parquet_writer::RemoteObjects,
     /// Scribe capability charged for the batches the writer materializes.
     pub(crate) memory: crate::resources::ScribeResources,
     /// Pod-level owner of the staged lifecycle.
@@ -1899,12 +1899,17 @@ fn execute_persistence_operation(
             let EncodeDirectOp {
                 frozen,
                 direct,
-                scratch_dir,
+                remote,
                 memory,
                 staging,
             } = *operation;
             staging
-                .encode_direct(&direct, &frozen, &scratch_dir, memory)
+                .encode_direct(
+                    &direct,
+                    &frozen,
+                    crate::scribe::parquet_writer::ArtifactDestination::Remote(&remote),
+                    memory,
+                )
                 .map(|artifacts| ScribePersistenceCpuResult::DirectEncoded(Box::new(artifacts)))
         }
         ScribePersistenceCpuOp::RestoreReplay { replayed } => {
@@ -1983,7 +1988,7 @@ fn assemble_claim(operation: AssembleClaimOp) -> Result<ScribePersistenceCpuResu
     let AssembleClaimOp {
         claim,
         runs,
-        scratch_dir,
+        remote,
         memory,
         staging,
     } = operation;
@@ -1992,7 +1997,7 @@ fn assemble_claim(operation: AssembleClaimOp) -> Result<ScribePersistenceCpuResu
             &claim,
             crate::scribe::staging_runtime::AssembleRequest {
                 runs: &runs,
-                scratch_dir: &scratch_dir,
+                destination: crate::scribe::parquet_writer::ArtifactDestination::Remote(&remote),
                 memory,
             },
         )

@@ -12,7 +12,7 @@
 //! the claim's own row and byte facts so the encode half can prove it wrote
 //! exactly the rows the claim promised rather than trusting its own count.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use arrow::datatypes::SchemaRef;
@@ -86,8 +86,9 @@ pub struct AssembleClaimRequest<'a> {
     pub schema: SchemaRef,
     /// Registered physical write recipe the merge and writer obey.
     pub layout: &'a PhysicalLayout,
-    /// Directory receiving the sealed objects before upload.
-    pub scratch_dir: &'a Path,
+    /// Where the sealed objects are written: streamed to object storage in
+    /// production.
+    pub destination: crate::scribe::parquet_writer::ArtifactDestination<'a>,
     /// Deterministic object identity prefix for this claim's objects.
     pub object_base: &'a str,
     /// Approximate encoded size at which one object closes and the next opens.
@@ -222,7 +223,7 @@ impl ClaimAssembler {
         )?;
         let (artifacts, row_group_stats) = encode_ordered_claim(
             ArtifactPlan {
-                scratch_dir: request.scratch_dir,
+                destination: request.destination,
                 object_base: request.object_base,
                 layout: request.layout,
                 first_ordinal: 0,
@@ -423,7 +424,7 @@ mod tests {
                 runs: &runs,
                 schema: Arc::clone(&schema),
                 layout: &layout,
-                scratch_dir: &scratch,
+                destination: crate::scribe::parquet_writer::ArtifactDestination::Local(&scratch),
                 object_base: "claims/one",
                 target_object_bytes: 512 * 1024 * 1024,
                 memory: crate::resources::ScribeResources::for_test(),
@@ -441,7 +442,7 @@ mod tests {
             &assembled
                 .artifacts
                 .iter()
-                .map(|artifact| artifact.scratch_path.clone())
+                .map(|artifact| artifact.local_path.clone().expect("local artifact"))
                 .collect::<Vec<_>>(),
         );
         assert_eq!(merged.len(), 2_048);
@@ -457,7 +458,9 @@ mod tests {
                 runs: &runs,
                 schema,
                 layout: &layout,
-                scratch_dir: &rolled_scratch,
+                destination: crate::scribe::parquet_writer::ArtifactDestination::Local(
+                    &rolled_scratch,
+                ),
                 object_base: "claims/rolled",
                 // The fixture's sequential timestamps encode to a few hundred
                 // bytes, so only a one-byte target guarantees every merged
@@ -478,7 +481,7 @@ mod tests {
                 &rolled
                     .artifacts
                     .iter()
-                    .map(|artifact| artifact.scratch_path.clone())
+                    .map(|artifact| artifact.local_path.clone().expect("local artifact"))
                     .collect::<Vec<_>>(),
             ),
             merged,

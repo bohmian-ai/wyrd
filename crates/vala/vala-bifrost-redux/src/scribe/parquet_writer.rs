@@ -5,6 +5,7 @@
 //! authenticated tenant in its footer rather than in any column, and takes its
 //! partition day from the seal-key (never from row min/max).
 
+use object_store::ObjectStoreExt as _;
 use std::io::{BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -30,7 +31,6 @@ use crate::contracts::ScribeError;
 use crate::parquet::footer::BifrostFooterIdentity;
 use crate::parquet::variant_residual::{VariantWriter, variant_residual_share};
 use crate::parquet::writer_properties::bifrost_writer_properties_with_metadata;
-use crate::resources::ScribeClaimScratch;
 use crate::scribe::memtable::FrozenMemtable;
 use crate::scribe::wal::ScribeAppendMeta;
 use parquet::basic::{Compression, ZstdLevel};
@@ -90,17 +90,15 @@ pub struct ParquetEncoded {
     pub append_metas: Vec<ScribeAppendMeta>,
 }
 
-/// Move-owned nonempty artifact set and its generation scratch authority.
+/// Move-owned nonempty, contiguous artifact set.
 #[derive(Debug)]
 pub struct BoundedParquetArtifactSet {
     /// Contiguous Scribe Parquet artifacts in publication order.
     artifacts: Vec<BoundedParquetArtifact>,
-    /// Exact claim directory the artifacts were written into.
-    scratch: Option<ScribeClaimScratch>,
 }
 
 impl BoundedParquetArtifactSet {
-    /// Creates an encoded set before the caller transfers its scratch owner.
+    /// Creates an encoded set from the artifacts one writer sealed.
     ///
     /// # Errors
     /// Returns an internal error when the encoder produced no artifacts or
@@ -116,60 +114,13 @@ impl BoundedParquetArtifactSet {
                 detail: "Scribe Parquet artifact set must be nonempty and contiguous".to_owned(),
             });
         }
-        Ok(Self {
-            artifacts,
-            scratch: None,
-        })
+        Ok(Self { artifacts })
     }
 
-    /// Transfers the exact generation scratch capability into the sealed set.
-    ///
-    /// # Errors
-    /// Returns an internal error if scratch authority was already attached.
-    pub(crate) fn attach_scratch(
-        &mut self,
-        scratch: ScribeClaimScratch,
-    ) -> Result<(), ScribeError> {
-        if self.scratch.replace(scratch).is_some() {
-            return Err(ScribeError::Internal {
-                detail: "Scribe Parquet artifact set already owns scratch".to_owned(),
-            });
-        }
-        Ok(())
-    }
-
-    /// Returns the ordered sealed artifacts without exposing scratch ownership.
+    /// Returns the ordered sealed artifacts.
     #[must_use]
     pub fn as_slice(&self) -> &[BoundedParquetArtifact] {
         &self.artifacts
-    }
-
-    /// Cleans the exact generation prefix after a positively known terminal.
-    ///
-    /// # Errors
-    /// Returns an internal error when the bounded scratch cleanup protocol
-    /// exhausts its retries.
-    pub(crate) async fn cleanup(mut self) -> Result<(), ScribeError> {
-        let Some(scratch) = self.scratch.take() else {
-            return Ok(());
-        };
-        tokio::task::spawn_blocking(move || scratch.cleanup())
-            .await
-            .map_err(|error| ScribeError::Internal {
-                detail: format!("Scribe Parquet scratch cleanup task failed: {error}"),
-            })?
-            .map_err(|error| ScribeError::Internal {
-                detail: format!("Scribe Parquet scratch cleanup failed: {error}"),
-            })
-    }
-
-    /// Retains scratch after an unresolved commit outcome.
-    ///
-    /// Startup reconciliation owns removal of the exact namespace; dropping
-    /// the owner without cleanup leaves evidence that may already be
-    /// catalog-visible in place.
-    pub(crate) fn retain_for_reconciliation(mut self) {
-        self.scratch.take();
     }
 }
 
@@ -192,13 +143,15 @@ impl<'a> IntoIterator for &'a BoundedParquetArtifactSet {
     }
 }
 
-/// One sealed Scribe Parquet object retained on generation-owned scratch.
+/// One sealed Scribe Parquet object: a local staged run, or a final hot
+/// object already streamed to object storage.
 #[derive(Debug, Clone)]
 pub struct BoundedParquetArtifact {
     /// Contiguous zero-based position within the generation.
     pub ordinal: u16,
-    /// Exact scratch file read only through bounded chunks.
-    pub scratch_path: PathBuf,
+    /// Local file holding a staged run; `None` for a streamed final object,
+    /// whose only copy is the remote one at `object_identity`.
+    pub local_path: Option<PathBuf>,
     /// Deterministic committed object identity stamped into the footer.
     pub object_identity: String,
     /// Exact sealed file size.
@@ -301,8 +254,8 @@ pub(crate) fn encode_single_object(
 /// rolling rules, so neither can drift from them.
 #[derive(Debug, Clone, Copy)]
 pub struct ArtifactPlan<'a> {
-    /// Directory receiving the sealed artifacts.
-    pub scratch_dir: &'a Path,
+    /// Where the sealed artifacts are written.
+    pub destination: ArtifactDestination<'a>,
     /// Deterministic object identity prefix for artifact ordinals.
     pub object_base: &'a str,
     /// Registered physical write recipe governing Bloom columns.
@@ -321,6 +274,281 @@ pub struct ArtifactPlan<'a> {
 impl ArtifactPlan<'_> {
     /// Object target that never rolls: a direct claim publishes exactly one object.
     pub const SINGLE_OBJECT: u64 = u64::MAX;
+}
+
+impl BoundedParquetArtifact {
+    /// Returns the local staged-run file.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ScribeError::Internal`] for a streamed final object, which
+    /// has no local file.
+    pub fn local_file(&self) -> Result<&Path, ScribeError> {
+        self.local_path
+            .as_deref()
+            .ok_or_else(|| ScribeError::Internal {
+                detail: format!(
+                    "Scribe artifact {} was streamed and has no local file",
+                    self.object_identity
+                ),
+            })
+    }
+}
+
+/// Where a rolling writer seals its artifacts.
+#[derive(Debug, Clone, Copy)]
+pub enum ArtifactDestination<'a> {
+    /// Local files in this directory: a member's staged runs.
+    Local(&'a Path),
+    /// Final hot objects streamed straight into object storage.
+    Remote(&'a RemoteObjects),
+}
+
+/// Object storage a final hot object streams into.
+///
+/// Encoding runs on a persistence CPU lane outside the async runtime, so the
+/// sink drives its part uploads on `runtime` and waits for them off the lane.
+#[derive(Debug, Clone)]
+pub struct RemoteObjects {
+    /// Durable store receiving the final objects.
+    pub objects: Arc<dyn object_store::ObjectStore>,
+    /// Runtime the multipart part uploads run on.
+    pub runtime: tokio::runtime::Handle,
+}
+
+/// Bytes in one multipart part a streamed final object uploads.
+const REMOTE_PART_BYTES: usize = crate::scribe::memory::PARQUET_TRANSFER_BUFFER_BYTES;
+
+/// Parts of one streamed object that may upload while the next one fills.
+const REMOTE_PARTS_IN_FLIGHT: usize = 2;
+
+/// Streams one final object into a multipart upload as the encoder writes it.
+///
+/// Bytes are hashed as they arrive and cut into [`REMOTE_PART_BYTES`] parts;
+/// at most [`REMOTE_PARTS_IN_FLIGHT`] upload while the next fills, and the
+/// encoder waits, off its CPU lane, only when the store falls behind. The
+/// part buffers are charged to Scribe persistence memory for the sink's life.
+/// A sink dropped before [`Self::complete`] aborts its upload, so a failed or
+/// cancelled encode leaves no object; the key is unpublished until the
+/// fenced commit, so a retry simply writes it again.
+struct RemoteObjectSink {
+    /// The open upload; taken by completion or abort.
+    upload: Option<Box<dyn object_store::MultipartUpload>>,
+    /// Store the completed object is confirmed against.
+    objects: Arc<dyn object_store::ObjectStore>,
+    /// Deterministic object key.
+    location: object_store::path::Path,
+    /// Runtime the part uploads run on.
+    runtime: tokio::runtime::Handle,
+    /// Part being filled.
+    part: Vec<u8>,
+    /// Uploading parts, oldest first.
+    in_flight: std::collections::VecDeque<tokio::task::JoinHandle<object_store::Result<()>>>,
+    /// SHA-256 over every byte written.
+    hasher: Sha256,
+    /// Bytes written.
+    length: u64,
+    /// Persistence charge for the filling part and the parts in flight.
+    _buffers: crate::resources::ScribeMemoryLease,
+}
+
+impl RemoteObjectSink {
+    /// Opens a multipart upload for `object_identity`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ScribeError::IngestBusy`] when the part buffers cannot be
+    /// charged and [`ScribeError::Internal`] when the upload cannot start.
+    fn open(
+        remote: &RemoteObjects,
+        object_identity: &str,
+        memory: &crate::resources::ScribeResources,
+    ) -> Result<Self, ScribeError> {
+        let buffers = memory.try_reserve_maintenance(
+            crate::scribe::memory::MemoryCategory::Persistence,
+            REMOTE_PART_BYTES.saturating_mul(REMOTE_PARTS_IN_FLIGHT + 1),
+        )?;
+        let location = object_store::path::Path::from(object_identity);
+        let upload = wyrd_runtime::resources::CpuLanes::off_lane(|| {
+            remote
+                .runtime
+                .block_on(remote.objects.put_multipart(&location))
+        })
+        .map_err(|error| ScribeError::Internal {
+            detail: format!("start the upload of Scribe object {object_identity}: {error}"),
+        })?;
+        Ok(Self {
+            upload: Some(upload),
+            objects: Arc::clone(&remote.objects),
+            location,
+            runtime: remote.runtime.clone(),
+            part: Vec::with_capacity(REMOTE_PART_BYTES),
+            in_flight: std::collections::VecDeque::new(),
+            hasher: Sha256::new(),
+            length: 0,
+            _buffers: buffers,
+        })
+    }
+
+    /// Hands the filled part to the upload, waiting when too many are in flight.
+    ///
+    /// # Errors
+    ///
+    /// Returns the first failed part upload.
+    fn send_part(&mut self) -> std::io::Result<()> {
+        let upload = self
+            .upload
+            .as_mut()
+            .ok_or_else(|| std::io::Error::other("the Scribe object upload already ended"))?;
+        let sent = upload.put_part(object_store::PutPayload::from(std::mem::take(
+            &mut self.part,
+        )));
+        self.in_flight.push_back(self.runtime.spawn(sent));
+        // The replacement buffer is allocated only once a slot frees, so at
+        // most the charged in-flight parts plus one filling part exist.
+        while self.in_flight.len() > REMOTE_PARTS_IN_FLIGHT {
+            self.wait_oldest()?;
+        }
+        self.part = Vec::with_capacity(REMOTE_PART_BYTES);
+        Ok(())
+    }
+
+    /// Waits, off the CPU lane, for the oldest part in flight.
+    ///
+    /// # Errors
+    ///
+    /// Returns the part's upload error or its task's join error.
+    fn wait_oldest(&mut self) -> std::io::Result<()> {
+        let Some(part) = self.in_flight.pop_front() else {
+            return Ok(());
+        };
+        wyrd_runtime::resources::CpuLanes::off_lane(|| self.runtime.block_on(part))
+            .map_err(std::io::Error::other)?
+            .map_err(std::io::Error::other)
+    }
+
+    /// Uploads the last part, completes the object, and confirms its length.
+    ///
+    /// Returns the lowercase hex SHA-256 and the length of the bytes written.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ScribeError::Internal`] when a part, the completion, or the
+    /// length check fails. A failed completion is not retried here: the
+    /// claim's attempt fails and its retry writes the unpublished key again.
+    fn complete(&mut self) -> Result<(String, u64), ScribeError> {
+        let location = self.location.to_string();
+        let failed = |error: &dyn std::fmt::Display| ScribeError::Internal {
+            detail: format!("complete the upload of Scribe object {location}: {error}"),
+        };
+        if !self.part.is_empty() {
+            self.send_part().map_err(|error| failed(&error))?;
+        }
+        while !self.in_flight.is_empty() {
+            self.wait_oldest().map_err(|error| failed(&error))?;
+        }
+        let mut upload = self
+            .upload
+            .take()
+            .ok_or_else(|| failed(&"the upload already ended"))?;
+        let completed = wyrd_runtime::resources::CpuLanes::off_lane(|| {
+            self.runtime.block_on(async {
+                upload.complete().await?;
+                self.objects.head(&self.location).await
+            })
+        });
+        let stored = match completed {
+            Ok(stored) => stored,
+            Err(error) => {
+                // The completion may or may not have landed; either way the
+                // key is unpublished and the claim's retry rewrites it.
+                drop(self.runtime.spawn(async move { upload.abort().await }));
+                return Err(failed(&error));
+            }
+        };
+        if stored.size != self.length {
+            return Err(failed(&format!(
+                "stored {} bytes but wrote {}",
+                stored.size, self.length
+            )));
+        }
+        Ok((hex::encode(self.hasher.clone().finalize()), self.length))
+    }
+}
+
+impl Write for RemoteObjectSink {
+    /// Hashes `buf` and appends it to the current part, sending each full one.
+    ///
+    /// # Errors
+    ///
+    /// Returns the first failed part upload.
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.hasher.update(buf);
+        self.length = self
+            .length
+            .saturating_add(u64::try_from(buf.len()).unwrap_or(u64::MAX));
+        let mut rest = buf;
+        while !rest.is_empty() {
+            let take = (REMOTE_PART_BYTES - self.part.len()).min(rest.len());
+            self.part.extend_from_slice(&rest[..take]);
+            rest = &rest[take..];
+            if self.part.len() == REMOTE_PART_BYTES {
+                self.send_part()?;
+            }
+        }
+        Ok(buf.len())
+    }
+
+    /// Parts are sent as they fill; completion sends the last one.
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Drop for RemoteObjectSink {
+    /// Aborts an upload that never completed, so no partial object remains.
+    fn drop(&mut self) {
+        for part in self.in_flight.drain(..) {
+            part.abort();
+        }
+        if let Some(mut upload) = self.upload.take() {
+            drop(self.runtime.spawn(async move { upload.abort().await }));
+        }
+    }
+}
+
+/// The byte sink one open artifact's encoder writes into.
+enum ArtifactSink {
+    /// A local staged run, synced in bounded steps.
+    Local(BufWriter<SyncingFile>),
+    /// A final object streamed into object storage.
+    Remote(Box<RemoteObjectSink>),
+}
+
+impl Write for ArtifactSink {
+    /// Writes to the local file or the remote part.
+    ///
+    /// # Errors
+    ///
+    /// Returns the underlying write error.
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        match self {
+            Self::Local(file) => file.write(buf),
+            Self::Remote(sink) => sink.write(buf),
+        }
+    }
+
+    /// Flushes the local file's buffer; a remote sink sends parts as they fill.
+    ///
+    /// # Errors
+    ///
+    /// Returns the underlying flush error.
+    fn flush(&mut self) -> std::io::Result<()> {
+        match self {
+            Self::Local(file) => file.flush(),
+            Self::Remote(sink) => sink.flush(),
+        }
+    }
 }
 
 /// Encodes one claim's already ordered rows into rolling hot objects.
@@ -356,6 +584,7 @@ pub fn encode_ordered_claim(
             layout: variant_layout,
             logical,
         },
+        memory,
     );
     for batch in ordered {
         roller.append_charged_batch(memory, &batch?)?;
@@ -393,6 +622,7 @@ impl ParquetBatchEncoder<'_> {
             VariantPlan::Staged {
                 logical: Arc::clone(&self.frozen.schema),
             },
+            &self.memory,
         );
         for candidate in file_candidates(&self.frozen.batches) {
             let sorted_batch = self.prepare_sorted_candidate(candidate)?;
@@ -468,6 +698,7 @@ impl ParquetBatchEncoder<'_> {
                 layout: variant_layout,
                 logical: Arc::clone(&logical),
             },
+            &self.memory,
         );
         for chunk in positions.chunks(chunk_rows) {
             let mut sorted = self.gather(whole, chunk)?;
@@ -685,8 +916,8 @@ struct OpenArtifact {
     ordinal: u16,
     /// Deterministic committed object identity stamped into the footer.
     object_identity: String,
-    /// Scratch file receiving the appended row groups.
-    scratch_path: PathBuf,
+    /// Local file receiving the row groups; `None` for a streamed object.
+    local_path: Option<PathBuf>,
     /// Logical Arrow schema every appended row group must carry.
     ///
     /// The footer identity and fingerprint are taken from this schema, so a
@@ -696,8 +927,8 @@ struct OpenArtifact {
     ///
     /// A batch already in this schema is written as is, never shredded again.
     physical: crate::schema::SchemaFingerprint,
-    /// Open Parquet encoder owning the buffered sink.
-    writer: ArrowWriter<BufWriter<SyncingFile>>,
+    /// Open Parquet encoder owning the local or remote sink.
+    writer: ArrowWriter<ArtifactSink>,
     /// Rows appended so far across every batch.
     rows: usize,
 }
@@ -750,6 +981,8 @@ struct RollingArtifactWriter<'a> {
     variants: VariantPlan,
     /// Persistence reservation for the open artifact's buffered row group.
     buffered: Option<crate::resources::ScribeMemoryLease>,
+    /// Capability charged for a streamed object's part buffers.
+    memory: crate::resources::ScribeResources,
 }
 
 /// The Variant layout a rolling writer opens every artifact with.
@@ -787,7 +1020,11 @@ impl<'a> RollingArtifactWriter<'a> {
     ///
     /// Every artifact opens with `variants` as soon as its first batch
     /// arrives; no rows are retained to choose it.
-    fn new(plan: ArtifactPlan<'a>, variants: VariantPlan) -> Self {
+    fn new(
+        plan: ArtifactPlan<'a>,
+        variants: VariantPlan,
+        memory: &crate::resources::ScribeResources,
+    ) -> Self {
         Self {
             plan,
             next_ordinal: plan.first_ordinal,
@@ -796,6 +1033,7 @@ impl<'a> RollingArtifactWriter<'a> {
             row_group_stats: Vec::new(),
             variants,
             buffered: None,
+            memory: memory.clone(),
         }
     }
 
@@ -952,13 +1190,26 @@ impl<'a> RollingArtifactWriter<'a> {
         })?;
         self.next_ordinal = self.next_ordinal.saturating_add(1);
         let object_identity = format!("{}-{ordinal:05}.parquet", self.plan.object_base);
-        let scratch_path = self
-            .plan
-            .scratch_dir
-            .join(format!("artifact-{ordinal:05}.parquet"));
-        let file = std::fs::File::create(&scratch_path).map_err(|error| ScribeError::Internal {
-            detail: format!("create Scribe Parquet scratch artifact: {error}"),
-        })?;
+        let (local_path, sink) = match self.plan.destination {
+            ArtifactDestination::Local(directory) => {
+                let path = directory.join(format!("artifact-{ordinal:05}.parquet"));
+                let file = std::fs::File::create(&path).map_err(|error| ScribeError::Internal {
+                    detail: format!("create Scribe Parquet scratch artifact: {error}"),
+                })?;
+                (
+                    Some(path),
+                    ArtifactSink::Local(BufWriter::new(SyncingFile::new(file))),
+                )
+            }
+            ArtifactDestination::Remote(remote) => (
+                None,
+                ArtifactSink::Remote(Box::new(RemoteObjectSink::open(
+                    remote,
+                    &object_identity,
+                    &self.memory,
+                )?)),
+            ),
+        };
         let (schema, physical) = match &self.variants {
             VariantPlan::Staged { logical } => (Arc::clone(logical), group.schema()),
             VariantPlan::Final { layout, logical } => {
@@ -971,7 +1222,7 @@ impl<'a> RollingArtifactWriter<'a> {
         let physical_fingerprint =
             crate::schema::SchemaFingerprint::from_arrow_schema_exact(&physical);
         let writer = ArrowWriter::try_new(
-            BufWriter::new(SyncingFile::new(file)),
+            sink,
             physical,
             Some(scribe_writer_properties(
                 self.plan.layout.time_column(),
@@ -984,7 +1235,7 @@ impl<'a> RollingArtifactWriter<'a> {
         Ok(OpenArtifact {
             ordinal,
             object_identity,
-            scratch_path,
+            local_path,
             schema,
             physical: physical_fingerprint,
             writer,
@@ -1009,7 +1260,7 @@ impl<'a> RollingArtifactWriter<'a> {
         let OpenArtifact {
             ordinal,
             object_identity,
-            scratch_path,
+            local_path,
             schema,
             mut writer,
             rows,
@@ -1024,21 +1275,39 @@ impl<'a> RollingArtifactWriter<'a> {
         if let Some(facts) = self.plan.member_facts {
             writer.append_key_value_metadata(facts.clone());
         }
-        writer.close().map_err(|error| ScribeError::Internal {
+        let written = writer.finish().map_err(|error| ScribeError::Internal {
             detail: format!("seal Scribe Parquet Parquet artifact: {error}"),
         })?;
-        let file_size = std::fs::metadata(&scratch_path)
-            .map_err(|error| ScribeError::Internal {
-                detail: format!("stat Scribe Parquet scratch artifact: {error}"),
-            })?
-            .len();
+        let (metadata, checksum, file_size) = match (writer.inner_mut(), &local_path) {
+            (ArtifactSink::Local(file), Some(path)) => {
+                file.flush().map_err(|error| ScribeError::Internal {
+                    detail: format!("flush Scribe Parquet scratch artifact: {error}"),
+                })?;
+                let file_size = std::fs::metadata(path)
+                    .map_err(|error| ScribeError::Internal {
+                        detail: format!("stat Scribe Parquet scratch artifact: {error}"),
+                    })?
+                    .len();
+                (read_footer(path)?, checksum_file(path)?, file_size)
+            }
+            (ArtifactSink::Remote(sink), None) => {
+                let (checksum, file_size) = sink.complete()?;
+                (Arc::new(written), checksum, file_size)
+            }
+            _ => {
+                return Err(ScribeError::Internal {
+                    detail: "a Scribe artifact's sink contradicts its destination".to_owned(),
+                });
+            }
+        };
+        drop(writer);
         if file_size == 0 {
             return Err(ScribeError::Internal {
                 detail: "Scribe Parquet sealed artifact is empty".to_owned(),
             });
         }
         let evidence = inspect_sealed_artifact(
-            &scratch_path,
+            metadata,
             schema.as_ref(),
             &object_identity,
             self.plan.layout.time_column(),
@@ -1057,10 +1326,10 @@ impl<'a> RollingArtifactWriter<'a> {
         self.row_group_stats.extend(row_group_stats.iter().cloned());
         self.artifacts.push(BoundedParquetArtifact {
             ordinal,
-            scratch_path: scratch_path.clone(),
+            local_path,
             object_identity,
             file_size,
-            checksum: checksum_file(&scratch_path)?,
+            checksum,
             row_count: rows,
             row_group_stats,
             data_file_metrics,
@@ -1139,10 +1408,29 @@ struct SealedArtifactEvidence {
     variant_residual_share: Option<f64>,
 }
 
+/// Parses the footer of one local sealed artifact.
+///
+/// # Errors
+/// Returns an internal persistence error when the file cannot be opened or its
+/// Parquet metadata does not parse.
+fn read_footer(path: &Path) -> Result<Arc<parquet::file::metadata::ParquetMetaData>, ScribeError> {
+    use parquet::file::reader::{FileReader, SerializedFileReader};
+
+    let file = std::fs::File::open(path).map_err(|error| ScribeError::Internal {
+        detail: format!("open sealed Scribe Parquet artifact: {error}"),
+    })?;
+    let reader = SerializedFileReader::new(file).map_err(|e| ScribeError::Internal {
+        detail: format!("failed to parse Parquet metadata: {e}"),
+    })?;
+    Ok(Arc::new(reader.metadata().clone()))
+}
+
 /// Validates one sealed artifact and returns everything its footer proves.
 ///
-/// The footer must parse, carry this artifact's schema fingerprint and object
-/// identity, and give every row group time-column statistics. Row-group and
+/// `metadata` is the footer re-read from a local run, or, for a streamed
+/// object, the footer the encoder wrote. The footer must carry this
+/// artifact's schema fingerprint and object identity, and give every row
+/// group time-column statistics. Row-group and
 /// footer sizes are not checked: they follow from soft writer targets, and a
 /// large accepted row is valid data rather than a defect.
 ///
@@ -1152,23 +1440,13 @@ struct SealedArtifactEvidence {
 /// group with missing statistics, or a footer whose Iceberg projection is not
 /// representable.
 fn inspect_sealed_artifact(
-    path: &Path,
+    metadata: Arc<parquet::file::metadata::ParquetMetaData>,
     expected_schema: &Schema,
     expected_object_identity: &str,
     time_column: &str,
     tenant: DataTenantId,
     file_size: u64,
 ) -> Result<SealedArtifactEvidence, ScribeError> {
-    use parquet::file::reader::{FileReader, SerializedFileReader};
-
-    let file = std::fs::File::open(path).map_err(|error| ScribeError::Internal {
-        detail: format!("open sealed Scribe Parquet artifact: {error}"),
-    })?;
-    let reader = SerializedFileReader::new(file).map_err(|e| ScribeError::Internal {
-        detail: format!("failed to parse Parquet metadata: {e}"),
-    })?;
-
-    let metadata = reader.metadata();
     BifrostFooterIdentity::new(expected_schema, expected_object_identity, tenant)
         .and_then(|identity| identity.verify(metadata.file_metadata()))
         .map_err(|detail| ScribeError::Internal { detail })?;
@@ -1187,7 +1465,7 @@ fn inspect_sealed_artifact(
 
     let data_file_metrics = derive_data_file_metrics(
         expected_schema,
-        Arc::new(reader.metadata().clone()),
+        Arc::clone(&metadata),
         expected_object_identity,
         file_size,
     )?;
@@ -1197,7 +1475,7 @@ fn inspect_sealed_artifact(
         schema_fingerprint: hex::encode(
             crate::schema::SchemaFingerprint::from_arrow_schema_exact(expected_schema).0,
         ),
-        variant_residual_share: variant_residual_share(metadata, expected_schema),
+        variant_residual_share: variant_residual_share(&metadata, expected_schema),
     })
 }
 
@@ -1316,7 +1594,7 @@ mod tests {
         layout: &'a PhysicalLayout,
     ) -> ArtifactPlan<'a> {
         ArtifactPlan {
-            scratch_dir,
+            destination: ArtifactDestination::Local(scratch_dir),
             object_base,
             layout,
             first_ordinal: 0,
@@ -1803,7 +2081,7 @@ mod tests {
             "the fixture must overshoot the target, observed {} bytes",
             artifact.file_size
         );
-        let sizes = compressed_row_group_sizes(&artifact.scratch_path);
+        let sizes = compressed_row_group_sizes(artifact.local_file().expect("local artifact"));
         assert_eq!(sizes.len(), artifact.row_group_stats.len());
         assert!(
             artifact
@@ -1998,7 +2276,8 @@ mod tests {
             identities.push(artifact.object_identity.clone());
 
             let reader = SerializedFileReader::new(
-                std::fs::File::open(&artifact.scratch_path).expect("sealed artifact"),
+                std::fs::File::open(artifact.local_file().expect("local artifact"))
+                    .expect("sealed artifact"),
             )
             .expect("sealed footer");
             let metadata = reader.metadata();
@@ -2027,14 +2306,16 @@ mod tests {
             assert_row_group_stats_match_footer(metadata, artifact);
 
             // The physical facts agree with the bytes on disk.
-            let on_disk = std::fs::metadata(&artifact.scratch_path).expect("sealed artifact stat");
+            let on_disk = std::fs::metadata(artifact.local_file().expect("local artifact"))
+                .expect("sealed artifact stat");
             assert_eq!(artifact.file_size, on_disk.len());
             assert_eq!(
                 artifact.checksum,
-                checksum_file(&artifact.scratch_path).expect("checksum")
+                checksum_file(artifact.local_file().expect("local artifact")).expect("checksum")
             );
             let decoded: usize = ParquetRecordBatchReaderBuilder::try_new(
-                std::fs::File::open(&artifact.scratch_path).expect("reopen artifact"),
+                std::fs::File::open(artifact.local_file().expect("local artifact"))
+                    .expect("reopen artifact"),
             )
             .expect("decode builder")
             .build()
@@ -2164,8 +2445,8 @@ mod tests {
     /// Panics when the artifact cannot be decoded, its footer does not record
     /// `tenant`, or its event times differ from `expected_times`.
     fn assert_encoded_rows(encoded: &ParquetEncoded, tenant: DataTenantId, expected_times: &[i64]) {
-        let file =
-            std::fs::File::open(&encoded.artifacts[0].scratch_path).expect("encoded artifact");
+        let file = std::fs::File::open(encoded.artifacts[0].local_file().expect("local artifact"))
+            .expect("encoded artifact");
         let reader = ParquetRecordBatchReaderBuilder::try_new(file).expect("encoded parquet");
         crate::parquet::footer::verify_footer_tenant(reader.metadata().file_metadata(), tenant)
             .expect("the footer records the seal tenant");
@@ -2246,7 +2527,8 @@ mod tests {
         let artifact = &encoded.artifacts[0];
 
         let reader = SerializedFileReader::new(
-            std::fs::File::open(&artifact.scratch_path).expect("sealed artifact"),
+            std::fs::File::open(artifact.local_file().expect("local artifact"))
+                .expect("sealed artifact"),
         )
         .expect("sealed footer");
         let metadata = reader.metadata();
@@ -2415,7 +2697,8 @@ mod tests {
         let (_scratch, encoded) = encode_for_test(&frozen, &binding, frozen.seal_key.tenant);
 
         // Re-read and verify sorted order
-        let file = std::fs::File::open(&encoded.artifacts[0].scratch_path).unwrap();
+        let file = std::fs::File::open(encoded.artifacts[0].local_file().expect("local artifact"))
+            .unwrap();
         let builder = ParquetRecordBatchReaderBuilder::try_new(file).unwrap();
         let mut reader = builder.build().unwrap();
         let batch = reader.next().unwrap().unwrap();
@@ -2487,7 +2770,8 @@ mod tests {
         .expect("Scribe Parquet encode");
 
         let reader = SerializedFileReader::new(
-            std::fs::File::open(&encoded.artifacts[0].scratch_path).unwrap(),
+            std::fs::File::open(encoded.artifacts[0].local_file().expect("local artifact"))
+                .unwrap(),
         )
         .unwrap();
         let metadata = reader.metadata();
@@ -2614,7 +2898,7 @@ mod tests {
                 crate::resources::ScribeResources::for_test(),
             )
             .expect("Scribe Parquet encode");
-            let path = &encoded.artifacts[0].scratch_path;
+            let path = encoded.artifacts[0].local_file().expect("local artifact");
 
             let rows = ParquetRecordBatchReaderBuilder::try_new(std::fs::File::open(path).unwrap())
                 .unwrap()
@@ -3143,7 +3427,8 @@ mod tests {
             .as_slice()
             .first()
             .expect("seal produced one artifact");
-        let file = std::fs::File::open(&artifact.scratch_path).expect("open sealed artifact");
+        let file = std::fs::File::open(artifact.local_file().expect("local artifact"))
+            .expect("open sealed artifact");
         let reader = SerializedFileReader::new(file).expect("read sealed footer");
         let metadata = reader.metadata();
 
@@ -3177,7 +3462,8 @@ mod tests {
         }
         assert!(saw_dictionary && saw_event_time);
 
-        let decoded_file = std::fs::File::open(&artifact.scratch_path).expect("reopen artifact");
+        let decoded_file = std::fs::File::open(artifact.local_file().expect("local artifact"))
+            .expect("reopen artifact");
         let batches = ParquetRecordBatchReaderBuilder::try_new(decoded_file)
             .expect("decode builder")
             .build()
@@ -3298,7 +3584,7 @@ mod tests {
         tenant: DataTenantId,
     ) -> ArtifactPlan<'a> {
         ArtifactPlan {
-            scratch_dir: scratch,
+            destination: ArtifactDestination::Local(scratch),
             object_base: "s3://bucket/table/day=2026-07-14/scribe-claim-0",
             layout,
             first_ordinal: 0,
@@ -3339,7 +3625,7 @@ mod tests {
         let paths = encoded
             .artifacts
             .iter()
-            .map(|artifact| artifact.scratch_path.clone())
+            .map(|artifact| artifact.local_path.clone().expect("local artifact"))
             .collect();
         (scratch, paths)
     }
@@ -3393,7 +3679,8 @@ mod tests {
         let scratch = tempfile::tempdir().expect("claim scratch");
         let artifacts = encode_sampled_claim(&runs, &[first, second], scratch.path(), tenant);
         assert_eq!(artifacts.len(), 1, "one final hot object");
-        let (shredded, values) = read_variant_artifact(&artifacts[0].scratch_path);
+        let (shredded, values) =
+            read_variant_artifact(artifacts[0].local_file().expect("local artifact"));
         assert_eq!(shredded, ["a", "b"]);
         assert_eq!(
             values,
@@ -3471,12 +3758,13 @@ mod tests {
         let mut writer = RollingArtifactWriter::new(
             claim_plan(scratch, &physical_layout, tenant),
             VariantPlan::Staged { logical },
+            &crate::resources::ScribeResources::for_test(),
         );
         writer
             .append_ordered_batch(&native)
             .expect("native input writes as is");
         let (artifacts, _) = writer.finish().expect("staged run seals");
-        artifacts[0].scratch_path.clone()
+        artifacts[0].local_path.clone().expect("local artifact")
     }
 
     /// Runs staged in different Variant layouts merge into one claim whose
@@ -3550,7 +3838,8 @@ mod tests {
             merge,
         )
         .expect("claim encodes");
-        let (shredded, values) = read_variant_artifact(&artifacts[0].scratch_path);
+        let (shredded, values) =
+            read_variant_artifact(artifacts[0].local_file().expect("local artifact"));
         assert_eq!(
             shredded,
             ["a", "b"],
@@ -3689,10 +3978,11 @@ mod tests {
             VariantPlan::Staged {
                 logical: Arc::clone(logical),
             },
+            &crate::resources::ScribeResources::for_test(),
         );
         writer.append_ordered_batch(batch).expect("physical run");
         let (artifacts, _) = writer.finish().expect("physical run seals");
-        artifacts[0].scratch_path.clone()
+        artifacts[0].local_path.clone().expect("local artifact")
     }
 
     /// The layout the reuse claim's sample selects over `runs`.
@@ -3977,7 +4267,8 @@ mod tests {
                 .map(|artifact| artifact.checksum.clone())
                 .collect::<Vec<_>>()
         };
-        let (shredded, values) = read_variant_artifact(&cold[0].scratch_path);
+        let (shredded, values) =
+            read_variant_artifact(cold[0].local_file().expect("local artifact"));
         assert_eq!(shredded, shredded_names(&selected, &schema));
         assert_eq!(values.len(), 6_000);
         assert_eq!(

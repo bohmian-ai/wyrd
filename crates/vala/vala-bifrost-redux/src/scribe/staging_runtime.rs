@@ -20,7 +20,6 @@
 
 use std::collections::{HashMap, HashSet};
 use std::ops::Deref;
-use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use arrow::datatypes::SchemaRef;
@@ -73,8 +72,9 @@ pub struct ClaimContext {
 pub struct AssembleRequest<'a> {
     /// Runs gathered and re-validated for the claim.
     pub runs: &'a ClaimRuns,
-    /// Directory receiving the sealed objects before upload.
-    pub scratch_dir: &'a Path,
+    /// Where the sealed objects are written: streamed to object storage in
+    /// production.
+    pub destination: crate::scribe::parquet_writer::ArtifactDestination<'a>,
     /// Scribe capability that assembly charges materialized batches against.
     pub memory: crate::resources::ScribeResources,
 }
@@ -516,6 +516,16 @@ impl ScribeStagingRuntime {
             .resumable_claims())
     }
 
+    /// Returns the object storage final objects stream into.
+    ///
+    /// # Panics
+    ///
+    /// Panics when called outside a Tokio runtime.
+    #[must_use]
+    pub(crate) fn remote_objects(&self) -> crate::scribe::parquet_writer::RemoteObjects {
+        self.publisher.remote_objects()
+    }
+
     /// Drives every outstanding claim no publisher holds.
     ///
     /// An outstanding claim that is not driven is one whose publication was
@@ -885,7 +895,7 @@ impl ScribeStagingRuntime {
             runs: request.runs,
             schema: Arc::clone(&context.schema),
             layout: &context.layout,
-            scratch_dir: request.scratch_dir,
+            destination: request.destination,
             object_base: &object_base,
             target_object_bytes: self.target_object_bytes,
             memory: request.memory,
@@ -943,10 +953,15 @@ impl ScribeStagingRuntime {
     }
 
     /// Reports whether a frozen generation is large enough to publish as its
-    /// own direct claim rather than stage a run and wait for a merge.
+    /// own direct claim rather than stage a run and wait for a merge: at least
+    /// a quarter of the hot object target. A pod whose memtable cannot hold
+    /// every active key at the full target (many tenants) freezes keys below
+    /// it; staging those would encode every row twice, while one object of a
+    /// quarter target or more is already large enough to publish on its own.
     #[must_use]
     pub fn publishes_directly(&self, frozen: &crate::scribe::memtable::FrozenMemtable) -> bool {
-        u64::try_from(frozen.arrow_bytes).is_ok_and(|bytes| bytes >= self.target_object_bytes)
+        u64::try_from(frozen.arrow_bytes)
+            .is_ok_and(|bytes| bytes >= self.target_object_bytes.div_ceil(4))
     }
 
     /// Describes one target-size generation as its own direct claim.
@@ -1028,7 +1043,7 @@ impl ScribeStagingRuntime {
         &self,
         direct: &DirectClaim,
         frozen: &crate::scribe::memtable::FrozenMemtable,
-        scratch_dir: &Path,
+        destination: crate::scribe::parquet_writer::ArtifactDestination<'_>,
         memory: crate::resources::ScribeResources,
     ) -> Result<BoundedParquetArtifactSet, ScribeError> {
         let variant_layout = crate::scribe::claim_sample::ClaimVariantSample::frozen(
@@ -1041,7 +1056,7 @@ impl ScribeStagingRuntime {
             frozen,
             &direct.context.binding,
             crate::scribe::parquet_writer::ArtifactPlan {
-                scratch_dir,
+                destination,
                 object_base: &direct.member.object_base,
                 layout: &direct.context.layout,
                 first_ordinal: 0,
@@ -1280,6 +1295,8 @@ fn poisoned(owner: &'static str) -> ScribeError {
 
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
+
     use super::*;
     use arrow::array::{RecordBatch, TimestampMicrosecondArray};
     use arrow::datatypes::{DataType, Field, Schema, TimeUnit};
@@ -1446,7 +1463,9 @@ mod tests {
                 &claim,
                 AssembleRequest {
                     runs: &runs,
-                    scratch_dir: &scratch,
+                    destination: crate::scribe::parquet_writer::ArtifactDestination::Local(
+                        &scratch,
+                    ),
                     memory: crate::resources::ScribeResources::for_test(),
                 },
             )
@@ -2437,7 +2456,12 @@ mod tests {
             )
             .expect("direct claim");
         let artifacts = runtime
-            .encode_direct(&direct, frozen, &scratch, memory.clone())
+            .encode_direct(
+                &direct,
+                frozen,
+                crate::scribe::parquet_writer::ArtifactDestination::Local(&scratch),
+                memory.clone(),
+            )
             .expect("direct claim encodes");
         (root, artifacts)
     }
@@ -2484,7 +2508,7 @@ mod tests {
             1,
             "a direct claim publishes exactly one object"
         );
-        let object = read_object(&artifacts[0].scratch_path);
+        let object = read_object(artifacts[0].local_file().expect("local artifact"));
         let times = object
             .column(0)
             .as_any()
@@ -2536,7 +2560,7 @@ mod tests {
         let (_root, artifacts) = encode_direct_at_raw_size(&frozen, &memory);
 
         assert_eq!(artifacts.len(), 1);
-        let object = read_object(&artifacts[0].scratch_path);
+        let object = read_object(artifacts[0].local_file().expect("local artifact"));
         let DataType::Struct(storage) = object
             .schema()
             .field_with_name("v")
@@ -2563,6 +2587,8 @@ mod tests {
 /// Postgres-backed recovery proofs for the staged backlog gauges.
 #[cfg(test)]
 mod pg_tests {
+    use std::path::Path;
+
     use super::tests::{commit_claim, publisher, runtime_schema, stage_durable_members};
     use super::*;
     use crate::scribe::stream_identity::NodeId;
@@ -2748,23 +2774,27 @@ mod pg_tests {
     ///
     /// # Panics
     ///
-    /// Panics when the claim's scratch directory cannot be created.
+    /// Panics outside a multi-threaded Tokio runtime: the merge streams its
+    /// objects from a blocking section, as the persistence lane does.
     async fn publish_claim_once(
         runtime: &ScribeStagingRuntime,
         claim: &StagingClaim,
-        scratch: &Path,
         node: NodeId,
     ) -> Result<PublishedClaim, ScribeError> {
         let runs = runtime.gather(claim).await?;
-        std::fs::create_dir_all(scratch).expect("claim scratch");
-        let assembled = runtime.assemble(
-            claim,
-            AssembleRequest {
-                runs: &runs,
-                scratch_dir: scratch,
-                memory: crate::resources::ScribeResources::for_test(),
-            },
-        )?;
+        let remote = runtime.remote_objects();
+        let assembled = tokio::task::block_in_place(|| {
+            runtime.assemble(
+                claim,
+                AssembleRequest {
+                    runs: &runs,
+                    destination: crate::scribe::parquet_writer::ArtifactDestination::Remote(
+                        &remote,
+                    ),
+                    memory: crate::resources::ScribeResources::for_test(),
+                },
+            )
+        })?;
         runtime
             .publish(
                 claim,
@@ -2788,7 +2818,7 @@ mod pg_tests {
     ///
     /// Panics when the fixture cannot stage or claim, when the unfenced attempt
     /// commits, or when the resumed claim does not publish and retire.
-    #[tokio::test(flavor = "current_thread")]
+    #[tokio::test(flavor = "multi_thread")]
     async fn a_claim_stranded_in_publishing_publishes_after_restart() {
         let database = wyrd_dev_fixtures::pg::PgFixture::start()
             .await
@@ -2822,7 +2852,7 @@ mod pg_tests {
             .take_residue(&key, ClaimCause::Drain)
             .expect("residue claim")
             .expect("two ready members form one claim");
-        publish_claim_once(&runtime, &claim, &root.path().join("scratch-0"), node_id)
+        publish_claim_once(&runtime, &claim, node_id)
             .await
             .expect_err("an unfenced node cannot commit the claim");
         assert!(
@@ -2866,14 +2896,9 @@ mod pg_tests {
             .pop()
             .expect("the stranded claim is outstanding");
         assert_eq!(resumed.id(), claim.id(), "the claim resumes as itself");
-        publish_claim_once(
-            &restarted,
-            &resumed,
-            &root.path().join("scratch-1"),
-            node_id,
-        )
-        .await
-        .expect("the resumed claim publishes");
+        publish_claim_once(&restarted, &resumed, node_id)
+            .await
+            .expect("the resumed claim publishes");
         assert!(
             stage
                 .recover(&HashSet::new())

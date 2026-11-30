@@ -2906,9 +2906,6 @@ async fn start_scribe(
     wal_root: &std::path::Path,
     resources: vala_bifrost_redux::resources::ScribeResources,
 ) -> Arc<ScribeImpl> {
-    let output_scratch = resources
-        .output_scratch()
-        .expect("fixture Scribe output scratch");
     let node_id = vala_bifrost_redux::scribe::stream_identity::NodeId::generate();
     register_scribe_fence(database, node_id).await;
     let wal = Arc::new(
@@ -2937,8 +2934,7 @@ async fn start_scribe(
         ),
         persistence: Some(
             ScribePersistenceConfig::new(Arc::new(database.vala_postgres().clone()), 64, 2)
-                .with_operator_pool(database.operator_pool().clone())
-                .with_output_scratch(output_scratch),
+                .with_operator_pool(database.operator_pool().clone()),
         ),
         resources,
         ingest_limits: vala_bifrost_redux::gate::limits::IngestLimits::default(),

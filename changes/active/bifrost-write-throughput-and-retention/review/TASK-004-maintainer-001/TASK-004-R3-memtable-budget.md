@@ -134,3 +134,36 @@ updated expectations); NOT_APPLICABLE elsewhere (no new tests by instruction).
   and recorded in the `logs_tenants` fixture control. Evidence:
   `query::tests` tenant assertions (default and 7) in the capacity binary
   tests (116 passed); lints clean.
+
+## Revision 9 addendum
+
+- **Direct floor.** `ScribeStagingRuntime::publishes_directly` admits a frozen
+  key of at least `target_object_bytes.div_ceil(4)`; smaller keys stage and
+  merge. Proof: existing direct-claim tests in `staging_runtime::tests`.
+- **Streaming publication.** Final objects (direct and merged) encode into
+  `RemoteObjectSink` (`parquet_writer.rs`): 8 MiB multipart parts, at most 2
+  in flight, SHA-256 while written, part buffers charged to Persistence
+  memory, HEAD length check after `complete()`, abort on drop. Staged runs
+  stay local (`ArtifactDestination::Local`). Removed: local object scratch,
+  stage election and copy (`staging.rs` now holds publication manifests
+  only), upload re-read, and Scribe's use of the output scratch volume.
+  Interpretation: a failed or ambiguous completion fails the attempt and the
+  claim retry rewrites the key (spec rev 9 wording corrected).
+- **Restart.** Committed manifest → read-back of each row, replay, cleanup;
+  absent → discard, claim resumes from staged runs or WAL; conflict → fail
+  closed; other namespace files (older release copies, markers) removed.
+  Proof: `persistence::tests::a_publication_committed_before_revision_tracking_recovers_at_revision_zero`
+  (now also covers the absent discard) and
+  `staging::tests::publication_manifest_recovers_rows_and_source_fence_fail_closed`
+  (legacy file removal); `staging_runtime::pg_tests::a_claim_stranded_in_publishing_publishes_after_restart`
+  now streams through the remote sink.
+- Follow-up, not done: the `scribe-output-scratch` volume is still created by
+  boot and named in `architecture/operations/README.md`; Scribe no longer
+  writes to it. Removing it needs an operations-doc revision.
+
+```bash
+scripts/postgres/with-test-postgres.sh -- bash -lc 'mise run db:migrate:all:inner && cargo nextest run --locked -p vala-bifrost-redux --lib -E "test(/scribe::/) | test(/parquet::/)"'  # 475 passed
+mise run test:bifrost:journey:scribe   # 67 passed, 1 skipped
+mise run fmt && mise run lints         # clean
+git diff --check                       # clean
+```

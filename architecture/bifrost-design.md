@@ -740,8 +740,9 @@ accepted append
 An append acknowledgement means the WAL append and batch fence are durable and
 the exact rows and their recorded table version are authoritative in Scribe.
 It does not wait for local Parquet, object publication, Iceberg promotion, or compaction.
-Target-size frozen keys publish directly without a local run; their WAL remains
-recoverable until publication commits or is reconciled.
+Frozen keys of at least a quarter of the hot object target publish directly
+without a local run; their WAL remains recoverable until publication commits or
+is reconciled.
 
 Deferred evidence publication and approval decisions are the verification
 producers whose caller waits. A publication's positive receipt is returned
@@ -910,7 +911,7 @@ The principal size boundaries are independent:
 | Ingest request | one `scribe.ingest_request_bytes` wire ceiling, 16 MiB default |
 | Ingest expanded data | derived 4x the wire ceiling (64 MiB default), enforced before WAL; no row cap |
 | Parquet row group | soft 128 MiB encoded target; a single large accepted row fits a group of its own |
-| Scribe hot object | `min(512 MiB, Forge target)`, independent of the WAL cap: a target-size frozen key uploads directly; smaller ready members drain once their summed raw (uncompressed Arrow) bytes reach it, or at dwell, with bounded residue; output objects roll at the same value in encoded bytes, except that a direct claim publishes exactly one object |
+| Scribe hot object | `min(512 MiB, Forge target)`, independent of the WAL cap: a frozen key of at least a quarter of it uploads directly; smaller ready members drain once their summed raw (uncompressed Arrow) bytes reach it, or at dwell, with bounded residue; output objects roll at the same value in encoded bytes, except that a direct claim publishes exactly one object |
 | Forge rewrite output | the target the table's definition stores: its registered compaction target, else the deployment default of approximately 1 GiB (`WYRD_BIFROST_FORGE_TARGET_FILE_SIZE_BYTES`) resolved at creation |
 
 Ingest has exactly one size setting. The wire ceiling bounds encoded request
@@ -1045,8 +1046,9 @@ upload can accept it and stays writable until then. A quiet key stays writable
 when another key flushes. No file or sort may mix
 tenants, tables, versions, layouts, or physical partitions.
 
-A frozen key already at the hot object target is encoded and uploaded as its
-own claim without a local run or merge. Smaller members pass from immutable
+A frozen key of at least a quarter of the hot object target is encoded and
+uploaded as its own claim without a local run or merge; Forge compaction later
+merges such smaller objects. Smaller members pass from immutable
 Arrow through local-run preparation to Ready. `ScribeHotStage` bounded-sorts
 each member into one immutable Parquet run: each bounded candidate's order is
 computed from its sort-key columns alone, and each payload column is gathered
@@ -1074,8 +1076,8 @@ uses `syncfs`. Acknowledged evidence survives a VM or host crash.
 
 ### Assembly and publication
 
-`StagingAssembler` claims complete compatible ready runs, or a target-size
-frozen key for direct upload, under the exact key:
+`StagingAssembler` claims complete compatible ready runs, or a frozen key of at least a
+quarter of the hot object target for direct upload, under the exact key:
 
 ```text
 (tenant, table, table_version, physical_partition, node_id, writer_epoch)
@@ -1103,8 +1105,15 @@ indivisible, and a smaller object is valid for dwell, partition close,
 pressure, drain, or final residue. The 512 MiB target is independent of WAL,
 active-memory, row-group, and Forge output geometry.
 
-`ScribePersistence` derives deterministic object identities, uploads through a
-bounded lane, and atomically commits `file_list` plus lineage evidence under
+`ScribePersistence` derives deterministic object identities and streams each
+final object from the encoder into a bounded multipart upload, hashing it as it
+is written; no local object file exists. A completed upload is confirmed by its
+remote length; a failed or ambiguous completion fails the attempt, and the
+claim retry rewrites the unpublished key. A full read-back verifies only a
+committed publication found at restart. A durable publication manifest names
+the file-list rows before the fenced commit; one not committed at restart is
+discarded and its claim resumes from its staged runs or retained WAL. It then
+atomically commits `file_list` plus lineage evidence under
 the publication fence. Promotion evidence carries the same table version,
 complete typed partition and exact writer-derived Iceberg `DataFile`; no
 current-property reconstruction may relabel a staged output. The

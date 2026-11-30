@@ -12,6 +12,21 @@ resource ownership, durability, recovery, and public analytical behavior.
 cross-service contracts. Bifrost is infrastructure, never a Card kind. Decision
 history lives in git; this document states one architecture.
 
+## Persisted-format experiment authorization
+
+The approved `bifrost-vortex-comparison` experiment may replace staged/final
+Parquet encoding and corresponding Oracle scans with its specified Vortex
+candidate, including unchanged-object Iceberg promotion, on fresh experiment
+storage. This narrow exception applies to the format-specific provisions in
+System boundary, Table and row identity, Storage format and Variant,
+Assembly and publication, Oracle scans, and Scribe hot promotion.
+
+The replacement preserves tenant/schema identity, logical/Variant semantics,
+declared pruning policies, resource bounds, durability and fenced authority
+transitions. It adds no production format option or data-rewriting compaction
+support and does not authorize production adoption. The Parquet contract below
+continues to govern outside this experiment.
+
 ## System boundary
 
 `wyrd-server` is the only network-serving surface. It owns listeners, TLS,

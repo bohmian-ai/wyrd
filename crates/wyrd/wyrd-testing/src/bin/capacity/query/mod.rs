@@ -113,15 +113,15 @@ pub const WRITE_FIXTURE_ROWS: i64 = 2_000_000;
 /// that splits every shard generation into one staged member per hour.
 pub const WRITE_EVENT_ROWS_PER_DAY: i64 = 86_400_000_000;
 
-/// Tenants a write experiment's server provisions, the `bench` tenant first:
-/// the tenant-and-table keys [`WriteOp::TenantLogs`] spreads its records
-/// over, so staging cost is measured per key, not only per row.
-pub const WRITE_TENANTS: usize = 100;
+/// Tenants [`WriteOp::TenantLogs`] spreads its records over, the `bench`
+/// tenant first, unless `--tenants <n>` sets another count: the
+/// tenant-and-table keys staging cost is measured per, not only per row.
+pub const DEFAULT_WRITE_TENANTS: usize = 50;
 
 /// Small tenants [`WriteOp::SkewedLogs`] sends every other request to, one
 /// in turn, beside the big `bench` tenant; [`WriteOp::tenants`] provisions
 /// them after `bench`, so [`WriteOp::TenantLogs`]' tenants are `bench` and
-/// the first [`WRITE_TENANTS`] less one.
+/// the first tenant count less one.
 pub const SKEWED_SMALL_TENANTS: usize = 1_000;
 
 /// Tables of the `bench` tenant [`WriteOp::NativeTables`] spreads its native
@@ -399,7 +399,7 @@ pub enum WriteOp {
     WideSpans,
     /// OTLP bulky Kubernetes logs into `bifrost.logs.records`.
     Logs,
-    /// The [`Self::Logs`] records spread over [`WRITE_TENANTS`] tenants, each
+    /// The [`Self::Logs`] records spread over the selected tenant count, each
     /// request sent as the next tenant in turn, so every rotation freezes one
     /// staged member per tenant as a multi-tenant collector would.
     TenantLogs,
@@ -469,13 +469,14 @@ impl WriteOp {
     }
 
     /// The tenants a write experiment over `ops` provisions: `bench`, then
-    /// the small tenants the widest selected tenant spread needs.
+    /// the small tenants the widest selected tenant spread needs, where
+    /// [`Self::TenantLogs`] spreads over `tenants`.
     #[must_use]
-    pub fn tenants(ops: &[Self]) -> usize {
+    pub fn tenants(ops: &[Self], tenants: usize) -> usize {
         if ops.contains(&Self::SkewedLogs) {
-            1 + SKEWED_SMALL_TENANTS
+            (1 + SKEWED_SMALL_TENANTS).max(tenants)
         } else if ops.contains(&Self::TenantLogs) {
-            WRITE_TENANTS
+            tenants
         } else {
             1
         }
@@ -587,7 +588,7 @@ pub fn plan(context: &Context<'_>, base: Declaration) -> std::result::Result<Pla
         Level::Two => (None, context.arguments.to_vec()),
     };
     let valued: &[&str] = match context.level {
-        Level::One => &[],
+        Level::One => &["--tenants"],
         Level::Two => &["--server-cores"],
     };
     Context {
@@ -615,6 +616,7 @@ pub fn plan(context: &Context<'_>, base: Declaration) -> std::result::Result<Pla
                     experiment,
                     scale,
                     WriteOp::selected(steps.as_deref()),
+                    write_tenants(&flags)?,
                 ))
             }
             (None, None) => Box::new(competing::Competing::new(logs, scale)),
@@ -645,7 +647,7 @@ pub fn declare(
     root: &Path,
 ) -> std::result::Result<Declaration, String> {
     let declaration = if let Some(experiment) = experiment {
-        l1_declaration(experiment, base)
+        l1_declaration(experiment, base, write_tenants(arguments)?)
     } else {
         let cores = server_cores(arguments)?;
         let records = if arguments.iter().any(|argument| argument == "--smoke") {
@@ -677,6 +679,25 @@ fn server_cores(arguments: &[String]) -> std::result::Result<f64, String> {
         .ok_or_else(|| "--server-cores takes a positive number of cores".to_owned())
 }
 
+/// The `--tenants` value, or [`DEFAULT_WRITE_TENANTS`].
+///
+/// # Errors
+///
+/// Returns a message when it is not a positive whole number.
+fn write_tenants(arguments: &[String]) -> std::result::Result<usize, String> {
+    let Some(position) = arguments
+        .iter()
+        .position(|argument| argument == "--tenants")
+    else {
+        return Ok(DEFAULT_WRITE_TENANTS);
+    };
+    arguments
+        .get(position + 1)
+        .and_then(|value| value.parse::<usize>().ok())
+        .filter(|tenants| *tenants > 0)
+        .ok_or_else(|| "--tenants takes a positive whole number of tenants".to_owned())
+}
+
 /// Every readable record under
 /// `root/`[`HISTORY_DIRECTORY`]`/bifrost/writes-parquet/`; an unreadable
 /// one is skipped, since calibration only needs a valid one.
@@ -698,15 +719,15 @@ fn l1_records(root: &Path) -> Vec<Record> {
         .collect()
 }
 
-/// The fixture control every write record declares, which a calibrating
-/// L2 must match.
-fn write_fixture() -> Value {
+/// The fixture control a write record over `tenants` spread tenants
+/// declares, which a calibrating L2 must match.
+fn write_fixture(tenants: usize) -> Value {
     json!({
         "native": format!("native-live: events rows into bifrost.datasets.events_ingest, {WRITE_EVENT_ROWS_PER_DAY} rows per day, fresh ids every window"),
         "spans": format!("spans-live: GenAI/HTTP spans into bifrost.traces.spans, {WRITE_EVENT_ROWS_PER_DAY} spans per day, fresh ids every window"),
         "spans_1k": format!("spans-1k-live: the spans-live spans at about 1 KiB of OTLP wire each (Kubernetes and SDK resource attributes, twelve more span attributes, a prompt and a log event per span) into bifrost.traces.spans, {WRITE_EVENT_ROWS_PER_DAY} spans per day, ids distinct from spans-live, fresh ids every window"),
         "logs": format!("logs-live: bulky Kubernetes logs into bifrost.logs.records, {WRITE_EVENT_ROWS_PER_DAY} records per day, fresh ids every window"),
-        "logs_tenants": format!("logs-tenants-live: the logs-live records into bifrost.logs.records of {WRITE_TENANTS} tenants, each request sent as the next tenant in turn, {WRITE_EVENT_ROWS_PER_DAY} records per day, fresh ids every window"),
+        "logs_tenants": format!("logs-tenants-live: the logs-live records into bifrost.logs.records of {tenants} tenants, each request sent as the next tenant in turn, {WRITE_EVENT_ROWS_PER_DAY} records per day, fresh ids every window"),
         "logs_skewed": format!("logs-skewed-live: the logs-live records into bifrost.logs.records, every other request as the big bench tenant and the rest as the next of {SKEWED_SMALL_TENANTS} small tenants in turn, {WRITE_EVENT_ROWS_PER_DAY} records per day, fresh ids every window"),
         "native_tables": format!("native-tables-live: the native rows of the bench tenant into {WRITE_TABLES} tables {}_000 onwards, each request written to the next table in turn, {WRITE_EVENT_ROWS_PER_DAY} rows per day, fresh ids every window", workload::INGEST_TABLE),
     })
@@ -1108,7 +1129,7 @@ const STORAGE_RATIO: &str = "the path's table growth in published Parquet bytes 
 /// sanity-floor, scan-fact, and settled-check criteria, within the
 /// experiment's own budget: [`WRITES_BUDGET_SECONDS`] for `writes-parquet`,
 /// the L1 budget otherwise.
-fn l1_declaration(experiment: Experiment, mut base: Declaration) -> Declaration {
+fn l1_declaration(experiment: Experiment, mut base: Declaration, tenants: usize) -> Declaration {
     experiment.name().clone_into(&mut base.experiment);
     if experiment.writes() {
         base.timing.budget_seconds = WRITES_BUDGET_SECONDS;
@@ -1117,7 +1138,7 @@ fn l1_declaration(experiment: Experiment, mut base: Declaration) -> Declaration 
     let (question, fixture, workload) = match experiment {
         Experiment::WritesParquet => (
             "Under the Parquet Scribe settings, whose windows pay for the staging and publication they cause, what does each native, OTLP spans, and OTLP logs write cost the server per CPU-second and per provisioned vCPU at 1 and 64 closed-loop clients up to its durable acknowledgement, with no error, how much publication ran and what backlog remained, and do the native and OTLP write peaks clear their sanity floors?",
-            write_fixture(),
+            write_fixture(tenants),
             "closed-loop public-client clients, each sending its next request once the last is acknowledged: native `write_batch` of 16,384 rows; OTLP exports of 512 spans or log records with the client's exchanged bearer",
         ),
         Experiment::Hot => (
@@ -1366,7 +1387,8 @@ pub fn calibrate(
                 && ["profile", "rustflags", "compiler"]
                     .iter()
                     .all(|key| build(&record.build, key) == build(&base.build, key))
-                && record.controls.values.get("fixture") == Some(&write_fixture())
+                && record.controls.values.get("fixture")
+                    == Some(&write_fixture(DEFAULT_WRITE_TENANTS))
                 && record.controls.values.get("limits")
                     == Some(&limits(&PARQUET_ENV, shard_override().as_deref()))
                 && record.validity.reasons.is_empty()
@@ -1579,7 +1601,7 @@ fn competing_declaration(
         "fixture".to_owned(),
         json!({
             "read": "heavy-100m-parquet: 100,000,000 events rows in bifrost.datasets.events, published as Parquet before the step",
-            "ingest": write_fixture(),
+            "ingest": write_fixture(DEFAULT_WRITE_TENANTS),
             "client_queue": "one Service tenant emitting Drift observations of 100 features (100 rows each) through `WyrdState`",
         }),
     );
@@ -1805,7 +1827,12 @@ pub type Lane = (WriteOp, run::Sender, Arc<AtomicI64>);
 ///
 /// Returns the native writer's connection or registration failure, or the
 /// OTLP connection failure.
-async fn lanes(clients: &[WyrdClient], ops: &[WriteOp], rows_per_day: i64) -> Result<Vec<Lane>> {
+async fn lanes(
+    clients: &[WyrdClient],
+    ops: &[WriteOp],
+    rows_per_day: i64,
+    tenants: usize,
+) -> Result<Vec<Lane>> {
     let client = clients.first().ok_or("the server provisioned no tenant")?;
     let otlp = run::Otlp::connect(std::slice::from_ref(client)).await?;
     let mut lanes = Vec::new();
@@ -1851,7 +1878,7 @@ async fn lanes(clients: &[WyrdClient], ops: &[WriteOp], rows_per_day: i64) -> Re
                 },
             ),
             WriteOp::TenantLogs => run::Sender::Logs(
-                run::Otlp::connect(&clients[..WRITE_TENANTS.min(clients.len())]).await?,
+                run::Otlp::connect(&clients[..tenants.min(clients.len())]).await?,
                 logs::Logs {
                     records: rows_per_day,
                 },
@@ -2139,13 +2166,20 @@ mod tests {
         let steps = |ids: &[&str]| ids.iter().map(|id| (*id).to_owned()).collect::<Vec<_>>();
         let only = WriteOp::selected(Some(&steps(&["otlp-logs-skewed-c1"])));
         assert_eq!(only, [WriteOp::SkewedLogs]);
-        assert_eq!(WriteOp::tenants(&only), 1 + SKEWED_SMALL_TENANTS);
+        assert_eq!(
+            WriteOp::tenants(&only, DEFAULT_WRITE_TENANTS),
+            1 + SKEWED_SMALL_TENANTS
+        );
         let tables = WriteOp::selected(Some(&steps(&["native-write-tables-peak"])));
         assert_eq!(tables, [WriteOp::NativeTables]);
-        assert_eq!(WriteOp::tenants(&tables), 1);
+        assert_eq!(WriteOp::tenants(&tables, DEFAULT_WRITE_TENANTS), 1);
         let tenants = WriteOp::selected(Some(&steps(&["otlp-logs-tenants-c64", "otlp-logs-c1"])));
         assert_eq!(tenants, [WriteOp::Logs, WriteOp::TenantLogs]);
-        assert_eq!(WriteOp::tenants(&tenants), WRITE_TENANTS);
+        assert_eq!(
+            WriteOp::tenants(&tenants, DEFAULT_WRITE_TENANTS),
+            DEFAULT_WRITE_TENANTS
+        );
+        assert_eq!(WriteOp::tenants(&tenants, 7), 7);
         assert_eq!(WriteOp::selected(None), WriteOp::ALL);
     }
 

@@ -126,12 +126,15 @@ impl Category {
     }
 
     /// Valued flags the category forwards to each case: Gateway's
-    /// `--pace <requests/s>` offers each window open loop at that rate.
+    /// `--pace <requests/s>` offers each window open loop at that rate;
+    /// Bifrost writes' `--tenants <n>` sets how many tenants the
+    /// multi-tenant cases spread over.
     #[must_use]
     pub const fn valued(self) -> &'static [&'static str] {
         match self {
             Self::Gateway => &["--pace"],
-            Self::Verification | Self::BifrostWrites | Self::BifrostReads => &[],
+            Self::BifrostWrites => &["--tenants"],
+            Self::Verification | Self::BifrostReads => &[],
         }
     }
 

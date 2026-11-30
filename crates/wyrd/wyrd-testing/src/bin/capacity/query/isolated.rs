@@ -55,6 +55,8 @@ pub struct Isolated {
     /// The write paths a write experiment opens lanes and provisions
     /// tenants and tables for: those its selected steps run.
     writes: Vec<WriteOp>,
+    /// Tenants [`WriteOp::TenantLogs`] spreads its records over.
+    tenants: usize,
     /// The running server, once prepared.
     server: Option<LocalServer>,
     /// The query handle and exact answers, once prepared.
@@ -77,13 +79,21 @@ pub struct Isolated {
 
 impl Isolated {
     /// An unprepared `experiment` at `scale` keeping its server log under
-    /// `logs`, writing through `writes` when it is a write experiment.
-    pub fn new(logs: PathBuf, experiment: Experiment, scale: Scale, writes: Vec<WriteOp>) -> Self {
+    /// `logs`, writing through `writes` when it is a write experiment, with
+    /// [`WriteOp::TenantLogs`] spread over `tenants`.
+    pub fn new(
+        logs: PathBuf,
+        experiment: Experiment,
+        scale: Scale,
+        writes: Vec<WriteOp>,
+        tenants: usize,
+    ) -> Self {
         Self {
             logs,
             experiment,
             scale,
             writes,
+            tenants,
             server: None,
             bench: None,
             halves: Vec::new(),
@@ -812,7 +822,10 @@ impl Workload for Isolated {
     async fn prepare(&mut self) -> Result<(), ExperimentError> {
         std::fs::create_dir_all(&self.logs).map_err(ExperimentError::workload)?;
         let (tenants, ops) = if self.experiment.writes() {
-            (WriteOp::tenants(&self.writes), self.writes.clone())
+            (
+                WriteOp::tenants(&self.writes, self.tenants),
+                self.writes.clone(),
+            )
         } else {
             (1, SPLIT.map(|(op, _)| op).to_vec())
         };
@@ -826,7 +839,7 @@ impl Workload for Isolated {
                 } else {
                     WRITE_FIXTURE_ROWS
                 };
-                lanes(&clients, &ops, rows_per_day).await
+                lanes(&clients, &ops, rows_per_day, self.tenants).await
             }
             Err(error) => Err(error),
         };

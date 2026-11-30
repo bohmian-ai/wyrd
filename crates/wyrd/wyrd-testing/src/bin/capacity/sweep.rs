@@ -813,12 +813,19 @@ pub fn narrow(
 /// Switches `capacity case` accepts.
 const CASE_SWITCHES: [&str; 2] = ["--smoke", "--allow-dirty"];
 
-/// Valued flags `capacity case` accepts.
-const CASE_VALUED: [&str; 4] = ["--record", "--artifacts", "--started", "--pace"];
+/// Valued flags `capacity case` accepts; a category forwards only its own
+/// ([`Category::valued`]).
+const CASE_VALUED: [&str; 5] = [
+    "--record",
+    "--artifacts",
+    "--started",
+    "--pace",
+    "--tenants",
+];
 
 /// `capacity case <category> <family/id> --record <path> --artifacts <dir>
 /// --started <unix-ms> [--profile <mode>] [--smoke] [--allow-dirty] [--pace
-/// <rate>]`: runs exactly one case's engine plan on the case clock, keeps
+/// <rate>] [--tenants <n>]`: runs exactly one case's engine plan on the case clock, keeps
 /// its engine record at `--record`, and exits with its verdict. Only the
 /// supervisor starts it, under the PostgreSQL wrapper.
 pub async fn case(arguments: &[String], root: &Path) -> u8 {
@@ -866,8 +873,10 @@ async fn run_case(arguments: &[String], root: &Path) -> Result<u8, String> {
             forwarded.push(switch.to_owned());
         }
     }
-    if let Some(pace) = flags::value(&rest, "--pace")? {
-        forwarded.extend(["--pace".to_owned(), pace.to_owned()]);
+    for flag in category.valued() {
+        if let Some(value) = flags::value(&rest, flag)? {
+            forwarded.extend([(*flag).to_owned(), value.to_owned()]);
+        }
     }
     crate::start_benchmark()?;
     let plan_arguments = case.plan_arguments(&forwarded);

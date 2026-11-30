@@ -122,3 +122,15 @@ git diff --check                                                          # clea
 
 TDD: VIOLATED for scenarios 1, 2 and 5 (production changes preceded the
 updated expectations); NOT_APPLICABLE elsewhere (no new tests by instruction).
+
+## Revision 8 addendum
+
+- Standard pod shape: `release_server::SERVER_VCPUS` (16) and
+  `SERVER_MEMORY_BYTES` (32 GiB, capped at host memory) set
+  `WYRD_BIFROST_EFFECTIVE_CPU` and `WYRD_BIFROST_PROCESS_MEMORY_LIMIT_BYTES`
+  on every bench server launch; `provisioned_vcpus` divides by at most 16.
+- `--tenants <n>` on `benchmark:l1:bifrost-writes`, default 50
+  (`DEFAULT_WRITE_TENANTS`), forwarded through `Category::valued` to the case
+  and recorded in the `logs_tenants` fixture control. Evidence:
+  `query::tests` tenant assertions (default and 7) in the capacity binary
+  tests (116 passed); lints clean.

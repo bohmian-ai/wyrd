@@ -1,6 +1,6 @@
 ---
 id: SPEC-bifrost-write-throughput-and-retention
-revision: 7
+revision: 8
 status: approved
 ---
 
@@ -378,6 +378,17 @@ Approved with revision 7 and enacted.
   180 s warmup, 3 × 60 s measurement, 300 s drain, 180 s teardown and 20 s
   persist (1,100 s per case); the "590 s" text and L1 row name it per
   category; other categories keep 590 s.
+
+## Revision 8 (maintainer-directed)
+
+The L1 baseline runs every case's server at a standard pod shape of 16 vCPU and
+32 GiB, the reference shape of comparable analytical-database benchmarks, so a
+memory-derived default such as the REQ-024 memtable budget is measured at a
+realistic pod rather than on the whole bench host. Per-vCPU readings divide by
+16. `otlp-logs-tenants` spreads over a configurable tenant count, `--tenants
+<n>`, default 50 (was a fixed 100). The 0.9× bar of REQ-029 is judged at this
+shape and the default tenant count. Enacted in benchmarks/README.md (case
+isolation paragraph, the writes category row, the throughput definition).
 
 ## Acceptance and approval
 

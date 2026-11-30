@@ -1066,6 +1066,7 @@ impl Workload for Competing {
                     std::slice::from_ref(&client),
                     &SPLIT.map(|(op, _)| op),
                     crate::query::WRITE_EVENT_ROWS_PER_DAY,
+                    1,
                 )
                 .await
             }

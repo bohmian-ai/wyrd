@@ -2954,7 +2954,8 @@ fn host_reasons(sample: Option<&HostLoad>, validity: &Validity, when: &str) -> V
 fn provisioned_vcpus() -> Option<u64> {
     std::thread::available_parallelism()
         .ok()
-        .and_then(|vcpus| u64::try_from(vcpus.get()).ok())
+        .map(|vcpus| vcpus.get().min(crate::release_server::SERVER_VCPUS))
+        .and_then(|vcpus| u64::try_from(vcpus).ok())
 }
 
 /// Turns measured repetitions into judged step records, including derived

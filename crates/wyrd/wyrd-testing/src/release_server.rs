@@ -58,6 +58,17 @@ pub struct Host {
     pub arch: &'static str,
 }
 
+/// vCPUs of the standard benchmark pod: the server sizes every runtime and
+/// worker pool from this many CPUs (`WYRD_BIFROST_EFFECTIVE_CPU`), and
+/// per-vCPU readings divide by it. It is the server's own configured shape,
+/// not OS isolation, so measured cores used can still exceed it briefly.
+pub const SERVER_VCPUS: usize = 16;
+
+/// Process memory of the standard benchmark pod, 32 GiB
+/// (`WYRD_BIFROST_PROCESS_MEMORY_LIMIT_BYTES`); every Bifrost budget,
+/// including the Scribe memtable default, derives from it.
+pub const SERVER_MEMORY_BYTES: u64 = 32 * 1024 * 1024 * 1024;
+
 impl Host {
     /// Reads the running machine's CPU model, CPU count, memory, OS, and
     /// architecture.
@@ -296,9 +307,10 @@ impl LocalServer {
         self.launch(binary, &storage_url, env).await
     }
 
-    /// Spawns the serving process with the benchmark timing snapshot on,
-    /// unless `env` turns it off, appending to `server.log`, and waits until
-    /// it is ready.
+    /// Spawns the serving process with the benchmark timing snapshot on and
+    /// the standard pod shape ([`SERVER_VCPUS`], [`SERVER_MEMORY_BYTES`], or
+    /// host memory when smaller), unless `env` overrides them, appending to
+    /// `server.log`, and waits until it is ready.
     ///
     /// # Errors
     ///
@@ -314,8 +326,11 @@ impl LocalServer {
             .create(true)
             .append(true)
             .open(self.log_path())?;
+        let memory = SERVER_MEMORY_BYTES.min(self.host.memory_bytes).to_string();
         let child = operator(binary, self.root.path(), storage_url, env)
             .env("WYRD_METRICS_BENCHMARK_SNAPSHOT", "1")
+            .env("WYRD_BIFROST_EFFECTIVE_CPU", SERVER_VCPUS.to_string())
+            .env("WYRD_BIFROST_PROCESS_MEMORY_LIMIT_BYTES", memory)
             .envs(env.iter().copied())
             .stdin(Stdio::null())
             .stdout(log.try_clone()?)

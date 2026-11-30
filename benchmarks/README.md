@@ -34,7 +34,7 @@ routine sweep, in declared order:
 |---|---|
 | `mise run benchmark:l1:verification` | `direct-verify-c1`, `direct-verify-c64`, `direct-verify-r3000`, `direct-verify-python-r3000`, `direct-verify-typescript-r3000` |
 | `mise run benchmark:l1:gateway` | `buffered-1kib-capture-metadata.c1`, `buffered-1kib-capture-metadata.c64`, `streamed-1kib-capture-metadata.c64`, `buffered-64kib-capture-metadata.c64`, `buffered-64kib-capture-payload.c64` |
-| `mise run benchmark:l1:bifrost-writes` | the twelve `writes-parquet` cases: `otlp-spans`, `otlp-spans-1k`, `otlp-logs`, `otlp-logs-tenants` (the `otlp-logs` records spread over 100 tenants, one request per tenant in turn) and `native-write` at `-c1` and `-c64`, plus `otlp-logs-skewed-c64` (every other request as one big tenant, the rest over 1,000 small tenants in turn) and `native-write-tables-c64` (one tenant's native rows over 100 tables in turn); their `-c1` variants are targeted |
+| `mise run benchmark:l1:bifrost-writes` | the twelve `writes-parquet` cases: `otlp-spans`, `otlp-spans-1k`, `otlp-logs`, `otlp-logs-tenants` (the `otlp-logs` records spread over 50 tenants by default, `-- --tenants <n>` to change it, one request per tenant in turn) and `native-write` at `-c1` and `-c64`, plus `otlp-logs-skewed-c64` (every other request as one big tenant, the rest over 1,000 small tenants in turn) and `native-write-tables-c64` (one tenant's native rows over 100 tables in turn); their `-c1` variants are targeted |
 | `mise run benchmark:l1:bifrost-reads` | `point-memtable-c1`, `point-memtable-c64`, `point-staged-c1`, `point-c1`, `point-c64`, `full-scan-c1`, `span-trace-c64`, the Variant filters `span-shredded-c1` and `span-long-tail-c1`, and `ui-sql/memtable-ui-c8`, `ui-sql/staged-ui-c8`, `ui-sql/published-ui-c8` |
 
 Every other registered case is **targeted**: it runs only when selected,
@@ -58,6 +58,14 @@ Variant filters), the single-client UI pages, and the
   to a selection. The summary marks every reading diagnostic.
 - `--allow-dirty` records a dirty source (see [Source](#source)); Gateway's
   `--pace <requests/s>` offers every window open loop at that rate.
+
+Every case's server runs the standard pod shape: 16 vCPUs
+(`WYRD_BIFROST_EFFECTIVE_CPU`, which sizes every server runtime and worker
+pool) and 32 GiB of process memory (`WYRD_BIFROST_PROCESS_MEMORY_LIMIT_BYTES`,
+or host memory when smaller), from which every Bifrost budget derives. It is
+the server's configured shape, not OS isolation, so the measured cores used
+can briefly exceed it. A full-host run is a capacity ceiling, never the L1
+baseline.
 
 The command prepares the release server, the `capacity` driver and, for
 Verification, the SDK modules once, before any case clock starts. It then
@@ -211,10 +219,11 @@ configuration declares server limits.
   union of its own provider or Verifier waits, recorded into its own
   histogram per request.
 - **Throughput is reported twice.** `(W/T)/P` is work per wall second per
-  provisioned vCPU (`work/s/vCPU`, P = logical CPUs available to the server).
+  provisioned vCPU (`work/s/vCPU`, P = the pod's 16 vCPUs, or fewer when the
+  host offers fewer).
   `W/C` is work per server CPU-second used (`work/cpu-s`), and `C/W` is CPU
   per operation. The report's server CPU column reads `C s / C/T cores used /
-  P vCPU`: cores used is measured, P is what the host offered. Only work
+  P vCPU`: cores used is measured, P is what the pod was given. Only work
   completed before the window end counts as W, and later completions are
   reported apart. In L2, C is the server's total CPU, so every class's `W/C`
   also pays for the competing work. Each report row stands on its own:

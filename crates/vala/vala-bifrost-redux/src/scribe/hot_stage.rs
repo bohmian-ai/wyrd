@@ -571,9 +571,38 @@ pub struct ScribeHotStage {
     /// per key makes every later member under it reachable after a crash.
     /// Clones share the set because they share the root.
     synced_keys: Arc<Mutex<HashSet<[u8; 32]>>>,
+    /// Committed claim records, by key digest, whose members were removed
+    /// after that key directory's last sync.
+    ///
+    /// A record may only go once its members' removal is durable, and the
+    /// next sync of the key directory, by a member registering or a claim
+    /// record landing, makes it so; the record is unlinked then, so
+    /// retirement issues no fsync of its own. A record that outlives a crash
+    /// names a committed claim, which recovery retires again.
+    retired_records: Arc<Mutex<HashMap<[u8; 32], Vec<PathBuf>>>>,
     /// WAL root whose shard manifests receive a member's WAL range before the
     /// member is removed and at startup; `None` folds nothing.
     wal_root: Option<PathBuf>,
+    /// Test seam entered before every fsync of a member's registration batch;
+    /// an error fails that sync.
+    #[cfg(test)]
+    sync_probe: Option<SyncProbe>,
+}
+
+/// Test seam a registration fsync passes through before it syncs `path`.
+#[cfg(test)]
+#[derive(Clone)]
+pub(crate) struct SyncProbe(pub(crate) Arc<SyncProbeFn>);
+
+/// What a [`SyncProbe`] runs before a registration fsync of the given path.
+#[cfg(test)]
+type SyncProbeFn = dyn Fn(&Path) -> std::io::Result<()> + Send + Sync;
+
+#[cfg(test)]
+impl std::fmt::Debug for SyncProbe {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("SyncProbe")
+    }
 }
 
 impl ScribeHotStage {
@@ -583,8 +612,20 @@ impl ScribeHotStage {
         Self {
             root,
             synced_keys: Arc::default(),
+            retired_records: Arc::default(),
             wal_root: None,
+            #[cfg(test)]
+            sync_probe: None,
         }
+    }
+
+    /// Routes every fsync of a member's registration batch through `probe`
+    /// first.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn with_sync_probe(mut self, probe: SyncProbe) -> Self {
+        self.sync_probe = Some(probe);
+        self
     }
 
     /// Folds every member's WAL range into the shard manifests under
@@ -690,16 +731,19 @@ impl ScribeHotStage {
         ))
     }
 
-    /// Makes one member's fsynced runs reachable after a crash.
+    /// Names one member and makes its runs reachable after a crash.
     ///
-    /// The runs and their pending directory must already be fsynced. The
-    /// pending directory takes the member's final name, and the key directory,
-    /// which holds that entry, is synced, as is the staging root the first time
-    /// this process stages under a key. Callers register a key's generations
-    /// in order, so a member under its final name implies every earlier
-    /// generation of its key registered first. This is the write half of the
-    /// first durable boundary: after it returns, the member's rows survive
-    /// without the WAL.
+    /// The pending directory takes the member's final name, and then the
+    /// runs, the member directory, the key directory and, the first time this
+    /// process stages under the key, the staging root are fsynced together,
+    /// once. A crash inside that batch leaves the member torn or complete
+    /// under its name: recovery discards a torn member, and every later
+    /// generation of its shard with it, so the WAL, which has not retired,
+    /// replays the rows. Callers register a key's generations in order, so a
+    /// member under its final name implies every earlier generation
+    /// registered first. A failed sync removes the member's directory so the
+    /// retry encodes it again. This is the write half of the first durable
+    /// boundary: after it returns, the member's rows survive without the WAL.
     ///
     /// # Errors
     ///
@@ -708,15 +752,125 @@ impl ScribeHotStage {
         &self,
         key: &ScribeAssemblyKey,
         member: StagedMemberId,
+        runs: &[PathBuf],
     ) -> Result<(), HotStageError> {
-        tokio::fs::rename(
-            self.pending_member_directory(key, member),
-            self.member_directory(key, member),
-        )
-        .await
-        .map_err(stage_io("name a staged member"))?;
-        fsync_directory(&self.key_directory(key)).await?;
-        self.sync_key_entry(key).await
+        let named = self.member_directory(key, member);
+        tokio::fs::rename(self.pending_member_directory(key, member), &named)
+            .await
+            .map_err(stage_io("name a staged member"))?;
+        let digest = key.digest();
+        let first = !self
+            .synced_keys
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains(&digest);
+        let mut paths = runs.to_vec();
+        paths.push(named.clone());
+        paths.push(self.key_directory(key));
+        if first {
+            paths.push(self.root.clone());
+        }
+        let retired = self.take_retired(digest);
+        if let Err(error) = self.sync_together(paths).await {
+            self.restore_retired(digest, retired);
+            remove_directory(&named).await?;
+            return Err(error);
+        }
+        if first {
+            self.synced_keys
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .insert(digest);
+        }
+        self.unlink_retired(digest, retired).await;
+        Ok(())
+    }
+
+    /// Issues every fsync in `paths` at once and waits for all of them.
+    ///
+    /// Each sync runs on its own blocking thread, so the batch pays roughly
+    /// one sync's latency rather than the sum, and each completed sync is
+    /// counted in [`STAGE_FSYNCS_TOTAL`] on the caller's thread. Every sync is joined before the first error is
+    /// returned, so a failed batch leaves no sync in flight.
+    ///
+    /// # Errors
+    ///
+    /// Returns the first [`HotStageError::Io`] of a failed sync.
+    async fn sync_together(&self, paths: Vec<PathBuf>) -> Result<(), HotStageError> {
+        let syncs = paths.into_iter().map(|path| {
+            #[cfg(test)]
+            let probe = self.sync_probe.clone();
+            tokio::task::spawn_blocking(move || -> Result<(), HotStageError> {
+                #[cfg(test)]
+                if let Some(SyncProbe(probe)) = &probe {
+                    probe(&path).map_err(stage_io("fsync a staged path"))?;
+                }
+                std::fs::File::open(&path)
+                    .and_then(|file| file.sync_all())
+                    .map_err(stage_io("fsync a staged path"))
+            })
+        });
+        futures_util::future::join_all(syncs)
+            .await
+            .into_iter()
+            .map(|joined| {
+                let synced = joined.unwrap_or_else(|error| {
+                    Err(HotStageError::Io {
+                        operation: "fsync a staged path",
+                        detail: error.to_string(),
+                    })
+                });
+                if synced.is_ok() {
+                    metrics::counter!(STAGE_FSYNCS_TOTAL).increment(1);
+                }
+                synced
+            })
+            .fold(Ok(()), Result::and)
+    }
+
+    /// Takes the retired records of the key whose directory is about to sync.
+    fn take_retired(&self, digest: [u8; 32]) -> Vec<PathBuf> {
+        self.retired_records
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&digest)
+            .unwrap_or_default()
+    }
+
+    /// Returns records to the key's retired set for its next directory sync.
+    fn restore_retired(&self, digest: [u8; 32], records: Vec<PathBuf>) {
+        if records.is_empty() {
+            return;
+        }
+        self.retired_records
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .entry(digest)
+            .or_default()
+            .extend(records);
+    }
+
+    /// Unlinks retired records once a key-directory sync made their members'
+    /// removal durable.
+    ///
+    /// The unlink itself needs no sync: a record that survives a crash only
+    /// makes recovery retire its committed claim again. A record that cannot
+    /// be unlinked waits for the key directory's next sync.
+    async fn unlink_retired(&self, digest: [u8; 32], records: Vec<PathBuf>) {
+        for record in records {
+            match tokio::fs::remove_file(&record).await {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => {
+                    tracing::warn!(
+                        record = %record.display(),
+                        %error,
+                        "a retired staging claim record stays until its key directory syncs again"
+                    );
+                    self.restore_retired(digest, vec![record]);
+                }
+            }
+        }
     }
 
     /// Fsyncs the staging root the first time this process stages under `key`.
@@ -848,7 +1002,9 @@ impl ScribeHotStage {
     /// Writes one claim record atomically into its key directory.
     ///
     /// The record goes to a temporary name, is fsynced, renamed over the final
-    /// name, and the key directory is fsynced so the rename is durable.
+    /// name, and the key directory is fsynced so the rename is durable. That
+    /// sync also makes earlier member removals durable, so the key's retired
+    /// records are unlinked after it.
     ///
     /// # Errors
     ///
@@ -874,7 +1030,14 @@ impl ScribeHotStage {
         tokio::fs::rename(&temporary, &final_path)
             .await
             .map_err(stage_io("rename a staging claim record into place"))?;
-        fsync_directory(&directory).await
+        let digest = key.digest();
+        let retired = self.take_retired(digest);
+        if let Err(error) = fsync_directory(&directory).await {
+            self.restore_retired(digest, retired);
+            return Err(error);
+        }
+        self.unlink_retired(digest, retired).await;
+        Ok(())
     }
 
     /// Reports whether any of `members` still has a directory on the volume.
@@ -903,17 +1066,21 @@ impl ScribeHotStage {
     /// Every surviving member's WAL range is first folded into its shard
     /// manifest, because the runs are the last evidence that range is durable
     /// and its WAL can outlive them; a direct claim's range is folded from
-    /// `direct`, the only evidence it has. The member directories are removed and
-    /// their key directory synced once before the claim record is unlinked:
-    /// a record that survived a crash names a committed claim whose leftovers
-    /// recovery retires again, while runs that outlived their record would
-    /// become Ready and publish twice. Members already gone are skipped.
+    /// `direct`, the only evidence it has. The member directories are removed,
+    /// and the claim record stays until the key directory's next sync makes
+    /// that removal durable (see `retired_records`): a record that survived a
+    /// crash names a committed claim whose leftovers recovery retires again,
+    /// while runs that outlived their record would become Ready and publish
+    /// twice. Retirement itself issues no fsync. Members already gone are
+    /// skipped; a retry whose record still awaits that sync leaves it waiting,
+    /// and only a claim that never removed anything unlinks its record at
+    /// once.
     ///
     /// # Errors
     ///
     /// Returns [`HotStageError::Io`] when a run cannot be read, a manifest
-    /// cannot be advanced, a directory or record cannot be removed, or the key
-    /// directory cannot be synced, and the facts refusals of a member scan.
+    /// cannot be advanced, or a directory or record cannot be removed, and the
+    /// facts refusals of a member scan.
     ///
     /// # Cancellation
     ///
@@ -944,10 +1111,22 @@ impl ScribeHotStage {
         for member in members {
             removed |= remove_directory(&self.member_directory(key, *member)).await?;
         }
-        if removed {
-            fsync_directory(&directory).await?;
+        let record = directory.join(claim_record_name(claim));
+        let digest = key.digest();
+        let awaiting_sync = self
+            .retired_records
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&digest)
+            .is_some_and(|records| records.contains(&record));
+        if awaiting_sync {
+            return Ok(());
         }
-        match tokio::fs::remove_file(directory.join(claim_record_name(claim))).await {
+        if removed {
+            self.restore_retired(digest, vec![record]);
+            return Ok(());
+        }
+        match tokio::fs::remove_file(record).await {
             Ok(()) => Ok(()),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
             Err(error) => Err(stage_io("remove a retired staging claim record")(error)),
@@ -1894,9 +2073,11 @@ mod tests {
         ));
     }
 
-    /// A member costs two syncs to become durable, three for the first member
-    /// of a key; a claim record costs two at formation and two at commit;
-    /// retirement costs one shared sync, and nothing else syncs.
+    /// A member's run, its directory and its key directory sync in one batch,
+    /// with the root added for the first member of a key; a claim record costs
+    /// two at formation and two at commit; retirement syncs nothing, and its
+    /// record, even across a retried retirement, goes only after the key
+    /// directory's next sync.
     ///
     /// # Panics
     ///
@@ -1923,8 +2104,8 @@ mod tests {
         let (_, second) = stage_member(&stage, tenant, 1, 2).await;
         assert_eq!(
             (first_cost, syncs() - before),
-            (2, 1),
-            "the key directory syncs per member, the root once per key"
+            (4, 3),
+            "the run and both directories sync per member, the root once per key"
         );
         let members = [first, second];
 
@@ -1962,17 +2143,35 @@ mod tests {
             .retire_claim(&key, claim(), &members, None)
             .await
             .expect("the claim retires");
-        assert_eq!(
-            syncs() - before,
-            1,
-            "retirement syncs the key directory once"
-        );
+        assert_eq!(syncs() - before, 0, "retirement issues no fsync");
+        let record = stage.key_directory(&key).join(claim_record_name(claim()));
         assert!(
-            stage
-                .recover(&HashSet::new())
-                .await
-                .expect("recovery rescans")
-                .is_empty()
+            record.exists(),
+            "the record outlives the removal until the key directory syncs"
         );
+        stage
+            .retire_claim(&key, claim(), &members, None)
+            .await
+            .expect("a retried retirement succeeds");
+        assert!(
+            record.exists(),
+            "a retry keeps the record until the removal is durable"
+        );
+
+        let (_, third) = stage_member(&stage, tenant, 1, 3).await;
+        assert!(
+            !record.exists(),
+            "the next key-directory sync unlinks the retired record"
+        );
+        let recovered = stage
+            .recover(&HashSet::new())
+            .await
+            .expect("recovery rescans");
+        let ready: Vec<_> = recovered
+            .values()
+            .flat_map(|key| &key.ready)
+            .map(|member| member.facts.member())
+            .collect();
+        assert_eq!(ready, vec![third], "only the unclaimed member is recovered");
     }
 }

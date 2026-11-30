@@ -787,22 +787,17 @@ impl ExecutionPlan for LiveScribeExec {
 pub(super) struct LiveUnionBoundary;
 
 impl LiveUnionBoundary {
-    /// Appends the boundary to a session's physical optimizer rules, followed
-    /// by `DataFusion`'s sanity check.
+    /// Appends the boundary to a session's physical optimizer rules.
     ///
-    /// `DataFusion` runs its own sanity check before any appended rule, so
-    /// without the second check an ordering or distribution requirement this
-    /// rule broke would execute silently. With it, such a plan fails
-    /// planning instead. The check runs before distributed rewriting, which
+    /// `DataFusion`'s physical planner runs its sanity check on the final
+    /// plan, after every rule including this appended one, so an ordering or
+    /// distribution requirement this rule broke fails planning instead of
+    /// executing silently. The check runs before distributed rewriting, which
     /// happens later in the query planner.
     pub(super) fn install(
         builder: datafusion::execution::session_state::SessionStateBuilder,
     ) -> datafusion::execution::session_state::SessionStateBuilder {
-        builder
-            .with_physical_optimizer_rule(Arc::new(Self))
-            .with_physical_optimizer_rule(Arc::new(
-                datafusion::physical_optimizer::sanity_checker::SanityCheckPlan::new(),
-            ))
+        builder.with_physical_optimizer_rule(Arc::new(Self))
     }
 }
 
@@ -1325,7 +1320,7 @@ mod tests {
         use datafusion::physical_expr::expressions::Column;
         use datafusion::physical_expr::{LexOrdering, PhysicalSortExpr};
         use datafusion::physical_optimizer::PhysicalOptimizerRule as _;
-        use datafusion::physical_optimizer::sanity_checker::SanityCheckPlan;
+        use datafusion::physical_optimizer::sanity_checker::check_plan_tree_sanity;
         use datafusion::physical_plan::sorts::sort::SortExec;
         use datafusion::physical_plan::sorts::sort_preserving_merge::SortPreservingMergeExec;
         use datafusion::physical_plan::union::UnionExec;
@@ -1376,8 +1371,7 @@ mod tests {
             Some(&ordering),
             "the published branch stays sorted"
         );
-        SanityCheckPlan::new()
-            .optimize(rewritten, &options)
+        check_plan_tree_sanity(&rewritten, &options.optimizer)
             .expect("the merge still receives sorted inputs");
     }
 
@@ -1385,8 +1379,8 @@ mod tests {
     ///
     /// Runs every rule from the boundary onward, as the planning session
     /// configures them, over a merge whose published branch is coalesced in
-    /// arrival order. The appended sanity check fails planning, where
-    /// `DataFusion`'s own check has already run.
+    /// arrival order, then the sanity check the physical planner runs on the
+    /// final plan. That check fails planning.
     ///
     /// # Panics
     /// Panics when a fixture cannot be built, the boundary is not installed,
@@ -1397,6 +1391,7 @@ mod tests {
         use datafusion::execution::session_state::SessionStateBuilder;
         use datafusion::physical_expr::expressions::Column;
         use datafusion::physical_expr::{LexOrdering, PhysicalSortExpr};
+        use datafusion::physical_optimizer::sanity_checker::check_plan_tree_sanity;
         use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
         use datafusion::physical_plan::sorts::sort::SortExec;
         use datafusion::physical_plan::sorts::sort_preserving_merge::SortPreservingMergeExec;
@@ -1433,7 +1428,7 @@ mod tests {
         let lost: Arc<dyn ExecutionPlan> = Arc::new(CoalescePartitionsExec::new(Arc::new(
             SortExec::new(ordering.clone(), published).with_preserve_partitioning(true),
         )));
-        let mut plan: Arc<dyn ExecutionPlan> = Arc::new(SortPreservingMergeExec::new(
+        let plan: Arc<dyn ExecutionPlan> = Arc::new(SortPreservingMergeExec::new(
             ordering.clone(),
             UnionExec::try_new(vec![lost, Arc::new(SortExec::new(ordering.clone(), live))])
                 .expect("the union plans"),
@@ -1447,17 +1442,11 @@ mod tests {
             .position(|rule| rule.name() == "bifrost_live_union_boundary")
             .expect("the boundary is installed");
         let options = ConfigOptions::default();
-        let mut failure = None;
-        for rule in &rules[boundary..] {
-            match rule.optimize(plan, &options) {
-                Ok(next) => plan = next,
-                Err(error) => {
-                    failure = Some(error);
-                    break;
-                }
-            }
-        }
-        let failure = failure.expect("the chain rejects the unordered merge input");
+        let failure = rules[boundary..]
+            .iter()
+            .try_fold(plan, |plan, rule| rule.optimize(plan, &options))
+            .and_then(|plan| check_plan_tree_sanity(&plan, &options.optimizer))
+            .expect_err("the chain rejects the unordered merge input");
         assert!(
             failure
                 .to_string()

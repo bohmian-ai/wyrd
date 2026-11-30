@@ -286,8 +286,8 @@ checksum = "d3fb67a6e08acf24fdeccbac2cb6ac4305825bd1f117462e0e6f2f193345ad56"
 
 [[package]]
 name = "arrow"
-version = "60.0.0"
-source = "git+https://github.com/bohmian-ai/arrow-rs?rev=cc90137cae3ce946a77eff045df4440a800e02ae#cc90137cae3ce946a77eff045df4440a800e02ae"
+version = "60.2.0"
+source = "git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=47e2d999bbdb3f675dbe3bb673a260711600d812#47e2d999bbdb3f675dbe3bb673a260711600d812"
 dependencies = [
  "arrow-arith",
  "arrow-array",
@@ -306,8 +306,8 @@ dependencies = [
 
 [[package]]
 name = "arrow-arith"
-version = "60.0.0"
-source = "git+https://github.com/bohmian-ai/arrow-rs?rev=cc90137cae3ce946a77eff045df4440a800e02ae#cc90137cae3ce946a77eff045df4440a800e02ae"
+version = "60.2.0"
+source = "git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=47e2d999bbdb3f675dbe3bb673a260711600d812#47e2d999bbdb3f675dbe3bb673a260711600d812"
 dependencies = [
  "arrow-array",
  "arrow-buffer",
@@ -319,8 +319,8 @@ dependencies = [
 
 [[package]]
 name = "arrow-array"
-version = "60.0.0"
-source = "git+https://github.com/bohmian-ai/arrow-rs?rev=cc90137cae3ce946a77eff045df4440a800e02ae#cc90137cae3ce946a77eff045df4440a800e02ae"
+version = "60.2.0"
+source = "git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=47e2d999bbdb3f675dbe3bb673a260711600d812#47e2d999bbdb3f675dbe3bb673a260711600d812"
 dependencies = [
  "ahash",
  "arrow-buffer",
@@ -337,8 +337,8 @@ dependencies = [
 
 [[package]]
 name = "arrow-buffer"
-version = "60.0.0"
-source = "git+https://github.com/bohmian-ai/arrow-rs?rev=cc90137cae3ce946a77eff045df4440a800e02ae#cc90137cae3ce946a77eff045df4440a800e02ae"
+version = "60.2.0"
+source = "git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=47e2d999bbdb3f675dbe3bb673a260711600d812#47e2d999bbdb3f675dbe3bb673a260711600d812"
 dependencies = [
  "bytes",
  "half",
@@ -348,8 +348,8 @@ dependencies = [
 
 [[package]]
 name = "arrow-cast"
-version = "60.0.0"
-source = "git+https://github.com/bohmian-ai/arrow-rs?rev=cc90137cae3ce946a77eff045df4440a800e02ae#cc90137cae3ce946a77eff045df4440a800e02ae"
+version = "60.2.0"
+source = "git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=47e2d999bbdb3f675dbe3bb673a260711600d812#47e2d999bbdb3f675dbe3bb673a260711600d812"
 dependencies = [
  "arrow-array",
  "arrow-buffer",
@@ -357,7 +357,7 @@ dependencies = [
  "arrow-ord",
  "arrow-schema",
  "arrow-select",
- "atoi 3.1.0",
+ "atoi 3.1.1",
  "base64 0.23.1",
  "chrono",
  "comfy-table",
@@ -369,8 +369,8 @@ dependencies = [
 
 [[package]]
 name = "arrow-cmp"
-version = "60.0.0"
-source = "git+https://github.com/bohmian-ai/arrow-rs?rev=cc90137cae3ce946a77eff045df4440a800e02ae#cc90137cae3ce946a77eff045df4440a800e02ae"
+version = "60.2.0"
+source = "git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=47e2d999bbdb3f675dbe3bb673a260711600d812#47e2d999bbdb3f675dbe3bb673a260711600d812"
 dependencies = [
  "arrow-array",
  "arrow-buffer",
@@ -379,8 +379,8 @@ dependencies = [
 
 [[package]]
 name = "arrow-csv"
-version = "60.0.0"
-source = "git+https://github.com/bohmian-ai/arrow-rs?rev=cc90137cae3ce946a77eff045df4440a800e02ae#cc90137cae3ce946a77eff045df4440a800e02ae"
+version = "60.2.0"
+source = "git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=47e2d999bbdb3f675dbe3bb673a260711600d812#47e2d999bbdb3f675dbe3bb673a260711600d812"
 dependencies = [
  "arrow-array",
  "arrow-cast",
@@ -393,8 +393,8 @@ dependencies = [
 
 [[package]]
 name = "arrow-data"
-version = "60.0.0"
-source = "git+https://github.com/bohmian-ai/arrow-rs?rev=cc90137cae3ce946a77eff045df4440a800e02ae#cc90137cae3ce946a77eff045df4440a800e02ae"
+version = "60.2.0"
+source = "git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=47e2d999bbdb3f675dbe3bb673a260711600d812#47e2d999bbdb3f675dbe3bb673a260711600d812"
 dependencies = [
  "arrow-buffer",
  "arrow-schema",
@@ -405,8 +405,8 @@ dependencies = [
 
 [[package]]
 name = "arrow-flight"
-version = "60.0.0"
-source = "git+https://github.com/bohmian-ai/arrow-rs?rev=cc90137cae3ce946a77eff045df4440a800e02ae#cc90137cae3ce946a77eff045df4440a800e02ae"
+version = "60.2.0"
+source = "git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=47e2d999bbdb3f675dbe3bb673a260711600d812#47e2d999bbdb3f675dbe3bb673a260711600d812"
 dependencies = [
  "arrow-array",
  "arrow-buffer",
@@ -425,8 +425,8 @@ dependencies = [
 
 [[package]]
 name = "arrow-ipc"
-version = "60.0.0"
-source = "git+https://github.com/bohmian-ai/arrow-rs?rev=cc90137cae3ce946a77eff045df4440a800e02ae#cc90137cae3ce946a77eff045df4440a800e02ae"
+version = "60.2.0"
+source = "git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=47e2d999bbdb3f675dbe3bb673a260711600d812#47e2d999bbdb3f675dbe3bb673a260711600d812"
 dependencies = [
  "arrow-array",
  "arrow-buffer",
@@ -435,13 +435,13 @@ dependencies = [
  "arrow-select",
  "flatbuffers",
  "lz4_flex",
- "zstd 0.14.0",
+ "zstd 0.14.5",
 ]
 
 [[package]]
 name = "arrow-json"
-version = "60.0.0"
-source = "git+https://github.com/bohmian-ai/arrow-rs?rev=cc90137cae3ce946a77eff045df4440a800e02ae#cc90137cae3ce946a77eff045df4440a800e02ae"
+version = "60.2.0"
+source = "git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=47e2d999bbdb3f675dbe3bb673a260711600d812#47e2d999bbdb3f675dbe3bb673a260711600d812"
 dependencies = [
  "arrow-array",
  "arrow-buffer",
@@ -464,8 +464,8 @@ dependencies = [
 
 [[package]]
 name = "arrow-ord"
-version = "60.0.0"
-source = "git+https://github.com/bohmian-ai/arrow-rs?rev=cc90137cae3ce946a77eff045df4440a800e02ae#cc90137cae3ce946a77eff045df4440a800e02ae"
+version = "60.2.0"
+source = "git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=47e2d999bbdb3f675dbe3bb673a260711600d812#47e2d999bbdb3f675dbe3bb673a260711600d812"
 dependencies = [
  "arrow-array",
  "arrow-buffer",
@@ -477,8 +477,8 @@ dependencies = [
 
 [[package]]
 name = "arrow-row"
-version = "60.0.0"
-source = "git+https://github.com/bohmian-ai/arrow-rs?rev=cc90137cae3ce946a77eff045df4440a800e02ae#cc90137cae3ce946a77eff045df4440a800e02ae"
+version = "60.2.0"
+source = "git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=47e2d999bbdb3f675dbe3bb673a260711600d812#47e2d999bbdb3f675dbe3bb673a260711600d812"
 dependencies = [
  "arrow-array",
  "arrow-buffer",
@@ -489,8 +489,8 @@ dependencies = [
 
 [[package]]
 name = "arrow-schema"
-version = "60.0.0"
-source = "git+https://github.com/bohmian-ai/arrow-rs?rev=cc90137cae3ce946a77eff045df4440a800e02ae#cc90137cae3ce946a77eff045df4440a800e02ae"
+version = "60.2.0"
+source = "git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=47e2d999bbdb3f675dbe3bb673a260711600d812#47e2d999bbdb3f675dbe3bb673a260711600d812"
 dependencies = [
  "serde_core",
  "serde_json",
@@ -498,8 +498,8 @@ dependencies = [
 
 [[package]]
 name = "arrow-select"
-version = "60.0.0"
-source = "git+https://github.com/bohmian-ai/arrow-rs?rev=cc90137cae3ce946a77eff045df4440a800e02ae#cc90137cae3ce946a77eff045df4440a800e02ae"
+version = "60.2.0"
+source = "git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=47e2d999bbdb3f675dbe3bb673a260711600d812#47e2d999bbdb3f675dbe3bb673a260711600d812"
 dependencies = [
  "ahash",
  "arrow-array",
@@ -512,8 +512,8 @@ dependencies = [
 
 [[package]]
 name = "arrow-string"
-version = "60.0.0"
-source = "git+https://github.com/bohmian-ai/arrow-rs?rev=cc90137cae3ce946a77eff045df4440a800e02ae#cc90137cae3ce946a77eff045df4440a800e02ae"
+version = "60.2.0"
+source = "git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=47e2d999bbdb3f675dbe3bb673a260711600d812#47e2d999bbdb3f675dbe3bb673a260711600d812"
 dependencies = [
  "arrow-array",
  "arrow-buffer",
@@ -663,9 +663,9 @@ dependencies = [
 
 [[package]]
 name = "atoi"
-version = "3.1.0"
+version = "3.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e7a8bbe9949e43a1edaa043038c68703b04774156afdfb62ba2cef5bf93d67be"
+checksum = "d12c37257553c19e9aee6cba77814fdc9e07844abfc8b3a2c377cd920ee5a993"
 dependencies = [
  "num-traits",
 ]
@@ -1111,8 +1111,8 @@ dependencies = [
 
 [[package]]
 name = "bohmian-parquet-variant"
-version = "60.0.0"
-source = "git+https://github.com/bohmian-ai/arrow-rs?rev=cc90137cae3ce946a77eff045df4440a800e02ae#cc90137cae3ce946a77eff045df4440a800e02ae"
+version = "60.2.0"
+source = "git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=47e2d999bbdb3f675dbe3bb673a260711600d812#47e2d999bbdb3f675dbe3bb673a260711600d812"
 dependencies = [
  "arrow-schema",
  "chrono",
@@ -1124,8 +1124,8 @@ dependencies = [
 
 [[package]]
 name = "bohmian-parquet-variant-compute"
-version = "60.0.0"
-source = "git+https://github.com/bohmian-ai/arrow-rs?rev=cc90137cae3ce946a77eff045df4440a800e02ae#cc90137cae3ce946a77eff045df4440a800e02ae"
+version = "60.2.0"
+source = "git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=47e2d999bbdb3f675dbe3bb673a260711600d812#47e2d999bbdb3f675dbe3bb673a260711600d812"
 dependencies = [
  "arrow",
  "arrow-schema",
@@ -1140,13 +1140,14 @@ dependencies = [
 
 [[package]]
 name = "bohmian-parquet-variant-json"
-version = "60.0.0"
-source = "git+https://github.com/bohmian-ai/arrow-rs?rev=cc90137cae3ce946a77eff045df4440a800e02ae#cc90137cae3ce946a77eff045df4440a800e02ae"
+version = "60.2.0"
+source = "git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=47e2d999bbdb3f675dbe3bb673a260711600d812#47e2d999bbdb3f675dbe3bb673a260711600d812"
 dependencies = [
  "arrow-schema",
  "base64 0.23.1",
  "bohmian-parquet-variant",
  "chrono",
+ "ryu",
  "serde_json",
  "uuid",
 ]
@@ -2147,9 +2148,9 @@ checksum = "978747c1d849a7d2ee5e8adc0159961c48fb7e5db2f06af6723b80123bb53856"
 dependencies = [
  "cfg-if",
  "hashbrown 0.14.5",
- "lock_api",
+ "lock_api 0.4.14",
  "once_cell",
- "parking_lot_core",
+ "parking_lot_core 0.9.12",
 ]
 
 [[package]]
@@ -2161,9 +2162,9 @@ dependencies = [
  "cfg-if",
  "crossbeam-utils",
  "hashbrown 0.14.5",
- "lock_api",
+ "lock_api 0.4.14",
  "once_cell",
- "parking_lot_core",
+ "parking_lot_core 0.9.12",
 ]
 
 [[package]]
@@ -2174,8 +2175,8 @@ checksum = "4583a4551df46e2792f82ceeac45e850d2e2d5debba0b91f102385cda5b11f06"
 
 [[package]]
 name = "datafusion"
-version = "55.1.0"
-source = "git+https://github.com/bohmian-ai/datafusion?rev=1a0f1af0bc6ce686e5fd25aaee000bd88f6ca17a#1a0f1af0bc6ce686e5fd25aaee000bd88f6ca17a"
+version = "56.0.0"
+source = "git+file:///home/thorrester/Documents/GitHub/datafusion?rev=735b25be4816b2315e2b457c8408bf544c8eeb97#735b25be4816b2315e2b457c8408bf544c8eeb97"
 dependencies = [
  "arrow",
  "arrow-schema",
@@ -2215,20 +2216,20 @@ dependencies = [
  "liblzma",
  "log",
  "object_store",
- "parking_lot",
+ "parking_lot 0.13.0",
  "parquet",
  "sqlparser",
  "tempfile",
  "tokio",
  "url",
  "uuid",
- "zstd 0.14.0",
+ "zstd 0.14.5",
 ]
 
 [[package]]
 name = "datafusion-catalog"
-version = "55.1.0"
-source = "git+https://github.com/bohmian-ai/datafusion?rev=1a0f1af0bc6ce686e5fd25aaee000bd88f6ca17a#1a0f1af0bc6ce686e5fd25aaee000bd88f6ca17a"
+version = "56.0.0"
+source = "git+file:///home/thorrester/Documents/GitHub/datafusion?rev=735b25be4816b2315e2b457c8408bf544c8eeb97#735b25be4816b2315e2b457c8408bf544c8eeb97"
 dependencies = [
  "arrow",
  "async-trait",
@@ -2245,14 +2246,14 @@ dependencies = [
  "itertools 0.15.0",
  "log",
  "object_store",
- "parking_lot",
+ "parking_lot 0.13.0",
  "tokio",
 ]
 
 [[package]]
 name = "datafusion-catalog-listing"
-version = "55.1.0"
-source = "git+https://github.com/bohmian-ai/datafusion?rev=1a0f1af0bc6ce686e5fd25aaee000bd88f6ca17a#1a0f1af0bc6ce686e5fd25aaee000bd88f6ca17a"
+version = "56.0.0"
+source = "git+file:///home/thorrester/Documents/GitHub/datafusion?rev=735b25be4816b2315e2b457c8408bf544c8eeb97#735b25be4816b2315e2b457c8408bf544c8eeb97"
 dependencies = [
  "arrow",
  "async-trait",
@@ -2274,8 +2275,8 @@ dependencies = [
 
 [[package]]
 name = "datafusion-common"
-version = "55.1.0"
-source = "git+https://github.com/bohmian-ai/datafusion?rev=1a0f1af0bc6ce686e5fd25aaee000bd88f6ca17a#1a0f1af0bc6ce686e5fd25aaee000bd88f6ca17a"
+version = "56.0.0"
+source = "git+file:///home/thorrester/Documents/GitHub/datafusion?rev=735b25be4816b2315e2b457c8408bf544c8eeb97#735b25be4816b2315e2b457c8408bf544c8eeb97"
 dependencies = [
  "arrow",
  "arrow-ipc",
@@ -2301,8 +2302,8 @@ dependencies = [
 
 [[package]]
 name = "datafusion-common-runtime"
-version = "55.1.0"
-source = "git+https://github.com/bohmian-ai/datafusion?rev=1a0f1af0bc6ce686e5fd25aaee000bd88f6ca17a#1a0f1af0bc6ce686e5fd25aaee000bd88f6ca17a"
+version = "56.0.0"
+source = "git+file:///home/thorrester/Documents/GitHub/datafusion?rev=735b25be4816b2315e2b457c8408bf544c8eeb97#735b25be4816b2315e2b457c8408bf544c8eeb97"
 dependencies = [
  "futures",
  "log",
@@ -2311,8 +2312,8 @@ dependencies = [
 
 [[package]]
 name = "datafusion-datasource"
-version = "55.1.0"
-source = "git+https://github.com/bohmian-ai/datafusion?rev=1a0f1af0bc6ce686e5fd25aaee000bd88f6ca17a#1a0f1af0bc6ce686e5fd25aaee000bd88f6ca17a"
+version = "56.0.0"
+source = "git+file:///home/thorrester/Documents/GitHub/datafusion?rev=735b25be4816b2315e2b457c8408bf544c8eeb97#735b25be4816b2315e2b457c8408bf544c8eeb97"
 dependencies = [
  "arrow",
  "async-compression",
@@ -2337,18 +2338,19 @@ dependencies = [
  "liblzma",
  "log",
  "object_store",
- "parking_lot",
+ "parking_lot 0.13.0",
+ "pin-project-lite",
  "rand 0.9.5",
  "tokio",
  "tokio-util",
  "url",
- "zstd 0.14.0",
+ "zstd 0.14.5",
 ]
 
 [[package]]
 name = "datafusion-datasource-arrow"
-version = "55.1.0"
-source = "git+https://github.com/bohmian-ai/datafusion?rev=1a0f1af0bc6ce686e5fd25aaee000bd88f6ca17a#1a0f1af0bc6ce686e5fd25aaee000bd88f6ca17a"
+version = "56.0.0"
+source = "git+file:///home/thorrester/Documents/GitHub/datafusion?rev=735b25be4816b2315e2b457c8408bf544c8eeb97#735b25be4816b2315e2b457c8408bf544c8eeb97"
 dependencies = [
  "arrow",
  "arrow-ipc",
@@ -2371,8 +2373,8 @@ dependencies = [
 
 [[package]]
 name = "datafusion-datasource-csv"
-version = "55.1.0"
-source = "git+https://github.com/bohmian-ai/datafusion?rev=1a0f1af0bc6ce686e5fd25aaee000bd88f6ca17a#1a0f1af0bc6ce686e5fd25aaee000bd88f6ca17a"
+version = "56.0.0"
+source = "git+file:///home/thorrester/Documents/GitHub/datafusion?rev=735b25be4816b2315e2b457c8408bf544c8eeb97#735b25be4816b2315e2b457c8408bf544c8eeb97"
 dependencies = [
  "arrow",
  "async-trait",
@@ -2394,8 +2396,8 @@ dependencies = [
 
 [[package]]
 name = "datafusion-datasource-json"
-version = "55.1.0"
-source = "git+https://github.com/bohmian-ai/datafusion?rev=1a0f1af0bc6ce686e5fd25aaee000bd88f6ca17a#1a0f1af0bc6ce686e5fd25aaee000bd88f6ca17a"
+version = "56.0.0"
+source = "git+file:///home/thorrester/Documents/GitHub/datafusion?rev=735b25be4816b2315e2b457c8408bf544c8eeb97#735b25be4816b2315e2b457c8408bf544c8eeb97"
 dependencies = [
  "arrow",
  "async-trait",
@@ -2417,8 +2419,8 @@ dependencies = [
 
 [[package]]
 name = "datafusion-datasource-parquet"
-version = "55.1.0"
-source = "git+https://github.com/bohmian-ai/datafusion?rev=1a0f1af0bc6ce686e5fd25aaee000bd88f6ca17a#1a0f1af0bc6ce686e5fd25aaee000bd88f6ca17a"
+version = "56.0.0"
+source = "git+file:///home/thorrester/Documents/GitHub/datafusion?rev=735b25be4816b2315e2b457c8408bf544c8eeb97#735b25be4816b2315e2b457c8408bf544c8eeb97"
 dependencies = [
  "arrow",
  "arrow-schema",
@@ -2442,7 +2444,7 @@ dependencies = [
  "itertools 0.15.0",
  "log",
  "object_store",
- "parking_lot",
+ "parking_lot 0.13.0",
  "parquet",
  "tokio",
 ]
@@ -2450,7 +2452,7 @@ dependencies = [
 [[package]]
 name = "datafusion-distributed"
 version = "4.0.0"
-source = "git+https://github.com/bohmian-ai/datafusion-distributed?rev=bbbd1d9af4633499b736a98da62868ce32bc3d16#bbbd1d9af4633499b736a98da62868ce32bc3d16"
+source = "git+file:///home/thorrester/Documents/GitHub/datafusion-distributed?rev=7f0aa22cb7904c08c263ec1e7a146f112609db73#7f0aa22cb7904c08c263ec1e7a146f112609db73"
 dependencies = [
  "arrow-flight",
  "arrow-ipc",
@@ -2486,13 +2488,13 @@ dependencies = [
 
 [[package]]
 name = "datafusion-doc"
-version = "55.1.0"
-source = "git+https://github.com/bohmian-ai/datafusion?rev=1a0f1af0bc6ce686e5fd25aaee000bd88f6ca17a#1a0f1af0bc6ce686e5fd25aaee000bd88f6ca17a"
+version = "56.0.0"
+source = "git+file:///home/thorrester/Documents/GitHub/datafusion?rev=735b25be4816b2315e2b457c8408bf544c8eeb97#735b25be4816b2315e2b457c8408bf544c8eeb97"
 
 [[package]]
 name = "datafusion-execution"
-version = "55.1.0"
-source = "git+https://github.com/bohmian-ai/datafusion?rev=1a0f1af0bc6ce686e5fd25aaee000bd88f6ca17a#1a0f1af0bc6ce686e5fd25aaee000bd88f6ca17a"
+version = "56.0.0"
+source = "git+file:///home/thorrester/Documents/GitHub/datafusion?rev=735b25be4816b2315e2b457c8408bf544c8eeb97#735b25be4816b2315e2b457c8408bf544c8eeb97"
 dependencies = [
  "arrow",
  "arrow-buffer",
@@ -2505,7 +2507,7 @@ dependencies = [
  "futures",
  "log",
  "object_store",
- "parking_lot",
+ "parking_lot 0.13.0",
  "pin-project-lite",
  "rand 0.9.5",
  "tempfile",
@@ -2516,8 +2518,8 @@ dependencies = [
 
 [[package]]
 name = "datafusion-expr"
-version = "55.1.0"
-source = "git+https://github.com/bohmian-ai/datafusion?rev=1a0f1af0bc6ce686e5fd25aaee000bd88f6ca17a#1a0f1af0bc6ce686e5fd25aaee000bd88f6ca17a"
+version = "56.0.0"
+source = "git+file:///home/thorrester/Documents/GitHub/datafusion?rev=735b25be4816b2315e2b457c8408bf544c8eeb97#735b25be4816b2315e2b457c8408bf544c8eeb97"
 dependencies = [
  "arrow",
  "arrow-schema",
@@ -2534,14 +2536,15 @@ dependencies = [
  "indexmap 2.14.2",
  "itertools 0.15.0",
  "recursive",
+ "serde",
  "serde_json",
  "sqlparser",
 ]
 
 [[package]]
 name = "datafusion-expr-common"
-version = "55.1.0"
-source = "git+https://github.com/bohmian-ai/datafusion?rev=1a0f1af0bc6ce686e5fd25aaee000bd88f6ca17a#1a0f1af0bc6ce686e5fd25aaee000bd88f6ca17a"
+version = "56.0.0"
+source = "git+file:///home/thorrester/Documents/GitHub/datafusion?rev=735b25be4816b2315e2b457c8408bf544c8eeb97#735b25be4816b2315e2b457c8408bf544c8eeb97"
 dependencies = [
  "arrow",
  "datafusion-common",
@@ -2551,11 +2554,12 @@ dependencies = [
 
 [[package]]
 name = "datafusion-functions"
-version = "55.1.0"
-source = "git+https://github.com/bohmian-ai/datafusion?rev=1a0f1af0bc6ce686e5fd25aaee000bd88f6ca17a#1a0f1af0bc6ce686e5fd25aaee000bd88f6ca17a"
+version = "56.0.0"
+source = "git+file:///home/thorrester/Documents/GitHub/datafusion?rev=735b25be4816b2315e2b457c8408bf544c8eeb97#735b25be4816b2315e2b457c8408bf544c8eeb97"
 dependencies = [
  "arrow",
  "arrow-buffer",
+ "arrow-select",
  "base64 0.23.1",
  "blake2 0.11.0",
  "blake3",
@@ -2582,8 +2586,8 @@ dependencies = [
 
 [[package]]
 name = "datafusion-functions-aggregate"
-version = "55.1.0"
-source = "git+https://github.com/bohmian-ai/datafusion?rev=1a0f1af0bc6ce686e5fd25aaee000bd88f6ca17a#1a0f1af0bc6ce686e5fd25aaee000bd88f6ca17a"
+version = "56.0.0"
+source = "git+file:///home/thorrester/Documents/GitHub/datafusion?rev=735b25be4816b2315e2b457c8408bf544c8eeb97#735b25be4816b2315e2b457c8408bf544c8eeb97"
 dependencies = [
  "arrow",
  "arrow-select",
@@ -2604,8 +2608,8 @@ dependencies = [
 
 [[package]]
 name = "datafusion-functions-aggregate-common"
-version = "55.1.0"
-source = "git+https://github.com/bohmian-ai/datafusion?rev=1a0f1af0bc6ce686e5fd25aaee000bd88f6ca17a#1a0f1af0bc6ce686e5fd25aaee000bd88f6ca17a"
+version = "56.0.0"
+source = "git+file:///home/thorrester/Documents/GitHub/datafusion?rev=735b25be4816b2315e2b457c8408bf544c8eeb97#735b25be4816b2315e2b457c8408bf544c8eeb97"
 dependencies = [
  "arrow",
  "datafusion-common",
@@ -2615,8 +2619,8 @@ dependencies = [
 
 [[package]]
 name = "datafusion-functions-nested"
-version = "55.1.0"
-source = "git+https://github.com/bohmian-ai/datafusion?rev=1a0f1af0bc6ce686e5fd25aaee000bd88f6ca17a#1a0f1af0bc6ce686e5fd25aaee000bd88f6ca17a"
+version = "56.0.0"
+source = "git+file:///home/thorrester/Documents/GitHub/datafusion?rev=735b25be4816b2315e2b457c8408bf544c8eeb97#735b25be4816b2315e2b457c8408bf544c8eeb97"
 dependencies = [
  "arrow",
  "arrow-ord",
@@ -2639,8 +2643,8 @@ dependencies = [
 
 [[package]]
 name = "datafusion-functions-table"
-version = "55.1.0"
-source = "git+https://github.com/bohmian-ai/datafusion?rev=1a0f1af0bc6ce686e5fd25aaee000bd88f6ca17a#1a0f1af0bc6ce686e5fd25aaee000bd88f6ca17a"
+version = "56.0.0"
+source = "git+file:///home/thorrester/Documents/GitHub/datafusion?rev=735b25be4816b2315e2b457c8408bf544c8eeb97#735b25be4816b2315e2b457c8408bf544c8eeb97"
 dependencies = [
  "arrow",
  "async-trait",
@@ -2649,13 +2653,15 @@ dependencies = [
  "datafusion-expr",
  "datafusion-physical-expr",
  "datafusion-physical-plan",
- "parking_lot",
+ "datafusion-proto-common",
+ "datafusion-proto-models",
+ "parking_lot 0.13.0",
 ]
 
 [[package]]
 name = "datafusion-functions-variant"
-version = "55.1.0"
-source = "git+https://github.com/bohmian-ai/datafusion?rev=1a0f1af0bc6ce686e5fd25aaee000bd88f6ca17a#1a0f1af0bc6ce686e5fd25aaee000bd88f6ca17a"
+version = "56.0.0"
+source = "git+file:///home/thorrester/Documents/GitHub/datafusion?rev=735b25be4816b2315e2b457c8408bf544c8eeb97#735b25be4816b2315e2b457c8408bf544c8eeb97"
 dependencies = [
  "arrow",
  "bohmian-parquet-variant",
@@ -2668,8 +2674,8 @@ dependencies = [
 
 [[package]]
 name = "datafusion-functions-window"
-version = "55.1.0"
-source = "git+https://github.com/bohmian-ai/datafusion?rev=1a0f1af0bc6ce686e5fd25aaee000bd88f6ca17a#1a0f1af0bc6ce686e5fd25aaee000bd88f6ca17a"
+version = "56.0.0"
+source = "git+file:///home/thorrester/Documents/GitHub/datafusion?rev=735b25be4816b2315e2b457c8408bf544c8eeb97#735b25be4816b2315e2b457c8408bf544c8eeb97"
 dependencies = [
  "arrow",
  "datafusion-common",
@@ -2684,8 +2690,8 @@ dependencies = [
 
 [[package]]
 name = "datafusion-functions-window-common"
-version = "55.1.0"
-source = "git+https://github.com/bohmian-ai/datafusion?rev=1a0f1af0bc6ce686e5fd25aaee000bd88f6ca17a#1a0f1af0bc6ce686e5fd25aaee000bd88f6ca17a"
+version = "56.0.0"
+source = "git+file:///home/thorrester/Documents/GitHub/datafusion?rev=735b25be4816b2315e2b457c8408bf544c8eeb97#735b25be4816b2315e2b457c8408bf544c8eeb97"
 dependencies = [
  "datafusion-common",
  "datafusion-physical-expr-common",
@@ -2693,8 +2699,8 @@ dependencies = [
 
 [[package]]
 name = "datafusion-macros"
-version = "55.1.0"
-source = "git+https://github.com/bohmian-ai/datafusion?rev=1a0f1af0bc6ce686e5fd25aaee000bd88f6ca17a#1a0f1af0bc6ce686e5fd25aaee000bd88f6ca17a"
+version = "56.0.0"
+source = "git+file:///home/thorrester/Documents/GitHub/datafusion?rev=735b25be4816b2315e2b457c8408bf544c8eeb97#735b25be4816b2315e2b457c8408bf544c8eeb97"
 dependencies = [
  "datafusion-doc",
  "quote",
@@ -2703,8 +2709,8 @@ dependencies = [
 
 [[package]]
 name = "datafusion-optimizer"
-version = "55.1.0"
-source = "git+https://github.com/bohmian-ai/datafusion?rev=1a0f1af0bc6ce686e5fd25aaee000bd88f6ca17a#1a0f1af0bc6ce686e5fd25aaee000bd88f6ca17a"
+version = "56.0.0"
+source = "git+file:///home/thorrester/Documents/GitHub/datafusion?rev=735b25be4816b2315e2b457c8408bf544c8eeb97#735b25be4816b2315e2b457c8408bf544c8eeb97"
 dependencies = [
  "arrow",
  "chrono",
@@ -2722,8 +2728,8 @@ dependencies = [
 
 [[package]]
 name = "datafusion-physical-expr"
-version = "55.1.0"
-source = "git+https://github.com/bohmian-ai/datafusion?rev=1a0f1af0bc6ce686e5fd25aaee000bd88f6ca17a#1a0f1af0bc6ce686e5fd25aaee000bd88f6ca17a"
+version = "56.0.0"
+source = "git+file:///home/thorrester/Documents/GitHub/datafusion?rev=735b25be4816b2315e2b457c8408bf544c8eeb97#735b25be4816b2315e2b457c8408bf544c8eeb97"
 dependencies = [
  "arrow",
  "arrow-schema",
@@ -2737,7 +2743,7 @@ dependencies = [
  "hashbrown 0.17.1",
  "indexmap 2.14.2",
  "itertools 0.15.0",
- "parking_lot",
+ "parking_lot 0.13.0",
  "petgraph 0.8.3",
  "recursive",
  "regex",
@@ -2746,8 +2752,8 @@ dependencies = [
 
 [[package]]
 name = "datafusion-physical-expr-adapter"
-version = "55.1.0"
-source = "git+https://github.com/bohmian-ai/datafusion?rev=1a0f1af0bc6ce686e5fd25aaee000bd88f6ca17a#1a0f1af0bc6ce686e5fd25aaee000bd88f6ca17a"
+version = "56.0.0"
+source = "git+file:///home/thorrester/Documents/GitHub/datafusion?rev=735b25be4816b2315e2b457c8408bf544c8eeb97#735b25be4816b2315e2b457c8408bf544c8eeb97"
 dependencies = [
  "arrow",
  "datafusion-common",
@@ -2760,8 +2766,8 @@ dependencies = [
 
 [[package]]
 name = "datafusion-physical-expr-common"
-version = "55.1.0"
-source = "git+https://github.com/bohmian-ai/datafusion?rev=1a0f1af0bc6ce686e5fd25aaee000bd88f6ca17a#1a0f1af0bc6ce686e5fd25aaee000bd88f6ca17a"
+version = "56.0.0"
+source = "git+file:///home/thorrester/Documents/GitHub/datafusion?rev=735b25be4816b2315e2b457c8408bf544c8eeb97#735b25be4816b2315e2b457c8408bf544c8eeb97"
 dependencies = [
  "arrow",
  "chrono",
@@ -2771,21 +2777,22 @@ dependencies = [
  "hashbrown 0.17.1",
  "indexmap 2.14.2",
  "itertools 0.15.0",
- "parking_lot",
+ "parking_lot 0.13.0",
  "pin-project",
  "regex",
 ]
 
 [[package]]
 name = "datafusion-physical-optimizer"
-version = "55.1.0"
-source = "git+https://github.com/bohmian-ai/datafusion?rev=1a0f1af0bc6ce686e5fd25aaee000bd88f6ca17a#1a0f1af0bc6ce686e5fd25aaee000bd88f6ca17a"
+version = "56.0.0"
+source = "git+file:///home/thorrester/Documents/GitHub/datafusion?rev=735b25be4816b2315e2b457c8408bf544c8eeb97#735b25be4816b2315e2b457c8408bf544c8eeb97"
 dependencies = [
  "arrow",
  "datafusion-common",
  "datafusion-execution",
  "datafusion-expr",
  "datafusion-expr-common",
+ "datafusion-functions-window",
  "datafusion-physical-expr",
  "datafusion-physical-expr-common",
  "datafusion-physical-plan",
@@ -2797,14 +2804,15 @@ dependencies = [
 
 [[package]]
 name = "datafusion-physical-plan"
-version = "55.1.0"
-source = "git+https://github.com/bohmian-ai/datafusion?rev=1a0f1af0bc6ce686e5fd25aaee000bd88f6ca17a#1a0f1af0bc6ce686e5fd25aaee000bd88f6ca17a"
+version = "56.0.0"
+source = "git+file:///home/thorrester/Documents/GitHub/datafusion?rev=735b25be4816b2315e2b457c8408bf544c8eeb97#735b25be4816b2315e2b457c8408bf544c8eeb97"
 dependencies = [
  "arrow",
  "arrow-data",
  "arrow-ipc",
  "arrow-ord",
  "arrow-schema",
+ "arrow-select",
  "async-trait",
  "bytes",
  "datafusion-common",
@@ -2826,16 +2834,17 @@ dependencies = [
  "itertools 0.15.0",
  "log",
  "num-traits",
- "parking_lot",
+ "parking_lot 0.13.0",
  "pin-project-lite",
+ "serde",
  "serde_json",
  "tokio",
 ]
 
 [[package]]
 name = "datafusion-proto"
-version = "55.1.0"
-source = "git+https://github.com/bohmian-ai/datafusion?rev=1a0f1af0bc6ce686e5fd25aaee000bd88f6ca17a#1a0f1af0bc6ce686e5fd25aaee000bd88f6ca17a"
+version = "56.0.0"
+source = "git+file:///home/thorrester/Documents/GitHub/datafusion?rev=735b25be4816b2315e2b457c8408bf544c8eeb97#735b25be4816b2315e2b457c8408bf544c8eeb97"
 dependencies = [
  "arrow",
  "datafusion-catalog",
@@ -2860,8 +2869,8 @@ dependencies = [
 
 [[package]]
 name = "datafusion-proto-common"
-version = "55.1.0"
-source = "git+https://github.com/bohmian-ai/datafusion?rev=1a0f1af0bc6ce686e5fd25aaee000bd88f6ca17a#1a0f1af0bc6ce686e5fd25aaee000bd88f6ca17a"
+version = "56.0.0"
+source = "git+file:///home/thorrester/Documents/GitHub/datafusion?rev=735b25be4816b2315e2b457c8408bf544c8eeb97#735b25be4816b2315e2b457c8408bf544c8eeb97"
 dependencies = [
  "arrow",
  "datafusion-common",
@@ -2870,8 +2879,8 @@ dependencies = [
 
 [[package]]
 name = "datafusion-proto-models"
-version = "55.1.0"
-source = "git+https://github.com/bohmian-ai/datafusion?rev=1a0f1af0bc6ce686e5fd25aaee000bd88f6ca17a#1a0f1af0bc6ce686e5fd25aaee000bd88f6ca17a"
+version = "56.0.0"
+source = "git+file:///home/thorrester/Documents/GitHub/datafusion?rev=735b25be4816b2315e2b457c8408bf544c8eeb97#735b25be4816b2315e2b457c8408bf544c8eeb97"
 dependencies = [
  "datafusion-common",
  "datafusion-proto-common",
@@ -2880,8 +2889,8 @@ dependencies = [
 
 [[package]]
 name = "datafusion-pruning"
-version = "55.1.0"
-source = "git+https://github.com/bohmian-ai/datafusion?rev=1a0f1af0bc6ce686e5fd25aaee000bd88f6ca17a#1a0f1af0bc6ce686e5fd25aaee000bd88f6ca17a"
+version = "56.0.0"
+source = "git+file:///home/thorrester/Documents/GitHub/datafusion?rev=735b25be4816b2315e2b457c8408bf544c8eeb97#735b25be4816b2315e2b457c8408bf544c8eeb97"
 dependencies = [
  "arrow",
  "datafusion-common",
@@ -2895,8 +2904,8 @@ dependencies = [
 
 [[package]]
 name = "datafusion-session"
-version = "55.1.0"
-source = "git+https://github.com/bohmian-ai/datafusion?rev=1a0f1af0bc6ce686e5fd25aaee000bd88f6ca17a#1a0f1af0bc6ce686e5fd25aaee000bd88f6ca17a"
+version = "56.0.0"
+source = "git+file:///home/thorrester/Documents/GitHub/datafusion?rev=735b25be4816b2315e2b457c8408bf544c8eeb97#735b25be4816b2315e2b457c8408bf544c8eeb97"
 dependencies = [
  "arrow-schema",
  "async-trait",
@@ -2905,15 +2914,16 @@ dependencies = [
  "datafusion-expr",
  "datafusion-physical-plan",
  "futures",
- "parking_lot",
+ "parking_lot 0.13.0",
 ]
 
 [[package]]
 name = "datafusion-sql"
-version = "55.1.0"
-source = "git+https://github.com/bohmian-ai/datafusion?rev=1a0f1af0bc6ce686e5fd25aaee000bd88f6ca17a#1a0f1af0bc6ce686e5fd25aaee000bd88f6ca17a"
+version = "56.0.0"
+source = "git+file:///home/thorrester/Documents/GitHub/datafusion?rev=735b25be4816b2315e2b457c8408bf544c8eeb97#735b25be4816b2315e2b457c8408bf544c8eeb97"
 dependencies = [
  "arrow",
+ "arrow-schema",
  "bigdecimal",
  "chrono",
  "datafusion-common",
@@ -3622,8 +3632,8 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1d930c203dd0b6ff06e0201a4a2fe9149b43c684fd4420555b26d21b1a02956f"
 dependencies = [
  "futures-core",
- "lock_api",
- "parking_lot",
+ "lock_api 0.4.14",
+ "parking_lot 0.12.5",
 ]
 
 [[package]]
@@ -4139,7 +4149,7 @@ dependencies = [
 [[package]]
 name = "iceberg"
 version = "0.10.0"
-source = "git+https://github.com/bohmian-ai/iceberg-rust?rev=e849bc4fa46430e6278a4c201106cdd68dc5b244#e849bc4fa46430e6278a4c201106cdd68dc5b244"
+source = "git+file:///home/thorrester/Documents/GitHub/iceberg-rust?rev=d1293e413e659823178ed5105c5f272165a838d8#d1293e413e659823178ed5105c5f272165a838d8"
 dependencies = [
  "aes-gcm",
  "anyhow",
@@ -4198,7 +4208,7 @@ dependencies = [
 [[package]]
 name = "iceberg-catalog-sql"
 version = "0.10.0"
-source = "git+https://github.com/bohmian-ai/iceberg-rust?rev=e849bc4fa46430e6278a4c201106cdd68dc5b244#e849bc4fa46430e6278a4c201106cdd68dc5b244"
+source = "git+file:///home/thorrester/Documents/GitHub/iceberg-rust?rev=d1293e413e659823178ed5105c5f272165a838d8#d1293e413e659823178ed5105c5f272165a838d8"
 dependencies = [
  "async-trait",
  "iceberg",
@@ -4209,7 +4219,7 @@ dependencies = [
 [[package]]
 name = "iceberg-compaction-core"
 version = "0.1.0"
-source = "git+https://github.com/bohmian-ai/iceberg-compaction?rev=21ceaf7172d7666e30e2f8527e70f22a7aea9741#21ceaf7172d7666e30e2f8527e70f22a7aea9741"
+source = "git+file:///home/thorrester/Documents/GitHub/iceberg-compaction?rev=1feca4f551b4c04cd4d684158873eebded9e958d#1feca4f551b4c04cd4d684158873eebded9e958d"
 dependencies = [
  "async-stream",
  "async-trait",
@@ -4237,7 +4247,7 @@ dependencies = [
 [[package]]
 name = "iceberg-datafusion"
 version = "0.10.0"
-source = "git+https://github.com/bohmian-ai/iceberg-rust?rev=e849bc4fa46430e6278a4c201106cdd68dc5b244#e849bc4fa46430e6278a4c201106cdd68dc5b244"
+source = "git+file:///home/thorrester/Documents/GitHub/iceberg-rust?rev=d1293e413e659823178ed5105c5f272165a838d8#d1293e413e659823178ed5105c5f272165a838d8"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -4826,9 +4836,9 @@ checksum = "34b357333733e8260735ba5894eb928c02ecc69c78715f01a8019e7fa7f2db4c"
 
 [[package]]
 name = "libc"
-version = "0.2.186"
+version = "0.2.191"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "68ab91017fe16c622486840e4c83c9a37afeff978bd239b5293d61ece587de66"
+checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
 
 [[package]]
 name = "libloading"
@@ -4912,6 +4922,15 @@ name = "lock_api"
 version = "0.4.14"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "224399e74b87b5f3557511d98dff8b14089b3dadafcab6bb93eab67d3aace965"
+dependencies = [
+ "scopeguard",
+]
+
+[[package]]
+name = "lock_api"
+version = "0.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "65d91b22da179613dcf4d6ec8349563f52a363f6849e03b00dd0a185ec4a59af"
 dependencies = [
  "scopeguard",
 ]
@@ -5178,7 +5197,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2c46b5adfb7a3ae4996d327a5bdc90e78fec025806dd312bdbe6f07a755e0ec9"
 dependencies = [
  "itertools 0.15.0",
- "parking_lot",
+ "parking_lot 0.12.5",
 ]
 
 [[package]]
@@ -5194,7 +5213,7 @@ dependencies = [
  "equivalent",
  "event-listener",
  "futures-util",
- "parking_lot",
+ "parking_lot 0.12.5",
  "portable-atomic",
  "smallvec",
  "tagptr",
@@ -5723,7 +5742,7 @@ dependencies = [
  "itertools 0.15.0",
  "md-5",
  "nix",
- "parking_lot",
+ "parking_lot 0.12.5",
  "percent-encoding",
  "quick-xml",
  "rand 0.10.2",
@@ -5967,8 +5986,18 @@ version = "0.12.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "93857453250e3077bd71ff98b6a65ea6621a19bb0f559a85248955ac12c45a1a"
 dependencies = [
- "lock_api",
- "parking_lot_core",
+ "lock_api 0.4.14",
+ "parking_lot_core 0.9.12",
+]
+
+[[package]]
+name = "parking_lot"
+version = "0.13.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a9cf937ca4e1d0b7578784559063422fc39ae7c5a00f02471f2614d5486fd226"
+dependencies = [
+ "lock_api 0.5.0",
+ "parking_lot_core 0.10.0",
 ]
 
 [[package]]
@@ -5979,15 +6008,27 @@ checksum = "2621685985a2ebf1c516881c026032ac7deafcda1a2c9b7850dc81e3dfcb64c1"
 dependencies = [
  "cfg-if",
  "libc",
- "redox_syscall",
+ "redox_syscall 0.5.18",
+ "smallvec",
+ "windows-link",
+]
+
+[[package]]
+name = "parking_lot_core"
+version = "0.10.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9cfff060068cc18aa7815010fcaf80c68c7fb9e85fc7f5c0f9bf142c21d19826"
+dependencies = [
+ "libc",
+ "redox_syscall 0.9.5",
  "smallvec",
  "windows-link",
 ]
 
 [[package]]
 name = "parquet"
-version = "60.0.0"
-source = "git+https://github.com/bohmian-ai/arrow-rs?rev=cc90137cae3ce946a77eff045df4440a800e02ae#cc90137cae3ce946a77eff045df4440a800e02ae"
+version = "60.2.0"
+source = "git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=47e2d999bbdb3f675dbe3bb673a260711600d812#47e2d999bbdb3f675dbe3bb673a260711600d812"
 dependencies = [
  "ahash",
  "arrow-array",
@@ -6017,7 +6058,7 @@ dependencies = [
  "snap",
  "tokio",
  "twox-hash",
- "zstd 0.14.0",
+ "zstd 0.14.5",
 ]
 
 [[package]]
@@ -6983,6 +7024,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "redox_syscall"
+version = "0.9.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "580c875845b41ecb1564ad1ae4703044cef774145e3d7a94dc2b3fa7c97868fd"
+dependencies = [
+ "bitflags 2.13.0",
+]
+
+[[package]]
 name = "redox_users"
 version = "0.5.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7025,7 +7075,7 @@ dependencies = [
  "hashbrown 0.16.1",
  "itoa",
  "micromap",
- "parking_lot",
+ "parking_lot 0.12.5",
  "percent-encoding",
  "serde_json",
 ]
@@ -7851,7 +7901,7 @@ dependencies = [
  "futures-util",
  "log",
  "once_cell",
- "parking_lot",
+ "parking_lot 0.12.5",
  "serial_test_derive",
 ]
 
@@ -8091,7 +8141,7 @@ version = "0.9.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6980e8d7511241f8acf4aebddbb1ff938df5eebe98691418c4468d0b72a96a67"
 dependencies = [
- "lock_api",
+ "lock_api 0.4.14",
 ]
 
 [[package]]
@@ -8503,7 +8553,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "96374855068f47402c3121c6eed88d29cb1de8f3ab27090e273e420bdabcf050"
 dependencies = [
  "futures",
- "parking_lot",
+ "parking_lot 0.12.5",
 ]
 
 [[package]]
@@ -8663,7 +8713,7 @@ dependencies = [
  "bytes",
  "libc",
  "mio",
- "parking_lot",
+ "parking_lot 0.12.5",
  "pin-project-lite",
  "signal-hook-registry",
  "socket2",
@@ -8818,9 +8868,9 @@ dependencies = [
 
 [[package]]
 name = "tonic-prost"
-version = "0.14.6"
+version = "0.14.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "50849f68853be452acf590cde0b146665b8d507b3b8af17261df47e02c209ea0"
+checksum = "eba464054e2226f182a34489b8b079bf4c6e3e7ab5fd7fc30e024f24aa92a484"
 dependencies = [
  "bytes",
  "prost",
@@ -11699,11 +11749,11 @@ dependencies = [
 
 [[package]]
 name = "zstd"
-version = "0.14.0"
+version = "0.14.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bf06bd8162af0734b344780deb55b42a2429ae430870d13fcc12f238e880fe6e"
+checksum = "465cb081cac3a28a84ef547702dba1fe0f4a9f22e4e57a0b675ceee028c2af80"
 dependencies = [
- "zstd-safe 8.0.0",
+ "zstd-safe 8.4.0",
 ]
 
 [[package]]
@@ -11717,18 +11767,18 @@ dependencies = [
 
 [[package]]
 name = "zstd-safe"
-version = "8.0.0"
+version = "8.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ae42c0555055784c70058d19ba8e275528e8a99a706684868ace5da4e716a4ab"
+checksum = "9b09bddd92c53b91833f4df03e0ea07e02d8367cfcd15a3b9acda94fc273f793"
 dependencies = [
  "zstd-sys",
 ]
 
 [[package]]
 name = "zstd-sys"
-version = "2.1.0+zstd.1.5.7"
+version = "2.2.0+zstd.1.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0ef0a8027ec3ee71300ab3bcbcd0393f434aa72b91ca6d635a39941deae8eea0"
+checksum = "c3f4089cda6dda4dc43c43dd9f8964140064fd2f752f3da46c3a483c3c175160"
 dependencies = [
  "cc",
  "pkg-config",

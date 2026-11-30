@@ -29,7 +29,7 @@ pub const ORACLE_REMOTE_SCAN_TAG: &str = "wyrd.oracle.remote_scan";
 /// this revision, so a worker built from another revision refuses the plan at
 /// preflight instead of decoding it differently. It must equal the
 /// `datafusion` revision in the workspace `[patch.crates-io]`.
-pub const ORACLE_DATAFUSION_REVISION: &str = "1a0f1af0bc6ce686e5fd25aaee000bd88f6ca17a";
+pub const ORACLE_DATAFUSION_REVISION: &str = "735b25be4816b2315e2b457c8408bf544c8eeb97";
 
 /// Commits `revision`, length-prefixed, to a peer digest.
 ///
@@ -516,11 +516,11 @@ mod tests {
             physical_plan_fingerprint_at("another-revision", b"plan")
         );
         let manifest = include_str!("../../../../../Cargo.toml");
-        let pin = format!(
-            "datafusion = {{ git = \"https://github.com/bohmian-ai/datafusion\", rev = \"{ORACLE_DATAFUSION_REVISION}\" }}"
-        );
+        let pin = format!("rev = \"{ORACLE_DATAFUSION_REVISION}\" }}");
         assert!(
-            manifest.lines().any(|line| line == pin),
+            manifest
+                .lines()
+                .any(|line| line.starts_with("datafusion = { git = \"") && line.ends_with(&pin)),
             "ORACLE_DATAFUSION_REVISION must equal the root Cargo.toml datafusion rev"
         );
     }
@@ -897,6 +897,7 @@ mod tests {
                     physical_plan_type: Some(PhysicalPlanType::Extension(PhysicalExtensionNode {
                         node: envelope("scan"),
                         inputs: Vec::new(),
+                        plan_name: None,
                     })),
                 })),
                 ..Default::default()

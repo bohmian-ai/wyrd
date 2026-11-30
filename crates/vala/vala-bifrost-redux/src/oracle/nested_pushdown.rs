@@ -9,16 +9,17 @@
 use std::sync::Arc;
 
 use arrow::datatypes::SchemaRef;
+use datafusion::common::internal_err;
 use datafusion::datasource::physical_plan::parquet::{
     ParquetAccessPlan, ParquetFileMetrics, PerFileParquetReadInput, PerFileParquetReadPlan,
-    PerFileParquetReadPlanner, RowGroupAccessPlanFilter,
+    PerFileParquetReadPlanner, RowGroupAccess, RowGroupAccessPlanFilter,
 };
 use datafusion::error::Result as DataFusionResult;
 use datafusion::physical_expr::PhysicalExpr;
 use datafusion::physical_expr::projection::ProjectionExprs;
 use datafusion::physical_expr_adapter::DefaultPhysicalExprAdapterFactory;
 use datafusion::physical_plan::metrics::ExecutionPlanMetricsSet;
-use parquet::arrow::arrow_reader::{ArrowReaderMetadata, RowSelection};
+use parquet::arrow::arrow_reader::{ArrowReaderMetadata, RowSelection, RowSelector};
 use parquet::file::metadata::ParquetMetaData;
 
 /// One Parquet file's read plan from `DataFusion`'s shared per-file planner.
@@ -137,7 +138,37 @@ impl FileReadPlan {
             &self.file_metrics,
         );
         let kept_groups = access.row_group_indexes();
-        let selection = access.into_overall_row_selection(self.metadata.row_groups())?;
+        // The file-level selection over the kept groups, built only when a
+        // page inside them was skipped; every partial group must select over
+        // exactly its own rows.
+        let accesses = access.into_inner();
+        let mut selection = accesses
+            .iter()
+            .any(|group| matches!(group, RowGroupAccess::Selection(_)))
+            .then(Vec::new);
+        if let Some(selectors) = selection.as_mut() {
+            for (index, (group, meta)) in accesses
+                .into_iter()
+                .zip(self.metadata.row_groups())
+                .enumerate()
+            {
+                let group_rows = usize::try_from(meta.num_rows()).unwrap_or(0);
+                match group {
+                    RowGroupAccess::Skip => {}
+                    RowGroupAccess::Scan => selectors.push(RowSelector::select(group_rows)),
+                    RowGroupAccess::Selection(partial) => {
+                        if partial.row_count() + partial.skipped_row_count() != group_rows {
+                            return internal_err!(
+                                "row group {index} has {group_rows} rows but its page selection covers {}",
+                                partial.row_count() + partial.skipped_row_count()
+                            );
+                        }
+                        selectors.extend(Vec::<RowSelector>::from(partial));
+                    }
+                }
+            }
+        }
+        let selection = selection.map(RowSelection::from);
         let kept_rows = selection
             .as_ref()
             .map_or_else(|| rows(&kept_groups), RowSelection::row_count);

@@ -208,9 +208,9 @@ opentelemetry_sdk = { version = "0.31", features = ["rt-tokio"] }
 opentelemetry-otlp = { version = "0.31", features = ["grpc-tonic"] }
 opentelemetry-http = { version = "0.31", default-features = false }
 opentelemetry-proto = { version = "0.31", default-features = false, features = ["gen-tonic", "gen-tonic-messages", "trace", "metrics", "logs", "with-serde"] }
-arrow = "60.0"
-arrow-array = "60.0"
-arrow-schema = "60.0"
+arrow = "60.2"
+arrow-array = "60.2"
+arrow-schema = "60.2"
 statrs = "0.18"
 jsonpath-rust = "0.7"
 tracing-opentelemetry = "0.32"
@@ -250,43 +250,44 @@ sysinfo = { version = "0.39.6", default-features = false, features = ["system"] 
 # children used, which no reading of live processes can recover.
 nix = { version = "0.31.3", default-features = false, features = ["resource"] }
 # Safe `proc_pid_rusage` wrapper: lifetime peak footprint of a macOS process.
-# =55.1.0 matches the managed iceberg-rust arrow-60 line. The four iceberg
-# crates share one immutable SCRIBE_ICEBERG_SHA so the analytical graph stays a
-# single native universe (no moving branch, no duplicate Arrow/Parquet package);
-# `[patch.crates-io]` below pins the DataFusion crates to the Wyrd fork.
-datafusion = "=55.1.0"
+# =56.0.0 is the DataFusion release the managed iceberg-rust, compaction and
+# distributed forks build against. The iceberg crates share one immutable
+# revision so the analytical graph stays a single native universe (no moving
+# branch, no duplicate Arrow/Parquet package); `[patch.crates-io]` below pins
+# the DataFusion crates to the Wyrd fork.
+datafusion = "=56.0.0"
 # Wyrd's one object store for artifact and Bifrost storage; the same release
-# DataFusion 55 uses.
+# DataFusion 56 uses.
 object_store = { version = "0.14.2", default-features = false, features = ["fs"] }
-datafusion-proto = "=55.1.0"
-datafusion-datasource = "=55.1.0"
-parquet = "60.0"
+datafusion-proto = "=56.0.0"
+datafusion-datasource = "=56.0.0"
+parquet = "60.2"
 # Arrow-rs Variant model, kernels, and JSON conversion; same release line as `parquet`.
-parquet-variant = { package = "bohmian-parquet-variant", version = "60.0.0" }
-parquet-variant-compute = { package = "bohmian-parquet-variant-compute", version = "60.0.0" }
-parquet-variant-json = { package = "bohmian-parquet-variant-json", version = "60.0.0" }
+parquet-variant = { package = "bohmian-parquet-variant", version = "60.2.0" }
+parquet-variant-compute = { package = "bohmian-parquet-variant-compute", version = "60.2.0" }
+parquet-variant-json = { package = "bohmian-parquet-variant-json", version = "60.2.0" }
 # Pinned PR source preparation, repository snapshots and review context selection.
 bohmian-code-review-pipeline = { git = "https://github.com/bohmian-ai/bohmian-code-review", rev = "9046d1035538df8dfb661f826b102316ee6d0b4e" }
-iceberg = { git = "https://github.com/bohmian-ai/iceberg-rust", rev = "e849bc4fa46430e6278a4c201106cdd68dc5b244" }
+iceberg = { git = "file:///home/thorrester/Documents/GitHub/iceberg-rust", rev = "d1293e413e659823178ed5105c5f272165a838d8" }
 # The fork's SQL catalog is on the workspace's sqlx 0.9, so one sqlx is linked.
-iceberg-catalog-sql = { git = "https://github.com/bohmian-ai/iceberg-rust", rev = "e849bc4fa46430e6278a4c201106cdd68dc5b244" }
-iceberg-datafusion = { git = "https://github.com/bohmian-ai/iceberg-rust", rev = "e849bc4fa46430e6278a4c201106cdd68dc5b244" }
-# FINAL_CORE_SHA. The managed compaction core Forge plans and rewrites through.
-# It resolves the same SCRIBE_ICEBERG_SHA iceberg crates and the same DataFusion
-# 55 / Arrow 60 line as the workspace, so embedding it adds no second native
-# universe. The revision is literal and must never be a branch: the branch it was
-# published on can move, and a moved core would silently change selection,
-# grouping, delete application, and output identity underneath Forge.
-iceberg-compaction-core = { git = "https://github.com/bohmian-ai/iceberg-compaction", rev = "21ceaf7172d7666e30e2f8527e70f22a7aea9741" }
-# Oracle's distributed query planner and worker runtime. Pinned to an immutable
-# revision over the one shared native DataFusion 55 universe. The Wyrd fork carries the Arrow 60 port; upstream is still on Arrow 59.
-datafusion-distributed = { git = "https://github.com/bohmian-ai/datafusion-distributed", rev = "bbbd1d9af4633499b736a98da62868ce32bc3d16" }
+iceberg-catalog-sql = { git = "file:///home/thorrester/Documents/GitHub/iceberg-rust", rev = "d1293e413e659823178ed5105c5f272165a838d8" }
+iceberg-datafusion = { git = "file:///home/thorrester/Documents/GitHub/iceberg-rust", rev = "d1293e413e659823178ed5105c5f272165a838d8" }
+# The managed compaction core Forge plans and rewrites through. It resolves the
+# same iceberg revision and the same DataFusion 56 / Arrow 60.2 line as the
+# workspace, so embedding it adds no second native universe. The revision is
+# literal and must never be a branch: a moved core would silently change
+# selection, grouping, delete application, and output identity underneath Forge.
+iceberg-compaction-core = { git = "file:///home/thorrester/Documents/GitHub/iceberg-compaction", rev = "1feca4f551b4c04cd4d684158873eebded9e958d" }
+# Oracle's distributed query planner and worker runtime over the one shared
+# native DataFusion 56 universe. The Wyrd fork carries the DataFusion 56 and
+# Arrow 60.2 port plus its worker cleanup and metrics changes.
+datafusion-distributed = { git = "file:///home/thorrester/Documents/GitHub/datafusion-distributed", rev = "7f0aa22cb7904c08c263ec1e7a146f112609db73" }
 
-# One tested revision of the Wyrd DataFusion fork (v55.1.0 rebased onto apache
-# main with Arrow 60, plus nested-field
-# access, UDF input requirements, nested statistics pruning, the per-file
-# Parquet read planner, and field-id column resolution) replaces these crates for every consumer, including the
-# iceberg, compaction, and distributed git dependencies.
+# The Wyrd DataFusion fork (56.0.0 plus nested-field access, UDF input
+# requirements, nested statistics pruning, the Variant functions, the per-file
+# Parquet read planner, and field-id column resolution) replaces every
+# DataFusion crate for every consumer, including the iceberg, compaction, and
+# distributed dependencies.
 [patch.crates-io]
 # sqlparser 0.63.0 plus one commit: `Parser::parse_joins` takes the crate's own
 # recursive-protection guard. It sits on the query-to-join recursion path and
@@ -303,41 +304,67 @@ monty-macros = { git = "https://github.com/bohmian-ai/monty", rev = "e54ecafaad8
 monty-pool = { git = "https://github.com/bohmian-ai/monty", rev = "e54ecafaad8323d88ded7ca2a73ede62d30cf441" }
 monty-proto = { git = "https://github.com/bohmian-ai/monty", rev = "e54ecafaad8323d88ded7ca2a73ede62d30cf441" }
 monty-types = { git = "https://github.com/bohmian-ai/monty", rev = "e54ecafaad8323d88ded7ca2a73ede62d30cf441" }
-datafusion = { git = "https://github.com/bohmian-ai/datafusion", rev = "1a0f1af0bc6ce686e5fd25aaee000bd88f6ca17a" }
-datafusion-common = { git = "https://github.com/bohmian-ai/datafusion", rev = "1a0f1af0bc6ce686e5fd25aaee000bd88f6ca17a" }
-datafusion-datasource = { git = "https://github.com/bohmian-ai/datafusion", rev = "1a0f1af0bc6ce686e5fd25aaee000bd88f6ca17a" }
-datafusion-datasource-parquet = { git = "https://github.com/bohmian-ai/datafusion", rev = "1a0f1af0bc6ce686e5fd25aaee000bd88f6ca17a" }
-datafusion-expr = { git = "https://github.com/bohmian-ai/datafusion", rev = "1a0f1af0bc6ce686e5fd25aaee000bd88f6ca17a" }
-datafusion-functions = { git = "https://github.com/bohmian-ai/datafusion", rev = "1a0f1af0bc6ce686e5fd25aaee000bd88f6ca17a" }
-datafusion-functions-variant = { git = "https://github.com/bohmian-ai/datafusion", rev = "1a0f1af0bc6ce686e5fd25aaee000bd88f6ca17a" }
-datafusion-physical-expr = { git = "https://github.com/bohmian-ai/datafusion", rev = "1a0f1af0bc6ce686e5fd25aaee000bd88f6ca17a" }
-datafusion-physical-expr-adapter = { git = "https://github.com/bohmian-ai/datafusion", rev = "1a0f1af0bc6ce686e5fd25aaee000bd88f6ca17a" }
-datafusion-proto = { git = "https://github.com/bohmian-ai/datafusion", rev = "1a0f1af0bc6ce686e5fd25aaee000bd88f6ca17a" }
-datafusion-pruning = { git = "https://github.com/bohmian-ai/datafusion", rev = "1a0f1af0bc6ce686e5fd25aaee000bd88f6ca17a" }
-# Arrow-rs 60.0.0 with the unshred_variant buffer pre-size fix, path-only Variant
-# validation in variant_get, and shred_variant residuals reserved from their input
-# rows and referencing untouched input values; it replaces the DataFusion fork's
-# own Arrow pin.
-arrow = { git = "https://github.com/bohmian-ai/arrow-rs", rev = "cc90137cae3ce946a77eff045df4440a800e02ae" }
-arrow-arith = { git = "https://github.com/bohmian-ai/arrow-rs", rev = "cc90137cae3ce946a77eff045df4440a800e02ae" }
-arrow-array = { git = "https://github.com/bohmian-ai/arrow-rs", rev = "cc90137cae3ce946a77eff045df4440a800e02ae" }
-arrow-buffer = { git = "https://github.com/bohmian-ai/arrow-rs", rev = "cc90137cae3ce946a77eff045df4440a800e02ae" }
-arrow-cast = { git = "https://github.com/bohmian-ai/arrow-rs", rev = "cc90137cae3ce946a77eff045df4440a800e02ae" }
-arrow-cmp = { git = "https://github.com/bohmian-ai/arrow-rs", rev = "cc90137cae3ce946a77eff045df4440a800e02ae" }
-arrow-csv = { git = "https://github.com/bohmian-ai/arrow-rs", rev = "cc90137cae3ce946a77eff045df4440a800e02ae" }
-arrow-data = { git = "https://github.com/bohmian-ai/arrow-rs", rev = "cc90137cae3ce946a77eff045df4440a800e02ae" }
-arrow-flight = { git = "https://github.com/bohmian-ai/arrow-rs", rev = "cc90137cae3ce946a77eff045df4440a800e02ae" }
-arrow-ipc = { git = "https://github.com/bohmian-ai/arrow-rs", rev = "cc90137cae3ce946a77eff045df4440a800e02ae" }
-arrow-json = { git = "https://github.com/bohmian-ai/arrow-rs", rev = "cc90137cae3ce946a77eff045df4440a800e02ae" }
-arrow-ord = { git = "https://github.com/bohmian-ai/arrow-rs", rev = "cc90137cae3ce946a77eff045df4440a800e02ae" }
-arrow-row = { git = "https://github.com/bohmian-ai/arrow-rs", rev = "cc90137cae3ce946a77eff045df4440a800e02ae" }
-arrow-schema = { git = "https://github.com/bohmian-ai/arrow-rs", rev = "cc90137cae3ce946a77eff045df4440a800e02ae" }
-arrow-select = { git = "https://github.com/bohmian-ai/arrow-rs", rev = "cc90137cae3ce946a77eff045df4440a800e02ae" }
-arrow-string = { git = "https://github.com/bohmian-ai/arrow-rs", rev = "cc90137cae3ce946a77eff045df4440a800e02ae" }
-parquet = { git = "https://github.com/bohmian-ai/arrow-rs", rev = "cc90137cae3ce946a77eff045df4440a800e02ae" }
-bohmian-parquet-variant = { git = "https://github.com/bohmian-ai/arrow-rs", rev = "cc90137cae3ce946a77eff045df4440a800e02ae" }
-bohmian-parquet-variant-compute = { git = "https://github.com/bohmian-ai/arrow-rs", rev = "cc90137cae3ce946a77eff045df4440a800e02ae" }
-bohmian-parquet-variant-json = { git = "https://github.com/bohmian-ai/arrow-rs", rev = "cc90137cae3ce946a77eff045df4440a800e02ae" }
+# Every DataFusion crate the graph resolves comes from one immutable revision of
+# the Wyrd DataFusion fork, so no registry copy sits beside a fork copy.
+datafusion = { git = "file:///home/thorrester/Documents/GitHub/datafusion", rev = "735b25be4816b2315e2b457c8408bf544c8eeb97" }
+datafusion-catalog = { git = "file:///home/thorrester/Documents/GitHub/datafusion", rev = "735b25be4816b2315e2b457c8408bf544c8eeb97" }
+datafusion-catalog-listing = { git = "file:///home/thorrester/Documents/GitHub/datafusion", rev = "735b25be4816b2315e2b457c8408bf544c8eeb97" }
+datafusion-common = { git = "file:///home/thorrester/Documents/GitHub/datafusion", rev = "735b25be4816b2315e2b457c8408bf544c8eeb97" }
+datafusion-common-runtime = { git = "file:///home/thorrester/Documents/GitHub/datafusion", rev = "735b25be4816b2315e2b457c8408bf544c8eeb97" }
+datafusion-datasource = { git = "file:///home/thorrester/Documents/GitHub/datafusion", rev = "735b25be4816b2315e2b457c8408bf544c8eeb97" }
+datafusion-datasource-arrow = { git = "file:///home/thorrester/Documents/GitHub/datafusion", rev = "735b25be4816b2315e2b457c8408bf544c8eeb97" }
+datafusion-datasource-csv = { git = "file:///home/thorrester/Documents/GitHub/datafusion", rev = "735b25be4816b2315e2b457c8408bf544c8eeb97" }
+datafusion-datasource-json = { git = "file:///home/thorrester/Documents/GitHub/datafusion", rev = "735b25be4816b2315e2b457c8408bf544c8eeb97" }
+datafusion-datasource-parquet = { git = "file:///home/thorrester/Documents/GitHub/datafusion", rev = "735b25be4816b2315e2b457c8408bf544c8eeb97" }
+datafusion-doc = { git = "file:///home/thorrester/Documents/GitHub/datafusion", rev = "735b25be4816b2315e2b457c8408bf544c8eeb97" }
+datafusion-execution = { git = "file:///home/thorrester/Documents/GitHub/datafusion", rev = "735b25be4816b2315e2b457c8408bf544c8eeb97" }
+datafusion-expr = { git = "file:///home/thorrester/Documents/GitHub/datafusion", rev = "735b25be4816b2315e2b457c8408bf544c8eeb97" }
+datafusion-expr-common = { git = "file:///home/thorrester/Documents/GitHub/datafusion", rev = "735b25be4816b2315e2b457c8408bf544c8eeb97" }
+datafusion-functions = { git = "file:///home/thorrester/Documents/GitHub/datafusion", rev = "735b25be4816b2315e2b457c8408bf544c8eeb97" }
+datafusion-functions-aggregate = { git = "file:///home/thorrester/Documents/GitHub/datafusion", rev = "735b25be4816b2315e2b457c8408bf544c8eeb97" }
+datafusion-functions-aggregate-common = { git = "file:///home/thorrester/Documents/GitHub/datafusion", rev = "735b25be4816b2315e2b457c8408bf544c8eeb97" }
+datafusion-functions-nested = { git = "file:///home/thorrester/Documents/GitHub/datafusion", rev = "735b25be4816b2315e2b457c8408bf544c8eeb97" }
+datafusion-functions-table = { git = "file:///home/thorrester/Documents/GitHub/datafusion", rev = "735b25be4816b2315e2b457c8408bf544c8eeb97" }
+datafusion-functions-variant = { git = "file:///home/thorrester/Documents/GitHub/datafusion", rev = "735b25be4816b2315e2b457c8408bf544c8eeb97" }
+datafusion-functions-window = { git = "file:///home/thorrester/Documents/GitHub/datafusion", rev = "735b25be4816b2315e2b457c8408bf544c8eeb97" }
+datafusion-functions-window-common = { git = "file:///home/thorrester/Documents/GitHub/datafusion", rev = "735b25be4816b2315e2b457c8408bf544c8eeb97" }
+datafusion-macros = { git = "file:///home/thorrester/Documents/GitHub/datafusion", rev = "735b25be4816b2315e2b457c8408bf544c8eeb97" }
+datafusion-optimizer = { git = "file:///home/thorrester/Documents/GitHub/datafusion", rev = "735b25be4816b2315e2b457c8408bf544c8eeb97" }
+datafusion-physical-expr = { git = "file:///home/thorrester/Documents/GitHub/datafusion", rev = "735b25be4816b2315e2b457c8408bf544c8eeb97" }
+datafusion-physical-expr-adapter = { git = "file:///home/thorrester/Documents/GitHub/datafusion", rev = "735b25be4816b2315e2b457c8408bf544c8eeb97" }
+datafusion-physical-expr-common = { git = "file:///home/thorrester/Documents/GitHub/datafusion", rev = "735b25be4816b2315e2b457c8408bf544c8eeb97" }
+datafusion-physical-optimizer = { git = "file:///home/thorrester/Documents/GitHub/datafusion", rev = "735b25be4816b2315e2b457c8408bf544c8eeb97" }
+datafusion-physical-plan = { git = "file:///home/thorrester/Documents/GitHub/datafusion", rev = "735b25be4816b2315e2b457c8408bf544c8eeb97" }
+datafusion-proto = { git = "file:///home/thorrester/Documents/GitHub/datafusion", rev = "735b25be4816b2315e2b457c8408bf544c8eeb97" }
+datafusion-proto-common = { git = "file:///home/thorrester/Documents/GitHub/datafusion", rev = "735b25be4816b2315e2b457c8408bf544c8eeb97" }
+datafusion-proto-models = { git = "file:///home/thorrester/Documents/GitHub/datafusion", rev = "735b25be4816b2315e2b457c8408bf544c8eeb97" }
+datafusion-pruning = { git = "file:///home/thorrester/Documents/GitHub/datafusion", rev = "735b25be4816b2315e2b457c8408bf544c8eeb97" }
+datafusion-session = { git = "file:///home/thorrester/Documents/GitHub/datafusion", rev = "735b25be4816b2315e2b457c8408bf544c8eeb97" }
+datafusion-sql = { git = "file:///home/thorrester/Documents/GitHub/datafusion", rev = "735b25be4816b2315e2b457c8408bf544c8eeb97" }
+# Arrow-rs 60.2.0 with the Wyrd fork patches (Variant shred/unshred buffer
+# presizing and ownership, path-only Variant validation, exact JSON integers,
+# IPC stream encoder context reuse and Parquet writer presizing); it replaces
+# the DataFusion fork's own Arrow requirement.
+arrow = { git = "file:///home/thorrester/Documents/GitHub/arrow-rs", rev = "47e2d999bbdb3f675dbe3bb673a260711600d812" }
+arrow-arith = { git = "file:///home/thorrester/Documents/GitHub/arrow-rs", rev = "47e2d999bbdb3f675dbe3bb673a260711600d812" }
+arrow-array = { git = "file:///home/thorrester/Documents/GitHub/arrow-rs", rev = "47e2d999bbdb3f675dbe3bb673a260711600d812" }
+arrow-buffer = { git = "file:///home/thorrester/Documents/GitHub/arrow-rs", rev = "47e2d999bbdb3f675dbe3bb673a260711600d812" }
+arrow-cast = { git = "file:///home/thorrester/Documents/GitHub/arrow-rs", rev = "47e2d999bbdb3f675dbe3bb673a260711600d812" }
+arrow-cmp = { git = "file:///home/thorrester/Documents/GitHub/arrow-rs", rev = "47e2d999bbdb3f675dbe3bb673a260711600d812" }
+arrow-csv = { git = "file:///home/thorrester/Documents/GitHub/arrow-rs", rev = "47e2d999bbdb3f675dbe3bb673a260711600d812" }
+arrow-data = { git = "file:///home/thorrester/Documents/GitHub/arrow-rs", rev = "47e2d999bbdb3f675dbe3bb673a260711600d812" }
+arrow-flight = { git = "file:///home/thorrester/Documents/GitHub/arrow-rs", rev = "47e2d999bbdb3f675dbe3bb673a260711600d812" }
+arrow-ipc = { git = "file:///home/thorrester/Documents/GitHub/arrow-rs", rev = "47e2d999bbdb3f675dbe3bb673a260711600d812" }
+arrow-json = { git = "file:///home/thorrester/Documents/GitHub/arrow-rs", rev = "47e2d999bbdb3f675dbe3bb673a260711600d812" }
+arrow-ord = { git = "file:///home/thorrester/Documents/GitHub/arrow-rs", rev = "47e2d999bbdb3f675dbe3bb673a260711600d812" }
+arrow-row = { git = "file:///home/thorrester/Documents/GitHub/arrow-rs", rev = "47e2d999bbdb3f675dbe3bb673a260711600d812" }
+arrow-schema = { git = "file:///home/thorrester/Documents/GitHub/arrow-rs", rev = "47e2d999bbdb3f675dbe3bb673a260711600d812" }
+arrow-select = { git = "file:///home/thorrester/Documents/GitHub/arrow-rs", rev = "47e2d999bbdb3f675dbe3bb673a260711600d812" }
+arrow-string = { git = "file:///home/thorrester/Documents/GitHub/arrow-rs", rev = "47e2d999bbdb3f675dbe3bb673a260711600d812" }
+parquet = { git = "file:///home/thorrester/Documents/GitHub/arrow-rs", rev = "47e2d999bbdb3f675dbe3bb673a260711600d812" }
+bohmian-parquet-variant = { git = "file:///home/thorrester/Documents/GitHub/arrow-rs", rev = "47e2d999bbdb3f675dbe3bb673a260711600d812" }
+bohmian-parquet-variant-compute = { git = "file:///home/thorrester/Documents/GitHub/arrow-rs", rev = "47e2d999bbdb3f675dbe3bb673a260711600d812" }
+bohmian-parquet-variant-json = { git = "file:///home/thorrester/Documents/GitHub/arrow-rs", rev = "47e2d999bbdb3f675dbe3bb673a260711600d812" }
 
 [workspace.lints.rust]
 unsafe_code = "deny"

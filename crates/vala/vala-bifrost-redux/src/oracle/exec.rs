@@ -102,9 +102,11 @@ pub fn remote_partition_attempts_for_test() -> u64 {
 /// [`PruningEvidence`].
 ///
 /// `DataFusion` records every row group it considers as either pruned or
-/// matched by statistics, then, of those statistics kept, as pruned or matched
-/// by Bloom filters; with no predicate both stages record every group as
-/// matched. The groups read are therefore the Bloom stage's matches. Files
+/// matched by statistics; with no predicate every group is matched. The Bloom
+/// stage then records only the statistics-kept groups it actually evaluated,
+/// skipping groups statistics fully matched and groups without a loaded Bloom
+/// filter. The groups read are therefore the statistics matches less the
+/// Bloom-pruned groups. Files
 /// (or file ranges) its `FilePruner` skipped before opening them are counted
 /// separately, so a planned file count can be reduced to the files opened.
 fn parquet_pruning(metrics: &MetricsSet) -> PruningEvidence {
@@ -118,12 +120,12 @@ fn parquet_pruning(metrics: &MetricsSet) -> PruningEvidence {
         _ => (0, 0),
     };
     let (files_pruned, _) = pruning("files_ranges_pruned_statistics");
-    let (statistics_pruned, _) = pruning("row_groups_pruned_statistics");
-    let (bloom_pruned, bloom_matched) = pruning("row_groups_pruned_bloom_filter");
+    let (statistics_pruned, statistics_matched) = pruning("row_groups_pruned_statistics");
+    let (bloom_pruned, _) = pruning("row_groups_pruned_bloom_filter");
     let (page_rows_pruned, _) = pruning("page_index_rows_pruned");
     PruningEvidence {
         files_pruned,
-        row_groups_scanned: bloom_matched,
+        row_groups_scanned: statistics_matched.saturating_sub(bloom_pruned),
         row_groups_pruned: statistics_pruned.saturating_add(bloom_pruned),
         row_groups_pruned_bloom: bloom_pruned,
         rows_pruned_page_index: page_rows_pruned,

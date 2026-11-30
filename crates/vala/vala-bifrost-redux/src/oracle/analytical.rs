@@ -3072,8 +3072,7 @@ mod tests {
     #[tokio::test]
     async fn distributed_rewrites_preserve_physical_requirements() {
         use datafusion::common::tree_node::TreeNode as _;
-        use datafusion::physical_optimizer::PhysicalOptimizerRule as _;
-        use datafusion::physical_optimizer::sanity_checker::SanityCheckPlan;
+        use datafusion::physical_optimizer::sanity_checker::check_plan_tree_sanity;
         use datafusion::prelude::ParquetReadOptions;
         use datafusion_distributed::{DistributedExec, DistributedLeafExec};
         use parquet::arrow::ArrowWriter;
@@ -3141,17 +3140,14 @@ mod tests {
                 "must exercise distribution: {sql}"
             );
             let options = context.copied_config().options().clone();
-            let checker = SanityCheckPlan::new();
-            checker
-                .optimize(Arc::clone(&plan), &options)
-                .unwrap_or_else(|error| {
-                    panic!("invalid distributed plan for {sql}: {error}");
-                });
+            check_plan_tree_sanity(&plan, &options.optimizer).unwrap_or_else(|error| {
+                panic!("invalid distributed plan for {sql}: {error}");
+            });
             let mut variants = 0;
             plan.apply(|node| {
                 if let Some(leaf) = node.downcast_ref::<DistributedLeafExec>() {
                     for variant in leaf.variants() {
-                        checker.optimize(Arc::clone(variant), &options)?;
+                        check_plan_tree_sanity(variant, &options.optimizer)?;
                         variants += 1;
                     }
                 }

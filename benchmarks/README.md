@@ -80,14 +80,20 @@ subset, or in the routine sweep, so its declaration never depends on what
 else was selected.
 
 The `production` reads are the exception: the selected ones share one
-`capacity` process, PostgreSQL, server and load. The load writes the
-standard events fixture and the spans into one tenant through the native
-and OTLP ingest paths, and the default UI journey into a second tenant
+`capacity` process, PostgreSQL, server and load. The load writes 150M
+events rows and 15M spans into one tenant through the native and OTLP
+ingest paths, and the default UI journey into a second tenant
 (`bench-001`), each checked exact, under production settings: no stage or
-publish benchmark route, no forced Forge compaction and no wait for
-publication. The queries then run one at a time on whatever layout the
-load and the server's own publication and maintenance produce; nothing
-moves a row. Each query asks one **cold** request before its warmup,
+publish benchmark route and no forced Forge compaction. The load is sized
+past the standard pod's memtable budget (about 15.5 GiB of Arrow), so
+Scribe's own pressure and size flushes stage and publish rows during it.
+Before the first query the load waits, at most 300 s, until at least a
+quarter of the Arrow bytes Scribe inserted have left the memtables; if
+they have not, every query is `NOT RUN`, so an all-memtable layout is
+never measured. A smoke's fixture is far below the budget and skips that
+wait. The queries then run one at a time on whatever layout the load and
+the server's own publication and maintenance produce; nothing moves a
+row. Each query asks one **cold** request before its warmup,
 timed by the client on a statement no earlier request asked and kept out of
 every window, and reads the **layout** (memtable bytes, staged runs and
 bytes, published Parquet object count, total, smallest and largest) before
@@ -113,11 +119,11 @@ Bifrost writes cases run the longer clock so several memtable flush cycles
 land inside the measured windows; every other category runs 590 s.
 
 The shared `production` reads run one envelope: setup, which holds the one
-load, at most 480 s, then each selected query's warmup, measurement, drain
+load, at most 1,200 s, then each selected query's warmup, measurement, drain
 and persistence allowances, and one 60 s teardown. Each query's record is
 judged against its own warmup, windows and drains and the shared setup and
-teardown, so the seven routine queries run within 480 + 7 × 290 + 60 s
-(2,570 s). The 480 s load allowance is not yet verified on the supported
+teardown, so the seven routine queries run within 1,200 + 7 × 290 + 60 s
+(3,290 s). The 1,200 s load allowance is not yet verified on the supported
 benchmark hosts.
 
 These are maximum allowances, not sleeps, enforced as absolute deadlines;

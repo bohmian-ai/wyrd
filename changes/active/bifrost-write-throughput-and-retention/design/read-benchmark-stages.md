@@ -25,11 +25,15 @@ system produced, without forcing data into a tier.
 one server.
 
 1. **Load.** One fresh repository Postgres and one standard-shape server
-   (16 vCPU, 32 GiB). The harness writes today's fixture (10M events,
-   1M spans, the UI SQL tables) through the production ingest paths with
-   production settings: no stage or publish benchmark routes, no forced
-   Forge compaction, no waiting for publication to settle. It records the
-   load time and runs the existing exact fixture checks.
+   (16 vCPU, 32 GiB). The harness writes 150M events, 15M spans and the
+   UI SQL tables through the production ingest paths with production
+   settings: no stage or publish benchmark routes, no forced Forge
+   compaction. The load is sized past the pod's memtable budget (about
+   15.5 GiB of Arrow), so Scribe's own flushes stage and publish rows. It
+   records the load time and runs the existing exact fixture checks, then
+   waits at most 300 s until at least a quarter of the Arrow bytes Scribe
+   inserted have left the memtables. If they have not, no query runs: an
+   all-memtable layout is rejected.
 2. **Queries.** The routine queries run one at a time, in declared order,
    against that server:
 

@@ -79,10 +79,11 @@ static CASES: LazyLock<Vec<Case>> = LazyLock::new(|| {
 /// selected query runs against the layout that load produced.
 pub const SHARED_FAMILY: &str = "production";
 
-/// The setup allowance of the shared load, seconds: the two per-case setup
-/// allowances it replaces (the `parquet` events and spans load and the
-/// `ui-sql` journey load), 2 x 240 s.
-pub const LOAD_SECONDS: u64 = 480;
+/// The setup allowance of the shared load, seconds: the 150M-row events
+/// and 15M-span load (about 25 s per 11M rows before it was scaled, so
+/// about 400 s, more while Scribe flushes), the UI journey, and the wait of
+/// at most 300 s for the load to leave the memtables, with headroom.
+pub const LOAD_SECONDS: u64 = 1200;
 
 /// Flags a category command accepts beside `--cases` and `--profile`.
 const SWITCHES: [&str; 2] = ["--list-cases", "--allow-dirty"];

@@ -74,6 +74,13 @@ pub struct Scale {
     pub spans: i64,
     /// Rows `parquet` loads into each native and logs storage sample.
     pub storage: i64,
+    /// Rows of the events fixture `production` loads: in full, past the
+    /// standard pod's memtable budget, so Scribe moves rows out of
+    /// memtables under its own pressure and size triggers.
+    pub production: i64,
+    /// Spans `production` loads through OTLP, sized with
+    /// [`Self::production`].
+    pub production_spans: i64,
 }
 
 impl Scale {
@@ -83,6 +90,8 @@ impl Scale {
         heavy: workload::HEAVY_ROWS,
         spans: 1_000_000,
         storage: 200_000,
+        production: 150_000_000,
+        production_spans: 15_000_000,
     };
 
     /// A smoke's fixtures: many ingest requests and aggregate variants each,
@@ -92,6 +101,8 @@ impl Scale {
         heavy: 1_280_000,
         spans: 64_000,
         storage: 32_768,
+        production: 640_000,
+        production_spans: 64_000,
     };
 
     /// [`Self::SMOKE`] for a smoke, [`Self::FULL`] otherwise.
@@ -1344,6 +1355,14 @@ fn l1_declaration(experiment: Experiment, mut base: Declaration, tenants: usize)
 /// counts and answers apart from the larger fixtures.
 pub const PRODUCTION_UI_TENANT: usize = 1;
 
+/// The least share of the inserted Arrow bytes that must have left the
+/// memtables after the `production` load before any query runs.
+const MOVED_SHARE: f64 = 0.25;
+
+/// How long the `production` load waits for [`MOVED_SHARE`] after its last
+/// row is acknowledged: Scribe's flushes run in the background.
+pub const MOVED_TIMEOUT: Duration = Duration::from_mins(5);
+
 /// Each layout reading's name, unit and what it reads, recorded before
 /// and after every `production` step as `layout_before.<name>` and
 /// `layout_after.<name>` ([`Residence::set`]).
@@ -1398,16 +1417,16 @@ const LAYOUT: [(&str, &str, &str); 8] = [
 /// sample floor.
 fn production_declaration(mut base: Declaration, limits: Value) -> Declaration {
     let journey = ui::Arm::DEFAULT.journey;
-    "With 10M events rows and 1M spans, and the UI journey, loaded once through the production write path under production settings, with no tier forced and nothing waited for, what does each query cost the server per CPU-second with every answer exact, how long does its first, cold request take, and where were the rows before and after it?".clone_into(&mut base.question);
+    "With 150M events rows and 15M spans, past the memtable budget, and the UI journey, loaded once through the production write path under production settings, with no tier forced and at least a quarter of the loaded bytes moved out of the memtables by Scribe's own flushes, what does each query cost the server per CPU-second with every answer exact, how long does its first, cold request take, and where were the rows before and after it?".clone_into(&mut base.question);
     base.variables.insert("clients".to_owned(), json!(PAIR));
     base.controls.insert(
         "fixture".to_owned(),
         json!({
-            "read": "standard-10m-as-loaded: 10,000,000 events rows in bifrost.datasets.events of tenant `bench`",
-            "spans": format!("spans-1m-as-loaded: {} spans of the spans-2m generator into bifrost.traces.spans of tenant `bench`", Scale::FULL.spans),
+            "read": format!("events-150m-as-loaded: {} events rows in bifrost.datasets.events of tenant `bench`", Scale::FULL.production),
+            "spans": format!("spans-15m-as-loaded: {} spans of the spans-2m generator into bifrost.traces.spans of tenant `bench`", Scale::FULL.production_spans),
             "journey": journey,
             "journey_tenant": "bench-001",
-            "placement": "loaded once before any step through the production ingest paths under production settings; no stage, publish or compaction is forced and nothing waits for publication, so publication and Forge may move rows during the steps; each step records the layout before and after it",
+            "placement": format!("loaded once before any step through the production ingest paths under production settings; no stage, publish or compaction is forced; before the first step the load waits up to {}s until at least {:.0}% of the Arrow bytes Scribe inserted have left the memtables (staged or published by its own flushes), or every step is not run (a smoke, far below the budget, skips the wait); publication and Forge may still move rows during the steps; each step records the layout before and after it", MOVED_TIMEOUT.as_secs(), MOVED_SHARE * 100.0),
         }),
     );
     base.controls.insert("limits".to_owned(), limits);
@@ -2102,6 +2121,8 @@ struct Residence {
     outstanding_claims: f64,
     /// Each published Parquet object's size in the store, in bytes.
     published: Vec<u64>,
+    /// Arrow bytes Scribe has inserted into memtables since it started.
+    inserted_bytes: f64,
 }
 
 impl Residence {
@@ -2123,7 +2144,56 @@ impl Residence {
                 .into_iter()
                 .map(|(_, bytes)| bytes)
                 .collect(),
+            inserted_bytes: metrics.sum(isolated::INSERTED, &[]),
         })
+    }
+
+    /// The share of every Arrow byte Scribe inserted that has left the
+    /// memtables (staged or published), 0 when nothing was inserted.
+    fn moved_share(&self) -> f64 {
+        if self.inserted_bytes > 0.0 {
+            1.0 - self.memtable_bytes / self.inserted_bytes
+        } else {
+            0.0
+        }
+    }
+
+    /// Waits until at least [`MOVED_SHARE`] of the inserted Arrow bytes have
+    /// left the memtables, polling every second for at most `timeout`: the
+    /// proof that a load went through Scribe's own flushes rather than
+    /// staying in memory.
+    ///
+    /// # Errors
+    ///
+    /// Returns a scrape failure, or a message giving the layout when
+    /// `timeout` passed first.
+    async fn await_moved(server: &LocalServer, timeout: Duration) -> Result<()> {
+        let started = Instant::now();
+        loop {
+            let residence = Self::read(server).await?;
+            if residence.moved_share() >= MOVED_SHARE {
+                tracing::info!(
+                    seconds = started.elapsed().as_secs_f64(),
+                    moved = residence.moved_share(),
+                    "the load left the memtables"
+                );
+                return Ok(());
+            }
+            if started.elapsed() >= timeout {
+                return Err(format!(
+                    "the load stayed in memtables: after {}s {:.0}% of {:.0} MiB inserted had left them (need {:.0}%); memtable {:.0} MiB, {} staged, {} published files",
+                    timeout.as_secs(),
+                    residence.moved_share() * 100.0,
+                    residence.inserted_bytes / isolated::MIB,
+                    MOVED_SHARE * 100.0,
+                    residence.memtable_bytes / isolated::MIB,
+                    residence.staged_members,
+                    residence.published.len()
+                )
+                .into());
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
     }
 
     /// Sets this layout on `repetition` as each [`LAYOUT`] reading under
@@ -2259,6 +2329,25 @@ fn parquet(root: &Path) -> Vec<(std::path::PathBuf, u64)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The `production` load counts as moved only once a quarter of the
+    /// inserted Arrow bytes have left the memtables; an all-memtable load,
+    /// or one with nothing inserted, never does.
+    #[test]
+    fn a_load_moves_only_when_a_quarter_left_the_memtables() {
+        let residence = |memtable_bytes: f64, inserted_bytes: f64| Residence {
+            memtable_bytes,
+            staged_members: 0.0,
+            staged_bytes: 0.0,
+            outstanding_claims: 0.0,
+            published: Vec::new(),
+            inserted_bytes,
+        };
+        assert!(residence(100.0, 100.0).moved_share() < MOVED_SHARE);
+        assert!(residence(76.0, 100.0).moved_share() < MOVED_SHARE);
+        assert!(residence(75.0, 100.0).moved_share() >= MOVED_SHARE);
+        assert!(residence(0.0, 0.0).moved_share() < MOVED_SHARE);
+    }
 
     /// A default-shard run keeps the limits text earlier records carry, and
     /// a shard override is named so it never matches a default record.

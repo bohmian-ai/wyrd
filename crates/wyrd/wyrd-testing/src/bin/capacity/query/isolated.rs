@@ -31,10 +31,10 @@ use crate::query::telemetry::{self, Telemetry};
 use crate::query::ui::{self, workload::Ui};
 use crate::query::workload::{Case, Fixture, Rows, TABLE};
 use crate::query::{
-    Experiment, Half, Lane, OTLP_DECODE_PHASE, PAIR, PHASE_STATISTICS, PRODUCTION_UI,
-    PRODUCTION_UI_TENANT, Read, Residence, SETTLED, SPLIT, Scale, WRITE_EVENT_ROWS_PER_DAY,
-    WRITE_FIXTURE_ROWS, WRITE_PHASES, WriteOp, client, clients, lanes, learn_span_layout,
-    parquet_bytes, platform, read_op, start, table_files,
+    Experiment, Half, Lane, MOVED_TIMEOUT, OTLP_DECODE_PHASE, PAIR, PHASE_STATISTICS,
+    PRODUCTION_UI, PRODUCTION_UI_TENANT, Read, Residence, SETTLED, SPLIT, Scale,
+    WRITE_EVENT_ROWS_PER_DAY, WRITE_FIXTURE_ROWS, WRITE_PHASES, WriteOp, client, clients, lanes,
+    learn_span_layout, parquet_bytes, platform, read_op, start, table_files,
 };
 
 /// Concurrent writers loading the read fixture.
@@ -301,16 +301,21 @@ impl Isolated {
         })
     }
 
-    /// Prepares `production` on its started server: loads [`Scale::spans`]
-    /// spans and the [`Scale::standard`] events fixture into the first
-    /// tenant through the production ingest paths, each load checked
-    /// exact, then the default UI journey into [`PRODUCTION_UI_TENANT`]
-    /// ([`Ui::load`]). Nothing is staged, published or waited for.
+    /// Prepares `production` on its started server: loads
+    /// [`Scale::production_spans`] spans and the [`Scale::production`]
+    /// events fixture into the first tenant through the production ingest
+    /// paths, each load checked exact, then the default UI journey into
+    /// [`PRODUCTION_UI_TENANT`] ([`Ui::load`]). Nothing is staged or
+    /// published by request. A full run then waits for Scribe's own
+    /// flushes to move [`MOVED_SHARE`](super::MOVED_SHARE) of the loaded
+    /// bytes out of the memtables ([`Residence::await_moved`]); a smoke's
+    /// fixture is far below the memtable budget, so it skips that wait.
     ///
     /// # Errors
     ///
     /// Returns a workload error for an unprepared workload, a load that ran
-    /// short or with errors, or a [`Ui::load`] failure.
+    /// short or with errors, a [`Ui::load`] failure, or a full load whose
+    /// rows stayed in the memtables past [`MOVED_TIMEOUT`].
     async fn prepare_production(&mut self) -> Result<(), ExperimentError> {
         let server = Arc::clone(
             self.server
@@ -318,11 +323,11 @@ impl Isolated {
                 .ok_or_else(|| ExperimentError::workload("the server did not start"))?,
         );
         let client = client(&server).map_err(ExperimentError::workload)?;
-        self.load_spans(0, self.scale.spans).await?;
-        self.spans = self.scale.spans;
+        self.load_spans(0, self.scale.production_spans).await?;
+        self.spans = self.scale.production_spans;
         let fixture = Fixture {
             first: 0,
-            rows: self.scale.standard,
+            rows: self.scale.production,
         };
         let loader = Sender::native(&client, &[TABLE], fixture)
             .await
@@ -356,8 +361,15 @@ impl Isolated {
             (Read::LongTail, Telemetry::long_tail_filter(self.spans)),
         ];
         let mut journey = Ui::new(self.logs.clone(), ui::Arm::DEFAULT);
-        journey.load(server, PRODUCTION_UI_TENANT).await?;
+        journey
+            .load(Arc::clone(&server), PRODUCTION_UI_TENANT)
+            .await?;
         self.ui = Some(journey);
+        if self.scale != Scale::SMOKE {
+            Residence::await_moved(&server, MOVED_TIMEOUT)
+                .await
+                .map_err(ExperimentError::workload)?;
+        }
         Ok(())
     }
 

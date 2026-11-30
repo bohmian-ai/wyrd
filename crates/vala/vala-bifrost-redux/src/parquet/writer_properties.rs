@@ -27,7 +27,7 @@ pub const BIFROST_ROW_GROUP_TARGET_BYTES: usize = 128 * 1024 * 1024;
 const BIFROST_DICTIONARY_PAGE_BYTES: usize = 256 * 1024;
 
 /// Target false-positive probability of every Bifrost Bloom filter.
-const BLOOM_FPP: f64 = 0.01;
+pub(crate) const BLOOM_FPP: f64 = 0.01;
 
 /// Parquet [`WriterProperties`] for every Bifrost data file.
 ///

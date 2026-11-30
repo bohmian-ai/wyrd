@@ -257,7 +257,10 @@ pub(super) mod tests {
     /// # Panics
     ///
     /// Panics when a document is not JSON or Arrow refuses the layout.
-    fn variant_of(json: &[Option<&str>], shredding: Option<[(&str, DataType); 2]>) -> ArrayRef {
+    pub(in crate::oracle) fn variant_of(
+        json: &[Option<&str>],
+        shredding: Option<[(&str, DataType); 2]>,
+    ) -> ArrayRef {
         let text: ArrayRef = Arc::new(StringArray::from(json.to_vec()));
         let variant = json_to_variant(&text).expect("JSON documents encode");
         let Some(shredding) = shredding else {
@@ -286,6 +289,26 @@ pub(super) mod tests {
     ///
     /// Panics when the fixture cannot be shredded or encoded.
     pub(in crate::oracle) fn write_file(shredded: bool) -> Bytes {
+        let batch = fixture_batch(shredded);
+        let mut sink = Vec::new();
+        let mut writer = ArrowWriter::try_new(
+            &mut sink,
+            batch.schema(),
+            Some(super::super::exec::tests::fixture_writer_properties(&[])),
+        )
+        .expect("writer");
+        writer.write(&batch).expect("write");
+        writer.close().expect("close");
+        Bytes::from(sink)
+    }
+
+    /// The rows [`write_file`] writes, with their field IDs and Variant
+    /// extensions, shredded when `shredded`.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the fixture cannot be shredded or assembled.
+    pub(in crate::oracle) fn fixture_batch(shredded: bool) -> RecordBatch {
         let variant = variant_of(
             &DOCUMENTS,
             shredded.then_some([("a", DataType::Int64), ("b", DataType::Utf8)]),
@@ -359,8 +382,8 @@ pub(super) mod tests {
             ),
             id(Field::new("events", events.data_type().clone(), true), 6),
         ]));
-        let batch = RecordBatch::try_new(
-            Arc::clone(&schema),
+        RecordBatch::try_new(
+            schema,
             vec![
                 Arc::new(Int64Array::from(vec![1, 2, 3, 4])),
                 Arc::new(structs),
@@ -368,17 +391,7 @@ pub(super) mod tests {
                 Arc::new(events),
             ],
         )
-        .expect("fixture batch");
-        let mut sink = Vec::new();
-        let mut writer = ArrowWriter::try_new(
-            &mut sink,
-            schema,
-            Some(super::super::exec::tests::fixture_writer_properties(&[])),
-        )
-        .expect("writer");
-        writer.write(&batch).expect("write");
-        writer.close().expect("close");
-        Bytes::from(sink)
+        .expect("fixture batch")
     }
 
     /// Plans the logical `expr` over [`logical_schema`].
@@ -433,7 +446,7 @@ pub(super) mod tests {
     }
 
     /// Renders every row of the Variant `column` as JSON.
-    fn json_rows(column: &dyn Array) -> Vec<Value> {
+    pub(in crate::oracle) fn json_rows(column: &dyn Array) -> Vec<Value> {
         (0..column.len())
             .map(|row| variant_cell_to_json(column, row).expect("renders"))
             .collect()
@@ -521,6 +534,8 @@ pub(super) mod tests {
     pub(in crate::oracle) struct HotTable {
         /// Warehouse root holding the fixture object for the table's lifetime.
         root: tempfile::TempDir,
+        /// The fixture object's format, and for Vortex the log of its reads.
+        vortex: Option<Arc<super::super::vortex_scan::tests::ReadLog>>,
         /// The fixture object's exact size.
         size: usize,
         /// The table schema the file is read against.
@@ -530,17 +545,61 @@ pub(super) mod tests {
     }
 
     impl HotTable {
-        /// The warehouse key the fixture object is stored at.
+        /// The warehouse key the fixture Parquet object is stored at.
         const OBJECT: &str = "t.parquet";
+        /// The warehouse key the fixture Vortex object is stored at.
+        const VORTEX_OBJECT: &str = "t.vortex";
 
-        /// Stores `file` under a fresh warehouse root and registers `t`
-        /// with `schema`.
+        /// Stores Parquet `file` under a fresh warehouse root and registers
+        /// `t` with `schema`.
         ///
         /// # Panics
         /// Panics when the fixture cannot be stored or registered.
         pub(in crate::oracle) fn new(file: &Bytes, schema: SchemaRef) -> Self {
+            Self::stored(file, schema, None)
+        }
+
+        /// Stores Vortex `file` under a fresh warehouse root, read through a
+        /// store that logs every ranged read, and registers `t` with
+        /// `schema`.
+        ///
+        /// # Panics
+        /// Panics when the fixture cannot be stored or registered.
+        pub(in crate::oracle) fn new_vortex(file: &Bytes, schema: SchemaRef) -> Self {
+            Self::stored(file, schema, Some(Arc::default()))
+        }
+
+        /// The session `t` is registered in.
+        pub(in crate::oracle) fn context(&self) -> &datafusion::prelude::SessionContext {
+            &self.context
+        }
+
+        /// The ranged reads of every Vortex scan of this table so far.
+        ///
+        /// # Panics
+        /// Panics when the table is a Parquet table.
+        pub(in crate::oracle) fn reads(&self) -> &super::super::vortex_scan::tests::ReadLog {
+            self.vortex
+                .as_deref()
+                .expect("a Vortex table logs its reads")
+        }
+
+        /// Stores `file` as the table's one object and registers `t`.
+        ///
+        /// # Panics
+        /// Panics when the fixture cannot be stored or registered.
+        fn stored(
+            file: &Bytes,
+            schema: SchemaRef,
+            vortex: Option<Arc<super::super::vortex_scan::tests::ReadLog>>,
+        ) -> Self {
             let root = tempfile::tempdir().expect("hot table root");
-            std::fs::write(root.path().join(Self::OBJECT), file).expect("hot table object");
+            let object = if vortex.is_some() {
+                Self::VORTEX_OBJECT
+            } else {
+                Self::OBJECT
+            };
+            std::fs::write(root.path().join(object), file).expect("hot table object");
             let context = datafusion::prelude::SessionContext::new();
             context
                 .register_table(
@@ -556,6 +615,7 @@ pub(super) mod tests {
                 .expect("register");
             Self {
                 root,
+                vortex,
                 size: file.len(),
                 schema,
                 context,
@@ -567,17 +627,39 @@ pub(super) mod tests {
         /// # Panics
         /// Panics when the scan does not plan.
         pub(in crate::oracle) fn scan(&self, options: &ConfigOptions) -> Arc<dyn ExecutionPlan> {
-            hot_parquet_scan(
-                vec![HotFileSource {
-                    location: Self::OBJECT.to_owned(),
-                    size_bytes: self.size,
-                    row_count: None,
-                    event_time: crate::catalog::event_time::EventTimeStatistics::Unusable(
-                        crate::catalog::event_time::EventTimeBoundsDefect::Missing,
-                    ),
-                }],
-                HotObjects::Warehouse(warehouse_objects(self.root.path())),
-                *FIXTURE_TENANT,
+            let file = |location: &str| HotFileSource {
+                location: location.to_owned(),
+                size_bytes: self.size,
+                row_count: None,
+                event_time: crate::catalog::event_time::EventTimeStatistics::Unusable(
+                    crate::catalog::event_time::EventTimeBoundsDefect::Missing,
+                ),
+            };
+            let Some(reads) = &self.vortex else {
+                return hot_parquet_scan(
+                    vec![file(Self::OBJECT)],
+                    HotObjects::Warehouse(warehouse_objects(self.root.path())),
+                    *FIXTURE_TENANT,
+                    &self.schema,
+                    None,
+                    &Arc::new(options.clone()),
+                    None,
+                )
+                .expect("hot scan plans");
+            };
+            let objects = HotObjects::Warehouse(
+                super::super::vortex_scan::tests::logged_warehouse(self.root.path(), reads),
+            );
+            super::super::exec::hot_file_scan(
+                super::super::vortex_scan::vortex_source(
+                    &objects,
+                    *FIXTURE_TENANT,
+                    &self.schema,
+                    &self.context.runtime_env().memory_pool,
+                )
+                .expect("Vortex source"),
+                vec![file(Self::VORTEX_OBJECT)],
+                &objects,
                 &self.schema,
                 None,
                 &Arc::new(options.clone()),
@@ -686,7 +768,7 @@ pub(super) mod tests {
         ///
         /// # Panics
         /// Panics when the query fails.
-        async fn ids(&self, filter: &str, pruning: bool) -> Vec<i64> {
+        pub(in crate::oracle) async fn ids(&self, filter: &str, pruning: bool) -> Vec<i64> {
             let mut options = crate::resources::OracleSessionShape::for_test().config_options();
             options.execution.parquet.pruning = pruning;
             let plan = self
@@ -711,7 +793,7 @@ pub(super) mod tests {
     }
 
     /// Returns `batch`'s first column as `Int64` values.
-    fn int64s(batch: &RecordBatch) -> Vec<i64> {
+    pub(in crate::oracle) fn int64s(batch: &RecordBatch) -> Vec<i64> {
         batch
             .column(0)
             .as_primitive::<Int64Type>()
@@ -720,7 +802,7 @@ pub(super) mod tests {
     }
 
     /// Returns `batch`'s columns as optional text, one vector per column.
-    fn texts(batch: &RecordBatch) -> Vec<Vec<Option<String>>> {
+    pub(in crate::oracle) fn texts(batch: &RecordBatch) -> Vec<Vec<Option<String>>> {
         batch
             .columns()
             .iter()

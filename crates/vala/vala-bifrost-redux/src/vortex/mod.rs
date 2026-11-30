@@ -1,0 +1,678 @@
+//! Bifrost's Vortex data-file format owner.
+//!
+//! Every Bifrost Vortex object is written through [`BifrostVortexWriter`] on a
+//! bounded fork of one process session, and every read opens it on a bounded
+//! fork of the same session. The fork charges every buffer to the caller's
+//! [`AllocationBudget`], keeps one CPU chunk in flight, writes only the frozen
+//! core edition plus Wyrd's owned `wyrd2026.11.0` layouts, and decodes only the
+//! bounded encodings. [`seal`] owns the keyed metadata that binds each file to
+//! its tenant, original Arrow schema and writer recipe.
+//!
+//! Wyrd decides which Arrow types its tables write. Vortex cannot carry Arrow
+//! `FixedSizeBinary`, so [`storage_schema`] stores those columns as `Binary`
+//! and the sealed schema keeps the original width; a reader casts back through
+//! DataFusion's schema adapter. Any other type outside the bounded set is
+//! refused here, before a byte is written.
+
+pub mod seal;
+
+use std::io::Write;
+use std::sync::{Arc, LazyLock, Mutex};
+
+use arrow::array::{ArrayRef as ArrowArrayRef, RecordBatch};
+use arrow::datatypes::{DataType, Field, FieldRef, Fields, Schema, SchemaRef, TimeUnit};
+use arrow::error::ArrowError;
+use serde::{Deserialize, Serialize};
+use vortex::VortexSessionDefault;
+use vortex::arrow::ArrowSessionExt;
+use vortex::bounded::{
+    BOUNDED_CORE_EDITION, admit_scalar_fns, bounded_write_strategy_builder, fork_bounded_session,
+};
+use vortex::buffer::{AllocationBudget, BufferAllocatorRef};
+use vortex::dtype::{DType, FieldPath};
+use vortex::editions::EditionSessionExt;
+use vortex::error::{VortexError, VortexResult};
+use vortex::file::{WriteOptionsSessionExt, WriteSummary, Writer};
+use vortex::io::runtime::current::CurrentThreadRuntime;
+use vortex::io::runtime::{BlockingRuntime, Handle};
+use vortex::io::session::RuntimeSessionExt;
+use vortex::io::{IoBuf, VortexWrite};
+use vortex::scalar_fn::ScalarFnVTable;
+use vortex::session::VortexSession;
+use vortex_wyrd::variant::get::WyrdVariantGet;
+use vortex_wyrd::{BloomColumn, WYRD_2026_11_0, wyrd_table_strategy};
+use wyrd_spec::DataTenantId;
+use wyrd_types::variant::{is_variant, variant_storage_type};
+
+use crate::parquet::writer_properties::BLOOM_FPP;
+use crate::tables::fields::PARQUET_FIELD_ID;
+
+pub use seal::{
+    KEY_IDENTITY, KEY_SCHEMA, KEY_TENANT, SealRefusal, StagedMemberFacts, VortexFileIdentityV1,
+    VortexSeal,
+};
+
+/// File extension of every Bifrost Vortex object.
+pub const VORTEX_EXTENSION: &str = "vortex";
+
+/// The owned structural layouts every Bifrost Vortex writer routes through,
+/// exactly the members of [`WYRD_2026_11_0`].
+pub(crate) const WRITTEN_LAYOUTS: [&str; 3] = ["wyrd.bloom.v1", "wyrd.list.v1", "wyrd.variant.v1"];
+
+/// The editions every Bifrost Vortex writer enables, in recipe order.
+pub(crate) fn written_editions() -> [String; 2] {
+    [BOUNDED_CORE_EDITION.to_string(), WYRD_2026_11_0.to_string()]
+}
+
+/// One Bloom-filtered column as the recipe records it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StoredBloom {
+    /// Top-level column name.
+    pub column: String,
+    /// Iceberg field ID of the column.
+    pub field_id: i32,
+    /// Target false-positive probability the filters were sized for.
+    pub fpp: f64,
+}
+
+/// Why a Bifrost Vortex write or open failed.
+#[derive(Debug, thiserror::Error)]
+pub enum VortexFormatError {
+    /// The schema holds a type Bifrost does not write to Vortex.
+    #[error("Bifrost Vortex does not store field {field} of type {data_type}")]
+    Unsupported {
+        /// Field name.
+        field: String,
+        /// The refused Arrow type.
+        data_type: String,
+    },
+    /// A Bloom column is missing from the schema or has no field ID.
+    #[error("Bifrost Vortex Bloom column {0} has no top-level field ID")]
+    BloomColumn(String),
+    /// The seal could not be built or encoded.
+    #[error("Bifrost Vortex seal: {0}")]
+    Seal(String),
+    /// The sink was still shared when the write finished.
+    #[error("Bifrost Vortex sink is still shared after the write finished")]
+    Sink,
+    /// Arrow refused a cast to the storage schema.
+    #[error(transparent)]
+    Arrow(#[from] ArrowError),
+    /// Vortex refused the operation, including a budget refusal.
+    #[error(transparent)]
+    Vortex(#[from] VortexError),
+}
+
+/// The process session every bounded session forks: the default registry
+/// plus Wyrd's owned layouts and edition.
+///
+/// # Panics
+///
+/// Panics on first use only if the default session already declares the
+/// `wyrd` edition family, which a fresh session never does.
+static PROCESS: LazyLock<VortexSession> = LazyLock::new(|| {
+    let session = VortexSession::default();
+    vortex_wyrd::initialize(&session)
+        .expect("a fresh Vortex session has no wyrd edition family declared");
+    session
+});
+
+/// A bounded session that charges every buffer to `budget` and places async,
+/// IO and CPU work through `handle`.
+///
+/// The fork enables `wyrd2026.11.0` next to the frozen core edition and admits
+/// `wyrd.variant_get`, whose evaluation charges the same allocator.
+///
+/// # Errors
+///
+/// Returns the Vortex error when the process session cannot be forked or the
+/// Wyrd edition cannot be enabled.
+pub fn bounded_session(
+    budget: Arc<dyn AllocationBudget>,
+    handle: Handle,
+) -> VortexResult<VortexSession> {
+    let session = fork_bounded_session(
+        &PROCESS,
+        BufferAllocatorRef::statically_allocated().with_budget(budget),
+    )?;
+    session.enable_edition(WYRD_2026_11_0)?;
+    admit_scalar_fns(&session, [WyrdVariantGet.id()]);
+    Ok(session.with_handle(handle))
+}
+
+/// The schema Bifrost stores in a Vortex file for `schema`.
+///
+/// `FixedSizeBinary` becomes `Binary` at any depth outside a Variant; every
+/// other field, and all field metadata, is unchanged. Each type is checked
+/// against the bounded set Vortex decodes fallibly.
+///
+/// # Errors
+///
+/// Returns [`VortexFormatError::Unsupported`] for a type outside that set.
+pub fn storage_schema(schema: &Schema) -> Result<SchemaRef, VortexFormatError> {
+    let fields = schema
+        .fields()
+        .iter()
+        .map(storage_field)
+        .collect::<Result<Fields, _>>()?;
+    Ok(Arc::new(Schema::new_with_metadata(
+        fields,
+        schema.metadata().clone(),
+    )))
+}
+
+/// The Vortex dtype of a storage schema.
+///
+/// # Errors
+///
+/// Returns the Vortex error when a field has no Vortex import.
+pub fn storage_dtype(storage: &Schema) -> VortexResult<DType> {
+    PROCESS.arrow().from_arrow_schema(storage)
+}
+
+/// The storage field of `field`; see [`storage_schema`].
+fn storage_field(field: &FieldRef) -> Result<FieldRef, VortexFormatError> {
+    if is_variant(field) {
+        return Ok(Arc::clone(field));
+    }
+    let data_type = match field.data_type() {
+        DataType::FixedSizeBinary(_) => DataType::Binary,
+        DataType::Boolean
+        | DataType::Int32
+        | DataType::Int64
+        | DataType::UInt32
+        | DataType::UInt64
+        | DataType::Float64
+        | DataType::Utf8
+        | DataType::Binary
+        | DataType::Timestamp(TimeUnit::Microsecond, _) => return Ok(Arc::clone(field)),
+        DataType::List(element) => DataType::List(storage_field(element)?),
+        DataType::Struct(children) => DataType::Struct(
+            children
+                .iter()
+                .map(storage_field)
+                .collect::<Result<Fields, _>>()?,
+        ),
+        other => {
+            return Err(VortexFormatError::Unsupported {
+                field: field.name().clone(),
+                data_type: other.to_string(),
+            });
+        }
+    };
+    if &data_type == field.data_type() {
+        return Ok(Arc::clone(field));
+    }
+    Ok(Arc::new(
+        Field::new(field.name(), data_type, field.is_nullable())
+            .with_metadata(field.metadata().clone()),
+    ))
+}
+
+/// `field` with every Variant at any depth in its canonical unshredded
+/// storage, keeping names, nullability and field metadata.
+fn logical_field(field: &FieldRef) -> FieldRef {
+    let data_type = if is_variant(field) {
+        variant_storage_type()
+    } else {
+        match field.data_type() {
+            DataType::List(element) => DataType::List(logical_field(element)),
+            DataType::Struct(children) => {
+                DataType::Struct(children.iter().map(logical_field).collect())
+            }
+            _ => return Arc::clone(field),
+        }
+    };
+    Arc::new(
+        Field::new(field.name(), data_type, field.is_nullable())
+            .with_metadata(field.metadata().clone()),
+    )
+}
+
+/// A synchronous sink shared with the async writer, so the caller gets it
+/// back once the write finishes.
+struct SharedSink<W>(Arc<Mutex<W>>);
+
+impl<W: Write + Send + 'static> SharedSink<W> {
+    /// Runs `op` on the sink.
+    ///
+    /// # Errors
+    ///
+    /// Returns the sink's error, or an error when a panicking write poisoned
+    /// the sink.
+    fn with<R>(&self, op: impl FnOnce(&mut W) -> std::io::Result<R>) -> std::io::Result<R> {
+        let mut sink = self
+            .0
+            .lock()
+            .map_err(|_| std::io::Error::other("Bifrost Vortex sink poisoned by a panic"))?;
+        op(&mut sink)
+    }
+}
+
+impl<W: Write + Send + 'static> VortexWrite for SharedSink<W> {
+    fn write_all<B: IoBuf>(
+        &mut self,
+        buffer: B,
+    ) -> impl Future<Output = std::io::Result<B>> + Send {
+        std::future::ready(
+            self.with(|sink| sink.write_all(buffer.as_slice()))
+                .map(|()| buffer),
+        )
+    }
+
+    fn flush(&mut self) -> impl Future<Output = std::io::Result<()>> + Send {
+        std::future::ready(self.with(Write::flush))
+    }
+
+    fn shutdown(&mut self) -> impl Future<Output = std::io::Result<()>> + Send {
+        std::future::ready(self.with(Write::flush))
+    }
+}
+
+/// Writes one Bifrost Vortex object on the calling thread.
+///
+/// Opened on a table's logical schema and Bloom columns; each
+/// [`Self::write`] appends one batch, and [`Self::finish`] stores the seal
+/// and returns the sink. Compression, layout and Bloom building run on the
+/// calling thread inside a private current-thread executor, so a Scribe lane
+/// that calls the writer does all of its CPU work.
+pub struct BifrostVortexWriter<W> {
+    /// Drives the writer's futures on the calling thread.
+    runtime: CurrentThreadRuntime,
+    /// The open Vortex writer.
+    writer: Writer<'static>,
+    /// The sink, shared with `writer` until it finishes.
+    sink: Arc<Mutex<W>>,
+    /// The bounded session the writer charges.
+    session: VortexSession,
+    /// The logical schema the seal records.
+    schema: SchemaRef,
+    /// The Bloom columns the recipe records.
+    blooms: Vec<StoredBloom>,
+}
+
+impl<W: Write + Send + 'static> BifrostVortexWriter<W> {
+    /// Opens a writer of `schema` into `sink`, with Bloom filters on
+    /// `bloom_columns` and every buffer charged to `budget`.
+    ///
+    /// `schema` may name a Variant column shredded or not; the seal records
+    /// every Variant as its canonical unshredded storage, the logical schema
+    /// a reader is planned against.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VortexFormatError::Unsupported`] for a type Bifrost does not
+    /// store, [`VortexFormatError::BloomColumn`] for a Bloom column without a
+    /// top-level field ID, and the Vortex error when the session or a Bloom
+    /// column cannot be built.
+    pub fn try_new(
+        sink: W,
+        schema: &Schema,
+        bloom_columns: &[String],
+        budget: Arc<dyn AllocationBudget>,
+    ) -> Result<Self, VortexFormatError> {
+        let schema = Arc::new(Schema::new_with_metadata(
+            schema
+                .fields()
+                .iter()
+                .map(logical_field)
+                .collect::<Fields>(),
+            schema.metadata().clone(),
+        ));
+        let storage = storage_schema(&schema)?;
+        let dtype = storage_dtype(&storage)?;
+        let blooms = bloom_columns
+            .iter()
+            .map(|column| {
+                let field_id = schema
+                    .field_with_name(column)
+                    .ok()
+                    .and_then(|field| field.metadata().get(PARQUET_FIELD_ID))
+                    .and_then(|id| id.parse::<i32>().ok())
+                    .ok_or_else(|| VortexFormatError::BloomColumn(column.clone()))?;
+                Ok(StoredBloom {
+                    column: column.clone(),
+                    field_id,
+                    fpp: BLOOM_FPP,
+                })
+            })
+            .collect::<Result<Vec<_>, VortexFormatError>>()?;
+        let columns = blooms
+            .iter()
+            .map(|bloom| {
+                BloomColumn::try_new(
+                    FieldPath::from_name(bloom.column.as_str()),
+                    bloom.field_id,
+                    bloom.fpp,
+                )
+            })
+            .collect::<VortexResult<Vec<_>>>()?;
+        let runtime = CurrentThreadRuntime::new();
+        let session = bounded_session(budget, runtime.handle())?;
+        let strategy = bounded_write_strategy_builder(&session)
+            .with_table_customizer(move |table| wyrd_table_strategy(table, &columns))
+            .build();
+        let sink = Arc::new(Mutex::new(sink));
+        let writer = session
+            .write_options()
+            .with_strategy(strategy)
+            .writer(SharedSink(Arc::clone(&sink)), dtype);
+        Ok(Self {
+            runtime,
+            writer,
+            sink,
+            session,
+            schema,
+            blooms,
+        })
+    }
+
+    /// Appends `batch`, whose columns follow the writer's schema.
+    ///
+    /// A Variant column may arrive shredded: its storage is chosen by the
+    /// Wyrd Variant layout, and its dtype is the same either way.
+    ///
+    /// # Errors
+    ///
+    /// Returns the Arrow or Vortex error when the batch cannot be converted,
+    /// does not match the writer's dtype, or the budget refuses a buffer.
+    pub fn write(&mut self, batch: &RecordBatch) -> Result<(), VortexFormatError> {
+        let storage = storage_schema(batch.schema_ref())?;
+        let columns = batch
+            .columns()
+            .iter()
+            .zip(storage.fields())
+            .map(|(column, field)| {
+                if column.data_type() == field.data_type() {
+                    Ok(Arc::clone(column))
+                } else {
+                    arrow::compute::cast(column, field.data_type())
+                }
+            })
+            .collect::<Result<Vec<ArrowArrayRef>, _>>()?;
+        let batch = RecordBatch::try_new(Arc::clone(&storage), columns)?;
+        let array = self
+            .session
+            .arrow()
+            .from_arrow_record_batch(batch, &storage)?;
+        self.runtime.block_on(self.writer.push(array))?;
+        Ok(())
+    }
+
+    /// Bytes the writer has handed to the sink so far.
+    #[must_use]
+    pub fn bytes_written(&self) -> u64 {
+        self.writer.bytes_written()
+    }
+
+    /// Seals the file for `object_identity` and `tenant`, writes the footer
+    /// and returns the summary and the sink.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VortexFormatError::Seal`] when the seal cannot be built, the
+    /// Vortex error when the footer cannot be written, and
+    /// [`VortexFormatError::Sink`] when the sink is still shared afterwards.
+    pub fn finish(
+        self,
+        object_identity: &str,
+        tenant: DataTenantId,
+        staged_member: Option<StagedMemberFacts>,
+    ) -> Result<(WriteSummary, W), VortexFormatError> {
+        let seal = VortexSeal::new(
+            &self.schema,
+            object_identity,
+            tenant,
+            self.blooms,
+            staged_member,
+        )?;
+        let summary = self
+            .runtime
+            .block_on(self.writer.finish_with_metadata(seal.segments()?))?;
+        let sink = Arc::try_unwrap(self.sink)
+            .map_err(|_| VortexFormatError::Sink)?
+            .into_inner()
+            .map_err(|_| VortexFormatError::Sink)?;
+        Ok((summary, sink))
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use std::sync::Arc;
+
+    use arrow::array::{Int64Array, RecordBatch, StringArray};
+    use arrow::datatypes::{DataType, Field, Schema};
+    use vortex::buffer::{ByteBuffer, FixedBudget};
+    use vortex::file::OpenOptionsSessionExt;
+    use vortex::io::runtime::BlockingRuntime;
+    use vortex::io::runtime::current::CurrentThreadRuntime;
+    use wyrd_spec::DataTenantId;
+
+    use super::*;
+
+    /// A budget no fixture reaches.
+    pub(crate) fn ample() -> Arc<dyn AllocationBudget> {
+        Arc::new(FixedBudget::new(1 << 30))
+    }
+
+    /// Writes `batch` as a sealed Bifrost Vortex object for `tenant`, with
+    /// Bloom filters on `blooms`.
+    ///
+    /// # Panics
+    /// Panics when the batch cannot be written.
+    pub(crate) fn write_sealed(
+        batch: &RecordBatch,
+        blooms: &[&str],
+        tenant: DataTenantId,
+    ) -> Vec<u8> {
+        let blooms = blooms
+            .iter()
+            .map(|&column| column.to_owned())
+            .collect::<Vec<_>>();
+        let mut writer =
+            BifrostVortexWriter::try_new(Vec::new(), batch.schema_ref(), &blooms, ample())
+                .expect("writer opens");
+        writer.write(batch).expect("batch writes");
+        writer
+            .finish("t.vortex", tenant, None)
+            .expect("writer seals")
+            .1
+    }
+
+    /// Writes `batch` through the Bifrost writer but stores `segments` in
+    /// place of its seal, for a file whose seal is missing or forged.
+    ///
+    /// # Panics
+    /// Panics when the batch cannot be written.
+    pub(crate) fn write_with_segments(
+        batch: &RecordBatch,
+        segments: Vec<(&'static str, ByteBuffer)>,
+    ) -> Vec<u8> {
+        let mut writer = BifrostVortexWriter::try_new(Vec::new(), batch.schema_ref(), &[], ample())
+            .expect("writer opens");
+        writer.write(batch).expect("batch writes");
+        let BifrostVortexWriter {
+            runtime,
+            writer,
+            sink,
+            ..
+        } = writer;
+        runtime
+            .block_on(writer.finish_with_metadata(segments))
+            .expect("footer writes");
+        Arc::try_unwrap(sink)
+            .ok()
+            .expect("the sink is released")
+            .into_inner()
+            .expect("the sink is not poisoned")
+    }
+
+    /// Opens `bytes` on a bounded session with its metadata segments.
+    ///
+    /// # Panics
+    /// Panics when the file does not open.
+    pub(crate) fn open(bytes: Vec<u8>) -> vortex::file::VortexFile {
+        bounded_session(ample(), CurrentThreadRuntime::new().handle())
+            .expect("session")
+            .open_options()
+            .include_metadata()
+            .open_buffer(bytes)
+            .expect("file opens")
+    }
+
+    /// A batch with a field ID on each column.
+    fn batch() -> RecordBatch {
+        let id = |field: Field, id: &str| {
+            field.with_metadata(std::collections::HashMap::from([(
+                PARQUET_FIELD_ID.to_owned(),
+                id.to_owned(),
+            )]))
+        };
+        RecordBatch::try_new(
+            Arc::new(Schema::new(vec![
+                id(Field::new("id", DataType::Int64, false), "1"),
+                id(Field::new("name", DataType::Utf8, true), "2"),
+            ])),
+            vec![
+                Arc::new(Int64Array::from(vec![1, 2])),
+                Arc::new(StringArray::from(vec![Some("a"), None])),
+            ],
+        )
+        .expect("batch")
+    }
+
+    /// A sealed file proves its tenant, schema and recipe; each way a seal
+    /// can fail to prove them is refused with its reason, a tenant failure
+    /// apart from every other.
+    #[test]
+    fn seal_refuses_every_unproven_file() {
+        let tenant = DataTenantId::new_v7();
+        let batch = batch();
+        let sealed = VortexSeal::read(&open(write_sealed(&batch, &["id"], tenant)), tenant)
+            .expect("a sealed file proves its tenant");
+        assert_eq!(sealed.schema().as_ref(), batch.schema().as_ref());
+        assert_eq!(
+            sealed.identity().recipe.blooms,
+            [StoredBloom {
+                column: "id".to_owned(),
+                field_id: 1,
+                fpp: BLOOM_FPP,
+            }]
+        );
+        assert!(matches!(
+            VortexSeal::read(
+                &open(write_sealed(&batch, &[], tenant)),
+                DataTenantId::new_v7()
+            ),
+            Err(SealRefusal::Tenant(_))
+        ));
+
+        let segments = VortexSeal::new(&batch.schema(), "t.vortex", tenant, Vec::new(), None)
+            .expect("seal")
+            .segments()
+            .expect("segments");
+        let [tenant_segment, schema_segment, identity_segment] = segments;
+        let identity: serde_json::Value =
+            serde_json::from_slice(identity_segment.1.as_slice()).expect("identity JSON");
+        let edited = |edit: &dyn Fn(&mut serde_json::Value)| {
+            let mut identity = identity.clone();
+            edit(&mut identity);
+            (
+                KEY_IDENTITY,
+                ByteBuffer::from(serde_json::to_vec(&identity).expect("identity encodes")),
+            )
+        };
+        let foreign_identity = edited(&|identity| {
+            identity["tenant"] = DataTenantId::new_v7().to_string().into();
+        });
+        let unknown_field = edited(&|identity| identity["extra"] = 1.into());
+        let unknown_edition = edited(&|identity| {
+            identity["recipe"]["editions"][1] = "wyrd2027.01.0".into();
+        });
+        let undeclared_bloom = edited(&|identity| {
+            identity["recipe"]["blooms"] = serde_json::json!([
+                {"column": "id", "field_id": 1, "fpp": BLOOM_FPP}
+            ]);
+        });
+        let other_schema = edited(&|identity| {
+            identity["schema_sha256"] = hex::encode([0_u8; 32]).into();
+        });
+        for (segments, tenant_refusal) in [
+            (vec![schema_segment.clone(), identity_segment.clone()], true),
+            (
+                vec![
+                    tenant_segment.clone(),
+                    schema_segment.clone(),
+                    foreign_identity,
+                ],
+                true,
+            ),
+            (vec![tenant_segment.clone(), schema_segment.clone()], false),
+            (
+                vec![tenant_segment.clone(), identity_segment.clone()],
+                false,
+            ),
+            (
+                vec![
+                    tenant_segment.clone(),
+                    schema_segment.clone(),
+                    (KEY_IDENTITY, ByteBuffer::copy_from(b"{\"tenant\":")),
+                ],
+                false,
+            ),
+            (
+                vec![
+                    tenant_segment.clone(),
+                    schema_segment.clone(),
+                    unknown_field,
+                ],
+                false,
+            ),
+            (
+                vec![
+                    tenant_segment.clone(),
+                    schema_segment.clone(),
+                    unknown_edition,
+                ],
+                false,
+            ),
+            (
+                vec![
+                    tenant_segment.clone(),
+                    schema_segment.clone(),
+                    undeclared_bloom,
+                ],
+                false,
+            ),
+            (
+                vec![tenant_segment.clone(), schema_segment.clone(), other_schema],
+                false,
+            ),
+        ] {
+            let refusal = VortexSeal::read(&open(write_with_segments(&batch, segments)), tenant)
+                .expect_err("an unproven file is refused");
+            assert_eq!(
+                matches!(refusal, SealRefusal::Tenant(_)),
+                tenant_refusal,
+                "{refusal}"
+            );
+        }
+    }
+
+    /// A type outside the bounded set is refused before a byte is written,
+    /// and `FixedSizeBinary` is stored as `Binary` with its field metadata.
+    #[test]
+    fn storage_schema_keeps_metadata_and_refuses_unbounded_types() {
+        let field = Field::new("trace_id", DataType::FixedSizeBinary(16), false).with_metadata(
+            std::collections::HashMap::from([(PARQUET_FIELD_ID.to_owned(), "7".to_owned())]),
+        );
+        let storage = storage_schema(&Schema::new(vec![field.clone()])).expect("storable");
+        assert_eq!(storage.field(0), &field.with_data_type(DataType::Binary));
+        assert!(matches!(
+            storage_schema(&Schema::new(vec![Field::new("f", DataType::Float32, true)])),
+            Err(VortexFormatError::Unsupported { .. })
+        ));
+    }
+}

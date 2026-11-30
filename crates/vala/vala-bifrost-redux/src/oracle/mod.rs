@@ -110,6 +110,7 @@ pub fn query_lifecycle_observer_for_test() -> std::sync::Arc<query_stream::Query
 pub(crate) mod session;
 mod tail_discovery;
 pub mod telemetry;
+pub(crate) mod vortex_scan;
 
 use telemetry::{
     OracleAdmissionOutcome, OracleAdmissionReason, OracleCancellationReason, query_class_label,

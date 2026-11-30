@@ -87,6 +87,24 @@ impl Inherited {
     pub fn run_blocking<T>(&self, job: impl FnOnce() -> T) -> T {
         self.lanes.run_blocking(self.context, job)
     }
+
+    /// Runs spawned blocking `job` on a blocking worker once a lane is free
+    /// for the parent's work; see [`CpuLanes::dispatch_blocking`].
+    ///
+    /// # Errors
+    ///
+    /// Returns the join error when `job` panicked or the runtime shut down
+    /// before it ran.
+    ///
+    /// # Panics
+    ///
+    /// Panics when awaited outside a Tokio runtime.
+    pub async fn dispatch_blocking<T: Send + 'static>(
+        self,
+        job: impl FnOnce() -> T + Send + 'static,
+    ) -> Result<T, tokio::task::JoinError> {
+        self.lanes.dispatch_blocking(self.context, job).await
+    }
 }
 
 /// How a waiting acquirer is woken.

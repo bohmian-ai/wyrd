@@ -34,7 +34,7 @@ use datafusion::datasource::physical_plan::parquet::{
     CachedParquetFileReaderFactory, DefaultParquetFileReaderFactory, ParquetFileReaderFactory,
 };
 use datafusion::datasource::physical_plan::{
-    FileGroup, FileScanConfig, FileScanConfigBuilder, ParquetSource,
+    FileGroup, FileScanConfig, FileScanConfigBuilder, FileSource, ParquetSource,
 };
 use datafusion::datasource::source::{DataSource, DataSourceExec};
 use datafusion::datasource::{TableProvider, TableType};
@@ -1158,23 +1158,17 @@ pub(super) fn hot_parquet_scan(
             .map(|field| field.name().clone())
             .collect::<Vec<_>>(),
     ));
-    let (factory, warehouse, lease): (Arc<dyn ParquetFileReaderFactory>, _, _) = match objects {
-        HotObjects::Warehouse(store) => (
-            TenantWarehouseReads::new(Arc::clone(&store), tenant).reader_factory(),
-            Some(store),
-            None,
-        ),
-        HotObjects::Staged(lease) => (
-            Arc::new(TenantParquetReaderFactory {
-                inner: Arc::new(DefaultParquetFileReaderFactory::new(Arc::new(
-                    LocalFileSystem::new(),
-                ))),
-                tenant,
-                ranges: None,
-            }),
-            None,
-            lease,
-        ),
+    let factory: Arc<dyn ParquetFileReaderFactory> = match &objects {
+        HotObjects::Warehouse(store) => {
+            TenantWarehouseReads::new(Arc::clone(store), tenant).reader_factory()
+        }
+        HotObjects::Staged(_) => Arc::new(TenantParquetReaderFactory {
+            inner: Arc::new(DefaultParquetFileReaderFactory::new(Arc::new(
+                LocalFileSystem::new(),
+            ))),
+            tenant,
+            ranges: None,
+        }),
     };
     let source = ParquetSource::new(Arc::clone(schema))
         .with_table_parquet_options(TableParquetOptions {
@@ -1182,22 +1176,53 @@ pub(super) fn hot_parquet_scan(
             ..TableParquetOptions::default()
         })
         .with_parquet_file_reader_factory(factory);
+    hot_file_scan(
+        Arc::new(source),
+        files,
+        &objects,
+        schema,
+        time_column,
+        options,
+        max_partitions,
+    )
+}
+
+/// Plans `source` over `files` as one hot leaf: the file grouping, inexact
+/// statistics and capped repartitioning every hot scan shares, whatever its
+/// file format; see [`hot_parquet_scan`].
+///
+/// Warehouse locations are made relative to the warehouse, and a staged
+/// lease, when present, rides on every file so staged runs stay on disk.
+///
+/// # Errors
+///
+/// Returns the `DataFusion` error raised when a warehouse location is outside
+/// the warehouse or the file statistics cannot be merged.
+pub(super) fn hot_file_scan(
+    source: Arc<dyn FileSource>,
+    files: Vec<HotFileSource>,
+    objects: &HotObjects,
+    schema: &SchemaRef,
+    time_column: Option<&str>,
+    options: &Arc<ConfigOptions>,
+    max_partitions: Option<usize>,
+) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
     let files = files
         .into_iter()
         .map(|file| {
             let statistics = file.statistics(schema, time_column);
-            let path = match &warehouse {
-                Some(store) => store
+            let path = match objects {
+                HotObjects::Warehouse(store) => store
                     .relativize(&file.location)
                     .map_err(|error| DataFusionError::External(Box::new(error)))?,
-                None => file.location,
+                HotObjects::Staged(_) => file.location,
             };
             let mut partitioned =
                 PartitionedFile::new(path, u64::try_from(file.size_bytes).unwrap_or(u64::MAX));
             if let Some(statistics) = statistics {
                 partitioned = partitioned.with_statistics(Arc::new(statistics));
             }
-            if let Some(lease) = &lease {
+            if let HotObjects::Staged(Some(lease)) = objects {
                 partitioned = partitioned.with_extension(Arc::clone(lease));
             }
             Ok(partitioned)
@@ -1222,7 +1247,7 @@ pub(super) fn hot_parquet_scan(
             *statistics = std::mem::take(statistics).to_inexact();
         }
     }
-    let config = FileScanConfigBuilder::new(ObjectStoreUrl::local_filesystem(), Arc::new(source))
+    let config = FileScanConfigBuilder::new(ObjectStoreUrl::local_filesystem(), source)
         .with_file_groups(groups)
         .with_statistics(statistics)
         .build();

@@ -31,9 +31,9 @@ one server.
    compaction. The load is about 1.5 times the pod's memtable budget
    (about 23 GiB of Arrow against about 15.5 GiB), so Scribe's own flushes stage and publish rows. It
    records the load time and runs the existing exact fixture checks, then
-   waits at most 300 s until at least a quarter of the Arrow bytes Scribe
-   inserted have left the memtables. If they have not, no query runs: an
-   all-memtable layout is rejected.
+   flushes once through Scribe's production flush path
+   (`/platform/benchmark/scribe/publish`), so every run queries the same
+   fully published layout.
 2. **Queries.** The routine queries run one at a time, in declared order,
    against that server:
 

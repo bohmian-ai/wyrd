@@ -778,7 +778,7 @@ fn glossary(category: Option<Category>) -> String {
     ];
     if category == Some(Category::BifrostReads) {
         lines.push(
-            "- **Tier**: where the queried rows live: `memtable` (in server memory, not yet flushed), `staged` (flushed to fsynced local staged runs, not yet published) or `published` (Parquet in the table's object storage), each forced before the case; `as loaded` (the `production` cases) is wherever the one production load left them, never moved.",
+            "- **Tier**: where the queried rows live: `memtable` (in server memory, not yet flushed), `staged` (flushed to fsynced local staged runs, not yet published) or `published` (Parquet in the table's object storage), each forced before the case; `as loaded` (the `production` cases) is the one production load, flushed once through Scribe's production flush path, so published.",
         );
     }
     lines.extend([

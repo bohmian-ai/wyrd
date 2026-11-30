@@ -31,10 +31,10 @@ use crate::query::telemetry::{self, Telemetry};
 use crate::query::ui::{self, workload::Ui};
 use crate::query::workload::{Case, Fixture, Rows, TABLE};
 use crate::query::{
-    Experiment, Half, Lane, MOVED_TIMEOUT, OTLP_DECODE_PHASE, PAIR, PHASE_STATISTICS,
-    PRODUCTION_UI, PRODUCTION_UI_TENANT, Read, Residence, SETTLED, SPLIT, Scale,
-    WRITE_EVENT_ROWS_PER_DAY, WRITE_FIXTURE_ROWS, WRITE_PHASES, WriteOp, client, clients, lanes,
-    learn_span_layout, parquet_bytes, platform, read_op, start, table_files,
+    Experiment, Half, Lane, OTLP_DECODE_PHASE, PAIR, PHASE_STATISTICS, PRODUCTION_UI,
+    PRODUCTION_UI_TENANT, Read, Residence, SETTLED, SPLIT, Scale, WRITE_EVENT_ROWS_PER_DAY,
+    WRITE_FIXTURE_ROWS, WRITE_PHASES, WriteOp, client, clients, lanes, learn_span_layout,
+    parquet_bytes, platform, read_op, start, table_files,
 };
 
 /// Concurrent writers loading the read fixture.
@@ -305,17 +305,14 @@ impl Isolated {
     /// [`Scale::production_spans`] spans and the [`Scale::production`]
     /// events fixture into the first tenant through the production ingest
     /// paths, each load checked exact, then the default UI journey into
-    /// [`PRODUCTION_UI_TENANT`] ([`Ui::load`]). Nothing is staged or
-    /// published by request. A full run then waits for Scribe's own
-    /// flushes to move [`MOVED_SHARE`](super::MOVED_SHARE) of the loaded
-    /// bytes out of the memtables ([`Residence::await_moved`]); a smoke's
-    /// fixture is far below the memtable budget, so it skips that wait.
+    /// [`PRODUCTION_UI_TENANT`] ([`Ui::load`]), then flushes everything
+    /// once through Scribe's production flush path (`publish_scribe`), so
+    /// every query reads the same fully published layout.
     ///
     /// # Errors
     ///
     /// Returns a workload error for an unprepared workload, a load that ran
-    /// short or with errors, a [`Ui::load`] failure, or a full load whose
-    /// rows stayed in the memtables past [`MOVED_TIMEOUT`].
+    /// short or with errors, a [`Ui::load`] failure, or a failed flush.
     async fn prepare_production(&mut self) -> Result<(), ExperimentError> {
         let server = Arc::clone(
             self.server
@@ -365,11 +362,12 @@ impl Isolated {
             .load(Arc::clone(&server), PRODUCTION_UI_TENANT)
             .await?;
         self.ui = Some(journey);
-        if self.scale != Scale::SMOKE {
-            Residence::await_moved(&server, MOVED_TIMEOUT)
-                .await
-                .map_err(ExperimentError::workload)?;
-        }
+        super::platform(&server)
+            .await
+            .map_err(ExperimentError::workload)?
+            .publish_scribe()
+            .await
+            .map_err(|error| ExperimentError::workload(error.to_string()))?;
         Ok(())
     }
 

@@ -83,18 +83,15 @@ The `production` reads are the exception: the selected ones share one
 `capacity` process, PostgreSQL, server and load. The load writes 55M
 events rows and 5.5M spans into one tenant through the native and OTLP
 ingest paths, and the default UI journey into a second tenant
-(`bench-001`), each checked exact, under production settings: no stage or
-publish benchmark route and no forced Forge compaction. The load is sized
+(`bench-001`), each checked exact, under production settings, with no forced Forge compaction. The load is sized
 about 1.5 times the standard pod's memtable budget (about 23 GiB of
 Arrow against about 15.5 GiB), so
-Scribe's own pressure and size flushes stage and publish rows during it.
-Before the first query the load waits, at most 300 s, until at least a
-quarter of the Arrow bytes Scribe inserted have left the memtables; if
-they have not, every query is `NOT RUN`, so an all-memtable layout is
-never measured. A smoke's fixture is far below the budget and skips that
-wait. The queries then run one at a time on whatever layout the load and
-the server's own publication and maintenance produce; nothing moves a
-row. Each query asks one **cold** request before its warmup,
+Scribe's own pressure flushes stage and publish rows during it. The load
+then flushes once through Scribe's production flush path
+(`/platform/benchmark/scribe/publish`: every key is frozen and published
+directly or staged, then the staged residue is published, as the age flush
+would do later), so every run queries the same fully published layout.
+The queries then run one at a time; nothing moves a test row. Each query asks one **cold** request before its warmup,
 timed by the client on a statement no earlier request asked and kept out of
 every window, and reads the **layout** (memtable bytes, staged runs and
 bytes, published Parquet object count, total, smallest and largest) before
@@ -176,7 +173,7 @@ their own columns:
 | Column | Content |
 |---|---|
 | Case | The exact selector |
-| Tier | Bifrost reads only: `memtable`, `staged` or `published`, the storage tier the case forces before it queries, or `as loaded` for a `production` case, whose rows stay wherever the load left them |
+| Tier | Bifrost reads only: `memtable`, `staged` or `published`, the storage tier the case forces before it queries, or `as loaded` for a `production` case, whose rows were loaded through production ingest and flushed once, so they are published |
 | Status | `VALID`, `VALID (diagnostic)` when profiled, `INVALID: <reason>`, or `NOT RUN: <reason>` |
 | Throughput | Verifications/s, requests/s, acknowledged rows/s, queries/s, or UI pages/s |
 | Server CPU per unit | Server process CPU milliseconds (user and system, background work included) per verification, request, query or page, or per 1,000 rows for writes, with three decimals |

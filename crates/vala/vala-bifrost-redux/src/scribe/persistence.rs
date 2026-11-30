@@ -970,20 +970,19 @@ impl PersistenceRuntime {
     /// conditions, so refusing here keeps a worker from discovering halfway
     /// through a generation that it cannot make its rows durable.
     ///
-    /// The claim budget is the worker count because a worker drives at most one
-    /// claim at a time: a budget above that would hand out claims nothing is
-    /// free to merge, and a budget below it would idle a worker that has work.
+    /// `claim_budget` bounds the claims outstanding at once; see
+    /// [`CLAIMS_PER_PERSISTENCE_WORKER`].
     fn build_staging(
         context: &PersistenceRuntimeContext,
         operator_pool: Option<&OperatorPool>,
-        workers: usize,
+        claim_budget: usize,
     ) -> Option<Arc<ScribeStagingRuntime>> {
         let stage_root = context.memory.stage_root()?.to_path_buf();
         let operator_pool = operator_pool?.clone();
         let config = crate::scribe::assembly::StagingAssemblerConfig::new(
             context.geometry.staging_target_file_size_bytes(),
             context.geometry.generation_max_age(),
-            workers.max(1),
+            claim_budget.max(1),
         )
         .ok()?;
         let stage = Arc::new(
@@ -1057,13 +1056,14 @@ impl PersistenceRuntime {
         let recovery_memory = context.memory.clone();
         let failures = Arc::new(Mutex::new(Vec::new()));
         let receiver = Arc::new(tokio::sync::Mutex::new(receiver));
-        let staging = Self::build_staging(&context, config.operator_pool.as_ref(), config.workers);
+        let claim_budget = config.workers.saturating_mul(CLAIMS_PER_PERSISTENCE_WORKER);
+        let staging = Self::build_staging(&context, config.operator_pool.as_ref(), claim_budget);
         let worker = Arc::new(PersistenceWorker::new(
             config.operator_pool,
             Arc::clone(&failures),
             context,
             output_scratch,
-            (staging, config.workers),
+            (staging, claim_budget),
         ));
         let runtime_state = Arc::new(Self {
             sender: Arc::new(Mutex::new(Some(sender))),
@@ -1515,6 +1515,16 @@ impl PersistenceRuntime {
         Ok(resumed)
     }
 }
+
+/// Claims the pod may hold outstanding per persistence worker.
+///
+/// A claim holds its slot from formation through merge, upload and its fenced
+/// commit, and the CPU-bound merge is only part of that time, so one slot per
+/// worker leaves the merge lane idle while slots wait on IO. Merges still run
+/// on [`merge_lane_threads`] and take the process's shared CPU lanes, and each
+/// merge charges its batches to the Scribe persistence reservation, so extra
+/// slots add waiting claims, not unbounded CPU or memory.
+const CLAIMS_PER_PERSISTENCE_WORKER: usize = 2;
 
 /// Sizes the claim-merge lane from the CPUs the persistence lane leaves free.
 ///
@@ -2086,8 +2096,7 @@ impl PersistenceWorker {
     /// Builds a persistence worker from its complete durable dependencies.
     ///
     /// `staging` pairs the pod's staged lifecycle owner with its claim budget
-    /// (the persistence worker count `build_staging` sizes the assembler
-    /// with). Also starts the worker's own claim-merge lane: it queues up to
+    /// (the budget `build_staging` sizes the assembler with). Also starts the worker's own claim-merge lane: it queues up to
     /// the budget and runs merges on the effective CPUs the persistence lane
     /// does not already occupy (see [`merge_lane_threads`]).
     ///

@@ -184,7 +184,8 @@ impl VortexReaderFactory for TenantVortexReaderFactory {
 }
 
 /// The file source of a hot leaf over Vortex objects in `objects`, read as
-/// `tenant` against table `schema`, charging `pool`.
+/// `tenant` against table `schema`, charging `pool` and running its I/O on
+/// `tokio`, the caller's runtime.
 ///
 /// Plan it with [`super::exec::hot_file_scan`]. Warehouse objects are
 /// immutable, so their footers are cached in the node's footer cache;
@@ -194,16 +195,14 @@ impl VortexReaderFactory for TenantVortexReaderFactory {
 ///
 /// # Errors
 ///
-/// Returns a `DataFusion` error when called outside a Tokio runtime or the
-/// bounded session cannot be built.
+/// Returns a `DataFusion` error when the bounded session cannot be built.
 pub(super) fn vortex_source(
     objects: &HotObjects,
     tenant: DataTenantId,
     schema: &SchemaRef,
     pool: &Arc<dyn MemoryPool>,
+    tokio: tokio::runtime::Handle,
 ) -> DataFusionResult<Arc<dyn FileSource>> {
-    let tokio = tokio::runtime::Handle::try_current()
-        .map_err(|error| DataFusionError::External(Box::new(error)))?;
     let runtime = DispatchedRuntime::new(tokio, Arc::new(LaneDispatch));
     let budget = ScanBudget(MemoryConsumer::new("BifrostVortexScan").register(pool));
     let session = bounded_session(Arc::new(budget), runtime.handle())

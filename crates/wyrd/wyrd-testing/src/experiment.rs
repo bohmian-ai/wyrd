@@ -219,7 +219,7 @@ impl Level {
     #[must_use]
     pub const fn case_timing() -> Timing {
         Timing {
-            warmup_seconds: 120,
+            warmup_seconds: 30,
             repetition_seconds: 30,
             repetitions: REPETITIONS,
             budget_seconds: Allowances::L1.total(),
@@ -269,10 +269,10 @@ impl Allowances {
     /// The accepted L1 envelope: 240 + 30 + 90 + 150 + 60 + 20 = 590 s.
     pub const L1: Self = Self {
         setup_seconds: 240,
-        warmup_seconds: 120,
+        warmup_seconds: 30,
         measurement_seconds: 90,
-        drain_seconds: 300,
-        teardown_seconds: 180,
+        drain_seconds: 150,
+        teardown_seconds: 60,
         persist_seconds: 20,
     };
 

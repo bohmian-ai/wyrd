@@ -484,7 +484,7 @@ fn runs_naming(data_root: &std::path::Path, table_name: &str) -> Vec<std::path::
 /// Two requests fill the key past its 16 MiB target, so it freezes on size
 /// holding two stored batches whose rows span two encoder candidates. The
 /// publication pauses at its fenced commit, where its rows still hold
-/// immutable memory and so count against the unstaged bound; at that moment no staged run names
+/// immutable memory and so count against the memtable budget; at that moment no staged run names
 /// the table, because a target-size key is encoded straight from its frozen
 /// rows into the one object it publishes. After the commit the rows read back
 /// once, and again after a restart.

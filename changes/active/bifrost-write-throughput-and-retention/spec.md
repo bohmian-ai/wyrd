@@ -1,6 +1,6 @@
 ---
 id: SPEC-bifrost-write-throughput-and-retention
-revision: 6
+revision: 7
 status: approved
 ---
 
@@ -34,7 +34,20 @@ showed 100-tenant uniform traffic at 0.51× the single-key rate because each
 group opened one fence transaction per tenant. Revision 6 fences each group
 with one transaction covering all its tenants (REQ-030); the decision and
 evidence are in design/group-fence.md. Revision 5 requirements stay approved
-except where revision 6 amends REQ-014, REQ-016, REQ-017 and REQ-021.
+except where revision 6 amends REQ-014, REQ-016, REQ-017 and REQ-021, and
+revision 7 amends REQ-022 and REQ-024.
+
+Revision 7 (draft) changes how much memory Scribe may hold. After revision 6
+the uniform 100-tenant case measured 0.78× the single key, because the fixed
+2 GiB memtable budget split across 100 keys forces about 20 MB pressure
+flushes, each staged, merged and encoded twice. A diagnostic with a large
+memtable reached 0.96× but not steady state, and its synchronized seals hit
+the frozen-but-unstaged admission limit. Revision 7 derives the memtable
+ceiling from the shared Bifrost memory cap (amended REQ-024), sizes the WAL cap
+to the memtable (amended REQ-022), defers freezing until staging can take a
+key (REQ-031), and proves the pass bar on a steady-state clock (REQ-032). The
+decisions and evidence are in design/memtable-budget.md. Streaming multipart
+upload is excluded; it is a separate disk-write improvement.
 
 ## Retained pipeline and acceptance behavior
 
@@ -113,7 +126,8 @@ a deployment asks for them, with one WAL per volume.
 position. A segment may retire only after the minimum of those positions passes
 it and replacement custody is durable. WYRD_MAX_FILE_SIZE_ON_DISK is rescoped
 to total WAL bytes per volume, with no replacement setting; it defaults to
-4 × the memtable budget (8 GiB) and an explicit value overrides that. When that
+1 × the memtable budget (revision 7; previously 4 ×) and an explicit value
+overrides that. When that
 cap is exceeded, flush only the keys pinning the oldest segment, rather than all keys
 on a shard. This bounds retained WAL and replay work through flushing; it does
 not authorize dropping acknowledged evidence. Existing recovery-safe receipt
@@ -130,8 +144,12 @@ freezes on the first of its own bytes reaching the hot object target (512 MiB),
 its own age reaching the dwell (600 seconds by default), memory pressure
 selecting the largest keys first, or WAL-cap pressure selecting the
 oldest-segment pinning keys. WYRD_MAX_FILE_SIZE_IN_MEMORY is the pod-wide
-memtable budget, 2 GiB by default: above 7/8 of it the largest keys flush, and
-at the full budget writes receive retryable pressure. Startup refuses a budget
+memtable budget. Revision 7: by default it is max(2 GiB, Bifrost cap / 2), a
+ceiling charged to the shared Bifrost memory root as bytes are held, never a
+reservation. It covers active bytes and frozen bytes not yet staged or
+uploaded. Above 7/8 of it, and whenever the shared root refuses Scribe growth,
+the largest keys flush first; at the full budget writes receive retryable
+pressure. An explicit setting overrides the default. Startup refuses a budget
 below 4 × the hot object target. A quiet
 key does not freeze just because another key reaches its trigger. Preserve
 ScribeAdmission and the exact tenant/table/version/physical-partition separation;
@@ -231,6 +249,28 @@ growing with tenant count.
   commit, both sanctioned. No migration, new table, column, policy or function
   is added; the existing `operator_access` policy admits the write.
 
+**REQ-031 — Deferred freeze (revision 7).** A key selected by its size target
+or by memory pressure freezes when a persistence worker can take it for
+staging or direct upload.
+Until then it stays writable and counted in the memtable budget (REQ-024),
+keeping its earliest unflushed WAL position. Scribe no longer refuses appends
+because frozen-but-unstaged bytes reached a separate limit; that refusal is
+removed. Every other existing refusal (full memtable budget, shared-root and
+process-memory refusals, cleanup health) is unchanged.
+Dwell, WAL-cap and shutdown freezes, durable custody, ACK semantics and
+per-key ordering are unchanged. Many keys reaching their size target together
+therefore freeze as encode and upload capacity frees, not as one wave.
+
+**REQ-032 — Steady-state write proof (revision 7).** The bifrost-writes L1
+category's cases (the writes-parquet experiment) run a 180 s warmup and three 60 s measured windows, with drain and
+teardown allowances widened to fit (300 s and 180 s), so several flush cycles
+land inside the windows. A write case also reports, per window, its flushes by
+trigger and the memtable and staged backlog. For otlp-logs-tenants-c64 the
+proof is steady state only when every measured window completes at least one
+size or pressure flush and the third window's combined memtable and staged
+backlog is no greater than the first window's plus one hot object target.
+Other L1 categories and experiments keep the current clock.
+
 ## Scope and implementation flow
 
 Delivery order is shared WAL, key routing, per-key flush, then staging and
@@ -318,6 +358,27 @@ The maintainer approved these with revision 6; they are enacted.
   existing Scribe WAL-stream operator reads; it is not a general RLS bypass and
   returns no tenant's rows to another tenant.
 
+## Proposed authority revisions (revision 7)
+
+Approved with revision 7 and enacted.
+
+- architecture/bifrost-design.md, Shards and hierarchical ownership (lines
+  855–859) and the size-boundary table (lines 904–905): the memtable budget
+  default becomes max(2 GiB, Bifrost cap / 2), a ceiling over active and
+  waiting-to-stage bytes, with largest-first flushing above 7/8 and when the
+  shared root refuses Scribe growth; the retained WAL default becomes 1 × the
+  memtable budget. The table's "Active key" row (line 906) adds that a selected
+  key freezes when a persistence worker can take it.
+- architecture/bifrost-design.md, Append, rotation, and staging: a selected
+  key freezes when staging or upload can accept it and stays writable until
+  then. Receipt handoff and cleanup (line 1210): "unstaged pressure" is
+  removed from the admission pressures.
+- benchmarks/README.md, The case clock (lines 72–91) and the Levels table
+  (line 252): the clock table gains a bifrost-writes column of 240 s setup,
+  180 s warmup, 3 × 60 s measurement, 300 s drain, 180 s teardown and 20 s
+  persist (1,100 s per case); the "590 s" text and L1 row name it per
+  category; other categories keep 590 s.
+
 ## Acceptance and approval
 
 The single new task carries the ordered test-first scenarios against these IDs.
@@ -343,3 +404,24 @@ Revision 6 acceptance, delivered as a TASK-004 remediation task:
   `20261129t170327902z-05e951243`. Pass bar, approved with revision 6:
   otlp-logs-tenants-c64 reaches at least 0.9× the single-key otlp-logs-c64
   rows/s in the same clean sweep, every case VALID.
+
+Revision 7 acceptance, delivered as a TASK-004 remediation task (TASK-004-R3):
+
+- Startup on a host whose Bifrost cap exceeds 4 GiB resolves the memtable
+  budget to half the cap and the WAL cap to the same value; a 4 GiB pod
+  resolves both to 2 GiB; explicit settings override each.
+- Many keys reaching their size target at once: no append is refused for
+  unstaged bytes, every key still freezes and publishes, and frozen bytes
+  never exceed the memtable budget.
+- Shared-root refusal of Scribe growth flushes the largest keys first.
+- Restart with keys deferred past their size target replays them from WAL
+  without loss or duplication (existing recovery journeys extended).
+- A clean full writes sweep on the REQ-032 clock, every case VALID, with
+  otlp-logs-tenants-c64 at least 0.9× otlp-logs-c64 rows/s in the same sweep
+  and meeting the REQ-032 steady-state condition, compared with the newest
+  same-experiment, same-host record in benchmarks/history/ as REQ-029
+  already requires for closeout.
+
+The maintainer approved revision 7 ("implement when revision is done") and its
+proposed authority revisions; those are enacted. The amended REQ-022 and
+REQ-024 and REQ-031–032 are implemented under TASK-004-R3.

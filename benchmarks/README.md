@@ -71,15 +71,18 @@ else was selected.
 
 ### The case clock
 
-| Phase | Maximum |
-|---|---:|
-| Setup: PostgreSQL creation, migrations, server and clients, fixture loading and exact fixture checks | 240 s |
-| Warmup | 30 s |
-| Measurement: three 30-second windows | 90 s |
-| Drain and capture, every inter-window drain and the final one together | 150 s |
-| Teardown: stop and reap owned processes, remove PostgreSQL, WAL and object storage | 60 s |
-| Persist and report the case record | 20 s |
-| **Total** | **590 s** |
+| Phase | Maximum | Bifrost writes |
+|---|---:|---:|
+| Setup: PostgreSQL creation, migrations, server and clients, fixture loading and exact fixture checks | 240 s | 240 s |
+| Warmup | 30 s | 180 s |
+| Measurement: three equal windows | 90 s (3 × 30 s) | 180 s (3 × 60 s) |
+| Drain and capture, every inter-window drain and the final one together | 150 s | 300 s |
+| Teardown: stop and reap owned processes, remove PostgreSQL, WAL and object storage | 60 s | 180 s |
+| Persist and report the case record | 20 s | 20 s |
+| **Total** | **590 s** | **1,100 s** |
+
+Bifrost writes cases run the longer clock so several memtable flush cycles
+land inside the measured windows; every other category runs 590 s.
 
 These are maximum allowances, not sleeps, enforced as absolute deadlines;
 nothing renews one after a window. Each window stop freezes the completed
@@ -249,7 +252,7 @@ run is discarded.
 
 | Level | Shape | Windows | Budget |
 |---|---|---|---|
-| L1 | One isolated case per process, closed loop or paced | 30 s warmup, then 3 × 30 s per case | 590 s per case, in the [case clock](#the-case-clock)'s phase allowances |
+| L1 | One isolated case per process, closed loop or paced | 30 s warmup, then 3 × 30 s per case; Bifrost writes 180 s, then 3 × 60 s | 590 s per case, 1,100 s for Bifrost writes, in the [case clock](#the-case-clock)'s phase allowances |
 | L2 | Competing open-loop work: every repetition runs capacity → overload → recovery from equivalent state | 120 s warmup, then 3 × 360 s | 1,800 s, at least 1,200 s |
 
 What each engine covers:

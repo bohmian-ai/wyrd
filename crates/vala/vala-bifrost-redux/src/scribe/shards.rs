@@ -868,6 +868,9 @@ struct ShardOwner {
     /// Retained WAL bytes the volume may hold before this shard flushes its
     /// keys pinning the oldest segment.
     wal_retained_bytes: u64,
+    /// Pod-wide frozen bytes awaiting staging or upload past which a key
+    /// selected by its size target or by memory pressure stays writable.
+    freeze_limit_bytes: usize,
     /// At most one synchronous replay chunk advanced one generation at a time.
     replay_chunk: Option<ReplayChunkOwner>,
     /// Seal keys whose `flush_keys` attempt failed after the freeze but before
@@ -1029,6 +1032,9 @@ pub(crate) struct ScribeShardStartConfig {
     pub(crate) stream: StreamIdentity,
     /// Shared active/immutable memory ledger.
     pub(crate) memory_ownership: ScribeOwnership,
+    /// Frozen bytes awaiting staging or upload past which a size or pressure
+    /// freeze defers ([`crate::scribe::admission::AdmissionConfig::immutable_limit_bytes`]).
+    pub(crate) freeze_limit_bytes: usize,
     /// Pod-wide registry every owner's memtable registers its generations in.
     pub(crate) hot_sources: Arc<crate::scribe::hot_source::ScribeHotSourceRegistry>,
 }
@@ -1133,6 +1139,7 @@ impl ScribeShardRuntime {
             fence_operator,
             stream,
             memory_ownership,
+            freeze_limit_bytes,
             hot_sources,
         } = config;
         let wal_retained_bytes = geometry.wal_retained_bytes();
@@ -1181,6 +1188,7 @@ impl ScribeShardRuntime {
                 pending_generations: PendingGenerationsByKey::new(),
                 rotation_cohorts: VecDeque::new(),
                 wal_retained_bytes,
+                freeze_limit_bytes,
                 replay_chunk: None,
                 seal_retry: HashSet::new(),
                 retained_generations: HashMap::new(),
@@ -2264,6 +2272,8 @@ impl ShardOwner {
     fn flush_expired(&mut self, now: std::time::Instant) -> Result<(), ScribeError> {
         let keys = self.memtable.expired_seal_keys_for_shard(self.id, now)?;
         self.flush_keys(keys, Some(SealTriggerReason::Age))?;
+        let deferred = self.memtable.active_seal_keys_for_shard(self.id)?;
+        self.flush_keys_at_target(deferred.into_iter().collect());
         let keys = self.wal_cap_keys()?;
         if !keys.is_empty() {
             self.flush_keys(keys, Some(SealTriggerReason::WalCap))?;
@@ -2414,6 +2424,9 @@ impl ShardOwner {
             // The seal is counted only for a newly created pending entry so a
             // retried freeze never double-counts `bifrost_scribe_seal_total`.
             let active_bytes = self.memtable.writable_bytes(&seal_key)?;
+            if has_rows && self.defers_freeze(trigger, active_bytes)? {
+                continue;
+            }
             if let Err(error) = self
                 .memory_ownership
                 .preflight_move_active_to_immutable(active_bytes)
@@ -2451,6 +2464,35 @@ impl ShardOwner {
             }
         }
         Ok(())
+    }
+
+    /// Reports whether a key selected by its size target or by memory
+    /// pressure, holding `active_bytes`, stays writable for now because the
+    /// pod's frozen bytes awaiting staging or upload would pass
+    /// `freeze_limit_bytes`.
+    ///
+    /// The key keeps its rows, WAL pins and memtable-budget charge; the next
+    /// group that touches it, pressure signal or lifecycle tick freezes it
+    /// once staging drains. A pod holding no frozen bytes always freezes, so
+    /// one key larger than the limit still progresses. Dwell, WAL-cap and
+    /// shutdown freezes never defer.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ScribeError::Internal`] when the immutable ledger is poisoned.
+    fn defers_freeze(
+        &self,
+        trigger: Option<SealTriggerReason>,
+        active_bytes: usize,
+    ) -> Result<bool, ScribeError> {
+        if !matches!(
+            trigger,
+            Some(SealTriggerReason::Size | SealTriggerReason::Pressure)
+        ) {
+            return Ok(false);
+        }
+        let frozen = self.memory_ownership.immutable_bytes()?;
+        Ok(frozen > 0 && frozen.saturating_add(active_bytes) > self.freeze_limit_bytes)
     }
 
     /// Runs every fallible persistence-prep step for one frozen generation
@@ -6327,7 +6369,12 @@ mod tests {
         ownership
             .adopt_replay_immutable(lease, 64)
             .expect_err("foreign replay lease must not merge");
-        assert_eq!(ownership.immutable_bytes(), 0);
+        assert_eq!(
+            ownership
+                .immutable_bytes()
+                .expect("immutable ledger readable"),
+            0
+        );
         assert_eq!(
             owner_resources
                 .snapshot()
@@ -6379,7 +6426,13 @@ mod tests {
             memtable_baseline
         );
         assert_eq!(owner.memory_ownership.active_bytes(), 0);
-        assert_eq!(owner.memory_ownership.immutable_bytes(), 0);
+        assert_eq!(
+            owner
+                .memory_ownership
+                .immutable_bytes()
+                .expect("immutable ledger readable"),
+            0
+        );
         let restored = budget.snapshot().expect("root restored");
         assert_eq!(
             restored.scribe_memory_used_bytes,
@@ -6659,7 +6712,13 @@ mod tests {
             !owner.retained_generations.contains_key(&seal_id),
             "ownership settles before the flush returns"
         );
-        assert_eq!(owner.memory_ownership.immutable_bytes(), 0);
+        assert_eq!(
+            owner
+                .memory_ownership
+                .immutable_bytes()
+                .expect("immutable ledger readable"),
+            0
+        );
         tokio::time::timeout(BOUND, reached)
             .await
             .expect("the retirement runs in the background")
@@ -6911,7 +6970,13 @@ mod tests {
         );
         assert!(!owner.pending_generations.contains_key(&key));
         assert!(owner.replay_chunk.is_none());
-        assert_eq!(owner.memory_ownership.immutable_bytes(), 0);
+        assert_eq!(
+            owner
+                .memory_ownership
+                .immutable_bytes()
+                .expect("immutable ledger readable"),
+            0
+        );
         assert_eq!(
             budget
                 .snapshot()
@@ -7024,7 +7089,13 @@ mod tests {
         assert!(completion_result.is_err());
         assert!(owner.replay_chunk.is_none());
         assert!(owner.pending_generations.is_empty());
-        assert_eq!(owner.memory_ownership.immutable_bytes(), 0);
+        assert_eq!(
+            owner
+                .memory_ownership
+                .immutable_bytes()
+                .expect("immutable ledger readable"),
+            0
+        );
         assert_eq!(
             budget
                 .snapshot()
@@ -7290,7 +7361,10 @@ mod tests {
                 .is_some()
         );
         assert_eq!(
-            retirement_owner.memory_ownership.immutable_bytes(),
+            retirement_owner
+                .memory_ownership
+                .immutable_bytes()
+                .expect("immutable ledger readable"),
             retirement_generation.arrow_bytes
         );
         let retirement_snapshot = retirement_budget.memory_snapshot();
@@ -7947,6 +8021,8 @@ mod tests {
             rotation_cohorts: VecDeque::new(),
             wal_retained_bytes: crate::scribe::geometry::ScribeGeometry::default()
                 .wal_retained_bytes(),
+            freeze_limit_bytes: crate::scribe::admission::AdmissionConfig::default()
+                .immutable_limit_bytes,
             replay_chunk: None,
             seal_retry: HashSet::new(),
             retained_generations: HashMap::new(),
@@ -8555,7 +8631,13 @@ mod tests {
 
             // State A: nothing moved, segment map intact, key retry-reachable.
             assert_eq!(owner.memory_ownership.active_bytes(), seed);
-            assert_eq!(owner.memory_ownership.immutable_bytes(), 0);
+            assert_eq!(
+                owner
+                    .memory_ownership
+                    .immutable_bytes()
+                    .expect("immutable ledger readable"),
+                0
+            );
             assert!(owner.wal_segments.contains_key(&key));
             assert!(!owner.pending_generations.contains_key(&key));
             assert!(owner.seal_retry.contains(&key));
@@ -8573,7 +8655,13 @@ mod tests {
 
             // Still state A, still retry-reachable, no accounting change.
             assert_eq!(owner.memory_ownership.active_bytes(), seed);
-            assert_eq!(owner.memory_ownership.immutable_bytes(), 0);
+            assert_eq!(
+                owner
+                    .memory_ownership
+                    .immutable_bytes()
+                    .expect("immutable ledger readable"),
+                0
+            );
             assert!(owner.wal_segments.contains_key(&key));
             assert!(owner.seal_retry.contains(&key));
         });
@@ -8610,7 +8698,10 @@ mod tests {
             .retain_segments(&[])
             .expect_err("cohort retention fault remains armed");
         let active = owner.memory_ownership.active_bytes();
-        let immutable = owner.memory_ownership.immutable_bytes();
+        let immutable = owner
+            .memory_ownership
+            .immutable_bytes()
+            .expect("immutable ledger readable");
         assert!(immutable > 0);
         assert_eq!(active + immutable, seed);
         assert!(!owner.wal_segments.contains_key(&key));
@@ -8635,7 +8726,10 @@ mod tests {
             .flush_keys(vec![key.clone()], Some(SealTriggerReason::Size))
             .expect("initial seal reaches state B");
         let active_after = owner.memory_ownership.active_bytes();
-        let immutable_after = owner.memory_ownership.immutable_bytes();
+        let immutable_after = owner
+            .memory_ownership
+            .immutable_bytes()
+            .expect("immutable ledger readable");
         assert!(owner.pending_generations.contains_key(&key));
 
         // Stale mark 1: the key is already queued (state B). Stale mark 2: a
@@ -8654,7 +8748,13 @@ mod tests {
 
         assert!(owner.seal_retry.is_empty(), "stale marks dropped");
         assert_eq!(owner.memory_ownership.active_bytes(), active_after);
-        assert_eq!(owner.memory_ownership.immutable_bytes(), immutable_after);
+        assert_eq!(
+            owner
+                .memory_ownership
+                .immutable_bytes()
+                .expect("immutable ledger readable"),
+            immutable_after
+        );
         assert_eq!(
             owner.pending_generations.get(&key).map(VecDeque::len),
             Some(1),
@@ -10986,7 +11086,10 @@ mod tests {
         );
         let governor_before = budget.accounting_snapshot_for_test();
         let active_ledger_before = owner.memory_ownership.active_bytes();
-        let immutable_ledger_before = owner.memory_ownership.immutable_bytes();
+        let immutable_ledger_before = owner
+            .memory_ownership
+            .immutable_bytes()
+            .expect("immutable ledger readable");
         let wal_bytes_before = crate::scribe::wal::wal_file_bytes_for_test(wal.base_dir());
         let wal_files_before = wal_file_snapshot(wal_root.path()).expect("WAL file snapshot");
         let retire_submissions_before = owner.wal_io.retire_submissions_for_test();
@@ -11001,7 +11104,10 @@ mod tests {
         assert_eq!(budget.accounting_snapshot_for_test(), governor_before);
         assert_eq!(owner.memory_ownership.active_bytes(), active_ledger_before);
         assert_eq!(
-            owner.memory_ownership.immutable_bytes(),
+            owner
+                .memory_ownership
+                .immutable_bytes()
+                .expect("immutable ledger readable"),
             immutable_ledger_before
         );
         assert_eq!(
@@ -11115,7 +11221,13 @@ mod tests {
             owner.memtable.immutable_generation_count().expect("count"),
             0
         );
-        assert_eq!(owner.memory_ownership.immutable_bytes(), 0);
+        assert_eq!(
+            owner
+                .memory_ownership
+                .immutable_bytes()
+                .expect("immutable ledger readable"),
+            0
+        );
         let retained = budget.memory_snapshot();
         assert_eq!(retained.scribe_total_bytes, charged.scribe_total_bytes);
         let refreed = retained.scribe_limit_bytes - retained.scribe_total_bytes + arrow_bytes;
@@ -11230,7 +11342,13 @@ mod tests {
         );
         let charged = budget.memory_snapshot();
         owner.retire_committed().await.expect("retirement");
-        assert_eq!(owner.memory_ownership.immutable_bytes(), 0);
+        assert_eq!(
+            owner
+                .memory_ownership
+                .immutable_bytes()
+                .expect("immutable ledger readable"),
+            0
+        );
         let retained = budget.memory_snapshot();
         assert_eq!(
             retained.scribe_total_bytes, charged.scribe_total_bytes,
@@ -11270,7 +11388,10 @@ mod tests {
             .expect("retirement plan")
             .expect("token");
         let governor_before = budget.accounting_snapshot_for_test();
-        let ledger_before = owner.memory_ownership.immutable_bytes();
+        let ledger_before = owner
+            .memory_ownership
+            .immutable_bytes()
+            .expect("immutable ledger readable");
         let wal_before = crate::scribe::wal::wal_file_bytes_for_test(wal.base_dir());
         let wal_files_before = wal_file_snapshot(root.path()).expect("WAL file snapshot");
         let retire_submissions_before = owner.wal_io.retire_submissions_for_test();
@@ -11284,7 +11405,13 @@ mod tests {
         );
         assert!(owner.retained_generations.contains_key(&generation_id));
         assert_eq!(budget.accounting_snapshot_for_test(), governor_before);
-        assert_eq!(owner.memory_ownership.immutable_bytes(), ledger_before);
+        assert_eq!(
+            owner
+                .memory_ownership
+                .immutable_bytes()
+                .expect("immutable ledger readable"),
+            ledger_before
+        );
         assert_eq!(
             crate::scribe::wal::wal_file_bytes_for_test(wal.base_dir()),
             wal_before

@@ -177,7 +177,12 @@ impl Sweep {
             );
             let record = launch(*case, n).await;
             let kept = self.keep_case(&format!("{}.json", Self::name(n, case)), &record);
-            let entry = summary::entry(case, &record, kept, Allowances::L1.persist_seconds);
+            let entry = summary::entry(
+                case,
+                &record,
+                kept,
+                case.category.allowances().persist_seconds,
+            );
             eprintln!(
                 "l1 {}: {} {}",
                 self.category.name(),
@@ -356,15 +361,16 @@ impl Sweep {
     /// Runs case `case`, the `n`th, as its own process under the PostgreSQL
     /// wrapper and returns its case record: started only when its Compose
     /// project does not yet exist, stopped when it has not begun teardown
-    /// by the 510 s cutoff, then confirmed gone (processes, containers,
-    /// volumes and storage root). Teardown has one deadline, the 60 s
+    /// by its category's cutoff (setup through drain: 510 s, 900 s for
+    /// writes), then confirmed gone (processes, containers, volumes and
+    /// storage root). Teardown has one deadline, the category's teardown
     /// allowance from when it began (announced by the case before it stops
     /// a process, else the cutoff, an interrupt or the process ending)
-    /// within the 570 s envelope. Process stop, wrapper disposal, any
+    /// within the envelope less persistence. Process stop, wrapper disposal, any
     /// forced stop and confirmation all consume it; cleanup finished after
     /// it is recorded but never confirmed.
     pub async fn attempt(&self, case: Case, n: usize, interrupt: &CancellationToken) -> CaseRecord {
-        let allowances = Allowances::L1;
+        let allowances = case.category.allowances();
         let name = Self::name(n, &case);
         let artifacts = self.directory.join(&name);
         let storage = artifacts.join("tmp");
@@ -766,12 +772,18 @@ async fn confirm(
 
 /// Narrows the engine's `declaration` to exactly case step `id`: only that
 /// measured step and the criteria that judge it, full coverage of it, on
-/// the case clock, or the harness smoke clock when `smoke`.
+/// the case clock of the `phases` envelope, or the harness smoke clock when
+/// `smoke`.
 ///
 /// # Errors
 ///
 /// Returns a message when the engine declares no measured step `id`.
-pub fn narrow(declaration: &mut Declaration, id: &str, smoke: bool) -> Result<(), String> {
+pub fn narrow(
+    declaration: &mut Declaration,
+    id: &str,
+    phases: Allowances,
+    smoke: bool,
+) -> Result<(), String> {
     declaration
         .steps
         .retain(|step| step.id == id && step.kind == StepKind::Measured);
@@ -792,7 +804,7 @@ pub fn narrow(declaration: &mut Declaration, id: &str, smoke: bool) -> Result<()
     declaration.timing = if smoke {
         Level::case_smoke_timing()
     } else {
-        Level::case_timing()
+        Level::case_timing(phases)
     };
     declaration.mode = if smoke { Mode::Smoke } else { Mode::Full };
     Ok(())
@@ -866,7 +878,7 @@ async fn run_case(arguments: &[String], root: &Path) -> Result<u8, String> {
     };
     let mut plan = crate::plan(category.engine(), &context)?;
     levels::select(&mut plan.declaration, &plan_arguments)?;
-    narrow(&mut plan.declaration, case.id, smoke)?;
+    narrow(&mut plan.declaration, case.id, category.allowances(), smoke)?;
     let interrupt = CancellationToken::new();
     let interrupted = interrupt.clone();
     tokio::spawn(async move {
@@ -1006,7 +1018,7 @@ mod tests {
 
     use chrono::Utc;
     use tokio_util::sync::CancellationToken;
-    use wyrd_testing::experiment::{Lifecycle, Record, Verdict};
+    use wyrd_testing::experiment::{Allowances, Lifecycle, Record, Verdict};
 
     use super::Sweep;
     use crate::cases::{Case, Category, Request, resolve};
@@ -1133,6 +1145,7 @@ mod tests {
         assert_eq!(case.verdict, Verdict::Valid, "{:?}", case.reasons);
         let mut record = case.record.expect("an engine record");
         let lifecycle = record.lifecycle.as_mut().expect("a lifecycle");
+        lifecycle.allowances = Allowances::L1;
         lifecycle.setup_seconds = 240.0;
         lifecycle.warmup_seconds = 30.0;
         lifecycle.measurement_seconds = 90.0;
@@ -1175,7 +1188,7 @@ mod tests {
         );
         let docker_path = root.join("docker");
         script(&docker_path, &format!("{helpers}{docker}"));
-        let mut sweep = sweep(Category::BifrostWrites, &["--cases", cases], root);
+        let mut sweep = sweep(Category::BifrostReads, &["--cases", cases], root);
         sweep.docker = docker_path;
         sweep
     }
@@ -1262,14 +1275,9 @@ mod tests {
             .block_on(future)
     }
 
-    /// The saved case record of the first case of a native-write sweep.
+    /// The saved case record of the first case of a Parquet point sweep.
     fn first_case(sweep: &Sweep) -> CaseRecord {
-        summary::read_case(
-            &sweep
-                .directory
-                .join("01-writes-parquet-native-write-c1.json"),
-        )
-        .expect("case record")
+        summary::read_case(&sweep.directory.join("01-parquet-point-c1.json")).expect("case record")
     }
 
     /// A case that announces teardown at 500 s, after 240 s of setup, 30 s
@@ -1286,7 +1294,7 @@ mod tests {
         std::fs::write(&fixture, serde_json::to_vec(&record).expect("json")).expect("fixture");
         let sweep = faked(
             root.path(),
-            "native-write-c1",
+            "point-c1",
             &format!(
                 "gate teardown; announce 500; passed teardown\n\
                  gate record; cp '{}' \"$record\"; passed record\n\
@@ -1340,7 +1348,7 @@ mod tests {
         let root = tempfile::tempdir().expect("root");
         let sweep = faked(
             root.path(),
-            "native-write-c1,native-write-c64",
+            "point-c1,point-c64",
             "trap 'exit 0' TERM\n\
              gate teardown; announce 500; passed teardown\n\
              gate never",
@@ -1395,7 +1403,7 @@ mod tests {
         std::fs::write(&fixture, serde_json::to_vec(&record).expect("json")).expect("fixture");
         let sweep = faked(
             root.path(),
-            "native-write-c1,native-write-c64",
+            "point-c1,point-c64",
             &format!(
                 "trap 'gate exit; passed exit; exit 0' TERM\n\
                  gate teardown; announce 490; passed teardown\n\
@@ -1461,7 +1469,7 @@ mod tests {
         std::fs::write(&fixture, serde_json::to_vec(&record).expect("json")).expect("fixture");
         let sweep = faked(
             root.path(),
-            "native-write-c1,native-write-c64",
+            "point-c1,point-c64",
             &format!("announce 0; cp '{}' \"$record\"", fixture.display()),
             "exit 0",
         );
@@ -1529,7 +1537,7 @@ mod tests {
         std::fs::write(&fixture, serde_json::to_vec(&record).expect("json")).expect("fixture");
         let sweep = faked(
             root.path(),
-            "native-write-c1",
+            "point-c1",
             &format!("cp '{}' \"$record\"", fixture.display()),
             "exit 0",
         );
@@ -1548,9 +1556,7 @@ mod tests {
         let table = summary::report(&sweep_file)
             .expect("reads")
             .expect("a sweep");
-        let case_file = sweep
-            .directory
-            .join("01-writes-parquet-native-write-c1.json");
+        let case_file = sweep.directory.join("01-parquet-point-c1.json");
         let local = summary::report(&case_file).expect("reads").expect("a case");
         assert!(
             local.contains("    - timing bifrost.ingest success case"),
@@ -1618,7 +1624,7 @@ mod tests {
         std::fs::write(&fixture, serde_json::to_vec(&record).expect("json")).expect("fixture");
         let mut sweep = faked(
             root.path(),
-            "native-write-c1",
+            "point-c1",
             &format!("cp '{}' \"$record\"", fixture.display()),
             "exit 0",
         );
@@ -1666,9 +1672,7 @@ mod tests {
         invalid.cases[0].status = CaseStatus::Invalid;
         assert!(sweep.historical(&invalid).is_err(), "INVALID");
 
-        let case_file = sweep
-            .directory
-            .join("01-writes-parquet-native-write-c1.json");
+        let case_file = sweep.directory.join("01-parquet-point-c1.json");
         let saved = std::fs::read(&case_file).expect("case file");
         let mut dirty: serde_json::Value = serde_json::from_slice(&saved).expect("json");
         dirty["record"]["dirty"] = serde_json::Value::Bool(true);
@@ -1681,7 +1685,7 @@ mod tests {
         );
         std::fs::write(&case_file, &saved).expect("clean again");
 
-        let history = root.path().join("benchmarks/history/l1/bifrost-writes");
+        let history = root.path().join("benchmarks/history/l1/bifrost-reads");
         std::fs::File::create(&case_file)
             .and_then(|file| file.set_len(super::HISTORY_FILE_LIMIT + 1))
             .expect("oversized");
@@ -1727,7 +1731,7 @@ mod tests {
         assert_eq!(
             names,
             [
-                "01-writes-parquet-native-write-c1.json",
+                "01-parquet-point-c1.json",
                 summary::SUMMARY_FILE,
                 summary::SWEEP_FILE
             ]
@@ -1762,7 +1766,7 @@ mod tests {
         let root = tempfile::tempdir().expect("root");
         let sweep = faked(
             root.path(),
-            "native-write-c1,native-write-c64",
+            "point-c1,point-c64",
             "trap '' TERM\nexec sleep 600",
             "exec sleep 600",
         );
@@ -1774,12 +1778,8 @@ mod tests {
         let elapsed = started.elapsed().as_secs_f64();
         assert_eq!(launched, 1);
         assert!((510.0..=571.0).contains(&elapsed), "{elapsed}");
-        let case = summary::read_case(
-            &sweep
-                .directory
-                .join("01-writes-parquet-native-write-c1.json"),
-        )
-        .expect("case record");
+        let case = summary::read_case(&sweep.directory.join("01-parquet-point-c1.json"))
+            .expect("case record");
         assert_eq!(case.verdict, Verdict::Invalid);
         assert!(!case.cleanup.confirmed);
         assert!(case.cleanup.seconds <= 60.5, "{}", case.cleanup.seconds);
@@ -1819,7 +1819,7 @@ mod tests {
             std::fs::write(&fixture, serde_json::to_vec(&record).expect("json")).expect("fixture");
             let sweep = faked(
                 root.path(),
-                "native-write-c1,native-write-c64",
+                "point-c1,point-c64",
                 &format!(
                     "gate teardown; announce 500; cp '{}' \"$record\"; passed teardown\n\
                      gate exit; passed exit",

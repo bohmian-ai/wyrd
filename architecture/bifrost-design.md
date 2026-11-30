@@ -852,11 +852,14 @@ Each key freezes independently on its own size target, its own dwell, memory
 pressure selecting the largest keys first, or WAL-cap pressure selecting only
 keys pinning the oldest segment. There is no whole-shard rotation.
 A key's own size target is the hot object target. `WYRD_MAX_FILE_SIZE_IN_MEMORY`
-(MiB) is the pod-wide memtable budget: above 7/8 of it the largest keys flush,
-and at the full budget writes receive retryable pressure. Startup refuses a
-budget below 4 × the hot object target. `WYRD_MAX_FILE_SIZE_ON_DISK` (MiB) caps
-total retained WAL bytes per volume, 4 × the memtable budget unless set
-explicitly; exceeding it flushes those pinning keys without freezing unrelated
+(MiB) is the pod-wide memtable budget, by default max(2 GiB, Bifrost cap / 2).
+It is a ceiling, not a reservation: bytes are charged to the shared root as
+they are held, and it covers writable bytes and frozen bytes awaiting staging
+or upload. Above 7/8 of it, and whenever the shared root refuses Scribe growth,
+the largest writable keys flush; at the full budget writes receive retryable
+pressure. Startup refuses a budget below 4 × the hot object target.
+`WYRD_MAX_FILE_SIZE_ON_DISK` (MiB) caps total retained WAL bytes per volume,
+1 × the memtable budget unless set explicitly; exceeding it flushes those pinning keys without freezing unrelated
 keys. Each
 key tracks its earliest unflushed WAL position. A segment retires only after
 the minimum of those positions passes it and replacement custody is durable.
@@ -901,9 +904,9 @@ The principal size boundaries are independent:
 
 | Boundary | Rule |
 |---|---|
-| Retained volume WAL | `WYRD_MAX_FILE_SIZE_ON_DISK`, default 4 × the memtable budget (8 GiB) total per volume; flush only keys pinning the oldest segment |
-| Memtable budget | `WYRD_MAX_FILE_SIZE_IN_MEMORY`, 2 GiB default per pod; largest keys flush above 7/8, writes receive retryable pressure at the full budget; at least 4 × the hot object target |
-| Active key | flushes at the hot object target, its own dwell, largest-first memory pressure, or WAL-cap pressure |
+| Retained volume WAL | `WYRD_MAX_FILE_SIZE_ON_DISK`, default 1 × the memtable budget total per volume; flush only keys pinning the oldest segment |
+| Memtable budget | `WYRD_MAX_FILE_SIZE_IN_MEMORY`, default max(2 GiB, Bifrost cap / 2) per pod, a ceiling over writable and frozen-awaiting-staging bytes; largest keys flush above 7/8 and when the shared root refuses Scribe growth, writes receive retryable pressure at the full budget; at least 4 × the hot object target |
+| Active key | flushes at the hot object target, its own dwell, largest-first memory pressure, or WAL-cap pressure; a key selected by size or memory pressure freezes when a persistence worker can take it |
 | Ingest request | one `scribe.ingest_request_bytes` wire ceiling, 16 MiB default |
 | Ingest expanded data | derived 4x the wire ceiling (64 MiB default), enforced before WAL; no row cap |
 | Parquet row group | soft 128 MiB encoded target; a single large accepted row fits a group of its own |
@@ -1037,7 +1040,9 @@ pressure before append. The active memtable remains separated by exact
 `SealKey { tenant, table, table_version, physical_partition }`. A key freezes
 when its own bytes reach the target, its own age reaches dwell, memory pressure
 selects it largest-first, or it pins the oldest segment under WAL-cap pressure.
-A quiet key stays writable when another key flushes. No file or sort may mix
+A key selected by its size target or by memory pressure freezes when staging or
+upload can accept it and stays writable until then. A quiet key stays writable
+when another key flushes. No file or sort may mix
 tenants, tables, versions, layouts, or physical partitions.
 
 A frozen key already at the hot object target is encoded and uploaded as its
@@ -1207,7 +1212,7 @@ cannot delete a replacement acceptance. The volume writer, shard loops and ACK
 never await cleanup or run its SQL; Forge does not own receipt cleanup.
 
 The existing admission owner checks local cleanup health, alongside existing
-workload, memory, in-flight and unstaged pressure. Startup is cleanup-unverified:
+workload, memory and in-flight pressure. Startup is cleanup-unverified:
 reconstruct durable ownership including the stable node's retained epochs and finish
 an initial due-work sweep before fresh write admission. Each sweep captures finite
 scope and a PostgreSQL-time policy cutoff, then reconciles every safely eligible

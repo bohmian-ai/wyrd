@@ -10,11 +10,13 @@
 //! 2. **Retained WAL cap** — total WAL bytes one volume keeps on disk before
 //!    the keys pinning its oldest segment flush (`WYRD_MAX_FILE_SIZE_ON_DISK`,
 //!    default [`WAL_RETAINED_MEMTABLE_MULTIPLE`] times the memtable budget).
-//! 3. **Memtable budget** — writable Arrow bytes every key of the pod may hold
-//!    together (`WYRD_MAX_FILE_SIZE_IN_MEMORY`). Above 7/8 of it the largest
-//!    keys flush, and at the full budget writes receive retryable pressure. It
-//!    must hold [`MEMTABLE_BUDGET_HOT_TARGETS`] hot objects. It is never a
-//!    reservation.
+//! 3. **Memtable budget** — Arrow bytes every key of the pod may hold
+//!    together, writable or frozen and waiting for staging or upload
+//!    (`WYRD_MAX_FILE_SIZE_IN_MEMORY`, default
+//!    [`ScribeGeometry::derived_memtable_budget_bytes`] of the shared Bifrost
+//!    cap). Above 7/8 of it the largest keys flush, and at the full budget
+//!    writes receive retryable pressure. It must hold
+//!    [`MEMTABLE_BUDGET_HOT_TARGETS`] hot objects. It is never a reservation.
 //! 4. **Per-`SealKey` early seal** — an optional size or age that freezes one
 //!    key *earlier* than its own hot target or dwell would. It may never seal
 //!    later.
@@ -39,7 +41,8 @@ pub const DEFAULT_SHARD_COUNT: usize = 1;
 pub const MAX_SHARD_COUNT: usize = 1 << u8::BITS;
 /// Encoded bytes in one volume WAL segment before it rolls.
 pub const DEFAULT_WAL_SEGMENT_BYTES: u64 = 512 * 1024 * 1024;
-/// Default writable Arrow bytes every key of the pod may hold together.
+/// Least default memtable budget: the budget a pod whose Bifrost cap is at
+/// most twice this value resolves to.
 pub const DEFAULT_MEMTABLE_BUDGET_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 /// Hot objects the memtable budget must hold, so the largest-first flush
 /// above 7/8 of it always has keys below their own target to choose from.
@@ -48,14 +51,14 @@ pub const MEMTABLE_BUDGET_HOT_TARGETS: u64 = 4;
 pub const DEFAULT_GENERATION_MAX_AGE: Duration = Duration::from_mins(10);
 /// Multiple of the memtable budget that the retained WAL cap defaults to.
 ///
-/// RocksDB's `max_total_wal_size` defaults to four times the total memtable
-/// capacity; the same ratio bounds replay to a few memtables of work.
-pub const WAL_RETAINED_MEMTABLE_MULTIPLE: u64 = 4;
+/// A key's encoded WAL bytes do not exceed its memtable bytes, so one full
+/// memtable's WAL fits under the cap: WAL-cap flushes fall on quiet keys
+/// pinning old segments, not on every key of a uniform workload, and replay
+/// stays one memtable of work.
+pub const WAL_RETAINED_MEMTABLE_MULTIPLE: u64 = 1;
 /// Segments one retained WAL cap holds; the server sizes a segment as this
 /// share of the cap, so flushing the keys pinning the oldest one frees a
-/// fixed, small fraction of it. Sixteen keep the default 8 GiB cap at
-/// 512 MiB segments, so one retirement or cap flush moves a sixteenth of the
-/// cap rather than a quarter.
+/// fixed, small fraction of it rather than a quarter.
 pub const WAL_RETAINED_SEGMENTS: u64 = 16;
 /// Default encoded Parquet target for one assembled Scribe hot object.
 ///
@@ -350,26 +353,28 @@ impl ScribeGeometry {
         Ok(self)
     }
 
-    /// Returns the writable bytes the largest keys must release once the pod's
-    /// `writable_bytes` pass 7/8 of the memtable budget, or `None` at or below
-    /// it.
+    /// Returns the bytes the largest keys must release once the pod's
+    /// `held_bytes` (writable plus frozen awaiting staging or upload) pass 7/8
+    /// of the memtable budget, or `None` at or below it.
     ///
     /// Releasing exactly the excess brings the pod back to 7/8, so pressure
     /// freezes as few keys as it can and leaves the rest writable.
     #[must_use]
-    pub fn memtable_pressure_release_bytes(&self, writable_bytes: usize) -> Option<usize> {
+    pub fn memtable_pressure_release_bytes(&self, held_bytes: usize) -> Option<usize> {
         let high = usize::try_from(self.memtable_budget_bytes / 8 * 7).unwrap_or(usize::MAX);
-        writable_bytes.checked_sub(high).filter(|bytes| *bytes > 0)
+        held_bytes.checked_sub(high).filter(|bytes| *bytes > 0)
     }
 
-    /// Reports whether the pod's `writable_bytes` have reached the full
-    /// memtable budget, where writes receive retryable pressure.
+    /// Reports whether the pod's `held_bytes` (writable plus frozen awaiting
+    /// staging or upload) have reached the full memtable budget, where writes
+    /// receive retryable pressure.
     #[must_use]
-    pub fn memtable_budget_full(&self, writable_bytes: usize) -> bool {
-        u64::try_from(writable_bytes).unwrap_or(u64::MAX) >= self.memtable_budget_bytes
+    pub fn memtable_budget_full(&self, held_bytes: usize) -> bool {
+        u64::try_from(held_bytes).unwrap_or(u64::MAX) >= self.memtable_budget_bytes
     }
 
-    /// Returns the writable Arrow bytes every key of the pod may hold together.
+    /// Returns the Arrow bytes every key of the pod may hold together,
+    /// writable or frozen and waiting for staging or upload.
     ///
     /// It is a *limit*, not a reservation.
     #[must_use]
@@ -399,6 +404,23 @@ impl ScribeGeometry {
     pub fn wal_retained_bytes(&self) -> u64 {
         self.wal_retained_bytes
             .unwrap_or_else(|| Self::derived_wal_retained_bytes(self.memtable_budget_bytes))
+    }
+
+    /// The default memtable budget for a pod whose shared Bifrost cap is
+    /// `bifrost_cap_bytes`: half the cap, and never less than
+    /// [`DEFAULT_MEMTABLE_BUDGET_BYTES`].
+    ///
+    /// It is a ceiling charged to the shared root as bytes are held, so the
+    /// other half stays for queries, Forge and transport while Scribe holds
+    /// its own share, and either may use what the other leaves free.
+    #[must_use]
+    pub const fn derived_memtable_budget_bytes(bifrost_cap_bytes: u64) -> u64 {
+        let half = bifrost_cap_bytes / 2;
+        if half > DEFAULT_MEMTABLE_BUDGET_BYTES {
+            half
+        } else {
+            DEFAULT_MEMTABLE_BUDGET_BYTES
+        }
     }
 
     /// The default retained WAL cap: [`WAL_RETAINED_MEMTABLE_MULTIPLE`] times
@@ -661,26 +683,35 @@ mod tests {
         assert!(geometry.memtable_budget_full(budget));
     }
 
-    /// The memtable budget is pod-wide: it defaults to 2 GiB, sizes the
-    /// default WAL cap at four budgets whatever the shard count, and must hold
-    /// four hot objects.
+    /// The memtable budget is pod-wide: it defaults to half the Bifrost cap
+    /// with a 2 GiB floor, sizes the default WAL cap at one budget whatever
+    /// the shard count, and must hold four hot objects.
     ///
     /// # Panics
     ///
-    /// Panics when the default budget or derived cap is wrong, when the cap
-    /// follows the shard count, or when a budget below four hot targets is
-    /// accepted or one exactly at it is refused.
+    /// Panics when the derived budget or cap is wrong, when the cap follows
+    /// the shard count, or when a budget below four hot targets is accepted
+    /// or one exactly at it is refused.
     #[test]
     fn the_pod_memtable_budget_holds_four_hot_targets_and_sizes_the_wal_cap() {
         const GIB: u64 = 1024 * 1024 * 1024;
         let base = ScribeGeometry::default();
         assert_eq!(base.memtable_budget_bytes(), 2 * GIB);
-        assert_eq!(base.wal_retained_bytes(), 8 * GIB);
+        assert_eq!(ScribeGeometry::derived_memtable_budget_bytes(0), 2 * GIB);
+        assert_eq!(
+            ScribeGeometry::derived_memtable_budget_bytes(4 * GIB),
+            2 * GIB
+        );
+        assert_eq!(
+            ScribeGeometry::derived_memtable_budget_bytes(90 * GIB),
+            45 * GIB
+        );
+        assert_eq!(base.wal_retained_bytes(), 2 * GIB);
         assert_eq!(
             base.with_shard_count(16)
                 .expect("sixteen shards are valid")
                 .wal_retained_bytes(),
-            8 * GIB,
+            2 * GIB,
             "the budget is pod-wide, so more shards do not widen the WAL cap"
         );
 

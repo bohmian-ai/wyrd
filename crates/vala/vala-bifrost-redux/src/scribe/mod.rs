@@ -1161,6 +1161,7 @@ impl ScribeImpl {
             .as_ref()
             .is_some_and(|persistence| persistence.operator_pool.is_some())
             .then(|| Arc::new(receipt_cleaner::CleanupHealth::default()));
+        let freeze_limit_bytes = config.admission.immutable_limit_bytes;
         let admission =
             AdmissionController::with_cleanup(config.admission, memory.clone(), cleanup.clone());
         let ScribeBuildConfig {
@@ -1223,6 +1224,7 @@ impl ScribeImpl {
                 fence_operator: fence_operator.clone(),
                 stream,
                 memory_ownership,
+                freeze_limit_bytes,
                 hot_sources: Arc::clone(&hot_sources),
             },
             &coordination_runtime,
@@ -1803,8 +1805,11 @@ impl ScribeImpl {
     /// This is the single definition of Scribe memory pressure, shared by the
     /// admission path and the periodic age scanner (`Scribe::check_age`). Two
     /// Scribe-owned sources ask for release: ingress at or above its
-    /// high-water mark drains toward low-water, and writable bytes past 7/8 of
-    /// the pod memtable budget drain back to 7/8. The larger request wins. It
+    /// high-water mark drains toward low-water, and writable plus frozen
+    /// memtable bytes past 7/8 of the pod memtable budget drain back to 7/8.
+    /// Frozen bytes are already on their way out, so the budget asks writable
+    /// keys only for the overage they do not cover; otherwise every tick
+    /// before persistence releases a frozen key would freeze one more. The larger request wins. It
     /// is a no-op when neither asks. It selects the largest writable buckets
     /// aggregated across all shards (shard-count-invariant, via
     /// [`memtable::Memtable::select_pressure_victims`]) sufficient to release
@@ -1820,9 +1825,14 @@ impl ScribeImpl {
         let snapshot = self.pressure_snapshot();
         let ingress =
             snapshot.pressure_release_bytes(self.pressure_config.ingress_high_water_percent);
-        let budget = self.geometry.memtable_pressure_release_bytes(
-            snapshot.categories[memory::MemoryCategory::Active as usize],
-        );
+        let frozen = snapshot.categories[memory::MemoryCategory::Immutable as usize];
+        let budget = self
+            .geometry
+            .memtable_pressure_release_bytes(
+                snapshot.categories[memory::MemoryCategory::Active as usize].saturating_add(frozen),
+            )
+            .and_then(|over| over.checked_sub(frozen))
+            .filter(|bytes| *bytes > 0);
         let Some(to_release) = ingress.max(budget) else {
             return;
         };

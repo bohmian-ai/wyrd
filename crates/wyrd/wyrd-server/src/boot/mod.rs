@@ -608,6 +608,7 @@ pub async fn compose_bifrost(
                 resolve_forge_config(&forge_runtime)
                     .0
                     .default_target_file_size_bytes,
+                u64::try_from(bifrost_resources.plan().managed_memory_bytes).unwrap_or(u64::MAX),
             )
             .map_err(|error| ServerBootError::Scribe(error.to_string()))?;
         #[cfg(feature = "test-support")]
@@ -691,10 +692,10 @@ pub async fn compose_bifrost(
         // and a field added to only one of them compiles cleanly on the
         // all-features route while breaking the default-feature production
         // server. One initializer makes that divergence unrepresentable.
-        // The unstaged bound keeps two frozen hot-target keys waiting per
-        // staging worker, so staging never idles for lack of work, and never
-        // lets the backlog hold more than half the shared memory queries also
-        // use.
+        // The freeze bound keeps two frozen hot-target keys waiting per
+        // staging worker, so staging never idles for lack of work; a key past
+        // its target beyond that stays writable until staging drains. It never
+        // exceeds half the shared memory queries also use.
         let admission_defaults = AdmissionConfig {
             memory_limit_bytes: pod_memory_limit,
             immutable_limit_bytes: usize::try_from(geometry.staging_target_file_size_bytes())

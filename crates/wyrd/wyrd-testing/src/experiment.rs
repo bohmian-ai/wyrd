@@ -213,18 +213,20 @@ impl Level {
         }
     }
 
-    /// The standardized L1 case clock: one 30 s warmup and three 30 s
-    /// measured windows inside the [`Allowances::L1`] phase envelope, whose
-    /// total is the case budget.
+    /// The L1 case clock inside the `phases` envelope: its warmup, then
+    /// three equal measured windows sharing its measurement allowance, with
+    /// the envelope total as the case budget. [`Allowances::L1`] gives one
+    /// 30 s warmup and three 30 s windows; [`Allowances::L1_WRITES`] one
+    /// 180 s warmup and three 60 s windows.
     #[must_use]
-    pub const fn case_timing() -> Timing {
+    pub const fn case_timing(phases: Allowances) -> Timing {
         Timing {
-            warmup_seconds: 30,
-            repetition_seconds: 30,
+            warmup_seconds: phases.warmup_seconds,
+            repetition_seconds: phases.measurement_seconds / REPETITIONS as u64,
             repetitions: REPETITIONS,
-            budget_seconds: Allowances::L1.total(),
+            budget_seconds: phases.total(),
             minimum_seconds: 0,
-            phases: Some(Allowances::L1),
+            phases: Some(phases),
         }
     }
 
@@ -237,7 +239,7 @@ impl Level {
         Timing {
             warmup_seconds: 1,
             repetition_seconds: 2,
-            ..Self::case_timing()
+            ..Self::case_timing(Allowances::L1)
         }
     }
 }
@@ -273,6 +275,20 @@ impl Allowances {
         measurement_seconds: 90,
         drain_seconds: 150,
         teardown_seconds: 60,
+        persist_seconds: 20,
+    };
+
+    /// The Bifrost writes envelope: 240 + 180 + 180 + 300 + 180 + 20 =
+    /// 1,100 s. The longer warmup and windows let several memtable flush
+    /// cycles land inside the measured windows, so a writes case measures
+    /// steady state; the longer drain and teardown settle and dispose of
+    /// the larger backlog that clock accumulates.
+    pub const L1_WRITES: Self = Self {
+        setup_seconds: 240,
+        warmup_seconds: 180,
+        measurement_seconds: 180,
+        drain_seconds: 300,
+        teardown_seconds: 180,
         persist_seconds: 20,
     };
 
@@ -7246,7 +7262,7 @@ Overloaded: do not compare languages here.
         for criterion in &mut declaration.criteria {
             criterion.steps = vec!["op-64".to_owned()];
         }
-        declaration.timing = Level::case_timing();
+        declaration.timing = Level::case_timing(super::Allowances::L1);
         declaration
     }
 

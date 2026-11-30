@@ -13,7 +13,7 @@
 use std::fmt::Write as _;
 use std::sync::LazyLock;
 
-use wyrd_testing::experiment::Engine;
+use wyrd_testing::experiment::{Allowances, Engine};
 use wyrd_testing::profile::ProfileMode;
 
 use crate::flags;
@@ -112,6 +112,16 @@ impl Category {
             Self::Verification => Engine::Verification,
             Self::Gateway => Engine::Gateway,
             Self::BifrostWrites | Self::BifrostReads => Engine::Bifrost,
+        }
+    }
+
+    /// The phase envelope every case of the category runs inside: the
+    /// writes clock for Bifrost writes, the standard L1 clock otherwise.
+    #[must_use]
+    pub const fn allowances(self) -> Allowances {
+        match self {
+            Self::BifrostWrites => Allowances::L1_WRITES,
+            Self::Verification | Self::Gateway | Self::BifrostReads => Allowances::L1,
         }
     }
 

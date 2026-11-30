@@ -26,13 +26,14 @@ pub struct AdmissionConfig {
     /// itself enforces no byte ceiling against it.
     pub memory_limit_bytes: usize,
     /// Unstaged backlog bound: once the frozen generations still waiting for
-    /// staging hold this many Immutable bytes, new requests are refused as
-    /// retryable busy until staging drains them.
+    /// staging or upload hold this many Immutable bytes, a key selected by
+    /// its size target or by memory pressure stays writable instead of
+    /// freezing, and freezes once staging drains the backlog.
     ///
-    /// Acknowledged rows are never revoked; this stops acceptance from
-    /// running ahead of staging, the way a write stall bounds an LSM's
-    /// immutable memtables, so the backlog cannot grow until it exhausts the
-    /// shared memory that queries also draw on.
+    /// Appends are never refused for it: deferred keys stay inside the
+    /// memtable budget, whose full budget is the only memory refusal Scribe
+    /// adds, so many keys reaching their target together freeze as staging
+    /// frees rather than as one wave.
     pub immutable_limit_bytes: usize,
 }
 
@@ -116,9 +117,8 @@ impl AdmissionController {
     /// # Errors
     ///
     /// Returns [`ScribeError::IngestBusy`] naming `table` when the pod already
-    /// holds [`GLOBAL_INFLIGHT_ITEMS`] requests, the unstaged backlog has
-    /// reached [`AdmissionConfig::immutable_limit_bytes`], or receipt cleanup
-    /// has no current completed sweep, and
+    /// holds [`GLOBAL_INFLIGHT_ITEMS`] requests or receipt cleanup has no
+    /// current completed sweep, and
     /// [`ScribeError::Internal`] when the shared memory root is poisoned or
     /// the item lock is poisoned.
     pub fn try_reserve(
@@ -137,17 +137,6 @@ impl AdmissionController {
             .is_some_and(|cleanup| !cleanup.admits(std::time::Instant::now()))
         {
             super::record_scribe_rejection("cleanup");
-            return Err(ScribeError::IngestBusy {
-                table: table.into(),
-            });
-        }
-        if self
-            .inner
-            .memory
-            .category_bytes(crate::scribe::memory::MemoryCategory::Immutable)
-            >= self.inner.config.immutable_limit_bytes
-        {
-            super::record_scribe_rejection("unstaged");
             return Err(ScribeError::IngestBusy {
                 table: table.into(),
             });
@@ -332,10 +321,10 @@ mod tests {
             .expect("released item admits");
     }
 
-    /// An unstaged backlog at its bound refuses new requests as retryable
-    /// busy before any item moves, and staging it away admits again.
+    /// An unstaged backlog at its bound still admits new requests: the bound
+    /// defers freezing, and only the full memtable budget refuses.
     #[test]
-    fn unstaged_backlog_at_its_bound_refuses_as_busy() {
+    fn unstaged_backlog_at_its_bound_still_admits() {
         let admission = AdmissionController::with_config(super::AdmissionConfig {
             immutable_limit_bytes: 1024,
             ..super::AdmissionConfig::default()
@@ -352,15 +341,12 @@ mod tests {
         let at = memory
             .try_reserve_maintenance(ScribeMemoryCategory::Immutable, 1)
             .expect("backlog reaches the bound");
-        assert!(matches!(
-            admission.try_reserve("wyrd.unstaged"),
-            Err(ScribeError::IngestBusy { .. })
-        ));
-        assert_eq!(admission.snapshot().items, 0);
+        drop(
+            admission
+                .try_reserve("wyrd.unstaged")
+                .expect("a backlog at the bound still admits"),
+        );
         drop((below, at));
-        admission
-            .try_reserve("wyrd.unstaged")
-            .expect("a staged backlog admits again");
     }
 
     /// Fresh writes are refused as retryable busy until a receipt sweep

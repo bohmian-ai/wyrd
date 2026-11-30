@@ -1033,18 +1033,22 @@ impl ScribeImpl {
     }
 
     /// Requests a pressure seal past 7/8 of the pod memtable budget, and
-    /// refuses the write into `table` once writable keys hold all of it.
+    /// refuses the write into `table` once writable keys and frozen keys
+    /// awaiting staging or upload hold all of it.
     ///
-    /// The seal is fire-and-forget, so a refused caller retries after the
-    /// frozen keys leave the writable set. Writable bytes are Scribe's own,
-    /// so the seal can always relieve them.
+    /// The seal is fire-and-forget, so a refused caller retries after
+    /// persistence releases frozen bytes. Both categories are Scribe's own,
+    /// so freezing and persistence always relieve them.
     ///
     /// # Errors
     ///
-    /// Returns [`ScribeError::IngestBusy`] naming `table` when writable bytes
-    /// have reached the memtable budget.
+    /// Returns [`ScribeError::IngestBusy`] naming `table` when held memtable
+    /// bytes have reached the memtable budget.
     fn refuse_at_memtable_budget(&self, table: &str) -> Result<(), ScribeError> {
-        let writable = self.memory.category_bytes(MemoryCategory::Active);
+        let writable = self
+            .memory
+            .category_bytes(MemoryCategory::Active)
+            .saturating_add(self.memory.category_bytes(MemoryCategory::Immutable));
         if self
             .geometry
             .memtable_pressure_release_bytes(writable)

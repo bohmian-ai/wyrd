@@ -242,9 +242,9 @@ mod tests {
     use serde_json::json;
     use tokio_util::sync::CancellationToken;
     use wyrd_testing::experiment::{
-        Arrivals, Declaration, Derive, Engine, ExperimentError, HostRecord, Level, Mode, Op,
-        Options, Outcome, Over, Phase, Reading, Record, Repetition, Rule, Source, Status, Step,
-        StepKind, Timing, Verdict, Workload, run,
+        Allowances, Arrivals, Declaration, Derive, Engine, ExperimentError, HostRecord, Level,
+        Mode, Op, Options, Outcome, Over, Phase, Reading, Record, Repetition, Rule, Source, Status,
+        Step, StepKind, Timing, Verdict, Workload, run,
     };
     use wyrd_testing::profile::ProfileMode;
     use wyrd_testing::release_server::{HostLoad, PEAK_SAMPLE_INTERVAL_MS};
@@ -581,7 +581,7 @@ mod tests {
         let arguments = case.plan_arguments(&[]);
         let rest: Vec<&str> = arguments[1..].iter().map(String::as_str).collect();
         let mut declaration = declare(category.engine(), Level::One, &rest, HOST, &repository());
-        sweep::narrow(&mut declaration, case.id, false).expect("narrows");
+        sweep::narrow(&mut declaration, case.id, category.allowances(), false).expect("narrows");
         let (record, _) = execute(declaration, script).await;
         crate::summary::CaseRecord {
             protocol: crate::summary::CASE_PROTOCOL.to_owned(),
@@ -710,14 +710,14 @@ mod tests {
                 Category::BifrostWrites,
                 "otlp-logs-c64",
                 None,
-                case_script("rows", 30_000.0, 30.0, 2_000_000),
+                case_script("rows", 60_000.0, 60.0, 2_000_000),
             )
             .await,
             case_record(
                 Category::BifrostWrites,
                 "native-write-c1",
                 None,
-                case_script("rows", 15_000.0, 0.0, 2_000_000),
+                case_script("rows", 30_000.0, 0.0, 2_000_000),
             )
             .await,
         ];
@@ -907,8 +907,8 @@ mod tests {
         let full = levels::report(&sweep.directory.join("01-writes-parquet-otlp-logs-c64.json"))
             .expect("full report");
         assert!(full.starts_with("L1 case otlp-logs-c64 (bifrost-writes / writes-parquet), protocol wyrd-l1-case v1\nMode: standard\n"), "{full}");
-        assert!(full.contains("| measurement | 90.0 | 90 |"), "{full}");
-        assert!(full.contains("| repetition-3 | 30.000 | 0.000 |"), "{full}");
+        assert!(full.contains("| measurement | 180.0 | 180 |"), "{full}");
+        assert!(full.contains("| repetition-3 | 60.000 | 0.000 |"), "{full}");
         assert!(
             full.contains(
                 "Case aggregate: throughput 1000.0 rows/s; server CPU 500.000 ms/1k rows;"
@@ -1193,7 +1193,8 @@ mod tests {
                     let rest: Vec<&str> = arguments[1..].iter().map(String::as_str).collect();
                     let mut declaration =
                         declare(category.engine(), Level::One, &rest, HOST, &root);
-                    sweep::narrow(&mut declaration, case.id, false).expect("narrows");
+                    sweep::narrow(&mut declaration, case.id, category.allowances(), false)
+                        .expect("narrows");
                     if let Some(timing) = declaration.controls.get_mut("timing") {
                         timing["timer_resolution_ns"] = json!("measured on this host");
                     }
@@ -1211,7 +1212,10 @@ mod tests {
                     case.selector()
                 );
                 assert_eq!(declaration.experiment, case.family, "{}", case.selector());
-                assert_eq!(declaration.timing, Level::case_timing());
+                assert_eq!(
+                    declaration.timing,
+                    Level::case_timing(category.allowances())
+                );
                 assert_eq!(declaration.selection, None);
                 assert!(
                     declaration
@@ -1231,7 +1235,7 @@ mod tests {
             }
         }
         let mut undeclared = declare(Engine::Gateway, Level::One, &[], HOST, &root);
-        assert!(sweep::narrow(&mut undeclared, "point-c1", false).is_err());
+        assert!(sweep::narrow(&mut undeclared, "point-c1", Allowances::L1, false).is_err());
     }
 
     /// V10: each engine's default L1 declaration is complete, uses the

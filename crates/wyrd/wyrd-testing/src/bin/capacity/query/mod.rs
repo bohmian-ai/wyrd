@@ -74,9 +74,10 @@ pub struct Scale {
     pub spans: i64,
     /// Rows `parquet` loads into each native and logs storage sample.
     pub storage: i64,
-    /// Rows of the events fixture `production` loads: in full, past the
-    /// standard pod's memtable budget, so Scribe moves rows out of
-    /// memtables under its own pressure and size triggers.
+    /// Rows of the events fixture `production` loads: in full, with
+    /// [`Self::production_spans`], about 1.5 times the standard pod's
+    /// memtable budget (about 23 GiB of Arrow at about 425 bytes a row), so
+    /// Scribe moves rows out of memtables under its own pressure flushes.
     pub production: i64,
     /// Spans `production` loads through OTLP, sized with
     /// [`Self::production`].
@@ -90,8 +91,8 @@ impl Scale {
         heavy: workload::HEAVY_ROWS,
         spans: 1_000_000,
         storage: 200_000,
-        production: 150_000_000,
-        production_spans: 15_000_000,
+        production: 55_000_000,
+        production_spans: 5_500_000,
     };
 
     /// A smoke's fixtures: many ingest requests and aggregate variants each,
@@ -1417,13 +1418,13 @@ const LAYOUT: [(&str, &str, &str); 8] = [
 /// sample floor.
 fn production_declaration(mut base: Declaration, limits: Value) -> Declaration {
     let journey = ui::Arm::DEFAULT.journey;
-    "With 150M events rows and 15M spans, past the memtable budget, and the UI journey, loaded once through the production write path under production settings, with no tier forced and at least a quarter of the loaded bytes moved out of the memtables by Scribe's own flushes, what does each query cost the server per CPU-second with every answer exact, how long does its first, cold request take, and where were the rows before and after it?".clone_into(&mut base.question);
+    "With 55M events rows and 5.5M spans, about 1.5 times the memtable budget, and the UI journey, loaded once through the production write path under production settings, with no tier forced and at least a quarter of the loaded bytes moved out of the memtables by Scribe's own flushes, what does each query cost the server per CPU-second with every answer exact, how long does its first, cold request take, and where were the rows before and after it?".clone_into(&mut base.question);
     base.variables.insert("clients".to_owned(), json!(PAIR));
     base.controls.insert(
         "fixture".to_owned(),
         json!({
-            "read": format!("events-150m-as-loaded: {} events rows in bifrost.datasets.events of tenant `bench`", Scale::FULL.production),
-            "spans": format!("spans-15m-as-loaded: {} spans of the spans-2m generator into bifrost.traces.spans of tenant `bench`", Scale::FULL.production_spans),
+            "read": format!("events-55m-as-loaded: {} events rows in bifrost.datasets.events of tenant `bench`", Scale::FULL.production),
+            "spans": format!("spans-5m5-as-loaded: {} spans of the spans-2m generator into bifrost.traces.spans of tenant `bench`", Scale::FULL.production_spans),
             "journey": journey,
             "journey_tenant": "bench-001",
             "placement": format!("loaded once before any step through the production ingest paths under production settings; no stage, publish or compaction is forced; before the first step the load waits up to {}s until at least {:.0}% of the Arrow bytes Scribe inserted have left the memtables (staged or published by its own flushes), or every step is not run (a smoke, far below the budget, skips the wait); publication and Forge may still move rows during the steps; each step records the layout before and after it", MOVED_TIMEOUT.as_secs(), MOVED_SHARE * 100.0),

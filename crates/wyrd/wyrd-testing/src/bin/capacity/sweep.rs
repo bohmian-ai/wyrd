@@ -1031,13 +1031,7 @@ async fn run_case(arguments: &[String], root: &Path) -> Result<u8, String> {
     levels::select(&mut plan.declaration, &plan_arguments)?;
     let ids: Vec<&str> = unit.iter().map(|case| case.id).collect();
     narrow(&mut plan.declaration, &ids, case.allowances(), smoke)?;
-    let interrupt = CancellationToken::new();
-    let interrupted = interrupt.clone();
-    tokio::spawn(async move {
-        if tokio::signal::ctrl_c().await.is_ok() {
-            interrupted.cancel();
-        }
-    });
+    let interrupt = interrupt_on_stop(None);
     let options = Options {
         artifacts,
         profile: profile.map(|mode| Profiling {
@@ -1098,14 +1092,9 @@ pub async fn command(category: Category, arguments: &[String], root: &Path) -> u
     let mut invocation = vec!["l1".to_owned(), category.name().to_owned()];
     invocation.extend(arguments.iter().skip(1).cloned());
     let sweep = Sweep::new(selection, &invocation, root, false);
-    let interrupt = CancellationToken::new();
-    let interrupted = interrupt.clone();
-    tokio::spawn(async move {
-        if tokio::signal::ctrl_c().await.is_ok() {
-            eprintln!("interrupted: stopping the current case and starting no other");
-            interrupted.cancel();
-        }
-    });
+    let interrupt = interrupt_on_stop(Some(
+        "interrupted: stopping the current case and starting no other",
+    ));
     let record = sweep
         .supervise(&interrupt, |unit, n| {
             let sweep = &sweep;
@@ -1162,6 +1151,39 @@ pub fn print_summary(sweep: &Sweep, record: &SweepRecord) -> u8 {
     }
     println!("summary: {}", summary_path.display());
     record.exit_code()
+}
+
+/// A token cancelled when this process is asked to stop, by Ctrl-C (SIGINT)
+/// or SIGTERM, printing `notice` first when given.
+///
+/// Both signals take the same path, so a terminated sweep still stops its
+/// case and confirms its cleanup (PostgreSQL and the storage root) instead
+/// of exiting with the case's data on disk. Only SIGKILL skips cleanup.
+fn interrupt_on_stop(notice: Option<&'static str>) -> CancellationToken {
+    let interrupt = CancellationToken::new();
+    let interrupted = interrupt.clone();
+    tokio::spawn(async move {
+        let terminate = async {
+            match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+                Ok(mut terminate) => {
+                    terminate.recv().await;
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "SIGTERM cannot be watched; only Ctrl-C interrupts");
+                    std::future::pending::<()>().await;
+                }
+            }
+        };
+        tokio::select! {
+            Ok(()) = tokio::signal::ctrl_c() => {}
+            () = terminate => {}
+        }
+        if let Some(notice) = notice {
+            eprintln!("{notice}");
+        }
+        interrupted.cancel();
+    });
+    interrupt
 }
 
 #[cfg(test)]

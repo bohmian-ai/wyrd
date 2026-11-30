@@ -200,6 +200,10 @@ impl LocalServer {
         std::fs::create_dir_all(&storage)?;
         let storage_url = format!("file://{}", storage.display());
         let workdir = root.path().to_path_buf();
+        let shm = Path::new("/dev/shm").join(root.path().file_name().unwrap_or_default());
+        std::fs::create_dir_all(&shm)?;
+        std::fs::create_dir_all(workdir.join(".wyrd/bifrost"))?;
+        std::os::unix::fs::symlink(&shm, workdir.join(".wyrd/bifrost/scribe-output-scratch"))?;
         OperatorRun::spawn(
             operator(binary, &workdir, &storage_url, env).arg("migrate"),
             &workdir.join("migrate.stderr"),

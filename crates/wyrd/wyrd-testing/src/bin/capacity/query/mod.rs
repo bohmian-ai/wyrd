@@ -165,7 +165,10 @@ pub const SPLIT: [(WriteOp, f64); 3] = [
 /// the residue publishes. Every key starts empty at once, so the first
 /// dwell-driven staging wave lands together; a retention well inside the
 /// 30 s warmup keeps that wave and its drain out of the measured windows.
-const PARQUET_ENV: [(&str, &str); 1] = [("WYRD_MAX_FILE_RETENTION_TIME", "10")];
+const PARQUET_ENV: [(&str, &str); 2] = [
+    ("WYRD_MAX_FILE_SIZE_IN_MEMORY", "61440"),
+    ("WYRD_MAX_FILE_RETENTION_TIME", "600"),
+];
 
 /// Scribe's operator settings under which no `hot` row moves by itself:
 /// a 16,384 MB memtable limit, which also derives a retained WAL cap and

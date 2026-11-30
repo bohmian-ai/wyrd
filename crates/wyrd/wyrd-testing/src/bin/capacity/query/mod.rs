@@ -473,8 +473,13 @@ impl WriteOp {
     /// [`Self::TenantLogs`] spreads over `tenants`.
     #[must_use]
     pub fn tenants(ops: &[Self], tenants: usize) -> usize {
+        let spread = if ops.contains(&Self::TenantLogs) {
+            tenants
+        } else {
+            1
+        };
         if ops.contains(&Self::SkewedLogs) {
-            (1 + SKEWED_SMALL_TENANTS).max(tenants)
+            (1 + SKEWED_SMALL_TENANTS).max(spread)
         } else if ops.contains(&Self::TenantLogs) {
             tenants
         } else {
@@ -2169,6 +2174,11 @@ mod tests {
         assert_eq!(
             WriteOp::tenants(&only, DEFAULT_WRITE_TENANTS),
             1 + SKEWED_SMALL_TENANTS
+        );
+        assert_eq!(
+            WriteOp::tenants(&only, 5_000),
+            1 + SKEWED_SMALL_TENANTS,
+            "a skewed-only run ignores the tenant spread"
         );
         let tables = WriteOp::selected(Some(&steps(&["native-write-tables-peak"])));
         assert_eq!(tables, [WriteOp::NativeTables]);

@@ -150,6 +150,22 @@ mod pg_tests {
         })
     }
 
+    /// Publishes one result through the bulk publish; `true` when it landed.
+    async fn publish(
+        fixture: &PgFixture,
+        claim: &TenantPolicyClaim,
+        snapshot: TenantPolicySnapshot,
+    ) -> bool {
+        let published = tenant_policies::publish_tenant_policy_snapshots(
+            fixture.operator_pool(),
+            &[(claim.clone(), snapshot)],
+            60.0,
+        )
+        .await
+        .expect("publish runs");
+        published == [claim.data_tenant_id]
+    }
+
     async fn seed(fixture: &PgFixture, name: &str) -> DataTenantId {
         let slug = format!("{name}-{}", DataTenantId::new_v7().as_uuid().simple());
         fixture
@@ -349,14 +365,7 @@ mod pg_tests {
             .await
             .expect("edit while claimed");
         assert!(
-            !tenant_policies::publish_tenant_policy_snapshot(
-                fixture.operator_pool(),
-                &stale,
-                &snapshot_for(&stale),
-                60.0
-            )
-            .await
-            .expect("publish runs"),
+            !publish(&fixture, &stale, snapshot_for(&stale)).await,
             "a replaced revision discards the stale result"
         );
         assert!(
@@ -370,16 +379,7 @@ mod pg_tests {
         let current = mine(claim(&fixture, 120.0).await).expect("edit made it due");
         assert_eq!(current.policy_revision, edited.revision);
         let published = snapshot_for(&current);
-        assert!(
-            tenant_policies::publish_tenant_policy_snapshot(
-                fixture.operator_pool(),
-                &current,
-                &published,
-                60.0
-            )
-            .await
-            .expect("publish runs")
-        );
+        assert!(publish(&fixture, &current, published.clone()).await);
         let row = schedule(&fixture, tenant).await.expect("row");
         assert!(!row.due && !row.leased, "next refresh is scheduled");
         assert_eq!(
@@ -397,14 +397,7 @@ mod pg_tests {
         .expect("make due");
         let lapsed = mine(claim(&fixture, 0.0).await).expect("due again");
         assert!(
-            !tenant_policies::publish_tenant_policy_snapshot(
-                fixture.operator_pool(),
-                &lapsed,
-                &snapshot_for(&lapsed),
-                60.0
-            )
-            .await
-            .expect("publish runs"),
+            !publish(&fixture, &lapsed, snapshot_for(&lapsed)).await,
             "a lapsed lease cannot publish"
         );
         let failed = mine(claim(&fixture, 120.0).await).expect("lapsed lease is reclaimed");
@@ -424,6 +417,133 @@ mod pg_tests {
             row.snapshot,
             Some(serde_json::to_value(&published).expect("snapshot json")),
             "a failed attempt keeps the last published snapshot"
+        );
+
+        sqlx::query(
+            "UPDATE wyrd.tenant_policy_snapshots SET next_refresh_at = statement_timestamp()
+              WHERE data_tenant_id = $1",
+        )
+        .bind(tenant.as_uuid())
+        .execute(&fixture.superuser_pool().expect("superuser pool"))
+        .await
+        .expect("make due");
+        let held = mine(claim(&fixture, 120.0).await).expect("due again");
+        let disabled = write(
+            &fixture,
+            tenant,
+            edited.revision,
+            &TenantResourcePolicyV1::default(),
+        )
+        .await
+        .expect("budget disabled while claimed");
+        let row = schedule(&fixture, tenant).await.expect("row");
+        assert!(
+            !row.has_budget && !row.leased && row.snapshot.is_none(),
+            "disabling drops the claim and the measured snapshot"
+        );
+        let reenabled = write(&fixture, tenant, disabled.revision, &rejecting_storage())
+            .await
+            .expect("budget re-enabled");
+        assert!(
+            !publish(&fixture, &held, snapshot_for(&held)).await,
+            "a calculation from before the disable cannot publish"
+        );
+        let row = schedule(&fixture, tenant).await.expect("row");
+        assert_eq!(row.policy_revision, reenabled.revision);
+        assert!(
+            row.has_budget && row.due && row.snapshot.is_none(),
+            "re-enabling starts unmeasured, never from the old result"
+        );
+    }
+
+    /// One bulk publish lands every live claim on its current revision and
+    /// discards a replaced-revision claim and a lapsed claim beside them,
+    /// leaving both to be measured again.
+    #[tokio::test]
+    async fn bulk_publish_lands_live_claims_beside_stale_ones() {
+        if database_url().is_none() {
+            return;
+        }
+        let fixture = PgFixture::start().await.expect("fixture starts");
+        let mut tenants = Vec::new();
+        for name in ["bulk-live", "bulk-edited", "bulk-lapsed"] {
+            let tenant = seed(&fixture, name).await;
+            let created = policy(&fixture, tenant).await;
+            write(&fixture, tenant, created.revision, &tracking_budget())
+                .await
+                .expect("budget enabled");
+            tenants.push(tenant);
+        }
+        let [live, edited, lapsed] = tenants[..] else {
+            unreachable!("three tenants seeded")
+        };
+        let claim_of = |claims: &[TenantPolicyClaim], tenant: DataTenantId| {
+            claims
+                .iter()
+                .find(|claim| claim.data_tenant_id == tenant.as_uuid())
+                .cloned()
+                .expect("tenant claimed")
+        };
+        let held = claim(&fixture, 120.0).await;
+        let (live_claim, edited_claim) = (claim_of(&held, live), claim_of(&held, edited));
+        sqlx::query(
+            "UPDATE wyrd.tenant_policy_snapshots
+                SET lease_expires_at = statement_timestamp() - interval '1 second',
+                    next_refresh_at = statement_timestamp() - interval '1 second'
+              WHERE data_tenant_id = $1",
+        )
+        .bind(lapsed.as_uuid())
+        .execute(&fixture.superuser_pool().expect("superuser pool"))
+        .await
+        .expect("lapse the lease");
+        let lapsed_claim = claim_of(&held, lapsed);
+        let replaced = write(
+            &fixture,
+            edited,
+            edited_claim.policy_revision,
+            &rejecting_storage(),
+        )
+        .await
+        .expect("edit while claimed");
+
+        let results: Vec<_> = [&edited_claim, &live_claim, &lapsed_claim]
+            .into_iter()
+            .map(|claim| (claim.clone(), snapshot_for(claim)))
+            .collect();
+        let published = tenant_policies::publish_tenant_policy_snapshots(
+            fixture.operator_pool(),
+            &results,
+            60.0,
+        )
+        .await
+        .expect("publish runs");
+
+        assert_eq!(published, [live.as_uuid()], "only the live claim lands");
+        let row = schedule(&fixture, live).await.expect("row");
+        assert!(!row.due && !row.leased);
+        assert_eq!(
+            row.snapshot,
+            Some(serde_json::to_value(snapshot_for(&live_claim)).expect("snapshot json"))
+        );
+        let row = schedule(&fixture, edited).await.expect("row");
+        assert_eq!(row.policy_revision, replaced.revision);
+        assert!(
+            row.due && row.snapshot.is_none(),
+            "the edit is measured anew"
+        );
+        let row = schedule(&fixture, lapsed).await.expect("row");
+        assert!(
+            row.due && row.snapshot.is_none(),
+            "the lapsed claim is due again"
+        );
+        let reclaimed = claim(&fixture, 120.0).await;
+        assert_eq!(
+            claim_of(&reclaimed, edited).policy_revision,
+            replaced.revision
+        );
+        assert_ne!(
+            claim_of(&reclaimed, lapsed).lease_token,
+            lapsed_claim.lease_token
         );
     }
 
@@ -570,14 +690,7 @@ mod pg_tests {
                 .is_err(),
             "a claim does not hint"
         );
-        tenant_policies::publish_tenant_policy_snapshot(
-            fixture.operator_pool(),
-            &claimed,
-            &snapshot_for(&claimed),
-            60.0,
-        )
-        .await
-        .expect("published");
+        assert!(publish(&fixture, &claimed, snapshot_for(&claimed)).await);
         assert_eq!(
             listener.recv().await.expect("hint").payload(),
             tenant.as_uuid().to_string()

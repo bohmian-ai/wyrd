@@ -1,14 +1,16 @@
 //! The background budget measurement refresh.
 //!
-//! Every [`SWEEP`] the worker claims the oldest due budget tenants, at most
-//! [`CONCURRENCY`] running and [`BATCH`] per claim, each for [`LEASE`], in
-//! one short transaction that commits before measuring. Each measurement
-//! has [`ATTEMPT`] to finish; no database lock is held while it runs. A
-//! result publishes only under its still-live claim and still-effective
-//! revision and schedules the next refresh [`REFRESH`] later; a stale result
-//! is discarded. A failed or late attempt releases its claim, keeps the last
-//! published snapshot and retries [`REFRESH`] later through the same
-//! scheduling. Tenants are discovered from their scheduling rows, never from
+//! Every [`SWEEP`] the worker claims only as many oldest due budget tenants
+//! as it has free execution slots, at most [`CONCURRENCY`] measuring at
+//! once, each for [`LEASE`], in one short transaction that commits before
+//! measuring, so a lease starts when its measurement does. Each measurement has [`ATTEMPT`] to finish; no
+//! database lock is held while it runs. Every [`SWEEP`] the successful
+//! results publish in bulk, at most [`BATCH`] per statement: each only under
+//! its still-live claim and still-effective revision, scheduling its next
+//! refresh [`REFRESH`] later; a stale result is discarded without holding
+//! back the others. A failed or late attempt releases its own claim, keeps
+//! the last published snapshot and retries [`REFRESH`] later through the
+//! same scheduling. Tenants are discovered from their scheduling rows, never from
 //! requests or replica caches.
 
 use std::future::Future;
@@ -18,14 +20,18 @@ use futures_util::StreamExt as _;
 use futures_util::stream::FuturesUnordered;
 use serde_json::json;
 use tokio_util::sync::CancellationToken;
+use wyrd_spec::DataTenantId;
 use wyrd_spec::error::WyrdError;
 use wyrd_spec::ids::TenantPolicyRevisionId;
 use wyrd_spec::tenant_policy::{TenantPolicySnapshot, TenantPolicySnapshotV1};
 use wyrd_sql::OperatorPool;
 use wyrd_sql::queries::tenant_policies::{
-    TenantPolicyClaim, claim_due_tenant_policies, publish_tenant_policy_snapshot,
+    TenantPolicyClaim, claim_due_tenant_policies, publish_tenant_policy_snapshots,
     release_tenant_policy_claim,
 };
+
+use crate::components::usage::service::UsageReports;
+use crate::state::AppState;
 
 /// Interval between claim sweeps.
 const SWEEP: Duration = Duration::from_secs(1);
@@ -33,7 +39,7 @@ const SWEEP: Duration = Duration::from_secs(1);
 /// Most measurements running at once.
 const CONCURRENCY: usize = 8;
 
-/// Most tenants one sweep claims.
+/// Most results one publish statement writes.
 const BATCH: usize = 256;
 
 /// How long one measurement may run.
@@ -65,41 +71,51 @@ where
         Self { measure }
     }
 
-    /// Claims, measures and publishes until `shutdown`; in-flight attempts
-    /// are dropped and their claims lapse.
+    /// Claims, measures and publishes until `shutdown`; in-flight claims and
+    /// unpublished results are dropped and lapse.
     pub(crate) async fn run(&self, operator: &OperatorPool, shutdown: CancellationToken) {
         let mut running = FuturesUnordered::new();
+        let mut measured = Vec::new();
         let mut sweep = tokio::time::interval(SWEEP);
         sweep.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
-            let swept = tokio::select! {
+            tokio::select! {
                 () = shutdown.cancelled() => return,
-                Some(()) = running.next(), if !running.is_empty() => false,
-                _ = sweep.tick() => true,
-            };
-            let free = CONCURRENCY.saturating_sub(running.len()).min(BATCH);
-            if !swept || free == 0 {
-                continue;
-            }
-            match claim_due_tenant_policies(
-                operator,
-                i64::try_from(free).unwrap_or(i64::MAX),
-                LEASE.as_secs_f64(),
-            )
-            .await
-            {
-                Ok(claims) => {
-                    for claim in claims {
-                        running.push(self.attempt(operator, claim));
+                Some(result) = running.next(), if !running.is_empty() => {
+                    measured.extend(result);
+                }
+                _ = sweep.tick() => {
+                    publish(operator, &mut measured).await;
+                    let free = CONCURRENCY.saturating_sub(running.len());
+                    if free == 0 {
+                        continue;
+                    }
+                    match claim_due_tenant_policies(
+                        operator,
+                        i64::try_from(free).unwrap_or(i64::MAX),
+                        LEASE.as_secs_f64(),
+                    )
+                    .await
+                    {
+                        Ok(claims) => {
+                            for claim in claims {
+                                running.push(self.attempt(operator, claim));
+                            }
+                        }
+                        Err(error) => tracing::warn!(error = %error, "tenant policy claim failed"),
                     }
                 }
-                Err(error) => tracing::warn!(error = %error, "tenant policy claim failed"),
             }
         }
     }
 
-    /// Measures one claim within [`ATTEMPT`], then publishes or releases it.
-    async fn attempt(&self, operator: &OperatorPool, claim: TenantPolicyClaim) {
+    /// Measures one claim within [`ATTEMPT`], returning its stamped result,
+    /// or releases the claim of a failed or late attempt.
+    async fn attempt(
+        &self,
+        operator: &OperatorPool,
+        claim: TenantPolicyClaim,
+    ) -> Option<(TenantPolicyClaim, TenantPolicySnapshot)> {
         let tenant = claim.data_tenant_id;
         let measured = match tokio::time::timeout(ATTEMPT, (self.measure)(claim.clone())).await {
             Ok(measured) => measured,
@@ -109,28 +125,54 @@ where
             }),
         }
         .and_then(|snapshot| stamped(&claim, snapshot));
-        let outcome = match measured {
-            Ok(snapshot) => publish_tenant_policy_snapshot(
-                operator,
-                &claim,
-                &snapshot,
-                REFRESH.as_secs_f64(),
-            )
-            .await
-            .map(|published| {
-                if !published {
-                    tracing::debug!(tenant = %tenant, "stale tenant policy measurement discarded");
-                }
-            }),
+        match measured {
+            Ok(snapshot) => Some((claim, snapshot)),
             Err(error) => {
                 tracing::warn!(tenant = %tenant, error = %error, "tenant usage measurement failed");
-                release_tenant_policy_claim(operator, &claim, REFRESH.as_secs_f64()).await
+                if let Err(error) =
+                    release_tenant_policy_claim(operator, &claim, REFRESH.as_secs_f64()).await
+                {
+                    tracing::warn!(tenant = %tenant, error = %error, "tenant policy claim release failed; it lapses");
+                }
+                None
             }
-        };
-        if let Err(error) = outcome {
-            tracing::warn!(tenant = %tenant, error = %error, "tenant policy refresh could not settle; its claim lapses");
         }
     }
+}
+
+/// Publishes and drains `measured`, at most [`BATCH`] results per
+/// statement; stale results are discarded, and a failed statement leaves
+/// its claims to lapse.
+async fn publish(
+    operator: &OperatorPool,
+    measured: &mut Vec<(TenantPolicyClaim, TenantPolicySnapshot)>,
+) {
+    for results in measured.chunks(BATCH) {
+        match publish_tenant_policy_snapshots(operator, results, REFRESH.as_secs_f64()).await {
+            Ok(published) if published.len() < results.len() => tracing::debug!(
+                discarded = results.len() - published.len(),
+                "stale tenant policy measurements discarded"
+            ),
+            Ok(_) => {}
+            Err(error) => tracing::warn!(
+                tenants = results.len(),
+                error = %error,
+                "tenant policy publish failed; its claims lapse"
+            ),
+        }
+    }
+    measured.clear();
+}
+
+/// The revision `claim` measures.
+///
+/// # Errors
+/// Returns the internal error when the claimed revision is not a UUIDv7.
+fn claimed_revision(claim: &TenantPolicyClaim) -> Result<TenantPolicyRevisionId, WyrdError> {
+    TenantPolicyRevisionId::new(claim.policy_revision).map_err(|error| WyrdError::Internal {
+        message: format!("claimed tenant policy revision is invalid: {error}"),
+        details: json!({}),
+    })
 }
 
 /// `snapshot` stamped with the revision `claim` measured.
@@ -141,33 +183,37 @@ fn stamped(
     claim: &TenantPolicyClaim,
     snapshot: TenantPolicySnapshotV1,
 ) -> Result<TenantPolicySnapshot, WyrdError> {
-    let policy_revision = TenantPolicyRevisionId::new(claim.policy_revision).map_err(|error| {
-        WyrdError::Internal {
-            message: format!("claimed tenant policy revision is invalid: {error}"),
-            details: json!({}),
-        }
-    })?;
     Ok(TenantPolicySnapshot::V1(TenantPolicySnapshotV1 {
-        policy_revision,
+        policy_revision: claimed_revision(claim)?,
         ..snapshot
     }))
 }
 
-/// The production measurement: the Usage owner's tenant aggregate.
-///
-/// The Usage owner has no system-side per-tenant measurement yet, so this
-/// fails closed: nothing is published, the claim is released and retried,
-/// and budgets stay not-measured rather than zero.
+/// The production measurement of one claim, by the Usage owner: the
+/// current day's and month's accepted ingress when either source budgets
+/// ingress, and current stored bytes when either budgets object storage.
 ///
 /// # Errors
-/// Always returns `ServiceUnavailable` until the Usage owner provides it.
+/// Returns the internal error for an invalid claimed tenant or revision, and
+/// the Usage owner's error when its reads fail; the claim is then released
+/// and the last published snapshot kept.
 pub(crate) async fn usage_measurement(
-    _claim: TenantPolicyClaim,
+    state: AppState,
+    claim: TenantPolicyClaim,
 ) -> Result<TenantPolicySnapshotV1, WyrdError> {
-    Err(WyrdError::ServiceUnavailable {
-        message: "tenant usage measurement is not available from the Usage owner".to_owned(),
+    let tenant = DataTenantId::new(claim.data_tenant_id).map_err(|error| WyrdError::Internal {
+        message: format!("claimed tenant is invalid: {error}"),
         details: json!({}),
-    })
+    })?;
+    let sources = [&claim.resources.0, &claim.operator_resources.0];
+    UsageReports::new(&state)
+        .measure(
+            tenant,
+            claimed_revision(&claim)?,
+            sources.iter().any(|rules| rules.bifrost_ingress.is_some()),
+            sources.iter().any(|rules| rules.object_storage.is_some()),
+        )
+        .await
 }
 
 #[cfg(test)]
@@ -189,7 +235,12 @@ mod pg_tests {
         ResourceWrite, claim_due_tenant_policies, tenant_policy_entries, write_resources,
     };
 
-    use super::{LEASE, PolicyRefresh};
+    use tracing::Instrument as _;
+    use wyrd_testing::StatementCapture;
+
+    use tokio_util::sync::CancellationToken;
+
+    use super::{CONCURRENCY, LEASE, PolicyRefresh, SWEEP, publish};
 
     /// A measurement of `stored_bytes`, stamped with a placeholder revision
     /// the worker must replace.
@@ -203,7 +254,7 @@ mod pg_tests {
                 stored_bytes,
                 standalone_bytes: stored_bytes,
                 measured_at: Utc::now(),
-                provisional: false,
+                provisional: true,
             }),
         }
     }
@@ -257,9 +308,12 @@ mod pg_tests {
             })
         };
 
-        PolicyRefresh::new(|_| async { Ok(measured(7)) })
+        let mut results: Vec<_> = PolicyRefresh::new(|_| async { Ok(measured(7)) })
             .attempt(operator, claim().await)
-            .await;
+            .await
+            .into_iter()
+            .collect();
+        publish(operator, &mut results).await;
         let snapshot = published().await.expect("published");
         assert_eq!(snapshot.policy_revision.as_uuid(), written.revision);
         assert_eq!(
@@ -271,7 +325,7 @@ mod pg_tests {
             .execute(&superuser)
             .await
             .expect("refresh is due again");
-        PolicyRefresh::new(|_| async {
+        let failed = PolicyRefresh::new(|_| async {
             Err::<TenantPolicySnapshotV1, _>(WyrdError::ServiceUnavailable {
                 message: "measurement failed".to_owned(),
                 details: json!({}),
@@ -279,6 +333,7 @@ mod pg_tests {
         })
         .attempt(operator, claim().await)
         .await;
+        assert!(failed.is_none(), "a failed attempt has nothing to publish");
         let kept = published().await.expect("still published");
         assert_eq!(kept.storage.map(|storage| storage.stored_bytes), Some(7));
         let (leased, due): (bool, bool) = sqlx::query_as(
@@ -292,6 +347,121 @@ mod pg_tests {
         assert!(
             !leased && !due,
             "the failed claim is released and retried later"
+        );
+    }
+
+    /// Publishing measured tenants writes them all in one statement at 1 and
+    /// 50 tenants.
+    ///
+    /// # Panics
+    /// Panics when the fixture fails or a publish writes differently.
+    #[tokio::test]
+    async fn publishing_measured_tenants_is_one_write_at_any_size() {
+        let capture = StatementCapture::installed(&["tenant_policy_refresh"]);
+        let fixture = PgFixture::start().await.expect("fixture starts");
+        let operator = fixture.operator_pool();
+        let superuser = fixture.superuser_pool().expect("superuser pool");
+        let refresh = PolicyRefresh::new(|_| async { Ok(measured(7)) });
+        for size in [1_i64, 50] {
+            let seeded: Vec<Uuid> = sqlx::query_scalar(
+                "INSERT INTO platform.tenants (data_tenant_id, slug, display_name, status)
+                 SELECT wyrd.uuid_v7(), 'publish-' || $1 || '-' || g, 'Publish', 'active'
+                   FROM generate_series(1, $1) g
+                 RETURNING data_tenant_id",
+            )
+            .bind(size)
+            .fetch_all(&superuser)
+            .await
+            .expect("tenants seed");
+            sqlx::query(
+                "UPDATE wyrd.tenant_policy_snapshots SET has_budget = true
+                  WHERE data_tenant_id = ANY($1)",
+            )
+            .bind(&seeded)
+            .execute(&superuser)
+            .await
+            .expect("budgets seed");
+            let claims = claim_due_tenant_policies(operator, 256, LEASE.as_secs_f64())
+                .await
+                .expect("claims");
+            assert_eq!(
+                i64::try_from(claims.len()).expect("small batch"),
+                size,
+                "every seeded tenant is due"
+            );
+            let mut results = Vec::new();
+            for claim in claims {
+                results.extend(refresh.attempt(operator, claim).await);
+            }
+            capture.take();
+            publish(operator, &mut results)
+                .instrument(tracing::info_span!("tenant_policy_refresh"))
+                .await;
+            assert_eq!(
+                capture.take_touching(&["tenant_policy_snapshots"]).len(),
+                1,
+                "{size} measured tenants publish in one statement"
+            );
+            let published: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM wyrd.tenant_policy_snapshots
+                  WHERE has_budget AND snapshot IS NOT NULL AND lease_token IS NULL",
+            )
+            .fetch_one(&superuser)
+            .await
+            .expect("published count reads");
+            assert_eq!(published, if size == 1 { 1 } else { 51 });
+        }
+    }
+
+    /// The worker claims only as many tenants as it has free execution
+    /// slots: with every measurement stuck, 20 due tenants leave exactly
+    /// [`CONCURRENCY`] leased across sweeps.
+    ///
+    /// # Panics
+    /// Panics when the fixture fails or the worker claims past its slots.
+    #[tokio::test]
+    async fn claims_never_exceed_free_execution_slots() {
+        let fixture = PgFixture::start().await.expect("fixture starts");
+        let operator = fixture.operator_pool();
+        let superuser = fixture.superuser_pool().expect("superuser pool");
+        let seeded: Vec<Uuid> = sqlx::query_scalar(
+            "INSERT INTO platform.tenants (data_tenant_id, slug, display_name, status)
+             SELECT wyrd.uuid_v7(), 'slots-' || g, 'Slots', 'active'
+               FROM generate_series(1, 20) g
+             RETURNING data_tenant_id",
+        )
+        .fetch_all(&superuser)
+        .await
+        .expect("tenants seed");
+        sqlx::query(
+            "UPDATE wyrd.tenant_policy_snapshots SET has_budget = true
+              WHERE data_tenant_id = ANY($1)",
+        )
+        .bind(&seeded)
+        .execute(&superuser)
+        .await
+        .expect("budgets seed");
+        let shutdown = CancellationToken::new();
+        let refresh = PolicyRefresh::new(|_| std::future::pending());
+        let leased = || async {
+            sqlx::query_scalar::<_, i64>(
+                "SELECT count(*) FROM wyrd.tenant_policy_snapshots WHERE lease_token IS NOT NULL",
+            )
+            .fetch_one(&superuser)
+            .await
+            .expect("leases read")
+        };
+
+        tokio::select! {
+            () = refresh.run(operator, shutdown.clone()) => unreachable!("runs until shutdown"),
+            () = tokio::time::sleep(SWEEP * 3) => {}
+        }
+        shutdown.cancel();
+
+        assert_eq!(
+            leased().await,
+            i64::try_from(CONCURRENCY).expect("small"),
+            "three sweeps claim only the free slots"
         );
     }
 }

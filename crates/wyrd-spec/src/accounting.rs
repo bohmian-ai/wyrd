@@ -7,6 +7,7 @@
 
 use std::str::FromStr;
 
+use chrono::{DateTime, Datelike as _, Months, NaiveDate, Utc};
 use serde::{Deserialize, Deserializer, Serialize};
 
 /// Why a text value is not a [`Decimal`].
@@ -94,6 +95,28 @@ pub enum AccountingPeriod {
     CalendarMonthUtc,
 }
 
+impl AccountingPeriod {
+    /// The period containing `at`, as `[start, end)` UTC boundaries.
+    ///
+    /// Gateway budgets and the background tenant budget measurement both
+    /// window their usage by it. `None` only past chrono's calendar range.
+    #[must_use]
+    pub fn bounds(self, at: DateTime<Utc>) -> Option<(DateTime<Utc>, DateTime<Utc>)> {
+        let day = at.date_naive();
+        let (start, end) = match self {
+            Self::CalendarDayUtc => (day, day.succ_opt()?),
+            Self::CalendarMonthUtc => {
+                let first = NaiveDate::from_ymd_opt(day.year(), day.month(), 1)?;
+                (first, first.checked_add_months(Months::new(1))?)
+            }
+        };
+        Some((
+            start.and_hms_opt(0, 0, 0)?.and_utc(),
+            end.and_hms_opt(0, 0, 0)?.and_utc(),
+        ))
+    }
+}
+
 /// What admission does once a budget's measured use reaches its limit.
 ///
 /// Budgets are optional; an omitted action tracks and reports without
@@ -131,6 +154,34 @@ mod tests {
             assert!(serde_json::from_value::<Decimal>(json!(invalid)).is_err());
         }
         assert!(serde_json::from_value::<Decimal>(json!(1.5)).is_err());
+    }
+
+    /// Periods are the UTC calendar boundaries containing the instant, a
+    /// day ending a month and year closing both.
+    ///
+    /// # Panics
+    /// Panics when a boundary differs.
+    #[test]
+    fn periods_use_utc_calendar_boundaries() {
+        let at: chrono::DateTime<chrono::Utc> = "2026-12-31T23:59:59.5Z".parse().expect("time");
+        let text =
+            |(start, end): (chrono::DateTime<chrono::Utc>, chrono::DateTime<chrono::Utc>)| {
+                (start.to_rfc3339(), end.to_rfc3339())
+            };
+        assert_eq!(
+            AccountingPeriod::CalendarMonthUtc.bounds(at).map(text),
+            Some((
+                "2026-12-01T00:00:00+00:00".to_owned(),
+                "2027-01-01T00:00:00+00:00".to_owned()
+            ))
+        );
+        assert_eq!(
+            AccountingPeriod::CalendarDayUtc.bounds(at).map(text),
+            Some((
+                "2026-12-31T00:00:00+00:00".to_owned(),
+                "2027-01-01T00:00:00+00:00".to_owned()
+            ))
+        );
     }
 
     /// Proves the period and action spellings, and that the action defaults

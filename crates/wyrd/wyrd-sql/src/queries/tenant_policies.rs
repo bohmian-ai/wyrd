@@ -153,16 +153,22 @@ UPDATE wyrd.tenant_policy_snapshots s
    AND p.data_tenant_id = s.data_tenant_id
 RETURNING s.data_tenant_id, s.policy_revision, s.lease_token, p.resources, p.operator_resources";
 
+/// Publishes each result whose claim is still live on its revision; the
+/// others match no row and change nothing.
 const PUBLISH_SQL: &str = "
-UPDATE wyrd.tenant_policy_snapshots
-   SET snapshot = $4,
+UPDATE wyrd.tenant_policy_snapshots s
+   SET snapshot = r.snapshot,
        refreshed_at = statement_timestamp(),
        next_refresh_at = statement_timestamp() + make_interval(secs => $5),
        lease_token = NULL,
        lease_expires_at = NULL,
        refresh_started_at = NULL
- WHERE data_tenant_id = $1 AND lease_token = $2 AND policy_revision = $3
-   AND lease_expires_at > statement_timestamp()";
+  FROM unnest($1::uuid[], $2::uuid[], $3::uuid[], $4::jsonb[])
+       AS r(data_tenant_id, lease_token, policy_revision, snapshot)
+ WHERE s.data_tenant_id = r.data_tenant_id AND s.lease_token = r.lease_token
+   AND s.policy_revision = r.policy_revision
+   AND s.lease_expires_at > statement_timestamp()
+RETURNING s.data_tenant_id";
 
 const RELEASE_SQL: &str = "
 UPDATE wyrd.tenant_policy_snapshots
@@ -299,30 +305,34 @@ pub async fn claim_due_tenant_policies(
         .await
 }
 
-/// Publishes `snapshot` for `claim` while its lease is live and its revision
-/// is still effective, scheduling the next refresh `refresh_secs` later.
+/// Publishes each `(claim, snapshot)` in one statement while that claim's
+/// lease is live and its revision is still effective, scheduling the next
+/// refresh `refresh_secs` later.
 ///
-/// Returns `false` when the claim expired or was replaced; the result is
-/// then discarded.
+/// Returns the tenants published. A result whose claim expired or was
+/// replaced is discarded without holding the others back.
 ///
 /// # Errors
 /// Returns a SQLx error when Postgres rejects the write.
 // tenant-isolation: cross-tenant OperatorPool
-pub async fn publish_tenant_policy_snapshot(
+pub async fn publish_tenant_policy_snapshots(
     operator: &OperatorPool,
-    claim: &TenantPolicyClaim,
-    snapshot: &TenantPolicySnapshot,
+    results: &[(TenantPolicyClaim, TenantPolicySnapshot)],
     refresh_secs: f64,
-) -> Result<bool, Error> {
-    let done = sqlx::query(PUBLISH_SQL)
-        .bind(claim.data_tenant_id)
-        .bind(claim.lease_token)
-        .bind(claim.policy_revision)
-        .bind(Json(snapshot))
+) -> Result<Vec<Uuid>, Error> {
+    let column = |field: fn(&TenantPolicyClaim) -> Uuid| -> Vec<Uuid> {
+        results.iter().map(|(claim, _)| field(claim)).collect()
+    };
+    let snapshots: Vec<Json<&TenantPolicySnapshot>> =
+        results.iter().map(|(_, snapshot)| Json(snapshot)).collect();
+    sqlx::query_scalar(PUBLISH_SQL)
+        .bind(column(|claim| claim.data_tenant_id))
+        .bind(column(|claim| claim.lease_token))
+        .bind(column(|claim| claim.policy_revision))
+        .bind(snapshots)
         .bind(refresh_secs)
-        .execute(operator.pool())
-        .await?;
-    Ok(done.rows_affected() == 1)
+        .fetch_all(operator.pool())
+        .await
 }
 
 /// Releases a failed claim, keeping the last published snapshot and retrying

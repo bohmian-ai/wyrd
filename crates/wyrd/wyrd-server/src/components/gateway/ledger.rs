@@ -33,7 +33,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroU64;
 use std::sync::Arc;
 
-use chrono::{DateTime, Datelike, Months, NaiveDate, TimeDelta, Utc};
+use chrono::{DateTime, TimeDelta, Utc};
 use serde_json::json;
 use wyrd_gateway::{
     AttemptRecord, CallExecution, CallPlan, GatewayCost, GatewayTenantSnapshot, PriceBook,
@@ -41,7 +41,7 @@ use wyrd_gateway::{
 };
 use wyrd_runtime::Principal;
 use wyrd_spec::DataTenantId;
-use wyrd_spec::accounting::{AccountingPeriod, BudgetExhaustionAction, Decimal};
+use wyrd_spec::accounting::{BudgetExhaustionAction, Decimal};
 use wyrd_spec::auth::Attribution;
 use wyrd_spec::error::WyrdError;
 use wyrd_spec::gateway::{
@@ -670,7 +670,9 @@ impl GatewayLedger<'_> {
             .budgets
             .iter()
             .map(|budget| {
-                let (start, end) = period_bounds(budget.period, now)
+                let (start, end) = budget
+                    .period
+                    .bounds(now)
                     .ok_or_else(|| internal("budget period is out of range"))?;
                 Ok((budget_key(&budget.subject, &budget.target, start, end), end))
             })
@@ -765,7 +767,9 @@ fn reservation(
     budget: &GatewayBudget,
     reserve: GatewayCost,
 ) -> Result<(BudgetCharge, Reservation), WyrdError> {
-    let (period_start, period_end) = period_bounds(budget.period, call.admitted_at)
+    let (period_start, period_end) = budget
+        .period
+        .bounds(call.admitted_at)
         .ok_or_else(|| internal("budget period is out of range"))?;
     let reservation = Reservation {
         id: GatewayBudgetReservationId::new_v7(),
@@ -857,25 +861,6 @@ fn whole_units(quantity: &GatewayCost) -> i64 {
     integer.parse().unwrap_or(i64::MAX)
 }
 
-/// UTC calendar period containing `at` as `[start, end)`.
-fn period_bounds(
-    period: AccountingPeriod,
-    at: DateTime<Utc>,
-) -> Option<(DateTime<Utc>, DateTime<Utc>)> {
-    let day = at.date_naive();
-    let (start, end) = match period {
-        AccountingPeriod::CalendarDayUtc => (day, day.succ_opt()?),
-        AccountingPeriod::CalendarMonthUtc => {
-            let first = NaiveDate::from_ymd_opt(day.year(), day.month(), 1)?;
-            (first, first.checked_add_months(Months::new(1))?)
-        }
-    };
-    Some((
-        start.and_hms_opt(0, 0, 0)?.and_utc(),
-        end.and_hms_opt(0, 0, 0)?.and_utc(),
-    ))
-}
-
 /// Stable limit rejection with seconds until the next minute window.
 fn limit_exceeded(now: DateTime<Utc>) -> WyrdError {
     let retry_after = 60 - now.timestamp().rem_euclid(60);
@@ -905,28 +890,11 @@ fn cost_unbounded() -> WyrdError {
 mod tests {
     use super::*;
 
-    /// Calendar periods and minute windows are the UTC boundaries containing
-    /// the admission time.
+    /// Minute windows are the UTC boundaries containing the admission time.
     #[test]
-    fn periods_and_windows_use_utc_boundaries() {
+    fn windows_use_utc_boundaries() {
         let at: DateTime<Utc> = "2026-12-31T23:59:59.5Z".parse().expect("time");
         let text = |value: DateTime<Utc>| value.to_rfc3339();
-        let (start, end) = period_bounds(AccountingPeriod::CalendarMonthUtc, at).expect("month");
-        assert_eq!(
-            (text(start), text(end)),
-            (
-                "2026-12-01T00:00:00+00:00".to_owned(),
-                "2027-01-01T00:00:00+00:00".to_owned()
-            )
-        );
-        let (start, end) = period_bounds(AccountingPeriod::CalendarDayUtc, at).expect("day");
-        assert_eq!(
-            (text(start), text(end)),
-            (
-                "2026-12-31T00:00:00+00:00".to_owned(),
-                "2027-01-01T00:00:00+00:00".to_owned()
-            )
-        );
         assert_eq!(text(minute_start(at)), "2026-12-31T23:59:00+00:00");
         assert_eq!(
             whole_units(&GatewayCost::parse("1500.75").expect("cost")),

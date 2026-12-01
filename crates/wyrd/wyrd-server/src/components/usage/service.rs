@@ -26,8 +26,10 @@ use vala_sql::queries::usage::{UsageBacklog, UsageCustody};
 use wyrd_runtime::Permission;
 use wyrd_runtime::principal::PrincipalId;
 use wyrd_spec::DataTenantId;
-use wyrd_spec::accounting::Decimal;
+use wyrd_spec::accounting::{AccountingPeriod, Decimal};
 use wyrd_spec::error::WyrdError;
+use wyrd_spec::ids::TenantPolicyRevisionId;
+use wyrd_spec::tenant_policy::{IngressUsage, TenantPolicySnapshotV1};
 use wyrd_spec::usage::{
     USAGE_HOURLY_TABLE, USAGE_METER_VERSION, UsageBucket, UsageFreshness, UsageGranularity,
     UsageQuery, UsageReport, UsageSource, UsageSourceTotal, UsageStorage, UsageStoragePeriod,
@@ -38,7 +40,7 @@ use wyrd_sql::queries::auth::service_accounts::system_principal_id;
 
 use crate::audit;
 use crate::components::auth::Caller;
-use crate::components::storage::inventory::ObjectInventory;
+use crate::components::storage::inventory::{ObjectInventory, ObjectOrigin};
 use crate::query::scheduled::ScheduledQueryCaller;
 use crate::state::AppState;
 use crate::verification::authority::SystemReadAuthority;
@@ -131,16 +133,7 @@ impl<'s> UsageReports<'s> {
                 Ok((backlog, retained_from, batches, stored, accrued))
             },
         )?;
-        let storage = UsageStorage {
-            stored_bytes: stored.values().sum(),
-            standalone_bytes: stored
-                .iter()
-                .filter(|(origin, _)| !origin.is_bifrost())
-                .map(|(_, bytes)| bytes)
-                .sum(),
-            measured_at: now,
-            provisional: true,
-        };
+        let storage = current_storage(&stored, now);
         let standalone_time: u128 = accrued
             .iter()
             .filter(|(origin, _)| !origin.is_bifrost())
@@ -202,6 +195,108 @@ impl<'s> UsageReports<'s> {
             storage,
             storage_period,
         })
+    }
+
+    /// `tenant`'s measurement for the background budget refresh, stamped
+    /// with `policy_revision`: the current UTC day's and month's accepted
+    /// ingress when `ingress`, and current stored bytes when `storage`.
+    ///
+    /// It runs the report's own ingress sum, once at daily granularity over
+    /// the month, and its current-inventory aggregate, concurrently under the
+    /// same tenant SYSTEM read authority, so a budget and the report measure
+    /// alike. A slot not asked for stays unmeasured, never zero. The month is
+    /// never clipped by history retention, since the usage table retains at
+    /// least [`wyrd_spec::usage::DEFAULT_USAGE_RETENTION_MONTHS`] months.
+    /// Both ingress slots are provisional: a current period may still grow.
+    ///
+    /// # Errors
+    /// Returns `WYRD_VALA_503_QUERY_VISIBILITY_UNAVAILABLE` when the SYSTEM
+    /// principal, the read authority, or a sum cannot be read, and the
+    /// query's own error when Oracle fails it.
+    pub(crate) async fn measure(
+        &self,
+        tenant: DataTenantId,
+        policy_revision: TenantPolicyRevisionId,
+        ingress: bool,
+        storage: bool,
+    ) -> Result<TenantPolicySnapshotV1, WyrdError> {
+        let mut snapshot = TenantPolicySnapshotV1 {
+            policy_revision,
+            meter_version: USAGE_METER_VERSION,
+            ingress_day: None,
+            ingress_month: None,
+            storage: None,
+        };
+        let mut tables = Vec::with_capacity(2);
+        if ingress {
+            tables.push(TableRef::new(
+                BifrostNamespace::Audit,
+                UsageHourlyTable::NAME,
+            ));
+        }
+        if storage {
+            tables.push(TableRef::new(BifrostNamespace::Storage, ObjectsTable::NAME));
+        }
+        if tables.is_empty() {
+            return Ok(snapshot);
+        }
+        let now = Utc::now();
+        let period = |period: AccountingPeriod| {
+            period
+                .bounds(now)
+                .ok_or_else(|| unavailable(&"the current period is out of range"))
+        };
+        let (day, month) = (
+            period(AccountingPeriod::CalendarDayUtc)?,
+            period(AccountingPeriod::CalendarMonthUtc)?,
+        );
+        let system = self.system_principal(tenant).await?;
+        let read = SystemReadAuthority::resolve(self.state, tenant, system, &tables)
+            .await
+            .map_err(|error| unavailable(&error))?;
+        let inventory = ObjectInventory::new(self.state).reading_with(read.clone());
+        let (batches, stored) = Box::pin(async {
+            tokio::try_join!(
+                async {
+                    if ingress {
+                        self.rows(read, UsageGranularity::Day, month.0, month.1)
+                            .await
+                            .map(Some)
+                    } else {
+                        Ok(None)
+                    }
+                },
+                async {
+                    if storage {
+                        inventory.stored_bytes(tenant, now).await.map(Some)
+                    } else {
+                        Ok(None)
+                    }
+                },
+            )
+        })
+        .await?;
+        if let Some(batches) = batches {
+            let sums = fold(&batches)?;
+            let slot = |(from, to): (DateTime<Utc>, DateTime<Utc>), bytes| IngressUsage {
+                from,
+                to,
+                bytes,
+                measured_at: now,
+                provisional: true,
+            };
+            snapshot.ingress_day = Some(slot(
+                day,
+                sums.iter()
+                    .filter(|((start, _), _)| *start == day.0)
+                    .map(|(_, (bytes, _, _))| bytes)
+                    .sum(),
+            ));
+            snapshot.ingress_month =
+                Some(slot(month, sums.values().map(|(bytes, _, _)| bytes).sum()));
+        }
+        snapshot.storage = stored.map(|stored| current_storage(&stored, now));
+        Ok(snapshot)
     }
 
     /// `tenant`'s SYSTEM principal, read once per report so the sums and
@@ -331,6 +426,22 @@ impl<'s> UsageReports<'s> {
 fn unavailable(error: &dyn std::fmt::Display) -> WyrdError {
     tracing::warn!(%error, "tenant usage cannot be read");
     WyrdError::from(BifrostError::QueryVisibilityUnavailable)
+}
+
+/// Current storage from the inventory's stored bytes by origin, measured at
+/// `now`: every object, and standalone objects apart from Bifrost files.
+/// Always provisional, since object effects reach the inventory eventually.
+fn current_storage(stored: &BTreeMap<ObjectOrigin, u64>, now: DateTime<Utc>) -> UsageStorage {
+    UsageStorage {
+        stored_bytes: stored.values().sum(),
+        standalone_bytes: stored
+            .iter()
+            .filter(|(origin, _)| !origin.is_bifrost())
+            .map(|(_, bytes)| bytes)
+            .sum(),
+        measured_at: now,
+        provisional: true,
+    }
 }
 
 /// The start of the UTC day holding `at`, the daily partition it lies in.

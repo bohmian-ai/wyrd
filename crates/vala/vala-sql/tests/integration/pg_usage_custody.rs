@@ -470,7 +470,12 @@ mod pg_tests {
         let mut conn = TenantConn::acquire(fixture.app_pool(), tenant)
             .await
             .expect("tenant connection");
-        assert!(clear(&mut conn, USAGE).await.expect("clear the rule"));
+        assert!(
+            clear(&mut conn, USAGE)
+                .await
+                .expect("clear the rule")
+                .is_some()
+        );
         conn.commit().await.expect("commit clear");
         within(state(tenant_owned).await, ExpirationHorizon::months(36));
 

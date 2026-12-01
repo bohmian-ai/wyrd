@@ -74,7 +74,7 @@ mod pg_tests {
         let mut a = TenantConn::acquire(fixture.app_pool(), tenant_a)
             .await
             .expect("a");
-        let stored = put(
+        let (stored, _) = put(
             &mut a,
             "bifrost.datasets.events",
             Some(ExpirationHorizon::days(30)),
@@ -182,6 +182,7 @@ mod pg_tests {
             clear(&mut a, "bifrost.datasets.events")
                 .await
                 .expect("clear")
+                .is_some()
         );
         a.commit().await.expect("commit clear");
         assert!(
@@ -536,9 +537,14 @@ mod pg_tests {
         ] {
             let (stored, log) =
                 StatementLog::capture(put(&mut conn, "bifrost.datasets.events", horizon)).await;
+            let (policy, inherited) = stored.expect("put").expect("registered");
+            assert_eq!(policy.horizon, horizon);
             assert_eq!(
-                stored.expect("put").map(|policy| policy.horizon),
-                Some(horizon)
+                inherited,
+                stored_retention(&mut conn, "bifrost.datasets.events")
+                    .await
+                    .expect("read back"),
+                "the write returns the stored rule and what it inherits"
             );
             assert_eq!(
                 log.count(""),
@@ -556,15 +562,23 @@ mod pg_tests {
             assert_eq!(stored.expect("put"), None, "{unregistered} stores nothing");
             assert_eq!(log.count(""), 1);
             let (cleared, log) = StatementLog::capture(clear(&mut conn, unregistered)).await;
-            assert!(!cleared.expect("clear"), "{unregistered} is not found");
+            assert!(
+                cleared.expect("clear").is_none(),
+                "{unregistered} is not found"
+            );
             assert_eq!(log.count(""), 1);
         }
         for _ in 0..2 {
             let (cleared, log) =
                 StatementLog::capture(clear(&mut conn, "bifrost.datasets.events")).await;
-            assert!(
+            assert_eq!(
                 cleared.expect("clear"),
-                "a registered table clears, policy or not"
+                Some(
+                    stored_retention(&mut conn, "bifrost.datasets.events")
+                        .await
+                        .expect("read back")
+                ),
+                "a registered table clears, policy or not, returning what it inherits"
             );
             assert_eq!(
                 log.count(""),
@@ -620,9 +634,10 @@ mod pg_tests {
             "a deactivated table takes no policy"
         );
         assert!(
-            !clear(&mut writer, "bifrost.datasets.events")
+            clear(&mut writer, "bifrost.datasets.events")
                 .await
                 .expect("clear")
+                .is_none()
         );
         writer.commit().await.expect("commit");
     }

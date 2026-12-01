@@ -282,7 +282,7 @@ test('authenticated traces and spans', async ({ ui }) => {
   expect(await list.textContent()).not.toContain('foreign-agent');
   expect(await overview.getByRole('region').count()).toBe(3);
   await expect.poll(() => overview.textContent()).toMatch(/≈1 trace(?!s)/);
-  // Trace counts are estimates and say so; the span count beside them is exact.
+  // Trace counts are estimates and say so.
   expect(await page.locator('.listbar .counts [title="Estimated distinct traces"]').textContent()).toBe('≈1 trace');
   expect(await list.locator('tbody tr').count()).toBe(1);
   // Wrap, Columns and CSV sit in the list bar, once.

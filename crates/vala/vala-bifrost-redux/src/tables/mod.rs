@@ -2044,7 +2044,11 @@ mod tests {
             utf8(ACT_PRINCIPAL_ID, false),
             utf8(wyrd_spec::vala::WYRD_REQUEST_ID, false),
             ts_us_utc(WYRD_INGESTED_AT, false),
-            Field::new(wyrd_spec::vala::WYRD_ROW_ID, DataType::FixedSizeBinary(16), false),
+            Field::new(
+                wyrd_spec::vala::WYRD_ROW_ID,
+                DataType::FixedSizeBinary(16),
+                false,
+            ),
         ]
     }
 

@@ -2325,6 +2325,48 @@ mod tests {
         ]
     }
 
+    /// Every OTLP table's rows, nanosecond instants and 16-byte ids
+    /// included, round-trip through a sealed Vortex run unchanged.
+    ///
+    /// # Panics
+    ///
+    /// Panics when a table's batch does not write, open, or decode back to
+    /// the rows written.
+    #[test]
+    fn otlp_rows_round_trip_through_a_sealed_vortex_run() {
+        let directory = tempfile::tempdir().expect("run directory");
+        for (name, batch) in ["spans", "logs", "metrics"]
+            .into_iter()
+            .zip(promotion_batches())
+        {
+            let registered =
+                iceberg::arrow::arrow_schema_to_schema_auto_assign_ids(&batch.schema())
+                    .expect("the batch has an Iceberg projection");
+            let stamped =
+                stamp_registered_field_ids(&batch, &registered).expect("the batch stamps");
+            let path = directory.path().join(format!("{name}.vortex"));
+            std::fs::write(
+                &path,
+                crate::vortex::tests::write_sealed(
+                    &stamped,
+                    &[],
+                    wyrd_spec::DataTenantId::new_v7(),
+                ),
+            )
+            .expect("the run is stored");
+            let decoded: Vec<RecordBatch> =
+                crate::vortex::SealedRun::open_recovered(&path, crate::vortex::uncharged())
+                    .expect("the run opens")
+                    .into_batches(None, 8192)
+                    .expect("the run decodes")
+                    .collect::<Result<_, _>>()
+                    .expect("every batch decodes");
+            let decoded = arrow::compute::concat_batches(&stamped.schema(), &decoded)
+                .expect("decoded batches share the sealed schema");
+            assert_eq!(decoded, stamped, "{name} rows round-trip");
+        }
+    }
+
     /// Replace every row of `name` with a value no source field derives.
     ///
     /// # Panics

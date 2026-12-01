@@ -21,7 +21,11 @@ use vortex::array::builtins::ArrayBuiltins;
 use vortex::array::dtype::DType;
 use vortex::array::dtype::FieldMask;
 use vortex::array::dtype::Nullability;
+use vortex::array::dtype::PType;
 use vortex::array::scalar::Scalar;
+use vortex::array::scalar_fn::builtin::cast::Cast;
+use vortex::array::scalar_fn::builtin::compare::Compare;
+use vortex::array::scalar_fn::builtin::literal::Literal;
 use vortex::array::validity::Validity;
 use vortex::arrow::ArrowSessionExt;
 use vortex::encodings::parquet_variant::ParquetVariant;
@@ -29,9 +33,13 @@ use vortex::error::VortexResult;
 use vortex::expr::ArrayExprExt;
 use vortex::expr::BoundExpression;
 use vortex::expr::Expression;
+use vortex::expr::cast;
+use vortex::expr::compare;
 use vortex::expr::get_item;
 use vortex::expr::is_not_null;
+use vortex::expr::lit;
 use vortex::expr::mask;
+use vortex::expr::or;
 use vortex::expr::pack;
 use vortex::expr::root;
 use vortex::functions::variant_get::VariantGet;
@@ -260,6 +268,72 @@ impl VariantReader {
         .boxed())
     }
 
+    /// `expr` as a predicate over the `typed_value` child whose statistics prune exactly as
+    /// DataFusion's Parquet pruning prunes a row group for it, or `None` when they cannot.
+    ///
+    /// `expr` must compare `variant_get_text` of a literal path, cast or not, with a literal, where
+    /// [`VariantGetPath::text_stored_value`] names the path's shredded leaf. Wherever the leaf's
+    /// residual `value` is null the function returns the leaf as text, so the predicate is
+    /// `leaf op literal OR residual IS NOT NULL`, which a zone fails only when its residual is all
+    /// null. The leaf is compared as itself only where that keeps the function's result and
+    /// order: a string leaf compared as text, an integer leaf cast to an integer type that holds
+    /// all of its values, and a Boolean leaf cast to Boolean. Any other comparison prunes nothing,
+    /// since Vortex derives a cast's statistics by casting the leaf's own minimum and maximum.
+    fn typed_comparison(&self, expr: &BoundExpression) -> Option<Expression> {
+        let operator = *expr.as_opt::<Compare>()?;
+        let (operand, operator, literal) = match (
+            expr.child(0).as_opt::<Literal>(),
+            expr.child(1).as_opt::<Literal>(),
+        ) {
+            (None, Some(literal)) => (expr.child(0), operator, literal),
+            (Some(literal), None) => (expr.child(1), operator.swap(), literal),
+            _ => return None,
+        };
+        let (call, target) = match operand.as_opt::<Cast>() {
+            Some(target) => (operand.child(0), Some(target)),
+            None => (operand, None),
+        };
+        let options = call
+            .as_opt::<WyrdVariantGet>()
+            .filter(|options| options.text() && call.child(0).is_root())?;
+        let stored = options
+            .path()
+            .text_stored_value(&self.storage_type().ok()?)?;
+        // Both paths start at the `typed_value` child, which the predicate is bound to.
+        let below_typed = |path: &[String]| {
+            let (first, rest) = path.split_first()?;
+            (first == "typed_value").then_some(rest.to_vec())
+        };
+        let (typed_path, residual_path) = (
+            below_typed(&stored.typed_path)?,
+            below_typed(&stored.residual_path)?,
+        );
+        let leaf = typed_path
+            .iter()
+            .try_fold(self.layout.typed_value()?.clone(), |dtype, name| {
+                dtype.as_struct_fields_opt()?.field(name.as_str())
+            })?;
+        let field = |path: &[String]| {
+            path.iter()
+                .fold(root(), |expr, name| get_item(name.as_str(), expr))
+        };
+        let typed = field(&typed_path);
+        let value = match (target, &leaf) {
+            (None, DType::Utf8(_)) => typed,
+            (Some(target @ DType::Primitive(to, _)), DType::Primitive(from, _))
+                if holds_every(*from, *to) =>
+            {
+                cast(typed, target.clone())
+            }
+            (Some(target @ DType::Bool(_)), DType::Bool(_)) => cast(typed, target.clone()),
+            _ => return None,
+        };
+        Some(or(
+            compare(operator, value, lit(literal.clone())),
+            is_not_null(field(&residual_path)),
+        ))
+    }
+
     fn children(&self) -> impl Iterator<Item = &LayoutReaderRef> {
         self.validity
             .iter()
@@ -267,6 +341,17 @@ impl VariantReader {
             .chain(self.value.iter())
             .chain(self.typed_value.iter())
     }
+}
+
+/// Whether integer type `to` holds every value of integer type `from`.
+fn holds_every(from: PType, to: PType) -> bool {
+    from.is_int()
+        && to.is_int()
+        && if from.is_signed_int() == to.is_signed_int() {
+            to.byte_width() >= from.byte_width()
+        } else {
+            from.is_unsigned_int() && to.byte_width() > from.byte_width()
+        }
 }
 
 /// Add to `paths` the storage paths, against Arrow `storage`, of every use of the Variant root in
@@ -373,12 +458,20 @@ impl LayoutReader for VariantReader {
 
     fn pruning_evaluation(
         &self,
-        _row_range: &Range<u64>,
-        _expr: &BoundExpression,
+        row_range: &Range<u64>,
+        expr: &BoundExpression,
         mask: Mask,
     ) -> VortexResult<MaskFuture> {
-        // The children's statistics describe storage, not the Variant values, so prove nothing.
-        Ok(MaskFuture::ready(mask))
+        // Only a comparison of a shredded leaf's stored value has statistics; the children's
+        // statistics prove nothing about any other use of the Variant.
+        match (&self.typed_value, self.typed_comparison(expr)) {
+            (Some(typed_value), Some(predicate)) => typed_value.pruning_evaluation(
+                row_range,
+                &predicate.bind(typed_value.dtype())?,
+                mask,
+            ),
+            _ => Ok(MaskFuture::ready(mask)),
+        }
     }
 
     fn filter_evaluation(

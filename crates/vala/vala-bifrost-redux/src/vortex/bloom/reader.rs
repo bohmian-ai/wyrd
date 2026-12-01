@@ -20,7 +20,6 @@ use vortex::array::scalar_fn::builtin::literal::Literal;
 use vortex::array::scalar_fn::builtin::operators::BooleanOperator;
 use vortex::array::scalar_fn::builtin::operators::CompareOperator;
 use vortex::buffer::BitBufferMut;
-use vortex::error::VortexError;
 use vortex::error::VortexResult;
 use vortex::error::vortex_ensure_eq;
 use vortex::expr::BoundExpression;
@@ -151,6 +150,57 @@ impl Probe {
     }
 }
 
+impl BloomReader {
+    /// Reads `zone`'s filter: `None` when the zone has no non-null values.
+    ///
+    /// # Errors
+    ///
+    /// Returns the segment read error, or an error when the segment length differs from the
+    /// directory entry.
+    fn read_filter(
+        &self,
+        zone: &BloomZone,
+    ) -> impl Future<Output = VortexResult<Option<Sbbf>>> + use<> {
+        let request = zone.segment.map(|id| self.segment_source.request(id));
+        let expected = zone.bitset_length;
+        async move {
+            let Some(request) = request else {
+                return Ok(None);
+            };
+            let bytes = request.await?.try_into_host()?.await?;
+            // `Sbbf::new` silently drops a trailing partial block, so the length is checked
+            // against the directory first.
+            vortex_ensure_eq!(
+                bytes.len(),
+                expected,
+                "Bloom filter segment length does not match its directory entry"
+            );
+            Ok(Some(Sbbf::new(bytes.as_slice())))
+        }
+    }
+
+    /// Whether any zone's filter may contain the value hashed as `value`: the probe pruning
+    /// applies to an equality literal, for journeys that choose Bloom-negative values.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the column has no readable Bloom directory or a filter cannot be
+    /// read.
+    #[cfg(feature = "test-support")]
+    pub(super) async fn may_contain(&self, value: &[u8]) -> VortexResult<bool> {
+        let Some(directory) = Option::as_ref(&self.layout) else {
+            vortex::error::vortex_bail!("column {} has no readable Bloom directory", self.name);
+        };
+        let probe = Probe::AnyOf(vec![BloomValue::Owned(value.to_vec())]);
+        for zone in directory.zones() {
+            if probe.may_match(self.read_filter(zone).await?.as_ref()) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+}
+
 impl LayoutReader for BloomReader {
     fn name(&self) -> &Arc<str> {
         &self.name
@@ -205,28 +255,13 @@ impl LayoutReader for BloomReader {
             .cloned()
             .collect();
         let filters = zones.iter().map(|zone| {
-            let request = zone.segment.map(|id| self.segment_source.request(id));
-            let expected = zone.bitset_length;
+            let read = self.read_filter(zone);
             let name = Arc::clone(&self.name);
             async move {
-                let Some(request) = request else {
-                    return Some(None);
-                };
-                let read = async {
-                    let bytes = request.await?.try_into_host()?.await?;
-                    // `Sbbf::new` silently drops a trailing partial block, so the length is
-                    // checked against the directory first.
-                    vortex_ensure_eq!(
-                        bytes.len(),
-                        expected,
-                        "Bloom filter segment length does not match its directory entry"
-                    );
-                    Ok::<_, VortexError>(Sbbf::new(bytes.as_slice()))
-                };
                 // An unreadable filter is skipped and its zone kept, as DataFusion's Parquet
                 // Bloom pruning keeps a row group whose filter it cannot read.
                 match read.await {
-                    Ok(filter) => Some(Some(filter)),
+                    Ok(filter) => Some(filter),
                     Err(error) => {
                         tracing::debug!(column = %name, %error, "skipping unreadable Bloom filter");
                         None

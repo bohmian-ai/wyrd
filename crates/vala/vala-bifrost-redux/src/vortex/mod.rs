@@ -291,6 +291,38 @@ impl<W: Write + Send + 'static> BifrostVortexWriter<W> {
         schema: &Schema,
         object: SealedObjectV1,
     ) -> Result<Self, VortexFormatError> {
+        Self::open(sink, schema, object, None)
+    }
+
+    /// Opens a writer as [`Self::try_new`] does, but repartitioning rows and
+    /// zoning their statistics every `row_block_size` rows, for fixtures that
+    /// need several independently prunable units in a few rows.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::try_new`].
+    #[cfg(feature = "test-support")]
+    pub fn try_new_with_row_block_size(
+        sink: W,
+        schema: &Schema,
+        object: SealedObjectV1,
+        row_block_size: usize,
+    ) -> Result<Self, VortexFormatError> {
+        Self::open(sink, schema, object, Some(row_block_size))
+    }
+
+    /// Opens a writer of `schema` into `sink` for `object`, at the default
+    /// row block size unless `row_block_size` names one.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::try_new`].
+    fn open(
+        sink: W,
+        schema: &Schema,
+        object: SealedObjectV1,
+        row_block_size: Option<usize>,
+    ) -> Result<Self, VortexFormatError> {
         let schema = Arc::new(Schema::new_with_metadata(
             schema
                 .fields()
@@ -331,9 +363,12 @@ impl<W: Write + Send + 'static> BifrostVortexWriter<W> {
             .collect::<VortexResult<Vec<_>>>()?;
         let runtime = CurrentThreadRuntime::new();
         let session = bifrost_session(runtime.handle());
-        let strategy = WriteStrategyBuilder::from_session(&session)
-            .with_table_customizer(move |table| wyrd_table_strategy(table, &columns))
-            .build();
+        let mut strategy = WriteStrategyBuilder::from_session(&session)
+            .with_table_customizer(move |table| wyrd_table_strategy(table, &columns));
+        if let Some(row_block_size) = row_block_size {
+            strategy = strategy.with_row_block_size(row_block_size);
+        }
+        let strategy = strategy.build();
         let sink = Arc::new(Mutex::new(sink));
         let writer = session
             .write_options()
@@ -691,6 +726,176 @@ impl SealedRun {
             )?)
         });
         Ok(SealedBatches(Box::new(batches)))
+    }
+}
+
+/// The physical units one top-level column of a sealed run is stored in:
+/// the Vortex counterparts of a Parquet column's row-group chunks, pages,
+/// dictionary and Bloom filter.
+#[cfg(feature = "test-support")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ColumnUnits {
+    /// Chunks of the column's chunked layout, one when it is not chunked.
+    pub chunks: usize,
+    /// Zones of the column's zone maps: the units its recorded bounds prune.
+    pub zones: usize,
+    /// Whether any part of the column is dictionary encoded.
+    pub dictionary: bool,
+    /// Whether the column carries a `wyrd.bloom.v1` layout.
+    pub bloom: bool,
+}
+
+#[cfg(feature = "test-support")]
+impl SealedRun {
+    /// The layout top-level `column` is stored in.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VortexFormatError::Seal`] when the run has no such column,
+    /// and the Vortex error when the root layout's children cannot be read.
+    fn column_layout(&self, column: &str) -> Result<vortex::layout::LayoutRef, VortexFormatError> {
+        let footer = self.file.footer();
+        footer
+            .dtype()
+            .as_struct_fields_opt()
+            .and_then(|fields| fields.find(column))
+            .and_then(|index| {
+                footer
+                    .layout()
+                    .children()
+                    .map(|c| c.get(index).cloned())
+                    .transpose()
+            })
+            .transpose()?
+            .ok_or_else(|| VortexFormatError::Seal(format!("the run has no column {column}")))
+    }
+
+    /// The physical units top-level `column` is stored in.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VortexFormatError::Seal`] when the run has no such column,
+    /// and the Vortex error when a layout's children cannot be read.
+    pub fn column_units(&self, column: &str) -> Result<ColumnUnits, VortexFormatError> {
+        use vortex::layout::layouts::chunked::Chunked;
+        use vortex::layout::layouts::dict::Dict;
+        use vortex::layout::layouts::zoned::Zoned;
+        fn walk(layout: &vortex::layout::LayoutRef, units: &mut ColumnUnits) -> VortexResult<()> {
+            if layout.as_opt::<bloom::WyrdBloom>().is_some() {
+                units.bloom = true;
+            }
+            if layout.as_opt::<Dict>().is_some() {
+                units.dictionary = true;
+            }
+            if let Some(zoned) = layout.as_opt::<Zoned>() {
+                let zone_len = u64::try_from(zoned.zone_len()).unwrap_or(u64::MAX).max(1);
+                units.zones +=
+                    usize::try_from(zoned.row_count().div_ceil(zone_len)).unwrap_or(usize::MAX);
+            }
+            if layout.as_opt::<Chunked>().is_some() && units.chunks == 0 {
+                units.chunks = layout.nchildren();
+            }
+            for child in layout.children()? {
+                walk(&child, units)?;
+            }
+            Ok(())
+        }
+        let mut units = ColumnUnits::default();
+        walk(&self.column_layout(column)?, &mut units)?;
+        units.chunks = units.chunks.max(1);
+        Ok(units)
+    }
+
+    /// Where each chunk of top-level `column`'s chunked layout starts in the
+    /// file: the offset of the first segment under each chunk, in chunk
+    /// order. These are the Vortex counterpart of a Parquet column's
+    /// row-group split offsets; an unchunked column has one.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VortexFormatError::Seal`] when the run has no such column
+    /// or a chunk holds no segment, and the Vortex error when a layout's
+    /// children cannot be read.
+    pub fn chunk_offsets(&self, column: &str) -> Result<Vec<u64>, VortexFormatError> {
+        use vortex::layout::layouts::chunked::Chunked;
+        let layout = self.column_layout(column)?;
+        let chunked = layout
+            .depth_first_traversal()
+            .find_map(|node| match node {
+                Ok(node) if node.as_opt::<Chunked>().is_some() => Some(Ok(node)),
+                Ok(_) => None,
+                Err(error) => Some(Err(error)),
+            })
+            .transpose()?;
+        let chunks = match chunked {
+            Some(chunked) => chunked.children()?,
+            None => vec![layout],
+        };
+        let segments = self.file.footer().segment_map();
+        chunks
+            .iter()
+            .map(|chunk| {
+                let mut first = None::<u64>;
+                for node in chunk.depth_first_traversal() {
+                    for id in node?.segment_ids() {
+                        let offset = segments
+                            .get(*id as usize)
+                            .ok_or_else(|| {
+                                VortexFormatError::Seal(format!("segment {id} is not in the file"))
+                            })?
+                            .offset;
+                        first = Some(first.map_or(offset, |first| first.min(offset)));
+                    }
+                }
+                first.ok_or_else(|| {
+                    VortexFormatError::Seal(format!("a chunk of {column} holds no segment"))
+                })
+            })
+            .collect()
+    }
+
+    /// Whether any `wyrd.bloom.v1` zone filter of top-level `column` may contain the value
+    /// hashed as `value` (the value's bytes, or an integer's little-endian bytes): the probe the
+    /// reader prunes an equality literal with, for journeys that choose Bloom-negative values.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VortexFormatError::Seal`] when the run has no such column or the column carries
+    /// no Bloom layout, and the Vortex error when a directory does not validate or a filter
+    /// cannot be read.
+    pub fn bloom_may_contain(&self, column: &str, value: &[u8]) -> Result<bool, VortexFormatError> {
+        fn blooms(
+            layout: &vortex::layout::LayoutRef,
+            found: &mut Vec<bloom::WyrdBloomLayout>,
+        ) -> VortexResult<()> {
+            if let Some(bloom) = layout.as_opt::<bloom::WyrdBloom>() {
+                found.push(bloom.clone());
+                return Ok(());
+            }
+            for child in layout.children()? {
+                blooms(&child, found)?;
+            }
+            Ok(())
+        }
+        let mut found = Vec::new();
+        blooms(&self.column_layout(column)?, &mut found)?;
+        if found.is_empty() {
+            return Err(VortexFormatError::Seal(format!(
+                "column {column} carries no Bloom layout"
+            )));
+        }
+        for layout in &found {
+            let hit = self.runtime.block_on(bloom::may_contain(
+                layout,
+                self.file.segment_source(),
+                self.file.session(),
+                value,
+            ))?;
+            if hit {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 }
 

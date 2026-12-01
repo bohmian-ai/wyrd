@@ -370,6 +370,30 @@ impl VTable for WyrdBloom {
     }
 }
 
+/// Whether `layout`'s zone filters may contain the value hashed as `value`, through the same
+/// probe [`BloomReader`] prunes an equality literal with.
+///
+/// # Errors
+///
+/// Returns an error when the directory does not validate or a filter cannot be read.
+#[cfg(feature = "test-support")]
+pub(crate) async fn may_contain(
+    layout: &WyrdBloomLayout,
+    segment_source: Arc<dyn SegmentSource>,
+    session: &VortexSession,
+    value: &[u8],
+) -> VortexResult<bool> {
+    BloomReader::try_new(
+        layout.clone(),
+        Arc::from("bloom probe"),
+        segment_source,
+        session,
+        &LayoutReaderContext::default(),
+    )?
+    .may_contain(value)
+    .await
+}
+
 /// The serialized directory of the `wyrd.bloom.v1` layout.
 ///
 /// Decoding never fails the layout: bytes that are not a directory reach

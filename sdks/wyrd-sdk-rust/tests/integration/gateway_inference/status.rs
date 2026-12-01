@@ -173,8 +173,9 @@ async fn disabled_capture_records_metadata_and_status_reports_quota() {
 /// its row still answers at once, and status reports the shed row to the
 /// calling tenant, with its reason and time, and to no other tenant.
 ///
-/// The outbox holds four writes, so one write fills the share unreserved rows
-/// such as call metadata may use; a barrier holds the next audit write, the
+/// The neighbor tenant is seeded first and the server then restarts with an
+/// outbox of four writes, so one write fills the share unreserved rows such
+/// as call metadata may use; a barrier holds the next audit write, the
 /// administrator's status read, in that share until the call has answered.
 ///
 /// # Panics
@@ -182,9 +183,14 @@ async fn disabled_capture_records_metadata_and_status_reports_quota() {
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires the repository-managed Postgres journey lifecycle"]
 async fn shed_call_row_answers_and_status_reports_the_loss_to_its_tenant() {
-    let inference =
-        Inference::start_with(WyrdTestServer::builder().with_scribe_outbox_capacity_for_test(4))
-            .await;
+    let inference = Inference::start().await;
+    let neighbor_key = inference
+        .deployment
+        .other_tenant_admin("recording-neighbor")
+        .await;
+    let inference = inference
+        .restart_with(WyrdTestServer::builder().with_scribe_outbox_capacity_for_test(4))
+        .await;
     let admin = inference.deployment.admin();
     let gateway = Gateway::connect_with(&admin)
         .await
@@ -196,16 +202,9 @@ async fn shed_call_row_answers_and_status_reports_the_loss_to_its_tenant() {
         })
         .await
         .expect("capture turns off");
-    let neighbor = Gateway::connect_with(
-        &inference.deployment.client(
-            &inference
-                .deployment
-                .other_tenant_admin("recording-neighbor")
-                .await,
-        ),
-    )
-    .await
-    .expect("neighbor handle connects");
+    let neighbor = Gateway::connect_with(&inference.deployment.client(&neighbor_key))
+        .await
+        .expect("neighbor handle connects");
     let server = inference.deployment.server();
     server.flush_bifrost().await.expect("setup settles");
     let before = gateway.status().await.expect("status reads").recording;

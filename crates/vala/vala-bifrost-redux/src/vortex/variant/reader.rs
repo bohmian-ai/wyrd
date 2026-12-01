@@ -5,6 +5,8 @@
 
 use std::any::Any;
 use std::collections::BTreeMap;
+use std::ops::BitAnd;
+use std::ops::BitOr;
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -13,6 +15,7 @@ use arrow_schema::Field;
 use datafusion::functions_variant::get::VariantGetPath;
 use datafusion::functions_variant::get::VariantPathStep;
 use futures_util::FutureExt;
+use futures_util::try_join;
 use vortex::array::IntoArray;
 use vortex::array::MaskFuture;
 use vortex::array::VortexSessionExecute;
@@ -23,9 +26,11 @@ use vortex::array::dtype::FieldMask;
 use vortex::array::dtype::Nullability;
 use vortex::array::dtype::PType;
 use vortex::array::scalar::Scalar;
+use vortex::array::scalar_fn::builtin::boolean::Boolean;
 use vortex::array::scalar_fn::builtin::cast::Cast;
 use vortex::array::scalar_fn::builtin::compare::Compare;
 use vortex::array::scalar_fn::builtin::literal::Literal;
+use vortex::array::scalar_fn::builtin::operators::BooleanOperator;
 use vortex::array::validity::Validity;
 use vortex::arrow::ArrowSessionExt;
 use vortex::encodings::parquet_variant::ParquetVariant;
@@ -33,6 +38,7 @@ use vortex::error::VortexResult;
 use vortex::expr::ArrayExprExt;
 use vortex::expr::BoundExpression;
 use vortex::expr::Expression;
+use vortex::expr::ScalarFnExprExt;
 use vortex::expr::cast;
 use vortex::expr::compare;
 use vortex::expr::get_item;
@@ -42,6 +48,8 @@ use vortex::expr::mask;
 use vortex::expr::or;
 use vortex::expr::pack;
 use vortex::expr::root;
+use vortex::functions::between::Between;
+use vortex::functions::list_contains::ListContains;
 use vortex::functions::variant_get::VariantGet;
 use vortex::functions::variant_get::VariantPathElement;
 use vortex::layout::ArrayFuture;
@@ -268,27 +276,13 @@ impl VariantReader {
         .boxed())
     }
 
-    /// `expr` as a predicate over the `typed_value` child whose statistics prune exactly as
-    /// DataFusion's Parquet pruning prunes a row group for it, or `None` when they cannot.
+    /// Resolves `operand` (`variant_get_text(root, path)` with an optional `CAST`) to
+    /// `(value_expr, residual_expr)` over the `typed_value` child when the path is shredded and
+    /// comparing the typed leaf directly preserves the function's result and order.
     ///
-    /// `expr` must compare `variant_get_text` of a literal path, cast or not, with a literal, where
-    /// [`VariantGetPath::text_stored_value`] names the path's shredded leaf. Wherever the leaf's
-    /// residual `value` is null the function returns the leaf as text, so the predicate is
-    /// `leaf op literal OR residual IS NOT NULL`, which a zone fails only when its residual is all
-    /// null. The leaf is compared as itself only where that keeps the function's result and
-    /// order: a string leaf compared as text, an integer leaf cast to an integer type that holds
-    /// all of its values, and a Boolean leaf cast to Boolean. Any other comparison prunes nothing,
-    /// since Vortex derives a cast's statistics by casting the leaf's own minimum and maximum.
-    fn typed_comparison(&self, expr: &BoundExpression) -> Option<Expression> {
-        let operator = *expr.as_opt::<Compare>()?;
-        let (operand, operator, literal) = match (
-            expr.child(0).as_opt::<Literal>(),
-            expr.child(1).as_opt::<Literal>(),
-        ) {
-            (None, Some(literal)) => (expr.child(0), operator, literal),
-            (Some(literal), None) => (expr.child(1), operator.swap(), literal),
-            _ => return None,
-        };
+    /// Any cast targets `target.as_nullable()` so pruning evaluation over an all-null `typed_value`
+    /// zone never fails on a non-nullable cast target.
+    fn typed_operand(&self, operand: &BoundExpression) -> Option<(Expression, Expression)> {
         let (call, target) = match operand.as_opt::<Cast>() {
             Some(target) => (operand.child(0), Some(target)),
             None => (operand, None),
@@ -323,15 +317,62 @@ impl VariantReader {
             (Some(target @ DType::Primitive(to, _)), DType::Primitive(from, _))
                 if holds_every(*from, *to) =>
             {
-                cast(typed, target.clone())
+                cast(typed, target.as_nullable())
             }
-            (Some(target @ DType::Bool(_)), DType::Bool(_)) => cast(typed, target.clone()),
+            (Some(target @ DType::Bool(_)), DType::Bool(_)) => cast(typed, target.as_nullable()),
             _ => return None,
         };
-        Some(or(
-            compare(operator, value, lit(literal.clone())),
-            is_not_null(field(&residual_path)),
-        ))
+        Some((value, field(&residual_path)))
+    }
+
+    /// `expr` as a leaf predicate over the `typed_value` child whose statistics prune as
+    /// DataFusion's Parquet pruning prunes a row group for it, or `None` when they cannot.
+    ///
+    /// Supports `Compare`, `Between`, and `ListContains` (`IN`) over a shredded
+    /// [`VariantGetPath::text_stored_value`] leaf. Wherever the leaf's residual `value` is null
+    /// the function returns the leaf as text, so each leaf predicate is guarded by
+    /// `OR residual IS NOT NULL`, which a zone fails only when its residual is all null.
+    fn typed_predicate(&self, expr: &BoundExpression) -> Option<Expression> {
+        if let Some(&operator) = expr.as_opt::<Compare>() {
+            let (operand, operator, literal) = match (
+                expr.child(0).as_opt::<Literal>(),
+                expr.child(1).as_opt::<Literal>(),
+            ) {
+                (None, Some(literal)) => (expr.child(0), operator, literal),
+                (Some(literal), None) => (expr.child(1), operator.swap(), literal),
+                _ => return None,
+            };
+            let (value, residual) = self.typed_operand(operand)?;
+            return Some(or(
+                compare(operator, value, lit(literal.clone())),
+                is_not_null(residual),
+            ));
+        }
+        if let Some(options) = expr.as_opt::<Between>() {
+            let lower = expr.child(1).as_opt::<Literal>()?;
+            let upper = expr.child(2).as_opt::<Literal>()?;
+            let (value, residual) = self.typed_operand(expr.child(0))?;
+            return Some(or(
+                Between.new_expr(
+                    options.clone(),
+                    [value, lit(lower.clone()), lit(upper.clone())],
+                ),
+                is_not_null(residual),
+            ));
+        }
+        if let Some(&options) = expr.as_opt::<ListContains>() {
+            let list = expr.child(0);
+            if !list.children().is_empty() || list.is_root() {
+                return None;
+            }
+            let list_expr = Expression::try_new(list.as_scalar()?.clone(), []).ok()?;
+            let (value, residual) = self.typed_operand(expr.child(1))?;
+            return Some(or(
+                ListContains.new_expr(options, [list_expr, value]),
+                is_not_null(residual),
+            ));
+        }
+        None
     }
 
     fn children(&self) -> impl Iterator<Item = &LayoutReaderRef> {
@@ -462,9 +503,26 @@ impl LayoutReader for VariantReader {
         expr: &BoundExpression,
         mask: Mask,
     ) -> VortexResult<MaskFuture> {
-        // Only a comparison of a shredded leaf's stored value has statistics; the children's
+        // Combine `AND`/`OR` masks recursively so compound predicates on one Variant column
+        // (ranges, multi-key filters, or partially shredded conjuncts) still prune shredded leaves.
+        if let Some(operator @ (BooleanOperator::And | BooleanOperator::Or)) =
+            expr.as_opt::<Boolean>().copied()
+        {
+            let lhs = self.pruning_evaluation(row_range, expr.child(0), mask.clone())?;
+            let rhs = self.pruning_evaluation(row_range, expr.child(1), mask.clone())?;
+            return Ok(MaskFuture::new(mask.len(), async move {
+                let (lhs, rhs) = try_join!(lhs, rhs)?;
+                Ok(if operator == BooleanOperator::And {
+                    lhs.bitand(&rhs)
+                } else {
+                    lhs.bitor(&rhs)
+                })
+            }));
+        }
+
+        // Only a predicate over a shredded leaf's stored value has statistics; the children's
         // statistics prove nothing about any other use of the Variant.
-        match (&self.typed_value, self.typed_comparison(expr)) {
+        match (&self.typed_value, self.typed_predicate(expr)) {
             (Some(typed_value), Some(predicate)) => typed_value.pruning_evaluation(
                 row_range,
                 &predicate.bind(typed_value.dtype())?,

@@ -610,3 +610,174 @@ async fn typed_statistics_prune_at(a_type: &DataType) -> VortexResult<()> {
     }
     Ok(())
 }
+
+/// Compound predicates (`AND`, `OR`, `BETWEEN`, `IN`) over one Variant column prune shredded
+/// zones just as DataFusion's `PruningPredicate` does over Parquet shredded leaves, and a
+/// non-nullable cast target does not fail pruning evaluation on an all-null `typed_value` leaf.
+#[tokio::test]
+async fn compound_variant_predicates_prune_zones_for_and_or_between_and_in() -> VortexResult<()> {
+    use arrow_schema::Field;
+    use arrow_schema::Fields;
+    use vortex::VortexSessionDefault;
+    use vortex::array::arrays::PrimitiveArray;
+    use vortex::array::arrays::StructArray;
+    use vortex::array::dtype::DType;
+    use vortex::array::dtype::FieldNames;
+    use vortex::array::dtype::Nullability;
+    use vortex::array::dtype::PType;
+    use vortex::array::scalar::Scalar;
+    use vortex::array::scalar_fn::builtin::operators::CompareOperator;
+    use vortex::array::validity::Validity;
+    use vortex::buffer::ByteBufferMut;
+    use vortex::expr::and;
+    use vortex::expr::cast;
+    use vortex::expr::compare;
+    use vortex::expr::get_item;
+    use vortex::expr::lit;
+    use vortex::expr::or;
+    use vortex::file::OpenOptionsSessionExt;
+    use vortex::file::WriteOptionsSessionExt;
+    use vortex::file::WriteStrategyBuilder;
+    use vortex::functions::between::Between;
+    use vortex::functions::between::BetweenOptions;
+    use vortex::functions::between::StrictComparison;
+    use vortex::functions::expr::in_list_of;
+
+    use crate::vortex::edition::initialize;
+    use crate::vortex::edition::wyrd_table_strategy;
+
+    let session = VortexSession::default();
+    initialize(&session)?;
+    let shredding = DataType::Struct(Fields::from(vec![
+        Field::new("a", DataType::Int64, true),
+        Field::new("b", DataType::Utf8, true),
+    ]));
+    // 4 zones of 2 rows each; zone 3 has `a` all-null in typed_value (only `b` present) so we
+    // also exercise non-nullable cast target pruning on an all-null typed leaf.
+    let json: ArrowArrayRef = Arc::new(StringArray::from(vec![
+        r#"{"a": 1, "b": "x"}"#,
+        r#"{"a": 2, "b": "x"}"#,
+        r#"{"a": 10, "b": "y"}"#,
+        r#"{"a": 20, "b": "y"}"#,
+        r#"{"a": 100, "b": "z"}"#,
+        r#"{"a": 200, "b": "z"}"#,
+        r#"{"b": "w"}"#,
+        r#"{"b": "w"}"#,
+    ]));
+    let variant = ParquetVariant::from_arrow_variant(
+        &shred_variant(&json_to_variant(&json)?, &shredding)?,
+        &session.arrow(),
+    )?;
+    let table = StructArray::try_new(
+        FieldNames::from(["id", "v"]),
+        vec![PrimitiveArray::from_iter(1..=8i64).into_array(), variant],
+        8,
+        Validity::NonNullable,
+    )?
+    .into_array();
+    let strategy = WriteStrategyBuilder::from_session(&session)
+        .with_row_block_size(2)
+        .with_table_customizer(|table| wyrd_table_strategy(table, &[]))
+        .build();
+    let mut bytes = ByteBufferMut::empty();
+    session
+        .write_options()
+        .with_strategy(strategy)
+        .write(&mut bytes, table.to_array_stream())
+        .await?;
+    let file = session.open_options().open_buffer(bytes.freeze())?;
+    let reader = file.layout_reader()?;
+
+    let path = |key: &str| {
+        VariantGetPath::new(vec![VariantPathStep::Key(key.to_owned())]).expect("non-empty path")
+    };
+    let text = |key: &str| {
+        WyrdVariantGet.new_expr(
+            WyrdVariantGetOptions::new(path(key), true),
+            [get_item("v", root())],
+        )
+    };
+    let a_i64 = || {
+        cast(
+            text("a"),
+            DType::Primitive(PType::I64, Nullability::Nullable),
+        )
+    };
+    let a_i64_non_null = || {
+        cast(
+            text("a"),
+            DType::Primitive(PType::I64, Nullability::NonNullable),
+        )
+    };
+    let b_utf8 = || text("b");
+    let cmp = |op, l, r| compare(op, l, r);
+
+    let in_expr = in_list_of(
+        a_i64(),
+        DType::Primitive(PType::I64, Nullability::Nullable),
+        vec![
+            Scalar::primitive(1_i64, Nullability::Nullable),
+            Scalar::primitive(200_i64, Nullability::Nullable),
+        ],
+    )?;
+
+    let between_expr = Between.new_expr(
+        BetweenOptions {
+            lower_strict: StrictComparison::NonStrict,
+            upper_strict: StrictComparison::NonStrict,
+        },
+        [a_i64(), lit(10_i64), lit(25_i64)],
+    );
+
+    let cases: Vec<(&str, Expression, Vec<usize>)> = vec![
+        (
+            "AND range on one key",
+            and(
+                cmp(CompareOperator::Gte, a_i64(), lit(10_i64)),
+                cmp(CompareOperator::Lt, a_i64(), lit(50_i64)),
+            ),
+            vec![1],
+        ),
+        (
+            "AND across two keys",
+            and(
+                cmp(CompareOperator::Gte, a_i64(), lit(10_i64)),
+                cmp(CompareOperator::Eq, b_utf8(), lit("z")),
+            ),
+            vec![2],
+        ),
+        (
+            "OR on one key",
+            or(
+                cmp(CompareOperator::Eq, a_i64(), lit(1_i64)),
+                cmp(CompareOperator::Eq, a_i64(), lit(100_i64)),
+            ),
+            vec![0, 2],
+        ),
+        (
+            "OR across two keys",
+            or(
+                cmp(CompareOperator::Eq, a_i64(), lit(2_i64)),
+                cmp(CompareOperator::Eq, b_utf8(), lit("z")),
+            ),
+            vec![0, 2],
+        ),
+        ("BETWEEN", between_expr, vec![1]),
+        ("IN list", in_expr, vec![0, 2]),
+        (
+            "non-nullable cast target over all-null zone",
+            cmp(CompareOperator::Eq, a_i64_non_null(), lit(10_i64)),
+            vec![1],
+        ),
+    ];
+
+    for (label, filter, retained) in cases {
+        let bound = filter.bind(file.dtype())?;
+        let mask = reader
+            .pruning_evaluation(&(0..8), &bound, Mask::new_true(8))?
+            .await?;
+        let zones: Vec<usize> = (0..4).filter(|zone| mask.value(zone * 2)).collect();
+        assert_eq!(zones, retained, "case {label:?}: {filter}");
+    }
+    Ok(())
+}

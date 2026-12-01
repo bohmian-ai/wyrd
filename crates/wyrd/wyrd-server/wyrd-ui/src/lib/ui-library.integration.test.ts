@@ -4,7 +4,7 @@
  * `@wyrd/testing` over repository Postgres, through the SDK, the MCP endpoint,
  * and the BFF's real browser session. Nothing here mocks the server.
  */
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Client, StreamableHTTPClientTransport } from '@modelcontextprotocol/client';
@@ -67,6 +67,7 @@ import { browserSessions } from '$lib/server/auth/browser-sessions';
 import { AGENT, PROMPT, agent as agentCard, card, inventory, notFound, observeAnswer, prompts, registered, related, series, summary, timeseries } from '$lib/ui-fixtures';
 import { OVERVIEW_RANGE, declarePolicy, exportOtlp, nanos, seedOverview, seedPopulated, seedSignals } from '$lib/ui-signals.integration';
 import { overviewDashboard } from '$lib/observe-host';
+import { verifySupport } from '$lib/server/support';
 import { POST as loadPanel } from '../routes/t/[tenantKey]/ui/load/+server';
 import { POST as cancelExecution } from '../routes/t/[tenantKey]/verify/executions/[executionId]/cancel/+server';
 import { POST as decideApproval } from '../routes/t/[tenantKey]/verify/executions/[executionId]/approvals/[approvalId]/+server';
@@ -2144,6 +2145,52 @@ reviewed('Verify lists pending work admitted for a pull request by its recorded 
   expect(reads.map((read) => read.op === 'bifrost.query' && read.sql.includes('pull_request_reviews'))).toEqual([false]);
   // A pull request filter reads the review record and finds the same rows.
   expect((await shown([{ column: 'pull_request', value: `${name}#7` }])).length).toBe(3);
+
+  // A Service Card shares the Repository's name and records one direct execution.
+  const service = mkdtempSync(join(tmpdir(), 'wyrd-ui-same-name-'));
+  copyFileSync(fixture('cards/observe_a_run/service-check.yaml'), join(service, 'service-check.yaml'));
+  writeFileSync(join(service, 'service.yaml'), `apiVersion: wyrd/v1\nkind: Service\nmetadata: {name: ${name}, version: 1.0.0}\nspec:\n  service_type: agent\n  verified_by:\n    - verifier: ./service-check.yaml\n`);
+  const cards = await Cards.connect({ client: admin });
+  const declaredService = await cards.declareFromPath(join(service, 'service.yaml'));
+  const bundle = mkdtempSync(join(tmpdir(), 'wyrd-ui-same-name-bundle-'));
+  await cards.pull(declaredService.root, bundle);
+  const desk = WyrdState.fromPath(bundle, { client: WyrdClient.connect({ credential: (await runtimeAccount({ kind: 'Service', name }, admin)).key }) });
+  const direct = await desk.run().observe.verify('service-check', 'yes');
+  await desk.shutdown();
+  await vi.waitFor(async () => expect(await shown([])).toHaveLength(4), { timeout: 30_000, interval: 500 });
+  const sameName = (await shown([])).filter((row) => row.subject_kind !== 'Repository');
+  expect(sameName.map((row) => [row.execution_id, row.subject_kind, row.subject_name, row.repository])).toEqual([[direct.execution_id, 'Service', name, null]]);
+  // The Repository filter and facet still name the three Repository executions alone; the subject name names all four.
+  expect((await shown([{ column: 'repository', value: name }])).map((row) => row.execution_id).sort()).toEqual(rows.map((row) => row.execution_id).sort());
+  expect((await shown([{ column: 'subject_name', value: name }])).length).toBe(4);
+  const recounted = await loadFacetRail({ signal: 'executions', facets: ['repository'] }, context);
+  if (recounted.result.state !== 'populated') throw new Error(JSON.stringify(recounted.result));
+  expect(recounted.result.data.facets[0].values.rows.filter(([value]) => value !== null)).toEqual([[name, 3]]);
+
+  // A custom Card-read role at the Repository family: Card read compiles to execution read at that family, so it reads the three Repository executions and not the same-name Service's.
+  const principals = await Principals.connect({ client: admin });
+  await principals.putRole('repository_reader', { operations: [{ resource: 'cards', action: 'read' }] });
+  const family = WyrdClient.connect({
+    credential: (await principals.createServicePrincipal({ name: 'verify-family-reader', assignments: [{ role: 'repository_reader', scope: { card: { family: { kind: 'Repository', name } } } }] })).credential
+  });
+  const familyContext = { ...context, executor: nodeExecutor(family) };
+  const familyList = await loadRecordTable({ signal: 'executions', columns: ['subject_kind'], where: [{ column: 'pull_request', value: `${name}#7` }] }, familyContext);
+  if (familyList.result.state !== 'populated') throw new Error(JSON.stringify(familyList.result));
+  expect(familyList.result.data.rows.rows.length).toBe(3);
+  expect((await loadRecordTable({ signal: 'executions', where: [{ column: 'subject_name', value: name }] }, familyContext)).result).toMatchObject({ state: 'populated', data: { rows: { rows: { length: 3 } } } });
+  // The Verifier facet counts its executions, and only the Verifier names it was not granted are refused: that section shows the UID while the counts stay.
+  const familySupport = await verifySupport([], [{ signal: 'executions', facets: ['verifier_card_uid'] }, { signal: 'executions', facets: ['pull_request'] }], familyContext);
+  const verifierRows = familySupport.facets.verifier_card_uid.result.state === 'populated' ? familySupport.facets.verifier_card_uid.result.data.facets[0].values.rows : [];
+  expect(verifierRows.reduce((sum, [, count]) => sum + Number(count), 0)).toBe(3);
+  expect(verifierRows.map(([uid]) => familySupport.labels[String(uid)])).toEqual(verifierRows.map(() => undefined));
+  expect(familySupport.facets.pull_request.result).toMatchObject({ state: 'populated', data: { facets: [{ values: { rows: [[`${name}#7`, 3]] } }] } });
+  expect(familySupport.charts.verdicts.result.state).not.toBe('denied');
+
+  // A custom role without execution read: the pull request filter is refused with the list and its facet, never dropped to show the unfiltered population.
+  const refusedContext = { ...context, executor: nodeExecutor(WyrdClient.connect({ credential: server.scopedApiKey('verify_pr_denied', ['verifier:read']) })) };
+  const prFilter = [{ column: 'pull_request', value: `${name}#7` }];
+  expect((await loadRecordTable({ signal: 'executions', where: prFilter }, refusedContext)).result).toMatchObject({ state: 'denied', problem: { code: DENIED } });
+  expect((await loadFacetRail({ signal: 'executions', facets: ['status'], where: prFilter }, refusedContext)).result).toMatchObject({ state: 'denied', problem: { code: DENIED } });
 });
 
 /** The `coding-verifier` statement every request of its `spans-reviewed` check carries. */

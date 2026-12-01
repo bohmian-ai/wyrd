@@ -695,7 +695,6 @@ pub(crate) mod tests {
             .block_on(writer.finish_with_metadata(segments))
             .expect("footer writes");
         Arc::try_unwrap(sink)
-            .ok()
             .expect("the sink is released")
             .into_inner()
             .expect("the sink is not poisoned")

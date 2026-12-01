@@ -569,6 +569,75 @@ Proof: existing Dashboard browser/SDK-native journeys, Dashboard host tests and
 analytics/Oracle owner tests for changed range enforcement. Reuse current revision,
 sharing and permission tests; no separate StatStrip or saved-asset framework.
 
+Evidence (commits `467ee5318`, `b69df6410`):
+
+- **Retained / adapted / removed.**
+  - Removed: Oracle `restrict_scan_range` (blanket `[from,to)` filter on every
+    scan of a chart/panel read, refusal of tables without a time column) and
+    its unit test; `AuthorizedQueryContext::range`/`bounded_to`;
+    `QueryArguments::range`; the `range` argument of `stream_scoped_query`;
+    `OracleTableProvider::time_column`; wire field `ExecutedQuery.range`
+    (regenerated `card-types.ts`, authored `.pyi` updated).
+  - Adapted: `Analytics::prepare` resolves the range once per execution and
+    reaches SQL only through declared `range_start`/`range_end`/`bucket`
+    bindings; `wyrd-design.md` § Saved analytics → Execution states the
+    SQL-owned-time contract (built-in/shared SQL carries its own time/identity
+    predicates; authored SQL is windowed only by its range bindings; no claim
+    of automatic custom-SQL pruning).
+  - Retained unchanged: population restriction, payload gate, viewer
+    authority, admission/cancellation, 30 s deadline / 5000 rows / 4 MiB caps,
+    24-panel limit, four concurrent reads, request-local dedup (key is SQL,
+    binds, population), pins/revisions/sharing/archive/schema drift, Overview
+    Save as dashboard (S1: range/bucket bindings + typed variables; built-in
+    Overview SQL already has explicit time predicates, `observe.ts:111`), all
+    Dashboard UI/host code.
+- **Range enforcement (owner test).** `pg_analytics.rs:1644`
+  `a_dashboard_range_reaches_a_chart_only_through_its_range_bindings`: plain
+  and CTE charts binding the range count 1 over 15m / 2 over 4d and open one
+  file fewer; an unbound chart counts 2/2 and opens the same files (the
+  executor adds no window). Replaces the old injection-pinning test.
+- **Metadata/analytical ceilings.** `pg_analytics.rs:1032` (StatementLog):
+  execute = 3 analytics SELECTs (dashboard, chart pins, query pins) at 1 and
+  24 panels and 24 placements of one chart; empty dashboard 1; 24 identical
+  panels = 1 Bifrost read. Concurrency cap: `service.rs`
+  `panel_reads_never_exceed_the_concurrency_cap`; >24 panels refused:
+  `wyrd-spec` `dashboards_are_bounded_read_only_chart_layouts`.
+- **Workflows / permissions (reused).** `pg_analytics.rs:208` pins/revisions,
+  `:355` sharing never publishes private dependencies, `:531` archive keeps
+  pins and grants no data, `:738` panels run independently as the viewer
+  (refused panel isolated), `:884` unsaved definitions, `:1590` family charts.
+- **Page/HTTP ceilings.** Browser `ui-pages.integration.test.ts:5468`: list =
+  1 asset-list call; open = 1 execute, 1 Bifrost read, no `/run`; range change
+  = 1 execute/1 read; Edit + picker = 1 chart-list call per page, 0 reads;
+  stale save keeps draft; save = PUT + 1 execute; Share opened = 1 access
+  call, 0 reads (`:5586`, new); duplicate = copy + 1 execute; unshared
+  reader gets 404. Overview copy: `:963` (save, reopen as viewer, edit →
+  revision 2, built-in unchanged); `ui-library.integration.test.ts:1024`
+  copy carries the executed SQL. Refused-execution fallback (execute + one
+  definition GET), typed URL variables: `ui-pages.test.ts:3231`; access and
+  picker paging: `:3253`; Save as dashboard posts once, reads no telemetry:
+  `:2126`; reuse on redraw, abort, per-panel outcomes, explicit pin update:
+  `dashboards-host.test.ts:36`–`:118`. Preview = one `/analytics/execute`
+  (shared executor, measured at `ui-pages.integration.test.ts:7142`).
+- **Commands.** `mise exec -- scripts/postgres/with-test-postgres.sh -- bash
+  -lc "mise run db:migrate:inner && cargo nextest run --locked -p wyrd-server
+  --test integration --run-ignored=all -E 'test(=pg_analytics::<name>)|…'"`
+  for the eight tests above: 8 passed. `cargo nextest run --locked -p
+  wyrd-server --lib -E
+  'test(=components::analytics::service::tests::panel_reads_never_exceed_the_concurrency_cap)'`:
+  1 passed. UI (`WYRD_UI_INTEGRATION=1`): `ui-pages.integration.test.ts -t
+  '^(a dashboard reads every panel in one execution per range, edits as a
+  draft, merges a stale save and duplicates|Observe Overview investigates one
+  population and opens each signal with its context)$'` 2 passed;
+  `ui-library.integration.test.ts -t '^Overview counts each observed root
+  once and each Service its own entry spans$'` 1 passed. `mise run fmt`,
+  `lints`, `codegen:check`, `docs:check`, `ui:check` (197 passed): exit 0.
+- **Limitations.** Custom SQL that binds no range now reads every partition
+  its predicates allow (approved contract). The browser journey does not
+  grant/revoke through the drawer; grant/revoke call counts are host-tested
+  (`ui-pages.test.ts:3283`) and sharing semantics are `pg_analytics.rs:355`.
+  No EXPLAIN added: no built-in SQL or metadata read changed.
+
 ### 7. Verify discovery finds the same execution population everywhere
 
 Maps: REQ-001/030/033.

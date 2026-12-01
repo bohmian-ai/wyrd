@@ -2009,6 +2009,33 @@ impl WyrdTestServer {
         namespace: BifrostNamespace,
         table_name: &str,
     ) -> Result<BTreeSet<String>, WyrdTestServerError> {
+        fn collect_leaf_paths(
+            prefix: &str,
+            data_type: &arrow::datatypes::DataType,
+            paths: &mut BTreeSet<String>,
+        ) {
+            match data_type {
+                arrow::datatypes::DataType::Struct(fields) => {
+                    for field in fields {
+                        let next = format!("{prefix}.{}", field.name());
+                        collect_leaf_paths(&next, field.data_type(), paths);
+                    }
+                }
+                arrow::datatypes::DataType::List(item)
+                | arrow::datatypes::DataType::LargeList(item)
+                | arrow::datatypes::DataType::FixedSizeList(item, _) => {
+                    let next = format!("{prefix}.list.{}", item.name());
+                    collect_leaf_paths(&next, item.data_type(), paths);
+                }
+                arrow::datatypes::DataType::Map(entries, _) => {
+                    let next = format!("{prefix}.{}", entries.name());
+                    collect_leaf_paths(&next, entries.data_type(), paths);
+                }
+                _ => {
+                    paths.insert(prefix.to_owned());
+                }
+            }
+        }
         let start = |error: &dyn std::fmt::Display| WyrdTestServerError::Start(error.to_string());
         let binding = TenantTableBinding::resolve((tenant, TableRef::new(namespace, table_name)))
             .map_err(|error| start(&error))?;
@@ -2030,17 +2057,14 @@ impl WyrdTestServer {
                 .read()
                 .await
                 .map_err(|error| start(&error))?;
-            let footer = parquet::file::metadata::ParquetMetaDataReader::new()
-                .parse_and_finish(&bytes)
+            let copy = tempfile::NamedTempFile::new().map_err(|error| start(&error))?;
+            std::fs::write(copy.path(), &bytes).map_err(|error| start(&error))?;
+            let run = vala_bifrost_redux::vortex::SealedRun::open(copy.path(), tenant)
                 .map_err(|error| start(&error))?;
-            paths.extend(
-                footer
-                    .file_metadata()
-                    .schema_descr()
-                    .columns()
-                    .iter()
-                    .map(|column| column.path().string()),
-            );
+            let schema = run.stored_schema().map_err(|error| start(&error))?;
+            for field in schema.fields() {
+                collect_leaf_paths(field.name(), field.data_type(), &mut paths);
+            }
         }
         Ok(paths)
     }

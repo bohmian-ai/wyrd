@@ -29,7 +29,6 @@ use super::fixture::Journey;
 use super::{CASE, Catalog, PAGES, RESIDENCES, Statement, observation, param, seed};
 use crate::query::isolated::SUCCESS;
 use crate::query::run::{self, Admission, Outcome, Sender, WRONG_RESULT, micros};
-use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 
 use crate::query::telemetry::Telemetry;
 use crate::query::{
@@ -453,7 +452,7 @@ impl Ui {
     }
 }
 
-/// The rows in `table`'s published Parquet files under `server`'s store,
+/// The rows in `table`'s published Vortex files under `server`'s store,
 /// from each file's footer.
 ///
 /// # Errors
@@ -464,11 +463,11 @@ fn published_rows(server: &LocalServer, table: &str) -> Result<i64, String> {
     table_files(&server.storage_dir(), table)
         .iter()
         .try_fold(0, |rows, path| {
-            let file = std::fs::File::open(path)
+            let run = vala_bifrost_redux::vortex::SealedRun::open_recovered(path)
                 .map_err(|error| format!("{}: {error}", path.display()))?;
-            let builder = ParquetRecordBatchReaderBuilder::try_new(file)
+            let count = i64::try_from(run.footer().row_count())
                 .map_err(|error| format!("{}: {error}", path.display()))?;
-            Ok(rows + builder.metadata().file_metadata().num_rows())
+            Ok(rows + count)
         })
 }
 

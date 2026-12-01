@@ -967,13 +967,21 @@ async fn assert_live_layout_truth(
             .bytes()
             .await
             .expect("live object body");
-        let batches = parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(bytes)
-            .expect("live object is Parquet")
-            .build()
+        let copy = tempfile::NamedTempFile::new().expect("live object copy opens");
+        std::fs::write(copy.path(), &bytes).expect("live object copy writes");
+        let run = vala_bifrost_redux::vortex::SealedRun::open(copy.path(), binding.tenant)
+            .expect("live object is a sealed Vortex object");
+        let run_schema = std::sync::Arc::clone(run.seal().schema());
+        let batches = run
+            .into_batches(None, usize::MAX)
             .expect("live object reader")
             .collect::<Result<Vec<_>, _>>()
             .expect("live object rows");
-        let batch = arrow::compute::concat_batches(&batches[0].schema(), &batches)
+        assert!(
+            !batches.is_empty(),
+            "{stage}: {path} contains at least one batch"
+        );
+        let batch = arrow::compute::concat_batches(&run_schema, &batches)
             .expect("live object rows concatenate");
         let spec = metadata
             .partition_spec_by_id(file.partition_spec_id)

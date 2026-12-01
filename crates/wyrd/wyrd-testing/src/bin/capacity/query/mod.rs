@@ -2242,7 +2242,7 @@ pub fn parquet_bytes(root: &Path, table: &str) -> u64 {
         .sum()
 }
 
-/// Every Parquet object under the `file://` store rooted at `root`, with
+/// Every Vortex data object under the `file://` store rooted at `root`, with
 /// its size.
 fn parquet(root: &Path) -> Vec<(std::path::PathBuf, u64)> {
     let mut found = Vec::new();
@@ -2258,7 +2258,7 @@ fn parquet(root: &Path) -> Vec<(std::path::PathBuf, u64)> {
                 pending.push(path);
             } else if path
                 .extension()
-                .is_some_and(|extension| extension == "parquet")
+                .is_some_and(|extension| extension == vala_bifrost_redux::vortex::VORTEX_EXTENSION)
             {
                 let bytes = std::fs::metadata(&path).map_or(0, |metadata| metadata.len());
                 found.push((path, bytes));
@@ -2425,11 +2425,11 @@ mod tests {
     fn parquet_bytes_count_only_the_tables_own_objects() {
         let root = tempfile::tempdir().expect("store");
         for (key, bytes) in [
-            ("tenants/t/traces/spans/data/a.parquet", 3),
-            ("tenants/t/traces/spans/data/b.parquet", 4),
+            ("tenants/t/traces/spans/data/a.vortex", 3),
+            ("tenants/t/traces/spans/data/b.vortex", 4),
             ("tenants/t/traces/spans/metadata/v1.json", 50),
-            ("tenants/t/traces/spans_old/data/c.parquet", 100),
-            ("tenants/t/logs/records/data/d.parquet", 200),
+            ("tenants/t/traces/spans_old/data/c.vortex", 100),
+            ("tenants/t/logs/records/data/d.vortex", 200),
         ] {
             let path = root.path().join(key);
             std::fs::create_dir_all(path.parent().expect("parent")).expect("directory");

@@ -870,18 +870,17 @@ fn shredding_fault(keys: &[String]) -> Option<String> {
         .then(|| format!("missing {missing:?}, unexpected {extra:?}"))
 }
 
-/// The keys shredded under `attributes.typed_value` in the Parquet file at
-/// `path`; `None` when it is not a span file (no `span_id`), empty when it
+/// The keys shredded under `attributes.typed_value` in the sealed Vortex file
+/// at `path`; `None` when it is not a span file (no `span_id`), empty when it
 /// is unshredded.
 ///
 /// # Errors
 ///
-/// Returns the open, footer, or schema-conversion failure.
+/// Returns the open, seal, or schema-conversion failure.
 fn shredded_keys(path: &std::path::Path) -> std::result::Result<Option<Vec<String>>, String> {
-    let file = std::fs::File::open(path).map_err(|error| error.to_string())?;
-    let builder = parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(file)
+    let run = vala_bifrost_redux::vortex::SealedRun::open_recovered(path)
         .map_err(|error| error.to_string())?;
-    let schema = builder.schema();
+    let schema = run.stored_schema().map_err(|error| error.to_string())?;
     let (Ok(_), Ok(attributes)) = (
         schema.field_with_name("span_id"),
         schema.field_with_name("attributes"),

@@ -366,6 +366,30 @@ pub fn bloom_columns(footer: &Footer) -> std::collections::BTreeSet<String> {
         .collect()
 }
 
+/// Total Bloom filter bitset bytes the footer's `wyrd.bloom.v1` layouts record.
+#[must_use]
+pub fn bloom_bytes(footer: &Footer) -> u64 {
+    fn sum(layout: &LayoutRef) -> u64 {
+        let own: u64 = layout
+            .as_opt::<WyrdBloom>()
+            .and_then(|bloom| Option::as_ref(bloom))
+            .map_or(0, |data| {
+                data.zones()
+                    .iter()
+                    .map(|zone| u64::try_from(zone.bitset_length).unwrap_or(u64::MAX))
+                    .sum()
+            });
+        let children: u64 = layout
+            .children()
+            .into_iter()
+            .flatten()
+            .map(|child| sum(&child))
+            .sum();
+        own + children
+    }
+    sum(footer.layout())
+}
+
 /// Uncompressed bytes the footer records for the top-level columns `covers`
 /// selects, every leaf beneath each counted.
 #[must_use]

@@ -18,7 +18,7 @@ import { AGREES, assistantTest, judgeReply } from '../../../../../../sdks/wyrd-s
 import { declared, fixture, groupExecution, runtimeAccount, scheduledResult, serverTest } from '../../../../../../sdks/wyrd-sdk-ts/wyrd/tests/support/server';
 import { Analytics, Bifrost, Cards, GithubConnection, Principals, WyrdClient, WyrdState, verify, type CardTypes } from 'wyrd-ai';
 import { z } from 'zod';
-import { bucketFor, loadExecution, loadRecordTable, type WireRequest } from 'wyrd-ai-ui/loaders';
+import { bucketFor, loadExecution, loadRecordTable, overviewBucket, overviewQueries, type WireRequest } from 'wyrd-ai-ui/loaders';
 import { nodeExecutor } from 'wyrd-ai-ui/node';
 import { fmtClock, fmtMoney, fmtSeconds, fmtWhen, overviewRead, shapeOverview, windowOf } from '$lib/gateway';
 import { OVERVIEW_RANGE, declarePolicy, exportOtlp, nanos, seedOverview, seedSignals } from '$lib/ui-signals.integration';
@@ -748,6 +748,15 @@ test('Observe Overview investigates one population and opens each signal with it
   const tenant = 'ui-overview';
   const adminKey = server.bootstrapServiceInTenant(server.seedTenant(tenant), ['admin'], 'ui-overview-admin');
   await seedOverview(server, adminKey);
+  // Thirteen more Services, each answering one server span inside a trace it does not start: fifteen names in all.
+  const workers = Array.from({ length: 13 }, (_, n) => `payments-reconciliation-worker-${String(n).padStart(2, '0')}`);
+  await exportOtlp(server, adminKey, '/v1/traces', {
+    resourceSpans: workers.map((name, n) => ({
+      resource: { attributes: [{ key: 'service.name', value: { stringValue: name } }, { key: 'service.version', value: { stringValue: '1.0.0' } }, { key: 'deployment.environment', value: { stringValue: 'production' } }] },
+      scopeSpans: [{ scope: { name: 'wyrd-ui-overview-workers' }, spans: [{ traceId: `d${String(n).padStart(31, '0')}`, spanId: `d${String(n).padStart(15, '0')}`, parentSpanId: 'a000000000000001', name: 'reconcile', kind: 2, startTimeUnixNano: nanos('2026-10-20T02:00:00Z'), endTimeUnixNano: nanos('2026-10-20T02:00:00Z', 5_000_000n), status: { code: 1 } }] }]
+    }))
+  });
+  server.flushBifrost();
   const page = await signIn(ui.browser, ui.base, tenant, adminKey);
   const base = `/t/${tenant}`;
   const range = `from=${encodeURIComponent(OVERVIEW_RANGE.from)}&to=${encodeURIComponent(OVERVIEW_RANGE.to)}`;
@@ -764,11 +773,20 @@ test('Observe Overview investigates one population and opens each signal with it
   const tabs = page.getByTestId('observe-tabs');
   expect(await tabs.getByRole('link').allTextContents()).toEqual(['Overview', 'Logs', 'Metrics', 'Traces', 'Dashboards']);
 
-  // ten observed roots over the seeded range and three traced Service versions.
+  // ten observed roots over the seeded range; fifteen traced Service names, checkout's two versions counted once, past the twelve-row preview.
   await page.goto(overview);
   await expect.poll(() => stat('requests').textContent(), { timeout: 30_000 }).toBe('10');
   expect(await stat('errors').textContent()).toBe('20%');
-  expect(await stat('services').textContent()).toBe('3');
+  await expect.poll(() => stat('services').textContent()).toBe('15');
+  const services = page.getByRole('region', { name: 'Services table' });
+  // The preview is the twelve highest error rates, then names: both checkout versions, inventory and the first nine workers.
+  expect(await services.locator('tbody tr').evaluateAll((rows) => rows.map((row) => `${row.getAttribute('data-service')} ${row.getAttribute('data-env')}`))).toEqual([
+    'checkout staging',
+    'checkout production',
+    'inventory production',
+    ...workers.slice(0, 9).map((name) => `${name} production`)
+  ]);
+  expect(await services.locator('tr[data-env="staging"] td.num').allTextContents()).toEqual(['1', '1', '100%', '1 s']);
 
   // A chart opens its own SQL and binds in Query, and Back returns to the Overview.
   const requestsChart = page.getByRole('region', { name: 'Requests', exact: true });
@@ -801,6 +819,9 @@ test('Observe Overview investigates one population and opens each signal with it
   await page.getByLabel('Environment', { exact: true }).selectOption('staging');
   await page.waitForURL((url) => url.searchParams.get('environment') === 'staging');
   await expect.poll(() => stat('requests').textContent()).toBe('1');
+  // The count and the preview narrow together.
+  await expect.poll(() => stat('services').textContent()).toBe('1');
+  expect(await services.locator('tbody tr').count()).toBe(1);
   await page.reload();
   await expect.poll(() => stat('requests').textContent()).toBe('1');
   expect(await page.getByLabel('Environment', { exact: true }).inputValue()).toBe('staging');
@@ -898,6 +919,28 @@ test('Observe Overview investigates one population and opens each signal with it
   expect(await reader.getByTestId('stat-logs').textContent()).toMatch(/not readable.*WYRD_VALA_403_QUERY_FORBIDDEN/is);
   expect(await reader.locator('tr[data-service="checkout"][data-env="production"]').textContent()).toContain('9');
   await reader.context().close();
+
+  // A held source holds only its own sections: with the three trend reads held, the tiles, Services and failures render beside them.
+  const gate = await supportGate(server.baseUrl);
+  const bff = await startBff(gate.url);
+  try {
+    const held = await signIn(ui.browser, bff.url, tenant, adminKey);
+    gate.hold(true);
+    await held.goto(`${bff.url}${base}/observe/overview?${range}`, { waitUntil: 'commit' });
+    await expect.poll(() => gate.held.length, { timeout: 30_000 }).toBe(3);
+    await expect.poll(() => held.getByTestId('stat-requests').locator('.v').textContent(), { timeout: 30_000 }).toBe('10');
+    expect(await held.getByTestId('stat-services').locator('.v').textContent()).toBe('15');
+    expect(await held.getByRole('region', { name: 'Services table' }).locator('tbody tr').count()).toBe(12);
+    expect(await held.getByTestId('observe-failures').textContent()).toContain('failed POST /checkout');
+    for (const trend of ['Requests', 'Error rate', 'Latency']) expect(await held.getByRole('region', { name: trend, exact: true }).textContent()).toContain('Running query');
+    gate.hold(false);
+    for (const answer of gate.held) answer.release();
+    await expect.poll(() => held.getByRole('region', { name: 'Requests', exact: true }).locator('svg.plot').count(), { timeout: 30_000 }).toBe(1);
+    await held.context().close();
+  } finally {
+    bff.stop();
+    gate.stop();
+  }
 
   // both modes at every agreed width keep the composition inside the viewport.
   for (const mode of ['light', 'dark'] as const) {
@@ -5679,6 +5722,65 @@ reviewing('the Verify range read prunes retained execution input files by time',
   expect(whole.files, whole.plan).toBe(2);
   expect(early.ids).toEqual(first);
   expect(early.files, early.plan).toBe(1);
+});
+
+/**
+ * The Overview's ten reads scan only the published files their range and
+ * selection can match: with two batches of spans and logs, each flushed to
+ * its own files hours apart and from different Services, a range ending
+ * before the second batch and a selection of the second Service each open one
+ * file per table, while the selectors, which list the whole range's choices
+ * whatever the selection, open both under a Service selection.
+ */
+test('the Overview reads prune span and log files by time and by Service', async ({ server }) => {
+  const key = server.bootstrapServiceInTenant(server.seedTenant('ui-overview-pruning'), ['admin'], 'ui-overview-pruning-admin');
+  /** One root span, one child server span and one ERROR log of `service` at `at`, flushed to their own files. */
+  const batch = async (service: string, environment: string, at: string, n: number) => {
+    const resource = { attributes: [{ key: 'service.name', value: { stringValue: service } }, { key: 'deployment.environment', value: { stringValue: environment } }] };
+    const span = (id: string, parent?: string) => ({ traceId: `c${String(n).padStart(31, '0')}`, spanId: id, ...(parent ? { parentSpanId: parent } : {}), name: 'GET /', kind: 2, startTimeUnixNano: nanos(at), endTimeUnixNano: nanos(at, 20_000_000n), status: { code: 2, message: 'failed' } });
+    await exportOtlp(server, key, '/v1/traces', { resourceSpans: [{ resource, scopeSpans: [{ scope: { name: 'wyrd-ui-pruning' }, spans: [span(`a${String(n).padStart(15, '0')}`), span(`b${String(n).padStart(15, '0')}`, `a${String(n).padStart(15, '0')}`)] }] }] });
+    await exportOtlp(server, key, '/v1/logs', { resourceLogs: [{ resource, scopeLogs: [{ scope: { name: 'wyrd-ui-pruning' }, logRecords: [{ timeUnixNano: nanos(at), observedTimeUnixNano: nanos(at), severityNumber: 17, severityText: 'ERROR', body: { stringValue: 'failed' } }] }] }] });
+    server.flushBifrost();
+  };
+  await batch('alpha', 'production', '2026-10-20T01:00:00Z', 1);
+  await batch('beta', 'staging', '2026-10-20T04:00:00Z', 2);
+
+  const executor = nodeExecutor(WyrdClient.connect({ credential: key }));
+  const names = ['requests', 'errorRate', 'latency', 'totals', 'logTotals', 'services', 'serviceCount', 'failures', 'serviceChoices', 'environmentChoices'] as const;
+  /** Each Overview read of `input` over `range`: the files its scan opened and the rows it answered. */
+  const scanned = async (input: { service?: string }, range: { from: string; to: string }) => {
+    const plans = overviewQueries(input, range, overviewBucket(range));
+    const reads = { ...plans.charts, ...plans };
+    return Object.fromEntries(
+      await Promise.all(
+        names.map(async (name) => {
+          const read = reads[name];
+          const [answer, plan] = await executor.run([
+            { op: 'bifrost.query', sql: read.sql, params: read.params },
+            { op: 'bifrost.query', sql: `EXPLAIN ANALYZE ${read.sql}`, params: read.params }
+          ]);
+          if (!answer.ok || !plan.ok) throw new Error(`${name}: ${JSON.stringify(answer.ok ? plan : answer)}`);
+          const work = scanWork(plan.value.rows.map((row) => String(row[1])).join('\n'));
+          return [name, { scans: work.scans, files: work.files, rows: answer.value.rows.length, plan: work.lines.join('\n') }] as const;
+        })
+      )
+    );
+  };
+  const files = (scans: Awaited<ReturnType<typeof scanned>>) => Object.fromEntries(names.map((name) => [name, scans[name].files]));
+  const everywhere = (count: number) => Object.fromEntries(names.map((name) => [name, count]));
+  await vi.waitFor(async () => expect((await scanned({}, OVERVIEW_RANGE)).totals.rows).toBe(1), { timeout: 30_000 });
+  // The whole range opens both batches' files; each read is one scan of its table, however many rows it groups.
+  const whole = await scanned({}, OVERVIEW_RANGE);
+  expect(files(whole), JSON.stringify(whole)).toEqual(everywhere(2));
+  expect(Object.values(whole).every((read) => read.scans === 1)).toBe(true);
+  // A range ending before the second batch never opens its files.
+  const early = await scanned({}, { from: OVERVIEW_RANGE.from, to: '2026-10-20T02:00:00.000Z' });
+  expect(files(early), JSON.stringify(early)).toEqual(everywhere(1));
+  // Selecting beta prunes alpha's files from every selected read; the selectors keep reading the whole range's choices.
+  const beta = await scanned({ service: 'beta' }, OVERVIEW_RANGE);
+  expect(files(beta), JSON.stringify(beta)).toEqual({ ...everywhere(1), serviceChoices: 2, environmentChoices: 2 });
+  expect([beta.services.rows, beta.serviceCount.rows, beta.serviceChoices.rows]).toEqual([1, 1, 2]);
+  if (process.env.WYRD_QUERY_DIAGNOSTICS) writeFileSync(process.env.WYRD_QUERY_DIAGNOSTICS, JSON.stringify({ whole, early, beta }, null, 2));
 });
 
 routed('an administrator reads Gateway calls, prices a model, saves limits and budgets, and follows its key to Secrets and back', async ({ server }) => {

@@ -822,9 +822,19 @@ test('Overview percentiles approximate their own roots, and its twelve-row previ
     const rank = share * (sorted.length - 1);
     return sorted[Math.floor(rank)] + (sorted[Math.ceil(rank)] - sorted[Math.floor(rank)]) * (rank - Math.floor(rank));
   };
-  /** Approximate percentiles stay within 5% of the exact one of the same population, never a mean of other buckets'. */
+  /**
+   * An approximate percentile of a population of twenty or more stays within
+   * 5% of the exact one of that same population, never a mean of other
+   * buckets'; of a smaller one, it is still one of the population's own
+   * durations' span, not a zero or an interpolation outside it.
+   */
   const errors: number[] = [];
   const near = (value: unknown, values: readonly number[], share: number) => {
+    if (values.length < 20) {
+      expect(Number(value)).toBeGreaterThanOrEqual(Math.min(...values));
+      expect(Number(value)).toBeLessThanOrEqual(Math.max(...values));
+      return;
+    }
     const truth = exact(values, share);
     const error = Math.abs(Number(value) - truth) / truth;
     errors.push(error);

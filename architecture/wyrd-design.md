@@ -1240,8 +1240,10 @@ governance policy pinned: a governance `PUT` with a budget or with
 policy pins none, so a catalog refresh never changes what an existing budget
 charges until the policy is saved again. `budget_cost`, `budget_currency` and
 `budget_pricing_versions` are set only when enforcement differs from
-analytics. A call with no usable price keeps a null cost, never zero; budget-
-covered or `reject` work without one is refused before dispatch. Tiered rates
+analytics. A call with no usable price keeps a null cost, never zero. Without one,
+work a rejecting budget covers, or any work when `unknown_cost` is `reject`,
+is refused before dispatch; a report-only budget admits it with an unknown
+cost. Tiered rates
 apply by input token count. A usage dimension no rate names leaves the call
 unpriced, except a subset such as cached input, which its parent's rate
 already charges; a subset with its own rate is charged at it and removed from

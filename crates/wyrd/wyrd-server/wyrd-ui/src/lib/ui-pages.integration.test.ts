@@ -1021,9 +1021,21 @@ test('Observe Overview investigates one population and opens each signal with it
     expect(await held.getByRole('region', { name: 'Services table' }).locator('tbody tr').count()).toBe(12);
     expect(await held.getByTestId('observe-failures').textContent()).toContain('failed POST /checkout');
     for (const trend of ['Requests', 'Error rate', 'Latency']) expect(await held.getByRole('region', { name: trend, exact: true }).textContent()).toContain('Running query');
+    // A newer selection supersedes the held trends: its tiles render, and released old answers never replace the newer selection.
+    await held.getByLabel('Environment', { exact: true }).selectOption('staging');
+    await expect.poll(() => gate.held.length, { timeout: 30_000 }).toBe(6);
+    await expect.poll(() => held.getByTestId('stat-requests').locator('.v').textContent()).toBe('1');
+    for (const answer of gate.held.slice(0, 3)) answer.release();
+    await Promise.all(gate.held.slice(0, 3).map((answer) => answer.ended));
+    for (const trend of ['Requests', 'Error rate', 'Latency']) expect(await held.getByRole('region', { name: trend, exact: true }).textContent()).toContain('Running query');
+    // Leaving while the newer trends are held keeps the next page usable; returning draws the newer selection.
+    await held.getByRole('navigation', { name: 'Destinations' }).getByRole('link', { name: 'Verify' }).click();
+    await held.waitForURL(/\/verify/);
     gate.hold(false);
     for (const answer of gate.held) answer.release();
+    await held.goBack();
     await expect.poll(() => held.getByRole('region', { name: 'Requests', exact: true }).locator('svg.plot').count(), { timeout: 30_000 }).toBe(1);
+    expect(await held.getByTestId('stat-requests').locator('.v').textContent()).toBe('1');
     await held.context().close();
   } finally {
     bff.stop();

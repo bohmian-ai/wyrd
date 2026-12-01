@@ -10,6 +10,7 @@
 
 use std::fmt;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use arrow::datatypes::SchemaRef;
 use datafusion::datasource::listing::PartitionedFile;
@@ -19,14 +20,20 @@ use datafusion::execution::memory_pool::{MemoryConsumer, MemoryPool, MemoryReser
 use datafusion::object_store::ObjectStore;
 use datafusion::object_store::local::LocalFileSystem;
 use datafusion_datasource::TableSchema;
+use futures_util::FutureExt;
 use futures_util::future::BoxFuture;
+use object_store::ObjectStoreExt as _;
+use object_store::path::Path;
+use vortex::array::buffer::BufferHandle;
 use vortex::array::memory::MemorySessionExt;
-use vortex::buffer::{AllocationBudget, BudgetError, CapacityLease};
+use vortex::buffer::{Alignment, AllocationBudget, BudgetError, ByteBuffer, CapacityLease};
+use vortex::error::{VortexError, VortexResult};
 use vortex::file::VortexFile;
-use vortex::io::VortexReadAt;
 use vortex::io::object_store::ObjectStoreReadAt;
 use vortex::io::runtime::dispatch::{CpuDispatch, CpuTask, DispatchedRuntime};
 use vortex::io::session::RuntimeSessionExt;
+use vortex::io::{CoalesceConfig, VortexReadAt};
+use vortex::layout::segments::{SegmentCache, SegmentId};
 use vortex::session::VortexSession;
 use vortex_datafusion::VortexSource;
 use vortex_datafusion::reader::VortexReaderFactory;
@@ -34,7 +41,8 @@ use wyrd_runtime::resources::Inherited;
 use wyrd_spec::DataTenantId;
 use wyrd_spec::vala::error::BifrostError;
 
-use super::exec::HotObjects;
+use super::exec::{HotObjects, mark_vortex_stale};
+use crate::storage::RangeCache;
 use crate::vortex::{SealRefusal, VortexSeal, bounded_session, storage_schema};
 
 /// A hot leaf's Vortex buffers, charged to the query's memory pool.
@@ -110,11 +118,127 @@ impl CpuDispatch for LaneDispatch {
     }
 }
 
+/// One object's Vortex reads, failing as stale when the object is gone.
+///
+/// A hot leaf's objects are pinned by its Oracle cut; one that vanished
+/// was expired underneath the query, so its not-found read is classified
+/// as the stale-object refusal Parquet hot scans raise.
+struct StaleMarkingReads(Arc<dyn VortexReadAt>);
+
+impl VortexReadAt for StaleMarkingReads {
+    fn uri(&self) -> Option<&Arc<str>> {
+        self.0.uri()
+    }
+
+    fn coalesce_config(&self) -> Option<CoalesceConfig> {
+        self.0.coalesce_config()
+    }
+
+    fn concurrency(&self) -> usize {
+        self.0.concurrency()
+    }
+
+    /// The object's size.
+    ///
+    /// # Errors
+    ///
+    /// The returned future fails with the store's error, marked stale when
+    /// the object no longer exists.
+    fn size(&self) -> BoxFuture<'static, VortexResult<u64>> {
+        self.0
+            .size()
+            .map(|size| size.map_err(mark_vortex_stale))
+            .boxed()
+    }
+
+    /// Reads `length` bytes at `offset` from the store.
+    ///
+    /// # Errors
+    ///
+    /// The returned future fails with the store's error, marked stale when
+    /// the object no longer exists.
+    fn read_at(
+        &self,
+        offset: u64,
+        length: usize,
+        alignment: Alignment,
+    ) -> BoxFuture<'static, VortexResult<BufferHandle>> {
+        self.0
+            .read_at(offset, length, alignment)
+            .map(|read| read.map_err(mark_vortex_stale))
+            .boxed()
+    }
+}
+
+/// One warehouse object's Vortex segments in the node's byte cache.
+///
+/// The cache and its charging are the ones Parquet hot scans use for byte
+/// ranges: warehouse objects are immutable, so a segment read once is
+/// served again without a store read. A hit reads no store, so before this
+/// object's first hit it confirms the object still exists, as Parquet does
+/// before its first cached range, and a pinned object that vanished fails
+/// as stale instead of being answered from the cache.
+struct CachedSegments {
+    /// The node's byte cache.
+    cache: Arc<RangeCache>,
+    /// The warehouse store the object lives in.
+    store: Arc<dyn ObjectStore>,
+    /// The object's path in `store` and in `cache`.
+    path: Path,
+    /// Whether this object has been confirmed to exist.
+    present: AtomicBool,
+}
+
+#[async_trait::async_trait]
+impl SegmentCache for CachedSegments {
+    /// Returns segment `id` from the cache, at the alignment it was stored
+    /// at.
+    ///
+    /// # Errors
+    ///
+    /// Fails, marked stale, when the object no longer exists; the scan
+    /// treats a failed lookup as a miss, and the store read that follows
+    /// fails the same way.
+    async fn get(&self, id: SegmentId) -> VortexResult<Option<ByteBuffer>> {
+        let Some((bytes, alignment)) = self.cache.get_segment(&self.path, *id) else {
+            return Ok(None);
+        };
+        if !self.present.load(Ordering::Acquire) {
+            self.store
+                .head(&self.path)
+                .await
+                .map_err(|error| mark_vortex_stale(VortexError::from(error)))?;
+            self.present.store(true, Ordering::Release);
+        }
+        Ok(Some(
+            ByteBuffer::from(bytes).aligned(Alignment::new(alignment)),
+        ))
+    }
+
+    /// Caches a charged copy of segment `id` at its alignment.
+    ///
+    /// # Errors
+    ///
+    /// Never fails; a copy the Oracle memory root refuses is not cached.
+    async fn put(&self, id: SegmentId, buffer: ByteBuffer) -> VortexResult<()> {
+        self.cache.put_segment(
+            &self.path,
+            *id,
+            buffer.as_slice(),
+            usize::from(buffer.alignment()),
+        );
+        Ok(())
+    }
+}
+
 /// Opens a hot leaf's Vortex objects through one store and proves each
 /// object's seal for the reading tenant.
 struct TenantVortexReaderFactory {
     /// The store the leaf's objects live in.
     store: Arc<dyn ObjectStore>,
+    /// The node's byte cache, for warehouse objects only: a staged scratch
+    /// path can be reused, so staged scans read uncached.
+    ranges: Option<Arc<RangeCache>>,
     /// Authenticated tenant every seal must name.
     tenant: DataTenantId,
     /// The executor the leaf's session schedules on; its handle is weak, so
@@ -136,18 +260,31 @@ impl VortexReaderFactory for TenantVortexReaderFactory {
     ///
     /// # Errors
     ///
-    /// Never fails; a missing object fails its first read.
+    /// Never fails; a missing object fails its first read as stale.
     fn create_reader(
         &self,
         file: &PartitionedFile,
         session: &VortexSession,
     ) -> DataFusionResult<Arc<dyn VortexReadAt>> {
-        Ok(Arc::new(ObjectStoreReadAt::new_with_allocator(
+        let inner = Arc::new(ObjectStoreReadAt::new_with_allocator(
             Arc::clone(&self.store),
             file.path().clone(),
             session.handle(),
             session.allocator(),
-        )))
+        ));
+        Ok(Arc::new(StaleMarkingReads(inner)))
+    }
+
+    /// The node's byte cache for `file`'s segments when the leaf reads
+    /// warehouse objects; staged runs read every segment from disk.
+    fn segment_cache(&self, file: &PartitionedFile) -> Option<Arc<dyn SegmentCache>> {
+        let cache = self.ranges.as_ref()?;
+        Some(Arc::new(CachedSegments {
+            cache: Arc::clone(cache),
+            store: Arc::clone(&self.store),
+            path: file.path().clone(),
+            present: AtomicBool::new(false),
+        }))
     }
 
     /// Seals live in keyed metadata segments, so every open loads them.
@@ -188,8 +325,9 @@ impl VortexReaderFactory for TenantVortexReaderFactory {
 /// `tokio`, the caller's runtime.
 ///
 /// Plan it with [`super::exec::hot_file_scan`]. Warehouse objects are
-/// immutable, so their footers are cached in the node's footer cache;
-/// staged runs can be rewritten and are opened uncached from local disk.
+/// immutable, so their footers are cached in the node's footer cache and
+/// their segments in the node's byte cache; staged runs can be rewritten
+/// and are opened uncached from local disk.
 /// Projection and predicate pushdown run natively in the Vortex scan; each
 /// scan stage keeps one CPU chunk in flight.
 ///
@@ -207,18 +345,21 @@ pub(super) fn vortex_source(
     let budget = ScanBudget(MemoryConsumer::new("BifrostVortexScan").register(pool));
     let session = bounded_session(Arc::new(budget), runtime.handle())
         .map_err(|error| DataFusionError::External(Box::new(error)))?;
-    let (store, cache) = match objects {
+    let (store, cache, ranges) = match objects {
         HotObjects::Warehouse(storage) => (
             Arc::clone(storage.storage().objects()),
             storage.storage().metadata_cache().cloned(),
+            storage.storage().data_cache().cloned(),
         ),
         HotObjects::Staged(_) => (
             Arc::new(LocalFileSystem::new()) as Arc<dyn ObjectStore>,
+            None,
             None,
         ),
     };
     let factory = TenantVortexReaderFactory {
         store,
+        ranges,
         tenant,
         _runtime: runtime,
     };
@@ -616,6 +757,158 @@ pub(in crate::oracle) mod tests {
             ],
         )
         .expect("batch")
+    }
+
+    /// A repeated hot scan of a warehouse object is served from the node's
+    /// byte cache: the second query returns the same rows and reads no data
+    /// segment from the store.
+    #[tokio::test]
+    async fn vortex_repeated_hot_scan_reads_segments_from_the_byte_cache() {
+        let batch = large_batch(20_000);
+        let file = Bytes::from(write_sealed(&batch, &[], *FIXTURE_TENANT));
+        let len = file.len() as u64;
+        let table = HotTable::new_vortex(&file, batch.schema());
+        let sql = "SELECT name FROM t WHERE id >= 19990 ORDER BY id";
+        let first = table.sql(sql).await;
+        assert_eq!(first.num_rows(), 10);
+        let stored = table.reads().ranges(len).len();
+        assert!(stored > 0, "the first scan reads the store");
+        assert_eq!(table.sql(sql).await, first);
+        assert_eq!(
+            table.reads().ranges(len).len(),
+            stored,
+            "the repeated scan is served from the cache: {:?} of {len}",
+            table.reads().ranges(len)
+        );
+    }
+
+    /// A warehouse object that vanished after its segments were cached fails
+    /// the next scan with the typed stale marker rather than being answered
+    /// from the cache, as a vanished Parquet object does.
+    ///
+    /// # Panics
+    /// Panics when the second scan yields rows or fails without the marker.
+    #[tokio::test]
+    async fn vanished_vortex_object_fails_as_stale_despite_cached_segments() {
+        let batch = large_batch(1_000);
+        let file = Bytes::from(write_sealed(&batch, &[], *FIXTURE_TENANT));
+        let table = HotTable::new_vortex(&file, batch.schema());
+        let sql = "SELECT name FROM t";
+        assert_eq!(table.sql(sql).await.num_rows(), 1_000);
+        table.remove_vortex_object();
+        let plan = table.plan(sql).await;
+        let error = datafusion::physical_plan::collect(plan, table.context().task_ctx())
+            .await
+            .expect_err("a vanished object must not be answered from the cache");
+        assert!(
+            super::super::exec::is_stale_iceberg_object_error(&error),
+            "{error}"
+        );
+    }
+
+    /// The placement counter `name` summed over the Vortex scan in `plan`.
+    ///
+    /// # Panics
+    /// Panics when the plan has no executed file scan.
+    fn placement(plan: &Arc<dyn datafusion::physical_plan::ExecutionPlan>, name: &str) -> usize {
+        use datafusion::datasource::source::DataSourceExec;
+        let mut nodes = vec![Arc::clone(plan)];
+        while let Some(node) = nodes.pop() {
+            if node.downcast_ref::<DataSourceExec>().is_some() {
+                return node
+                    .metrics()
+                    .and_then(|metrics| metrics.sum_by_name(name))
+                    .map_or(0, |value| value.as_usize());
+            }
+            nodes.extend(node.children().into_iter().cloned());
+        }
+        panic!("the plan has no file scan");
+    }
+
+    /// `trace_id = <16-byte literal>` over a `FixedSizeBinary(16)` Bloom
+    /// column runs natively in the Vortex scan, keeps exactly its row, and
+    /// for an absent value reads no data segment: every Bloom zone rules it
+    /// out.
+    #[tokio::test]
+    async fn vortex_trace_id_equality_is_native_and_bloom_pruned() {
+        let id = |field: Field, id: &str| {
+            field.with_metadata(HashMap::from([(
+                PARQUET_FIELD_ID.to_owned(),
+                id.to_owned(),
+            )]))
+        };
+        let rows = 4 * 8192_u32;
+        let trace = |row: u32| {
+            let mut trace = [0_u8; 16];
+            trace.copy_from_slice(&blake3::hash(&row.to_le_bytes()).as_bytes()[..16]);
+            trace
+        };
+        let batch = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![
+                id(
+                    Field::new("trace_id", DataType::FixedSizeBinary(16), false),
+                    "1",
+                ),
+                id(Field::new("name", DataType::Utf8, false), "2"),
+            ])),
+            vec![
+                Arc::new(
+                    arrow::array::FixedSizeBinaryArray::try_from_iter((0..rows).map(trace))
+                        .expect("trace ids"),
+                ),
+                Arc::new(StringArray::from_iter_values(
+                    (0..rows).map(|row| format!("span-{row}")),
+                )),
+            ],
+        )
+        .expect("batch");
+        let file = Bytes::from(write_sealed(&batch, &["trace_id"], *FIXTURE_TENANT));
+        let len = file.len() as u64;
+        let table = HotTable::new_vortex(&file, batch.schema());
+        let query = |trace: [u8; 16]| {
+            format!(
+                "SELECT name FROM t WHERE trace_id = X'{}'",
+                hex::encode(trace)
+            )
+        };
+
+        let plan = table.plan(&query(trace(20_000))).await;
+        let names = table.run(Arc::clone(&plan)).await;
+        assert_eq!(
+            names
+                .iter()
+                .flat_map(|batch| batch.column(0).as_string::<i32>().iter())
+                .collect::<Vec<_>>(),
+            [Some("span-20000")]
+        );
+        assert!(
+            placement(&plan, "native_filters") > 0 && placement(&plan, "residual_filters") == 0,
+            "the equality runs natively in every opened partition: {plan:?}"
+        );
+
+        let before = table.reads().ranges(len).len();
+        let plan = table.plan(&query([0xAB; 16])).await;
+        assert!(
+            table
+                .run(Arc::clone(&plan))
+                .await
+                .iter()
+                .all(|batch| batch.num_rows() == 0)
+        );
+        let data = [
+            segment_ranges(&file, &["trace_id"]),
+            segment_ranges(&file, &["name"]),
+        ]
+        .concat()
+        .into_iter()
+        .filter(|range| range.end <= len - FOOTER_WINDOW)
+        .collect::<Vec<_>>();
+        let reads = table.reads().ranges(len).split_off(before);
+        assert!(!data.is_empty(), "the data segments precede the footer");
+        assert!(
+            !overlaps(&reads, &data),
+            "an absent trace reads no data segment: {reads:?}"
+        );
     }
 
     /// An object whose seal is foreign, missing or forged is refused when it

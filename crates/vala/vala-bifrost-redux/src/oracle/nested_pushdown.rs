@@ -526,8 +526,13 @@ pub(super) mod tests {
     pub(in crate::oracle) struct HotTable {
         /// Warehouse root holding the fixture object for the table's lifetime.
         root: tempfile::TempDir,
-        /// The fixture object's format, and for Vortex the log of its reads.
-        vortex: Option<Arc<super::super::vortex_scan::tests::ReadLog>>,
+        /// The fixture object's format, and for Vortex the log of its reads
+        /// and the one logged warehouse, with its node caches, every scan
+        /// reads through.
+        vortex: Option<(
+            Arc<super::super::vortex_scan::tests::ReadLog>,
+            Arc<crate::catalog::iceberg_storage::BifrostIcebergStorage>,
+        )>,
         /// The fixture object's exact size.
         size: usize,
         /// The table schema the file is read against.
@@ -548,7 +553,7 @@ pub(super) mod tests {
         /// # Panics
         /// Panics when the fixture cannot be stored or registered.
         pub(in crate::oracle) fn new(file: &Bytes, schema: SchemaRef) -> Self {
-            Self::stored(file, schema, None)
+            Self::stored(file, schema, false)
         }
 
         /// Stores Vortex `file` under a fresh warehouse root, read through a
@@ -558,7 +563,7 @@ pub(super) mod tests {
         /// # Panics
         /// Panics when the fixture cannot be stored or registered.
         pub(in crate::oracle) fn new_vortex(file: &Bytes, schema: SchemaRef) -> Self {
-            Self::stored(file, schema, Some(Arc::default()))
+            Self::stored(file, schema, true)
         }
 
         /// The session `t` is registered in.
@@ -571,21 +576,37 @@ pub(super) mod tests {
         /// # Panics
         /// Panics when the table is a Parquet table.
         pub(in crate::oracle) fn reads(&self) -> &super::super::vortex_scan::tests::ReadLog {
-            self.vortex
-                .as_deref()
+            &self
+                .vortex
+                .as_ref()
                 .expect("a Vortex table logs its reads")
+                .0
+        }
+
+        /// Deletes the table's Vortex object from the warehouse, as an
+        /// expiry would after a query's cut was chosen.
+        ///
+        /// # Panics
+        /// Panics when the table is a Parquet table or the object cannot be
+        /// removed.
+        pub(in crate::oracle) fn remove_vortex_object(&self) {
+            assert!(self.vortex.is_some(), "a Vortex table");
+            std::fs::remove_file(self.root.path().join(Self::VORTEX_OBJECT))
+                .expect("remove the hot table object");
         }
 
         /// Stores `file` as the table's one object and registers `t`.
         ///
         /// # Panics
         /// Panics when the fixture cannot be stored or registered.
-        fn stored(
-            file: &Bytes,
-            schema: SchemaRef,
-            vortex: Option<Arc<super::super::vortex_scan::tests::ReadLog>>,
-        ) -> Self {
+        fn stored(file: &Bytes, schema: SchemaRef, vortex: bool) -> Self {
             let root = tempfile::tempdir().expect("hot table root");
+            let vortex = vortex.then(|| {
+                let reads = Arc::default();
+                let objects =
+                    super::super::vortex_scan::tests::logged_warehouse(root.path(), &reads);
+                (reads, objects)
+            });
             let object = if vortex.is_some() {
                 Self::VORTEX_OBJECT
             } else {
@@ -627,7 +648,7 @@ pub(super) mod tests {
                     crate::catalog::event_time::EventTimeBoundsDefect::Missing,
                 ),
             };
-            let Some(reads) = &self.vortex else {
+            let Some((_, objects)) = &self.vortex else {
                 return hot_parquet_scan(
                     vec![file(Self::OBJECT)],
                     HotObjects::Warehouse(warehouse_objects(self.root.path())),
@@ -639,9 +660,7 @@ pub(super) mod tests {
                 )
                 .expect("hot scan plans");
             };
-            let objects = HotObjects::Warehouse(
-                super::super::vortex_scan::tests::logged_warehouse(self.root.path(), reads),
-            );
+            let objects = HotObjects::Warehouse(Arc::clone(objects));
             super::super::exec::hot_file_scan(
                 super::super::vortex_scan::vortex_source(
                     &objects,

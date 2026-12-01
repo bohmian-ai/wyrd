@@ -895,6 +895,18 @@ fn mark_stale(error: ParquetError) -> ParquetError {
     }
 }
 
+/// Marks a Vortex read failure caused by a vanished object as stale, as
+/// [`mark_stale`] does for a Parquet read.
+pub(super) fn mark_vortex_stale(error: vortex::error::VortexError) -> vortex::error::VortexError {
+    if error_chain_contains_not_found(&error) {
+        vortex::error::VortexError::external(OracleIcebergStaleObject {
+            source: Box::new(error),
+        })
+    } else {
+        error
+    }
+}
+
 impl AsyncFileReader for TenantParquetReader {
     /// Reads one byte range from the range cache, else through the inner
     /// reader, caching what it read.

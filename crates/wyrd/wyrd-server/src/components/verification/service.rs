@@ -733,15 +733,19 @@ impl<'a> VerificationControl<'a> {
             Err(error) => return ("refused", Err(error)),
         };
         // Results and pinned inputs are Bifrost rows staged on the outbox.
-        if let Err(error) = self
-            .state
-            .admit(
+        // A cold policy read spends the same arrival deadline.
+        match tokio::time::timeout_at(
+            deadline,
+            self.state.admit(
                 caller.data_tenant_id,
                 &[wyrd_spec::tenant_policy::BudgetedResource::BifrostIngress],
-            )
-            .await
+            ),
+        )
+        .await
         {
-            return ("refused", Err(error));
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => return ("refused", Err(error)),
+            Err(_) => return timed_out(),
         }
         let Some(_admitted) = blocks.admit_direct() else {
             return (

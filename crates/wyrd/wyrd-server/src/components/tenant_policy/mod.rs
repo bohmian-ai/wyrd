@@ -509,6 +509,14 @@ impl TenantPolicies {
         }
     }
 
+    /// Drops every cached tenant, as an eviction does, so each tenant's next
+    /// budget question is a cold read.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn forget_for_test(&self) {
+        self.entries().clear();
+        self.dirty().clear();
+    }
+
     /// The listener and bounded pulls of [`Self::refresh_worker`] without its
     /// refresh calculations, which hold a clone of `state`: a fixture that
     /// later takes `state`'s owners back keeps fills cached through this.

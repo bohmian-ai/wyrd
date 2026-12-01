@@ -1851,14 +1851,16 @@ async fn exhausted_ingress_budget_refuses_new_verification_work() {
 }
 
 /// A direct execution's one deadline, `verify_timeout` after its arrival,
-/// also bounds its wait for process memory: a request that waits it out
-/// behind occupied memory is 504 `WYRD_VERIFICATION_504_EXECUTION_TIMED_OUT`
-/// at that deadline, never a retryable 503, and once memory frees the same
-/// request judges normally.
+/// also bounds its wait for process memory and for a cold tenant policy
+/// read: a request that waits it out behind occupied memory, or behind a
+/// held policy table once the policy cache is cold, is 504
+/// `WYRD_VERIFICATION_504_EXECUTION_TIMED_OUT` at that deadline, never a
+/// retryable 503, the policy wait stages no inputs, and once memory frees or
+/// the table is released the same request judges normally.
 ///
 /// # Panics
-/// Panics when the server or seeding fails, the waiting request is not a
-/// timely 504, or the freed request does not pass.
+/// Panics when the server or seeding fails, a waiting request is not a
+/// timely 504 or stages inputs, or a freed request does not pass.
 #[tokio::test(flavor = "multi_thread")]
 async fn direct_execution_waits_end_at_the_arrival_deadline() {
     let limits = wyrd_server::verification::hosted::HostedLimits {
@@ -1931,6 +1933,42 @@ async fn direct_execution_waits_end_at_the_arrival_deadline() {
     held.set(0);
     workloads.sample(0);
     workloads.sample(0);
+    let (status, response) = execute(&server, &jwt, body.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{response}");
+    assert_eq!(response["outcome"]["verdict"], "passed", "{response}");
+
+    let (inputs, _) = input_rows(&server, ExecutionId::new_v7()).await;
+    let superuser = server
+        .pg_fixture()
+        .superuser_pool()
+        .expect("superuser pool opens");
+    let mut policy_lock = superuser.begin().await.expect("lock transaction opens");
+    sqlx::query("LOCK TABLE wyrd.tenant_policies IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut *policy_lock)
+        .await
+        .expect("the policy table locks");
+    server.state().tenant_policies.forget_for_test();
+    let started = std::time::Instant::now();
+    let (status, response) = execute(&server, &jwt, body.clone()).await;
+    assert_eq!(status, StatusCode::GATEWAY_TIMEOUT, "{response}");
+    assert_eq!(
+        response["code"],
+        "WYRD_VERIFICATION_504_EXECUTION_TIMED_OUT"
+    );
+    assert!(
+        started.elapsed() < limits.verify_timeout + Duration::from_secs(3),
+        "the cold policy wait ends at the deadline: {:?}",
+        started.elapsed()
+    );
+    policy_lock
+        .rollback()
+        .await
+        .expect("the policy table is released");
+    assert_eq!(
+        input_rows(&server, ExecutionId::new_v7()).await.0,
+        inputs,
+        "the timed-out request staged no inputs"
+    );
     let (status, response) = execute(&server, &jwt, body).await;
     assert_eq!(status, StatusCode::OK, "{response}");
     assert_eq!(response["outcome"]["verdict"], "passed", "{response}");

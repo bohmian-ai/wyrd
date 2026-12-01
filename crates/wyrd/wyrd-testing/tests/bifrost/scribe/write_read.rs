@@ -1975,23 +1975,25 @@ async fn published_shredded_members(
             .bytes()
             .await
             .expect("the published object body");
-        let footer = parquet::file::metadata::ParquetMetaDataReader::new()
-            .parse_and_finish(&bytes)
-            .expect("the published object is Parquet");
-        objects.push(
-            footer
-                .file_metadata()
-                .schema_descr()
-                .columns()
-                .iter()
-                .filter_map(|column| match column.path().parts() {
-                    [root, typed, member, ..] if root == "v" && typed == "typed_value" => {
-                        Some(member.clone())
+        let object = tempfile::NamedTempFile::new().expect("the object copy opens");
+        std::fs::write(object.path(), &bytes).expect("the object copy writes");
+        let stored = vala_bifrost_redux::vortex::SealedRun::open(object.path(), tenant)
+            .expect("the published object is a sealed Vortex object")
+            .stored_schema()
+            .expect("the published object's stored schema reads");
+        let members = match stored.field_with_name("v").map(Field::data_type) {
+            Ok(DataType::Struct(children)) => children
+                .find("typed_value")
+                .map(|(_, typed)| match typed.data_type() {
+                    DataType::Struct(members) => {
+                        members.iter().map(|member| member.name().clone()).collect()
                     }
-                    _ => None,
+                    _ => std::collections::BTreeSet::new(),
                 })
-                .collect(),
-        );
+                .unwrap_or_default(),
+            _ => std::collections::BTreeSet::new(),
+        };
+        objects.push(members);
     }
     objects
 }

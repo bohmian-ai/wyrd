@@ -99,12 +99,12 @@ async fn small_members_stage_as_footer_runs_and_publish_once_after_restart() {
         .iter()
         .filter(|path| {
             let bytes = std::fs::read(path).expect("a staged file is readable");
-            !(bytes.starts_with(b"PAR1") && bytes.ends_with(b"PAR1"))
+            !(bytes.starts_with(b"VTXF") && bytes.ends_with(b"VTXF"))
         })
         .collect();
     assert!(
         not_runs.is_empty(),
-        "before any claim forms, every staged file is a Parquet run: {not_runs:?}"
+        "before any claim forms, every staged file is a Vortex run: {not_runs:?}"
     );
     drop(scribe);
 

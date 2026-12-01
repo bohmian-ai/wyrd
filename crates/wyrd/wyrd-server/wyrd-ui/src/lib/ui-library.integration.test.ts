@@ -4,7 +4,7 @@
  * `@wyrd/testing` over repository Postgres, through the SDK, the MCP endpoint,
  * and the BFF's real browser session. Nothing here mocks the server.
  */
-import { existsSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Client, StreamableHTTPClientTransport } from '@modelcontextprotocol/client';
@@ -31,6 +31,8 @@ import {
   loadRepositoryDeclare,
   loadRepositoryIndex,
   loadRepositoryPolicy,
+  loadReview,
+  loadReviewHistory,
   loadReviewSets,
   type PullRequestReviewPage,
   type ReviewSetsInput,
@@ -2534,16 +2536,16 @@ deferred('TASK-005: the current review set of a pull request loads its recorded 
   expect(customText).not.toContain(server.apiKey);
   expect(JSON.parse(customText)).toMatchObject({ result: { state: 'populated', data: { history: { data: { reviews: [{ generation: accepted.generation }] } }, selected: { state: 'populated', data: { review: { generation: accepted.generation } } } } } });
 
-  // Verify's own list finds the same members by their pull request, each naming its review set and the head it reviewed.
+  // Verify's own list finds the same members by their pull request, each naming the head it reviewed.
   const hour = { from: new Date(Date.now() - 3_600_000).toISOString(), to: new Date(Date.now() + 60_000).toISOString() };
   const listed = await loadRecordTable(
-    { signal: 'executions', columns: ['pull_request', 'review_set', 'head', 'status'], where: [{ column: 'pull_request', value: `${policy.metadata.name}#7` }] },
+    { signal: 'executions', columns: ['pull_request', 'head', 'status'], where: [{ column: 'pull_request', value: `${policy.metadata.name}#7` }] },
     { executor: nodeExecutor(admin), range: hour }
   );
   if (listed.result.state !== 'populated') throw new Error(JSON.stringify(listed.result));
   const at = (name: string) => listed.result.state === 'populated' ? listed.result.data.rows.columns.findIndex((column) => column.name === name) : -1;
-  expect(listed.result.data.rows.rows.map((row) => [row[at('execution_id')], row[at('pull_request')], row[at('review_set')], row[at('head')]]).sort()).toEqual(
-    accepted.executions.map((id) => [id, `${policy.metadata.name}#7`, accepted.generation, REVIEW_HEAD]).sort()
+  expect(listed.result.data.rows.rows.map((row) => [row[at('execution_id')], row[at('pull_request')], row[at('head')]]).sort()).toEqual(
+    accepted.executions.map((id) => [id, `${policy.metadata.name}#7`, REVIEW_HEAD]).sort()
   );
 });
 
@@ -2604,6 +2606,118 @@ deferred('TASK-005: a pull request follows its newest review while a pinned earl
   // A pinned review that was never retained is reported as missing, not replaced by the newest.
   const missing = await load(4, '00000000-0000-7000-8000-000000000000');
   expect([missing.generations[0], missing.selectedState, missing.selected]).toEqual([newest.generation, 'empty', undefined]);
+});
+
+/** Declare `acme/api`'s policy `version` binding `count` assert Verifiers named `member-00`, `member-01`, …, from a fresh checkout. */
+async function declareMembers(cards: Cards, host: string, version: string, count: number) {
+  const checkout = mkdtempSync(join(tmpdir(), 'wyrd-ui-members-'));
+  mkdirSync(join(checkout, '.git'));
+  writeFileSync(join(checkout, '.git/config'), `[remote "origin"]\n\turl = http://${host}/acme/api.git\n`);
+  const names = Array.from({ length: count }, (_, n) => `member-${String(n).padStart(2, '0')}`);
+  for (const name of names) {
+    const check = '{kind: assert, path: inputs.answer, operator: equals, expected: "approve"}';
+    writeFileSync(join(checkout, `${name}.yaml`), `apiVersion: wyrd/v1\nkind: Verifier\nmetadata:\n  name: ${name}\n  version: 1.0.0\nspec:\n  inputs:\n    answer: {type: json}\n  requirements:\n    - id: approves\n      statement: The answer is "approve"\n      check: ${check}\n`);
+  }
+  writeFileSync(join(checkout, 'wyrd.toml'), `[repository.metadata]\nversion = "${version}"\n\n[repository.verified_by]\nverifier = [${names.map((name) => `"./${name}.yaml"`).join(', ')}]\nruns_on = { kind = "pull_request" }\n`);
+  return (await cards.declareFromPath(join(checkout, 'wyrd.toml'))).root;
+}
+
+deferred('every page of more than fifty reviews and members is reachable within its statement budget, and an old review opens exactly', async ({ server }) => {
+  // Setup: pull request 7 of `acme/api` is reviewed fifty times under a one-Verifier policy, then once under a fifty-one-Verifier policy.
+  const github = server.githubApp;
+  const admin = await connectGithub(server);
+  const cards = await Cards.connect({ client: admin });
+  const connection = await GithubConnection.connect({ client: admin });
+  github.setPullRequest(1, 7, 'b1'.repeat(20), REVIEW_HEAD);
+  await declareMembers(cards, github.host, '0.1.0', 1);
+  const single: string[] = [];
+  for (let n = 0; n < 50; n += 1) single.push((await connection.reviewPullRequest({ host: github.host, repository_id: '1', number: 7 }, `paged-review-${n}`)).generation);
+  await declareMembers(cards, github.host, '0.2.0', 51);
+  const crowded = await connection.reviewPullRequest({ host: github.host, repository_id: '1', number: 7 }, 'paged-crowded');
+  expect(crowded.executions).toHaveLength(51);
+
+  const mcp = await mcpOver(server.baseUrl, admin);
+  try {
+    for (const [host, executor] of [['node', nodeExecutor(admin)], ['mcp', mcp.executor]] as const) {
+      /** Each read's statements, kind by kind, in the dependent waves the loader issued them. */
+      const waves: string[][] = [];
+      const kind = (request: WireRequest) =>
+        request.op !== 'bifrost.query' ? request.op : request.sql.startsWith('SELECT result_id') ? 'P4' : request.sql.startsWith('SELECT execution_id') ? 'P3' : request.sql.includes('GROUP BY') ? 'P1' : 'P2';
+      const recorder: Executor = { run: (batch, signal) => (waves.push(batch.map(kind)), executor.run(batch, signal)) };
+      const context = { executor: recorder };
+      const pull = pullOf(server);
+
+      // The first history page holds the fifty newest generations; once every one is retained, the next page holds the oldest alone.
+      const first = await vi.waitFor(
+        async () => {
+          server.flushBifrost();
+          const page = await loadReviewHistory(pull, context);
+          if (page.state !== 'populated') throw new Error(`${host}: ${JSON.stringify(page)}`);
+          expect(page.data.reviews.map((review) => review.generation), host).toEqual([crowded.generation, ...single.slice(1).reverse()]);
+          return page.data;
+        },
+        { timeout: 60_000, interval: 500 }
+      );
+      waves.length = 0;
+      const older = await loadReviewHistory({ ...pull, history: first.next?.slice() }, context);
+      // History continuation is P1 alone.
+      expect(waves, host).toEqual([['P1']]);
+      expect(older.state === 'populated' && [older.data.reviews.map((review) => review.generation), older.data.next], host).toEqual([[single[0]], undefined]);
+
+      // The latest page is P1, P2, P3 and P4 in four waves with fifty members shown; their members page fifty at a time by exact Verifier.
+      const latest = await vi.waitFor(
+        async () => {
+          server.flushBifrost();
+          waves.length = 0;
+          const loaded = reviewsOf(await loadReviewSets(pull, context), host);
+          expect(membersOf(loaded.selected).filter((member) => member.status !== null), host).toHaveLength(50);
+          return loaded;
+        },
+        { timeout: 60_000, interval: 500 }
+      );
+      expect(waves.map((wave) => wave.length), host).toEqual(waves.map(() => 1));
+      expect(waves.flat().slice(0, 3), host).toEqual(['P1', 'P2', 'P3']);
+      expect(waves.flat().slice(3), host).toEqual(latest.selected?.failed ? ['P4'] : []);
+      const shown = latest.selected?.members ?? [];
+      expect(shown.map((member) => member.verifier.name), host).toEqual(Array.from({ length: 50 }, (_, n) => `member-${String(n).padStart(2, '0')}`));
+      waves.length = 0;
+      const more = await loadReview({ ...pull, members: latest.selected?.next?.slice() }, crowded.generation, context);
+      // Member continuation is P2–P4 only, with the generation kept.
+      expect(waves.flat().filter((read) => read === 'P1'), host).toEqual([]);
+      expect(waves.flat().slice(0, 2), host).toEqual(['P2', 'P3']);
+      if (more.state !== 'populated') throw new Error(`${host}: ${JSON.stringify(more)}`);
+      expect([more.data.review.generation, more.data.members.map((member) => member.verifier.name), more.data.next], host).toEqual([crowded.generation, ['member-50'], undefined]);
+      expect([...shown, ...more.data.members].map((member) => member.execution_id).sort(), host).toEqual([...crowded.executions].sort());
+
+      // The oldest generation, on the second history page only, opens exactly by its pin with its one member; the history beside it is still the newest page.
+      waves.length = 0;
+      const pinned = reviewsOf(await loadReviewSets({ ...pull, generation: single[0] }, context), host);
+      expect([pinned.generations[0], pinned.selected?.review.generation, pinned.selected?.members.length], host).toEqual([crowded.generation, single[0], 1]);
+      expect(waves.flat().slice(0, 3).sort(), host).toEqual(['P1', 'P2', 'P3']);
+
+      // At one displayed member the latest page of another pull request reads the same four statements.
+      if (host === 'node') {
+        github.setPullRequest(1, 8, 'b1'.repeat(20), REVIEW_HEAD);
+        await declareMembers(cards, github.host, '0.3.0', 1);
+        await connection.reviewPullRequest({ host: github.host, repository_id: '1', number: 8 }, 'paged-review-one');
+      }
+      const one = await vi.waitFor(
+        async () => {
+          server.flushBifrost();
+          waves.length = 0;
+          const loaded = reviewsOf(await loadReviewSets({ ...pull, number: 8 }, context), host);
+          expect(membersOf(loaded.selected).filter((member) => member.status !== null), host).toHaveLength(1);
+          return loaded;
+        },
+        { timeout: 60_000, interval: 500 }
+      );
+      expect(waves.flat().slice(0, 3), host).toEqual(['P1', 'P2', 'P3']);
+      expect(waves.flat().slice(3), host).toEqual(one.selected?.failed ? ['P4'] : []);
+      expect(waves.map((wave) => wave.length), host).toEqual(waves.map(() => 1));
+    }
+  } finally {
+    await mcp.close();
+  }
 });
 
 deferred('TASK-005: a member whose Repository policy and Verifier Card were deleted still opens with what it recorded', async ({ server }) => {

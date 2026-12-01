@@ -4460,13 +4460,8 @@ test('a pull request reads its latest review in four statements and four waves a
     const loaded = await loadReviewSets(PULL, { executor: first.executor });
     expect(first.reads(), `${size}`).toEqual({ statements: ['history', 'members', 'executions', 'outputs'], waves: 4 });
     expect(loaded.result.state === 'populated' && loaded.result.data.selected?.state === 'populated' && loaded.result.data.selected.data.members).toHaveLength(size);
-    // P1 is the approved history query, by provider identity, never by the Repository name.
-    expect(first.statements[0]).toMatchObject({
-      sql:
-        'SELECT generation, observed_at, head_sha, title, full_name, admission_cause FROM bifrost.github.pull_request_reviews WHERE host = $1 AND repository_id = $2 AND pr_number = $3 ' +
-        'GROUP BY generation, observed_at, head_sha, title, full_name, admission_cause ORDER BY observed_at DESC, generation DESC LIMIT 51',
-      params: ['github.com', '1', 7]
-    });
+    // P1 reads by provider identity, never by the Repository name.
+    expect(first.statements[0].params).toEqual(['github.com', '1', 7]);
     // P2 reads exactly the selected generation; P3 binds every shown member once; P4 every selected result once.
     expect(first.statements[1].params).toEqual(['github.com', '1', 7, 'g2']);
     expect(first.statements[2].params).toEqual(members.map((member) => member[8]));

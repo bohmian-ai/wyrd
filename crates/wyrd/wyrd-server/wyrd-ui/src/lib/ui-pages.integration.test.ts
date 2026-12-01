@@ -3262,9 +3262,9 @@ reviewing('a person follows a pull request into its code review report, reads ea
     const [member] = set.executions;
     expect((await (await verify.Execution.connect(member, { client: admin })).wait({ timeoutMs: 60_000 })).outcome.verdict).toBe('passed');
 
-    // The pull request lists its one review set member; its link opens that execution, and the report entry selects the report and reads details on demand.
+    // The pull request lists its one review member; its link opens that execution, and the report entry selects the report and reads details on demand.
     const pull = `${base}/repositories/${repository}/pulls/7`;
-    const members = page.getByRole('region', { name: /^Members of review set/ }).locator('tbody tr');
+    const members = page.getByRole('region', { name: /^Members of review / }).locator('tbody tr');
     await expect
       .poll(async () => {
         server.flushBifrost();
@@ -3325,9 +3325,9 @@ reviewing('a person follows a pull request into its code review report, reads ea
     await expect.poll(() => page.locator('[data-finding-missing]').count(), { timeout: 30_000 }).toBe(1);
     expect(await page.locator('details.finding[data-finding][open]').count()).toBe(0);
 
-    // The pull request on the page returns to the review set it reviewed.
+    // The pull request on the page returns to the review that admitted it, by its provider identity.
     await page.getByRole('button', { name: `${repository}#7` }).click();
-    await page.waitForURL(`${pull}?set=${set.generation}`);
+    await page.waitForURL(`${pull}?${new URLSearchParams({ host: github.host, repository_id: '1', set: set.generation })}`);
   } finally {
     await browser.close();
     bff.stop();
@@ -3497,10 +3497,10 @@ reviewing('Alice is given payments in Settings and sees only payments in her bro
     expect((await hers.list({ kind: 'Repository' })).items.map((card) => card.name)).toEqual(['payments']);
     await expect(hers.get(ledger)).rejects.toMatchObject({ code: 'WYRD_REGISTRY_404_CARD_NOT_FOUND' });
 
-    // Each pull request left one retained review: one execution, the only member of its review set. The administrator reads both.
-    const REVIEWS = "SELECT execution_id, inputs FROM bifrost.verification.execution_inputs WHERE origin = 'pull_request' ORDER BY execution_id";
+    // Each pull request left one retained review: one execution, the only member of its generation. The administrator reads both.
+    const REVIEWS = 'SELECT execution_id, pr_number, repository_id, generation, head_sha FROM bifrost.github.pull_request_reviews ORDER BY execution_id';
     const MEMBERS = 'SELECT count(*) AS members FROM bifrost.verification.execution_inputs';
-    const Review = z.object({ execution_id: z.string(), inputs: z.object({ number: z.number(), repository_id: z.string(), generation: z.string(), members: z.array(z.string()), head: z.object({ ref: z.string(), sha: z.string() }) }) });
+    const Review = z.object({ execution_id: z.string(), pr_number: z.coerce.number(), repository_id: z.string(), generation: z.string(), head_sha: z.string() });
     const Members = z.object({ members: z.coerce.number() });
     const everything = await Bifrost.connect({ client: admin });
     let reviews: z.infer<typeof Review>[] = [];
@@ -3509,17 +3509,17 @@ reviewing('Alice is given payments in Settings and sees only payments in her bro
         async () => {
           server.flushBifrost();
           reviews = await everything.sql(REVIEWS, [], Review);
-          return reviews.map((review) => review.inputs.number).sort();
+          return reviews.map((review) => review.pr_number).sort();
         },
         { timeout: 30_000, interval: 500 }
       )
       .toEqual([7, 9]);
-    const review = reviews.find((found) => found.inputs.number === 7)!;
-    const hidden = reviews.find((found) => found.inputs.number === 9)!;
-    expect(review.inputs).toMatchObject({ repository_id: '1', members: [review.execution_id], head: { sha: HEAD } });
+    const review = reviews.find((found) => found.pr_number === 7)!;
+    const hidden = reviews.find((found) => found.pr_number === 9)!;
+    expect(review).toMatchObject({ repository_id: '1', head_sha: HEAD });
     expect(await everything.sql(MEMBERS, [], Members)).toEqual([{ members: 2 }]);
-    /** What a reader of payments alone is answered for one member execution: its review set, or no such execution. */
-    const member = { execution_id: review.execution_id, status: 'pending' as string, pull_request: { number: 7, generation: review.inputs.generation, members: [review.execution_id] } };
+    /** What a reader of payments alone is answered for one member execution: its pull request, or no such execution. */
+    const member = { execution_id: review.execution_id, status: 'pending' as string, pull_request: { number: 7, repository_id: '1', head: { sha: HEAD } } };
     const absent = 'WYRD_VERIFICATION_404_EXECUTION_NOT_FOUND';
 
     // CI publishes each pull request's results; both reviews resume, pass and retain that evidence, their result and its requirement outcomes.
@@ -3580,7 +3580,7 @@ reviewing('Alice is given payments in Settings and sees only payments in her bro
     const mcp = new Client({ name: 'wyrd-ui-journey', version: '1.0.0' }, { versionNegotiation: { mode: 'auto' } });
     await mcp.connect(new StreamableHTTPClientTransport(new URL('/mcp', server.baseUrl), { fetch: WyrdClient.connect().httpAuth }));
     const tool = async (name: string, args: Record<string, unknown>) => (await mcp.callTool({ name, arguments: args })).structuredContent;
-    expect(await tool('bifrost.query', { sql: REVIEWS })).toMatchObject({ rows: [[review.execution_id, review.inputs]], terminal: { row_count: 1 } });
+    expect(await tool('bifrost.query', { sql: REVIEWS })).toMatchObject({ rows: [[review.execution_id, expect.anything(), '1', review.generation, HEAD]], terminal: { row_count: 1 } });
     expect(await tool('bifrost.query', { sql: MEMBERS })).toMatchObject({ rows: [[1]] });
     expect(await tool('bifrost.query', { sql: RESULTS })).toMatchObject({ rows: [[review.execution_id, 'passed']], terminal: { row_count: 1 } });
     expect(await tool('verification.get_execution', { execution_id: review.execution_id })).toMatchObject(member);
@@ -3591,22 +3591,23 @@ reviewing('Alice is given payments in Settings and sees only payments in her bro
     await her.goto(`${base}/repositories/payments?version=${paymentsCard.version}`);
     const activity = her.getByRole('region', { name: 'Verification activity', exact: true }).locator('tbody tr');
     await expect.poll(() => activity.count(), { timeout: 30_000 }).toBe(1);
-    // The row names its pull request, which opens the review set that admitted it: one member, passed, and nothing of ledger.
-    const pinned = `${base}/repositories/payments/pulls/7?set=${review.inputs.generation}`;
+    // The row names its pull request, which opens its reviews by provider identity: one member, passed, and nothing of ledger.
+    const identity = new URLSearchParams({ host: github.host, repository_id: '1' });
+    const pinned = `${base}/repositories/payments/pulls/7?${identity}`;
     await activity.first().getByRole('button', { name: 'payments#7' }).click();
     await her.waitForURL(pinned);
-    const setMembers = her.getByRole('region', { name: /^Members of review set/ }).locator('tbody tr');
+    const setMembers = her.getByRole('region', { name: /^Members of review / }).locator('tbody tr');
     await expect.poll(() => setMembers.count(), { timeout: 30_000 }).toBe(1);
     expect(await setMembers.first().textContent()).toContain('passed');
     expect(await her.locator('main').textContent()).not.toContain('ledger');
-    // Ledger's pull request, which she was not granted, reads exactly as a pull request that was never reviewed.
+    // Ledger's pull request, which she was not granted, reads exactly as one of a Repository that does not exist.
     const noSet = async (repository: string) => {
       await her.goto(`${base}/repositories/${repository}/pulls/9`);
-      await expect.poll(() => her.locator('main').textContent()).toContain('No review set is retained for this pull request.');
+      await expect.poll(() => her.locator('main').textContent()).toContain('WYRD_SPEC_404_NOT_FOUND');
       return ((await her.locator('main').textContent()) ?? '').replaceAll(repository, '');
     };
     expect(await noSet('ledger')).toBe(await noSet('nosuch'));
-    // The member of the payments set opens as its own execution: completed, owned by payments.
+    // The member of the payments review opens as its own execution: completed, owned by payments.
     await her.goto(pinned);
     await setMembers.first().getByRole('link').first().click();
     await her.waitForURL(`${base}/verify/executions/${review.execution_id}`);
@@ -3681,7 +3682,7 @@ reviewing('Alice is given payments in Settings and sees only payments in her bro
     await expect.poll(ledgerInCli, { timeout: 30_000 }).toBe(true);
     // The same grant opens ledger's review set in the session she already has.
     await her.goto(`${base}/repositories/ledger/pulls/9`);
-    await expect.poll(() => her.getByRole('region', { name: /^Members of review set/ }).locator('tbody tr').count(), { timeout: 30_000 }).toBe(1);
+    await expect.poll(() => her.getByRole('region', { name: /^Members of review / }).locator('tbody tr').count(), { timeout: 30_000 }).toBe(1);
 
     // The administrator removes that binding in People. Alice loses ledger everywhere and keeps payments.
     await page.goto(`${base}/settings/people`);
@@ -3692,12 +3693,12 @@ reviewing('Alice is given payments in Settings and sees only payments in her bro
     await expect.poll(ledgerInSdk, { timeout: 30_000 }).toBe(false);
     await expect.poll(ledgerInCli, { timeout: 30_000 }).toBe(false);
     await her.goto(`${base}/repositories/ledger/pulls/9`);
-    await expect.poll(() => her.locator('main').textContent(), { timeout: 30_000 }).toContain('No review set is retained for this pull request.');
+    await expect.poll(() => her.locator('main').textContent(), { timeout: 30_000 }).toContain('WYRD_SPEC_404_NOT_FOUND');
     expect((await hers.list({ kind: 'Repository' })).items.map((card) => card.name)).toEqual(['payments']);
 
     // The administrator requests a fresh review of payments #7. Her pull request link follows the new set; the first set stays listed.
     const rerequested = await (await GithubConnection.connect({ client: admin })).reviewPullRequest({ host: github.host, repository_id: '1', number: 7 }, 'alice-rerequest');
-    const setRows = her.getByRole('navigation', { name: 'Review sets of #7' }).getByRole('link');
+    const setRows = her.getByRole('navigation', { name: 'Reviews of #7' }).getByRole('link');
     await expect
       .poll(
         async () => {
@@ -3714,15 +3715,15 @@ reviewing('Alice is given payments in Settings and sees only payments in her bro
     // A set row reads as body text, as the heading does, not in the link colour.
     const textColour = (locator: Locator) => locator.evaluate((element) => getComputedStyle(element).color);
     expect(await textColour(setRows.first().locator('span').first())).toBe(await textColour(her.getByRole('heading', { level: 1 })));
-    // She selects the earlier set: the URL pins it, a reload stays on it, and its member is the first review's execution.
-    const earlierSet = `${base}/repositories/payments/pulls/7?set=${review.inputs.generation}`;
+    // She selects the earlier review: the URL pins it, a reload stays on it, and its member is the first review's execution.
+    const earlierSet = `${pinned}&set=${review.generation}`;
     await setRows.nth(1).click();
     await her.waitForURL(earlierSet);
     await her.reload();
-    await expect.poll(() => her.getByRole('status').textContent()).toContain('You are viewing earlier review set');
+    await expect.poll(() => her.getByRole('status').textContent()).toContain('You are viewing earlier review');
     await captureRepositories(her, 'pull-pinned');
-    expect(rerequested.generation).not.toBe(review.inputs.generation);
-    await her.getByRole('region', { name: /^Members of review set/ }).locator('tbody tr').first().getByRole('link').first().click();
+    expect(rerequested.generation).not.toBe(review.generation);
+    await her.getByRole('region', { name: /^Members of review / }).locator('tbody tr').first().getByRole('link').first().click();
     await her.waitForURL(`${base}/verify/executions/${review.execution_id}`);
     // The member names its pull request and leads back to its own set, not the latest; Back returns there too.
     await her.getByRole('button', { name: 'payments#7' }).click();
@@ -3805,10 +3806,11 @@ reviewing('a pinned earlier review set member keeps its recorded GitHub delivery
     const her = await signIn(browser, bff.url, tenant, await viewerKey('pinned-reader', repository));
     await her.context().grantPermissions(['clipboard-read', 'clipboard-write']);
     const pull = `${base}/repositories/${repository}/pulls/7`;
-    const pinned = `${pull}?set=${earlier.generation}`;
+    const plain = `${pull}?${new URLSearchParams({ host: github.host, repository_id: '1' })}`;
+    const pinned = `${plain}&set=${earlier.generation}`;
     const memberPage = `${base}/verify/executions/${member}`;
-    const setRows = her.getByRole('navigation', { name: 'Review sets of #7' }).getByRole('link');
-    const members = her.getByRole('region', { name: /^Members of review set/ }).locator('tbody tr');
+    const setRows = her.getByRole('navigation', { name: 'Reviews of #7' }).getByRole('link');
+    const members = her.getByRole('region', { name: /^Members of review / }).locator('tbody tr');
     const delivery = her.locator('[data-github-delivery]');
     /** The member page shows the execution's own recorded status and delivery: cancelled, pending, never queued. */
     const showsRecorded = async (on: Page = her) => {
@@ -3819,7 +3821,7 @@ reviewing('a pinned earlier review set member keeps its recorded GitHub delivery
       expect(await on.locator('main').textContent()).toContain(`${repository}#7`);
     };
 
-    // She opens the pull request: the latest set is current. She selects the earlier set, then its member.
+    // She opens the pull request by its Repository name: it resolves to the provider identity once, and the latest review is current.
     await expect
       .poll(
         async () => {
@@ -3830,10 +3832,19 @@ reviewing('a pinned earlier review set member keeps its recorded GitHub delivery
         { timeout: 30_000, interval: 500 }
       )
       .toBe(2);
+    expect(her.url()).toBe(plain);
     expect(await setRows.first().getAttribute('aria-current')).toBe('true');
+    // Hovering the earlier review preloads its data: the selected review's page load alone, the history layout's data kept.
+    const preload = her.waitForRequest((request) => {
+      const url = new URL(request.url());
+      return url.pathname.endsWith('/pulls/7/__data.json') && url.searchParams.get('set') === earlier.generation;
+    });
+    await setRows.nth(1).hover();
+    expect(new URL((await preload).url()).searchParams.get('x-sveltekit-invalidated')?.slice(-2)).toBe('01');
+    // She selects the earlier review, then its member.
     await setRows.nth(1).click();
     await her.waitForURL(pinned);
-    await expect.poll(() => her.getByRole('status').textContent()).toContain('You are viewing earlier review set');
+    await expect.poll(() => her.getByRole('status').textContent()).toContain('You are viewing earlier review');
     await expect.poll(() => members.count()).toBe(1);
     await captureRepositories(her, 'pull-pinned-delivery');
     await members.first().getByRole('link').first().click();
@@ -3876,7 +3887,7 @@ reviewing('a pinned earlier review set member keeps its recorded GitHub delivery
     await phone.addCookies(await her.context().cookies());
     const touch = await phone.newPage();
     await touch.goto(pinned);
-    const touchMembers = touch.getByRole('region', { name: /^Members of review set/ }).locator('tbody tr');
+    const touchMembers = touch.getByRole('region', { name: /^Members of review / }).locator('tbody tr');
     await expect.poll(() => touchMembers.count(), { timeout: 30_000 }).toBe(1);
     await touchMembers.first().getByRole('link').first().tap();
     await touch.waitForURL(memberPage);
@@ -3915,7 +3926,7 @@ reviewing('a pinned earlier review set member keeps its recorded GitHub delivery
     expect(await opened(member)).toBe(await opened(`${member.slice(0, -4)}0000`));
     expect(await outsider.locator('[data-github-delivery]').count()).toBe(0);
     await outsider.goto(pinned);
-    await expect.poll(() => outsider.locator('main').textContent(), { timeout: 30_000 }).toContain('No review set is retained for this pull request.');
+    await expect.poll(() => outsider.locator('main').textContent(), { timeout: 30_000 }).toContain('No review is retained for this pull request.');
     expect(await outsider.locator('main').textContent()).not.toMatch(/GitHub delivery|b1b1b1|a1a1a1/);
   } finally {
     await browser.close();

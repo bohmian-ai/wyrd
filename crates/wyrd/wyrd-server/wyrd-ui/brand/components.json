@@ -471,14 +471,14 @@
       "props": {
         "input": "ReviewSetsInput (schemas.ts)",
         "result": "loader result",
-        "labels?": "Verifier Card UID to name@version, read by the host",
+        "link?": "(intent) => URL a routing host gives a navigation, so it is a real link",
         "actions?": "per-action state",
         "onaction?": "(intent) => void"
       },
       "rules": [
-        "One pull request's retained review sets newest first. The plain input follows the latest set; a generation pins one set and is never replaced by the latest when it is not retained.",
-        "Members are the set's frozen list: each shows its own status, verdict and failed requirements, and a member whose record is not retained is listed as missing. A set has no combined verdict.",
-        "No review request, rerun or cancel control. States: populated, empty, denied, error, loading. Emits review_set.open, record.open, card.open."
+        "One pull request's retained review generations by provider identity, fifty newest first per page. The plain input follows the latest generation; a generation pins one and is never replaced by the latest when it is not retained. History and member pages each keep the other's selection.",
+        "Members are the generation's frozen rows, fifty per page by exact Verifier: each shows its own admission decision, status, verdict and failed requirements, each read on its own; a member with no readable execution says so. A review has no combined verdict.",
+        "No review request, rerun or cancel control. States: populated, empty, denied, error, loading. Emits review_set.open, record.open, report.open, card.open."
       ]
     },
     "RepositoryDeclare": {

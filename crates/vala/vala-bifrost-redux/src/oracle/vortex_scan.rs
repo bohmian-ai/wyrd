@@ -1,8 +1,8 @@
 //! Oracle's hot scan over Bifrost Vortex objects.
 //!
 //! A hot leaf reads Vortex objects through `vortex-datafusion`'s
-//! [`VortexSource`] on a bounded session whose work runs on the polling Tokio
-//! runtime, where Oracle polls the query's stream on its CPU lanes as it polls
+//! [`VortexSource`] on a fork of the Bifrost session whose work runs on the
+//! polling Tokio runtime, where Oracle polls the query's stream on its CPU lanes as it polls
 //! a Parquet scan. The session holds no memory pool: the query's pool is
 //! charged by the operators above the scan, as over Parquet. Wyrd adds only the reader factory, which
 //! opens each object through the node's store and proves its seal — tenant,
@@ -17,8 +17,12 @@ use arrow::datatypes::SchemaRef;
 use datafusion::datasource::listing::PartitionedFile;
 use datafusion::datasource::physical_plan::FileSource;
 use datafusion::error::{DataFusionError, Result as DataFusionResult};
+use datafusion::execution::cache::cache_manager::{CachedFileMetadataEntry, FileMetadataCache};
 use datafusion::object_store::ObjectStore;
 use datafusion::object_store::local::LocalFileSystem;
+use datafusion::physical_plan::metrics::{
+    Count, ExecutionPlanMetricsSet, MetricBuilder, MetricType,
+};
 use datafusion_datasource::TableSchema;
 use futures_util::FutureExt;
 use futures_util::future::BoxFuture;
@@ -28,15 +32,15 @@ use vortex::array::buffer::BufferHandle;
 use vortex::array::memory::MemorySessionExt;
 use vortex::buffer::{Alignment, ByteBuffer};
 use vortex::error::{VortexError, VortexResult};
-use vortex::file::VortexFile;
+use vortex::file::{Footer, OpenOptionsSessionExt, VortexFile};
 use vortex::io::object_store::ObjectStoreReadAt;
 use vortex::io::runtime::tokio::TokioRuntime;
 use vortex::io::session::RuntimeSessionExt;
 use vortex::io::{CoalesceConfig, VortexReadAt};
 use vortex::layout::segments::{SegmentCache, SegmentId};
 use vortex::session::VortexSession;
-use vortex_datafusion::VortexSource;
 use vortex_datafusion::reader::VortexReaderFactory;
+use vortex_datafusion::{CachedVortexMetadata, VortexSource};
 use wyrd_spec::DataTenantId;
 use wyrd_spec::vala::error::BifrostError;
 
@@ -48,20 +52,28 @@ use crate::vortex::{SealRefusal, VortexSeal, bifrost_session, storage_schema};
 ///
 /// A hot leaf's objects are pinned by its Oracle cut; one that vanished
 /// was expired underneath the query, so its not-found read is classified
-/// as the stale-object refusal Parquet hot scans raise.
-struct StaleMarkingReads(Arc<dyn VortexReadAt>);
+/// as the stale-object refusal Parquet hot scans raise. A scan's reads
+/// count their bytes in the scan's `bytes_scanned`, as `DataFusion`'s
+/// Parquet reader counts every byte it reads; planning's footer loads, like
+/// Parquet's, count nowhere.
+struct StaleMarkingReads {
+    /// The store reads.
+    inner: Arc<dyn VortexReadAt>,
+    /// The scan's `bytes_scanned` for this object, when a scan reads it.
+    scanned: Option<Count>,
+}
 
 impl VortexReadAt for StaleMarkingReads {
     fn uri(&self) -> Option<&Arc<str>> {
-        self.0.uri()
+        self.inner.uri()
     }
 
     fn coalesce_config(&self) -> Option<CoalesceConfig> {
-        self.0.coalesce_config()
+        self.inner.coalesce_config()
     }
 
     fn concurrency(&self) -> usize {
-        self.0.concurrency()
+        self.inner.concurrency()
     }
 
     /// The object's size.
@@ -71,13 +83,14 @@ impl VortexReadAt for StaleMarkingReads {
     /// The returned future fails with the store's error, marked stale when
     /// the object no longer exists.
     fn size(&self) -> BoxFuture<'static, VortexResult<u64>> {
-        self.0
+        self.inner
             .size()
             .map(|size| size.map_err(mark_vortex_stale))
             .boxed()
     }
 
-    /// Reads `length` bytes at `offset` from the store.
+    /// Reads `length` bytes at `offset` from the store, counting them as
+    /// scanned.
     ///
     /// # Errors
     ///
@@ -89,9 +102,16 @@ impl VortexReadAt for StaleMarkingReads {
         length: usize,
         alignment: Alignment,
     ) -> BoxFuture<'static, VortexResult<BufferHandle>> {
-        self.0
+        let scanned = self.scanned.clone();
+        self.inner
             .read_at(offset, length, alignment)
-            .map(|read| read.map_err(mark_vortex_stale))
+            .map(move |read| {
+                let read = read.map_err(mark_vortex_stale)?;
+                if let Some(scanned) = &scanned {
+                    scanned.add(read.len());
+                }
+                Ok(read)
+            })
             .boxed()
     }
 }
@@ -103,7 +123,8 @@ impl VortexReadAt for StaleMarkingReads {
 /// served again without a store read. A hit reads no store, so before this
 /// object's first hit it confirms the object still exists, as Parquet does
 /// before its first cached range, and a pinned object that vanished fails
-/// as stale instead of being answered from the cache.
+/// as stale instead of being answered from the cache. A hit counts its
+/// bytes in the scan's `bytes_scanned`, as a Parquet range hit does.
 struct CachedSegments {
     /// The node's byte cache.
     cache: Arc<RangeCache>,
@@ -113,6 +134,8 @@ struct CachedSegments {
     path: Path,
     /// Whether this object has been confirmed to exist.
     present: AtomicBool,
+    /// The scan's `bytes_scanned` for this object, which hits add to.
+    scanned: Count,
 }
 
 #[async_trait::async_trait]
@@ -136,6 +159,7 @@ impl SegmentCache for CachedSegments {
                 .map_err(|error| mark_vortex_stale(VortexError::from(error)))?;
             self.present.store(true, Ordering::Release);
         }
+        self.scanned.add(bytes.len());
         Ok(Some(
             ByteBuffer::from(bytes).aligned(Alignment::new(alignment)),
         ))
@@ -167,6 +191,19 @@ struct TenantVortexReaderFactory {
     ranges: Option<Arc<RangeCache>>,
     /// Authenticated tenant every seal must name.
     tenant: DataTenantId,
+    /// The scan's metric set, where each object's `bytes_scanned` lives.
+    metrics: ExecutionPlanMetricsSet,
+}
+
+impl TenantVortexReaderFactory {
+    /// The scan's `bytes_scanned` counter for `file`, labelled by file as
+    /// `DataFusion`'s Parquet scan labels its own.
+    fn scanned(&self, file: &PartitionedFile) -> Count {
+        MetricBuilder::new(&self.metrics)
+            .with_new_label("filename", file.object_meta.location.to_string())
+            .with_type(MetricType::Summary)
+            .bytes_counter("bytes_scanned", 0)
+    }
 }
 
 impl fmt::Debug for TenantVortexReaderFactory {
@@ -179,7 +216,8 @@ impl fmt::Debug for TenantVortexReaderFactory {
 }
 
 impl VortexReaderFactory for TenantVortexReaderFactory {
-    /// Reads `file` from the leaf's store through the session allocator.
+    /// Reads `file` from the leaf's store through the session allocator,
+    /// counting its bytes as scanned.
     ///
     /// # Errors
     ///
@@ -195,7 +233,10 @@ impl VortexReaderFactory for TenantVortexReaderFactory {
             session.handle(),
             session.allocator(),
         ));
-        Ok(Arc::new(StaleMarkingReads(inner)))
+        Ok(Arc::new(StaleMarkingReads {
+            inner,
+            scanned: Some(self.scanned(file)),
+        }))
     }
 
     /// The node's byte cache for `file`'s segments when the leaf reads
@@ -207,6 +248,7 @@ impl VortexReaderFactory for TenantVortexReaderFactory {
             store: Arc::clone(&self.store),
             path: file.path().clone(),
             present: AtomicBool::new(false),
+            scanned: self.scanned(file),
         }))
     }
 
@@ -272,13 +314,15 @@ pub(super) fn vortex_source(
             None,
         ),
     };
+    let converter = crate::vortex::variant::get::expression_converter(&session);
+    let source = VortexSource::new(TableSchema::from(Arc::clone(schema)), session);
     let factory = TenantVortexReaderFactory {
         store,
         ranges,
         tenant,
+        metrics: source.metrics().clone(),
     };
-    let converter = crate::vortex::variant::get::expression_converter(&session);
-    let source = VortexSource::new(TableSchema::from(Arc::clone(schema)), session)
+    let source = source
         .with_expression_converter(converter)
         .with_vortex_reader_factory(Arc::new(factory))
         .with_projection_pushdown(true);
@@ -286,6 +330,63 @@ pub(super) fn vortex_source(
         Some(cache) => source.with_file_metadata_cache(cache),
         None => source,
     })
+}
+
+/// Loads one warehouse object's Vortex footer and metadata segments into the
+/// node's footer cache, keyed and validated exactly as the scan's opener
+/// keys them, and returns the footer; a valid cached entry costs one lookup.
+///
+/// This is the Vortex counterpart of `DataFusion`'s `DFParquetMetadata`
+/// fetch Oracle planning runs for Parquet footers: it loads, it does not
+/// prove the tenant, because the scan's open proves it on every file.
+///
+/// # Errors
+///
+/// Returns the Vortex open error, marked stale when the object no longer
+/// exists.
+pub(super) async fn cache_footer(
+    store: &Arc<dyn ObjectStore>,
+    cache: &Arc<FileMetadataCache>,
+    path: String,
+    size: u64,
+) -> DataFusionResult<Footer> {
+    let meta = PartitionedFile::new(path, size).object_meta;
+    if let Some(footer) = cache
+        .get(&meta.location)
+        .filter(|entry| entry.is_valid_for(&meta))
+        .and_then(|entry| {
+            entry
+                .file_metadata
+                .as_any()
+                .downcast_ref::<CachedVortexMetadata>()
+                .map(|cached| cached.footer().clone())
+        })
+    {
+        return Ok(footer);
+    }
+    let session = bifrost_session(TokioRuntime::current());
+    let reads = Arc::new(StaleMarkingReads {
+        inner: Arc::new(ObjectStoreReadAt::new(
+            Arc::clone(store),
+            meta.location.clone(),
+            session.handle(),
+        )),
+        scanned: None,
+    });
+    let file = session
+        .open_options()
+        .with_file_size(size)
+        .include_metadata()
+        .open(reads)
+        .await
+        .map_err(|error| DataFusionError::External(Box::new(error)))?;
+    let footer = file.footer().clone();
+    let location = meta.location.clone();
+    cache.put(
+        &location,
+        CachedFileMetadataEntry::new(meta, Arc::new(CachedVortexMetadata::new(&file))),
+    );
+    Ok(footer)
 }
 
 #[cfg(test)]

@@ -10,7 +10,7 @@
 //!   resources.
 //! - [`ScanScope`] names the columns and filters one scan reads, and
 //!   `ScanScope::covers` is the one rule for which columns count.
-//! - `BatchPruning` rules out whole batches, or Parquet row groups, by their
+//! - `BatchPruning` rules out whole batches and files by their
 //!   recorded bounds.
 //! - `ScanSizer` is the one measure of the bytes a scan reads, on every
 //!   tier: memtable batches, staged runs, hot files, and published files.
@@ -234,25 +234,10 @@ impl ScanScope {
     }
 }
 
-/// Throwaway metrics the row-group pruner requires of every sizing; never
-/// reported, so one process-wide set serves every sizer instead of
-/// registering a file's worth of metrics per sizing.
-// ponytail: every sizer adds to the same atomic counters; give each worker
-// thread its own set if that contention shows up in a profile.
-static PRUNER_METRICS: std::sync::LazyLock<
-    datafusion::datasource::physical_plan::parquet::ParquetFileMetrics,
-> = std::sync::LazyLock::new(|| {
-    datafusion::datasource::physical_plan::parquet::ParquetFileMetrics::new(
-        0,
-        "scan_sizing",
-        &datafusion::physical_plan::metrics::ExecutionPlanMetricsSet::new(),
-    )
-});
-
 /// The one owner of how many bytes a scan reads, on every tier.
 ///
 /// A scan reads units, each with recorded bounds: a memtable batch, or a
-/// Parquet row group of a staged run, hot file, or published file. The sizer
+/// whole Vortex staged run, hot file, or published file. The sizer
 /// plans the scope's filters once, drops every unit the bounds rule out, and
 /// counts the covered columns of the rest in decoded bytes: a batch column's
 /// Arrow data, recorded once when Scribe appends it, and a column chunk's
@@ -264,8 +249,6 @@ static PRUNER_METRICS: std::sync::LazyLock<
 pub(crate) struct ScanSizer<'scope> {
     /// Columns and filters of the scan being sized.
     scope: &'scope ScanScope,
-    /// Schema the filters were planned against.
-    schema: arrow::datatypes::SchemaRef,
     /// The scope's filters planned once against the table schema.
     pruning: Option<BatchPruning>,
     /// Indexes of the sized schema's columns the scope covers, in the order
@@ -280,7 +263,6 @@ impl<'scope> ScanSizer<'scope> {
     pub(crate) fn new(scope: &'scope ScanScope, schema: &arrow::datatypes::SchemaRef) -> Self {
         Self {
             scope,
-            schema: Arc::clone(schema),
             pruning: scope.pruning(schema),
             covered: schema
                 .fields()
@@ -289,71 +271,6 @@ impl<'scope> ScanSizer<'scope> {
                 .filter(|(_, field)| scope.covers(field.name()))
                 .map(|(index, _)| index)
                 .collect(),
-        }
-    }
-
-    /// Returns the uncompressed bytes of the scope's columns in the row
-    /// groups of `footer` the filters cannot rule out, and how many row
-    /// groups those are.
-    ///
-    /// The filters prune against the footer's memoized Arrow schema
-    /// ([`parquet::file::metadata::ParquetMetaData::arrow_schema`]), the same
-    /// one the scan's reader opens the file with, so it is derived once per
-    /// footer rather than once per sizing. A footer whose schema does not
-    /// convert to Arrow, or a scope with no plannable filter, keeps every row
-    /// group. A footer written under another
-    /// schema revision has the filters planned against its own columns, so a
-    /// filter on a column it lacks drops out instead of misreading another. A column chunk counts when
-    /// its top-level column is covered, so a Variant column counts every
-    /// shredded child.
-    #[must_use]
-    pub(crate) fn footer_size(
-        &self,
-        footer: &parquet::file::metadata::ParquetMetaData,
-    ) -> ScanSize {
-        use datafusion::datasource::physical_plan::parquet::{
-            ParquetAccessPlan, RowGroupAccessPlanFilter,
-        };
-        let mut access =
-            RowGroupAccessPlanFilter::new(ParquetAccessPlan::new_all(footer.num_row_groups()));
-        if let Ok(file_schema) = footer.arrow_schema() {
-            let revised;
-            let pruning = if file_schema
-                .fields()
-                .iter()
-                .map(|field| field.name())
-                .eq(self.schema.fields().iter().map(|field| field.name()))
-            {
-                self.pruning.as_ref()
-            } else {
-                revised = self.scope.pruning(&file_schema);
-                revised.as_ref()
-            };
-            if let Some(pruning) = pruning {
-                access.prune_by_statistics_with_metadata(
-                    &file_schema,
-                    footer,
-                    pruning.predicate(),
-                    &PRUNER_METRICS,
-                );
-            }
-        }
-        let kept: Vec<usize> = access.row_group_indexes().collect();
-        let bytes = kept
-            .iter()
-            .flat_map(|index| footer.row_group(*index).columns())
-            .filter(|chunk| {
-                chunk
-                    .column_path()
-                    .parts()
-                    .first()
-                    .is_some_and(|root| self.scope.covers(root))
-            })
-            .map(|chunk| u64::try_from(chunk.uncompressed_size()).unwrap_or(0))
-            .fold(0_u64, u64::saturating_add);
-        ScanSize {
-            bytes,
-            row_groups: u64::try_from(kept.len()).unwrap_or(u64::MAX),
         }
     }
 
@@ -375,29 +292,33 @@ impl<'scope> ScanSizer<'scope> {
         )
     }
 
-    /// Returns the size of one Parquet file: its footer's
-    /// [`Self::footer_size`], or `on_disk` bytes and no known row group when
-    /// its footer could not be read, recorded as
+    /// Returns the size of one Vortex file: the uncompressed bytes its
+    /// footer records for the scope's columns, or `on_disk` bytes when its
+    /// footer could not be read, recorded as
     /// [`SizingFallback::UnreadFooter`].
     ///
-    /// The scan reports an unreadable file itself; sizing it by its whole
-    /// size only keeps more bytes.
+    /// A Vortex file is one unit with no row groups, so the whole file
+    /// counts, as for a staged run (see
+    /// [`crate::scribe::hot_source::RunFooters::scoped_bytes`]). The scan
+    /// reports an unreadable file itself; sizing it by its whole size only
+    /// keeps more bytes.
     #[must_use]
     pub(crate) fn file_size(
         &self,
-        footer: Option<&parquet::file::metadata::ParquetMetaData>,
+        footer: Option<&vortex::file::Footer>,
         on_disk: u64,
     ) -> ScanSize {
-        footer.map_or_else(
+        let bytes = footer.map_or_else(
             || {
                 record_fallback(SizingFallback::UnreadFooter, "footer not cached");
-                ScanSize {
-                    bytes: on_disk,
-                    row_groups: 0,
-                }
+                on_disk
             },
-            |footer| self.footer_size(footer),
-        )
+            |footer| crate::vortex::evidence::column_bytes(footer, |name| self.scope.covers(name)),
+        );
+        ScanSize {
+            bytes,
+            row_groups: 0,
+        }
     }
 
     /// Returns the decoded bytes of the scope's columns in the memtable
@@ -575,7 +496,7 @@ impl BatchPruning {
             .collect()
     }
 
-    /// Returns the planned predicate, for pruning Parquet row groups.
+    /// Returns the planned predicate.
     #[must_use]
     pub(crate) const fn predicate(
         &self,
@@ -751,29 +672,35 @@ mod tests {
         );
     }
 
-    /// Writes two row groups of `(id, payload)`, ids 0..100 then 100..200,
-    /// and returns the file's footer.
-    fn two_row_group_footer() -> Arc<parquet::file::metadata::ParquetMetaData> {
+    /// A Vortex file is sized by the uncompressed bytes its footer records
+    /// for the covered columns, and by its whole size when its footer was
+    /// not read.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the fixture cannot be written, a covered subset does not
+    /// size below the whole file, or an unread footer is not sized on disk.
+    #[test]
+    fn scan_sizer_counts_covered_vortex_columns() {
         use arrow::array::{Int64Array, StringArray};
         use arrow::datatypes::{DataType, Field, Schema};
         use arrow::record_batch::RecordBatch;
         let schema = Arc::new(Schema::new(vec![
-            Field::new("id", DataType::Int64, false),
-            Field::new("payload", DataType::Utf8, false),
+            Field::new("id", DataType::Int64, false).with_metadata(
+                std::collections::HashMap::from([(
+                    crate::tables::fields::PARQUET_FIELD_ID.to_owned(),
+                    "1".to_owned(),
+                )]),
+            ),
+            Field::new("payload", DataType::Utf8, false).with_metadata(
+                std::collections::HashMap::from([(
+                    crate::tables::fields::PARQUET_FIELD_ID.to_owned(),
+                    "2".to_owned(),
+                )]),
+            ),
         ]));
-        let properties = parquet::file::properties::WriterProperties::builder()
-            .set_max_row_group_row_count(Some(100))
-            .set_dictionary_enabled(false)
-            .set_compression(parquet::basic::Compression::ZSTD(
-                parquet::basic::ZstdLevel::default(),
-            ))
-            .build();
-        let mut bytes = Vec::new();
-        let mut writer =
-            parquet::arrow::ArrowWriter::try_new(&mut bytes, Arc::clone(&schema), Some(properties))
-                .expect("writer");
         let batch = RecordBatch::try_new(
-            schema,
+            Arc::clone(&schema),
             vec![
                 Arc::new(Int64Array::from_iter_values(0..200)),
                 Arc::new(StringArray::from_iter_values(
@@ -782,71 +709,30 @@ mod tests {
             ],
         )
         .expect("batch");
-        writer.write(&batch).expect("write");
-        writer.close().expect("close");
-        Arc::new(
-            parquet::file::metadata::ParquetMetaDataReader::new()
-                .parse_and_finish(&bytes::Bytes::from(bytes))
-                .expect("footer"),
-        )
-    }
-
-    /// A Parquet file is sized by the uncompressed bytes of the covered
-    /// columns in the row groups the filters keep, never by compressed bytes.
-    ///
-    /// # Panics
-    ///
-    /// Panics when the footer schema does not convert, an unscoped scan is not the
-    /// sum of all four uncompressed chunks, the fixture's payload chunks do not
-    /// exceed its compressed size, or a bare or table-qualified `id > 150` filter
-    /// does not size to the second row group's `id` chunk alone.
-    #[test]
-    fn scan_sizer_counts_uncompressed_covered_kept_chunks() {
-        use datafusion::logical_expr::{col, lit};
-        let footer = two_row_group_footer();
-        let schema = footer.arrow_schema().expect("schema");
-        let chunk = |group: usize, column: usize| {
-            u64::try_from(footer.row_group(group).column(column).uncompressed_size()).expect("size")
+        let file = crate::vortex::tests::open(crate::vortex::tests::write_sealed(
+            &batch,
+            &[],
+            wyrd_spec::DataTenantId::new_v7(),
+        ));
+        let footer = file.footer();
+        let size = |columns: &[&str]| {
+            let scope = ScanScope {
+                columns: columns.iter().map(|name| (*name).to_owned()).collect(),
+                filters: Vec::new(),
+            };
+            ScanSizer::new(&scope, &schema).file_size(Some(footer), 7)
         };
-        let everything = ScanScope::default();
+        let everything = ScanSizer::new(&ScanScope::default(), &schema).file_size(Some(footer), 7);
+        let ids = size(&["id"]);
+        let payloads = size(&["payload"]);
+        assert!(ids.bytes > 0 && payloads.bytes > ids.bytes);
+        assert_eq!(everything.bytes, ids.bytes + payloads.bytes);
         assert_eq!(
-            ScanSizer::new(&everything, &schema)
-                .footer_size(&footer)
-                .bytes,
-            chunk(0, 0) + chunk(0, 1) + chunk(1, 0) + chunk(1, 1)
-        );
-        let compressed: i64 = (0..2)
-            .map(|group| footer.row_group(group).compressed_size())
-            .sum();
-        assert!(chunk(0, 1) + chunk(1, 1) > u64::try_from(compressed).expect("size"));
-
-        let ids_over_150 = ScanScope {
-            columns: vec!["id".to_owned()],
-            filters: vec![col("id").gt(lit(150_i64))],
-        };
-        assert_eq!(
-            ScanSizer::new(&ids_over_150, &schema)
-                .footer_size(&footer)
-                .bytes,
-            chunk(1, 0)
-        );
-
-        let qualified = ScanScope {
-            columns: vec!["id".to_owned()],
-            filters: vec![
-                datafusion::logical_expr::Expr::Column(datafusion::common::Column::new(
-                    Some("bifrost.bifrost.events"),
-                    "id",
-                ))
-                .gt(lit(150_i64)),
-            ],
-        };
-        assert_eq!(
-            ScanSizer::new(&qualified, &schema)
-                .footer_size(&footer)
-                .bytes,
-            chunk(1, 0),
-            "a plan's table-qualified filter prunes as the scan's own does"
+            ScanSizer::new(&ScanScope::default(), &schema).file_size(None, 7),
+            ScanSize {
+                bytes: 7,
+                row_groups: 0
+            }
         );
     }
 

@@ -23,13 +23,11 @@ use arrow::record_batch::RecordBatch;
 use async_trait::async_trait;
 use bytes::Bytes;
 use datafusion::catalog::Session;
-use datafusion::common::config::TableParquetOptions;
 use datafusion::common::stats::Precision;
 use datafusion::common::tree_node::{Transformed, TransformedResult as _, TreeNode as _};
 use datafusion::common::{Statistics, plan_err};
 use datafusion::config::ConfigOptions;
 use datafusion::datasource::listing::PartitionedFile;
-use datafusion::datasource::physical_plan::parquet::metadata::DFParquetMetadata;
 use datafusion::datasource::physical_plan::parquet::{
     CachedParquetFileReaderFactory, DefaultParquetFileReaderFactory, ParquetFileReaderFactory,
 };
@@ -39,10 +37,8 @@ use datafusion::datasource::physical_plan::{
 use datafusion::datasource::source::{DataSource, DataSourceExec};
 use datafusion::datasource::{TableProvider, TableType};
 use datafusion::error::{DataFusionError, Result as DataFusionResult};
-use datafusion::execution::cache::cache_manager::FileMetadataCache;
 use datafusion::execution::object_store::ObjectStoreUrl;
 use datafusion::logical_expr::{Expr, TableProviderFilterPushDown};
-use datafusion::object_store::local::LocalFileSystem;
 use datafusion::physical_expr::expressions::Column;
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::physical_plan::aggregates::AggregateExec;
@@ -640,8 +636,8 @@ fn sum_named_count(metrics: &MetricsSet, name: &str) -> Option<u64> {
 /// it is a separate production decision with its own evidence requirements.
 ///
 /// This owner therefore exposes the fact the journey actually needs — which
-/// columns the signed closure handed to each Parquet scan, published or hot,
-/// as [`hot_parquet_scan`] builds it — without changing
+/// columns the signed closure handed to each file scan, published or hot,
+/// as [`hot_file_scan`] builds it — without changing
 /// what any metric means and without adding production logging. It exists only
 /// under `test-support`; the production build has no recorder and no call site.
 #[cfg(feature = "test-support")]
@@ -674,7 +670,7 @@ pub mod iceberg_projection_probe {
             .unwrap_or_default()
     }
 
-    /// Records one Parquet scan's closure as the scan is built.
+    /// Records one file scan's closure as the scan is built.
     pub(super) fn record(projection: Option<&[String]>) {
         if let Ok(mut observed) = OBSERVED.lock() {
             observed.push(projection.map(<[String]>::to_vec));
@@ -1120,12 +1116,61 @@ pub(crate) enum HotObjects {
     Staged(Option<Arc<StagedSourceLease>>),
 }
 
-/// Builds one hot leaf: a plain `DataFusion` Parquet scan of `files`.
+/// The Parquet reference scan of `files`: `DataFusion`'s `ParquetSource`
+/// behind the tenant reader factory, planned by [`hot_file_scan`]. Tests read
+/// it as the Parquet side of the Vortex parity proofs and to exercise the
+/// shared leaf planning.
 ///
-/// The leader's hot files, a follower's hot assignment, and a Scribe
-/// follower's staged runs all use it. `DataFusion` owns the read, the footer
-/// cache, pruning, the row filter, and memory; Wyrd adds only the reader
-/// factory that proves every footer's tenant.
+/// # Errors
+///
+/// As [`hot_file_scan`].
+#[cfg(test)]
+pub(super) fn hot_parquet_scan(
+    files: Vec<HotFileSource>,
+    objects: HotObjects,
+    tenant: DataTenantId,
+    schema: &SchemaRef,
+    time_column: Option<&str>,
+    options: &Arc<ConfigOptions>,
+    max_partitions: Option<usize>,
+) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
+    let factory: Arc<dyn ParquetFileReaderFactory> = match &objects {
+        HotObjects::Warehouse(store) => {
+            TenantWarehouseReads::new(Arc::clone(store), tenant).reader_factory()
+        }
+        HotObjects::Staged(_) => Arc::new(TenantParquetReaderFactory {
+            inner: Arc::new(DefaultParquetFileReaderFactory::new(Arc::new(
+                datafusion::object_store::local::LocalFileSystem::new(),
+            ))),
+            tenant,
+            ranges: None,
+        }),
+    };
+    let source = ParquetSource::new(Arc::clone(schema))
+        .with_table_parquet_options(datafusion::common::config::TableParquetOptions {
+            global: options.execution.parquet.clone(),
+            ..datafusion::common::config::TableParquetOptions::default()
+        })
+        .with_parquet_file_reader_factory(factory);
+    hot_file_scan(
+        Arc::new(source),
+        files,
+        &objects,
+        schema,
+        time_column,
+        options,
+        max_partitions,
+    )
+}
+
+/// Plans `source` over `files` as one hot leaf, whatever its file format.
+///
+/// The leader's persisted files, a follower's hot assignment, and a Scribe
+/// follower's staged runs all use it. The source owns the read, the footer
+/// cache, pruning and the row filter; Wyrd adds only the reader factory that
+/// proves every file's tenant. Warehouse locations are made relative to the
+/// warehouse, and a staged lease, when present, rides on every file so
+/// staged runs stay on disk.
 ///
 /// The leaf splits its files itself, through the same
 /// `DataSource::repartitioned` call the optimizer makes, into the session's
@@ -1153,10 +1198,10 @@ pub(crate) enum HotObjects {
 ///
 /// Returns the `DataFusion` error raised when a warehouse location is outside
 /// the warehouse or the file statistics cannot be merged.
-pub(super) fn hot_parquet_scan(
+pub(super) fn hot_file_scan(
+    source: Arc<dyn FileSource>,
     files: Vec<HotFileSource>,
-    objects: HotObjects,
-    tenant: DataTenantId,
+    objects: &HotObjects,
     schema: &SchemaRef,
     time_column: Option<&str>,
     options: &Arc<ConfigOptions>,
@@ -1170,55 +1215,6 @@ pub(super) fn hot_parquet_scan(
             .map(|field| field.name().clone())
             .collect::<Vec<_>>(),
     ));
-    let factory: Arc<dyn ParquetFileReaderFactory> = match &objects {
-        HotObjects::Warehouse(store) => {
-            TenantWarehouseReads::new(Arc::clone(store), tenant).reader_factory()
-        }
-        HotObjects::Staged(_) => Arc::new(TenantParquetReaderFactory {
-            inner: Arc::new(DefaultParquetFileReaderFactory::new(Arc::new(
-                LocalFileSystem::new(),
-            ))),
-            tenant,
-            ranges: None,
-        }),
-    };
-    let source = ParquetSource::new(Arc::clone(schema))
-        .with_table_parquet_options(TableParquetOptions {
-            global: options.execution.parquet.clone(),
-            ..TableParquetOptions::default()
-        })
-        .with_parquet_file_reader_factory(factory);
-    hot_file_scan(
-        Arc::new(source),
-        files,
-        &objects,
-        schema,
-        time_column,
-        options,
-        max_partitions,
-    )
-}
-
-/// Plans `source` over `files` as one hot leaf: the file grouping, inexact
-/// statistics and capped repartitioning every hot scan shares, whatever its
-/// file format; see [`hot_parquet_scan`].
-///
-/// Warehouse locations are made relative to the warehouse, and a staged
-/// lease, when present, rides on every file so staged runs stay on disk.
-///
-/// # Errors
-///
-/// Returns the `DataFusion` error raised when a warehouse location is outside
-/// the warehouse or the file statistics cannot be merged.
-pub(super) fn hot_file_scan(
-    source: Arc<dyn FileSource>,
-    files: Vec<HotFileSource>,
-    objects: &HotObjects,
-    schema: &SchemaRef,
-    time_column: Option<&str>,
-    options: &Arc<ConfigOptions>,
-    max_partitions: Option<usize>,
-) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
     let files = files
         .into_iter()
         .map(|file| {
@@ -1275,7 +1271,7 @@ pub(super) fn hot_file_scan(
 }
 
 /// Lists the data files Iceberg plans for the pinned snapshot `scan` names,
-/// as sources [`hot_parquet_scan`] reads exactly like hot files.
+/// as sources [`hot_file_scan`] reads exactly like hot files.
 ///
 /// Iceberg only lists the files, planned with the scan's pushed predicate so
 /// manifest statistics drop files, reading at most `concurrency` manifests and
@@ -1375,7 +1371,7 @@ impl HotFileSource {
     /// The row count is inexact, so `count(*)` still opens the file. Bounded
     /// statistics become exact `time_column` min/max through
     /// [`set_time_bounds`], which `DataFusion`'s file pruner requires to skip
-    /// the file before its footer is read; [`hot_parquet_scan`] makes every
+    /// the file before its footer is read; [`hot_file_scan`] makes every
     /// merged statistic inexact so only that pruner sees them. A `schema`
     /// without `time_column`, or no `time_column` at all, carries no bounds,
     /// and the file is kept.
@@ -1500,7 +1496,7 @@ struct PlannedFiles {
     /// pushed filters; a footer is read only for these.
     kept: Vec<HotFileSource>,
     /// Each kept file's footer in `kept` order, `None` for one not read.
-    footers: Vec<Option<Arc<ParquetMetaData>>>,
+    footers: Vec<Option<vortex::file::Footer>>,
 }
 
 impl fmt::Debug for OracleTableProvider {
@@ -1594,15 +1590,14 @@ impl OracleTableProvider {
 }
 
 impl OracleTableProvider {
-    /// Loads each of `files`' footer and page index into the node's footer
-    /// cache, as `DataFusion`'s `ListingTable` does per file per scan when it
-    /// infers statistics; a file already cached costs one lookup.
+    /// Loads each of `files`' Vortex footer and metadata segments into the
+    /// node's footer cache, where the scan's opener finds them, as
+    /// `DataFusion`'s `ListingTable` loads Parquet footers per file per scan
+    /// when it infers statistics; a file already cached costs one lookup.
     ///
-    /// The scan itself asks the cache for the footer alone, then loads the page
-    /// index outside the cache, so without this every query reads and decodes
-    /// the page index again. Fetches run `meta_fetch_concurrency` at a time,
-    /// as `DataFusion`'s do. A failed fetch is left to the scan, which reports
-    /// it with its stale-object marker; a node without a cache does nothing.
+    /// Fetches run `meta_fetch_concurrency` at a time, as `DataFusion`'s do.
+    /// A failed fetch is left to the scan, which reports it with its
+    /// stale-object marker; a node without a cache does nothing.
     ///
     /// Returns each file's footer in `files` order, `None` for one that was
     /// not read; every footer is `None` on a node without a cache.
@@ -1610,45 +1605,26 @@ impl OracleTableProvider {
         &self,
         files: &[HotFileSource],
         options: &ConfigOptions,
-    ) -> Vec<Option<Arc<ParquetMetaData>>> {
+    ) -> Vec<Option<vortex::file::Footer>> {
         let Some(cache) = self.objects.storage().metadata_cache() else {
             return vec![None; files.len()];
         };
+        let store = self.objects.storage().objects();
         let fetches: Vec<_> = files
             .iter()
-            .map(|file| self.cache_footer(file, cache, options))
+            .map(|file| async move {
+                let path = self
+                    .objects
+                    .relativize(&file.location)
+                    .map_err(|error| DataFusionError::External(Box::new(error)))?;
+                let size = u64::try_from(file.size_bytes).unwrap_or(u64::MAX);
+                super::vortex_scan::cache_footer(store, cache, path, size).await
+            })
             .collect();
         futures_util::stream::iter(fetches)
             .buffered(options.execution.meta_fetch_concurrency.get())
             .map(Result::ok)
             .collect()
-            .await
-    }
-
-    /// Fetches one warehouse file's footer and page index through
-    /// `DataFusion`'s `DFParquetMetadata` into `cache`, keyed exactly as the
-    /// scan's own reader keys it.
-    ///
-    /// # Errors
-    ///
-    /// Returns the `DataFusion` error of a location outside the warehouse or
-    /// a failed read.
-    async fn cache_footer(
-        &self,
-        file: &HotFileSource,
-        cache: &Arc<FileMetadataCache>,
-        options: &ConfigOptions,
-    ) -> DataFusionResult<Arc<ParquetMetaData>> {
-        let path = self
-            .objects
-            .relativize(&file.location)
-            .map_err(|error| DataFusionError::External(Box::new(error)))?;
-        let meta = PartitionedFile::new(path, u64::try_from(file.size_bytes).unwrap_or(u64::MAX))
-            .object_meta;
-        DFParquetMetadata::new(self.objects.storage().objects().as_ref(), &meta)
-            .with_metadata_size_hint(options.execution.parquet.metadata_size_hint)
-            .with_file_metadata_cache(Some(Arc::clone(cache)))
-            .fetch_metadata()
             .await
     }
 
@@ -1752,7 +1728,7 @@ impl OracleTableProvider {
             .filter(|(_, keep)| *keep)
             .map(|((file, footer), _)| {
                 sizer.file_size(
-                    footer.as_deref(),
+                    footer.as_ref(),
                     u64::try_from(file.size_bytes).unwrap_or(u64::MAX),
                 )
             })
@@ -1795,7 +1771,7 @@ impl OracleTableProvider {
         sizer.keep(&statistics, files.len())
     }
 
-    /// Builds this cut's persisted leaf: one `DataFusion` Parquet scan over
+    /// Builds this cut's persisted leaf: one Vortex scan over
     /// the published Iceberg objects and the unpublished hot files, as a
     /// listing table plans one `DataSourceExec` over all of its files.
     ///
@@ -1815,22 +1791,22 @@ impl OracleTableProvider {
     ) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
         let options = state.config().options();
         let planned = self.planned_files(state, filters).await?;
-        // The row groups of the files the pushed filters keep, whose footers
-        // were loaded when the scan was sized; one not read leaves the row
-        // groups unknown and the scan every partition.
-        let max_partitions = planned
-            .footers
-            .iter()
-            .map(|footer| footer.as_ref().map(|footer| footer.num_row_groups()))
-            .sum();
-        hot_parquet_scan(
+        let objects = HotObjects::Warehouse(Arc::clone(&self.objects));
+        // Vortex files have no row groups, so the scan takes every partition
+        // the session targets, as a Parquet scan does when a footer was not
+        // read.
+        hot_file_scan(
+            super::vortex_scan::vortex_source(
+                &objects,
+                self.context.data_tenant_id,
+                required_schema,
+            ),
             planned.files.clone(),
-            HotObjects::Warehouse(Arc::clone(&self.objects)),
-            self.context.data_tenant_id,
+            &objects,
             required_schema,
             Some(self.time_axis.column()),
             options,
-            max_partitions,
+            None,
         )
     }
 }

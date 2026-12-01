@@ -1,9 +1,25 @@
-# CLOSE-001: proposed flat PR review schema
+# CLOSE-001: approved flat PR review schema
 
-Status: proposed for maintainer approval. Row grain, execution linkage, selective
-branch salvage and use of existing readers are already approved. This completes
-the concrete table proposal; it does not approve production changes or CLOSE-002
-page queries.
+Status: approved. The maintainer reaffirmed that all PR work was already
+approved on 2026-11-30. The former proposed/pending labels were stale; do not
+request schema approval again. CLOSE-001 integrates and adapts the existing
+PR-REVIEWS implementation to this contract; page implementation stays CLOSE-002.
+No new production change or integrated verification is claimed by this record.
+
+## Existing implementation and remaining execution work
+
+The implementation source is the existing worktree
+`../wyrd-ui-refresh-UIPERF-PR-REVIEWS`, branch
+`task/wyrd-ui-refresh/UIPERF-PR-REVIEWS` at `b73be90b1`. At the 2026-11-30
+inspection it was not integrated into the core UI-refresh branch, and its table
+still stored `frozen_members` as a nested array. CLOSE-001 reuses that table,
+GitHub writer, admission facts and selected Oracle fixes; it adapts their row
+shape to the approved flat contract below. It does not rebuild PR handling.
+
+The dirty FIND-8 recovery/acknowledgment work is excluded. Keep/adapt/defer/exclude
+instructions live in [the approved branch disposition](closeout-001-disposition.md).
+Integration, row-builder adaptation and focused native verification remain
+execution work, not open design or further approval requirements.
 
 ## Table and row meaning
 
@@ -22,7 +38,7 @@ extract time from it. All rows in a generation repeat the same frozen PR facts
 and observed_at. These repeated scalar values replace the old member array;
 no generation header table is introduced.
 
-## Authored fields — exact proposed order
+## Authored fields — exact order
 
 All fields are required unless marked nullable.
 
@@ -60,7 +76,7 @@ its place as the direct verification join key and Bloom column. Do not add a
 second independently mutable source of Verifier identity.
 
 Preserve the existing request/delivery rule: at most one of request_key and
-delivery_id is populated. This proposal does not introduce a stronger exactly-one
+delivery_id is populated. This contract does not introduce a stronger exactly-one
 requirement. Admission and refusal fields come from the existing recorded
 admission decision, not a new status engine.
 
@@ -76,8 +92,7 @@ actually admits work against the current fetched PR state; it is the trigger
 label, not a claim that closed/draft PRs are ordinarily reviewed. Admission
 freezes the cause in its pins, and the table writer copies cause.as_str().
 No new inference, diff analysis or verification-engine behavior is introduced.
-This records agreement on this field's assignment, not implicit approval of
-unreviewed schema details.
+This field assignment is part of the approved flat-row contract.
 
 ## Existing shared and managed columns — unchanged
 
@@ -171,7 +186,7 @@ Do not introduce a new metadata table, row-order column or reader endpoint.
 Declare the schema at PullRequestReviewsTable, adapt the existing GitHub row
 builder and registration/authorization tests; generate affected contracts
 through their existing generators. Oracle accepts SELECTs, not this table's
-DDL; the above is a schema proposal for the existing DomainTable owner.
+DDL; the above defines the approved schema for the existing DomainTable owner.
 
 Acceptance for the schema/writer part of CLOSE-001:
 
@@ -192,14 +207,16 @@ integration seam for actual writes/permissions/independence. Do not duplicate
 Bifrost batch/WAL guarantees or pin SQL/schema-builder syntax. Oracle fixes
 and their own evidence remain as listed in closeout-001-disposition.md.
 
-## Evidence and approval boundary
+## Evidence and execution boundary
 
 Inspected the PR-REVIEWS branch's PullRequestReviewsTable, FrozenMember and
 PullRequestExecution: both reserved/refused members have an ExecutionId,
 CardUid and exact CardRef; the current table stores them in a list. Inspected
 DomainTable::with_shared_dimensions, MANAGED_COLUMNS and existing physical
-layout declarations. No source code or table has been changed for this proposal.
+layout declarations. This document reconciliation changes no production source or table.
 
-This is the final proposed field/nullability/identity/layout contract for the
-flat table. It needs maintainer approval before CLOSE-001 is written from it.
-It does not approve the PR page's SQL or add work to the other closeout tasks.
+The field/nullability/identity/layout contract is approved and complete for
+CLOSE-001 planning. Do not turn its implementation adaptation into another schema
+approval. PR-page SQL has its own agreed owner in
+[the PR page contract](closeout-001-sql/verify/pr.md); its implementation remains
+CLOSE-002 rather than an expansion of this task.

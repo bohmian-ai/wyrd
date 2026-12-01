@@ -1,6 +1,6 @@
 # Execution detail
 
-Status: existing agreements plus proposals requiring approval.
+Status: page read contract agreed; implementation and verification pending.
 
 Approved/implemented: latest accepted result through the existing execution API; completed normal loads avoid eager invocation history. Also approved: shared metadata lookup and reuse of completed-result references.
 Also approved: one bounded summary query for session-source members, 50 per
@@ -21,6 +21,79 @@ page in recorded order. Drift context/history selection is also approved below.
 | Accepted input | One identity lookup of inputs | Keep on demand |
 | Drift context/history | Unordered result LIMIT 1, then latest produced results for binding | Correct result selection using the shared source |
 | PR breadcrumb | Extra input-row subject-name lookup | Approved: reuse completed subject reference; otherwise share metadata query |
+
+### Agreed finding-feedback read
+
+Approved by the maintainer ("Agree"): selecting a report finding loads only
+that finding's recorded feedback, using the existing server-owned operation:
+
+```ts
+verification.get_finding_feedback({ execution_id, step, item, finding, cursor })
+```
+
+The selected report supplies step and optional item; verify that it contains
+the requested finding before reading feedback. Omit absent optional fields,
+keep the existing cursor/permission contract, and never fetch feedback per
+finding merely because the report opened. Intentional hover of that exact
+finding navigation destination can preload the same read. No new UI SQL/API.
+
+### Agreed output browsing and preview reads
+
+Approved by the maintainer ("Agree") after reviewing their purpose: these reads
+power the Outputs/step panel and inspect supporting files such as report.md or
+findings.json. They are not needed for the main verdict/requirement view.
+
+```ts
+verification.list_publications({ execution_id, limit: 200, cursor })
+verification.get_publication({
+  execution_id, step_id, name, item_index, iteration_index, attempt
+})
+verification.read_publication_text({
+  execution_id, step_id, name, item_index, iteration_index, attempt,
+  max_bytes: 65536
+})
+```
+
+Use existing cursor/selector contracts, omitting optional fields when absent.
+Open Outputs or a step to read a bounded manifest list. Opening an exact output
+reads its metadata, then a single-file text preview only if at most 65,536 bytes.
+Directories show their manifests; larger files offer download through the
+existing File/publication path. Do not download every listed output. Intentional
+hover of the exact navigation destination may start those same bounded reads.
+Keep authorization, artifact resolution and content reading in existing server
+owners; no new UI SQL or publication API.
+
+### Agreed completed details and report read
+
+Approved by the maintainer ("Agree"): use the existing server-owned operation
+when a report is selected or completed details are explicitly requested:
+
+```ts
+verification.get_execution_details({ execution_id })
+```
+
+Do not eagerly fetch full details for the initial status/result view. An exact
+report/details navigation destination can preload on hover under the shared
+policy. When no completed result is visible, show details as unavailable.
+Keep accepted-result selection and authorization in the existing server owner;
+do not rebuild reports from invocation history or introduce UI-owned SQL.
+
+### Agreed invocation loading
+
+Approved by the maintainer ("Agree"): completed executions with a readable
+Verifier definition do not automatically fetch invocation history. Unfinished
+executions retain the existing progress read. Selecting a step or an explicit
+history page uses the existing server-owned paginated operation:
+
+```ts
+verification.list_invocations({ execution_id, limit: 200, cursor })
+```
+
+cursor is omitted on the first page and otherwise uses the existing API cursor
+contract. Preserve the existing bounded history fallback if the definition is
+unreadable, so recorded steps remain navigable. Do not reproduce invocation SQL
+in the UI. Hovering an actual navigation link can preload that exact selection
+under the shared SvelteKit policy; do not preload all steps on page render.
 
 ### Exact execution result selection: reuse, do not reimplement
 
@@ -219,5 +292,5 @@ member, graph input, report or output when rendering the page.
 Use existing tests for accepted-result selection, applicable filters, cursor
 boundaries and permission failures. Capture row-independent statement budgets
 at 1 and 50 rows; verify Bifrost range/identity pruning with existing evidence.
-No new SQL in this proposal was executed: the local backend probe failed with
+The newly specified SQL has not been runtime-verified: the local backend probe failed with
 transport down. No production changes are authorized by this document alone.

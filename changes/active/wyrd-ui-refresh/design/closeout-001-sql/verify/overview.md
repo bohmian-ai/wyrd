@@ -1,6 +1,13 @@
 # Verify overview
 
-Status: existing agreements plus proposals requiring approval.
+Status: page read contract agreed; implementation and verification pending.
+
+On 2026-12-01 the maintainer ruled individual-requirement filtering unnecessary
+for this closeout. Discovery retains existing Status/Verdict filters; add no
+Failed requirement facet, stored failure-ID field or new Failed-cell enrichment.
+Recorded requirement details remain available in existing execution and PR views.
+The maintainer approved the main Verify Repository facet implementation and
+its complete read ceilings on 2026-12-01.
 
 Approved/implemented: shared execution selection, separate charts and per-field facets.
 Approved for closeout (maintainer: "Agree. Follow our pagination standards"):
@@ -16,8 +23,8 @@ facet SQL/filter behavior and on-open scheduling are approved below. PR metadata
 The execution list, both charts, facet queries/loading, independent section
 loading and PR metadata join have been agreed individually. These are design
 approvals, not claims of completed production implementation or runtime proof.
-Shared-source proposed projections remain identified in verify/README.md;
-this page does not authorize unrelated execution-detail changes.
+Shared-source SQL is defined once in verify/README.md; related execution-detail
+changes have their own approvals in execution.md.
 
 ### Current views and reads
 
@@ -233,41 +240,114 @@ not a parsed display string. No new filter field or PR-aware engine state.
 Exact identity-based metadata lookup is not restricted to a guessed input-time
 window. Measure the join/pruning; do not claim LIMIT bounds its scanning work.
 
-### Agreed loading and read budget
+### Agreed loading baseline
 
-For O open facets, 0 ≤ O ≤ 8: 1 list + 2 charts + O facet statements; at most
-one bounded cards.lookup for names. With the approved two default-open facets: 5
-Bifrost + 1 Card operation. With all facets open: existing 11 + 1 ceiling.
-Page navigation reads one 51-row list page; it does not refresh unchanged
-charts/facets/names. On a filter change, every visible section uses the new
-selection; stale responses cannot replace it. Keep server/session authorization.
+The maintainer approved independent row/chart/open-facet rendering, section-local
+errors, one resolved selection, stale-response cancellation, list-only cursor
+navigation and status/verdict open by default. Preserve those decisions. The
+original subset cost `3 + O` Bifrost statements with eight facets and at most one
+Card lookup; the agreed extension below explicitly records the complete new
+ceiling rather than silently retaining the old eight-facet count.
 
-Approved by the maintainer ("Agree"): execution rows, each chart and each
-open facet render independently as their read finishes, with section-local
-loading/error states. A failed chart does not block rows, and a failed facet
-does not replace the whole rail. Range/filter changes use one resolved selection
-for every section; existing cancellation/stale-response handling prevents old
-results replacing the new selection. List pagination reloads only the list.
-Reuse existing SvelteKit/load/cancellation machinery; no new endpoint, SQL or
-additional read is introduced by independent rendering.
+## Requirement filtering: excluded by the maintainer
 
-Initial page loading must expose independent section promises rather than
-await verifySupport's whole response before returning HTML. Existing client
-support routes/ui-load can serve selected panels; do not add a server API.
-SQL simplification does not authorize combining both chart panels again.
+Individual-requirement discovery is unnecessary now. Keep the existing overall
+`verdict = failed` filter and separate execution lifecycle status. The proposed
+`failed_requirement_ids` stored field, writer/staging changes, array membership
+filter, Failed facet, new list-cell batch and their extra budgets are removed.
+No output-schema change, warehouse rebuild, migration or backfill is needed.
+The original audit's requirement-discovery recommendation is superseded by this
+explicit scope decision; it must not reappear as an omitted-outcome finding.
+Existing execution details and PR P4 retain their recorded-requirement behavior.
 
+## Agreed Repository facet for the main Verify UI
 
-## Implementation evidence required
+Status: **approved by the maintainer, 2026-12-01**. This extends main Verify
+discovery; it does not change PR detail or Repository page queries.
 
-Use existing tests for accepted-result selection, applicable filters, cursor
-boundaries and permission failures. Capture row-independent statement budgets
-at 1 and 50 rows; verify Bifrost range/identity pruning with existing evidence.
-No new SQL in this proposal was executed: the local backend probe failed with
-transport down. No production changes are authorized by this document alone.
+### Input, source and filter
+
+Use the existing execution source, selected-result calculation and current
+viewer authority. The nullable scalar `repository` is defined once in the
+[shared execution-source SQL](README.md#keep-the-shared-execution-calculation),
+from `subject_name` only when `subject_kind` is Repository.
+
+It identifies a Repository Card family across policy versions. It is not a
+provider owner/name, a PR display label or a new stored column. An unrelated
+Card kind with the same subject name does not match. No registry/GitHub lookup,
+PR metadata join or output permission is needed to compute this field.
+
+Add `repository` to the existing Verify scalar-filter/facet allowlist and reuse
+the existing binder's equality, negation and NULL behavior. Selecting a value
+compiles to `repository = $n` on the derived source; values remain bound. NULL
+uses existing “not set” behavior for executions without a Repository subject.
+Keep typed clauses ANDed, the read-only WHERE display and existing URL state.
+The logical Repository selection is one chip, not a hidden pair of filters.
+Apply it before list pagination and both charts/every open facet, including
+the Repository facet itself. Existing PR filters independently use their
+already-approved optional metadata source.
+
+### Query, loading and pagination
+
+Prefix the shared execution source once, with the derived column above:
+
+```sql
+SELECT repository AS value, count(*) AS n
+FROM executions
+WHERE TRUE /* all active compiled typed filters, no list cursor */
+GROUP BY repository
+ORDER BY n DESC, value
+LIMIT 11;
+```
+
+Read 11/show 10, retain selected values from URL state even outside the top ten,
+and use existing more-values presentation. Status/Verdict remain open by
+default; Repository loads only when opened through existing FacetRail/ui-load.
+Its error stays local. Filter/range changes reset the list cursor and refresh
+rows, both charts and open facets; closed facets invalidate without a read.
+Paging changes only the list. Preserve independent rendering, cancellation,
+current session authorization and exact internal-link hover preloading.
+Grouping/navigation retains existing semantics and computes no verdict.
+
+### Complete agreed read ceiling
+
+Nine facets are supported after this extension. For O open facets (0…9),
+page data costs `3 + O` Bifrost statements: one list, two charts and one per
+open facet. Default two-open-facet loading stays **5**; all nine open costs
+**12**, replacing the previous all-eight-open ceiling of 11. All analytical
+reads can start independently in one dependency wave. Retain at most one
+bounded Card-label lookup separately; it can add a subsequent request wave.
+A list continuation costs one statement; opening Repository adds one. There
+are no new execution-output reads or per-row calls.
+
+Initial HTML uses one browser request; changed-population client navigation
+at most one data plus one support request; list continuation one data request;
+facet expansion one existing ui-load request. Each analytical SELECT uses one
+streamed query request. Verify has no free-form predicate-validation calls.
+Capture existing shell/session/authority/control costs separately at their
+owners rather than claiming zero PostgreSQL work from these data counts.
+
+### Implementation owners and proof
+
+Extend `schemas.ts::EXECUTIONS`/execution filter allowlists, the existing Binds
+and facet owner, `verify-host.ts`, `server/support.ts` and Verify route/component
+composition. Regenerate the UI catalog from source schemas when needed. Private
+prop/factoring choices stay with implementation; no new backend endpoint,
+lifecycle reducer, persisted schema or generic filter language is introduced.
+CLOSE-001's approved work/worktrees are unaffected.
+
+Reuse existing Verify/native/browser fixtures. Prove the same Repository name
+across policy versions matches, another Card kind with that name does not,
+combined filters affect rows/charts/counts before paging, and current authority
+hides foreign/unreadable executions. Check lazy loading, cursor resets and local
+facet failures. Capture the 5-default/12-all-open ceilings at 1/50 rows and use
+native EXPLAIN/published/live evidence for the shared source. Source inspection
+is not runtime proof; the composed extension remains native-unverified.
 
 ## SvelteKit navigation
 
 Follow the [shared loading/preloading contract](../README.md#sveltekit-loading-and-hover-preloading).
 Use internal links and existing authenticated route loads so hovering a specific
 execution, PR or page link preloads that destination. Do not fetch all linked
-rows eagerly. The approved SQL and per-load budgets remain unchanged.
+rows eagerly. The approved Repository extension above sets the complete all-open facet
+ceiling; all other loading and navigation decisions remain in force.

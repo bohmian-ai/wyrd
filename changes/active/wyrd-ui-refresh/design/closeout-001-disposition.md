@@ -1,14 +1,22 @@
 # CLOSE-001: PR-REVIEWS disposition and reader context
 
-Status: disposition and reader direction approved (maintainer: "agree").
-The maintainer approved the presented keep/adapt/exclude/defer list and reuse
-of existing verification readers. This approves behavior-level disposition,
-not a wholesale branch merge or production implementation. The final flat-row
-column/key contract remains to be completed. No production code changed.
+Status: PR work, flat schema, disposition and reader direction approved.
+The maintainer reaffirmed on 2026-11-30 that all PR work was already approved.
+The keep/adapt/exclude/defer list, existing verification readers and
+[flat-row contract](closeout-001-schema.md) are settled. No further PR schema or
+workflow approval is required. This is selective integration/adaptation of an
+existing implementation, not a wholesale branch merge or a new PR subsystem.
 
 Source branch: task/wyrd-ui-refresh/UIPERF-PR-REVIEWS at b73be90b1; comparison
 base b6cbc5f3c. Its dirty FIND-8 worktree was inspected separately. Historical
 review verdicts are evidence to inspect, not integrated verification results.
+
+At the 2026-11-30 inspection, this worktree and branch still existed at
+b73be90b1. That head was not an ancestor of the core UI-refresh branch, and the
+PR table was absent from core. The source branch's table still used nested
+frozen_members; the approved flat-row schema is the required adaptation. Dirty
+FIND-8 recovery/acknowledgment changes remain excluded and must not be imported.
+These are execution/integration differences, not missing design decisions.
 
 ## Exact branch disposition
 
@@ -29,8 +37,8 @@ review verdicts are evidence to inspect, not integrated verification results.
 
 The PR table remains protected against public appends. Only the GitHub owner
 produces its rows, with existing tenant attribution and Repository read scope.
-The exact flat-row field contract must carry the approved metadata behavior;
-this is not permission to invent extra columns or a new table.
+The approved exact flat-row field contract carries the preserved metadata
+behavior; do not invent extra columns or a new table.
 
 ### Exclude completely from core delivery
 
@@ -88,11 +96,11 @@ read resolves their status/verdict from ordinary verification evidence; opening
 E2 uses the ordinary E2 execution page/read. No new verification status, result
 endpoint, PR-aware lifecycle rule or server projection is needed for this flow.
 
-The SQL and exact PR-page read budget remain CLOSE-002 decisions. This context
-does not approve a hidden per-row read, a guessed time bound or an unbounded
-history scan. Selection, pins, pagination, permissions and missing evidence must
-be explicit in those page queries. Missing metadata does not block verification
-or imply that no execution ran.
+The SQL and exact PR-page read budget are defined in
+[the approved PR page contract](closeout-001-sql/verify/pr.md); their implementation
+belongs to CLOSE-002. Do not revive a hidden per-row read, guessed time bound or
+unbounded history scan. Missing metadata does not block verification or imply
+that no execution ran.
 
 ## CLOSE-001 delivery boundary and verification
 

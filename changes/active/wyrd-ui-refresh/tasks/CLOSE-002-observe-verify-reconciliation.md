@@ -1,0 +1,372 @@
+---
+id: CLOSE-002
+kind: implementation
+status: proposed
+spec: SPEC-wyrd-ui-refresh
+spec_revision: 7
+obligations: [REQ-001, REQ-005, REQ-007, REQ-008, REQ-009, REQ-010, REQ-011, REQ-030, REQ-032, REQ-033, REQ-034]
+start_after: [CLOSE-001]
+review_after: [CLOSE-001]
+---
+
+# Reconcile Observe and Verify pages with their approved queries
+
+## Outcome and scope
+
+An engineer investigates telemetry, finds verification work and opens exact
+retained evidence through the real UI. Charts, lists and filters use the
+approved source populations and bounded queries, with independently usable
+sections. For example, Overview's twelve-row Service preview does not cap its
+distinct-Service tile, filtering Traces by a child Service still finds its root,
+and opening an old PR generation never silently substitutes the latest review.
+
+This task **implements the approved Observe/Verify SQL and page behavior**.
+Reconcile the integrated original TASK-002/TASK-003 work, relevant earlier
+verification UI and their remediations: retain correct code/tests, apply the
+approved simplifications, remove replaced machinery and finish outstanding
+integration. Historical PASS records do not prove this reconciled candidate.
+
+Own Overview, Traces/Spans, Logs, Metrics, Dashboards, Verify discovery, execution
+inspection and PR review history/members, including their shared loaders,
+contracts/catalog projections, host state, necessary existing-owner changes and
+focused proof. The [finalized CLOSE-002 design](../design/closeout-002/README.md)
+and eight page owners below carry the agreed implementation; do not redesign
+their calculations or copy a mock as a substitute for inspecting live code.
+
+RUM Browser performance/sessions/errors, Cards/Service placements, Home,
+Settings/Usage/Gateway/administration, Query/platform final reconciliation and
+whole-change proof remain CLOSE-003. CLOSE-001 retains its shared foundations.
+No requirement-level discovery, failure-ID column, new Failed-cell batch,
+PromQL/custom metric function, new member API/table/lifecycle reducer, result
+cache, speculative StatStrip rewrite, benchmark or new verification framework.
+Preserve exported library behavior and existing execution/PR requirement details.
+
+## Inputs, owners and consumers
+
+UI paths below are relative to `crates/wyrd/wyrd-server/wyrd-ui/`; they identify
+existing owners, not a file allowlist. Use `$wyrd-implement` with `$wyrd-ui`.
+Other contributors are working in this repository: preserve their edits and
+adapt to delivered changes. Do not modify predecessor/source worktrees.
+
+| Existing input/consumer | Agreed implementation owner |
+|---|---|
+| Canonical spans/logs; `observe/overview`, `observe-host.ts::overviewDashboard`, `observe.ts::overviewQueries/loadObserveOverview` | [Overview SQL](../design/closeout-001-sql/observe/overview.md): ten plain reads, root trends/tiles, entry-span preview, full distinct-Service count, selectors, failures, contextual drill-down and editable dashboard copy. |
+| Observe layout, record routes, `observe.ts` list/summary/chart/facet/detail owners | [Traces/Spans SQL](../design/closeout-001-sql/observe/traces.md), [Logs SQL](../design/closeout-001-sql/observe/logs.md): existing keyset paging, separate panel reads, on-open controls and exact identity inspectors. |
+| Canonical metric points/series, Observe layout/state, `observe/metrics/+server.ts`, metric/histogram query owners | [Metrics SQL](../design/closeout-001-sql/observe/metrics.md) and its linked `.sql` files: approved calculations, one active view, grouping/cadence controls, native producing datasets and paged points. |
+| Existing saved assets/revisions/grants; `dashboards-host.ts`, `observe/dashboards/**`, server `components/analytics/service.rs` and Oracle execution | [Dashboard contract](../design/closeout-001-sql/observe/dashboards.md): existing saved Chart-panel execution and SQL-owned-time correction, preserving typed bindings, viewer authority, pins and bounded fan-out. |
+| `schemas.ts::EXECUTIONS`, `verify-host.ts`, `server/support.ts`, Verify route/components | [Shared execution source](../design/closeout-001-sql/verify/README.md), [Verify overview](../design/closeout-001-sql/verify/overview.md): one source with range/ID/binding modes, real cursor pages, Repository facet, separate charts and lazy facets. |
+| Existing execution APIs, frozen source IDs, publications/reports/feedback; `execution.ts`, execution URL/schema adapters, `VerificationExecution.svelte` | [Execution contract](../design/closeout-001-sql/verify/execution.md): shared metadata, one page of member summaries, selected-result drift context/history and on-demand inspection/actions. |
+| CLOSE-001 flat PR rows and ordinary verification evidence; `observe.ts::loadReviewSets`, `ReviewSets.svelte`, `repositories-host.ts`, PR routes and execution breadcrumbs | [PR contract](../design/closeout-001-sql/verify/pr.md): provider identity, separate P1–P4 reads, pinned history/member pages, frozen labels/header and independent metadata/status/requirement states. |
+
+Keep one shared filter/cursor/query owner and one execution-source calculation.
+The existing `plot.ts` renderer groups/formats SQL-produced points; it must not
+sum arbitrary samples, rank/fold series or compute histogram statistics. Preserve
+explicit SQL-owned Other/ranking and numeric precision/formatting. Open in Query
+and saved definitions expose expanded producing SQL and typed binds. Apply the
+approved stamped subject-field allowlist correction without adding a new picker.
+
+### Real predecessor dependency
+
+[CLOSE-001](CLOSE-001-server-storage-foundations.md) supplies the adapted flat
+`bifrost.github.pull_request_reviews` table/writer, protected Repository-parent
+reads, asynchronous recording independent of verification, selected Oracle fixes
+and existing StatementCapture/native-test plumbing. Consume its reviewed delivered
+output; do not assume its acceptance or import the old nested/packed branch page.
+[Execution state](../closeout-001-state.md) owns actual progress, including later
+remediation. This dependency does not require redoing its policy/accounting work.
+
+The predecessor explicitly leaves `loadReviewSets` removed-field reads and the
+`generation`/`members` UI consumers to CLOSE-002. Reconcile the connected types,
+schemas, loaders, routes and components; remove those errors and pass the full
+owning UI check without inheriting a predecessor waiver. Planning may be prepared
+now; execution follows the approved sequential CLOSE-001 → CLOSE-002 → CLOSE-003
+order. Git/worktree/integration and review initiation remain caller-owned.
+
+## Acceptance and execution evidence
+
+Each scenario is coverage, not a separate task or mandatory implementation cycle.
+Read the linked owner before changing a query. Reuse earlier task/remediation
+proof where it still establishes the current contract. Record retained/adapted/
+removed behavior, actual assertion locations, focused commands/results and
+material limitations **under these entries**, not in another ledger. Pre-fix
+failures are useful when observed; do not manufacture RED for correct behavior.
+
+### 1. Overview reports the selected observed population
+
+Maps: REQ-001/005/030.
+
+Export real telemetry with roots, children, unequal duration/error populations,
+multiple Service versions/environments and more than twelve named Services.
+Open Overview and change its range/Service/environment. Root totals/trends use
+selected root attributes; the preview uses each Service's entry spans, the
+approved twelve-row/error-rate order and approximate p95. The full distinct-name
+tile exceeds twelve when appropriate and counts a repeated Service name once.
+Percentiles pool actual durations, with range-start bins and no healthy-zero
+inference from missing observations. Selectors retain their separate population.
+
+Show local denied/failed/empty states and independent completed sections when
+one source is held. Preserve six Recent failures, contextual signal links,
+GenAI removal and the approved smaller layout; do not restore removed coverage,
+Card hydration or UI span dedup. Prove ten analytical reads independent of rows.
+
+Proof: real OTLP → server/Bifrost → shared loader and authenticated browser in
+`ui-library.integration.test.ts` / `ui-pages.integration.test.ts`; update existing
+Overview fixtures/assertions to these populations and meaningful approximate
+accuracy. Native scan/plan and count proof is recorded with this scenario.
+
+### 2. Traces and Spans keep their different investigation populations
+
+Maps: REQ-001/032.
+
+Seed a trace whose selected Service/WHERE matches only a child, plus roots with
+different durations/errors. Traces still finds its retained root; matching-span
+charts/totals and root-duration charts/totals show their approved distinct
+measurements. Page forward/back through the existing 51/50 cursor owner with
+ties/supported sorts; one batch counts only the displayed trace IDs within the
+approved summary window. Empty/failed lists issue no summary; a summary failure
+preserves readable roots. Spans mode lists matching spans and skips that batch.
+
+The five separate overview aggregates, lazy approximate-trace facets and list
+share the resolved range/filters/validated WHERE. Paging reloads list/summary
+only; filter changes reset cursors and refresh applicable panels. Opening one
+trace/span uses its exact retained identity, not the discovery window, with
+the existing 10,000-span/ten-record overflow behavior and no eager row details.
+Nonempty Traces costs seven base analytical statements, Spans six, plus opened
+facets; exact inspectors are counted separately as the page contract specifies.
+
+Proof: existing signal SDK/native fixture, shared loader and real-browser journey
+owners above, including child discovery, tie continuity, independent section
+failure and identity-only pruning/overflow. Reuse shared cursor tests once.
+
+### 3. Logs stays paged and applies one selection to every open section
+
+Maps: REQ-001/032.
+
+Ingest real logs with tied timestamps, several Services and severity levels.
+Navigate the 51/50 cursor list and full stored-record inspector. Apply facets,
+WHERE and brushed range: list, severity timeline and every open facet use the
+same selection; paging refreshes only the list. Invalid WHERE stops dependent
+reads; a denied facet does not replace readable rows/timeline. Preserve stored
+record identity, severity meaning, on-demand body/attributes and overflow states.
+Two base statements plus one per open facet remain fixed; opening a record adds
+only its existing bounded identity read. Closed facets/details do no work.
+
+Proof: existing OTLP signal fixture, shared loader and authenticated Logs browser
+journey; retain cursor-owner coverage, and capture real source/predicate costs
+and native time/Service pruning rather than pinning SQL packing.
+
+### 4. Numeric Metrics executes the approved SQL and controls
+
+Maps: REQ-001/032.
+
+Write gauge, non-monotonic sum, delta and cumulative counter points through
+existing metric ingestion with integer precision, multiple meanings/groups,
+sparse samples and recorded/unknown resets. Select a metric by name/type/unit
+and operate aggregation, grouping/apart, Service/Card filters and WHERE. SQL
+produces the approved levels/rates and legend values; renderer shaping preserves
+the producing dataset and Open in Query reproduces it. Do not silently drop
+unsupported predicates from metadata controls or expose inactive families.
+
+Cumulative charts appear with fallback first, refine through at most two
+cadence probes/one affected refresh, and retain the displayed chart while stale
+work cancels. Follow the approved step/window/ranking/group rules and limits.
+Picker search remains debounced; controls load on open. Recorded points stays
+original stored data with real 51/50 cursor paging, not a growing prefix or
+browser statistic. Prove cursor ties do not silently lose records.
+
+Proof: existing native metric fixture/comparison artifacts linked by Metrics,
+loader tests and browser Metrics journey. Verify the complete composed SQL,
+outputs and published/live plans. Use the page's **complete** accounting:
+initial `P+1` reads including the rail; cumulative worst case `2P+3`, with
+5/7/9 ceilings for ungrouped/grouped/apart, and its separate HTTP/validation/
+wave/control costs. These are execution checks, not another calculation approval.
+
+### 5. Histograms execute only the selected view, with SQL-owned statistics
+
+Maps: REQ-001/032.
+
+Ingest explicit delta/cumulative histograms covering sparse samples, resets,
+bucket-layout changes and approved negative/overflow handling. Open Metrics:
+Percentiles is the default, with Mean/p50/p95/p99 from the approved SQL. Switch
+to Observation rate or Distribution; each uses its approved calculation and
+only the selected view runs. Timelines follow the shared resolution/cadence
+bounds; Distribution retains whole-range bars and performs no cadence probes.
+Group/apart filters affect selection and the resulting chart, preserving null
+identity handling and the approved 301-timestamp/group ceiling and byte bounds.
+
+Open in Query reruns the displayed producing dataset without browser histogram
+reduction. Exponential histograms/Summary retain existing inspection/unsupported
+chart behavior. No new heatmap/chart family or custom metric function is added.
+
+Proof: extend the same native metric/loader/browser owners, using independently
+known expected observations for weighted mean, quantiles and rates. Capture the
+active-view/selection/label/cadence costs under Metrics' shared accounting; do not
+duplicate the numeric scenario's shared-control/cursor tests.
+
+### 6. Overview copies and saved Dashboards retain their real workflows
+
+Maps: REQ-001/005/007/008/009/010/011/030.
+
+Save an Overview selection as an editable Dashboard through the real analytics
+API, reopen it as its viewer, edit layout/typed selections, add an existing
+pinned Chart and save/share/copy using the existing revision workflow. Source
+population and producing SQL/binds survive copying/Open in Query; built-in
+Overview is unchanged. Stale save preserves the draft; referenced revisions stay
+pinned until explicit update; access/definition does not grant source-data access.
+Retain the existing archive/schema-drift behavior and isolate a refused panel.
+
+Reconcile the existing analytics/Oracle owner to approved SQL-owned time: resolve
+bindings once, remove blanket per-scan display-range injection, and keep actual
+source time/identity predicates in built-in/shared SQL. Update its owning Saved
+analytics authority wording to that approved contract. Preserve viewer/source
+permissions, exact Service population restrictions, admission and cancellation;
+no planner proof framework or claim of automatic custom-SQL time pruning.
+
+Retain at most 24 panels/four concurrent distinct reads with request-local
+deduplication and existing complete-result/deadline caps. Changing selection
+reruns applicable configured reads; layout-only redraw reuses that execution;
+closed editors/hidden panels do not create refresh loops. Verify at most three
+unscoped metadata SELECTs at 1/24 panels and the page's full analytical/HTTP
+ceilings, including opened pickers/preview/access and refused-execution fallback.
+
+Proof: existing Dashboard browser/SDK-native journeys, Dashboard host tests and
+analytics/Oracle owner tests for changed range enforcement. Reuse current revision,
+sharing and permission tests; no separate StatStrip or saved-asset framework.
+
+### 7. Verify discovery finds the same execution population everywhere
+
+Maps: REQ-001/030/033.
+
+Produce direct and queued unfinished/terminal executions through existing owners,
+including a retry result that was not checkpoint-selected and Repository subjects
+across versions plus another Card kind sharing a name. Browse/filter/group/sort
+and page Verify. Status/verdict, both charts and open facets agree with the shared
+selected-result source; no-result work remains discoverable and grouping computes
+no verdict. Rows use real 51/50 cursor navigation instead of growing-prefix reads.
+
+The main Verify Repository facet uses recorded Repository-family identity before
+pagination/aggregation, without provider/registry/PR hydration. Status/Verdict
+load initially, other facets on open; filters apply even when their facet closes.
+PR-dependent filters/columns use the adapted metadata source only when needed;
+denial never silently drops that filter. Filter/range changes reset pagination
+and refresh applicable panels; paging reloads only the list. Keep existing names
+through one bounded lookup, independent sections and stale-response cancellation.
+
+Proof: existing shared execution/Verify loader and real browser/native owners,
+using actual checkpoint evidence and custom-role/foreign-source refusals. Prove
+five default/twelve all-nine-open Bifrost statements at 1/50 rows, with at most
+one separately counted Card lookup. Keep ordinary failed-verdict filtering;
+assert no requirement-discovery field/facet/output batch was introduced.
+
+### 8. Exact execution inspection stays bounded and selected-result correct
+
+Maps: REQ-001/034.
+
+Open a completed execution, unfinished execution and an execution with a frozen
+session source exceeding fifty IDs. Existing server inspection owns status/result;
+completed normal loads avoid eager history/details/publications. Reuse completed
+Verifier/subject references; unfinished metadata is one shared read. The session
+input pages fifty recorded IDs in source order, hydrated with one identity-mode
+summary query, not fifty full inspections or unbounded unhydrated rows.
+
+Select ordinary input, drift requirement, step/output/report and report finding.
+Read only the selected recorded material. Drift context/history use the accepted
+result and selected finish cutoff/30-execution bound, never newest-produced or
+JSON-text inference. Keep existing 200-entry list cursors, 65,536-byte previews,
+download, cancel/approval/feedback actions, definition-denial fallback and content
+permissions. Missing evidence remains unavailable; inspection never reruns work.
+Count automatically selected failed-drift context separately from normal load.
+
+Proof: existing execution/publication/report/session browser and multi-host native
+journeys plus changed loader tests. Capture the page's per-selection/UI-operation
+ceilings and endpoint-internal SQL separately; preserve existing server-owned
+actions rather than rebuilding their workflow or adding a member API.
+
+### 9. The PR UI consumes CLOSE-001's flat source and exact pins
+
+Maps: REQ-001/030/034.
+
+Through existing GitHub/admission fixture owners, produce real flat PR generations
+and ordinary verification outcomes using the delivered predecessor writer. Open
+the PR UI through Verify/execution navigation. Read P1 history, P2 member/header,
+P3 batched shared execution summaries and P4 selected recorded requirements. Frozen
+provider identity/title/cause/Verifier refs drive display without live hydration,
+execution-input JSON reconstruction, guessed milliseconds or per-member status calls.
+
+Page beyond fifty history generations/members with equal-time ties; every retained
+page is reachable and an exact old generation opens outside the visible history
+page. History paging preserves selection; member paging retains the generation.
+A missing pin remains missing, not latest. Missing execution evidence, admission
+refusal, lifecycle and verdict remain distinct; output denial preserves readable
+status/verdict. No combined review verdict or metadata prerequisite for execution.
+Existing authorization prevents another Repository/tenant from leaking into rows.
+
+Proof: adapt existing PR native/browser history/member scenarios against actual
+predecessor output and its StatementCapture bridge. After separately accounting
+provider identity resolution, prove at most four statements/four dependent waves
+for an initial latest page, P2–P4 only for member continuation and P1 only for
+history continuation, at 1/50 displayed members. Reconcile all removed-field
+consumers and verify `ui:check` without the predecessor's UI waiver.
+
+### 10. Connected navigation, rendering and source proof survive simplification
+
+Maps: REQ-001/030/032/033/034; repository read/journey rules.
+
+Using the actual loader/browser paths exercised above, hold one section while
+another completes, then change filters/leave the page. Working sections remain
+usable, obsolete reads cancel and stale values never replace a newer selection.
+Verify one representative internal-link hover → navigation: list render performs
+no per-row detail reads, hovering loads that exact destination, and clicking
+reuses the valid framework preload without a duplicate application fetch.
+
+Compare affected pages in light/dark and the spec's narrow/desktop widths against
+their approved composition and later page amendments. Controls are keyboard-usable,
+dense regions scroll locally and agreed actions work. Record actual remaining
+differences; no fresh page design/vendor research or mock-only backend assumptions.
+Preserve supported Node/MCP App/other existing library host consumers for shared
+changes; add no new shipped surface to satisfy this task.
+
+Record real HTTP, analytical/control/permission statements and sequential waves
+for changed reads at two sizes in their scenarios. Existing StatementCapture and
+native EXPLAIN fixtures must show intended PostgreSQL access and relevant Bifrost
+published/live time/identity pruning; retain explicit identity-only exceptions
+instead of inventing time windows. Analytical sorts are allowed. Output LIMIT,
+RUM proof and source inspection alone establish no pruning/runtime correctness.
+Replace obsolete packing/string-shape assertions, preserving meaningful behavior
+and parameterization/budget checks. Reuse this shared proof rather than creating
+a second scenario/obligation matrix or another harness.
+
+## Focused verification and handoff
+
+Use the existing UI test owners named above, `ui-fixtures.ts`,
+`dashboards-host.test.ts` and approved Metrics comparison/native fixtures.
+Existing real-server journeys use WyrdTestServer/repository Postgres and stock
+SDK/HTTP/OTLP, with Chromium for production BFF interactions. Prepare their
+existing runners with `mise run ts:build`, `mise run ts:build:testing` and
+`mise run build:server`; the browser fixture builds the production BFF itself.
+
+These exact existing selections are starting proof to retain/adapt, not claims
+that the current tests cover the new scenarios. The implementer records focused
+commands for added/renamed tests in the relevant scenario, including new PR
+budget scenarios supplied by the predecessor fixture/bridge:
+
+```bash
+mise exec -- scripts/postgres/with-test-postgres.sh -- env WYRD_UI_INTEGRATION=1 \
+  pnpm --dir crates/wyrd/wyrd-server/wyrd-ui test src/lib/ui-pages.integration.test.ts \
+  -t '^(authenticated traces and spans|authenticated logs investigation|authenticated metrics investigation|Observe Overview investigates one population and opens each signal with its context|Observe reads support once per population, stops it when superseded or left, and Live waits for it|an exact execution page keeps its selection through refresh, downloads a retained file and cancels once|a dashboard reads every panel in one execution per range, edits as a draft, merges a stale save and duplicates)$'
+mise exec -- scripts/postgres/with-test-postgres.sh -- env WYRD_UI_INTEGRATION=1 \
+  pnpm --dir crates/wyrd/wyrd-server/wyrd-ui test src/lib/ui-library.integration.test.ts \
+  -t '^(Overview counts each observed root once and each Service its own entry spans|an unfinished execution shows recorded progress and retained outputs through every authorized host, and cancels once|a reader of the subject but not the Verifier previews and downloads a recorded step output)$'
+```
+
+Complete `mise run ui:check` and applicable `mise run codegen:check`. Changes to
+Rust/SQL owners additionally run their exact focused owner tests and applicable
+format/lint/authority-doc checks through mise; select actual tests from source,
+not invented future nextest names. No benchmark or broad `gate` is required here.
+Full cross-task/shipped-surface aggregate verification remains CLOSE-003/change
+review. Do not rerun unrelated suites to manufacture additional evidence.
+
+Return retained/adapted/removed behavior, actual integrated input/candidate,
+scenario assertions and commands/results, read/plan evidence and any material
+limitations to the caller. The maintainer initiates task review. This packet
+does not implement, commit, merge, launch reviews or claim predecessor PASS.

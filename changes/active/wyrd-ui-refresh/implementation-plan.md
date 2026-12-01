@@ -1,5 +1,13 @@
 # Wyrd UI refresh: orchestrator implementation plan
 
+> Historical implementation plan for the original TASK-001–TASK-010 packet.
+> Its nine-task sequence, automatic review instruction and minimum-query/packed
+> read criteria are superseded for closeout execution. Do not schedule from this
+> file. The approved closeout has exactly three sequential tasks; use
+> [current design notes](design/notes.md) and [closeout standards](design/closeout.md).
+> Existing task records remain evidence of prior work, not current instructions.
+
+
 Status: proposed execution plan. Contract: [SPEC-wyrd-ui-refresh revision 3](spec.md),
 approved by the maintainer on 2026-11-25 (revision 2 approved earlier that day);
 the 2026-11-25 maintainer amendment adds TASK-009. Exactly nine implementation tasks.

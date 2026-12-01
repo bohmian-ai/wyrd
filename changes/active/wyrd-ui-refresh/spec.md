@@ -1,10 +1,16 @@
 ---
 id: SPEC-wyrd-ui-refresh
-revision: 6
+revision: 7
 status: approved
 ---
 
 # Complete the initial Wyrd UI
+
+> CLOSE-001 reconciliation, 2026-11-30: the clauses below incorporate subsequent
+> maintainer-approved closeout decisions. [Current design notes](design/notes.md)
+> and their linked contract/page owners identify the implementation detail.
+> Historical reviews, drafts and old task read tables do not reopen those decisions.
+> This reconciliation makes no production or runtime-verification claim.
 
 ## Problem and outcome
 
@@ -50,11 +56,12 @@ agreed capabilities become functional. Missing mock coverage for Profile,
 custom dashboards and RUM does not exclude their agreed behavior below or imply
 approval of a particular unshown layout.
 
-Core owns generic accounting and uncapped self-hosted consumption. SaaS plans,
-ingress caps, prices, invoices/payment presentation and billing integration
-belong to wyrd-enterprise, preserving its packet and approved billing mock.
-They consume the core accounting contract; this OSS spec does not establish
-commercial plan terms or authorize enterprise admission rules.
+Core owns versioned generic usage measurement, pricing/rating, optional resource
+and Gateway budgets/limits, policy activation/enforcement and retention. OSS
+budgets default to tracking/reporting; rejection is explicit opt-in. Enterprise
+supplies commercial plans, negotiated values, agreements and invoice/payment
+integration using those same core contracts. No sample plan or price is hardcoded
+in OSS; no separate enterprise enforcement engine is introduced.
 
 Excluded: Session Replay/DOM recording, mobile RUM, direct public browser ingest,
 a new general runtime/plugin system, a Gateway response cache, new SLOs or
@@ -129,19 +136,29 @@ windows, remaining declaration, relationships and metadata. Drift comes from the
 actual bound Verifier evidence; absence is explicit. Both retain exact-version/YAML
 navigation and current artifact/data permissions.
 
-**REQ-005 — Observe Overview.** Overview becomes the tenant investigation entry point;
-the obsolete GenAI tab is removed. One resolved absolute range and URL-persisted
-Service/environment selection drive volume/error/latency trends, Service activity,
-recent failures and per-signal coverage/freshness. Request summaries use the existing Observe root-span selection owner
-(`packages/ui/src/lib/observe.ts`, `Binds.roots`): roots have no parent span ID,
-and a trace containing a matching child can select its root under the same range
-and authorization. Count observed root identities once, not every nested server
-span; label that observed population and sampling rather than claiming all HTTP
-traffic. Derive errors and pooled latency from that same selected population,
-not unrelated span counts or averaged quantiles. Drill-downs preserve
-context in the existing Traces/Logs/Metrics pages. A failed section does not blank
-working sections; missing collection is distinct from zero. Save as dashboard
-creates an editable copy through shared analytics, leaving built-in Overview intact.
+**REQ-005 — Observe Overview.** Overview is the tenant investigation entry
+point; the obsolete GenAI tab is removed. One resolved absolute range and
+URL-persisted Service/environment selection drive root-span request/error/
+latency tiles and trends, an entry-span Service preview and recent failed roots.
+Root reads use `parent_span_id IS NULL` and the root's own selected stamped
+fields, without child-trace membership or UI deduplication. Service rows count
+that Service's entry spans (`kind IN (2, 5) OR parent_span_id IS NULL`), grouped
+by name/version/environment; they need not sum to root totals. The twelve-row
+preview uses error-rate then stable identity ordering. “Traced services” counts
+distinct Service names over the full selected entry population, independently
+of preview rows and selector caps. Whole-range percentiles use their own pooled
+population, never averaged bucket percentiles. Retain the approved approximate
+percentiles, range-start trend bins, six-failure preview and independent selectors.
+
+The [Overview page contract](design/closeout-001-sql/observe/overview.md) owns the
+ten plain reads and their exact predicates/outputs. Remove obsolete coverage/
+freshness, partial/population prose, Card-description hydration and logs-only/
+metrics-only Service rows. Drill-downs preserve context in existing signal pages.
+Sections render independently; a denied/failed source cannot hide working
+sections, and missing observations are distinct from zero. Save as dashboard
+creates an editable copy through shared analytics without changing built-in
+Overview. This population rule applies to Overview; Traces retains child-span
+matching under REQ-032.
 
 **REQ-006 — Query workbench.** A viewer can browse/filter authorized tables and columns,
 edit SQL and typed binds, select range/row limit, run/cancel, inspect typed Results,
@@ -208,6 +225,14 @@ and range once per request; run at most four panel reads concurrently, deduplica
 identical reads within that request, cancel obsolete reads and isolate panel failures.
 No result cache crosses authorization contexts. Hidden panels do not spawn independent
 refresh loops.
+Range/bucket resolution and typed bindings stay in the shared executor, while
+source-specific time and supporting-identity predicates belong in SQL/shared
+query owners. Remove blanket per-scan display-range injection; custom SQL must
+use its declared range bindings. Keep viewer authorization, exact Service
+population restrictions, admission, resource limits, deadlines and cancellation.
+This approved SQL-owned-time amendment adds no planner proof mechanism or
+promise that arbitrary authored SQL prunes every table.
+
 
 ### Tenant ingress accounting
 
@@ -226,8 +251,13 @@ transport/storage framing contribute zero. Decimal/temporal values use declared
 logical widths. Do not substitute allocator/Parquet size or silently approximate
 unsupported types. Meter version and source category are immutable per summary;
 new unsupported logical types need an explicit meter contract before exposure.
-Opaque objects contribute accepted file length without unpacking. Display integer
-bytes and decimal GB (10^9); Performance memory uses explicitly labelled GiB.
+Standalone Card/Artifact/File content does not contribute Bifrost ingress. That
+category is measured as retained storage over time; Bifrost ingress includes its
+own storage. Exclude internal accounting bookkeeping from recursive ingress
+metering. Display integer bytes and explicitly labelled binary GiB for these
+resource terms. Nothing has shipped: correct the current meter definition in
+place, retaining its version field without a version bump, backfill or legacy
+branch.
 
 **REQ-013 — Shared background collection.** Calculate usage from frozen accepted memtable
 generations on the existing bounded persistence CPU lane. The source hour is UTC
@@ -240,15 +270,24 @@ validates identical contents. Ordinary rewrites do not emit new contributions. N
 queue reservation, fence/WAL field, sync, SQL, timer or ACK dependency is added to
 incoming append execution; existing group commit and acceptance remain unchanged.
 
-**REQ-014 — Objects use the same meter.** Logical object completion uses existing
-`bifrost.storage.objects` inventory → process ScribeOutbox → memtable → shared
-background meter, not a second usage event/collector or low-level PUT hook.
-Extend completion with stable intake identity and new-intake versus reconciliation
-semantics; cross-generation retries/reconciliation cannot charge again. Cover durable
-object producers through that completion owner. Inventory metadata bytes and opaque
-content bytes remain distinguishable. Physical staged/published/compacted files
-represent existing intake. Reuse the inventory's existing ACK boundary without adding
-a usage ACK.
+**REQ-014 — Shared physical storage inventory.** bifrost.storage.objects records
+confirmed physical additions/deletions for all Wyrd-managed cloud objects,
+including Bifrost data and metadata. One RecordedObjectStore at the shared
+storage owner serves StorageHandle and BifrostStorage; presigned uploads record
+at the shared verified completion boundary. Remove producer-specific duplicate
+emitters. Keep PostgreSQL file_list and Iceberg for custody, publication,
+reference/deletion safety; inventory does not replace them.
+
+Reuse recorded_at as confirmed-effect time, preserved on replay, and the existing
+automatically injected wyrd_ingested_at as Bifrost acceptance time. Record only
+confirmed mutation outcomes, including partial deletion results and completed
+multipart objects, using existing identities and recovery. Exclude only
+storage.objects' own backing files from automatic self-recording and tenant
+billing to prevent recursion. Bifrost-owned files count in operational physical
+storage but never standalone-object storage charges. No per-operation database
+ledger, new WAL, recursive metering or new Scribe acknowledgment wait. Reserve
+existing nonblocking outbox capacity before server-controlled mutation; preserve
+existing verified completion/reconciliation guarantees.
 
 **REQ-015 — Batched delivery and recovery.** Background delivery targets 60 seconds after
 staging/publication. Claim durable contributions in bulk and persist stable immutable
@@ -268,8 +307,8 @@ bucketed deltas with delivery identity, meter version, hour, closed source categ
 byte/row/object-count deltas and managed attribution. Sum deltas for UTC hourly/daily
 periods and sources; never sum cumulative snapshots or create a usage row per request.
 Authorized read/export returns exact totals, meter version, accounting start,
-projection time/backlog and provisional status, separately from retained physical
-storage/compression. Missing accounting is unavailable. Tenant callers cannot read
+projection time/backlog and provisional status, plus inventory-derived current
+physical storage, standalone storage-time and optional configured cost estimates. Missing accounting is unavailable. Tenant callers cannot read
 other tenants or control queues. Reads bind parameters and bound exports.
 
 Retain hourly history for 13 calendar months by default, with longer configurable
@@ -278,8 +317,9 @@ cutoff; reconcile pre-cutoff WAL under existing custody rules, but do not fabric
 records or compressed storage. Late deltas update the original ingestion hour.
 Freshness includes staging/publication dwell plus projector delay; latest projection
 alone does not certify completeness. Enterprise must reconcile outstanding streams
-before invoice finalization. Core has no commercial cap; the delayed ledger is not a
-strict admission counter. Sink outage retains durable contributions, exposes backlog/
+before invoice finalization. OSS supports optional generic tenant/operator budgets,
+with AllowAndReport by default and Reject explicitly opted in. Enforcement uses
+approximate background-refreshed caches, not a strict shared admission counter. Sink outage retains durable contributions, exposes backlog/
 oldest age and obeys resource limits, without forcing extra seals or silently dropping
 usage. Indefinite outage can exhaust shared resources; unlimited buffering is not promised.
 
@@ -330,8 +370,9 @@ historical effective rates, exact decimal currency and immutable per-call proven
 unsupported conditions remain unpriced. Requests never fetch pricing websites.
 Enforced monetary policies pin an explicit effective price revision; a policy change
 updates it prospectively. Preserve both analytics and enforcement provenance where
-different. A budget-covered unpriceable route needs supported/custom pricing or is
-refused; an unbudgeted route may run as unpriced. Neither estimates nor pinned budget
+different. An explicit Reject budget requires a supported bounded cost before dispatch;
+AllowAndReport does not itself refuse unpriced routes. Preserve separately
+configured UnknownCostPolicy. Missing cost is unknown, never zero. Neither estimates nor pinned budget
 valuation are represented as the provider's final invoice.
 
 ### Platform performance and private server traces
@@ -478,9 +519,10 @@ modern debug-ID injection/upload where used. Private object storage/inventory ho
 artifacts; tenant metadata indexes them. Bounded background resolution validates the
 match without arbitrary frame-URL fetching, preserves original stacks and mapping
 status, and retries matching errors when a late artifact arrives. CI upload credentials
-are scoped; event-read does not imply private source-code access. Tenant-configured
-artifact expiry may make resolution unavailable and must not be overridden by hidden
-retained copies. Teams install the SDK/relay and deploy matching bundles/maps; they do
+are scoped; event-read does not imply private source-code access. Explicitly
+authorized artifact deletion may make resolution unavailable and must not be
+overridden by hidden retained copies. Cards and standalone Files do not
+automatically expire by age. Teams install the SDK/relay and deploy matching bundles/maps; they do
 not implement collectors, queues, storage engines or stack resolvers.
 
 ### Delivery boundaries and authority
@@ -519,6 +561,48 @@ commit or query. REQ-023/026 retain their read-time visibility windows independe
 of physical cleanup. Tenant separation and existing Forge lease/fence/recovery
 rules apply throughout.
 
+### CLOSE-001 shared resource policy foundation
+
+The approved versioned TenantPolicyDocument/TenantResourcePolicyV1, independent
+UsagePricingDocument and fixed TenantPolicySnapshotV1 contracts live in the
+[policy owner](design/closeout-001-tenant-policy.md) and linked supplements.
+Tenant-created optional budgets default to AllowAndReport; Reject is opt-in.
+Protect operator terms separately from tenant edits, evaluate both sources and
+derive has_budget from either source. Reuse the existing effective revision,
+expected-revision concurrency, atomic activation and batched refresh/cache flow.
+Do not introduce another public operator/tenant wrapper or coordinator.
+
+Tenant creation inserts one policy/snapshot scheduling row. Startup runs the
+background worker independently of requests. Disabled-budget tenants cache an
+explicit Disabled entry. Hits perform no policy SQL; misses share one permitted
+read-through lookup, never a measurement query. Unknown initial measurement
+admits under approximate enforcement; failed configuration lookup is retryable
+service-unavailable. The flow owner fixes the already-approved batch/timing/
+lease ceilings, revision fences, notifications and period rollover.
+
+Bifrost ingress has included storage. Standalone objects use current capacity
+for quantity limits and exact byte-time for GiB-month estimates, without an
+upload ingress charge. Resource pricing is pinned per UTC calendar month and
+changes next month. Reuse existing decimal calculation/API precision; the UI
+formats monetary values. Gateway spend remains separate. No commercial plan
+names or example rates are hardcoded in OSS.
+
+Tenant default retention and exact table overrides use existing Forge
+eligibility/minimum/custody/reference protections. Cards and standalone Files
+never auto-expire. Admin Card deletion owns attached files. Standalone completed
+File deletion is DELETE /v1/storage/files/{upload_id}, using existing UploadId and
+an explicitly assigned admin storage:delete grant, tenant scoped and refusing
+Card-owned uploads. Cleanup supports safe retries; inventory deletion follows
+confirmed physical deletion. Do not use provider age-expiration for completed
+managed objects. Capacity recovery follows inventory visibility/refresh, never
+refunds historical ingress or provider spend.
+
+The [Usage page owner](design/closeout-001-sql/usage/overview.md) fixes the three
+shared ingress/current-storage/storage-time reads, typed response and budgets.
+Do not add Rust/Python SDK usage-read implementations; TypeScript receives the
+UI-required projection. Update owning authority with the approved definitions.
+Runtime/native proof of the integrated behavior remains implementation work.
+
 Relevant governing authority: [product/server contracts](../../../architecture/wyrd-design.md),
 [Bifrost custody](../../../architecture/bifrost-design.md#append-rotation-and-staging),
 [platform sentinel](../../../architecture/bifrost-design.md#platform-audit-sentinel),
@@ -527,6 +611,84 @@ Relevant governing authority: [product/server contracts](../../../architecture/w
 [UI design](../../../crates/wyrd/wyrd-server/wyrd-ui/brand/DESIGN.md).
 Private helper/module/table names (except named public managed bindings), factoring,
 SDK method spelling and equivalent algorithms remain implementation-owned.
+
+## CLOSE-002: approved Observe and Verify reconciliation
+
+Approved by the maintainer on 2026-12-01 and carried into planning by the
+instruction to write CLOSE-002. The [finalized design](design/closeout-002/README.md)
+and existing per-page SQL own the detailed composition. These are reconciliation
+of implemented original tasks/remediations, not new implementations or an
+extension of CLOSE-001. Its acceptance remains independent.
+
+**REQ-032 — Existing Observe signal investigations.** Implement the approved
+[Traces/Spans](design/closeout-001-sql/observe/traces.md),
+[Logs](design/closeout-001-sql/observe/logs.md) and
+[Metrics](design/closeout-001-sql/observe/metrics.md) query/interaction contracts
+through existing shared loaders and authenticated hosts. Traces discovers a
+trace through a matching child while root-duration and matching-span measures
+retain their separate populations; one batch enriches only displayed trace IDs.
+Lists use existing bounded cursor paging, and exact waterfall/record inspection
+retains its approved identity scope and overflow behavior. Filters/validated
+WHERE update all applicable panels and reset list cursors; facets/inspectors
+load on demand and section failures remain local. Expose existing stamped
+subject filters consistently through their current source/typed-filter owners.
+
+Metrics uses DataFusion SQL for numeric and explicit-histogram calculations,
+legend statistics and grouping, with approved cadence/ranking/precision semantics,
+one active histogram view and paged Recorded points. No PromQL, browser statistics
+or custom metric-server functions. SQL produces the plotted values; shared chart
+shaping only groups/formats them, preserving each chart's SQL-owned ranking.
+Open in Query exposes expanded producing SQL and typed binds. Exact statements,
+selected-view/row/byte/HTTP/validation/wave ceilings and native-proof obligations
+remain in those page files. Native-unverified compositions do not reopen approved
+calculations. Existing internal links use SvelteKit hover preloading and reuse
+a valid destination preload; list rendering never fetches every detail.
+
+**REQ-033 — Verify discovery.** Reconcile existing execution discovery with
+[the agreed overview](design/closeout-001-sql/verify/overview.md). Keep the one
+shared execution-source calculation and accepted-checkpoint result selection,
+including direct/no-result executions. Apply the same authorized range and typed
+filters before cursor pagination and both chart/facet aggregates. Retain separate
+Status/Verdict, range-start chart bins and the top-three-plus-Other Verifier chart.
+The main Verify UI adds a Repository facet derived from recorded Repository
+subject identity across policy versions; no provider/registry/PR lookup is needed
+for that facet. Optional PR metadata comes only from the adapted flat source.
+
+Lists fetch 51/display 50, paging only the list. Status/Verdict are open by default;
+other facets load on open. Nine open facets cost twelve Bifrost statements; the
+default two cost five, plus at most one bounded Card-label operation separately.
+Sections render independently and stale loads cannot replace a newer selection.
+Individual-requirement discovery, a Failed-ID field/facet, new Failed-cell reads
+and their proposed writer/staging/schema machinery are excluded. Existing overall
+failed-verdict filtering and detailed requirement inspection remain available.
+
+**REQ-034 — Exact execution and PR inspection.** Reconcile the existing
+[execution page](design/closeout-001-sql/verify/execution.md) and
+[PR page](design/closeout-001-sql/verify/pr.md) against their approved queries and
+existing server-owned actions. Session-source summaries page fifty frozen IDs
+in recorded order using one shared ID-set read; drift context/history use the
+accepted result and selected finish-time cutoff. Keep on-demand input, report,
+output and finding-feedback reads, bounded lists/previews, exact links and
+independent definition/content permissions. Do not add a member API, lifecycle
+reducer or table, or read full status once per displayed member.
+
+The PR UI consumes CLOSE-001's flat metadata with provider identity, cursor-paged
+history/members, exact generation pins and frozen labels/header. Read the visible
+members' execution summaries together, then recorded requirements separately so
+output denial preserves readable status/verdict. A missing pin never substitutes
+latest; admission refusal is separate from lifecycle/verdict. No inferred review
+verdict, execution-input JSON membership, guessed admission window, label lookup
+per member or verifier wait on PR recording. The page contracts fix the exact
+queries, dependent waves, ceilings and missing/denied states. Reconcile removed
+`generation`/`members` consumers across loaders, schemas, routes and components;
+a predecessor UI-check waiver is not acceptance of these consumers.
+
+CLOSE-002 also preserves the existing Dashboard editing/revision/sharing/execution
+journeys under REQ-007–011 and their
+[page contract](design/closeout-001-sql/observe/dashboards.md). Retain exported
+StatStrip library behavior; no speculative rewrite is included. RUM, Cards/Home/
+settings, Query/platform final reconciliation and whole-change proof stay in
+CLOSE-003, with CLOSE-001 retaining its shared foundation obligations.
 
 ## Acceptance observations
 
@@ -539,13 +701,14 @@ for interactions. Mock fixtures alone cannot prove production integration.
 |---|---|
 | REQ-001–006 | Populate authorized Cards, results and telemetry; navigate Home → exact Service/component → Observe/Query. Values match source records, context survives navigation, and missing/denied sections remain honest. Compare approved mocks and production at matching light/dark desktop/narrow widths, including 320/390/768/1000/1440 responsive cases. No badge bleed, crushed work region, inert agreed action or obsolete GenAI tab. |
 | REQ-007–011 | Save/reopen a query/chart, place it in Service and Observe, change a library revision and explicitly update one placement. Other placements stay pinned. Concurrent stale save conflicts without draft loss; archive/account deletion preserves authorized references. A shared viewer without data rights is refused per panel; permission revocation applies. Service scans and Open in Query remain inside the selected version/component population, including CTE/join paths; private dependencies are not silently shared. Dashboard panel failure/cancellation preserves unrelated panels and bounded fan-out. |
-| REQ-012–016 | Submit typed rows and logical objects through real owners, retry/reconcile across generations, stage/publish across hours and recover at custody/ACK/checkpoint boundaries. Totals equal logical bytes exactly once, regardless of encoding/slices, event timestamps, replay or compaction. Reconciled publication claims reuse one contribution identity, and each contribution belongs to at most one persisted delivery; retries/takeover preserve its delivery identity and contents. Usage output does not meter itself. Delivery count scales with grouped keys/flushes rather than request count. Stalling the projector leaves ordinary admitted append ACK/group-commit statements/syncs unchanged; source/wait audit finds no new foreground usage work. Sink outage/backlog, late hours, cutoff, tenant denial and provisional totals remain explicit. No performance benchmark or zero-contention claim is implied. |
-| REQ-017–019 | Exercise success/failure/refusal, streaming, retry/fallback and supported provider dimensions with payload capture disabled/failed. Metadata remains independent, dimensions/costs are not added twice, and missing usage/pricing stays unknown. Price refresh failure preserves last-good; activation changes future analytics, pinned budgets change only on policy update, and old calls retain provenance. Unpriceable budgeted routes refuse. Quota/budget displays match enforcement-owner limit, consumption, remaining allowance, applicable reset and refusal reason, with freshness/approximation labelled and missing values unknown; provider limits remain separate. Secrets actions use their existing owner. Metadata sink saturation does not stall or fail the call. |
+| REQ-012–016 | Submit typed Bifrost rows and standalone objects through their owners, retry/reconcile and recover at custody/ACK/checkpoint boundaries. Logical Bifrost ingress is measured independently of standalone storage; inventory records confirmed physical lifecycle effects. No overlapping content charge or recursive accounting, regardless of encoding/slices, event timestamps, replay or compaction. Reconciled publication claims reuse one contribution identity, and each contribution belongs to at most one persisted delivery; retries/takeover preserve its delivery identity and contents. Usage output does not meter itself. Delivery count scales with grouped keys/flushes rather than request count. Stalling the projector leaves ordinary admitted append ACK/group-commit statements/syncs unchanged; source/wait audit finds no new foreground usage work. Sink outage/backlog, late hours, cutoff, tenant denial and provisional totals remain explicit. No performance benchmark or zero-contention claim is implied. |
+| REQ-017–019 | Exercise success/failure/refusal, streaming, retry/fallback and supported provider dimensions with payload capture disabled/failed. Metadata remains independent, dimensions/costs are not added twice, and missing usage/pricing stays unknown. Price refresh failure preserves last-good; activation changes future analytics, pinned budgets change only on policy update, and old calls retain provenance. Explicit Reject budgets enforce bounded-cost admission; AllowAndReport does not itself refuse unpriced routes. Quota/budget displays match enforcement-owner limit, consumption, remaining allowance, applicable reset and refusal reason, with freshness/approximation labelled and missing values unknown; provider limits remain separate. Secrets actions use their existing owner. Metadata sink saturation does not stall or fail the call. |
 | REQ-020–024 | With native self-collection alone, sampled real server work becomes visible to an authorized platform client/viewer. Inject recognizable secrets through tenant payloads, names, SQL, baggage and errors: neither platform storage nor responses contain them. Fake service names cannot enter the stream; tenant/platform authority cannot cross planes; revocation defeats cached reads. Full/failed sinks preserve customer outcomes and do not create recursive traces. Pagination/expiry/partial ancestry, counter resets, missing RSS/CPU, backend outage and request/response/concurrency limits render correctly; external export and tenant copies retain their independence. |
 | REQ-025–026 | Run a query with repeated operator types and distributed work; results and profile come from one execution with distinct identities and stage metrics. Reopen history without executing. Cancel/lose a worker and observe partial coverage, not invented zeros. Wall/compute semantics and redaction survive serialization. Profile recording loss does not fail results; current source revocation denies history and retained documents do not hold results/plan buffers. |
-| REQ-027–029 | Instrument a browser fixture through its authenticated relay, ingest view/resource/action/error/vital events, retry batches, and inspect authorized session/error/performance views. No privileged credential/native import reaches the browser. Configuration/start/stop/clear and unsupported API states behave as documented without mandatory consent wiring. Allowed origins correlate a backend trace; third-party requests receive no trace headers. Upload matching/mismatched/late maps with scoped CI credentials: only matching authorized artifacts resolve stacks, late arrival reprocesses, expiry reports unavailable, and event-read alone cannot expose source code. Configured retention expires stored data/artifacts. |
-| REQ-030 | Inspect shipped public contracts, SDK/machine consumers, migrations and owning authority together; every new durable/UI capability has its server owner and required journey proof. Confirm commercial billing/caps stay enterprise-owned while the shared usage contract remains usable self-hosted. |
+| REQ-027–029 | Instrument a browser fixture through its authenticated relay, ingest view/resource/action/error/vital events, retry batches, and inspect authorized session/error/performance views. No privileged credential/native import reaches the browser. Configuration/start/stop/clear and unsupported API states behave as documented without mandatory consent wiring. Allowed origins correlate a backend trace; third-party requests receive no trace headers. Upload matching/mismatched/late maps with scoped CI credentials: only matching authorized artifacts resolve stacks, late arrival reprocesses, authorized deletion reports unavailable, and event-read alone cannot expose source code. Configured retention expires eligible Bifrost data; standalone Files and Cards remain until explicitly authorized deletion. |
+| REQ-030 | Inspect shipped public contracts, SDK/machine consumers, migrations and owning authority together; every new durable/UI capability has its server owner and required journey proof. Confirm generic policy, budgets, measurement and pricing/rating remain OSS, while commercial plan terms, agreements, invoices and payments remain enterprise-owned. |
 | REQ-031 | A tenant admin sets a horizon through real HTTP, CLI and admin UI panel surfaces; after a Forge pass, only older eligible partitions leave the live snapshot. Boundary/newer data and another tenant remain. Concurrent ingest and query keep their existing paths; unauthorized policy changes are refused and audited without mutation. No policy retains tenant data; usage defaults/bounds and deployment-owned policies are enforced. Snapshot expiry/cleanup respect reader/custody roots before reclaiming objects. |
+| REQ-032–034 | Ingest actual telemetry and produce direct/queued/PR verification through existing owners, then use Observe, Verify and exact inspection in the authenticated UI. Plotted/query values agree; child discovery, cursor continuation and exact accepted-result/generation selection survive filters/navigation. Hold/refuse sections to prove local rendering and cancel obsolete loads. Capture fixed reads at two sizes and show relevant native time/identity pruning; unselected retries, missing records and denied sources never become invented judgments. |
 
 No new tests have been executed for this draft. The baseline's passing UI checks
 and mock selfcheck are recorded in the design and are not acceptance evidence for
@@ -588,3 +751,13 @@ through instead of refusing a valid call.
 Revision 6: approved by the maintainer on 2026-11-26. Verifier result rows in
 Bifrost carry `verifier_ref` beside `verifier_card_uid`, and pages listing Verifier
 results read the Verifier name from the row instead of a registry lookup.
+
+
+Revision 7: reconciles maintainer-approved CLOSE-002 design decisions from
+2026-12-01, followed by the explicit agreement and instruction to write its task.
+REQ-005 adopts the settled smaller Overview, stamped root/entry populations and
+independent distinct-Service count. REQ-011 records approved SQL-owned time.
+REQ-032–034 record existing Observe/Verify/PR reconciliation and the Repository
+facet while excluding requirement-level discovery. CLOSE-001's revision-6
+foundation scope and execution/review obligations are unchanged. This records
+existing approvals; no implementation, predecessor PASS or runtime proof is claimed.

@@ -6,6 +6,34 @@ The maintainer agreed the original reset/difference behavior and requested
 OpenObserve comparison; adopting rolling-window extrapolation is presented
 here explicitly. No production code has changed for this proposal.
 
+## Superseding selection/window decisions — 2026-11-29
+
+The canonical Metrics page now records approved OpenObserve-focused group
+selection and cadence-aware rate windows. Those decisions supersede this
+handoff's sum-of-plotted-rates ranking, unconditional top-20 retention and
+fixed-60-second/no-probe window rule. The two SQL artifacts below remain
+historical proposed statements until reconciled; do not implement them unchanged.
+The existing 63-case comparison proves the tested rate calculation, not these
+new selection/probe mechanics. See
+[Metrics](observe-metrics-decision-record.md#agreed-cadence-aware-counter-windows)
+for the current decision and pending concrete SQL. Other counter-algorithm
+proposal details are not newly approved by this annotation.
+
+Reset-standard correction approved (maintainer: "agree", 2026-11-29): OTel zero-duration restart
+markers (start timestamp equals observation timestamp) establish a baseline and
+contribute zero. The old changed-start CASE below does not distinguish them.
+Do not claim the 63-case proof covers this case or that the old SQL is complete
+OTel reset handling. The canonical Metrics page records the approved correction;
+no production code or historical SQL artifact was changed by this annotation.
+
+Current edge-order approval (2026-11-29): follow the current local
+extrapolate_from_delta implementation: shorten long edge gaps to half-spacing
+before clipping the start extension to the counter zero point. The old SQL
+bounds-then-threshold order is superseded where different. The old 63-case
+comparison pinned an earlier vendor revision and must be rerun/extended for the
+current ordering and approved zero-duration reset behavior. Use the canonical
+Metrics page's current approvals when composing the final statements.
+
 ## User journey and storage
 
 On Observe → Metrics, the user selects a cumulative monotonic sum, such as

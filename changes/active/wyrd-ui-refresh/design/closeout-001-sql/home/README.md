@@ -1,8 +1,8 @@
 # Home SQL
 
-This section belongs to the closeout SQL source of truth. Page-by-page query
-review has not reached Home yet. No new page SQL is approved here.
+- [Home](overview.md): page content, per-panel queries, personal dashboard
+  selection and read budgets agreed. Implementation and verification pending.
 
-Add one named file per reviewed page, using the structure in the
-[parent index](../README.md). Do not copy current implementation and label it
-approved or invent query decisions to fill this section.
+This is the reconciled page source of truth. Follow the
+[parent contract](../README.md); design agreement does not authorize production
+implementation or claim runtime SQL/EXPLAIN proof.

@@ -7,6 +7,13 @@ and selected-result drift context/history is now approved in the page files;
 other page changes require their own recorded approval. Reuse schemas.ts::EXECUTIONS; no new table,
 API or independent lifecycle reducer.
 
+The [CLOSE-002 design](../../closeout-002/README.md) retains these approved
+reads. Individual-requirement discovery is excluded by the maintainer; no
+failure-ID column or output-query dependency is added. The main Verify
+Repository facet and its 5-default/12-all-open read ceilings are approved in
+overview.md. Shared
+checkpoint selection, session/PR batches and drift history remain approved.
+
 ## Shared rules and source of truth
 
 The overview lists recent executions, not one collapsed latest row per Verifier.
@@ -21,7 +28,7 @@ Keep the existing three-table execution source:
 | bifrost.verification.execution_events | Recorded lifecycle status; checkpoints select the accepted result ID |
 | bifrost.verification.results | Selected result's verdict and execution/window timing |
 | bifrost.verification.execution_outputs | Recorded requirement judgments, step outputs and report payload; read only when needed and permitted |
-| bifrost.github.pull_request_reviews | Separate frozen PR/admission metadata and execution links; proposed flat table from CLOSE-001 |
+| bifrost.github.pull_request_reviews | Separate frozen PR/admission metadata and execution links; approved flat table adaptation in CLOSE-001 |
 
 The input-recorded range selects executions. Their status/outcome are latest
 recorded state when read, even if they finished after the range's upper bound.
@@ -41,9 +48,9 @@ packages/ui/src/lib/schemas.ts::EXECUTIONS.
 
 This readable CTE spelling describes the same calculation. Reuse one owner;
 do not maintain a CTE implementation alongside the current inline source.
-The proposed projection omits PR-specific JSON fields, which move to the
-optional metadata join described below, and exposes existing result window
-columns for exact drift-context reads.
+The agreed projection omits PR-specific JSON fields, which move to the
+optional metadata join defined in overview.md, and exposes existing result
+window columns for the agreed exact drift-context reads.
 
 ```sql
 WITH executions AS (
@@ -51,6 +58,8 @@ WITH executions AS (
          i.binding_id, i.group_id, i.origin, i.run_id,
          i.subject_kind, i.subject_name, i.subject_version,
          i.subject_card_uid, i.workload_card_uid,
+         CASE WHEN i.subject_kind = 'Repository'
+              THEN i.subject_name END AS repository,
          i.service_name, i.service_version, i.deployment_environment,
          r.result_id, r.verdict, r.started_at, r.ended_at,
          r.window_start, r.window_end,
@@ -100,6 +109,8 @@ no statement per ID. It is one identity lookup, not a synthetic time range.
 
 ```sql
 SELECT i.execution_id, i.verifier_card_uid, i.binding_id,
+       CASE WHEN i.subject_kind = 'Repository'
+            THEN i.subject_name END AS repository,
        s.status AS recorded_status,
        CASE WHEN i.origin = 'direct'
               THEN CASE WHEN r.result_id IS NOT NULL

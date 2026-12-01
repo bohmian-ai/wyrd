@@ -4,6 +4,12 @@ This folder owns the per-page SQL design used when preparing and executing
 closeout-001. Organizing these contracts under CLOSE-001 does not silently
 change the previously agreed three-task implementation sequence.
 
+Scope extension approved 2026-11-29: the shared OSS tenant usage, generic pricing,
+budgets/limits, policy activation/enforcement and retention foundation is
+explicitly in CLOSE-001. See [the versioned policy contract](../closeout-001-tenant-policy.md).
+The later page tasks consume those typed server projections; this does not
+create a fourth task. Approved enforcement mechanics live in that owning contract.
+
 One section folder, one Markdown file per page. Read the page file before
 changing its queries. Historical notes, branch drafts and current implementation
 are evidence, not competing SQL contracts. No production code changed during
@@ -13,10 +19,16 @@ this organization.
 
 | Section | Page files | Status |
 |---|---|---|
-| [Observe](observe/README.md) | overview, traces, logs, metrics, dashboards | Settled direction migrated; exact SQL gaps remain explicitly marked |
-| [Verify](verify/README.md) | overview, execution, pr | Existing agreements and researched proposals separated; review next |
-| [Cards](cards/README.md) | Add each page as reviewed | Review pending |
-| [Home](home/README.md) | Add homepage as reviewed | Review pending |
+| [Observe](observe/README.md) | overview, traces, logs, metrics, dashboards | Distinct-Service count approved; other recorded decisions retained; implementation/native proof pending |
+| [Verify](verify/README.md) | overview, execution, pr | Requirement filtering excluded; main Verify Repository facet and read ceilings approved in overview.md; implementation/verification pending |
+| [Cards](cards/README.md) | overview and per-kind details | Agreed contracts; generic Trigger/Operator/Audit scope retained; Experiment deferred |
+| [Home](home/README.md) | overview | Content, SQL, personal selection and budgets agreed; implementation/verification pending |
+| [RUM](rum/README.md) | performance, sessions, errors | Visuals, SQL, HTTP/UI scope, fixed bounds and budgets agreed; implementation/verification pending |
+| [Usage](usage/overview.md) | Settings Usage | Layout, ingress/storage SQL, authority and budget approved; implementation/verification pending |
+| [Gateway Overview](gateway/overview.md) | Monitoring panels/model table | Seven-query foundation, tile/chart/table SQL, paging and complete bounds approved; implementation/proof pending |
+| [Gateway Deployments](gateway/deployments.md) | Configuration/status list | Two flat queries/budget approved; authority update and implementation/proof pending |
+| [Gateway Controls](gateway/controls.md) | Policy forms, target choices, monthly unpriced count | Three flat metadata queries/budget and monthly unpriced aggregate approved; implementation/proof pending |
+| [Gateway Pricing](gateway/pricing.md) | Current prices and selected version history | Four reads plus optional history and budget amendment approved; index-backed seeks retained; implementation/proof pending |
 
 ## What each page must define
 
@@ -32,8 +44,39 @@ the missing SQL. After discussion, update the page in place so it contains the
 agreed contract, not a transcript of alternatives. Shared execution-source SQL
 lives once in verify/README.md and page files link it; no copied reducers.
 
-The inventory is not yet implementation-ready. Existing settled decisions stay
-settled; pending material details need the maintainer's agreement page by page.
+## Approved scope and implementation status
+
+These page contracts supply the approved page behavior, source/query foundations,
+filters, pagination and fixed read ceilings. Later in-file approvals supersede
+older implementation snapshots and intermediate proposals. Do not repeat page
+reviews or ask for approval of individual SQL expressions already covered by
+those decisions. Private composition/bind corrections must preserve that contract.
+
+The folder name does not move every page implementation into CLOSE-001:
+
+| Task | Uses these records for |
+|---|---|
+| CLOSE-001 | Shared server/storage/contracts, usage/policy foundation, adapted PR source and selected Oracle/Bifrost fixes |
+| CLOSE-002 | Observe and Verify page wiring, complete approved-query composition and native/integrated evidence |
+| CLOSE-003 | Cards, Home and settings page wiring, then integrated verification |
+
+See [CLOSE-002 completeness](../closeout-002/README.md) for actual consumers,
+predecessor dependencies and the finalized Verify implementation extension. The
+distinct-Service count is now agreed; other approved page decisions stay closed.
+
+Experiment remains deferred. Usage and all four Gateway tabs have already been
+reviewed in their page files; the former instruction to review them next is
+removed. Recorded Cards, Home, Verify and RUM decisions remain closed. No PromQL,
+new metric server functions or StatStrip rewrite is introduced.
+
+What remains is execution: apply the recorded owner/authority changes, connect
+approved statements and typed inputs, and prove native correctness, statement
+budgets and actual partition/file pruning. Metrics' complete composed statements
+are native-unverified implementations of the approved calculations, not a new
+mathematical-design phase. Observe Overview must follow its settled vendor/layout
+and population direction; historical read-201 limits are not another approval.
+Only an evidenced departure from approved observable behavior returns to the
+maintainer. No runtime proof is implied by this documentation cleanup.
 
 ## SvelteKit loading and hover preloading
 

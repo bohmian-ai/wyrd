@@ -1,5 +1,10 @@
 # Findings and mock gaps
 
+Historical defect analysis, not an implementation contract. Later approved
+[page owners](../closeout-001-sql/README.md) and
+[branch disposition](../closeout-001-disposition.md) supersede replacement
+proposals here; CLOSE-002 reconciliation is indexed [here](../closeout-002/README.md).
+
 Static source dispositions; no executed plans or measurements. All core citations are change/wyrd-ui-refresh at bce7e1c5a. UI-relative paths start at crates/wyrd/wyrd-server/wyrd-ui. Branch-only citations are identified explicitly and have no core finding. SQL appears only in tasks; budgets are in each task.
 
 | Audit finding | Verdict | Core evidence | User-visible effect | Fix | Task |

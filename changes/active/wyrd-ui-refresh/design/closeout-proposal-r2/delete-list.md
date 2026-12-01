@@ -1,5 +1,11 @@
 # Deletions and behavior salvage
 
+Historical removal candidates, not executable instructions. Later approved
+[page owners](../closeout-001-sql/README.md) and
+[branch disposition](../closeout-001-disposition.md) supersede this list,
+including its member-API and PR-history acknowledgment proposals. Preserve the
+defect evidence; do not reintroduce rejected machinery from these prescriptions.
+
 Proposed deletions only; nothing is deleted by this design pass. Core citations are change/wyrd-ui-refresh at bce7e1c5a. UI-relative paths start at crates/wyrd/wyrd-server/wyrd-ui. Delete only the named function/protocol/assertion, preserving unrelated behavior in the same file. Implementation uses the literal SQL and acceptance in its owning task.
 
 ## Core code

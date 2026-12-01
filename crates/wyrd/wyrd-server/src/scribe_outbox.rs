@@ -2862,6 +2862,75 @@ mod tests {
         assert_eq!(ScribeSink::lane(&ScribeWrite::Audit(None)), 0);
     }
 
+    /// A queued execution's inputs record never takes the pull request
+    /// history lane, so held PR history never delays verification
+    /// admission, and every submission under one key keeps one lane, so its
+    /// retries are acknowledged in arrival order.
+    ///
+    /// # Panics
+    ///
+    /// Panics when a queued inputs record selects the history lane or one
+    /// key's records are split across lanes.
+    #[tokio::test]
+    async fn queued_inputs_stay_off_the_history_lane() {
+        use wyrd_sql::WyrdPostgres;
+        use wyrd_sql::queries::verifier_executions::{Admission, Submission};
+
+        use super::{PULL_REQUEST_HISTORY_LANE, Queued, SubmissionSink};
+        use crate::verification::submissions::tests::submissions;
+
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy_with(sqlx::postgres::PgConnectOptions::new());
+        let queue = SubmissionSink::outbox(
+            WyrdPostgres::from_pools(pool, None),
+            ScribeSink::bounded_outbox(
+                None,
+                BIFROST_INGEST_REQUEST_LIMIT_BYTES,
+                ScribeSink::DEFAULT_LIMITS,
+                None,
+                None,
+            ),
+        );
+        let lane = |submission: Submission| {
+            let ScribeWrite::ExecutionInputs {
+                row, attribution, ..
+            } = direct_inputs(submission.execution_id, background())
+            else {
+                unreachable!("direct_inputs builds an inputs record");
+            };
+            let write = ScribeWrite::ExecutionInputs {
+                row,
+                attribution,
+                queued: Some((
+                    queue.reserve(1).expect("an empty queue admits one"),
+                    Box::new(Queued {
+                        admission: Admission::Submitted(submission),
+                        claim: None,
+                        reply: None,
+                    }),
+                )),
+            };
+            ScribeSink::lane(&write) % SCRIBE_LANES as u64
+        };
+        let mut homes: HashMap<String, u64> = HashMap::new();
+        for submission in submissions(256, Some(31)) {
+            let key = submission.key.as_ref().expect("keyed").key.clone();
+            let lane = lane(submission);
+            assert_ne!(
+                lane, PULL_REQUEST_HISTORY_LANE,
+                "a keyed submission took PR history"
+            );
+            assert_eq!(*homes.entry(key).or_insert(lane), lane, "a key was split");
+        }
+        for submission in submissions(256, None) {
+            assert_ne!(
+                lane(submission),
+                PULL_REQUEST_HISTORY_LANE,
+                "an unkeyed submission took PR history"
+            );
+        }
+    }
+
     /// One direct execution's inputs record with no declarations, attributed
     /// to `attribution` and queueing nothing.
     ///

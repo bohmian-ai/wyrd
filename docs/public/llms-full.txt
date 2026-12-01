@@ -114,7 +114,7 @@ Wyrd verifies your system; your code runs it. Your app owns its code, models, an
 
 Page: /wyrd/get-started/setup/
 
-> Install the Wyrd 0.4.2 CLI and SDK for Python, Rust, or TypeScript, start a local server with your coding agent or by hand, and check it with a verification that needs no model.
+> Install the Wyrd CLI and SDK for Python, Rust, or TypeScript, start a local server with your coding agent or by hand, and check it with a verification that needs no model.
 
 Install Wyrd, then set up the rest with your coding agent or by hand. Either way you end with a local server running and your code connected to it.
 
@@ -132,7 +132,7 @@ Install Wyrd, then set up the rest with your coding agent or by hand. Either way
 
 ```bash
 uv init quickstart && cd quickstart
-uv add "wyrd-ai==0.4.2"
+uv add wyrd-ai
 ```
 
 Run the CLI as `uv run wyrd`.
@@ -140,9 +140,9 @@ Run the CLI as `uv run wyrd`.
 **Rust**
 
 ```bash
-cargo install wyrd-cli --version 0.4.2 --locked
+cargo install wyrd-cli --locked
 cargo new quickstart && cd quickstart
-cargo add wyrd-ai@0.4.2 tokio serde schemars --features tokio/full,serde/derive
+cargo add wyrd-ai tokio serde schemars --features tokio/full,serde/derive
 ```
 
 **TypeScript**
@@ -150,7 +150,7 @@ cargo add wyrd-ai@0.4.2 tokio serde schemars --features tokio/full,serde/derive
 ```bash
 mkdir quickstart && cd quickstart
 pnpm init && pnpm pkg set type=module
-pnpm add wyrd-ai@0.4.2
+pnpm add wyrd-ai
 ```
 
 Run the CLI as `pnpm wyrd`.
@@ -427,7 +427,7 @@ The key stays on the server. [LLM gateway](/wyrd/connect/set-up-the-llm-gateway/
 Download the sharing policy into `quickstart`:
 
 ```bash
-curl -LO https://raw.githubusercontent.com/bohmian-ai/wyrd/v0.4.2/examples/finance-release/company-sharing-policy.pdf
+curl -LO https://raw.githubusercontent.com/bohmian-ai/wyrd/main/examples/finance-release/company-sharing-policy.pdf
 ```
 
 Save the declaration and the program beside it, and run the program. The declaration builds the Service, the Verifier, and the judge Agent; the program declares them and verifies four releases. One report names a bank account, and two are shared for purposes other than an external audit:
@@ -437,7 +437,7 @@ Save the declaration and the program beside it, and run the program. The declara
 The program declares its inputs as Pydantic models. Add Pydantic with the SDK's extra:
 
 ```bash
-uv add "wyrd-ai[pydantic]==0.4.2"
+uv add "wyrd-ai[pydantic]"
 ```
 
 ```python title="finance_service.py"
@@ -1041,7 +1041,7 @@ Each row names its `execution_id`. To see the exact policy file a verdict used, 
 The revised policy also permits sharing for regulator requests. Download it over the original, and run the program again:
 
 ```bash
-curl -L -o company-sharing-policy.pdf https://raw.githubusercontent.com/bohmian-ai/wyrd/v0.4.2/examples/finance-release/company-sharing-policy-revised.pdf
+curl -L -o company-sharing-policy.pdf https://raw.githubusercontent.com/bohmian-ai/wyrd/main/examples/finance-release/company-sharing-policy-revised.pdf
 ```
 
 The server registers the changed file as a new policy version, and with it `release-check@0.1.1` and `finance-release@0.1.1`. The regulator request now passes:
@@ -1680,7 +1680,7 @@ You need the server and the `quickstart` directory from [Set up Wyrd](/wyrd/get-
 The Python program uses Pydantic models. Add them with the `pydantic` extra:
 
 ```bash
-uv add "wyrd-ai[pydantic]==0.4.2"
+uv add "wyrd-ai[pydantic]"
 ```
 
 Without Pydantic, map each input slot to its own schema, `inputs={"answer": {"type": "string"}}`. `Table` takes the row's whole object schema, and `write` takes a dictionary row.
@@ -2429,7 +2429,7 @@ Wrap each request your app handles in a Run. Everything inside it (the model cal
 You need the support-desk Service from [Write a Verifier](/wyrd/build-and-verify/verify/author-a-verifier/) and a running server from [Set up Wyrd](/wyrd/get-started/setup/). Install the SDK with its telemetry and gateway extras, and the OpenAI client:
 
 ```bash
-uv add "wyrd-ai[otel,gateway]==0.4.2" openai
+uv add "wyrd-ai[otel,gateway]" openai
 ```
 
 ## 1. Connect at startup
@@ -3830,13 +3830,13 @@ The agent records each step as an OpenTelemetry span, and Wyrd stores the spans 
 **Python**
 
 ```bash
-uv add "wyrd-ai[otel,pydantic]==0.4.2"
+uv add "wyrd-ai[otel,pydantic]"
 ```
 
 **Rust**
 
 ```bash
-cargo add wyrd-ai@0.4.2 --features otel
+cargo add wyrd-ai --features otel
 cargo add opentelemetry@0.31 tracing@0.1 tracing-opentelemetry@0.32
 ```
 
@@ -5463,7 +5463,7 @@ Calls made before this step are never recorded.
 ## 4. Make a request
 
 ```bash
-uv add "wyrd-ai[gateway]==0.4.2" openai
+uv add "wyrd-ai[gateway]" openai
 ```
 
 ```python title="call.py"
@@ -5555,7 +5555,7 @@ Add `WyrdMiddleware` to any ASGI app, such as FastAPI, Starlette, Django, or Lit
 ## Install
 
 ```bash
-uv add "wyrd-ai[otel]==0.4.2" uvicorn
+uv add "wyrd-ai[otel]" uvicorn
 ```
 
 Add your framework too, such as `uv add fastapi`. Then pull the Service into the app's directory, at build or deploy time rather than when the app starts:

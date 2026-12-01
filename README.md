@@ -32,7 +32,7 @@ You need PostgreSQL 16, Python 3.11, and an OpenAI API key. Install Wyrd and the
 
 ```bash
 uv init support && cd support
-uv add "wyrd-ai==0.4.2" openai
+uv add wyrd-ai openai
 export OPENAI_API_KEY=sk-...
 ```
 

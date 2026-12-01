@@ -26,12 +26,9 @@ use arrow::error::ArrowError;
 use serde::{Deserialize, Serialize};
 use vortex::VortexSessionDefault;
 use vortex::arrow::ArrowSessionExt;
-use vortex::bounded::{
-    BOUNDED_CORE_EDITION, admit_scalar_fns, bounded_write_strategy_builder, fork_bounded_session,
-};
+use vortex::bounded::{BOUNDED_CORE_EDITION, bounded_write_strategy_builder, fork_bounded_session};
 use vortex::buffer::{AllocationBudget, BufferAllocatorRef};
 use vortex::dtype::{DType, FieldPath};
-use vortex::editions::EditionSessionExt;
 use vortex::error::{VortexError, VortexResult};
 use vortex::file::{
     OpenOptionsSessionExt, VortexFile, WriteOptionsSessionExt, WriteSummary, Writer,
@@ -41,9 +38,7 @@ use vortex::io::runtime::{BlockingRuntime, Handle};
 use vortex::io::session::RuntimeSessionExt;
 use vortex::io::{IoBuf, VortexWrite};
 use vortex::layout::scan::split_by::SplitBy;
-use vortex::scalar_fn::ScalarFnVTable;
 use vortex::session::VortexSession;
-use vortex_wyrd::variant::get::WyrdVariantGet;
 use vortex_wyrd::{BloomColumn, WYRD_2026_11_0, wyrd_table_strategy};
 use wyrd_spec::DataTenantId;
 use wyrd_types::variant::{is_variant, variant_storage_type};
@@ -120,8 +115,8 @@ static PROCESS: LazyLock<VortexSession> = LazyLock::new(|| {
 /// A bounded session that charges every buffer to `budget` and places async,
 /// IO and CPU work through `handle`.
 ///
-/// The fork enables `wyrd2026.11.0` next to the frozen core edition and admits
-/// `wyrd.variant_get`, whose evaluation charges the same allocator.
+/// The fork enables `wyrd2026.11.0` next to the frozen core edition and
+/// registers `wyrd.variant_get`, whose evaluation charges the same allocator.
 ///
 /// # Errors
 ///
@@ -135,8 +130,7 @@ pub fn bounded_session(
         &PROCESS,
         BufferAllocatorRef::statically_allocated().with_budget(budget),
     )?;
-    session.enable_edition(WYRD_2026_11_0)?;
-    admit_scalar_fns(&session, [WyrdVariantGet.id()]);
+    vortex_wyrd::initialize(&session)?;
     Ok(session.with_handle(handle))
 }
 

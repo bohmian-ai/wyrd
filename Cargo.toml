@@ -285,9 +285,9 @@ datafusion-distributed = { git = "file:///home/thorrester/Documents/GitHub/dataf
 # Vortex 0.95.0 with the Wyrd fork's owned Variant/List/Bloom layouts, the
 # opener validation callback and the Variant expression converter. The
 # crates.io patches below put it on the same DataFusion 56 / Arrow 60.2 graph.
-vortex = { git = "file:///home/thorrester/Documents/GitHub/vortex", rev = "ddf5ecf79db2c77e1bbdb5206e0bbc7e24fb2744", default-features = false, features = ["files", "parquet-variant", "zstd", "tokio", "object_store"] }
-vortex-datafusion = { git = "file:///home/thorrester/Documents/GitHub/vortex", rev = "ddf5ecf79db2c77e1bbdb5206e0bbc7e24fb2744" }
-vortex-wyrd = { git = "file:///home/thorrester/Documents/GitHub/vortex", rev = "ddf5ecf79db2c77e1bbdb5206e0bbc7e24fb2744" }
+vortex = { git = "file:///home/thorrester/Documents/GitHub/vortex", rev = "6d3da8d8be3288ff2952b2aeb7a327edbe7e2301", default-features = false, features = ["files", "parquet-variant", "zstd", "tokio", "object_store"] }
+vortex-datafusion = { git = "file:///home/thorrester/Documents/GitHub/vortex", rev = "6d3da8d8be3288ff2952b2aeb7a327edbe7e2301" }
+vortex-wyrd = { git = "file:///home/thorrester/Documents/GitHub/vortex", rev = "6d3da8d8be3288ff2952b2aeb7a327edbe7e2301" }
 
 # The Wyrd DataFusion fork (56.0.0 plus nested-field access, UDF input
 # requirements, nested statistics pruning, the Variant functions, the per-file

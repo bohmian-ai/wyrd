@@ -991,6 +991,39 @@ pub(crate) mod tests {
 
     use super::*;
 
+    /// Whether `plan` evaluates its filter natively in a Vortex scan: a
+    /// Vortex source holds a predicate and no `FilterExec` remains above it.
+    ///
+    /// `VortexSource` accepts a filter only when its expression converter
+    /// converts it, so an accepted filter runs in the Vortex scan.
+    pub(crate) fn filter_in_vortex_scan(
+        plan: &dyn datafusion::physical_plan::ExecutionPlan,
+    ) -> bool {
+        fn walk(plan: &dyn datafusion::physical_plan::ExecutionPlan) -> (bool, bool) {
+            use datafusion::datasource::physical_plan::FileScanConfig;
+            use datafusion::datasource::source::DataSourceExec;
+            let mut residual = plan
+                .downcast_ref::<datafusion::physical_plan::filter::FilterExec>()
+                .is_some();
+            let mut native = plan
+                .downcast_ref::<DataSourceExec>()
+                .and_then(|exec| exec.data_source().downcast_ref::<FileScanConfig>())
+                .and_then(|config| {
+                    config
+                        .file_source
+                        .downcast_ref::<vortex_datafusion::VortexSource>()
+                })
+                .is_some_and(|source| source.predicate().is_some());
+            for child in plan.children() {
+                let (child_residual, child_native) = walk(child.as_ref());
+                residual |= child_residual;
+                native |= child_native;
+            }
+            (residual, native)
+        }
+        walk(plan) == (false, true)
+    }
+
     /// The writing facts of the fixture object `t.vortex`, partitioned and
     /// sorted on `id`, with Bloom filters on `blooms`.
     pub(crate) fn sealed_object(blooms: &[&str]) -> SealedObjectV1 {

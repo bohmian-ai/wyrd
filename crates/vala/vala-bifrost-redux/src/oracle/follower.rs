@@ -2874,17 +2874,10 @@ pub(crate) mod tests {
         let rows = collect(Arc::clone(&plan), Arc::new(TaskContext::default()))
             .await
             .expect("the staged scan executes");
-        let mut nodes = vec![Arc::clone(&plan)];
-        let mut native_filters = 0;
-        while let Some(node) = nodes.pop() {
-            if let Some(metrics) = node.metrics() {
-                native_filters += metrics
-                    .sum_by_name("native_filters")
-                    .map_or(0, |value| value.as_usize());
-            }
-            nodes.extend(node.children().into_iter().cloned());
-        }
-        assert_eq!(native_filters, 1, "the filter runs in the staged scan");
+        assert!(
+            crate::vortex::tests::filter_in_vortex_scan(plan.as_ref()),
+            "the filter runs in the staged scan"
+        );
         let values = rows
             .iter()
             .flat_map(|batch| {

@@ -900,25 +900,6 @@ pub(in crate::oracle) mod tests {
         assert_eq!(demanded.as_deref(), Some(&[1_u8; 8][..]));
     }
 
-    /// The placement counter `name` summed over the Vortex scan in `plan`.
-    ///
-    /// # Panics
-    /// Panics when the plan has no executed file scan.
-    fn placement(plan: &Arc<dyn datafusion::physical_plan::ExecutionPlan>, name: &str) -> usize {
-        use datafusion::datasource::source::DataSourceExec;
-        let mut nodes = vec![Arc::clone(plan)];
-        while let Some(node) = nodes.pop() {
-            if node.downcast_ref::<DataSourceExec>().is_some() {
-                return node
-                    .metrics()
-                    .and_then(|metrics| metrics.sum_by_name(name))
-                    .map_or(0, |value| value.as_usize());
-            }
-            nodes.extend(node.children().into_iter().cloned());
-        }
-        panic!("the plan has no file scan");
-    }
-
     /// `trace_id = <16-byte literal>` over a `FixedSizeBinary(16)` Bloom
     /// column runs natively in the Vortex scan, keeps exactly its row, and
     /// for an absent value reads no data segment: every Bloom zone rules it
@@ -976,8 +957,8 @@ pub(in crate::oracle) mod tests {
             [Some("span-20000")]
         );
         assert!(
-            placement(&plan, "native_filters") > 0 && placement(&plan, "residual_filters") == 0,
-            "the equality runs natively in every opened partition: {plan:?}"
+            crate::vortex::tests::filter_in_vortex_scan(plan.as_ref()),
+            "the equality runs natively in the Vortex scan: {plan:?}"
         );
 
         let before = table.reads().ranges(len).len();

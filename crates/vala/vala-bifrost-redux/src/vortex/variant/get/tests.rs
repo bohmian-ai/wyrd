@@ -324,7 +324,10 @@ async fn test_variant_get_query_matches_datafusion() -> TestResult {
         );
         let placed =
             |native: &str, residual: &str| (metric(&plan, native), metric(&plan, residual));
-        assert_eq!(placed("native_filters", "residual_filters"), (1, 0));
+        assert!(
+            crate::vortex::tests::filter_in_vortex_scan(plan.as_ref()),
+            "the variant_get filter runs in the Vortex scan"
+        );
         assert_eq!(
             placed("native_projections", "residual_projections"),
             if projection_pushdown { (4, 0) } else { (0, 4) },

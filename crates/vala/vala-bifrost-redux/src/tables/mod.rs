@@ -30,6 +30,7 @@ pub mod audit;
 pub mod drift;
 pub mod fields;
 pub mod gateway;
+pub mod github;
 pub mod logs;
 pub mod managed_columns;
 pub mod metrics;
@@ -46,6 +47,7 @@ pub use audit::{
 pub use drift::ObservationsTable;
 pub use drift::ObservationsTable as DriftObservationsTable;
 pub use gateway::CallsTable;
+pub use github::PullRequestReviewsTable;
 pub use logs::RecordsTable;
 pub use metrics::{PointsTable, SeriesTable};
 pub use rum::EventsTable as RumEventsTable;
@@ -1290,8 +1292,8 @@ const fn definition<T: DomainTable>() -> BuiltinTableDefinition {
     }
 }
 
-/// The single canonical list of seventeen server-owned built-in tables.
-pub static BUILTIN_TABLES: [BuiltinTableDefinition; 17] = [
+/// The single canonical list of eighteen server-owned built-in tables.
+pub static BUILTIN_TABLES: [BuiltinTableDefinition; 18] = [
     definition::<SpansTable>(),
     definition::<PointsTable>(),
     definition::<SeriesTable>(),
@@ -1309,11 +1311,12 @@ pub static BUILTIN_TABLES: [BuiltinTableDefinition; 17] = [
     definition::<ObjectsTable>(),
     definition::<RumEventsTable>(),
     definition::<UsageHourlyTable>(),
+    definition::<PullRequestReviewsTable>(),
 ];
 
 /// Return all immutable built-in definitions.
 #[must_use]
-pub const fn builtin_tables() -> &'static [BuiltinTableDefinition; 17] {
+pub const fn builtin_tables() -> &'static [BuiltinTableDefinition; 18] {
     &BUILTIN_TABLES
 }
 
@@ -1680,6 +1683,21 @@ mod tests {
                     ("system", "usage_hourly") => {
                         ("hour_start", PartitionTransformWire::Day, &["delivery_id"])
                     }
+                    ("github", "pull_request_reviews") => (
+                        "observed_at",
+                        PartitionTransformWire::Day,
+                        &[
+                            "host",
+                            "repository_id",
+                            "pr_number",
+                            "head_sha",
+                            "generation",
+                            "request_key",
+                            "delivery_id",
+                            "execution_id",
+                            "verifier_card_uid",
+                        ],
+                    ),
                     _ => panic!("{fqn} declares no pinned time column"),
                 };
             let usage = definition.name == "usage_hourly";
@@ -1693,6 +1711,14 @@ mod tests {
             );
             let sort = if usage {
                 vec![sort_asc(column), sort_asc("source")]
+            } else if definition.namespace == "github" {
+                vec![
+                    sort_asc("host"),
+                    sort_asc("repository_id"),
+                    sort_asc("pr_number"),
+                    sort_desc(column),
+                    sort_desc("generation"),
+                ]
             } else if audit {
                 vec![sort_desc(column)]
             } else {

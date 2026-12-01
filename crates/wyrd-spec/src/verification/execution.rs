@@ -556,21 +556,17 @@ pub struct PullRequestRef {
     pub sha: String,
 }
 
-/// The pull request source one queued execution was admitted for.
+/// The pull request source one queued execution was admitted for: the
+/// pins its extractor reads and deferred evidence matches.
 ///
-/// Every execution of one admission shares its `generation` and lists the
-/// generation's complete `members`, so a reader that sees fewer members'
-/// records than `members` names knows the set is not yet fully visible. A
-/// newer source of the same pull request supersedes the generation: its
-/// unfinished executions are cancelled with code `pull_request_superseded`.
-/// A close or draft conversion cancels them with `pull_request_closed` or
+/// A newer source of the same pull request supersedes the execution: an
+/// unfinished one is cancelled with code `pull_request_superseded`. A close
+/// or draft conversion cancels it with `pull_request_closed` or
 /// `pull_request_draft`, and losing the repository through removal,
 /// suspension or disconnect with `repository_access_lost`. Settled history
-/// keeps these pins.
-///
-/// A provider delivery admits a generation under its `delivery_id`; an
-/// explicit fresh-review request admits one under its `request_key`
-/// instead.
+/// keeps these pins. The review generation the execution belongs to, its
+/// complete membership and what admitted it are recorded once per
+/// generation in `bifrost.github.pull_request_reviews`, not here.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
 #[serde(deny_unknown_fields)]
@@ -581,17 +577,6 @@ pub struct PullRequestActivation {
     pub repository_id: RepositoryId,
     /// Pull request number in the base repository.
     pub number: u64,
-    /// The pull request's title when this source was admitted, for display
-    /// only: a later title edit admits nothing. Absent on a source admitted
-    /// before titles were retained.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub title: Option<String>,
-    /// The base repository's `owner/name` when this source was admitted, for
-    /// linking to the pull request on the provider; display only, since a
-    /// rename keeps `repository_id`. Absent on a source admitted before
-    /// names were retained.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub full_name: Option<String>,
     /// Base branch and commit.
     pub base: PullRequestRef,
     /// Head branch and commit.
@@ -600,22 +585,6 @@ pub struct PullRequestActivation {
     /// `repository_id` for a fork and is absent once the fork is deleted.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub head_repository_id: Option<RepositoryId>,
-    /// Provider delivery that admitted the source, for matching the
-    /// provider's delivery log; absent for an explicit review request.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub delivery_id: Option<String>,
-    /// Idempotency key of the explicit fresh-review request that admitted
-    /// the source; absent for a provider delivery. A retry of the same key
-    /// for the same pull request returns this generation.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub request_key: Option<String>,
-    /// The admission every execution of this source shares.
-    pub generation: uuid::Uuid,
-    /// Every execution of the generation, refused members included, in
-    /// binding order; empty only on a generation recorded before
-    /// membership was retained.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub members: Vec<ExecutionId>,
 }
 
 /// The attributable decision of one Verifier execution.

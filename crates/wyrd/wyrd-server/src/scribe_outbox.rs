@@ -91,8 +91,8 @@ use vala_bifrost_redux::tables::storage::ObjectsTable;
 use vala_bifrost_redux::tables::traces::project_resource_spans;
 use vala_bifrost_redux::tables::{
     ApprovalsTable, AuditLogTable, DomainTable, EvidenceTable, ExecutionEventsTable,
-    ExecutionInputsTable, ExecutionOutputsTable, QueryProfilesTable, ResultsTable, RumEventsTable,
-    SpansTable, UsageHourlyTable,
+    ExecutionInputsTable, ExecutionOutputsTable, PullRequestReviewsTable, QueryProfilesTable,
+    ResultsTable, RumEventsTable, SpansTable, UsageHourlyTable,
 };
 use wyrd_queue::variant::EncodedVariant;
 use wyrd_runtime::outbox::{LossReason, Outbox, OutboxLimits, OutboxSink, Reservation, count_lost};
@@ -338,8 +338,10 @@ pub enum ScribeWrite {
     },
     /// One first-wins acceptance, staged as its row of `table`: a
     /// subscriber's acceptance of published deferred evidence
-    /// ([`ScribeTable::Evidence`]) or a decision of an approval occurrence
-    /// ([`ScribeTable::Approvals`]).
+    /// ([`ScribeTable::Evidence`]), a decision of an approval occurrence
+    /// ([`ScribeTable::Approvals`]), a GitHub delivery outcome
+    /// ([`ScribeTable::ExecutionEvents`]), or one execution admitted for a
+    /// pull request review generation ([`ScribeTable::PullRequestReviews`]).
     ///
     /// The acceptance is its own frame and its own Scribe batch, identified
     /// by `batch`, which the accepted identity derives, so a resubmission
@@ -347,8 +349,7 @@ pub enum ScribeWrite {
     /// different content under the same identity is refused as a batch
     /// conflict. Its batch fence is [`fenced_batch_id`].
     Fenced {
-        /// The destination, [`ScribeTable::Evidence`] or
-        /// [`ScribeTable::Approvals`].
+        /// The destination, one of those listed above.
         table: ScribeTable,
         /// The acceptance's batch identity.
         batch: Uuid,
@@ -741,7 +742,8 @@ impl ScribeWrite {
 
 /// The destinations the Scribe outbox writes: retained audit history and
 /// executed query profiles, the two gateway capture tables, the four Verifier
-/// tables, the storage object inventory, and the tenant usage table.
+/// tables, the storage object inventory, the tenant usage table, and the pull
+/// request review generations.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ScribeTable {
     /// `bifrost.system.audit_log`, one row per authorization decision.
@@ -775,11 +777,14 @@ pub enum ScribeTable {
     /// `bifrost.system.usage_hourly`, one row per tenant, ingestion hour,
     /// source, and meter version of a usage delivery.
     UsageHourly,
+    /// `bifrost.github.pull_request_reviews`, one row per execution admitted
+    /// for a pull request review generation.
+    PullRequestReviews,
 }
 
 impl ScribeTable {
     /// Every destination, in a fixed order.
-    const ALL: [Self; 13] = [
+    const ALL: [Self; 14] = [
         Self::AuditLog,
         Self::QueryProfiles,
         Self::Calls,
@@ -793,6 +798,7 @@ impl ScribeTable {
         Self::Approvals,
         Self::RumEvents,
         Self::UsageHourly,
+        Self::PullRequestReviews,
     ];
 
     /// Fully qualified table name, which the peer RPC carries.
@@ -812,6 +818,7 @@ impl ScribeTable {
             Self::Approvals => "bifrost.verification.approvals",
             Self::RumEvents => "bifrost.rum.events",
             Self::UsageHourly => wyrd_spec::usage::USAGE_HOURLY_TABLE,
+            Self::PullRequestReviews => "bifrost.github.pull_request_reviews",
         }
     }
 
@@ -848,6 +855,9 @@ impl ScribeTable {
             Self::Approvals => TableRef::new(BifrostNamespace::Verification, ApprovalsTable::NAME),
             Self::RumEvents => TableRef::new(BifrostNamespace::Rum, RumEventsTable::NAME),
             Self::UsageHourly => TableRef::new(BifrostNamespace::Audit, UsageHourlyTable::NAME),
+            Self::PullRequestReviews => {
+                TableRef::new(BifrostNamespace::Github, PullRequestReviewsTable::NAME)
+            }
         }
     }
 }

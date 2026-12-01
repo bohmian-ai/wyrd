@@ -27,12 +27,14 @@ pub enum BifrostNamespace {
     Storage,
     /// `bifrost.rum` — browser real-user monitoring events.
     Rum,
+    /// `bifrost.github` — admitted pull request review generations.
+    Github,
 }
 
 impl BifrostNamespace {
     /// All known namespaces. Adding a variant here causes a compile error at every
     /// `match` that is missing a branch — the exhaustiveness guard.
-    pub const ALL: [Self; 11] = [
+    pub const ALL: [Self; 12] = [
         Self::Audit,
         Self::Bifrost,
         Self::Traces,
@@ -44,6 +46,7 @@ impl BifrostNamespace {
         Self::Gateway,
         Self::Storage,
         Self::Rum,
+        Self::Github,
     ];
 
     /// The wire namespace string (e.g. `"bifrost.traces"`) every FQN is built from.
@@ -60,6 +63,7 @@ impl BifrostNamespace {
             Self::Gateway => "bifrost.gateway",
             Self::Storage => "bifrost.storage",
             Self::Rum => "bifrost.rum",
+            Self::Github => "bifrost.github",
         }
     }
 
@@ -84,6 +88,7 @@ impl BifrostNamespace {
             "gateway" => Some(Self::Gateway),
             "storage" => Some(Self::Storage),
             "rum" => Some(Self::Rum),
+            "github" => Some(Self::Github),
             _ => None,
         }
     }

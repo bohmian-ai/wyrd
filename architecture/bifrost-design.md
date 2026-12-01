@@ -510,15 +510,29 @@ typed columns:
     terminal decision and its result rows; the runner retains that terminal state
     in memory until then. There is no execution-head table, separate finalizer or
     second writer. Existing inputs/results/outputs retain their meanings.
-  - PR admission retains its exact generation/source/selected-policy and frozen
-    member identities through existing verification input/event records,
-    including terminal admission refusals. Accepted explicit Wyrd rerequest keys
-    identify that generation across retries, restart and later policy/source
-    changes. Incomplete handoff visibility stays distinguishable from complete
-    membership; the retained records are not another verdict. Existing tenant,
-    trusted Repository-parent and sensitive-payload checks govern reads before
-    counts/member disclosure; no separate referenced-Verifier read is required. PostgreSQL coordinates admission; it is not the
-    sole custody of this history. No additional table or storage family is added.
+  - Each Verifier execution admitted for a PR review generation, reserved or
+    refused, is one immutable row of `bifrost.github.pull_request_reviews`.
+    Every row of a generation repeats its frozen facts: host, provider
+    repository id, PR number, head commit, title, repository `owner/name`,
+    admission cause, generation, server observation time, the exact selected
+    Repository policy ref, and the delivery id or explicit Wyrd request key
+    that admitted it. Each row adds its execution id, exact Verifier ref and
+    that ref's UID, and the admission disposition with any refusal code and
+    message. There are no member arrays or ordinals; the logical identity is
+    host, repository id, PR number, generation and execution id. The GitHub
+    admission owner is its only writer: once a handoff's activations commit,
+    it stages each row under a first-wins fence keyed by its execution, so a
+    replay stages it again harmlessly, and nothing awaits the write. PR
+    history is therefore never an admission, input or activation
+    prerequisite, and it has no recovery of its own: a generation superseded
+    before its handoff completed may have no rows, and missing rows never
+    imply that no execution ran. Verification inputs keep only the source
+    pins. Rows sort by host, repository id, PR number, descending observation
+    time and descending generation, and reads go through the existing tenant,
+    trusted Repository-parent and sensitive-payload checks; the row is not
+    another verdict, and status, results and verdicts stay in the
+    verification tables. PostgreSQL coordinates admission; it is not the sole
+    custody of this history.
   - A pull request extraction's output, with its exact pinned source and
     selected context, is retained as ordinary step output in the queued
     execution's checkpoint revisions and result rows. Recovery reuses it from
@@ -1590,8 +1604,9 @@ default), at least one. Scanned bytes are measured by one owner,
 `scan_sizing::ScanSizer`, on every tier: the query's projected columns in the
 units its filters cannot rule out by their recorded bounds, counted in decoded
 bytes. A Parquet unit is a row group of a published file, hot file, or staged
-run, counted by its uncompressed column chunks from the footer (a file whose
-footer cannot be read counts its size on disk); a memtable unit is an append
+run, counted by its uncompressed column chunks from the footer the node already
+caches (planning reads no footer, so a file whose footer is not cached counts
+its size on disk); a memtable unit is an append
 batch, counted by each column's Arrow data, recorded once at append so sizing
 adds stored numbers. Oracle sizes published and hot
 files; each Scribe reports its memtable batches and staged runs for the same

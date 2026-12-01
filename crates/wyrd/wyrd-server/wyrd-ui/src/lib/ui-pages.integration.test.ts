@@ -1013,6 +1013,9 @@ test('Observe Overview investigates one population and opens each signal with it
   const bff = await startBff(gate.url);
   try {
     const held = await signIn(ui.browser, bff.url, tenant, adminKey);
+    // Every browser request the Overview makes for itself: one per selection, each section streamed in its answer.
+    const asked: string[] = [];
+    held.on('request', (request) => new URL(request.url()).pathname.startsWith(`${base}/observe/overview`) && asked.push(request.url()));
     gate.hold(true);
     await held.goto(`${bff.url}${base}/observe/overview?${range}`, { waitUntil: 'commit' });
     await expect.poll(() => gate.held.length, { timeout: 30_000 }).toBe(3);
@@ -1025,6 +1028,7 @@ test('Observe Overview investigates one population and opens each signal with it
     await held.getByLabel('Environment', { exact: true }).selectOption('staging');
     await expect.poll(() => gate.held.length, { timeout: 30_000 }).toBe(6);
     await expect.poll(() => held.getByTestId('stat-requests').locator('.v').textContent()).toBe('1');
+    expect(asked).toHaveLength(2);
     for (const answer of gate.held.slice(0, 3)) answer.release();
     await Promise.all(gate.held.slice(0, 3).map((answer) => answer.ended));
     for (const trend of ['Requests', 'Error rate', 'Latency']) expect(await held.getByRole('region', { name: trend, exact: true }).textContent()).toContain('Running query');

@@ -272,6 +272,24 @@ impl VortexSeal {
         })
     }
 
+    /// Reads the seal of `file` for the tenant the file itself names.
+    ///
+    /// For a reader that has no tenant of its own to prove: Scribe recovery
+    /// before it reads a run, and Forge promotion, which proves an object
+    /// against its evidence rather than its tenant, as it does for Parquet.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::read`], and [`SealRefusal::Tenant`] when the file names no
+    /// tenant.
+    pub fn read_own(file: &VortexFile) -> Result<Self, SealRefusal> {
+        let tenant = file
+            .metadata_segment(KEY_TENANT)
+            .and_then(|segment| std::str::from_utf8(segment.as_slice()).ok()?.parse().ok())
+            .ok_or_else(|| SealRefusal::Tenant("the tenant segment is missing".to_owned()))?;
+        Self::read(file, tenant)
+    }
+
     /// Checks that this seal binds exactly `expected`, written against
     /// `schema`.
     ///

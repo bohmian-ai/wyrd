@@ -19,6 +19,7 @@ pub mod bloom;
 pub mod edition;
 pub mod evidence;
 pub mod list;
+pub mod promoted_object;
 pub mod seal;
 #[cfg(test)]
 mod test_session;
@@ -490,11 +491,7 @@ impl SealedRun {
         let runtime = CurrentThreadRuntime::new();
         let session = bifrost_session(runtime.handle());
         let file = runtime.block_on(session.open_options().include_metadata().open_path(path))?;
-        let tenant = file
-            .metadata_segment(KEY_TENANT)
-            .and_then(|segment| std::str::from_utf8(segment.as_slice()).ok()?.parse().ok())
-            .ok_or_else(|| SealRefusal::Tenant("the tenant segment is missing".to_owned()))?;
-        let seal = VortexSeal::read(&file, tenant)?;
+        let seal = VortexSeal::read_own(&file)?;
         Ok(Self {
             runtime,
             file,

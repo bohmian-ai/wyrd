@@ -21,6 +21,7 @@ use vortex::file::Footer;
 use vortex::layout::LayoutRef;
 
 use super::VortexFormatError;
+use super::bloom::WyrdBloom;
 use super::variant::{VariantBytes, WyrdVariant};
 
 /// Value of `stat` the footer records for top-level `column`, if any, and
@@ -234,6 +235,33 @@ fn variant_bytes(footer: &Footer) -> Vec<(&str, VariantBytes)> {
             collect(&child, &mut bytes);
             (bytes != VariantBytes::default()).then_some((name.as_ref(), bytes))
         })
+        .collect()
+}
+
+/// The top-level columns whose layout carries a `wyrd.bloom.v1` layout, the
+/// physical trace of the Bloom policy the object was written under.
+#[must_use]
+pub fn bloom_columns(footer: &Footer) -> std::collections::BTreeSet<String> {
+    fn carries_bloom(layout: &LayoutRef) -> bool {
+        layout.as_opt::<WyrdBloom>().is_some()
+            || layout
+                .children()
+                .into_iter()
+                .flatten()
+                .any(|child| carries_bloom(&child))
+    }
+    let Ok(children) = footer.layout().children() else {
+        return std::collections::BTreeSet::new();
+    };
+    footer
+        .dtype()
+        .as_struct_fields_opt()
+        .map(|fields| fields.names().iter().collect::<Vec<_>>())
+        .unwrap_or_default()
+        .into_iter()
+        .zip(children)
+        .filter(|(_, child)| carries_bloom(child))
+        .map(|(name, _)| name.to_string())
         .collect()
 }
 

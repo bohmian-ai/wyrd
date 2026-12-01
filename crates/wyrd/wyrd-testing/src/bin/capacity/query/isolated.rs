@@ -1122,14 +1122,6 @@ impl Workload for Isolated {
         Residence::settle(server, SETTLE_TIMEOUT)
             .await
             .map_err(ExperimentError::workload)?;
-        crate::query::format::wait_for_promotion_and_disable_compaction(
-            server,
-            &crate::query::format::PARQUET_READ_TABLES,
-            crate::query::format::DataFormat::expected_for_arm(),
-            SETTLE_TIMEOUT,
-        )
-        .await
-        .map_err(ExperimentError::workload)?;
         self.settled = settled(server, &bench, self.spans, samples).await;
         self.bench = Some(bench);
         Ok(())

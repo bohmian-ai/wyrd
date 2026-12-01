@@ -870,18 +870,17 @@ fn shredding_fault(keys: &[String]) -> Option<String> {
         .then(|| format!("missing {missing:?}, unexpected {extra:?}"))
 }
 
-/// The keys shredded under `attributes.typed_value` in the Parquet or sealed
-/// Vortex file at `path`; `None` when it is not a span file (no `span_id`),
-/// empty when it is unshredded.
+/// The keys shredded under `attributes.typed_value` in the sealed Vortex file
+/// at `path`; `None` when it is not a span file (no `span_id`), empty when it
+/// is unshredded.
 ///
 /// # Errors
 ///
-/// Returns the open, footer, seal, or schema-conversion failure.
-pub(super) fn shredded_keys(
-    path: &std::path::Path,
-) -> std::result::Result<Option<Vec<String>>, String> {
-    let footer = crate::query::format::inspect_data_file(path)?;
-    let schema = footer.schema;
+/// Returns the open, seal, or schema-conversion failure.
+fn shredded_keys(path: &std::path::Path) -> std::result::Result<Option<Vec<String>>, String> {
+    let run = vala_bifrost_redux::vortex::SealedRun::open_recovered(path)
+        .map_err(|error| error.to_string())?;
+    let schema = run.stored_schema().map_err(|error| error.to_string())?;
     let (Ok(_), Ok(attributes)) = (
         schema.field_with_name("span_id"),
         schema.field_with_name("attributes"),
@@ -1069,68 +1068,5 @@ mod tests {
         };
         let (_, window) = fixture.span_window(written);
         assert!(window[0][0] > 0 && window[0][0] < rows[0][0]);
-    }
-
-    /// `shredded_keys` reads shredded keys from Parquet span files and rejects
-    /// corrupt or mismatched files.
-    ///
-    /// # Panics
-    ///
-    /// Panics when a valid Parquet span file fails to parse or a corrupt file
-    /// is accepted.
-    #[test]
-    fn shredded_keys_reads_parquet_and_rejects_corrupt_files() {
-        use std::sync::Arc;
-
-        use arrow::array::{RecordBatch, StringArray, StructArray};
-        use arrow::datatypes::{DataType, Field, Fields, Schema};
-        use parquet::arrow::ArrowWriter;
-
-        let dir = tempfile::tempdir().expect("tempdir");
-        let typed_fields = Fields::from(vec![
-            Field::new("http.route", DataType::Utf8, true),
-            Field::new("service.name", DataType::Utf8, true),
-        ]);
-        let attrs_fields = Fields::from(vec![Field::new(
-            "typed_value",
-            DataType::Struct(typed_fields.clone()),
-            true,
-        )]);
-        let schema = Arc::new(Schema::new(vec![
-            Field::new("span_id", DataType::Utf8, false),
-            Field::new("attributes", DataType::Struct(attrs_fields.clone()), true),
-        ]));
-        let typed = StructArray::new(
-            typed_fields,
-            vec![
-                Arc::new(StringArray::from(vec![Some("/api")])),
-                Arc::new(StringArray::from(vec![Some("svc")])),
-            ],
-            None,
-        );
-        let attrs = StructArray::new(attrs_fields, vec![Arc::new(typed)], None);
-        let batch = RecordBatch::try_new(
-            schema.clone(),
-            vec![Arc::new(StringArray::from(vec!["span-1"])), Arc::new(attrs)],
-        )
-        .expect("batch");
-
-        let parquet_path = dir.path().join("spans.parquet");
-        let file = std::fs::File::create(&parquet_path).expect("create parquet");
-        let mut writer = ArrowWriter::try_new(file, schema, None).expect("writer");
-        writer.write(&batch).expect("write");
-        writer.close().expect("close");
-
-        assert_eq!(
-            shredded_keys(&parquet_path).expect("parquet shredded keys"),
-            Some(vec!["http.route".to_owned(), "service.name".to_owned()])
-        );
-
-        let corrupt_path = dir.path().join("corrupt.parquet");
-        std::fs::write(&corrupt_path, b"not a valid parquet file").expect("write corrupt");
-        assert!(
-            shredded_keys(&corrupt_path).is_err(),
-            "corrupt parquet must be rejected"
-        );
     }
 }

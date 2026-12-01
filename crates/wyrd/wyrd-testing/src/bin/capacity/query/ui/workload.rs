@@ -452,29 +452,23 @@ impl Ui {
     }
 }
 
-/// The rows in `table`'s published Parquet or sealed Vortex files under
-/// `server`'s store, from each file's footer.
+/// The rows in `table`'s published Vortex files under `server`'s store,
+/// from each file's footer.
 ///
 /// # Errors
 ///
 /// Returns the first file that cannot be opened or whose footer cannot be
 /// read.
 fn published_rows(server: &LocalServer, table: &str) -> Result<i64, String> {
-    published_rows_in(&server.storage_dir(), table)
-}
-
-/// The rows in `table`'s published Parquet or sealed Vortex files under
-/// `root`, from each file's verified physical footer.
-///
-/// # Errors
-///
-/// Returns the first file that cannot be opened or whose physical footer
-/// disagrees with its extension.
-pub(crate) fn published_rows_in(root: &std::path::Path, table: &str) -> Result<i64, String> {
-    table_files(root, table).iter().try_fold(0, |rows, path| {
-        let footer = crate::query::format::inspect_data_file(path)?;
-        Ok(rows + footer.row_count)
-    })
+    table_files(&server.storage_dir(), table)
+        .iter()
+        .try_fold(0, |rows, path| {
+            let run = vala_bifrost_redux::vortex::SealedRun::open_recovered(path)
+                .map_err(|error| format!("{}: {error}", path.display()))?;
+            let count = i64::try_from(run.footer().row_count())
+                .map_err(|error| format!("{}: {error}", path.display()))?;
+            Ok(rows + count)
+        })
 }
 
 /// Sends one statement with `params`, reads it to its terminal, and returns
@@ -1041,47 +1035,5 @@ mod tests {
         assert_eq!(super::examined_per_query(Some(0), 4).value, Some(0.0));
         assert_eq!(super::examined_per_query(None, 4).value, None);
         assert_eq!(super::examined_per_query(Some(30), 0).value, None);
-    }
-
-    /// `published_rows_in` sums row counts from valid Parquet files and
-    /// rejects corrupt files.
-    ///
-    /// # Panics
-    ///
-    /// Panics when valid rows are miscounted or a corrupt file is accepted.
-    #[test]
-    fn published_rows_reads_parquet_and_rejects_corrupt_files() {
-        use std::sync::Arc;
-
-        use arrow::array::{Int64Array, RecordBatch};
-        use arrow::datatypes::{DataType, Field, Schema};
-        use parquet::arrow::ArrowWriter;
-
-        let root = tempfile::tempdir().expect("store");
-        let data_dir = root.path().join("tenants/t/logs/records/data");
-        std::fs::create_dir_all(&data_dir).expect("data dir");
-
-        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
-        let batch = RecordBatch::try_new(
-            schema.clone(),
-            vec![Arc::new(Int64Array::from(vec![1, 2, 3]))],
-        )
-        .expect("batch");
-        let parquet_path = data_dir.join("part-0.parquet");
-        let file = std::fs::File::create(&parquet_path).expect("create parquet");
-        let mut writer = ArrowWriter::try_new(file, schema, None).expect("writer");
-        writer.write(&batch).expect("write");
-        writer.close().expect("close");
-
-        assert_eq!(
-            super::published_rows_in(root.path(), "bifrost.logs.records").expect("rows"),
-            3
-        );
-
-        std::fs::write(data_dir.join("bad.parquet"), b"not parquet").expect("write bad");
-        assert!(
-            super::published_rows_in(root.path(), "bifrost.logs.records").is_err(),
-            "corrupt parquet must be rejected"
-        );
     }
 }

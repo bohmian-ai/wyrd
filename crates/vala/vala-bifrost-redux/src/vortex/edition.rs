@@ -46,9 +46,10 @@ so a Vortex upgrade cannot change how stored evidence decodes.",
 /// The November 2026 `wyrd` edition.
 pub const WYRD_2026_11_0: EditionId = EditionId::new("wyrd", 2026, 11, 0);
 
-/// The layouts that [`WYRD_2026_11_0`] adds to the `wyrd` family. Upstream's own `vortex.list`
-/// layout joins it too, so the writer decomposes lists natively without enabling the preview
-/// edition's other components.
+/// The components that [`WYRD_2026_11_0`] adds to the `wyrd` family. Upstream's own `vortex.list`
+/// layout and `vortex.uncompressed_size_in_bytes` aggregate join it too, so the writer decomposes
+/// lists natively and records exact per-leaf uncompressed sizes in nested file statistics without
+/// enabling the preview edition's other components.
 pub static DECLARATION: EditionDeclaration = EditionDeclaration {
     edition: Edition {
         id: WYRD_2026_11_0,
@@ -59,6 +60,7 @@ pub static DECLARATION: EditionDeclaration = EditionDeclaration {
         EditionMember::layout(&"wyrd.bloom.v1"),
         EditionMember::layout(&"vortex.list"),
         EditionMember::layout(&"wyrd.variant.v1"),
+        EditionMember::aggregate(&"vortex.uncompressed_size_in_bytes"),
     ],
 };
 

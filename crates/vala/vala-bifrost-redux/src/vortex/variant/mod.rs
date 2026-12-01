@@ -77,6 +77,8 @@ pub struct VariantData {
     typed_value_proto: Option<pb::DType>,
     /// The exact uncompressed bytes the writer measured.
     bytes: VariantBytes,
+    /// Exact logical null count of the Variant column, when recorded by the writer.
+    null_count: Option<u64>,
 }
 
 /// Exact uncompressed bytes of a `wyrd.variant.v1` column, summed over the chunks written.
@@ -127,6 +129,7 @@ impl VariantData {
             typed_value,
             typed_value_proto,
             bytes: VariantBytes::default(),
+            null_count: None,
         })
     }
 
@@ -137,9 +140,21 @@ impl VariantData {
         self
     }
 
+    /// These storage children with the exact logical `null_count` the writer measured.
+    #[must_use]
+    pub fn with_null_count(mut self, null_count: u64) -> Self {
+        self.null_count = Some(null_count);
+        self
+    }
+
     /// The exact uncompressed bytes of the column, zero when the file does not record them.
     pub fn bytes(&self) -> VariantBytes {
         self.bytes
+    }
+
+    /// Exact logical null count of the column, or `None` for files written before it was recorded.
+    pub fn null_count(&self) -> Option<u64> {
+        self.null_count
     }
 
     /// Whether the storage has a residual `value` child.
@@ -204,6 +219,7 @@ impl VTable for WyrdVariant {
             value_bytes: layout.bytes.value,
             typed_value_bytes: layout.bytes.typed_value,
             total_bytes: layout.bytes.total,
+            null_count: layout.null_count,
         })
     }
 
@@ -223,12 +239,15 @@ impl VTable for WyrdVariant {
             .as_ref()
             .map(|dtype| DType::from_proto(dtype, args.session))
             .transpose()?;
-        let data =
+        let mut data =
             VariantData::try_new(metadata.has_value, typed_value)?.with_bytes(VariantBytes {
                 value: metadata.value_bytes,
                 typed_value: metadata.typed_value_bytes,
                 total: metadata.total_bytes,
             });
+        if let Some(null_count) = metadata.null_count {
+            data = data.with_null_count(null_count);
+        }
         let present = present_slots(*nullability, &data);
         let nchildren = present.iter().filter(|present| **present).count();
         vortex_ensure_eq!(
@@ -333,6 +352,9 @@ pub struct VariantLayoutMetadata {
     /// [`VariantBytes::total`].
     #[prost(uint64, tag = "5")]
     total_bytes: u64,
+    /// Exact logical null count of the Variant column.
+    #[prost(uint64, optional, tag = "6")]
+    null_count: Option<u64>,
 }
 
 #[cfg(test)]

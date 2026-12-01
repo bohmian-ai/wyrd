@@ -836,6 +836,22 @@ pub(crate) async fn planned_paths(
     namespace: BifrostNamespace,
     table: &str,
 ) -> Result<Vec<String>, JourneyError> {
+    planned_paths_filtered(server, tenant, namespace, table, None).await
+}
+
+/// The data-file paths one table's current Iceberg snapshot plans under an
+/// optional Iceberg manifest filter.
+///
+/// # Errors
+///
+/// Returns catalog, binding, or scan-planning errors.
+pub(crate) async fn planned_paths_filtered(
+    server: &wyrd_testing::WyrdTestServer,
+    tenant: DataTenantId,
+    namespace: BifrostNamespace,
+    table: &str,
+    filter: Option<iceberg::expr::Predicate>,
+) -> Result<Vec<String>, JourneyError> {
     let catalog = server
         .state()
         .bifrost_catalog()
@@ -846,7 +862,11 @@ pub(crate) async fn planned_paths(
     if loaded.metadata().current_snapshot().is_none() {
         return Ok(Vec::new());
     }
-    let mut tasks = loaded.scan().select_all().build()?.plan_files().await?;
+    let mut builder = loaded.scan().select_all();
+    if let Some(predicate) = filter {
+        builder = builder.with_filter(predicate);
+    }
+    let mut tasks = builder.build()?.plan_files().await?;
     let mut paths = Vec::new();
     while let Some(task) = futures_util::TryStreamExt::try_next(&mut tasks).await? {
         paths.push(task.data_file_path);

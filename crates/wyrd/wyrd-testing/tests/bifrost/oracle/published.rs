@@ -1810,6 +1810,41 @@ async fn struct_and_variant_share_physical_pushdown() -> Result<(), JourneyError
             format!("the promoted cut must plan the three Scribe files: {promoted:?}").into(),
         );
     }
+    // Iceberg manifest planning must prune promoted Vortex files pre-open on
+    // nested struct-field bounds, matching Parquet.
+    let matched_promoted = super::support::planned_paths_filtered(
+        server,
+        tenant,
+        BifrostNamespace::Bifrost,
+        &table,
+        Some(
+            iceberg::expr::Reference::new("s.a")
+                .equal_to(iceberg::spec::Datum::long(PUSHDOWN_PROBE)),
+        ),
+    )
+    .await?;
+    if matched_promoted.len() != 1 {
+        return Err(format!(
+            "struct-field manifest predicate must prune to 1 promoted file, planned {}: {matched_promoted:?}",
+            matched_promoted.len()
+        )
+        .into());
+    }
+    let empty_promoted = super::support::planned_paths_filtered(
+        server,
+        tenant,
+        BifrostNamespace::Bifrost,
+        &table,
+        Some(iceberg::expr::Reference::new("s.a").equal_to(iceberg::spec::Datum::long(-1))),
+    )
+    .await?;
+    if !empty_promoted.is_empty() {
+        return Err(format!(
+            "out-of-range struct-field manifest predicate must prune all promoted files, planned {}: {empty_promoted:?}",
+            empty_promoted.len()
+        )
+        .into());
+    }
     prove_pushdown_cut(&cluster, &reader, &fqn, PushdownCut::Promoted).await?;
     if run_rows(&reader, &contents).await?.1 != hot_rows {
         return Err("the promoted cut's content differs from the hot cut's".into());

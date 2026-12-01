@@ -344,6 +344,7 @@ impl<W: Write + Send + 'static> BifrostVortexWriter<W> {
         let sink = Arc::new(Mutex::new(sink));
         let writer = session
             .write_options()
+            .include_nested_statistics()
             .with_strategy(strategy)
             .writer(SharedSink(Arc::clone(&sink)), dtype);
         Ok(Self {

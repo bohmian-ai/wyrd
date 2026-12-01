@@ -11,25 +11,24 @@ use std::collections::HashMap;
 
 use arrow::datatypes::Schema;
 use iceberg::spec::{
-    DataContentType, DataFile, DataFileBuilder, DataFileFormat, Datum, PrimitiveType, Struct, Type,
+    DataContentType, DataFile, DataFileBuilder, DataFileFormat, Datum, NestedFieldRef,
+    PrimitiveType, Struct, Type,
 };
 use num_traits::ToPrimitive;
 use vortex::array::scalar::Scalar;
-use vortex::dtype::FieldPath;
+use vortex::dtype::{FieldName, FieldPath};
 use vortex::expr::stats::{Precision, Stat};
 use vortex::file::Footer;
-use vortex::layout::LayoutRef;
+use vortex::layout::{LayoutChildType, LayoutRef};
 
 use super::VortexFormatError;
 use super::bloom::WyrdBloom;
 use super::variant::{VariantBytes, WyrdVariant};
 
-/// Value of `stat` the footer records for top-level `column`, if any, and
-/// whether it is exact.
-fn stat(footer: &Footer, column: &str, stat: Stat) -> Option<(Scalar, bool)> {
-    let (aggregates, _) = footer
-        .statistics()?
-        .get_by_path(&FieldPath::from_name(column))?;
+/// Value of `stat` the footer records at `path`, if any, and whether it is
+/// exact.
+fn stat(footer: &Footer, path: &FieldPath, stat: Stat) -> Option<(Scalar, bool)> {
+    let (aggregates, _) = footer.statistics()?.get_by_path(path)?;
     match aggregates.get(&stat.aggregate_fn()?) {
         Precision::Exact(value) => Some((value, true)),
         Precision::Inexact(value) => Some((value, false)),
@@ -37,9 +36,9 @@ fn stat(footer: &Footer, column: &str, stat: Stat) -> Option<(Scalar, bool)> {
     }
 }
 
-/// Exact value of `stat` the footer records for top-level `column`, if any.
-fn exact_stat(footer: &Footer, column: &str, kind: Stat) -> Option<Scalar> {
-    stat(footer, column, kind).and_then(|(value, exact)| exact.then_some(value))
+/// Exact value of `stat` the footer records at `path`, if any.
+fn exact_stat(footer: &Footer, path: &FieldPath, kind: Stat) -> Option<Scalar> {
+    stat(footer, path, kind).and_then(|(value, exact)| exact.then_some(value))
 }
 
 /// `scalar` as a signed 64-bit integer, through an extension's storage.
@@ -56,8 +55,9 @@ fn scalar_i64(scalar: &Scalar) -> Option<i64> {
 /// happens only when every value is null.
 #[must_use]
 pub fn time_interval(footer: &Footer, time_column: &str) -> Option<(i64, i64)> {
-    let min = scalar_i64(&exact_stat(footer, time_column, Stat::Min)?)?;
-    let max = scalar_i64(&exact_stat(footer, time_column, Stat::Max)?)?;
+    let path = FieldPath::from_name(time_column);
+    let min = scalar_i64(&exact_stat(footer, &path, Stat::Min)?)?;
+    let max = scalar_i64(&exact_stat(footer, &path, Stat::Max)?)?;
     Some((min, max))
 }
 
@@ -95,14 +95,125 @@ fn bound(primitive: &PrimitiveType, scalar: &Scalar, exact: bool) -> Option<Datu
     })
 }
 
+/// Per-leaf Iceberg manifest metrics collected while walking `schema`.
+struct ManifestMetrics {
+    column_sizes: HashMap<i32, u64>,
+    value_counts: HashMap<i32, u64>,
+    null_value_counts: HashMap<i32, u64>,
+    lower_bounds: HashMap<i32, Datum>,
+    upper_bounds: HashMap<i32, Datum>,
+}
+
+/// Locates the `wyrd.variant.v1` layout at struct `path` in `footer` and
+/// returns its recorded logical null count, if present.
+fn variant_null_count(footer: &Footer, path: &FieldPath) -> Option<u64> {
+    fn find_field(layout: &LayoutRef, target: &str) -> Option<LayoutRef> {
+        let children = layout.children().ok()?;
+        for (child, child_type) in children.into_iter().zip(layout.child_types()) {
+            match child_type {
+                LayoutChildType::Field(name) if name.as_ref() == target => return Some(child),
+                LayoutChildType::Field(_) => {}
+                _ => {
+                    if let Some(found) = find_field(&child, target) {
+                        return Some(found);
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    fn find_variant(layout: &LayoutRef) -> Option<u64> {
+        if let Some(variant) = layout.as_opt::<WyrdVariant>() {
+            return variant.data().null_count();
+        }
+        for child in layout.children().ok()? {
+            if let Some(nulls) = find_variant(&child) {
+                return Some(nulls);
+            }
+        }
+        None
+    }
+
+    let mut current = LayoutRef::clone(footer.layout());
+    for part in path.parts() {
+        let name = part.as_name()?;
+        current = find_field(&current, name)?;
+    }
+    find_variant(&current)
+}
+
+/// Collects Iceberg manifest metrics for `fields` at struct `prefix` from
+/// `footer` and `sizes`, recursing through nested structs.
+fn collect_struct_metrics(
+    fields: &[NestedFieldRef],
+    prefix: &FieldPath,
+    nullable_ancestor: bool,
+    footer: &Footer,
+    sizes: &vortex::file::CompressedFieldSizes,
+    rows: u64,
+    out: &mut ManifestMetrics,
+) {
+    for field in fields {
+        let path = prefix.clone().push(FieldName::from(field.name.as_str()));
+        match field.field_type.as_ref() {
+            Type::Struct(nested) => {
+                collect_struct_metrics(
+                    nested.fields(),
+                    &path,
+                    nullable_ancestor || !field.required,
+                    footer,
+                    sizes,
+                    rows,
+                    out,
+                );
+            }
+            Type::Primitive(primitive) => {
+                if let Some(size) = sizes.get(&path) {
+                    out.column_sizes.insert(field.id, size);
+                }
+                out.value_counts.insert(field.id, rows);
+                if let Some(nulls) = exact_stat(footer, &path, Stat::NullCount)
+                    .and_then(|count| count.as_primitive_opt()?.typed_value::<u64>())
+                {
+                    out.null_value_counts.insert(field.id, nulls);
+                }
+                if let Some(min) = stat(footer, &path, Stat::Min)
+                    .and_then(|(scalar, exact)| bound(primitive, &scalar, exact))
+                {
+                    out.lower_bounds.insert(field.id, min);
+                }
+                if let Some(max) = stat(footer, &path, Stat::Max)
+                    .and_then(|(scalar, exact)| bound(primitive, &scalar, exact))
+                {
+                    out.upper_bounds.insert(field.id, max);
+                }
+            }
+            Type::Variant(_) => {
+                if let Some(size) = sizes.get(&path) {
+                    out.column_sizes.insert(field.id, size);
+                }
+                out.value_counts.insert(field.id, rows);
+                if !nullable_ancestor && let Some(nulls) = variant_null_count(footer, &path) {
+                    out.null_value_counts.insert(field.id, nulls);
+                }
+            }
+            Type::List(_) | Type::Map(_) => {}
+        }
+    }
+}
+
 /// The Iceberg `DataFile` of one sealed object at `object_identity`.
 ///
-/// Every top-level primitive column of `schema` reports its compressed size,
-/// its value count (the object's rows, nulls included), its exact null count
-/// and the bounds the footer records for it. Nested columns report
-/// nothing, and no column reports NaN counts. A Vortex object has no row
-/// groups, so the file carries no split offsets. The partition is empty:
-/// publication binds the object's partition.
+/// Every primitive leaf of `schema` (top-level or nested inside structs)
+/// reports its compressed size, its value count (the object's rows, nulls
+/// included), its exact null count (ancestor-present rows only under nullable
+/// structs), and the bounds the footer records for it. Variant columns report
+/// their compressed size, value count, and logical null count, and never
+/// report bounds. List and Map columns are opaque in Vortex file statistics
+/// and report no leaf metrics, and no column reports NaN counts. A Vortex
+/// object has no row groups, so the file carries no split offsets. The
+/// partition is empty: publication binds the object's partition.
 ///
 /// # Errors
 ///
@@ -119,35 +230,22 @@ pub fn iceberg_data_file(
         .map_err(|error| VortexFormatError::Seal(format!("no Iceberg projection: {error}")))?;
     let sizes = footer.compressed_field_sizes()?;
     let rows = footer.row_count();
-    let mut column_sizes = HashMap::new();
-    let mut value_counts = HashMap::new();
-    let mut null_value_counts = HashMap::new();
-    let mut lower_bounds = HashMap::new();
-    let mut upper_bounds = HashMap::new();
-    for field in iceberg.as_struct().fields() {
-        let Type::Primitive(primitive) = field.field_type.as_ref() else {
-            continue;
-        };
-        if let Some(size) = sizes.get(&FieldPath::from_name(field.name.as_str())) {
-            column_sizes.insert(field.id, size);
-        }
-        value_counts.insert(field.id, rows);
-        if let Some(nulls) = exact_stat(footer, &field.name, Stat::NullCount)
-            .and_then(|count| count.as_primitive_opt()?.typed_value::<u64>())
-        {
-            null_value_counts.insert(field.id, nulls);
-        }
-        if let Some(min) = stat(footer, &field.name, Stat::Min)
-            .and_then(|(scalar, exact)| bound(primitive, &scalar, exact))
-        {
-            lower_bounds.insert(field.id, min);
-        }
-        if let Some(max) = stat(footer, &field.name, Stat::Max)
-            .and_then(|(scalar, exact)| bound(primitive, &scalar, exact))
-        {
-            upper_bounds.insert(field.id, max);
-        }
-    }
+    let mut metrics = ManifestMetrics {
+        column_sizes: HashMap::new(),
+        value_counts: HashMap::new(),
+        null_value_counts: HashMap::new(),
+        lower_bounds: HashMap::new(),
+        upper_bounds: HashMap::new(),
+    };
+    collect_struct_metrics(
+        iceberg.as_struct().fields(),
+        &FieldPath::root(),
+        false,
+        footer,
+        &sizes,
+        rows,
+        &mut metrics,
+    );
     let mut builder = DataFileBuilder::default();
     builder
         .content(DataContentType::Data)
@@ -156,11 +254,11 @@ pub fn iceberg_data_file(
         .partition(Struct::empty())
         .record_count(rows)
         .file_size_in_bytes(file_size)
-        .column_sizes(column_sizes)
-        .value_counts(value_counts)
-        .null_value_counts(null_value_counts)
-        .lower_bounds(lower_bounds)
-        .upper_bounds(upper_bounds)
+        .column_sizes(metrics.column_sizes)
+        .value_counts(metrics.value_counts)
+        .null_value_counts(metrics.null_value_counts)
+        .lower_bounds(metrics.lower_bounds)
+        .upper_bounds(metrics.upper_bounds)
         .split_offsets(None);
     builder
         .build()
@@ -423,5 +521,184 @@ mod tests {
         )
         .expect("batch");
         assert_eq!(share(&plain, &VariantLayout::default()), None);
+    }
+
+    fn field_with_id(name: &str, data_type: DataType, nullable: bool, id: i32) -> Field {
+        Field::new(name, data_type, nullable).with_metadata(std::collections::HashMap::from([(
+            crate::tables::fields::PARQUET_FIELD_ID.to_owned(),
+            id.to_string(),
+        )]))
+    }
+
+    fn variant_field_with_id(name: &str, nullable: bool, id: i32) -> Field {
+        let field = wyrd_types::variant::variant_field(name, nullable);
+        let mut metadata = field.metadata().clone();
+        metadata.insert(
+            crate::tables::fields::PARQUET_FIELD_ID.to_owned(),
+            id.to_string(),
+        );
+        field.with_metadata(metadata)
+    }
+
+    /// A Vortex file with nullable structs (including nested structs and an
+    /// all-null struct) and a nullable Variant exports Iceberg manifest counts,
+    /// null counts, bounds, and column-size keys matching Parquet's
+    /// `parquet_to_data_file_builder`, while preserving exact per-leaf
+    /// uncompressed sizes.
+    #[test]
+    fn nested_struct_and_variant_data_file_matches_parquet() {
+        use std::collections::BTreeSet;
+
+        use arrow::array::{BinaryArray, Int64Array, StructArray};
+        use arrow::buffer::NullBuffer;
+        use arrow::datatypes::Fields;
+        use iceberg::writer::file_writer::ParquetWriter;
+        use parquet::arrow::ArrowWriter;
+        use parquet::file::properties::{EnabledStatistics, WriterProperties};
+
+        use super::{column_bytes, iceberg_data_file, row_bytes};
+
+        let nested_fields = Fields::from(vec![
+            field_with_id("tag", DataType::Binary, true, 6),
+            field_with_id("wide", DataType::Binary, true, 7),
+        ]);
+        let resource_fields = Fields::from(vec![
+            field_with_id("service", DataType::Utf8, true, 3),
+            field_with_id("rank", DataType::Int64, false, 4),
+            field_with_id("nested", DataType::Struct(nested_fields.clone()), true, 5),
+        ]);
+        let all_null_fields = Fields::from(vec![field_with_id("x", DataType::Int64, false, 9)]);
+        let schema = Arc::new(Schema::new(vec![
+            field_with_id("id", DataType::Int64, false, 1),
+            field_with_id(
+                "resource",
+                DataType::Struct(resource_fields.clone()),
+                true,
+                2,
+            ),
+            field_with_id(
+                "all_null",
+                DataType::Struct(all_null_fields.clone()),
+                true,
+                8,
+            ),
+            variant_field_with_id("doc", true, 10),
+        ]));
+
+        // Row 1 has `resource = NULL`; its hidden child values are deliberately
+        // extreme so any failure to mask ancestor-null rows would leak into
+        // bounds or under-report null counts.
+        let ids: ArrayRef = Arc::new(Int64Array::from(vec![10, 20, 30, 40]));
+        let service: ArrayRef = Arc::new(StringArray::from(vec![
+            Some("beta"),
+            Some("aaa-hidden"),
+            None,
+            Some("delta"),
+        ]));
+        let rank: ArrayRef = Arc::new(Int64Array::from(vec![100, i64::MIN, 200, 300]));
+        let long_a = vec![b'a'; 80];
+        let long_z = vec![b'z'; 80];
+        let tag: ArrayRef = Arc::new(BinaryArray::from(vec![
+            Some(b"k1".as_slice()),
+            Some(b"k0".as_slice()),
+            Some(b"k9".as_slice()),
+            Some(b"k2".as_slice()),
+        ]));
+        let wide: ArrayRef = Arc::new(BinaryArray::from(vec![
+            Some(long_a.as_slice()),
+            Some(long_z.as_slice()),
+            None,
+            Some(long_z.as_slice()),
+        ]));
+        let nested: ArrayRef = Arc::new(StructArray::new(
+            nested_fields,
+            vec![tag, wide],
+            Some(NullBuffer::from(vec![true, true, false, true])),
+        ));
+        let resource: ArrayRef = Arc::new(StructArray::new(
+            resource_fields,
+            vec![service, rank, nested],
+            Some(NullBuffer::from(vec![true, false, true, true])),
+        ));
+        let all_null: ArrayRef = Arc::new(StructArray::new(
+            all_null_fields,
+            vec![Arc::new(Int64Array::from(vec![1, 2, 3, 4])) as ArrayRef],
+            Some(NullBuffer::new_null(4)),
+        ));
+        let json: ArrayRef = Arc::new(StringArray::from(vec![
+            Some(r#"{"a":1}"#),
+            None,
+            Some(r#"{"a":2}"#),
+            None,
+        ]));
+        let variant: ArrayRef = parquet_variant_compute::json_to_variant(&json)
+            .expect("valid JSON")
+            .into();
+        let doc = arrow::compute::cast(&variant, &wyrd_types::variant::variant_storage_type())
+            .expect("Variant storage");
+
+        let batch = RecordBatch::try_new(Arc::clone(&schema), vec![ids, resource, all_null, doc])
+            .expect("batch");
+
+        // Arm C: Parquet reference via iceberg-rust's ParquetWriter::parquet_to_data_file_builder.
+        let mut parquet_bytes = Vec::new();
+        let props = WriterProperties::builder()
+            .set_statistics_enabled(EnabledStatistics::Chunk)
+            .build();
+        let mut pw = ArrowWriter::try_new(&mut parquet_bytes, Arc::clone(&schema), Some(props))
+            .expect("parquet writer");
+        pw.write(&batch).expect("parquet write");
+        let parquet_meta = pw.close().expect("parquet close");
+        let iceberg_schema =
+            Arc::new(crate::tables::iceberg_schema_for(&schema).expect("iceberg schema"));
+        let parquet_df = ParquetWriter::parquet_to_data_file_builder(
+            iceberg_schema,
+            Arc::new(parquet_meta),
+            parquet_bytes.len(),
+            "memory://ref.parquet".to_owned(),
+            std::collections::HashMap::new(),
+        )
+        .expect("parquet data file builder")
+        .build()
+        .expect("parquet data file");
+
+        // Arm B: Bifrost Vortex writer + evidence::iceberg_data_file.
+        let vortex_bytes = write_sealed(&batch, &[], DataTenantId::new_v7());
+        let vortex_len = u64::try_from(vortex_bytes.len()).expect("len");
+        let file = open(vortex_bytes);
+        let vortex_df =
+            iceberg_data_file(&schema, file.footer(), "memory://ref.vortex", vortex_len)
+                .expect("vortex data file");
+
+        assert_eq!(vortex_df.record_count(), parquet_df.record_count());
+        assert_eq!(vortex_df.value_counts(), parquet_df.value_counts());
+        assert_eq!(
+            vortex_df.null_value_counts(),
+            parquet_df.null_value_counts()
+        );
+        assert_eq!(vortex_df.lower_bounds(), parquet_df.lower_bounds());
+        assert_eq!(vortex_df.upper_bounds(), parquet_df.upper_bounds());
+
+        let vortex_size_keys: BTreeSet<_> = vortex_df.column_sizes().keys().copied().collect();
+        let parquet_size_keys: BTreeSet<_> = parquet_df.column_sizes().keys().copied().collect();
+        assert_eq!(vortex_size_keys, parquet_size_keys);
+        for (&id, &size) in vortex_df.column_sizes() {
+            assert!(size > 0, "field {id} reported zero compressed size");
+        }
+
+        // Variant must never export bounds, and must export counts/nulls.
+        assert!(!vortex_df.lower_bounds().contains_key(&10));
+        assert!(!vortex_df.upper_bounds().contains_key(&10));
+        assert_eq!(vortex_df.value_counts().get(&10), Some(&4));
+        assert_eq!(vortex_df.null_value_counts().get(&10), Some(&2));
+
+        // Exact per-leaf uncompressed sizes remain populated for scan_sizing.
+        for col in ["id", "resource", "all_null", "doc"] {
+            assert!(
+                column_bytes(file.footer(), |name| name == col) > 0,
+                "column {col} lost uncompressed bytes"
+            );
+        }
+        assert!(row_bytes(file.footer(), &schema, None) > 0);
     }
 }

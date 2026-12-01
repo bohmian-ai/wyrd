@@ -103,17 +103,18 @@ impl LayoutStrategy for WyrdVariantStrategy {
         let struct_dtype =
             DType::Struct(storage_fields(nullability, &data), Nullability::NonNullable);
         // One uncontended lock per chunk; the writer below drains the stream before it is read.
-        let bytes = Arc::new(Mutex::new(first.bytes));
+        let metrics = Arc::new(Mutex::new((first.bytes, first.null_count)));
 
         let session_for_chunks = session.clone();
-        let chunk_bytes = Arc::clone(&bytes);
+        let chunk_metrics = Arc::clone(&metrics);
         let rest = chunks.map(move |chunk| {
             let (id, array) = chunk?;
             let children = storage_children(array, nullability, &session_for_chunks)?;
-            chunk_bytes
+            let mut guard = chunk_metrics
                 .lock()
-                .map_err(|_| vortex_err!("Variant size accumulator poisoned"))?
-                .add(children.bytes);
+                .map_err(|_| vortex_err!("Variant metrics accumulator poisoned"))?;
+            guard.0.add(children.bytes);
+            guard.1 = guard.1.saturating_add(children.null_count);
             Ok((id, children.into_struct()?))
         });
         let struct_stream = stream::once(async move { Ok((first_id, first.into_struct()?)) })
@@ -125,13 +126,13 @@ impl LayoutStrategy for WyrdVariantStrategy {
             .children
             .write_stream(ctx, segment_sink, struct_stream, eof, session)
             .await?;
-        let bytes = *bytes
+        let (bytes, null_count) = *metrics
             .lock()
-            .map_err(|_| vortex_err!("Variant size accumulator poisoned"))?;
+            .map_err(|_| vortex_err!("Variant metrics accumulator poisoned"))?;
         Ok(new_variant_layout(
             dtype,
             written.row_count(),
-            data.with_bytes(bytes),
+            data.with_bytes(bytes).with_null_count(null_count),
             written.children()?,
         )
         .into_layout())
@@ -146,6 +147,8 @@ struct StorageChildren {
     typed_value: Option<ArrayRef>,
     /// The children's exact uncompressed bytes.
     bytes: VariantBytes,
+    /// Exact logical null count of this chunk.
+    null_count: u64,
 }
 
 impl StorageChildren {
@@ -208,9 +211,14 @@ fn storage_children(
         .map(|value| binary(value.clone(), Nullability::Nullable, &mut exec))
         .transpose()?;
     let typed_value = storage.typed_value().cloned();
-    let validity = nullability
-        .is_nullable()
-        .then(|| storage.parquet_variant_validity().to_array(len));
+    let (validity, null_count) = if nullability.is_nullable() {
+        let mask = storage.parquet_variant_validity();
+        let nulls = u64::try_from(mask.execute_mask(len, &mut exec)?.false_count())
+            .map_err(|_| vortex_err!("Variant null count exceeds u64"))?;
+        (Some(mask.to_array(len)), nulls)
+    } else {
+        (None, 0)
+    };
     let metadata = binary(
         storage.metadata().clone(),
         Nullability::NonNullable,
@@ -239,6 +247,7 @@ fn storage_children(
         value,
         typed_value,
         bytes,
+        null_count,
     })
 }
 

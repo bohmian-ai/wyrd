@@ -628,34 +628,61 @@ const feedbackOf = (assessment: CardTypes.FindingAssessment, principal_id: strin
 });
 /** Feedback on `refund-window`: the reader's own, at revision 2, and one other reviewer's. */
 export const findingFeedback = { mine: feedbackOf('correct', 'usr_reader', 2, 'Policy doc says 30.'), others: [feedbackOf('not_actionable', 'usr_lead', 1, null)], next_cursor: null } as unknown as CardTypes.FindingFeedbackPage;
-/** One pull request's retained review sets: the latest after a push, and the earlier one it superseded. */
-export const REVIEW = { repository: 'payments-api', number: 482, latest: '01a1e7a0-5b1c-7d2e-9c41-0f6d2b7a9e11', earlier: '01a1e79f-2a40-7b93-8e15-6c0b1d4f7a22' } as const;
-const reviewSet = (generation: string, at: string, head: string, members: readonly string[], source: object) => [
-  '1.4.0',
-  'card_repository_payments-api_1.4.0',
-  at,
-  JSON.stringify({ host: 'github.com', repository_id: '718204331', number: REVIEW.number, base: { ref: 'main', sha: 'c0ffee1'.padEnd(40, '0') }, head: { ref: 'refund-window', sha: head.padEnd(40, '0') }, generation, members, ...source })
+/** One pull request's retained reviews: the latest after a push, and the earlier one it superseded. */
+export const REVIEW = {
+  repository: 'payments-api',
+  host: 'github.com',
+  repository_id: '718204331',
+  number: 482,
+  latest: '01a1e7a0-5b1c-7d2e-9c41-0f6d2b7a9e11',
+  earlier: '01a1e79f-2a40-7b93-8e15-6c0b1d4f7a22'
+} as const;
+/** The flat review rows: one per member execution, each repeating its generation's frozen facts. */
+const reviewRows = [
+  [REVIEW.latest, '2026-10-20T11:57:40.000000Z', '9f2c1ab'.padEnd(40, '0'), 'Refund window follows the 30-day policy', 'acme/payments-api', 'synchronize'],
+  [REVIEW.earlier, '2026-10-20T11:28:00.000000Z', '41d07be'.padEnd(40, '0'), 'Refund window', 'acme/payments-api', 'fresh_review']
 ];
-const reviewSets = [
-  reviewSet(REVIEW.latest, '2026-10-20T11:57:40.000000Z', '9f2c1ab', ['exec_failed', 'exec_passed'], { delivery_id: 'd-2', title: 'Refund window follows the 30-day policy', full_name: 'acme/payments-api' }),
-  reviewSet(REVIEW.earlier, '2026-10-20T11:28:00.000000Z', '41d07be', ['exec_cancelled', 'exec_waiting'], { request_key: 'review-1' })
-];
-const reviewMembers: Record<string, unknown[]> = {
-  exec_failed: ['exec_failed', VERIFIER_UIDS.policy, 'completed', 'failed', 'res_failed', JSON.stringify({ requirements: [{ id: 'policy-followed', outcome: 'failed' }, { id: 'tone', outcome: 'passed' }] })],
-  exec_passed: ['exec_passed', VERIFIER_UIDS.drift, 'completed', 'passed', 'res_passed', JSON.stringify({ requirements: [{ id: 'latency-stable', outcome: 'passed' }] })],
-  exec_cancelled: ['exec_cancelled', VERIFIER_UIDS.policy, 'cancelled', null, null, null],
-  exec_waiting: ['exec_waiting', VERIFIER_UIDS.drift, 'waiting', null, null, null]
+const reviewMembers: Record<string, unknown[][]> = {
+  [REVIEW.latest]: [
+    [VERIFIER_UIDS.drift, JSON.stringify({ kind: 'Verifier', name: 'latency-drift', version: '1.0.0', uid: VERIFIER_UIDS.drift }), 'exec_passed', 'reserved', null, null],
+    [VERIFIER_UIDS.policy, JSON.stringify({ kind: 'Verifier', name: 'ticket-policy', version: '1.1.0', uid: VERIFIER_UIDS.policy }), 'exec_failed', 'reserved', null, null]
+  ],
+  [REVIEW.earlier]: [
+    [VERIFIER_UIDS.drift, JSON.stringify({ kind: 'Verifier', name: 'latency-drift', version: '1.0.0', uid: VERIFIER_UIDS.drift }), 'exec_waiting', 'reserved', null, null],
+    [VERIFIER_UIDS.policy, JSON.stringify({ kind: 'Verifier', name: 'ticket-policy', version: '1.1.0', uid: VERIFIER_UIDS.policy }), 'exec_cancelled', 'refused', 'WYRD_VERIFICATION_429_ADMISSION_LIMITED', 'The tenant admitted its execution limit.']
+  ]
 };
-/** The review-set reads: one pull request's history, one pinned set, and a set's members among the listed executions. */
+const reviewExecutions: Record<string, unknown[]> = {
+  exec_failed: ['exec_failed', VERIFIER_UIDS.policy, 'completed', 'failed', 'res_failed'],
+  exec_passed: ['exec_passed', VERIFIER_UIDS.drift, 'completed', 'passed', 'res_passed'],
+  exec_cancelled: ['exec_cancelled', VERIFIER_UIDS.policy, 'errored', null, null],
+  exec_waiting: ['exec_waiting', VERIFIER_UIDS.drift, 'waiting', null, null]
+};
+const reviewOutputs: Record<string, string> = {
+  res_failed: JSON.stringify([{ id: 'policy-followed', outcome: 'failed' }, { id: 'tone', outcome: 'passed' }]),
+  res_passed: JSON.stringify([{ id: 'latency-stable', outcome: 'passed' }])
+};
+const FACTS = [col('generation'), col('observed_at', 'Timestamp(µs, "+00:00")'), col('head_sha'), col('title'), col('full_name'), col('admission_cause')];
+/** The pull request reads: its review history, one review's members, their executions by id, their failed requirements and one execution's review row. */
 function reviewAnswer(sql: string, params: readonly unknown[]): QueryResult | undefined {
-  if (sql.includes("WHERE origin = 'pull_request'")) {
-    const mine = params[0] === REVIEW.repository && params[1] === String(REVIEW.number) ? reviewSets : [];
-    const rows = sql.includes("inputs ->> 'generation' =") ? mine.filter((row) => String(row[3]).includes(`"generation":"${params[2]}"`)) : mine;
-    return result([col('subject_version'), col('workload_card_uid'), col('recorded_at', 'Timestamp(µs, "+00:00")'), col('inputs')], rows);
+  if (sql.includes('FROM bifrost.github.pull_request_reviews')) {
+    const mine = params[0] === REVIEW.host && params[1] === REVIEW.repository_id && params[2] === REVIEW.number;
+    if (sql.startsWith("SELECT repository_policy_ref['name']")) {
+      const generation = Object.entries(reviewMembers).find(([, rows]) => rows.some((row) => row[2] === params[3]))?.[0];
+      return result([col('repository'), col('generation')], mine && generation ? [[REVIEW.repository, generation]] : []);
+    }
+    if (sql.includes('GROUP BY')) return result(FACTS, mine ? reviewRows : []);
+    const facts = reviewRows.find((row) => row[0] === params[3]);
+    const rows = mine && facts ? (reviewMembers[String(params[3])] ?? []).map((member) => [...facts, ...member]) : [];
+    return result([...FACTS, col('verifier_card_uid'), col('verifier_ref', 'Struct'), col('execution_id'), col('admission_disposition'), col('refusal_code'), col('refusal_message')], rows);
   }
-  if (!sql.startsWith('SELECT executions.execution_id')) return undefined;
-  const rows = params.slice(2).flatMap((id) => (reviewMembers[String(id)] ? [reviewMembers[String(id)]] : []));
-  return result([col('execution_id'), col('verifier_card_uid'), col('status'), col('verdict'), col('result_id'), col('output')], rows);
+  if (sql.includes('WHERE i.execution_id IN')) {
+    const rows = [...new Set(params)].flatMap((id) => (reviewExecutions[String(id)] ? [reviewExecutions[String(id)]] : []));
+    return result([col('execution_id'), col('verifier_card_uid'), col('status'), col('verdict'), col('result_id')], rows);
+  }
+  if (!sql.includes('FROM bifrost.verification.execution_outputs WHERE result_id IN')) return undefined;
+  const rows = params.flatMap((id) => (reviewOutputs[String(id)] ? [[id, null, reviewOutputs[String(id)]]] : []));
+  return result([col('result_id'), col('execution_id'), col('requirements')], rows);
 }
 
 const executionMissing = { code: 'WYRD_VERIFICATION_404_EXECUTION_NOT_FOUND', title: 'Execution not found', status: 404 };
@@ -664,7 +691,6 @@ function executionAnswer(sql: string, params: readonly unknown[]): QueryResult |
   if (sql.includes(') AS executions')) return undefined;
   const id = String(params[0]);
   if (sql.startsWith('SELECT verifier_card_uid')) return result([col('verifier_card_uid')], executionStatus[id] ? [[verifiers['ticket-policy@1.1.0'].metadata.uid]] : []);
-  if (sql.startsWith('SELECT subject_name')) return result([col('subject_name')], [['payments-api']]);
   if (sql.startsWith('SELECT to_json(inputs)')) return result([col('inputs')], [[JSON.stringify({ ticket: { answer: 'Refund issued' }, photo: null })]]);
   if (sql.startsWith('SELECT binding_id')) return result([col('binding_id'), col('window_start', NS), col('window_end', NS), col('ended_at', NS)], [['bind_01', '2026-10-20T10:00:00Z', '2026-10-20T11:00:00Z', '2026-10-20T11:00:05Z']]);
   if (sql.startsWith('SELECT r.execution_id'))

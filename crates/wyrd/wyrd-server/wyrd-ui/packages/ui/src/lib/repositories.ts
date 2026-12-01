@@ -13,6 +13,7 @@ import {
   type Executor,
   type GithubConnectionView,
   type Loaded,
+  type Problem,
   type RegisteredCard
 } from './contract.js';
 import { listVersions, type CardVersions } from './cards.js';
@@ -326,4 +327,26 @@ export async function loadGithubIntegration(input: GithubIntegrationInput, conte
         }
       : page;
   return { input, result: { state: 'populated', data: { connection: connection.data, cards } } };
+}
+
+/**
+ * The provider identity of the Repository Card family `name`: its configured
+ * host and stable repository id, read from one registered version. A family
+ * keeps one repository, so any readable version names it. Two registry reads;
+ * a host resolves an old name-only pull request link once, never per row.
+ *
+ * # Errors
+ *
+ * The refusal of either read, or not found when no version is readable or a
+ * version carries no provider identity.
+ */
+export async function resolveRepository(name: string, context: Context): Promise<{ readonly host: string; readonly repository_id: string } | Problem> {
+  const [listed] = await context.executor.run([{ op: 'cards.list', kind: 'Repository', name, include_prerelease: true, limit: 1 }], context.signal);
+  if (!listed.ok) return listed.problem;
+  const [version] = listed.value.items;
+  if (!version) return wyrdProblem('notFound', `No readable Repository Card is named ${name}.`);
+  const [read] = await context.executor.run([{ op: 'cards.get_by_ref', card_ref: { kind: 'Repository', name, version: version.version } }], context.signal);
+  if (!read.ok) return read.problem;
+  const { host, repository_id } = specOf(read.value);
+  return host && repository_id ? { host, repository_id } : wyrdProblem('notFound', `Repository ${name}@${version.version} names no provider repository.`);
 }

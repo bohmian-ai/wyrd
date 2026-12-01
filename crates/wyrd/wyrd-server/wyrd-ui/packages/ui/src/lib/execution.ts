@@ -71,8 +71,8 @@ export interface ExecutionData {
   readonly inputs?: Part<unknown>;
   /** The drift context of the selected drift requirement. */
   readonly drift?: Part<DriftContext>;
-  /** The Repository Card a pull request execution's retained input names; absent for other origins and until that input is visible. */
-  readonly repository?: string;
+  /** The Repository Card and review generation a pull request execution's review record names; absent for other origins and until that record is readable. */
+  readonly review?: { readonly repository: string; readonly generation: string };
 }
 
 /** Props of `VerificationExecution`. */
@@ -101,7 +101,10 @@ const part = <T>(read: WireResult, value: (value: never) => T = (each) => each a
 const NOT_QUEUED = 'WYRD_VERIFICATION_404_EXECUTION_NOT_FOUND';
 
 const VERIFIER_UID = 'SELECT verifier_card_uid FROM bifrost.verification.execution_inputs WHERE execution_id = $1 LIMIT 1';
-const REPOSITORY = 'SELECT subject_name FROM bifrost.verification.execution_inputs WHERE execution_id = $1 LIMIT 1';
+/** The pull request review row of one execution: the policy's Card name a host routes by and the generation that admitted it. */
+const REVIEW =
+  "SELECT repository_policy_ref['name'] AS repository, generation FROM bifrost.github.pull_request_reviews " +
+  'WHERE host = $1 AND repository_id = $2 AND pr_number = $3 AND execution_id = $4 LIMIT 1';
 const INPUTS = 'SELECT to_json(inputs) AS inputs FROM bifrost.verification.execution_inputs WHERE execution_id = $1 LIMIT 1';
 const DRIFT_ROW = 'SELECT binding_id, window_start, window_end, ended_at FROM bifrost.verification.results WHERE execution_id = $1 LIMIT 1';
 const DRIFT_ROWS =
@@ -204,6 +207,7 @@ export async function loadExecution(input: ExecutionInput, context: Context): Pr
   if (first) input = { ...input, node: `req:${first.id}` };
   const [type, node] = (input.node ?? '').split(/:(.*)/s);
   const slot = type === 'input' ? state.group?.sources[node] : undefined;
+  const pull = state.pull_request;
   const drifted = type === 'req' && state.result?.outcome.requirements.some((each) => each.id === node && each.detail?.drift);
 
   const absent = (read: WireResult) => !read.ok && read.problem.code === NOT_QUEUED;
@@ -215,7 +219,7 @@ export async function loadExecution(input: ExecutionInput, context: Context): Pr
       : !state.result
         ? Promise.resolve({ state: 'empty', reason: 'Details are recorded when the execution completes with a visible result.' } as const)
         : one({ op: 'verification.get_execution_details', execution_id: id }).then((read) => part<CardTypes.VerificationDetails>(read));
-  const [definition, invocations, publications, details, feedback, selected, members, inputs, drift, repository] = await Promise.all([
+  const [definition, invocations, publications, details, feedback, selected, members, inputs, drift, review] = await Promise.all([
     defined,
     defined.then(async (definition) => {
       if (state.result && type !== 'step' && !input.invocations && definition.state === 'populated') return undefined;
@@ -247,14 +251,19 @@ export async function loadExecution(input: ExecutionInput, context: Context): Pr
         )
       : undefined,
     drifted ? readDrift(id, node, one) : undefined,
-    // A pull request's status names its provider repository; the Card name its review sets are read by is on the retained input.
-    state.pull_request ? one({ op: 'bifrost.query', sql: REPOSITORY, params: [id], max_rows: 1 }).then((read) => (read.ok ? text((read.value as QueryResult).rows[0]?.[0]) : null)) : undefined
+    // A pull request's status names it by provider identity; its review row names the policy and the generation that admitted it.
+    pull
+      ? one({ op: 'bifrost.query', sql: REVIEW, params: [pull.host, pull.repository_id, pull.number, id], max_rows: 1 }).then((read) => {
+          const [repository, generation] = read.ok ? ((read.value as QueryResult).rows[0] ?? []) : [];
+          return typeof repository === 'string' && typeof generation === 'string' ? { repository, generation } : undefined;
+        })
+      : undefined
   ]);
   return {
     input,
     result: {
       state: 'populated',
-      data: { status: state, definition, ...(invocations && { invocations }), ...(publications && { publications }), ...(details && { details }), ...(feedback && { feedback }), ...selected, ...(members && { members }), ...(inputs && { inputs }), ...(drift && { drift }), ...(repository && { repository }) }
+      data: { status: state, definition, ...(invocations && { invocations }), ...(publications && { publications }), ...(details && { details }), ...(feedback && { feedback }), ...selected, ...(members && { members }), ...(inputs && { inputs }), ...(drift && { drift }), ...(review && { review }) }
     }
   };
 }

@@ -10,7 +10,7 @@
   import AccessRequest from '$lib/AccessRequest.svelte';
   import { goto } from '$app/navigation';
   import { EmptyState, RecordTable, RepositoryPolicy, type ActionIntent, type ActionState, type CardRef } from 'wyrd-ai-ui';
-  import { validateIntent, type ComponentName } from 'wyrd-ai-ui/loaders';
+  import { validateIntent, type ComponentName, type PullRequestRef } from 'wyrd-ai-ui/loaders';
   import Crumbs from '$lib/Crumbs.svelte';
   import { writeDetail } from '$lib/cards-host';
   import { pullHref, repositoryHref, verifyHref } from '$lib/repositories-host';
@@ -34,7 +34,7 @@
       else if (valid.name === 'repository.declaration') await goto(repositoryHref(base, shown.cardRef, { ...here, declaration: input.declaration }), stay);
       else if (valid.name === 'card.open' && input.card_ref) await goto(`${base}/cards/detail${writeDetail(input.card_ref)}`);
       else if (valid.name === 'connection.open') await goto(`${base}/settings/integrations/github`);
-      else if (valid.name === 'pull_request.open' && input.repository && input.number) await goto(pullHref(base, input.repository, input.number, input.generation));
+      else if (valid.name === 'pull_request.open' && input.repository && input.number) await goto(pullHref(base, valid.input as PullRequestRef));
       else if (valid.name === 'record.open' && typeof input.execution_id === 'string') await goto(`${base}/verify/executions/${encodeURIComponent(input.execution_id)}`);
       else return void (actions[valid.name] = { state: 'unavailable', reason: 'Open Verify to sort, filter or page these executions.' });
       delete actions[valid.name];

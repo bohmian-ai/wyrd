@@ -4,7 +4,7 @@
  * its pinned review set, and the index state a detail page returns to. Every field round-trips through the URL.
  */
 import type { CardRef } from 'wyrd-ai-ui';
-import type { RepositoryIndexInput } from 'wyrd-ai-ui/loaders';
+import type { PullRequestRef, QueryParam, RepositoryIndexInput } from 'wyrd-ai-ui/loaders';
 import { readState, writeState, type HostFilter } from './observe-host';
 
 /** The index input a URL names; the catalog schema validates it before any read. */
@@ -39,9 +39,39 @@ export function repositoryHref(base: string, ref: CardRef, extra: { declaration?
   return `${base}/repositories/${encodeURIComponent(ref.name)}${withBack(params, extra.back)}`;
 }
 
-/** One pull request's review sets: the plain link follows the latest set, and `generation` pins one exact set. */
-export function pullHref(base: string, name: string, number: number, generation?: string): string {
-  return `${base}/repositories/${encodeURIComponent(name)}/pulls/${number}${generation ? `?${new URLSearchParams({ set: generation })}` : ''}`;
+/** What a pull request link names: the Repository Card a route shows, the number, its provider identity when known and one exact review generation. */
+export type PullLink = Pick<PullRequestRef, 'repository' | 'number' | 'host' | 'repository_id' | 'generation'> & {
+  /** Continue the review history after this row. */
+  readonly history?: readonly QueryParam[];
+  /** Continue the selected review's members after this row. */
+  readonly members?: readonly QueryParam[];
+};
+
+/**
+ * One pull request's reviews: the plain link follows the latest review and
+ * `generation` pins one exact review. The provider identity rides in the
+ * link so the page reads by it; a link without it is resolved once.
+ */
+export function pullHref(base: string, link: PullLink): string {
+  const params = new URLSearchParams();
+  if (link.host && link.repository_id) {
+    params.set('host', link.host);
+    params.set('repository_id', link.repository_id);
+  }
+  if (link.generation) params.set('set', link.generation);
+  if (link.history) params.set('history', JSON.stringify(link.history));
+  if (link.members) params.set('members', JSON.stringify(link.members));
+  return `${base}/repositories/${encodeURIComponent(link.repository)}/pulls/${link.number}${params.size ? `?${params}` : ''}`;
+}
+
+/** A page cursor a reviews URL holds under `name`: the JSON array of one row's cursor values, else undefined. */
+export function readCursor(params: URLSearchParams, name: 'history' | 'members'): QueryParam[] | undefined {
+  try {
+    const value: unknown = JSON.parse(params.get(name) ?? 'null');
+    return Array.isArray(value) ? (value as QueryParam[]) : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 /** The page of one reachable GitHub repository that has no Card. */

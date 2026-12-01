@@ -3,7 +3,7 @@
  * text is assembled only from the fixed tables and column allowlists in
  * `SIGNALS`; every value, range bound and identity is a typed `$n` bind.
  */
-import { failed, wyrdProblem, type Loaded, type Problem, type QueryParam, type QueryResult, type WireRequest } from './contract.js';
+import { failed, wyrdProblem, type CardRef, type Loaded, type Problem, type QueryParam, type QueryResult, type WireRequest } from './contract.js';
 import type { Part } from './execution.js';
 import { fmtDuration, fmtNumber, parseInstant } from './format.js';
 import { bucketFor, bucketWidth, chartParams, inputProblem, resolveRange, shapeChart, type ChartProps, type LoadContext } from './loaders.js';
@@ -13,6 +13,7 @@ import {
   SIGNALS,
   TIES,
   cursorColumns,
+  executionsById,
   listSort,
   logStats,
   type AbsoluteRange,
@@ -1513,135 +1514,229 @@ export async function loadExecutionDiscovery(input: FacetRailInput, context: Loa
   return { facets, charts: { verdicts, verifiers, verifierSeries, ...('code' in range ? {} : { bucket: executionBucket(range) }) } };
 }
 
-/** One side of a pull request as its admission pinned it. */
-export interface ReviewSetRef {
-  readonly ref: string;
-  readonly sha: string;
-}
-
-/**
- * One review set as retained: the Verifier executions admitted together for
- * one pull request source and review occurrence under one exact Repository
- * policy. `member_ids` is the membership the admission froze, in binding
- * order; a set has no verdict of its own.
- */
-export interface ReviewSet {
+/** One review generation of a pull request as admission froze it; every member row of the generation repeats these facts. */
+export interface PullRequestReview {
+  /** The admission's opaque identity. */
   readonly generation: string;
-  /** The server's observation time of the source, as recorded; the newest one is the current set. */
-  readonly recorded_at: unknown;
-  readonly host: string;
-  readonly repository_id: string;
-  readonly number: number;
-  /** The pull request's title when this set was admitted; absent on a set recorded before titles were retained. */
-  readonly title?: string;
-  /** The base repository's `owner/name` when this set was admitted; absent on a set recorded before names were retained. */
-  readonly full_name?: string;
-  readonly base: ReviewSetRef;
-  readonly head: ReviewSetRef;
-  /** The exact Repository policy version selected at admission, as recorded: its Card name, version and UID. */
-  readonly policy: { readonly name: string; readonly version: string | null; readonly uid: string | null };
-  /** The provider delivery that admitted the source, else absent. */
-  readonly delivery_id?: string;
-  /** The explicit review request that admitted the source, else absent. */
-  readonly request_key?: string;
-  readonly member_ids: readonly string[];
+  /** The admission's recorded observation time: the newest is the latest generation, the generation breaking ties. */
+  readonly observed_at: unknown;
+  readonly head_sha: string;
+  /** The pull request's title at admission. */
+  readonly title: string;
+  /** The base repository's `owner/name` at admission, which the provider link names. */
+  readonly full_name: string;
+  /** What admitted the generation: the delivered pull request action, or `fresh_review` for an explicit request. */
+  readonly admission_cause: string;
 }
 
-/** One member of a review set: its own recorded status, selected result and verdict, each null when none is recorded. */
+/** One page of a pull request's review generations, newest first. */
+export interface ReviewHistory {
+  readonly reviews: readonly PullRequestReview[];
+  /** The cursor that continues after this page; absent on the last. */
+  readonly next?: readonly QueryParam[];
+}
+
+/** One member of a review generation as admission recorded it: its execution, exact Verifier and admission decision. */
 export interface ReviewMember {
   readonly execution_id: string;
-  /** False while this member's record is not visible in retained data. */
-  readonly retained: boolean;
-  readonly verifier_card_uid: string | null;
-  readonly status: string | null;
+  /** The exact Verifier admission froze; deleting the Card never renames it. */
+  readonly verifier: CardRef;
+  /** `reserved` to run, or `refused` at admission with its recorded code and message. */
+  readonly admission_disposition: string;
+  readonly refusal_code: string | null;
+  readonly refusal_message: string | null;
+}
+
+/** One member execution's recorded lifecycle status, its checkpoint-selected result and that result's verdict. */
+export interface ReviewExecution {
+  readonly status: string;
   readonly verdict: string | null;
   readonly result_id: string | null;
-  /** The requirements the selected result recorded as failed. */
-  readonly failed: readonly string[];
 }
 
-/** What a pull request's review sets read as: its retained sets newest first, which is current, and the selected set's members. */
+/** One page of one review generation: its frozen facts, its members and their separately read verification state. */
+export interface PullRequestReviewPage {
+  readonly review: PullRequestReview;
+  readonly members: readonly ReviewMember[];
+  /** The cursor that continues after this page of members; absent on the last. */
+  readonly next?: readonly QueryParam[];
+  /** Each member's execution by its id; a member absent here has no readable execution evidence. */
+  readonly executions: Part<Readonly<Record<string, ReviewExecution>>>;
+  /** Recorded failed requirement ids by selected result id; absent when no member has a selected result. */
+  readonly failed?: Part<Readonly<Record<string, readonly string[]>>>;
+}
+
+/** What one pull request's reviews read as: one page of history, and the selected generation's page when one is selected. */
 export interface ReviewSetsData {
-  readonly sets: readonly ReviewSet[];
-  /** Older sets exist beyond the {@link REVIEW_SET_ROWS} records one history read returns. */
-  readonly more: boolean;
-  /** The generation with the newest retained observation. */
-  readonly current: string;
-  /** The pinned set, else the current one; absent when the pinned set is not retained. `complete` only when every frozen member's record is visible. */
-  readonly selected?: ReviewSet & { readonly members: readonly ReviewMember[]; readonly complete: boolean };
+  readonly history: Part<ReviewHistory>;
+  readonly selected?: Part<PullRequestReviewPage>;
 }
 
-/** Props of the review sets of one pull request. */
+/** Props of one pull request's reviews. */
 export interface ReviewSetsProps {
   readonly input: ReviewSetsInput;
-  /** A pull request with no retained set is `empty` with its reason and no data. */
+  /** A pull request with no retained review is `empty`; a refused history with no pinned generation is that refusal. */
   readonly result: Part<ReviewSetsData> | { readonly state: 'loading' };
 }
 
-/** The most retained member records one review-set history read returns. */
-export const REVIEW_SET_ROWS = 200;
+/** Review generations, or members of one generation, one page shows; one more row is read to know whether another page follows. */
+export const REVIEW_PAGE = 50;
 
-// ponytail: no time bound, so old sets stay reachable; the row bound is the only limit. Page by recorded_at if a pull request outgrows it.
-const REVIEW_SETS_OF =
-  'SELECT subject_version, workload_card_uid, recorded_at, to_json(inputs) AS inputs FROM bifrost.verification.execution_inputs ' +
-  "WHERE origin = 'pull_request' AND subject_kind = 'Repository' AND subject_name = $1 AND inputs ->> 'number' = $2";
-const REVIEW_SETS = `${REVIEW_SETS_OF} ORDER BY recorded_at DESC, execution_id LIMIT ${REVIEW_SET_ROWS + 1}`;
-/** The selected result's requirement outcomes, beside the row Verify lists for the same execution. */
-const REVIEW_MEMBERS = `SELECT executions.execution_id, verifier_card_uid, status, verdict, executions.result_id, to_json(o.output) AS output FROM ${SIGNALS.executions.table} LEFT JOIN bifrost.verification.execution_outputs o ON o.result_id = executions.result_id`;
-const REVIEW_SET = `${REVIEW_SETS_OF} AND inputs ->> 'generation' = $3 LIMIT 1`;
+const REVIEWS = 'bifrost.github.pull_request_reviews';
+const REVIEW_FACTS = 'generation, observed_at, head_sha, title, full_name, admission_cause';
+/** History order: newest observation first, the generation breaking ties. */
+const HISTORY_KEYS: readonly OrderKey[] = ['observed_at', 'generation'].map((column) => ({ column, desc: true, nullable: false }));
+/** Member order: the frozen Verifier name, then its version as text, its UID and the execution id. */
+const MEMBER_KEYS: readonly OrderKey[] = ["verifier_ref['name']", "verifier_ref['version']", 'verifier_card_uid', 'execution_id'].map((column) => ({ column, desc: false, nullable: false }));
+const orderBy = (keys: readonly OrderKey[]) => keys.map(({ column, desc }) => `${column}${desc ? ' DESC' : ''}`).join(', ');
 
-/** A Variant column arrives as JSON text or as the value itself. */
+/** The rows of exactly one pull request by its provider identity, continued after `cursor` in `keys` order. */
+function pullRequestBinds(input: ReviewSetsInput, keys: readonly OrderKey[], cursor?: readonly QueryParam[]): Binds {
+  const binds = new Binds();
+  binds.clauses.push(`host = ${binds.bind(input.host)} AND repository_id = ${binds.bind(input.repository_id)} AND pr_number = ${binds.bind(input.number)}`);
+  if (cursor) binds.clauses.push(beyond(binds, keys, cursor, false));
+  return binds;
+}
+
+/** One page of the pull request's review generations, newest first: one group per generation of its flat member rows. */
+export function reviewHistoryQuery(input: ReviewSetsInput): Executed {
+  const binds = pullRequestBinds(input, HISTORY_KEYS, input.history);
+  return { sql: `SELECT ${REVIEW_FACTS} FROM ${REVIEWS} WHERE ${binds.sql} GROUP BY ${REVIEW_FACTS} ORDER BY ${orderBy(HISTORY_KEYS)} LIMIT ${REVIEW_PAGE + 1}`, params: binds.params };
+}
+
+/** One page of the members of exactly `generation`, each row repeating the generation's frozen facts. */
+export function reviewMembersQuery(input: ReviewSetsInput, generation: string): Executed {
+  const binds = pullRequestBinds(input, MEMBER_KEYS);
+  binds.clauses.push(`generation = ${binds.bind(generation)}`);
+  if (input.members) binds.clauses.push(beyond(binds, MEMBER_KEYS, input.members, false));
+  return {
+    sql:
+      `SELECT ${REVIEW_FACTS}, verifier_card_uid, verifier_ref, execution_id, admission_disposition, refusal_code, refusal_message ` +
+      `FROM ${REVIEWS} WHERE ${binds.sql} ORDER BY ${orderBy(MEMBER_KEYS)} LIMIT ${REVIEW_PAGE + 1}`,
+    params: binds.params
+  };
+}
+
+/** A Variant or struct column arrives as JSON text or as the value itself. */
 const variant = (value: unknown): unknown => (typeof value === 'string' ? JSON.parse(value) : value);
 const textOf = (value: unknown) => (typeof value === 'string' ? value : null);
+/** Rows of `read` as objects by column name. */
+const records = (read: QueryResult) => read.rows.map((row) => Object.fromEntries(read.columns.map((column, at) => [column.name, row[at]])) as Record<string, unknown>);
+const reviewOf = (row: Record<string, unknown>): PullRequestReview => ({
+  generation: String(row.generation),
+  observed_at: row.observed_at,
+  head_sha: String(row.head_sha),
+  title: String(row.title),
+  full_name: String(row.full_name),
+  admission_cause: String(row.admission_cause)
+});
 
-/** The review sets of `repository` that `rows` of {@link REVIEW_SETS_OF} name, in row order; every record of a set carries its whole frozen membership. */
-function reviewSets(repository: string, rows: readonly (readonly unknown[])[]): ReviewSet[] {
-  const sets = new Map<string, ReviewSet>();
-  for (const [version, uid, recorded_at, inputs] of rows) {
-    const { members, ...source } = variant(inputs) as Omit<ReviewSet, 'recorded_at' | 'policy' | 'member_ids'> & { readonly members?: readonly string[] };
-    if (!sets.has(source.generation)) sets.set(source.generation, { ...source, recorded_at, policy: { name: repository, version: textOf(version), uid: textOf(uid) }, member_ids: members ?? [] });
-  }
-  return [...sets.values()];
+/** One page of the pull request's review history (P1): its frozen facts only, never execution state. */
+export async function loadReviewHistory(input: ReviewSetsInput, context: LoadContext): Promise<Part<ReviewHistory>> {
+  const { sql, params } = reviewHistoryQuery(input);
+  const [read] = await context.executor.run([query(sql, params, REVIEW_PAGE + 1)], context.signal);
+  if (!read.ok) return failed(read.problem);
+  const rows = records(read.value as QueryResult);
+  if (rows.length === 0) return { state: 'empty', reason: input.history ? 'No older review is retained for this pull request.' : 'No review is retained for this pull request.' };
+  const reviews = rows.slice(0, REVIEW_PAGE).map(reviewOf);
+  const last = reviews.at(-1) as PullRequestReview;
+  return { state: 'populated', data: { reviews, ...(rows.length > REVIEW_PAGE ? { next: [last.observed_at as QueryParam, last.generation] } : {}) } };
 }
 
 /**
- * Load one pull request's review sets from its retained admission records,
- * then the selected set's members from the Verify population: two reads,
- * whatever the set's size. The current set is the one with the newest
- * recorded observation, never the newest row to arrive. A pinned generation
- * is read by its own identity, so it is found beyond the history bound and
- * is never replaced by the current set when it is not retained. Each
- * member's status and verdict are the ones Verify lists, read from the set's
- * own observation time on, not the dashboard's range.
+ * One page of exactly `generation` (P2), then its members' executions in one
+ * identity read of the shared execution source (P3), then the failed
+ * requirements their selected results recorded (P4). Each later read is its
+ * own state: a refused execution read keeps the recorded members, and a
+ * refused requirement read keeps each status and verdict. A generation with
+ * no retained row is `empty`, never another generation.
+ */
+export async function loadReview(input: ReviewSetsInput, generation: string, context: LoadContext): Promise<Part<PullRequestReviewPage>> {
+  const page = reviewMembersQuery(input, generation);
+  const [read] = await context.executor.run([query(page.sql, page.params, REVIEW_PAGE + 1)], context.signal);
+  if (!read.ok) return failed(read.problem);
+  const rows = records(read.value as QueryResult);
+  if (rows.length === 0) return { state: 'empty', reason: input.members ? 'No more members of this review are retained.' : 'This review is not retained for this pull request.' };
+  const shown = rows.slice(0, REVIEW_PAGE);
+  const members = shown.map((row): ReviewMember => {
+    const ref = variant(row.verifier_ref) as Record<string, unknown>;
+    return {
+      execution_id: String(row.execution_id),
+      verifier: { kind: 'Verifier', name: String(ref.name), version: String(ref.version), uid: String(row.verifier_card_uid) } as CardRef,
+      admission_disposition: String(row.admission_disposition),
+      refusal_code: textOf(row.refusal_code),
+      refusal_message: textOf(row.refusal_message)
+    };
+  });
+  const last = members.at(-1) as ReviewMember;
+  const next = rows.length > REVIEW_PAGE ? [last.verifier.name, last.verifier.version, last.verifier.uid ?? null, last.execution_id] : undefined;
+
+  const summary = new Binds();
+  const ids = members.map((member) => summary.bind(member.execution_id)).join(', ');
+  const [listed] = await context.executor.run([query(`SELECT execution_id, verifier_card_uid, status, verdict, result_id FROM ${executionsById(ids)}`, summary.params, members.length)], context.signal);
+  const executions: Record<string, ReviewExecution> = {};
+  if (listed.ok) {
+    const uid = new Map(members.map((member) => [member.execution_id, member.verifier.uid]));
+    for (const row of records(listed.value as QueryResult)) {
+      // A summary counts only for the member's own execution of its own Verifier.
+      if (uid.get(String(row.execution_id)) === row.verifier_card_uid) {
+        executions[String(row.execution_id)] = { status: String(row.status), verdict: textOf(row.verdict), result_id: textOf(row.result_id) };
+      }
+    }
+  }
+  const results = [...new Set(Object.values(executions).flatMap((execution) => (execution.result_id ? [execution.result_id] : [])))];
+  let failedIds: PullRequestReviewPage['failed'];
+  if (results.length) {
+    const outputs = new Binds();
+    const [judged] = await context.executor.run(
+      [query(`SELECT result_id, execution_id, to_json(output -> 'requirements') AS requirements FROM bifrost.verification.execution_outputs WHERE result_id IN (${results.map((id) => outputs.bind(id)).join(', ')})`, outputs.params)],
+      context.signal
+    );
+    if (!judged.ok) failedIds = failed(judged.problem);
+    else {
+      const byResult: Record<string, string[]> = {};
+      for (const row of records(judged.value as QueryResult)) {
+        const requirements = variant(row.requirements ?? null) as readonly { readonly id: string; readonly outcome: string }[] | null;
+        const ids = (byResult[String(row.result_id)] ??= []);
+        for (const requirement of requirements ?? []) if (requirement.outcome === 'failed' && !ids.includes(requirement.id)) ids.push(requirement.id);
+      }
+      failedIds = { state: 'populated', data: byResult };
+    }
+  }
+  return {
+    state: 'populated',
+    data: {
+      review: reviewOf(shown[0]),
+      members,
+      ...(next ? { next } : {}),
+      executions: listed.ok ? { state: 'populated', data: executions } : failed(listed.problem),
+      ...(failedIds ? { failed: failedIds } : {})
+    }
+  };
+}
+
+/**
+ * A pull request's reviews from its history page and selected generation:
+ * `empty` when nothing is retained and no generation is pinned, and the
+ * history's refusal when it is refused with none pinned. A pinned generation
+ * keeps its own state beside the history's.
+ */
+export function reviewSets(input: ReviewSetsInput, history: Part<ReviewHistory>, selected?: Part<PullRequestReviewPage>): ReviewSetsProps {
+  if (!input.generation && history.state !== 'populated') return { input, result: history };
+  return { input, result: { state: 'populated', data: { history, ...(selected ? { selected } : {}) } } };
+}
+
+/**
+ * Load one pull request's reviews: a pinned generation's page is read
+ * beside the history, and otherwise the history's newest generation is
+ * selected. A continued history page selects nothing it would have to guess.
+ * At most four statements, whatever the number of members.
  */
 export async function loadReviewSets(input: ReviewSetsInput, context: LoadContext): Promise<ReviewSetsProps> {
-  const pull = [input.repository, String(input.number)];
-  const [history, pin] = await context.executor.run(
-    [query(REVIEW_SETS, pull, REVIEW_SET_ROWS + 1), ...(input.generation ? [query(REVIEW_SET, [...pull, input.generation], 1)] : [])],
-    context.signal
-  );
-  const refused = [history, pin].find((read) => read && !read.ok);
-  if (!history.ok) return { input, result: failed(history.problem) };
-  if (refused && !refused.ok) return { input, result: failed(refused.problem) };
-  const sets = reviewSets(input.repository, history.value.rows.slice(0, REVIEW_SET_ROWS));
-  if (sets.length === 0) return { input, result: { state: 'empty', reason: 'No review set is retained for this pull request.' } };
-  const data = { sets, more: history.value.rows.length > REVIEW_SET_ROWS, current: sets[0].generation };
-  const [set] = pin?.ok ? reviewSets(input.repository, pin.value.rows) : sets;
-  if (!set) return { input, result: { state: 'populated', data } };
-
-  const observed = parseInstant(set.recorded_at);
-  const binds = Binds.over(`executions.${SIGNALS.executions.time}`, { from: new Date(observed - 1).toISOString(), to: new Date(observed + 2).toISOString() });
-  binds.clauses.push(`executions.execution_id IN (${set.member_ids.map((id) => binds.bind(id)).join(', ')})`);
-  const [listed] = await context.executor.run([query(`${REVIEW_MEMBERS} WHERE ${binds.sql}`, binds.params)], context.signal);
-  if (!listed.ok) return { input, result: failed(listed.problem) };
-  const rows = new Map(listed.value.rows.map((row) => [String(row[0]), row]));
-  const members = set.member_ids.map((execution_id): ReviewMember => {
-    const row = rows.get(execution_id);
-    const judged = (variant(row?.[5] ?? null) as { requirements?: readonly { id: string; outcome: string }[] } | null)?.requirements ?? [];
-    const failed = judged.filter((requirement) => requirement.outcome === 'failed').map((requirement) => requirement.id);
-    return { execution_id, retained: row !== undefined, verifier_card_uid: textOf(row?.[1]), status: textOf(row?.[2]), verdict: textOf(row?.[3]), result_id: textOf(row?.[4]), failed };
-  });
-  return { input, result: { state: 'populated', data: { ...data, selected: { ...set, members, complete: members.every((member) => member.retained) } } } };
+  if (input.generation) return reviewSets(input, ...(await Promise.all([loadReviewHistory(input, context), loadReview(input, input.generation, context)])));
+  const history = await loadReviewHistory(input, context);
+  const latest = !input.history && history.state === 'populated' ? history.data.reviews[0].generation : undefined;
+  return reviewSets(input, history, latest ? await loadReview(input, latest, context) : undefined);
 }
 
 /** How far a trace's spans may start outside its root's own start and end: clock skew between services, and work that outlives the root. */

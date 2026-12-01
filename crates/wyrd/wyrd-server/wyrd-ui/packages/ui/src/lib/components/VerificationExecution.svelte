@@ -350,12 +350,13 @@
         </div>
         {#if status.pull_request}
           {@const pull = status.pull_request}
-          {@const repository = data.repository}
+          {@const repository = data.review?.repository ?? (status.result?.subject.kind === 'Repository' ? status.result.subject.name : undefined)}
+          {@const generation = data.review?.generation}
           <div class="fact">
             <dt>Pull request</dt>
             <dd>
               {#if repository}
-                <button type="button" class="open" disabled={off('pull_request.open')} title="Open review set {pull.generation}" onclick={() => onaction?.({ name: 'pull_request.open', input: { repository, number: pull.number, generation: pull.generation } })}>{repository}#{pull.number}</button>
+                <button type="button" class="open" disabled={off('pull_request.open')} title={generation ? `Open review ${generation}` : 'Open its reviews'} onclick={() => onaction?.({ name: 'pull_request.open', input: { repository, number: pull.number, host: pull.host, repository_id: pull.repository_id, ...(generation ? { generation } : {}) } })}>{repository}#{pull.number}</button>
               {:else}
                 #{pull.number}
               {/if}

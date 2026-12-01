@@ -2137,15 +2137,20 @@
       ]
     },
     "ReviewSets": {
-      "description": "One pull request of a Repository: its retained review sets newest first, the latest or one pinned set selected, and that set's frozen members, each with its own status, verdict and failed requirements. A set has no combined verdict.",
+      "description": "One pull request by its provider identity: its retained review generations newest first, 50 per page, the latest or one pinned generation selected, and that generation's frozen members 50 per page, each with its own recorded admission, execution status, verdict and failed requirements. A generation has no combined verdict.",
       "input": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "type": "object",
         "properties": {
-          "repository": {
+          "host": {
             "type": "string",
             "minLength": 1,
-            "maxLength": 200
+            "maxLength": 255
+          },
+          "repository_id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 64
           },
           "number": {
             "type": "integer",
@@ -2156,10 +2161,37 @@
             "type": "string",
             "minLength": 1,
             "maxLength": 64
+          },
+          "history": {
+            "minItems": 1,
+            "maxItems": 8,
+            "type": "array",
+            "items": {
+              "type": [
+                "null",
+                "boolean",
+                "number",
+                "string"
+              ]
+            }
+          },
+          "members": {
+            "minItems": 1,
+            "maxItems": 8,
+            "type": "array",
+            "items": {
+              "type": [
+                "null",
+                "boolean",
+                "number",
+                "string"
+              ]
+            }
           }
         },
         "required": [
-          "repository",
+          "host",
+          "repository_id",
           "number"
         ],
         "additionalProperties": false
@@ -2174,7 +2206,7 @@
       "emits": [
         {
           "name": "review_set.open",
-          "description": "Show one exact review set of this pull request, or with no generation follow the latest.",
+          "description": "Show one exact review generation of this pull request, or with no generation follow the latest; `history` continues the review history and `members` the generation's members after the given row.",
           "input": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
@@ -2183,6 +2215,32 @@
                 "type": "string",
                 "minLength": 1,
                 "maxLength": 64
+              },
+              "history": {
+                "minItems": 1,
+                "maxItems": 8,
+                "type": "array",
+                "items": {
+                  "type": [
+                    "null",
+                    "boolean",
+                    "number",
+                    "string"
+                  ]
+                }
+              },
+              "members": {
+                "minItems": 1,
+                "maxItems": 8,
+                "type": "array",
+                "items": {
+                  "type": [
+                    "null",
+                    "boolean",
+                    "number",
+                    "string"
+                  ]
+                }
               }
             },
             "additionalProperties": false
@@ -2882,7 +2940,7 @@
         },
         {
           "name": "pull_request.open",
-          "description": "Open the review sets of the pull request this execution was admitted for, pinned to its own review set.",
+          "description": "Open the reviews of the pull request this execution was admitted for, pinned to its own review generation when it was recorded.",
           "input": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
@@ -2896,6 +2954,16 @@
                 "type": "integer",
                 "minimum": 1,
                 "maximum": 9007199254740991
+              },
+              "host": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 255
+              },
+              "repository_id": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 64
               },
               "generation": {
                 "type": "string",
@@ -3583,6 +3651,16 @@
                 "type": "integer",
                 "minimum": 1,
                 "maximum": 9007199254740991
+              },
+              "host": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 255
+              },
+              "repository_id": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 64
               },
               "generation": {
                 "type": "string",

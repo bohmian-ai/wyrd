@@ -1,34 +1,45 @@
 <!--
-  One pull request of a Repository: its review sets and the selected set's
-  members. The URL holds the pinned set, so reload, a copied link and Back
-  restore the same set; the plain link follows the latest. A member opens its
-  exact execution page.
+  One pull request of a Repository: one page of its reviews and the selected
+  review's members. The URL holds the provider identity, the pinned review
+  and both page cursors, so reload, a copied link and Back restore the same
+  view; the plain link follows the latest review. A member opens its exact
+  execution page, and every navigation is a real link the framework preloads
+  on hover.
 -->
 <script lang="ts">
   import { goto } from '$app/navigation';
   import { EmptyState, ReviewSets, type ActionIntent, type ActionState, type CardRef } from 'wyrd-ai-ui';
-  import { validateIntent } from 'wyrd-ai-ui/loaders';
+  import { reviewSets, validateIntent, type QueryParam } from 'wyrd-ai-ui/loaders';
   import { requestable } from '$lib/access';
   import { writeDetail } from '$lib/cards-host';
   import AccessRequest from '$lib/AccessRequest.svelte';
   import Crumbs from '$lib/Crumbs.svelte';
-  import { pullHref, repositoryHref } from '$lib/repositories-host';
+  import { pullHref } from '$lib/repositories-host';
   import type { PageProps } from './$types';
 
   let { data }: PageProps = $props();
   const base = $derived(`/t/${encodeURIComponent(data.tenant.key)}`);
-  /** The policy version the shown sets recorded: where the Repository crumb leads. */
-  const policy = $derived('code' in data.sets || data.sets.result.state !== 'populated' ? undefined : (data.sets.result.data.selected ?? data.sets.result.data.sets[0]).policy.version);
+  const view = $derived.by(() => {
+    if (!data.identity || !data.history) return undefined;
+    const input = {
+      ...data.identity,
+      number: data.number,
+      ...(data.generation ? { generation: data.generation } : {}),
+      ...(data.historyCursor ? { history: data.historyCursor } : {}),
+      ...(data.membersCursor ? { members: data.membersCursor } : {})
+    };
+    return reviewSets(input, data.history, data.selected);
+  });
   let actions = $state<Record<string, ActionState>>({});
 
-  /** The URL of each navigation the review sets offer, so it is a real link. */
+  /** The URL of each navigation the reviews offer, so it is a real link. */
   function link(intent: ActionIntent): string | undefined {
-    const input = intent.input as { generation?: string; execution_id?: string; card_ref?: CardRef };
-    if (intent.name === 'review_set.open') return pullHref(base, data.name, data.number, input.generation);
+    const input = intent.input as { generation?: string; history?: QueryParam[]; members?: QueryParam[]; execution_id?: string; card_ref?: CardRef };
+    if (intent.name === 'review_set.open') return pullHref(base, { repository: data.name, number: data.number, ...data.identity, ...input });
     if (intent.name === 'record.open' && input.execution_id) return `${base}/verify/executions/${encodeURIComponent(input.execution_id)}`;
     if (intent.name === 'report.open' && input.execution_id) return `${base}/verify/executions/${encodeURIComponent(input.execution_id)}?node=report`;
-    if (intent.name !== 'card.open' || !input.card_ref) return undefined;
-    return input.card_ref.kind === 'Repository' ? repositoryHref(base, input.card_ref) : `${base}/cards/detail${writeDetail(input.card_ref)}`;
+    if (intent.name === 'card.open' && input.card_ref) return `${base}/cards/detail${writeDetail(input.card_ref)}`;
+    return undefined;
   }
 
   async function onaction(intent: ActionIntent) {
@@ -47,17 +58,17 @@
   items={[
     { label: data.tenant.key },
     { label: 'Repositories', href: `${base}/repositories` },
-    { label: data.name, ...(policy ? { href: repositoryHref(base, { kind: 'Repository', name: data.name, version: policy }) } : {}) },
+    { label: data.name, href: `${base}/repositories?${new URLSearchParams({ q: data.name })}` },
     { label: `#${data.number}` }
   ]}
 />
 <div class="content">
-  {#if 'code' in data.sets}
-    <EmptyState state="error" problem={data.sets} />
-  {:else}
-    <ReviewSets {...data.sets} labels={data.labels} {link} {actions} {onaction} />
+  {#if data.problem}
+    <EmptyState state="error" problem={data.problem} />
+  {:else if view}
+    <ReviewSets {...view} {link} {actions} {onaction} />
+    {#if requestable(view)}<AccessRequest action="Read this Repository's pull requests" />{/if}
   {/if}
-  {#if requestable(data.sets)}<AccessRequest action="Read this Repository's pull requests" />{/if}
 </div>
 
 <style>

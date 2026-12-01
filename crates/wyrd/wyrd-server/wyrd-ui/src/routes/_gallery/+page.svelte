@@ -50,6 +50,8 @@
     TRACE,
     VERIFIER
  , REVIEW, STACKED } from '$lib/ui-fixtures';
+  /** The gallery's pull request, by its provider identity. */
+  const PULL = { host: REVIEW.host, repository_id: REVIEW.repository_id, number: REVIEW.number };
 
   let drawer = $state(false);
   let actions = $state<Record<string, ActionState>>({});
@@ -212,11 +214,11 @@
       regions: [],
       note: 'Reference: the approved verification mock, pull request page. Each member keeps its own status and verdict.',
       cases: [
-        { label: 'latest set followed', input: { repository: REVIEW.repository, number: REVIEW.number } },
-        { label: 'earlier set pinned', input: { repository: REVIEW.repository, number: REVIEW.number, generation: REVIEW.earlier } },
-        { label: 'pinned set not retained', input: { repository: REVIEW.repository, number: REVIEW.number, generation: 'not-retained' } },
-        ...STATES.map((state) => ({ label: state, input: { repository: REVIEW.repository, number: REVIEW.number }, state })),
-        { label: 'narrow', input: { repository: REVIEW.repository, number: REVIEW.number }, narrow: true }
+        { label: 'latest review followed', input: PULL },
+        { label: 'earlier review pinned, one member refused at admission', input: { ...PULL, generation: REVIEW.earlier } },
+        { label: 'pinned review not retained', input: { ...PULL, generation: 'not-retained' } },
+        ...STATES.map((state) => ({ label: state, input: PULL, state })),
+        { label: 'narrow', input: PULL, narrow: true }
       ]
     },
     {

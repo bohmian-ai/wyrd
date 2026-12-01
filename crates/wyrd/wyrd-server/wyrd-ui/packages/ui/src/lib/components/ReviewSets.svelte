@@ -1,140 +1,163 @@
 <!--
-  One pull request's review sets: every retained set newest first, the pinned
-  or latest one selected, and that set's frozen members. Each member keeps its
-  own status, verdict and failed requirements; a set has no combined verdict.
-  A member whose record is not retained is listed as missing, and a pinned set
-  that is not retained is reported, never replaced by the latest. Nothing here
-  requests a review or reruns one.
+  One pull request's reviews: one page of its retained review generations
+  newest first, the pinned or latest one selected, and one page of that
+  generation's frozen members. Each member keeps its own recorded admission,
+  status, verdict and failed requirements, each read on its own; a generation
+  has no combined verdict. A pinned generation that is not retained is
+  reported, never replaced by the latest. Nothing here requests a review or
+  reruns one.
 -->
 <script lang="ts">
-  import type { ActionIntent, ActionProps } from '../contract.js';
+  import type { ActionIntent, ActionProps, QueryParam } from '../contract.js';
   import { fmtInstant, fmtShortId, parseInstant } from '../format.js';
-  import { REVIEW_SET_ROWS, type ReviewSet, type ReviewSetsProps } from '../observe.js';
+  import type { PullRequestReview, ReviewMember, ReviewSetsProps } from '../observe.js';
   import ActionNote from './ActionNote.svelte';
   import EmptyState from './EmptyState.svelte';
   import StatusMark from './StatusMark.svelte';
   import RepositorySheet from './RepositorySheet.svelte';
 
-  /**
-   * `labels` names the Verifier Card UIDs the host read; an unnamed one shows its UID.
-   * `link` is the URL a routing host gives an intent: each navigation is then a real link. Without one, it is a button.
-   */
-  let { input, result, actions = {}, onaction, labels = {}, link }: ReviewSetsProps & ActionProps & { labels?: Readonly<Record<string, string>>; link?: (intent: ActionIntent) => string | undefined } = $props();
+  /** `link` is the URL a routing host gives an intent: each navigation is then a real link. Without one, it is a button. */
+  let { input, result, actions = {}, onaction, link }: ReviewSetsProps & ActionProps & { link?: (intent: ActionIntent) => string | undefined } = $props();
 
   const disabled = $derived(!onaction);
-  const pull = $derived(`${input.repository}#${input.number}`);
-  const openSet = (generation?: string): ActionIntent => ({ name: 'review_set.open', input: generation ? { generation } : {} });
+  /** Open `generation` (none follows the latest), keeping the shown history page unless `history` says otherwise. */
+  const openReview = (generation?: string, more: { history?: readonly QueryParam[] | null; members?: readonly QueryParam[] } = {}): ActionIntent => {
+    const history = more.history === undefined ? input.history : (more.history ?? undefined);
+    return { name: 'review_set.open', input: { ...(generation ? { generation } : {}), ...(history ? { history } : {}), ...(more.members ? { members: more.members } : {}) } };
+  };
   /** A link to `intent` where the host routes it, else a button that emits it: the element and its attributes. */
   const go = (intent: ActionIntent) => {
     const href = link?.(intent);
     return href ? { tag: 'a', attrs: { href } } : { tag: 'button', attrs: { type: 'button', disabled, onclick: () => onaction?.(intent) } };
   };
-  /** The exact Verifier definition a named member links to. */
-  const verifierRef = (label?: string) => {
-    const at = label?.lastIndexOf('@') ?? -1;
-    return label && at > 0 ? { kind: 'Verifier', name: label.slice(0, at), version: label.slice(at + 1) } : undefined;
-  };
-  /**
-   * What started a set, from what it recorded: a requested review is a rerequest, a head that differs from the set
-   * before it is a new head, and the first retained set of a fully read history is the opening. Anything else is a
-   * pull request event; GitHub's action is not retained.
-   */
-  function occurrence(sets: readonly ReviewSet[], more: boolean, set: ReviewSet, at: number) {
-    if (set.request_key) return 'rerequested';
-    const before = at < 0 ? undefined : sets[at + 1];
-    if (before) return before.head.sha === set.head.sha ? 'pull request event' : 'new head';
-    return at === sets.length - 1 && !more ? 'opened' : 'pull request event';
-  }
-  const head = (set: ReviewSet) => `head ${set.head.sha.slice(0, 7)}`;
+  const CAUSES: Readonly<Record<string, string>> = { fresh_review: 'review requested', ready_for_review: 'ready for review', converted_to_draft: 'converted to draft' };
+  const cause = (review: PullRequestReview) => CAUSES[review.admission_cause] ?? review.admission_cause;
+  const head = (review: PullRequestReview) => `head ${review.head_sha.slice(0, 7)}`;
+  const OPEN = ['pending', 'running', 'retrying', 'waiting'];
+  const verifierOf = (member: ReviewMember) => `${member.verifier.name}@${member.verifier.version}`;
 </script>
 
 {#snippet nav(intent: ActionIntent, text: string, title?: string)}{@const to = go(intent)}<svelte:element this={to.tag} class={title ? 'link mono' : 'link'} {title} {...to.attrs}>{text}</svelte:element>{/snippet}
 
 <RepositorySheet>
   {#if result.state === 'populated'}
-    {@const data = result.data}
-    {@const set = data.selected}
-    {@const source = set ?? data.sets[0]}
+    {@const history = result.data.history}
+    {@const selected = result.data.selected}
+    {@const page = selected?.state === 'populated' ? selected.data : undefined}
+    {@const latest = !input.history && history.state === 'populated' ? history.data.reviews[0] : undefined}
+    {@const shown = page?.review ?? latest}
+    {@const generation = page?.review.generation ?? input.generation}
     <div class="xhead">
       <div class="xtitle">
-        <div class="xname"><span class="kt">Pull request</span>{#if source.title}<h1>{source.title}</h1>{:else}<h1 class="mono">#{input.number}</h1>{/if}</div>
-        <div class="xmeta">
-          {#if source.policy.version}{@render nav({ name: 'card.open', input: { card_ref: { kind: 'Repository', name: input.repository, version: source.policy.version } } }, input.repository)}{:else}{input.repository}{/if}<span class="sep">·</span>#{input.number}<span class="sep">·</span>Repository Card {input.repository}
-        </div>
+        <div class="xname"><span class="kt">Pull request</span>{#if shown}<h1>{shown.title}</h1>{:else}<h1 class="mono">#{input.number}</h1>{/if}</div>
+        <div class="xmeta">{shown?.full_name ?? input.repository_id}<span class="sep">·</span>#{input.number}<span class="sep">·</span>{input.host}</div>
       </div>
       <div class="xactions">
-        {#if source.full_name}<a class="btn btn-sm" href="https://{source.host}/{source.full_name}/pull/{input.number}" target="_blank" rel="noopener noreferrer">{source.full_name}#{input.number} ↗</a>{/if}
+        {#if shown}<a class="btn btn-sm" href="https://{input.host}/{shown.full_name}/pull/{input.number}" target="_blank" rel="noopener noreferrer">{shown.full_name}#{input.number} ↗</a>{/if}
         <ActionNote state={actions['review_set.open'] ?? actions['record.open'] ?? actions['card.open']} />
       </div>
     </div>
 
     <section class="section" aria-labelledby="review-sets-heading">
-      <div class="section-head"><h2 class="h" id="review-sets-heading">Review sets · {data.sets.length}{data.more ? '+' : ''}</h2></div>
-      <nav class="sets" aria-label="Review sets of #{input.number}">
-        {#each data.sets as each, at (each.generation)}
-          {@const count = each.member_ids.length}
-          {@const to = go(openSet(each.generation === data.current ? undefined : each.generation))}
-          <svelte:element this={to.tag} class="setrow" aria-current={each.generation === set?.generation ? 'true' : undefined} {...to.attrs}>
-            <span class="mono" title={each.generation}>{fmtShortId(each.generation)}</span>
-            <span class="small">{occurrence(data.sets, data.more, each, at)}</span>
-            <span class="mono small" title={each.head.sha}>{head(each)}</span>
-            <span class="mono small muted">{fmtInstant(parseInstant(each.recorded_at))}</span>
-            <span class="mono small muted">{each.policy.name}@{each.policy.version ?? '—'}</span>
-            <span class="small muted push">{count} {count === 1 ? 'execution' : 'executions'}{each.generation === data.current ? ' · latest' : ''}</span>
-          </svelte:element>
-        {/each}
-      </nav>
-      {#if data.more}<p class="note">The newest {REVIEW_SET_ROWS} member records are listed. Open an earlier set by its link.</p>{/if}
+      <div class="section-head"><h2 class="h" id="review-sets-heading">Reviews{#if history.state === 'populated'} · {history.data.reviews.length}{history.data.next ? '+' : ''}{/if}</h2></div>
+      {#if history.state === 'populated'}
+        <nav class="sets" aria-label="Reviews of #{input.number}">
+          {#each history.data.reviews as each (each.generation)}
+            {@const to = go(each === latest ? openReview() : openReview(each.generation))}
+            <svelte:element this={to.tag} class="setrow" aria-current={each.generation === generation ? 'true' : undefined} {...to.attrs}>
+              <span class="mono" title={each.generation}>{fmtShortId(each.generation)}</span>
+              <span class="small">{cause(each)}</span>
+              <span class="mono small" title={each.head_sha}>{head(each)}</span>
+              <span class="mono small muted push">{fmtInstant(parseInstant(each.observed_at))}{each === latest ? ' · latest' : ''}</span>
+            </svelte:element>
+          {/each}
+        </nav>
+      {:else if history.state === 'empty'}
+        <p class="note">{history.reason}</p>
+      {:else}
+        <EmptyState state={history.state} problem={history.problem} />
+      {/if}
+      {#if input.history || (history.state === 'populated' && history.data.next)}
+        <p class="note pager">
+          {#if input.history}{@render nav(openReview(generation, { history: null }), 'Newest reviews')}{/if}
+          {#if history.state === 'populated' && history.data.next}{@render nav(openReview(generation, { history: history.data.next }), 'Older reviews')}{/if}
+        </p>
+      {/if}
     </section>
 
-    {#if !set}
+    {#if !selected}
+      <p class="note box">Choose a review to see its members.</p>
+    {:else if selected.state === 'empty'}
       <div class="banner warn" role="status">
-        Review set {fmtShortId(input.generation ?? '')} is not retained for this pull request.
-        {@render nav(openSet(), `Latest set ${fmtShortId(data.current)}`)}
+        {#if input.members}
+          {selected.reason}
+          {@render nav(openReview(generation), 'First members')}
+        {:else}
+          Review {fmtShortId(generation ?? '')} is not retained for this pull request.
+          {@render nav(openReview(), 'Latest review')}
+        {/if}
       </div>
-    {:else}
-      {#if input.generation && set.generation !== data.current}
+    {:else if selected.state !== 'populated'}
+      <EmptyState state={selected.state} problem={selected.problem} />
+    {:else if page}
+      {@const review = page.review}
+      {#if input.generation && latest && review.generation !== latest.generation}
         <div class="banner" role="status">
-          You are viewing earlier review set {fmtShortId(set.generation)}. This link stays on it.
-          {@render nav(openSet(), `Latest set ${fmtShortId(data.current)}`)}
+          You are viewing earlier review {fmtShortId(review.generation)}. This link stays on it.
+          {@render nav(openReview(undefined, { history: null }), `Latest review ${fmtShortId(latest.generation)}`)}
+        </div>
+      {:else if input.generation && latest}
+        <div class="banner" role="status">
+          Pinned to {fmtShortId(review.generation)}, the latest review when this link was made.
+          {@render nav(openReview(undefined, { history: null }), 'Follow the latest review')}
         </div>
       {:else if input.generation}
         <div class="banner" role="status">
-          Pinned to {fmtShortId(set.generation)}, the latest set when this link was made.
-          {@render nav(openSet(), 'Follow the latest set')}
+          You are viewing review {fmtShortId(review.generation)}. This link stays on it.
+          {@render nav(openReview(undefined, { history: null }), 'Follow the latest review')}
         </div>
       {/if}
       <section class="section" aria-labelledby="review-members-heading">
-        <div class="section-head"><h2 class="h" id="review-members-heading">{fmtShortId(set.generation)} · {occurrence(data.sets, data.more, set, data.sets.findIndex((each) => each.generation === set.generation))} · {head(set)}</h2></div>
-        {#if !set.complete}
-          <p class="note box">{set.members.filter((member) => member.retained).length} of {set.members.length} member records are retained. This set is incomplete.</p>
+        <div class="section-head"><h2 class="h" id="review-members-heading">{fmtShortId(review.generation)} · {cause(review)} · {head(review)} · {fmtInstant(parseInstant(review.observed_at))}</h2></div>
+        {#if page.executions.state !== 'populated'}
+          <p class="note box">Execution status is unavailable: {page.executions.state === 'empty' ? page.executions.reason : `${page.executions.problem.title} (${page.executions.problem.code})`}</p>
         {/if}
-        <div class="outs-wrap" role="region" aria-label="Members of review set {fmtShortId(set.generation)}" tabindex="-1">
+        {#if page.failed && page.failed.state !== 'populated'}
+          <p class="note box">Failed requirements are unavailable: {page.failed.state === 'empty' ? page.failed.reason : `${page.failed.problem.title} (${page.failed.problem.code})`}</p>
+        {/if}
+        <div class="outs-wrap" role="region" aria-label="Members of review {fmtShortId(review.generation)}" tabindex="-1">
           <table class="outs">
             <thead>
-              <tr><th scope="col">Execution</th><th scope="col">Verifier</th><th scope="col">Status</th><th scope="col">Verdict</th><th scope="col">Failed requirements</th><th scope="col">Review report</th></tr>
+              <tr><th scope="col">Execution</th><th scope="col">Verifier</th><th scope="col">Admission</th><th scope="col">Status</th><th scope="col">Verdict</th><th scope="col">Failed requirements</th><th scope="col">Review report</th></tr>
             </thead>
             <tbody>
-              {#each set.members as member (member.execution_id)}
-                {@const verifier = member.verifier_card_uid}
-                {@const definition = verifierRef(verifier ? labels[verifier] : undefined)}
+              {#each page.members as member (member.execution_id)}
+                {@const execution = page.executions.state === 'populated' ? page.executions.data[member.execution_id] : undefined}
+                {@const failedIds = execution?.result_id && page.failed?.state === 'populated' ? (page.failed.data[execution.result_id] ?? []) : []}
                 <tr>
                   <td><div class="cellbox">{@render nav({ name: 'record.open', input: { execution_id: member.execution_id } }, fmtShortId(member.execution_id), member.execution_id)}</div></td>
-                  <td><div class="cellbox">{#if verifier && definition}{@render nav({ name: 'card.open', input: { card_ref: definition } }, labels[verifier], verifier)}{:else if verifier}<span class="mono" title={verifier}>{fmtShortId(verifier)}</span>{:else}<span class="muted mono">—</span>{/if}</div></td>
-                  <td><div class="cellbox">{#if member.status}<StatusMark value={member.status} />{:else}<span class="muted">record not retained</span>{/if}</div></td>
-                  <td><div class="cellbox">{#if member.verdict}<StatusMark value={member.verdict} badge />{:else}<span class="muted">none</span>{/if}</div></td>
-                  <td><div class="cellbox">{#if member.failed.length}<span class="mono c-danger">{member.failed.join(', ')}</span>{:else}<span class="muted mono">—</span>{/if}</div></td>
-                  <td><div class="cellbox">{#if !member.status}<span class="muted mono">—</span>{:else if ['pending', 'running', 'retrying', 'waiting'].includes(member.status)}<span class="small muted">after it settles</span>{:else}{@render nav({ name: 'report.open', input: { execution_id: member.execution_id } }, 'Open review report')}{/if}</div></td>
+                  <td><div class="cellbox">{@render nav({ name: 'card.open', input: { card_ref: { kind: 'Verifier', name: member.verifier.name, version: member.verifier.version } } }, verifierOf(member), member.verifier.uid ?? undefined)}</div></td>
+                  <td><div class="cellbox" data-admission={member.admission_disposition}>{#if member.admission_disposition === 'refused'}<span class="c-danger">✕ refused</span>{#if member.refusal_code}<span class="mono small muted" title={member.refusal_message ?? undefined}>{member.refusal_code}</span>{/if}{:else}<span class="muted">{member.admission_disposition}</span>{/if}</div></td>
+                  <td><div class="cellbox">{#if execution}<StatusMark value={execution.status} />{:else if page.executions.state === 'populated'}<span class="muted">no execution evidence</span>{:else}<span class="muted">unavailable</span>{/if}</div></td>
+                  <td><div class="cellbox">{#if execution?.verdict}<StatusMark value={execution.verdict} badge />{:else}<span class="muted">none</span>{/if}</div></td>
+                  <td><div class="cellbox">{#if failedIds.length}<span class="mono c-danger">{failedIds.join(', ')}</span>{:else}<span class="muted mono">—</span>{/if}</div></td>
+                  <td><div class="cellbox">{#if !execution}<span class="muted mono">—</span>{:else if OPEN.includes(execution.status)}<span class="small muted">after it settles</span>{:else}{@render nav({ name: 'report.open', input: { execution_id: member.execution_id } }, 'Open review report')}{/if}</div></td>
                 </tr>
               {/each}
             </tbody>
           </table>
         </div>
-        <p class="note">Each Verifier records its own status and verdict. A review set has no combined verdict.</p>
+        {#if input.members || page.next}
+          <p class="note pager">
+            {#if input.members}{@render nav(openReview(review.generation), 'First members')}{/if}
+            {#if page.next}{@render nav(openReview(review.generation, { members: page.next }), 'More members')}{/if}
+          </p>
+        {/if}
+        <p class="note">Each Verifier records its own status and verdict. A review has no combined verdict.</p>
       </section>
     {/if}
   {:else if result.state === 'loading'}
-    <EmptyState state="loading" title="Loading review sets of {pull}" />
+    <EmptyState state="loading" title="Loading reviews of #{input.number}" />
   {:else if result.state === 'empty'}
     <EmptyState state="empty" title={result.reason} />
   {:else}
@@ -177,5 +200,9 @@
   }
   .push {
     margin-left: auto;
+  }
+  .pager {
+    display: flex;
+    gap: 14px;
   }
 </style>

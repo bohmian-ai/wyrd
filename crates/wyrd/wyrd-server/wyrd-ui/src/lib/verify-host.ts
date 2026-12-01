@@ -6,7 +6,7 @@
  * same exact selection.
  */
 import type { ActionIntent } from 'wyrd-ai-ui';
-import { sortColumns, type ExecutionInput } from 'wyrd-ai-ui/loaders';
+import { sortColumns, type ExecutionInput, type PullRequestRef } from 'wyrd-ai-ui/loaders';
 import { step, type HostStep, type ObserveState } from './observe-host';
 import { pullHref } from './repositories-host';
 
@@ -58,7 +58,7 @@ export function whereText(state: ObserveState): string {
 /** Where a Verify intent leads: one exact execution's page, a pull request's review sets (a path under the tenant), or the step Observe's grammar gives the same intent. */
 export function verifyStep(state: ObserveState, intent: ActionIntent, back: string): HostStep | { readonly open: string } | { readonly pull: string } {
   const input = intent.input as Record<string, unknown>;
-  if (intent.name === 'pull_request.open') return { pull: pullHref('', input.repository as string, input.number as number, input.generation as string | undefined) };
+  if (intent.name === 'pull_request.open') return { pull: pullHref('', input as unknown as PullRequestRef) };
   if (intent.name === 'record.open') return typeof input.execution_id === 'string' ? { open: input.execution_id } : { unavailable: 'Verify opens executions only' };
   // A pressed facet value is its filter's off switch: the rail is the only place a filter is added or removed.
   const applied = state.where.filter((clause) => clause.column !== input.column || clause.value !== input.value || clause.not);

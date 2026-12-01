@@ -1,28 +1,33 @@
-import { loadPanel, verifierLabels, type Problem, type ReviewSetsProps } from 'wyrd-ai-ui/loaders';
+import { loadReview, validatePanel, type ReviewSetsInput } from 'wyrd-ai-ui/loaders';
 import { nodeExecutor } from 'wyrd-ai-ui/node';
 import { reject } from '$lib/server/auth/session';
+import { readCursor } from '$lib/repositories-host';
 import type { PageServerLoad } from './$types';
 
 /**
- * One pull request's review sets as this tenant's browser session. The path
- * names the Repository Card and the pull request, and `set` in the URL pins
- * one exact review set; the catalog schema validates them before any read.
- * The sets are read from retained records alone, so neither the Repository
- * Card nor the GitHub connection has to be readable. The selected set's
- * Verifiers are named by one UID lookup: refused, each member shows its
- * Verifier's UID.
+ * The selected review of one pull request: its member page (P2), their
+ * executions (P3) and failed requirements (P4). A pinned `set` is read
+ * beside the history; with none, the latest review is the history's first
+ * row, so only then does this wait for the history. A continued history page
+ * without a pin selects nothing rather than guess. Following the member
+ * pages reruns this read alone.
  */
-export const load: PageServerLoad = async ({ locals, params, url, request }) => {
+export const load: PageServerLoad = async ({ locals, params, url, request, parent }) => {
   const session = locals.browserSession ?? reject('unauthenticated');
-  const executor = nodeExecutor(session.client());
+  const host = url.searchParams.get('host');
+  const repository_id = url.searchParams.get('repository_id');
+  if (!host || !repository_id) return {};
   const set = url.searchParams.get('set');
-  const pull = { name: params.name, number: Number(params.number) };
-  const input = { repository: pull.name, number: pull.number, ...(set === null ? {} : { generation: set }) };
-  const sets = (await loadPanel('ReviewSets', input, { executor, signal: request.signal })) as ReviewSetsProps | Problem;
-  if ('code' in sets || sets.result.state !== 'populated' || !sets.result.data.selected) return { ...pull, sets, labels: {} };
-  const labels = await verifierLabels(
-    sets.result.data.selected.members.map((member) => member.verifier_card_uid),
-    { executor, signal: request.signal }
-  );
-  return { ...pull, sets, labels };
+  const members = readCursor(url.searchParams, 'members');
+  const valid = validatePanel('ReviewSets', { host, repository_id, number: Number(params.number), ...(set === null ? {} : { generation: set }), ...(members ? { members } : {}) });
+  if ('code' in valid) return {};
+  const input = valid.input as ReviewSetsInput;
+  let generation = input.generation;
+  if (!generation) {
+    const layout = await parent();
+    if (layout.historyCursor || !layout.history || layout.history.state !== 'populated') return { generation: input.generation, membersCursor: members };
+    generation = layout.history.data.reviews[0].generation;
+  }
+  const selected = await loadReview(input, generation, { executor: nodeExecutor(session.client()), signal: request.signal });
+  return { ...(input.generation ? { generation: input.generation } : {}), ...(members ? { membersCursor: members } : {}), selected };
 };

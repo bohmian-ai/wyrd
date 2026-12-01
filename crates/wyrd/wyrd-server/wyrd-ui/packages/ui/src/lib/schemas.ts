@@ -166,11 +166,19 @@ export const RepositoryPolicyInputSchema = z
   .object({ cardRef: CardRefSchema.extend({ kind: z.literal('Repository') }), declaration: z.enum(['yaml', 'toml']).optional() })
   .strict();
 
-/** One pull request of one Repository Card and, when known, one of its review sets: what a link to its review sets names. */
-export const PullRequestRefSchema = z.object({ repository: z.string().min(1).max(200), number: z.number().int().min(1), generation: z.string().min(1).max(64).optional() }).strict();
+/** A pull request's provider identity: the provider web host and the stable base repository id. */
+const pullRequestIdentity = { host: z.string().min(1).max(255), repository_id: z.string().min(1).max(64) };
 
-/** One pull request of one Repository Card, by the Card name its admissions recorded and its number, and, for a pinned link, one exact review set. */
-export const ReviewSetsInputSchema = PullRequestRefSchema;
+/**
+ * One pull request of one Repository Card, by the Card name a host routes by
+ * and its number, and when known its provider identity and one exact review
+ * set: what a link to its reviews names. A link without the identity is
+ * resolved once through the Repository Card.
+ */
+export const PullRequestRefSchema = z
+  .object({ repository: z.string().min(1).max(200), number: z.number().int().min(1), ...pullRequestIdentity, generation: z.string().min(1).max(64) })
+  .partial({ host: true, repository_id: true, generation: true })
+  .strict();
 
 /** The input of `RepositoryDeclare`: the provider's stable id of one reachable repository. */
 export const RepositoryDeclareInputSchema = z.object({ repositoryId: z.string().min(1).max(64) }).strict();
@@ -260,12 +268,18 @@ const SPAN_FILTERS = [
  * direct execution is never queued: `completed` once its result is visible,
  * else `not recorded`.
  */
-// Every read of this population binds its range first, so `$1` here is the range start. An execution's
-// states and result are recorded after its input, so the joins read from that start on, with an hour of
-// slack for clocks, and never the tenant's whole history.
+// A range read binds its range first, so `$1` there is the range start. An execution's states and result are
+// recorded after its input, so the joins read from that start on, with an hour of slack for clocks, and never
+// the tenant's whole history.
 // ponytail: states and results stay unbounded above, since work accepted in the range may end any time later.
 const SINCE = "$1::timestamptz - INTERVAL '1 hour'";
-const EXECUTIONS =
+/**
+ * The execution population over one source predicate: `events` selects the
+ * status and checkpoint rows, `results` (empty or ending in AND) narrows the
+ * selected result, and `inputs` (empty or a WHERE) the input records. Range
+ * and identity reads share this one status and result selection.
+ */
+const executionSource = (events: string, results: string, inputs: string) =>
   '(SELECT i.execution_id, i.recorded_at, i.verifier_card_uid, i.binding_id, i.group_id, i.origin, i.run_id, ' +
   'i.subject_kind, i.subject_name, i.subject_version, i.subject_card_uid, i.workload_card_uid, i.service_name, i.service_version, i.deployment_environment, ' +
   // A pull request execution's Repository Card and number as one value, the review set that admitted it, the head it
@@ -283,10 +297,18 @@ const EXECUTIONS =
       last_value(value -> 'terminal' ->> 'result_id' ORDER BY sequence, event_id)
         FILTER (WHERE event = 'checkpoint') AS result_id
     FROM bifrost.verification.execution_events
-    WHERE event IN ('status', 'checkpoint') AND occurred_at >= ${SINCE}
+    WHERE ${events} AND event IN ('status', 'checkpoint')
     GROUP BY execution_id
   ) s ON s.execution_id = i.execution_id ` +
-  `LEFT JOIN bifrost.verification.results r ON r.execution_id = i.execution_id AND r.ended_at >= ${SINCE} AND (i.origin = 'direct' OR r.result_id = s.result_id)) AS executions`;
+  `LEFT JOIN bifrost.verification.results r ON r.execution_id = i.execution_id AND ${results}(i.origin = 'direct' OR r.result_id = s.result_id)${inputs}) AS executions`;
+const EXECUTIONS = executionSource(`occurred_at >= ${SINCE}`, `r.ended_at >= ${SINCE} AND `, '');
+
+/**
+ * The same population for exactly the executions `ids` names, such as
+ * `$1, $2`: one identity lookup with no time window, so an execution of any
+ * age keeps its recorded status and selected result.
+ */
+export const executionsById = (ids: string): string => executionSource(`execution_id IN (${ids})`, '', ` WHERE i.execution_id IN (${ids})`);
 
 /**
  * The Observe signals and their canonical tables, and Verify's `executions`:
@@ -384,6 +406,16 @@ export function cursorColumns(signal: Signal, sort?: ListSort): readonly string[
 
 /** One page cursor: the cursor columns' values of the row a page starts after or ends before. */
 const cursor = z.array(queryParam).min(1).max(8);
+
+/**
+ * One pull request by its provider identity and number, and, for a pinned
+ * link, one exact review generation. `history` continues the review history
+ * after one generation and `members` the selected review's members after
+ * one member, each as that row's cursor values.
+ */
+export const ReviewSetsInputSchema = z
+  .object({ ...pullRequestIdentity, number: z.number().int().min(1), generation: z.string().min(1).max(64).optional(), history: cursor.optional(), members: cursor.optional() })
+  .strict();
 
 /** One WHERE clause: a column equal to a bound value, or with `not`, distinct from it. A null value matches an unset column. */
 export const FilterSchema = z.object({ column: z.string().min(1), value: queryParam, not: z.boolean().optional() }).strict();
@@ -699,13 +731,14 @@ export const components = {
   },
   ReviewSets: {
     description:
-      "One pull request of a Repository: its retained review sets newest first, the latest or one pinned set selected, and that set's frozen members, each with its own status, verdict and failed requirements. A set has no combined verdict.",
+      "One pull request by its provider identity: its retained review generations newest first, 50 per page, the latest or one pinned generation selected, and that generation's frozen members 50 per page, each with its own recorded admission, execution status, verdict and failed requirements. A generation has no combined verdict.",
     input: ReviewSetsInputSchema,
     states: ['populated', 'empty', 'denied', 'error', 'loading'],
     emits: {
       'review_set.open': {
-        description: 'Show one exact review set of this pull request, or with no generation follow the latest.',
-        input: z.object({ generation: z.string().min(1).max(64).optional() }).strict(),
+        description:
+          'Show one exact review generation of this pull request, or with no generation follow the latest; `history` continues the review history and `members` the generation\'s members after the given row.',
+        input: z.object({ generation: z.string().min(1).max(64).optional(), history: cursor.optional(), members: cursor.optional() }).strict(),
         completion: 'host-navigation'
       },
       'record.open': { description: 'Open one exact member execution.', input: z.object({ execution_id: z.string().min(1).max(200) }).strict(), completion: 'host-navigation' },
@@ -784,7 +817,7 @@ export const components = {
         completion: 'host-navigation'
       },
       'record.open': { description: 'Open the exact trace an input names, read with the viewer\'s current permissions.', input: spanRef, completion: 'host-navigation' },
-      'pull_request.open': { description: 'Open the review sets of the pull request this execution was admitted for, pinned to its own review set.', input: PullRequestRefSchema, completion: 'host-navigation' },
+      'pull_request.open': { description: 'Open the reviews of the pull request this execution was admitted for, pinned to its own review generation when it was recorded.', input: PullRequestRefSchema, completion: 'host-navigation' },
       'card.open': openCard
     }
   },
@@ -882,7 +915,9 @@ export type RepositoryIndexInput = z.infer<typeof RepositoryIndexInputSchema>;
 export type RepositoryPolicyInput = z.infer<typeof RepositoryPolicyInputSchema>;
 /** A validated `RepositoryDeclare` input. */
 export type RepositoryDeclareInput = z.infer<typeof RepositoryDeclareInputSchema>;
-/** One pull request whose review sets are read. */
+/** A link to one pull request's reviews. */
+export type PullRequestRef = z.infer<typeof PullRequestRefSchema>;
+/** One pull request whose review generations are read. */
 export type ReviewSetsInput = z.infer<typeof ReviewSetsInputSchema>;
 /** A validated `GithubIntegration` input. */
 export type GithubIntegrationInput = z.infer<typeof GithubIntegrationInputSchema>;

@@ -59,6 +59,65 @@ pub(crate) fn install_query_span_propagation() {
     let _already_installed = datafusion::common::runtime::set_join_set_tracer(&TRACER);
 }
 
+/// Carries the spawning task's span and CPU lanes into every task Vortex
+/// spawns for an Oracle or Forge scan.
+///
+/// The Vortex counterpart of [`QuerySpanJoinSetTracer`]: a scan decodes on
+/// tasks it spawns through its session's runtime, outside the laned poll that
+/// drives the scan, so without this the decode would run beside the lane its
+/// query holds. Work spawned from laned execution runs each poll on the
+/// spawner's lanes as the same work. Blocking IO takes no lane, because a
+/// lane is never held across IO.
+struct LanedVortexExecutor;
+
+impl vortex::io::runtime::Executor for LanedVortexExecutor {
+    /// Spawns `future` on the current Tokio runtime inside the span current at
+    /// spawn time, on the spawner's lanes when the spawner is laned.
+    fn spawn(&self, future: BoxFuture<'static, ()>) -> vortex::io::runtime::AbortHandleRef {
+        let future = future.instrument(Span::current());
+        let handle = tokio::runtime::Handle::current();
+        Box::new(
+            match Inherited::current() {
+                Some(inherited) => handle.spawn(inherited.laned(future)),
+                None => handle.spawn(future),
+            }
+            .abort_handle(),
+        )
+    }
+
+    /// Spawns CPU-bound `cpu` as a future, as Vortex's Tokio runtime does, so
+    /// it runs on the spawner's lanes when the spawner is laned.
+    fn spawn_cpu(
+        &self,
+        cpu: Box<dyn FnOnce() + Send + 'static>,
+    ) -> vortex::io::runtime::AbortHandleRef {
+        self.spawn(Box::pin(async move { cpu() }))
+    }
+
+    /// Spawns blocking IO on Tokio's blocking pool, without a lane.
+    fn spawn_blocking_io(
+        &self,
+        task: Box<dyn FnOnce() + Send + 'static>,
+    ) -> vortex::io::runtime::AbortHandleRef {
+        Box::new(
+            tokio::runtime::Handle::current()
+                .spawn_blocking(task)
+                .abort_handle(),
+        )
+    }
+}
+
+/// The process's Vortex runtime handle for Oracle and Forge scans: the
+/// current Tokio runtime behind [`LanedVortexExecutor`].
+///
+/// The executor is owned once per process; the handle holds it weakly, as
+/// Vortex's own `TokioRuntime::current` does.
+pub(crate) fn laned_vortex_runtime() -> vortex::io::runtime::Handle {
+    static EXECUTOR: std::sync::LazyLock<std::sync::Arc<dyn vortex::io::runtime::Executor>> =
+        std::sync::LazyLock::new(|| std::sync::Arc::new(LanedVortexExecutor));
+    vortex::io::runtime::Handle::new(std::sync::Arc::downgrade(&EXECUTOR))
+}
+
 /// Returns the closed metric label every Oracle metric family uses for a class.
 pub(crate) const fn query_class_label(class: QueryClass) -> &'static str {
     match class {
@@ -513,6 +572,35 @@ pub fn record_exchange_transfer(batches: u64, bytes: u64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Vortex work spawned from a laned poll runs as the spawner's work, and
+    /// work spawned outside lanes runs unlaned.
+    ///
+    /// # Panics
+    /// Panics when the spawned decode does not see the spawner's work context.
+    #[tokio::test]
+    async fn vortex_spawns_inherit_the_spawners_lane() {
+        use wyrd_runtime::resources::{ProcessResources, WorkContext, Workload};
+
+        let runtime = super::laned_vortex_runtime();
+        let resources = ProcessResources::new(std::num::NonZeroUsize::MIN, 1 << 30, 1 << 30);
+        let workloads = resources.workloads();
+        let operation = workloads.begin(Workload::Bifrost, None, None);
+        let lanes = workloads.lanes();
+
+        let laned = lanes
+            .laned(
+                operation.context(),
+                std::future::poll_fn(|_| {
+                    std::task::Poll::Ready(runtime.spawn_cpu(WorkContext::current))
+                }),
+            )
+            .await;
+        assert_eq!(laned.await, Some(operation.context()));
+
+        let unlaned = runtime.spawn_cpu(WorkContext::current);
+        assert_eq!(unlaned.await, None);
+    }
 
     /// A multi-partition plan run inside laned Bifrost work evaluates its
     /// partitions on tasks `DataFusion` spawns, and each of those runs on the

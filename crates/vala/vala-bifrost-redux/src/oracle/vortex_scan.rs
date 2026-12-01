@@ -31,7 +31,6 @@ use vortex::buffer::{Alignment, ByteBuffer};
 use vortex::error::{VortexError, VortexResult};
 use vortex::file::{Footer, OpenOptionsSessionExt, VortexFile};
 use vortex::io::object_store::ObjectStoreReadAt;
-use vortex::io::runtime::tokio::TokioRuntime;
 use vortex::io::session::RuntimeSessionExt;
 use vortex::io::{CoalesceConfig, VortexReadAt};
 use vortex::layout::segments::{SegmentCache, SegmentId};
@@ -42,6 +41,7 @@ use wyrd_spec::DataTenantId;
 use wyrd_spec::vala::error::BifrostError;
 
 use super::exec::{HotObjects, mark_vortex_stale};
+use super::telemetry::laned_vortex_runtime;
 use crate::catalog::iceberg_storage::BifrostIcebergStorage;
 use crate::storage::RangeCache;
 use crate::vortex::{SealRefusal, VortexSeal, bifrost_session, storage_schema};
@@ -264,7 +264,7 @@ pub(super) fn vortex_source(
     tenant: DataTenantId,
     schema: &SchemaRef,
 ) -> Arc<dyn FileSource> {
-    let session = bifrost_session(TokioRuntime::current());
+    let session = bifrost_session(laned_vortex_runtime());
     let source = VortexSource::new(TableSchema::from(Arc::clone(schema)), session.clone())
         .with_projection_pushdown(true);
     tenant_reads(source, &session, objects, tenant)
@@ -277,7 +277,7 @@ pub(super) fn vortex_source(
 /// decoded scans read with the Bifrost session and are bound to the
 /// follower's tenant reads by [`bind_warehouse_source`].
 pub(super) fn vortex_stage_codec() -> VortexPhysicalCodec {
-    VortexPhysicalCodec::new(bifrost_session(TokioRuntime::current()))
+    VortexPhysicalCodec::new(bifrost_session(laned_vortex_runtime()))
 }
 
 /// `source`, a Vortex scan a distributed stage decoded, bound to `tenant`'s
@@ -294,7 +294,7 @@ pub(super) fn bind_warehouse_source(
 ) -> Arc<dyn FileSource> {
     tenant_reads(
         source.clone(),
-        &bifrost_session(TokioRuntime::current()),
+        &bifrost_session(laned_vortex_runtime()),
         &HotObjects::Warehouse(Arc::clone(storage)),
         tenant,
     )
@@ -367,7 +367,7 @@ pub(super) async fn cache_footer(
     {
         return Ok(footer);
     }
-    let session = bifrost_session(TokioRuntime::current());
+    let session = bifrost_session(laned_vortex_runtime());
     let reads = Arc::new(StaleMarkingReads {
         inner: Arc::new(ObjectStoreReadAt::new(
             Arc::clone(store),

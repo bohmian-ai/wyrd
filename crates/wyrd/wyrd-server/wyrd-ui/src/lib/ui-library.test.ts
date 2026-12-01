@@ -1515,7 +1515,7 @@ test('TASK-004: Canonical signal interactions', async () => {
   // Log detail binds its full key.
   const detail = recording(() => ({ ok: true, value: logRow }));
   await loadRecordDetail({ log: LOG }, { executor: detail.executor });
-  expect(detail.calls[0].request).toMatchObject({ params: [LOG.time_unix_nano, LOG.observed_time_unix_nano, LOG.wyrd_request_id] });
+  expect(detail.calls[0].request).toMatchObject({ params: [LOG.time_unix_nano, LOG.wyrd_row_id] });
   // Cost is summed per recorded currency, scoped by a bound Card uid, per bucket and over the range.
   expect(statQueries({ stats: ['cost'], scope: { column: 'workload_card_uid', uid: 'card_01HX' } }, RANGE, '5 minutes')).toEqual([
     {
@@ -1672,8 +1672,8 @@ test('TASK-004: Canonical signal interactions', async () => {
       state: 'populated',
       data: {
         rows: {
-          columns: [...columns, 'trace_id', 'span_id', 'observed_time_unix_nano', 'wyrd_request_id'].map((name) => ({ name, data_type: 'Utf8', nullable: true })),
-          rows: [[...columns.map((column) => `${column} value`), TRACE, '00f067aa0ba902b7', '2026-10-20T12:00:00Z', 'r1']],
+          columns: [...columns, 'trace_id', 'span_id', 'wyrd_row_id'].map((name) => ({ name, data_type: 'Utf8', nullable: true })),
+          rows: [[...columns.map((column) => `${column} value`), TRACE, '00f067aa0ba902b7', '019a0000000070008000000000000001']],
           terminal: { outcome: 'success', row_count: 1, warnings: [] }
         }
       }

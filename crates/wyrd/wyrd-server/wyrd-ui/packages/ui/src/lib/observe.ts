@@ -360,7 +360,7 @@ export async function loadFacetRail(input: FacetRailInput, context: LoadContext)
 export const KEY_COLUMNS: Record<Signal, readonly string[]> = {
   traces: ['trace_id', 'span_id', 'duration_nano'],
   spans: ['trace_id', 'span_id', 'parent_span_id'],
-  logs: ['trace_id', 'span_id', 'observed_time_unix_nano', 'wyrd_request_id', 'severity_number'],
+  logs: ['trace_id', 'span_id', 'wyrd_row_id', 'severity_number'],
   metrics: [],
   executions: ['execution_id', 'subject_kind', 'subject_version', 'subject_card_uid', 'result_id', 'binding_id', 'workload_card_uid']
 };
@@ -394,7 +394,7 @@ interface OrderKey {
 }
 
 /** Binary identity columns a list reads and orders as lowercase hex, which orders as their bytes. */
-const HEX: readonly string[] = [...IDS, 'parent_span_id', 'series_id'];
+const HEX: readonly string[] = [...IDS, 'parent_span_id', 'series_id', 'wyrd_row_id'];
 
 /** A column as the order compares it: an id by its lowercase hex. */
 const ordered = (column: string) => (HEX.includes(column) ? `encode(${column}, 'hex')` : column);
@@ -2032,13 +2032,7 @@ export async function loadRecordTable(input: RecordTableInput, context: LoadCont
     // The first page reached backward reads again forward, so it is full.
     if (input.before && !more) return loadRecordTable({ ...input, before: undefined }, context);
     const at = (row: readonly unknown[] | undefined) => (row ? cursorColumns(input.signal, input.sort).map((column) => row[columnIndex(rows, column)] as QueryParam) : undefined);
-    const same = (a: readonly unknown[], b: readonly unknown[]) => JSON.stringify(at(a)) === JSON.stringify(at(b));
-    let kept = rows.rows.slice(0, limit);
-    // Points without a stored identity may share a whole cursor: a page ends before such a group rather than inside it, unless the group fills the page.
-    if (more && same(rows.rows[limit - 1], rows.rows[limit])) {
-      const whole = kept.filter((row) => !same(row, rows.rows[limit]));
-      if (whole.length) kept = whole;
-    }
+    const kept = rows.rows.slice(0, limit);
     rows = { ...rows, rows: input.before ? kept.reverse() : kept };
     page = { older: more || input.before ? at(rows.rows.at(-1)) : undefined, newer: input.after || input.before ? at(rows.rows[0]) : undefined };
   }
@@ -2082,10 +2076,8 @@ export async function loadTraceWaterfall(input: TraceWaterfallInput, context: Lo
 export function detailQuery(input: RecordDetailInput): Executed {
   if ('log' in input)
     return {
-      sql:
-        `SELECT * FROM ${SIGNALS.logs.table} WHERE time_unix_nano = $1::timestamptz AND observed_time_unix_nano = $2::timestamptz ` +
-        'AND wyrd_request_id = $3',
-      params: [input.log.time_unix_nano, input.log.observed_time_unix_nano, input.log.wyrd_request_id]
+      sql: `SELECT * FROM ${SIGNALS.logs.table} WHERE time_unix_nano = $1::timestamptz AND wyrd_row_id = decode($2, 'hex')`,
+      params: [input.log.time_unix_nano, input.log.wyrd_row_id]
     };
   return {
     sql: `SELECT * FROM ${SIGNALS.spans.table} WHERE trace_id = decode($1, 'hex') AND span_id = decode($2, 'hex')`,
@@ -2099,7 +2091,7 @@ export async function loadRecordDetail(input: RecordDetailInput, context: LoadCo
   const [read] = await context.executor.run([query(plan.sql, plan.params, 10)], context.signal);
   if (!read.ok) return { input, result: failed(read.problem) };
   if (read.value.rows.length === 0) {
-    const what = 'log' in input ? `log record written by ${input.log.wyrd_request_id}` : `span ${input.spanId} of trace ${input.traceId}`;
+    const what = 'log' in input ? `log record ${input.log.wyrd_row_id}` : `span ${input.spanId} of trace ${input.traceId}`;
     return { input, result: { state: 'empty', data: read.value, reason: `No retained ${what} you may read.` } };
   }
   return { input, result: { state: 'populated', data: read.value } };

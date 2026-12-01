@@ -3616,19 +3616,14 @@
                         "type": "string",
                         "minLength": 1
                       },
-                      "observed_time_unix_nano": {
-                        "type": "string",
-                        "minLength": 1
-                      },
-                      "wyrd_request_id": {
+                      "wyrd_row_id": {
                         "type": "string",
                         "minLength": 1
                       }
                     },
                     "required": [
                       "time_unix_nano",
-                      "observed_time_unix_nano",
-                      "wyrd_request_id"
+                      "wyrd_row_id"
                     ],
                     "additionalProperties": false
                   }
@@ -3931,19 +3926,14 @@
                     "type": "string",
                     "minLength": 1
                   },
-                  "observed_time_unix_nano": {
-                    "type": "string",
-                    "minLength": 1
-                  },
-                  "wyrd_request_id": {
+                  "wyrd_row_id": {
                     "type": "string",
                     "minLength": 1
                   }
                 },
                 "required": [
                   "time_unix_nano",
-                  "observed_time_unix_nano",
-                  "wyrd_request_id"
+                  "wyrd_row_id"
                 ],
                 "additionalProperties": false
               }

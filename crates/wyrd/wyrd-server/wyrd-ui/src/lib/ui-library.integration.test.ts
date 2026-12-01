@@ -424,9 +424,9 @@ test('TASK-004: Authorized Observe across hosts', async ({ server, seeded }) => 
       expect(span.result.state === 'populated' && JSON.stringify(span.result.data.rows[0])).toContain('refund?');
       const logs = await loadRecordTable({ signal: 'logs' }, context);
       expect(logs.result.state, JSON.stringify(logs.result)).toBe('populated');
-      const [time, , , , , , , observed, request] = logs.result.state === 'populated' ? logs.result.data.rows.rows[0] : [];
+      const [time, , , , , , , rowId] = logs.result.state === 'populated' ? logs.result.data.rows.rows[0] : [];
       expect(logs.result.state === 'populated' && logs.result.data.rows.rows[0].slice(1, 7)).toEqual(['ERROR', 'ui-agent', 'search timed out', null, TRACE, 'b9c7c989f97918e1']);
-      const log = await loadRecordDetail({ log: { time_unix_nano: String(time), observed_time_unix_nano: String(observed), wyrd_request_id: String(request) } }, context);
+      const log = await loadRecordDetail({ log: { time_unix_nano: String(time), wyrd_row_id: String(rowId) } }, context);
       expect(log.result).toMatchObject({ state: 'populated', data: { rows: [expect.anything()] } });
       // Metrics keep their recorded type: the sum is integer-valued as exact decimal text, the gauge double-valued, neither zero-filled.
       const metrics = await loadRecordTable({ signal: 'metrics', columns: ['metric_name', 'metric_type', 'int_value', 'double_value', 'histogram_count'] }, context);
@@ -611,7 +611,7 @@ test('exact trace, span and log inspectors read one statement by identity and re
     resourceLogs: [{ resource: otlpResource('ui-agent'), scopeLogs: [{ scope, logRecords: Array.from({ length: 11 }, () => ({ timeUnixNano: nanos(late), observedTimeUnixNano: nanos(late), severityNumber: 9, severityText: 'INFO', body: { stringValue: 'copied' } })) }] }]
   });
   server.flushBifrost();
-  const identity = (list: ReturnType<typeof rowsOf>) => ({ time_unix_nano: String(columnOf(list, 'time_unix_nano')[0]), observed_time_unix_nano: String(columnOf(list, 'observed_time_unix_nano')[0]), wyrd_request_id: String(columnOf(list, 'wyrd_request_id')[0]) });
+  const identity = (list: ReturnType<typeof rowsOf>) => ({ time_unix_nano: String(columnOf(list, 'time_unix_nano')[0]), wyrd_row_id: String(columnOf(list, 'wyrd_row_id')[0]) });
   const tooLarge = { statements: 1, loaded: { result: { state: 'error', problem: { code: 'WYRD_VALA_413_QUERY_RESULT_TOO_LARGE' } } } };
 
   // Within their ceilings each reads its record, whatever range the board shows.
@@ -619,12 +619,109 @@ test('exact trace, span and log inspectors read one statement by identity and re
   expect([waterfall.statements, waterfall.loaded.result.state === 'populated' && waterfall.loaded.result.data.rows.length]).toEqual([1, 2]);
   const record = identity(rowsOf(await loadRecordTable({ signal: 'logs' }, context)));
   expect(await counted(() => loadRecordDetail({ log: record }, context))).toMatchObject({ statements: 1, loaded: { result: { state: 'populated', data: { rows: [expect.anything()] } } } });
-  // Past 10,000 spans or ten records, each is refused, never truncated.
+  // Past 10,000 spans or ten duplicate spans, each is refused, never truncated.
   expect(await counted(() => loadTraceWaterfall({ traceId: huge }, context))).toMatchObject(tooLarge);
   expect(await counted(() => loadRecordDetail({ traceId: copied, spanId: 'c'.repeat(16) }, context))).toMatchObject(tooLarge);
+  // Eleven tied logs in one export receive distinct server-stamped wyrd_row_ids, so opening one returns exactly one row.
   const copies = rowsOf(await loadRecordTable({ signal: 'logs' }, { ...context, range: { from: '2026-10-19T08:00:00Z', to: '2026-10-19T10:00:00Z' } }));
   expect(columnOf(copies, 'body_text')).toHaveLength(11);
-  expect(await counted(() => loadRecordDetail({ log: identity(copies) }, context))).toMatchObject(tooLarge);
+  expect(await counted(() => loadRecordDetail({ log: identity(copies) }, context))).toMatchObject({ statements: 1, loaded: { result: { state: 'populated', data: { rows: [expect.anything()] } } } });
+});
+
+test('byte-identical metric points and tied log records page forward and backward without loss or duplicates, and each tied log opens one detail row', async ({ server }) => {
+  const slug = 'ui-row-id-paging';
+  const key = server.bootstrapServiceInTenant(server.seedTenant(slug), ['admin'], `${slug}-admin`);
+  const at = '2026-10-19T05:00:00Z';
+  const scope = { name: 'wyrd-row-id-ties' };
+  const total = 120;
+
+  await exportOtlp(server, key, '/v1/metrics', {
+    resourceMetrics: [
+      {
+        resource: otlpResource('ui-agent'),
+        scopeMetrics: [
+          {
+            scope,
+            metrics: [
+              {
+                name: 'ui.tied.points',
+                unit: '1',
+                gauge: { dataPoints: Array.from({ length: total }, () => ({ timeUnixNano: nanos(at), asInt: '42' })) }
+              }
+            ]
+          }
+        ]
+      }
+    ]
+  });
+  await exportOtlp(server, key, '/v1/logs', {
+    resourceLogs: [
+      {
+        resource: otlpResource('ui-agent'),
+        scopeLogs: [
+          {
+            scope,
+            logRecords: Array.from({ length: total }, () => ({
+              timeUnixNano: nanos(at),
+              observedTimeUnixNano: nanos(at),
+              severityNumber: 9,
+              severityText: 'INFO',
+              body: { stringValue: 'identical tied log' }
+            }))
+          }
+        ]
+      }
+    ]
+  });
+  server.flushBifrost();
+
+  const context = { executor: nodeExecutor(WyrdClient.connect({ credential: key })), range: TIED_RANGE };
+  await vi.waitFor(async () => expect(rowsOf(await loadRecordTable({ signal: 'metrics' }, context))?.rows.rows).toHaveLength(50), { timeout: 30_000 });
+  await vi.waitFor(async () => expect(rowsOf(await loadRecordTable({ signal: 'logs' }, context))?.rows.rows).toHaveLength(50), { timeout: 30_000 });
+
+  const walkSignal = async (signal: 'metrics' | 'logs') => {
+    const forwardPages: ReturnType<typeof rowsOf>[] = [];
+    let after: ReturnType<typeof cursorOf>;
+    while (true) {
+      const page = rowsOf(await loadRecordTable({ signal, ...(after ? { after } : {}) }, context));
+      expect(page).toBeDefined();
+      forwardPages.push(page);
+      if (!page?.page?.older) break;
+      after = cursorOf(page.page.older);
+    }
+    const forwardIds = forwardPages.flatMap((page) => columnOf(page, 'wyrd_row_id').map(String));
+    expect(forwardPages.map((page) => page?.rows.rows.length)).toEqual([50, 50, 20]);
+    expect(forwardIds).toHaveLength(total);
+    expect(new Set(forwardIds).size).toBe(total);
+
+    const backwardPages: ReturnType<typeof rowsOf>[] = [forwardPages.at(-1)];
+    let before = cursorOf(forwardPages.at(-1)?.page?.newer);
+    while (before) {
+      const page = rowsOf(await loadRecordTable({ signal, before }, context));
+      expect(page).toBeDefined();
+      backwardPages.unshift(page);
+      before = cursorOf(page?.page?.newer);
+    }
+    const backwardIds = backwardPages.flatMap((page) => columnOf(page, 'wyrd_row_id').map(String));
+    expect(backwardIds).toEqual(forwardIds);
+    return { forwardPages, forwardIds };
+  };
+
+  await walkSignal('metrics');
+  const walkedLogs = await walkSignal('logs');
+  const allLogs = walkedLogs.forwardPages.flatMap((page) =>
+    columnOf(page, 'time_unix_nano').map((time, index) => ({
+      time_unix_nano: String(time),
+      wyrd_row_id: String(columnOf(page, 'wyrd_row_id')[index])
+    }))
+  );
+  for (const index of [0, 49, 50, 99, 100, total - 1]) {
+    const detail = await loadRecordDetail({ log: allLogs[index] }, context);
+    expect(detail.result.state).toBe('populated');
+    if (detail.result.state === 'populated') {
+      expect(detail.result.data.rows).toHaveLength(1);
+    }
+  }
 });
 
 /** One analytical read as the UI issues it. */

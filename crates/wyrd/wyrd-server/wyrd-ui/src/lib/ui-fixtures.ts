@@ -273,7 +273,7 @@ export const spans = result(
 
 /** Log records as the logs list reads them: shown columns, then the record key; 120 rows so pages and the read limit show. */
 export const logs = result(
-  [col('time_unix_nano', NS, false), col('severity_text'), col('service_name'), col('body_text'), col('exception_type'), col('trace_id'), col('span_id'), col('observed_time_unix_nano', NS, false), col('wyrd_request_id', 'Utf8', false), col('severity_number', 'Int32')],
+  [col('time_unix_nano', NS, false), col('severity_text'), col('service_name'), col('body_text'), col('exception_type'), col('trace_id'), col('span_id'), col('wyrd_row_id', 'Utf8', false), col('severity_number', 'Int32')],
   Array.from({ length: 120 }, (_, index) => {
     const at = `2026-10-20T11:${String(59 - Math.floor(index / 2)).padStart(2, '0')}:${index % 2 ? '10' : '40'}.518000000+00:00`;
     const error = index % 9 === 4;
@@ -285,8 +285,7 @@ export const logs = result(
       error ? 'TimeoutError' : null,
       index % 5 === 0 ? null : TRACE,
       index % 5 === 0 ? null : 'b9c7c989f97918e1',
-      at,
-      `req_${index}`,
+      `019a0000000070008000${String(index).padStart(12, '0')}`,
       error ? 17 : index % 3 === 0 ? 13 : 9
     ];
   })
@@ -353,10 +352,10 @@ export const bareSpan = result(spanRow.columns, [[...spanRow.rows[0].slice(0, 7)
 
 /** One stored log record, whole. */
 export const logRow = result(
-  [col('time_unix_nano', NS), col('observed_time_unix_nano', NS), col('wyrd_request_id'), col('severity_number', 'Int32'), col('severity_text'), col('service_name'), col('body', 'Variant'), col('trace_id'), col('span_id'), col('attributes', 'Variant'), col('exception_type')],
-  [['2026-10-20T11:58:02.410000000+00:00', '2026-10-20T11:58:02.411000000+00:00', 'req_01', 17, 'ERROR', 'search', 'search timed out', TRACE, 'b9c7c989f97918e1', { 'http.route': '/search', latency_ms: 1412 }, null]]
+  [col('time_unix_nano', NS), col('observed_time_unix_nano', NS), col('wyrd_request_id'), col('wyrd_row_id'), col('severity_number', 'Int32'), col('severity_text'), col('service_name'), col('body', 'Variant'), col('trace_id'), col('span_id'), col('attributes', 'Variant'), col('exception_type')],
+  [['2026-10-20T11:58:02.410000000+00:00', '2026-10-20T11:58:02.411000000+00:00', 'req_01', '019a0000000070008000000000000001', 17, 'ERROR', 'search', 'search timed out', TRACE, 'b9c7c989f97918e1', { 'http.route': '/search', latency_ms: 1412 }, null]]
 );
-export const LOG = { time_unix_nano: '2026-10-20T11:58:02.410000000+00:00', observed_time_unix_nano: '2026-10-20T11:58:02.411000000+00:00', wyrd_request_id: 'req_01' };
+export const LOG = { time_unix_nano: '2026-10-20T11:58:02.410000000+00:00', wyrd_row_id: '019a0000000070008000000000000001' };
 
 /** Verifier Card UIDs the execution rows name, and the names a host read for them. */
 export const VERIFIER_UIDS = { policy: '01a1e602-c0e3-7880-ad65-f29c521418cb', drift: '01a1e602-cb7f-7c63-bc0c-f6b307a7147e' } as const;
@@ -458,7 +457,7 @@ export function observeAnswer(sql: string): QueryResult | undefined {
   if (sql === AUTHORED_SQL) return authored;
   if (sql.includes("AS parent_span_id FROM bifrost.traces.spans")) return spans;
   if (sql.includes("encode(span_id, 'hex') AS span_id FROM bifrost.traces.spans")) return traces;
-  if (sql.includes('wyrd_request_id FROM bifrost.logs.records')) return logs;
+  if (sql.includes("encode(wyrd_row_id, 'hex') AS wyrd_row_id") && sql.includes('FROM bifrost.logs.records')) return logs;
   if (sql.includes('FROM bifrost.metrics.points') && !sql.includes(' AS n FROM')) return points;
   if (sql.includes('AS spans, count(*) FILTER')) return traceCounts;
   if (sql.includes("encode(parent_span_id, 'hex')")) return trace;

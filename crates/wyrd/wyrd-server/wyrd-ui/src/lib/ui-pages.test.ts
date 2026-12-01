@@ -200,7 +200,7 @@ test('observe signal planning and interactions', async () => {
   expect(closed(opened.state)).toEqual(traces);
   const fromLogs = step(state, { name: 'record.open', input: { trace_id: trace } }, '/') as { state: ReturnType<typeof readState> };
   expect(fromLogs.state).toMatchObject({ signal: 'traces', trace, where: [], where_sql: '', columns: undefined, last: '6h', tz: 'local' });
-  const log = { time_unix_nano: '1', observed_time_unix_nano: '2', wyrd_request_id: 'r' };
+  const log = { time_unix_nano: '1', wyrd_row_id: '019a0000000070008000000000000001' };
   const record = step(state, { name: 'record.open', input: { log } }, '/') as { state: ReturnType<typeof readState> };
   expect(readState(writeState(record.state)).log).toEqual(log);
   const inspect = step(traces, { name: 'record.open_in_query', input: { sql: 'SELECT $1', params: ['x'] } }, '/t/acme/observe?live=1');
@@ -260,9 +260,9 @@ test('lists sort by a column on the server and page by keyset cursor', async () 
   expect(before.sql).toContain("ORDER BY service_name DESC NULLS FIRST, start_time_unix_nano ASC, encode(trace_id, 'hex') DESC, encode(span_id, 'hex') DESC LIMIT 51");
   // A list whose columns omit the cursor columns still reads them.
   expect(listQuery({ signal: 'logs', columns: ['body_text'], sort: { column: 'severity_number', desc: true } }, RANGE).sql).toMatch(
-    /^SELECT body_text, encode\(trace_id, 'hex'\) AS trace_id, encode\(span_id, 'hex'\) AS span_id, observed_time_unix_nano, wyrd_request_id, severity_number, time_unix_nano FROM/
+    /^SELECT body_text, encode\(trace_id, 'hex'\) AS trace_id, encode\(span_id, 'hex'\) AS span_id, encode\(wyrd_row_id, 'hex'\) AS wyrd_row_id, severity_number, time_unix_nano FROM/
   );
-  // Ids and counts are not sortable, a cursor matches its sort, and metric points page by instant and series but never sort.
+  // Ids and counts are not sortable, a cursor matches its sort, and metric points page by instant and wyrd_row_id but never sort.
   expect(validatePanel('RecordTable', { signal: 'traces', sort: { column: 'trace_id', desc: true } })).toMatchObject({ code: 'WYRD_SPEC_400_VALIDATION' });
   expect(validatePanel('RecordTable', { signal: 'traces', after: ['2026-10-20T01:00:00Z', 'aa'] })).toMatchObject({ code: 'WYRD_SPEC_400_VALIDATION' });
   expect(validatePanel('RecordTable', { signal: 'metrics', after: ['2026-10-20T01:00:00Z'] })).toMatchObject({ code: 'WYRD_SPEC_400_VALIDATION' });
@@ -286,14 +286,11 @@ test('lists sort by a column on the server and page by keyset cursor', async () 
   expect(start.calls).toHaveLength(2);
   expect((start.calls[1] as { sql: string }).sql).toContain('ORDER BY start_time_unix_nano DESC');
   expect(restarted.result).toMatchObject({ data: { page: { older: undefined, newer: undefined } } });
-  // Points of one series at one instant share a whole cursor: a page ends before such a group, so the next page starts at it.
-  const pointColumns = ['time_unix_nano', 'metric_name', 'series_id'].map((name) => ({ name, data_type: 'Utf8', nullable: true }));
-  const points = (keys: readonly (readonly [string, string])[]) => () => ({ ok: true, value: { ...EMPTY, columns: pointColumns, rows: keys.map(([time, series], at) => [time, `p${at}`, series]) } }) as never;
-  const tied = await loadRecordTable({ signal: 'metrics', limit: 2 }, { executor: recording(points([['t2', 'a'], ['t1', 'b'], ['t1', 'b']])).executor, range: RANGE });
-  expect(tied.result).toMatchObject({ data: { rows: { rows: [['t2', 'p0', 'a']] }, page: { older: ['t2', 'a'] } } });
-  // A group filling the whole page is shown whole, the one case a page still ends inside it.
-  const filled = await loadRecordTable({ signal: 'metrics', limit: 2 }, { executor: recording(points([['t1', 'b'], ['t1', 'b'], ['t1', 'b']])).executor, range: RANGE });
-  expect(filled.result).toMatchObject({ data: { rows: { rows: [['t1', 'p0', 'b'], ['t1', 'p1', 'b']] }, page: { older: ['t1', 'b'] } } });
+  // Every metric point and log record has a unique server-stamped wyrd_row_id, so equal timestamps keep full pages and advance cleanly.
+  const pointColumns = ['time_unix_nano', 'metric_name', 'wyrd_row_id'].map((name) => ({ name, data_type: 'Utf8', nullable: false }));
+  const points = (keys: readonly (readonly [string, string])[]) => () => ({ ok: true, value: { ...EMPTY, columns: pointColumns, rows: keys.map(([time, rowId], at) => [time, `p${at}`, rowId]) } }) as never;
+  const tiedMetrics = await loadRecordTable({ signal: 'metrics', limit: 2 }, { executor: recording(points([['t1', '01'], ['t1', '02'], ['t1', '03']])).executor, range: RANGE });
+  expect(tiedMetrics.result).toMatchObject({ data: { rows: { rows: [['t1', 'p0', '01'], ['t1', 'p1', '02']] }, page: { older: ['t1', '02'], newer: undefined } } });
 
   // The sort and cursor round-trip through the URL; sorting and another list return to the first page, opening a record keeps it.
   const paged = readState(new URLSearchParams({ sort: 'duration_nano:desc', after: JSON.stringify([5, 't', 'a', 'b']) }));
@@ -2230,7 +2227,10 @@ const SPANS = {
   table_version: '3',
   user_fields: [{ name: 'service_name', data_type: 'Utf8', nullable: true }, { name: 'trace_id', data_type: { FixedSizeBinary: { len: 16 } }, nullable: false }],
   correlation_fields: [{ name: 'subject_card_uid', data_type: 'Utf8', nullable: true }, { name: 'run_id', data_type: 'Utf8', nullable: true }],
-  envelope_fields: ['workload_card_uid', 'subject_card_uid', 'run_id', 'sub_principal_id', 'act_principal_id', 'wyrd_request_id'].map((name) => ({ name, data_type: 'Utf8', nullable: true })).concat({ name: 'wyrd_ingested_at', data_type: { Timestamp: { unit: 'Microsecond', tz: '+00:00' } }, nullable: false } as never)
+  envelope_fields: ['workload_card_uid', 'subject_card_uid', 'run_id', 'sub_principal_id', 'act_principal_id', 'wyrd_request_id'].map((name) => ({ name, data_type: 'Utf8', nullable: true })).concat(
+    { name: 'wyrd_ingested_at', data_type: { Timestamp: { unit: 'Microsecond', tz: '+00:00' } }, nullable: false } as never,
+    { name: 'wyrd_row_id', data_type: { FixedSizeBinary: { len: 16 } }, nullable: false } as never
+  )
 };
 /** The workbench's server: two tables, `spans` described, the query answered with RESULT, and `history` for a reopened profile. */
 const workbench = (history: WireResult = { ok: true, value: { profile: PROFILE, recorded_at: '2026-11-25T10:00:00Z' } } as never) =>
@@ -2421,9 +2421,9 @@ test('Query reads: the page never runs SQL, a run sends one profiled bounded que
   const tree = page.getByRole('tree', { name: 'bifrost tables' });
   expect(within(tree).getByRole('treeitem', { name: /spans/ })).toHaveAttribute('aria-selected', 'true');
   expect(tree).toHaveTextContent('Fields · 2');
-  expect(tree).toHaveTextContent('Wyrd envelope · 7');
+  expect(tree).toHaveTextContent('Wyrd envelope · 8');
   // The UI groups the envelope from the server's answer: an envelope column is never listed among the fields.
-  expect(tree).toHaveTextContent(/Wyrd envelope · 7.*wyrd_ingested_atTimestamp/);
+  expect(tree).toHaveTextContent(/Wyrd envelope · 8.*wyrd_ingested_atTimestamp.*wyrd_row_idBinary\(16\)/);
   expect(within(tree).getByTitle('trace_id · FixedSizeBinary{"len":16}')).toHaveTextContent('trace_idBinary(16)');
   await fireEvent.click(page.getByRole('link', { name: 'Details' }));
   expect(page.getByRole('region', { name: 'Request' })).toHaveTextContent('max_rows100');

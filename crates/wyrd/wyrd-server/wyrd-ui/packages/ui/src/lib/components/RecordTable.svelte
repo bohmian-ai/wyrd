@@ -243,7 +243,7 @@
       signal === 'executions'
         ? { execution_id: at('execution_id') }
         : signal === 'logs'
-        ? { log: { time_unix_nano: at('time_unix_nano'), observed_time_unix_nano: at('observed_time_unix_nano'), wyrd_request_id: at('wyrd_request_id') } }
+        ? { log: { time_unix_nano: at('time_unix_nano'), wyrd_row_id: at('wyrd_row_id') } }
         : { trace_id: at('trace_id'), span_id: at('span_id') };
     opened = input.live === true;
     onaction?.({ name: 'record.open', input: target });

@@ -467,7 +467,7 @@ test('authenticated logs investigation', async ({ ui }) => {
   await list.locator('tbody tr').first().click();
   const aside = page.getByRole('complementary', { name: 'Log record' });
   await expect.poll(() => aside.textContent(), { timeout: 30_000 }).toContain('search timed out');
-  expect(JSON.parse(new URL(page.url()).searchParams.get('log') ?? '{}')).toMatchObject({ wyrd_request_id: expect.any(String) });
+  expect(JSON.parse(new URL(page.url()).searchParams.get('log') ?? '{}')).toMatchObject({ time_unix_nano: expect.any(String), wyrd_row_id: expect.any(String) });
   expect(await serverHtml(page, page.url())).toContain('aria-label="Log record"');
 
   // Open trace leaves Logs in history; Back returns to the same record.
@@ -5922,7 +5922,7 @@ test('the Overview, Traces, Spans and Logs reads prune span and log files by tim
   if (betaLog.result.state !== 'populated') throw new Error(JSON.stringify(betaLog.result));
   const { columns, rows } = betaLog.result.data.rows;
   const cell = (name: string) => String(rows[0][columns.findIndex((column) => column.name === name)]);
-  const log = { time_unix_nano: cell('time_unix_nano'), observed_time_unix_nano: cell('observed_time_unix_nano'), wyrd_request_id: cell('wyrd_request_id') };
+  const log = { time_unix_nano: cell('time_unix_nano'), wyrd_row_id: cell('wyrd_row_id') };
   const trace = `c${'0'.repeat(30)}2`;
   const inspectors = await opened(
     {
@@ -6312,9 +6312,9 @@ test('the Query workbench browses the schema, runs one profiled query per Run, a
   const tree = page.getByRole('tree', { name: 'bifrost tables' });
   await expect.poll(() => tree.getByRole('treeitem', { name: /spans/ }).getAttribute('aria-selected')).toBe('true');
   await expect.poll(() => tree.textContent()).toMatch(/Fields · \d+/);
-  // The envelope is the server's grouping: all seven managed columns, never among the table's own fields.
+  // The envelope is the server's grouping: all eight managed columns, never among the table's own fields.
   const envelope = await tree.textContent();
-  expect(envelope).toMatch(/Wyrd envelope · 7\s*workload_card_uidUtf8subject_card_uidUtf8run_idUtf8sub_principal_idUtf8act_principal_idUtf8wyrd_request_idUtf8wyrd_ingested_atTimestamp/);
+  expect(envelope).toMatch(/Wyrd envelope · 8\s*workload_card_uidUtf8subject_card_uidUtf8run_idUtf8sub_principal_idUtf8act_principal_idUtf8wyrd_request_idUtf8wyrd_ingested_atTimestamp.*wyrd_row_idBinary\(16\)/);
   expect(envelope!.split('Wyrd envelope')[0]).not.toMatch(/wyrd_request_id|sub_principal_id/);
   expect(await tree.textContent()).toContain('logs');
   // The filter narrows tables and described columns; opening another table describes it once.

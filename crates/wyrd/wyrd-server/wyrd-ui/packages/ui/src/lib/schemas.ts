@@ -397,15 +397,13 @@ export function signalColumns(signal: Signal): readonly string[] {
 
 /**
  * Columns that order a list's rows sharing the sort value and event time:
- * each row's identity. A metric point has no stored identity; its series
- * orders points of one instant, and a page never ends inside a group of
- * points that share both.
+ * each row's unique identity.
  */
 export const TIES: Record<Signal, readonly string[]> = {
   traces: ['trace_id', 'span_id'],
   spans: ['trace_id', 'span_id'],
-  logs: ['observed_time_unix_nano', 'wyrd_request_id'],
-  metrics: ['series_id'],
+  logs: ['wyrd_row_id'],
+  metrics: ['wyrd_row_id'],
   executions: ['execution_id']
 };
 
@@ -534,10 +532,8 @@ export const RecordTableInputSchema = z.union([
 /** The input of `TraceWaterfall`: one exact trace; `spanId` marks the selected span. Range is navigation context only. */
 export const TraceWaterfallInputSchema = z.object({ traceId, spanId: spanId.optional(), range: RangeSchema.optional() }).strict();
 
-/** One log record's exact identity: its event and observed instants and the request that wrote it. */
-export const LogKeySchema = z
-  .object({ time_unix_nano: z.string().min(1), observed_time_unix_nano: z.string().min(1), wyrd_request_id: z.string().min(1) })
-  .strict();
+/** One log record's exact identity: its event instant and server-stamped row id (hex). */
+export const LogKeySchema = z.object({ time_unix_nano: z.string().min(1), wyrd_row_id: z.string().min(1) }).strict();
 
 /** The input of `RecordDetail`: one exact span, or one log record. */
 export const RecordDetailInputSchema = z.union([z.object({ traceId, spanId }).strict(), z.object({ log: LogKeySchema }).strict()]);

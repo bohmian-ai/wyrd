@@ -38,8 +38,7 @@ export interface HostFilter {
 /** One log record's exact identity. */
 export interface HostLogKey {
   readonly time_unix_nano: string;
-  readonly observed_time_unix_nano: string;
-  readonly wyrd_request_id: string;
+  readonly wyrd_row_id: string;
 }
 
 /** The whole investigation state; every field round-trips through the URL. */

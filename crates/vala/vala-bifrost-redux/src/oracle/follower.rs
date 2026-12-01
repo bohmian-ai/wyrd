@@ -2827,20 +2827,20 @@ pub(crate) mod tests {
         (plan, request.capture_id)
     }
 
-    /// A selective filter runs natively inside the staged Vortex scan.
+    /// A selective filter prunes the staged Vortex run's non-matching zones.
     ///
-    /// The staged run holds `[1, 2, 3]`. A `value = 2` `FilterExec` over the
-    /// resolved Scribe leaf, pushed into its scan by `DataFusion`'s own
-    /// `FilterPushdown`, must return only `2`, evaluated by the scan itself
-    /// rather than decoded whole and filtered after. The follower footer's
-    /// evidence opens the run once and, as a Vortex run has no row groups,
-    /// reports none scanned or pruned.
+    /// The staged run holds `[1, 2, 3]`, one row per zone. A `value = 2`
+    /// `FilterExec` over the resolved Scribe leaf, pushed into its scan by
+    /// `DataFusion`'s own `FilterPushdown`, must return only `2`, evaluated
+    /// by the scan itself rather than decoded whole and filtered after. The
+    /// follower footer's evidence opens the run once, counts its bytes, and
+    /// reports one zone scanned and the other two pruned.
     ///
     /// # Panics
     /// Panics when resolution or execution fails, the wrong rows survive, the
     /// filter does not run natively, or the scan evidence differs.
     #[tokio::test]
-    async fn scribe_staged_scan_filters_natively() {
+    async fn scribe_staged_scan_prunes_non_matching_row_groups() {
         use datafusion::physical_optimizer::PhysicalOptimizerRule as _;
 
         let fixture = crate::scribe::tail_rpc::tests::staged_generation_fixture_with_runs(1);
@@ -2900,11 +2900,12 @@ pub(crate) mod tests {
         assert_eq!(values, vec![2], "only the matching staged row survives");
         let stats = evidence.finalize();
         assert_eq!(stats.files_scanned, 1, "the staged run is opened once");
-        assert_eq!(
-            (stats.row_groups_scanned, stats.row_groups_pruned),
-            (0, 0),
-            "a Vortex run has no row groups to count"
+        assert!(
+            stats.bytes_scanned.is_some_and(|bytes| bytes > 0),
+            "the staged run's bytes reach the footer evidence"
         );
+        assert_eq!(stats.row_groups_scanned, 1, "one zone can match");
+        assert_eq!(stats.row_groups_pruned, 2, "the other zones are skipped");
     }
 
     /// The staged lease lives exactly as long as the Scribe leaf reading it

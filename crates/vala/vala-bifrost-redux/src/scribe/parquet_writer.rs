@@ -2551,11 +2551,23 @@ mod tests {
         )
         .expect("Scribe Parquet encode");
 
+        let path = encoded.artifacts[0].local_file().expect("local artifact");
         assert_eq!(
-            bloomed_columns(encoded.artifacts[0].local_file().expect("local artifact")),
+            bloomed_columns(path),
             vec!["service".to_owned()],
             "exactly the declared column carries a Bloom"
         );
+        let run = sealed(path);
+        assert!(
+            run.column_units("service").expect("service").bloom,
+            "a declared Bloom column must have a bloom filter"
+        );
+        let event_time = run.column_units("event_time").expect("event_time");
+        assert!(
+            !event_time.bloom,
+            "an undeclared column must not be Bloomed"
+        );
+        assert!(event_time.zones > 0, "page index metadata not found");
     }
 
     /// The columns a sealed artifact's seal Blooms, in recipe order.
@@ -2723,6 +2735,34 @@ mod tests {
             declared.sort_unstable();
             assert_eq!(
                 bloomed, declared,
+                "blooms {blooms:?}: exactly the declared columns carry Blooms"
+            );
+
+            let run = sealed(path);
+            let mut physical = Vec::new();
+            for name in ["service", "environment"] {
+                if !run.column_units(name).expect("column").bloom {
+                    continue;
+                }
+                for (service, environment, _) in &rows {
+                    let held = if name == "service" {
+                        Some(service)
+                    } else {
+                        environment.as_ref()
+                    };
+                    if let Some(value) = held {
+                        assert!(
+                            run.bloom_may_contain(name, value.as_bytes())
+                                .expect("bloom probe"),
+                            "blooms {blooms:?}: {name} never rules out held value {value}"
+                        );
+                    }
+                }
+                physical.push(name.to_owned());
+            }
+            physical.sort_unstable();
+            assert_eq!(
+                physical, declared,
                 "blooms {blooms:?}: exactly the declared columns carry Blooms"
             );
         }

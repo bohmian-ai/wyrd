@@ -736,6 +736,100 @@ mod tests {
         );
     }
 
+    /// A Vortex file is sized by the uncompressed bytes of the covered
+    /// columns in the chunks the filters keep, never by compressed bytes.
+    ///
+    /// The fixture writes two 8,192-row chunks per column, ids 0..8192 then
+    /// 8192..16384, the Vortex counterpart of two row groups.
+    ///
+    /// # Panics
+    ///
+    /// Panics when an unscoped scan is not the sum of all four uncompressed
+    /// chunks, the fixture's payload chunks do not exceed its compressed
+    /// size, or a bare or table-qualified `id > 8342` filter does not size to
+    /// the second chunk's `id` bytes alone.
+    #[test]
+    fn scan_sizer_counts_uncompressed_covered_kept_chunks() {
+        use arrow::array::{Int64Array, StringArray};
+        use arrow::datatypes::{DataType, Field, Schema};
+        use arrow::record_batch::RecordBatch;
+        use datafusion::logical_expr::{col, lit};
+        const CHUNK_ROWS: i64 = 8_192;
+        let field = |name: &str, data_type: DataType, id: &str| {
+            Field::new(name, data_type, false).with_metadata(std::collections::HashMap::from([(
+                crate::tables::fields::PARQUET_FIELD_ID.to_owned(),
+                id.to_owned(),
+            )]))
+        };
+        let schema = Arc::new(Schema::new(vec![
+            field("id", DataType::Int64, "1"),
+            field("payload", DataType::Utf8, "2"),
+        ]));
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int64Array::from_iter_values(0..2 * CHUNK_ROWS)),
+                Arc::new(StringArray::from_iter_values(
+                    (0..2 * CHUNK_ROWS).map(|row| format!("{row:0>64}")),
+                )),
+            ],
+        )
+        .expect("batch");
+        let bytes =
+            crate::vortex::tests::write_sealed(&batch, &[], wyrd_spec::DataTenantId::new_v7());
+        let compressed = u64::try_from(bytes.len()).expect("size");
+        let file = crate::vortex::tests::open(bytes);
+        let footer = file.footer();
+        // Both chunks of a column hold the same number of equally sized
+        // values, so each is half the column's recorded uncompressed bytes.
+        let column =
+            |name: &str| crate::vortex::evidence::column_bytes(footer, |root| root == name);
+        let chunk = |name: &str| column(name) / 2;
+        assert_eq!(
+            column("id"),
+            u64::try_from(2 * CHUNK_ROWS * 8).expect("size")
+        );
+
+        let everything = ScanScope::default();
+        assert_eq!(
+            ScanSizer::new(&everything, &schema)
+                .file_size(Some(footer), compressed)
+                .bytes,
+            2 * chunk("id") + 2 * chunk("payload")
+        );
+        assert!(2 * chunk("payload") > compressed);
+
+        let threshold = CHUNK_ROWS + 150;
+        let ids_over = ScanScope {
+            columns: vec!["id".to_owned()],
+            filters: vec![col("id").gt(lit(threshold))],
+        };
+        assert_eq!(
+            ScanSizer::new(&ids_over, &schema)
+                .file_size(Some(footer), compressed)
+                .bytes,
+            chunk("id")
+        );
+
+        let qualified = ScanScope {
+            columns: vec!["id".to_owned()],
+            filters: vec![
+                datafusion::logical_expr::Expr::Column(datafusion::common::Column::new(
+                    Some("bifrost.bifrost.events"),
+                    "id",
+                ))
+                .gt(lit(threshold)),
+            ],
+        };
+        assert_eq!(
+            ScanSizer::new(&qualified, &schema)
+                .file_size(Some(footer), compressed)
+                .bytes,
+            chunk("id"),
+            "a plan's table-qualified filter prunes as the scan's own does"
+        );
+    }
+
     /// A nanosecond time predicate over the hot path's mixed container
     /// statistics prunes the known-disjoint containers and keeps the
     /// unknown ones.

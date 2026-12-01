@@ -3020,7 +3020,8 @@ pub(super) mod tests {
     /// # Panics
     ///
     /// Panics when the scan does not round-trip, the proven tenant reads other
-    /// rows than the leader, or the foreign tenant is not refused.
+    /// rows than the leader, or the foreign tenant reads a row or is not
+    /// refused.
     #[tokio::test]
     async fn decoded_vortex_stage_scans_read_only_as_the_bound_tenant() {
         use datafusion_proto::bytes::{
@@ -3071,9 +3072,14 @@ pub(super) mod tests {
             TenantWarehouseReads::new(Arc::clone(table.warehouse()), DataTenantId::new_v7())
                 .bind(decoded)
                 .expect("a foreign tenant binds");
-        let refusal = datafusion::physical_plan::collect(foreign, context)
-            .await
-            .expect_err("a foreign tenant's read must fail");
+        let mut stream = foreign.execute(0, context).expect("foreign stream");
+        let refusal = loop {
+            match stream.next().await {
+                Some(Ok(batch)) => assert_eq!(batch.num_rows(), 0, "a foreign tenant reads no row"),
+                Some(Err(error)) => break error,
+                None => panic!("a foreign tenant's read must fail"),
+            }
+        };
         assert!(
             is_tenant_invariant_error(&refusal),
             "a foreign tenant is a tenant refusal, saw {refusal}"

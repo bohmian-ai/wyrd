@@ -9,8 +9,11 @@ use std::sync::atomic::Ordering;
 
 use async_trait::async_trait;
 use futures_util::FutureExt;
+use vortex::aggregate_fn::fns::all_non_distinct::all_non_distinct;
+use vortex::array::ArrayRef;
 use vortex::array::ExecutionCtx;
 use vortex::array::IntoArray;
+use vortex::array::RecursiveCanonical;
 use vortex::array::buffer::BufferHandle;
 use vortex::buffer::ByteBuffer;
 use vortex::buffer::ByteBufferMut;
@@ -37,7 +40,13 @@ pub fn new_session() -> VortexSession {
     session
 }
 
-/// Assert that `left` and `right` have the same dtype and length and equal scalars at every row.
+/// Assert that `left` and `right` hold the same array, as upstream `assert_arrays_eq!` does:
+/// equal dtype and length, then `left` and its recursive canonical execution each equal `right`
+/// row for row.
+///
+/// # Panics
+///
+/// Panics naming the differing rows when the arrays differ, or when execution or comparison fails.
 #[track_caller]
 pub fn assert_arrays_eq(
     left: &(impl IntoArray + Clone),
@@ -47,13 +56,27 @@ pub fn assert_arrays_eq(
     let (left, right) = (left.clone().into_array(), right.clone().into_array());
     assert_eq!(left.dtype(), right.dtype(), "arrays differ in dtype");
     assert_eq!(left.len(), right.len(), "arrays differ in length");
-    for row in 0..left.len() {
-        assert_eq!(
-            left.execute_scalar(row, ctx).expect("left scalar"),
-            right.execute_scalar(row, ctx).expect("right scalar"),
-            "arrays differ at row {row}"
-        );
+    let executed = left
+        .clone()
+        .execute::<RecursiveCanonical>(ctx)
+        .expect("left executes to canonical")
+        .0
+        .into_array();
+    for (name, candidate) in [("left", &left), ("executed", &executed)] {
+        if !all_non_distinct(candidate, &right, ctx).expect("arrays compare") {
+            let rows = mismatched_rows(candidate, &right, ctx);
+            panic!("{name} != right at rows {rows:?}");
+        }
     }
+}
+
+fn mismatched_rows(left: &ArrayRef, right: &ArrayRef, ctx: &mut ExecutionCtx) -> Vec<usize> {
+    (0..left.len())
+        .filter(|&row| {
+            left.execute_scalar(row, ctx).expect("left scalar")
+                != right.execute_scalar(row, ctx).expect("right scalar")
+        })
+        .collect()
 }
 
 /// In-memory segments: a sink that keeps every written segment and a source that serves them.

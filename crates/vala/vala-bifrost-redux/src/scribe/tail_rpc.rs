@@ -1207,8 +1207,17 @@ pub(crate) mod tests {
         tenant: DataTenantId,
     ) -> std::path::PathBuf {
         let run = directory.join("run-0.vortex");
-        std::fs::write(&run, crate::vortex::tests::write_sealed(rows, &[], tenant))
-            .expect("staged run file");
+        // One row per zone, so each row is an independently prunable unit.
+        let mut writer = crate::vortex::BifrostVortexWriter::try_new_with_row_block_size(
+            Vec::new(),
+            rows.schema_ref(),
+            crate::vortex::tests::sealed_object(&[]),
+            1,
+        )
+        .expect("staged run writer");
+        writer.write(rows).expect("staged run rows");
+        let bytes = writer.finish(tenant, None).expect("staged run seals").2;
+        std::fs::write(&run, bytes).expect("staged run file");
         run
     }
 

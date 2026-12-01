@@ -711,9 +711,10 @@ mod tests {
     #[tokio::test]
     async fn test_read_rejects_corrupt_offsets() -> VortexResult<()> {
         // unsorted
-        test_read_rejects_corrupt_offsets_case(buffer![0u64, 3, 2, 5], "sorted").await?;
+        test_read_rejects_corrupt_offsets_case(buffer![0u64, 3, 2, 5], "must be sorted").await?;
         // beyond_elements
-        test_read_rejects_corrupt_offsets_case(buffer![0u64, 2, 4, 9], "is beyond the").await?;
+        test_read_rejects_corrupt_offsets_case(buffer![0u64, 2, 4, 9], "beyond the 5 element rows")
+            .await?;
         Ok(())
     }
 }

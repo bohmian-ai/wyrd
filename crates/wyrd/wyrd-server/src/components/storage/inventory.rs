@@ -769,7 +769,7 @@ mod tests {
 
     /// Facts covering replay, deletion, a same-instant tie, replacement, and
     /// objects recorded before and after the November 2026 month.
-    const FACTS: [(&str, &str, &str, i64, &str); 11] = [
+    const FACTS: [(&str, &str, &str, i64, &str); 13] = [
         // Kept all month, recorded long before it, and replayed identically.
         (
             "t/kept",
@@ -807,6 +807,23 @@ mod tests {
             "completed",
             10,
             "2026-10-01T00:00:00Z",
+        ),
+        // A repeated deletion of the gone object, and a deletion of a path
+        // never stored, as a backend that confirms deleting an absent key
+        // records them: neither stores nor frees anything.
+        (
+            "t/gone",
+            "file_upload",
+            "deleted",
+            0,
+            "2026-11-20T00:00:00Z",
+        ),
+        (
+            "t/absent",
+            "file_upload",
+            "deleted",
+            0,
+            "2026-11-10T00:00:00Z",
         ),
         // Replaced by a larger object a third of the way through.
         (
@@ -857,8 +874,9 @@ mod tests {
 
     /// Current storage keeps each object's latest state at the cutoff: a
     /// replay counts once, a deletion removes its path even against a late
-    /// replay or a same-instant completion, a replacement counts its new
-    /// size, and later objects are not yet stored.
+    /// replay or a same-instant completion, a repeated or absent-path
+    /// deletion changes nothing, a replacement counts its new size, and
+    /// later objects are not yet stored.
     ///
     /// # Panics
     /// Panics when a stored total differs.
@@ -887,9 +905,10 @@ mod tests {
 
     /// Storage time is each completed state's size times its overlap with
     /// the month, in exact byte-microseconds: a kept object the whole month,
-    /// a deleted one until its deletion, a replaced one at each size for its
-    /// own interval, zero for a same-instant completion and deletion, and
-    /// nothing for objects gone before or recorded after.
+    /// a deleted one until its first deletion whatever deletions repeat, a
+    /// replaced one at each size for its own interval, zero for a
+    /// same-instant completion and deletion, and nothing for a path never
+    /// stored or objects gone before or recorded after.
     ///
     /// # Panics
     /// Panics when a total differs.

@@ -69,7 +69,10 @@ use vala_sql::row_types::forge_tasks::ForgeTaskTableIdentity;
 use vala_sql::row_types::oracle_reader_authority::TableAuthorityIdentity;
 use wyrd_bench::BenchmarkRecorder;
 use wyrd_queue::variant::{EncodedVariant, VariantColumnBuilder};
+use wyrd_runtime::objects::{ObjectSlots, ObjectStage};
+use wyrd_runtime::outbox::OutboxFull;
 use wyrd_spec::DataTenantId;
+use wyrd_spec::storage::ObjectFact;
 use wyrd_telemetry::{TelemetryGuard, TestTraceCapture};
 use wyrd_types::variant::is_variant;
 
@@ -788,6 +791,40 @@ pub(crate) struct ForgeTaskRow {
     pub(crate) attempt_count: i32,
     /// Persisted failure class, or `None` while the task carries no failure.
     pub(crate) failure_class: Option<String>,
+}
+
+/// An inventory stage that captures every fact the shared recorded store
+/// stages, with its tenant, and acknowledges it at once; it never refuses a
+/// reservation.
+#[derive(Clone, Default)]
+pub(crate) struct RecordedObjects(Arc<Mutex<Vec<(DataTenantId, ObjectFact)>>>);
+
+impl RecordedObjects {
+    /// The facts staged so far, in staging order.
+    pub(crate) fn facts(&self) -> Vec<(DataTenantId, ObjectFact)> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+}
+
+impl ObjectStage for RecordedObjects {
+    fn reserve(&self, _slots: usize) -> Result<Box<dyn ObjectSlots>, OutboxFull> {
+        Ok(Box::new(self.clone()))
+    }
+}
+
+impl ObjectSlots for RecordedObjects {
+    fn stage(&self, tenant: DataTenantId, fact: ObjectFact) -> tokio::sync::oneshot::Receiver<()> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push((tenant, fact));
+        let (acked, receiver) = tokio::sync::oneshot::channel();
+        let _ = acked.send(());
+        receiver
+    }
 }
 
 pub(crate) struct PromotionIntegrationFixture {
@@ -2056,6 +2093,15 @@ impl PromotionIntegrationFixture {
             .delete(&ObjectPath::from(key))
             .await
             .expect("fixture object delete");
+    }
+
+    /// Binds the fixture store's object recorder to a fresh
+    /// [`RecordedObjects`], so every confirmed effect from now on is
+    /// captured as production composition stages it.
+    pub(crate) fn record_objects(&self) -> RecordedObjects {
+        let recorded = RecordedObjects::default();
+        self.storage.recorder().bind(Arc::new(recorded.clone()));
+        recorded
     }
 
     /// Reports whether one object exists in the fixture's object store.

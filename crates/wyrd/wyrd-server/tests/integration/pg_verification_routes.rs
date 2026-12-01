@@ -851,7 +851,11 @@ fn single_put() -> Value {
 ///
 /// # Panics
 /// Panics when the request cannot be built or the route fails to respond.
-async fn plan_file(server: &WyrdTestServer, jwt: &str, bytes: &[u8]) -> (StatusCode, Value) {
+pub(crate) async fn plan_file(
+    server: &WyrdTestServer,
+    jwt: &str,
+    bytes: &[u8],
+) -> (StatusCode, Value) {
     let sha256 = Sha256Hex::digest(bytes).to_string();
     let plan = json!({ "files": [{ "sha256": sha256, "size_bytes": bytes.len() }] });
     send(

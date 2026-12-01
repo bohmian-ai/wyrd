@@ -23,6 +23,7 @@ use vala_sql::row_types::forge_tasks::{
     ForgeTaskClaim, ForgeTaskStrategy, ForgeTaskTableIdentity, NewForgeTask,
 };
 use vala_sql::row_types::oracle_reader_authority::TableAuthorityIdentity;
+use wyrd_spec::storage::ObjectState;
 
 use super::snapshot_expiration::{
     ExpirableTable, expirable_table, object_exists, seed_ready_expiry_task,
@@ -515,14 +516,15 @@ async fn assert_cross_table_plan_is_refused(
 /// paused the candidate's durable gates hold while a racing reader waits on
 /// the exclusive authority and commits its cut only after the delete. The
 /// drain succeeds with every candidate deleted once and an empty prepared
-/// frontier.
+/// frontier, and the shared recorded store records exactly one deletion of
+/// each candidate for the tenant.
 ///
 /// # Panics
 ///
 /// Panics when the cleanup task is not claimable, a second claim is
 /// admitted, the racing reader commits before the delete, the drain fails,
-/// or the final cursor, delete count, or object absence differ from one
-/// deletion per candidate.
+/// or the final cursor, delete count, object absence, or recorded deletions
+/// differ from one deletion per candidate.
 #[tokio::test]
 async fn candidate_preparation_releases_sql_and_blocks_active_reads_and_competing_forge_claims() {
     let _telemetry = ForgeTelemetryCheckpoint::install();
@@ -533,6 +535,7 @@ async fn candidate_preparation_releases_sql_and_blocks_active_reads_and_competin
         payload,
     } = Box::pin(drained_expiration("cleanup_gates")).await;
     let deletes_before = table.store.deletes();
+    let recorded = table.fixture.record_objects();
     assert_cross_table_plan_is_refused(&table, &worker, cleanup_id, &payload).await;
 
     let Some(claim) = worker
@@ -612,6 +615,25 @@ async fn candidate_preparation_releases_sql_and_blocks_active_reads_and_competin
             "every prepared candidate is gone"
         );
     }
+    let mut deleted: Vec<_> = recorded
+        .facts()
+        .into_iter()
+        .filter(|(tenant, fact)| {
+            *tenant == table.fixture.tenant && fact.state == ObjectState::Deleted
+        })
+        .map(|(_, fact)| fact.storage_path)
+        .collect();
+    deleted.sort();
+    let mut candidates: Vec<_> = payload
+        .cleanup_candidates
+        .iter()
+        .map(|candidate| candidate.path.as_str().to_owned())
+        .collect();
+    candidates.sort();
+    assert_eq!(
+        deleted, candidates,
+        "each confirmed cleanup deletion is recorded once"
+    );
 
     // Cleanup evaluates no principal permission, so the task's own evidence is
     // its lineage: every candidate advanced the cursor exactly once and none

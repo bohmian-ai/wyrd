@@ -34,6 +34,7 @@ use vala_bifrost_redux::namespaces::BifrostNamespace;
 use vala_bifrost_redux::tables::builtin_tables;
 use vala_sql::row_types::forge_tasks::ForgeTaskTableIdentity;
 use wyrd_queue::variant::{EncodedVariant, VariantColumnBuilder};
+use wyrd_spec::storage::{ObjectOrigin, ObjectState};
 use wyrd_types::variant::variant_field;
 
 use super::rewrite_support::{AttemptRun, PromotedRewriteFixture, RewriteOutputBreak};
@@ -778,12 +779,16 @@ async fn managed_rewrite_scaled_geometry_has_no_legacy_file_or_group_ceiling() {
 /// present in the store, byte for byte; and the object store was never asked to
 /// delete anything at all. A pinned cut that still names an input can therefore
 /// keep reading it until retention and cleanup independently permit deletion.
+/// The shared recorded store records what compaction physically wrote, for
+/// the tenant: each replacement data file at its size and the table's new
+/// metadata, and no deletion.
 ///
 /// # Panics
 ///
 /// Panics when the rewrite publishes no snapshot or more than one, when an
 /// input survives in the live cut, when an input object was mutated or removed,
-/// or when compaction issued any delete.
+/// when compaction issued any delete, or when the recorded facts differ from
+/// the objects compaction wrote.
 #[tokio::test]
 async fn compaction_publishes_replacements_without_deleting_inputs() {
     let promoted = PromotedRewriteFixture::start_unpromoted("rewrite_nondestructive").await;
@@ -810,6 +815,7 @@ async fn compaction_publishes_replacements_without_deleting_inputs() {
         .expect("the promoted table has a current snapshot");
     let digests_before = promoted.fixture.object_digests().await;
     let deletes_before = object_store.deletes();
+    let recorded = promoted.fixture.record_objects();
 
     supervisor.restart_worker();
     supervisor.run_one_success().await;
@@ -840,6 +846,36 @@ async fn compaction_publishes_replacements_without_deleting_inputs() {
     assert!(
         live.is_disjoint(&inputs),
         "a new cut reads replacements, never the inputs they replaced: {live:?}"
+    );
+    let facts = recorded.facts();
+    assert!(
+        facts
+            .iter()
+            .all(|(tenant, fact)| *tenant == promoted.fixture.tenant
+                && fact.state == ObjectState::Completed),
+        "compaction records only the tenant's created objects: {facts:?}"
+    );
+    for file in &live_files {
+        let written: Vec<_> = facts
+            .iter()
+            .filter(|(_, fact)| {
+                file.file_path()
+                    .ends_with(&format!("/{}", fact.storage_path))
+            })
+            .map(|(_, fact)| (fact.origin, fact.size_bytes))
+            .collect();
+        assert_eq!(
+            written,
+            [(ObjectOrigin::BifrostData, file.file_size_in_bytes())],
+            "each replacement is recorded once at its size: {}",
+            file.file_path()
+        );
+    }
+    assert!(
+        facts
+            .iter()
+            .any(|(_, fact)| fact.origin == ObjectOrigin::BifrostMetadata),
+        "the published table metadata is recorded: {facts:?}"
     );
 
     let digests_after = promoted.fixture.object_digests().await;

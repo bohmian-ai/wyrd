@@ -300,8 +300,11 @@ impl ObjectAcks {
 /// conditional create, multipart completion, copy, or rename records the
 /// written object once the backend confirms it; a put refused because the
 /// object already exists records nothing. A bulk delete records exactly the
-/// members the backend confirms. A rename also records its source deleted.
-/// A writer attaches an [`ObjectDetail`] through the options' `extensions`.
+/// members the backend confirms. A backend that confirms deleting an absent
+/// key, as S3 does, records that path deleted: the backend's answer is the
+/// path's confirmed state, a retry thereby records a deletion whose first
+/// fact was lost, and latest-state accounting frees nothing twice. A rename
+/// also records its source deleted. A writer attaches an [`ObjectDetail`] through the options' `extensions`.
 #[derive(Debug)]
 pub struct RecordedObjectStore {
     /// The wrapped backend store.
@@ -932,5 +935,75 @@ pub(crate) mod tests {
             )),
             None
         );
+    }
+
+    /// A Scribe sink that fails its first write and keeps every attempt's
+    /// facts.
+    #[derive(Default)]
+    struct FailsOnce(Mutex<Vec<Vec<ObjectFact>>>);
+
+    impl wyrd_runtime::outbox::OutboxSink for FailsOnce {
+        type Item = wyrd_runtime::objects::StagedObject;
+        type Error = &'static str;
+        const NAME: &'static str = "fails_once";
+
+        fn write(
+            &self,
+            _: DataTenantId,
+            _: uuid::Uuid,
+            items: &[Self::Item],
+        ) -> impl Future<Output = Result<(), Self::Error>> + Send {
+            let mut attempts = lock(&self.0);
+            attempts.push(items.iter().map(|item| item.fact.clone()).collect());
+            std::future::ready(if attempts.len() == 1 {
+                Err("the first write fails")
+            } else {
+                Ok(())
+            })
+        }
+    }
+
+    /// A Bifrost fact is stamped once, when its effect is confirmed: the
+    /// outbox's retry of a failed write re-sends the identical fact, so the
+    /// stored row keeps the first attempt's `recorded_at`.
+    ///
+    /// # Panics
+    /// Panics when the put fails, the outbox does not settle, or the retried
+    /// fact differs from the first attempt.
+    #[tokio::test]
+    async fn a_retried_bifrost_fact_keeps_its_recorded_at() {
+        let outbox = wyrd_runtime::outbox::Outbox::new(
+            FailsOnce::default(),
+            1,
+            wyrd_runtime::outbox::OutboxLimits {
+                items: 8,
+                bytes: usize::MAX,
+            },
+        );
+        let recorder = ObjectRecorder::default();
+        recorder.bind(Arc::new(Arc::clone(&outbox)));
+        let store = RecordedObjectStore::new(
+            Arc::new(InMemory::new()),
+            recorder,
+            ObjectScope::Bifrost,
+            StorageBackendKind::Local,
+        );
+        let tenant = DataTenantId::new_v7();
+        store
+            .put(
+                &Path::from(format!("tenants/{tenant}/vala/spans/data/p.parquet")),
+                PutPayload::from_static(b"rows"),
+            )
+            .await
+            .expect("put succeeds");
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        assert_eq!(outbox.settle(deadline).await, 0, "the retry lands");
+        let attempts = lock(&outbox.sink().0).clone();
+        let [first, retried] = attempts.as_slice() else {
+            panic!("one failed write and one retry: {attempts:?}");
+        };
+        assert_eq!(first.len(), 1, "{first:?}");
+        assert_eq!(retried, first, "the retry re-sends the stamped fact");
     }
 }

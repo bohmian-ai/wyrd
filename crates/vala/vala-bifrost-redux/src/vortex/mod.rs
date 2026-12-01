@@ -14,10 +14,17 @@
 //! DataFusion's schema adapter. Vortex's bounded import owns which other types
 //! it admits.
 
+pub mod bloom;
+pub mod edition;
 pub mod evidence;
+pub mod list;
 pub mod seal;
+#[cfg(test)]
+mod test_session;
+pub mod variant;
 
 use std::io::Write;
+use std::num::NonZeroUsize;
 use std::sync::{Arc, LazyLock, Mutex};
 
 use arrow::array::{ArrayRef as ArrowArrayRef, RecordBatch, RecordBatchOptions};
@@ -25,11 +32,20 @@ use arrow::datatypes::{DataType, Field, FieldRef, Fields, Schema, SchemaRef};
 use arrow::error::ArrowError;
 use serde::{Deserialize, Serialize};
 use vortex::VortexSessionDefault;
+use vortex::array::arrays::{
+    Bool, Chunked, Constant, Extension, List, ListView, Masked, Primitive, Struct, VarBinView,
+};
+use vortex::array::memory::MemorySession;
+use vortex::array::scalar_fn::session::ScalarFnSessionExt;
+use vortex::array::session::ArraySessionExt;
+use vortex::array::{ArrayId, VTable};
 use vortex::arrow::ArrowSessionExt;
-use vortex::bounded::{BOUNDED_CORE_EDITION, bounded_write_strategy_builder, fork_bounded_session};
 use vortex::buffer::{AllocationBudget, BufferAllocatorRef};
+use vortex::compressor::{BtrBlocksCompressorBuilder, CompressionSessionExt, SchemeExt};
 use vortex::dtype::{DType, FieldPath};
+use vortex::editions::{CORE_2026_08_3, EditionId, EditionSessionExt, EnabledEditions};
 use vortex::error::{VortexError, VortexResult};
+use vortex::file::WriteStrategyBuilder;
 use vortex::file::{
     OpenOptionsSessionExt, VortexFile, WriteOptionsSessionExt, WriteSummary, Writer,
 };
@@ -39,12 +55,13 @@ use vortex::io::session::RuntimeSessionExt;
 use vortex::io::{IoBuf, VortexWrite};
 use vortex::layout::scan::split_by::SplitBy;
 use vortex::session::VortexSession;
-use vortex_wyrd::{BloomColumn, WYRD_2026_11_0, wyrd_table_strategy};
 use wyrd_spec::DataTenantId;
 use wyrd_types::variant::{is_variant, variant_storage_type};
 
 use crate::parquet::writer_properties::BLOOM_FPP;
 use crate::tables::fields::PARQUET_FIELD_ID;
+
+use edition::{BloomColumn, WYRD_2026_11_0, wyrd_table_strategy};
 
 pub use seal::{
     KEY_IDENTITY, KEY_SCHEMA, KEY_TENANT, SealRefusal, SealedObjectV1, StagedMemberFacts,
@@ -58,10 +75,41 @@ pub const VORTEX_EXTENSION: &str = "vortex";
 /// exactly the members of [`WYRD_2026_11_0`].
 pub(crate) const WRITTEN_LAYOUTS: [&str; 3] = ["wyrd.bloom.v1", "wyrd.list.v1", "wyrd.variant.v1"];
 
+/// The frozen core edition every Bifrost Vortex writer enables.
+const CORE_EDITION: EditionId = CORE_2026_08_3;
+
 /// The editions every Bifrost Vortex writer enables, in recipe order.
 pub(crate) fn written_editions() -> [String; 2] {
-    [BOUNDED_CORE_EDITION.to_string(), WYRD_2026_11_0.to_string()]
+    [CORE_EDITION.to_string(), WYRD_2026_11_0.to_string()]
 }
+
+/// The compression schemes a Bifrost writer selects; each charges its leaf
+/// buffers to the session allocator. Every other scheme is excluded.
+const SCHEMES: [&str; 4] = [
+    "vortex.int.for",
+    "vortex.int.bitpacking",
+    "vortex.string.zstd",
+    "vortex.binary.zstd",
+];
+
+/// The scalar functions a bounded session registers, because their
+/// evaluation charges every buffer fallibly to the session allocator. Every
+/// other function is unknown to the session, so the scan's converter leaves
+/// a call to it in DataFusion.
+const SCALAR_FNS: [&str; 12] = [
+    "vortex.literal",
+    "vortex.get_item",
+    "vortex.select",
+    "vortex.pack",
+    "vortex.compare",
+    "vortex.boolean",
+    "vortex.not",
+    "vortex.is_null",
+    "vortex.is_not_null",
+    "vortex.between",
+    "vortex.list.contains",
+    "wyrd.variant_get",
+];
 
 /// One Bloom-filtered column as the recipe records it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -107,7 +155,7 @@ pub enum VortexFormatError {
 /// `wyrd` edition family, which a fresh session never does.
 static PROCESS: LazyLock<VortexSession> = LazyLock::new(|| {
     let session = VortexSession::default();
-    vortex_wyrd::initialize(&session)
+    edition::initialize(&session)
         .expect("a fresh Vortex session has no wyrd edition family declared");
     session
 });
@@ -115,23 +163,76 @@ static PROCESS: LazyLock<VortexSession> = LazyLock::new(|| {
 /// A bounded session that charges every buffer to `budget` and places async,
 /// IO and CPU work through `handle`.
 ///
-/// The fork enables `wyrd2026.11.0` next to the frozen core edition and
-/// registers `wyrd.variant_get`, whose evaluation charges the same allocator.
+/// The fork enables only the frozen core edition and `wyrd2026.11.0` for
+/// writing, keeps one CPU task in flight per writer and scan stage, reads only
+/// the encodings [`SCHEMES`] produce plus the canonical and structural ones,
+/// and registers only [`SCALAR_FNS`]. The process session is unchanged.
 ///
 /// # Errors
 ///
-/// Returns the Vortex error when the process session cannot be forked or the
-/// Wyrd edition cannot be enabled.
+/// Returns the Vortex error when an edition cannot be enabled.
 pub fn bounded_session(
     budget: Arc<dyn AllocationBudget>,
     handle: Handle,
 ) -> VortexResult<VortexSession> {
-    let session = fork_bounded_session(
-        &PROCESS,
+    let session = PROCESS.fork();
+    session.register(EnabledEditions::default());
+    session.enable_edition(CORE_EDITION)?;
+    session.enable_edition(WYRD_2026_11_0)?;
+    session.register(MemorySession::new(
         BufferAllocatorRef::statically_allocated().with_budget(budget),
-    )?;
-    vortex_wyrd::initialize(&session)?;
-    Ok(session.with_handle(handle))
+    ));
+    session.disallow_unknown();
+    let readable = readable_encodings(&session);
+    let arrays = session.arrays().retain(|id| readable.contains(id));
+    session.register(arrays);
+    let scalar_fns = session
+        .scalar_fns()
+        .retain(|id| SCALAR_FNS.contains(&id.as_ref()));
+    session.register(scalar_fns);
+    Ok(session
+        .with_cpu_concurrency(NonZeroUsize::MIN)
+        .with_handle(handle))
+}
+
+/// The array encodings a bounded session reads: the canonical and structural
+/// encodings of Bifrost's columns and the encodings [`SCHEMES`] produce.
+/// Reading any other encoding fails before it decodes.
+fn readable_encodings(session: &VortexSession) -> Vec<ArrayId> {
+    let mut ids = vec![
+        Bool.id(),
+        Primitive.id(),
+        VarBinView.id(),
+        List.id(),
+        ListView.id(),
+        Struct.id(),
+        Extension.id(),
+        Chunked.id(),
+        Constant.id(),
+        Masked.id(),
+    ];
+    for scheme in session.compression().schemes() {
+        if SCHEMES.contains(&scheme.scheme_name()) {
+            ids.extend(scheme.produced_encodings());
+        }
+    }
+    ids
+}
+
+/// The write strategy of a bounded session: [`SCHEMES`] only and no
+/// dictionary layouts.
+fn write_strategy_builder(session: &VortexSession) -> WriteStrategyBuilder {
+    let schemes = session
+        .compression()
+        .schemes()
+        .into_iter()
+        .filter(|scheme| SCHEMES.contains(&scheme.scheme_name()))
+        .map(SchemeExt::id);
+    WriteStrategyBuilder::from_session(session)
+        .with_btrblocks_builder(
+            BtrBlocksCompressorBuilder::from_session(session).only_schemes(schemes),
+        )
+        .without_dict_layout()
 }
 
 /// The schema Bifrost stores in a Vortex file for `schema`.
@@ -324,7 +425,7 @@ impl<W: Write + Send + 'static> BifrostVortexWriter<W> {
             .collect::<VortexResult<Vec<_>>>()?;
         let runtime = CurrentThreadRuntime::new();
         let session = bounded_session(budget, runtime.handle())?;
-        let strategy = bounded_write_strategy_builder(&session)
+        let strategy = write_strategy_builder(&session)
             .with_table_customizer(move |table| wyrd_table_strategy(table, &columns))
             .build();
         let sink = Arc::new(Mutex::new(sink));

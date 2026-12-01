@@ -363,7 +363,9 @@ pub(super) fn vortex_source(
         tenant,
         _runtime: runtime,
     };
+    let converter = crate::vortex::variant::get::expression_converter(&session);
     let source = VortexSource::new(TableSchema::from(Arc::clone(schema)), session)
+        .with_expression_converter(converter)
         .with_vortex_reader_factory(Arc::new(factory))
         .with_projection_pushdown(true)
         .with_scan_concurrency(1);

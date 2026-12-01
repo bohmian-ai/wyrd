@@ -1,0 +1,511 @@
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: Copyright the Vortex contributors
+
+use std::sync::Arc;
+
+use crate::vortex::test_session::TestSegments;
+use crate::vortex::test_session::assert_arrays_eq;
+use arrow::array::ArrayRef as ArrowArrayRef;
+use arrow::array::StringArray;
+use arrow_schema::DataType;
+use arrow_schema::Field;
+use arrow_schema::Fields;
+use datafusion::functions_variant::get::VariantGetPath;
+use datafusion::functions_variant::get::VariantPathStep;
+use parquet_variant_compute::VariantArray as ArrowVariantArray;
+use parquet_variant_compute::json_to_variant;
+use parquet_variant_compute::shred_variant;
+use parquet_variant_compute::unshred_variant;
+use parquet_variant_json::VariantToJson;
+use std::sync::Mutex;
+use vortex::array::ArrayContext;
+use vortex::array::ArrayRef;
+use vortex::array::IntoArray;
+use vortex::array::MaskFuture;
+use vortex::array::VortexSessionExecute;
+use vortex::array::arrays::ChunkedArray;
+use vortex::array::arrays::ConstantArray;
+use vortex::arrow::ArrowExportOptions;
+use vortex::arrow::ArrowSessionExt;
+use vortex::encodings::parquet_variant::ParquetVariant;
+use vortex::encodings::parquet_variant::ParquetVariantArrayExt;
+use vortex::encodings::parquet_variant::to_parquet_variant_storage;
+use vortex::error::VortexResult;
+use vortex::error::vortex_err;
+use vortex::expr::ArrayExprExt;
+use vortex::expr::Expression;
+use vortex::expr::ScalarFnExprExt;
+use vortex::expr::root;
+use vortex::functions::expr::variant_get;
+use vortex::functions::variant_get::VariantPath;
+use vortex::functions::variant_get::VariantPathElement;
+use vortex::layout::LayoutReaderContext;
+use vortex::layout::LayoutRef;
+use vortex::layout::LayoutStrategy;
+use vortex::layout::layouts::chunked::writer::ChunkedLayoutStrategy;
+use vortex::layout::layouts::flat::writer::FlatLayoutStrategy;
+use vortex::layout::layouts::table::TableStrategy;
+use vortex::layout::segments::SegmentFuture;
+use vortex::layout::segments::SegmentId;
+use vortex::layout::segments::SegmentSource;
+use vortex::layout::sequence::SequenceId;
+use vortex::layout::sequence::SequentialArrayStreamExt;
+use vortex::mask::Mask;
+use vortex::session::VortexSession;
+use vortex::utils::aliases::hash_set::HashSet;
+
+use super::TYPED_VALUE_SLOT;
+use super::VALUE_SLOT;
+use super::WyrdVariant;
+use super::get::WyrdVariantGet;
+use super::get::WyrdVariantGetOptions;
+use super::writer::WyrdVariantStrategy;
+use crate::vortex::test_session::new_session;
+
+/// Rows covering shredded, exceptional (residual-wrapped), missing, nested, SQL-null,
+/// Variant-null and non-object values.
+const ROWS: [Option<&str>; 8] = [
+    Some(r#"{"a":1,"b":"x","c":{"d":true,"g":5},"http.status":200}"#),
+    Some(r#"{"a":"text","b":"y","http.status":"bad"}"#),
+    Some(r#"{"b":"z","e":[1,2]}"#),
+    None,
+    Some("null"),
+    Some(r#"{"a":null}"#),
+    Some("42"),
+    Some(r#"{"c":{"d":false,"f":1}}"#),
+];
+
+fn session() -> VortexSession {
+    let session = new_session();
+    vortex::encodings::parquet_variant::initialize(&session);
+    session
+}
+
+/// `ROWS` as unshredded Parquet Variant storage, or shredded with `a: Int64`, `b: Utf8`,
+/// `c: {d: Boolean, g: Int64}` and the literal dotted key `http.status: Int64`.
+fn variant_rows(session: &VortexSession, shredded: bool) -> VortexResult<ArrayRef> {
+    let json: ArrowArrayRef = Arc::new(StringArray::from(ROWS.to_vec()));
+    let mut arrow = json_to_variant(&json)?;
+    if shredded {
+        let object = |fields: Vec<Field>| DataType::Struct(Fields::from(fields));
+        let schema = object(vec![
+            Field::new("a", DataType::Int64, true),
+            Field::new("b", DataType::Utf8, true),
+            Field::new(
+                "c",
+                object(vec![
+                    Field::new("d", DataType::Boolean, true),
+                    Field::new("g", DataType::Int64, true),
+                ]),
+                true,
+            ),
+            Field::new("http.status", DataType::Int64, true),
+        ]);
+        arrow = shred_variant(&arrow, &schema)?;
+    }
+    ParquetVariant::from_arrow_variant(&arrow, &session.arrow())
+}
+
+fn path(keys: &[&str]) -> VariantPath {
+    keys.iter()
+        .map(|key| match key.parse::<u64>() {
+            Ok(index) => VariantPathElement::Index(index),
+            Err(_) => VariantPathElement::Field((*key).into()),
+        })
+        .collect()
+}
+
+/// A segment source that records every segment it is asked for.
+struct RecordingSegments {
+    inner: Arc<TestSegments>,
+    requested: Mutex<Vec<SegmentId>>,
+}
+
+impl RecordingSegments {
+    fn requested(&self) -> HashSet<SegmentId> {
+        self.requested
+            .lock()
+            .expect("requested lock")
+            .iter()
+            .copied()
+            .collect()
+    }
+
+    fn clear(&self) {
+        self.requested.lock().expect("requested lock").clear();
+    }
+}
+
+impl SegmentSource for RecordingSegments {
+    fn request(&self, id: SegmentId) -> SegmentFuture {
+        self.requested.lock().expect("requested lock").push(id);
+        self.inner.request(id)
+    }
+}
+
+async fn write(
+    session: &VortexSession,
+    array: ArrayRef,
+) -> VortexResult<(Arc<RecordingSegments>, LayoutRef)> {
+    let segments = Arc::new(TestSegments::default());
+    let leaf = Arc::new(ChunkedLayoutStrategy::new(FlatLayoutStrategy::default()));
+    let children = TableStrategy::new(Arc::<ChunkedLayoutStrategy>::clone(&leaf), leaf);
+    let (ptr, eof) = SequenceId::root().split();
+    let layout = WyrdVariantStrategy::new(Arc::new(children))
+        .write_stream(
+            ArrayContext::empty().into(),
+            Arc::<TestSegments>::clone(&segments),
+            array.to_array_stream().sequenced(ptr),
+            eof,
+            session,
+        )
+        .await?;
+    let recording = Arc::new(RecordingSegments {
+        inner: segments,
+        requested: Mutex::new(Vec::new()),
+    });
+    Ok((recording, layout))
+}
+
+async fn read(
+    session: &VortexSession,
+    layout: &LayoutRef,
+    segments: &Arc<RecordingSegments>,
+    expr: Expression,
+    mask: Mask,
+) -> VortexResult<ArrayRef> {
+    let reader = layout.new_reader(
+        "".into(),
+        Arc::<RecordingSegments>::clone(segments) as Arc<dyn SegmentSource>,
+        session,
+        &LayoutReaderContext::new(),
+    )?;
+    let expr = expr.bind(reader.dtype())?;
+    reader
+        .projection_evaluation(&(0..layout.row_count()), &expr, MaskFuture::ready(mask))?
+        .await
+}
+
+/// Assert both Variant arrays hold the same logical rows, whatever their storage shape: the same
+/// SQL nulls, and values that render to the same JSON, so that `1` stored as `Int8` equals `1`
+/// shredded as `Int64` while a Variant null still differs from a SQL null.
+fn assert_rows_eq(
+    session: &VortexSession,
+    actual: &ArrayRef,
+    expected: &ArrayRef,
+) -> VortexResult<()> {
+    assert_eq!(actual.dtype(), expected.dtype());
+    let actual = unshredded(session, actual)?;
+    let expected = unshredded(session, expected)?;
+    assert_eq!(actual.len(), expected.len());
+    for row in 0..actual.len() {
+        let json = |array: &ArrowVariantArray| {
+            (!array.is_null(row))
+                .then(|| array.value(row).to_json_string())
+                .transpose()
+        };
+        assert_eq!(json(&actual)?, json(&expected)?, "row {row} differs");
+    }
+    Ok(())
+}
+
+/// `array` as unshredded Arrow Variant storage.
+fn unshredded(session: &VortexSession, array: &ArrayRef) -> VortexResult<ArrowVariantArray> {
+    let mut ctx = session.create_execution_ctx();
+    let storage = to_parquet_variant_storage(array.clone(), &mut ctx)?;
+    let arrow = storage
+        .as_::<ParquetVariant>()
+        .to_arrow(&ArrowExportOptions::default(), &mut ctx)?;
+    Ok(unshred_variant(&arrow)?)
+}
+
+/// Every storage shape reads back the values that were written.
+async fn test_full_round_trip_case(shredded: bool, chunked: bool) -> VortexResult<()> {
+    let session = session();
+    let rows = variant_rows(&session, shredded)?;
+    let input = if chunked {
+        ChunkedArray::try_new(
+            vec![rows.slice(0..3)?, rows.slice(3..8)?],
+            rows.dtype().clone(),
+        )?
+        .into_array()
+    } else {
+        rows.clone()
+    };
+    let (segments, layout) = write(&session, input).await?;
+    assert!(layout.is::<WyrdVariant>());
+    assert_eq!(
+        layout.slot(TYPED_VALUE_SLOT)?.is_some(),
+        shredded,
+        "typed_value is stored exactly when the input was shredded"
+    );
+
+    let all = read(&session, &layout, &segments, root(), Mask::new_true(8)).await?;
+    assert_rows_eq(&session, &all, &rows)?;
+
+    let selected = Mask::from_iter([true, false, false, true, true, false, false, true]);
+    let some = read(&session, &layout, &segments, root(), selected.clone()).await?;
+    assert_rows_eq(&session, &some, &rows.filter(selected)?)
+}
+
+#[tokio::test]
+async fn test_full_round_trip() -> VortexResult<()> {
+    // canonical
+    test_full_round_trip_case(false, false).await?;
+    // shredded
+    test_full_round_trip_case(true, false).await?;
+    // shredded_chunks
+    test_full_round_trip_case(true, true).await?;
+    Ok(())
+}
+
+/// A non-null constant Variant column is written through its unshredded bytes.
+#[tokio::test]
+async fn test_constant_round_trip() -> VortexResult<()> {
+    let session = session();
+    let value =
+        variant_rows(&session, false)?.execute_scalar(0, &mut session.create_execution_ctx())?;
+    let constant = ConstantArray::new(value, 5).into_array();
+    let (segments, layout) = write(&session, constant.clone()).await?;
+    let read = read(&session, &layout, &segments, root(), Mask::new_true(5)).await?;
+    assert_rows_eq(&session, &read, &constant)
+}
+
+/// Which extraction a test applies to the Variant root.
+#[derive(Clone, Copy, Debug)]
+enum Extract {
+    /// Vortex's `variant_get`.
+    Vortex,
+    /// DataFusion's `variant_get`, as the converter pushes it into the scan.
+    DataFusion,
+    /// DataFusion's `variant_get_text`, as the converter pushes it into the scan.
+    DataFusionText,
+}
+
+impl Extract {
+    fn expr(self, keys: &[&str]) -> VortexResult<Expression> {
+        let steps = keys
+            .iter()
+            .map(|key| match key.parse::<i64>() {
+                Ok(index) => VariantPathStep::Index(index),
+                Err(_) => VariantPathStep::Key((*key).to_owned()),
+            })
+            .collect();
+        let datafusion = |text| -> VortexResult<Expression> {
+            let path = VariantGetPath::new(steps).ok_or_else(|| vortex_err!("empty path"))?;
+            Ok(WyrdVariantGet.new_expr(WyrdVariantGetOptions::new(path, text), [root()]))
+        };
+        match self {
+            Self::Vortex => Ok(variant_get(root(), path(keys), None)),
+            Self::DataFusion => datafusion(false),
+            Self::DataFusionText => datafusion(true),
+        }
+    }
+}
+
+/// Assert two extraction results hold the same rows: Variants by [`assert_rows_eq`], text exactly.
+fn assert_extracted_eq(
+    session: &VortexSession,
+    actual: &ArrayRef,
+    expected: &ArrayRef,
+) -> VortexResult<()> {
+    if expected.dtype().is_variant() {
+        return assert_rows_eq(session, actual, expected);
+    }
+    assert_arrays_eq(actual, expected, &mut session.create_execution_ctx());
+    Ok(())
+}
+
+/// Extracting literal paths from only the needed children gives the same rows as extracting them
+/// from the complete column, including missing keys, Variant nulls and SQL nulls, for Vortex's
+/// extraction and for DataFusion's as the converter pushes it into the scan.
+async fn test_partial_extraction_matches_full_case(
+    keys: &[&str],
+    extract: Extract,
+) -> VortexResult<()> {
+    let session = session();
+    let rows = variant_rows(&session, true)?;
+    let (segments, layout) = write(&session, rows.clone()).await?;
+    let expr = extract.expr(keys)?;
+    let expected = rows
+        .apply(&expr)?
+        .execute::<ArrayRef>(&mut session.create_execution_ctx())?;
+
+    let partial = read(
+        &session,
+        &layout,
+        &segments,
+        expr.clone(),
+        Mask::new_true(8),
+    )
+    .await?;
+    assert_extracted_eq(&session, &partial, &expected)?;
+
+    let selected = Mask::from_iter([false, true, true, true, false, true, true, false]);
+    let partial = read(&session, &layout, &segments, expr, selected.clone()).await?;
+    assert_extracted_eq(&session, &partial, &expected.filter(selected)?)
+}
+
+#[tokio::test]
+async fn test_partial_extraction_matches_full() -> VortexResult<()> {
+    let paths: [&[&str]; 8] = [
+        &["a"],
+        &["b"],
+        &["c", "d"],
+        &["c", "f"],
+        &["e"],
+        &["e", "1"],
+        &["zzz"],
+        &["http.status"],
+    ];
+    for keys in paths {
+        for extract in [
+            Extract::Vortex,
+            Extract::DataFusion,
+            Extract::DataFusionText,
+        ] {
+            test_partial_extraction_matches_full_case(keys, extract).await?;
+        }
+    }
+    Ok(())
+}
+
+/// Extracting a shredded path reads its own subtree and none of the residual or of any unrelated
+/// shredded sibling at any depth, for Vortex's extraction and for DataFusion's as the converter
+/// pushes it into the scan, including `variant_get_text(attrs, 'http.status')` whose key holds a
+/// literal dot.
+async fn test_extraction_skips_unrelated_children_case(
+    keys: &[&str],
+    siblings: &[&[&str]],
+    extract: Extract,
+) -> VortexResult<()> {
+    let session = session();
+    let (segments, layout) = write(&session, variant_rows(&session, true)?).await?;
+    let residual = subtree_segments(
+        &layout
+            .slot(VALUE_SLOT)?
+            .ok_or_else(|| vortex_err!("residual value is absent"))?,
+    )?;
+
+    segments.clear();
+    read(
+        &session,
+        &layout,
+        &segments,
+        extract.expr(keys)?,
+        Mask::new_true(8),
+    )
+    .await?;
+    let requested = segments.requested();
+    assert!(
+        !requested.is_disjoint(&typed_segments(&layout, keys)?),
+        "did not read {keys:?}"
+    );
+    assert!(requested.is_disjoint(&residual), "read the residual");
+    for sibling in siblings {
+        assert!(
+            requested.is_disjoint(&typed_segments(&layout, sibling)?),
+            "read sibling {sibling:?}"
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_extraction_skips_unrelated_children() -> VortexResult<()> {
+    let cases: [(&[&str], &[&[&str]]); 3] = [
+        // key
+        (&["a"], &[&["b"], &["c"], &["http.status"]]),
+        // dotted_key
+        (&["http.status"], &[&["a"], &["b"], &["c"]]),
+        // nested_key
+        (
+            &["c", "d"],
+            &[&["a"], &["b"], &["c", "g"], &["http.status"]],
+        ),
+    ];
+    for (keys, siblings) in cases {
+        for extract in [
+            Extract::Vortex,
+            Extract::DataFusion,
+            Extract::DataFusionText,
+        ] {
+            test_extraction_skips_unrelated_children_case(keys, siblings, extract).await?;
+        }
+    }
+    Ok(())
+}
+
+/// The segments of the shredded field at object path `keys` in `layout`'s `typed_value`.
+fn typed_segments(layout: &LayoutRef, keys: &[&str]) -> VortexResult<HashSet<SegmentId>> {
+    let mut node = layout
+        .slot(TYPED_VALUE_SLOT)?
+        .ok_or_else(|| vortex_err!("typed_value is absent"))?;
+    for (depth, key) in keys.iter().enumerate() {
+        if depth > 0 {
+            node = struct_field(&node, "typed_value")?;
+        }
+        node = struct_field(&node, key)?;
+    }
+    subtree_segments(&node)
+}
+
+/// The child layout of struct field `name`.
+fn struct_field(layout: &LayoutRef, name: &str) -> VortexResult<LayoutRef> {
+    let idx = layout
+        .dtype()
+        .as_struct_fields_opt()
+        .and_then(|fields| fields.find(name))
+        .ok_or_else(|| vortex_err!("no struct field {name}"))?;
+    // Struct slot 0 is validity; field `i` is slot `i + 1`.
+    layout
+        .slot(idx + 1)?
+        .ok_or_else(|| vortex_err!("struct field {name} is absent"))
+}
+
+fn subtree_segments(layout: &LayoutRef) -> VortexResult<HashSet<SegmentId>> {
+    let mut segments = HashSet::new();
+    for layout in layout.depth_first_traversal() {
+        segments.extend(layout?.segment_ids());
+    }
+    Ok(segments)
+}
+
+/// Arrow allocates `variant_get`'s output outside the budget; the output stays charged while it
+/// is alive, is released when its last owner drops it, and is refused when the budget is full.
+#[test]
+fn test_variant_get_output_is_charged_until_dropped() -> VortexResult<()> {
+    use vortex::array::Canonical;
+    use vortex::array::memory::MemorySessionExt;
+    use vortex::buffer::BufferAllocatorRef;
+    use vortex::buffer::FixedBudget;
+
+    let budget = FixedBudget::new(64 << 20);
+    let session = session().with_allocator(
+        BufferAllocatorRef::statically_allocated().with_budget(Arc::new(Arc::clone(&budget))),
+    );
+    let input = variant_rows(&session, false)?;
+    let path = VariantGetPath::new(vec![VariantPathStep::Key("b".into())])
+        .ok_or_else(|| vortex_err!("empty path"))?;
+    let expr = WyrdVariantGet.new_expr(WyrdVariantGetOptions::new(path, true), [root()]);
+    let before = budget.used();
+
+    let output = input
+        .clone()
+        .apply(&expr)?
+        .execute::<Canonical>(&mut session.create_execution_ctx())?;
+    assert!(budget.used() > before, "the live output is charged");
+    drop(output);
+    assert_eq!(budget.used(), before, "the last drop releases the output");
+
+    let full = session.with_allocator(
+        BufferAllocatorRef::statically_allocated().with_budget(Arc::new(FixedBudget::new(0))),
+    );
+    assert!(
+        input
+            .apply(&expr)?
+            .execute::<Canonical>(&mut full.create_execution_ctx())
+            .is_err()
+    );
+    Ok(())
+}

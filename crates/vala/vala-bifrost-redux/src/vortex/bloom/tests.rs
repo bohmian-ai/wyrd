@@ -1,0 +1,492 @@
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: Copyright the Vortex contributors
+
+use std::sync::Arc;
+
+use crate::vortex::test_session::CountingSegmentSource;
+use crate::vortex::test_session::TestSegments;
+use crate::vortex::test_session::assert_arrays_eq;
+use futures_util::FutureExt;
+use vortex::array::ArrayContext;
+use vortex::array::ArrayRef;
+use vortex::array::IntoArray;
+use vortex::array::MaskFuture;
+use vortex::array::VortexSessionExecute;
+use vortex::array::arrays::ChunkedArray;
+use vortex::array::arrays::FixedSizeListArray;
+use vortex::array::arrays::PrimitiveArray;
+use vortex::array::arrays::VarBinViewArray;
+use vortex::array::buffer::BufferHandle;
+use vortex::array::dtype::DType;
+use vortex::array::dtype::Nullability;
+use vortex::array::dtype::PType;
+use vortex::array::scalar::Scalar;
+use vortex::array::validity::Validity;
+use vortex::buffer::ByteBuffer;
+use vortex::error::VortexResult;
+use vortex::expr::Expression;
+use vortex::expr::and;
+use vortex::expr::cast;
+use vortex::expr::eq;
+use vortex::expr::gt;
+use vortex::expr::lit;
+use vortex::expr::not;
+use vortex::expr::or;
+use vortex::expr::root;
+use vortex::functions::expr::list_contains;
+use vortex::layout::LayoutReaderContext;
+use vortex::layout::LayoutRef;
+use vortex::layout::LayoutStrategy;
+use vortex::layout::VTable;
+use vortex::layout::layouts::chunked::writer::ChunkedLayoutStrategy;
+use vortex::layout::layouts::flat::writer::FlatLayoutStrategy;
+use vortex::layout::segments::SegmentFuture;
+use vortex::layout::segments::SegmentId;
+use vortex::layout::segments::SegmentSource;
+use vortex::layout::sequence::SequenceId;
+use vortex::layout::sequence::SequentialArrayStreamExt;
+use vortex::mask::Mask;
+use vortex::session::VortexSession;
+
+use super::BloomLayoutMetadata;
+use super::MAX_ZONE_ROWS;
+use super::WyrdBloom;
+use super::writer::WyrdBloomStrategy;
+use crate::vortex::test_session::new_session;
+
+const ROWS: usize = 2 * MAX_ZONE_ROWS + 1000;
+
+#[derive(Clone, Copy, Debug)]
+enum Family {
+    Int32,
+    Int64,
+    Utf8,
+    Binary,
+    FixedSizeBinary,
+}
+
+/// A column of `family` holding `values`, with each value's distinct encoding.
+fn column(family: Family, values: &[Option<i64>]) -> VortexResult<ArrayRef> {
+    Ok(match family {
+        Family::Int32 => PrimitiveArray::from_option_iter(
+            values
+                .iter()
+                .map(|value| value.map(|value| i32::try_from(value).unwrap_or(i32::MAX))),
+        )
+        .into_array(),
+        Family::Int64 => PrimitiveArray::from_option_iter(values.iter().copied()).into_array(),
+        Family::Utf8 => VarBinViewArray::from_iter_nullable_str(
+            values
+                .iter()
+                .map(|value| value.map(|value| format!("v{value}"))),
+        )
+        .into_array(),
+        Family::Binary => VarBinViewArray::from_iter_nullable_bin(
+            values.iter().map(|value| value.map(i64::to_le_bytes)),
+        )
+        .into_array(),
+        Family::FixedSizeBinary => {
+            let bytes = PrimitiveArray::from_iter(
+                values
+                    .iter()
+                    .flat_map(|value| value.unwrap_or_default().to_be_bytes()),
+            );
+            FixedSizeListArray::try_new(
+                bytes.into_array(),
+                8,
+                Validity::from_iter(values.iter().map(Option::is_some)),
+                values.len(),
+            )?
+            .into_array()
+        }
+    })
+}
+
+/// `ROWS` rows with duplicates (`row / 2`) and a null in every fifth row.
+fn present_values() -> Vec<Option<i64>> {
+    (0..ROWS)
+        .map(|row| (row % 5 != 0).then(|| i64::try_from(row / 2).unwrap_or(i64::MAX)))
+        .collect()
+}
+
+async fn write(
+    session: &VortexSession,
+    array: ArrayRef,
+) -> VortexResult<(TestSegments, LayoutRef)> {
+    let segments = TestSegments::default();
+    let (ptr, eof) = SequenceId::root().split();
+    let layout = WyrdBloomStrategy::new(
+        7,
+        0.01,
+        Arc::new(ChunkedLayoutStrategy::new(FlatLayoutStrategy::default())),
+    )?
+    .write_stream(
+        ArrayContext::empty().into(),
+        Arc::new(segments.clone()),
+        array.to_array_stream().sequenced(ptr),
+        eof,
+        session,
+    )
+    .await?;
+    Ok((segments, layout))
+}
+
+/// The rows `expr` may match after Bloom pruning over the whole column.
+async fn prune(
+    session: &VortexSession,
+    layout: &LayoutRef,
+    segments: Arc<dyn SegmentSource>,
+    expr: Expression,
+) -> VortexResult<Mask> {
+    let reader = layout.new_reader("".into(), segments, session, &LayoutReaderContext::new())?;
+    let expr = expr.bind(reader.dtype())?;
+    let rows = usize::try_from(layout.row_count())?;
+    reader
+        .pruning_evaluation(&(0..layout.row_count()), &expr, Mask::new_true(rows))?
+        .await
+}
+
+/// The value at `row` as a literal of the column's own type.
+fn scalar(array: &ArrayRef, row: usize, session: &VortexSession) -> VortexResult<Scalar> {
+    array.execute_scalar(row, &mut session.create_execution_ctx())
+}
+
+/// Values inserted into a zone are never pruned, by `=` from either side or by `IN`, and a value
+/// in no zone is pruned everywhere.
+async fn test_inserted_values_are_never_pruned_case(family: Family) -> VortexResult<()> {
+    let session = new_session();
+    let values = present_values();
+    let array = column(family, &values)?;
+    let chunked = ChunkedArray::try_new(
+        vec![
+            column(family, &values[..100])?,
+            column(family, &values[100..])?,
+        ],
+        array.dtype().clone(),
+    )?
+    .into_array();
+    let (segments, layout) = write(&session, chunked).await?;
+    let bloom = layout.as_::<WyrdBloom>();
+    assert_eq!(bloom.field_id(), 7);
+    let zones: Vec<_> = bloom.zones().iter().map(|zone| zone.count).collect();
+    assert_eq!(
+        zones,
+        vec![100, 8192, 8192, 900],
+        "zones restart at each chunk"
+    );
+
+    let read = layout
+        .new_reader(
+            "".into(),
+            Arc::new(segments.clone()),
+            &session,
+            &LayoutReaderContext::new(),
+        )?
+        .projection_evaluation(
+            &(0..layout.row_count()),
+            &root().bind(layout.dtype())?,
+            MaskFuture::new_true(ROWS),
+        )?
+        .await?;
+    assert_arrays_eq(&read, &array, &mut session.create_execution_ctx());
+
+    let absent = column(family, &[Some(-1)])?;
+    let absent = scalar(&absent, 0, &session)?;
+    for row in (1..ROWS).step_by(997).filter(|row| values[*row].is_some()) {
+        let present = scalar(&array, row, &session)?;
+        for expr in [
+            eq(root(), lit(present.clone())),
+            eq(lit(present.clone()), root()),
+            list_contains(
+                lit(Scalar::list(
+                    array.dtype().clone(),
+                    vec![absent.clone(), present.clone()],
+                    Nullability::NonNullable,
+                )),
+                root(),
+            ),
+        ] {
+            let mask = prune(&session, &layout, Arc::new(segments.clone()), expr.clone()).await?;
+            assert!(
+                mask.value(row),
+                "{expr} pruned row {row}, which holds the value"
+            );
+        }
+    }
+
+    let mask = prune(
+        &session,
+        &layout,
+        Arc::new(segments),
+        eq(root(), lit(absent)),
+    )
+    .await?;
+    assert!(mask.all_false(), "a value in no zone prunes every zone");
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_inserted_values_are_never_pruned() -> VortexResult<()> {
+    // int32
+    test_inserted_values_are_never_pruned_case(Family::Int32).await?;
+    // int64
+    test_inserted_values_are_never_pruned_case(Family::Int64).await?;
+    // utf8
+    test_inserted_values_are_never_pruned_case(Family::Utf8).await?;
+    // binary
+    test_inserted_values_are_never_pruned_case(Family::Binary).await?;
+    // fixed_size_binary
+    test_inserted_values_are_never_pruned_case(Family::FixedSizeBinary).await?;
+    Ok(())
+}
+
+/// Predicates a filter cannot decide keep their rows: a null literal, a cast column, negation, range comparison, and any `OR` with such a predicate.
+async fn test_undecidable_predicates_are_not_pruned_case(expr: Expression) -> VortexResult<()> {
+    let session = new_session();
+    let array = column(Family::Int32, &present_values())?;
+    let (segments, layout) = write(&session, array).await?;
+    let counting = CountingSegmentSource::new(Arc::new(segments));
+    let mask = prune(&session, &layout, Arc::new(counting.clone()), expr.clone()).await?;
+    assert!(
+        mask.all_true(),
+        "{expr} pruned rows a filter cannot rule out"
+    );
+    assert_eq!(
+        counting.requests(),
+        0,
+        "{expr} read Bloom filters it cannot use"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_undecidable_predicates_are_not_pruned() -> VortexResult<()> {
+    // null_literal
+    test_undecidable_predicates_are_not_pruned_case(eq(
+        root(),
+        lit(Scalar::null(DType::Primitive(
+            PType::I32,
+            Nullability::Nullable,
+        ))),
+    ))
+    .await?;
+    // A column widened to compare with a wider literal is not the column the filter indexes.
+    // cast_column
+    test_undecidable_predicates_are_not_pruned_case(eq(
+        cast(root(), DType::Primitive(PType::I64, Nullability::Nullable)),
+        lit(-1i64),
+    ))
+    .await?;
+    // not
+    test_undecidable_predicates_are_not_pruned_case(not(eq(root(), lit(-1i32)))).await?;
+    // range
+    test_undecidable_predicates_are_not_pruned_case(gt(root(), lit(-1i32))).await?;
+    // or_unknown
+    test_undecidable_predicates_are_not_pruned_case(or(
+        eq(root(), lit(-1i32)),
+        gt(root(), lit(-1i32)),
+    ))
+    .await?;
+    // in_with_null
+    test_undecidable_predicates_are_not_pruned_case(list_contains(
+        lit(Scalar::list(
+            DType::Primitive(PType::I32, Nullability::Nullable),
+            vec![
+                Scalar::primitive(-1i32, Nullability::Nullable),
+                Scalar::null(DType::Primitive(PType::I32, Nullability::Nullable)),
+            ],
+            Nullability::NonNullable,
+        )),
+        root(),
+    ))
+    .await?;
+    Ok(())
+}
+
+/// `AND` prunes when either side does, `OR` only when both do.
+#[tokio::test]
+async fn test_and_or_combine_zone_proofs() -> VortexResult<()> {
+    let session = new_session();
+    let values = present_values();
+    let array = column(Family::Int32, &values)?;
+    let (segments, layout) = write(&session, array).await?;
+    let source: Arc<dyn SegmentSource> = Arc::new(segments);
+    let present = || lit(1i32);
+    let absent = || lit(-1i32);
+
+    let kept = [
+        and(eq(root(), present()), gt(root(), lit(0i32))),
+        or(eq(root(), absent()), eq(root(), present())),
+        or(eq(root(), present()), eq(root(), absent())),
+    ];
+    for expr in kept {
+        let mask = prune(&session, &layout, Arc::clone(&source), expr.clone()).await?;
+        assert!(mask.value(2), "{expr} pruned row 2, which holds 1");
+    }
+
+    let pruned = [
+        and(eq(root(), present()), eq(root(), absent())),
+        and(gt(root(), lit(0i32)), eq(root(), absent())),
+        or(eq(root(), absent()), eq(root(), lit(-2i32))),
+    ];
+    for expr in pruned {
+        let mask = prune(&session, &layout, Arc::clone(&source), expr.clone()).await?;
+        assert!(mask.all_false(), "{expr} kept rows no zone can match");
+    }
+    Ok(())
+}
+
+/// An empty column writes no zones, and an all-null column writes zones without filters that
+/// prune equality without reading anything.
+#[tokio::test]
+async fn test_empty_and_all_null_columns() -> VortexResult<()> {
+    let session = new_session();
+    let (_, empty) = write(&session, column(Family::Utf8, &[])?).await?;
+    assert_eq!(empty.row_count(), 0);
+    assert!(empty.as_::<WyrdBloom>().zones().is_empty());
+    assert!(empty.segment_ids().is_empty());
+
+    let (segments, nulls) = write(&session, column(Family::Utf8, &[None; 10])?).await?;
+    let zones = nulls.as_::<WyrdBloom>().zones();
+    assert_eq!(zones.len(), 1);
+    assert!(zones[0].segment.is_none() && zones[0].values == 0);
+
+    let counting = CountingSegmentSource::new(Arc::new(segments));
+    let mask = prune(
+        &session,
+        &nulls,
+        Arc::new(counting.clone()),
+        eq(root(), lit("v1")),
+    )
+    .await?;
+    assert!(mask.all_false());
+    assert_eq!(counting.requests(), 0);
+    Ok(())
+}
+
+/// The directory of a written Int32 column, its row count and its segments.
+async fn directory() -> VortexResult<(
+    BloomLayoutMetadata,
+    u64,
+    Vec<SegmentId>,
+    TestSegments,
+    LayoutRef,
+)> {
+    let session = new_session();
+    let (segments, layout) = write(&session, column(Family::Int32, &present_values())?).await?;
+    let metadata = WyrdBloom::metadata(layout.as_::<WyrdBloom>()).0;
+    Ok((
+        metadata,
+        layout.row_count(),
+        layout.segment_ids(),
+        segments,
+        layout,
+    ))
+}
+
+/// A directory that disagrees with the column, its rows or its segments is refused before any
+/// filter is read.
+async fn test_malformed_directory_is_rejected_case(
+    corrupt: fn(&mut BloomLayoutMetadata),
+) -> VortexResult<()> {
+    let (mut metadata, rows, segments, ..) = directory().await?;
+    let dtype = DType::Primitive(PType::I32, Nullability::Nullable);
+    metadata.validate(&dtype, rows, &segments)?;
+    corrupt(&mut metadata);
+    assert!(metadata.validate(&dtype, rows, &segments).is_err());
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_malformed_directory_is_rejected() -> VortexResult<()> {
+    // wrong_type
+    test_malformed_directory_is_rejected_case(|m: &mut BloomLayoutMetadata| m.physical_type = 3)
+        .await?;
+    // unknown_type
+    test_malformed_directory_is_rejected_case(|m: &mut BloomLayoutMetadata| m.physical_type = 99)
+        .await?;
+    // unknown_algorithm
+    test_malformed_directory_is_rejected_case(|m: &mut BloomLayoutMetadata| m.algorithm = 2)
+        .await?;
+    // bad_fpp
+    test_malformed_directory_is_rejected_case(|m: &mut BloomLayoutMetadata| m.fpp = 1.0).await?;
+    // bitset_length
+    test_malformed_directory_is_rejected_case(|m: &mut BloomLayoutMetadata| {
+        m.zones[0].bitset_length += 32;
+    })
+    .await?;
+    // values_over_rows
+    test_malformed_directory_is_rejected_case(|m: &mut BloomLayoutMetadata| {
+        m.zones[0].value_count = m.zones[0].row_count + 1;
+    })
+    .await?;
+    // oversized_zone
+    test_malformed_directory_is_rejected_case(|m: &mut BloomLayoutMetadata| {
+        m.zones[0].row_count += m.zones[1].row_count;
+        m.zones.remove(1);
+    })
+    .await?;
+    // gap
+    test_malformed_directory_is_rejected_case(|m: &mut BloomLayoutMetadata| {
+        m.zones[1].row_start += 1;
+    })
+    .await?;
+    // short_coverage
+    test_malformed_directory_is_rejected_case(|m: &mut BloomLayoutMetadata| {
+        m.zones.pop();
+    })
+    .await?;
+    // segment_order
+    test_malformed_directory_is_rejected_case(|m: &mut BloomLayoutMetadata| m.zones.swap(0, 1))
+        .await?;
+    // filter_without_values
+    test_malformed_directory_is_rejected_case(|m: &mut BloomLayoutMetadata| {
+        m.zones[0].value_count = 0;
+    })
+    .await?;
+    Ok(())
+}
+
+/// A filter segment whose length differs from its directory entry fails the read instead of
+/// probing a truncated filter.
+#[tokio::test]
+async fn test_short_filter_segment_is_rejected() -> VortexResult<()> {
+    struct Truncating(TestSegments, SegmentId);
+    impl SegmentSource for Truncating {
+        fn request(&self, id: SegmentId) -> SegmentFuture {
+            let truncate = id == self.1;
+            self.0
+                .request(id)
+                .map(move |buffer| {
+                    let buffer = buffer?;
+                    if !truncate {
+                        return Ok(buffer);
+                    }
+                    let bytes = buffer.try_into_host_sync()?;
+                    Ok(BufferHandle::new_host(ByteBuffer::copy_from(
+                        &bytes.as_slice()[..bytes.len() - 1],
+                    )))
+                })
+                .boxed()
+        }
+    }
+
+    let (_, _, segments, test_segments, layout) = directory().await?;
+    let session = new_session();
+    let source = Arc::new(Truncating(test_segments, segments[0]));
+    assert!(
+        prune(&session, &layout, source, eq(root(), lit(1i32)))
+            .await
+            .is_err()
+    );
+    Ok(())
+}
+
+/// The writer refuses a column type Bloom filters do not index.
+#[tokio::test]
+async fn test_unindexed_type_is_rejected() -> VortexResult<()> {
+    let session = new_session();
+    let floats = PrimitiveArray::from_iter([1.0f64, 2.0]).into_array();
+    assert!(write(&session, floats).await.is_err());
+    Ok(())
+}

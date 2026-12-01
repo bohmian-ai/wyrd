@@ -17,6 +17,7 @@
 
 use std::sync::Arc;
 
+use crate::vortex::bloom::WyrdBloom;
 use arrow::datatypes::{Schema, SchemaRef};
 use arrow::ipc::writer::{DictionaryTracker, IpcDataGenerator, IpcWriteOptions};
 use serde::{Deserialize, Serialize};
@@ -24,7 +25,6 @@ use sha2::{Digest, Sha256};
 use vortex::buffer::ByteBuffer;
 use vortex::file::VortexFile;
 use vortex::layout::LayoutRef;
-use vortex_wyrd::bloom::WyrdBloom;
 use wyrd_spec::DataTenantId;
 use wyrd_spec::vala::api::PhysicalLayoutWire;
 use wyrd_spec::vala::ids::TableVersion;

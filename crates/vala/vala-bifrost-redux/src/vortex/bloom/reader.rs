@@ -1,0 +1,280 @@
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: Copyright the Vortex contributors
+
+//! Reader for the `wyrd.bloom.v1` layout.
+
+use std::any::Any;
+use std::ops::BitAnd;
+use std::ops::Range;
+use std::sync::Arc;
+
+use futures_util::future::try_join_all;
+use parquet::bloom_filter::Sbbf;
+use vortex::array::MaskFuture;
+use vortex::array::dtype::DType;
+use vortex::array::dtype::FieldMask;
+use vortex::array::memory::MemorySessionExt;
+use vortex::array::scalar::Scalar;
+use vortex::array::scalar_fn::builtin::boolean::Boolean;
+use vortex::array::scalar_fn::builtin::compare::Compare;
+use vortex::array::scalar_fn::builtin::literal::Literal;
+use vortex::array::scalar_fn::builtin::operators::BooleanOperator;
+use vortex::array::scalar_fn::builtin::operators::CompareOperator;
+use vortex::buffer::BitBufferMut;
+use vortex::buffer::BufferAllocatorRef;
+use vortex::error::VortexError;
+use vortex::error::VortexResult;
+use vortex::error::vortex_ensure_eq;
+use vortex::expr::BoundExpression;
+use vortex::functions::list_contains::ListContains;
+use vortex::functions::list_contains::PreparedSet;
+use vortex::functions::list_contains::PreparedSetData;
+use vortex::layout::ArrayFuture;
+use vortex::layout::LayoutReader;
+use vortex::layout::LayoutReaderContext;
+use vortex::layout::LayoutReaderRef;
+use vortex::layout::RowSplits;
+use vortex::layout::SplitRange;
+use vortex::layout::segments::SegmentSource;
+use vortex::mask::Mask;
+use vortex::session::VortexSession;
+
+use crate::vortex::bloom::BloomType;
+use crate::vortex::bloom::BloomValue;
+use crate::vortex::bloom::BloomZone;
+use crate::vortex::bloom::WyrdBloomLayout;
+
+/// Reader for [`WyrdBloomLayout`]: prunes equality and `IN` predicates with the zone filters and
+/// delegates everything else to the data child.
+pub(super) struct BloomReader {
+    layout: WyrdBloomLayout,
+    name: Arc<str>,
+    segment_source: Arc<dyn SegmentSource>,
+    data: LayoutReaderRef,
+    /// Charges the probe's filters and its pruning mask.
+    allocator: BufferAllocatorRef,
+}
+
+impl BloomReader {
+    pub(super) fn try_new(
+        layout: WyrdBloomLayout,
+        name: Arc<str>,
+        segment_source: Arc<dyn SegmentSource>,
+        session: &VortexSession,
+        ctx: &LayoutReaderContext,
+    ) -> VortexResult<Self> {
+        let data = layout.children().child(0, layout.dtype())?.new_reader(
+            Arc::clone(&name),
+            Arc::clone(&segment_source),
+            session,
+            ctx,
+        )?;
+        Ok(Self {
+            layout,
+            name,
+            segment_source,
+            data,
+            allocator: session.allocator(),
+        })
+    }
+}
+
+/// A predicate over the column's root, reduced to what Bloom filters can disprove.
+#[derive(Debug)]
+enum Probe {
+    /// The column equals one of these values. Empty when no value can match.
+    AnyOf(Vec<BloomValue<'static>>),
+    And(Box<Probe>, Box<Probe>),
+    Or(Box<Probe>, Box<Probe>),
+    /// Anything a filter cannot disprove.
+    Unknown,
+}
+
+impl Probe {
+    /// Reduce `expr` over a column of `dtype` and Bloom family `kind`.
+    fn parse(expr: &BoundExpression, dtype: &DType, kind: BloomType) -> Self {
+        if let Some(operator) = expr.as_opt::<Boolean>() {
+            let lhs = Box::new(Self::parse(expr.child(0), dtype, kind));
+            let rhs = Box::new(Self::parse(expr.child(1), dtype, kind));
+            return match operator {
+                BooleanOperator::And => Self::And(lhs, rhs),
+                BooleanOperator::Or => Self::Or(lhs, rhs),
+            };
+        }
+        if matches!(expr.as_opt::<Compare>(), Some(CompareOperator::Eq)) {
+            let literal = match (expr.child(0).is_root(), expr.child(1).is_root()) {
+                (true, false) => expr.child(1).as_opt::<Literal>(),
+                (false, true) => expr.child(0).as_opt::<Literal>(),
+                _ => None,
+            };
+            return literal
+                .and_then(|literal| kind.literal_value(dtype, literal))
+                .map_or(Self::Unknown, |value| Self::AnyOf(vec![value]));
+        }
+        if expr.is::<ListContains>() && expr.child(1).is_root() {
+            // Reduction replaces a literal list with a set prepared from it.
+            let list = expr.child(0);
+            let elements = list
+                .as_opt::<Literal>()
+                .or_else(|| list.as_opt::<PreparedSet>().map(PreparedSetData::list))
+                .and_then(Scalar::as_list_opt)
+                .and_then(|list| list.elements());
+            return elements
+                .and_then(|elements| {
+                    elements
+                        .iter()
+                        .map(|element| kind.literal_value(dtype, element))
+                        .collect::<Option<Vec<_>>>()
+                })
+                .map_or(Self::Unknown, Self::AnyOf);
+        }
+        Self::Unknown
+    }
+
+    fn is_unknown(&self) -> bool {
+        match self {
+            Self::Unknown => true,
+            Self::AnyOf(_) => false,
+            Self::And(lhs, rhs) => lhs.is_unknown() && rhs.is_unknown(),
+            Self::Or(lhs, rhs) => lhs.is_unknown() || rhs.is_unknown(),
+        }
+    }
+
+    /// Whether a row of a zone whose values are in `filter` (`None` when the zone has no
+    /// non-null values) may satisfy the predicate.
+    fn may_match(&self, filter: Option<&Sbbf>) -> bool {
+        match self {
+            Self::Unknown => true,
+            Self::AnyOf(values) => filter.is_some_and(|filter| {
+                values
+                    .iter()
+                    .any(|value| value.with_bytes(|bytes| filter.check(bytes)))
+            }),
+            Self::And(lhs, rhs) => lhs.may_match(filter) && rhs.may_match(filter),
+            Self::Or(lhs, rhs) => lhs.may_match(filter) || rhs.may_match(filter),
+        }
+    }
+}
+
+impl LayoutReader for BloomReader {
+    fn name(&self) -> &Arc<str> {
+        &self.name
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn dtype(&self) -> &DType {
+        self.layout.dtype()
+    }
+
+    fn row_count(&self) -> u64 {
+        self.layout.row_count()
+    }
+
+    fn register_splits(
+        &self,
+        field_mask: &[FieldMask],
+        split_range: &SplitRange,
+        splits: &mut RowSplits,
+    ) -> VortexResult<()> {
+        self.data.register_splits(field_mask, split_range, splits)
+    }
+
+    fn pruning_evaluation(
+        &self,
+        row_range: &Range<u64>,
+        expr: &BoundExpression,
+        mask: Mask,
+    ) -> VortexResult<MaskFuture> {
+        let data_eval = self
+            .data
+            .pruning_evaluation(row_range, expr, mask.clone())?;
+        let probe = Probe::parse(expr, self.layout.dtype(), self.layout.kind());
+        if probe.is_unknown() {
+            return Ok(data_eval);
+        }
+
+        // Only the filters of zones overlapping the range are requested.
+        let overlapping = |zone: &&BloomZone| {
+            zone.start < row_range.end && zone.start + zone.count > row_range.start
+        };
+        // The probe holds the zone list and one parsed copy of each zone's filter, whose length
+        // the directory fixes and `filter_bytes` caps, until the mask is built.
+        let envelope = self
+            .layout
+            .zones()
+            .iter()
+            .filter(overlapping)
+            .map(|zone| zone.bitset_length + size_of::<BloomZone>())
+            .sum();
+        let lease = self.allocator.try_charge(envelope)?;
+        let zones: Vec<BloomZone> = self
+            .layout
+            .zones()
+            .iter()
+            .filter(overlapping)
+            .cloned()
+            .collect();
+        let filters = zones.iter().map(|zone| {
+            let request = zone.segment.map(|id| self.segment_source.request(id));
+            let expected = zone.bitset_length;
+            async move {
+                let Some(request) = request else {
+                    return Ok(None);
+                };
+                let bytes = request.await?.try_into_host()?.await?;
+                // `Sbbf::new` silently drops a trailing partial block, so the length is checked
+                // against the directory first.
+                vortex_ensure_eq!(
+                    bytes.len(),
+                    expected,
+                    "Bloom filter segment length does not match its directory entry"
+                );
+                Ok::<_, VortexError>(Some(Sbbf::new(bytes.as_slice())))
+            }
+        });
+        let filters = try_join_all(filters);
+        let row_range = row_range.clone();
+        let allocator = self.allocator.clone();
+
+        Ok(MaskFuture::new(mask.len(), async move {
+            let filters = filters.await?;
+            let mut builder = BitBufferMut::try_with_capacity_in(mask.len(), allocator)?;
+            for (zone, filter) in zones.iter().zip(&filters) {
+                let start = zone.start.max(row_range.start);
+                let end = (zone.start + zone.count).min(row_range.end);
+                builder.append_n(
+                    probe.may_match(filter.as_ref()),
+                    usize::try_from(end - start)?,
+                );
+            }
+            drop(filters);
+            drop(lease);
+            let mut pruned = mask.bitand(&Mask::from(builder.freeze()));
+            if !pruned.all_false() {
+                pruned = pruned.bitand(&data_eval.await?);
+            }
+            Ok(pruned)
+        }))
+    }
+
+    fn filter_evaluation(
+        &self,
+        row_range: &Range<u64>,
+        expr: &BoundExpression,
+        mask: MaskFuture,
+    ) -> VortexResult<MaskFuture> {
+        self.data.filter_evaluation(row_range, expr, mask)
+    }
+
+    fn projection_evaluation(
+        &self,
+        row_range: &Range<u64>,
+        expr: &BoundExpression,
+        mask: MaskFuture,
+    ) -> VortexResult<ArrayFuture> {
+        self.data.projection_evaluation(row_range, expr, mask)
+    }
+}

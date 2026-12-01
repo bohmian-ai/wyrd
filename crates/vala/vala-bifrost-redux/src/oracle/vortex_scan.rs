@@ -20,8 +20,8 @@ use datafusion::execution::cache::cache_manager::{CachedFileMetadataEntry, FileM
 use datafusion::object_store::ObjectStore;
 use datafusion::object_store::local::LocalFileSystem;
 use datafusion_datasource::TableSchema;
-use futures_util::FutureExt;
 use futures_util::future::{BoxFuture, Shared};
+use futures_util::{FutureExt, StreamExt as _};
 use object_store::ObjectStoreExt as _;
 use object_store::path::Path;
 use vortex::array::buffer::BufferHandle;
@@ -31,7 +31,7 @@ use vortex::error::{VortexError, VortexResult};
 use vortex::file::{Footer, OpenOptionsSessionExt, VortexFile};
 use vortex::io::object_store::ObjectStoreReadAt;
 use vortex::io::session::RuntimeSessionExt;
-use vortex::io::{CoalesceConfig, VortexReadAt};
+use vortex::io::{CoalesceConfig, ReadAtRequest, ReadAtStream, VortexReadAt};
 use vortex::layout::segments::{SegmentCache, SegmentId};
 use vortex::session::VortexSession;
 use vortex_datafusion::reader::VortexReaderFactory;
@@ -96,6 +96,19 @@ impl VortexReadAt for StaleMarkingReads {
         self.inner
             .read_at(offset, length, alignment)
             .map(|read| read.map_err(mark_vortex_stale))
+            .boxed()
+    }
+
+    /// Reads a batch of ranges from the store as one batch.
+    ///
+    /// # Errors
+    ///
+    /// Each failed range carries the store's error, marked stale when the
+    /// object no longer exists.
+    fn read_ranges(&self, requests: Arc<[ReadAtRequest]>) -> ReadAtStream {
+        self.inner
+            .read_ranges(requests)
+            .map(|(request, read)| (request, read.map_err(mark_vortex_stale)))
             .boxed()
     }
 }

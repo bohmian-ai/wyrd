@@ -31,6 +31,7 @@ use vortex::layout::LayoutReader;
 use vortex::layout::LayoutReaderContext;
 use vortex::layout::LayoutReaderRef;
 use vortex::layout::RowSplits;
+use vortex::layout::SplitPruning;
 use vortex::layout::SplitRange;
 use vortex::layout::segments::SegmentSource;
 use vortex::mask::Mask;
@@ -225,6 +226,19 @@ impl LayoutReader for BloomReader {
         splits: &mut RowSplits,
     ) -> VortexResult<()> {
         self.data.register_splits(field_mask, split_range, splits)
+    }
+
+    /// A predicate the column's Bloom filters can probe is pruned by Bloom;
+    /// any other is pruned as the data layout prunes it.
+    fn split_pruning(&self, expr: &BoundExpression) -> VortexResult<SplitPruning> {
+        match Option::as_ref(&self.layout) {
+            Some(directory)
+                if !Probe::parse(expr, self.layout.dtype(), directory.kind()).is_unknown() =>
+            {
+                Ok(SplitPruning::Bloom)
+            }
+            _ => self.data.split_pruning(expr),
+        }
     }
 
     fn pruning_evaluation(

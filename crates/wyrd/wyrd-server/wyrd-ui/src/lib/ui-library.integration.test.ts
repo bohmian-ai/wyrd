@@ -477,121 +477,150 @@ test('TASK-004: Authorized Observe across hosts', async ({ server, seeded }) => 
   expect(app.calls.find((call) => String(call.arguments.sql).includes("trace_id = decode($1, 'hex')"))?.arguments).toMatchObject({ params: [TRACE], max_rows: 10_000 });
 });
 
+/** The hours {@link seedTied} writes tied evidence in. */
+const TIED_RANGE = { from: '2026-10-19T04:00:00Z', to: '2026-10-19T06:00:00Z' };
+/** The trace id of tied trace `n`. */
+const tied = (n: number) => `d${String(n).padStart(31, '0')}`;
+const otlpResource = (service: string) => ({ attributes: [{ key: 'service.name', value: { stringValue: service } }] });
+/** One 1 ms OTLP span of `trace` starting at `start`. */
+const otlpSpan = (trace: string, id: string, start: string, extra: Record<string, unknown> = {}) => ({ traceId: trace, spanId: id, name: 'tied', kind: 1, startTimeUnixNano: nanos(start), endTimeUnixNano: nanos(start, 1_000_000n), ...extra });
+
 /**
- * Tied evidence at 05:00: 52 traces whose `ui-agent` root and `ui-worker`
- * child start at one instant, the first trace's child failing, and 52 log
- * records written at that instant in one export, observed a nanosecond apart,
- * the first ERROR. At 09:00, outside the paged range: eleven copies of one
- * span identity, eleven log records sharing one identity, and a trace of
- * 10,001 spans.
+ * A new tenant holding tied evidence at 05:00: 52 traces whose `ui-agent`
+ * root and `ui-worker` child start at one instant, trace 0's child failing,
+ * and 52 `ui-agent` log records written at that instant in one export,
+ * observed a nanosecond apart, record 0 ERROR and the rest INFO. Returns an
+ * executor of that tenant that counts the Bifrost statements of each `counted` load.
  */
-test('Traces, Spans and Logs page tied rows fifty at a time, read a fixed number of statements at any size, and refuse an overfull inspection', async ({ server }) => {
-  const key = server.bootstrapServiceInTenant(server.seedTenant('ui-observe-ties'), ['admin'], 'ui-observe-ties-admin');
-  const [at, late] = ['2026-10-19T05:00:00Z', '2026-10-19T09:00:00Z'];
+async function seedTied(server: NativeWyrdTestServer, slug: string) {
+  const key = server.bootstrapServiceInTenant(server.seedTenant(slug), ['admin'], `${slug}-admin`);
+  const at = '2026-10-19T05:00:00Z';
   const scope = { name: 'wyrd-ui-ties' };
-  const resource = (service: string) => ({ attributes: [{ key: 'service.name', value: { stringValue: service } }] });
-  const ids = Array.from({ length: 52 }, (_, n) => String(n).padStart(2, '0'));
-  const span = (trace: string, id: string, start: string, extra: Record<string, unknown> = {}) => ({ traceId: trace, spanId: id, name: 'tied', kind: 1, startTimeUnixNano: nanos(start), endTimeUnixNano: nanos(start, 1_000_000n), ...extra });
-  const tied = (n: string) => `d${'0'.repeat(29)}${n}`;
+  const ids = Array.from({ length: 52 }, (_, n) => n);
+  const id = (prefix: string, n: number) => `${prefix}${String(n).padStart(15, '0')}`;
   await exportOtlp(server, key, '/v1/traces', {
     resourceSpans: [
-      { resource: resource('ui-agent'), scopeSpans: [{ scope, spans: ids.map((n) => span(tied(n), `a${'0'.repeat(13)}${n}`, at)) }] },
-      { resource: resource('ui-worker'), scopeSpans: [{ scope, spans: ids.map((n) => span(tied(n), `b${'0'.repeat(13)}${n}`, at, { parentSpanId: `a${'0'.repeat(13)}${n}`, ...(n === '00' ? { status: { code: 2 } } : {}) })) }] }
+      { resource: otlpResource('ui-agent'), scopeSpans: [{ scope, spans: ids.map((n) => otlpSpan(tied(n), id('a', n), at)) }] },
+      { resource: otlpResource('ui-worker'), scopeSpans: [{ scope, spans: ids.map((n) => otlpSpan(tied(n), id('b', n), at, { parentSpanId: id('a', n), ...(n === 0 ? { status: { code: 2 } } : {}) })) }] }
     ]
   });
   const severity = (n: number) => (n === 0 ? { severityNumber: 17, severityText: 'ERROR' } : { severityNumber: 9, severityText: 'INFO' });
   await exportOtlp(server, key, '/v1/logs', {
-    resourceLogs: [{ resource: resource('ui-agent'), scopeLogs: [{ scope, logRecords: ids.map((n, index) => ({ timeUnixNano: nanos(at), observedTimeUnixNano: nanos(at, BigInt(index)), ...severity(index), body: { stringValue: `tied ${n}` } })) }] }]
-  });
-  const [copied, huge] = [`e${'0'.repeat(31)}`, `f${'0'.repeat(31)}`];
-  await exportOtlp(server, key, '/v1/traces', {
-    resourceSpans: [
-      { resource: resource('ui-agent'), scopeSpans: [{ scope, spans: Array.from({ length: 11 }, () => span(copied, 'c'.repeat(16), late)) }] },
-      { resource: resource('ui-agent'), scopeSpans: [{ scope, spans: Array.from({ length: 10_001 }, (_, n) => span(huge, (n + 1).toString(16).padStart(16, '0'), late)) }] }
-    ]
-  });
-  await exportOtlp(server, key, '/v1/logs', {
-    resourceLogs: [{ resource: resource('ui-agent'), scopeLogs: [{ scope, logRecords: Array.from({ length: 11 }, () => ({ timeUnixNano: nanos(late), observedTimeUnixNano: nanos(late), severityNumber: 9, severityText: 'INFO', body: { stringValue: 'copied' } })) }] }]
+    resourceLogs: [{ resource: otlpResource('ui-agent'), scopeLogs: [{ scope, logRecords: ids.map((n) => ({ timeUnixNano: nanos(at), observedTimeUnixNano: nanos(at, BigInt(n)), ...severity(n), body: { stringValue: `tied ${n}` } })) }] }]
   });
   server.flushBifrost();
-
   const sdk = nodeExecutor(WyrdClient.connect({ credential: key }));
   const reads: WireRequest[] = [];
   const executor: Executor = { run: (requests, signal) => (reads.push(...requests), sdk.run(requests, signal)) };
-  const context = { executor, range: { from: '2026-10-19T04:00:00Z', to: '2026-10-19T06:00:00Z' } };
-  /** What `load` read: its Bifrost statements, counted from the executor. */
+  const context = { executor, range: TIED_RANGE };
+  await vi.waitFor(async () => expect(rowsOf(await loadRecordTable({ signal: 'logs' }, context))?.rows.rows).toHaveLength(50), { timeout: 30_000 });
+  /** `load`'s result and the Bifrost statements it issued. */
   const counted = async <T,>(load: () => Promise<T>) => {
     reads.length = 0;
     const loaded = await load();
     return { loaded, statements: reads.filter((read) => read.op === 'bifrost.query').length };
   };
-  const cursor = (at?: readonly (string | number | boolean | null)[]) => at && [...at];
-  const rowsOf = (table: Awaited<ReturnType<typeof loadRecordTable>>) => (table.result.state === 'populated' ? table.result.data : undefined);
-  const column = (data: { rows: QueryResult } | undefined, name: string) => (data ? data.rows.rows.map((row) => row[data.rows.columns.findIndex((each) => each.name === name)]) : []);
-  await vi.waitFor(async () => expect(rowsOf(await loadRecordTable({ signal: 'logs' }, context))?.rows.rows).toHaveLength(50), { timeout: 30_000 });
+  return { key, context, counted };
+}
 
-  // Traces: a Service that only children carry finds every root; 50 tied roots, then the other 2, then back to the same 50.
+/** A list's rows and page, when it has rows. */
+const rowsOf = (table: Awaited<ReturnType<typeof loadRecordTable>>) => (table.result.state === 'populated' ? table.result.data : undefined);
+/** Column `name` of a list's rows. */
+const columnOf = (data: { rows: QueryResult } | undefined, name: string) => (data ? data.rows.rows.map((row) => row[data.rows.columns.findIndex((each) => each.name === name)]) : []);
+/** A page's cursor as a list input takes it. */
+const cursorOf = (at?: readonly (string | number | boolean | null)[]) => at && [...at];
+
+test('Traces, Spans and Logs page tied rows fifty at a time, each row once', async ({ server }) => {
+  const { context } = await seedTied(server, 'ui-observe-ties');
+  // Traces: a Service only the children carry finds all 52 roots: 50, then the other 2, then back to the same 50.
   const where = [{ column: 'service_name', value: 'ui-worker' }];
-  const first = await counted(() => loadRecordTable({ signal: 'traces', where }, context));
-  const firstRows = rowsOf(first.loaded);
-  expect([column(firstRows, 'name').length, new Set(column(firstRows, 'service_name'))]).toEqual([50, new Set(['ui-agent'])]);
-  expect(firstRows?.page).toMatchObject({ older: expect.any(Array), newer: undefined });
-  // One batch counts only the displayed traces: two spans each, the failing child's trace one error.
-  expect(firstRows?.counts?.state === 'populated' && firstRows.counts.data.rows.length).toBe(50);
-  const second = await counted(() => loadRecordTable({ signal: 'traces', where, after: cursor(firstRows?.page?.older) }, context));
-  const secondRows = rowsOf(second.loaded);
-  expect(secondRows?.page).toMatchObject({ older: undefined, newer: expect.any(Array) });
-  const traces = [...column(firstRows, 'trace_id'), ...column(secondRows, 'trace_id')];
+  const first = rowsOf(await loadRecordTable({ signal: 'traces', where }, context));
+  expect([columnOf(first, 'trace_id').length, new Set(columnOf(first, 'service_name'))]).toEqual([50, new Set(['ui-agent'])]);
+  expect(first?.page).toMatchObject({ older: expect.any(Array), newer: undefined });
+  const second = rowsOf(await loadRecordTable({ signal: 'traces', where, after: cursorOf(first?.page?.older) }, context));
+  expect(second?.page).toMatchObject({ older: undefined, newer: expect.any(Array) });
+  const traces = [...columnOf(first, 'trace_id'), ...columnOf(second, 'trace_id')];
   expect([traces.length, new Set(traces).size]).toEqual([52, 52]);
-  expect(secondRows?.counts?.state === 'populated' && secondRows.counts.data.rows.map((row) => row.slice(1).map(Number))).toEqual(column(secondRows, 'trace_id').map((trace) => [2, trace === tied('00') ? 1 : 0]));
-  expect(column(rowsOf(await loadRecordTable({ signal: 'traces', where, before: cursor(secondRows?.page?.newer) }, context)), 'trace_id')).toEqual(column(firstRows, 'trace_id'));
-  // Spans: the 52 matching child spans, 50 then 2, no trace summary.
-  const spans = await counted(() => loadRecordTable({ signal: 'spans', where }, context));
-  const spanRows = rowsOf(spans.loaded);
-  const spansAfter = rowsOf(await loadRecordTable({ signal: 'spans', where, after: cursor(spanRows?.page?.older) }, context));
-  expect(new Set([...column(spanRows, 'span_id'), ...column(spansAfter, 'span_id')]).size).toBe(52);
-  expect([spanRows?.counts, column(spansAfter, 'span_id').length]).toEqual([undefined, 2]);
-  // Logs: 52 records at one instant, 50 then 2 then back, each once.
-  const logs = await counted(() => loadRecordTable({ signal: 'logs' }, context));
-  const logRows = rowsOf(logs.loaded);
-  const logsAfter = rowsOf(await loadRecordTable({ signal: 'logs', after: cursor(logRows?.page?.older) }, context));
-  expect(new Set([...column(logRows, 'body_text'), ...column(logsAfter, 'body_text')]).size).toBe(52);
-  expect(column(rowsOf(await loadRecordTable({ signal: 'logs', before: cursor(logsAfter?.page?.newer) }, context)), 'body_text')).toEqual(column(logRows, 'body_text'));
+  expect(columnOf(rowsOf(await loadRecordTable({ signal: 'traces', where, before: cursorOf(second?.page?.newer) }, context)), 'trace_id')).toEqual(columnOf(first, 'trace_id'));
+  // Each page's one summary counts exactly its displayed traces: two spans each, trace 0 one error.
+  expect(first?.counts?.state === 'populated' && first.counts.data.rows.length).toBe(50);
+  expect(second?.counts?.state === 'populated' && second.counts.data.rows.map((row) => row.slice(1).map(Number))).toEqual(columnOf(second, 'trace_id').map((trace) => [2, trace === tied(0) ? 1 : 0]));
 
-  // Each board's statements are fixed whatever the rows: at 52 rows and at the 1 row the failing selection matches.
-  const failing: Record<'traces' | 'logs', Filter[]> = { traces: [{ column: 'status_code', value: 2 }], logs: [{ column: 'severity_text', value: 'ERROR' }] };
-  const board = async (signal: 'traces' | 'spans' | 'logs', filter: Filter[], facets: readonly string[]) => {
-    const list = await counted(() => loadRecordTable({ signal, where: filter }, context));
-    const support = await counted((): Promise<unknown> => (signal === 'logs' ? loadLogTimeline({ where: filter }, context) : loadTraceOverview({ where: filter }, context)));
+  // Spans: the 52 matching child spans, 50 then 2, with no trace summary.
+  const spans = rowsOf(await loadRecordTable({ signal: 'spans', where }, context));
+  const olderSpans = rowsOf(await loadRecordTable({ signal: 'spans', where, after: cursorOf(spans?.page?.older) }, context));
+  expect(new Set([...columnOf(spans, 'span_id'), ...columnOf(olderSpans, 'span_id')]).size).toBe(52);
+  expect([spans?.counts, columnOf(olderSpans, 'span_id').length]).toEqual([undefined, 2]);
+
+  // Logs: 52 records written at one instant, 50 then 2 then back, each once.
+  const logs = rowsOf(await loadRecordTable({ signal: 'logs' }, context));
+  const olderLogs = rowsOf(await loadRecordTable({ signal: 'logs', after: cursorOf(logs?.page?.older) }, context));
+  expect(new Set([...columnOf(logs, 'body_text'), ...columnOf(olderLogs, 'body_text')]).size).toBe(52);
+  expect(columnOf(rowsOf(await loadRecordTable({ signal: 'logs', before: cursorOf(olderLogs?.page?.newer) }, context)), 'body_text')).toEqual(columnOf(logs, 'body_text'));
+});
+
+test('Traces, Spans and Logs read a fixed number of statements whatever their rows, plus one per opened facet', async ({ server }) => {
+  const { context, counted } = await seedTied(server, 'ui-observe-costs');
+  /** The Bifrost statements of one board: its list, its overview or timeline, and each opened facet. */
+  const board = async (signal: 'traces' | 'spans' | 'logs', where: Filter[], facets: readonly string[] = []) => {
+    const list = await counted(() => loadRecordTable({ signal, where }, context));
+    const support = await counted((): Promise<unknown> => (signal === 'logs' ? loadLogTimeline({ where }, context) : loadTraceOverview({ where }, context)));
     let statements = list.statements + support.statements;
-    for (const facet of facets) statements += (await counted(() => loadFacetRail({ signal, facets: [facet], where: filter }, context))).statements;
+    for (const facet of facets) statements += (await counted(() => loadFacetRail({ signal, facets: [facet], where }, context))).statements;
     return { rows: rowsOf(list.loaded)?.rows.rows.length, statements };
   };
-  expect(await board('traces', where, [])).toEqual({ rows: 50, statements: 7 });
-  expect(await board('traces', failing.traces, [])).toEqual({ rows: 1, statements: 7 });
-  expect(await board('traces', where, ['service_name', 'name'])).toEqual({ rows: 50, statements: 9 });
-  expect(await board('spans', where, [])).toEqual({ rows: 50, statements: 6 });
-  expect(await board('spans', failing.traces, ['service_name'])).toEqual({ rows: 1, statements: 7 });
-  expect(await board('logs', [], [])).toEqual({ rows: 50, statements: 2 });
-  expect(await board('logs', failing.logs, ['severity_text', 'service_name'])).toEqual({ rows: 1, statements: 4 });
-  // An empty list reads no summary.
+  const [worker, failing, error] = [[{ column: 'service_name', value: 'ui-worker' }], [{ column: 'status_code', value: 2 }], [{ column: 'severity_text', value: 'ERROR' }]];
+  // A 50-row page and a 1-row page cost the same.
+  expect(await board('traces', worker)).toEqual({ rows: 50, statements: 7 });
+  expect(await board('traces', failing)).toEqual({ rows: 1, statements: 7 });
+  expect(await board('traces', worker, ['service_name', 'name'])).toEqual({ rows: 50, statements: 9 });
+  expect(await board('spans', worker)).toEqual({ rows: 50, statements: 6 });
+  expect(await board('spans', failing, ['service_name'])).toEqual({ rows: 1, statements: 7 });
+  expect(await board('logs', [])).toEqual({ rows: 50, statements: 2 });
+  expect(await board('logs', error, ['severity_text', 'service_name'])).toEqual({ rows: 1, statements: 4 });
+  // An empty Traces list reads no summary.
   expect(await counted(() => loadRecordTable({ signal: 'traces', where: [{ column: 'service_name', value: 'nobody' }] }, context))).toMatchObject({ loaded: { result: { state: 'empty' } }, statements: 1 });
-  // Opened facets count approximate distinct traces and severities with their level, under the same selection.
-  const facet = (await loadFacetRail({ signal: 'traces', facets: ['service_name'], where }, context)).result;
-  expect(facet.state === 'populated' && facet.data.facets[0].values.rows.map((row) => [row[0], Number(row[1])])).toEqual([['ui-worker', 52]]);
-  const levels = (await loadFacetRail({ signal: 'logs', facets: ['severity_text'] }, context)).result;
-  expect(levels.state === 'populated' && levels.data.facets[0].values.rows.map(([value, n, level]) => [value, Number(n), Number(level)])).toEqual([['INFO', 51, 9], ['ERROR', 1, 17]]);
 
-  // Exact inspectors read one statement by identity whatever the range, refusing rather than truncating past their ceilings.
-  const waterfall = await counted(() => loadTraceWaterfall({ traceId: tied('00') }, context));
+  // Opened facets count under the same selection: distinct traces, and records with their severity number.
+  const values = async (signal: 'traces' | 'logs', facets: string[], where: Filter[] = []) => {
+    const rail = (await loadFacetRail({ signal, facets, where }, context)).result;
+    return rail.state === 'populated' ? rail.data.facets.map((facet) => facet.values.rows.map((row) => row.map((cell, index) => (index ? Number(cell) : cell)))) : rail;
+  };
+  expect(await values('traces', ['service_name'], worker)).toEqual([[['ui-worker', 52]]]);
+  expect(await values('logs', ['severity_text'])).toEqual([[['INFO', 51, 9], ['ERROR', 1, 17]]]);
+  expect(await values('logs', ['severity_text', 'service_name'], error)).toEqual([[['ERROR', 1, 17]], [['ui-agent', 1]]]);
+});
+
+test('exact trace, span and log inspectors read one statement by identity and refuse rather than truncate past their ceilings', async ({ server }) => {
+  const { key, context, counted } = await seedTied(server, 'ui-observe-inspect');
+  // At 09:00, outside the listed range: a trace of 10,001 spans, eleven copies of one span identity and eleven log records sharing one identity.
+  const late = '2026-10-19T09:00:00Z';
+  const [huge, copied] = [`f${'0'.repeat(31)}`, `e${'0'.repeat(31)}`];
+  const scope = { name: 'wyrd-ui-inspect' };
+  await exportOtlp(server, key, '/v1/traces', {
+    resourceSpans: [
+      { resource: otlpResource('ui-agent'), scopeSpans: [{ scope, spans: Array.from({ length: 10_001 }, (_, n) => otlpSpan(huge, (n + 1).toString(16).padStart(16, '0'), late)) }] },
+      { resource: otlpResource('ui-agent'), scopeSpans: [{ scope, spans: Array.from({ length: 11 }, () => otlpSpan(copied, 'c'.repeat(16), late)) }] }
+    ]
+  });
+  await exportOtlp(server, key, '/v1/logs', {
+    resourceLogs: [{ resource: otlpResource('ui-agent'), scopeLogs: [{ scope, logRecords: Array.from({ length: 11 }, () => ({ timeUnixNano: nanos(late), observedTimeUnixNano: nanos(late), severityNumber: 9, severityText: 'INFO', body: { stringValue: 'copied' } })) }] }]
+  });
+  server.flushBifrost();
+  const identity = (list: ReturnType<typeof rowsOf>) => ({ time_unix_nano: String(columnOf(list, 'time_unix_nano')[0]), observed_time_unix_nano: String(columnOf(list, 'observed_time_unix_nano')[0]), wyrd_request_id: String(columnOf(list, 'wyrd_request_id')[0]) });
+  const tooLarge = { statements: 1, loaded: { result: { state: 'error', problem: { code: 'WYRD_VALA_413_QUERY_RESULT_TOO_LARGE' } } } };
+
+  // Within their ceilings each reads its record, whatever range the board shows.
+  const waterfall = await counted(() => loadTraceWaterfall({ traceId: tied(0) }, context));
   expect([waterfall.statements, waterfall.loaded.result.state === 'populated' && waterfall.loaded.result.data.rows.length]).toEqual([1, 2]);
-  expect(await counted(() => loadTraceWaterfall({ traceId: huge }, context))).toMatchObject({ statements: 1, loaded: { result: { state: 'error', problem: { code: 'WYRD_VALA_413_QUERY_RESULT_TOO_LARGE' } } } });
-  expect(await counted(() => loadRecordDetail({ traceId: copied, spanId: 'c'.repeat(16) }, context))).toMatchObject({ statements: 1, loaded: { result: { state: 'error', problem: { code: 'WYRD_VALA_413_QUERY_RESULT_TOO_LARGE' } } } });
-  const record = { time_unix_nano: String(column(logRows, 'time_unix_nano')[0]), observed_time_unix_nano: String(column(logRows, 'observed_time_unix_nano')[0]), wyrd_request_id: String(column(logRows, 'wyrd_request_id')[0]) };
+  const record = identity(rowsOf(await loadRecordTable({ signal: 'logs' }, context)));
   expect(await counted(() => loadRecordDetail({ log: record }, context))).toMatchObject({ statements: 1, loaded: { result: { state: 'populated', data: { rows: [expect.anything()] } } } });
-  const late11 = rowsOf(await loadRecordTable({ signal: 'logs' }, { ...context, range: { from: '2026-10-19T08:00:00Z', to: '2026-10-19T10:00:00Z' } }));
-  const copiedLog = { time_unix_nano: String(column(late11, 'time_unix_nano')[0]), observed_time_unix_nano: String(column(late11, 'observed_time_unix_nano')[0]), wyrd_request_id: String(column(late11, 'wyrd_request_id')[0]) };
-  expect([column(late11, 'body_text').length, await counted(() => loadRecordDetail({ log: copiedLog }, context))]).toMatchObject([11, { statements: 1, loaded: { result: { state: 'error', problem: { code: 'WYRD_VALA_413_QUERY_RESULT_TOO_LARGE' } } } }]);
+  // Past 10,000 spans or ten records, each is refused, never truncated.
+  expect(await counted(() => loadTraceWaterfall({ traceId: huge }, context))).toMatchObject(tooLarge);
+  expect(await counted(() => loadRecordDetail({ traceId: copied, spanId: 'c'.repeat(16) }, context))).toMatchObject(tooLarge);
+  const copies = rowsOf(await loadRecordTable({ signal: 'logs' }, { ...context, range: { from: '2026-10-19T08:00:00Z', to: '2026-10-19T10:00:00Z' } }));
+  expect(columnOf(copies, 'body_text')).toHaveLength(11);
+  expect(await counted(() => loadRecordDetail({ log: identity(copies) }, context))).toMatchObject(tooLarge);
 });
 
 /** One analytical read as the UI issues it. */

@@ -2678,6 +2678,31 @@ judged('the Verify dashboard filters, groups, brushes, pages, opens an execution
     await expect.poll(() => Promise.all(gate.held.slice(population, 2 * population).map(outcome))).toEqual(Array(population).fill('abandoned'));
     for (const answer of gate.held) answer.release();
 
+    // An opened facet's own read is stopped when the facet is closed, when the population changes and when the page is left, while the list stays usable.
+    const more = page.getByRole('list', { name: 'More facets' });
+    const facetRead = async (stop: () => Promise<unknown>) => {
+      await page.goto(list);
+      await expect.poll(() => rail.getByRole('button', { name: /failed/ }).count(), { timeout: 30_000 }).toBe(1);
+      gate.held.length = 0;
+      gate.hold(true);
+      await more.getByRole('button', { name: '+ Verifier' }).click();
+      await expect.poll(() => gate.held.length).toBe(1);
+      gate.hold(false);
+      expect([await rows.count(), await outcome(gate.held[0])]).toEqual([50, 'open']);
+      await stop();
+      await expect.poll(() => outcome(gate.held[0])).toBe('abandoned');
+      gate.held[0].release();
+    };
+    await facetRead(() => more.getByRole('button', { name: '− Verifier' }).click());
+    await facetRead(async () => {
+      await rail.getByRole('button', { name: /failed/ }).click();
+      await expect.poll(() => rows.count()).toBe(1);
+    });
+    await facetRead(async () => {
+      await page.getByRole('navigation', { name: 'Destinations' }).getByRole('link', { name: 'Observe' }).click();
+      await page.waitForURL(/\/observe/);
+    });
+
     // Live waits for its support before its next refresh, and stops when paused or left.
     await liveWaitsForSupport(browser, page, gate, `${list}?live=1`, 'verify');
 
@@ -3429,9 +3454,21 @@ reviewing('a person follows a pull request into its code review report, reads ea
         return members.count();
       }, { timeout: 30_000, interval: 500 })
       .toBe(1);
-    await members.first().getByRole('link').first().click();
+    // The rendered list asks nothing of its members' pages; hovering a member's link loads that exact page, and clicking it reuses that load.
+    const destination: string[] = [];
+    page.on('request', (request) => new URL(request.url()).pathname.startsWith(`/t/${tenant}/verify/executions/`) && destination.push(new URL(request.url()).pathname));
+    await page.reload();
+    await expect.poll(() => members.count(), { timeout: 30_000 }).toBe(1);
+    expect(destination).toEqual([]);
+    const memberLink = members.first().getByRole('link').first();
+    await memberLink.hover();
+    await expect.poll(() => destination.length).toBe(1);
+    expect(destination[0]).toContain(`/verify/executions/${member}`);
+    await memberLink.click();
     const memberPage = `${base}/verify/executions/${member}`;
     await page.waitForURL(memberPage);
+    await expect.poll(() => page.locator('[data-execution-status]').getAttribute('data-execution-status')).toBe('completed');
+    expect(destination).toHaveLength(1);
     await page.getByRole('button', { name: 'Code review report', exact: true }).click();
     await page.waitForURL(`${memberPage}?node=report`);
     const report = page.locator('[data-report]');

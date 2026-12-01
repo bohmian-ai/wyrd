@@ -357,28 +357,40 @@ Evidence (same commits and commands as scenario 2; that entry's tests and
 diagnoses are shared):
 
 - **Retained / adapted / removed.**
-  - Retained: the paged Logs list (51/50 by time, observed time and request
-    id), the severity timeline, exact record detail (`max_rows` 10) with
-    on-demand body and attributes, Open trace, Wrap and Columns.
+  - Retained: the paged Logs list (51/50), the severity timeline, exact record
+    detail (`max_rows` 10) with on-demand body and attributes, Open trace, Wrap
+    and Columns.
   - Adapted: Logs facets are closed at first. Opening Severity or Service
     is one plain `ui/load` read. Severity carries `max(severity_number)` for
     its level colour. Open facets re-read with the list and timeline on a
-    selection change, not on paging.
-  - Removed: the packed Logs facet read.
+    selection change, not on paging. Under commits `3b114f927`, `3b345ab92`,
+    `2d2c1a5ff`, both Logs keyset paging (`TIES.logs = ['wyrd_row_id']`) and
+    exact log detail (`detailQuery`, `HostLogKey`, `LogKeySchema`) are keyed on
+    `(time_unix_nano, wyrd_row_id)` using the universal non-null server-stamped
+    `wyrd_row_id` (`FixedSizeBinary(16)`, UUIDv7), eliminating multi-row detail
+    collisions and tie boundary loss across batch-emitted logs.
+  - Removed: the packed Logs facet read and the `(observed_time_unix_nano,
+    wyrd_request_id)` log tie/detail key.
 - **Tests.**
-  - Native `ui-library.integration.test.ts:533`: 52 records written at one
+  - Native `ui-library.integration.test.ts:537`: 52 records written at one
     instant page 50→2→back to the same 50, each once.
-  - Native `:562`:
+  - Native `ui-library.integration.test.ts:631`: 120 identical tied log records
+    in one OTLP export page forward (50→50→20) and backward to the exact same
+    120 distinct `wyrd_row_id`s with zero loss/duplicates; `loadRecordDetail`
+    on boundary rows (`0, 49, 50, 99, 100, 119`) returns exactly 1 row each.
+  - Native `:566`:
     - Logs costs 2 at 50 rows and 4 at 1 row with two facets open.
     - Severity counts are `INFO 51 9`, `ERROR 1 17`.
     - Under `severity_text = ERROR`, both open facets count only the
       selected record (`ERROR 1 17`, `ui-agent 1`).
-  - Native `:594`: the record detail is one identity read. Eleven records
-    sharing one identity are refused with
+  - Native `:598`: the record detail is one identity read. Eleven tied logs in
+    one export now receive distinct `wyrd_row_id`s and open 1 row (`:625`–`:628`);
+    the 10,001-span trace and 11-copy span identity still prove
     `WYRD_VALA_413_QUERY_RESULT_TOO_LARGE`.
   - Browser `ui-pages.integration.test.ts:447`: `+ Severity`, then ERROR,
-    filters the timeline and records. Wrap, Columns, detail and Open trace
-    are retained. A reader with no role sees the denied code.
+    filters the timeline and records. Wrap, Columns, detail (`?log=` carrying
+    `{time_unix_nano, wyrd_row_id}` at `:470`) and Open trace are retained. A
+    reader with no role sees the denied code.
   - `:1081`: the opened Severity value shows in `--danger`.
   - Invalid WHERE: unit `ui-pages.test.ts:97` (no dependent read).
   - Denied or failed facet stays local: unit `ui-library.test.ts:246`.
@@ -423,7 +435,8 @@ initial `P+1` reads including the rail; cumulative worst case `2P+3`, with
 wave/control costs. These are execution checks, not another calculation approval.
 
 Evidence (commits `50ef03c7f`, `896d4862f`, `4b8a40f53`, `2a1ee0083`,
-`aaf40ff94`; paths under `crates/wyrd/wyrd-server/wyrd-ui/`):
+`aaf40ff94`, `3b114f927`, `3b345ab92`, `2d2c1a5ff`; paths under
+`crates/wyrd/wyrd-server/wyrd-ui/`):
 
 - **Retained / adapted / removed.**
   - Retained: exact integer text past 2^53, the Recorded points drawer and
@@ -435,9 +448,11 @@ Evidence (commits `50ef03c7f`, `896d4862f`, `4b8a40f53`, `2a1ee0083`,
     (`observe.ts` `numericSelection`/`numericChart`); counters evaluate a
     `generate_series` at `metricResolution` and refine through
     `/observe/metrics?cadence` then `?chart=<s>`; Service/Card choices read
-    on focus; recorded points page 51/50 by time then `series_id`.
+    on focus; recorded points page 51/50 by `(time_unix_nano, wyrd_row_id)`
+    (`TIES.metrics = ['wyrd_row_id']`, `HEX` includes `'wyrd_row_id'`).
   - Removed: the shared `metricQueries` window SQL, the packed Metrics facet
-    read in `support.ts`, the disabled p90 control.
+    read in `support.ts`, the disabled p90 control, and the lossy
+    `same(...)` tie-trimming workaround in `loadRecordTable`.
   - Correction: a Max tie between an integer window and a double window now
     compares exactly (`tie` column beside `text`); the approved
     `gauge-chart.sql` ordering picked `-9007199254740993` over
@@ -475,15 +490,19 @@ Evidence (commits `50ef03c7f`, `896d4862f`, `4b8a40f53`, `2a1ee0083`,
   `authenticated metrics investigation`, `Metrics reads prune`: each 1
   passed. `pnpm test src/lib/ui-pages.test.ts src/lib/ui-library.test.ts`:
   133 passed. `mise run ui:check` and `mise run codegen:check`: exit 0.
-- **Open: cursor ties (FAIL).** `ui-pages.test.ts:294` shows a page ending
-  inside a group of more than 50 points sharing `(time, series_id)`; the next
-  page starts after that cursor, so the rest of the group is unreachable.
-  `bifrost.metrics.points` is a ledger with no row identity and no point
-  de-duplication (`crates/vala/vala-bifrost-redux/src/tables/metrics/points.rs:100`;
-  managed request/ingest columns are per batch), so two points repeated in
-  one export are byte-identical rows. No column tiebreaker can separate them;
-  closing this needs a decision (stored row identity, or a cursor that also
-  counts identical rows already shown under a whole-row order).
+- **Cursor ties (PASS — closed by `wyrd_row_id`, commits `3b114f927`, `3b345ab92`, `2d2c1a5ff`).**
+  - Server/Bifrost unit (`vala-bifrost-redux --lib`):
+    - `tables/managed_columns.rs:175` (`observation_policy_appends_every_managed_column_in_order`) and `:234` (`is_managed_column_covers_exactly_the_declaration`): 8-column envelope, `wyrd_row_id` non-null `FixedSizeBinary(16)`, reserved, non-correlation.
+    - `scribe/execution_lanes.rs:3603` (`stamping_mints_unique_monotonic_row_ids_and_refuses_caller_supplied`): 64 byte-identical rows receive 64 strictly monotonic UUIDv7s; caller-supplied `wyrd_row_id` refused with `ScribeError::InvalidFrame`.
+    - `scribe/preprocess.rs:1401` (`logical_identity_ignores_server_receipt_columns_only`): differing `wyrd_row_id` preserves identical `logical_data_identity`.
+  - UI unit: `ui-pages.test.ts:289` (`lists sort by a column on the server and page by keyset cursor`) asserts full-page cursor advance on equal timestamps via `wyrd_row_id`.
+  - Native OTLP → `WyrdTestServer` + Postgres → `loadRecordTable`: `ui-library.integration.test.ts:631` (`byte-identical metric points and tied log records page forward and backward without loss or duplicates, and each tied log opens one detail row`) ingests 120 byte-identical metric points and 120 tied log records in one export each, pages forward (50→50→20) and backward to the exact same 120 unique `wyrd_row_id`s with zero loss/duplicates, and opens 1 detail row per tied log.
+  - Commands & results:
+    - `mise exec -- cargo nextest run --locked -p vala-bifrost-redux --lib -E 'test(=tables::managed_columns::tests::observation_policy_appends_every_managed_column_in_order) | test(=tables::managed_columns::tests::is_managed_column_covers_exactly_the_declaration) | test(=tables::gateway::calls::tests::calls_table_is_the_payload_contract_plus_the_managed_envelope) | test(=scribe::execution_lanes::tests::stamping_mints_unique_monotonic_row_ids_and_refuses_caller_supplied) | test(=scribe::preprocess::tests::logical_identity_ignores_server_receipt_columns_only)'`: 5 passed.
+    - `mise exec -- scripts/postgres/with-test-postgres.sh -- env WYRD_UI_INTEGRATION=1 pnpm --dir crates/wyrd/wyrd-server/wyrd-ui test src/lib/ui-library.integration.test.ts -t '^(byte-identical metric points and tied log records page forward and backward without loss or duplicates, and each tied log opens one detail row|Traces, Spans and Logs page tied rows fifty at a time, each row once|exact trace, span and log inspectors read one statement by identity and refuse rather than truncate past their ceilings)$'`: 3 passed.
+    - `mise exec -- scripts/postgres/with-test-postgres.sh -- env WYRD_UI_INTEGRATION=1 pnpm --dir crates/wyrd/wyrd-server/wyrd-ui test src/lib/ui-pages.integration.test.ts -t '^(authenticated metrics investigation|authenticated logs investigation|the Query workbench browses the schema, runs one profiled query per Run, and reopens its profile)$'`: 3 passed.
+    - `mise run fmt`, `mise run lints`, `mise run codegen:check`, `mise run docs:check`, `mise run check:deps`, `mise run ui:check` (197 passed, 0 errors): all exit 0.
+    - Envelope/describe_table tests in Rust (`wyrd-ai`, `wyrd-mcp`, `vala-bifrost-redux`), Python (`test_table_configuration_preserves_versions_and_values`), and TS (`register-a-table-from-a-model.test.ts`, 6 tests): all passed.
 - **Limitations.** Explicit bounds are part of series identity
   (`crates/vala/vala-bifrost-redux/src/tables/metrics/series.rs:14`), so the
   SQL's unknown-across-layout-change branch cannot be produced through

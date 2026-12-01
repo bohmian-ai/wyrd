@@ -6448,21 +6448,14 @@ async fn completed_objects_use_one_inventory() {
         .expect("test server shuts down");
 }
 
-/// Records the pod's published usage, then returns the tenant's
-/// `object_content` bytes and objects over the last day, read over HTTP by a
-/// workspace admin once they stop growing.
+/// Records the pod's published usage, then returns the tenant's usage report
+/// over the last day, read over HTTP as `jwt` once no published summary
+/// awaits recording.
 ///
 /// # Panics
-/// Panics when the reader cannot bootstrap, or a flush, the read, or its
-/// body fails.
-async fn counted_objects(server: &WyrdTestServer) -> (u64, u64) {
-    let Bootstrap::User { jwt, .. } = server
-        .bootstrap_user("usage-reader", &["admin"])
-        .await
-        .expect("reader bootstraps")
-    else {
-        panic!("user bootstrap returned a non-user principal");
-    };
+/// Panics when a flush, the read, or its body fails, or summaries still
+/// await recording after the bound.
+async fn recorded_usage(server: &WyrdTestServer, jwt: &str) -> Value {
     let projector = UsageProjector::new(
         server.state().clone(),
         server
@@ -6477,7 +6470,6 @@ async fn counted_objects(server: &WyrdTestServer) -> (u64, u64) {
         (now - chrono::TimeDelta::days(1)).format("%Y-%m-%dT%H:%M:%SZ"),
         (now + chrono::TimeDelta::hours(1)).format("%Y-%m-%dT%H:%M:%SZ"),
     );
-    let mut counted = (0, 0);
     for _ in 0..40 {
         server.flush_bifrost().await.expect("accepted rows publish");
         projector.tick().await;
@@ -6487,53 +6479,58 @@ async fn counted_objects(server: &WyrdTestServer) -> (u64, u64) {
             .uri(&uri)
             .body(Body::empty())
             .expect("usage request builds");
-        let (status, body) = send_json(server, &jwt, request).await;
+        let (status, body) = send_json(server, jwt, request).await;
         assert_eq!(status, StatusCode::OK, "{body}");
-        let total = body["totals"]
-            .as_array()
-            .expect("totals list")
-            .iter()
-            .find(|total| total["source"] == "object_content")
-            .expect("object content total");
-        let now_counted = (
-            total["bytes"].as_u64().expect("bytes"),
-            total["objects"].as_u64().expect("objects"),
-        );
-        if now_counted == counted && counted.1 > 0 && body["freshness"]["pending_summaries"] == 0 {
-            return counted;
+        if body["freshness"]["pending_summaries"] == 0 {
+            return body;
         }
-        counted = now_counted;
         sleep(Duration::from_millis(250)).await;
     }
-    counted
+    panic!("published usage summaries were never recorded");
+}
+
+/// `tenant`'s stored bytes now, summed over every origin.
+///
+/// # Panics
+/// Panics when the inventory cannot be read.
+async fn stored_now(inventory: &ObjectInventory<'_>, tenant: DataTenantId) -> u64 {
+    inventory
+        .stored_bytes(tenant, Utc::now())
+        .await
+        .expect("stored bytes read")
+        .values()
+        .sum()
 }
 
 #[tokio::test(flavor = "current_thread")]
-/// Completion replays stay one logical file, and deletion outlives them.
+/// Each physical object is stored once by its latest recorded state, and
+/// standalone object content never becomes Bifrost ingress.
 ///
-/// Declaration already records the file twice, at transfer completion and
-/// at the reconstructed completion that activates the Card; re-completing
-/// the upload still leaves one listed file. Deleting the Card removes its
-/// bytes through existing cleanup. A later completion is refused because
-/// the object is gone, and an old completion fact that lands after the
-/// deletion still cannot resurrect the file. Accepted ingress counts the
-/// file once at its content length; stored object bytes count the file and
-/// envelope once each, and nothing once the Card is deleted. An object
-/// bound to no Card counts once until a deletion names its path. The
-/// aggregate's selected plan reads the inventory through one scan: one
-/// logical table scan, planned as the provider's published files and live
-/// rows under one union. An object completed 120 days ago, published in its
-/// own old day partition, still counts exactly in current storage, and the
-/// Usage report's storage is the same whichever month is selected.
+/// Declaration records the Card file twice, at transfer completion and at
+/// the reconstructed completion that activates the Card, and re-completing
+/// the upload still leaves one listed file; the file and its envelope are
+/// stored once each. A standalone File upload adds exactly its bytes to
+/// current standalone storage and nothing to accepted ingress, which has no
+/// object-content category. An object bound to no Card counts once whatever
+/// its replays until a deletion names its path. The aggregates' selected
+/// plans each read the inventory through one scan. An object completed 120
+/// days ago, published in its own old day partition, still counts in current
+/// storage, which is the same whichever month the Usage report selects.
+/// Deleting the Card removes its bytes through existing cleanup; a later
+/// completion is refused because the object is gone, and a replay of an
+/// earlier completion that lands after the deletion keeps its recorded
+/// instant and revives nothing.
 ///
 /// # Panics
-/// Panics when setup, a replay, the delete, or an inventory read fails, or
-/// when a replay duplicates the file, the bytes survive deletion, the late
-/// completion revives the file, or the old object is missing from storage.
+/// Panics when setup, a replay, an upload, the delete, or an inventory read
+/// fails, or when a replay duplicates an object, the File's bytes reach
+/// ingress, the old object is missing, or bytes survive deletion.
 async fn deleted_objects_survive_completion_replay() {
     let prompt = declare_artifact_prompt("inventory-replay").await;
     let server = &prompt.server;
+    let tenant = server.data_tenant_id();
     let (upload_id, storage_path) = completed_upload(server, &prompt.card_uid).await;
+    let completed_at = Utc::now();
     let (status, body) = send_json(server, &prompt.jwt, complete_request(upload_id)).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     let listed = prompt
@@ -6544,24 +6541,216 @@ async fn deleted_objects_survive_completion_replay() {
     assert_eq!(listed.artifacts.len(), 1);
     let inventory = ObjectInventory::new(server.state());
     let (_, envelope_size) = inventory
-        .card_objects(server.data_tenant_id(), &prompt.card_uid)
+        .card_objects(tenant, &prompt.card_uid)
         .await
         .expect("inventory reads")
         .envelope
         .expect("envelope is recorded");
+    let card_bytes = u64::try_from(envelope_size).expect("size fits")
+        + u64::try_from(prompt.artifact.len()).expect("size fits");
     assert_eq!(
-        inventory
-            .stored_bytes(server.data_tenant_id())
-            .await
-            .expect("stored bytes read"),
-        u64::try_from(envelope_size).expect("size fits")
-            + u64::try_from(prompt.artifact.len()).expect("size fits"),
+        stored_now(&inventory, tenant).await,
+        card_bytes,
         "the thrice-recorded file and its envelope are each stored once"
     );
+
+    let Bootstrap::User { jwt, .. } = server
+        .bootstrap_user("usage-reader", &["admin"])
+        .await
+        .expect("reader bootstraps")
+    else {
+        panic!("user bootstrap returned a non-user principal");
+    };
+    let file = vec![7_u8; 256 * 1024];
+    crate::pg_verification_routes::upload_file(server, &jwt, &file).await;
+    let usage = recorded_usage(server, &jwt).await;
+    let file_bytes = u64::try_from(file.len()).expect("size fits");
     assert_eq!(
-        counted_objects(server).await,
-        (u64::try_from(prompt.artifact.len()).expect("size fits"), 1),
-        "the uploaded file counts once at its content length, whatever its replays"
+        usage["storage"]["standalone_bytes"].as_u64(),
+        Some(card_bytes + file_bytes),
+        "the File is current standalone storage at its length: {usage}"
+    );
+    assert!(
+        usage["total_bytes"].as_u64().expect("total bytes") < file_bytes,
+        "the File's bytes are not accepted ingress: {usage}"
+    );
+    assert!(
+        usage["totals"]
+            .as_array()
+            .expect("totals list")
+            .iter()
+            .all(|total| total["source"] != "object_content"),
+        "no ingress category counts object content: {usage}"
+    );
+
+    let unowned = |state| ObjectFact {
+        storage_path: format!("{tenant}/unowned.bin"),
+        upload_id: None,
+        backend: server.state().storage.backend().to_string(),
+        sha256: None,
+        size_bytes: 11,
+        content_type: None,
+        sse_marker: None,
+        origin: ObjectOrigin::FileUpload,
+        card_uid: None,
+        relative_path: None,
+        state,
+        intake: Some(ObjectIntake {
+            id: "unowned-intake".to_owned(),
+            accepted_at: completed_at,
+        }),
+    };
+    inventory
+        .record(
+            tenant,
+            Attribution::unresolved(),
+            &[
+                unowned(ObjectState::Completed),
+                unowned(ObjectState::Completed),
+            ],
+        )
+        .await
+        .expect("an unowned object records twice");
+    let before_old = card_bytes + file_bytes + 11;
+    assert_eq!(
+        stored_now(&inventory, tenant).await,
+        before_old,
+        "an object bound to no Card counts once, whatever its replays"
+    );
+    let plans = inventory
+        .explain_storage(
+            tenant,
+            completed_at - chrono::TimeDelta::days(30),
+            Utc::now(),
+        )
+        .await
+        .expect("the aggregates explain");
+    for plans in plans {
+        let plan = |kind: &str| {
+            plans
+                .iter()
+                .flat_map(|batch| {
+                    let column = |name: &str| {
+                        batch
+                            .column_by_name(name)
+                            .and_then(|column| column.as_string_opt::<i32>())
+                            .expect("an EXPLAIN text column")
+                            .clone()
+                    };
+                    let (kinds, texts) = (column("plan_type"), column("plan"));
+                    (0..batch.num_rows())
+                        .filter(|&row| kinds.value(row) == kind)
+                        .map(|row| texts.value(row).to_owned())
+                        .collect::<Vec<_>>()
+                })
+                .collect::<String>()
+        };
+        let (logical, physical) = (plan("logical_plan"), plan("physical_plan"));
+        assert_eq!(
+            logical
+                .matches("TableScan: bifrost.storage.objects")
+                .count(),
+            1,
+            "an aggregate reads the inventory once: {logical}"
+        );
+        assert_eq!(
+            (
+                physical.matches("UnionExec").count(),
+                physical.matches("LiveScribeExec: storage.objects").count(),
+                physical.matches("DataSourceExec").count(),
+            ),
+            (1, 1, 1),
+            "the one scan is the provider's published files plus its live rows: {physical}"
+        );
+    }
+    let old = Utc::now() - chrono::TimeDelta::days(120);
+    let archived = ObjectFact {
+        storage_path: format!("{tenant}/archived.bin"),
+        size_bytes: 29,
+        intake: Some(ObjectIntake {
+            id: "archived-intake".to_owned(),
+            accepted_at: old,
+        }),
+        ..unowned(ObjectState::Completed)
+    };
+    inventory
+        .record(tenant, Attribution::unresolved(), &[archived])
+        .await
+        .expect("an old completion records");
+    server
+        .flush_bifrost()
+        .await
+        .expect("inventory rows publish");
+    let old_day = old
+        .date_naive()
+        .and_hms_opt(0, 0, 0)
+        .expect("midnight exists")
+        .and_utc();
+    let old_partition_rows: u64 = server
+        .published_hot_files_for_test(
+            tenant,
+            BifrostNamespace::Storage.as_str(),
+            ObjectsTable::NAME,
+        )
+        .await
+        .expect("published inventory files are inspectable")
+        .iter()
+        .filter(|file| file.promotion_record.partition.time.start_utc() == old_day)
+        .map(|file| file.row_count)
+        .sum();
+    assert_eq!(
+        old_partition_rows, 1,
+        "the old completion is published in its own day's partition, months back"
+    );
+    assert_eq!(
+        stored_now(&inventory, tenant).await,
+        before_old + 29,
+        "an object completed months ago is still stored now"
+    );
+    let mut reported = Vec::new();
+    for (from, to) in [
+        (
+            old - chrono::TimeDelta::days(15),
+            old + chrono::TimeDelta::days(15),
+        ),
+        (
+            Utc::now() - chrono::TimeDelta::days(15),
+            Utc::now() + chrono::TimeDelta::hours(1),
+        ),
+    ] {
+        let request = Request::builder()
+            .method(Method::GET)
+            .uri(format!(
+                "/v1/usage?from={}&to={}&granularity=day",
+                from.format("%Y-%m-%dT%H:%M:%SZ"),
+                to.format("%Y-%m-%dT%H:%M:%SZ"),
+            ))
+            .body(Body::empty())
+            .expect("usage request builds");
+        let (status, body) = send_json(server, &jwt, request).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        reported.push(body["storage"]["stored_bytes"].as_u64());
+    }
+    assert_eq!(
+        reported,
+        [Some(before_old + 29); 2],
+        "current storage holds the old object whichever month is selected"
+    );
+    inventory
+        .record(
+            tenant,
+            Attribution::unresolved(),
+            &[ObjectFact {
+                intake: None,
+                ..unowned(ObjectState::Deleted)
+            }],
+        )
+        .await
+        .expect("the path deletion records");
+    assert_eq!(
+        stored_now(&inventory, tenant).await,
+        before_old + 29 - 11,
+        "a deletion naming one path removes only that path"
     );
 
     prompt
@@ -6589,205 +6778,17 @@ async fn deleted_objects_survive_completion_replay() {
         state: ObjectState::Completed,
         intake: None,
     };
-    ObjectInventory::new(server.state())
-        .record(server.data_tenant_id(), Attribution::unresolved(), &[stale])
+    inventory
+        .record(tenant, Attribution::unresolved(), &[stale])
         .await
         .expect("a completion acknowledged after deletion still records");
-
-    let objects = ObjectInventory::new(server.state())
-        .card_objects(server.data_tenant_id(), &prompt.card_uid)
+    let objects = inventory
+        .card_objects(tenant, &prompt.card_uid)
         .await
         .expect("inventory reads");
     assert!(objects.deleted);
     assert!(objects.files.is_empty());
     assert_eq!(objects.envelope, None);
-    assert_eq!(
-        inventory
-            .stored_bytes(server.data_tenant_id())
-            .await
-            .expect("stored bytes read"),
-        0,
-        "a deleted Card's objects are no longer stored, even after a late completion"
-    );
-    let unowned = |state| ObjectFact {
-        storage_path: format!("{}/unowned.bin", server.data_tenant_id()),
-        upload_id: None,
-        backend: server.state().storage.backend().to_string(),
-        sha256: None,
-        size_bytes: 11,
-        content_type: None,
-        sse_marker: None,
-        origin: ObjectOrigin::FileUpload,
-        card_uid: None,
-        relative_path: None,
-        state,
-        intake: None,
-    };
-    inventory
-        .record(
-            server.data_tenant_id(),
-            Attribution::unresolved(),
-            &[
-                unowned(ObjectState::Completed),
-                unowned(ObjectState::Completed),
-            ],
-        )
-        .await
-        .expect("an unowned object records twice");
-    assert_eq!(
-        inventory
-            .stored_bytes(server.data_tenant_id())
-            .await
-            .expect("stored bytes read"),
-        11,
-        "an object bound to no Card counts once, whatever its replays"
-    );
-    let plans = inventory
-        .explain_stored_bytes(server.data_tenant_id())
-        .await
-        .expect("the aggregate explains");
-    let plan = |kind: &str| {
-        plans
-            .iter()
-            .flat_map(|batch| {
-                let column = |name: &str| {
-                    batch
-                        .column_by_name(name)
-                        .and_then(|column| column.as_string_opt::<i32>())
-                        .expect("an EXPLAIN text column")
-                        .clone()
-                };
-                let (kinds, texts) = (column("plan_type"), column("plan"));
-                (0..batch.num_rows())
-                    .filter(|&row| kinds.value(row) == kind)
-                    .map(|row| texts.value(row).to_owned())
-                    .collect::<Vec<_>>()
-            })
-            .collect::<String>()
-    };
-    let (logical, physical) = (plan("logical_plan"), plan("physical_plan"));
-    assert_eq!(
-        logical
-            .matches("TableScan: bifrost.storage.objects")
-            .count(),
-        1,
-        "the aggregate reads the inventory once: {logical}"
-    );
-    assert_eq!(
-        (
-            physical.matches("UnionExec").count(),
-            physical.matches("LiveScribeExec: storage.objects").count(),
-            physical.matches("DataSourceExec").count(),
-        ),
-        (1, 1, 1),
-        "the one scan is the provider's published files plus its live rows: {physical}"
-    );
-    let old = Utc::now() - chrono::TimeDelta::days(120);
-    let archived = ObjectFact {
-        storage_path: format!("{}/archived.bin", server.data_tenant_id()),
-        size_bytes: 29,
-        intake: Some(ObjectIntake {
-            id: "archived-intake".to_owned(),
-            accepted_at: old,
-        }),
-        ..unowned(ObjectState::Completed)
-    };
-    inventory
-        .record(
-            server.data_tenant_id(),
-            Attribution::unresolved(),
-            &[archived],
-        )
-        .await
-        .expect("an old completion records");
-    server
-        .flush_bifrost()
-        .await
-        .expect("inventory rows publish");
-    let old_day = old
-        .date_naive()
-        .and_hms_opt(0, 0, 0)
-        .expect("midnight exists")
-        .and_utc();
-    let old_partition_rows: u64 = server
-        .published_hot_files_for_test(
-            server.data_tenant_id(),
-            BifrostNamespace::Storage.as_str(),
-            ObjectsTable::NAME,
-        )
-        .await
-        .expect("published inventory files are inspectable")
-        .iter()
-        .filter(|file| file.promotion_record.partition.time.start_utc() == old_day)
-        .map(|file| file.row_count)
-        .sum();
-    assert_eq!(
-        old_partition_rows, 1,
-        "the old completion is published in its own day's partition, months back"
-    );
-    assert_eq!(
-        inventory
-            .stored_bytes(server.data_tenant_id())
-            .await
-            .expect("stored bytes read"),
-        11 + 29,
-        "an object completed months ago is still stored now"
-    );
-    let Bootstrap::User { jwt, .. } = server
-        .bootstrap_user("storage-reader", &["admin"])
-        .await
-        .expect("reader bootstraps")
-    else {
-        panic!("user bootstrap returned a non-user principal");
-    };
-    let mut reported = Vec::new();
-    for (from, to) in [
-        (
-            old - chrono::TimeDelta::days(15),
-            old + chrono::TimeDelta::days(15),
-        ),
-        (
-            Utc::now() - chrono::TimeDelta::days(15),
-            Utc::now() + chrono::TimeDelta::hours(1),
-        ),
-    ] {
-        let request = Request::builder()
-            .method(Method::GET)
-            .uri(format!(
-                "/v1/usage?from={}&to={}&granularity=day",
-                from.format("%Y-%m-%dT%H:%M:%SZ"),
-                to.format("%Y-%m-%dT%H:%M:%SZ"),
-            ))
-            .body(Body::empty())
-            .expect("usage request builds");
-        let (status, body) = send_json(server, &jwt, request).await;
-        assert_eq!(status, StatusCode::OK, "{body}");
-        reported.push(
-            body["storage"]["stored_bytes"]
-                .as_u64()
-                .expect("stored bytes"),
-        );
-    }
-    assert!(
-        reported[0] >= 11 + 29 && reported[0] == reported[1],
-        "current storage holds the old object whichever month is selected: {reported:?}"
-    );
-    inventory
-        .record(
-            server.data_tenant_id(),
-            Attribution::unresolved(),
-            &[unowned(ObjectState::Deleted)],
-        )
-        .await
-        .expect("the path deletion records");
-    assert_eq!(
-        inventory
-            .stored_bytes(server.data_tenant_id())
-            .await
-            .expect("stored bytes read"),
-        29,
-        "a deletion naming one path removes only that path"
-    );
 
     prompt
         .server

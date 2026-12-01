@@ -40,7 +40,7 @@ pub const INTAKE_ID: &str = "intake_id";
 
 /// Where a recorded object came from; descriptive only, never an
 /// authorization grant.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum ObjectOrigin {
     /// A declared Card artifact file.
     CardFile,
@@ -64,6 +64,24 @@ impl ObjectOrigin {
             Self::CardEnvelope => "card_envelope",
             Self::RumSource => "rum_source",
             Self::GatewayCapture => "gateway_capture",
+        }
+    }
+
+    /// Whether the object is standalone storage, measured and priced as
+    /// retained object bytes over time.
+    ///
+    /// Card, File, source-map, and Gateway capture content is standalone. An
+    /// object Bifrost owns is not: its persistence is included in Bifrost
+    /// ingress, so it counts toward total physical storage only. The match
+    /// is exhaustive, so a new origin cannot compile until it is classified.
+    #[must_use]
+    pub const fn standalone(self) -> bool {
+        match self {
+            Self::CardFile
+            | Self::FileUpload
+            | Self::CardEnvelope
+            | Self::RumSource
+            | Self::GatewayCapture => true,
         }
     }
 

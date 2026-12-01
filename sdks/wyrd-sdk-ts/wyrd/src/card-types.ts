@@ -12575,7 +12575,8 @@ export interface UsageBucket {
    */
   readonly bytes: number;
   /**
-   * Opaque objects accepted.
+   * Opaque objects accepted; meter version 1 counts none, since object
+   * content is retained storage, not ingress.
    */
   readonly objects: number;
   /**
@@ -12652,7 +12653,8 @@ export interface UsageQuery {
  * `provisional` report may still grow as late deltas land in their original
  * hours. Retained physical storage is reported apart in `storage`; ingress
  * is counted from accepted logical values, never inferred from stored file
- * sizes. Core imposes no commercial cap.
+ * sizes, and accrued standalone storage over the range in
+ * `storage_period`. Core imposes no commercial cap.
  */
 export interface UsageReport {
   /**
@@ -12688,9 +12690,13 @@ export interface UsageReport {
    */
   readonly retained_from: string;
   /**
-   * Storage the tenant's data occupies now, independent of the range.
+   * Storage the tenant's objects occupy now, independent of the range.
    */
   readonly storage: UsageStorage;
+  /**
+   * Standalone object storage accrued over the range.
+   */
+  readonly storage_period: UsageStoragePeriod;
   /**
    * Exclusive end of the reported range.
    */
@@ -12711,7 +12717,7 @@ export interface UsageReport {
  * The category derives from the trusted identity of the table the data was
  * accepted into, never from caller-supplied attributes.
  */
-export type UsageSource = "traces" | "logs" | "metrics" | "verification" | "gateway" | "custom_data" | "object_content" | "other_managed";
+export type UsageSource = "traces" | "logs" | "metrics" | "verification" | "gateway" | "custom_data" | "other_managed";
 
 /**
  * Accepted ingress of one source across the whole range.
@@ -12722,7 +12728,7 @@ export interface UsageSourceTotal {
    */
   readonly bytes: number;
   /**
-   * Opaque objects accepted in the range.
+   * Opaque objects accepted in the range; meter version 1 counts none.
    */
   readonly objects: number;
   /**
@@ -12736,22 +12742,68 @@ export interface UsageSourceTotal {
 }
 
 /**
- * What one tenant's data occupies in storage now, across every period.
+ * What one tenant's objects occupy in storage now, across every period.
  *
- * Reported apart from ingress: compression and compaction change it while
- * accepted ingress never changes, and neither is inferred from the other.
+ * Measured from the object inventory: each physical object's latest
+ * recorded state, summed when completed. Reported apart from ingress:
+ * compression and compaction change it while accepted ingress never
+ * changes, and neither is inferred from the other.
  */
 export interface UsageStorage {
   /**
-   * When the measure was taken.
+   * The instant the inventory was measured at.
    */
   readonly measured_at: string;
   /**
-   * Compressed bytes stored: every live file of each table's current
-   * snapshot plus every uploaded object not deleted. Rows not yet
-   * published and files only a replaced snapshot holds are not counted.
+   * Whether the measure may still change: object effects reach the
+   * inventory eventually, so a measure taken now may miss the latest.
+   */
+  readonly provisional: boolean;
+  /**
+   * Bytes of stored standalone objects only: Card, File, source-map, and
+   * Gateway capture content, the measure object capacity limits. Bifrost
+   * files are excluded; their storage is included in ingress.
+   */
+  readonly standalone_bytes: number;
+  /**
+   * Bytes of every stored object: Bifrost data and metadata files and
+   * standalone objects alike.
    */
   readonly stored_bytes: number;
+}
+
+/**
+ * Standalone object storage accrued over a range, the measure storage-time
+ * pricing rates.
+ *
+ * Each completed object counts its size for the part of its stored
+ * lifetime inside the range, so an object deleted inside the range counts
+ * until its deletion and one stored before the range counts from its
+ * start.
+ */
+export interface UsageStoragePeriod {
+  /**
+   * Inclusive start of the range.
+   */
+  readonly from: string;
+  /**
+   * The instant accrual is measured through: `to`, or the measurement
+   * time when the range has not ended.
+   */
+  readonly measured_through: string;
+  /**
+   * Whether accrual may still grow, because the range has not ended.
+   */
+  readonly provisional: boolean;
+  /**
+   * Exact byte-microseconds standalone objects occupied from `from`
+   * through `measured_through`, as an integer decimal.
+   */
+  readonly standalone_byte_microseconds: GatewayDecimal;
+  /**
+   * Exclusive end of the range.
+   */
+  readonly to: string;
 }
 
 /**

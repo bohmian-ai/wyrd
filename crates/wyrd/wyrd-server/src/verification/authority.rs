@@ -198,6 +198,19 @@ impl SystemReadAuthority {
         }
     }
 
+    /// This authority under a fresh request identity, for one more statement
+    /// that may run concurrently with others under the same grants.
+    ///
+    /// Oracle registers each running statement by tenant and request id and
+    /// refuses a duplicate, so statements running at once must not share one.
+    /// Grants, attribution, and delegation history are unchanged.
+    #[must_use]
+    pub fn for_statement(&self) -> Self {
+        let mut context = self.context.clone();
+        context.request_id = RequestId::now_v7();
+        Self { context }
+    }
+
     /// The SYSTEM principal's authorized query context.
     #[must_use]
     pub const fn context(&self) -> &AuthorizedQueryContext {

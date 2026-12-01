@@ -17,7 +17,7 @@ use crate::client::WyrdClient;
 pub use wyrd_spec::error::WyrdError;
 pub use wyrd_spec::usage::{
     UsageBucket, UsageFreshness, UsageGranularity, UsageQuery, UsageReport, UsageSource,
-    UsageSourceTotal, UsageStorage,
+    UsageSourceTotal, UsageStorage, UsageStoragePeriod,
 };
 
 /// Cheap-to-clone, tenant-scoped usage handle.

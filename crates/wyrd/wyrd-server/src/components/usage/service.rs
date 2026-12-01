@@ -5,12 +5,12 @@
 //! the tenant SYSTEM principal granted only the usage table. The SQL binds its
 //! range and is bounded by [`UsageQuery::normalized`]. Freshness reads the
 //! caller tenant's own custody rows on an RLS-bound connection, so a caller
-//! never sees another tenant's totals or queues. Storage is measured apart:
-//! the live files of the tenant's own tables and one aggregate over its object
-//! inventory. The accounting start, table storage, and the tenant's state and
-//! SYSTEM principal are read concurrently; the sums and the object aggregate
-//! start once the state and principal they need are read, and both run
-//! under that one principal.
+//! never sees another tenant's totals or queues. Storage is measured apart,
+//! from the object inventory: stored bytes now and standalone storage-time
+//! over the range. The accounting start and the tenant's state and SYSTEM
+//! principal are read concurrently; one read authority granting the usage
+//! table and the inventory is then resolved, and the sums and both inventory
+//! aggregates start together under it.
 
 use std::collections::BTreeMap;
 
@@ -20,15 +20,17 @@ use chrono::{DateTime, DurationRound as _, TimeDelta, Utc};
 use tokio_util::sync::CancellationToken;
 use vala_bifrost_redux::catalog::TableRef;
 use vala_bifrost_redux::namespaces::BifrostNamespace;
+use vala_bifrost_redux::tables::storage::ObjectsTable;
 use vala_bifrost_redux::tables::{DomainTable as _, UsageHourlyTable};
 use vala_sql::queries::usage::{UsageBacklog, UsageCustody};
 use wyrd_runtime::Permission;
 use wyrd_runtime::principal::PrincipalId;
 use wyrd_spec::DataTenantId;
 use wyrd_spec::error::WyrdError;
+use wyrd_spec::gateway::GatewayDecimal;
 use wyrd_spec::usage::{
     USAGE_HOURLY_TABLE, USAGE_METER_VERSION, UsageBucket, UsageFreshness, UsageGranularity,
-    UsageQuery, UsageReport, UsageSource, UsageSourceTotal, UsageStorage,
+    UsageQuery, UsageReport, UsageSource, UsageSourceTotal, UsageStorage, UsageStoragePeriod,
 };
 use wyrd_spec::vala::BifrostError;
 use wyrd_spec::vala::api::{BifrostQueryRequest, QueryParam};
@@ -92,12 +94,8 @@ impl<'s> UsageReports<'s> {
                 .ok_or_else(|| unavailable(&"no operator pool"))?,
         );
         let now = Utc::now();
-        let catalog = self
-            .state
-            .bifrost
-            .catalog()
-            .ok_or_else(|| unavailable(&"no Bifrost catalog"))?;
-        let (accounting_start, (backlog, retained_from, batches, objects), tables) = tokio::try_join!(
+        let measured_through = query.to.min(now);
+        let (accounting_start, (backlog, retained_from, batches, stored, accrued)) = tokio::try_join!(
             async {
                 custody
                     .accounting_start()
@@ -107,29 +105,54 @@ impl<'s> UsageReports<'s> {
             async {
                 let ((backlog, retained_from), system) =
                     tokio::try_join!(self.tenant_state(tenant), self.system_principal(tenant))?;
-                let inventory = ObjectInventory::new(self.state).executed_by(system);
-                let (batches, objects) = tokio::try_join!(
-                    self.rows(
-                        tenant,
-                        system,
-                        query.granularity,
-                        query.from.max(retained_from),
-                        query.to,
-                    ),
-                    inventory.stored_bytes(tenant),
-                )?;
-                Ok((backlog, retained_from, batches, objects))
-            },
-            async {
-                catalog
-                    .stored_bytes(tenant)
+                let tables = [
+                    TableRef::new(BifrostNamespace::Audit, UsageHourlyTable::NAME),
+                    TableRef::new(BifrostNamespace::Storage, ObjectsTable::NAME),
+                ];
+                let read = SystemReadAuthority::resolve(self.state, tenant, system, &tables)
                     .await
-                    .map_err(|error| unavailable(&error))
+                    .map_err(|error| unavailable(&error))?;
+                let inventory = ObjectInventory::new(self.state).reading_with(read.clone());
+                // Boxed: three concurrent Oracle reads make a future too
+                // large to keep inline in every caller's.
+                let (batches, stored, accrued) = Box::pin(async {
+                    tokio::try_join!(
+                        self.rows(
+                            read,
+                            query.granularity,
+                            query.from.max(retained_from),
+                            query.to,
+                        ),
+                        inventory.stored_bytes(tenant, now),
+                        inventory.storage_time(tenant, query.from, measured_through),
+                    )
+                })
+                .await?;
+                Ok((backlog, retained_from, batches, stored, accrued))
             },
         )?;
         let storage = UsageStorage {
-            stored_bytes: tables + objects,
-            measured_at: Utc::now(),
+            stored_bytes: stored.values().sum(),
+            standalone_bytes: stored
+                .iter()
+                .filter(|(origin, _)| origin.standalone())
+                .map(|(_, bytes)| bytes)
+                .sum(),
+            measured_at: now,
+            provisional: true,
+        };
+        let standalone_time: u128 = accrued
+            .iter()
+            .filter(|(origin, _)| origin.standalone())
+            .map(|(_, time)| time)
+            .sum();
+        let storage_period = UsageStoragePeriod {
+            from: query.from,
+            to: query.to,
+            measured_through,
+            standalone_byte_microseconds: GatewayDecimal::new(&standalone_time.to_string())
+                .map_err(|error| unavailable(&error))?,
+            provisional: measured_through < query.to,
         };
         let sums = fold(&batches)?;
         let mut totals: BTreeMap<UsageSource, Sums> = BTreeMap::new();
@@ -177,11 +200,12 @@ impl<'s> UsageReports<'s> {
                 oldest_pending_at: backlog.oldest_pending_at,
             },
             storage,
+            storage_period,
         })
     }
 
     /// `tenant`'s SYSTEM principal, read once per report so the sums and
-    /// the object aggregate both run under it.
+    /// the inventory aggregates all run under it.
     ///
     /// # Errors
     /// Returns `WYRD_VALA_503_QUERY_VISIBILITY_UNAVAILABLE` when it cannot be
@@ -234,12 +258,11 @@ impl<'s> UsageReports<'s> {
         Ok((backlog, cutoff.map_or(DateTime::<Utc>::MIN_UTC, day_start)))
     }
 
-    /// `tenant`'s sums per `granularity` bucket and source over the hours in
-    /// `[from, to)`, aggregated by one grouped query whose `hour_start`
-    /// range prunes the table's daily partitions, under the tenant SYSTEM
-    /// principal `system` granted only the usage table. A table the tenant
-    /// never wrote
-    /// reads as no rows.
+    /// The tenant's sums per `granularity` bucket and source over the hours
+    /// in `[from, to)`, aggregated by one grouped query whose `hour_start`
+    /// range prunes the table's daily partitions, under `read`, the tenant
+    /// SYSTEM authority granted the usage table. A table the tenant never
+    /// wrote reads as no rows.
     ///
     /// Each delivered delta counts once by its delivery identity: a
     /// delivery's rows are immutable with one row per key, so an offer that
@@ -248,12 +271,10 @@ impl<'s> UsageReports<'s> {
     /// `DISTINCT` keeps once.
     ///
     /// # Errors
-    /// Returns `WYRD_VALA_503_QUERY_VISIBILITY_UNAVAILABLE` when the read
-    /// authority is unavailable, and the query's own error when it fails.
+    /// Returns the query's own error when it fails.
     async fn rows(
         &self,
-        tenant: DataTenantId,
-        system: Option<PrincipalId>,
+        read: SystemReadAuthority,
         granularity: UsageGranularity,
         from: DateTime<Utc>,
         to: DateTime<Utc>,
@@ -262,13 +283,6 @@ impl<'s> UsageReports<'s> {
         if from >= to {
             return Ok(batches);
         }
-        let table = [TableRef::new(
-            BifrostNamespace::Audit,
-            UsageHourlyTable::NAME,
-        )];
-        let read = SystemReadAuthority::resolve(self.state, tenant, system, &table)
-            .await
-            .map_err(|error| unavailable(&error))?;
         let query = ScheduledQueryCaller::new(
             self.state.clone(),
             read.into_context(),
@@ -443,12 +457,12 @@ mod tests {
         };
         let (late, early) = ("2026-11-25T00:00:00Z", "2026-11-24T00:00:00Z");
         let rows =
-            fold(&[batch(vec!["object_content", "traces"], [late, early])]).expect("rows collect");
+            fold(&[batch(vec!["other_managed", "traces"], [late, early])]).expect("rows collect");
         assert_eq!(
             rows.into_iter().collect::<Vec<_>>(),
             vec![
                 ((at(early), UsageSource::Traces), (15, 3, 0)),
-                ((at(late), UsageSource::ObjectContent), (7, 1, 1)),
+                ((at(late), UsageSource::OtherManaged), (7, 1, 1)),
             ]
         );
         assert!(fold(&[batch(vec!["traces", "requests"], [late, early])]).is_err());

@@ -147,11 +147,8 @@ mod pg_tests {
             .collect();
         assert_eq!(buckets, [(json!(6), json!(3))]);
         assert_eq!(daily["freshness"]["pending_summaries"], 0);
-        assert!(
-            daily["storage"]["stored_bytes"]
-                .as_u64()
-                .is_some_and(|bytes| bytes > 0)
-        );
+        assert_eq!(daily["storage"]["standalone_bytes"], 0);
+        assert_eq!(daily["storage_period"]["standalone_byte_microseconds"], "0");
 
         let report = structured(agent.call_tool(read(2)?).await?)?;
         assert_eq!(report["meter_version"], 1);
@@ -172,7 +169,6 @@ mod pg_tests {
                 "verification",
                 "gateway",
                 "custom_data",
-                "object_content",
                 "other_managed"
             ]
         );
@@ -195,6 +191,11 @@ mod pg_tests {
             "{denied}"
         );
 
+        assert!(
+            daily["storage"]["stored_bytes"]
+                .as_u64()
+                .is_some_and(|bytes| bytes > 0)
+        );
         agent.cancel().await?;
         server.shutdown().await?;
         Ok(())

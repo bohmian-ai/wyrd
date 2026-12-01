@@ -19,11 +19,16 @@ use vala_bifrost_redux::catalog::{
 use vala_bifrost_redux::namespaces::BifrostNamespace;
 use vala_sql::queries::usage::{DeliveryBounds, UsageCustody};
 use wyrd_client::usage::{Usage, UsageGranularity, UsageQuery, UsageReport, UsageSource};
+use wyrd_server::components::storage::inventory::{
+    ObjectFact, ObjectInventory, ObjectOrigin, ObjectState,
+};
 use wyrd_server::components::usage::projector::UsageProjector;
+use wyrd_server::config::BifrostRuntimeRole;
 use wyrd_spec::DataTenantId;
+use wyrd_spec::auth::Attribution;
+use wyrd_testing::StatementCapture;
 use wyrd_testing::WyrdTestServer;
 use wyrd_testing::bifrost::{BifrostClusterSpec, WyrdTestCluster};
-use wyrd_testing::logs::LogCapture;
 
 use vala_bifrost_redux::scribe::persistence::PersistenceFaults;
 
@@ -137,8 +142,9 @@ async fn project_until(server: &WyrdTestServer, usage: &Usage, expected: u64) ->
 
 /// Accepted rows are counted once, at their logical size, through staging,
 /// publication, and delivery; a retried append, a second publication, and a
-/// second projection pass add nothing, stored files are reported apart, the
-/// read is tenant-isolated, and a caller without `usage:read` is refused.
+/// second projection pass add nothing, stored files are reported apart and
+/// never as standalone object storage, the read is tenant-isolated, and a
+/// caller without `usage:read` is refused.
 ///
 /// # Panics
 /// Panics when a total, isolation, or refusal differs from the story.
@@ -199,11 +205,19 @@ async fn accepted_rows_are_counted_once_and_read_by_their_tenant() {
             .all(|bucket| bucket.start < report.to && bucket.start >= report.from),
         "every bucket lies in the range"
     );
-    assert!(
-        report.storage.stored_bytes > 0,
-        "published tables report their stored files"
+    assert_eq!(
+        (
+            report.storage.standalone_bytes,
+            report.storage_period.standalone_byte_microseconds.as_str()
+        ),
+        (0, "0"),
+        "Bifrost files are never standalone object storage"
     );
     assert!(report.storage.measured_at <= Utc::now());
+    assert!(
+        report.storage.provisional && report.storage_period.provisional,
+        "current storage and a range reaching now may still change"
+    );
 
     projector(&server).tick().await;
     server.flush_bifrost().await.expect("usage rows publish");
@@ -257,81 +271,128 @@ async fn accepted_rows_are_counted_once_and_read_by_their_tenant() {
         .expect_err("an over-long hourly range is refused");
     assert_eq!(invalid.code(), "WYRD_SPEC_400_VALIDATION");
 
+    assert!(
+        report.storage.stored_bytes > 0,
+        "published tables report their stored files"
+    );
     server.shutdown().await.expect("the pod stops");
 }
 
-/// One usage read resolves its SYSTEM principal once, reads its tenant state
-/// in one statement, and lists its tables' pointers in one statement without
-/// a query cut, whatever its range or the tenant's table count, and reports
-/// the same current storage whatever range is selected.
+/// How many of the captured `statements` contain `needle`.
+fn count(statements: &[(String, String)], needle: &str) -> usize {
+    statements
+        .iter()
+        .filter(|(_, sql)| sql.contains(needle))
+        .count()
+}
+
+/// Records `count` standalone File objects of `size` bytes each for
+/// `tenant`, one completed fact per distinct path.
+///
+/// # Panics
+/// Panics when the inventory write is not acknowledged.
+async fn record_objects(server: &WyrdTestServer, tenant: DataTenantId, count: usize, size: i64) {
+    let facts: Vec<ObjectFact> = (0..count)
+        .map(|_| ObjectFact {
+            storage_path: format!("{tenant}/usage-objects/{}", Uuid::now_v7()),
+            upload_id: None,
+            backend: server.state().storage.backend().to_string(),
+            sha256: None,
+            size_bytes: size,
+            content_type: None,
+            sse_marker: None,
+            origin: ObjectOrigin::FileUpload,
+            card_uid: None,
+            relative_path: None,
+            state: ObjectState::Completed,
+            intake: None,
+        })
+        .collect();
+    ObjectInventory::new(server.state())
+        .record(tenant, Attribution::unresolved(), &facts)
+        .await
+        .expect("the objects record");
+}
+
+/// One usage read issues three report-owned PostgreSQL reads, the
+/// accounting start, the tenant's state, and its SYSTEM principal, each
+/// once, and no table pointer listing, whatever its range or the tenant's
+/// inventory size; a cold read looks up at most two table registrations
+/// and a warm read none; and current storage is the same whatever range is
+/// selected.
 ///
 /// # Panics
 /// Panics when the process already has a global subscriber, the pod cannot
-/// start, a read issues another number of those statements or cuts, or
-/// current storage changes with the selected range.
+/// start, a read issues another number of those statements, or current
+/// storage changes with the selected range or misses a recorded object.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires Postgres and object storage"]
-async fn a_read_resolves_its_principal_state_and_pointers_once() {
-    let logs = LogCapture::install_global().expect("the journey owns the process subscriber");
+async fn a_read_resolves_its_principal_state_and_accounting_start_once() {
+    let statements = StatementCapture::installed(&["read_usage"]);
     let server = WyrdTestServer::start_bound().await.expect("the pod starts");
     let tenant = server.data_tenant_id();
     let client = endpoint_client(&server, &tenant_key(&server, tenant).await);
     let usage = Usage::connect_with(&client).await.expect("usage connects");
-    for index in 0..3 {
-        let table = register(&server, tenant).await;
-        append_batch(&client, &table, Uuid::now_v7(), &rows())
-            .await
-            .expect("the rows are accepted");
-        if index == 0 {
-            project_until(&server, &usage, BYTES).await;
-        }
-    }
-    server.flush_bifrost().await.expect("accepted rows publish");
-    read(&usage).await;
+    let table = register(&server, tenant).await;
+    append_batch(&client, &table, Uuid::now_v7(), &rows())
+        .await
+        .expect("the rows are accepted");
+    project_until(&server, &usage, BYTES).await;
 
-    let now = Utc::now();
-    let mut stored = Vec::new();
-    for (from, granularity) in [
-        (now - chrono::TimeDelta::hours(1), UsageGranularity::Hour),
-        (now - chrono::TimeDelta::days(366), UsageGranularity::Day),
-    ] {
-        let start = logs.text().len();
-        let report = usage
-            .read(&UsageQuery {
-                from,
-                to: now,
-                granularity,
-            })
-            .await
-            .expect("the tenant reads its usage");
-        stored.push(report.storage.stored_bytes);
-        let text = logs.text();
-        let window = &text[start..];
-        let count = |needle: &str| window.matches(needle).count();
-        assert_eq!(
-            count("principal_kind = 'system'"),
-            1,
-            "a {granularity:?} read resolves its SYSTEM principal once"
-        );
-        assert_eq!(
-            count("summary=\"WITH chosen AS ("),
-            1,
-            "one statement reads the backlog and retention"
-        );
-        assert_eq!(
-            count("summary=\"SELECT namespace_name, table_name, metadata_location"),
-            1,
-            "one statement lists every table's pointer"
-        );
+    for (objects, recorded) in [(1, 1), (50, 49)] {
+        record_objects(&server, tenant, recorded, 100).await;
+        server.flush_bifrost().await.expect("accepted rows publish");
+        statements.take();
+        // A first read warms the pod's registration cache.
+        read(&usage).await;
+        let lookups = count(&statements.take(), "FROM vala.bifrost_tables");
         assert!(
-            count("summary=\"SELECT * FROM vala.oracle_read_table_cut(") <= 2,
-            "only the two queries may read a cut; storage reads none"
+            lookups <= 2,
+            "a cold read looks up at most two table registrations, not {lookups}"
+        );
+        let now = Utc::now();
+        let mut stored = Vec::new();
+        for (from, granularity) in [
+            (now - chrono::TimeDelta::hours(1), UsageGranularity::Hour),
+            (now - chrono::TimeDelta::days(366), UsageGranularity::Day),
+        ] {
+            let report = usage
+                .read(&UsageQuery {
+                    from,
+                    to: now,
+                    granularity,
+                })
+                .await
+                .expect("the tenant reads its usage");
+            stored.push(report.storage.standalone_bytes);
+            let read = statements.take();
+            assert_eq!(
+                (
+                    count(&read, "SELECT accounting_start FROM vala.usage_accounting"),
+                    count(&read, "WITH chosen AS ("),
+                    count(&read, "principal_kind = 'system'"),
+                ),
+                (1, 1, 1),
+                "a {granularity:?} read over {objects} objects reads its accounting start, \
+                 state, and SYSTEM principal once each"
+            );
+            assert_eq!(
+                count(&read, "bifrost_table_metadata_locations"),
+                0,
+                "no table pointer is listed for storage"
+            );
+            assert_eq!(
+                count(&read, "FROM vala.bifrost_tables"),
+                0,
+                "a warm read looks up no table registration"
+            );
+        }
+        assert_eq!(
+            stored,
+            [100 * objects; 2],
+            "current storage is every recorded object whatever range is selected"
         );
     }
-    assert!(
-        stored[0] > 0 && stored[0] == stored[1],
-        "current storage is the same whatever range is selected: {stored:?}"
-    );
 
     server.shutdown().await.expect("the pod stops");
 }
@@ -671,21 +732,31 @@ async fn late_summaries_update_their_original_hours_and_days() {
     server.shutdown().await.expect("the pod stops");
 }
 
-/// One usage read issues exactly two Oracle queries, whatever its range,
-/// granularity, or number of sources: the grouped sum over the usage table
-/// and the one aggregate over the object inventory. Its storage measure
-/// over several written tables reads their pointers without a cut, so a read
-/// takes at most the two queries' cuts however many tables the tenant holds,
-/// and a repeated read of unchanged snapshots reads no metadata document
-/// again.
+/// One usage read issues exactly three Oracle queries, whatever its range,
+/// granularity, number of sources, or inventory size: the grouped sum over
+/// the usage table and the current-storage and storage-time aggregates over
+/// the object inventory. A read takes at most the three queries' cuts
+/// however many tables the tenant holds, and a repeated read of unchanged
+/// snapshots reads no metadata document again.
 ///
 /// # Panics
 /// Panics when the cluster cannot start, telemetry cannot be read, or a read
 /// issues another number of queries, cuts, or metadata reads.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires Postgres and object storage"]
-async fn a_read_issues_two_queries_whatever_its_range_or_sources() {
-    let cluster = WyrdTestCluster::start_spec(BifrostClusterSpec::one_mixed())
+async fn a_read_issues_three_queries_whatever_its_range_sources_or_inventory() {
+    // Without Forge no promotion publishes a snapshot behind the test's
+    // back, so snapshots change only when the test writes.
+    let mut spec = BifrostClusterSpec::one_mixed();
+    for node in &mut spec.nodes {
+        node.roles.retain(|role| {
+            !matches!(
+                role,
+                BifrostRuntimeRole::ForgeCoordinator | BifrostRuntimeRole::ForgeWorker
+            )
+        });
+    }
+    let cluster = WyrdTestCluster::start_spec(spec)
         .await
         .expect("the cluster starts");
     let server = cluster.server(0).expect("the mixed node");
@@ -699,46 +770,50 @@ async fn a_read_issues_two_queries_whatever_its_range_or_sources() {
             .expect("the rows are accepted");
     }
     project_until(server, &usage, 3 * BYTES).await;
-    // A first read warms the node's metadata and manifest caches.
-    read(&usage).await;
 
     let telemetry = cluster.telemetry();
-    let now = Utc::now();
-    for (from, granularity) in [
-        (now - chrono::TimeDelta::hours(1), UsageGranularity::Hour),
-        (now - chrono::TimeDelta::days(30), UsageGranularity::Hour),
-        (now - chrono::TimeDelta::days(366), UsageGranularity::Day),
-    ] {
-        let checkpoint = telemetry.checkpoint().expect("telemetry reads");
-        reset_cut_reads_for_test();
-        reset_metadata_reads_for_test();
-        usage
-            .read(&UsageQuery {
-                from,
-                to: now,
-                granularity,
-            })
-            .await
-            .expect("the tenant reads its usage");
-        let queries: f64 = telemetry
-            .delta_since(&checkpoint)
-            .expect("telemetry reads")
-            .metrics
-            .iter()
-            .filter(|sample| sample.family == "oracle_query_profiles_total")
-            .map(|sample| sample.value)
-            .sum();
-        assert!(
-            (queries - 2.0).abs() < 0.5,
-            "a {granularity:?} read from {from} issues two queries, not {queries}"
-        );
-        let cuts = reset_cut_reads_for_test();
-        assert!(cuts <= 2, "a read takes at most two cuts, not {cuts}");
-        assert_eq!(
-            reset_metadata_reads_for_test(),
-            0,
-            "unchanged snapshots are read from the node's caches"
-        );
+    for recorded in [1, 49] {
+        record_objects(server, tenant, recorded, 100).await;
+        server.flush_bifrost().await.expect("accepted rows publish");
+        // A first read warms the node's metadata and manifest caches.
+        read(&usage).await;
+        let now = Utc::now();
+        for (from, granularity) in [
+            (now - chrono::TimeDelta::hours(1), UsageGranularity::Hour),
+            (now - chrono::TimeDelta::days(30), UsageGranularity::Hour),
+            (now - chrono::TimeDelta::days(366), UsageGranularity::Day),
+        ] {
+            let checkpoint = telemetry.checkpoint().expect("telemetry reads");
+            reset_cut_reads_for_test();
+            reset_metadata_reads_for_test();
+            usage
+                .read(&UsageQuery {
+                    from,
+                    to: now,
+                    granularity,
+                })
+                .await
+                .expect("the tenant reads its usage");
+            let queries: f64 = telemetry
+                .delta_since(&checkpoint)
+                .expect("telemetry reads")
+                .metrics
+                .iter()
+                .filter(|sample| sample.family == "oracle_query_profiles_total")
+                .map(|sample| sample.value)
+                .sum();
+            assert!(
+                (queries - 3.0).abs() < 0.5,
+                "a {granularity:?} read from {from} issues three queries, not {queries}"
+            );
+            let cuts = reset_cut_reads_for_test();
+            assert!(cuts <= 3, "a read takes at most three cuts, not {cuts}");
+            assert_eq!(
+                reset_metadata_reads_for_test(),
+                0,
+                "unchanged snapshots are read from the node's caches"
+            );
+        }
     }
 
     cluster.shutdown().await.expect("the cluster stops");

@@ -999,10 +999,11 @@ fn usage_of(report: &UsageReport, source: UsageSource) -> (u64, u64, u64) {
         .map_or((0, 0, 0), |total| (total.bytes, total.rows, total.objects))
 }
 
-/// Accepted browser events and uploaded source maps are counted once: a
-/// retried batch and a replay of its events under another batch add no
-/// stored rows, each uploaded map counts its bytes once as object content,
-/// and neither another projection nor deleting the map changes that count.
+/// Accepted browser events are counted once and uploaded source maps are
+/// storage, not ingress: a retried batch and a replay of its events under
+/// another batch add no stored rows, an uploaded map adds its bytes to
+/// standalone storage and nothing to ingress beyond the events, and deleting
+/// the map frees that storage.
 ///
 /// # Panics
 /// Panics when a usage total or a stored row count differs.
@@ -1066,11 +1067,14 @@ async fn accepted_events_and_source_maps_count_once_in_usage() {
     let after = read().await;
 
     let map_bytes = u64::try_from(MAP.len()).expect("map length");
-    let (bytes, _, objects) = usage_of(&before, UsageSource::ObjectContent);
     assert_eq!(
-        usage_of(&after, UsageSource::ObjectContent),
-        (bytes + map_bytes, 0, objects + 1),
-        "the uploaded map counts its bytes once"
+        after.storage.standalone_bytes,
+        before.storage.standalone_bytes + map_bytes,
+        "the uploaded map is stored once as a standalone object"
+    );
+    assert!(
+        after.totals.iter().all(|total| total.objects == 0),
+        "the map is not ingress"
     );
     assert!(
         usage_of(&after, UsageSource::OtherManaged).1
@@ -1095,10 +1099,10 @@ async fn accepted_events_and_source_maps_count_once_in_usage() {
     rum.delete_source(&storefront(), artifact.artifact_id)
         .await
         .expect("map deletes");
+    let deleted = read().await;
     assert_eq!(
-        usage_of(&read().await, UsageSource::ObjectContent),
-        usage_of(&after, UsageSource::ObjectContent),
-        "another projection and the deletion count nothing again"
+        deleted.storage.standalone_bytes, before.storage.standalone_bytes,
+        "deleting the map frees its storage"
     );
     deployment.shutdown().await;
 }

@@ -461,11 +461,11 @@ fn a_generation_splits_by_ingestion_hour() {
     assert_eq!(hours, vec![(TEN, 1), (TEN + hour, 2), (TEN + 2 * hour, 3)]);
 }
 
-/// Inventory rows count their metadata as other managed data, and only an
-/// intake row adds its object's accepted length under object content.
+/// The object inventory is storage bookkeeping, never ingress: neither its
+/// metadata nor the content length of a completed intake row is metered, so
+/// standalone uploads add no Bifrost ingress.
 #[test]
-fn object_intake_counts_content_once_apart_from_metadata() {
-    let objects = TableRef::new(BifrostNamespace::Storage, "objects");
+fn object_inventory_rows_add_no_ingress() {
     let rows = batch(
         vec![
             (
@@ -483,28 +483,16 @@ fn object_intake_counts_content_once_apart_from_metadata() {
         ],
         &[TEN, TEN, TEN],
     );
-    let summary = meter_rows(tenant(), &objects, &[rows])
-        .expect("metered")
-        .expect("inventory is metered");
+    let objects = TableRef::new(BifrostNamespace::Storage, "objects");
     assert_eq!(
-        summary.entries,
-        vec![
-            UsageEntry {
-                hour_start_micros: TEN,
-                source: UsageSource::ObjectContent,
-                bytes: 1_000_000,
-                rows: 0,
-                objects: 1,
-            },
-            UsageEntry {
-                hour_start_micros: TEN,
-                source: UsageSource::OtherManaged,
-                // Three Int64 widths, the state spellings, and one intake id.
-                bytes: 24 + 9 + 9 + 7 + 8,
-                rows: 3,
-                objects: 0,
-            },
-        ]
+        usage_source(tenant(), &objects),
+        None,
+        "the inventory is not an ingress source"
+    );
+    assert_eq!(
+        meter_rows(tenant(), &objects, &[rows]).expect("decided"),
+        None,
+        "inventory rows meter nothing"
     );
 }
 

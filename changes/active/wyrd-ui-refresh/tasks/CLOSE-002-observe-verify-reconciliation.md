@@ -308,6 +308,100 @@ for an initial latest page, P2–P4 only for member continuation and P1 only for
 history continuation, at 1/50 displayed members. Reconcile all removed-field
 consumers and verify `ui:check` without the predecessor's UI waiver.
 
+Evidence (commits `bc0ea100a`, `a0feaf7bb`, `562b46a8b`; paths under
+`crates/wyrd/wyrd-server/wyrd-ui/`):
+
+- **Retained / adapted / removed.** The approved P1–P4 SQL in
+  `packages/ui/src/lib/observe.ts` (`loadReviewHistory`, `loadReview`,
+  `loadReviewSets`) replaces the `execution_inputs` JSON set read. Retained:
+  the generation pin `?set=`, the "earlier review" banner, per-member
+  status/verdict, and no combined verdict. Adapted:
+  - `ReviewSetsInput` takes the provider identity (`host`, `repository_id`,
+    `number`) plus the `history`/`members` cursors (`schemas.ts`,
+    `catalog.json`).
+  - `execution.ts` gives the execution page `review {repository, generation}`
+    from the flat row. This replaces the removed `pull_request.generation`/
+    `members` and fixes the `VerificationExecution.svelte` `'generation'`
+    type error. No compatibility field was added.
+  - The route is split in two. `pulls/[number]/+layout.server.ts` runs P1;
+    `+page.server.ts` runs P2–P4 and calls `parent()` only when no pin is set.
+  - Name-only links resolve through the Repository Card in
+    `repositories-host.ts` and redirect with a 307; an unreadable Repository
+    shows `WYRD_SPEC_404_NOT_FOUND`.
+
+  Removed: `sets`, `current`, `complete`, `retained`, `members[]` JSON and
+  `pull_request.generation`.
+- **Unit tier** (`src/lib/ui-library.test.ts`):
+  - :4450: 4 statements in 4 waves at 1 and at 50 members, and P1 binds only
+    the provider identity. A pin takes 3 waves (P1 beside P2). Member
+    continuation reads P2–P4 only, in 3 waves. History continuation reads P1
+    only, in 1 wave.
+  - :4485: 51 generations with an equal-`observed_at` tie and 51 members with
+    an equal Verifier name. Every row is reached once, and history and member
+    cursors keep each other.
+  - :4510: admission refused or reserved, missing execution, lifecycle and
+    verdict stay distinct; P3 matches only its own Verifier.
+  - :4561: a pin is exact; a missing pin stays missing; output denial keeps
+    status and verdict.
+  - :4590 and :4664: rendering, with no combined verdict.
+  - :4704 and :4729: navigation from the executions list and from an
+    execution.
+- **Pages** (`src/lib/ui-pages.test.ts`): :1684 covers latest, pin, both
+  cursors in the URL and opening a member; :1765 covers Repository/Verify/
+  execution navigation.
+- **Real server, Node and MCP hosts** (`src/lib/ui-library.integration.test.ts`,
+  using the CLOSE-001 writer through `GithubConnection.reviewPullRequest`):
+  - :2436: the latest page is `[[P1],[P2],[P3],[P4]]` at 2 members.
+  - :2625: 50 single-member generations plus one with 51 members.
+    - History: page 1 is the 50 newest; P1-only continuation reaches the
+      oldest.
+    - Latest page: 4 statements in 4 waves with 50 members shown.
+    - Member continuation: P2 and P3 (P4 when results exist), no P1, with the
+      generation retained.
+    - The oldest generation opens exactly while history shows the newest.
+    - A one-member PR #8 also reads 4 statements in 4 waves.
+  - :2552: newest, pinned and missing pin.
+  - :2723: deleted policy/Verifier keeps frozen refs.
+  - :3146: a Repository grant does not leak another Repository.
+  - :3239 and :3445: delivery is kept apart from the verdict.
+- **Browser** (`src/lib/ui-pages.integration.test.ts`):
+  - :3220: an execution leads to its review by provider identity.
+  - :3367: an unreadable Repository shows `WYRD_SPEC_404_NOT_FOUND`.
+  - :3749: a name-only link resolves once, and the pin survives reload.
+- **Commands:**
+  - `pnpm --dir crates/wyrd/wyrd-server/wyrd-ui exec vitest run src/lib/ui-library.test.ts src/lib/ui-pages.test.ts`:
+    134 passed.
+  - `mise exec -- scripts/postgres/with-test-postgres.sh -- env WYRD_UI_INTEGRATION=1 pnpm --dir crates/wyrd/wyrd-server/wyrd-ui test <file> -t '<name>'`
+    for the six TASK-005/007 native tests: 6 passed.
+  - The same command with `-t '^every page of more than fifty reviews'`:
+    1 passed.
+  - The same command for the three browser tests: passed, after
+    `cargo build --locked -p wyrd-cli --bin wyrd` and `mise run py:setup`
+    refreshed stale local artifacts.
+  - `mise run ui:check`: 198 passed, svelte-check 0 errors.
+  - `mise run codegen:check`: exit 0.
+  - `git diff --check`: clean.
+- **Limitations:**
+  - The real writer cannot produce equal-`observed_at` generations, so ties
+    are proven at unit tier against the same continuation predicate the real
+    Oracle executes.
+  - Refused admission and output denial are proven at unit and host-fixture
+    tier, not against the server.
+  - Tenant isolation relies on Oracle scoping; only isolation between
+    Repositories is exercised.
+  - TypeScript has no StatementCapture bridge, so counts are wire
+    `bifrost.query` statements and executor waves, and SQL inside Oracle is
+    not captured.
+  - Identity resolution (`cards.list` plus `cards.get_by_ref`) is counted
+    apart.
+  - Keeping the P1 layout data when only `set` or `members` changes rests on
+    SvelteKit's per-node dependency tracking. It is not asserted, because that
+    would pin SvelteKit's internal `x-sveltekit-invalidated` encoding. During
+    development, the hover preload was observed to rerun only the page node.
+  - Open for scenario 7: the Verify/Repository activity `review_set` column is
+    null after CLOSE-001, so activity rows open name-only links that resolve
+    to the latest review rather than an exact pin.
+
 ### 10. Connected navigation, rendering and source proof survive simplification
 
 Maps: REQ-001/030/032/033/034; repository read/journey rules.

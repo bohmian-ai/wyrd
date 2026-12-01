@@ -3834,13 +3834,6 @@ reviewing('a pinned earlier review set member keeps its recorded GitHub delivery
       .toBe(2);
     expect(her.url()).toBe(plain);
     expect(await setRows.first().getAttribute('aria-current')).toBe('true');
-    // Hovering the earlier review preloads its data: the selected review's page load alone, the history layout's data kept.
-    const preload = her.waitForRequest((request) => {
-      const url = new URL(request.url());
-      return url.pathname.endsWith('/pulls/7/__data.json') && url.searchParams.get('set') === earlier.generation;
-    });
-    await setRows.nth(1).hover();
-    expect(new URL((await preload).url()).searchParams.get('x-sveltekit-invalidated')?.slice(-2)).toBe('01');
     // She selects the earlier review, then its member.
     await setRows.nth(1).click();
     await her.waitForURL(pinned);

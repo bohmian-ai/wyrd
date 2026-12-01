@@ -561,6 +561,17 @@ test('authenticated metrics investigation', async ({ server, ui }) => {
               // Mixed int64 and double samples in two windows that round to one double: Max compares them exactly.
               { name: 'ui.low', unit: '1', gauge: { dataPoints: [point('2026-10-19T04:00:00Z', { asInt: '-9007199254740993' }), point('2026-10-19T05:00:00Z', { asDouble: -9007199254740992 })] } },
               { name: 'ui.high', unit: '1', gauge: { dataPoints: [point('2026-10-19T04:00:00Z', { asInt: UNSAFE[0] }), point('2026-10-19T05:00:00Z', { asDouble: 9007199254740992 })] } },
+              // A gauge whose series record `before` early on 17 October and `after` at its midday, outside the shared range: group keys follow the selected range.
+              {
+                name: 'ui.shift',
+                unit: '1',
+                gauge: {
+                  dataPoints: [
+                    point('2026-10-17T02:00:00Z', { asDouble: 1, attributes: [{ key: 'before', value: { stringValue: 'early' } }] }),
+                    point('2026-10-17T12:00:00Z', { asDouble: 2, attributes: [{ key: 'after', value: { stringValue: 'midday' } }] })
+                  ]
+                }
+              },
               {
                 name: 'ui.window',
                 unit: 'ms',
@@ -862,7 +873,33 @@ test('authenticated metrics investigation', async ({ server, ui }) => {
     await expect.poll(() => gate.held.length, { timeout: 30_000 }).toBe(3);
     await heldNames.filter({ hasText: /ui\.ticks/ }).first().click();
     await expect.poll(() => outcome(gate.held[2]), { timeout: 30_000 }).toBe('abandoned');
+    // Zooming into a range without `before` stops the held key read for the whole day and offers only the narrower range's keys, held or settled.
+    const day = `${ui.base}/t/${TENANT}/observe?signal=metrics&from=2026-10-17T00:00:00.000Z&to=2026-10-18T00:00:00.000Z&where=${encodeURIComponent(JSON.stringify([{ column: 'metric_name', value: 'ui.shift' }, { column: 'metric_type', value: 'gauge' }, { column: 'unit', value: '1' }]))}`;
+    const picker = heldChart.getByRole('group', { name: 'Group series by' }).getByLabel('Add a group key');
+    const offeredKeys = () => heldChart.locator('datalist#group-keys option').evaluateAll((options) => options.map((option) => (option as HTMLOptionElement).value));
+    const zoomIn = held.getByRole('button', { name: 'Zoom in', exact: true });
+    const narrower = () => new URL(held.url()).searchParams.get('from') === '2026-10-17T06:00:00.000Z';
+    await held.goto(gated(day));
+    await picker.focus();
+    await expect.poll(() => gate.held.length, { timeout: 30_000 }).toBe(4);
+    await zoomIn.click();
+    await expect.poll(narrower).toBe(true);
+    await expect.poll(() => outcome(gate.held[3]), { timeout: 30_000 }).toBe('abandoned');
+    await picker.focus();
+    await expect.poll(() => gate.held.length, { timeout: 30_000 }).toBe(5);
+    gate.held[3].release();
+    gate.held[4].release();
+    await expect.poll(offeredKeys, { timeout: 30_000 }).toContain('attributes.after');
+    expect(await offeredKeys()).not.toContain('attributes.before');
     gate.hold(false);
+    await held.goto(gated(day));
+    await picker.focus();
+    await expect.poll(offeredKeys, { timeout: 30_000 }).toContain('attributes.before');
+    await zoomIn.click();
+    await expect.poll(narrower).toBe(true);
+    await picker.focus();
+    await expect.poll(offeredKeys, { timeout: 30_000 }).toContain('attributes.after');
+    expect(await offeredKeys()).not.toContain('attributes.before');
     for (const answer of gate.held) answer.release();
     await held.context().close();
   } finally {

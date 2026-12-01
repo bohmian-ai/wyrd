@@ -370,17 +370,17 @@
   });
   /** The selected metric's chart as shown: refined once its cadence is measured, else as the view read it. */
   const shown = $derived(refined?.for === refineKey ? refined.series : view?.series);
-  /** The selected metric's group keys, read once per metric view when the reader first opens the picker. */
+  /** The selected metric's group keys, read once per metric view and range when the reader first opens the picker. */
   let offered = $state<{ for: string; keys: readonly string[] }>();
-  /** The group-key read in flight, stopped when the metric changes or Observe goes. */
+  /** The group-key read in flight, stopped when the metric or range changes or Observe goes. */
   let offering: AbortController | undefined;
   $effect(() => {
-    void seriesKey;
+    void refineKey;
     return () => offering?.abort();
   });
   const offerKeys = async () => {
-    const at = seriesKey;
-    if (!data.range || !at || offered?.for === at) return;
+    const at = refineKey;
+    if (!data.range || !seriesKey || offered?.for === at) return;
     const params = new URLSearchParams(page.url.searchParams);
     params.set('from', data.range.from);
     params.set('to', data.range.to);
@@ -682,7 +682,7 @@
       >
         <input name="key" list="group-keys" placeholder="attributes.http.route" aria-label="Add a group key" onfocus={offerKeys} oninput={offerKeys} />
       </form>
-      <datalist id="group-keys">{#each offered?.for === seriesKey ? offered.keys : METRIC_GROUP_KEYS as key (key)}<option value={key}></option>{/each}</datalist>
+      <datalist id="group-keys">{#each offered?.for === refineKey ? offered.keys : METRIC_GROUP_KEYS as key (key)}<option value={key}></option>{/each}</datalist>
     {/if}
   </span>
 {/snippet}

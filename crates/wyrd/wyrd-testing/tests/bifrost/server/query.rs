@@ -2360,3 +2360,80 @@ async fn table_page_is_one_bounded_catalog_statement() -> Result<(), ServerJourn
     server.shutdown().await?;
     Ok(())
 }
+
+/// One HTTP analytical read costs the same PostgreSQL work whatever it returns.
+///
+/// Every Observe, Verify and pull request section is one `POST /v1/query`.
+/// Read inside one caller span, authentication, capability admission, stream
+/// authority admission and per-frame revalidation execute PostgreSQL only to
+/// load the caller's authorization snapshot and the read table's cut on the
+/// first read. A later 1-row or 50-row answer executes at most those
+/// statements again (a cached cut may be reread once it ages), so a page's
+/// control cost never grows with its rows.
+///
+/// # Errors
+/// Returns the server, bootstrap, request or frame decoding failure.
+///
+/// # Panics
+/// Panics when a read fails, returns another row count, or a later read runs
+/// a PostgreSQL statement the first did not.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires the serialized Postgres-backed journey lane"]
+async fn an_http_read_runs_the_same_postgres_statements_at_one_and_fifty_rows()
+-> Result<(), ServerJourneyError> {
+    use super::expiration::admin;
+    use tracing::Instrument as _;
+
+    let statements = wyrd_testing::StatementCapture::installed(&["ui.read"]);
+    let server = WyrdTestServer::start_bound().await?;
+    let jwt = admin(&server, "read-cost-admin").await?;
+    let mut costs = Vec::new();
+    for rows in [1_u64, 1, 50] {
+        let values = (1..=rows)
+            .map(|value| format!("({value})"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let body = serde_json::to_vec(&request(&format!(
+            "SELECT v.column1 AS value FROM (VALUES {values}) AS v \
+             CROSS JOIN (SELECT count(*) AS spans FROM bifrost.traces.spans) AS s"
+        )))?;
+        let read = async {
+            let request = axum::http::Request::builder()
+                .method("POST")
+                .uri("/v1/query")
+                .header("content-type", "application/json")
+                .body(axum::body::Body::from(body))?;
+            let response = server.oneshot_authenticated(&jwt, request).await?;
+            let status = response.status();
+            let bytes = axum::body::to_bytes(response.into_body(), 16 << 20).await?;
+            assert_eq!(status, axum::http::StatusCode::OK, "{bytes:?}");
+            Ok::<_, ServerJourneyError>(bytes)
+        };
+        statements.take();
+        let bytes = read.instrument(tracing::info_span!("ui.read")).await?;
+        let executed = statements
+            .take()
+            .into_iter()
+            .map(|(_, sql)| sql)
+            .collect::<Vec<_>>();
+        let terminal = wyrd_tonic::frame_codec::FrameDecoder::new(16 << 20)
+            .push::<proto::QueryStreamFrame>(&bytes)?
+            .into_iter()
+            .find_map(|frame| match frame.frame {
+                Some(proto::query_stream_frame::Frame::Terminal(terminal)) => Some(terminal),
+                _ => None,
+            })
+            .ok_or("the read ends with a terminal frame")?;
+        assert_eq!(terminal.row_count, rows, "{executed:?}");
+        costs.push(executed);
+    }
+    assert!(!costs[0].is_empty(), "the first read loads its authority");
+    for cost in &costs[1..] {
+        assert!(
+            cost.len() <= costs[0].len() && cost.iter().all(|sql| costs[0].contains(sql)),
+            "the row count adds no PostgreSQL work: {costs:#?}"
+        );
+    }
+    server.shutdown().await?;
+    Ok(())
+}

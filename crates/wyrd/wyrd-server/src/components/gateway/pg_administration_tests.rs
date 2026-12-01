@@ -46,12 +46,17 @@ use crate::state::AppState;
 const BINDING_VARIABLE: &str = "WYRD_TEST_OPENAI_KEY";
 
 /// Builds server state with one environment binding and one external secret
-/// backend.
+/// backend, over its own runtime pools as a separately started replica owns,
+/// so each replica's listeners hold connections of its own pool only.
+///
+/// # Panics
+/// Panics when the runtime pools cannot connect.
 pub(super) async fn test_state(fixture: &PgFixture) -> AppState {
-    let postgres = Arc::new(crate::postgres::ServerPostgres::from_parts(
-        fixture.wyrd_postgres().clone(),
-        fixture.vala_postgres().clone(),
-    ));
+    let (wyrd, vala) = fixture
+        .fresh_runtime_handles()
+        .await
+        .expect("the replica's runtime pools connect");
+    let postgres = Arc::new(crate::postgres::ServerPostgres::from_parts(wyrd, vala));
     let root = tempfile::tempdir()
         .expect("gateway storage tempdir")
         .keep()

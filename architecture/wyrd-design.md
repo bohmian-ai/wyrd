@@ -1302,8 +1302,10 @@ Admission checks each fallback candidate before dispatch: an exhausted
 rejecting budget removes only the candidates it covers, and the call is
 refused only when no candidate remains. An unpriced candidate's cost stays
 unknown; it is admitted unless a rejecting budget covers it or `unknown_cost`
-is `reject`, because a rejecting budget needs a bounded maximum cost.
-`unknown_cost` stays a separate setting.
+is `reject`, because a rejecting budget needs a bounded maximum cost. A
+report-only budget's spend counts only the known cost of the attempts it
+covers, so an unpriced attempt adds nothing to it and its cost stays
+unknown on its call and attempt records. `unknown_cost` stays a separate setting.
 
 #### Tenant resource policy and pricing
 

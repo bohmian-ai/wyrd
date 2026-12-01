@@ -2132,6 +2132,182 @@ async fn gateway_budgets_charge_actual_attempts_by_target_and_action() {
     );
 }
 
+/// Every Tenant, Principal, and Role subject budget over All, Deployment,
+/// and Model targets charges exactly the attempts its target covers: a billed
+/// failure on `dep-a/a` (0.006) and its `dep-b/b` fallback's completion
+/// (0.0006) charge each All budget their sum, each `dep-a` Deployment budget
+/// the first attempt, and each `dep-b/b` Model budget the second, while
+/// budgets of another principal or role are not charged.
+///
+/// # Panics
+/// Panics when the Postgres fixture, a call, or an assertion fails.
+#[tokio::test]
+async fn gateway_budgets_charge_every_subject_and_target_combination() {
+    let fixture = PgFixture::start().await.expect("fixture starts");
+    let tenant = fixture.data_tenant_id();
+    let dispatch = Scripted::shared();
+    let state = replica(&fixture, dispatch.clone()).await;
+    let caller_id = principal(1);
+    let subjects = [
+        json!("tenant"),
+        json!({"principal": {"principal_id": caller_id}}),
+        json!({"role": {"role_name": "ops"}}),
+    ];
+    let targets = [
+        (json!("all"), "0.0066"),
+        (json!({"deployment": {"deployment": "dep-a"}}), "0.006"),
+        (json!({"model": {"model": model("dep-b/b")}}), "0.0006"),
+    ];
+    let budget = |subject: &Value, target: &Value| {
+        json!({"subject": subject, "target": target, "period": "calendar_day_utc",
+            "amount": "1", "currency": "USD"})
+    };
+    let mut budgets: Vec<Value> = subjects
+        .iter()
+        .flat_map(|subject| targets.iter().map(|(target, _)| budget(subject, target)))
+        .collect();
+    budgets.push(budget(
+        &json!({"principal": {"principal_id": principal(2)}}),
+        &json!("all"),
+    ));
+    budgets.push(budget(
+        &json!({"role": {"role_name": "other"}}),
+        &json!("all"),
+    ));
+    configure(&state, tenant, json!([]), json!(budgets), "allow_unpriced").await;
+    warm(&state, [tenant]).await;
+    let mut caller = invoker(tenant, 1, [open_access()]);
+    caller
+        .principal
+        .roles
+        .push(wyrd_runtime::RoleRef::new("ops").expect("role name"));
+
+    dispatch.push(Step::Return(failed(1000, 500)));
+    dispatch.push(Step::Return(completed(100, 50)));
+    GatewayInvocation::new(&state)
+        .invoke(
+            &caller,
+            request("dep-a/a", Some((1000, 500)), Duration::from_secs(10)),
+        )
+        .await
+        .expect("the fallback answers");
+    assert_eq!(dispatch.seen(), ["dep-a", "dep-b"]);
+    drain_gateway(&state).await;
+
+    let mut expected: Vec<(Value, Value, GatewayCost)> = subjects
+        .iter()
+        .flat_map(|subject| {
+            targets.iter().map(|(target, spend)| {
+                (
+                    subject.clone(),
+                    target.clone(),
+                    GatewayCost::parse(spend).expect("cost"),
+                )
+            })
+        })
+        .collect();
+    let mut charged: Vec<(Value, Value, GatewayCost)> = day_spend_by_budget(&fixture, tenant)
+        .await
+        .into_iter()
+        .map(|(subject, target, spend)| {
+            (
+                serde_json::from_str(&subject).expect("subject json"),
+                serde_json::from_str(&target).expect("target json"),
+                GatewayCost::parse(&spend).expect("spend decodes"),
+            )
+        })
+        .collect();
+    let order = |row: &(Value, Value, GatewayCost)| (row.0.to_string(), row.1.to_string());
+    expected.sort_by_key(order);
+    charged.sort_by_key(order);
+    assert_eq!(
+        charged, expected,
+        "each applicable budget charges exactly the attempts its target covers"
+    );
+}
+
+/// A report-only budget is charged only the known cost of the attempts its
+/// target covers, so an unpriced attempt's cost stays unknown rather than
+/// being spent as zero or as the bound of a candidate that never ran, and the
+/// separately configured `reject` unknown-cost policy still refuses an
+/// unpriced candidate where only report-only budgets apply.
+///
+/// # Panics
+/// Panics when the Postgres fixture, a call, or an assertion fails.
+#[tokio::test]
+async fn report_only_budgets_leave_unpriced_cost_unknown() {
+    let fixture = PgFixture::start().await.expect("fixture starts");
+    let tenant = fixture.data_tenant_id();
+    let dispatch = Scripted::shared();
+    let (state, scribe) = RecordingScribe::attach(replica(&fixture, dispatch.clone()).await);
+    let report_only = json!([{"subject": "tenant", "target": "all",
+        "period": "calendar_day_utc", "amount": "1", "currency": "USD"}]);
+    configure(
+        &state,
+        tenant,
+        json!([]),
+        report_only.clone(),
+        "allow_unpriced",
+    )
+    .await;
+    capture_metadata(&state, tenant).await;
+    warm(&state, [tenant]).await;
+    let caller = invoker(tenant, 1, [open_access()]);
+    // `dep-a/u` has no price; its `dep-b/b` fallback bounds at 0.006.
+    let unpriced = || request("dep-a/u", Some((1000, 500)), Duration::from_secs(10));
+
+    dispatch.push(Step::Return(completed(1000, 500)));
+    GatewayInvocation::new(&state)
+        .invoke(&caller, unpriced())
+        .await
+        .expect("a report-only budget admits an unpriced call");
+    assert_eq!(dispatch.seen(), ["dep-a"]);
+    drain_gateway(&state).await;
+    let row = scribe
+        .calls()
+        .last()
+        .cloned()
+        .expect("the call is recorded");
+    assert_eq!(row["outcome"], "succeeded", "{row:?}");
+    assert!(row.get("cost").is_none(), "its cost stays unknown: {row:?}");
+    assert_eq!(
+        day_spend(&fixture, tenant).await,
+        GatewayCost::zero(),
+        "neither zero nor the fallback's bound is spent as its cost"
+    );
+
+    dispatch.push(Step::Return(failed(1000, 500)));
+    dispatch.push(Step::Return(completed(100, 50)));
+    GatewayInvocation::new(&state)
+        .invoke(&caller, unpriced())
+        .await
+        .expect("the priced fallback answers");
+    assert_eq!(dispatch.seen(), ["dep-a", "dep-a", "dep-b"]);
+    drain_gateway(&state).await;
+    assert_eq!(
+        day_spend(&fixture, tenant).await,
+        GatewayCost::parse("0.0006").expect("cost"),
+        "only the priced fallback's known cost is spent"
+    );
+
+    configure(&state, tenant, json!([]), report_only, "reject").await;
+    dispatch.push(Step::Return(completed(100, 50)));
+    GatewayInvocation::new(&state)
+        .invoke(&caller, unpriced())
+        .await
+        .expect("the priced fallback answers");
+    assert_eq!(
+        dispatch.seen(),
+        ["dep-a", "dep-a", "dep-b", "dep-b"],
+        "the unknown-cost policy drops the unpriced candidate before dispatch"
+    );
+    drain_gateway(&state).await;
+    assert_eq!(
+        day_spend(&fixture, tenant).await,
+        GatewayCost::parse("0.0012").expect("cost")
+    );
+}
+
 /// A token limit holds the call's bounded token exposure at admission so a
 /// concurrent call cannot oversubscribe it, rejects unbounded exposure, and
 /// settles actual tokens into the admission window even after that minute.
@@ -7789,10 +7965,12 @@ async fn lane_wait_spends_the_agent_call_budget() {
     assert_eq!(permits.available_permits(), 1);
     drain_gateway(&state).await;
 
-    // With the replica's snapshot cache warm, preparation and an open capture
-    // slot complete without waiting, so a bound that has already passed
-    // reaches the check before the ledger write: the call is refused there,
-    // never admitted, executed, or captured.
+    // With the replica's snapshot and policy caches warm, preparation and an
+    // open capture slot complete without waiting, so a bound that has already
+    // passed reaches the check before the ledger write: the call is refused
+    // there, never admitted, executed, or captured. The lane's nested calls
+    // never read resource policies, so the policy cache is warmed here.
+    warm(&state, [tenant]).await;
     let captured = scribe.calls().len();
     let decisions = audit_decisions(&scribe, tenant).len();
     let failure = GatewayInvocation::new(&state)

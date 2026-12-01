@@ -15,8 +15,11 @@
 //! reserves the bounded cost of every covered attempt the call may bill and
 //! is settled with the actual cost of the attempts its target covers, each
 //! charged to the model and deployment it actually ran on: zero when none
-//! was billed, or the whole reservation when a covered billed cost is
-//! unknown. An unsettled reservation counts against its budget at its
+//! was billed. A rejecting budget is charged the whole reservation when a
+//! covered billed cost is unknown; a report-only budget is charged only the
+//! known cost of its covered attempts, so an unpriced attempt's cost stays
+//! unknown rather than spent as zero or as another candidate's bound. An
+//! unsettled reservation counts against its budget at its
 //! reserved cost, so a call that never settles is charged in full. An
 //! exhausted budget refuses only when it is configured to reject; otherwise
 //! it reports spend past its amount and admits.
@@ -154,6 +157,9 @@ struct Reservation {
     target: GatewayPolicyTarget,
     /// Reserved cost.
     reserved: GatewayCost,
+    /// Whether the budget rejects when exhausted, so an unknown covered
+    /// cost settles at the reservation rather than at its known part.
+    reject: bool,
 }
 
 /// One call's priced accounting, computed in memory from its execution.
@@ -232,7 +238,10 @@ impl Accounted {
     /// Each reservation settles at the enforcement valuation of the attempts
     /// its budget's target covers, priced against the policy's pinned
     /// revision in the budget currency: zero when no covered attempt was
-    /// billed, or in full when that valuation is unknown. The call's whole
+    /// billed. When that valuation is unknown, a rejecting budget's
+    /// reservation settles in full, and a report-only budget's settles at the
+    /// sum of the covered billed attempts whose cost is known, leaving the
+    /// unpriced cost unknown on its attempt records. The call's whole
     /// valuation is kept beside the analytics cost only when they differ.
     /// Each token hold is
     /// replaced by the tokens of the billed attempts its limit target covers,
@@ -382,10 +391,22 @@ impl Accounted {
                         reservation: reservation.id.as_uuid(),
                         actual: match valued {
                             Some((total, ..)) => total,
-                            None if covered().any(|attempt| attempt.billable) => {
+                            None if reservation.reject
+                                && covered().any(|attempt| attempt.billable) =>
+                            {
                                 reservation.reserved.clone()
                             }
-                            None => GatewayCost::zero(),
+                            None => covered()
+                                .filter_map(|attempt| {
+                                    valuation(
+                                        &enforcement,
+                                        [attempt],
+                                        call.admitted_at,
+                                        call.budget_currency(),
+                                    )
+                                })
+                                .map(|(cost, ..)| cost)
+                                .sum(),
                         },
                     }
                 })
@@ -771,10 +792,12 @@ fn reservation(
         .period
         .bounds(call.admitted_at)
         .ok_or_else(|| internal("budget period is out of range"))?;
+    let reject = budget.on_exhaustion == BudgetExhaustionAction::Reject;
     let reservation = Reservation {
         id: GatewayBudgetReservationId::new_v7(),
         target: budget.target.clone(),
         reserved: reserve.clone(),
+        reject,
     };
     let charge = BudgetCharge {
         period: BudgetPeriod {
@@ -786,7 +809,7 @@ fn reservation(
         amount: GatewayCost::from_decimal(&budget.amount),
         reserve,
         reservation: Some(reservation.id.as_uuid()),
-        reject: budget.on_exhaustion == BudgetExhaustionAction::Reject,
+        reject,
     };
     Ok((charge, reservation))
 }

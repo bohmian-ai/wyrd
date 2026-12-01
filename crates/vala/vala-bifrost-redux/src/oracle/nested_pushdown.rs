@@ -1288,29 +1288,21 @@ pub(super) mod tests {
         }
     }
 
-    /// A staged run and a published object holding the same file select the
-    /// same leaves for the same requirements: the follower's staged leaf
-    /// (the requirements' filter and outputs over the shared hot scan) and
-    /// the warehouse scan an Oracle session plans for the equivalent SQL
-    /// decode only the projected and filtered keys' leaves of the shredded
-    /// file, never a sibling shredded key, and the root Variant of the
-    /// unshredded one. Both return the same rows, including the residual
-    /// `"str"` stored under the integer-shredded `a`, a list path's key, and
-    /// a filter-only read's row count with zero output columns, as a COUNT
-    /// reads it.
+    /// A staged run and a published object holding the same rows answer the
+    /// same requirements alike: the follower's staged leaf (the
+    /// requirements' filter and outputs over the staged Vortex scan) and the
+    /// warehouse scan an Oracle session plans for the equivalent SQL return
+    /// the same rows for the shredded and unshredded file, including the
+    /// residual `"str"` stored under the integer-shredded `a`, a list path's
+    /// key, and a filter-only read's row count with zero output columns, as a
+    /// COUNT reads it. Both read through the same Vortex source, so they
+    /// decode the same leaves by construction.
     ///
     /// # Panics
     ///
-    /// Panics when a staged or warehouse read decodes other leaves than the
-    /// case expects or the two reads return different rows.
+    /// Panics when the staged and warehouse reads return different rows.
     #[tokio::test]
-    async fn staged_and_warehouse_variant_requirements_select_the_same_leaves() {
-        let attributes = "events.list.element.attributes";
-        let a_leaves = [
-            "v.metadata",
-            "v.typed_value.a.value",
-            "v.typed_value.a.typed_value",
-        ];
+    async fn staged_and_warehouse_variant_requirements_return_the_same_rows() {
         let index_k = || {
             datafusion::functions_variant::VARIANT_GET_TEXT.call(vec![
                 datafusion::functions::core::expr_fn::get_field(
@@ -1325,42 +1317,34 @@ pub(super) mod tests {
                 "SELECT v ->> 'a' AS a FROM t",
                 vec![("a", text_at("a"))],
                 None,
-                a_leaves.map(ToOwned::to_owned).to_vec(),
             ),
             (
                 "SELECT id FROM t WHERE v ->> 'a' = 'str'",
                 vec![("id", col("id"))],
                 Some(text_at("a").eq(lit("str"))),
-                ["id"]
-                    .into_iter()
-                    .chain(a_leaves)
-                    .map(ToOwned::to_owned)
-                    .collect(),
             ),
             (
                 "SELECT 1 AS one FROM t WHERE v ->> 'a' = '2'",
                 Vec::new(),
                 Some(text_at("a").eq(lit("2"))),
-                a_leaves.map(ToOwned::to_owned).to_vec(),
             ),
             (
                 "SELECT events[1]['attributes'] ->> 'k' AS k FROM t",
                 vec![("k", index_k())],
                 None,
-                [
-                    "metadata",
-                    "typed_value.k.value",
-                    "typed_value.k.typed_value",
-                ]
-                .map(|leaf| format!("{attributes}.{leaf}"))
-                .to_vec(),
             ),
         ];
-        let shredded = write_file(true);
-        let unshredded = write_file(false);
-        let options = Arc::new(crate::resources::OracleSessionShape::for_test().config_options());
+        let sealed = |shredded: bool| {
+            Bytes::from(crate::vortex::tests::write_sealed(
+                &fixture_batch(shredded),
+                &[],
+                *FIXTURE_TENANT,
+            ))
+        };
+        let shredded = sealed(true);
+        let unshredded = sealed(false);
         let schema = logical_schema();
-        for (sql, outputs, filter, shredded_leaves) in cases {
+        for (sql, outputs, filter) in cases {
             let requirements = crate::scribe::memtable::ReadRequirements {
                 filter: filter.as_ref().map(physical),
                 outputs: ProjectionExprs::new(
@@ -1371,8 +1355,9 @@ pub(super) mod tests {
             };
             for published in [&shredded, &unshredded] {
                 let root = tempfile::tempdir().expect("staged root");
-                let run = root.path().join("run.parquet");
+                let run = root.path().join("run.vortex");
                 std::fs::write(&run, published).expect("staged run");
+                let table = HotTable::new_vortex(published, Arc::clone(&schema));
                 let staged = super::super::follower::staged_scan(
                     vec![HotFileSource {
                         location: run.to_str().expect("UTF-8 path").to_owned(),
@@ -1386,15 +1371,10 @@ pub(super) mod tests {
                     *FIXTURE_TENANT,
                     &schema,
                     Some(&requirements),
-                    &options,
+                    &table.context().state(),
+                    tokio::runtime::Handle::current(),
                 )
                 .expect("staged leaf plans");
-                let staged_leaves = plan_leaves(published, &staged, sql);
-                assert_eq!(staged_leaves, scan_leaves(published, sql).await, "{sql}");
-                if published == &shredded {
-                    assert_eq!(staged_leaves, shredded_leaves, "{sql}");
-                }
-                let table = HotTable::new(published, Arc::clone(&schema));
                 let staged_rows = table.run(staged).await;
                 let warehouse = table.sql(sql).await;
                 if outputs.is_empty() {

@@ -603,7 +603,7 @@ mod tests {
         ]))
     }
 
-    /// Writes one already sorted run and returns its path.
+    /// Writes one already sorted run sealed for `tenant` and returns its path.
     ///
     /// Rows are given as `(event_time, value)` so a test can place an exact
     /// tie on `event_time` and name each row in the merged output by its
@@ -612,8 +612,13 @@ mod tests {
     /// # Panics
     ///
     /// Panics when the rows cannot form a batch under the merge schema or when the
-    /// Parquet file cannot be created, written, or closed.
-    fn write_run(directory: &Path, name: &str, rows: &[(i64, i32)]) -> PathBuf {
+    /// sealed run cannot be written.
+    fn write_run(
+        directory: &Path,
+        name: &str,
+        rows: &[(i64, i32)],
+        tenant: DataTenantId,
+    ) -> PathBuf {
         let schema = merge_schema();
         let times = TimestampMicrosecondArray::from_iter_values(rows.iter().map(|row| row.0))
             .with_timezone("+00:00");
@@ -622,11 +627,11 @@ mod tests {
             RecordBatch::try_new(Arc::clone(&schema), vec![Arc::new(times), Arc::new(values)])
                 .expect("fixture run batch");
         let path = directory.join(name);
-        let file = std::fs::File::create(&path).expect("fixture run file");
-        let mut writer =
-            parquet::arrow::ArrowWriter::try_new(file, schema, None).expect("fixture run writer");
-        writer.write(&batch).expect("fixture run rows");
-        writer.close().expect("fixture run footer");
+        std::fs::write(
+            &path,
+            crate::vortex::tests::write_sealed(&batch, &[], tenant),
+        )
+        .expect("fixture run file");
         path
     }
 
@@ -670,15 +675,18 @@ mod tests {
     #[test]
     fn merged_runs_leave_in_one_total_deterministic_order() {
         let directory = tempfile::tempdir().expect("merge fixture root");
+        let tenant = DataTenantId::new_v7();
         let first = write_run(
             directory.path(),
-            "run-0.parquet",
+            "run-0.vortex",
             &[(10, 0), (20, 1), (25, 10), (25, 11), (40, 3)],
+            tenant,
         );
         let second = write_run(
             directory.path(),
-            "run-1.parquet",
+            "run-1.vortex",
             &[(15, 100), (20, 101), (25, 20), (50, 102)],
+            tenant,
         );
         let schema = merge_schema();
         let layout = crate::tables::hourly_test_layout(schema.as_ref());
@@ -688,7 +696,7 @@ mod tests {
             &runs,
             Arc::clone(&schema),
             VariantLayout::default(),
-            DataTenantId::new_v7(),
+            tenant,
             &layout,
             2,
             &ScribeResources::for_test(),
@@ -715,7 +723,7 @@ mod tests {
             &runs,
             Arc::clone(&schema),
             VariantLayout::default(),
-            DataTenantId::new_v7(),
+            tenant,
             &layout,
             3,
             &ScribeResources::for_test(),
@@ -728,19 +736,20 @@ mod tests {
         );
     }
 
-    /// A run encoded under a different physical schema is refused at open:
+    /// A run sealed under a different logical schema is refused at open:
     /// merging it would put rows into an object whose footer claims the claim's
     /// schema fingerprint.
     ///
     /// # Panics
     ///
     /// Panics when the fixture run cannot be written, when the merge opens under
-    /// the foreign schema, or when the refusal does not name the physical schema
+    /// the foreign schema, or when the refusal does not name the logical schema
     /// disagreement.
     #[test]
     fn a_run_under_another_schema_is_refused() {
         let directory = tempfile::tempdir().expect("merge fixture root");
-        let run = write_run(directory.path(), "run-0.parquet", &[(10, 0)]);
+        let tenant = DataTenantId::new_v7();
+        let run = write_run(directory.path(), "run-0.vortex", &[(10, 0)], tenant);
         let schema = merge_schema();
         let layout = crate::tables::hourly_test_layout(schema.as_ref());
         let mut foreign_fields = merge_schema().fields().to_vec();
@@ -751,14 +760,14 @@ mod tests {
             &[run],
             foreign,
             VariantLayout::default(),
-            DataTenantId::new_v7(),
+            tenant,
             &layout,
             8,
             &ScribeResources::for_test(),
         )
         .expect_err("a foreign schema is refused");
         assert!(
-            refusal.to_string().contains("physical schema"),
+            refusal.to_string().contains("another logical schema"),
             "refusal names the schema disagreement: {refusal}"
         );
     }

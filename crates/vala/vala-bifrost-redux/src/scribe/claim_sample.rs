@@ -298,16 +298,17 @@ mod tests {
         let batch =
             RecordBatch::try_new(sample_schema(), vec![principals, variant]).expect("run batch");
         let path = dir.join(name);
-        let mut writer = parquet::arrow::ArrowWriter::try_new(
-            std::fs::File::create(&path).expect("run file"),
-            sample_schema(),
-            None,
+        std::fs::write(
+            &path,
+            crate::vortex::tests::write_sealed(&batch, &[], *TENANT),
         )
-        .expect("run writer");
-        writer.write(&batch).expect("write run");
-        writer.close().expect("close run");
+        .expect("run file");
         path
     }
+
+    /// The tenant every sampled run is sealed for.
+    static TENANT: std::sync::LazyLock<DataTenantId> =
+        std::sync::LazyLock::new(DataTenantId::new_v7);
 
     /// `count` rows for `principal`, each holding `json`.
     fn rows(principal: &str, count: usize, json: &str) -> Vec<(String, String)> {
@@ -320,7 +321,7 @@ mod tests {
     fn shredded(runs: &[PathBuf]) -> Vec<String> {
         let schema = sample_schema();
         let claim = StagingClaimId::from_hex(&"2a".repeat(32)).expect("claim id");
-        let layout = ClaimVariantSample::new(claim, runs, &schema)
+        let layout = ClaimVariantSample::new(claim, runs, *TENANT, &schema)
             .layout(&ScribeResources::for_test())
             .expect("claim sample");
         let physical = layout.physical_schema(&schema).expect("physical schema");
@@ -355,12 +356,12 @@ mod tests {
         let dir = tempfile::tempdir().expect("runs");
         let busy = write_run(
             dir.path(),
-            "busy.parquet",
+            "busy.vortex",
             &rows("busy", 20_000, r#"{"common":1}"#),
         );
         let small = write_run(
             dir.path(),
-            "small.parquet",
+            "small.vortex",
             &rows("small", 40, r#"{"rare":1}"#),
         );
         assert_eq!(shredded(&[busy, small]), ["common", "rare"]);
@@ -376,12 +377,12 @@ mod tests {
         let dir = tempfile::tempdir().expect("runs");
         let busy = write_run(
             dir.path(),
-            "busy.parquet",
+            "busy.vortex",
             &rows("busy", 20_000, r#"{"common":1}"#),
         );
         let mut few = rows("tiny", 10, r#"{"rare":1}"#);
         few.extend(rows("quiet", 20, r#"{"common":1}"#));
-        let few = write_run(dir.path(), "few.parquet", &few);
+        let few = write_run(dir.path(), "few.vortex", &few);
         assert_eq!(shredded(&[busy, few]), ["common", "rare"]);
     }
 
@@ -390,8 +391,8 @@ mod tests {
     fn no_variant_column_reads_no_run() {
         let schema = Schema::new(vec![Field::new(SUB_PRINCIPAL_ID, DataType::Utf8, false)]);
         let claim = StagingClaimId::from_hex(&"2a".repeat(32)).expect("claim id");
-        let missing = [PathBuf::from("/nonexistent/run.parquet")];
-        let layout = ClaimVariantSample::new(claim, &missing, &schema)
+        let missing = [PathBuf::from("/nonexistent/run.vortex")];
+        let layout = ClaimVariantSample::new(claim, &missing, *TENANT, &schema)
             .layout(&ScribeResources::for_test())
             .expect("no run is opened");
         assert_eq!(layout, VariantLayout::default());

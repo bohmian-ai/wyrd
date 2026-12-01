@@ -442,6 +442,8 @@ mod tests {
                 target_object_bytes: 512 * 1024 * 1024,
                 memory: crate::resources::ScribeResources::for_test(),
                 tenant,
+                table_version: claim.key().table_version(),
+                partition: claim.key().partition(),
             })
             .expect("claim assembles");
         assert_eq!(assembled.rows, 2_048);
@@ -481,6 +483,8 @@ mod tests {
                 target_object_bytes: 1,
                 memory: crate::resources::ScribeResources::for_test(),
                 tenant,
+                table_version: claim.key().table_version(),
+                partition: claim.key().partition(),
             })
             .expect("claim assembles under a small target");
         assert!(
@@ -512,16 +516,10 @@ mod tests {
     fn read_event_times(tenant: DataTenantId, paths: &[PathBuf]) -> Vec<i64> {
         let mut times = Vec::new();
         for path in paths {
-            let file = std::fs::File::open(path).expect("sealed object");
-            let builder =
-                parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(file)
-                    .expect("sealed object reader");
-            crate::parquet::footer::verify_footer_tenant(
-                builder.metadata().file_metadata(),
-                tenant,
-            )
-            .expect("every assembled object records the claim tenant");
-            let reader = builder.build().expect("sealed object read");
+            let reader = crate::vortex::SealedRun::open(path, tenant, crate::vortex::uncharged())
+                .expect("every assembled object records the claim tenant")
+                .into_batches(None, 8192)
+                .expect("sealed object read");
             for batch in reader {
                 let batch = batch.expect("sealed object batch");
                 let column = batch

@@ -1606,10 +1606,14 @@ mod tests {
         let member = &members[0];
         assert_eq!(member.member(), StagedMemberId::new(3, 11));
         let run = member.run_paths().first().expect("the member names a run");
-        let on_disk =
-            crate::scribe::member_stager::preflight_run(run).expect("the run carries its schema");
+        let on_disk = crate::scribe::member_stager::preflight_run(
+            run,
+            key.tenant(),
+            crate::vortex::uncharged(),
+        )
+        .expect("the run carries its schema");
         assert_eq!(
-            crate::parquet::footer::schema_fingerprint(on_disk.schema().as_ref()),
+            crate::parquet::footer::schema_fingerprint(on_disk.schema.as_ref()),
             key.schema_fingerprint(),
             "the schema restore reads back is the schema the key names"
         );
@@ -2521,11 +2525,10 @@ mod tests {
 
     /// Reads every row of one sealed object in file order.
     fn read_object(path: &Path) -> RecordBatch {
-        let file = std::fs::File::open(path).expect("sealed object");
-        let batches = parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(file)
+        let batches = crate::vortex::SealedRun::open_recovered(path, crate::vortex::uncharged())
+            .expect("sealed object")
+            .into_batches(None, 8192)
             .expect("object reader")
-            .build()
-            .expect("object batches")
             .collect::<Result<Vec<_>, _>>()
             .expect("object rows");
         arrow::compute::concat_batches(&batches[0].schema(), &batches).expect("object batch")

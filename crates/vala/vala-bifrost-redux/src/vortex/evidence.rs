@@ -153,7 +153,7 @@ pub fn iceberg_data_file(
 }
 
 /// The field names of `path` from the top-level column down.
-fn field_names(path: &FieldPath) -> Vec<&str> {
+pub(crate) fn field_names(path: &FieldPath) -> Vec<&str> {
     path.parts()
         .iter()
         .map(|field| field.as_name().unwrap_or_default())

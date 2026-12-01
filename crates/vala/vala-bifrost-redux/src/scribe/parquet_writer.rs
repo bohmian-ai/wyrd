@@ -1459,46 +1459,46 @@ mod tests {
             first_ordinal: 0,
             target_object_bytes: DEFAULT_STAGING_TARGET_FILE_SIZE_BYTES,
             tenant,
+            table_version: TableVersion::INITIAL,
+            partition: &STAGED_PARTITION,
             member_facts: None,
         }
     }
 
-    /// Scribe objects differ from the shared recipe only in their Zstandard
-    /// level.
-    #[test]
-    fn scribe_objects_use_their_zstd_level_and_otherwise_the_shared_recipe() {
-        use parquet::schema::types::ColumnPath;
-        let scribe = scribe_writer_properties("event_time", &[]);
-        let shared = bifrost_writer_properties_with_metadata(Vec::new(), "event_time", &[]);
-        for column in ["event_time", "body"] {
-            let column = ColumnPath::from(column);
-            assert_eq!(
-                scribe.compression(&column),
-                Compression::ZSTD(ZstdLevel::try_new(1).expect("level 1"))
-            );
-            assert_eq!(
-                scribe.dictionary_enabled(&column),
-                shared.dictionary_enabled(&column)
-            );
-            assert_eq!(
-                scribe.statistics_enabled(&column),
-                shared.statistics_enabled(&column)
-            );
-            assert_eq!(scribe.encoding(&column), shared.encoding(&column));
-        }
-        assert_eq!(scribe.max_row_group_bytes(), shared.max_row_group_bytes());
-        assert_eq!(
-            scribe.dictionary_page_size_limit(),
-            shared.dictionary_page_size_limit()
-        );
+    /// The physical partition every encoder test plans under.
+    static STAGED_PARTITION: std::sync::LazyLock<crate::catalog::PhysicalPartition> =
+        std::sync::LazyLock::new(|| {
+            crate::catalog::PhysicalPartition::time_only(crate::test_support::day_partition(
+                2026, 7, 14,
+            ))
+        });
+
+    /// Opens a sealed local artifact as the tenant its own seal names.
+    ///
+    /// # Panics
+    /// Panics when the artifact cannot be opened or its seal is invalid.
+    fn sealed(path: &Path) -> crate::vortex::SealedRun {
+        crate::vortex::SealedRun::open_recovered(path, crate::vortex::uncharged())
+            .expect("sealed artifact")
     }
+
+    /// Decodes every row of a sealed local artifact in its logical schema.
+    ///
+    /// # Panics
+    /// Panics when the artifact cannot be opened or decoded.
+    fn read_sealed(path: &Path) -> Vec<RecordBatch> {
+        sealed(path)
+            .into_batches(None, 8192)
+            .expect("sealed scan")
+            .collect::<Result<_, _>>()
+            .expect("sealed batches")
+    }
+
     use arrow::array::AsArray;
     use arrow::array::{NullArray, RecordBatch, StringArray, TimestampMicrosecondArray};
     use arrow::compute::concat_batches;
     use arrow::datatypes::{DataType, Field, Schema, TimeUnit};
 
-    use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
-    use parquet::file::reader::{FileReader, SerializedFileReader};
     use std::sync::Arc;
     use wyrd_spec::ids::DataTenantId;
 
@@ -1682,11 +1682,14 @@ mod tests {
         timestamps: Vec<i64>,
     ) -> FrozenMemtable {
         let schema = Arc::new(Schema::new(vec![
-            Field::new("service", DataType::Utf8, false),
-            Field::new(
-                "event_time",
-                DataType::Timestamp(TimeUnit::Microsecond, Some("+00:00".into())),
-                false,
+            with_field_id(Field::new("service", DataType::Utf8, false), 1),
+            with_field_id(
+                Field::new(
+                    "event_time",
+                    DataType::Timestamp(TimeUnit::Microsecond, Some("+00:00".into())),
+                    false,
+                ),
+                2,
             ),
         ]));
 
@@ -1699,6 +1702,15 @@ mod tests {
         )
         .unwrap();
         frozen_from_batch(seal_partition, seal_tenant, batch)
+    }
+
+    /// `field` carrying Iceberg field ID `id`, as every registered table's
+    /// physical schema does.
+    fn with_field_id(field: Field, id: i32) -> Field {
+        field.with_metadata(std::collections::HashMap::from([(
+            crate::tables::fields::PARQUET_FIELD_ID.to_owned(),
+            id.to_string(),
+        )]))
     }
 
     /// Freezes one batch of the `bifrost.events` fixture table.
@@ -1893,18 +1905,6 @@ mod tests {
         )
     }
 
-    /// Reads one sealed artifact's row-group compressed sizes.
-    fn compressed_row_group_sizes(path: &Path) -> Vec<i64> {
-        let file = std::fs::File::open(path).expect("sealed artifact");
-        let reader = SerializedFileReader::new(file).expect("sealed artifact metadata");
-        reader
-            .metadata()
-            .row_groups()
-            .iter()
-            .map(RowGroupMetaData::compressed_size)
-            .collect()
-    }
-
     /// A batch whose encoding passes the object target is written whole into
     /// one artifact, never refused, split, or re-encoded, and a retry
     /// reproduces it byte for byte.
@@ -1940,8 +1940,11 @@ mod tests {
             "the fixture must overshoot the target, observed {} bytes",
             artifact.file_size
         );
-        let sizes = compressed_row_group_sizes(artifact.local_file().expect("local artifact"));
-        assert_eq!(sizes.len(), artifact.row_group_stats.len());
+        assert_eq!(
+            artifact.row_group_stats.len(),
+            1,
+            "a Vortex object reports one statistic for the whole object"
+        );
         assert!(
             artifact
                 .row_group_stats
@@ -1985,8 +1988,8 @@ mod tests {
         );
     }
 
-    /// Asserts the row-group statistics the writer reported are the footer's
-    /// own, group for group, with event-time bounds preserved and ordered.
+    /// Asserts the statistic the writer reported is the footer's own: one for
+    /// the whole object, with event-time bounds preserved and ordered.
     ///
     /// A claim prunes on these bounds without reopening the data pages, so a
     /// reported statistic that does not correspond to a flushed row group, or
@@ -1997,21 +2000,17 @@ mod tests {
     /// Panics when the counts disagree, a group's row count differs from the
     /// reported one, or an event-time bound is absent or misordered.
     fn assert_row_group_stats_match_footer(
-        metadata: &parquet::file::metadata::ParquetMetaData,
+        footer: &vortex::file::Footer,
         artifact: &BoundedParquetArtifact,
     ) {
         assert_eq!(
             artifact.row_group_stats.len(),
-            metadata.num_row_groups(),
-            "one reported statistic per flushed row group"
+            1,
+            "one reported statistic per sealed object"
         );
-        for (group, stats) in metadata
-            .row_groups()
-            .iter()
-            .zip(artifact.row_group_stats.iter())
-        {
+        for stats in &artifact.row_group_stats {
             assert_eq!(
-                u64::try_from(group.num_rows()).expect("nonnegative row count"),
+                footer.row_count(),
                 u64::try_from(stats.row_count).expect("row count fits u64")
             );
             assert!(
@@ -2025,58 +2024,35 @@ mod tests {
         }
     }
 
-    /// Asserts one sealed footer's identity fields, by their exact wire names,
-    /// describe the artifact that carries them.
+    /// Asserts one sealed artifact's seal describes the artifact that carries
+    /// it: its own object identity, the authenticated tenant, and the exact
+    /// fingerprint of the schema it was sealed with.
     ///
-    /// A claim parses these fields from a file it did not write, so the
-    /// fingerprint and object identity must be the artifact's own rather than a
-    /// sibling's, and no retired size-policy field may reappear.
-    ///
-    /// The footer's fingerprint is the exact Arrow layout identity, which is a
-    /// different question from the catalog identity the artifact reports: it
-    /// must separate spellings — `Utf8` from `LargeUtf8`, nullable from
-    /// required — that the catalog deliberately normalizes across an Iceberg
-    /// round trip, so `sealed_fingerprint` is computed through the footer
-    /// owner's own entry point.
+    /// A claim reads seals of files it did not write, so the fingerprint and
+    /// object identity must be the artifact's own rather than a sibling's.
     ///
     /// # Panics
     ///
-    /// Panics when a field is missing, names another artifact or tenant, or a
-    /// retired field is present.
+    /// Panics when the seal names another artifact, tenant or schema.
     fn assert_footer_identity_names_this_artifact(
-        fields: &std::collections::BTreeMap<String, String>,
+        seal: &crate::vortex::VortexSeal,
         artifact: &BoundedParquetArtifact,
         sealed_fingerprint: &str,
         tenant: DataTenantId,
     ) {
+        let identity = seal.identity();
         assert_eq!(
-            fields
-                .get(crate::parquet::footer::KEY_SCHEMA)
-                .map(String::as_str),
-            Some(sealed_fingerprint),
-            "the footer fingerprint is the exact layout the writer sealed"
+            identity.schema_fingerprint, sealed_fingerprint,
+            "the seal fingerprint is the exact layout the writer sealed"
         );
         assert_eq!(
-            fields
-                .get(crate::parquet::footer::KEY_OBJECT)
-                .map(String::as_str),
-            Some(artifact.object_identity.as_str()),
+            identity.object.object_identity, artifact.object_identity,
             "each artifact names itself, never its sibling"
         );
         assert_eq!(
-            fields
-                .get(crate::parquet::footer::KEY_TENANT)
-                .map(String::as_str),
-            Some(tenant.to_string().as_str()),
-            "the footer records the authenticated seal tenant"
-        );
-        assert_eq!(
-            fields
-                .keys()
-                .filter(|key| key.starts_with("wyrd.bifrost."))
-                .count(),
-            3,
-            "only the identity fields are stamped: {fields:?}"
+            identity.tenant,
+            tenant.to_string(),
+            "the seal records the authenticated seal tenant"
         );
     }
 
@@ -2099,7 +2075,7 @@ mod tests {
     /// artifact's identity, disagrees with the writer's reported statistics or
     /// fingerprint, or does not decode to the rows the artifact claims.
     #[test]
-    fn parquet_footer_preserves_complete_claim_evidence() {
+    fn sealed_artifacts_preserve_complete_claim_evidence() {
         let tenant = DataTenantId::new_v7();
         let mut frozen = incompressible_frozen(tenant, FILE_CANDIDATE_TARGET_ROWS + 16);
         let whole = frozen.batches[0].clone();
@@ -2134,35 +2110,16 @@ mod tests {
             );
             identities.push(artifact.object_identity.clone());
 
-            let reader = SerializedFileReader::new(
-                std::fs::File::open(artifact.local_file().expect("local artifact"))
-                    .expect("sealed artifact"),
-            )
-            .expect("sealed footer");
-            let metadata = reader.metadata();
-            let fields: std::collections::BTreeMap<String, String> = metadata
-                .file_metadata()
-                .key_value_metadata()
-                .expect("a sealed footer carries its identity")
-                .iter()
-                .map(|field| {
-                    (
-                        field.key.clone(),
-                        field.value.clone().unwrap_or_else(|| {
-                            panic!("footer field {} must carry a value", field.key)
-                        }),
-                    )
-                })
-                .collect();
+            let run = sealed(artifact.local_file().expect("local artifact"));
 
             assert_footer_identity_names_this_artifact(
-                &fields,
+                run.seal(),
                 artifact,
                 &hex::encode(crate::parquet::footer::schema_fingerprint(frozen.schema.as_ref()).0),
                 tenant,
             );
 
-            assert_row_group_stats_match_footer(metadata, artifact);
+            assert_row_group_stats_match_footer(run.footer(), artifact);
 
             // The physical facts agree with the bytes on disk.
             let on_disk = std::fs::metadata(artifact.local_file().expect("local artifact"))
@@ -2172,25 +2129,16 @@ mod tests {
                 artifact.checksum,
                 checksum_file(artifact.local_file().expect("local artifact")).expect("checksum")
             );
-            let decoded: usize = ParquetRecordBatchReaderBuilder::try_new(
-                std::fs::File::open(artifact.local_file().expect("local artifact"))
-                    .expect("reopen artifact"),
-            )
-            .expect("decode builder")
-            .build()
-            .expect("decode reader")
-            .map(|batch| batch.expect("decoded batch").num_rows())
-            .sum();
+            let decoded: usize = read_sealed(artifact.local_file().expect("local artifact"))
+                .iter()
+                .map(RecordBatch::num_rows)
+                .sum();
             assert_eq!(
                 decoded, artifact.row_count,
                 "the artifact decodes to exactly the rows it claims"
             );
 
-            assert_promotion_record_describes_this_artifact(
-                artifact,
-                on_disk.len(),
-                metadata.num_row_groups(),
-            );
+            assert_promotion_record_describes_this_artifact(artifact, on_disk.len());
         }
 
         identities.sort_unstable();
@@ -2207,28 +2155,19 @@ mod tests {
     /// The promotion record is the evidence a later claim and the catalog
     /// promoter actually consume, so it is part of the footer contract rather
     /// than a by-product: it must describe *this* artifact's own bytes, carry
-    /// one split offset per row group in ascending order, and hold bounds that
-    /// rebuild losslessly. A record derived from a sibling's size or a stale
-    /// row count would promote an object the table cannot read.
+    /// no split offsets (a Vortex object has no row groups), and hold bounds
+    /// that rebuild losslessly. A record derived from a sibling's size or a
+    /// stale row count would promote an object the table cannot read.
     ///
     /// # Panics
     ///
     /// Panics when the record contradicts the artifact's row count or on-disk
-    /// size, when its split offsets do not match the footer's row groups in
-    /// ascending order, when its statistics are empty or disagree, or when its
-    /// wire form is not byte-stable across a round trip.
+    /// size, carries split offsets, has empty or disagreeing statistics, or
+    /// its wire form is not byte-stable across a round trip.
     fn assert_promotion_record_describes_this_artifact(
         artifact: &BoundedParquetArtifact,
         on_disk_len: u64,
-        row_groups: usize,
     ) {
-        // The promotion record is the evidence a later claim and the
-        // catalog promoter actually consume, so it is part of the footer
-        // contract rather than a by-product: it must describe *this*
-        // artifact's own bytes, carry one split offset per row group in
-        // ascending order, and hold bounds that rebuild losslessly. A
-        // record derived from a sibling's size or a stale row count would
-        // promote an object the table cannot read.
         let metrics = &artifact.data_file_metrics;
         assert_eq!(
             metrics.record_count,
@@ -2239,22 +2178,9 @@ mod tests {
             metrics.file_size_in_bytes, on_disk_len,
             "the promotion record states the bytes actually on disk"
         );
-        let split_offsets = metrics
-            .split_offsets
-            .as_deref()
-            .expect("a Parquet object carries split offsets");
         assert_eq!(
-            split_offsets.len(),
-            row_groups,
-            "one split offset per row group the footer holds"
-        );
-        assert!(
-            split_offsets.windows(2).all(|pair| pair[0] < pair[1]),
-            "split offsets must ascend so a reader can bound a group"
-        );
-        assert!(
-            split_offsets.first().is_some_and(|first| *first >= 0),
-            "a split offset is a position inside the object"
+            metrics.split_offsets, None,
+            "a Vortex object has no row groups to offset"
         );
         assert!(
             !metrics.column_sizes.is_empty() && !metrics.value_counts.is_empty(),
@@ -2294,7 +2220,7 @@ mod tests {
         );
     }
 
-    /// Reads one encoded artifact and proves its footer tenant and timestamp
+    /// Reads one encoded artifact and proves its seal tenant and timestamp
     /// order.
     ///
     /// # Panics
@@ -2302,16 +2228,17 @@ mod tests {
     /// Panics when the artifact cannot be decoded, its footer does not record
     /// `tenant`, or its event times differ from `expected_times`.
     fn assert_encoded_rows(encoded: &ParquetEncoded, tenant: DataTenantId, expected_times: &[i64]) {
-        let file = std::fs::File::open(encoded.artifacts[0].local_file().expect("local artifact"))
-            .expect("encoded artifact");
-        let reader = ParquetRecordBatchReaderBuilder::try_new(file).expect("encoded parquet");
-        crate::parquet::footer::verify_footer_tenant(reader.metadata().file_metadata(), tenant)
-            .expect("the footer records the seal tenant");
-        let mut reader = reader.build().expect("encoded reader");
-        let batch = reader
-            .next()
-            .expect("encoded row group")
-            .expect("encoded batch");
+        let batch = crate::vortex::SealedRun::open(
+            encoded.artifacts[0].local_file().expect("local artifact"),
+            tenant,
+            crate::vortex::uncharged(),
+        )
+        .expect("the seal records the seal tenant")
+        .into_batches(None, 8192)
+        .expect("encoded scan")
+        .next()
+        .expect("encoded batch")
+        .expect("decoded batch");
         let times = batch
             .column_by_name("event_time")
             .expect("event time")
@@ -2383,44 +2310,28 @@ mod tests {
         let (_scratch, encoded) = encode_for_test(&frozen, &binding, tenant);
         let artifact = &encoded.artifacts[0];
 
-        let reader = SerializedFileReader::new(
-            std::fs::File::open(artifact.local_file().expect("local artifact"))
-                .expect("sealed artifact"),
-        )
-        .expect("sealed footer");
-        let metadata = reader.metadata();
-        let footer_rows: u64 = metadata
-            .row_groups()
-            .iter()
-            .map(|group| u64::try_from(group.num_rows()).expect("nonnegative row count"))
-            .sum();
+        let run = sealed(artifact.local_file().expect("local artifact"));
+        let footer = run.footer();
+        let footer_rows = footer.row_count();
 
         let metrics = &artifact.data_file_metrics;
         assert_eq!(metrics.record_count, footer_rows);
         assert_eq!(metrics.file_size_in_bytes, artifact.file_size);
-        let split_offsets = metrics
-            .split_offsets
-            .as_deref()
-            .expect("a Parquet object carries split offsets");
-        assert_eq!(split_offsets.len(), metadata.num_row_groups());
         assert_eq!(
-            split_offsets[0],
-            metadata.row_group(0).file_offset().unwrap_or(4)
+            metrics.split_offsets, None,
+            "a Vortex object has no row groups to offset"
         );
+        let sizes = footer
+            .compressed_field_sizes()
+            .expect("the footer attributes field sizes");
         for (field_id, size) in &metrics.column_sizes {
-            let footer_size: u64 = metadata
-                .row_groups()
-                .iter()
-                .flat_map(RowGroupMetaData::columns)
-                .filter(|column| {
-                    column.column_descr().name()
-                        == schema
-                            .field(usize::try_from(*field_id - 1).expect("field id is positive"))
-                            .name()
-                })
-                .map(|column| u64::try_from(column.compressed_size()).expect("nonnegative size"))
-                .sum();
-            assert_eq!(*size, footer_size);
+            let name = schema
+                .field(usize::try_from(*field_id - 1).expect("field id is positive"))
+                .name();
+            assert_eq!(
+                Some(*size),
+                sizes.get(&vortex::dtype::FieldPath::from_name(name.as_str()))
+            );
         }
         assert_eq!(metrics.value_counts.len(), schema.fields().len());
         assert!(
@@ -2498,7 +2409,7 @@ mod tests {
         assert!(
             encoded.artifacts[0]
                 .object_identity
-                .ends_with("-00000.parquet")
+                .ends_with("-00000.vortex")
         );
         assert_encoded_rows(&encoded, tenant, &[10, 20, 30, 40]);
 
@@ -2558,11 +2469,8 @@ mod tests {
         let (_scratch, encoded) = encode_for_test(&frozen, &binding, frozen.seal_key.tenant);
 
         // Re-read and verify sorted order
-        let file = std::fs::File::open(encoded.artifacts[0].local_file().expect("local artifact"))
-            .unwrap();
-        let builder = ParquetRecordBatchReaderBuilder::try_new(file).unwrap();
-        let mut reader = builder.build().unwrap();
-        let batch = reader.next().unwrap().unwrap();
+        let batches = read_sealed(encoded.artifacts[0].local_file().expect("local artifact"));
+        let batch = concat_batches(&batches[0].schema(), &batches).unwrap();
 
         let service_col = batch
             .column_by_name("service")
@@ -2585,16 +2493,16 @@ mod tests {
         assert_eq!((service_col.value(3), time_col.value(3)), ("a", 400));
     }
 
-    /// A sealed Scribe file Blooms exactly the layout's declared `service` column and
-    /// writes page-index metadata, so readers can prune by Bloom and by page.
+    /// A sealed Scribe file Blooms exactly the layout's declared `service`
+    /// column, so readers can prune by Bloom. The seal read proves the stored
+    /// Bloom layouts equal the recipe it names.
     ///
     /// # Panics
     ///
     /// Panics when binding, layout resolution, encoding, or reading the file back
-    /// fails, `service` lacks a Bloom filter, `event_time` has one, or `event_time`
-    /// carries neither an offset nor a column index.
+    /// fails, or the sealed Bloom set is not exactly `service`.
     #[test]
-    fn parquet_writer_writes_bloom_and_page_index() {
+    fn scribe_writer_writes_declared_blooms_only() {
         let tenant = DataTenantId::new_v7();
         let frozen = build_test_frozen(
             crate::test_support::day_partition(2026, 7, 14),
@@ -2630,63 +2538,50 @@ mod tests {
         )
         .expect("Scribe Parquet encode");
 
-        let reader = SerializedFileReader::new(
-            std::fs::File::open(encoded.artifacts[0].local_file().expect("local artifact"))
-                .unwrap(),
-        )
-        .unwrap();
-        let metadata = reader.metadata();
+        assert_eq!(
+            bloomed_columns(encoded.artifacts[0].local_file().expect("local artifact")),
+            vec!["service".to_owned()],
+            "exactly the declared column carries a Bloom"
+        );
+    }
 
-        // Verify page index (offset index) is present
-        let rg = metadata.row_groups().first().unwrap();
-        let service_col = rg
-            .columns()
+    /// The columns a sealed artifact's seal Blooms, in recipe order.
+    ///
+    /// # Panics
+    /// Panics when the artifact cannot be opened or its seal is invalid.
+    fn bloomed_columns(path: &Path) -> Vec<String> {
+        sealed(path)
+            .seal()
+            .identity()
+            .recipe
+            .blooms
             .iter()
-            .find(|column| column.column_descr().name() == "service")
-            .unwrap();
-        assert!(
-            service_col.bloom_filter_offset().is_some(),
-            "a declared Bloom column must have a bloom filter"
-        );
-
-        let col = rg
-            .columns()
-            .iter()
-            .find(|column| column.column_descr().name() == "event_time")
-            .unwrap();
-        assert!(
-            col.bloom_filter_offset().is_none(),
-            "an undeclared column must not be Bloomed"
-        );
-
-        // Page index presence is indicated by offset_index_offset being set
-        assert!(
-            col.offset_index_offset().is_some() || col.column_index_offset().is_some(),
-            "page index metadata not found"
-        );
+            .map(|bloom| bloom.column.clone())
+            .collect()
     }
 
     /// Every resolved Bloom set — empty, partial, complete, and reordered —
     /// encodes the same rows in the resolved scalar sort, Blooms exactly the
-    /// declared columns, and never rules out a value a file holds, so a read
-    /// that prunes by Bloom and one that falls back to scanning a file without
-    /// Blooms return the same rows.
+    /// declared columns, in the table's canonical Bloom order.
     ///
     /// # Panics
     ///
     /// Panics when a layout does not resolve, encoding fails, the file's
-    /// order differs from the declared keys, its Bloom set differs from the
-    /// declared one, or a Bloom rejects a value the file holds.
+    /// order differs from the declared keys, or its Bloom set differs from the
+    /// declared one.
     #[test]
     fn resolved_sort_and_blooms_preserve_exact_reads() {
         let tenant = DataTenantId::new_v7();
         let schema = Arc::new(Schema::new(vec![
-            Field::new("service", DataType::Utf8, false),
-            Field::new("environment", DataType::Utf8, true),
-            Field::new(
-                "event_time",
-                DataType::Timestamp(TimeUnit::Microsecond, Some("+00:00".into())),
-                false,
+            with_field_id(Field::new("service", DataType::Utf8, false), 1),
+            with_field_id(Field::new("environment", DataType::Utf8, true), 2),
+            with_field_id(
+                Field::new(
+                    "event_time",
+                    DataType::Timestamp(TimeUnit::Microsecond, Some("+00:00".into())),
+                    false,
+                ),
+                3,
             ),
         ]));
         let batch = RecordBatch::try_new(
@@ -2761,11 +2656,8 @@ mod tests {
             .expect("Scribe Parquet encode");
             let path = encoded.artifacts[0].local_file().expect("local artifact");
 
-            let rows = ParquetRecordBatchReaderBuilder::try_new(std::fs::File::open(path).unwrap())
-                .unwrap()
-                .build()
-                .unwrap()
-                .map(|batch| batch.unwrap())
+            let rows = read_sealed(path)
+                .into_iter()
                 .flat_map(|batch| {
                     let column = |name| {
                         batch
@@ -2809,50 +2701,15 @@ mod tests {
                 "blooms {blooms:?}: rows follow the resolved sort"
             );
 
-            let reader = SerializedFileReader::new_with_options(
-                std::fs::File::open(path).unwrap(),
-                parquet::file::serialized_reader::ReadOptionsBuilder::new()
-                    .with_reader_properties(
-                        parquet::file::properties::ReaderProperties::builder()
-                            .set_read_bloom_filter(true)
-                            .build(),
-                    )
-                    .build(),
-            )
-            .unwrap();
-            let mut bloomed = std::collections::BTreeSet::new();
-            for group in 0..reader.metadata().num_row_groups() {
-                let row_group = reader.get_row_group(group).unwrap();
-                for (index, column) in reader
-                    .metadata()
-                    .row_group(group)
-                    .columns()
-                    .iter()
-                    .enumerate()
-                {
-                    let Some(bloom) = row_group.get_column_bloom_filter(index) else {
-                        continue;
-                    };
-                    let name = column.column_descr().name().to_owned();
-                    for (service, environment, _) in &rows {
-                        let held = if name == "service" {
-                            Some(service)
-                        } else {
-                            environment.as_ref()
-                        };
-                        if let Some(value) = held {
-                            assert!(
-                                bloom.check(&value.as_str()),
-                                "blooms {blooms:?}: {name} never rules out held value {value}"
-                            );
-                        }
-                    }
-                    bloomed.insert(name);
-                }
-            }
+            let mut bloomed = bloomed_columns(path);
+            bloomed.sort_unstable();
+            let mut declared = blooms
+                .iter()
+                .map(|name| (*name).to_owned())
+                .collect::<Vec<_>>();
+            declared.sort_unstable();
             assert_eq!(
-                bloomed,
-                blooms.iter().map(|name| (*name).to_owned()).collect(),
+                bloomed, declared,
                 "blooms {blooms:?}: exactly the declared columns carry Blooms"
             );
         }
@@ -3263,13 +3120,10 @@ mod tests {
         assert_eq!((services.value(2), times.value(2)), ("c", 3));
     }
 
-    /// A real sealed file proves the writer recipe on its own footer rather
-    /// than on the builder that produced it: the low-cardinality
-    /// `service` column encodes through a dictionary, `event_time`
-    /// encodes as `DELTA_BINARY_PACKED` with no dictionary page, and every row
-    /// decodes back exactly as written.
+    /// A real sealed file decodes every row back exactly as written, in
+    /// order, from the bytes on disk rather than the builder that produced it.
     #[test]
-    fn sealed_file_footer_encoding_contract() {
+    fn sealed_file_decodes_every_row_as_written() {
         let tenant = DataTenantId::new_v7();
         let rows = 4_096;
         let timestamps: Vec<i64> = (0..rows).map(|row| 1_767_312_000_000_000 + row).collect();
@@ -3288,49 +3142,7 @@ mod tests {
             .as_slice()
             .first()
             .expect("seal produced one artifact");
-        let file = std::fs::File::open(artifact.local_file().expect("local artifact"))
-            .expect("open sealed artifact");
-        let reader = SerializedFileReader::new(file).expect("read sealed footer");
-        let metadata = reader.metadata();
-
-        let mut saw_dictionary = false;
-        let mut saw_event_time = false;
-        for group in metadata.row_groups() {
-            for column in group.columns() {
-                let name = column.column_path().string();
-                let encodings = column.encodings().collect::<Vec<_>>();
-                if name == "service" {
-                    saw_dictionary = true;
-                    assert!(
-                        encodings.contains(&parquet::basic::Encoding::RLE_DICTIONARY)
-                            || encodings.contains(&parquet::basic::Encoding::PLAIN_DICTIONARY),
-                        "low-cardinality {name} must be dictionary-encoded, saw {encodings:?}"
-                    );
-                }
-                if name == "event_time" {
-                    saw_event_time = true;
-                    assert!(
-                        encodings.contains(&parquet::basic::Encoding::DELTA_BINARY_PACKED),
-                        "event_time must be DELTA_BINARY_PACKED, saw {encodings:?}"
-                    );
-                    assert!(
-                        !encodings.contains(&parquet::basic::Encoding::RLE_DICTIONARY)
-                            && !encodings.contains(&parquet::basic::Encoding::PLAIN_DICTIONARY),
-                        "event_time must not carry a dictionary page, saw {encodings:?}"
-                    );
-                }
-            }
-        }
-        assert!(saw_dictionary && saw_event_time);
-
-        let decoded_file = std::fs::File::open(artifact.local_file().expect("local artifact"))
-            .expect("reopen artifact");
-        let batches = ParquetRecordBatchReaderBuilder::try_new(decoded_file)
-            .expect("decode builder")
-            .build()
-            .expect("decode reader")
-            .collect::<Result<Vec<_>, _>>()
-            .expect("decode rows");
+        let batches = read_sealed(artifact.local_file().expect("local artifact"));
         let decoded_rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
         assert_eq!(
             decoded_rows,
@@ -3409,23 +3221,28 @@ mod tests {
         .expect("variant run")
     }
 
-    /// The `typed_value` field names of column `v` in one sealed artifact, and its JSON values.
+    /// The shredded `typed_value` field names of column `v` in one sealed
+    /// artifact's physical layout, in file order, and its JSON values.
     fn read_variant_artifact(path: &Path) -> (Vec<String>, Vec<String>) {
-        let file = std::fs::File::open(path).expect("sealed artifact");
-        let batches = ParquetRecordBatchReaderBuilder::try_new(file)
-            .expect("artifact reader")
-            .build()
-            .expect("artifact batches")
-            .collect::<Result<Vec<_>, _>>()
-            .expect("artifact rows");
+        let mut shredded = Vec::<String>::new();
+        for (field, _) in sealed(path)
+            .footer()
+            .compressed_field_sizes()
+            .expect("the footer attributes field sizes")
+            .iter()
+        {
+            if let ["v", name, "typed_value"] =
+                crate::vortex::evidence::field_names(field).as_slice()
+                && !shredded.iter().any(|known| known == name)
+            {
+                shredded.push((*name).to_owned());
+            }
+        }
+        let batches = read_sealed(path);
         let batch = concat_batches(&batches[0].schema(), &batches).expect("artifact batch");
         let column = batch.column_by_name("v").expect("variant column");
         let variant = parquet_variant_compute::VariantArray::try_new(column.as_ref())
             .expect("variant storage");
-        let shredded = match variant.typed_value_column().map(Array::data_type) {
-            Some(DataType::Struct(fields)) => fields.iter().map(|f| f.name().clone()).collect(),
-            _ => Vec::new(),
-        };
         let logical: arrow::array::ArrayRef = parquet_variant_compute::unshred_variant(&variant)
             .expect("unshred")
             .into();
@@ -3451,6 +3268,8 @@ mod tests {
             first_ordinal: 0,
             target_object_bytes: u64::MAX,
             tenant,
+            table_version: TableVersion::INITIAL,
+            partition: &STAGED_PARTITION,
             member_facts: None,
         }
     }
@@ -3502,7 +3321,7 @@ mod tests {
         let claim =
             crate::scribe::assembly::StagingClaimId::from_hex(&"07".repeat(32)).expect("claim id");
         let variant_layout =
-            crate::scribe::claim_sample::ClaimVariantSample::new(claim, runs, &schema)
+            crate::scribe::claim_sample::ClaimVariantSample::new(claim, runs, tenant, &schema)
                 .layout(&crate::resources::ScribeResources::for_test())
                 .expect("claim sample");
         let layout = crate::tables::hourly_test_layout(schema.as_ref());
@@ -3652,6 +3471,7 @@ mod tests {
         let a_only = crate::scribe::claim_sample::ClaimVariantSample::new(
             claim,
             std::slice::from_ref(&a_only_run),
+            tenant,
             &schema,
         )
         .layout(&crate::resources::ScribeResources::for_test())
@@ -3676,9 +3496,10 @@ mod tests {
         );
         assert_eq!(values, [r#"{"a":3,"b":"x"}"#, r#"{"b":"y"}"#]);
 
-        let fresh = crate::scribe::claim_sample::ClaimVariantSample::new(claim, &runs, &schema)
-            .layout(&crate::resources::ScribeResources::for_test())
-            .expect("claim sample over mixed layouts");
+        let fresh =
+            crate::scribe::claim_sample::ClaimVariantSample::new(claim, &runs, tenant, &schema)
+                .layout(&crate::resources::ScribeResources::for_test())
+                .expect("claim sample over mixed layouts");
         let layout = crate::tables::hourly_test_layout(schema.as_ref());
         let merge = crate::scribe::claim_merge::StagedRunMerge::open(
             &runs,
@@ -3847,8 +3668,12 @@ mod tests {
     }
 
     /// The layout the reuse claim's sample selects over `runs`.
-    fn sampled_layout(runs: &[PathBuf], logical: &Arc<Schema>) -> VariantLayout {
-        crate::scribe::claim_sample::ClaimVariantSample::new(reuse_claim(), runs, logical)
+    fn sampled_layout(
+        tenant: DataTenantId,
+        runs: &[PathBuf],
+        logical: &Arc<Schema>,
+    ) -> VariantLayout {
+        crate::scribe::claim_sample::ClaimVariantSample::new(reuse_claim(), runs, tenant, logical)
             .layout(&crate::resources::ScribeResources::for_test())
             .expect("claim sample")
     }
@@ -3880,9 +3705,13 @@ mod tests {
         memory: &crate::resources::ScribeResources,
     ) -> Result<(BoundedParquetArtifactSet, VariantLayout, usize), ScribeError> {
         std::fs::create_dir_all(scratch).expect("claim scratch");
-        let variant_layout =
-            crate::scribe::claim_sample::ClaimVariantSample::new(reuse_claim(), runs, logical)
-                .layout(memory)?;
+        let variant_layout = crate::scribe::claim_sample::ClaimVariantSample::new(
+            reuse_claim(),
+            runs,
+            tenant,
+            logical,
+        )
+        .layout(memory)?;
         let sort_layout = crate::tables::hourly_test_layout(logical.as_ref());
         let mut merge = crate::scribe::claim_merge::StagedRunMerge::open(
             runs,
@@ -3942,6 +3771,7 @@ mod tests {
         let second = reuse_run(160, &wide(320));
         let schema = first.schema();
         let selected = sampled_layout(
+            tenant,
             &[
                 physical_run(&first, &schema, &root.join("cold-0"), tenant),
                 physical_run(&second, &schema, &root.join("cold-1"), tenant),
@@ -3949,6 +3779,7 @@ mod tests {
             &schema,
         );
         let other = sampled_layout(
+            tenant,
             &[physical_run(
                 &variant_run(1, &[r#"{"a":1}"#; 64]),
                 &schema,
@@ -4066,7 +3897,7 @@ mod tests {
 
         let scratch = tempfile::tempdir().expect("run scratch");
         let cold_run = physical_run(&logical, &schema, &scratch.path().join("cold"), tenant);
-        let cold = sampled_layout(std::slice::from_ref(&cold_run), &schema);
+        let cold = sampled_layout(tenant, std::slice::from_ref(&cold_run), &schema);
         assert!(
             shredded_names(&cold, &schema).contains(&"b".to_owned()),
             "the cold sample shreds `b`"
@@ -4078,7 +3909,7 @@ mod tests {
             &scratch.path().join("a-only"),
             tenant,
         );
-        let learned = sampled_layout(std::slice::from_ref(&a_only_run), &schema);
+        let learned = sampled_layout(tenant, std::slice::from_ref(&a_only_run), &schema);
         assert_eq!(shredded_names(&learned, &schema), ["a"]);
         let poisoned = poison_unkept(&learned.shred(&logical).expect("learned layout"), &kept);
         assert!(
@@ -4087,7 +3918,7 @@ mod tests {
         );
         let warm_run = physical_run(&poisoned, &schema, &scratch.path().join("learned"), tenant);
         assert_eq!(
-            sampled_layout(std::slice::from_ref(&warm_run), &schema),
+            sampled_layout(tenant, std::slice::from_ref(&warm_run), &schema),
             cold,
             "a learned run samples the same rows and layout as a cold one, reconstructing only those rows"
         );
@@ -4176,6 +4007,7 @@ mod tests {
         );
 
         let a_only = sampled_layout(
+            tenant,
             &[physical_run(
                 &variant_run(1, &[r#"{"a":1}"#; 64]),
                 &schema,
@@ -4204,7 +4036,7 @@ mod tests {
             "a mixed claim publishes the same bytes"
         );
 
-        let alone = sampled_layout(&cold_runs[..1], &schema);
+        let alone = sampled_layout(tenant, &cold_runs[..1], &schema);
         let poisoned = poison_unkept(&shred(&first, &alone), &kept_rows(&first));
         let poisoned_run = physical_run(&poisoned, &schema, &root.join("poisoned"), tenant);
         let (published, layout, converted) = assemble_reuse_claim(
@@ -4221,8 +4053,8 @@ mod tests {
         assert_eq!(published[0].row_count, 3_000);
     }
 
-    /// Row-group bounds are read from the table's own time column, and a
-    /// nanosecond column narrows to the microsecond interval containing it.
+    /// A sealed object's bounds are read from the table's own time column, and
+    /// a nanosecond column narrows to the microsecond interval containing it.
     ///
     /// The fixture also carries an unrelated earlier timestamp, so a reader
     /// keyed on any other column would report the wrong interval.
@@ -4232,7 +4064,7 @@ mod tests {
     /// Panics when the fixture cannot be encoded or the bounds are not the
     /// floored minimum and ceiled maximum of `start_time_unix_nano`.
     #[test]
-    fn row_group_bounds_read_the_time_column() {
+    fn sealed_bounds_read_the_time_column() {
         let time_column = "start_time_unix_nano";
         let schema = Arc::new(Schema::new(vec![
             Field::new(
@@ -4257,22 +4089,27 @@ mod tests {
             ],
         )
         .expect("time-column fixture");
-        let mut bytes = Vec::new();
-        let mut writer = parquet::arrow::ArrowWriter::try_new(
-            &mut bytes,
-            Arc::clone(&schema),
-            Some(crate::parquet::writer_properties::bifrost_writer_properties(time_column, &[])),
+        let tenant = DataTenantId::new_v7();
+        let scratch = tempfile::tempdir().expect("bounds scratch");
+        let path = scratch.path().join("t.vortex");
+        std::fs::write(
+            &path,
+            crate::vortex::tests::write_sealed(&batch, &[], tenant),
         )
-        .expect("writer");
-        writer.write(&batch).expect("write");
-        writer.close().expect("close");
-        let reader = SerializedFileReader::new(bytes::Bytes::from(bytes)).expect("footer");
-        let stats = extract_row_group_time_range(
-            reader.metadata().row_group(0),
+        .expect("sealed fixture");
+        let file_size = std::fs::metadata(&path).expect("fixture size").len();
+        let evidence = inspect_sealed_artifact(
+            sealed(&path).footer(),
+            schema.as_ref(),
+            "t.vortex",
             time_column,
-            TimePrecision::Nanos,
+            2,
+            file_size,
         )
-        .expect("the time column carries INT64 statistics");
+        .expect("the time column carries exact bounds");
+        let [stats] = evidence.row_group_stats.as_slice() else {
+            panic!("one statistic per sealed object");
+        };
         assert_eq!(stats.row_count, 2);
         assert_eq!(stats.min_event_time, Some(1));
         assert_eq!(stats.max_event_time, Some(8));

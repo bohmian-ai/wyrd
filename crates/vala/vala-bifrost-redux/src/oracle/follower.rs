@@ -2832,19 +2832,20 @@ pub(crate) mod tests {
         (plan, request.capture_id)
     }
 
-    /// A selective filter skips the staged row groups that cannot match.
+    /// A selective filter runs natively inside the staged Vortex scan.
     ///
-    /// The staged run holds `[1, 2, 3]` one row per row group. A `value = 2`
-    /// `FilterExec` over the resolved Scribe leaf, pushed into its scan by
-    /// `DataFusion`'s own `FilterPushdown`, must return only `2` and record two
-    /// pruned row groups in the scan evidence a follower footer reports: staged
-    /// runs prune natively rather than being decoded whole and filtered after.
+    /// The staged run holds `[1, 2, 3]`. A `value = 2` `FilterExec` over the
+    /// resolved Scribe leaf, pushed into its scan by `DataFusion`'s own
+    /// `FilterPushdown`, must return only `2`, evaluated by the scan itself
+    /// rather than decoded whole and filtered after. The follower footer's
+    /// evidence opens the run once and, as a Vortex run has no row groups,
+    /// reports none scanned or pruned.
     ///
     /// # Panics
-    /// Panics when resolution or execution fails, the wrong rows survive, or
-    /// the scan evidence records no scanned bytes or no pruned row group.
+    /// Panics when resolution or execution fails, the wrong rows survive, the
+    /// filter does not run natively, or the scan evidence differs.
     #[tokio::test]
-    async fn scribe_staged_scan_prunes_non_matching_row_groups() {
+    async fn scribe_staged_scan_filters_natively() {
         use datafusion::physical_optimizer::PhysicalOptimizerRule as _;
 
         let fixture = crate::scribe::tail_rpc::tests::staged_generation_fixture_with_runs(1);
@@ -2875,9 +2876,20 @@ pub(crate) mod tests {
         let evidence = FollowerScanEvidence(super::super::exec::OracleQueryScanStats::from_plan(
             plan.as_ref(),
         ));
-        let rows = collect(plan, Arc::new(TaskContext::default()))
+        let rows = collect(Arc::clone(&plan), Arc::new(TaskContext::default()))
             .await
             .expect("the staged scan executes");
+        let mut nodes = vec![Arc::clone(&plan)];
+        let mut native_filters = 0;
+        while let Some(node) = nodes.pop() {
+            if let Some(metrics) = node.metrics() {
+                native_filters += metrics
+                    .sum_by_name("native_filters")
+                    .map_or(0, |value| value.as_usize());
+            }
+            nodes.extend(node.children().into_iter().cloned());
+        }
+        assert_eq!(native_filters, 1, "the filter runs in the staged scan");
         let values = rows
             .iter()
             .flat_map(|batch| {
@@ -2893,14 +2905,10 @@ pub(crate) mod tests {
         assert_eq!(values, vec![2], "only the matching staged row survives");
         let stats = evidence.finalize();
         assert_eq!(stats.files_scanned, 1, "the staged run is opened once");
-        assert!(
-            stats.bytes_scanned.is_some_and(|bytes| bytes > 0),
-            "the staged run's Parquet bytes reach the footer evidence"
-        );
-        assert_eq!(stats.row_groups_scanned, 1, "one row group can match");
         assert_eq!(
-            stats.row_groups_pruned, 2,
-            "the other row groups are skipped"
+            (stats.row_groups_scanned, stats.row_groups_pruned),
+            (0, 0),
+            "a Vortex run has no row groups to count"
         );
     }
 

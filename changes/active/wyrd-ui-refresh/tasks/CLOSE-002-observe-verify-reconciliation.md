@@ -114,6 +114,103 @@ Proof: real OTLP → server/Bifrost → shared loader and authenticated browser 
 Overview fixtures/assertions to these populations and meaningful approximate
 accuracy. Native scan/plan and count proof is recorded with this scenario.
 
+Evidence (commits `ddc34f2b0`, `d745f559e`; paths under
+`crates/wyrd/wyrd-server/wyrd-ui/`):
+
+- **Retained / adapted / removed.**
+  - Retained: the root-span tiles and three trends, the entry-span Service
+    rows, log totals, six Recent failures, the two whole-range selectors
+    (read 201, list 200), contextual Traces/Logs/trace/Service Card links,
+    URL state, brushing, Open in Query and `?/save` → `overviewDashboard`
+    (its panels carry the chart reads' expanded SQL and typed binds). No
+    GenAI tab, coverage prose, Card hydration or UI span dedup was restored.
+  - Adapted (`observe.ts::overviewQueries/loadObserveOverview`):
+    `approx_percentile_cont` for totals, latency chart and Service p95;
+    `date_bin($3::interval, start_time_unix_nano, $1::timestamptz)` for all
+    three charts; the Service preview adds `error_rate`, orders by
+    `error_rate DESC NULLS LAST` then name/version/environment `ASC NULLS
+    LAST`, `LIMIT 12` (`OVERVIEW_SERVICES = 12`; selectors keep
+    `OVERVIEW_CHOICES = 200`); a tenth read `count(DISTINCT service_name)`
+    over the same entry spans and selection feeds "Traced services".
+    `loadObserveOverview` is now synchronous and returns each section as its
+    own promise, one `executor.run` per read; the host returns it unawaited so
+    SvelteKit streams each section. The page renders each tile, trend, table
+    and failure list in its own `{#await}` with local loading, denied/failed
+    (`Not readable`/`Unavailable` + code) and empty states; the Service
+    table's empty state distinguishes "No traces in this range" from "No
+    service matches these filters".
+  - `plot.ts::timeSeries`: every row is one point as SQL produced it; the
+    per-instant summation, total ranking and "other" tail fold are removed.
+    `Chart` still draws the first `MAX_SERIES` and lists the rest to choose;
+    Metrics' SQL-owned ranking (`recordedSeries`, `rank <= MAX_SERIES`) is
+    unchanged.
+  - Removed: page-wide trace denied/error/empty gates and their "Try again"
+    banner (sections fail locally; reload reruns), the `truncated` flag and
+    its footer, the client-computed Service error rate, the 9-read batch.
+- **Unit** (`src/lib/ui-pages.test.ts`): :2000 trend layout and Open in
+  Query carrying the approximate SQL and range binds; :2086 ten separate
+  one-request reads; a held chart read leaves tiles (`9`, Services `2`),
+  rows and failures rendered while the trend shows "Running query", then
+  draws on release; logs denied stays local; traces denied shows each trace
+  tile/table/failures/chart refused with its code while logs count `1`;
+  empty traces show `observe-empty`, `—` requests and a counted `0`
+  Services; unmatched selection shows `observe-no-match`; 503 is
+  `Unavailable` + code per section. `src/lib/ui-library.test.ts:352`: 21
+  series list 21, draw 20, no "other"; duplicate instants are not summed.
+- **Native loader** (`src/lib/ui-library.integration.test.ts`): :714
+  real OTLP roots+children, retried export, 3 Service versions over 2
+  environments: totals `[10, 2, 20, 100]`; range-start buckets; preview
+  ordered staging 100% → production 11.11% → inventory 0%; count `2`
+  (checkout once), staging `1`, foreign tenant `0`. :768 202 unequal roots
+  over three buckets plus 13 worker Services (16 Service versions, 15
+  names; `fast` in two versions/environments counted once): preview equals
+  the independently sorted top 12; count `15`; staging/service selections
+  narrow count and preview together.
+- **Approximate accuracy** (:768): populations of ≥20 assert ≤5% relative
+  error against exact continuous percentiles; observed max 1.86% (whole
+  p50/p95, two bucket p50/p95, Service p95s). Smaller populations (2-root
+  bucket, 1-span workers) assert the estimate lies within the population's
+  min/max; the 2-root p95 reads 900 against exact 857 (t-digest, expected).
+- **Statement counts**: 10 Bifrost `bifrost.query` requests, one wave, at
+  10 roots/3 versions and at 202 roots/16 versions, and under selection and
+  foreign tenant (:714, :768, unit :2086). Saving a copy reads none.
+- **Browser** (`src/lib/ui-pages.integration.test.ts:747`): with 13 extra
+  worker Services the tile reads `15`, the table lists the 12 expected rows
+  in order (staging checkout row `1, 1, 100%, 1 s`); staging narrows tile to
+  `1` and table to one row. :923 a `supportGate` holds the three trend reads
+  (`^SELECT date_bin`): requests `10`, Services `15`, 12 rows and failures
+  render while all three trends show "Running query"; release draws them.
+  Save as dashboard, viewer execution, links, denied-logs reader and
+  light/dark widths are retained and pass.
+- **Native pruning** (`ui-pages.integration.test.ts:5735`, reusing
+  `scanWork` over `EXPLAIN ANALYZE`): two batches (alpha/production 01:00,
+  beta/staging 04:00) flushed separately. Whole range: all ten reads open 2
+  files, one scan each. Range to 02:00: all ten open 1. `service = beta`:
+  the eight selected reads open 1 (`required_guarantees=[service_name in
+  (beta)]`), the two selectors open 2 by design.
+- **Commands:**
+  - `pnpm --dir crates/wyrd/wyrd-server/wyrd-ui exec vitest run src/lib`:
+    198 passed.
+  - `mise exec -- scripts/postgres/with-test-postgres.sh -- env WYRD_UI_INTEGRATION=1 pnpm --dir crates/wyrd/wyrd-server/wyrd-ui test src/lib/ui-library.integration.test.ts -t '^Overview '`:
+    2 passed (first run failed the 2-root p95 at 5.02%; the assertion was
+    narrowed to populations ≥20 as the design requires, not the bound widened).
+  - The same with `src/lib/ui-pages.integration.test.ts` and `-t` for
+    `^Observe Overview investigates one population and opens each signal with its context$`,
+    `the Overview reads prune span and log files`, and the shared-renderer
+    regression `^(authenticated logs investigation|a dashboard reads every panel in one execution per range, edits as a draft, merges a stale save and duplicates)$`:
+    1, 1, 2 passed.
+  - `mise run ui:check`: exit 0, 198 passed, svelte-check 0 errors.
+    `git diff --check`: clean. `codegen:check` not applicable (no
+    schema/catalog/error change).
+- **Limitations:**
+  - Counts are Bifrost wire statements at the executor; PostgreSQL
+    control/auth statements and browser HTTP requests were not captured
+    with `StatementCapture` for this page.
+  - SSR HTML now carries section placeholders; values arrive as streamed
+    chunks in the same response (no extra browser request).
+  - Abort of an unsettled section on navigation relies on the existing
+    `request.signal`; not separately asserted here (scenario 10).
+
 ### 2. Traces and Spans keep their different investigation populations
 
 Maps: REQ-001/032.

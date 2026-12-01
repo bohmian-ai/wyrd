@@ -1,22 +1,28 @@
 //! Bifrost's Vortex data-file format owner.
 //!
 //! Every Bifrost Vortex object is written through [`BifrostVortexWriter`] on a
-//! bounded fork of one process session, and every read opens it on a bounded
-//! fork of the same session. The fork keeps one CPU chunk in flight, writes
-//! only the frozen core edition plus Wyrd's owned `wyrd2026.11.0` layouts, and
-//! decodes only the bounded encodings. Vortex allocations are not individually
-//! reserved: the callers' existing Oracle pool and Scribe reservations charge
-//! the work, as they charge the Parquet path. [`seal`] owns the keyed metadata that binds each file to
-//! its tenant, original Arrow schema and writer recipe.
+//! fork of one process session, and every read opens it on a fork of the same
+//! session. The fork enables the frozen core edition plus Wyrd's owned
+//! `wyrd2026.11.0` layouts; allocation, compression and decoding are
+//! upstream's, and the callers' existing Oracle pool and Scribe reservations
+//! charge the work as they charge the Parquet path. [`seal`] owns the keyed
+//! metadata that binds each file to its tenant, original Arrow schema and
+//! writer recipe.
 //!
 //! Wyrd decides which Arrow types its tables write. Vortex cannot carry Arrow
 //! `FixedSizeBinary`, so [`storage_schema`] stores those columns as `Binary`
 //! and the sealed schema keeps the original width; a reader casts back through
-//! DataFusion's schema adapter. Vortex's bounded import owns which other types
-//! it admits.
+//! DataFusion's schema adapter. Vortex's Arrow import owns which other types it
+//! admits.
 
+pub mod bloom;
+pub mod edition;
 pub mod evidence;
+pub mod list;
 pub mod seal;
+#[cfg(test)]
+mod test_session;
+pub mod variant;
 
 use std::collections::HashMap;
 use std::io::Write;
@@ -28,10 +34,10 @@ use arrow::error::ArrowError;
 use serde::{Deserialize, Serialize};
 use vortex::VortexSessionDefault;
 use vortex::arrow::ArrowSessionExt;
-use vortex::bounded::{BOUNDED_CORE_EDITION, bounded_write_strategy_builder, fork_bounded_session};
-use vortex::buffer::BufferAllocatorRef;
 use vortex::dtype::{DType, FieldPath};
+use vortex::editions::{CORE_2026_08_3, EditionId, EditionSessionExt, EnabledEditions};
 use vortex::error::{VortexError, VortexResult};
+use vortex::file::WriteStrategyBuilder;
 use vortex::file::{
     OpenOptionsSessionExt, VortexFile, WriteOptionsSessionExt, WriteSummary, Writer,
 };
@@ -41,13 +47,14 @@ use vortex::io::session::RuntimeSessionExt;
 use vortex::io::{IoBuf, VortexWrite};
 use vortex::layout::scan::split_by::SplitBy;
 use vortex::session::VortexSession;
-use vortex_wyrd::variant::WyrdVariant;
-use vortex_wyrd::{BloomColumn, WYRD_2026_11_0, wyrd_table_strategy};
+use variant::WyrdVariant;
 use wyrd_spec::DataTenantId;
 use wyrd_types::variant::{is_variant, variant_storage_type};
 
 use crate::parquet::writer_properties::BLOOM_FPP;
 use crate::tables::fields::PARQUET_FIELD_ID;
+
+use edition::{BloomColumn, WYRD_2026_11_0, wyrd_table_strategy};
 
 pub use seal::{
     KEY_IDENTITY, KEY_SCHEMA, KEY_TENANT, SealRefusal, SealedObjectV1, StagedMemberFacts,
@@ -61,9 +68,12 @@ pub const VORTEX_EXTENSION: &str = "vortex";
 /// exactly the members of [`WYRD_2026_11_0`].
 pub(crate) const WRITTEN_LAYOUTS: [&str; 3] = ["wyrd.bloom.v1", "wyrd.list.v1", "wyrd.variant.v1"];
 
+/// The frozen core edition every Bifrost Vortex writer enables.
+const CORE_EDITION: EditionId = CORE_2026_08_3;
+
 /// The editions every Bifrost Vortex writer enables, in recipe order.
 pub(crate) fn written_editions() -> [String; 2] {
-    [BOUNDED_CORE_EDITION.to_string(), WYRD_2026_11_0.to_string()]
+    [CORE_EDITION.to_string(), WYRD_2026_11_0.to_string()]
 }
 
 /// One Bloom-filtered column as the recipe records it.
@@ -110,23 +120,23 @@ pub enum VortexFormatError {
 /// `wyrd` edition family, which a fresh session never does.
 static PROCESS: LazyLock<VortexSession> = LazyLock::new(|| {
     let session = VortexSession::default();
-    vortex_wyrd::initialize(&session)
+    edition::initialize(&session)
         .expect("a fresh Vortex session has no wyrd edition family declared");
     session
 });
 
-/// A bounded session that places async, IO and CPU work through `handle`.
-///
-/// The fork enables `wyrd2026.11.0` next to the frozen core edition and
-/// registers `wyrd.variant_get`. Its allocator holds no budget.
+/// A session of the process session that enables the frozen core edition
+/// and `wyrd2026.11.0` for writing and places async, IO and CPU work through
+/// `handle`. Allocation, compression and decoding are upstream's.
 ///
 /// # Errors
 ///
-/// Returns the Vortex error when the process session cannot be forked or the
-/// Wyrd edition cannot be enabled.
-pub fn bounded_session(handle: Handle) -> VortexResult<VortexSession> {
-    let session = fork_bounded_session(&PROCESS, BufferAllocatorRef::statically_allocated())?;
-    vortex_wyrd::initialize(&session)?;
+/// Returns the Vortex error when an edition cannot be enabled.
+pub fn bifrost_session(handle: Handle) -> VortexResult<VortexSession> {
+    let session = PROCESS.fork();
+    session.register(EnabledEditions::default());
+    session.enable_edition(CORE_EDITION)?;
+    session.enable_edition(WYRD_2026_11_0)?;
     Ok(session.with_handle(handle))
 }
 
@@ -317,8 +327,8 @@ impl<W: Write + Send + 'static> BifrostVortexWriter<W> {
             })
             .collect::<VortexResult<Vec<_>>>()?;
         let runtime = CurrentThreadRuntime::new();
-        let session = bounded_session(runtime.handle())?;
-        let strategy = bounded_write_strategy_builder(&session)
+        let session = bifrost_session(runtime.handle())?;
+        let strategy = WriteStrategyBuilder::from_session(&session)
             .with_table_customizer(move |table| wyrd_table_strategy(table, &columns))
             .build();
         let sink = Arc::new(Mutex::new(sink));
@@ -454,7 +464,7 @@ impl SealedRun {
     /// not prove `tenant` or is inconsistent.
     pub fn open(path: &std::path::Path, tenant: DataTenantId) -> Result<Self, VortexFormatError> {
         let runtime = CurrentThreadRuntime::new();
-        let session = bounded_session(runtime.handle())?;
+        let session = bifrost_session(runtime.handle())?;
         let file = runtime.block_on(session.open_options().include_metadata().open_path(path))?;
         let seal = VortexSeal::read(&file, tenant)?;
         Ok(Self {
@@ -476,7 +486,7 @@ impl SealedRun {
     /// names no tenant.
     pub fn open_recovered(path: &std::path::Path) -> Result<Self, VortexFormatError> {
         let runtime = CurrentThreadRuntime::new();
-        let session = bounded_session(runtime.handle())?;
+        let session = bifrost_session(runtime.handle())?;
         let file = runtime.block_on(session.open_options().include_metadata().open_path(path))?;
         let tenant = file
             .metadata_segment(KEY_TENANT)
@@ -849,7 +859,7 @@ pub(crate) mod tests {
     /// # Panics
     /// Panics when the file does not open.
     pub(crate) fn open(bytes: Vec<u8>) -> vortex::file::VortexFile {
-        bounded_session(CurrentThreadRuntime::new().handle())
+        bifrost_session(CurrentThreadRuntime::new().handle())
             .expect("session")
             .open_options()
             .include_metadata()

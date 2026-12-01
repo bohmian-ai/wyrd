@@ -18,8 +18,10 @@ use vortex::array::scalar::Scalar;
 use vortex::dtype::FieldPath;
 use vortex::expr::stats::{Precision, Stat};
 use vortex::file::Footer;
+use vortex::layout::LayoutRef;
 
 use super::VortexFormatError;
+use super::variant::{VariantBytes, WyrdVariant};
 
 /// Value of `stat` the footer records for top-level `column`, if any, and
 /// whether it is exact.
@@ -161,32 +163,76 @@ pub(crate) fn field_names(path: &FieldPath) -> Vec<&str> {
 }
 
 /// Exact uncompressed bytes of every leaf the footer records statistics for,
-/// keyed by the leaf's field names from the top-level column down.
+/// keyed by the leaf's field names from the top-level column down, plus one
+/// entry per Variant layout keyed by its top-level column alone.
 ///
 /// A leaf is an entry no other entry lies beneath; a nested struct's own
 /// trailing entry is therefore never counted beside its children. A leaf
-/// without an exact uncompressed size is left out.
+/// without an exact uncompressed size is left out. File statistics hold
+/// nothing for a Variant, at any depth, so its column total comes from the
+/// [`VariantBytes`] its `wyrd.variant.v1` layout records instead.
 fn leaf_sizes(footer: &Footer) -> Vec<(Vec<&str>, u64)> {
+    let mut sizes: Vec<(Vec<&str>, u64)> = variant_bytes(footer)
+        .into_iter()
+        .map(|(column, bytes)| (vec![column], bytes.total))
+        .collect();
     let Some(statistics) = footer.statistics() else {
-        return Vec::new();
+        return sizes;
     };
     let paths = statistics.paths();
     let requested = Stat::UncompressedSizeInBytes.aggregate_fn();
-    paths
-        .iter()
-        .enumerate()
-        .filter(|(_, path)| {
-            !paths.iter().any(|other| {
-                other.parts().len() > path.parts().len() && other.parts().starts_with(path.parts())
+    sizes.extend(
+        paths
+            .iter()
+            .enumerate()
+            .filter(|(_, path)| {
+                !paths.iter().any(|other| {
+                    other.parts().len() > path.parts().len()
+                        && other.parts().starts_with(path.parts())
+                })
             })
-        })
-        .filter_map(|(index, path)| {
-            let (aggregates, _) = statistics.get(index);
-            let size = match aggregates.get(requested.as_ref()?) {
-                Precision::Exact(size) => size.as_primitive_opt()?.typed_value::<u64>()?,
-                Precision::Inexact(_) | Precision::Absent => return None,
-            };
-            Some((field_names(path), size))
+            .filter_map(|(index, path)| {
+                let (aggregates, _) = statistics.get(index);
+                let size = match aggregates.get(requested.as_ref()?) {
+                    Precision::Exact(size) => size.as_primitive_opt()?.typed_value::<u64>()?,
+                    Precision::Inexact(_) | Precision::Absent => return None,
+                };
+                Some((field_names(path), size))
+            }),
+    );
+    sizes
+}
+
+/// The [`VariantBytes`] of every `wyrd.variant.v1` layout in the footer, at
+/// any Struct or List depth, with the top-level column it lies beneath.
+fn variant_bytes(footer: &Footer) -> Vec<(&str, VariantBytes)> {
+    fn collect(layout: &LayoutRef, bytes: &mut VariantBytes) {
+        if let Some(variant) = layout.as_opt::<WyrdVariant>() {
+            bytes.add(variant.data().bytes());
+            return;
+        }
+        // A child that cannot be read here fails the scan that needs it; this
+        // metric only counts what it can see.
+        for child in layout.children().into_iter().flatten() {
+            collect(&child, bytes);
+        }
+    }
+    let root = footer.layout();
+    let Ok(children) = root.children() else {
+        return Vec::new();
+    };
+    let names = footer
+        .dtype()
+        .as_struct_fields_opt()
+        .map(|fields| fields.names().iter().collect::<Vec<_>>())
+        .unwrap_or_default();
+    names
+        .into_iter()
+        .zip(children)
+        .filter_map(|(name, child)| {
+            let mut bytes = VariantBytes::default();
+            collect(&child, &mut bytes);
+            (bytes != VariantBytes::default()).then_some((name.as_ref(), bytes))
         })
         .collect()
 }
@@ -225,34 +271,117 @@ pub fn row_bytes(footer: &Footer, schema: &Schema, columns: Option<&[usize]>) ->
 
 /// Share of the object's Variant bytes left in residual `value` leaves.
 ///
-/// Exactly the Parquet definition: over every Variant column of `logical`,
-/// the top-level residual `value` leaf's uncompressed bytes divided by the
-/// uncompressed bytes of every leaf beneath the column except `metadata`.
-/// `None` when the object holds no such bytes.
+/// The Parquet definition: over every Variant field at any Struct or List
+/// depth, the root residual `value` bytes divided by the bytes of every leaf
+/// of the field except `metadata`, which are the `value` and the whole
+/// `typed_value` subtree. All sizes are uncompressed, as each
+/// `wyrd.variant.v1` layout records them. `None` when the object holds no
+/// such bytes.
 #[must_use]
-pub fn variant_residual_share(footer: &Footer, logical: &Schema) -> Option<f64> {
-    let variants = logical
-        .fields()
-        .iter()
-        .filter(|field| wyrd_types::variant::is_variant(field))
-        .map(|field| field.name().as_str())
-        .collect::<Vec<_>>();
+pub fn variant_residual_share(footer: &Footer) -> Option<f64> {
     let mut residual = 0_u64;
     let mut total = 0_u64;
-    for (names, size) in leaf_sizes(footer) {
-        let Some((column, below)) = names.split_first() else {
-            continue;
-        };
-        if !variants.contains(column) || below == ["metadata"] {
-            continue;
-        }
-        total = total.saturating_add(size);
-        if below == ["value"] {
-            residual = residual.saturating_add(size);
-        }
+    for (_, bytes) in variant_bytes(footer) {
+        residual = residual.saturating_add(bytes.value);
+        total = total
+            .saturating_add(bytes.value)
+            .saturating_add(bytes.typed_value);
     }
     if total == 0 {
         return None;
     }
     Some(residual.to_f64()? / total.to_f64()?)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use arrow::array::{ArrayRef, RecordBatch, StringArray};
+    use arrow::datatypes::{DataType, Field, Schema};
+    use iceberg::writer::file_writer::variant_shredding::{VariantLayout, VariantSampler};
+    use wyrd_spec::DataTenantId;
+
+    use super::variant_residual_share;
+    use crate::vortex::tests::{open, write_sealed};
+
+    /// The share of `batch` written through the Bifrost Vortex writer,
+    /// shredded with `layout`'s Variant layout.
+    fn share(batch: &RecordBatch, layout: &VariantLayout) -> Option<f64> {
+        let shredded = layout.shred(batch).expect("shred");
+        let file = open(write_sealed(&shredded, &[], DataTenantId::new_v7()));
+        variant_residual_share(file.footer())
+    }
+
+    /// An unshredded column is all residual and a fully shredded one mostly
+    /// not, whether the Variant is a column or inside a List of Structs.
+    #[test]
+    fn residual_share_measures_unshredded_bytes() {
+        let json: ArrayRef = Arc::new(StringArray::from_iter_values(
+            (0..1_000).map(|row| format!(r#"{{"a":{row},"b":"text {row}"}}"#)),
+        ));
+        let variant: ArrayRef = parquet_variant_compute::json_to_variant(&json)
+            .expect("valid JSON")
+            .into();
+        let variant = arrow::compute::cast(&variant, &wyrd_types::variant::variant_storage_type())
+            .expect("Variant storage");
+        let schema = Arc::new(Schema::new(vec![wyrd_types::variant::variant_field(
+            "v", true,
+        )]));
+        let batch = RecordBatch::try_new(Arc::clone(&schema), vec![variant]).expect("batch");
+
+        assert_eq!(share(&batch, &VariantLayout::default()), Some(1.0));
+
+        let policy = crate::parquet::BIFROST_VARIANT_SHREDDING;
+        let mut sampler = VariantSampler::new(&schema, policy, 0, &[batch.num_rows()]);
+        sampler
+            .offer(&batch, &vec![0; batch.num_rows()], 0)
+            .expect("sample");
+        let shredded = share(&batch, &sampler.layout()).expect("Variant bytes");
+        assert!(
+            shredded < 0.5,
+            "shredded keys leave the residual: {shredded}"
+        );
+
+        let attributes = wyrd_types::variant::variant_field("attributes", true);
+        let element = Field::new(
+            "element",
+            DataType::Struct(vec![attributes.clone()].into()),
+            true,
+        );
+        let events = arrow::array::ListArray::new(
+            Arc::new(element.clone()),
+            arrow::buffer::OffsetBuffer::from_lengths(vec![1; batch.num_rows()]),
+            Arc::new(arrow::array::StructArray::new(
+                vec![attributes].into(),
+                vec![Arc::clone(batch.column(0))],
+                None,
+            )),
+            None,
+        );
+        let nested = Arc::new(Schema::new(vec![Field::new(
+            "events",
+            DataType::List(Arc::new(element)),
+            true,
+        )]));
+        let nested_batch =
+            RecordBatch::try_new(Arc::clone(&nested), vec![Arc::new(events)]).expect("batch");
+        assert_eq!(share(&nested_batch, &VariantLayout::default()), Some(1.0));
+        let mut sampler = VariantSampler::new(&nested, policy, 0, &[nested_batch.num_rows()]);
+        sampler
+            .offer(&nested_batch, &vec![0; nested_batch.num_rows()], 0)
+            .expect("sample");
+        let nested_share = share(&nested_batch, &sampler.layout()).expect("Variant bytes");
+        assert!(
+            nested_share < 0.5,
+            "nested keys leave the residual: {nested_share}"
+        );
+
+        let plain = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![Field::new("v", DataType::Utf8, true)])),
+            vec![Arc::new(StringArray::from(vec![Some("a"), None]))],
+        )
+        .expect("batch");
+        assert_eq!(share(&plain, &VariantLayout::default()), None);
+    }
 }

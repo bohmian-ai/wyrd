@@ -1,0 +1,335 @@
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: Copyright the Vortex contributors
+
+use std::error::Error;
+use std::sync::Arc;
+
+use arrow::array::{ArrayRef as ArrowArrayRef, RecordBatch, StringArray};
+use arrow::util::pretty::pretty_format_batches;
+use arrow_schema::{DataType, Field, Schema};
+use bytes::Bytes;
+use datafusion::common::ScalarValue;
+use datafusion::common::config::ConfigOptions;
+use datafusion::datasource::listing::{
+    ListingOptions, ListingTable, ListingTableConfig, ListingTableUrl,
+};
+use datafusion::functions_variant::get::VariantGet;
+use datafusion::logical_expr::{Expr, ScalarUDF, col, lit};
+use datafusion::physical_expr::{PhysicalExpr, ScalarFunctionExpr};
+use datafusion::physical_plan::{ExecutionPlan, collect, expressions as df_expr};
+use datafusion::prelude::SessionContext;
+use object_store::ObjectStoreExt;
+use object_store::memory::InMemory;
+use object_store::path::Path;
+use vortex::VortexSessionDefault;
+use vortex::array::arrays::ConstantArray;
+use vortex::array::builtins::ArrayBuiltins;
+use vortex::array::{Canonical, IntoArray, VortexSessionExecute};
+use vortex::arrow::ArrowSessionExt;
+use vortex::expr::ArrayExprExt;
+use vortex::session::VortexSession;
+use vortex_datafusion::{VortexFormat, VortexTableOptions};
+
+use super::expression_converter;
+use crate::vortex::edition::initialize;
+use crate::vortex::test_session::assert_arrays_eq;
+
+type TestResult = Result<(), Box<dyn Error>>;
+
+/// A session that knows the Wyrd layouts and [`super::WyrdVariantGet`].
+fn session() -> Result<VortexSession, Box<dyn Error>> {
+    let session = VortexSession::default();
+    initialize(&session)?;
+    Ok(session)
+}
+
+/// A Variant column of objects, arrays, scalars, a Variant null and a SQL null row, unshredded or
+/// shredded on `a.b` and `s`.
+fn variant_batch(shredded: bool) -> Result<RecordBatch, Box<dyn Error>> {
+    let json: ArrowArrayRef = Arc::new(StringArray::from(vec![
+        Some(
+            r#"{"a": {"b": 1}, "a.b": "dot", "": "empty", "arr": [10, "x", {"k": true}], "s": "hi", "n": null}"#,
+        ),
+        Some(r#"{"a": {"b": "two"}, "arr": [], "s": 5}"#),
+        None,
+        Some(r#""scalar""#),
+        Some(r#"{"a": null, "arr": [1.5, null], "s": {"nested": [1, 2]}}"#),
+    ]));
+    let mut variant = parquet_variant_compute::json_to_variant(&json)?;
+    if shredded {
+        let shredding = DataType::Struct(
+            vec![
+                Field::new(
+                    "a",
+                    DataType::Struct(vec![Field::new("b", DataType::Int64, true)].into()),
+                    true,
+                ),
+                Field::new("s", DataType::Utf8, true),
+            ]
+            .into(),
+        );
+        variant = parquet_variant_compute::shred_variant(&variant, &shredding)?;
+    }
+    let field = variant.field("v");
+    Ok(RecordBatch::try_new(
+        Arc::new(Schema::new(vec![field])),
+        vec![ArrowArrayRef::from(variant)],
+    )?)
+}
+
+/// `variant_get` (`text` false) or `variant_get_text` over column `v` and `path`.
+fn variant_get_expr(
+    text: bool,
+    path: Vec<Arc<dyn PhysicalExpr>>,
+    schema: &Schema,
+) -> Result<Arc<dyn PhysicalExpr>, Box<dyn Error>> {
+    let mut args: Vec<Arc<dyn PhysicalExpr>> = vec![Arc::new(df_expr::Column::new("v", 0))];
+    args.extend(path);
+    Ok(Arc::new(ScalarFunctionExpr::try_new(
+        Arc::new(ScalarUDF::from(VariantGet::new(text))),
+        args,
+        schema,
+        Arc::new(ConfigOptions::default()),
+    )?))
+}
+
+/// Converts `expr` with the Bifrost converter, then evaluates it in Vortex over `batch`, whole
+/// and as one constant row at a time, and asserts each result equals DataFusion's, or that both
+/// fail.
+fn assert_converted_matches(expr: &Arc<dyn PhysicalExpr>, batch: &RecordBatch) -> TestResult {
+    let session = session()?;
+    let converted = expression_converter(&session)
+        .try_convert(expr, &batch.schema())?
+        .ok_or_else(|| format!("expected native conversion for {expr}"))?;
+    for constant in [false, true] {
+        let batches = if constant {
+            (0..batch.num_rows())
+                .map(|row| batch.slice(row, 1))
+                .collect()
+        } else {
+            vec![batch.clone()]
+        };
+        for batch in batches {
+            let mut ctx = session.create_execution_ctx();
+            let mut input = session
+                .arrow()
+                .from_arrow_record_batch(batch.clone(), &batch.schema())?;
+            if constant {
+                input = ConstantArray::new(input.execute_scalar(0, &mut ctx)?, 1).into_array();
+            }
+            let actual = input
+                .apply(&converted)?
+                .execute::<Canonical>(&mut ctx)
+                .map(IntoArray::into_array);
+            let expected = expr
+                .evaluate(&batch)
+                .and_then(|value| value.into_array(batch.num_rows()));
+            match (actual, expected) {
+                (Ok(actual), Ok(expected)) => {
+                    let expected = session
+                        .arrow()
+                        .from_arrow_array(expected, expr.return_field(&batch.schema())?.as_ref())?;
+                    let (actual_dtype, expected_dtype) =
+                        (actual.dtype().as_nullable(), expected.dtype().as_nullable());
+                    assert_arrays_eq(
+                        &actual.cast(actual_dtype)?,
+                        &expected.cast(expected_dtype)?,
+                        &mut ctx,
+                    );
+                }
+                (Err(_), Err(_)) => {}
+                (actual, expected) => {
+                    return Err(format!(
+                        "evaluation mismatch for {expr}: Vortex {actual:?}, DataFusion {expected:?}"
+                    )
+                    .into());
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// `variant_get` and `variant_get_text` over a literal path run in Vortex and return what
+/// DataFusion returns, for shredded and unshredded storage, literal dotted and empty keys,
+/// indexes, missing steps, Variant nulls and null rows.
+#[test]
+fn test_variant_get_matches_datafusion() -> TestResult {
+    let paths: [(&str, Vec<ScalarValue>); 12] = [
+        ("nested_key", vec!["a".into(), "b".into()]),
+        ("dotted_key", vec!["a.b".into()]),
+        ("empty_key", vec!["".into()]),
+        ("shredded_leaf", vec!["s".into()]),
+        ("object", vec!["a".into()]),
+        ("array", vec!["arr".into()]),
+        ("index", vec!["arr".into(), ScalarValue::Int64(Some(1))]),
+        (
+            "index_then_key",
+            vec!["arr".into(), ScalarValue::Int32(Some(2)), "k".into()],
+        ),
+        (
+            "negative_index",
+            vec!["arr".into(), ScalarValue::Int64(Some(-1))],
+        ),
+        (
+            "out_of_range_index",
+            vec!["arr".into(), ScalarValue::Int64(Some(9))],
+        ),
+        ("missing_key", vec!["missing".into()]),
+        ("variant_null", vec!["n".into()]),
+    ];
+    let mut cases = 0;
+    for (name, path) in paths {
+        for text in [false, true] {
+            for shredded in [false, true] {
+                let batch = variant_batch(shredded)?;
+                let literals = path
+                    .iter()
+                    .map(|step| {
+                        Arc::new(df_expr::Literal::new(step.clone())) as Arc<dyn PhysicalExpr>
+                    })
+                    .collect();
+                let expr = variant_get_expr(text, literals, &batch.schema())?;
+                assert_converted_matches(&expr, &batch).map_err(|error| {
+                    format!("case {name}, text {text}, shredded {shredded}: {error}")
+                })?;
+                cases += 1;
+            }
+        }
+    }
+    assert_eq!(cases, 48);
+    Ok(())
+}
+
+/// A path DataFusion must resolve row by row, or one with a SQL null step, stays in DataFusion.
+#[test]
+fn test_variant_get_with_non_literal_path_is_not_converted() -> TestResult {
+    let batch = variant_batch(false)?;
+    let mut fields = batch.schema().fields().to_vec();
+    fields.push(Arc::new(Field::new("key", DataType::Utf8, true)));
+    let schema = Schema::new(fields);
+    let session = session()?;
+    let converter = expression_converter(&session);
+    let paths: [(&str, Vec<Arc<dyn PhysicalExpr>>); 2] = [
+        (
+            "null_key",
+            vec![Arc::new(df_expr::Literal::new(ScalarValue::Utf8(None)))],
+        ),
+        (
+            "column_key",
+            vec![
+                Arc::new(df_expr::Literal::new(ScalarValue::from("a"))),
+                Arc::new(df_expr::Column::new("key", 1)),
+            ],
+        ),
+    ];
+    for (name, path) in paths {
+        for text in [false, true] {
+            let expr = variant_get_expr(text, path.clone(), &schema)?;
+            assert_eq!(
+                converter.try_convert(&expr, &schema)?,
+                None,
+                "case {name}, text {text}"
+            );
+        }
+    }
+    Ok(())
+}
+
+fn variant_get(text: bool, path: Vec<Expr>) -> Expr {
+    let mut args = vec![col("v")];
+    args.extend(path);
+    ScalarUDF::from(VariantGet::new(text)).call(args)
+}
+
+/// The sum of metric `name` over every node of `plan`.
+fn metric(plan: &Arc<dyn ExecutionPlan>, name: &str) -> usize {
+    plan.metrics()
+        .and_then(|metrics| metrics.sum_by_name(name))
+        .map_or(0, |metric| metric.as_usize())
+        + plan
+            .children()
+            .into_iter()
+            .map(|child| metric(child, name))
+            .sum::<usize>()
+}
+
+/// Projected and filtered `variant_get` and `variant_get_text` calls over a file the Bifrost
+/// writer wrote, natively evaluated when projection pushdown is on, return DataFusion's own rows,
+/// and the scan's metrics report where each ran.
+#[tokio::test]
+async fn test_variant_get_query_matches_datafusion() -> TestResult {
+    let json: ArrowArrayRef = Arc::new(StringArray::from(vec![
+        Some(r#"{"a": {"b": 1}, "a.b": "dot", "arr": [10, "x"], "s": "hi", "n": null}"#),
+        Some(r#"{"a": {"b": "two"}, "arr": [], "s": 5}"#),
+        None,
+        Some(r#"{"a": null, "arr": [1.5, null], "s": "hi"}"#),
+    ]));
+    let variant = parquet_variant_compute::json_to_variant(&json)?;
+    let batch = RecordBatch::try_new(
+        Arc::new(Schema::new(vec![variant.field("v")])),
+        vec![ArrowArrayRef::from(variant)],
+    )?;
+    let bytes = crate::vortex::tests::write_sealed(&batch, &[], wyrd_spec::DataTenantId::new_v7());
+
+    for projection_pushdown in [false, true] {
+        let store = Arc::new(InMemory::new());
+        store
+            .put(
+                &Path::from("files/variant.vortex"),
+                Bytes::from(bytes.clone()).into(),
+            )
+            .await?;
+        let ctx = SessionContext::new();
+        let url = ListingTableUrl::parse("memory:///files/")?;
+        ctx.runtime_env()
+            .register_object_store(url.object_store().as_ref(), store);
+        let session = session()?;
+        let mut options = VortexTableOptions::default();
+        options.projection_pushdown = projection_pushdown;
+        let format = VortexFormat::new_with_options(session.clone(), options)
+            .with_expression_converter(expression_converter(&session));
+        let config = ListingTableConfig::new(url)
+            .with_listing_options(
+                ListingOptions::new(Arc::new(format)).with_file_extension("vortex"),
+            )
+            .with_schema(batch.schema());
+        let provider = Arc::new(ListingTable::try_new(config)?);
+
+        let projection = vec![
+            variant_get(true, vec![lit("a"), lit("b")]).alias("ab"),
+            variant_get(true, vec![lit("a.b")]).alias("dotted"),
+            variant_get(true, vec![lit("arr"), lit(1i64)]).alias("second"),
+            variant_get(false, vec![lit("n")]).alias("n"),
+        ];
+        let filter = variant_get(true, vec![lit("s")]).eq(lit("hi"));
+        let plan = ctx
+            .read_table(provider)?
+            .filter(filter.clone())?
+            .select(projection.clone())?
+            .create_physical_plan()
+            .await?;
+        let vortex = collect(Arc::clone(&plan), ctx.task_ctx()).await?;
+        let expected = ctx
+            .read_batch(batch.clone())?
+            .filter(filter)?
+            .select(projection)?
+            .collect()
+            .await?;
+
+        assert_eq!(
+            pretty_format_batches(&vortex)?.to_string(),
+            pretty_format_batches(&expected)?.to_string(),
+            "projection pushdown {projection_pushdown}"
+        );
+        let placed =
+            |native: &str, residual: &str| (metric(&plan, native), metric(&plan, residual));
+        assert_eq!(placed("native_filters", "residual_filters"), (1, 0));
+        assert_eq!(
+            placed("native_projections", "residual_projections"),
+            if projection_pushdown { (4, 0) } else { (0, 4) },
+            "projection pushdown {projection_pushdown}"
+        );
+    }
+    Ok(())
+}

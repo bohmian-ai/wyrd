@@ -78,6 +78,7 @@ workspace-hack = { path = "crates/shared/workspace-hack" }
 tokio = { version = "1.49", features = ["macros", "rt-multi-thread"] }
 tokio-util = { version = "0.7", features = ["io", "rt"] }
 pin-project = "1"
+async-channel = "2.5"
 async-trait = "0.1"
 async-stream = "0.3"
 clap = { version = "4", features = ["derive", "env"] }
@@ -282,12 +283,13 @@ iceberg-compaction-core = { git = "file:///home/thorrester/Documents/GitHub/iceb
 # native DataFusion 56 universe. The Wyrd fork carries the DataFusion 56 and
 # Arrow 60.2 port plus its worker cleanup and metrics changes.
 datafusion-distributed = { git = "file:///home/thorrester/Documents/GitHub/datafusion-distributed", rev = "7f0aa22cb7904c08c263ec1e7a146f112609db73" }
-# Vortex 0.95.0 with the Wyrd fork's owned Variant/List/Bloom layouts, the
-# opener validation callback and the Variant expression converter. The
-# crates.io patches below put it on the same DataFusion 56 / Arrow 60.2 graph.
-vortex = { git = "file:///home/thorrester/Documents/GitHub/vortex", rev = "6d3da8d8be3288ff2952b2aeb7a327edbe7e2301", default-features = false, features = ["files", "parquet-variant", "zstd", "tokio", "object_store"] }
-vortex-datafusion = { git = "file:///home/thorrester/Documents/GitHub/vortex", rev = "6d3da8d8be3288ff2952b2aeb7a327edbe7e2301" }
-vortex-wyrd = { git = "file:///home/thorrester/Documents/GitHub/vortex", rev = "6d3da8d8be3288ff2952b2aeb7a327edbe7e2301" }
+# Vortex 0.95.0 with the Wyrd fork's generic primitives: fallible allocation,
+# the opener validation callback, footer and segment caches, structural
+# strategy hooks and per-function expression conversion. Bifrost's own layouts
+# live in `vala-bifrost-redux`. The crates.io patches below put it on the same
+# DataFusion 56 / Arrow 60.2 graph.
+vortex = { git = "file:///home/thorrester/Documents/GitHub/vortex", rev = "8843c82515366d95e745c3792f29fb50a45e047d", default-features = false, features = ["files", "parquet-variant", "zstd", "tokio", "object_store"] }
+vortex-datafusion = { git = "file:///home/thorrester/Documents/GitHub/vortex", rev = "8843c82515366d95e745c3792f29fb50a45e047d" }
 
 # The Wyrd DataFusion fork (56.0.0 plus nested-field access, UDF input
 # requirements, nested statistics pruning, the Variant functions, the per-file

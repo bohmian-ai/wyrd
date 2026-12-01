@@ -1419,10 +1419,7 @@ fn inspect_sealed_artifact(
         schema_fingerprint: hex::encode(
             crate::schema::SchemaFingerprint::from_arrow_schema_exact(expected_schema).0,
         ),
-        variant_residual_share: crate::vortex::evidence::variant_residual_share(
-            footer,
-            expected_schema,
-        ),
+        variant_residual_share: crate::vortex::evidence::variant_residual_share(footer),
     })
 }
 

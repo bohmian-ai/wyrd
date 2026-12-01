@@ -42,7 +42,7 @@ use wyrd_spec::vala::error::BifrostError;
 
 use super::exec::{HotObjects, mark_vortex_stale};
 use crate::storage::RangeCache;
-use crate::vortex::{SealRefusal, VortexSeal, bounded_session, storage_schema};
+use crate::vortex::{SealRefusal, VortexSeal, bifrost_session, storage_schema};
 
 /// One object's Vortex reads, failing as stale when the object is gone.
 ///
@@ -263,7 +263,7 @@ pub(super) fn vortex_source(
     tenant: DataTenantId,
     schema: &SchemaRef,
 ) -> DataFusionResult<Arc<dyn FileSource>> {
-    let session = bounded_session(TokioRuntime::current())
+    let session = bifrost_session(TokioRuntime::current())
         .map_err(|error| DataFusionError::External(Box::new(error)))?;
     let (store, cache, ranges) = match objects {
         HotObjects::Warehouse(storage) => (
@@ -282,7 +282,9 @@ pub(super) fn vortex_source(
         ranges,
         tenant,
     };
+    let converter = crate::vortex::variant::get::expression_converter(&session);
     let source = VortexSource::new(TableSchema::from(Arc::clone(schema)), session)
+        .with_expression_converter(converter)
         .with_vortex_reader_factory(Arc::new(factory))
         .with_projection_pushdown(true)
         .with_scan_concurrency(1);

@@ -56,6 +56,7 @@ arrow-schema = { workspace = true }
 parquet = { workspace = true, features = ["async"] }
 parquet-variant = { workspace = true }
 parquet-variant-compute = { workspace = true }
+async-channel = { workspace = true }
 iceberg = { workspace = true }
 iceberg-datafusion = { workspace = true }
 iceberg-catalog-sql = { workspace = true }
@@ -72,7 +73,6 @@ datafusion-datasource = { workspace = true }
 datafusion-proto = { workspace = true }
 vortex = { workspace = true }
 vortex-datafusion = { workspace = true }
-vortex-wyrd = { workspace = true }
 object_store = { workspace = true }
 crc32c = { workspace = true }
 rustix = { workspace = true }
@@ -117,6 +117,7 @@ wyrd-telemetry = { workspace = true, features = ["test-support"] }
 iceberg-catalog-sql = { workspace = true }
 datafusion-distributed = { workspace = true }
 url = { workspace = true }
+parquet-variant-json = { workspace = true }
 
 [lints]
 workspace = true

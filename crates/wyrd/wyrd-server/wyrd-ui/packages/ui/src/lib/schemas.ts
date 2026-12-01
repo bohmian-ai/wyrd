@@ -395,18 +395,23 @@ export function signalColumns(signal: Signal): readonly string[] {
   return [...new Set([...SIGNALS[signal].columns, ...SIGNALS[signal].filters, ...SIGNALS[signal].more])];
 }
 
-/** Columns that order a list's rows sharing the sort value and event time: each row's identity. A metric point list has none and is not sorted or paged. */
+/**
+ * Columns that order a list's rows sharing the sort value and event time:
+ * each row's identity. A metric point has no stored identity; its series
+ * orders points of one instant, and a page never ends inside a group of
+ * points that share both.
+ */
 export const TIES: Record<Signal, readonly string[]> = {
   traces: ['trace_id', 'span_id'],
   spans: ['trace_id', 'span_id'],
   logs: ['observed_time_unix_nano', 'wyrd_request_id'],
-  metrics: [],
+  metrics: ['series_id'],
   executions: ['execution_id']
 };
 
-/** Columns a list of `signal` sorts by on the server: its default and filter columns but its ids. */
+/** Columns a list of `signal` sorts by on the server: its default and filter columns but its ids. Recorded metric points keep their newest-first order. */
 export function sortColumns(signal: Signal): readonly string[] {
-  if (!TIES[signal].length) return [];
+  if (signal === 'metrics') return [];
   return [...new Set<string>([...SIGNALS[signal].columns, ...SIGNALS[signal].filters])].filter((column) => !(IDS as readonly string[]).includes(column));
 }
 
@@ -517,8 +522,7 @@ export const RecordTableInputSchema = z.union([
       if (input.after && input.before) context.addIssue({ code: 'custom', path: ['before'], message: 'a page reads after or before one row, not both' });
       const page = input.after ? 'after' : 'before';
       const keys = input.after ?? input.before;
-      if (keys && !TIES[input.signal].length) context.addIssue({ code: 'custom', path: [page], message: `a ${input.signal} list is not paged` });
-      else if (keys && keys.length !== cursorColumns(input.signal, input.sort).length)
+      if (keys && keys.length !== cursorColumns(input.signal, input.sort).length)
         context.addIssue({ code: 'custom', path: [page], message: `a cursor holds ${cursorColumns(input.signal, input.sort).join(', ')}` });
       knownColumns(input.signal, input.columns ?? [], columns, ['columns'], context);
       knownColumns(input.signal, (input.where ?? []).map((each) => each.column), SIGNALS[input.signal].filters, ['where'], context);

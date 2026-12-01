@@ -12,7 +12,6 @@ import {
   IDS,
   REVIEW_COLUMNS,
   SIGNALS,
-  TIES,
   cursorColumns,
   executionsById,
   withReviews,
@@ -394,8 +393,11 @@ interface OrderKey {
   readonly nullable: boolean;
 }
 
-/** A column as the order compares it: an id by its lowercase hex, which orders as its bytes. */
-const ordered = (column: string) => ((IDS as readonly string[]).includes(column) ? `encode(${column}, 'hex')` : column);
+/** Binary identity columns a list reads and orders as lowercase hex, which orders as their bytes. */
+const HEX: readonly string[] = [...IDS, 'parent_span_id', 'series_id'];
+
+/** A column as the order compares it: an id by its lowercase hex. */
+const ordered = (column: string) => (HEX.includes(column) ? `encode(${column}, 'hex')` : column);
 
 /**
  * A list's order: the sort column, event time newest first, then the ties
@@ -434,32 +436,28 @@ function beyond(binds: Binds, keys: readonly OrderKey[], values: readonly QueryP
 
 /**
  * One page of one signal, shown columns first and then its other key and
- * cursor columns, ids as lowercase hex. Traces, spans and logs read in their
- * sort order one row past the page, which says whether another page
- * follows; metric points read their newest rows.
+ * cursor columns, ids as lowercase hex. Every list reads in its sort order
+ * one row past the page, which says whether another page follows.
  */
 export function listQuery(input: Extract<RecordTableInput, { signal: Signal }>, range: AbsoluteRange, predicate?: string): Executed {
   const signal = SIGNALS[input.signal];
-  const paged = TIES[input.signal].length > 0;
   const binds = Binds.over(signal.time, range);
   binds.where(input.where).predicate(predicate);
   if (input.signal === 'traces') binds.roots(signal.table);
   const keys = orderKeys(input.signal, input);
   const cursor = input.after ?? input.before;
-  if (paged && cursor) binds.clauses.push(beyond(binds, keys, cursor, input.before !== undefined));
+  if (cursor) binds.clauses.push(beyond(binds, keys, cursor, input.before !== undefined));
   const pulls = input.signal === 'executions' && shownColumns(input).includes('pull_request') ? PULL_LINK : [];
-  const read = [...new Set([...KEY_COLUMNS[input.signal], ...pulls, ...(paged ? cursorColumns(input.signal, input.sort) : [])])]
+  const read = [...new Set([...KEY_COLUMNS[input.signal], ...pulls, ...cursorColumns(input.signal, input.sort)])]
     .filter((key) => !shownColumns(input).includes(key))
-    .map((key) => ((IDS as readonly string[]).includes(key) || key === 'parent_span_id' ? `encode(${key}, 'hex') AS ${key}` : key));
+    .map((key) => (HEX.includes(key) ? `encode(${key}, 'hex') AS ${key}` : key));
   const shown = shownColumns(input).map((column) => {
     if (input.signal !== 'metrics') return column;
     if (EXACT.includes(column)) return `CAST(${column} AS VARCHAR) AS ${column}`;
     return NESTED_EXACT[column] ? `${NESTED_EXACT[column]} AS ${column}` : column;
   });
-  const order = paged
-    ? keys.map(({ column, desc, nullable }) => `${ordered(column)} ${desc ? 'DESC' : 'ASC'}${nullable ? ` NULLS ${input.before ? 'FIRST' : 'LAST'}` : ''}`).join(', ')
-    : `${signal.time} DESC`;
-  const limit = (input.limit ?? LIST_LIMIT) + (paged ? 1 : 0);
+  const order = keys.map(({ column, desc, nullable }) => `${ordered(column)} ${desc ? 'DESC' : 'ASC'}${nullable ? ` NULLS ${input.before ? 'FIRST' : 'LAST'}` : ''}`).join(', ');
+  const limit = (input.limit ?? LIST_LIMIT) + 1;
   const table = sourceOf(input.signal, [...shownColumns(input), ...read, ...whereColumns(input.where), input.sort?.column, input.groupBy]);
   return { sql: `SELECT ${[...shown, ...read].join(', ')} FROM ${table} WHERE ${binds.sql} ORDER BY ${order} LIMIT ${limit}`, params: binds.params };
 }
@@ -482,15 +480,12 @@ const NESTED_EXACT: Readonly<Record<string, string>> = {
     "CASE WHEN negative_buckets IS NULL THEN NULL ELSE named_struct('offset', negative_buckets['offset'], 'bucket_counts', CAST(negative_buckets['bucket_counts'] AS VARCHAR[])) END"
 };
 
-/** Metric types a series chart plots; histogram and summary points are listed, never plotted. */
-const PLOTTED = "metric_type IN ('gauge', 'sum')";
-
 /** Aggregations a metric chart may apply across series at each recorded instant. Percentiles are not offered. */
 export const METRIC_AGGREGATIONS = ['sum', 'mean', 'min', 'max'] as const;
 /** One offered metric aggregation. */
 export type MetricAggregation = (typeof METRIC_AGGREGATIONS)[number];
 
-/** SQL of each aggregation over exact integers. */
+/** SQL of each aggregation, over exact integers as over doubles. */
 const AGGREGATE: Record<MetricAggregation, string> = { sum: 'sum', mean: 'avg', min: 'min', max: 'max' };
 
 /** A point's recorded meaning: points that differ in any of these never share a group. */
@@ -519,124 +514,538 @@ function groupKey(key: string, binds: Binds): string {
   return `variant_get_text(${source}, ${binds.bind(name)})`;
 }
 
-/** The read of one metric's plotted groups. */
+/** The three views of an explicit-bucket histogram; only the selected one is read. */
+export const HISTOGRAM_VIEWS = ['percentiles', 'rate', 'distribution'] as const;
+/** One histogram view; `percentiles` is the default. */
+export type HistogramView = (typeof HISTOGRAM_VIEWS)[number];
+
+/**
+ * The read of one selected metric: its name, type and unit, and for a sum or
+ * histogram its temporality (and a sum's monotonicity), which together decide
+ * its one calculation.
+ */
 export interface MetricInput {
   readonly metric: string;
+  readonly type: string;
+  readonly unit: string;
+  /** OTLP aggregation temporality: 1 delta, 2 cumulative. */
+  readonly temporality?: number;
+  readonly monotonic?: boolean;
   readonly where?: readonly Filter[];
   readonly where_sql?: string;
-  /** Replace the default aggregation across series: sum for sums, mean for gauges. */
+  /** Replace the default aggregation across series: mean for gauges, sum otherwise. */
   readonly aggregation?: MetricAggregation;
   /** Keep one group per value of each key, at most {@link MAX_GROUP_KEYS}: promoted columns or `attributes.`, `resource.` or `scope.` keys. */
   readonly by?: readonly string[];
-  /** Plot every series apart, at most {@link MAX_SERIES}, instead of aggregating across them. */
+  /** Plot the largest series apart instead of aggregating across them. */
   readonly apart?: boolean;
+  /** A histogram's view; absent, Percentiles. */
+  readonly view?: HistogramView;
+  /** The export interval in seconds a cadence probe measured; absent, the timeline uses the 15-second fallback cadence. */
+  readonly cadence?: number;
   readonly range?: Range;
 }
 
+/** How a timeline is resolved: its step and rate window in seconds. */
+export interface MetricResolution {
+  readonly step: number;
+  readonly window: number;
+}
+
 /**
- * Props of one metric: the Chart of its groups, the typed identity columns
- * that key them, and each group's Latest, Max and Mean of its plotted values.
+ * Props of one metric: its one selected Chart, the typed identity columns
+ * that key its lines, and for numeric metrics each line's Latest, Max and
+ * Mean as the chart statement computed them. A cumulative timeline names its
+ * resolution and whether a measured export cadence may refine it.
  */
 export interface MetricProps {
   readonly input: MetricInput;
   readonly chart: ChartProps;
   readonly identity: readonly string[];
-  readonly summary: Loaded<QueryResult>;
-  /** Present when the metric records explicit-bucket histogram points in the range. */
-  readonly histogram?: HistogramProps;
+  readonly summary?: Loaded<QueryResult>;
+  readonly resolution?: MetricResolution & { readonly refinable: boolean };
 }
 
-/** A Chart keyed by typed identity columns, with each line's Latest, Max and Mean. */
-export type KeyedChartProps = ChartProps & { readonly identity: readonly string[]; readonly summary: Loaded<QueryResult> };
+/** The calculation a selected metric's meaning decides. */
+export type Family = 'gauge' | 'level' | 'delta' | 'counter' | 'histogram';
+
+/** The selected metric's calculation, or `undefined` for a type this page lists under Recorded points but never plots. */
+export function familyOf(input: MetricInput): Family | undefined {
+  if (input.type === 'gauge') return 'gauge';
+  if (input.type === 'histogram') return input.temporality === 1 || input.temporality === 2 ? 'histogram' : undefined;
+  if (input.type !== 'sum') return undefined;
+  if (input.temporality === 1) return 'delta';
+  if (input.temporality !== 2 || input.monotonic === undefined) return undefined;
+  return input.monotonic ? 'counter' : 'level';
+}
+
+/** Whether the selected view is a timeline over cumulative points, whose step and window a measured cadence refines. */
+function refinable(input: MetricInput): boolean {
+  const family = familyOf(input);
+  return family === 'counter' || (family === 'histogram' && input.temporality === 2 && input.view !== 'distribution');
+}
+
+/** The slowest cadence, in seconds, assumed when none was measured, and the floor of any measured one. */
+const CADENCE_FLOOR = 15;
+/** Most timeline evaluations per displayed group: the range over the step, endpoints included. */
+const EVALUATIONS = 300;
+/** Cadences metrics are commonly exported at, in seconds; a measured interval snaps to the nearest. */
+const COMMON_CADENCES = [1, 5, 10, 15, 30, 60, 120, 300, 600] as const;
+/** Windows a cadence probe counts samples over, in seconds; the wider one only when the first measures nothing. */
+export const CADENCE_PROBES = [600, 3600] as const;
 
 /**
- * One histogram metric's plots: the mean and bucket-estimated percentiles
- * over time, the count rate over time, and the bucket distribution over the
- * whole range. Each is an ordinary Chart over the same recorded points; the
- * plots over time key every line by its group's typed identity.
+ * A timeline's step and rate window over `range`: the step is at least 15
+ * seconds and at most 301 evaluations wide, raised to a multiple of a
+ * measured `cadence` unless that passes the range; the window is
+ * max(4 × cadence, step + cadence) with the cadence at least 15 seconds.
  */
-export interface HistogramProps {
-  readonly latency: KeyedChartProps;
-  readonly rate: KeyedChartProps;
-  readonly distribution: ChartProps;
+export function metricResolution(range: AbsoluteRange, cadence?: number): MetricResolution {
+  const seconds = Math.max(0, (Date.parse(range.to) - Date.parse(range.from)) / 1000);
+  const base = Math.max(CADENCE_FLOOR, Math.ceil(seconds / EVALUATIONS));
+  const aligned = cadence && cadence > 0 ? Math.ceil(base / cadence) * cadence : base;
+  const step = aligned > seconds ? base : aligned;
+  const each = Math.max(CADENCE_FLOOR, cadence ?? 0);
+  return { step, window: Math.max(4 * each, step + each) };
 }
 
-/** The range's binds, the metric, the WHERE and predicate, and the group keys as `g1`… of one metric read. */
-function metricBinds(input: MetricInput, range: AbsoluteRange, kind: string, predicate?: string) {
+/** The common cadence nearest `window / count` samples, or `null` when the count measures none. */
+export function snapCadence(window: number, count: number): number | null {
+  if (!Number.isFinite(count) || count < 2 || !(window > 0)) return null;
+  const measured = window / count;
+  if (measured > COMMON_CADENCES[COMMON_CADENCES.length - 1] * 1.5) return null;
+  const distance = (interval: number) => Math.abs(Math.log(measured / interval));
+  return COMMON_CADENCES.reduce((best, interval) => (distance(interval) < distance(best) ? interval : best));
+}
+
+/** The predicate of the selected meaning's points, after its name and unit. */
+function meaningPredicate(input: MetricInput, family: Family, binds: Binds): string {
+  switch (family) {
+    case 'gauge':
+      return "metric_type = 'gauge'";
+    case 'level':
+      return "metric_type = 'sum' AND aggregation_temporality = 2 AND NOT is_monotonic";
+    case 'counter':
+      return "metric_type = 'sum' AND is_monotonic AND aggregation_temporality = 2";
+    case 'delta':
+      return `metric_type = 'sum' AND aggregation_temporality = 1${input.monotonic === undefined ? '' : ` AND is_monotonic = ${binds.bind(input.monotonic)}`}`;
+    case 'histogram':
+      return `metric_type = 'histogram' AND aggregation_temporality = ${binds.bind(input.temporality ?? 0)}`;
+  }
+}
+
+/** The columns a selection names in the URL's WHERE; the page keeps them as the selected metric, not as a filter. */
+const SELECTION: readonly string[] = ['metric_name', ...MEANING];
+
+/** The WHERE beyond the selection itself: its equality on the metric's name and meaning is the selection. */
+function beyondSelection(where: readonly Filter[] = []): readonly Filter[] {
+  return where.filter(({ column, not }) => not || !SELECTION.includes(column));
+}
+
+/**
+ * AND the selected metric's points to `binds`, after its time clause: name,
+ * unit and meaning, the remaining typed WHERE and the validated predicate.
+ *
+ * @throws when a WHERE column is not one of the metrics columns.
+ */
+function selectPoints(input: MetricInput, family: Family, binds: Binds, predicate?: string): void {
   const filters = SIGNALS.metrics.filters as readonly string[];
   for (const { column } of input.where ?? []) if (!filters.includes(column)) throw new Error(`${column} is not a metrics column`);
-  const keys = input.apart ? [] : (input.by ?? []);
+  binds.clauses.push(`metric_name = ${binds.bind(input.metric)}`, `unit = ${binds.bind(input.unit)}`, meaningPredicate(input, family, binds));
+  binds.where(beyondSelection(input.where)).predicate(predicate);
+}
+
+/** One group column of a read: its name in the result and the SQL that reads it from a point. */
+type GroupColumn = readonly [name: string, sql: string];
+
+/**
+ * The group columns of a read: `series` for every series apart, else `g1`…
+ * for the group keys.
+ *
+ * @throws on more than {@link MAX_GROUP_KEYS} keys or one that is not a group key.
+ */
+function groupColumns(input: MetricInput, binds: Binds): readonly GroupColumn[] {
+  if (input.apart) return [['series', "encode(series_id, 'hex')"]];
+  const keys = input.by ?? [];
   if (keys.length > MAX_GROUP_KEYS) throw new Error(`at most ${MAX_GROUP_KEYS} group keys`);
-  const binds = Binds.over(SIGNALS.metrics.time, range);
-  binds.clauses.push(`metric_name = ${binds.bind(input.metric)}`, kind);
-  binds.where((input.where ?? []).filter(({ column, not }) => column !== 'metric_name' || not)).predicate(predicate);
-  const groups = keys.map((key, index) => [`g${index + 1}`, groupKey(key, binds)] as const);
-  return { binds, keys, groups };
+  return keys.map((key, index) => [`g${index + 1}`, groupKey(key, binds)] as const);
+}
+
+/** Retained groups: their cells by group column, and for a histogram each group's layout. */
+interface Selected {
+  readonly cells: readonly (readonly QueryParam[])[];
+  readonly bounds?: readonly (readonly number[])[];
 }
 
 /**
- * The chart read of one metric, aggregated on the server into the chart's
- * windows. Each series, by `series_id`, gives one value per window:
- * - a monotonic cumulative sum the increases of its points in the window,
- *   each over the series' previous point (a changed start or a smaller value
- *   is a reset, counted from zero; a series' first point in the range counts
- *   nothing when the series started before the range, and in full otherwise),
- *   and a delta sum its points added up, both per second;
- * - a gauge or non-monotonic cumulative sum its last value.
- * Series then aggregate per recorded meaning and group: sums add up and
- * gauges average, unless `aggregation` replaces it; with `apart` every series
- * stays its own group. The {@link MAX_SERIES} groups with the largest measure
- * over the range are read (total for rates, mean otherwise), each row naming
- * how many groups there were.
- *
- * Integer points stay exact decimals through every step while a window and
- * the point before it hold only integers, so an increase past 2^53 is exact;
- * `value` is that result as double precision for plotting. Each row also
- * carries its group's `latest`, `max` and `mean` over the plotted windows as
- * server text: exact decimals for integer gauges and sums, the double
- * otherwise, with Max ordered by the double and a rounded tie broken exactly
- * (a double that ties an integer is integral). A rate is a double.
+ * Keep the retained groups' points: a series by its id, a group by its key
+ * values, an unset value only where it is unset.
  */
-export function metricQueries(input: MetricInput, range: AbsoluteRange, predicate?: string): { identity: readonly string[]; chart: Executed } {
-  const { binds, keys, groups } = metricBinds(input, range, PLOTTED, predicate);
-  const bucket = binds.bind(bucketFor(range));
-  const seconds = binds.bind(bucketWidth(range) / 1000);
-  const meaning = MEANING.join(', ');
-  const kept = groups.map(([name]) => `, ${name}`).join('');
-  const group = [meaning, ...(input.apart ? ['series'] : groups.map(([name]) => name))].join(', ');
-  const counter = "metric_type = 'sum' AND (is_monotonic OR aggregation_temporality = 1)";
-  const across = (x: string) => (input.aggregation ? `${AGGREGATE[input.aggregation]}(${x})` : `CASE WHEN metric_type = 'sum' THEN sum(${x}) ELSE avg(${x}) END`);
-  // $1 is the range's start. One point's increase over the series' previous point `xp`, read as `x` or as the exact `i`.
-  const increase = (x: 'x' | 'i') => `CASE WHEN head THEN CASE WHEN s < $1::timestamptz THEN 0 ELSE ${x} END WHEN s = sp AND ${x} >= ${x}p THEN ${x} - ${x}p ELSE ${x} END`;
-  // One window's value of a series from its points' total `xt`, last value `x1` and summed increases `xd`.
-  const value = (x: 'x' | 'i') => `CASE WHEN aggregation_temporality = 1 THEN ${x}t WHEN metric_type = 'sum' AND is_monotonic THEN ${x}d ELSE ${x}1 END`;
-  const by = `PARTITION BY ${group}`;
+function keepGroups(binds: Binds, groups: readonly GroupColumn[], selected: Selected): void {
+  if (!groups.length) return;
+  if (groups[0][0] === 'series') {
+    binds.clauses.push(`series_id IN (${selected.cells.map(([id]) => `decode(${binds.bind(id)}, 'hex')`).join(', ')})`);
+    return;
+  }
+  binds.clauses.push(`(${selected.cells.map((cells) => `(${groups.map(([, sql], index) => `${sql} IS NOT DISTINCT FROM ${binds.bind(cells[index])}`).join(' AND ')})`).join(' OR ')})`);
+}
+
+/** A predicate that holds where a row's group and `bounds` layout is one of the retained ones. */
+function keptLayouts(binds: Binds, groups: readonly GroupColumn[], selected: Selected): string {
+  return `(${selected.cells
+    .map((cells, index) => {
+      const bounds = selected.bounds?.[index] ?? [];
+      const layout = bounds.length ? `bounds = ARRAY[${bounds.map((bound) => `${binds.bind(bound)}::DOUBLE`).join(', ')}]` : 'cardinality(bounds) = 0';
+      return `(${[...groups.map(([name], at) => `${name} IS NOT DISTINCT FROM ${binds.bind(cells[at])}`), layout].join(' AND ')})`;
+    })
+    .join(' OR ')})`;
+}
+
+/** Most identities a group selection returns: up to 20 are all kept, a 21st keeps only the first 10. */
+const SELECTED = MAX_SERIES + 1;
+/** Groups kept when the selection found more than {@link MAX_SERIES}. */
+const FOCUSED = 10;
+
+/** `, name`… of the group columns, or `` with none. */
+const names = (groups: readonly GroupColumn[]) => groups.map(([name]) => `, ${name}`).join('');
+/** `, sql AS name`… of the group columns. */
+const reads = (groups: readonly GroupColumn[]) => groups.map(([name, sql]) => `, ${sql} AS ${name}`).join('');
+/** The group column names alone, comma separated. */
+const keyList = (groups: readonly GroupColumn[]) => groups.map(([name]) => name).join(', ');
+
+/** A point's value as a double: an integer point exactly where it fits, else its double. */
+const DOUBLE_VALUE = 'coalesce(CAST(int_value AS DOUBLE), double_value)';
+/** A point's integer value as an exact decimal; null for a double point. */
+const INTEGER_VALUE = 'CAST(int_value AS DECIMAL(38, 0))';
+/** Nanoseconds since the epoch of an instant column, for spacing arithmetic. */
+const nanosOf = (instant: string) => `CAST(arrow_cast(${instant}, 'Timestamp(Nanosecond, None)') AS BIGINT)`;
+
+/** The cumulative-counter reset and increase stage over `samples`, shared by the chart and its group selection. */
+function counterIncrease(): string {
+  return (
+    `min(t) AS first_t, max(t) AS last_t, count(*) AS n, first_value(v ORDER BY t) AS first_v, ` +
+    `CASE WHEN count(i) = count(*) THEN CAST(sum(CASE WHEN previous_time IS NULL OR start = sample_time THEN CAST(0 AS DECIMAL(38, 0)) ` +
+    `WHEN start <> previous_start OR i < previous_i THEN i ELSE i - previous_i END) AS DOUBLE) ` +
+    `ELSE sum(CASE WHEN previous_time IS NULL OR start = sample_time THEN 0.0 WHEN start <> previous_start OR v < previous_v THEN v ELSE v - previous_v END) END AS increase`
+  );
+}
+
+/** The edge extrapolation stages after `observed`: intervals from `start`/`end` instants, extensions and the extrapolated increase. */
+function counterExtrapolation(start: string, end: string): string {
+  return (
+    `intervals AS (SELECT *, (last_t - first_t) / 1e9 AS sampled_seconds, (last_t - first_t) / 1e9 / (n - 1) AS spacing, ` +
+    `(first_t - ${nanosOf(start)}) / 1e9 AS to_start, (${nanosOf(end)} - last_t) / 1e9 AS to_end, (${nanosOf(end)} - ${nanosOf(start)}) / 1e9 AS window_seconds FROM observed), ` +
+    `extensions AS (SELECT *, CASE WHEN to_start < spacing * 1.1 THEN to_start ELSE spacing / 2 END AS start_extension, ` +
+    `CASE WHEN to_end < spacing * 1.1 THEN to_end ELSE spacing / 2 END AS end_extension FROM intervals), ` +
+    `per_series_increase AS (SELECT *, increase * (sampled_seconds + CASE WHEN increase > 0 AND first_v >= 0 ` +
+    `THEN least(start_extension, sampled_seconds * first_v / increase) ELSE start_extension END + end_extension) / sampled_seconds AS extrapolated_increase FROM extensions)`
+  );
+}
+
+/** One statement of a metric read, with its row cap. */
+interface Planned extends Executed {
+  readonly rows: number;
+}
+
+/**
+ * The group selection of a grouped or apart numeric metric: each group's
+ * measure over the range, largest first, at most {@link SELECTED}. A gauge's
+ * and a non-monotonic sum's measure aggregates each series' mean; a delta's
+ * sums its increases; a counter's sums each series' reset-aware, edge-
+ * extrapolated increase over a window ending at the range's end that spans
+ * the range and at least one rate window.
+ */
+function numericSelection(input: MetricInput, family: Exclude<Family, 'histogram'>, range: AbsoluteRange, resolution: MetricResolution, predicate?: string): Planned {
+  const binds = new Binds();
+  if (family === 'counter') {
+    const from = binds.bind(new Date(Math.min(Date.parse(range.from), Date.parse(range.to) - resolution.window * 1000)).toISOString());
+    const to = binds.bind(range.to);
+    binds.clauses.push(`time_unix_nano >= ${from}::timestamptz AND time_unix_nano <= ${to}::timestamptz`);
+    const groups = groupColumns(input, binds);
+    selectPoints(input, family, binds, predicate);
+    const sql =
+      `WITH samples AS (SELECT series_id${reads(groups)}, time_unix_nano AS sample_time, ${nanosOf('time_unix_nano')} AS t, start_time_unix_nano AS start, ` +
+      `${INTEGER_VALUE} AS i, ${DOUBLE_VALUE} AS v, lag(time_unix_nano) OVER series AS previous_time, lag(start_time_unix_nano) OVER series AS previous_start, ` +
+      `lag(${INTEGER_VALUE}) OVER series AS previous_i, lag(${DOUBLE_VALUE}) OVER series AS previous_v ` +
+      `FROM ${SIGNALS.metrics.table} WHERE ${binds.sql} WINDOW series AS (PARTITION BY series_id ORDER BY time_unix_nano)), ` +
+      `observed AS (SELECT series_id${names(groups)}, ${counterIncrease()} FROM samples GROUP BY series_id${names(groups)} HAVING count(*) >= 2 AND max(t) > min(t)), ` +
+      `${counterExtrapolation(`${from}::timestamptz`, `${to}::timestamptz`)} ` +
+      `SELECT ${keyList(groups)}, sum(extrapolated_increase) AS measure FROM per_series_increase GROUP BY ${keyList(groups)} ORDER BY measure DESC NULLS LAST, ${keyList(groups)} LIMIT ${SELECTED}`;
+    return { sql, params: binds.params, rows: SELECTED };
+  }
+  binds.clauses.push(`time_unix_nano >= ${binds.bind(range.from)}::timestamptz AND time_unix_nano < ${binds.bind(range.to)}::timestamptz`);
+  const groups = groupColumns(input, binds);
+  selectPoints(input, family, binds, predicate);
+  const series = `${groups.map(([name, sql]) => `${sql} AS ${name}`).join(', ')}, series_id`;
+  const per =
+    family === 'delta'
+      ? `CASE WHEN count(int_value) = count(*) THEN CAST(sum(${INTEGER_VALUE}) AS DOUBLE) ELSE sum(${DOUBLE_VALUE}) END AS measured`
+      : `avg(${DOUBLE_VALUE}) AS measured`;
+  const across = family === 'delta' ? 'sum' : AGGREGATE[input.aggregation ?? (family === 'gauge' ? 'mean' : 'sum')];
   const sql =
-    `WITH pts AS (SELECT date_bin(${bucket}::interval, ${SIGNALS.metrics.time}) AS w, ${SIGNALS.metrics.time} AS t, start_time_unix_nano AS s, series_id, ${meaning}, ` +
-    `${groups.map(([name, sql]) => `${sql} AS ${name}, `).join('')}CAST(int_value AS DECIMAL(38, 0)) AS i, COALESCE(CAST(int_value AS DOUBLE), double_value) AS x FROM ${SIGNALS.metrics.table} WHERE ${binds.sql}), ` +
-    `steps AS (SELECT *, lag(t) OVER series IS NULL AS head, lag(s) OVER series AS sp, lag(x) OVER series AS xp, lag(i) OVER series AS ip FROM pts WINDOW series AS (PARTITION BY series_id ORDER BY t)), ` +
-    `ends AS (SELECT w, series_id, ${meaning}${kept}, sum(x) AS xt, last_value(x ORDER BY t) AS x1, sum(${increase('x')}) AS xd, ` +
-    `sum(i) AS it, last_value(i ORDER BY t) AS i1, sum(${increase('i')}) AS id, bool_and(i IS NOT NULL AND (head OR ip IS NOT NULL)) AS exact FROM steps GROUP BY w, series_id, ${meaning}${kept}), ` +
-    `per AS (SELECT w, encode(series_id, 'hex') AS series, ${meaning}${kept}, ${value('x')} AS v, CASE WHEN exact THEN ${value('i')} END AS vi FROM ends), ` +
-    `grouped AS (SELECT w, ${group}, CAST(CASE WHEN count(vi) = count(*) THEN ${across('vi')} END AS DECIMAL(38, 4)) AS gi, ${across('v')} AS gv FROM per GROUP BY w, ${group}), ` +
-    `valued AS (SELECT w, ${group}, COALESCE(CAST(gi AS DOUBLE), gv) / CASE WHEN ${counter} THEN ${seconds} ELSE 1 END AS value, CASE WHEN NOT (${counter}) THEN gi END AS exact FROM grouped), ` +
-    `measured AS (SELECT *, CASE WHEN ${counter} THEN sum(value) OVER (${by}) ELSE avg(value) OVER (${by}) END AS measure FROM valued), ` +
-    `ranked AS (SELECT *, dense_rank() OVER (ORDER BY measure DESC NULLS LAST, ${group}) AS rank FROM measured), ` +
-    `plotted AS (SELECT *, COALESCE(CAST(exact AS VARCHAR), CAST(value AS VARCHAR)) AS text, COALESCE(exact, CASE WHEN abs(value) < 1e19 THEN CAST(value AS DECIMAL(38, 0)) END) AS tie FROM (SELECT *, max(rank) OVER () AS groups FROM ranked) WHERE rank <= ${MAX_SERIES}) ` +
-    `SELECT w AS at, ${group}, value, groups, last_value(text) OVER (${by} ORDER BY w ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) AS latest, ` +
-    `first_value(text) OVER (${by} ORDER BY value DESC NULLS LAST, tie DESC NULLS LAST) AS max, ` +
-    `CASE WHEN count(exact) OVER (${by}) = count(*) OVER (${by}) THEN CAST(avg(exact) OVER (${by}) AS VARCHAR) ELSE CAST(avg(value) OVER (${by}) AS VARCHAR) END AS mean ` +
-    `FROM plotted ORDER BY at`;
-  return { identity: [...MEANING, ...(input.apart ? ['series'] : keys)], chart: { sql, params: binds.params } };
+    `WITH per_series AS (SELECT ${series}, ${per} FROM ${SIGNALS.metrics.table} WHERE ${binds.sql} GROUP BY ${keyList(groups)}, series_id) ` +
+    `SELECT ${keyList(groups)}, ${across}(measured) AS measure FROM per_series GROUP BY ${keyList(groups)} ORDER BY measure DESC NULLS LAST, ${keyList(groups)} LIMIT ${SELECTED}`;
+  return { sql, params: binds.params, rows: SELECTED };
+}
+
+/** Rows a numeric chart over date-binned windows reads: {@link MAX_SERIES} groups by at most 201 windows. */
+const PLOT_ROWS = MAX_SERIES * 201;
+/** Rows a timeline or distribution reads: {@link MAX_SERIES} groups by at most 301 evaluations or buckets. */
+const TIMELINE_ROWS = MAX_SERIES * (EVALUATIONS + 1);
+/** Bytes one metric statement reads. */
+const PLOT_BYTES = 16 * 1024 * 1024;
+
+/** The Latest, Max and Mean window columns over `value` by `part`, and over exact text where the chart keeps one. */
+function legend(part: string, exact: boolean): string {
+  const over = part ? `PARTITION BY ${part}` : '';
+  if (!exact)
+    return (
+      `CAST(last_value(value) OVER (${over} ORDER BY at ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) AS VARCHAR) AS latest, ` +
+      `CAST(max(value) OVER grouped AS VARCHAR) AS max, CAST(avg(value) OVER grouped AS VARCHAR) AS mean`
+    );
+  return (
+    `last_value(text) OVER (${over} ORDER BY at ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) AS latest, ` +
+    `first_value(text) OVER (${over} ORDER BY value DESC NULLS LAST, exact_value DESC NULLS LAST) AS max, ` +
+    `CASE WHEN count(exact_value) OVER grouped = count(*) OVER grouped THEN CAST(avg(exact_value) OVER grouped AS VARCHAR) ELSE CAST(avg(value) OVER grouped AS VARCHAR) END AS mean`
+  );
+}
+
+/**
+ * The chart statement of a numeric metric, for the retained groups when
+ * grouped. A gauge or non-monotonic sum takes each series' last value per
+ * window, then the mean (gauge) or sum across series, integers kept exact; a
+ * delta sum adds each series' increments per window and divides by the
+ * window's seconds; a cumulative counter evaluates every step, counting each
+ * series' reset-aware increase over the rate window ending there, extrapolated
+ * to the window's edges, as a rate before the series aggregate. Every row
+ * carries its line's Latest, Max and Mean.
+ */
+function numericChart(input: MetricInput, family: Exclude<Family, 'histogram'>, range: AbsoluteRange, resolution: MetricResolution, predicate?: string, selected?: Selected): Planned {
+  const binds = new Binds();
+  const across = AGGREGATE[input.aggregation ?? (family === 'gauge' ? 'mean' : 'sum')];
+  if (family === 'counter') {
+    const [from, to, step, window] = [range.from, range.to, `${resolution.step} seconds`, `${resolution.window} seconds`].map((value) => binds.bind(value));
+    binds.clauses.push(`time_unix_nano >= ${from}::timestamptz - ${window}::interval AND time_unix_nano <= ${to}::timestamptz`);
+    const groups = groupColumns(input, binds);
+    selectPoints(input, family, binds, predicate);
+    if (selected) keepGroups(binds, groups, selected);
+    const unit = binds.bind(input.unit);
+    const part = keyList(groups);
+    const sql =
+      `WITH evaluations AS (SELECT unnest(generate_series(${from}::timestamptz, ${to}::timestamptz, ${step}::interval)) AS at), ` +
+      `points AS (SELECT series_id${reads(groups)}, time_unix_nano, start_time_unix_nano, ${INTEGER_VALUE} AS i, ${DOUBLE_VALUE} AS v FROM ${SIGNALS.metrics.table} WHERE ${binds.sql}), ` +
+      `samples AS (SELECT e.at, e.at - ${window}::interval AS window_start, p.series_id${groups.map(([name]) => `, p.${name}`).join('')}, p.time_unix_nano AS sample_time, ` +
+      `${nanosOf('p.time_unix_nano')} AS t, p.start_time_unix_nano AS start, p.i, p.v, lag(p.time_unix_nano) OVER series AS previous_time, ` +
+      `lag(p.start_time_unix_nano) OVER series AS previous_start, lag(p.i) OVER series AS previous_i, lag(p.v) OVER series AS previous_v ` +
+      `FROM points p JOIN evaluations e ON p.time_unix_nano >= e.at - ${window}::interval AND p.time_unix_nano <= e.at ` +
+      `WINDOW series AS (PARTITION BY e.at, p.series_id ORDER BY p.time_unix_nano)), ` +
+      `observed AS (SELECT at, window_start, series_id${names(groups)}, ${counterIncrease()} FROM samples GROUP BY at, window_start, series_id${names(groups)} HAVING count(*) >= 2 AND max(t) > min(t)), ` +
+      `${counterExtrapolation('window_start', 'at')}, ` +
+      `rates AS (SELECT at${names(groups)}, ${across}(extrapolated_increase / window_seconds) AS value FROM per_series_increase GROUP BY at${names(groups)}) ` +
+      `SELECT at, 'sum' AS metric_type, ${unit}::text AS unit, 2 AS aggregation_temporality, TRUE AS is_monotonic${names(groups)}, value, ${legend(part, false)} ` +
+      `FROM rates WINDOW grouped AS (${part ? `PARTITION BY ${part}` : ''}) ORDER BY at`;
+    return { sql, params: binds.params, rows: TIMELINE_ROWS };
+  }
+  binds.clauses.push(`time_unix_nano >= ${binds.bind(range.from)}::timestamptz AND time_unix_nano < ${binds.bind(range.to)}::timestamptz`);
+  const bucket = binds.bind(bucketFor(range));
+  const groups = groupColumns(input, binds);
+  selectPoints(input, family, binds, predicate);
+  if (selected) keepGroups(binds, groups, selected);
+  const part = [...MEANING, ...groups.map(([name]) => name)].join(', ');
+  const head = `SELECT date_bin(${bucket}::interval, time_unix_nano) AS at, ${MEANING.join(', ')}${reads(groups)}, series_id, `;
+  const source = `FROM ${SIGNALS.metrics.table} WHERE ${binds.sql} GROUP BY at, ${part}, series_id`;
+  if (family === 'delta') {
+    const seconds = binds.bind(bucketWidth(range) / 1000);
+    const sql =
+      `WITH per_series AS (${head}sum(${INTEGER_VALUE}) AS integer_increase, sum(${DOUBLE_VALUE}) AS increase, count(int_value) = count(*) AS integer_only ${source}), ` +
+      `rates AS (SELECT at, ${part}, CASE WHEN bool_and(integer_only) THEN CAST(${across}(integer_increase) AS DOUBLE) ELSE ${across}(increase) END / ${seconds} AS value FROM per_series GROUP BY at, ${part}) ` +
+      `SELECT at, ${part}, value, ${legend(part, false)} FROM rates WINDOW grouped AS (PARTITION BY ${part}) ORDER BY at`;
+    return { sql, params: binds.params, rows: PLOT_ROWS };
+  }
+  const sql =
+    `WITH per_series AS (${head}last_value(${DOUBLE_VALUE} ORDER BY time_unix_nano) AS value, last_value(${INTEGER_VALUE} ORDER BY time_unix_nano) AS integer_value ${source}), ` +
+    `bucket_values AS (SELECT at, ${part}, ${across}(value) AS value, CASE WHEN count(integer_value) = count(*) THEN CAST(${across}(integer_value) AS DECIMAL(38, 4)) END AS exact_value FROM per_series GROUP BY at, ${part}), ` +
+    `rendered AS (SELECT *, coalesce(CAST(exact_value AS VARCHAR), CAST(value AS VARCHAR)) AS text FROM bucket_values) ` +
+    `SELECT at, ${part}, value, CAST(exact_value AS VARCHAR) AS exact_value, text, ${legend(part, true)} FROM rendered WINDOW grouped AS (PARTITION BY ${part}) ORDER BY at`;
+  return { sql, params: binds.params, rows: PLOT_ROWS };
+}
+
+/**
+ * The per-point, per-bucket histogram increments over `points`: a delta
+ * point counts as recorded; a cumulative point counts its increase over the
+ * series' previous point, nothing as its series' first or a zero-duration
+ * start, its whole value after a known reset (a changed start, a smaller
+ * count or a smaller bucket), and an unknown bucket increase across a layout
+ * change. `partition` is the series window (`series_id` or `at, series_id`).
+ */
+function histogramIncrements(partition: string): string {
+  return (
+    `previous AS (SELECT *, lag(t) OVER series AS previous_time, lag(started) OVER series AS previous_start, lag(bounds) OVER series AS previous_bounds, ` +
+    `lag(buckets) OVER series AS previous_buckets, lag(n) OVER series AS previous_count, lag(s) OVER series AS previous_sum` +
+    `${partition === 'series_id' ? '' : ', min(t) OVER whole_series AS first_time, max(t) OVER whole_series AS last_time, count(*) OVER whole_series AS sample_count, first_value(n) OVER series_full AS first_count'} ` +
+    `FROM ${partition === 'series_id' ? 'points' : 'samples'} WINDOW series AS (PARTITION BY ${partition} ORDER BY t)` +
+    `${partition === 'series_id' ? '' : `, whole_series AS (PARTITION BY ${partition}), series_full AS (PARTITION BY ${partition} ORDER BY t ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING)`}), ` +
+    `expanded AS (SELECT *, unnest(generate_series(1, CAST(cardinality(buckets) AS BIGINT))) AS bucket_index FROM previous), ` +
+    `bucket_samples AS (SELECT *, array_element(buckets, bucket_index) AS bucket_count, array_element(previous_buckets, bucket_index) AS previous_bucket_count FROM expanded), ` +
+    `flags AS (SELECT *, coalesce(started <> previous_start, FALSE) OR coalesce(n < previous_count, FALSE) AS known_reset, ` +
+    `previous_time IS NOT NULL AND bounds IS DISTINCT FROM previous_bounds AS layout_changed, ` +
+    `bool_or(CASE WHEN bounds IS NOT DISTINCT FROM previous_bounds THEN bucket_count < previous_bucket_count ELSE FALSE END) OVER (PARTITION BY ${partition}, t) AS bucket_decreased FROM bucket_samples), ` +
+    `increments AS (SELECT *, CASE WHEN aggregation_temporality = 1 THEN bucket_count WHEN previous_time IS NULL OR started = t THEN 0 ` +
+    `WHEN known_reset OR bucket_decreased THEN bucket_count WHEN layout_changed THEN NULL ELSE bucket_count - previous_bucket_count END AS bucket_increase, ` +
+    `CASE WHEN aggregation_temporality = 1 THEN n WHEN previous_time IS NULL OR started = t THEN 0 WHEN known_reset OR bucket_decreased THEN n ELSE n - previous_count END AS count_increase, ` +
+    `CASE WHEN aggregation_temporality = 1 THEN s WHEN previous_time IS NULL OR started = t THEN 0.0 WHEN known_reset OR bucket_decreased THEN s ELSE s - previous_sum END AS sum_increase FROM flags)`
+  );
+}
+
+/** The histogram point columns every histogram statement reads, with its group columns; lists cast to one plain element type, whichever file or stage they come from. */
+const histogramPoints = (groups: readonly GroupColumn[]) =>
+  `SELECT series_id, unit, aggregation_temporality${reads(groups)}, time_unix_nano AS t, start_time_unix_nano AS started, CAST(explicit_bounds AS DOUBLE[]) AS bounds, ` +
+  `CAST(bucket_counts AS DECIMAL(38, 0)[]) AS buckets, CAST(histogram_count AS DECIMAL(38, 0)) AS n, histogram_sum AS s FROM ${SIGNALS.metrics.table}`;
+
+/**
+ * The shared group selection of a histogram: its groups and layouts by
+ * observation-count increase over the range (a cumulative series' reset-aware
+ * increase extrapolated to the window's edges, over a window that spans the
+ * range and at least one rate window), largest first, at most
+ * {@link SELECTED}. Every view of the same selection reuses it.
+ */
+function histogramSelection(input: MetricInput, range: AbsoluteRange, resolution: MetricResolution, predicate?: string): Planned {
+  const binds = new Binds();
+  const cumulative = input.temporality === 2;
+  const from = binds.bind(cumulative ? new Date(Math.min(Date.parse(range.from), Date.parse(range.to) - resolution.window * 1000)).toISOString() : range.from);
+  const to = binds.bind(range.to);
+  binds.clauses.push(`time_unix_nano >= ${from}::timestamptz AND ((aggregation_temporality = 1 AND time_unix_nano < ${to}::timestamptz) OR (aggregation_temporality = 2 AND time_unix_nano <= ${to}::timestamptz))`);
+  const groups = groupColumns(input, binds);
+  selectPoints(input, 'histogram', binds, predicate);
+  const key = `${names(groups)}, aggregation_temporality, bounds`;
+  const sql =
+    `WITH points AS (${histogramPoints(groups)} WHERE ${binds.sql}), ${histogramIncrements('series_id')}, ` +
+    `observed AS (SELECT series_id, unit, aggregation_temporality, bounds${names(groups)}, count_increase, min(${nanosOf('t')}) OVER whole AS first_t, max(${nanosOf('t')}) OVER whole AS last_t, ` +
+    `count(*) OVER whole AS n, first_value(CAST(n AS DOUBLE)) OVER ordered AS first_v, sum(count_increase) OVER whole AS increase FROM increments WHERE bucket_index = 1 ` +
+    `WINDOW whole AS (PARTITION BY series_id), ordered AS (PARTITION BY series_id ORDER BY t ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING)), ` +
+    `intervals AS (SELECT *, (last_t - first_t) / 1e9 AS sampled_seconds, (last_t - first_t) / 1e9 / nullif(n - 1, 0) AS spacing, ` +
+    `(first_t - ${nanosOf(`${from}::timestamptz`)}) / 1e9 AS to_start, (${nanosOf(`${to}::timestamptz`)} - last_t) / 1e9 AS to_end FROM observed), ` +
+    `extensions AS (SELECT *, CASE WHEN to_start < spacing * 1.1 THEN to_start ELSE spacing / 2 END AS start_extension, CASE WHEN to_end < spacing * 1.1 THEN to_end ELSE spacing / 2 END AS end_extension FROM intervals), ` +
+    `contributions AS (SELECT *, CASE WHEN aggregation_temporality = 1 THEN CAST(count_increase AS DOUBLE) WHEN n >= 2 AND sampled_seconds > 0 THEN CAST(count_increase AS DOUBLE) * (sampled_seconds + ` +
+    `CASE WHEN increase > 0 AND first_v >= 0 THEN least(start_extension, sampled_seconds * first_v / CAST(increase AS DOUBLE)) ELSE start_extension END + end_extension) / sampled_seconds END AS observation_increase FROM extensions) ` +
+    `SELECT ${groups.map(([name]) => `${name}, `).join('')}unit, aggregation_temporality, bounds AS explicit_bounds, sum(observation_increase) AS measure FROM contributions ` +
+    `WHERE aggregation_temporality = 1 OR (n >= 2 AND sampled_seconds > 0) GROUP BY unit${key} ORDER BY measure DESC NULLS LAST${key} LIMIT ${SELECTED}`;
+  return { sql, params: binds.params, rows: SELECTED };
+}
+
+/**
+ * The selected view's statement of a histogram, for the retained groups and
+ * layouts. Percentiles and Observation rate evaluate every step: a delta
+ * point counts in the step it falls in, a cumulative series counts its
+ * reset-aware increase over the rate window ending there, scaled to the
+ * window's edges. Percentiles reads the mean of recorded sums and the p50,
+ * p95 and p99 interpolated inside the bucket holding each rank, a rank in
+ * the unbounded top bucket reading that bucket's lower bound; Observation
+ * rate sums per-series observation rates. Distribution counts each bucket's
+ * increase over the whole range, unknown where any contribution is.
+ */
+function histogramChart(input: MetricInput, view: HistogramView, range: AbsoluteRange, resolution: MetricResolution, selected: Selected, predicate?: string): Planned {
+  const binds = new Binds();
+  const [from, to] = [binds.bind(range.from), binds.bind(range.to)];
+  if (view === 'distribution') {
+    binds.clauses.push(`time_unix_nano >= ${from}::timestamptz AND time_unix_nano < ${to}::timestamptz`);
+    const groups = groupColumns(input, binds);
+    selectPoints(input, 'histogram', binds, predicate);
+    keepGroups(binds, groups, selected);
+    const key = `unit, aggregation_temporality, bounds${names(groups)}`;
+    const sql =
+      `WITH points AS (${histogramPoints(groups)} WHERE ${binds.sql}), ${histogramIncrements('series_id')} ` +
+      `SELECT ${groups.map(([name]) => `${name}, `).join('')}unit, aggregation_temporality, bounds AS explicit_bounds, bucket_index, ` +
+      `CASE WHEN count(bucket_increase) = count(*) THEN sum(bucket_increase) END AS count FROM increments WHERE ${keptLayouts(binds, groups, selected)} ` +
+      `GROUP BY ${key}, bucket_index ORDER BY aggregation_temporality, bounds${names(groups)}, bucket_index`;
+    return { sql, params: binds.params, rows: TIMELINE_ROWS };
+  }
+  const [step, window] = [binds.bind(`${resolution.step} seconds`), binds.bind(`${resolution.window} seconds`)];
+  binds.clauses.push(`time_unix_nano >= ${from}::timestamptz - ${window}::interval AND time_unix_nano <= ${to}::timestamptz`);
+  const groups = groupColumns(input, binds);
+  selectPoints(input, 'histogram', binds, predicate);
+  keepGroups(binds, groups, selected);
+  const key = `at, unit, aggregation_temporality, bounds${names(groups)}`;
+  const prefix =
+    `WITH evaluations AS (SELECT unnest(generate_series(${from}::timestamptz, ${to}::timestamptz, ${step}::interval)) AS at), ` +
+    `points AS (${histogramPoints(groups)} WHERE ${binds.sql}), ` +
+    `samples AS (SELECT e.at, p.*, CASE WHEN aggregation_temporality = 2 THEN e.at - ${window}::interval ELSE e.at END AS window_start, ` +
+    `CASE WHEN aggregation_temporality = 2 THEN e.at ELSE e.at + ${step}::interval END AS window_end FROM points p JOIN evaluations e ON ` +
+    `((p.aggregation_temporality = 2 AND p.t >= e.at - ${window}::interval AND p.t <= e.at) OR (p.aggregation_temporality = 1 AND p.t >= e.at AND p.t < e.at + ${step}::interval ` +
+    `AND p.t >= ${from}::timestamptz AND p.t < ${to}::timestamptz))), ${histogramIncrements('at, series_id')}, ` +
+    `series_totals AS (SELECT *, sum(CASE WHEN bucket_index = 1 THEN count_increase ELSE 0 END) OVER (PARTITION BY at, series_id) AS total_count_increase, ` +
+    `(${nanosOf('last_time')} - ${nanosOf('first_time')}) / 1e9 AS sampled_seconds, (${nanosOf('first_time')} - ${nanosOf('window_start')}) / 1e9 AS to_start, ` +
+    `(${nanosOf('window_end')} - ${nanosOf('last_time')}) / 1e9 AS to_end, (${nanosOf('window_end')} - ${nanosOf('window_start')}) / 1e9 AS window_seconds FROM increments), ` +
+    `spacing AS (SELECT *, sampled_seconds / nullif(sample_count - 1, 0) AS spacing FROM series_totals), ` +
+    `extensions AS (SELECT *, CASE WHEN to_start < spacing * 1.1 THEN to_start ELSE spacing / 2 END AS start_extension, CASE WHEN to_end < spacing * 1.1 THEN to_end ELSE spacing / 2 END AS end_extension FROM spacing), ` +
+    `scaled AS (SELECT *, CASE WHEN aggregation_temporality = 1 THEN 1.0 WHEN sample_count >= 2 AND sampled_seconds > 0 THEN (sampled_seconds + CASE WHEN total_count_increase > 0 AND first_count >= 0 ` +
+    `THEN least(start_extension, sampled_seconds * CAST(first_count AS DOUBLE) / CAST(total_count_increase AS DOUBLE)) ELSE start_extension END + end_extension) / sampled_seconds / window_seconds END AS scale FROM extensions), ` +
+    `normalized AS (SELECT *, CAST(bucket_increase AS DOUBLE) * scale AS bucket_weight, CAST(count_increase AS DOUBLE) * scale AS observation_count, sum_increase * scale AS observation_sum, ` +
+    `CASE WHEN aggregation_temporality = 1 THEN CAST(count_increase AS DOUBLE) / window_seconds ELSE CAST(count_increase AS DOUBLE) * scale END AS observation_rate FROM scaled WHERE scale IS NOT NULL)`;
+  const kept = keptLayouts(binds, groups, selected);
+  const out = `${groups.map(([name]) => `${name}, `).join('')}at, unit, aggregation_temporality, bounds AS explicit_bounds`;
+  if (view === 'rate') {
+    const sql = `${prefix} SELECT ${out}, sum(observation_rate) AS rate FROM normalized WHERE bucket_index = 1 AND ${kept} GROUP BY ${key} ORDER BY at, aggregation_temporality, bounds${names(groups)}`;
+    return { sql, params: binds.params, rows: TIMELINE_ROWS };
+  }
+  const part = `PARTITION BY ${key}`;
+  const sql =
+    `${prefix}, grouped_buckets AS (SELECT ${key}, bucket_index, CASE WHEN count(bucket_weight) = count(*) THEN sum(bucket_weight) END AS bucket_weight, ` +
+    `CASE WHEN count(observation_sum) = count(*) THEN sum(observation_sum) END AS observation_sum, sum(observation_count) AS observation_count FROM normalized WHERE ${kept} GROUP BY ${key}, bucket_index), ` +
+    `ranks AS (SELECT *, bool_and(bucket_weight IS NOT NULL) OVER whole AS complete, sum(bucket_weight) OVER whole AS population, sum(bucket_weight) OVER prefix AS cumulative_count, ` +
+    `coalesce(sum(bucket_weight) OVER preceding, 0.0) AS count_before, CASE WHEN bucket_index = 1 THEN 0.0 ELSE array_element(bounds, bucket_index - 1) END AS lower_bound, ` +
+    `array_element(bounds, bucket_index) AS upper_bound FROM grouped_buckets WINDOW whole AS (${part}), prefix AS (${part} ORDER BY bucket_index ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW), ` +
+    `preceding AS (${part} ORDER BY bucket_index ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING)), ` +
+    `candidates AS (SELECT r.*, q.q, CASE WHEN NOT complete OR population <= 0 THEN NULL WHEN upper_bound IS NULL THEN CASE WHEN cardinality(bounds) > 0 THEN lower_bound END ` +
+    `WHEN bucket_index = 1 AND upper_bound <= 0 THEN upper_bound ELSE lower_bound + (upper_bound - lower_bound) * (q.q * population - count_before) / nullif(bucket_weight, 0) END AS estimate, ` +
+    `complete AND population > 0 AND upper_bound IS NULL AND cardinality(bounds) > 0 AS is_lower_bound FROM ranks r CROSS JOIN (VALUES (0.50), (0.95), (0.99)) AS q(q) ` +
+    `WHERE (complete AND population > 0 AND count_before < q.q * population AND cumulative_count >= q.q * population) OR (bucket_index = 1 AND (NOT complete OR population <= 0))) ` +
+    `SELECT ${out}, max(observation_sum / nullif(observation_count, 0)) AS mean, max(estimate) FILTER (WHERE q = 0.50) AS p50, max(estimate) FILTER (WHERE q = 0.95) AS p95, ` +
+    `max(estimate) FILTER (WHERE q = 0.99) AS p99, bool_or(is_lower_bound) FILTER (WHERE q = 0.50) AS p50_is_lower_bound, bool_or(is_lower_bound) FILTER (WHERE q = 0.95) AS p95_is_lower_bound, ` +
+    `bool_or(is_lower_bound) FILTER (WHERE q = 0.99) AS p99_is_lower_bound FROM candidates GROUP BY ${key} ORDER BY at, aggregation_temporality, bounds${names(groups)}`;
+  return { sql, params: binds.params, rows: TIMELINE_ROWS };
+}
+
+/**
+ * The cadence probe of a cumulative metric: the most samples any of its
+ * series holds in the `seconds` before the range's end.
+ */
+export function cadenceQuery(input: MetricInput, range: AbsoluteRange, seconds: number): Executed {
+  const binds = new Binds();
+  const end = binds.bind(range.to);
+  binds.clauses.push(`time_unix_nano > ${end}::timestamptz - ${binds.bind(`${seconds} seconds`)}::interval AND time_unix_nano <= ${end}::timestamptz`);
+  binds.clauses.push(`metric_name = ${binds.bind(input.metric)}`, `unit = ${binds.bind(input.unit)}`);
+  binds.clauses.push(input.type === 'histogram' ? "metric_type = 'histogram' AND aggregation_temporality = 2" : "metric_type = 'sum' AND aggregation_temporality = 2 AND is_monotonic");
+  return { sql: `SELECT max(samples) AS samples FROM (SELECT series_id, count(*) AS samples FROM ${SIGNALS.metrics.table} WHERE ${binds.sql} GROUP BY series_id) AS series_counts`, params: binds.params };
+}
+
+/**
+ * Measure a cumulative timeline's export cadence: probe ten minutes before
+ * the range's end, and an hour only when that measures nothing. `null` when
+ * neither measures a cadence or the metric has no cumulative timeline; a
+ * failed probe is its problem.
+ */
+export async function loadMetricCadence(input: MetricInput, context: LoadContext): Promise<Loaded<{ readonly cadence: number | null }>> {
+  const range = rangeOf(input.range, context);
+  if ('code' in range) return { state: 'error', problem: range };
+  if (!refinable(input)) return { state: 'populated', data: { cadence: null } };
+  for (const seconds of CADENCE_PROBES) {
+    const probe = cadenceQuery(input, range, seconds);
+    const [read] = await context.executor.run([query(probe.sql, probe.params, 1)], context.signal);
+    if (!read.ok) return failed(read.problem);
+    const cadence = snapCadence(seconds, numeric(read.value.rows[0]?.[0] ?? 0));
+    if (cadence !== null) return { state: 'populated', data: { cadence } };
+  }
+  return { state: 'populated', data: { cadence: null } };
 }
 
 /** One metric's series in {@link SERIES_TABLE} over the hours `range` overlaps, under the WHERE and predicate. */
-function metricSeriesBinds(input: MetricInput, range: AbsoluteRange, predicate?: string): Binds {
+function metricSeriesBinds(input: Pick<MetricInput, 'metric' | 'where'>, range: AbsoluteRange, predicate?: string): Binds {
   const filters = SIGNALS.metrics.filters as readonly string[];
   for (const { column } of input.where ?? []) if (!filters.includes(column)) throw new Error(`${column} is not a metrics column`);
   const binds = Binds.hours(range);
   binds.clauses.push(`metric_name = ${binds.bind(input.metric)}`);
-  return binds.where((input.where ?? []).filter(({ column, not }) => column !== 'metric_name' || not)).predicate(predicate);
+  return binds.where(input.where).predicate(predicate);
 }
 
 /**
@@ -645,13 +1054,14 @@ function metricSeriesBinds(input: MetricInput, range: AbsoluteRange, predicate?:
  * the only read of whole attribute sets for a chart, and only for the
  * plotted series.
  */
-export function seriesLabelsQuery(input: MetricInput, range: AbsoluteRange, series: readonly string[], predicate?: string): Executed {
+export function seriesLabelsQuery(input: Pick<MetricInput, 'metric' | 'where'>, range: AbsoluteRange, series: readonly string[], predicate?: string): Executed {
   const binds = metricSeriesBinds(input, range, predicate);
   binds.clauses.push(`series_id IN (${series.map((id) => `decode(${binds.bind(id)}, 'hex')`).join(', ')})`);
+  const newest = (column: string) => `last_value(${column} ORDER BY hour_unix_nano)`;
   return {
     sql:
-      `SELECT encode(series_id, 'hex') AS series, to_json(resource_attributes) AS resource, scope_name, scope_version, to_json(scope_attributes) AS scope, to_json(attributes) AS attributes ` +
-      `FROM (SELECT *, row_number() OVER (PARTITION BY series_id ORDER BY hour_unix_nano DESC) AS newest FROM ${SERIES_TABLE} WHERE ${binds.sql}) WHERE newest = 1`,
+      `SELECT encode(series_id, 'hex') AS series, to_json(${newest('resource_attributes')}) AS resource, ${newest('scope_name')} AS scope_name, ${newest('scope_version')} AS scope_version, ` +
+      `to_json(${newest('scope_attributes')}) AS scope, to_json(${newest('attributes')}) AS attributes FROM ${SERIES_TABLE} WHERE ${binds.sql} GROUP BY series_id`,
     params: binds.params
   };
 }
@@ -660,7 +1070,7 @@ export function seriesLabelsQuery(input: MetricInput, range: AbsoluteRange, seri
 const KEY_SAMPLE = 100;
 
 /** The attribute sets of at most {@link KEY_SAMPLE} of the metric's series in range, whose keys the view offers to group by. */
-export function groupKeysQuery(input: MetricInput, range: AbsoluteRange, predicate?: string): Executed {
+export function groupKeysQuery(input: Pick<MetricInput, 'metric' | 'where'>, range: AbsoluteRange, predicate?: string): Executed {
   const binds = metricSeriesBinds(input, range, predicate);
   return {
     sql: `SELECT to_json(attributes) AS attributes, to_json(resource_attributes) AS resource, to_json(scope_attributes) AS scope FROM ${SERIES_TABLE} WHERE ${binds.sql} LIMIT ${KEY_SAMPLE}`,
@@ -674,7 +1084,7 @@ export function groupKeysQuery(input: MetricInput, range: AbsoluteRange, predica
  * never with the metric's chart. A failed sample offers the promoted columns
  * alone, since any key can still be typed; a refused predicate issues no read.
  */
-export async function loadMetricKeys(input: MetricInput, context: LoadContext): Promise<Loaded<readonly string[]>> {
+export async function loadMetricKeys(input: Pick<MetricInput, 'metric' | 'where' | 'where_sql' | 'range'>, context: LoadContext): Promise<Loaded<readonly string[]>> {
   const range = rangeOf(input.range, context);
   if ('code' in range) return { state: 'error', problem: range };
   const predicate = await predicateFor(SIGNALS.metrics.table, input.where_sql, context);
@@ -702,15 +1112,10 @@ function offeredKeys(read: QueryResult): readonly string[] {
   return [...METRIC_GROUP_KEYS, ...[...found].sort()];
 }
 
-/** Rows one windowed plot reads: {@link MAX_SERIES} series or groups by the at most 201 windows a range spans. */
-const PLOT_ROWS = MAX_SERIES * 201;
-/** Bytes one windowed plot reads. */
-const PLOT_BYTES = 16 * 1024 * 1024;
-
-/** The summary columns every chart row carries for its group, computed on the server. */
+/** The summary columns every numeric chart row carries for its line, computed by its statement. */
 const SUMMARY = ['latest', 'max', 'mean'] as const;
 
-/** Each plotted group's server-computed Latest, Max and Mean, once per group, keyed by `identity`. */
+/** Each plotted line's statement-computed Latest, Max and Mean, once per line, keyed by `identity`. */
 function plottedSummary(chart: QueryResult, identity: readonly string[]): QueryResult {
   const groups = new Map<string, unknown[]>();
   const columns = [...identity, ...SUMMARY].map((name) => columnIndex(chart, name));
@@ -736,155 +1141,34 @@ function named(read: QueryResult, keys: readonly string[], labels?: QueryResult)
   };
 }
 
-/** The labels read of `series`, at most one row each. */
-function labelsRead(input: MetricInput, range: AbsoluteRange, series: readonly string[], predicate?: string) {
-  const labels = seriesLabelsQuery(input, range, series, predicate);
-  return query(labels.sql, labels.params, series.length);
-}
-
 /** The recorded columns an `apart` series is identified by in place of its id. */
 const SERIES_LABELS = ['resource', 'scope_name', 'scope_version', 'scope', 'attributes'] as const;
 
-/**
- * Load one metric's chart and its histogram plots in one batch over one
- * range and one validated predicate; with `apart`, a second read labels only
- * the plotted series of both. A refused predicate issues no read.
- */
-export async function loadMetric(input: MetricInput, context: LoadContext): Promise<MetricProps> {
-  const stopped = (state: Loaded<never>): MetricProps => ({ input, identity: [], summary: state, chart: { input: metricChart(input), result: state } });
-  const range = rangeOf(input.range, context);
-  if ('code' in range) return stopped({ state: 'error', problem: range });
-  const predicate = await predicateFor(SIGNALS.metrics.table, input.where_sql, context);
-  if ('state' in predicate) return stopped(predicate);
-  let plan: ReturnType<typeof metricQueries>;
-  let points: Executed;
-  try {
-    plan = metricQueries(input, range, predicate.sql);
-    points = histogramQuery(input, range, predicate.sql);
-  } catch (error) {
-    return stopped({ state: 'error', problem: inputProblem('Metric', { path: ['by'], message: (error as Error).message }) });
-  }
-  const [chart, histogram] = await context.executor.run([query(plan.chart.sql, plan.chart.params, PLOT_ROWS, PLOT_BYTES), query(points.sql, points.params, PLOT_ROWS, PLOT_BYTES)], context.signal);
-  // With `apart`, one read labels only the plotted gauge, sum and histogram series.
-  const ids = (read: typeof chart) => (read.ok ? read.value.rows.map((row) => String(row[columnIndex(read.value, 'series')])) : []);
-  const plotted = input.apart ? [...new Set([...ids(chart), ...ids(histogram)])] : [];
-  const [labelled] = plotted.length ? await context.executor.run([labelsRead(input, range, plotted, predicate.sql)], context.signal) : [undefined];
-  const label = (read: typeof chart, keys: readonly string[]): typeof chart => {
-    if (!read.ok || !read.value.rows.length) return read;
-    if (!input.apart) return { ok: true, value: named(read.value, keys) };
-    return !labelled || labelled.ok ? { ok: true, value: named(read.value, [], labelled?.value) } : labelled;
-  };
-  const read = label(chart, plan.identity.slice(MEANING.length));
-  const identity = input.apart && read.ok && read.value.rows.length ? [...MEANING, ...SERIES_LABELS] : plan.identity;
-  const histogramRead = label(histogram, input.by ?? []);
-  const histogramKeys = [...MEANING, ...(input.apart ? SERIES_LABELS : (input.by ?? []))];
-  const reason = `No gauge or sum point of ${input.metric} in ${SIGNALS.metrics.table} in this range.`;
-  const loaded = (data: QueryResult): Loaded<QueryResult> => (data.rows.length ? { state: 'populated', data } : { state: 'empty', data, reason });
-  const total = read.ok && read.value.rows.length ? numeric(read.value.rows[0][columnIndex(read.value, 'groups')]) : 0;
-  const noun = input.apart ? 'series' : 'groups';
-  const capped = total > MAX_SERIES ? ` · the ${MAX_SERIES} largest of ${total} ${noun} plotted` : '';
-  const title = `${metricChart(input).title}${capped}`;
-  return {
-    input,
-    identity,
-    chart: { input: { ...metricChart(input), title, sql: plan.chart.sql, range }, executed: plan.chart, result: read.ok ? loaded(read.value) : failed(read.problem) },
-    summary: read.ok ? loaded(plottedSummary(read.value, identity)) : failed(read.problem),
-    ...(!histogramRead.ok ? { histogram: histogramProps(input, range, points, failed(histogramRead.problem), histogramKeys) } : histogramRead.value.rows.length ? { histogram: histogramProps(input, range, points, histogramRead.value, histogramKeys) } : {})
-  };
-}
-
-/** The metric's chart definition before its SQL is planned. */
-function metricChart(input: MetricInput): Extract<ChartInput, { type: 'timeseries' }> {
-  const across = input.aggregation ?? 'sum of sums, mean of gauges';
-  const how = input.apart
-    ? 'each series apart'
-    : `${across} across series${input.by?.length ? ` by ${input.by.join(', ')}` : ''}`;
-  return { type: 'timeseries', title: `${input.metric} · ${how} · counters per second · plotted as double precision`, sql: '-', x: 'at', y: ['value'] };
-}
-
-/** Explicit-bucket histogram points, the only histogram kind plotted; exponential histograms and summaries stay listed. */
-const HISTOGRAM = "metric_type = 'histogram'";
-/** The percentiles estimated from a histogram's buckets. */
-export const HISTOGRAM_PERCENTILES = [50, 95, 99] as const;
+/** The measure column naming what a Percentiles line plots: `mean`, `p50`, `p95` or `p99`. */
+const MEASURE = 'measure';
+/** The Percentiles statement's measures, each with its lower-bound flag column where it has one. */
+const PERCENTILE_MEASURES = [['mean'], ['p50', 'p50_is_lower_bound'], ['p95', 'p95_is_lower_bound'], ['p99', 'p99_is_lower_bound']] as const;
 
 /**
- * The read of one histogram metric, folded on the server into the chart's
- * windows: one row per window and group (recorded meaning, grouping value or,
- * with `apart`, `series`, and bounds) with its count, sum, bounds and bucket
- * counts, for the {@link MAX_SERIES} groups that counted most over the range,
- * each row naming how many groups there were.
- *
- * A cumulative point counts its increase over its series' previous point; a
- * changed start or a smaller count is a reset, and the point then counts from
- * zero. A series' first point in the range counts nothing when the series
- * started before the range, and in full otherwise. Delta points count as
- * recorded. A window's sum is null unless every sum it merges was recorded,
- * so a missing sum never reads as zero.
+ * Reshape the Percentiles statement's one row per instant and group into one
+ * row per measure: the value as computed, its text marked `≥` where the
+ * statement flagged a lower bound. Nothing is recomputed.
  */
-export function histogramQuery(input: MetricInput, range: AbsoluteRange, predicate?: string): Executed {
-  const { binds, groups: keyed } = metricBinds(input, range, HISTOGRAM, predicate);
-  const bucket = binds.bind(bucketFor(range));
-  const group = [...MEANING, ...(input.apart ? ['series'] : keyed.map(([name]) => name)), 'bounds'].join(', ');
-  // $1 is the range's start: a series that started before it has its first point as the baseline.
-  const base = (now: string, prior: string, zero: string) =>
-    `CASE WHEN head THEN CASE WHEN started < $1::timestamptz THEN ${now}${zero} END WHEN sp = started AND n >= np THEN ${prior}${zero} END`;
-  const each = `unnest(generate_series(1, CAST(cardinality(b) AS BIGINT))) AS i, unnest(b) AS c`;
-  const sql =
-    `WITH pts AS (SELECT date_bin(${bucket}::interval, ${SIGNALS.metrics.time}) AS w, ${SIGNALS.metrics.time} AS t, start_time_unix_nano AS started, ` +
-    `${MEANING.join(', ')}, ${input.apart ? "encode(series_id, 'hex') AS series, " : keyed.map(([name, sql]) => `${sql} AS ${name}, `).join('')}explicit_bounds AS bounds, series_id, ` +
-    `CAST(histogram_count AS BIGINT) AS n, histogram_sum AS v, CAST(bucket_counts AS BIGINT[]) AS b FROM ${SIGNALS.metrics.table} WHERE ${binds.sql}), ` +
-    `steps AS (SELECT *, lag(t) OVER series IS NULL AS head, lag(started) OVER series AS sp, lag(n) OVER series AS np, lag(v) OVER series AS vp, lag(b) OVER series AS bp ` +
-    `FROM pts WHERE aggregation_temporality = 2 WINDOW series AS (PARTITION BY series_id ORDER BY t)), ` +
-    `counted AS (SELECT w, ${group}, ${each}, ${base('b', 'bp', '')} AS bb, n - ${base('n', 'np', ' ELSE 0')} AS dn, v - ${base('v', 'vp', ' ELSE 0')} AS dv FROM steps ` +
-    `UNION ALL SELECT w, ${group}, ${each}, NULL AS bb, n AS dn, v AS dv FROM pts WHERE aggregation_temporality <> 2), ` +
-    `buckets AS (SELECT w, ${group}, i, sum(CAST(c AS BIGINT) - COALESCE(CAST(array_element(bb, i) AS BIGINT), 0)) AS c, ` +
-    `sum(CASE WHEN i = 1 THEN dn END) AS dn, sum(CASE WHEN i = 1 THEN dv END) AS dv, count(CASE WHEN i = 1 THEN dn END) AS kn, count(CASE WHEN i = 1 THEN dv END) AS kv FROM counted GROUP BY w, ${group}, i), ` +
-    `windows AS (SELECT w, ${group}, sum(dn) AS count, CASE WHEN sum(kv) = sum(kn) THEN sum(dv) END AS sum, array_agg(CAST(c AS VARCHAR) ORDER BY i) AS buckets FROM buckets GROUP BY w, ${group}), ` +
-    `ranked AS (SELECT *, dense_rank() OVER (ORDER BY measure DESC, ${group}) AS rank FROM (SELECT *, sum(count) OVER (PARTITION BY ${group}) AS measure FROM windows WHERE count > 0)) ` +
-    `SELECT w AS at, ${group}, count, sum, buckets, groups FROM (SELECT *, max(rank) OVER () AS groups FROM ranked) WHERE rank <= ${MAX_SERIES} ORDER BY at`;
-  return { sql, params: binds.params };
+function percentileLines(read: QueryResult, keep: readonly string[]): QueryResult {
+  const kept = keep.map((name) => columnIndex(read, name));
+  const at = columnIndex(read, 'at');
+  const rows = read.rows.flatMap((row) =>
+    PERCENTILE_MEASURES.map(([measure, flag]) => {
+      const value = row[columnIndex(read, measure)] ?? null;
+      const bound = flag !== undefined && row[columnIndex(read, flag)] === true;
+      return [row[at], ...kept.map((index) => row[index]), measure, value, value === null ? null : `${bound ? '≥ ' : ''}${value}`];
+    })
+  );
+  const columns = (...names: [string, string][]) => names.map(([name, data_type]) => ({ name, data_type, nullable: true }));
+  return { columns: [read.columns[at], ...kept.map((index) => read.columns[index]), ...columns([MEASURE, 'Utf8'], ['value', 'Float64'], ['text', 'Utf8'])], rows, terminal: read.terminal };
 }
 
-/** One histogram window or range total: summed counts, the sum when every merged sum was recorded, and bucket counts. */
-interface Tally {
-  count: number;
-  sum: number | null;
-  buckets: number[];
-}
-
-/** One group of series sharing recorded meaning, bounds and the grouping value or series, by its identity cells. */
-interface Group {
-  readonly cells: readonly unknown[];
-  readonly bounds: readonly number[];
-  readonly windows: [string, Tally][];
-  readonly total: Tally;
-}
-
-/**
- * The value at percentile `q` (0–100) of bucket counts over `bounds`, by
- * linear interpolation inside the bucket holding the rank, as Prometheus
- * `histogram_quantile` does; the first bucket starts at 0. A rank in the
- * unbounded last bucket returns that bucket's lower bound with `atLeast`.
- * No counts, or no finite bound to report, return undefined.
- */
-export function bucketPercentile(bounds: readonly number[], buckets: readonly number[], q: number): { value: number; atLeast: boolean } | undefined {
-  const total = buckets.reduce((sum, count) => sum + count, 0);
-  if (total <= 0) return undefined;
-  const rank = (q / 100) * total;
-  let below = 0;
-  for (let index = 0; index < buckets.length; index++) {
-    const count = buckets[index];
-    if (count > 0 && below + count >= rank) {
-      if (index >= bounds.length) return bounds.length ? { value: bounds[bounds.length - 1], atLeast: true } : undefined;
-      const lower = index === 0 ? Math.min(0, bounds[0]) : bounds[index - 1];
-      return { value: lower + ((bounds[index] - lower) * (rank - below)) / count, atLeast: false };
-    }
-    below += count;
-  }
-  return undefined;
-}
-
-/** A bucket's caption from its bounds: `≤ 0.005`, `0.005–0.01`, `> 10`. */
+/** A bucket's caption from its layout: `≤ 0.005`, `0.005–0.01`, `> 10`. */
 function bucketLabel(bounds: readonly number[], index: number): string {
   if (!bounds.length) return 'all';
   if (index === 0) return `≤ ${fmtNumber(bounds[0])}`;
@@ -892,127 +1176,116 @@ function bucketLabel(bounds: readonly number[], index: number): string {
   return `${fmtNumber(bounds[index - 1])}–${fmtNumber(bounds[index])}`;
 }
 
-/** The measure column naming what each histogram line plots: `mean`, `p50 estimated`… or `per second`. */
-const MEASURE = 'measure';
-
-/**
- * The windowed plots of one histogram read: the mean and estimated
- * percentiles and the count rate per window, keyed by `identity` (the read's
- * group cells, `bounds` and `measure`), each with one `summary` row per line,
- * and the bucket counts over the whole range.
- */
-export interface HistogramWindows {
-  readonly identity: readonly string[];
-  readonly latency: QueryResult;
-  readonly latencySummary: QueryResult;
-  readonly rate: QueryResult;
-  readonly rateSummary: QueryResult;
-  readonly distribution: QueryResult;
+/** Caption each Distribution row by its bucket's bounds, prefixed by its group where several are drawn. Counts stay as read. */
+function distributionBars(read: QueryResult, keep: readonly string[]): QueryResult {
+  const [bi, ii, ci] = ['explicit_bounds', 'bucket_index', 'count'].map((name) => columnIndex(read, name));
+  const cells = (row: readonly unknown[]) => [...keep.map((name) => row[columnIndex(read, name)] ?? null), JSON.stringify(row[bi])];
+  const groups = [...new Map(read.rows.map((row) => [JSON.stringify(cells(row)), cells(row)])).values()];
+  const captions = identityCaptions(groups);
+  const caption = new Map(groups.map((group, index) => [JSON.stringify(group), captions[index]]));
+  const rows = read.rows.map((row) => {
+    const bucket = bucketLabel(((row[bi] ?? []) as unknown[]).map(numeric), numeric(row[ii]) - 1);
+    return [groups.length > 1 ? `${caption.get(JSON.stringify(cells(row)))} ${bucket}` : bucket, row[ci] ?? null];
+  });
+  return { columns: [{ name: 'bucket', data_type: 'Utf8', nullable: false }, { ...read.columns[ci], name: 'count' }], rows, terminal: read.terminal };
 }
 
+/** What each family's chart plots, for its title. */
+const PLOTS: Record<Family, string> = {
+  gauge: 'latest value per window',
+  level: 'latest value per window',
+  delta: 'increments per second',
+  counter: 'rate per second, reset-aware',
+  histogram: ''
+};
+/** Each histogram view's title. */
+const VIEW_TITLES: Record<HistogramView, string> = {
+  percentiles: 'mean of recorded sums and p50, p95, p99 estimated from buckets, ≥ marking a lower bound',
+  rate: 'observations per second',
+  distribution: 'observations per bucket over the range'
+};
+
 /**
- * Shape the server's histogram windows of `range` into the plots. `keys` are
- * the read's group columns besides bounds: the recorded meaning, then the
- * grouping keys or the series' recorded labels. Every line keeps its group's
- * typed identity, so no two groups ever add up. A window whose sum was not
- * recorded has no mean; an estimate in the unbounded top bucket is that
- * bucket's lower bound and its `text` reads `≥`, as does any Max or Mean of a
- * line holding one.
+ * Load one selected metric's one chart over one range and one validated
+ * predicate. An ungrouped numeric metric reads its chart alone; a grouped or
+ * apart numeric metric and every histogram first select their groups, then
+ * read the chart for the retained ones only, with an apart chart's labels
+ * read beside it. An empty selection reads no chart; a refused predicate or
+ * a type this page does not plot reads nothing. A cumulative timeline reads
+ * at the fallback resolution unless `input.cadence` names a measured one.
  */
-export function histogramWindows(read: QueryResult, range: AbsoluteRange, keys: readonly string[] = MEANING): HistogramWindows {
-  const at = (name: string) => columnIndex(read, name);
-  const [ti, ci, sumi, bi, ki] = ['at', 'count', 'sum', 'bounds', 'buckets'].map(at);
-  const keyIndexes = keys.map(at);
-  const seconds = bucketWidth(range) / 1000;
-  const groups = new Map<string, Group>();
-  for (const row of read.rows) {
-    const bounds = ((row[bi] ?? []) as unknown[]).map(numeric);
-    const tally = { count: numeric(row[ci] ?? 0), sum: row[sumi] === null || row[sumi] === undefined ? null : numeric(row[sumi]), buckets: ((row[ki] ?? []) as unknown[]).map(numeric) };
-    const cells = [...keyIndexes.map((index) => row[index] ?? null), JSON.stringify(bounds)];
-    const key = JSON.stringify(cells);
-    const group = groups.get(key) ?? { cells, bounds, windows: [], total: { count: 0, sum: 0, buckets: [] } };
-    groups.set(key, group);
-    group.windows.push([new Date(parseInstant(row[ti])).toISOString(), tally]);
-    group.total.count += tally.count;
-    tally.buckets.forEach((value, index) => (group.total.buckets[index] = (group.total.buckets[index] ?? 0) + value));
+export async function loadMetric(input: MetricInput, context: LoadContext): Promise<MetricProps> {
+  const family = familyOf(input);
+  const view = family === 'histogram' ? (input.view ?? 'percentiles') : undefined;
+  const title = (suffix = '') => `${input.metric} · ${view ? VIEW_TITLES[view] : PLOTS[family ?? 'gauge']} · ${input.apart ? 'largest series apart' : `${family === 'histogram' ? 'merged' : (input.aggregation ?? (family === 'gauge' ? 'mean' : 'sum'))} across series${input.by?.length ? ` by ${input.by.join(', ')}` : ''}`}${suffix}`;
+  const chartInput = (suffix?: string): ChartInput =>
+    view === 'distribution'
+      ? { type: 'bar', title: title(suffix), sql: '-', x: 'bucket', y: ['count'] }
+      : { type: 'timeseries', title: title(suffix), sql: '-', x: 'at', y: ['value'], ...(view === 'rate' ? { unit: '1/s' } : family === 'delta' || family === 'counter' ? { unit: `${input.unit}/s` } : input.unit ? { unit: input.unit } : {}) };
+  const stopped = (state: Loaded<never>): MetricProps => ({ input, identity: [], chart: { input: chartInput(), result: state } });
+  const range = rangeOf(input.range, context);
+  if ('code' in range) return stopped({ state: 'error', problem: range });
+  if (!family) return stopped({ state: 'error', problem: inputProblem('Metric', { path: ['type'], message: `${input.type} points are inspected under Recorded points, not plotted` }) });
+  const predicate = await predicateFor(SIGNALS.metrics.table, input.where_sql, context);
+  if ('state' in predicate) return stopped(predicate);
+  const resolution = metricResolution(range, input.cadence);
+  const grouped = family === 'histogram' || input.apart || !!input.by?.length;
+  const keys = input.apart ? [] : (input.by ?? []);
+  const refused = (error: unknown) => stopped({ state: 'error', problem: inputProblem('Metric', { path: ['by'], message: (error as Error).message }) });
+  let selection: Planned | undefined;
+  let plan: Planned | undefined;
+  try {
+    // An ungrouped numeric chart is planned now, so a refused input reads nothing; a selected chart is planned for its retained groups.
+    selection = !grouped ? undefined : family === 'histogram' ? histogramSelection(input, range, resolution, predicate.sql) : numericSelection(input, family, range, resolution, predicate.sql);
+    if (!grouped) plan = numericChart(input, family, range, resolution, predicate.sql);
+  } catch (error) {
+    return refused(error);
   }
-  const latency: unknown[][] = [];
-  const rate: unknown[][] = [];
-  const distribution: unknown[][] = [];
-  const lines = { latency: new Map<string, { cells: unknown[]; values: [number, boolean][] }>(), rate: new Map<string, { cells: unknown[]; values: [number, boolean][] }>() };
-  const plot = (into: keyof typeof lines, instant: string, cells: readonly unknown[], measure: string, value: number | null, atLeast = false) => {
-    const line = [...cells, measure];
-    (into === 'latency' ? latency : rate).push([instant, ...line, value, value === null ? null : `${atLeast ? '≥ ' : ''}${value}`]);
-    const key = JSON.stringify(line);
-    const kept = lines[into].get(key) ?? { cells: line, values: [] };
-    if (value !== null) kept.values.push([value, atLeast]);
-    lines[into].set(key, kept);
-  };
-  const captions = identityCaptions([...groups.values()].map(({ cells }) => cells));
-  [...groups.values()].forEach((group, index) => {
-    for (const [instant, tally] of group.windows) {
-      plot('rate', instant, group.cells, 'per second', tally.count / seconds);
-      plot('latency', instant, group.cells, 'mean', tally.sum === null ? null : tally.sum / tally.count);
-      for (const q of HISTOGRAM_PERCENTILES) {
-        const estimate = bucketPercentile(group.bounds, tally.buckets, q);
-        if (estimate) plot('latency', instant, group.cells, `p${q} estimated`, estimate.value, estimate.atLeast);
-      }
-    }
-    group.total.buckets.forEach((count, bucket) => distribution.push([groups.size > 1 ? `${captions[index]} ${bucketLabel(group.bounds, bucket)}` : bucketLabel(group.bounds, bucket), count]));
-  });
-  const identity = [...keys, 'bounds', MEASURE];
-  const columns = (...names: [string, string][]) => names.map(([name, data_type]) => ({ name, data_type, nullable: true }));
-  const keyed = keys.map((name) => read.columns[at(name)]).concat(columns(['bounds', 'Utf8'], [MEASURE, 'Utf8']));
-  const timed = [...columns(['at', 'Utf8']), ...keyed, ...columns(['value', 'Float64'], ['text', 'Utf8'])];
-  // A line's Latest, Max and Mean of what it plotted; a Max or Mean over a lower bound is itself only a lower bound.
-  const summary = (into: keyof typeof lines): QueryResult => ({
-    columns: [...keyed, ...columns(['latest', 'Utf8'], ['max', 'Utf8'], ['mean', 'Utf8'])],
-    rows: [...lines[into].values()].map(({ cells, values }) => {
-      if (!values.length) return [...cells, null, null, null];
-      const bound = values.some(([, atLeast]) => atLeast) ? '≥ ' : '';
-      const [latest, latestAtLeast] = values[values.length - 1];
-      const max = Math.max(...values.map(([value]) => value));
-      const mean = values.reduce((sum, [value]) => sum + value, 0) / values.length;
-      return [...cells, `${latestAtLeast ? '≥ ' : ''}${latest}`, `${bound}${max}`, `${bound}${mean}`];
-    }),
-    terminal: read.terminal
-  });
-  return {
-    identity,
-    latency: { columns: timed, rows: latency, terminal: read.terminal },
-    latencySummary: summary('latency'),
-    rate: { columns: timed, rows: rate, terminal: read.terminal },
-    rateSummary: summary('rate'),
-    distribution: { columns: columns(['bucket', 'Utf8'], ['count', 'Float64']), rows: distribution, terminal: read.terminal }
-  };
-}
-
-/** The histogram Charts of one read keyed by their typed identity, or one shared failure. */
-function histogramProps(input: MetricInput, range: AbsoluteRange, executed: Executed, read: QueryResult | Loaded<never>, keys: readonly string[]): HistogramProps {
-  const how = `${input.apart ? 'each series apart · ' : input.by?.length ? `by ${input.by.join(', ')} · ` : ''}explicit-bucket histogram`;
-  const total = 'state' in read || !read.rows.length ? 0 : numeric(read.rows[0][columnIndex(read, 'groups')]);
-  const capped = total > MAX_SERIES ? ` · the ${MAX_SERIES} that counted most of ${total} ${input.apart ? 'series' : 'groups'} plotted` : '';
-  const charts = {
-    latency: { type: 'timeseries', title: `${input.metric} · mean of recorded sums and percentiles estimated from buckets, ≥ marking a lower bound · ${how}${capped}`, sql: executed.sql, x: 'at', y: ['value'], range },
-    rate: { type: 'timeseries', title: `${input.metric} · recordings per second · ${how}${capped}`, sql: executed.sql, x: 'at', y: ['value'], range },
-    distribution: { type: 'bar', title: `${input.metric} · bucket counts over the range · ${how}${capped}`, sql: executed.sql, x: 'bucket', y: ['count'] }
-  } as const satisfies Record<keyof HistogramProps, ChartInput>;
-  if ('state' in read) {
-    const identity = [...keys, 'bounds', MEASURE];
-    return {
-      latency: { input: charts.latency, executed, result: read, identity, summary: read },
-      rate: { input: charts.rate, executed, result: read, identity, summary: read },
-      distribution: { input: charts.distribution, executed, result: read }
+  let selected: Selected | undefined;
+  let focused = false;
+  if (selection) {
+    const [read] = await context.executor.run([query(selection.sql, selection.params, selection.rows, PLOT_BYTES)], context.signal);
+    if (!read.ok) return stopped(failed(read.problem));
+    focused = read.value.rows.length > MAX_SERIES;
+    const rows = read.value.rows.slice(0, focused ? FOCUSED : MAX_SERIES);
+    const width = input.apart ? 1 : keys.length;
+    selected = {
+      cells: rows.map((row) => row.slice(0, width) as QueryParam[]),
+      ...(family === 'histogram' ? { bounds: rows.map((row) => ((row[columnIndex(read.value, 'explicit_bounds')] ?? []) as unknown[]).map(numeric)) } : {})
     };
+    if (!rows.length) return { input, identity: [], chart: { input: chartInput(), result: { state: 'empty', data: read.value, reason: `No ${input.metric} points in this range.` } } };
   }
-  const windows = histogramWindows(read, range, keys);
-  const unit = read.rows.length ? read.rows[0][columnIndex(read, 'unit')] : undefined;
-  const reason = `No histogram counts of ${input.metric} in this range.`;
+  plan ??= family === 'histogram' ? histogramChart(input, view!, range, resolution, selected!, predicate.sql) : numericChart(input, family, range, resolution, predicate.sql, selected);
+  const series = input.apart ? selected!.cells.map(([id]) => String(id)) : [];
+  const labels = series.length ? seriesLabelsQuery(input, range, series, predicate.sql) : undefined;
+  const [chart, labelled] = await context.executor.run(
+    [query(plan.sql, plan.params, plan.rows, PLOT_BYTES), ...(labels ? [query(labels.sql, labels.params, series.length)] : [])],
+    context.signal
+  );
+  const noun = input.apart ? 'series' : 'groups';
+  const suffix = focused ? ` · the ${FOCUSED} largest of more than ${MAX_SERIES} ${noun}` : '';
+  const executed = { sql: plan.sql, params: plan.params };
+  const timeline = family === 'counter' || (family === 'histogram' && view !== 'distribution') ? { resolution: { ...resolution, refinable: refinable(input) } } : {};
+  const read: typeof chart = !chart.ok || !labelled || labelled.ok ? chart : labelled;
+  if (!read.ok) return { input, identity: [], chart: { input: { ...chartInput(suffix), range }, executed, result: failed(read.problem) }, ...timeline };
+  const value = named(read.value, keys, labelled?.ok ? labelled.value : undefined);
+  const groupCells = input.apart ? [...SERIES_LABELS] : keys;
+  const reason = `No ${input.metric} values in this range.`;
   const loaded = (data: QueryResult): Loaded<QueryResult> => (data.rows.length ? { state: 'populated', data } : { state: 'empty', data, reason });
+  if (view === 'distribution') return { input, identity: [], chart: { input: chartInput(suffix), executed, result: loaded(distributionBars(value, groupCells)) } };
+  if (view) {
+    const identity = [...groupCells, 'unit', 'aggregation_temporality', 'explicit_bounds'];
+    const shaped = view === 'percentiles' ? percentileLines(value, identity) : { ...value, columns: value.columns.map((column) => (column.name === 'rate' ? { ...column, name: 'value' } : column)) };
+    const lines = view === 'percentiles' ? [...identity, MEASURE] : identity;
+    return { input, identity: lines, chart: { input: { ...chartInput(suffix), range }, executed, result: loaded(shaped) }, ...timeline };
+  }
+  const identity = [...MEANING, ...groupCells];
   return {
-    latency: { input: { ...charts.latency, ...(unit ? { unit: String(unit) } : {}) }, executed, result: loaded(windows.latency), identity: windows.identity, summary: loaded(windows.latencySummary) },
-    rate: { input: charts.rate, executed, result: loaded(windows.rate), identity: windows.identity, summary: loaded(windows.rateSummary) },
-    distribution: { input: charts.distribution, executed, result: loaded(windows.distribution) }
+    input,
+    identity,
+    chart: { input: { ...chartInput(suffix), range }, executed, result: loaded(value) },
+    summary: loaded(plottedSummary(value, identity)),
+    ...timeline
   };
 }
 
@@ -1025,16 +1298,19 @@ export const METRIC_NAMES = 50;
 /**
  * The metrics the rail offers under the view's WHERE, read from the series
  * index so its cost follows series, not points: name, type and unit of each,
- * by name, at most {@link METRIC_NAMES} plus one. `search` keeps names
- * holding it, ignoring case. The WHERE's columns are the series' own; a
+ * with the temporality and monotonicity that complete its meaning, by name,
+ * at most {@link METRIC_NAMES} plus one. `search` keeps names holding it,
+ * ignoring case. The selection's own equalities never narrow the rail, so
+ * alternatives stay selectable. The WHERE's columns are the series' own; a
  * predicate naming a point-only column is refused by the server.
  */
 export function metricNamesQuery(where: readonly Filter[], range: AbsoluteRange, predicate?: string, search?: string): Executed {
   const binds = Binds.hours(range);
-  binds.where(where.filter(({ column }) => column !== 'metric_name')).predicate(predicate);
+  binds.where(beyondSelection(where)).predicate(predicate);
   if (search?.trim()) binds.clauses.push(`strpos(lower(metric_name), lower(${binds.bind(search.trim())})) > 0`);
+  const meaning = 'metric_name, metric_type, unit, aggregation_temporality, is_monotonic';
   return {
-    sql: `SELECT metric_name, metric_type, unit FROM ${SERIES_TABLE} WHERE ${binds.sql} GROUP BY metric_name, metric_type, unit ORDER BY metric_name, metric_type, unit LIMIT ${METRIC_NAMES + 1}`,
+    sql: `SELECT ${meaning} FROM ${SERIES_TABLE} WHERE ${binds.sql} GROUP BY ${meaning} ORDER BY ${meaning} LIMIT ${METRIC_NAMES + 1}`,
     params: binds.params
   };
 }
@@ -1048,9 +1324,10 @@ export async function loadMetricNames(input: { readonly where?: readonly Filter[
   const plan = metricNamesQuery(input.where ?? [], range, predicate.sql, input.search);
   const [read] = await context.executor.run([query(plan.sql, plan.params, METRIC_NAMES + 1)], context.signal);
   if (!read.ok) return failed(read.problem);
-  const reason = input.search?.trim() ? `No metric names hold “${input.search.trim()}”.` : emptyList('metrics', input.where);
+  const reason = input.search?.trim() ? `No metric names hold “${input.search.trim()}”.` : emptyList('metrics', beyondSelection(input.where));
   return read.value.rows.length ? { state: 'populated', data: read.value } : { state: 'empty', data: read.value, reason };
 }
+
 
 /** The three overview charts of Traces and Spans, and the totals their headlines read. */
 export interface TraceOverviewProps {
@@ -1748,14 +2025,20 @@ export async function loadRecordTable(input: RecordTableInput, context: LoadCont
   if (!read.ok) return { input, executed, result: failed(read.problem) };
   let rows = read.value;
   let page: Page | undefined;
-  if ('signal' in input && TIES[input.signal].length) {
+  if ('signal' in input) {
     const limit = input.limit ?? LIST_LIMIT;
     const more = rows.rows.length > limit;
     // The first page reached backward reads again forward, so it is full.
     if (input.before && !more) return loadRecordTable({ ...input, before: undefined }, context);
-    const kept = rows.rows.slice(0, limit);
-    rows = { ...rows, rows: input.before ? kept.reverse() : kept };
     const at = (row: readonly unknown[] | undefined) => (row ? cursorColumns(input.signal, input.sort).map((column) => row[columnIndex(rows, column)] as QueryParam) : undefined);
+    const same = (a: readonly unknown[], b: readonly unknown[]) => JSON.stringify(at(a)) === JSON.stringify(at(b));
+    let kept = rows.rows.slice(0, limit);
+    // Points without a stored identity may share a whole cursor: a page ends before such a group rather than inside it, unless the group fills the page.
+    if (more && same(rows.rows[limit - 1], rows.rows[limit])) {
+      const whole = kept.filter((row) => !same(row, rows.rows[limit]));
+      if (whole.length) kept = whole;
+    }
+    rows = { ...rows, rows: input.before ? kept.reverse() : kept };
     page = { older: more || input.before ? at(rows.rows.at(-1)) : undefined, newer: input.after || input.before ? at(rows.rows[0]) : undefined };
   }
   if (rows.rows.length === 0) {

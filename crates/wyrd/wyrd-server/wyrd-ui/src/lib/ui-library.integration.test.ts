@@ -12,7 +12,7 @@ import { AppBridge, PostMessageTransport } from '@modelcontextprotocol/ext-apps/
 import type { Cookies } from '@sveltejs/kit';
 import { render, within } from '@testing-library/svelte';
 import { expect, vi } from 'vitest';
-import { StatStrip, TraceWaterfall, VerificationExecution, type RepositoryRow } from 'wyrd-ai-ui';
+import { StatStrip, TraceWaterfall, VerificationExecution, parseInstant, type RepositoryRow } from 'wyrd-ai-ui';
 import { z } from 'zod';
 import { Bifrost, Cards, Gateway, GithubConnection, Principals, TableConfig, WyrdClient, WyrdState, verify } from 'wyrd-ai';
 import { type NativeWyrdTestServer, signInGithubBrowser } from '@wyrd/testing';
@@ -45,6 +45,10 @@ import {
   loadFacetRail,
   loadLogTimeline,
   loadMetric,
+  loadMetricCadence,
+  metricResolution,
+  type MetricInput,
+  type MetricProps,
   loadObserveOverview,
   OVERVIEW_SERVICES,
   loadRecordDetail,
@@ -426,7 +430,7 @@ test('TASK-004: Authorized Observe across hosts', async ({ server, seeded }) => 
       expect(log.result).toMatchObject({ state: 'populated', data: { rows: [expect.anything()] } });
       // Metrics keep their recorded type: the sum is integer-valued as exact decimal text, the gauge double-valued, neither zero-filled.
       const metrics = await loadRecordTable({ signal: 'metrics', columns: ['metric_name', 'metric_type', 'int_value', 'double_value', 'histogram_count'] }, context);
-      expect(metrics.result.state === 'populated' && [...metrics.result.data.rows.rows].sort((a, b) => String(a[0]).localeCompare(String(b[0])))).toEqual([
+      expect(metrics.result.state === 'populated' && metrics.result.data.rows.rows.map((row) => row.slice(0, 5)).sort((a, b) => String(a[0]).localeCompare(String(b[0])))).toEqual([
         ['ui.load', 'gauge', null, 0.5, null],
         ['ui.requests', 'sum', '7', null, null]
       ]);
@@ -1107,102 +1111,178 @@ owned('a Service reads its exact root-span p95, and its Gateway calls, tokens an
   expect(use?.cost.map((each) => [Number(each.amount), each.currency]).sort()).toEqual([[0.000017, 'EUR'], [0.000068, 'USD']]);
 });
 
-test('TASK-004: Metric windows count every recorded value', async ({ server }) => {
-  // One hour plots one-minute windows. Every series started before it, so its first point counts nothing.
+test('TASK-004: Metrics run the approved calculation of the selected meaning and view', async ({ server }) => {
+  // One hour resolves to 15-second steps over a 60-second rate window, and gauges, levels and deltas to one-minute windows.
   const range = { from: '2026-10-19T04:00:00Z', to: '2026-10-19T05:00:00Z' };
-  const started = nanos('2026-10-19T03:00:00Z');
-  const at = (time: string, value: Record<string, unknown>, start = started) => ({ startTimeUnixNano: start, timeUnixNano: nanos(`2026-10-19T04:${time}Z`), ...value });
+  const iso = (ms: number) => new Date(ms).toISOString();
+  const instant = parseInstant;
+  const first = Date.parse('2026-10-19T03:59:00Z');
+  /** The k-th sample instant: every 15 seconds from one rate window before the range through its end. */
+  const tick = (k: number) => first + k * 15_000;
+  const samples = Array.from({ length: 245 }, (_, k) => k);
   const route = (value: string) => [{ key: 'route', value: { stringValue: value } }];
-  const histogram = (name: string, aggregationTemporality: number, dataPoints: unknown[]) => ({ name, unit: 's', histogram: { aggregationTemporality, dataPoints } });
+  const point = (time: string, value: Record<string, unknown>) => ({ startTimeUnixNano: nanos('2026-10-19T03:00:00Z'), timeUnixNano: nanos(`2026-10-19T04:${time}Z`), ...value });
   const resource = (service: string, metrics: unknown[]) => ({ resource: { attributes: [{ key: 'service.name', value: { stringValue: service } }] }, scopeMetrics: [{ scope: { name: 'ui-math' }, metrics }] });
+  const counter = (name: string, points: unknown[]) => ({ name, unit: '1', sum: { aggregationTemporality: 2, isMonotonic: true, dataPoints: points } });
+  const histogram = (name: string, aggregationTemporality: number, dataPoints: unknown[]) => ({ name, unit: 's', histogram: { aggregationTemporality, dataPoints } });
+  // A counter past 2^60 gaining 30 every 15 seconds: a restart under a new start at k=124, a smaller value under its start at k=164,
+  // and a zero-duration restart marker at k=204. Each restart counts its whole new value, the marker nothing.
+  const BASE = 2n ** 60n + 1n;
+  const busy = samples.map((k) => {
+    const [start, value] = k < 124 ? [nanos('2026-10-19T03:00:00Z'), BASE + 30n * BigInt(k)] : k < 164 ? [String(BigInt(tick(123)) * 1_000_000n), 30n * BigInt(k - 123)] : k < 204 ? [String(BigInt(tick(123)) * 1_000_000n), 30n * BigInt(k - 163)] : [String(BigInt(tick(204)) * 1_000_000n), 30n * BigInt(k - 204)];
+    return { startTimeUnixNano: start, timeUnixNano: String(BigInt(tick(k)) * 1_000_000n), asInt: String(value) };
+  });
+  const quiet = samples.map((k) => ({ startTimeUnixNano: nanos('2026-10-19T03:00:00Z'), timeUnixNano: String(BigInt(tick(k)) * 1_000_000n), asInt: String(15 * k) }));
+  // A cumulative histogram gaining one observation in each of two buckets and 3 in sum every 15 seconds: restarted at k=124, re-bucketed at k=184.
+  // Bounds are part of a series' identity, so the re-bucketed points are a new series whose first point counts nothing.
+  const layered = samples.map((k) => {
+    const n = k < 124 ? k : k - 123;
+    const start = k < 124 ? nanos('2026-10-19T03:00:00Z') : String(BigInt(tick(123)) * 1_000_000n);
+    return { startTimeUnixNano: start, timeUnixNano: String(BigInt(tick(k)) * 1_000_000n), count: String(2 * n), sum: 3 * n, bucketCounts: [String(n), String(n)], explicitBounds: [k < 184 ? 1 : 2] };
+  });
   const tenant = 'ui-metric-math';
   const key = server.bootstrapServiceInTenant(server.seedTenant(tenant), ['admin'], 'ui-metric-math-admin');
   await exportOtlp(server, key, '/v1/metrics', {
     resourceMetrics: [
       resource('api', [
-        // 100 in one window, then 110 and a restart counting 5 in the next: that window counts 10 + 5.
-        {
-          name: 'm.requests',
-          unit: '1',
-          sum: {
-            aggregationTemporality: 2,
-            isMonotonic: true,
-            dataPoints: [at('10:00', { asInt: '100' }), at('11:10', { asInt: '110' }), at('11:40', { asInt: '5' }, nanos('2026-10-19T04:11:30Z'))]
-          }
-        },
-        // A smaller value under the same start is a reset too: 50, then 60 and 4 count 10 + 4.
-        { name: 'm.dropped', unit: '1', sum: { aggregationTemporality: 2, isMonotonic: true, dataPoints: [at('10:00', { asInt: '50' }), at('11:10', { asInt: '60' }), at('11:40', { asInt: '4' })] } },
-        // Delta points add up; a gauge plots its last value exactly.
-        { name: 'm.delta', unit: '1', sum: { aggregationTemporality: 1, isMonotonic: true, dataPoints: [at('11:10', { asInt: '3' }), at('11:40', { asInt: '4' })] } },
-        { name: 'm.gauge', unit: '1', gauge: { dataPoints: [at('11:10', { asInt: '1' }), at('11:40', { asInt: '9007199254740993' })] } },
-        histogram('h.reset', 2, [
-          at('10:00', { count: '100', sum: 10, bucketCounts: ['60', '40'], explicitBounds: [1] }),
-          at('11:10', { count: '110', sum: 11, bucketCounts: ['65', '45'], explicitBounds: [1] }),
-          at('11:40', { count: '5', sum: 0.5, bucketCounts: ['3', '2'], explicitBounds: [1] }, nanos('2026-10-19T04:11:30Z'))
-        ]),
+        counter('m.counter', busy),
+        // A gauge's last value in a window is kept exactly; a level's last values add up across series.
+        { name: 'm.gauge', unit: '1', gauge: { dataPoints: [point('11:10', { asInt: '1' }), point('11:40', { asInt: '9007199254740993' })] } },
+        { name: 'm.level', unit: '1', sum: { aggregationTemporality: 2, isMonotonic: false, dataPoints: [point('11:40', { asInt: '5', attributes: route('/a') })] } },
+        { name: 'm.delta', unit: '1', sum: { aggregationTemporality: 1, isMonotonic: true, dataPoints: [point('11:10', { asInt: '3' }), point('11:40', { asInt: '4' })] } },
         // Twenty-one routes; the lexically last counted most.
-        histogram('h.routes', 1, Array.from({ length: 21 }, (_, index) => at('11:10', { count: index === 20 ? '50' : '1', sum: 1, bucketCounts: [index === 20 ? '50' : '1', '0'], explicitBounds: [1], attributes: route(`/r${String(index).padStart(2, '0')}`) }))),
-        // No sum at all, a sum missing beside a recorded one, a recorded zero, and a cumulative baseline without its sum.
-        histogram('h.nosum', 1, [at('11:10', { count: '4', bucketCounts: ['4', '0'], explicitBounds: [1] })]),
-        histogram('h.mixed', 1, [at('11:10', { count: '4', sum: 2, bucketCounts: ['4', '0'], explicitBounds: [1], attributes: route('/a') }), at('11:10', { count: '4', bucketCounts: ['4', '0'], explicitBounds: [1], attributes: route('/b') })]),
-        histogram('h.zero', 1, [at('11:10', { count: '4', sum: 0, bucketCounts: ['4', '0'], explicitBounds: [1] })]),
-        histogram('h.baseline', 2, [at('10:00', { count: '10', bucketCounts: ['10', '0'], explicitBounds: [1] }), at('11:10', { count: '12', sum: 5, bucketCounts: ['12', '0'], explicitBounds: [1] })]),
-        histogram('h.apart', 1, [at('11:10', { count: '2', sum: 1, bucketCounts: ['2', '0'], explicitBounds: [1] })])
+        { name: 'm.routes', unit: '1', sum: { aggregationTemporality: 1, isMonotonic: true, dataPoints: Array.from({ length: 21 }, (_, index) => point('11:10', { asInt: index === 20 ? '50' : '1', attributes: route(`/r${String(index).padStart(2, '0')}`) })) } },
+        // Delta buckets ≤ 1, 1–2 and > 2 in two steps, and one layout whose first bound is negative.
+        histogram('h.delta', 1, [point('11:10', { count: '6', sum: 9, bucketCounts: ['2', '3', '1'], explicitBounds: [1, 2] }), point('11:40', { count: '4', sum: 8, bucketCounts: ['1', '1', '2'], explicitBounds: [1, 2] })]),
+        histogram('h.negative', 1, [point('11:10', { count: '4', sum: -8, bucketCounts: ['4', '0', '0'], explicitBounds: [-1, 1] })]),
+        histogram('h.cumulative', 2, layered),
+        { name: 'm.summary', unit: 's', summary: { dataPoints: [point('11:10', { count: '1', sum: 1, quantileValues: [{ quantile: 0.5, value: 1 }] })] } }
       ]),
-      resource('worker', [histogram('h.apart', 1, [at('11:10', { count: '2', sum: 3, bucketCounts: ['2', '0'], explicitBounds: [1] })])])
+      resource('worker', [
+        counter('m.counter', quiet),
+        { name: 'm.gauge', unit: '1', gauge: { dataPoints: [point('11:30', { asInt: '3' })] } },
+        { name: 'm.level', unit: '1', sum: { aggregationTemporality: 2, isMonotonic: false, dataPoints: [point('11:30', { asInt: '7' })] } }
+      ])
     ]
   });
   server.flushBifrost();
-  const context = { executor: nodeExecutor(WyrdClient.connect({ credential: key })), range };
+  // Every statement and wave a load issues, as the executor sees them.
+  const executor = nodeExecutor(WyrdClient.connect({ credential: key }));
+  let waves: number[] = [];
+  const context = { executor: { run: (requests, signal) => (waves.push(requests.length), executor.run(requests, signal)) } as Executor, range };
+  const load = async (input: Omit<MetricInput, 'unit'> & { unit?: string }) => {
+    waves = [];
+    const loaded = await loadMetric({ unit: '1', ...input } as MetricInput, context);
+    return { loaded, statements: waves.reduce((sum, each) => sum + each, 0), waves: waves.length };
+  };
   const cells = (result: { state: string; data?: { columns: readonly { name: string }[]; rows: readonly (readonly unknown[])[] } }, ...names: string[]) => {
     expect(result.state, JSON.stringify(result)).toBe('populated');
     const index = names.map((name) => result.data!.columns.findIndex((column) => column.name === name));
     return result.data!.rows.map((row) => index.map((at) => row[at]));
   };
-  const window = '2026-10-19T04:11:00';
-  const inWindow = (rows: unknown[][]) => rows.filter(([instant]) => String(instant).startsWith(window)).map(([, ...rest]) => rest);
+  const minute = '2026-10-19T04:11:00';
+  const inMinute = (rows: unknown[][]) => rows.filter(([when]) => String(when).startsWith(minute)).map(([, ...rest]) => rest);
+  const COUNTER = { metric: 'm.counter', type: 'sum', temporality: 2, monotonic: true } as const;
 
-  // A counter's window adds each point's increase, so a reset inside it keeps the increase before it.
-  await vi.waitFor(async () => expect(inWindow(cells((await loadMetric({ metric: 'm.requests' }, context)).chart.result, 'at', 'value'))).toEqual([[15 / 60]]), { timeout: 30_000 });
-  expect(cells((await loadMetric({ metric: 'm.requests' }, context)).chart.result, 'at', 'value').map(([, value]) => value)).toEqual([0, 15 / 60]);
-  expect(inWindow(cells((await loadMetric({ metric: 'm.dropped' }, context)).chart.result, 'at', 'value'))).toEqual([[14 / 60]]);
-  expect(inWindow(cells((await loadMetric({ metric: 'm.delta' }, context)).chart.result, 'at', 'value'))).toEqual([[7 / 60]]);
-  expect(cells((await loadMetric({ metric: 'm.gauge' }, context)).chart.result, 'latest')).toEqual([[expect.stringMatching(/^9007199254740993(\.0+)?$/)]]);
+  // Cumulative counters: api's 2/s, 1.5/s while its marker's zero-duration interval sits inside the window, past 2^60 exactly, plus worker's 1/s.
+  await vi.waitFor(async () => expect((await load(COUNTER)).loaded.chart.result.state).toBe('populated'), { timeout: 30_000 });
+  const rate = await load(COUNTER);
+  expect([rate.statements, rate.waves]).toEqual([1, 1]);
+  expect(rate.loaded.resolution).toEqual({ step: 15, window: 60, refinable: true });
+  const rates = cells(rate.loaded.chart.result, 'at', 'value');
+  expect(rates).toHaveLength(241);
+  const marker = ['04:50:00', '04:50:15', '04:50:30', '04:50:45'].map((time) => Date.parse(`2026-10-19T${time}Z`));
+  expect(rates.map(([at, value]) => [iso(instant(at)), value])).toEqual(
+    Array.from({ length: 241 }, (_, index) => Date.parse(range.from) + index * 15_000).map((at) => [iso(at), marker.includes(at) ? 2.5 : 3])
+  );
+  const [[latest, max, mean]] = cells(rate.loaded.summary!, 'latest', 'max', 'mean');
+  expect([Number(latest), Number(max)]).toEqual([3, 3]);
+  expect(Number(mean)).toBeCloseTo((237 * 3 + 4 * 2.5) / 241, 12);
+  // Grouped, the selection reads first; each Service keeps its own rate.
+  const services = await load({ ...COUNTER, by: ['service_name'] });
+  expect([services.statements, services.waves]).toEqual([2, 2]);
+  expect(cells(services.loaded.chart.result, 'at', 'service_name', 'value').filter(([at]) => instant(at) === Date.parse('2026-10-19T04:20:00Z')).map(([, ...rest]) => rest).sort()).toEqual([['api', 2], ['worker', 1]]);
+  // Apart, the retained series' labels are one batch beside the chart.
+  const apart = await load({ ...COUNTER, apart: true });
+  expect([apart.statements, apart.waves]).toEqual([3, 2]);
+  expect(new Set(cells(apart.loaded.chart.result, 'resource').map(([resource]) => JSON.parse(String(resource))['service.name']))).toEqual(new Set(['api', 'worker']));
+  // The cadence probe measures 15-second exports in its first ten minutes; that leaves the step and window, so no refresh is owed.
+  waves = [];
+  expect(await loadMetricCadence({ ...COUNTER, unit: '1' }, context)).toEqual({ state: 'populated', data: { cadence: 15 } });
+  expect(waves).toEqual([1]);
+  expect(metricResolution(range, 15)).toEqual({ step: 15, window: 60 });
+  // A 30-second cadence would align the step to 30 and widen the window to 120: the refresh reads the same statements.
+  const refreshed = await load({ ...COUNTER, cadence: 30 });
+  expect([refreshed.statements, refreshed.loaded.resolution]).toEqual([1, { step: 30, window: 120, refinable: true }]);
+  expect(cells(refreshed.loaded.chart.result, 'value')).toHaveLength(121);
 
-  // A histogram window counts the same way, its buckets and sum included.
-  const reset = (await loadMetric({ metric: 'h.reset' }, context)).histogram!;
-  expect(inWindow(cells(reset.rate.result, 'at', 'value'))).toEqual([[15 / 60]]);
-  expect(inWindow(cells(reset.latency.result, 'at', 'measure', 'value')).filter(([measure]) => measure === 'mean')).toEqual([['mean', 1.5 / 15]]);
-  expect(cells(reset.distribution.result, 'bucket', 'count')).toEqual([['≤ 1', 8], ['> 1', 7]]);
+  // A gauge keeps each series' last value in a minute, then means across series exactly; max keeps the larger exactly.
+  const gauge = await load({ metric: 'm.gauge', type: 'gauge' });
+  expect([gauge.statements, gauge.waves]).toEqual([1, 1]);
+  expect(inMinute(cells(gauge.loaded.chart.result, 'at', 'exact_value'))).toEqual([[expect.stringMatching(/^4503599627370498(\.0+)?$/)]]);
+  expect(cells((await load({ metric: 'm.gauge', type: 'gauge', aggregation: 'max' })).loaded.chart.result, 'latest')).toEqual([[expect.stringMatching(/^9007199254740993(\.0+)?$/)]]);
+  // A non-monotonic sum adds its series' levels; grouped by a key one series lacks, the unset group stays its own line.
+  const LEVEL = { metric: 'm.level', type: 'sum', temporality: 2, monotonic: false } as const;
+  expect(inMinute(cells((await load(LEVEL)).loaded.chart.result, 'at', 'value'))).toEqual([[12]]);
+  const unset = await load({ ...LEVEL, by: ['attributes.route'] });
+  expect(inMinute(cells(unset.loaded.chart.result, 'at', 'attributes.route', 'value'))).toEqual(expect.arrayContaining([['/a', 5], [null, 7]]));
+  expect(inMinute(cells(unset.loaded.chart.result, 'at', 'attributes.route', 'value'))).toHaveLength(2);
+  // A delta sum's increments add up per window, divided by its seconds.
+  expect(inMinute(cells((await load({ metric: 'm.delta', type: 'sum', temporality: 1, monotonic: true })).loaded.chart.result, 'at', 'value'))).toEqual([[7 / 60]]);
+  // More than twenty groups keep the first ten by measure, then key; the title says so.
+  const routes = await load({ metric: 'm.routes', type: 'sum', temporality: 1, monotonic: true, by: ['attributes.route'] });
+  expect([routes.statements, routes.waves]).toEqual([2, 2]);
+  expect(new Set(cells(routes.loaded.chart.result, 'attributes.route').map(([value]) => value))).toEqual(new Set(['/r20', ...Array.from({ length: 9 }, (_, index) => `/r0${index}`)]));
+  expect(routes.loaded.chart.input.title).toContain('the 10 largest of more than 20 groups');
 
-  // The twenty routes that counted most are read, the busiest first; the title says how many there were.
-  const routes = (await loadMetric({ metric: 'h.routes', by: ['attributes.route'] }, context)).histogram!;
-  const plotted = new Set(cells(routes.rate.result, 'attributes.route').map(([value]) => value));
-  expect(plotted.size).toBe(20);
-  expect(plotted.has('/r20')).toBe(true);
-  expect(plotted.has('/r19')).toBe(false);
-  expect(routes.rate.input.title).toContain('the 20 that counted most of 21 groups plotted');
+  // Histogram Percentiles is the default: the mean of recorded sums and interpolated quantiles, an unbounded rank marked as a lower bound.
+  const DELTA = { metric: 'h.delta', type: 'histogram', unit: 's', temporality: 1 } as const;
+  const percentiles = await load(DELTA);
+  expect(percentiles.loaded.chart.result.state, JSON.stringify(percentiles.loaded.chart.result)).toBe('populated');
+  expect([percentiles.statements, percentiles.waves]).toEqual([2, 2]);
+  expect(percentiles.loaded.resolution).toEqual({ step: 15, window: 60, refinable: false });
+  const lines = (loaded: MetricProps) => cells(loaded.chart.result, 'at', 'measure', 'value', 'text').map(([at, ...rest]) => [iso(instant(at)).slice(11, 19), ...rest]);
+  expect(lines(percentiles.loaded)).toEqual([
+    ['04:11:00', 'mean', 1.5, '1.5'],
+    ['04:11:00', 'p50', 1 + 1 / 3, expect.any(String)],
+    ['04:11:00', 'p95', 2, '≥ 2'],
+    ['04:11:00', 'p99', 2, '≥ 2'],
+    ['04:11:30', 'mean', 2, '2'],
+    ['04:11:30', 'p50', 2, '2'],
+    ['04:11:30', 'p95', 2, '≥ 2'],
+    ['04:11:30', 'p99', 2, '≥ 2']
+  ]);
+  // A rank inside a first bucket bounded at or below zero reads that bound.
+  expect(lines((await load({ ...DELTA, metric: 'h.negative' })).loaded).filter(([, measure]) => measure === 'mean' || measure === 'p50')).toEqual([['04:11:00', 'mean', -2, '-2'], ['04:11:00', 'p50', -1, '-1']]);
+  // Observation rate counts each delta point in its step; Distribution counts each bucket over the whole range, without a cadence.
+  const observed = await load({ ...DELTA, view: 'rate' });
+  expect([observed.statements, cells(observed.loaded.chart.result, 'at', 'value').map(([, value]) => value)]).toEqual([2, [6 / 15, 4 / 15]]);
+  const distribution = await load({ ...DELTA, view: 'distribution' });
+  expect([distribution.statements, distribution.loaded.resolution]).toEqual([2, undefined]);
+  expect(cells(distribution.loaded.chart.result, 'bucket', 'count').map(([bucket, count]) => [bucket, Number(count)])).toEqual([['≤ 1', 3], ['1–2', 4], ['> 2', 3]]);
+  // A cumulative histogram counts across its restart, and its new layout is its own line from its first increase.
+  const CUMULATIVE = { metric: 'h.cumulative', type: 'histogram', unit: 's', temporality: 2 } as const;
+  const cumulative = await load(CUMULATIVE);
+  expect(cumulative.loaded.resolution).toEqual({ step: 15, window: 60, refinable: true });
+  const at = (loaded: MetricProps, time: string, bounds: number) =>
+    cells(loaded.chart.result, 'at', 'explicit_bounds', 'measure', 'value', 'text')
+      .filter(([when, layout]) => instant(when) === Date.parse(`2026-10-19T${time}Z`) && JSON.stringify(layout) === JSON.stringify([bounds]))
+      .map(([, , ...rest]) => rest);
+  for (const time of ['04:20:00', '04:30:00', '04:30:30'])
+    expect(at(cumulative.loaded, time, 1)).toEqual([['mean', 1.5, '1.5'], ['p50', 1, '1'], ['p95', 1, '≥ 1'], ['p99', 1, '≥ 1']]);
+  expect(at(cumulative.loaded, '04:45:00', 2)).toEqual([]);
+  expect(at(cumulative.loaded, '04:45:15', 2)).toEqual([['mean', expect.closeTo(1.5, 12), expect.stringMatching(/^1\.(5|49)/)], ['p50', 2, '2'], ['p95', 2, '≥ 2'], ['p99', 2, '≥ 2']]);
+  expect(at(cumulative.loaded, '04:47:00', 2)).toEqual([['mean', 1.5, '1.5'], ['p50', 2, '2'], ['p95', 2, '≥ 2'], ['p99', 2, '≥ 2']]);
+  // Its observations arrive at 2 per 15 seconds; only windows spanning both layouts extrapolate each series' edge.
+  const totals = new Map<number, number>();
+  for (const [when, value] of cells((await load({ ...CUMULATIVE, view: 'rate' })).loaded.chart.result, 'at', 'value')) totals.set(instant(when), (totals.get(instant(when)) ?? 0) + Number(value));
+  expect(totals.size).toBe(241);
+  const spanning = ['04:45:15', '04:45:30', '04:45:45'].map((time) => Date.parse(`2026-10-19T${time}Z`));
+  for (const [when, total] of totals) if (!spanning.includes(when)) expect(total, iso(when)).toBeCloseTo(8 / 60, 12);
 
-  // A mean needs every merged sum: none, a missing one or a missing baseline leave it unavailable, and a recorded zero is zero.
-  const mean = async (metric: string) =>
-    cells((await loadMetric({ metric }, context)).histogram!.latency.result, 'at', 'measure', 'value').filter(([instant, measure]) => String(instant).startsWith(window) && measure === 'mean').map(([, , value]) => value);
-  expect(await mean('h.nosum')).toEqual([null]);
-  expect(await mean('h.mixed')).toEqual([null]);
-  expect(await mean('h.baseline')).toEqual([null]);
-  expect(await mean('h.zero')).toEqual([0]);
-  // Counts and estimates stay whatever the sum.
-  const nosum = (await loadMetric({ metric: 'h.nosum' }, context)).histogram!;
-  expect(inWindow(cells(nosum.rate.result, 'at', 'value'))).toEqual([[4 / 60]]);
-  expect(cells(nosum.latency.result, 'measure').map(([measure]) => measure)).toContain('p50 estimated');
-
-  // Every series apart: each compatible series its own line, labelled from the series index.
-  const apart = (await loadMetric({ metric: 'h.apart', apart: true }, context)).histogram!;
-  expect(
-    cells(apart.latency.result, 'resource', 'measure', 'value')
-      .filter(([, measure]) => measure === 'mean')
-      .map(([resource, , value]) => [JSON.parse(String(resource))['service.name'], value])
-      .sort()
-  ).toEqual([['api', 0.5], ['worker', 1.5]]);
+  // A Summary is listed, never plotted: no statement runs.
+  const summary = await load({ metric: 'm.summary', type: 'summary', unit: 's' });
+  expect([summary.statements, summary.loaded.chart.result.state]).toEqual([0, 'error']);
 });
 
 test('card and prompt components use authorized host reads and actions', async ({ server, seeded }) => {

@@ -805,7 +805,7 @@ function legend(part: string, exact: boolean): string {
     );
   return (
     `last_value(text) OVER (${over} ORDER BY at ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) AS latest, ` +
-    `first_value(text) OVER (${over} ORDER BY value DESC NULLS LAST, exact_value DESC NULLS LAST) AS max, ` +
+    `first_value(text) OVER (${over} ORDER BY value DESC NULLS LAST, tie DESC NULLS LAST) AS max, ` +
     `CASE WHEN count(exact_value) OVER grouped = count(*) OVER grouped THEN CAST(avg(exact_value) OVER grouped AS VARCHAR) ELSE CAST(avg(value) OVER grouped AS VARCHAR) END AS mean`
   );
 }
@@ -865,7 +865,8 @@ function numericChart(input: MetricInput, family: Exclude<Family, 'histogram'>, 
   const sql =
     `WITH per_series AS (${head}last_value(${DOUBLE_VALUE} ORDER BY time_unix_nano) AS value, last_value(${INTEGER_VALUE} ORDER BY time_unix_nano) AS integer_value ${source}), ` +
     `bucket_values AS (SELECT at, ${part}, ${across}(value) AS value, CASE WHEN count(integer_value) = count(*) THEN CAST(${across}(integer_value) AS DECIMAL(38, 4)) END AS exact_value FROM per_series GROUP BY at, ${part}), ` +
-    `rendered AS (SELECT *, coalesce(CAST(exact_value AS VARCHAR), CAST(value AS VARCHAR)) AS text FROM bucket_values) ` +
+    // Windows whose doubles tie compare exactly: a double window by its own exact value, so the exactly larger wins whichever representation it has.
+    `rendered AS (SELECT *, coalesce(CAST(exact_value AS VARCHAR), CAST(value AS VARCHAR)) AS text, coalesce(exact_value, CASE WHEN abs(value) < 1e19 THEN CAST(value AS DECIMAL(38, 4)) END) AS tie FROM bucket_values) ` +
     `SELECT at, ${part}, value, CAST(exact_value AS VARCHAR) AS exact_value, text, ${legend(part, true)} FROM rendered WINDOW grouped AS (PARTITION BY ${part}) ORDER BY at`;
   return { sql, params: binds.params, rows: PLOT_ROWS };
 }

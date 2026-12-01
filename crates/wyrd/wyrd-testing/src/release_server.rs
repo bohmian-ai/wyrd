@@ -401,9 +401,10 @@ impl LocalServer {
     /// The publication and maintenance work the server still holds, from
     /// one benchmark snapshot: Arrow bytes in active and immutable
     /// memtables, live staged members and bytes, outstanding publication
-    /// claims, and items pending on each outbox. An L1 case keeps it before
-    /// teardown, so durable acknowledgement is never read as finished
-    /// publication.
+    /// claims, items pending on each outbox, and Forge tasks still running
+    /// or failed since start. An L1 case keeps it before teardown, so durable
+    /// acknowledgement is never read as finished publication and a failed or
+    /// unfinished maintenance task is never hidden.
     ///
     /// # Errors
     ///
@@ -418,6 +419,8 @@ impl LocalServer {
             "staged_bytes": sum("bifrost_scribe_staging_live_bytes"),
             "outstanding_claims": sum("bifrost_scribe_staging_outstanding_claims"),
             "outbox_pending": sum("outbox_pending"),
+            "forge_active_tasks": sum("bifrost_forge_active_tasks"),
+            "forge_task_failures": sum("bifrost_forge_task_failures_total"),
         }))
     }
 

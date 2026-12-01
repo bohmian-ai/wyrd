@@ -186,7 +186,10 @@ impl LayoutReader for BloomReader {
         let data_eval = self
             .data
             .pruning_evaluation(row_range, expr, mask.clone())?;
-        let probe = Probe::parse(expr, self.layout.dtype(), self.layout.kind());
+        let Some(directory) = Option::as_ref(&self.layout) else {
+            return Ok(data_eval);
+        };
+        let probe = Probe::parse(expr, self.layout.dtype(), directory.kind());
         if probe.is_unknown() {
             return Ok(data_eval);
         }
@@ -195,8 +198,7 @@ impl LayoutReader for BloomReader {
         let overlapping = |zone: &&BloomZone| {
             zone.start < row_range.end && zone.start + zone.count > row_range.start
         };
-        let zones: Vec<BloomZone> = self
-            .layout
+        let zones: Vec<BloomZone> = directory
             .zones()
             .iter()
             .filter(overlapping)

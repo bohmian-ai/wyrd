@@ -13,6 +13,10 @@
 //! version 1: XXH64 with seed zero) over the [value bytes](BloomValue) of every non-null value in
 //! its zone. The reader uses the filters only to prove that equality and `IN` predicates cannot
 //! match a zone; every other predicate passes through to the data child.
+//!
+//! A directory that does not decode or does not validate leaves the column without Bloom
+//! filters, as Parquet skips a Bloom header it cannot read: the file still opens and every
+//! predicate is evaluated by the data child.
 
 mod reader;
 pub mod writer;
@@ -21,7 +25,9 @@ use std::sync::Arc;
 
 use parquet::bloom_filter::BITSET_MAX_LENGTH;
 use parquet::bloom_filter::BITSET_MIN_LENGTH;
-use vortex::array::ProstMetadata;
+use prost::Message;
+use vortex::array::DeserializeMetadata;
+use vortex::array::SerializeMetadata;
 use vortex::array::dtype::DType;
 use vortex::array::dtype::Nullability;
 use vortex::array::dtype::PType;
@@ -269,8 +275,9 @@ pub struct WyrdBloom;
 pub type WyrdBloomLayout = Layout<WyrdBloom>;
 
 impl VTable for WyrdBloom {
-    type LayoutData = BloomData;
-    type Metadata = ProstMetadata<BloomLayoutMetadata>;
+    /// The validated directory, or `None` when the column has no readable Bloom filters.
+    type LayoutData = Option<BloomData>;
+    type Metadata = BloomMetadata;
 
     fn id(&self) -> LayoutId {
         static ID: CachedId = CachedId::new("wyrd.bloom.v1");
@@ -278,6 +285,10 @@ impl VTable for WyrdBloom {
     }
 
     fn metadata(layout: &Layout<Self>) -> Self::Metadata {
+        // A column read without a directory writes an empty one, which again reads as no Bloom.
+        let Some(layout) = Option::as_ref(layout) else {
+            return BloomMetadata(BloomLayoutMetadata::default());
+        };
         let (physical_type, fixed_width) = layout.kind.to_code();
         let mut segment = 0;
         let zones = layout
@@ -294,7 +305,7 @@ impl VTable for WyrdBloom {
                 }),
             })
             .collect();
-        ProstMetadata(BloomLayoutMetadata {
+        BloomMetadata(BloomLayoutMetadata {
             field_id: layout.field_id,
             physical_type,
             fixed_width,
@@ -307,9 +318,19 @@ impl VTable for WyrdBloom {
     fn deserialize(
         &self,
         args: &LayoutDeserializeArgs<'_>,
-        metadata: &BloomLayoutMetadata,
+        metadata: &VortexResult<BloomLayoutMetadata>,
     ) -> VortexResult<Self::LayoutData> {
-        let data = metadata.validate(args.dtype, args.row_count, &args.segment_ids)?;
+        let directory = match metadata {
+            Ok(metadata) => metadata.validate(args.dtype, args.row_count, &args.segment_ids),
+            Err(error) => Err(vortex_err!("Bloom directory does not decode: {error}")),
+        };
+        let data = match directory {
+            Ok(directory) => Some(directory),
+            Err(error) => {
+                tracing::debug!(%error, "reading a column with a malformed Bloom directory as unindexed");
+                None
+            }
+        };
         vortex_ensure_eq!(
             args.children.nchildren(),
             1,
@@ -349,8 +370,29 @@ impl VTable for WyrdBloom {
     }
 }
 
+/// The serialized directory of the `wyrd.bloom.v1` layout.
+///
+/// Decoding never fails the layout: bytes that are not a directory reach
+/// [`WyrdBloom::deserialize`] as an error, which reads the column as having no Bloom filters.
+#[derive(Debug)]
+pub struct BloomMetadata(pub BloomLayoutMetadata);
+
+impl SerializeMetadata for BloomMetadata {
+    fn serialize(self) -> Vec<u8> {
+        self.0.encode_to_vec()
+    }
+}
+
+impl DeserializeMetadata for BloomMetadata {
+    type Output = VortexResult<BloomLayoutMetadata>;
+
+    fn deserialize(metadata: &[u8]) -> VortexResult<Self::Output> {
+        Ok(BloomLayoutMetadata::decode(metadata).map_err(Into::into))
+    }
+}
+
 /// Serialized directory of the `wyrd.bloom.v1` layout.
-#[derive(prost::Message)]
+#[derive(Clone, prost::Message)]
 pub struct BloomLayoutMetadata {
     /// The column's field ID.
     #[prost(int32, tag = "1")]
@@ -373,7 +415,7 @@ pub struct BloomLayoutMetadata {
 }
 
 /// Serialized directory entry for one Bloom zone.
-#[derive(prost::Message)]
+#[derive(Clone, prost::Message)]
 pub struct BloomZoneMetadata {
     #[prost(uint64, tag = "1")]
     row_start: u64,

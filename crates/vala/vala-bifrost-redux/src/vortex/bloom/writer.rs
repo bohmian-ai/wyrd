@@ -167,12 +167,12 @@ impl LayoutStrategy for WyrdBloomStrategy {
             data.row_count(),
             segment_ids,
             layout_children(vec![data]),
-            BloomData {
+            Some(BloomData {
                 field_id: self.field_id,
                 kind,
                 fpp,
                 zones: zones.into(),
-            },
+            }),
         )
         .into_layout())
     }

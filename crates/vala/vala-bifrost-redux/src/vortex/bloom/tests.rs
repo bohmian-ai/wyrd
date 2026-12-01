@@ -9,6 +9,7 @@ use crate::vortex::test_session::assert_arrays_eq;
 use futures_util::FutureExt;
 use vortex::array::ArrayContext;
 use vortex::array::ArrayRef;
+use vortex::array::DeserializeMetadata;
 use vortex::array::IntoArray;
 use vortex::array::MaskFuture;
 use vortex::array::VortexSessionExecute;
@@ -34,6 +35,7 @@ use vortex::expr::not;
 use vortex::expr::or;
 use vortex::expr::root;
 use vortex::functions::expr::list_contains;
+use vortex::layout::LayoutBuildContext;
 use vortex::layout::LayoutReaderContext;
 use vortex::layout::LayoutRef;
 use vortex::layout::LayoutStrategy;
@@ -47,8 +49,11 @@ use vortex::layout::sequence::SequenceId;
 use vortex::layout::sequence::SequentialArrayStreamExt;
 use vortex::mask::Mask;
 use vortex::session::VortexSession;
+use vortex::session::registry::ReadContext;
 
+use super::BloomData;
 use super::BloomLayoutMetadata;
+use super::BloomMetadata;
 use super::MAX_ZONE_ROWS;
 use super::WyrdBloom;
 use super::writer::WyrdBloomStrategy;
@@ -131,6 +136,11 @@ async fn write(
     Ok((segments, layout))
 }
 
+/// The validated directory of a written Bloom layout.
+fn indexed(layout: &LayoutRef) -> &BloomData {
+    Option::as_ref(layout.as_::<WyrdBloom>()).expect("the writer emits a valid directory")
+}
+
 /// The rows `expr` may match after Bloom pruning over the whole column.
 async fn prune(
     session: &VortexSession,
@@ -166,7 +176,7 @@ async fn test_inserted_values_are_never_pruned_case(family: Family) -> VortexRes
     )?
     .into_array();
     let (segments, layout) = write(&session, chunked).await?;
-    let bloom = layout.as_::<WyrdBloom>();
+    let bloom = indexed(&layout);
     assert_eq!(bloom.field_id(), 7);
     let zones: Vec<_> = bloom.zones().iter().map(|zone| zone.count).collect();
     assert_eq!(
@@ -343,11 +353,11 @@ async fn test_empty_and_all_null_columns() -> VortexResult<()> {
     let session = new_session();
     let (_, empty) = write(&session, column(Family::Utf8, &[])?).await?;
     assert_eq!(empty.row_count(), 0);
-    assert!(empty.as_::<WyrdBloom>().zones().is_empty());
+    assert!(indexed(&empty).zones().is_empty());
     assert!(empty.segment_ids().is_empty());
 
     let (segments, nulls) = write(&session, column(Family::Utf8, &[None; 10])?).await?;
-    let zones = nulls.as_::<WyrdBloom>().zones();
+    let zones = indexed(&nulls).zones();
     assert_eq!(zones.len(), 1);
     assert!(zones[0].segment.is_none() && zones[0].values == 0);
 
@@ -384,66 +394,113 @@ async fn directory() -> VortexResult<(
     ))
 }
 
-/// A directory that disagrees with the column, its rows or its segments is refused before any
-/// filter is read.
-async fn test_malformed_directory_is_rejected_case(
+/// Rebuilds the written layout around `metadata` and returns the rows a value in no zone may
+/// match.
+async fn prune_with_directory(
+    metadata: VortexResult<BloomLayoutMetadata>,
+) -> VortexResult<(bool, Mask)> {
+    let (_, rows, segments, test_segments, layout) = directory().await?;
+    let session = new_session();
+    let written = layout.as_::<WyrdBloom>();
+    let rebuilt = WyrdBloom::build(
+        &WyrdBloom,
+        layout.dtype(),
+        rows,
+        &metadata,
+        segments,
+        written.children().as_ref(),
+        &LayoutBuildContext {
+            session: &session,
+            array_read_ctx: &ReadContext::new(Vec::new()),
+        },
+    )?;
+    let indexed = Option::as_ref(&rebuilt).is_some();
+    let mask = prune(
+        &session,
+        &rebuilt.into_layout(),
+        Arc::new(test_segments),
+        eq(root(), lit(-1i32)),
+    )
+    .await?;
+    Ok((indexed, mask))
+}
+
+/// A directory that disagrees with the column, its rows or its segments still opens the column,
+/// as Parquet skips a Bloom header it cannot read: no zone is pruned and no filter is probed.
+async fn test_malformed_directory_reads_as_unindexed_case(
     corrupt: fn(&mut BloomLayoutMetadata),
 ) -> VortexResult<()> {
-    let (mut metadata, rows, segments, ..) = directory().await?;
-    let dtype = DType::Primitive(PType::I32, Nullability::Nullable);
-    metadata.validate(&dtype, rows, &segments)?;
+    let (mut metadata, rows, ..) = directory().await?;
+    let (indexed, mask) = prune_with_directory(Ok(metadata.clone())).await?;
+    assert!(
+        indexed && mask.all_false(),
+        "the valid directory prunes every zone"
+    );
     corrupt(&mut metadata);
-    assert!(metadata.validate(&dtype, rows, &segments).is_err());
+    let (indexed, mask) = prune_with_directory(Ok(metadata)).await?;
+    assert!(!indexed);
+    assert_eq!(mask.true_count(), usize::try_from(rows)?);
     Ok(())
 }
 
 #[tokio::test]
-async fn test_malformed_directory_is_rejected() -> VortexResult<()> {
+async fn test_malformed_directory_reads_as_unindexed() -> VortexResult<()> {
     // wrong_type
-    test_malformed_directory_is_rejected_case(|m: &mut BloomLayoutMetadata| m.physical_type = 3)
-        .await?;
+    test_malformed_directory_reads_as_unindexed_case(|m: &mut BloomLayoutMetadata| {
+        m.physical_type = 3;
+    })
+    .await?;
     // unknown_type
-    test_malformed_directory_is_rejected_case(|m: &mut BloomLayoutMetadata| m.physical_type = 99)
-        .await?;
+    test_malformed_directory_reads_as_unindexed_case(|m: &mut BloomLayoutMetadata| {
+        m.physical_type = 99;
+    })
+    .await?;
     // unknown_algorithm
-    test_malformed_directory_is_rejected_case(|m: &mut BloomLayoutMetadata| m.algorithm = 2)
+    test_malformed_directory_reads_as_unindexed_case(|m: &mut BloomLayoutMetadata| m.algorithm = 2)
         .await?;
     // bad_fpp
-    test_malformed_directory_is_rejected_case(|m: &mut BloomLayoutMetadata| m.fpp = 1.0).await?;
+    test_malformed_directory_reads_as_unindexed_case(|m: &mut BloomLayoutMetadata| m.fpp = 1.0)
+        .await?;
     // bitset_length
-    test_malformed_directory_is_rejected_case(|m: &mut BloomLayoutMetadata| {
+    test_malformed_directory_reads_as_unindexed_case(|m: &mut BloomLayoutMetadata| {
         m.zones[0].bitset_length += 32;
     })
     .await?;
     // values_over_rows
-    test_malformed_directory_is_rejected_case(|m: &mut BloomLayoutMetadata| {
+    test_malformed_directory_reads_as_unindexed_case(|m: &mut BloomLayoutMetadata| {
         m.zones[0].value_count = m.zones[0].row_count + 1;
     })
     .await?;
     // oversized_zone
-    test_malformed_directory_is_rejected_case(|m: &mut BloomLayoutMetadata| {
+    test_malformed_directory_reads_as_unindexed_case(|m: &mut BloomLayoutMetadata| {
         m.zones[0].row_count += m.zones[1].row_count;
         m.zones.remove(1);
     })
     .await?;
     // gap
-    test_malformed_directory_is_rejected_case(|m: &mut BloomLayoutMetadata| {
+    test_malformed_directory_reads_as_unindexed_case(|m: &mut BloomLayoutMetadata| {
         m.zones[1].row_start += 1;
     })
     .await?;
     // short_coverage
-    test_malformed_directory_is_rejected_case(|m: &mut BloomLayoutMetadata| {
+    test_malformed_directory_reads_as_unindexed_case(|m: &mut BloomLayoutMetadata| {
         m.zones.pop();
     })
     .await?;
     // segment_order
-    test_malformed_directory_is_rejected_case(|m: &mut BloomLayoutMetadata| m.zones.swap(0, 1))
-        .await?;
+    test_malformed_directory_reads_as_unindexed_case(|m: &mut BloomLayoutMetadata| {
+        m.zones.swap(0, 1);
+    })
+    .await?;
     // filter_without_values
-    test_malformed_directory_is_rejected_case(|m: &mut BloomLayoutMetadata| {
+    test_malformed_directory_reads_as_unindexed_case(|m: &mut BloomLayoutMetadata| {
         m.zones[0].value_count = 0;
     })
     .await?;
+    // undecodable
+    let undecodable = <BloomMetadata as DeserializeMetadata>::deserialize(&[0xff])?;
+    let (indexed, mask) = prune_with_directory(undecodable).await?;
+    assert!(!indexed && mask.all_true());
     Ok(())
 }
 

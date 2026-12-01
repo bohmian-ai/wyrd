@@ -1101,7 +1101,7 @@ impl<'a> RollingArtifactWriter<'a> {
         Ok(())
     }
 
-    /// Seals the open artifact once its flushed plus buffered bytes reach the target.
+    /// Seals the open artifact once its estimated size reaches the target.
     ///
     /// # Errors
     ///
@@ -1110,11 +1110,7 @@ impl<'a> RollingArtifactWriter<'a> {
         let Some(open) = self.open.as_ref() else {
             return Ok(());
         };
-        let written = open
-            .writer
-            .bytes_written()
-            .saturating_add(open.writer.buffered_bytes());
-        if written >= self.plan.target_object_bytes {
+        if open.writer.estimated_size() >= self.plan.target_object_bytes {
             self.seal_open_artifact()?;
         }
         Ok(())

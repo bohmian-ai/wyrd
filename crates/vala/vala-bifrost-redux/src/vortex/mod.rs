@@ -20,7 +20,7 @@ pub mod seal;
 use std::io::Write;
 use std::sync::{Arc, LazyLock, Mutex};
 
-use arrow::array::{ArrayRef as ArrowArrayRef, RecordBatch};
+use arrow::array::{ArrayRef as ArrowArrayRef, RecordBatch, RecordBatchOptions};
 use arrow::datatypes::{DataType, Field, FieldRef, Fields, Schema, SchemaRef};
 use arrow::error::ArrowError;
 use serde::{Deserialize, Serialize};
@@ -378,16 +378,12 @@ impl<W: Write + Send + 'static> BifrostVortexWriter<W> {
         Ok(())
     }
 
-    /// Bytes the writer has handed to the sink so far.
+    /// The file's size if it sealed now, footer excluded: bytes handed to
+    /// the sink, compressed bytes held, and bytes not yet compressed at the
+    /// ratio measured so far.
     #[must_use]
-    pub fn bytes_written(&self) -> u64 {
-        self.writer.bytes_written()
-    }
-
-    /// Bytes the writer holds toward chunks it has not yet handed to the sink.
-    #[must_use]
-    pub fn buffered_bytes(&self) -> u64 {
-        self.writer.buffered_bytes()
+    pub fn estimated_size(&self) -> u64 {
+        self.writer.estimated_size()
     }
 
     /// Seals the file for its object and `tenant`, writes the footer and
@@ -524,7 +520,8 @@ impl SealedRun {
 
     /// Decodes the sealed schema's `columns` (every column when `None`) in
     /// order, at most `batch_rows` rows per batch, each in the sealed
-    /// logical types. The iterator owns the run.
+    /// logical types; a batch of no columns keeps its row count, as a
+    /// filter-only read counts rows. The iterator owns the run.
     ///
     /// # Errors
     ///
@@ -572,7 +569,12 @@ impl SealedRun {
                     }
                 })
                 .collect::<Result<Vec<ArrowArrayRef>, _>>()?;
-            Ok(RecordBatch::try_new(Arc::clone(&logical), columns)?)
+            let rows = RecordBatchOptions::new().with_row_count(Some(batch.num_rows()));
+            Ok(RecordBatch::try_new_with_options(
+                Arc::clone(&logical),
+                columns,
+                &rows,
+            )?)
         });
         Ok(SealedBatches(Box::new(batches)))
     }

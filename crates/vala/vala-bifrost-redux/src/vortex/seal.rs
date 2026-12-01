@@ -294,14 +294,18 @@ impl VortexSeal {
                 "the file's dtype differs from its sealed schema".to_owned(),
             ));
         }
-        let stored = stored_blooms(file.footer().layout())
+        let mut stored = stored_blooms(file.footer().layout())
             .map_err(|error| SealRefusal::Invalid(format!("the layout is unreadable: {error}")))?;
-        let declared = identity
+        let mut declared = identity
             .recipe
             .blooms
             .iter()
             .map(|bloom| (bloom.field_id, bloom.fpp.to_bits()))
             .collect::<Vec<_>>();
+        // The file stores Blooms in column order; the recipe keeps the
+        // layout's declared order. Only the set is a fact.
+        stored.sort_unstable();
+        declared.sort_unstable();
         if stored != declared {
             return Err(SealRefusal::Invalid(
                 "the file's Bloom layouts differ from its recipe".to_owned(),

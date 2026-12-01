@@ -235,6 +235,107 @@ Proof: existing signal SDK/native fixture, shared loader and real-browser journe
 owners above, including child discovery, tie continuity, independent section
 failure and identity-only pruning/overflow. Reuse shared cursor tests once.
 
+Evidence (commits `a50a5cc84`, `f33056fb2`, `180bd7d20`, plus the Logs facet
+assertion committed with them; paths under `crates/wyrd/wyrd-server/wyrd-ui/`):
+
+- **Retained / adapted / removed.**
+  - Retained: `listQuery`/`loadRecordTable` keyset paging (read 51, show 50,
+    cursor = last shown row), `Binds.roots` child discovery, the one
+    `countsQuery` summary of displayed trace IDs within ±1 h, the waterfall
+    (`max_rows` 10,000) and span detail (`max_rows` 10) identity reads, URL
+    state, brushing, Live, Open in Query.
+  - Adapted (`packages/ui/src/lib/observe.ts`): `traceOverviewQueries`/
+    `loadTraceOverview` run five plain reads (Spans, Errors, Duration charts;
+    totals; root durations). Each chart fails alone. Totals use
+    `approx_distinct(trace_id)`. `facetQuery` runs one plain query per
+    column (`approx_distinct(trace_id)` for traces, `LIMIT 11`).
+    `loadFacetRail` runs one read per facet. Host
+    (`observe/+layout.svelte`): no facet is open at first. Each opened facet
+    is one `ui/load` POST, re-read when the selection changes and aborted
+    when superseded. Opened facets outlive a mount, so Back re-reads them.
+    `+layout.server.ts` streams support after the list. `server/support.ts`
+    reads facets only for Metrics.
+  - Root-cause fix: `ui/load/+server.ts` now wraps `loadPanel` in
+    `untilDeparted`, so an abandoned facet read stops upstream.
+  - Removed: `facetsQuery`/`facetValues` (packed `GROUPING SETS`),
+    `executionFacetQuery`, `traceOverviewReads`, and the packed 3-read
+    overview.
+- **Tests.**
+  - Unit: `src/lib/ui-library.test.ts:246` (per-facet reads; a denied rail
+    stays local), `:282` (five reads; failed Errors fails alone), `:1499`
+    (refused list issues no summary; failed summary keeps rows), `:1751`
+    ("Span and error counts unavailable"). `src/lib/ui-pages.test.ts:276`
+    is the shared cursor owner (reused once), `:97` (refused WHERE stops
+    dependent reads), `:1268` (first HTML streams support, no facet).
+  - Native: `ui-library.integration.test.ts:404` (WHERE on a child finds
+    its root). `:533`: 52 tied traces whose Service only the children carry.
+    Traces pages 50→2→back to the same 50, all 52 distinct. Each summary has
+    exactly the displayed IDs (`[2,1]`/`[2,0]`). Spans pages 50+2 with no
+    summary. `:562`: statement counts (below). An empty list costs 1.
+    Facets: `ui-worker 52` (approx distinct). `:594`: the inspectors, 1
+    statement each. Overflow is natively produced: a 10,001-span trace and
+    11 copies of one span id each return
+    `WYRD_VALA_413_QUERY_RESULT_TOO_LARGE`. The owner guarantee is
+    `:244`.
+  - Browser (`ui-pages.integration.test.ts`): `:241` keeps rows in the first
+    HTML. No facet value exists until `+ Name` opens it, and a value filters.
+    `:1238` lifecycle: per population 5 overview + 1 opened-facet statement.
+    Paging, sort and columns read nothing else. A superseded or departed
+    overview/facet read is closed upstream (`abandoned`). A failed read
+    shows each chart's error and the facet's code beside readable rows. Back
+    re-reads the opened facet. Live waits. `:965` canvas (both modes and
+    widths).
+- **Statement counts** (Bifrost statements per board, `:562`):
+  - Traces: 7 at 50 rows, 7 at 1 row, 9 with two facets.
+  - Spans: 6 at 50 rows, 7 at 1 row with one facet.
+  - Inspectors are counted separately at 1 each.
+  - Predicate validation is a separate `bifrost.validate_predicate`
+    (unit `:97`).
+- **Native pruning** (`ui-pages.integration.test.ts:5747`, existing
+  `scanWork` + `EXPLAIN ANALYZE`, two batches flushed separately):
+  - Whole range: every read opens 2 files.
+  - Range to 02:00: every read opens 1.
+  - `service = beta`: list, summary, Spans/Errors/totals, facet and Spans
+    each open 1. The root list and the two root-duration reads open 3: the
+    root scan keeps both time-matching files (approved child discovery) and
+    the membership scan opens 1.
+  - Waterfall and span detail open 1 file each by identity over the whole
+    range.
+- **Diagnoses.**
+  - *Lifecycle timeout.*
+    - Symptom: `:1238` hung awaiting `ended`.
+    - Cause: `ui/load` passed `request.signal`, which the Node adapter does
+      not abort after the body is read. The held facet read therefore never
+      closed.
+    - Fix site: `ui/load/+server.ts` now uses the shared `untilDeparted`
+      owner. Its other callers (`:334`, `:1173`, `:1299` suites) were rerun
+      and pass.
+  - *Canvas red.*
+    - Symptom: `:1015` got `--series-3` where `--danger` was expected.
+    - Cause: `overview.locator('.chart')` matched both the `.panel.chart`
+      wrapper and Chart's own `section.chart`. This predates `a50a5cc84`
+      (independent diagnostician).
+    - Fix: select by role (`getByRole('region')`).
+- **Commands** (`mise exec -- scripts/postgres/with-test-postgres.sh -- env WYRD_UI_INTEGRATION=1 pnpm --dir crates/wyrd/wyrd-server/wyrd-ui test <file> -t '<name>'`):
+  - `ui-library.integration.test.ts` `^(Traces, Spans and Logs page tied rows|Traces, Spans and Logs read a fixed number|exact trace, span and log inspectors)`: 3 passed.
+  - `^(TASK-004: Authorized Observe across hosts$|consolidated Observe bundles)`: 2 passed.
+  - `^(TASK-003: Actual four-host foundation proof|card and prompt components use authorized host reads and actions|an exact Verifier definition and where it runs load through every authorized host)$`: 3 passed.
+  - `ui-pages.integration.test.ts` `^(authenticated traces and spans|authenticated logs investigation)$`: 2 passed.
+  - `^(the Overview, Traces, Spans and Logs reads prune|Observe reads support once per population, stops it when superseded or left, and Live waits for it$|observe boards match approved canvas$)`: the canvas test failed (diagnosed above); 2 passed. After the fix, `^observe boards match approved canvas$`: 1 passed.
+  - `mise run ui:check`: exit 0, 198 passed, svelte-check 0 errors.
+  - `mise run codegen:check`: exit 0 (`schemas.ts` OWNERSHIP changed; catalog unchanged).
+  - `git diff --check`: clean.
+- **Limitations.**
+  - Opened facets are kept in memory across Back within a session, not in
+    the URL. A reload or shared link opens none.
+  - On a client navigation, the five overview reads arrive in one `support`
+    response, so charts and totals settle together there. In the first HTML
+    they stream after the list.
+  - Metrics support now issues one read per facet instead of one packed
+    read. Scenario 4 owns that budget.
+  - Root reads under a Service selection scan every time-matching file for
+    roots. This is inherent to approved child discovery.
+
 ### 3. Logs stays paged and applies one selection to every open section
 
 Maps: REQ-001/032.
@@ -251,6 +352,49 @@ only its existing bounded identity read. Closed facets/details do no work.
 Proof: existing OTLP signal fixture, shared loader and authenticated Logs browser
 journey; retain cursor-owner coverage, and capture real source/predicate costs
 and native time/Service pruning rather than pinning SQL packing.
+
+Evidence (same commits and commands as scenario 2; that entry's tests and
+diagnoses are shared):
+
+- **Retained / adapted / removed.**
+  - Retained: the paged Logs list (51/50 by time, observed time and request
+    id), the severity timeline, exact record detail (`max_rows` 10) with
+    on-demand body and attributes, Open trace, Wrap and Columns.
+  - Adapted: Logs facets are closed at first. Opening Severity or Service
+    is one plain `ui/load` read. Severity carries `max(severity_number)` for
+    its level colour. Open facets re-read with the list and timeline on a
+    selection change, not on paging.
+  - Removed: the packed Logs facet read.
+- **Tests.**
+  - Native `ui-library.integration.test.ts:533`: 52 records written at one
+    instant page 50→2→back to the same 50, each once.
+  - Native `:562`:
+    - Logs costs 2 at 50 rows and 4 at 1 row with two facets open.
+    - Severity counts are `INFO 51 9`, `ERROR 1 17`.
+    - Under `severity_text = ERROR`, both open facets count only the
+      selected record (`ERROR 1 17`, `ui-agent 1`).
+  - Native `:594`: the record detail is one identity read. Eleven records
+    sharing one identity are refused with
+    `WYRD_VALA_413_QUERY_RESULT_TOO_LARGE`.
+  - Browser `ui-pages.integration.test.ts:447`: `+ Severity`, then ERROR,
+    filters the timeline and records. Wrap, Columns, detail and Open trace
+    are retained. A reader with no role sees the denied code.
+  - `:1081`: the opened Severity value shows in `--danger`.
+  - Invalid WHERE: unit `ui-pages.test.ts:97` (no dependent read).
+  - Denied or failed facet stays local: unit `ui-library.test.ts:246`.
+    Browser `:1353` shows a failed facet read with its code beside readable
+    rows. That is the same host snippet for Logs.
+  - Paging reads only the list: `:1238`, same host `populationKey`.
+- **Native pruning** (`ui-pages.integration.test.ts:5747`):
+  - The list, timeline and Severity facet open 2 files over the whole range,
+    1 for a range ending before batch 2, and 1 under `service = beta`.
+  - The log detail opens 1 file by identity over the whole range.
+- **Limitations.**
+  - The Logs browser fixture holds one record, so browser paging is proven
+    natively at `:533` and in the Traces lifecycle.
+  - The browser has no per-facet denial without a test hook. Permission is
+    table-level, so a facet and its list are allowed or denied together. A
+    failed facet is shown via the support gate (`:1353`).
 
 ### 4. Numeric Metrics executes the approved SQL and controls
 

@@ -956,6 +956,8 @@ struct RollingArtifactWriter<'a> {
     row_group_stats: Vec<RowGroupStats>,
     /// Variant layout every artifact is opened with, chosen before the writer opens.
     variants: VariantPlan,
+    /// Persistence reservation for the open artifact's buffered chunks.
+    buffered: Option<crate::resources::ScribeMemoryLease>,
     /// Capability charged for a streamed object's part buffers.
     memory: crate::resources::ScribeResources,
 }
@@ -1007,6 +1009,7 @@ impl<'a> RollingArtifactWriter<'a> {
             artifacts: Vec::new(),
             row_group_stats: Vec::new(),
             variants,
+            buffered: None,
             memory: memory.clone(),
         }
     }
@@ -1015,9 +1018,11 @@ impl<'a> RollingArtifactWriter<'a> {
     ///
     /// The batch is a Wyrd-owned copy (sorted candidate or merge output), so it
     /// holds a Scribe lease for exactly its distinct allocations while the
-    /// encoder writes it. The encoder charges its own buffers to Scribe
-    /// persistence memory as it allocates them, so nothing else is settled
-    /// here.
+    /// encoder writes it. The open artifact's buffered chunks are charged
+    /// too: before the write its reservation grows by the batch's bytes —
+    /// the encoder's copy, or the shredded copy it encodes — and afterwards it
+    /// settles to the encoder's reported buffer, reaching zero once the
+    /// artifact seals.
     ///
     /// # Errors
     ///
@@ -1032,7 +1037,29 @@ impl<'a> RollingArtifactWriter<'a> {
         let bytes = crate::scribe::memory::retained_arrow_bytes(batch);
         let _held = memory
             .try_reserve_maintenance(crate::scribe::memory::MemoryCategory::Persistence, bytes)?;
-        self.append_ordered_batch(batch)
+        let buffered = self.buffered_bytes();
+        let lease =
+            match self.buffered.as_mut() {
+                Some(lease) => lease,
+                None => self.buffered.insert(memory.try_reserve_maintenance(
+                    crate::scribe::memory::MemoryCategory::Persistence,
+                    0,
+                )?),
+            };
+        lease.resize_maintenance(buffered.saturating_add(bytes))?;
+        self.append_ordered_batch(batch)?;
+        let buffered = self.buffered_bytes();
+        if let Some(lease) = self.buffered.as_mut() {
+            lease.resize_maintenance(buffered)?;
+        }
+        Ok(())
+    }
+
+    /// Bytes the open artifact's encoder holds; zero when none is open.
+    fn buffered_bytes(&self) -> usize {
+        self.open.as_ref().map_or(0, |open| {
+            usize::try_from(open.writer.memory_size()).unwrap_or(usize::MAX)
+        })
     }
 
     /// Writes one already ordered batch and rolls if the object target is met.

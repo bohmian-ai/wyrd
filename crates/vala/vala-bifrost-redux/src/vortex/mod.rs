@@ -379,6 +379,15 @@ impl<W: Write + Send + 'static> BifrostVortexWriter<W> {
         Ok(())
     }
 
+    /// Bytes the writer holds and has not handed to the sink: compressed
+    /// chunks, plus bytes not yet compressed at the ratio measured so far.
+    #[must_use]
+    pub fn memory_size(&self) -> u64 {
+        self.writer
+            .estimated_size()
+            .saturating_sub(self.writer.bytes_written())
+    }
+
     /// The file's size if it sealed now, footer excluded: bytes handed to
     /// the sink, compressed bytes held, and bytes not yet compressed at the
     /// ratio measured so far.

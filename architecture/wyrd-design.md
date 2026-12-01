@@ -406,8 +406,9 @@ Tenant usage follows the same rule. `GET /v1/usage`, the MCP read tool
 TypeScript (`Usage`) projections, and Settings → Workspace → Usage all read one
 server-owned `UsageReport`: exact accepted-ingress totals by UTC hour or day and
 closed source, the meter version, accounting start, retained-from bound,
-recording freshness and provisional status, and the tenant's stored bytes now,
-reported apart from ingress. The caller needs `usage:read`. No surface
+recording freshness and provisional status, the tenant's stored and
+standalone object bytes now, and standalone storage accrued over the range,
+both reported apart from ingress. The caller needs `usage:read`. No surface
 regroups sources, infers compression, or owns a billing cap; mechanics are in
 `architecture/bifrost-design.md` § Ingress accounting.
 

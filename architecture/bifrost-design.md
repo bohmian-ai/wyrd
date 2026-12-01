@@ -1229,10 +1229,9 @@ version 1 counts logical bytes of accepted values (declared widths, content
 lengths, expanded encodings, compact canonical Variant JSON of the
 reconstructed value, shredded or not) by UTC
 `wyrd_ingested_at` hour and closed source. Platform bookkeeping and the usage
-table itself are excluded. Object completion meters accepted content length
-through the same outbox → memtable path: an inventory row with an intake
-identity counts its content once, and Scribe's batch fence absorbs a replayed
-completion within its receipt retry history. Each retained Gateway capture object stages its own `gateway_capture`
+table itself are excluded, and so are `bifrost.storage.objects` and the
+standalone object content it records: object content is retained storage,
+never ingress. Each retained Gateway capture object stages its own `gateway_capture`
 inventory row whose intake is the call and digest. The append path gains no traversal,
 lock, send, WAL field, SQL or wait.
 
@@ -1256,15 +1255,19 @@ each `delivery_id`'s rows once, so it still counts once. One tenant's retry neve
 cleanup keeps a usage receipt while its delivery is unresolved. Late deltas
 land in their original hour.
 
-`UsageReports::read` authorizes `usage:read`, runs one grouped Oracle query
-over `usage_hourly`. The query is bounded by the requested range and the
-retained-from bound, both bound as parameters, and it
-reads only the caller tenant's own physical table binding. It reads accounting start and the tenant's backlog
-freshness on an RLS tenant connection. In parallel, it measures stored bytes:
-the alive data files of each table's current Iceberg snapshot, read through one
-cut statement for every table and the shared metadata and manifest caches, plus
-completed, undeleted objects in `bifrost.storage.objects`. Missing accounting is reported
-as pending backlog, never as zero. `usage_hourly` declares tenant-owned
+`UsageReports::read` authorizes `usage:read`, reads accounting start, the
+tenant's backlog freshness, and its SYSTEM principal once each, and resolves
+one restricted system read over `usage_hourly` and `bifrost.storage.objects`.
+It then runs three Oracle aggregates in parallel, each reading only the caller
+tenant's own physical table binding: the grouped ingress sum over
+`usage_hourly`, bounded by the requested range and the retained-from bound
+bound as parameters; current stored bytes by origin, each physical object's
+latest recorded state at the measurement instant summed when completed; and
+standalone storage-time by origin, each completed object's size times its
+stored interval inside the requested range through `min(to, now)`. `storage`
+reports all origins and standalone origins apart and is always provisional;
+`storage_period` is provisional while the range has not ended. Missing
+accounting is reported as pending backlog, never as zero. `usage_hourly` declares tenant-owned
 expiration with a 13-calendar-month default and minimum, so a tenant
 administrator may keep longer history and Forge background expiration removes
 its whole daily partitions past the effective cutoff. The retained-from bound

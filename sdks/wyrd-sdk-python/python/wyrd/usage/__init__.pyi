@@ -9,7 +9,6 @@ UsageSource: TypeAlias = Literal[
     "verification",
     "gateway",
     "custom_data",
-    "object_content",
     "other_managed",
 ]
 """The closed category every accepted byte is counted under."""
@@ -57,15 +56,37 @@ class UsageFreshness(TypedDict):
     oldest_pending_at: str | None
 
 class UsageStorage(TypedDict):
-    """What the tenant's data occupies in storage now, across every period.
+    """What the tenant's objects occupy in storage now, across every period.
 
-    ``stored_bytes`` is compressed: every live file of each table's current
-    snapshot plus every uploaded object not deleted, measured at
-    ``measured_at``. It never derives ingress, nor ingress it.
+    ``stored_bytes`` counts every stored object, Bifrost files included;
+    ``standalone_bytes`` only Card, File, source-map, and Gateway capture
+    content. Both are measured at ``measured_at`` and are ``provisional``:
+    object effects reach the inventory eventually. Storage never derives
+    ingress, nor ingress it.
     """
 
     stored_bytes: int
+    standalone_bytes: int
     measured_at: str
+    provisional: bool
+
+UsageStoragePeriod = TypedDict(
+    "UsageStoragePeriod",
+    {
+        "from": str,
+        "to": str,
+        "measured_through": str,
+        "standalone_byte_microseconds": str,
+        "provisional": bool,
+    },
+)
+"""Standalone object storage accrued over ``from``/``to``.
+
+``standalone_byte_microseconds`` is an exact integer decimal string: each
+completed standalone object's size times the part of its stored lifetime
+inside the range, through ``measured_through``. ``provisional`` is true
+while the range has not ended.
+"""
 
 UsageReport = TypedDict(
     "UsageReport",
@@ -82,6 +103,7 @@ UsageReport = TypedDict(
         "provisional": bool,
         "freshness": UsageFreshness,
         "storage": UsageStorage,
+        "storage_period": UsageStoragePeriod,
     },
 )
 """Exact accepted ingress over the widened range ``from``/``to``.
@@ -89,7 +111,8 @@ UsageReport = TypedDict(
 ``buckets`` lists nonzero buckets in start, then source order; ``totals``
 lists every source. Intake before ``accounting_start`` or before
 ``retained_from`` is not counted. ``provisional`` is true while the totals
-may still grow. ``storage`` reports retained storage apart from ingress.
+may still grow. ``storage`` reports retained storage apart from ingress and
+``storage_period`` the standalone storage accrued over the range.
 """
 
 class Usage:

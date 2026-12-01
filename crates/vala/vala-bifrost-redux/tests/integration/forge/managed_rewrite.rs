@@ -778,14 +778,10 @@ async fn managed_rewrite_scaled_geometry_has_no_legacy_file_or_group_ceiling() {
 /// present in the store, byte for byte; and the object store was never asked to
 /// delete anything at all. A pinned cut that still names an input can therefore
 /// keep reading it until retention and cleanup independently permit deletion.
-/// The tenant's stored bytes follow the live cut: the inputs before the
-/// rewrite, the replacements after it, though no replacement has a
-/// `vala.file_list` row.
 ///
 /// # Panics
 ///
-/// Panics when the rewrite publishes no snapshot or more than one, when the
-/// stored bytes differ from the live cut's file sizes, when an
+/// Panics when the rewrite publishes no snapshot or more than one, when an
 /// input survives in the live cut, when an input object was mutated or removed,
 /// or when compaction issued any delete.
 #[tokio::test]
@@ -805,18 +801,6 @@ async fn compaction_publishes_replacements_without_deleting_inputs() {
     assert!(
         !inputs.is_empty(),
         "the rewrite starts from a promoted live set"
-    );
-    let tenant = promoted.fixture.binding.tenant;
-    let stored = |files: &[DataFile]| files.iter().map(DataFile::file_size_in_bytes).sum::<u64>();
-    assert_eq!(
-        promoted
-            .fixture
-            .catalog
-            .stored_bytes(tenant)
-            .await
-            .expect("stored bytes before the rewrite"),
-        stored(&input_files),
-        "stored bytes are the promoted live files"
     );
     let before = promoted.load_table().await;
     let snapshots_before = before.metadata().snapshots().count();
@@ -852,16 +836,6 @@ async fn compaction_publishes_replacements_without_deleting_inputs() {
     assert!(
         !live.is_empty(),
         "the new cut is made of the replacement objects"
-    );
-    assert_eq!(
-        promoted
-            .fixture
-            .catalog
-            .stored_bytes(tenant)
-            .await
-            .expect("stored bytes after the rewrite"),
-        stored(&live_files),
-        "stored bytes count the replacements compaction wrote and drop the inputs it replaced"
     );
     assert!(
         live.is_disjoint(&inputs),

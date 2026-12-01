@@ -37,7 +37,7 @@ use crate::namespaces::BifrostNamespace;
 use crate::tables::DomainTable as _;
 use crate::tables::UsageHourlyTable;
 use crate::tables::managed_columns::MANAGED_COLUMNS;
-use crate::tables::storage::{ObjectState, ObjectsTable};
+use crate::tables::storage::ObjectsTable;
 
 /// Microseconds in one UTC hour.
 const HOUR_MICROS: i64 = 3_600_000_000;
@@ -159,8 +159,10 @@ impl Keyed {
 /// they are accounting or platform bookkeeping that is never metered.
 ///
 /// The decision reads only the trusted tenant and table identity. The usage
-/// table itself is excluded so metering never meters its own output, and the
-/// system owner's rows are platform bookkeeping, not tenant ingress. The match
+/// table itself is excluded so metering never meters its own output; the
+/// object inventory is accounting bookkeeping of storage, which is measured
+/// as retained storage rather than ingress; and the system owner's rows are
+/// platform bookkeeping, not tenant ingress. The match
 /// is exhaustive over [`BifrostNamespace`], so a new namespace cannot compile
 /// until it names its category; one outside the closed set's named categories
 /// is [`UsageSource::OtherManaged`].
@@ -171,6 +173,7 @@ pub fn usage_source(tenant: DataTenantId, table: &TableRef) -> Option<UsageSourc
     }
     Some(match table.namespace {
         BifrostNamespace::Audit if table.name == UsageHourlyTable::NAME => return None,
+        BifrostNamespace::Storage if table.name == ObjectsTable::NAME => return None,
         BifrostNamespace::Audit
         | BifrostNamespace::Bifrost
         | BifrostNamespace::Storage
@@ -190,10 +193,9 @@ pub fn usage_source(tenant: DataTenantId, table: &TableRef) -> Option<UsageSourc
 /// `batches` are the rows exactly as accepted, carrying the managed
 /// `wyrd_ingested_at` column the hour is read from. Each row's logical bytes
 /// are the sum of its authored columns' values; managed columns count zero.
-/// Inventory rows of `bifrost.storage.objects` additionally count, under
-/// [`UsageSource::ObjectContent`], the accepted length of each completed
-/// object whose row carries an intake identity; reconciliation rows have none.
-/// Returns `None` for a table [`usage_source`] excludes.
+/// Standalone object content never enters this meter: it is measured as
+/// retained storage from the object inventory, which [`usage_source`]
+/// excludes. Returns `None` for a table [`usage_source`] excludes.
 ///
 /// # Errors
 ///
@@ -208,7 +210,6 @@ pub fn meter_rows(
     let Some(source) = usage_source(tenant, table) else {
         return Ok(None);
     };
-    let objects = table.namespace == BifrostNamespace::Storage && table.name == ObjectsTable::NAME;
     let mut keyed = Keyed::default();
     for batch in batches {
         let hours = ingestion_hours(batch)?;
@@ -227,17 +228,11 @@ pub fn meter_rows(
                 }
             })?;
         }
-        for (row, (&hour, &bytes)) in hours.iter().zip(&sizes).enumerate() {
+        for (&hour, &bytes) in hours.iter().zip(&sizes) {
             keyed.add(hour, source, |sum| {
                 sum.bytes = sum.bytes.saturating_add(bytes);
                 sum.rows = sum.rows.saturating_add(1);
             });
-            if objects && let Some(length) = object_intake(batch, row)? {
-                keyed.add(hour, UsageSource::ObjectContent, |sum| {
-                    sum.bytes = sum.bytes.saturating_add(length);
-                    sum.objects = sum.objects.saturating_add(1);
-                });
-            }
         }
     }
     Ok(Some(keyed.into_summary(USAGE_METER_VERSION)))
@@ -272,40 +267,6 @@ fn ingestion_hours(batch: &RecordBatch) -> Result<Vec<i64>, UsageMeterError> {
         .iter()
         .map(|micros| micros.div_euclid(HOUR_MICROS) * HOUR_MICROS)
         .collect())
-}
-
-/// The accepted content length of row `row` of an inventory batch, when it
-/// records a completed object's new intake; `None` for a reconciliation or
-/// lifecycle row, which carries no intake identity.
-///
-/// # Errors
-///
-/// Returns [`UsageMeterError::Malformed`] when an intake row has no
-/// `size_bytes` or a negative one.
-fn object_intake(batch: &RecordBatch, row: usize) -> Result<Option<u64>, UsageMeterError> {
-    let text = |name: &str| {
-        batch
-            .column_by_name(name)
-            .and_then(|column| column.as_string_opt::<i32>())
-            .filter(|column| column.is_valid(row))
-            .map(|column| column.value(row))
-    };
-    if text(crate::tables::storage::INTAKE_ID).is_none()
-        || text("state") != Some(ObjectState::Completed.as_str())
-    {
-        return Ok(None);
-    }
-    let size = batch
-        .column_by_name("size_bytes")
-        .and_then(|column| column.as_primitive_opt::<Int64Type>())
-        .filter(|column| column.is_valid(row))
-        .map(|column| column.value(row))
-        .ok_or_else(|| {
-            UsageMeterError::Malformed("an object intake row has no size_bytes".to_owned())
-        })?;
-    u64::try_from(size)
-        .map(Some)
-        .map_err(|_| UsageMeterError::Malformed("an object intake size is negative".to_owned()))
 }
 
 /// Adds every row's logical bytes in `array` to `out`, which is index-aligned

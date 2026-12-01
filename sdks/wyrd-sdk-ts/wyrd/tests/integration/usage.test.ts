@@ -27,11 +27,13 @@ test("an administrator reads a provisional report of every source", async ({ ser
     "verification",
     "gateway",
     "custom_data",
-    "object_content",
     "other_managed",
   ]);
   expect(report.total_bytes).toBe(report.totals.reduce((sum, total) => sum + total.bytes, 0));
-  expect(report.storage.stored_bytes).toBeGreaterThanOrEqual(0);
+  expect(report.storage.stored_bytes).toBeGreaterThanOrEqual(report.storage.standalone_bytes);
+  expect(report.storage.provisional).toBe(true);
+  expect(report.storage_period.provisional).toBe(true);
+  expect(BigInt(report.storage_period.standalone_byte_microseconds) >= 0n).toBe(true);
 });
 
 test("an over-long hourly range is refused", async ({ server: _ }) => {

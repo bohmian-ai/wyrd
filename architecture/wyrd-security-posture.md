@@ -972,7 +972,8 @@ PermissionScope is a closed domain-tagged union:
 - `Tool(BuiltinTool)` addresses one exact built-in tool.
 
 `usage:read` is `All`-scoped within the verified tenant and reads only that
-tenant's accepted-ingress totals, freshness and stored bytes. Each check is
+tenant's accepted-ingress totals, freshness, stored bytes and storage
+accrued over the range. Each check is
 audited; it never reads another tenant's usage or the delivery queues.
 
 Bindings apply only to compatible operations at that scope or its applicable

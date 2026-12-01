@@ -422,6 +422,73 @@ initial `P+1` reads including the rail; cumulative worst case `2P+3`, with
 5/7/9 ceilings for ungrouped/grouped/apart, and its separate HTTP/validation/
 wave/control costs. These are execution checks, not another calculation approval.
 
+Evidence (commits `50ef03c7f`, `896d4862f`, `4b8a40f53`, `2a1ee0083`,
+`aaf40ff94`; paths under `crates/wyrd/wyrd-server/wyrd-ui/`):
+
+- **Retained / adapted / removed.**
+  - Retained: exact integer text past 2^53, the Recorded points drawer and
+    Columns, every-series labels read once for the plotted ids, group keys read
+    on picker open, debounced server rail search, Open in Query over `executed`.
+  - Adapted: the rail lists one row per name/type/unit/temporality/monotonic
+    and selecting one sets those equalities; gauge, level, delta and counter
+    each run their `closeout-001-sql/observe/sql/metrics/*.sql` statement
+    (`observe.ts` `numericSelection`/`numericChart`); counters evaluate a
+    `generate_series` at `metricResolution` and refine through
+    `/observe/metrics?cadence` then `?chart=<s>`; Service/Card choices read
+    on focus; recorded points page 51/50 by time then `series_id`.
+  - Removed: the shared `metricQueries` window SQL, the packed Metrics facet
+    read in `support.ts`, the disabled p90 control.
+  - Correction: a Max tie between an integer window and a double window now
+    compares exactly (`tie` column beside `text`); the approved
+    `gauge-chart.sql` ordering picked `-9007199254740993` over
+    `-9007199254740992` (browser `:726` failed before `4b8a40f53`).
+- **Tests.**
+  - Native `ui-library.integration.test.ts:1114` against independently
+    computed values: counter 241 evaluations, 2/s, 1.5/s across the marker,
+    reset and decrease cases, exact past 2^60, Latest/Max 3, Mean
+    (237·3+4·2.5)/241; gauge exact mean/max; level keeps a null group; delta
+    7/60; 21 routes focus to the 10 largest.
+  - Statement/wave counts measured there: ungrouped `[1,1]`, grouped `[2,2]`,
+    apart `[3,2]`; cadence probe one wave measuring 15 s; a 30 s refresh reads
+    step 30/window 120 with the same statement count. Unit
+    `ui-pages.test.ts:344` pins 1/2/3 at 1 and 50 groups, one validation
+    however many statements follow, refused keys and summaries read nothing;
+    `:395` pins resolution, snapping and at most two probes.
+  - Page accounting: rail 1 + P initial (`support.ts` reads names only);
+    worst cumulative case P + rail + 2 probes + P refresh = 2P+3 (5/7/9).
+  - Browser `ui-pages.integration.test.ts:498`: meanings listed apart;
+    Service facet one `ui/load` read on focus (`:637`); keys one read on open;
+    counter with no samples near the end issues only `cadence`; a 30 s counter
+    issues `cadence` then `chart=30`, whose answer has step 150/window 180
+    (`:735`); a held refresh released after moving on never replaces the newer
+    chart (`:743`); every series, untick, max, `by service_name` (∅ and "not
+    set" apart), exact Max (`:726`); points page 50 then the rest through
+    Older with Older disabled at the end (`:610`).
+  - Host state: `ui-pages.test.ts:220`; cursor validation and binds `:289`.
+- **Native pruning** (`ui-pages.integration.test.ts:5943`): every statement
+  of counter (ungrouped, grouped, apart), gauge, three histogram views and
+  the points list opens 2 files over the whole range, 1 before batch 2 and 1
+  under `service_name = beta` (series index scans included).
+- **Commands.** `mise exec -- scripts/postgres/with-test-postgres.sh -- env
+  WYRD_UI_INTEGRATION=1 pnpm --dir crates/wyrd/wyrd-server/wyrd-ui test
+  <file> -t '<name>'` for `TASK-004: Metrics run the approved calculation`,
+  `authenticated metrics investigation`, `Metrics reads prune`: each 1
+  passed. `pnpm test src/lib/ui-pages.test.ts src/lib/ui-library.test.ts`:
+  133 passed. `mise run ui:check` and `mise run codegen:check`: exit 0.
+- **Open: cursor ties (FAIL).** `ui-pages.test.ts:294` shows a page ending
+  inside a group of more than 50 points sharing `(time, series_id)`; the next
+  page starts after that cursor, so the rest of the group is unreachable.
+  `bifrost.metrics.points` is a ledger with no row identity and no point
+  de-duplication (`crates/vala/vala-bifrost-redux/src/tables/metrics/points.rs:100`;
+  managed request/ingest columns are per batch), so two points repeated in
+  one export are byte-identical rows. No column tiebreaker can separate them;
+  closing this needs a decision (stored row identity, or a cursor that also
+  counts identical rows already shown under a whole-row order).
+- **Limitations.** Explicit bounds are part of series identity
+  (`crates/vala/vala-bifrost-redux/src/tables/metrics/series.rs:14`), so the
+  SQL's unknown-across-layout-change branch cannot be produced through
+  ingestion; a layout change is a new series. Refresh re-runs the selection.
+
 ### 5. Histograms execute only the selected view, with SQL-owned statistics
 
 Maps: REQ-001/032.
@@ -443,6 +510,34 @@ Proof: extend the same native metric/loader/browser owners, using independently
 known expected observations for weighted mean, quantiles and rates. Capture the
 active-view/selection/label/cadence costs under Metrics' shared accounting; do not
 duplicate the numeric scenario's shared-control/cursor tests.
+
+Evidence (same commits and commands as scenario 4):
+
+- **Retained / adapted / removed.**
+  - Retained: exponential histograms and Summary list under Recorded points
+    with exact nested counts; no heatmap, PromQL or custom function.
+  - Adapted: histograms always select layouts, then run one view —
+    Percentiles (default: mean, p50/p95/p99 with `≥` lower-bound text),
+    Observation rate or Distribution — from the approved SQL; the view lives in
+    the URL (`view=`), never with an aggregation.
+  - Removed: browser `histogramWindows` and `bucketPercentile`.
+- **Tests.**
+  - Native `ui-library.integration.test.ts:1114` (`:1136`–`:1285`): delta
+    percentiles and a negative first bound; rate 6/15 and 4/15; Distribution
+    `[3,4,3]` in 2 statements with no resolution (no probe); cumulative
+    percentiles across a restart, rate totals 8/60; Summary 0 statements.
+  - Unit `ui-pages.test.ts:344`: every view costs 2 statements at 1 and 50
+    layouts; `:395`: delta and Distribution probe nothing.
+  - `ui-library.test.ts:1926`: percentile lines keep typed identity through
+    the shared Chart and show the statement's `≥` text.
+  - Browser `ui-pages.integration.test.ts:765`–`:799`: Percentiles default
+    with four lines and no Metrics request for a delta timeline; Observation
+    rate draws its own line and Back keeps the hidden Percentiles line;
+    Distribution with every series; Summary shows "Inspect under Recorded
+    points".
+  - Pruning: the three views in `:5943` (scenario 4).
+- **Limitations.** A layout change is a new series (scenario 4), so the
+  approved unknown-across-layout branch has no ingest-produced case.
 
 ### 6. Overview copies and saved Dashboards retain their real workflows
 

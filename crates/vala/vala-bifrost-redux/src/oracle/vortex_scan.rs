@@ -421,7 +421,7 @@ pub(super) async fn cache_footer(
 }
 
 #[cfg(test)]
-pub(in crate::oracle) mod tests {
+pub(crate) mod tests {
     use std::collections::HashMap;
     use std::ops::Range;
     use std::sync::Mutex;
@@ -454,14 +454,14 @@ pub(in crate::oracle) mod tests {
 
     /// The ranged reads a logged store served, in order.
     #[derive(Debug, Default)]
-    pub(in crate::oracle) struct ReadLog(Mutex<Vec<object_store::GetRange>>);
+    pub(crate) struct ReadLog(Mutex<Vec<object_store::GetRange>>);
 
     impl ReadLog {
         /// The byte ranges read so far from an object of `len` bytes.
         ///
         /// # Panics
         /// Panics when a logged range does not fit the object.
-        pub(in crate::oracle) fn ranges(&self, len: u64) -> Vec<Range<u64>> {
+        pub(crate) fn ranges(&self, len: u64) -> Vec<Range<u64>> {
             self.0
                 .lock()
                 .expect("read log")
@@ -478,11 +478,11 @@ pub(in crate::oracle) mod tests {
 
     /// A store that logs every ranged read before delegating it.
     #[derive(Debug)]
-    struct LoggedStore {
+    pub(crate) struct LoggedStore {
         /// The store every call delegates to.
-        inner: Arc<dyn ObjectStore>,
+        pub(crate) inner: Arc<dyn ObjectStore>,
         /// Where ranged reads are logged.
-        log: Arc<ReadLog>,
+        pub(crate) log: Arc<ReadLog>,
     }
 
     impl fmt::Display for LoggedStore {
@@ -611,7 +611,7 @@ pub(in crate::oracle) mod tests {
     ///
     /// # Panics
     /// Panics when a name is not a child on the path.
-    fn segment_ranges(bytes: &Bytes, path: &[&str]) -> Vec<Range<u64>> {
+    pub(crate) fn segment_ranges(bytes: &Bytes, path: &[&str]) -> Vec<Range<u64>> {
         let file = open(bytes.to_vec());
         let mut node: LayoutRef = Arc::clone(file.footer().layout());
         for name in path {
@@ -638,7 +638,7 @@ pub(in crate::oracle) mod tests {
     }
 
     /// Whether any of `reads` overlaps any of `segments`.
-    fn overlaps(reads: &[Range<u64>], segments: &[Range<u64>]) -> bool {
+    pub(crate) fn overlaps(reads: &[Range<u64>], segments: &[Range<u64>]) -> bool {
         reads.iter().any(|read| {
             segments
                 .iter()
@@ -722,7 +722,7 @@ pub(in crate::oracle) mod tests {
 
     /// The ranges of the segments under `path` in `file` that lie wholly
     /// before its footer window, so only a payload read can fetch them.
-    fn payload_ranges(file: &Bytes, path: &[&str]) -> Vec<Range<u64>> {
+    pub(crate) fn payload_ranges(file: &Bytes, path: &[&str]) -> Vec<Range<u64>> {
         let window = file.len() as u64 - FOOTER_WINDOW;
         segment_ranges(file, path)
             .into_iter()

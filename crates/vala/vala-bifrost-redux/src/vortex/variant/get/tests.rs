@@ -16,7 +16,7 @@ use datafusion::datasource::listing::{
 use datafusion::functions_variant::get::VariantGet;
 use datafusion::logical_expr::{Expr, ScalarUDF, col, lit};
 use datafusion::physical_expr::{PhysicalExpr, ScalarFunctionExpr};
-use datafusion::physical_plan::{ExecutionPlan, collect, expressions as df_expr};
+use datafusion::physical_plan::{collect, expressions as df_expr};
 use datafusion::prelude::SessionContext;
 use object_store::ObjectStoreExt;
 use object_store::memory::InMemory;
@@ -31,6 +31,7 @@ use vortex::session::VortexSession;
 use vortex_datafusion::{VortexFormat, VortexTableOptions};
 
 use super::expression_converter;
+use crate::oracle::vortex_scan::tests::{LoggedStore, ReadLog, overlaps, payload_ranges};
 use crate::vortex::edition::initialize;
 use crate::vortex::test_session::assert_arrays_eq;
 
@@ -242,21 +243,9 @@ fn variant_get(text: bool, path: Vec<Expr>) -> Expr {
     ScalarUDF::from(VariantGet::new(text)).call(args)
 }
 
-/// The sum of metric `name` over every node of `plan`.
-fn metric(plan: &Arc<dyn ExecutionPlan>, name: &str) -> usize {
-    plan.metrics()
-        .and_then(|metrics| metrics.sum_by_name(name))
-        .map_or(0, |metric| metric.as_usize())
-        + plan
-            .children()
-            .into_iter()
-            .map(|child| metric(child, name))
-            .sum::<usize>()
-}
-
 /// Projected and filtered `variant_get` and `variant_get_text` calls over a file the Bifrost
-/// writer wrote, natively evaluated when projection pushdown is on, return DataFusion's own rows,
-/// and the scan's metrics report where each ran.
+/// writer wrote return DataFusion's own rows with projection pushdown off and on, and the filter
+/// runs in the Vortex scan.
 #[tokio::test]
 async fn test_variant_get_query_matches_datafusion() -> TestResult {
     let json: ArrowArrayRef = Arc::new(StringArray::from(vec![
@@ -322,16 +311,106 @@ async fn test_variant_get_query_matches_datafusion() -> TestResult {
             pretty_format_batches(&expected)?.to_string(),
             "projection pushdown {projection_pushdown}"
         );
-        let placed =
-            |native: &str, residual: &str| (metric(&plan, native), metric(&plan, residual));
         assert!(
             crate::vortex::tests::filter_in_vortex_scan(plan.as_ref()),
             "the variant_get filter runs in the Vortex scan"
         );
+    }
+    Ok(())
+}
+
+/// A projected `variant_get_text` of one shredded key runs natively when projection pushdown is
+/// on: the scan reads that key's typed leaf and neither its shredded sibling nor the residual
+/// `value`, which a scan that projects the whole Variant reads.
+#[tokio::test]
+async fn test_variant_get_projection_reads_only_the_selected_shredded_key() -> TestResult {
+    let rows = 50_000_i64;
+    let hash = |row: i64, salt: u8| {
+        hex::encode(blake3::hash(&[&row.to_le_bytes()[..], &[salt]].concat()).as_bytes())
+    };
+    let json: ArrowArrayRef = Arc::new(StringArray::from_iter_values((0..rows).map(|row| {
+        format!(
+            r#"{{"a":{row},"b":"{}","c":"{}"}}"#,
+            hash(row, 0),
+            hash(row, 1)
+        )
+    })));
+    let shredding = DataType::Struct(
+        vec![
+            Field::new("a", DataType::Int64, true),
+            Field::new("b", DataType::Utf8, true),
+        ]
+        .into(),
+    );
+    let variant = parquet_variant_compute::shred_variant(
+        &parquet_variant_compute::json_to_variant(&json)?,
+        &shredding,
+    )?;
+    let batch = RecordBatch::try_new(
+        Arc::new(Schema::new(vec![variant.field("v")])),
+        vec![ArrowArrayRef::from(variant)],
+    )?;
+    let file = Bytes::from(crate::vortex::tests::write_sealed(
+        &batch,
+        &[],
+        wyrd_spec::DataTenantId::new_v7(),
+    ));
+    let own = payload_ranges(&file, &["v", "typed_value", "a"]);
+    let sibling = payload_ranges(&file, &["v", "typed_value", "b"]);
+    let residual = payload_ranges(&file, &["v", "value"]);
+    assert!(
+        !own.is_empty() && !sibling.is_empty() && !residual.is_empty(),
+        "every storage path precedes the footer"
+    );
+
+    for projection_pushdown in [false, true] {
+        let log = Arc::new(ReadLog::default());
+        let store = Arc::new(LoggedStore {
+            inner: Arc::new(InMemory::new()),
+            log: Arc::clone(&log),
+        });
+        store
+            .put(&Path::from("files/variant.vortex"), file.clone().into())
+            .await?;
+        let ctx = SessionContext::new();
+        let url = ListingTableUrl::parse("memory:///files/")?;
+        ctx.runtime_env()
+            .register_object_store(url.object_store().as_ref(), store);
+        let session = session()?;
+        let mut options = VortexTableOptions::default();
+        options.projection_pushdown = projection_pushdown;
+        let format = VortexFormat::new_with_options(session.clone(), options)
+            .with_expression_converter(expression_converter(&session));
+        let config = ListingTableConfig::new(url)
+            .with_listing_options(
+                ListingOptions::new(Arc::new(format)).with_file_extension("vortex"),
+            )
+            .with_schema(batch.schema());
+        let provider = Arc::new(ListingTable::try_new(config)?);
+        let projection = vec![variant_get(true, vec![lit("a")]).alias("a")];
+
+        let vortex = ctx
+            .read_table(provider)?
+            .select(projection.clone())?
+            .collect()
+            .await?;
+        let expected = ctx
+            .read_batch(batch.clone())?
+            .select(projection)?
+            .collect()
+            .await?;
         assert_eq!(
-            placed("native_projections", "residual_projections"),
-            if projection_pushdown { (4, 0) } else { (0, 4) },
+            pretty_format_batches(&vortex)?.to_string(),
+            pretty_format_batches(&expected)?.to_string(),
             "projection pushdown {projection_pushdown}"
+        );
+        let reads = log.ranges(file.len() as u64);
+        assert!(overlaps(&reads, &own), "the key's own leaf is read");
+        assert_eq!(
+            (overlaps(&reads, &sibling), overlaps(&reads, &residual)),
+            (!projection_pushdown, !projection_pushdown),
+            "projection pushdown {projection_pushdown}: whether the sibling leaf and the residual \
+             are read"
         );
     }
     Ok(())

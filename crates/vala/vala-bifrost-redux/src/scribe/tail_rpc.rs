@@ -1246,7 +1246,7 @@ pub(crate) mod tests {
             })
             .collect::<Vec<_>>();
         for run in runs {
-            let reader = crate::vortex::SealedRun::open_recovered(&run, crate::vortex::uncharged())
+            let reader = crate::vortex::SealedRun::open_recovered(&run)
                 .expect("leased staged run opens")
                 .into_batches(None, 8192)
                 .expect("staged run reader");

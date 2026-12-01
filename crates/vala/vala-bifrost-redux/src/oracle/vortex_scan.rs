@@ -1,9 +1,9 @@
 //! Oracle's hot scan over Bifrost Vortex objects.
 //!
 //! A hot leaf reads Vortex objects through `vortex-datafusion`'s
-//! [`VortexSource`] on a bounded session: every buffer it decodes is charged
-//! to the query's `DataFusion` memory pool, and every CPU chunk runs on a CPU
-//! lane as the query's own work. Wyrd adds only the reader factory, which
+//! [`VortexSource`] on a bounded session whose every CPU chunk runs on a CPU
+//! lane as the query's own work. The session holds no memory pool: the
+//! query's pool is charged by the operators above the scan, as over Parquet. Wyrd adds only the reader factory, which
 //! opens each object through the node's store and proves its seal — tenant,
 //! schema and recipe — after the footer is read and before any data segment
 //! is requested.
@@ -16,7 +16,6 @@ use arrow::datatypes::SchemaRef;
 use datafusion::datasource::listing::PartitionedFile;
 use datafusion::datasource::physical_plan::FileSource;
 use datafusion::error::{DataFusionError, Result as DataFusionResult};
-use datafusion::execution::memory_pool::{MemoryConsumer, MemoryPool, MemoryReservation};
 use datafusion::object_store::ObjectStore;
 use datafusion::object_store::local::LocalFileSystem;
 use datafusion_datasource::TableSchema;
@@ -26,7 +25,7 @@ use object_store::ObjectStoreExt as _;
 use object_store::path::Path;
 use vortex::array::buffer::BufferHandle;
 use vortex::array::memory::MemorySessionExt;
-use vortex::buffer::{Alignment, AllocationBudget, BudgetError, ByteBuffer, CapacityLease};
+use vortex::buffer::{Alignment, ByteBuffer};
 use vortex::error::{VortexError, VortexResult};
 use vortex::file::VortexFile;
 use vortex::io::object_store::ObjectStoreReadAt;
@@ -44,56 +43,6 @@ use wyrd_spec::vala::error::BifrostError;
 use super::exec::{HotObjects, mark_vortex_stale};
 use crate::storage::RangeCache;
 use crate::vortex::{SealRefusal, VortexSeal, bounded_session, storage_schema};
-
-/// A hot leaf's Vortex buffers, charged to the query's memory pool.
-///
-/// Each lease is a reservation of the one consumer the leaf registers, so
-/// the pool sees one consumer per leaf however many buffers it holds.
-#[derive(Debug)]
-struct ScanBudget(MemoryReservation);
-
-impl AllocationBudget for ScanBudget {
-    /// Reserves `bytes` from the pool.
-    ///
-    /// # Errors
-    ///
-    /// Returns the pool's refusal.
-    fn try_reserve(&self, bytes: usize) -> Result<Box<dyn CapacityLease>, BudgetError> {
-        let lease = self.0.new_empty();
-        lease
-            .try_grow(bytes)
-            .map_err(|error| BudgetError::new(bytes, error))?;
-        Ok(Box::new(ScanLease(lease)))
-    }
-}
-
-/// One buffer's reservation; dropping it returns the bytes to the pool.
-struct ScanLease(MemoryReservation);
-
-impl CapacityLease for ScanLease {
-    /// Bytes the lease holds.
-    fn capacity(&self) -> usize {
-        self.0.size()
-    }
-
-    /// Grows or shrinks the lease to `bytes`.
-    ///
-    /// # Errors
-    ///
-    /// Returns the pool's refusal of a growth.
-    fn try_resize(&mut self, bytes: usize) -> Result<(), BudgetError> {
-        self.0
-            .try_resize(bytes)
-            .map_err(|error| BudgetError::new(bytes, error))
-    }
-
-    /// Shrinks the lease to `bytes`; never grows it.
-    fn shrink_to(&mut self, bytes: usize) {
-        if bytes < self.0.size() {
-            self.0.resize(bytes);
-        }
-    }
-}
 
 /// Runs each Vortex CPU chunk on a CPU lane as the work that spawned it.
 ///
@@ -256,7 +205,7 @@ impl fmt::Debug for TenantVortexReaderFactory {
 }
 
 impl VortexReaderFactory for TenantVortexReaderFactory {
-    /// Reads `file` from the leaf's store, charging the session allocator.
+    /// Reads `file` from the leaf's store through the session allocator.
     ///
     /// # Errors
     ///
@@ -321,8 +270,8 @@ impl VortexReaderFactory for TenantVortexReaderFactory {
 }
 
 /// The file source of a hot leaf over Vortex objects in `objects`, read as
-/// `tenant` against table `schema`, charging `pool` and running its I/O on
-/// `tokio`, the caller's runtime.
+/// `tenant` against table `schema`, running its I/O on `tokio`, the caller's
+/// runtime.
 ///
 /// Plan it with [`super::exec::hot_file_scan`]. Warehouse objects are
 /// immutable, so their footers are cached in the node's footer cache and
@@ -338,12 +287,10 @@ pub(super) fn vortex_source(
     objects: &HotObjects,
     tenant: DataTenantId,
     schema: &SchemaRef,
-    pool: &Arc<dyn MemoryPool>,
     tokio: tokio::runtime::Handle,
 ) -> DataFusionResult<Arc<dyn FileSource>> {
     let runtime = DispatchedRuntime::new(tokio, Arc::new(LaneDispatch));
-    let budget = ScanBudget(MemoryConsumer::new("BifrostVortexScan").register(pool));
-    let session = bounded_session(Arc::new(budget), runtime.handle())
+    let session = bounded_session(runtime.handle())
         .map_err(|error| DataFusionError::External(Box::new(error)))?;
     let (store, cache, ranges) = match objects {
         HotObjects::Warehouse(storage) => (

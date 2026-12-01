@@ -31,7 +31,7 @@ use wyrd_spec::DataTenantId;
 use wyrd_spec::vala::SUB_PRINCIPAL_ID;
 
 use crate::contracts::ScribeError;
-use crate::resources::{PersistenceBudget, ScribeResources};
+use crate::resources::ScribeResources;
 use crate::scribe::assembly::StagingClaimId;
 use crate::scribe::claim_assembly::MERGE_BATCH_ROWS;
 use crate::scribe::claim_merge::shaped_batch_rows;
@@ -181,7 +181,7 @@ impl<'a> ClaimVariantSample<'a> {
         };
         let mut lease = memory.try_reserve_maintenance(MemoryCategory::Persistence, 0)?;
         for run in runs {
-            let (mut reader, workspace) = self.run_reader(run, tenant, memory, columns)?;
+            let (mut reader, workspace) = self.run_reader(run, tenant, columns)?;
             loop {
                 lease.resize_maintenance(workspace)?;
                 let Some(batch) = reader.next() else {
@@ -203,7 +203,8 @@ impl<'a> ClaimVariantSample<'a> {
     /// A run decodes in the Variant layout it stores
     /// ([`SealedRun::stored_schema`]), so the sampler reconstructs only the
     /// values it selects. Shredding never adds or reorders top-level fields,
-    /// so each logical field is the column at the same index in every run. Batches are shaped by the projected columns' footer width;
+    /// so each logical field is the column at the same index in every run.
+    /// Batches are shaped by the projected columns' footer width;
     /// the returned workspace is twice the bytes one batch may hold.
     ///
     /// # Errors
@@ -214,14 +215,12 @@ impl<'a> ClaimVariantSample<'a> {
         &self,
         run: &Path,
         tenant: DataTenantId,
-        memory: &ScribeResources,
         columns: &[impl AsRef<str>],
     ) -> Result<(SealedBatches, usize), ScribeError> {
         let refuse = |error: crate::vortex::VortexFormatError| ScribeError::Internal {
             detail: format!("read the staged run for Variant sampling: {error}"),
         };
-        let sealed = SealedRun::open(run, tenant, Arc::new(PersistenceBudget(memory.clone())))
-            .map_err(refuse)?;
+        let sealed = SealedRun::open(run, tenant).map_err(refuse)?;
         let roots: Vec<usize> = columns
             .iter()
             .filter_map(|name| self.schema.index_of(name.as_ref()).ok())

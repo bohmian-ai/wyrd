@@ -666,7 +666,6 @@ pub(super) mod tests {
                     &objects,
                     *FIXTURE_TENANT,
                     &self.schema,
-                    &self.context.runtime_env().memory_pool,
                     tokio::runtime::Handle::current(),
                 )
                 .expect("Vortex source"),

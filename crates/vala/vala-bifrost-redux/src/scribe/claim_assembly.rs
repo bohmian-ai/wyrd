@@ -516,7 +516,7 @@ mod tests {
     fn read_event_times(tenant: DataTenantId, paths: &[PathBuf]) -> Vec<i64> {
         let mut times = Vec::new();
         for path in paths {
-            let reader = crate::vortex::SealedRun::open(path, tenant, crate::vortex::uncharged())
+            let reader = crate::vortex::SealedRun::open(path, tenant)
                 .expect("every assembled object records the claim tenant")
                 .into_batches(None, 8192)
                 .expect("sealed object read");

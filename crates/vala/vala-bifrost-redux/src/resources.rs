@@ -3131,59 +3131,6 @@ impl BifrostResourceGovernor {
     }
 }
 
-/// Scribe persistence memory as the budget a Bifrost Vortex writer charges.
-///
-/// Every buffer the writer allocates — compressed chunks, layout buffers,
-/// Bloom filters — is a maintenance lease in the persistence category, so the
-/// shared cap refuses an encode the root cannot hold exactly as it refuses a
-/// Parquet encode's buffered row group.
-#[derive(Debug, Clone)]
-pub(crate) struct PersistenceBudget(pub(crate) ScribeResources);
-
-impl vortex::buffer::AllocationBudget for PersistenceBudget {
-    /// Reserves `bytes` of persistence memory.
-    ///
-    /// # Errors
-    ///
-    /// Returns the root's refusal.
-    fn try_reserve(
-        &self,
-        bytes: usize,
-    ) -> Result<Box<dyn vortex::buffer::CapacityLease>, vortex::buffer::BudgetError> {
-        let lease = self
-            .0
-            .try_reserve_maintenance(ScribeMemoryCategory::Persistence, bytes)
-            .map_err(|error| vortex::buffer::BudgetError::new(bytes, error))?;
-        Ok(Box::new(lease))
-    }
-}
-
-impl vortex::buffer::CapacityLease for ScribeMemoryLease {
-    /// Bytes the lease holds.
-    fn capacity(&self) -> usize {
-        self.bytes
-    }
-
-    /// Grows or shrinks the lease to `bytes` through the root.
-    ///
-    /// # Errors
-    ///
-    /// Returns the root's refusal of a growth.
-    fn try_resize(&mut self, bytes: usize) -> Result<(), vortex::buffer::BudgetError> {
-        self.resize_maintenance(bytes)
-            .map_err(|error| vortex::buffer::BudgetError::new(bytes, error))
-    }
-
-    /// Shrinks the lease to `bytes`; never grows it.
-    fn shrink_to(&mut self, bytes: usize) {
-        if bytes < self.bytes
-            && let Err(error) = self.resize_maintenance(bytes)
-        {
-            tracing::error!(error = %error, "Scribe persistence lease did not shrink");
-        }
-    }
-}
-
 /// Move-only root-backed owner of exact Scribe memory and attribution.
 #[derive(Debug)]
 pub struct ScribeMemoryLease {

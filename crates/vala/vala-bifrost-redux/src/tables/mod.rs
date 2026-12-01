@@ -2354,13 +2354,12 @@ mod tests {
                 ),
             )
             .expect("the run is stored");
-            let decoded: Vec<RecordBatch> =
-                crate::vortex::SealedRun::open_recovered(&path, crate::vortex::uncharged())
-                    .expect("the run opens")
-                    .into_batches(None, 8192)
-                    .expect("the run decodes")
-                    .collect::<Result<_, _>>()
-                    .expect("every batch decodes");
+            let decoded: Vec<RecordBatch> = crate::vortex::SealedRun::open_recovered(&path)
+                .expect("the run opens")
+                .into_batches(None, 8192)
+                .expect("the run decodes")
+                .collect::<Result<_, _>>()
+                .expect("every batch decodes");
             let decoded = arrow::compute::concat_batches(&stamped.schema(), &decoded)
                 .expect("decoded batches share the sealed schema");
             assert_eq!(decoded, stamped, "{name} rows round-trip");

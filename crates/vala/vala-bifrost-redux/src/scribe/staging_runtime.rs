@@ -824,12 +824,7 @@ impl ScribeStagingRuntime {
             .ok_or_else(|| ScribeError::Internal {
                 detail: "a recovered staged key names no run to read its schema from".to_owned(),
             })?;
-        let physical = crate::scribe::member_stager::preflight_run(
-            &run,
-            key.tenant(),
-            crate::vortex::uncharged(),
-        )?
-        .schema;
+        let physical = crate::scribe::member_stager::preflight_run(&run, key.tenant())?.schema;
         let mut schema =
             crate::schema::logical_schema(&physical).map_err(|detail| ScribeError::Internal {
                 detail: format!("reconstruct a recovered staged run's logical schema: {detail}"),
@@ -1606,12 +1601,8 @@ mod tests {
         let member = &members[0];
         assert_eq!(member.member(), StagedMemberId::new(3, 11));
         let run = member.run_paths().first().expect("the member names a run");
-        let on_disk = crate::scribe::member_stager::preflight_run(
-            run,
-            key.tenant(),
-            crate::vortex::uncharged(),
-        )
-        .expect("the run carries its schema");
+        let on_disk = crate::scribe::member_stager::preflight_run(run, key.tenant())
+            .expect("the run carries its schema");
         assert_eq!(
             crate::parquet::footer::schema_fingerprint(on_disk.schema.as_ref()),
             key.schema_fingerprint(),
@@ -2525,7 +2516,7 @@ mod tests {
 
     /// Reads every row of one sealed object in file order.
     fn read_object(path: &Path) -> RecordBatch {
-        let batches = crate::vortex::SealedRun::open_recovered(path, crate::vortex::uncharged())
+        let batches = crate::vortex::SealedRun::open_recovered(path)
             .expect("sealed object")
             .into_batches(None, 8192)
             .expect("object reader")
@@ -2618,7 +2609,6 @@ mod tests {
         assert_eq!(artifacts.len(), 1);
         let object = crate::vortex::SealedRun::open_recovered(
             artifacts[0].local_file().expect("local artifact"),
-            crate::vortex::uncharged(),
         )
         .expect("sealed object");
         let shredded = object

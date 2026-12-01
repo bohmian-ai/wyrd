@@ -612,14 +612,13 @@ pub(super) fn staged_scan(
     tokio: tokio::runtime::Handle,
 ) -> datafusion::error::Result<Arc<dyn ExecutionPlan>> {
     let options = session.config().options();
-    let pool = &session.runtime_env().memory_pool;
     // A staged run's footer is never cached, so its row groups are
     // unknown; one partition per run is the split a decoded follower
     // plan has always had.
     let runs = files.len();
     let objects = super::exec::HotObjects::Staged(lease);
     let mut staged = super::exec::hot_file_scan(
-        super::vortex_scan::vortex_source(&objects, tenant, required_schema, pool, tokio)?,
+        super::vortex_scan::vortex_source(&objects, tenant, required_schema, tokio)?,
         files,
         &objects,
         required_schema,

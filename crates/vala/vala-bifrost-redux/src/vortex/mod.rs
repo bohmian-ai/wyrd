@@ -2,10 +2,11 @@
 //!
 //! Every Bifrost Vortex object is written through [`BifrostVortexWriter`] on a
 //! bounded fork of one process session, and every read opens it on a bounded
-//! fork of the same session. The fork charges every buffer to the caller's
-//! [`AllocationBudget`], keeps one CPU chunk in flight, writes only the frozen
-//! core edition plus Wyrd's owned `wyrd2026.11.0` layouts, and decodes only the
-//! bounded encodings. [`seal`] owns the keyed metadata that binds each file to
+//! fork of the same session. The fork keeps one CPU chunk in flight, writes
+//! only the frozen core edition plus Wyrd's owned `wyrd2026.11.0` layouts, and
+//! decodes only the bounded encodings. Vortex allocations are not individually
+//! reserved: the callers' existing Oracle pool and Scribe reservations charge
+//! the work, as they charge the Parquet path. [`seal`] owns the keyed metadata that binds each file to
 //! its tenant, original Arrow schema and writer recipe.
 //!
 //! Wyrd decides which Arrow types its tables write. Vortex cannot carry Arrow
@@ -28,7 +29,7 @@ use serde::{Deserialize, Serialize};
 use vortex::VortexSessionDefault;
 use vortex::arrow::ArrowSessionExt;
 use vortex::bounded::{BOUNDED_CORE_EDITION, bounded_write_strategy_builder, fork_bounded_session};
-use vortex::buffer::{AllocationBudget, BufferAllocatorRef};
+use vortex::buffer::BufferAllocatorRef;
 use vortex::dtype::{DType, FieldPath};
 use vortex::error::{VortexError, VortexResult};
 use vortex::file::{
@@ -92,7 +93,7 @@ pub enum VortexFormatError {
     /// Arrow refused a cast to the storage schema.
     #[error(transparent)]
     Arrow(#[from] ArrowError),
-    /// Vortex refused the operation, including a budget refusal.
+    /// Vortex refused the operation.
     #[error(transparent)]
     Vortex(#[from] VortexError),
     /// A sealed object's seal refused the read.
@@ -114,24 +115,17 @@ static PROCESS: LazyLock<VortexSession> = LazyLock::new(|| {
     session
 });
 
-/// A bounded session that charges every buffer to `budget` and places async,
-/// IO and CPU work through `handle`.
+/// A bounded session that places async, IO and CPU work through `handle`.
 ///
 /// The fork enables `wyrd2026.11.0` next to the frozen core edition and
-/// registers `wyrd.variant_get`, whose evaluation charges the same allocator.
+/// registers `wyrd.variant_get`. Its allocator holds no budget.
 ///
 /// # Errors
 ///
 /// Returns the Vortex error when the process session cannot be forked or the
 /// Wyrd edition cannot be enabled.
-pub fn bounded_session(
-    budget: Arc<dyn AllocationBudget>,
-    handle: Handle,
-) -> VortexResult<VortexSession> {
-    let session = fork_bounded_session(
-        &PROCESS,
-        BufferAllocatorRef::statically_allocated().with_budget(budget),
-    )?;
+pub fn bounded_session(handle: Handle) -> VortexResult<VortexSession> {
+    let session = fork_bounded_session(&PROCESS, BufferAllocatorRef::statically_allocated())?;
     vortex_wyrd::initialize(&session)?;
     Ok(session.with_handle(handle))
 }
@@ -268,8 +262,7 @@ pub struct BifrostVortexWriter<W> {
 
 impl<W: Write + Send + 'static> BifrostVortexWriter<W> {
     /// Opens a writer of `schema` into `sink` for `object`, with Bloom
-    /// filters on the Bloom set of its layout and every buffer charged to
-    /// `budget`.
+    /// filters on the Bloom set of its layout.
     ///
     /// `schema` may name a Variant column shredded or not; the seal records
     /// every Variant as its canonical unshredded storage, the logical schema
@@ -284,7 +277,6 @@ impl<W: Write + Send + 'static> BifrostVortexWriter<W> {
         sink: W,
         schema: &Schema,
         object: SealedObjectV1,
-        budget: Arc<dyn AllocationBudget>,
     ) -> Result<Self, VortexFormatError> {
         let schema = Arc::new(Schema::new_with_metadata(
             schema
@@ -325,7 +317,7 @@ impl<W: Write + Send + 'static> BifrostVortexWriter<W> {
             })
             .collect::<VortexResult<Vec<_>>>()?;
         let runtime = CurrentThreadRuntime::new();
-        let session = bounded_session(budget, runtime.handle())?;
+        let session = bounded_session(runtime.handle())?;
         let strategy = bounded_write_strategy_builder(&session)
             .with_table_customizer(move |table| wyrd_table_strategy(table, &columns))
             .build();
@@ -354,7 +346,7 @@ impl<W: Write + Send + 'static> BifrostVortexWriter<W> {
     /// # Errors
     ///
     /// Returns the Arrow or Vortex error when the batch cannot be converted,
-    /// does not match the writer's dtype, or the budget refuses a buffer.
+    /// or does not match the writer's dtype.
     pub fn write(&mut self, batch: &RecordBatch) -> Result<(), VortexFormatError> {
         let storage = match &self.storage {
             Some((source, storage)) if Arc::ptr_eq(source, batch.schema_ref()) => {
@@ -426,23 +418,12 @@ impl<W: Write + Send + 'static> BifrostVortexWriter<W> {
     }
 }
 
-/// A budget that admits every reservation, for the recovery reads of staged
-/// runs, which the Parquet path never charged either.
-///
-/// ponytail: recovery footers and one-batch preflights are uncharged; charge a
-/// Scribe budget if recovery ever decodes more than one small batch per run.
-#[must_use]
-pub fn uncharged() -> Arc<dyn AllocationBudget> {
-    Arc::new(vortex::buffer::FixedBudget::new(usize::MAX))
-}
-
 /// One local sealed Bifrost Vortex object, its seal proved for a tenant.
 ///
 /// Staged-run readers — the claim merge, the claim sample, the stager's
 /// decode proof and recovery — and the writer's own re-inspection open runs
 /// only through this owner, so no run is decoded before its seal is read.
-/// Every buffer is charged to the opener's budget, and the file's reads and
-/// decoding run on the calling thread.
+/// The file's reads and decoding run on the calling thread.
 pub struct SealedRun {
     /// Drives the file's reads on the calling thread.
     runtime: CurrentThreadRuntime,
@@ -462,13 +443,9 @@ impl SealedRun {
     /// Returns the Vortex error when the session cannot be built or the file
     /// does not open, and [`VortexFormatError::Refused`] when its seal does
     /// not prove `tenant` or is inconsistent.
-    pub fn open(
-        path: &std::path::Path,
-        tenant: DataTenantId,
-        budget: Arc<dyn AllocationBudget>,
-    ) -> Result<Self, VortexFormatError> {
+    pub fn open(path: &std::path::Path, tenant: DataTenantId) -> Result<Self, VortexFormatError> {
         let runtime = CurrentThreadRuntime::new();
-        let session = bounded_session(budget, runtime.handle())?;
+        let session = bounded_session(runtime.handle())?;
         let file = runtime.block_on(session.open_options().include_metadata().open_path(path))?;
         let seal = VortexSeal::read(&file, tenant)?;
         Ok(Self {
@@ -488,12 +465,9 @@ impl SealedRun {
     ///
     /// As [`Self::open`], and [`VortexFormatError::Refused`] when the run
     /// names no tenant.
-    pub fn open_recovered(
-        path: &std::path::Path,
-        budget: Arc<dyn AllocationBudget>,
-    ) -> Result<Self, VortexFormatError> {
+    pub fn open_recovered(path: &std::path::Path) -> Result<Self, VortexFormatError> {
         let runtime = CurrentThreadRuntime::new();
-        let session = bounded_session(budget, runtime.handle())?;
+        let session = bounded_session(runtime.handle())?;
         let file = runtime.block_on(session.open_options().include_metadata().open_path(path))?;
         let tenant = file
             .metadata_segment(KEY_TENANT)
@@ -780,7 +754,7 @@ pub(crate) mod tests {
 
     use arrow::array::{Int64Array, RecordBatch, StringArray};
     use arrow::datatypes::{DataType, Field, Schema};
-    use vortex::buffer::{ByteBuffer, FixedBudget};
+    use vortex::buffer::ByteBuffer;
     use vortex::file::OpenOptionsSessionExt;
     use vortex::io::runtime::BlockingRuntime;
     use vortex::io::runtime::current::CurrentThreadRuntime;
@@ -792,11 +766,6 @@ pub(crate) mod tests {
     use wyrd_spec::vala::ids::TableVersion;
 
     use super::*;
-
-    /// A budget no fixture reaches.
-    pub(crate) fn ample() -> Arc<dyn AllocationBudget> {
-        Arc::new(FixedBudget::new(1 << 30))
-    }
 
     /// The writing facts of the fixture object `t.vortex`, partitioned and
     /// sorted on `id`, with Bloom filters on `blooms`.
@@ -831,13 +800,9 @@ pub(crate) mod tests {
         blooms: &[&str],
         tenant: DataTenantId,
     ) -> Vec<u8> {
-        let mut writer = BifrostVortexWriter::try_new(
-            Vec::new(),
-            batch.schema_ref(),
-            sealed_object(blooms),
-            ample(),
-        )
-        .expect("writer opens");
+        let mut writer =
+            BifrostVortexWriter::try_new(Vec::new(), batch.schema_ref(), sealed_object(blooms))
+                .expect("writer opens");
         writer.write(batch).expect("batch writes");
         writer.finish(tenant, None).expect("writer seals").2
     }
@@ -851,13 +816,9 @@ pub(crate) mod tests {
         batch: &RecordBatch,
         segments: Vec<(&'static str, ByteBuffer)>,
     ) -> Vec<u8> {
-        let mut writer = BifrostVortexWriter::try_new(
-            Vec::new(),
-            batch.schema_ref(),
-            sealed_object(&[]),
-            ample(),
-        )
-        .expect("writer opens");
+        let mut writer =
+            BifrostVortexWriter::try_new(Vec::new(), batch.schema_ref(), sealed_object(&[]))
+                .expect("writer opens");
         writer.write(batch).expect("batch writes");
         let BifrostVortexWriter {
             runtime,
@@ -879,7 +840,7 @@ pub(crate) mod tests {
     /// # Panics
     /// Panics when the file does not open.
     pub(crate) fn open(bytes: Vec<u8>) -> vortex::file::VortexFile {
-        bounded_session(ample(), CurrentThreadRuntime::new().handle())
+        bounded_session(CurrentThreadRuntime::new().handle())
             .expect("session")
             .open_options()
             .include_metadata()

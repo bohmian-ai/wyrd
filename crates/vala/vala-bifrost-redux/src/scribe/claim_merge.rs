@@ -34,7 +34,7 @@ use wyrd_spec::DataTenantId;
 
 use crate::catalog::layout::PhysicalLayout;
 use crate::contracts::ScribeError;
-use crate::resources::{PersistenceBudget, ScribeMemoryLease, ScribeResources};
+use crate::resources::{ScribeMemoryLease, ScribeResources};
 use crate::schema::SchemaFingerprint;
 use crate::scribe::claim_assembly::MERGE_BATCH_BYTES;
 use crate::scribe::memory::MemoryCategory;
@@ -400,12 +400,8 @@ impl StagedRunMerge {
         let refuse = |detail: String| ScribeError::Internal {
             detail: format!("staged run `{}` refused for merge: {detail}", run.display()),
         };
-        let sealed = SealedRun::open(
-            run,
-            self.tenant,
-            Arc::new(PersistenceBudget(self.memory.clone())),
-        )
-        .map_err(|error| refuse(error.to_string()))?;
+        let sealed =
+            SealedRun::open(run, self.tenant).map_err(|error| refuse(error.to_string()))?;
         if !self.is_claim_schema(sealed.seal().schema()) {
             return Err(refuse(format!(
                 "its seal names another logical schema than the claim's [{}]",

@@ -1493,12 +1493,11 @@ fn scan_member(directory: &Path) -> Result<MemberScan, HotStageError> {
         .unwrap_or_default();
     let mut facts: Option<StagedMemberFacts> = None;
     let mut footers = Vec::with_capacity(paths.len());
-    let budget = crate::vortex::uncharged();
     let mut torn = paths.is_empty();
     let mut encoded_bytes = 0_u64;
     let mut rows = 0_u64;
     for path in &paths {
-        let Ok(sealed) = crate::vortex::SealedRun::open_recovered(path, Arc::clone(&budget)) else {
+        let Ok(sealed) = crate::vortex::SealedRun::open_recovered(path) else {
             torn = true;
             continue;
         };

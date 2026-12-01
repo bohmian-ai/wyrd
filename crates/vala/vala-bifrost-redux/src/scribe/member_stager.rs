@@ -304,11 +304,7 @@ impl ScribeMemberStager {
                     .checked_add(artifact.file_size)
                     .ok_or_else(|| internal("staged member size exceeds u64".to_owned()))?;
                 let path = artifact.local_file()?;
-                footers.push(preflight_run(
-                    path,
-                    key.tenant(),
-                    Arc::new(crate::resources::PersistenceBudget(request.memory.clone())),
-                )?);
+                footers.push(preflight_run(path, key.tenant())?);
                 let file = path
                     .file_name()
                     .ok_or_else(|| internal("a staged run has no file name".to_owned()))?;
@@ -396,15 +392,11 @@ fn run_object_base(key: &ScribeAssemblyKey, member: StagedMemberId) -> String {
 ///
 /// Returns [`ScribeError::Internal`] when the run cannot be opened, its seal
 /// refuses `tenant`, decoding fails, or it yields no rows.
-pub(crate) fn preflight_run(
-    path: &Path,
-    tenant: DataTenantId,
-    budget: Arc<dyn vortex::buffer::AllocationBudget>,
-) -> Result<RunFooter, ScribeError> {
+pub(crate) fn preflight_run(path: &Path, tenant: DataTenantId) -> Result<RunFooter, ScribeError> {
     let refuse = |error: crate::vortex::VortexFormatError| ScribeError::Internal {
         detail: format!("preflight the staged run: {error}"),
     };
-    let sealed = crate::vortex::SealedRun::open(path, tenant, budget).map_err(refuse)?;
+    let sealed = crate::vortex::SealedRun::open(path, tenant).map_err(refuse)?;
     let footer = RunFooter {
         footer: sealed.footer().clone(),
         schema: Arc::clone(sealed.seal().schema()),

@@ -1162,13 +1162,8 @@ impl<'a> RollingArtifactWriter<'a> {
             self.plan.partition,
             self.plan.layout,
         );
-        let writer = BifrostVortexWriter::try_new(
-            sink,
-            &physical,
-            object.clone(),
-            Arc::new(crate::resources::PersistenceBudget(self.memory.clone())),
-        )
-        .map_err(vortex_error)?;
+        let writer =
+            BifrostVortexWriter::try_new(sink, &physical, object.clone()).map_err(vortex_error)?;
         Ok(OpenArtifact {
             ordinal,
             object_identity,
@@ -1230,12 +1225,8 @@ impl<'a> RollingArtifactWriter<'a> {
                         detail: format!("stat Scribe Vortex scratch artifact: {error}"),
                     })?
                     .len();
-                let sealed = crate::vortex::SealedRun::open(
-                    &path,
-                    self.plan.tenant,
-                    Arc::new(crate::resources::PersistenceBudget(self.memory.clone())),
-                )
-                .map_err(vortex_error)?;
+                let sealed = crate::vortex::SealedRun::open(&path, self.plan.tenant)
+                    .map_err(vortex_error)?;
                 let checksum = checksum_file(&path)?;
                 (
                     Some(path),
@@ -1478,8 +1469,7 @@ mod tests {
     /// # Panics
     /// Panics when the artifact cannot be opened or its seal is invalid.
     fn sealed(path: &Path) -> crate::vortex::SealedRun {
-        crate::vortex::SealedRun::open_recovered(path, crate::vortex::uncharged())
-            .expect("sealed artifact")
+        crate::vortex::SealedRun::open_recovered(path).expect("sealed artifact")
     }
 
     /// Decodes every row of a sealed local artifact in its logical schema.
@@ -2231,7 +2221,6 @@ mod tests {
         let batch = crate::vortex::SealedRun::open(
             encoded.artifacts[0].local_file().expect("local artifact"),
             tenant,
-            crate::vortex::uncharged(),
         )
         .expect("the seal records the seal tenant")
         .into_batches(None, 8192)

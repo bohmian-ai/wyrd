@@ -258,7 +258,7 @@ five default/twelve all-nine-open Bifrost statements at 1/50 rows, with at most
 one separately counted Card lookup. Keep ordinary failed-verdict filtering;
 assert no requirement-discovery field/facet/output batch was introduced.
 
-Evidence (commits `c2fc6c2e8`, `101a01bcb`; paths under
+Evidence (commits `c2fc6c2e8`, `101a01bcb`, `e0b723b96`; paths under
 `crates/wyrd/wyrd-server/wyrd-ui/`):
 
 - **Retained / adapted / removed.**
@@ -395,7 +395,7 @@ journeys plus changed loader tests. Capture the page's per-selection/UI-operatio
 ceilings and endpoint-internal SQL separately; preserve existing server-owned
 actions rather than rebuilding their workflow or adding a member API.
 
-Evidence (commits `c2fc6c2e8`, `101a01bcb`; paths under
+Evidence (commits `c2fc6c2e8`, `101a01bcb`, `e0b723b96`; paths under
 `crates/wyrd/wyrd-server/wyrd-ui/`):
 
 - **Retained / adapted / removed.**

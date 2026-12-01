@@ -1211,7 +1211,8 @@ pub(crate) mod tests {
         let mut writer = crate::vortex::BifrostVortexWriter::try_new_with_row_block_size(
             Vec::new(),
             rows.schema_ref(),
-            crate::vortex::tests::sealed_object(&[]),
+            crate::vortex::tests::FIXTURE_OBJECT,
+            &[],
             1,
         )
         .expect("staged run writer");

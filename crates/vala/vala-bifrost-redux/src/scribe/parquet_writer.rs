@@ -32,7 +32,7 @@ use crate::parquet::variant_residual::VariantWriter;
 use crate::scribe::hot_stage::StagedMemberFacts;
 use crate::scribe::memtable::FrozenMemtable;
 use crate::scribe::wal::ScribeAppendMeta;
-use crate::vortex::{BifrostVortexWriter, SealedObjectV1, VORTEX_EXTENSION};
+use crate::vortex::{BifrostVortexWriter, VORTEX_EXTENSION};
 
 /// Target rows for one whole-batch file candidate.
 const FILE_CANDIDATE_TARGET_ROWS: usize = 100 * 1024;
@@ -927,8 +927,6 @@ struct OpenArtifact {
     ///
     /// A batch already in this schema is written as is, never shredded again.
     physical: crate::schema::SchemaFingerprint,
-    /// Writing facts the seal binds, which re-inspection verifies.
-    object: SealedObjectV1,
     /// Open Vortex encoder owning the local or remote sink.
     writer: BifrostVortexWriter<ArtifactSink>,
     /// Rows appended so far across every batch.
@@ -1183,31 +1181,29 @@ impl<'a> RollingArtifactWriter<'a> {
         };
         let physical_fingerprint =
             crate::schema::SchemaFingerprint::from_arrow_schema_exact(&physical);
-        let object = SealedObjectV1::new(
+        let writer = BifrostVortexWriter::try_new(
+            sink,
+            &physical,
             &object_identity,
-            self.plan.table_version,
-            self.plan.partition,
-            self.plan.layout,
-        );
-        let writer =
-            BifrostVortexWriter::try_new(sink, &physical, object.clone()).map_err(vortex_error)?;
+            self.plan.layout.bloom_columns(),
+        )
+        .map_err(vortex_error)?;
         Ok(OpenArtifact {
             ordinal,
             object_identity,
             schema,
             physical: physical_fingerprint,
-            object,
             writer,
             rows: 0,
         })
     }
 
-    /// Seals the open artifact, binding its seal to the tenant, the object's
-    /// writing facts and, for a staged run, its member facts.
+    /// Seals the open artifact, binding its seal to the tenant, the object
+    /// identity and schema and, for a staged run, its member facts.
     ///
     /// A local run is re-opened and its seal read back; a streamed object's
     /// seal and footer are the ones the encoder wrote. Either seal must bind
-    /// the facts the artifact was opened for.
+    /// the object identity and schema the artifact was opened for.
     ///
     /// Sealing with nothing open is the ordinary boundary case — a candidate
     /// whose last batch already reached the target — and is not an error.
@@ -1225,7 +1221,6 @@ impl<'a> RollingArtifactWriter<'a> {
             ordinal,
             object_identity,
             schema,
-            object,
             writer,
             rows,
             ..
@@ -1273,7 +1268,7 @@ impl<'a> RollingArtifactWriter<'a> {
                 detail: "Scribe Vortex sealed artifact is empty".to_owned(),
             });
         }
-        seal.verify(&object, schema.as_ref())
+        seal.verify(&object_identity, schema.as_ref())
             .map_err(seal_refusal)?;
         let evidence = inspect_sealed_artifact(
             &footer,
@@ -2060,7 +2055,7 @@ mod tests {
             "the seal fingerprint is the exact layout the writer sealed"
         );
         assert_eq!(
-            identity.object.object_identity, artifact.object_identity,
+            identity.object_identity, artifact.object_identity,
             "each artifact names itself, never its sibling"
         );
         assert_eq!(
@@ -2507,8 +2502,7 @@ mod tests {
     }
 
     /// A sealed Scribe file Blooms exactly the layout's declared `service`
-    /// column, so readers can prune by Bloom. The seal read proves the stored
-    /// Bloom layouts equal the recipe it names.
+    /// column, so readers can prune by Bloom.
     ///
     /// # Panics
     ///
@@ -2570,18 +2564,14 @@ mod tests {
         assert!(event_time.zones > 0, "page index metadata not found");
     }
 
-    /// The columns a sealed artifact's seal Blooms, in recipe order.
+    /// The columns a sealed artifact's footer carries Bloom layouts for, in
+    /// name order.
     ///
     /// # Panics
     /// Panics when the artifact cannot be opened or its seal is invalid.
     fn bloomed_columns(path: &Path) -> Vec<String> {
-        sealed(path)
-            .seal()
-            .identity()
-            .recipe
-            .blooms
-            .iter()
-            .map(|bloom| bloom.column.clone())
+        crate::vortex::evidence::bloom_columns(sealed(path).footer())
+            .into_iter()
             .collect()
     }
 

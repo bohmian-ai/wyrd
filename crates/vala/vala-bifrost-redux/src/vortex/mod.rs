@@ -31,7 +31,6 @@ use std::sync::{Arc, LazyLock, Mutex};
 use arrow::array::{ArrayRef as ArrowArrayRef, RecordBatch, RecordBatchOptions};
 use arrow::datatypes::{DataType, Field, FieldRef, Fields, Schema, SchemaRef};
 use arrow::error::ArrowError;
-use serde::{Deserialize, Serialize};
 use variant::WyrdVariant;
 use vortex::VortexSessionDefault;
 use vortex::arrow::ArrowSessionExt;
@@ -57,36 +56,15 @@ use crate::tables::fields::PARQUET_FIELD_ID;
 use edition::{BloomColumn, WYRD_2026_11_0, wyrd_table_strategy};
 
 pub use seal::{
-    KEY_IDENTITY, KEY_SCHEMA, KEY_TENANT, SealRefusal, SealedObjectV1, StagedMemberFacts,
-    VortexFileIdentityV1, VortexSeal,
+    KEY_IDENTITY, KEY_SCHEMA, KEY_TENANT, SealRefusal, StagedMemberFacts, VortexFileIdentityV1,
+    VortexSeal,
 };
 
 /// File extension of every Bifrost Vortex object.
 pub const VORTEX_EXTENSION: &str = "vortex";
 
-/// The structural layouts every Bifrost Vortex writer routes through,
-/// exactly the members of [`WYRD_2026_11_0`].
-pub(crate) const WRITTEN_LAYOUTS: [&str; 3] = ["vortex.list", "wyrd.bloom.v1", "wyrd.variant.v1"];
-
 /// The frozen core edition every Bifrost Vortex writer enables.
 const CORE_EDITION: EditionId = CORE_2026_08_3;
-
-/// The editions every Bifrost Vortex writer enables, in recipe order.
-pub(crate) fn written_editions() -> [String; 2] {
-    [CORE_EDITION.to_string(), WYRD_2026_11_0.to_string()]
-}
-
-/// One Bloom-filtered column as the recipe records it.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct StoredBloom {
-    /// Top-level column name.
-    pub column: String,
-    /// Iceberg field ID of the column.
-    pub field_id: i32,
-    /// Target false-positive probability the filters were sized for.
-    pub fpp: f64,
-}
 
 /// Why a Bifrost Vortex write or open failed.
 #[derive(Debug, thiserror::Error)]
@@ -266,15 +244,13 @@ pub struct BifrostVortexWriter<W> {
     /// The last batch schema written and its storage schema, so a file's
     /// batches, which share one schema, resolve their storage once.
     storage: Option<(SchemaRef, SchemaRef)>,
-    /// The Bloom columns the recipe records.
-    blooms: Vec<StoredBloom>,
-    /// The writing facts the seal binds.
-    object: SealedObjectV1,
+    /// The committed object identity the seal binds.
+    object_identity: String,
 }
 
 impl<W: Write + Send + 'static> BifrostVortexWriter<W> {
-    /// Opens a writer of `schema` into `sink` for `object`, with Bloom
-    /// filters on the Bloom set of its layout.
+    /// Opens a writer of `schema` into `sink` for `object_identity`, with
+    /// Bloom filters on `bloom_columns`.
     ///
     /// `schema` may name a Variant column shredded or not; the seal records
     /// every Variant as its canonical unshredded storage, the logical schema
@@ -288,9 +264,10 @@ impl<W: Write + Send + 'static> BifrostVortexWriter<W> {
     pub fn try_new(
         sink: W,
         schema: &Schema,
-        object: SealedObjectV1,
+        object_identity: &str,
+        bloom_columns: &[String],
     ) -> Result<Self, VortexFormatError> {
-        Self::open(sink, schema, object, None)
+        Self::open(sink, schema, object_identity, bloom_columns, None)
     }
 
     /// Opens a writer as [`Self::try_new`] does, but repartitioning rows and
@@ -304,13 +281,20 @@ impl<W: Write + Send + 'static> BifrostVortexWriter<W> {
     pub fn try_new_with_row_block_size(
         sink: W,
         schema: &Schema,
-        object: SealedObjectV1,
+        object_identity: &str,
+        bloom_columns: &[String],
         row_block_size: usize,
     ) -> Result<Self, VortexFormatError> {
-        Self::open(sink, schema, object, Some(row_block_size))
+        Self::open(
+            sink,
+            schema,
+            object_identity,
+            bloom_columns,
+            Some(row_block_size),
+        )
     }
 
-    /// Opens a writer of `schema` into `sink` for `object`, at the default
+    /// Opens a writer of `schema` into `sink` for `object_identity`, at the default
     /// row block size unless `row_block_size` names one.
     ///
     /// # Errors
@@ -319,7 +303,8 @@ impl<W: Write + Send + 'static> BifrostVortexWriter<W> {
     fn open(
         sink: W,
         schema: &Schema,
-        object: SealedObjectV1,
+        object_identity: &str,
+        bloom_columns: &[String],
         row_block_size: Option<usize>,
     ) -> Result<Self, VortexFormatError> {
         let schema = Arc::new(Schema::new_with_metadata(
@@ -332,9 +317,7 @@ impl<W: Write + Send + 'static> BifrostVortexWriter<W> {
         ));
         let storage = storage_schema(&schema);
         let dtype = storage_dtype(&storage)?;
-        let blooms = object
-            .layout
-            .bloom_columns
+        let columns = bloom_columns
             .iter()
             .map(|column| {
                 let field_id = schema
@@ -343,23 +326,13 @@ impl<W: Write + Send + 'static> BifrostVortexWriter<W> {
                     .and_then(|field| field.metadata().get(PARQUET_FIELD_ID))
                     .and_then(|id| id.parse::<i32>().ok())
                     .ok_or_else(|| VortexFormatError::BloomColumn(column.clone()))?;
-                Ok(StoredBloom {
-                    column: column.clone(),
+                Ok(BloomColumn::try_new(
+                    FieldPath::from_name(column.as_str()),
                     field_id,
-                    fpp: BLOOM_FPP,
-                })
+                    BLOOM_FPP,
+                )?)
             })
             .collect::<Result<Vec<_>, VortexFormatError>>()?;
-        let columns = blooms
-            .iter()
-            .map(|bloom| {
-                BloomColumn::try_new(
-                    FieldPath::from_name(bloom.column.as_str()),
-                    bloom.field_id,
-                    bloom.fpp,
-                )
-            })
-            .collect::<VortexResult<Vec<_>>>()?;
         let runtime = CurrentThreadRuntime::new();
         let session = bifrost_session(runtime.handle());
         let mut strategy = WriteStrategyBuilder::from_session(&session)
@@ -380,8 +353,7 @@ impl<W: Write + Send + 'static> BifrostVortexWriter<W> {
             session,
             schema,
             storage: None,
-            blooms,
-            object,
+            object_identity: object_identity.to_owned(),
         })
     }
 
@@ -456,13 +428,7 @@ impl<W: Write + Send + 'static> BifrostVortexWriter<W> {
         tenant: DataTenantId,
         staged_member: Option<StagedMemberFacts>,
     ) -> Result<(WriteSummary, VortexSeal, W), VortexFormatError> {
-        let seal = VortexSeal::new(
-            &self.schema,
-            self.object,
-            tenant,
-            self.blooms,
-            staged_member,
-        );
+        let seal = VortexSeal::new(&self.schema, self.object_identity, tenant, staged_member);
         let summary = self
             .runtime
             .block_on(self.writer.finish_with_metadata(seal.segments()?))?;
@@ -982,11 +948,6 @@ pub(crate) mod tests {
     use vortex::io::runtime::BlockingRuntime;
     use vortex::io::runtime::current::CurrentThreadRuntime;
     use wyrd_spec::DataTenantId;
-    use wyrd_spec::vala::api::{
-        NullOrderWire, PartitionFieldWire, PartitionTransformWire, PhysicalLayoutWire,
-        SortDirectionWire, SortKeyWire,
-    };
-    use wyrd_spec::vala::ids::TableVersion;
 
     use super::*;
 
@@ -1023,28 +984,8 @@ pub(crate) mod tests {
         walk(plan) == (false, true)
     }
 
-    /// The writing facts of the fixture object `t.vortex`, partitioned and
-    /// sorted on `id`, with Bloom filters on `blooms`.
-    pub(crate) fn sealed_object(blooms: &[&str]) -> SealedObjectV1 {
-        SealedObjectV1 {
-            object_identity: "t.vortex".to_owned(),
-            table_version: TableVersion::INITIAL,
-            partition: "2026-11-30T00:00:00Z/spec=1/int64:7".to_owned(),
-            layout: PhysicalLayoutWire {
-                time_column: Some("id".to_owned()),
-                partition_by: vec![PartitionFieldWire::new(
-                    "id",
-                    PartitionTransformWire::Identity,
-                )],
-                sort_keys: vec![SortKeyWire {
-                    column: "id".to_owned(),
-                    direction: SortDirectionWire::Desc,
-                    null_order: NullOrderWire::Last,
-                }],
-                bloom_columns: blooms.iter().map(|&column| column.to_owned()).collect(),
-            },
-        }
-    }
+    /// The object identity of every fixture object.
+    pub(crate) const FIXTURE_OBJECT: &str = "t.vortex";
 
     /// Writes `batch` as the sealed fixture object for `tenant`, with Bloom
     /// filters on `blooms`.
@@ -1056,8 +997,9 @@ pub(crate) mod tests {
         blooms: &[&str],
         tenant: DataTenantId,
     ) -> Vec<u8> {
+        let blooms: Vec<String> = blooms.iter().map(|&column| column.to_owned()).collect();
         let mut writer =
-            BifrostVortexWriter::try_new(Vec::new(), batch.schema_ref(), sealed_object(blooms))
+            BifrostVortexWriter::try_new(Vec::new(), batch.schema_ref(), FIXTURE_OBJECT, &blooms)
                 .expect("writer opens");
         writer.write(batch).expect("batch writes");
         writer.finish(tenant, None).expect("writer seals").2
@@ -1073,7 +1015,7 @@ pub(crate) mod tests {
         segments: Vec<(&'static str, ByteBuffer)>,
     ) -> Vec<u8> {
         let mut writer =
-            BifrostVortexWriter::try_new(Vec::new(), batch.schema_ref(), sealed_object(&[]))
+            BifrostVortexWriter::try_new(Vec::new(), batch.schema_ref(), FIXTURE_OBJECT, &[])
                 .expect("writer opens");
         writer.write(batch).expect("batch writes");
         let BifrostVortexWriter {
@@ -1142,15 +1084,9 @@ pub(crate) mod tests {
             Err(SealRefusal::Tenant(_))
         ));
 
-        let segments = VortexSeal::new(
-            &batch.schema(),
-            sealed_object(&[]),
-            tenant,
-            Vec::new(),
-            None,
-        )
-        .segments()
-        .expect("segments");
+        let segments = VortexSeal::new(&batch.schema(), FIXTURE_OBJECT.to_owned(), tenant, None)
+            .segments()
+            .expect("segments");
         let [tenant_segment, schema_segment, identity_segment] = segments;
         for (segments, tenant_refusal) in [
             (vec![schema_segment.clone(), identity_segment.clone()], true),
@@ -1178,65 +1114,20 @@ pub(crate) mod tests {
         }
     }
 
-    /// A seal verifies against exactly the writing facts and schema it was
-    /// written for, and names each fact a reader expects differently.
+    /// A seal verifies against exactly the object identity and schema it was
+    /// written for, and names the fact a reader expects differently.
     #[test]
     fn seal_verify_names_each_other_writing_fact() {
         let tenant = DataTenantId::new_v7();
         let batch = batch();
         let seal = VortexSeal::read(&open(write_sealed(&batch, &["id"], tenant)), tenant)
             .expect("a sealed file proves its tenant");
-        let expected = sealed_object(&["id"]);
-        seal.verify(&expected, &batch.schema())
+        seal.verify(FIXTURE_OBJECT, &batch.schema())
             .expect("the seal binds its own facts");
-
-        let other = |edit: &dyn Fn(&mut SealedObjectV1)| {
-            let mut object = expected.clone();
-            edit(&mut object);
-            object
-        };
-        for (fact, object) in [
-            (
-                "object identity",
-                other(&|object| object.object_identity = "u.vortex".to_owned()),
-            ),
-            (
-                "table version",
-                other(&|object| {
-                    object.table_version = TableVersion::INITIAL.next().expect("next version");
-                }),
-            ),
-            (
-                "partition",
-                other(&|object| {
-                    object.partition = "2026-11-30T00:00:00Z/spec=1/int64:8".to_owned();
-                }),
-            ),
-            (
-                "layout",
-                other(&|object| {
-                    object.layout.partition_by[0].transform = PartitionTransformWire::Hour;
-                }),
-            ),
-            (
-                "layout",
-                other(&|object| {
-                    object.layout.sort_keys[0].direction = SortDirectionWire::Asc;
-                }),
-            ),
-            (
-                "layout",
-                other(&|object| object.layout.time_column = Some("name".to_owned())),
-            ),
-        ] {
-            let refusal = seal
-                .verify(&object, &batch.schema())
-                .expect_err("another writing fact is refused");
-            assert!(
-                matches!(&refusal, SealRefusal::Invalid(detail) if detail.ends_with(fact)),
-                "{fact}: {refusal}"
-            );
-        }
+        assert!(matches!(
+            seal.verify("u.vortex", &batch.schema()),
+            Err(SealRefusal::Invalid(detail)) if detail.ends_with("object identity")
+        ));
         let widened = Schema::new(vec![
             batch.schema().field(0).as_ref().clone(),
             batch
@@ -1247,7 +1138,7 @@ pub(crate) mod tests {
                 .with_nullable(false),
         ]);
         assert!(matches!(
-            seal.verify(&expected, &widened),
+            seal.verify(FIXTURE_OBJECT, &widened),
             Err(SealRefusal::Invalid(detail)) if detail.ends_with("schema")
         ));
     }

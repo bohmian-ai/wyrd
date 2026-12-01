@@ -17,7 +17,7 @@ use vala_bifrost_redux::catalog::{CreateTableRequest, TableRef, TenantTableBindi
 use vala_bifrost_redux::namespaces::BifrostNamespace;
 use vala_bifrost_redux::oracle::analytical::AnalyticalLiveInspection;
 use vala_bifrost_redux::tables::managed_columns::ensure_managed_columns;
-use vala_bifrost_redux::vortex::{BifrostVortexWriter, SealedObjectV1, VORTEX_EXTENSION};
+use vala_bifrost_redux::vortex::{BifrostVortexWriter, VORTEX_EXTENSION};
 use wyrd_client::WyrdClient;
 use wyrd_client::config::ClientConfig;
 use wyrd_client::transport::{GrpcConfig, HttpConfig};
@@ -27,7 +27,6 @@ use wyrd_spec::DataTenantId;
 use wyrd_spec::auth::PrincipalId;
 use wyrd_spec::request_id::RequestId;
 use wyrd_spec::vala::api::{AuthMethod, BifrostQueryRequest, PhysicalLayoutWire};
-use wyrd_spec::vala::ids::TableVersion;
 use wyrd_testing::Bootstrap;
 use wyrd_testing::bifrost::WyrdTestCluster;
 use wyrd_testing::bifrost::write::BifrostWriter;
@@ -449,18 +448,7 @@ pub(crate) async fn seed_foreign_hot_row(
         ],
     )?;
     let path = format!("{}/{path_tag}.{VORTEX_EXTENSION}", binding.object_prefix);
-    let object = SealedObjectV1 {
-        object_identity: path.clone(),
-        table_version: TableVersion::INITIAL,
-        partition: String::new(),
-        layout: PhysicalLayoutWire {
-            time_column: Some(wyrd_spec::vala::managed_columns::WYRD_INGESTED_AT.to_owned()),
-            partition_by: Vec::new(),
-            sort_keys: Vec::new(),
-            bloom_columns: Vec::new(),
-        },
-    };
-    let mut writer = BifrostVortexWriter::try_new(Vec::new(), &schema, object)?;
+    let mut writer = BifrostVortexWriter::try_new(Vec::new(), &schema, &path, &[])?;
     writer.write(&batch)?;
     let (_, _, object) = writer.finish(foreign, None)?;
     cluster

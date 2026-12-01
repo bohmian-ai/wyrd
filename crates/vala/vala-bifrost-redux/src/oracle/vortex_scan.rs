@@ -5,8 +5,8 @@
 //! polling Tokio runtime, where Oracle polls the query's stream on its CPU lanes as it polls
 //! a Parquet scan. The session holds no memory pool: the query's pool is
 //! charged by the operators above the scan, as over Parquet. Wyrd adds only the reader factory, which
-//! opens each object through the node's store and proves its seal — tenant,
-//! schema and recipe — after the footer is read and before any data segment
+//! opens each object through the node's store and proves its seal's tenant and
+//! decodes its schema after the footer is read and before any data segment
 //! is requested.
 
 use std::fmt;
@@ -448,8 +448,8 @@ pub(in crate::oracle) mod tests {
     use crate::catalog::iceberg_storage::BifrostIcebergStorage;
     use crate::storage::BifrostStorage;
     use crate::tables::fields::PARQUET_FIELD_ID;
+    use crate::vortex::KEY_TENANT;
     use crate::vortex::tests::{open, write_sealed, write_with_segments};
-    use crate::vortex::{KEY_TENANT, StoredBloom};
     use wyrd_types::variant::variant_field;
 
     /// The ranged reads a logged store served, in order.
@@ -1105,14 +1105,11 @@ pub(in crate::oracle) mod tests {
         )
         .expect("batch");
         let file = write_sealed(&batch, &["trace_id"], *FIXTURE_TENANT);
-        let seal = VortexSeal::read(&open(file.clone()), *FIXTURE_TENANT).expect("sealed");
         assert_eq!(
-            seal.identity().recipe.blooms,
-            [StoredBloom {
-                column: "trace_id".to_owned(),
-                field_id: 1,
-                fpp: crate::parquet::writer_properties::BLOOM_FPP,
-            }]
+            Vec::from_iter(crate::vortex::evidence::bloom_columns(
+                open(file.clone()).footer()
+            )),
+            ["trace_id"]
         );
         let table = HotTable::new_vortex(&Bytes::from(file), batch.schema());
         assert_eq!(

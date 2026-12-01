@@ -3022,7 +3022,7 @@ async fn await_published(
 
 /// Rewrites one staged run in place so its seal names `foreign` as tenant.
 ///
-/// Rows, schema, the sealed object facts and the staged-member facts are
+/// Rows, schema, Bloom columns, object identity and staged-member facts are
 /// copied unchanged through the Bifrost Vortex writer, so the seal tenant
 /// proof is the only check the rewritten run can fail.
 ///
@@ -3033,10 +3033,14 @@ fn rewrite_footer_tenant(run: &Path, foreign: DataTenantId) -> Result<(), Journe
     let sealed = SealedRun::open_recovered(run)?;
     let schema = Arc::clone(sealed.seal().schema());
     let identity = sealed.seal().identity().clone();
+    let blooms = Vec::from_iter(vala_bifrost_redux::vortex::evidence::bloom_columns(
+        sealed.footer(),
+    ));
     let batches = sealed
         .into_batches(None, 8_192)?
         .collect::<Result<Vec<_>, _>>()?;
-    let mut writer = BifrostVortexWriter::try_new(Vec::new(), &schema, identity.object)?;
+    let mut writer =
+        BifrostVortexWriter::try_new(Vec::new(), &schema, &identity.object_identity, &blooms)?;
     for batch in &batches {
         writer.write(batch)?;
     }

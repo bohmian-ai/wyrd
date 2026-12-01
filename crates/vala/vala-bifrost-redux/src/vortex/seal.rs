@@ -1,36 +1,31 @@
 //! The file-bound seal every Bifrost Vortex object carries in its keyed
 //! metadata segments.
 //!
-//! A Vortex `DType` cannot carry Arrow field metadata, so Iceberg field IDs,
-//! the Variant extension and the exact Arrow types would be lost on a plain
-//! read. The seal keeps them: the [`KEY_SCHEMA`] segment holds the original
-//! Arrow schema as one IPC Schema message, and the [`KEY_IDENTITY`] segment
-//! binds that message's SHA-256, the exact schema fingerprint, the tenant, the
-//! writer recipe and the immutable writing facts of [`SealedObjectV1`] in one
-//! deterministic JSON document. The [`KEY_TENANT`] segment keeps the Parquet footer's tenant
-//! spelling, so the per-file tenant proof is the same check in either format.
+//! It holds the counterparts of the Parquet footer's identity fields
+//! (`crate::parquet::footer`): the exact schema fingerprint, the committed
+//! object identity and the tenant, plus a recovery stage's member facts, which
+//! a Parquet run's footer carries too. A Vortex `DType` cannot carry Arrow
+//! field metadata, so the [`KEY_SCHEMA`] segment holds the original Arrow
+//! schema as one IPC Schema message, as a Parquet footer embeds its Arrow
+//! schema. The fingerprint, object identity, tenant and member facts sit in
+//! one JSON document under [`KEY_IDENTITY`]; the [`KEY_TENANT`] segment keeps
+//! the Parquet footer's tenant spelling, so the per-file tenant proof is the
+//! same check in either format.
 //!
-//! This is a record of writing facts, not a signature: a query open proves
-//! only the tenant segment and decodes the schema, as a Parquet scan proves
-//! only its footer tenant; the facts are compared at writing and promotion.
-//! The whole-object digest stays with the sink and file list, because a
-//! file cannot contain its own digest.
+//! A query open proves only the tenant segment and decodes the schema, as a
+//! Parquet scan proves only its footer tenant; the object identity and schema
+//! are compared at writing and promotion.
 
 use std::sync::Arc;
 
 use arrow::datatypes::{Schema, SchemaRef};
 use arrow::ipc::writer::{DictionaryTracker, IpcDataGenerator, IpcWriteOptions};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use vortex::buffer::ByteBuffer;
 use vortex::file::VortexFile;
 use wyrd_spec::DataTenantId;
-use wyrd_spec::vala::api::PhysicalLayoutWire;
-use wyrd_spec::vala::ids::TableVersion;
 
-use super::{StoredBloom, VortexFormatError, WRITTEN_LAYOUTS, written_editions};
-use crate::catalog::layout::PhysicalLayout;
-use crate::catalog::physical_partition::PhysicalPartition;
+use super::VortexFormatError;
 use crate::parquet::footer::schema_fingerprint;
 
 /// Metadata key carrying the tenant whose authenticated binding wrote the
@@ -41,63 +36,6 @@ pub const KEY_SCHEMA: &str = "wyrd.bifrost.schema.v1";
 /// Metadata key carrying the deterministic JSON [`VortexFileIdentityV1`].
 pub const KEY_IDENTITY: &str = "wyrd.bifrost.identity.v1";
 
-/// The writer recipe a sealed file was produced with.
-///
-/// Immutable writing facts only: the editions and owned layouts the writer
-/// enabled, and the ordered Bloom columns with their resolved policy. The
-/// session's edition enforcement, not the recipe, refuses an unknown layout.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct VortexRecipeV1 {
-    /// Enabled write editions, in the order this build lists them.
-    pub editions: Vec<String>,
-    /// Owned structural layouts the writer routes through.
-    pub layouts: Vec<String>,
-    /// Bloom-filtered columns, in the table's canonical Bloom order.
-    pub blooms: Vec<StoredBloom>,
-}
-
-/// The immutable writing facts one object is sealed for.
-///
-/// Everything a writer chose the object under: the committed object identity,
-/// the table version its rows were accepted under, its exact physical
-/// partition (time, spec and dimension values) and the resolved physical
-/// layout (partition spec, sort order and Bloom set). These are file-bound
-/// writing facts, not a copy of mutable catalog authority: a reader holding
-/// the facts it expects compares them with [`VortexSeal::verify`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct SealedObjectV1 {
-    /// Committed object identity the object was written for.
-    pub object_identity: String,
-    /// Table version every row of the object was accepted under.
-    pub table_version: TableVersion,
-    /// Canonical text of the object's physical partition, spec id included
-    /// whenever it is not the default spec.
-    pub partition: String,
-    /// The resolved physical layout the object was written with.
-    pub layout: PhysicalLayoutWire,
-}
-
-impl SealedObjectV1 {
-    /// Binds `object_identity` to the version, partition and layout a writer
-    /// chose it under.
-    #[must_use]
-    pub fn new(
-        object_identity: &str,
-        table_version: TableVersion,
-        partition: &PhysicalPartition,
-        layout: &PhysicalLayout,
-    ) -> Self {
-        Self {
-            object_identity: object_identity.to_owned(),
-            table_version,
-            partition: partition.to_string(),
-            layout: layout.to_wire(),
-        }
-    }
-}
-
 /// Facts a Scribe recovery stage records about the claim member it holds.
 ///
 /// Opaque to the format owner: Scribe encodes and decodes the value, and the
@@ -105,23 +43,20 @@ impl SealedObjectV1 {
 /// from the file it describes.
 pub type StagedMemberFacts = String;
 
-/// The identity document stored under [`KEY_IDENTITY`].
+/// The identity document stored under [`KEY_IDENTITY`]: the Parquet footer
+/// identity's three fields and a recovery stage's member facts.
 ///
 /// Deserialization accepts exactly these fields: an unknown or duplicated
 /// field, trailing bytes or a wrong type refuses the file.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct VortexFileIdentityV1 {
     /// Tenant whose authenticated binding wrote the object.
     pub tenant: String,
-    /// The immutable writing facts the object was sealed for.
-    pub object: SealedObjectV1,
+    /// Committed object identity the object was written for.
+    pub object_identity: String,
     /// Lowercase hex of the exact schema fingerprint of the original schema.
     pub schema_fingerprint: String,
-    /// Lowercase hex SHA-256 of the exact [`KEY_SCHEMA`] bytes.
-    pub schema_sha256: String,
-    /// The writer recipe.
-    pub recipe: VortexRecipeV1,
     /// Scribe's staged-member facts, present only on a recovery stage run.
     pub staged_member: Option<StagedMemberFacts>,
 }
@@ -150,13 +85,12 @@ pub struct VortexSeal {
 }
 
 impl VortexSeal {
-    /// Seals `schema` for `object`, written by `tenant` with `blooms`.
+    /// Seals `schema` for `object_identity`, written by `tenant`.
     #[must_use]
     pub fn new(
         schema: &SchemaRef,
-        object: SealedObjectV1,
+        object_identity: String,
         tenant: DataTenantId,
-        blooms: Vec<StoredBloom>,
         staged_member: Option<StagedMemberFacts>,
     ) -> Self {
         let schema_ipc = ByteBuffer::from(
@@ -171,14 +105,8 @@ impl VortexSeal {
         Self {
             identity: VortexFileIdentityV1 {
                 tenant: tenant.to_string(),
-                object,
+                object_identity,
                 schema_fingerprint: hex::encode(schema_fingerprint(schema).0),
-                schema_sha256: hex::encode(Sha256::digest(schema_ipc.as_slice())),
-                recipe: VortexRecipeV1 {
-                    editions: written_editions().to_vec(),
-                    layouts: WRITTEN_LAYOUTS.iter().map(|id| (*id).to_owned()).collect(),
-                    blooms,
-                },
                 staged_member,
             },
             schema: Arc::clone(schema),
@@ -220,8 +148,8 @@ impl VortexSeal {
     /// Arrow schema from its metadata segments.
     ///
     /// This is the whole per-open check, as a Parquet scan proves only its
-    /// footer tenant; the writing facts are compared where Parquet compares
-    /// them, at writing ([`Self::verify`]) and promotion. Nothing is decoded
+    /// footer tenant; the object identity and schema are compared where
+    /// Parquet compares them, at writing ([`Self::verify`]) and promotion. Nothing is decoded
     /// from a data segment.
     ///
     /// # Errors
@@ -290,31 +218,22 @@ impl VortexSeal {
         Self::read(file, tenant)
     }
 
-    /// Checks that this seal binds exactly `expected`, written against
-    /// `schema`.
+    /// Checks that this seal binds `object_identity` and `schema`, as the
+    /// Parquet footer identity's `verify` does.
     ///
-    /// This is the comparison a writer re-inspecting its own object and a
-    /// promoter holding the facts it recorded apply after [`Self::read`] has
-    /// proved the tenant.
+    /// This is the comparison a writer re-inspecting its own object applies
+    /// after [`Self::read`] has proved the tenant.
     ///
     /// # Errors
     ///
     /// Returns [`SealRefusal::Invalid`] naming the first fact that differs:
-    /// object identity, table version, partition, layout (its partition spec,
-    /// sort order and Bloom set included), or schema.
-    pub fn verify(&self, expected: &SealedObjectV1, schema: &Schema) -> Result<(), SealRefusal> {
-        let found = &self.identity.object;
+    /// object identity or schema.
+    pub fn verify(&self, object_identity: &str, schema: &Schema) -> Result<(), SealRefusal> {
         let facts = [
             (
                 "object identity",
-                found.object_identity == expected.object_identity,
+                self.identity.object_identity == object_identity,
             ),
-            (
-                "table version",
-                found.table_version == expected.table_version,
-            ),
-            ("partition", found.partition == expected.partition),
-            ("layout", found.layout == expected.layout),
             (
                 "schema",
                 self.identity.schema_fingerprint == hex::encode(schema_fingerprint(schema).0),

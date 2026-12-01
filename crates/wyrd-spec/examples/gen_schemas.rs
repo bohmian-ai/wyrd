@@ -100,6 +100,9 @@ use wyrd_spec::storage::{
     LocalBlobUploadResponse, PartUrlResponse, UploadCompleteRequest, UploadCompleteResponse,
     UploadInitRequest, UploadInitResponse, UploadPlan, VerificationGuarantee, WireProtocol,
 };
+use wyrd_spec::tenant_policy::{
+    TenantPolicyDocument, TenantPolicyRevision, UsagePricingDocument, UsagePricingRevision,
+};
 use wyrd_spec::usage::{UsageQuery, UsageReport};
 use wyrd_spec::vala::BifrostError;
 use wyrd_spec::vala::api::{
@@ -413,6 +416,10 @@ fn contracts() -> Value {
         GithubPullRequestReviewResponse,
         UsageQuery,
         UsageReport,
+        TenantPolicyDocument,
+        TenantPolicyRevision,
+        UsagePricingDocument,
+        UsagePricingRevision,
         SpanRecord,
         RumApplicationWrite,
         RumApplication,

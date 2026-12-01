@@ -22,6 +22,7 @@ use vala_bifrost_redux::namespaces::BifrostNamespace;
 use wyrd_gateway::{IngressDialect, MediaRequest, OpenAiMediaRoute, RequestJson, ResponseBody};
 use wyrd_runtime::resources::ByteCharge;
 use wyrd_runtime::{Action, Permission, Resource};
+use wyrd_spec::accounting::Decimal;
 use wyrd_spec::error::{WyrdError, WyrdProblem};
 use wyrd_spec::gateway::openai::{
     GatewayBatch, GatewayBatchCreateRequest, GatewayBatchList, GatewayBatchListQuery,
@@ -34,10 +35,10 @@ use wyrd_spec::gateway::openai::{
 };
 use wyrd_spec::gateway::{
     GatewayCapturePolicy, GatewayCapturePolicyWrite, GatewayContractError, GatewayControlsView,
-    GatewayDecimal, GatewayDeploymentsView, GatewayFallbackPolicy, GatewayGovernancePatch,
-    GatewayGovernancePolicy, GatewayModelPricing, GatewayOperation, GatewayOverviewView,
-    GatewayPriceRetired, GatewayPriceRetirement, GatewayPriceVersionWrite, GatewayPricingView,
-    GatewayStatusView, GatewayUsageAmount, GatewayViewQuery, ModelRef, ProviderCredentialInventory,
+    GatewayDeploymentsView, GatewayFallbackPolicy, GatewayGovernancePatch, GatewayGovernancePolicy,
+    GatewayModelPricing, GatewayOperation, GatewayOverviewView, GatewayPriceRetired,
+    GatewayPriceRetirement, GatewayPriceVersionWrite, GatewayPricingView, GatewayStatusView,
+    GatewayUsageAmount, GatewayViewQuery, ModelRef, ProviderCredentialInventory,
     ProviderCredentialView, ProviderCredentialWrite, ProviderDeployment,
     ProviderDeploymentsApplied, ProviderDeploymentsApply,
 };
@@ -2606,7 +2607,7 @@ pub(super) fn token_bound(
         Some(GatewayUsageAmount {
             dimension: dimension.to_owned(),
             unit: "tokens".to_owned(),
-            quantity: GatewayDecimal::new(&quantity.to_string()).ok()?,
+            quantity: Decimal::new(&quantity.to_string()).ok()?,
         })
     };
     let mut bound = vec![amount("input_tokens", input)?];

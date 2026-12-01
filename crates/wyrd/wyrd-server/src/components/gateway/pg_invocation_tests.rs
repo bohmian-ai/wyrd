@@ -40,13 +40,14 @@ use wyrd_runtime::{
     Action, Permission, PermissionSet, Principal, PrincipalId, PrincipalKind, Resource,
 };
 use wyrd_spec::DataTenantId;
+use wyrd_spec::accounting::Decimal;
 use wyrd_spec::auth::GatewayAccess;
 use wyrd_spec::error::WyrdError;
 use wyrd_spec::gateway::{
     FALLBACK_HEADER, GatewayCallId, GatewayCallOutcome, GatewayCaptureMode,
-    GatewayCapturePolicyWrite, GatewayDecimal, GatewayFallbackOverride, GatewayLimit,
-    GatewayLimitSubject, GatewayOperation, GatewayPayloadField, GatewayPolicyTarget,
-    GatewayPriceVersionWrite, GatewayUsageAmount, ModelRef, ProviderDeployment,
+    GatewayCapturePolicyWrite, GatewayFallbackOverride, GatewayLimit, GatewayLimitSubject,
+    GatewayOperation, GatewayPayloadField, GatewayPolicyTarget, GatewayPriceVersionWrite,
+    GatewayUsageAmount, ModelRef, ProviderDeployment,
 };
 use wyrd_spec::ids::{ProviderCredentialName, ProviderDeploymentName};
 use wyrd_spec::request_id::RequestId;
@@ -266,7 +267,7 @@ fn amount(dimension: &str, quantity: u64) -> GatewayUsageAmount {
     GatewayUsageAmount {
         dimension: dimension.to_owned(),
         unit: "tokens".to_owned(),
-        quantity: GatewayDecimal::new(&quantity.to_string()).expect("quantity"),
+        quantity: Decimal::new(&quantity.to_string()).expect("quantity"),
     }
 }
 
@@ -396,9 +397,10 @@ async fn configure(
         .expect("governance stores");
 }
 
-/// Daily tenant budget of `amount` USD.
+/// Daily tenant budget of `amount` USD over every call, refusing once exhausted.
 fn daily_budget(amount: &str) -> Value {
-    json!([{"subject": "tenant", "period": "calendar_day_utc", "amount": amount, "currency": "USD"}])
+    json!([{"subject": "tenant", "target": "all", "period": "calendar_day_utc", "amount": amount,
+        "currency": "USD", "on_exhaustion": "reject"}])
 }
 
 /// Decodes a handler response body as JSON.
@@ -492,13 +494,13 @@ fn captured(scribe: &RecordingScribe, call_id: GatewayCallId) -> Value {
 ///
 /// # Panics
 /// Panics when the row records no cost or a malformed one.
-fn row_cost(row: &Value) -> GatewayDecimal {
+fn row_cost(row: &Value) -> Decimal {
     let cost = match &row["cost"] {
         Value::String(cost) => cost.clone(),
         Value::Number(cost) => cost.to_string(),
         other => panic!("the row records no cost: {other} in {row}"),
     };
-    GatewayDecimal::new(&cost).expect("captured cost is a decimal")
+    Decimal::new(&cost).expect("captured cost is a decimal")
 }
 
 /// Attempt that fails before reaching the provider, so nothing is billed.
@@ -586,7 +588,7 @@ async fn window_tokens(fixture: &PgFixture, tenant: DataTenantId) -> i64 {
 }
 
 /// Asserts a decimal equals `expected` numerically.
-fn assert_cost(actual: &GatewayDecimal, expected: &str) {
+fn assert_cost(actual: &Decimal, expected: &str) {
     assert_eq!(
         GatewayCost::from_decimal(actual),
         GatewayCost::parse(expected).expect("expected cost"),

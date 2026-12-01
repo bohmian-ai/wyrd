@@ -27,7 +27,7 @@ const NOW = Date.UTC(2026, 10, 24, 13, 30);
 const PRINCIPAL = '01890f28-7c4a-7cc3-98e7-4f4a3c2d1b07';
 const governance = {
   limits: [{ subject: 'tenant', target: 'all', requests_per_minute: 1200, tokens_per_minute: null, concurrent_calls: 64 }],
-  budgets: [{ subject: 'tenant', period: 'calendar_month_utc', amount: '900', currency: 'USD' }],
+  budgets: [{ subject: 'tenant', target: 'all', period: 'calendar_month_utc', amount: '900', currency: 'USD', on_exhaustion: 'reject' }],
   unknown_cost: 'allow_unpriced'
 };
 const openai = { name: 'openai', adapter: 'openai', auth: { bearer: { credential: 'openai-key' } }, models: ['gpt-4o'], access: 'open' };

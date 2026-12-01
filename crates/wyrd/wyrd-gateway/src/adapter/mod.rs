@@ -1338,7 +1338,7 @@ fn counted(wire: Wire, object: &Value) -> AttemptUsage {
             Some(GatewayUsageAmount {
                 dimension: dimension.to_owned(),
                 unit: "tokens".to_owned(),
-                quantity: wyrd_spec::gateway::GatewayDecimal::new(&quantity.to_string()).ok()?,
+                quantity: wyrd_spec::accounting::Decimal::new(&quantity.to_string()).ok()?,
             })
         })
         .collect::<Option<Vec<_>>>();

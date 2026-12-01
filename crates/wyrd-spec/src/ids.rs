@@ -360,6 +360,25 @@ uuid7_id_type!(
 );
 
 uuid7_id_type!(
+    /// Server-minted identity of one immutable tenant policy revision.
+    ///
+    /// The effective revision pins the tenant's complete evaluated policy,
+    /// including protected operator rules, so a change from either source
+    /// mints a new one. Distinct from the document's `schema_version`.
+    TenantPolicyRevisionId
+);
+
+uuid7_id_type!(
+    /// Server-minted identity of one immutable tenant resource-pricing
+    /// revision.
+    ///
+    /// A usage estimate names the one revision pinned for its UTC calendar
+    /// month. Distinct from the document's `schema_version` and from Gateway
+    /// model-price versions.
+    UsagePricingRevisionId
+);
+
+uuid7_id_type!(
     /// Durable identity of one projected verification binding.
     ///
     /// A binding is an inline `verified_by` entry on a Service, one of its

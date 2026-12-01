@@ -1,7 +1,9 @@
 from ..client import WyrdClient
 from ._policy import (
+    AccountingPeriod,
     ApiKeyHeaderAuth,
     BearerAuth,
+    BudgetExhaustionAction,
     BudgetQuotaScope,
     DeploymentTarget,
     EnvironmentCredentialSource,
@@ -9,7 +11,6 @@ from ._policy import (
     FallbackRule,
     FallbackScope,
     GatewayBudget,
-    GatewayBudgetPeriod,
     GatewayCaptureMode,
     GatewayCapturePolicy,
     GatewayCapturePolicyWrite,
@@ -342,7 +343,8 @@ __all__ = [
     "FallbackScope",
     "Gateway",
     "GatewayBudget",
-    "GatewayBudgetPeriod",
+    "AccountingPeriod",
+    "BudgetExhaustionAction",
     "GatewayCaptureMode",
     "GatewayCapturePolicy",
     "GatewayCapturePolicyWrite",

@@ -293,7 +293,7 @@
       </table>
     </div>
     <div class="cardbody unknowncost">
-      <button class="app-control" type="button" onclick={() => draft!.budgets.push({ id: newId(), subject: 'tenant', period: 'month', amount: '' })}>Add budget</button>
+      <button class="app-control" type="button" onclick={() => draft!.budgets.push({ id: newId(), subject: 'tenant', period: 'month', amount: '', target: 'all' })}>Add budget</button>
       <fieldset>
         <legend>Calls whose cost is unknown</legend>
         <label class="check"><input type="radio" name="unknown" value="allow_unpriced" bind:group={draft.unknown.cost} />Admit them as unpriced when no budget applies</label>

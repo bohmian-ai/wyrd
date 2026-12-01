@@ -12,10 +12,11 @@ use std::str::FromStr;
 
 use bigdecimal::{BigDecimal, Zero};
 use chrono::{DateTime, Utc};
+use wyrd_spec::accounting::Decimal;
 use wyrd_spec::gateway::{
-    CurrencyCode, GATEWAY_USAGE_SUBSETS, GatewayContractError, GatewayDecimal,
-    GatewayGovernancePolicy, GatewayModelPricing, GatewayPriceRate, GatewayUsageAmount, ModelRef,
-    ProviderAdapter, ProviderDeployment,
+    CurrencyCode, GATEWAY_USAGE_SUBSETS, GatewayContractError, GatewayGovernancePolicy,
+    GatewayModelPricing, GatewayPriceRate, GatewayUsageAmount, ModelRef, ProviderAdapter,
+    ProviderDeployment,
 };
 
 /// Fractional digits kept in computed costs; longer fractions truncate.
@@ -34,8 +35,8 @@ impl GatewayCost {
 
     /// Converts a contract decimal.
     #[must_use]
-    pub fn from_decimal(value: &GatewayDecimal) -> Self {
-        // A GatewayDecimal is always `digits[.digits]`, which BigDecimal parses.
+    pub fn from_decimal(value: &Decimal) -> Self {
+        // A Decimal is always `digits[.digits]`, which BigDecimal parses.
         Self(BigDecimal::from_str(value.as_str()).unwrap_or_default())
     }
 
@@ -45,7 +46,7 @@ impl GatewayCost {
     ///
     /// Returns the contract error when `value` is not a non-negative decimal.
     pub fn parse(value: &str) -> Result<Self, GatewayContractError> {
-        GatewayDecimal::new(value).map(|decimal| Self::from_decimal(&decimal))
+        Ok(Self::from_decimal(&Decimal::new(value)?))
     }
 
     /// True when the amount is exactly zero.
@@ -72,9 +73,9 @@ impl GatewayCost {
     /// Never for amounts built by this module: they are non-negative, so
     /// their plain rendering satisfies the decimal grammar.
     #[must_use]
-    pub fn to_decimal(&self) -> GatewayDecimal {
+    pub fn to_decimal(&self) -> Decimal {
         let text = self.0.with_scale(COST_SCALE).normalized().to_plain_string();
-        GatewayDecimal::new(&text).expect("non-negative plain decimal text is a gateway decimal")
+        Decimal::new(&text).expect("non-negative plain decimal text is a gateway decimal")
     }
 }
 
@@ -609,13 +610,13 @@ fn catalog_rates(set: &serde_json::Value) -> Option<Vec<GatewayPriceRate>> {
 }
 
 /// The exact non-negative decimal of a JSON number price.
-fn catalog_decimal(price: &serde_json::Value) -> Option<GatewayDecimal> {
+fn catalog_decimal(price: &serde_json::Value) -> Option<Decimal> {
     let number = price.as_number()?;
     let exact = BigDecimal::from_str(&number.to_string()).ok()?;
     if exact < BigDecimal::zero() {
         return None;
     }
-    GatewayDecimal::new(&exact.normalized().to_plain_string()).ok()
+    Decimal::new(&exact.normalized().to_plain_string()).ok()
 }
 
 /// Divisor turning a usage quantity in `usage_unit` into billing `rate_unit`s.
@@ -649,7 +650,7 @@ mod tests {
             .map(|(dimension, unit, quantity)| GatewayUsageAmount {
                 dimension: (*dimension).to_owned(),
                 unit: (*unit).to_owned(),
-                quantity: GatewayDecimal::new(quantity).expect("quantity"),
+                quantity: Decimal::new(quantity).expect("quantity"),
             })
             .collect()
     }

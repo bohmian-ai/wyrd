@@ -13,8 +13,9 @@ use tokio_util::sync::CancellationToken;
 use wiremock::matchers::{header, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 use wyrd_runtime::resources::{ByteCharge, ByteLedger};
+use wyrd_spec::accounting::Decimal;
 use wyrd_spec::gateway::{
-    GATEWAY_JSON_MAX_BYTES, GatewayCallId, GatewayCallOutcome, GatewayDecimal, GatewayOperation,
+    GATEWAY_JSON_MAX_BYTES, GatewayCallId, GatewayCallOutcome, GatewayOperation,
     GatewayUsageAmount, ProviderDeployment,
 };
 use wyrd_spec::ids::ModelId;
@@ -313,7 +314,7 @@ fn tokens(input: u64, output: u64) -> Vec<GatewayUsageAmount> {
     let amount = |dimension: &str, quantity: u64| GatewayUsageAmount {
         dimension: dimension.to_owned(),
         unit: "tokens".to_owned(),
-        quantity: GatewayDecimal::new(&quantity.to_string()).expect("decimal"),
+        quantity: Decimal::new(&quantity.to_string()).expect("decimal"),
     };
     vec![
         amount("input_tokens", input),
@@ -330,7 +331,7 @@ fn tokens_with(input: u64, output: u64, subsets: &[(&str, u64)]) -> Vec<GatewayU
             .map(|(dimension, quantity)| GatewayUsageAmount {
                 dimension: (*dimension).to_owned(),
                 unit: "tokens".to_owned(),
-                quantity: GatewayDecimal::new(&quantity.to_string()).expect("decimal"),
+                quantity: Decimal::new(&quantity.to_string()).expect("decimal"),
             }),
     );
     amounts
@@ -4424,7 +4425,7 @@ fn jev_usage() -> AttemptUsage {
     let amount = |dimension: &str, quantity: &str| GatewayUsageAmount {
         dimension: dimension.to_owned(),
         unit: "tokens".to_owned(),
-        quantity: GatewayDecimal::new(quantity).expect("decimal"),
+        quantity: Decimal::new(quantity).expect("decimal"),
     };
     AttemptUsage {
         provider_usage_json: Some(r#"{"input_tokens":378,"output_tokens":65}"#.to_owned()),

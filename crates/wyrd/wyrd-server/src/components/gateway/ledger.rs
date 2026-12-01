@@ -37,14 +37,14 @@ use wyrd_gateway::{
 };
 use wyrd_runtime::Principal;
 use wyrd_spec::DataTenantId;
+use wyrd_spec::accounting::{AccountingPeriod, Decimal};
 use wyrd_spec::auth::Attribution;
 use wyrd_spec::error::WyrdError;
 use wyrd_spec::gateway::{
     CurrencyCode, GatewayAccountingEntryId, GatewayAccountingEntryV1, GatewayBudget,
-    GatewayBudgetPeriod, GatewayBudgetReservationId, GatewayCallId, GatewayDecimal,
-    GatewayGovernancePolicy, GatewayLimit, GatewayLimitSubject, GatewayPolicySubject,
-    GatewayPolicyTarget, GatewayQuotaMeasure, GatewayQuotaScope, GatewayQuotaView,
-    GatewayUsageAmount, ModelRef, UnknownCostPolicy,
+    GatewayBudgetReservationId, GatewayCallId, GatewayGovernancePolicy, GatewayLimit,
+    GatewayLimitSubject, GatewayPolicySubject, GatewayPolicyTarget, GatewayQuotaMeasure,
+    GatewayQuotaScope, GatewayQuotaView, GatewayUsageAmount, ModelRef, UnknownCostPolicy,
 };
 
 use super::service::{encode, internal};
@@ -168,7 +168,7 @@ pub(crate) struct Accounted {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct BudgetValuation {
     /// Exact cost of every billed attempt.
-    pub cost: GatewayDecimal,
+    pub cost: Decimal,
     /// Currency of `cost`.
     pub currency: CurrencyCode,
     /// Pricing versions applied.
@@ -634,7 +634,7 @@ impl GatewayLedger<'_> {
             .usage
             .reading(tenant, window, &limit_keys, &budget_keys);
         let refreshed_at = reading.as_ref().map(|reading| reading.refreshed_at);
-        let decimal = |value: i64| GatewayDecimal::new(&value.max(0).to_string()).map_err(internal);
+        let decimal = |value: i64| Decimal::new(&value.max(0).to_string()).map_err(internal);
         let mut quotas = Vec::new();
         for (limit, key) in governance.limits.iter().zip(&limit_keys) {
             let used = reading.as_ref().and_then(|reading| reading.limits.get(key));
@@ -811,13 +811,13 @@ fn whole_units(quantity: &GatewayCost) -> i64 {
 
 /// UTC calendar period containing `at` as `[start, end)`.
 fn period_bounds(
-    period: GatewayBudgetPeriod,
+    period: AccountingPeriod,
     at: DateTime<Utc>,
 ) -> Option<(DateTime<Utc>, DateTime<Utc>)> {
     let day = at.date_naive();
     let (start, end) = match period {
-        GatewayBudgetPeriod::CalendarDayUtc => (day, day.succ_opt()?),
-        GatewayBudgetPeriod::CalendarMonthUtc => {
+        AccountingPeriod::CalendarDayUtc => (day, day.succ_opt()?),
+        AccountingPeriod::CalendarMonthUtc => {
             let first = NaiveDate::from_ymd_opt(day.year(), day.month(), 1)?;
             (first, first.checked_add_months(Months::new(1))?)
         }
@@ -863,7 +863,7 @@ mod tests {
     fn periods_and_windows_use_utc_boundaries() {
         let at: DateTime<Utc> = "2026-12-31T23:59:59.5Z".parse().expect("time");
         let text = |value: DateTime<Utc>| value.to_rfc3339();
-        let (start, end) = period_bounds(GatewayBudgetPeriod::CalendarMonthUtc, at).expect("month");
+        let (start, end) = period_bounds(AccountingPeriod::CalendarMonthUtc, at).expect("month");
         assert_eq!(
             (text(start), text(end)),
             (
@@ -871,7 +871,7 @@ mod tests {
                 "2027-01-01T00:00:00+00:00".to_owned()
             )
         );
-        let (start, end) = period_bounds(GatewayBudgetPeriod::CalendarDayUtc, at).expect("day");
+        let (start, end) = period_bounds(AccountingPeriod::CalendarDayUtc, at).expect("day");
         assert_eq!(
             (text(start), text(end)),
             (

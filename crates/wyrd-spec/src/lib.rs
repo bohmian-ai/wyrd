@@ -8,6 +8,7 @@
 #![deny(missing_docs)]
 #![deny(rustdoc::broken_intra_doc_links)]
 
+pub mod accounting;
 pub mod actor;
 pub mod analytics;
 pub mod api_version;
@@ -38,6 +39,7 @@ pub mod run;
 pub mod schema;
 pub mod security;
 pub mod storage;
+pub mod tenant_policy;
 pub mod trace;
 pub mod usage;
 pub mod vala;

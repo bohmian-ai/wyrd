@@ -5733,7 +5733,7 @@ routed('an administrator reads Gateway calls, prices a model, saves limits and b
     expect(await page.getByTestId('status-limits').textContent()).toContain('No changes.');
     expect(reloads).toEqual([]);
     const stored = await governance();
-    expect(stored.budgets).toEqual([{ subject: 'tenant', period: 'calendar_month_utc', amount: '50', currency: 'USD' }]);
+    expect(stored.budgets).toEqual([{ subject: 'tenant', target: 'all', period: 'calendar_month_utc', amount: '50', currency: 'USD', on_exhaustion: 'allow_and_report' }]);
     expect(stored.limits).toHaveLength(1);
     expect(stored.pricing).toHaveLength(1);
     // A bounded, priced call is charged to the budget; the row shows enforcement's facts, which an unsaved edit leaves alone.

@@ -93,6 +93,11 @@ export interface AccessSummary {
 export type AccountAuthentication = "password" | "google" | "github" | "sso";
 
 /**
+ * UTC calendar accounting period of a budget or measurement.
+ */
+export type AccountingPeriod = "calendar_day_utc" | "calendar_month_utc";
+
+/**
  * A data-producing step action. Actions read and compute only.
  */
 export type Action = ActionExtract | ActionAgent | ActionCode | ActionApproval;
@@ -1274,6 +1279,15 @@ export interface BindingSubjectPrincipalPrincipal {
 export type BlockSource = string | MediaSource;
 
 /**
+ * What admission does once a budget's measured use reaches its limit.
+ *
+ * Budgets are optional; an omitted action tracks and reports without
+ * refusing. Only an explicit `reject` refuses new covered work, and
+ * work already accepted always finishes.
+ */
+export type BudgetExhaustionAction = "allow_and_report" | "reject";
+
+/**
  * One server-owned built-in Agent tool.
  *
  * The closed catalog a Verifier step Agent may name in
@@ -1282,6 +1296,23 @@ export type BlockSource = string | MediaSource;
  * vocabulary, so a name is either a built-in everywhere or nowhere.
  */
 export type BuiltinTool = "cards.list" | "cards.get" | "bifrost.list_tables" | "bifrost.describe_table" | "bifrost.query" | "fs.list" | "fs.read" | "fs.search" | "fs.extract" | "fs.write" | "code.run" | "publish";
+
+/**
+ * Exact amount per explicit byte quantity.
+ *
+ * Cost is `bytes * amount / per_bytes`, in the parent pricing currency;
+ * `per_bytes` of 1073741824 prices per GiB.
+ */
+export interface ByteRate {
+  /**
+   * Amount per `per_bytes`; zero is valid.
+   */
+  readonly amount: Decimal;
+  /**
+   * Byte denominator of `amount`.
+   */
+  readonly per_bytes: number;
+}
 
 /**
  * What executed one Agent, code, extract, or drift block.
@@ -3062,6 +3093,17 @@ export interface DecidePassRatePassRate {
 }
 
 /**
+ * Non-negative decimal amount carried as canonical text.
+ *
+ * The contract layer performs no arithmetic, so the value stays an exact
+ * decimal string rather than a lossy float. Decoding normalizes redundant
+ * leading integer zeros and trailing fractional zeros, so `01.50` and `1.5`
+ * are the same amount and compare equal. Zero is a valid amount; a contract
+ * that needs a positive amount refuses zero itself.
+ */
+export type Decimal = string;
+
+/**
  * Result of a declaration write.
  */
 export type DeclarationOutcomeKind = "declared" | "idempotent_noop" | "deduplicated";
@@ -3836,6 +3878,29 @@ export interface ExperimentSpec {
 }
 
 /**
+ * How long one table keeps its data before whole partitions may expire.
+ *
+ * A horizon names a duration, not a cutoff: Forge evaluates it against its
+ * own clock on every pass, so the cutoff moves forward with time. Removal is
+ * partition-granular, so rows may be retained longer than the horizon.
+ */
+export interface ExpirationHorizon {
+  /**
+   * Number of `unit`s, at least one; at most 36500 days or 1200 months.
+   */
+  readonly amount: number;
+  /**
+   * Unit `amount` counts.
+   */
+  readonly unit: ExpirationUnit;
+}
+
+/**
+ * Calendar unit of one expiration horizon.
+ */
+export type ExpirationUnit = "days" | "months";
+
+/**
  * Vault KV v2 reference of the form `<path>#<key>`.
  *
  * `<path>` is one or more `/`-separated segments inside the operator's KV v2
@@ -4311,31 +4376,38 @@ export interface GatewayAccessModelModel {
 }
 
 /**
- * Spending budget for one subject and period.
+ * Spending budget for one subject, target, and period.
+ *
+ * Each provider attempt, including a chargeable failed or fallback attempt,
+ * counts against the budgets whose target matches its actual deployment and
+ * model. An omitted `on_exhaustion` reports without refusing.
  */
 export interface GatewayBudget {
   /**
    * Positive budget amount.
    */
-  readonly amount: GatewayDecimal;
+  readonly amount: Decimal;
   /**
    * Budget currency.
    */
   readonly currency: CurrencyCode;
   /**
+   * What admission does once the budget is exhausted.
+   */
+  readonly on_exhaustion?: BudgetExhaustionAction;
+  /**
    * Accounting period.
    */
-  readonly period: GatewayBudgetPeriod;
+  readonly period: AccountingPeriod;
   /**
    * Budgeted principal set.
    */
   readonly subject: GatewayPolicySubject;
+  /**
+   * Budgeted calls.
+   */
+  readonly target: GatewayPolicyTarget;
 }
-
-/**
- * UTC calendar accounting period for a budget.
- */
-export type GatewayBudgetPeriod = "calendar_day_utc" | "calendar_month_utc";
 
 /**
  * Gateway-call payload capture mode.
@@ -4426,16 +4498,6 @@ export interface GatewayControlsView {
    */
   readonly unknown_cost: UnknownCostPolicy;
 }
-
-/**
- * Non-negative decimal amount carried as canonical text.
- *
- * V1 performs no arithmetic in the contract layer, so the value stays an
- * exact decimal string rather than a lossy float. Decoding normalizes
- * redundant leading integer zeros and trailing fractional zeros, so `01.50`
- * and `1.5` are the same amount and compare equal.
- */
-export type GatewayDecimal = string;
 
 /**
  * One deployment's cooldown on the answering replica.
@@ -4884,7 +4946,7 @@ export interface GatewayPriceRate {
   /**
    * Non-negative price per unit.
    */
-  readonly price: GatewayDecimal;
+  readonly price: Decimal;
   /**
    * Billing unit, such as `1m_tokens`.
    */
@@ -4994,7 +5056,7 @@ export interface GatewayQuotaScopeBudgetBudget {
   /**
    * Accounting period.
    */
-  readonly period: GatewayBudgetPeriod;
+  readonly period: AccountingPeriod;
   /**
    * Budgeted principals.
    */
@@ -5031,7 +5093,7 @@ export interface GatewayQuotaView {
   /**
    * Current consumption, or null when this replica holds no usable view.
    */
-  readonly consumed?: GatewayDecimal | null;
+  readonly consumed?: Decimal | null;
   /**
    * Budget currency; null for limits.
    */
@@ -5039,7 +5101,7 @@ export interface GatewayQuotaView {
   /**
    * Configured limit.
    */
-  readonly limit: GatewayDecimal;
+  readonly limit: Decimal;
   /**
    * Measured quantity.
    */
@@ -5057,7 +5119,7 @@ export interface GatewayQuotaView {
   /**
    * Limit minus consumption floored at zero, or null when unknown.
    */
-  readonly remaining?: GatewayDecimal | null;
+  readonly remaining?: Decimal | null;
   /**
    * When the window or period resets; null for concurrency.
    */
@@ -5697,6 +5759,66 @@ export interface ImageMeta {
  * Predicate operator for a column split.
  */
 export type Inequality = "Eq" | "Ne" | "Gt" | "Ge" | "Lt" | "Le" | "In";
+
+/**
+ * Budget on accepted logical Bifrost ingress in one UTC calendar period.
+ *
+ * Counts accepted Bifrost data once; standalone uploads, physical
+ * persistence, and compaction are excluded. Policy edits never reset the
+ * period's measured use.
+ */
+export interface IngressBudget {
+  /**
+   * Accepted bytes allowed per period.
+   */
+  readonly bytes: number;
+  /**
+   * What admission does once the budget is exhausted.
+   */
+  readonly on_exhaustion: BudgetExhaustionAction;
+  /**
+   * Calendar period the bytes accrue over.
+   */
+  readonly period: AccountingPeriod;
+}
+
+/**
+ * Budget on accepted logical Bifrost ingress in one UTC calendar period.
+ *
+ * Counts accepted Bifrost data once; standalone uploads, physical
+ * persistence, and compaction are excluded. Policy edits never reset the
+ * period's measured use.
+ */
+export interface IngressBudgetInput {
+  /**
+   * Accepted bytes allowed per period.
+   */
+  readonly bytes: number;
+  /**
+   * What admission does once the budget is exhausted.
+   */
+  readonly on_exhaustion?: BudgetExhaustionAction;
+  /**
+   * Calendar period the bytes accrue over.
+   */
+  readonly period: AccountingPeriod;
+}
+
+/**
+ * Monthly Bifrost ingress pricing.
+ *
+ * Overage bytes are the month's accepted bytes above `included_bytes`.
+ */
+export interface IngressPricing {
+  /**
+   * Accepted bytes included each month; zero is valid.
+   */
+  readonly included_bytes: number;
+  /**
+   * Rate charged for overage bytes.
+   */
+  readonly overage: ByteRate;
+}
 
 /**
  * A reference position that may carry an embedded child spec.
@@ -12146,6 +12268,57 @@ export interface StepResult {
 export type StepStatus = "succeeded" | "failed" | "skipped";
 
 /**
+ * Budget on current retained standalone-object bytes.
+ *
+ * Has no period: confirmed deletion frees capacity once measurement
+ * refreshes. Bifrost-owned data and metadata files do not count.
+ */
+export interface StorageCapacityBudget {
+  /**
+   * Retained standalone-object bytes allowed.
+   */
+  readonly bytes: number;
+  /**
+   * What admission does once the budget is exhausted.
+   */
+  readonly on_exhaustion: BudgetExhaustionAction;
+}
+
+/**
+ * Budget on current retained standalone-object bytes.
+ *
+ * Has no period: confirmed deletion frees capacity once measurement
+ * refreshes. Bifrost-owned data and metadata files do not count.
+ */
+export interface StorageCapacityBudgetInput {
+  /**
+   * Retained standalone-object bytes allowed.
+   */
+  readonly bytes: number;
+  /**
+   * What admission does once the budget is exhausted.
+   */
+  readonly on_exhaustion?: BudgetExhaustionAction;
+}
+
+/**
+ * Monthly standalone-object storage-time pricing in GiB-months.
+ *
+ * Overage is measured GiB-months above `included_gib_month`, priced at
+ * `overage_per_gib_month` in the parent pricing currency.
+ */
+export interface StoragePricing {
+  /**
+   * GiB-months included each month; zero is valid.
+   */
+  readonly included_gib_month: Decimal;
+  /**
+   * Amount per overage GiB-month; zero is valid.
+   */
+  readonly overage_per_gib_month: Decimal;
+}
+
+/**
  * One stored artifact.
  */
 export interface StoredArtifactEntry {
@@ -12182,6 +12355,26 @@ export interface SuggestedEdit {
 }
 
 /**
+ * Retention override for one exact fully qualified Bifrost table.
+ *
+ * `Some(horizon)` selects that horizon; a present rule with `null` explicitly
+ * retains; a table without a rule inherits `default_retention`.
+ */
+export interface TableRetentionRule {
+  /**
+   * Horizon for the table, or `null` to retain it explicitly.
+   */
+  readonly horizon?: ExpirationHorizon | null;
+  /**
+   * Exact fully qualified Bifrost table name; no wildcards.
+   *
+   * The server write path validates the name with the existing Bifrost
+   * table-name owner; this contract checks only that it is not repeated.
+   */
+  readonly table: string;
+}
+
+/**
  * Lifecycle status of a registered Bifrost table.
  */
 export type TableStatus = "Active" | "Deprecated" | "Quarantined";
@@ -12194,6 +12387,164 @@ export type TaskId = string;
  * Closed Wyrd ML task taxonomy.
  */
 export type TaskType = "BinaryClassification" | "MultiClassClassification" | "Regression" | "Clustering" | "AnomalyDetection" | "Forecasting" | "Generation" | "Other";
+
+/**
+ * Versioned tenant policy document.
+ *
+ * Encoded as `{"schema_version": "1", "spec": {...}}`. An incompatible
+ * definition needs a new schema version, never a reinterpretation of `1`.
+ */
+export type TenantPolicyDocument = TenantPolicyDocument1;
+
+/**
+ * Schema version 1.
+ */
+export interface TenantPolicyDocument1 {
+  readonly schema_version: "1";
+  readonly spec: TenantPolicyV1;
+}
+
+/**
+ * Versioned tenant policy document.
+ *
+ * Encoded as `{"schema_version": "1", "spec": {...}}`. An incompatible
+ * definition needs a new schema version, never a reinterpretation of `1`.
+ */
+export type TenantPolicyDocumentInput = TenantPolicyDocumentInput1;
+
+/**
+ * Schema version 1.
+ */
+export interface TenantPolicyDocumentInput1 {
+  readonly schema_version: "1";
+  readonly spec: TenantPolicyV1Input;
+}
+
+/**
+ * One immutable, activated tenant policy revision.
+ *
+ * The server derives the tenant from authorization and the activation time
+ * from PostgreSQL.
+ */
+export interface TenantPolicyRevision {
+  /**
+   * Tenant-editable policy document.
+   */
+  readonly document: TenantPolicyDocument;
+  /**
+   * Instant the revision became effective.
+   */
+  readonly effective_from: string;
+  /**
+   * Revision identity.
+   */
+  readonly revision: TenantPolicyRevisionId;
+  /**
+   * Owning tenant.
+   */
+  readonly tenant_id: DataTenantId;
+}
+
+/**
+ * Server-minted identity of one immutable tenant policy revision.
+ *
+ * The effective revision pins the tenant's complete evaluated policy,
+ * including protected operator rules, so a change from either source
+ * mints a new one. Distinct from the document's `schema_version`.
+ */
+export type TenantPolicyRevisionId = string;
+
+/**
+ * Version 1 of the tenant policy.
+ */
+export interface TenantPolicyV1 {
+  /**
+   * Gateway limits, spending budgets, pricing, and unknown-cost handling.
+   */
+  readonly gateway: GatewayGovernancePolicy;
+  /**
+   * Resource budgets, retention, and member limit.
+   */
+  readonly resources: TenantResourcePolicyV1;
+}
+
+/**
+ * Version 1 of the tenant policy.
+ */
+export interface TenantPolicyV1Input {
+  /**
+   * Gateway limits, spending budgets, pricing, and unknown-cost handling.
+   */
+  readonly gateway: GatewayGovernancePolicy;
+  /**
+   * Resource budgets, retention, and member limit.
+   */
+  readonly resources: TenantResourcePolicyV1Input;
+}
+
+/**
+ * Resource budgets, Bifrost retention, and the tenant member limit.
+ *
+ * Every field is optional: an absent budget is not configured, an absent
+ * `default_retention` retains, and an absent `member_limit` is unlimited.
+ * Retention applies only to eligible Bifrost tables and never expires Cards
+ * or standalone Files.
+ */
+export interface TenantResourcePolicyV1 {
+  /**
+   * Budget on accepted logical Bifrost ingress per UTC calendar period.
+   */
+  readonly bifrost_ingress?: IngressBudget | null;
+  /**
+   * Horizon for eligible tables without a rule; absent retains.
+   */
+  readonly default_retention?: ExpirationHorizon | null;
+  /**
+   * Most tenant members the provisioning owner admits; absent is
+   * unlimited. Not a byte counter.
+   */
+  readonly member_limit?: number | null;
+  /**
+   * Budget on current retained standalone-object bytes.
+   */
+  readonly object_storage?: StorageCapacityBudget | null;
+  /**
+   * Exact per-table overrides; at most one rule per table.
+   */
+  readonly retention: readonly TableRetentionRule[];
+}
+
+/**
+ * Resource budgets, Bifrost retention, and the tenant member limit.
+ *
+ * Every field is optional: an absent budget is not configured, an absent
+ * `default_retention` retains, and an absent `member_limit` is unlimited.
+ * Retention applies only to eligible Bifrost tables and never expires Cards
+ * or standalone Files.
+ */
+export interface TenantResourcePolicyV1Input {
+  /**
+   * Budget on accepted logical Bifrost ingress per UTC calendar period.
+   */
+  readonly bifrost_ingress?: IngressBudgetInput | null;
+  /**
+   * Horizon for eligible tables without a rule; absent retains.
+   */
+  readonly default_retention?: ExpirationHorizon | null;
+  /**
+   * Most tenant members the provisioning owner admits; absent is
+   * unlimited. Not a byte counter.
+   */
+  readonly member_limit?: number | null;
+  /**
+   * Budget on current retained standalone-object bytes.
+   */
+  readonly object_storage?: StorageCapacityBudgetInput | null;
+  /**
+   * Exact per-table overrides; at most one rule per table.
+   */
+  readonly retention?: readonly TableRetentionRule[];
+}
 
 /**
  * Human-visible tenant slug resolved to a DataTenantId at the auth boundary.
@@ -12620,6 +12971,80 @@ export interface UsageFreshness {
  * Period a usage read groups its buckets by, in UTC.
  */
 export type UsageGranularity = "hour" | "day";
+
+/**
+ * Monthly resource pricing used for usage estimates.
+ *
+ * Separate from budgets: included amounts never refuse work. An absent
+ * category has no configured charge; zero amounts are valid. One revision
+ * applies to a whole UTC calendar month and a change takes effect the next
+ * month, without proration.
+ */
+export interface UsagePricing {
+  /**
+   * Recurring monthly amount.
+   */
+  readonly base_fee: Decimal;
+  /**
+   * Bifrost ingress pricing, which includes its storage.
+   */
+  readonly bifrost_ingress?: IngressPricing | null;
+  /**
+   * Currency of every amount.
+   */
+  readonly currency: CurrencyCode;
+  /**
+   * Standalone-object storage-time pricing.
+   */
+  readonly object_storage?: StoragePricing | null;
+}
+
+/**
+ * Versioned monthly resource-pricing document.
+ *
+ * Encoded as `{"schema_version": "1", "spec": {...}}`.
+ */
+export type UsagePricingDocument = UsagePricingDocument1;
+
+/**
+ * Schema version 1.
+ */
+export interface UsagePricingDocument1 {
+  readonly schema_version: "1";
+  readonly spec: UsagePricing;
+}
+
+/**
+ * One immutable, activated resource-pricing revision.
+ */
+export interface UsagePricingRevision {
+  /**
+   * Pricing document.
+   */
+  readonly document: UsagePricingDocument;
+  /**
+   * Instant the revision became effective.
+   */
+  readonly effective_from: string;
+  /**
+   * Revision identity.
+   */
+  readonly revision: UsagePricingRevisionId;
+  /**
+   * Owning tenant.
+   */
+  readonly tenant_id: DataTenantId;
+}
+
+/**
+ * Server-minted identity of one immutable tenant resource-pricing
+ * revision.
+ *
+ * A usage estimate names the one revision pinned for its UTC calendar
+ * month. Distinct from the document's `schema_version` and from Gateway
+ * model-price versions.
+ */
+export type UsagePricingRevisionId = string;
 
 /**
  * Query of one tenant usage read or export.

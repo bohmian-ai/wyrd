@@ -129,6 +129,10 @@ WIRE_ROOTS = [
     "GithubPullRequestReviewResponse",
     "UsageQuery",
     "UsageReport",
+    "TenantPolicyDocument",
+    "TenantPolicyRevision",
+    "UsagePricingDocument",
+    "UsagePricingRevision",
     "UpdateOperatorConnectionRequest",
     "ExecutionPlan",
     "VerificationDetails",
@@ -229,7 +233,9 @@ SPLIT_REQUEST_ROOTS = {
     "ListAnalyticsAssetsQuery",
     "ListAssetAccessQuery",
     "SetMaintainerRequest",
+    "TenantPolicyDocument",
     "UpdateAnalyticsAssetRequest",
+    "UsagePricingDocument",
 }
 
 # Property extension carrying the schema of the value an omitted-when-`None`

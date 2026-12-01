@@ -13,9 +13,10 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 use super::{
-    CurrencyCode, GatewayBudgetPeriod, GatewayDecimal, GatewayLimitSubject, GatewayPolicySubject,
-    GatewayPolicyTarget, GatewayPriceRate, ModelRef,
+    CurrencyCode, GatewayLimitSubject, GatewayPolicySubject, GatewayPolicyTarget, GatewayPriceRate,
+    ModelRef,
 };
+use crate::accounting::{AccountingPeriod, Decimal};
 use crate::ids::ProviderDeploymentName;
 
 /// Tenant Gateway status as one replica's enforcement owners hold it.
@@ -130,7 +131,7 @@ pub enum GatewayQuotaScope {
         /// Budgeted principals.
         subject: GatewayPolicySubject,
         /// Accounting period.
-        period: GatewayBudgetPeriod,
+        period: AccountingPeriod,
     },
 }
 
@@ -160,11 +161,11 @@ pub struct GatewayQuotaView {
     /// Measured quantity.
     pub measure: GatewayQuotaMeasure,
     /// Configured limit.
-    pub limit: GatewayDecimal,
+    pub limit: Decimal,
     /// Current consumption, or null when this replica holds no usable view.
-    pub consumed: Option<GatewayDecimal>,
+    pub consumed: Option<Decimal>,
     /// Limit minus consumption floored at zero, or null when unknown.
-    pub remaining: Option<GatewayDecimal>,
+    pub remaining: Option<Decimal>,
     /// Budget currency; null for limits.
     pub currency: Option<CurrencyCode>,
     /// When the window or period resets; null for concurrency.

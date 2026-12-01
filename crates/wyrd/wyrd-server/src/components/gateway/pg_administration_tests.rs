@@ -1196,7 +1196,7 @@ async fn gateway_governance_retains_referenced_pricing() {
     let policy = |pricing: Vec<Value>| -> GatewayGovernancePolicy {
         serde_json::from_value(json!({
             "limits": [{"subject": "tenant", "target": "all", "requests_per_minute": 60, "tokens_per_minute": null, "concurrent_calls": null}],
-            "budgets": [{"subject": "tenant", "period": "calendar_month_utc", "amount": "100", "currency": "USD"}],
+            "budgets": [{"subject": "tenant", "target": "all", "period": "calendar_month_utc", "amount": "100", "currency": "USD"}],
             "pricing": pricing,
             "unknown_cost": "reject",
         }))

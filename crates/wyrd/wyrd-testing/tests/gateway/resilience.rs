@@ -346,7 +346,7 @@ async fn gateway_cache_remote_preparation() {
             "governance-policy",
             json!({
                 "limits": [],
-                "budgets": [{"subject": "tenant", "period": "calendar_day_utc",
+                "budgets": [{"subject": "tenant", "target": "all", "period": "calendar_day_utc",
                              "amount": "100", "currency": "USD"}],
                 "pricing": [],
                 "unknown_cost": "allow_unpriced",

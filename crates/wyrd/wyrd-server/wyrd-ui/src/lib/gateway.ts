@@ -233,7 +233,8 @@ export const modelPaths = (deployments: readonly Pick<CardTypes.ProviderDeployme
 /** One Limits row as the form edits it; blank numbers are no limit. */
 export type LimitRow = { id: string; subject: string; target: string; rpm: string; tpm: string; concurrent: string };
 /** One Budgets row; `period` is `day` or `month`. */
-export type BudgetRow = { id: string; subject: string; period: 'day' | 'month'; amount: string };
+/** One Budget; `target` and `on_exhaustion` are carried unchanged from the stored budget. */
+export type BudgetRow = { id: string; subject: string; period: 'day' | 'month'; amount: string; target: CardTypes.GatewayPolicyTarget; on_exhaustion?: CardTypes.BudgetExhaustionAction };
 /** One Fallback rule; scope is `global`, `operation:<op>` or `model:<deployment>/<model>`. */
 export type FallbackRow = { id: string; scope: string; candidates: string[] };
 /** The Controls tab's editable policy, one section per card. */
@@ -268,7 +269,7 @@ export function draftOf(governance: Pick<CardTypes.GatewayGovernancePolicy, 'lim
       tpm: count(limit.tokens_per_minute),
       concurrent: count(limit.concurrent_calls)
     })),
-    budgets: governance.budgets.map((budget, i) => ({ id: `b${i + 1}`, subject: subjectKey(budget.subject), period: budget.period === 'calendar_day_utc' ? 'day' : 'month', amount: budget.amount })),
+    budgets: governance.budgets.map((budget, i) => ({ id: `b${i + 1}`, subject: subjectKey(budget.subject), period: budget.period === 'calendar_day_utc' ? 'day' : 'month', amount: budget.amount, target: budget.target, on_exhaustion: budget.on_exhaustion })),
     unknown: { cost: governance.unknown_cost },
     fallback: fallback.rules.map((rule, i) => ({
       id: `f${i + 1}`,
@@ -308,7 +309,7 @@ export const limitsOf = (rows: readonly LimitRow[]): CardTypes.GatewayLimit[] =>
 
 /** The draft's budgets as stored budgets, all in `currency`. */
 export const budgetsOf = (rows: readonly BudgetRow[], currency: string): CardTypes.GatewayBudget[] =>
-  rows.map((row) => ({ subject: subjectOf(row.subject), period: row.period === 'day' ? 'calendar_day_utc' : 'calendar_month_utc', amount: row.amount.trim(), currency }));
+  rows.map((row) => ({ subject: subjectOf(row.subject), target: row.target, period: row.period === 'day' ? 'calendar_day_utc' : 'calendar_month_utc', amount: row.amount.trim(), currency, ...(row.on_exhaustion ? { on_exhaustion: row.on_exhaustion } : {}) }));
 
 /** The fallback policy the draft's rules describe. */
 export function fallbackOf(rows: readonly FallbackRow[]): CardTypes.GatewayFallbackPolicy {

@@ -1288,6 +1288,78 @@ model's deployment as a Bloom-filtered scalar, so a deployment filter prunes
 other deployments' files; a warehouse holding the older built-in schema is
 rebuilt under the built-in schema rule.
 
+A spending budget (`GatewayBudget`) names its `subject`, its `target`
+(`all`, one deployment, or one model), its `period` and a positive amount;
+at most one budget exists per subject, target and period. Every provider
+attempt, including a chargeable failed or fallback attempt, counts against the
+budgets whose target matches its actual deployment and model. An omitted
+`on_exhaustion` is `allow_and_report`, which reports an exhausted budget
+without refusing; only an explicit `reject` refuses new covered calls.
+`unknown_cost` stays a separate setting.
+
+#### Tenant resource policy and pricing
+
+Wyrd carries generic, versioned resource-policy and pricing contracts
+(`wyrd_spec::tenant_policy`). Core ships no plan names, prices or included
+commercial allowances. Operators supply values through these contracts, and
+enterprise billing owns agreements, invoices and payments.
+
+- **Shared primitives** (`wyrd_spec::accounting`). `Decimal` is the one
+  non-negative exact decimal carried as canonical text, used by Gateway prices
+  and costs and by resource pricing. `AccountingPeriod` is `calendar_day_utc`
+  or `calendar_month_utc`. `BudgetExhaustionAction` is `allow_and_report`
+  (the default when omitted) or `reject`. Currencies reuse the Gateway
+  `CurrencyCode`.
+- **Tenant policy.** `TenantPolicyDocument` is
+  `{"schema_version": "1", "spec": TenantPolicyV1}`, where `TenantPolicyV1`
+  holds `resources` and the tenant's Gateway `gateway` governance. A
+  `TenantPolicyRevision` pins one immutable server-minted
+  `TenantPolicyRevisionId`, its tenant, its PostgreSQL-derived `effective_from`
+  and the document. The document's schema version, the policy revision, the
+  usage meter version and Gateway price versions are independent identities.
+  An incompatible definition needs a new schema version.
+- **Resources** (`TenantResourcePolicyV1`). Every field is optional:
+  - `bifrost_ingress` (`IngressBudget`: period, positive bytes, action) limits
+    accepted logical Bifrost data per UTC period.
+  - `object_storage` (`StorageCapacityBudget`: positive bytes, action) limits
+    current retained standalone-object bytes, with no period.
+  - `default_retention` is an `ExpirationHorizon`; absent retains.
+  - `retention` holds exact-table `TableRetentionRule`s, at most one per
+    table. A horizon selects that duration, an explicit `null` retains, and a
+    table without a rule inherits the default. Retention reaches only eligible
+    Bifrost tables, under the existing expiration owner and its minimums. It
+    never expires Cards or standalone Files.
+  - `member_limit` is a positive tenant-member count enforced by the
+    membership provisioning owner. It is not a byte counter.
+
+  An absent budget is not configured. Budgets never reset when the policy
+  changes. Operator rules use the same types, are stored apart from the tenant
+  document under operator-only authority, and are evaluated alongside it. A
+  tenant edit cannot relax them.
+- **Resource pricing.** `UsagePricingDocument` is
+  `{"schema_version": "1", "spec": UsagePricing}`, and each
+  `UsagePricingRevision` has its own `UsagePricingRevisionId`. `UsagePricing`
+  has a `currency`, a monthly `base_fee`, an optional `bifrost_ingress`
+  (`IngressPricing`: `included_bytes` plus an overage `ByteRate`, an exact
+  `amount` per explicit `per_bytes` denominator) and an optional
+  `object_storage` (`StoragePricing`: `included_gib_month` and
+  `overage_per_gib_month`). Zero amounts are valid. An absent category has no
+  configured charge, and no pricing means no estimate. Included amounts never
+  refuse work; only budgets do. One pricing revision applies to a whole UTC
+  calendar month, and a change takes effect the next month without
+  repricing or proration.
+- **Serving snapshot.** `TenantPolicySnapshot` (`schema_version` `"1"`) is
+  derived, rebuildable state. It holds the policy revision it was calculated
+  for, the meter version, and optional current-day ingress, current-month
+  ingress and current-storage slots. It has no history, and a missing slot is
+  unknown, never zero.
+
+Documents decode with unknown fields refused. `TenantPolicyDocument::validate`
+refuses an out-of-range horizon, an empty, over-long or duplicated retention
+table, and any Gateway governance violation, which it reports under
+`gateway.`. The server write owner additionally resolves each retention table
+through the Bifrost table-name and expiration owners.
+
 #### Request correlator — `Wyrd-Request-Id`
 
 A Wyrd-owned, request-scoped opaque ID that joins every hop of a logical

@@ -38,7 +38,7 @@ use wyrd_spec::auth::{Attribution, Sha256Hex};
 use wyrd_spec::error::WyrdError;
 use wyrd_spec::ids::CardUid;
 use wyrd_spec::registry::{RelativeArtifactPath, StoredArtifactEntry};
-use wyrd_spec::storage::ObjectFact;
+use wyrd_spec::storage::{ObjectFact, UploadId};
 use wyrd_spec::vala::BifrostError;
 use wyrd_spec::vala::api::{BifrostQueryRequest, QueryParam};
 use wyrd_spec::vala::managed_columns::{RUN_ID, SUBJECT_CARD_UID, WORKLOAD_CARD_UID};
@@ -302,7 +302,38 @@ impl<'s> ObjectInventory<'s> {
                 ),
             )
             .await?;
-        Self::file_fold(tenant, size_bytes, &batches)
+        Self::file_fold(tenant, Some(size_bytes), &batches)
+    }
+
+    /// The available File `upload_id` the server itself produced in
+    /// `tenant`, which no upload session records; `None` when the inventory
+    /// holds none.
+    ///
+    /// Only a `file_upload` record minted under `upload_id` qualifies, and
+    /// never one whose path a deletion names. The returned path is the
+    /// recorded location, validated as this tenant's File object. A missing
+    /// record does not prove the File was never produced.
+    ///
+    /// # Errors
+    /// Returns the errors of [`Self::file_object`].
+    #[tracing::instrument(skip_all, fields(%tenant, %upload_id))]
+    pub async fn produced_file(
+        &self,
+        tenant: DataTenantId,
+        upload_id: &UploadId,
+    ) -> Result<Option<ValidatedPath>, WyrdError> {
+        let batches = self
+            .rows(
+                tenant,
+                &format!(
+                    "origin = {} AND (upload_id = {} OR state = {})",
+                    ObservationWindow::text(ObjectOrigin::FileUpload.as_str()),
+                    ObservationWindow::text(&upload_id.to_string()),
+                    ObservationWindow::text(ObjectState::Deleted.as_str())
+                ),
+            )
+            .await?;
+        Self::file_fold(tenant, None, &batches)
     }
 
     /// Bytes of `tenant`'s objects stored at `cutoff`, by origin: each
@@ -486,15 +517,15 @@ impl<'s> ObjectInventory<'s> {
         Ok(batches)
     }
 
-    /// Select one available File object of `size_bytes` from matching rows:
-    /// a completed row whose path no deletion names.
+    /// Select one available File object from matching rows: a completed
+    /// row, of `size_bytes` when given, whose path no deletion names.
     ///
     /// # Errors
     /// Returns `WYRD_VALA_503_QUERY_VISIBILITY_UNAVAILABLE` when a row is
     /// malformed or its path is not `tenant`'s File object.
     fn file_fold(
         tenant: DataTenantId,
-        size_bytes: u64,
+        size_bytes: Option<u64>,
         batches: &[RecordBatch],
     ) -> Result<Option<ValidatedPath>, WyrdError> {
         let invalid = |what: &str| {
@@ -519,7 +550,8 @@ impl<'s> ObjectInventory<'s> {
                 let path = paths.value(row).to_owned();
                 if states.value(row) == ObjectState::Deleted.as_str() {
                     deleted.insert(path);
-                } else if u64::try_from(sizes.value(row)).ok() == Some(size_bytes) {
+                } else if size_bytes.is_none_or(|size| u64::try_from(sizes.value(row)) == Ok(size))
+                {
                     completed.push(path);
                 }
             }

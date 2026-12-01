@@ -31,6 +31,7 @@ use wyrd_storage::service::{self, StorageCaller, UploadOwner};
 use crate::components::auth::Caller;
 use crate::components::cards::routes::{authorize_card_objects, authorize_card_uid};
 use crate::components::cards::service::card_file;
+use crate::components::storage::inventory::ObjectInventory;
 use crate::components::verification::service::VerificationControl;
 use crate::http::error::WyrdErrorResponse;
 use crate::state::AppState;
@@ -379,11 +380,17 @@ async fn delete_file(
         "storage.file.delete",
         &format!("upload:{upload_id}"),
     )?;
+    let tenant = caller.data_tenant_id;
     service::delete_file(
         &state.storage,
         state.postgres.wyrd(),
         &storage_caller(&caller),
         &upload_id,
+        async || {
+            ObjectInventory::new(&state)
+                .produced_file(tenant, &upload_id)
+                .await
+        },
     )
     .await?;
     Ok(StatusCode::NO_CONTENT)

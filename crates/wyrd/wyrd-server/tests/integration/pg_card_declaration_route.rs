@@ -6307,7 +6307,7 @@ async fn completed_upload(server: &WyrdTestServer, card_uid: &CardUid) -> (Uuid,
 ///
 /// # Panics
 /// Panics when the request does not respond or its body is not JSON.
-async fn send_json(
+pub(crate) async fn send_json(
     server: &WyrdTestServer,
     jwt: &str,
     request: Request<Body>,
@@ -6494,7 +6494,7 @@ async fn recorded_usage(server: &WyrdTestServer, jwt: &str) -> Value {
 ///
 /// # Panics
 /// Panics when the inventory cannot be read.
-async fn standalone_now(inventory: &ObjectInventory<'_>, tenant: DataTenantId) -> u64 {
+pub(crate) async fn standalone_now(inventory: &ObjectInventory<'_>, tenant: DataTenantId) -> u64 {
     inventory
         .stored_bytes(tenant, Utc::now())
         .await
@@ -6906,7 +6906,7 @@ async fn card_status(server: &WyrdTestServer, card_uid: &CardUid) -> String {
 ///
 /// # Panics
 /// Panics when the request does not respond or a non-empty body is not JSON.
-async fn delete_standalone_file(
+pub(crate) async fn delete_standalone_file(
     server: &WyrdTestServer,
     jwt: &str,
     upload_id: &str,
@@ -6936,7 +6936,7 @@ async fn delete_standalone_file(
 ///
 /// # Panics
 /// Panics when the bootstrap fails or returns a non-user principal.
-async fn user_jwt(server: &WyrdTestServer, name: &str, roles: &[&str]) -> String {
+pub(crate) async fn user_jwt(server: &WyrdTestServer, name: &str, roles: &[&str]) -> String {
     let Bootstrap::User { jwt, .. } = server
         .bootstrap_user(name, roles)
         .await
@@ -6976,7 +6976,7 @@ async fn upload_row_exists(server: &WyrdTestServer, upload_id: &str) -> bool {
 ///
 /// # Panics
 /// Panics when an inventory read fails or the File is still served.
-async fn wait_file_unserved(server: &WyrdTestServer, bytes: &[u8]) {
+pub(crate) async fn wait_file_unserved(server: &WyrdTestServer, bytes: &[u8]) {
     let inventory = ObjectInventory::new(server.state());
     let size = u64::try_from(bytes.len()).expect("size fits");
     for _ in 0..40 {
@@ -7125,7 +7125,12 @@ async fn explicit_storage_delete_removes_only_standalone_files() {
 ///
 /// # Panics
 /// Panics when a plan answers anything else, or admission never changes.
-async fn plan_until(server: &WyrdTestServer, jwt: &str, bytes: &[u8], admitted: bool) -> Value {
+pub(crate) async fn plan_until(
+    server: &WyrdTestServer,
+    jwt: &str,
+    bytes: &[u8],
+    admitted: bool,
+) -> Value {
     for _ in 0..120 {
         let (status, body) = crate::pg_verification_routes::plan_file(server, jwt, bytes).await;
         match status {

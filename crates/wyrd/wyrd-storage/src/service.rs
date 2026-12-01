@@ -809,34 +809,48 @@ pub async fn put_file(
 
 /// Delete standalone verification File `upload_id` of the caller's tenant:
 /// its object, through the recorded store, which records the confirmed
-/// deletion, and then its upload metadata.
+/// deletion, and then any upload metadata.
 ///
-/// Only a completed File upload resolves; a Card-owned upload is refused,
-/// since Card files are deleted with their Card. A retry after a partial
-/// failure finds the metadata still present and finishes the deletion; once
-/// the metadata is gone the File no longer exists. The caller authorizes
+/// A completed File upload resolves through its upload session; a
+/// Card-owned upload is refused, since Card files are deleted with their
+/// Card. A File the server produced with [`put_file`] has no session and
+/// resolves through `produced`, which returns its recorded tenant File
+/// object, or `None` when none is available. A retry after a partial failure
+/// finds the metadata or record still present and finishes the deletion;
+/// once both are gone the File no longer exists. The caller authorizes
 /// `storage:delete` first.
 ///
 /// # Errors
 /// Returns `WYRD_STORAGE_400_INVALID_UPLOAD_ID` for an identifier this server
 /// never minted, `WYRD_STORAGE_404_UPLOAD_NOT_FOUND` for an upload absent
 /// from the caller's tenant or not completed,
-/// `WYRD_STORAGE_409_UPLOAD_CARD_OWNED` for a Card's upload, the retryable
-/// refusal of a full inventory, and the mapped backend or SQL failure.
-#[instrument(skip(storage, postgres, caller), fields(tenant = %caller.data_tenant_id, upload_id = %upload_id))]
+/// `WYRD_STORAGE_409_UPLOAD_CARD_OWNED` for a Card's upload, the errors of
+/// `produced`, the retryable refusal of a full inventory, and the mapped
+/// backend or SQL failure.
+#[instrument(skip(storage, postgres, caller, produced), fields(tenant = %caller.data_tenant_id, upload_id = %upload_id))]
 pub async fn delete_file(
     storage: &StorageHandle,
     postgres: &WyrdPostgres,
     caller: &StorageCaller,
     upload_id: &UploadId,
+    produced: impl AsyncFnOnce() -> Result<Option<ValidatedPath>, WyrdError>,
 ) -> Result<(), WyrdError> {
     let upload_uuid = upload_id_uuid(upload_id)?;
     let mut conn = postgres
         .tenant_conn(caller.data_tenant_id)
         .await
         .map_err(|error| map_sql_error(&error))?;
-    let row = load_upload(&mut conn, upload_uuid).await?;
+    let row = multipart_uploads::find_by_id(&mut conn, upload_uuid)
+        .await
+        .map_err(|error| map_sql_error(&error))?;
     conn.commit().await.map_err(|error| map_sql_error(&error))?;
+    let Some(row) = row else {
+        let validated = produced().await?.ok_or(WyrdStorageError::UploadNotFound)?;
+        return storage
+            .delete_object(&validated)
+            .await
+            .map_err(map_storage_error);
+    };
     if row.card_uid.is_some() {
         return Err(WyrdStorageError::UploadCardOwned.into());
     }

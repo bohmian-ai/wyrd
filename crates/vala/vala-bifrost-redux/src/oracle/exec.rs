@@ -1609,12 +1609,6 @@ impl OracleTableProvider {
 }
 
 impl OracleTableProvider {
-    /// The column this table's time axis partitions and prunes on, which a
-    /// range-bounded read restricts.
-    pub(super) fn time_column(&self) -> &str {
-        self.time_axis.column()
-    }
-
     /// Returns each of `files`' footer the node's footer cache already
     /// holds, in `files` order, `None` for one it does not hold, without
     /// reading any object.

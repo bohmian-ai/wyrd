@@ -3089,13 +3089,15 @@ projections.
   to the selected exact version's population
   ([Oracle](./bifrost-design.md#immutable-planning-and-source-authority)).
   Result-schema drift is reported in the outcome and never edits the
-  definition. Every scan a dashboard or chart read makes is bounded to the
-  resolved range on its table's time column, so old partitions are never
-  read; a read touching a table without a time column is refused rather
-  than widened. A dashboard runs at most 24 panels, at most
-  `MAX_CONCURRENT_PANEL_READS = 4` reads at once, deduplicating only reads
-  identical in SQL, bindings and population within one request; nothing is
-  cached across requests or viewers. Each panel carries its own outcome, so a
+  definition. The executor resolves the selected range once per execution
+  and reaches SQL only through the query's typed `range_start`, `range_end`
+  and `bucket` bindings; it adds no time predicate to any scan. Time and
+  identity bounds are the statement's own: built-in and shared queries carry
+  explicit predicates on each source's time column, and authored SQL is
+  windowed only where it uses its range bindings. A dashboard runs at most
+  24 panels, at most `MAX_CONCURRENT_PANEL_READS = 4` reads at once,
+  deduplicating only reads identical in SQL, bindings and population within
+  one request; nothing is cached across requests or viewers. Each panel carries its own outcome, so a
   refusal or failure never hides another panel. An unsaved definition
   (built-in or declared charts) runs the same way through
   `POST /v1/analytics/dashboards/execute`, so one page load is one request;

@@ -202,14 +202,6 @@ pub struct AuthorizedQueryContext {
     /// the wire when absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub population: Option<Box<wyrd_spec::analytics::ResolvedPopulation>>,
-    /// The range every scan is bounded to on its table's time column, when
-    /// the read draws a chart over a selected range.
-    ///
-    /// Restriction only, like [`Self::population`]: it narrows rows and
-    /// lets each scan prune partitions outside the range. The signed
-    /// forwarding envelope carries it. Omitted from the wire when absent.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub range: Option<wyrd_spec::analytics::ResolvedRange>,
 }
 
 /// The subject a server-owned read is performed for; see
@@ -262,7 +254,6 @@ impl AuthorizedQueryContext {
             served_subject: None,
             executed_by: None,
             population: None,
-            range: None,
         })
     }
 
@@ -306,15 +297,6 @@ impl AuthorizedQueryContext {
         population: Option<wyrd_spec::analytics::ResolvedPopulation>,
     ) -> Self {
         self.population = population.map(Box::new);
-        self
-    }
-
-    /// Bounds every scan of this read to `range`, when present.
-    ///
-    /// See [`Self::range`].
-    #[must_use]
-    pub const fn bounded_to(mut self, range: Option<wyrd_spec::analytics::ResolvedRange>) -> Self {
-        self.range = range;
         self
     }
 }
@@ -3389,8 +3371,8 @@ impl Oracle {
     /// executable. Before optimization, [`restrict_verification_rows`]
     /// limits every managed verification scan to the reader's visible rows
     /// and [`restrict_service_population`] limits every scan of a
-    /// Service-scoped read to that Service's population; a range-bounded
-    /// read's scans are then bounded by [`restrict_scan_range`].
+    /// Service-scoped read to that Service's population. A selected range
+    /// reaches the plan only through the statement's own bound predicates.
     async fn plan_logical(
         session: &SessionContext,
         context: &AuthorizedQueryContext,
@@ -3405,13 +3387,6 @@ impl Oracle {
             .map_err(|error| map_sql_planning_error(&error))?;
         let plan = restrict_verification_rows(context, plan)?;
         let plan = restrict_service_population(context, plan)?;
-        let plan = restrict_scan_range(context, plan, |scan| {
-            let provider = datafusion::datasource::source_as_provider(&scan.source).ok()?;
-            let provider: &dyn std::any::Any = provider.as_ref();
-            provider
-                .downcast_ref::<exec::OracleTableProvider>()
-                .map(|table| table.time_column().to_owned())
-        })?;
         let plan = match row_limit {
             Some(limit) => datafusion::logical_expr::LogicalPlanBuilder::from(plan)
                 .limit(0, Some(usize::try_from(limit).unwrap_or(usize::MAX)))
@@ -4302,78 +4277,6 @@ pub(super) fn restrict_service_population(
                 "Oracle refused a Service-scoped query over a table without a population column"
             );
             Err(BifrostError::QueryPopulationUnsupported)
-        }
-        Err(error) => Err(map_datafusion_error(&error)),
-    }
-}
-
-/// Bounds every scan of a range-bounded read to `[from, to)` on its table's
-/// time column, before joins and aggregation.
-///
-/// `time_column` names the column a scan's table partitions on; each scan,
-/// including scans inside views, joins, unions and subqueries, gets
-/// `column >= from AND column < to` directly on it, which the optimizer
-/// pushes into the scan so partitions outside the range are never read. The
-/// filter only narrows rows: authored predicates still apply, so a chart
-/// reading a narrower window keeps it. A scan whose table names no time
-/// column cannot be bounded, so the whole read is refused rather than
-/// widened. A read without a range is unchanged.
-///
-/// # Errors
-///
-/// Returns [`BifrostError::QueryExecutionFailed`] for a scan without a time
-/// column, and the mapped planning error when the plan cannot be rewritten.
-pub(super) fn restrict_scan_range(
-    context: &AuthorizedQueryContext,
-    plan: datafusion::logical_expr::LogicalPlan,
-    time_column: impl Fn(&datafusion::logical_expr::TableScan) -> Option<String>,
-) -> Result<datafusion::logical_expr::LogicalPlan, BifrostError> {
-    use datafusion::common::tree_node::Transformed;
-    use datafusion::common::{Column, DataFusionError};
-    use datafusion::logical_expr::{Expr, LogicalPlanBuilder, cast, lit};
-
-    let Some(range) = &context.range else {
-        return Ok(plan);
-    };
-    let bound = |at: DateTime<Utc>| {
-        at.timestamp_nanos_opt()
-            .map(|nanos| ScalarValue::TimestampNanosecond(Some(nanos), Some("UTC".into())))
-    };
-    let (Some(from), Some(to)) = (bound(range.from), bound(range.to)) else {
-        return Err(BifrostError::QueryExecutionFailed);
-    };
-    let mut unbounded = false;
-    let restricted = plan.transform_up_with_subqueries(|node| {
-        let datafusion::logical_expr::LogicalPlan::TableScan(scan) = &node else {
-            return Ok(Transformed::no(node));
-        };
-        let schema = scan.source.schema();
-        let Some(field) =
-            time_column(scan).and_then(|name| schema.field_with_name(&name).ok().cloned())
-        else {
-            unbounded = true;
-            return Err(DataFusionError::Plan("scan has no time column".to_owned()));
-        };
-        let column = Expr::Column(Column::new(Some(scan.table_name.clone()), field.name()));
-        let typed = |value: ScalarValue| cast(lit(value), field.data_type().clone());
-        LogicalPlanBuilder::from(node)
-            .filter(
-                column
-                    .clone()
-                    .gt_eq(typed(from.clone()))
-                    .and(column.lt(typed(to.clone()))),
-            )?
-            .build()
-            .map(Transformed::yes)
-    });
-    match restricted {
-        Ok(transformed) => Ok(transformed.data),
-        Err(_) if unbounded => {
-            tracing::info!(
-                request_id = %context.request_id,
-                "Oracle refused a range-bounded query over a table without a time column"
-            );
-            Err(BifrostError::QueryExecutionFailed)
         }
         Err(error) => Err(map_datafusion_error(&error)),
     }
@@ -6152,167 +6055,6 @@ mod tests {
                     ))
                 ),
                 "{sql} must be refused, not unscoped"
-            );
-        }
-    }
-
-    /// Proves a range-bounded read sees only rows inside `[from, to)` on each
-    /// scan's time column, through CTEs, joins, unions, subqueries and
-    /// aggregation; an authored narrower window still applies; an unbounded
-    /// read sees every row; and a scan without a time column is refused
-    /// rather than widened.
-    ///
-    /// # Panics
-    ///
-    /// Panics when a bounded read returns a row outside the range or an
-    /// unbounded scan is admitted.
-    #[tokio::test]
-    async fn range_bounded_reads_see_only_rows_inside_the_range() {
-        use datafusion::arrow::array::{Array, AsArray, StringArray, TimestampNanosecondArray};
-        use datafusion::arrow::datatypes::{DataType, Field, Int64Type, Schema, TimeUnit};
-        use datafusion::arrow::record_batch::RecordBatch;
-        use datafusion::catalog::{
-            CatalogProvider, MemoryCatalogProvider, MemorySchemaProvider, SchemaProvider,
-        };
-        use wyrd_spec::analytics::ResolvedRange;
-
-        let at = |hour: u32| {
-            chrono::NaiveDate::from_ymd_opt(2026, 11, 26)
-                .and_then(|day| day.and_hms_opt(hour, 0, 0))
-                .expect("fixture time")
-                .and_utc()
-        };
-        let provider = MemorySchemaProvider::new();
-        for name in ["spans", "logs", "plain"] {
-            let schema = Arc::new(Schema::new(vec![
-                Field::new("id", DataType::Utf8, false),
-                Field::new(
-                    "at",
-                    DataType::Timestamp(TimeUnit::Nanosecond, Some("UTC".into())),
-                    false,
-                ),
-            ]));
-            // Hour 1 is before the range, hours 10 and 11 inside, hour 12 its exclusive end.
-            let times = [1, 10, 11, 12].map(|hour| at(hour).timestamp_nanos_opt().expect("nanos"));
-            let batch = RecordBatch::try_new(
-                Arc::clone(&schema),
-                vec![
-                    Arc::new(StringArray::from(vec!["1", "10", "11", "12"])),
-                    Arc::new(TimestampNanosecondArray::from(times.to_vec()).with_timezone("UTC")),
-                ],
-            )
-            .expect("fixture batch builds");
-            provider
-                .register_table(
-                    name.to_owned(),
-                    Arc::new(
-                        datafusion::datasource::MemTable::try_new(schema, vec![vec![batch]])
-                            .expect("fixture table builds"),
-                    ),
-                )
-                .expect("table registers");
-        }
-        let catalog = MemoryCatalogProvider::new();
-        catalog
-            .register_schema("bifrost", Arc::new(provider))
-            .expect("schema registers");
-        let session = SessionContext::new();
-        session.register_catalog("bifrost", Arc::new(catalog));
-        // Every fixture table but `plain` partitions on `at`.
-        let time_column = |scan: &datafusion::logical_expr::TableScan| {
-            (scan.table_name.table() != "plain").then(|| "at".to_owned())
-        };
-        let bounded = || {
-            payload_context(&[Permission::bifrost_query_read()]).bounded_to(Some(ResolvedRange {
-                from: at(10),
-                to: at(12),
-            }))
-        };
-        let plan = |context: AuthorizedQueryContext, sql: &'static str| {
-            let session = &session;
-            async move {
-                let plan = session
-                    .state()
-                    .statement_to_plan(statement(sql))
-                    .await
-                    .unwrap_or_else(|error| panic!("{sql} plans: {error}"));
-                restrict_scan_range(&context, plan, time_column)
-            }
-        };
-        let rows = |context: AuthorizedQueryContext, sql: &'static str| {
-            let session = &session;
-            let plan = plan(context, sql);
-            async move {
-                let plan = plan
-                    .await
-                    .unwrap_or_else(|error| panic!("{sql} bounds: {error}"));
-                let batches = session
-                    .execute_logical_plan(plan)
-                    .await
-                    .expect("plan executes")
-                    .collect()
-                    .await
-                    .expect("plan collects");
-                let mut values = Vec::new();
-                for batch in &batches {
-                    let column = batch.column(0);
-                    for index in 0..column.len() {
-                        values.push(match column.as_string_opt::<i32>() {
-                            Some(text) => text.value(index).to_owned(),
-                            None => column.as_primitive::<Int64Type>().value(index).to_string(),
-                        });
-                    }
-                }
-                values.sort();
-                values
-            }
-        };
-
-        for (sql, expected) in [
-            ("SELECT id FROM bifrost.bifrost.spans", vec!["10", "11"]),
-            ("SELECT count(*) FROM bifrost.bifrost.spans", vec!["2"]),
-            (
-                "SELECT id FROM bifrost.bifrost.spans WHERE at >= '2026-11-26T11:00:00Z'",
-                vec!["11"],
-            ),
-            (
-                "WITH recent AS (SELECT id FROM bifrost.bifrost.spans) SELECT id FROM recent",
-                vec!["10", "11"],
-            ),
-            (
-                "SELECT s.id FROM bifrost.bifrost.spans s JOIN bifrost.bifrost.logs l ON s.id = l.id",
-                vec!["10", "11"],
-            ),
-            (
-                "SELECT id FROM bifrost.bifrost.spans UNION ALL SELECT id FROM bifrost.bifrost.logs",
-                vec!["10", "10", "11", "11"],
-            ),
-            (
-                "SELECT id FROM bifrost.bifrost.logs WHERE id IN (SELECT id FROM bifrost.bifrost.spans)",
-                vec!["10", "11"],
-            ),
-        ] {
-            assert_eq!(rows(bounded(), sql).await, expected, "{sql}");
-        }
-        assert_eq!(
-            rows(
-                payload_context(&[Permission::bifrost_query_read()]),
-                "SELECT id FROM bifrost.bifrost.plain"
-            )
-            .await,
-            vec!["1", "10", "11", "12"],
-            "an unbounded read keeps every row"
-        );
-        for sql in [
-            "SELECT id FROM bifrost.bifrost.plain",
-            "SELECT s.id FROM bifrost.bifrost.spans s JOIN bifrost.bifrost.plain p ON s.id = p.id",
-        ] {
-            assert!(
-                matches!(
-                    plan(bounded(), sql).await,
-                    Err(BifrostError::QueryExecutionFailed)
-                ),
-                "{sql} must be refused, not widened"
             );
         }
     }

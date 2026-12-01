@@ -3576,11 +3576,6 @@ export interface ExecutedQuery {
    */
   readonly population?: ResolvedPopulation | null;
   /**
-   * Range every scan was bounded to on its table's time column, for a
-   * chart or dashboard panel; a query run alone is unbounded.
-   */
-  readonly range?: ResolvedRange | null;
-  /**
    * SQL run unchanged.
    */
   readonly sql: string;

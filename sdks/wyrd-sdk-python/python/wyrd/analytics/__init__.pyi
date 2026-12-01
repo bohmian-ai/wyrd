@@ -321,7 +321,6 @@ class ExecutedQuery(TypedDict):
     sql: str
     params: list[QueryParam]
     population: NotRequired[ResolvedPopulation]
-    range: NotRequired[ResolvedRange]
 
 class Problem(TypedDict):
     """A stable RFC 9457 problem."""

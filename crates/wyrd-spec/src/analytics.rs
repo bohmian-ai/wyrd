@@ -1420,10 +1420,6 @@ pub struct ExecutedQuery {
     /// Population restriction applied at every scan.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub population: Option<ResolvedPopulation>,
-    /// Range every scan was bounded to on its table's time column, for a
-    /// chart or dashboard panel; a query run alone is unbounded.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub range: Option<ResolvedRange>,
 }
 
 /// How one chart or panel execution ended.

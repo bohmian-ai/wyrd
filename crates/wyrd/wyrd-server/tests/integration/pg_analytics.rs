@@ -1630,17 +1630,18 @@ async fn service_charts_and_their_family_dashboard_run_in_one_request() {
     assert_eq!(costs, [[1, 2], [1, 2], [1, 2]]);
 }
 
-/// A saved chart that names no time bound reads only the files of the
-/// dashboard's range: one span inside the last 15 minutes and one three days
-/// old sit in different hourly partitions. For a plain scan, a CTE, a cross
-/// join and a UNION ALL, the 15-minute run counts only the recent span in every
-/// scan, in one statement, and opens one file fewer than the 4-day run, which
-/// counts both: no scan reads the old partition's file.
+/// The dashboard's range reaches a saved chart only through the query's
+/// declared range bindings: one span inside the last 15 minutes and one three
+/// days old sit in different hourly partitions. A plain scan and a CTE that
+/// bind the range on the span time column count only the recent span over 15
+/// minutes, in one statement, and open one file fewer than the 4-day run,
+/// which counts both. A chart that binds no range is not narrowed by the
+/// executor: both runs count both spans and open the same files.
 ///
 /// # Panics
 /// Panics when seeding, a route or telemetry fails, or a count differs.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_dashboard_range_prunes_the_partitions_a_chart_scans() {
+async fn a_dashboard_range_reaches_a_chart_only_through_its_range_bindings() {
     use wyrd_testing::bifrost::canonical_signals::trace_spans;
     use wyrd_testing::bifrost::shared_process_telemetry_for_test;
 
@@ -1710,32 +1711,37 @@ async fn a_dashboard_range_prunes_the_partitions_a_chart_scans() {
                 .map(|sample| sample.value)
                 .sum()
         };
-    // Each shape and the counts its 15-minute and 4-day runs see. A scan left
-    // unbounded would count the old span: the cross join would see 2, not 1,
-    // and the UNION ALL 3, not 2.
+    // Each shape, its bindings, the counts its 15-minute and 4-day runs see,
+    // and how many fewer files the 15-minute run opens.
     let from = "FROM bifrost.traces.spans";
-    for (sql, counts) in [
-        (format!("SELECT count(*) AS n {from}"), (1, 2)),
+    let bounds =
+        "start_time_unix_nano >= $1::timestamptz AND start_time_unix_nano < $2::timestamptz";
+    let bound = json!([{"binding": "range_start"}, {"binding": "range_end"}]);
+    for (sql, parameters, counts, pruned) in [
         (
-            format!("WITH s AS (SELECT name {from}) SELECT count(*) AS n FROM s"),
+            format!("SELECT count(*) AS n {from} WHERE {bounds}"),
+            bound.clone(),
             (1, 2),
+            1.0,
         ),
         (
-            format!("SELECT count(*) AS n {from} a CROSS JOIN bifrost.traces.spans b"),
-            (1, 4),
+            format!("WITH s AS (SELECT name {from} WHERE {bounds}) SELECT count(*) AS n FROM s"),
+            bound.clone(),
+            (1, 2),
+            1.0,
         ),
         (
-            format!(
-                "SELECT count(*) AS n FROM (SELECT name {from} UNION ALL SELECT name {from}) u"
-            ),
-            (2, 4),
+            format!("SELECT count(*) AS n {from}"),
+            json!([]),
+            (2, 2),
+            0.0,
         ),
     ] {
         let saved = created(
             &server,
             &alice,
             "spans query",
-            json!({"kind": "query", "spec": {"sql": sql}}),
+            json!({"kind": "query", "spec": {"sql": sql, "parameters": parameters}}),
         )
         .await;
         let counted = created(
@@ -1785,13 +1791,10 @@ async fn a_dashboard_range_prunes_the_partitions_a_chart_scans() {
             (&json!(counts.0), &json!(counts.1)),
             "{sql}: {runs:?}"
         );
-        // Files are counted once per plan, so one fewer means no scan opened
-        // the old partition's file.
-        assert_eq!(
-            all_files - recent_files,
-            1.0,
-            "{sql}: no scan opens the old partition's file: {runs:?}"
-        );
+        // Files are counted once per plan, so one fewer means the bound scan
+        // never opened the old partition's file, and none fewer means the
+        // executor added no range of its own.
+        assert_eq!(all_files - recent_files, pruned, "{sql}: {runs:?}");
     }
 }
 

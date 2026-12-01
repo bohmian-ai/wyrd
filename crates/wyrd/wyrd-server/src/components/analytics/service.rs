@@ -728,7 +728,6 @@ impl<'a> Analytics<'a> {
                 sql: format!("EXPLAIN {}", query.sql),
                 params,
                 population: Some(population.clone()),
-                range: None,
             };
             if !planned.insert(serde_json::to_string(&explained).map_err(internal)?) {
                 continue;
@@ -2049,8 +2048,9 @@ impl<'a> Analytics<'a> {
         }
     }
 
-    /// Bind one query against the resolved execution context; a chart's
-    /// read is bounded to `range`.
+    /// Bind one query against the resolved execution context. The selected
+    /// range reaches the read only through the query's declared range and
+    /// bucket bindings; the executor adds no scan predicate of its own.
     ///
     /// # Errors
     /// The validation error for a missing, undeclared or mistyped binding.
@@ -2065,7 +2065,6 @@ impl<'a> Analytics<'a> {
                 sql: query.sql.clone(),
                 params: query.bind(context)?,
                 population: population.cloned(),
-                range: chart.is_some().then_some(context.range),
             },
             chart,
         })
@@ -2085,7 +2084,6 @@ impl<'a> Analytics<'a> {
             max_rows: MAX_RESULT_ROWS,
             max_bytes: DEFAULT_MAX_BYTES,
             population: read.population,
-            range: read.range,
             profile: false,
         };
         let caller = Caller {
@@ -2101,8 +2099,8 @@ impl<'a> Analytics<'a> {
         }
     }
 
-    /// Execute one query or chart. A chart's scans are bounded to the
-    /// resolved range; a query run alone keeps its authored SQL's range.
+    /// Execute one query or chart. The resolved range binds only the
+    /// query's declared range and bucket parameters.
     ///
     /// # Errors
     /// The read refusal for a saved target, `WYRD_ANALYTICS_400_INVALID_DEFINITION`

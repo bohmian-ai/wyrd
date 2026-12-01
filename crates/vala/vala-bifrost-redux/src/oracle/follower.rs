@@ -2834,7 +2834,8 @@ pub(crate) mod tests {
     /// `DataFusion`'s own `FilterPushdown`, must return only `2`, evaluated
     /// by the scan itself rather than decoded whole and filtered after. The
     /// follower footer's evidence opens the run once, counts its bytes, and
-    /// reports one zone scanned and the other two pruned.
+    /// reports its one split scanned and the other two zones' rows pruned
+    /// inside it, as page-index rows.
     ///
     /// # Panics
     /// Panics when resolution or execution fails, the wrong rows survive, the
@@ -2897,8 +2898,12 @@ pub(crate) mod tests {
             stats.bytes_scanned.is_some_and(|bytes| bytes > 0),
             "the staged run's bytes reach the footer evidence"
         );
-        assert_eq!(stats.row_groups_scanned, 1, "one zone can match");
-        assert_eq!(stats.row_groups_pruned, 2, "the other zones are skipped");
+        assert_eq!(stats.row_groups_scanned, 1, "the run's one split can match");
+        assert_eq!(stats.row_groups_pruned, 0, "the split is kept");
+        assert_eq!(
+            stats.rows_pruned_page_index, 2,
+            "the other zones' rows are skipped inside the split"
+        );
     }
 
     /// The staged lease lives exactly as long as the Scribe leaf reading it

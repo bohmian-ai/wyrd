@@ -543,25 +543,12 @@ async fn test_short_filter_segment_is_skipped() -> VortexResult<()> {
     Ok(())
 }
 
-/// Bloom filters probe only the zones the data layout's zone maps keep, as Parquet probes Bloom
-/// filters only for the row groups its statistics keep: a filter whose zone the zone maps ruled
-/// out is never read.
-#[tokio::test]
-async fn test_bloom_reads_only_filters_of_zones_the_zone_maps_keep() -> VortexResult<()> {
-    use std::sync::Mutex;
-
+/// The present values written as a Bloom column over a zone-mapped data layout, one zone map
+/// and one Bloom zone per [`MAX_ZONE_ROWS`] rows.
+async fn write_zoned(session: &VortexSession) -> VortexResult<(TestSegments, LayoutRef)> {
     use vortex::layout::layouts::zoned::writer::ZonedLayoutOptions;
     use vortex::layout::layouts::zoned::writer::ZonedStrategy;
 
-    struct Recording(TestSegments, Arc<Mutex<Vec<SegmentId>>>);
-    impl SegmentSource for Recording {
-        fn request(&self, id: SegmentId) -> SegmentFuture {
-            self.1.lock().expect("requests lock").push(id);
-            self.0.request(id)
-        }
-    }
-
-    let session = new_session();
     let segments = TestSegments::default();
     let (ptr, eof) = SequenceId::root().split();
     let data = ZonedStrategy::new(
@@ -588,9 +575,90 @@ async fn test_bloom_reads_only_filters_of_zones_the_zone_maps_keep() -> VortexRe
             Arc::new(segments.clone()),
             zoned_column.to_array_stream().sequenced(ptr),
             eof,
-            &session,
+            session,
         )
         .await?;
+    Ok((segments, layout))
+}
+
+/// Bloom pruning of one split over `layout`'s rows: whether the split is rejected, and the
+/// Bloom-pruned splits and rows counted in the scan's usage.
+async fn split_pruning(
+    session: &VortexSession,
+    layout: &LayoutRef,
+    segments: TestSegments,
+    expr: Expression,
+) -> VortexResult<(bool, u64, u64)> {
+    use vortex::layout::scan::metrics::ScanUsage;
+
+    let reader = layout.new_reader(
+        "".into(),
+        Arc::new(segments),
+        session,
+        &LayoutReaderContext::new(),
+    )?;
+    let usage = Arc::new(ScanUsage::default());
+    let rows = layout.row_count();
+    let mask = reader
+        .split_pruning_evaluation(
+            &(0..rows),
+            &expr.bind(reader.dtype())?,
+            Mask::new_true(usize::try_from(rows)?),
+            Some(&usage),
+        )?
+        .await?;
+    let usage = usage.snapshot();
+    Ok((
+        mask.all_false(),
+        usage.splits_pruned_bloom,
+        usage.rows_pruned_bloom,
+    ))
+}
+
+/// Split pruning counts a split in the scan's usage as Bloom-pruned exactly when the data layout
+/// kept rows of it and the Bloom filters alone removed them all, with those rows: a split Bloom
+/// keeps, or one the zone maps already emptied, counts nothing.
+#[tokio::test]
+async fn test_split_pruning_counts_only_splits_bloom_alone_rejects() -> VortexResult<()> {
+    let session = new_session();
+    let (segments, layout) = write(&session, column(Family::Int32, &present_values())?).await?;
+    assert_eq!(
+        split_pruning(&session, &layout, segments.clone(), eq(root(), lit(-1i32))).await?,
+        (true, 1, u64::try_from(ROWS)?),
+        "a value in no zone is rejected by Bloom alone"
+    );
+    assert_eq!(
+        split_pruning(&session, &layout, segments, eq(root(), lit(1i32))).await?,
+        (false, 0, 0),
+        "a present value keeps the split"
+    );
+
+    let (segments, layout) = write_zoned(&session).await?;
+    assert_eq!(
+        split_pruning(&session, &layout, segments, eq(root(), lit(-1i32))).await?,
+        (true, 0, 0),
+        "zone maps alone empty the split"
+    );
+    Ok(())
+}
+
+/// Bloom filters probe only the zones the data layout's zone maps keep, as Parquet probes Bloom
+/// filters only for the row groups its statistics keep: a filter whose zone the zone maps ruled
+/// out is never read.
+#[tokio::test]
+async fn test_bloom_reads_only_filters_of_zones_the_zone_maps_keep() -> VortexResult<()> {
+    use std::sync::Mutex;
+
+    struct Recording(TestSegments, Arc<Mutex<Vec<SegmentId>>>);
+    impl SegmentSource for Recording {
+        fn request(&self, id: SegmentId) -> SegmentFuture {
+            self.1.lock().expect("requests lock").push(id);
+            self.0.request(id)
+        }
+    }
+
+    let session = new_session();
+    let (segments, layout) = write_zoned(&session).await?;
     let zones = indexed(&layout).zones();
     assert_eq!(zones.len(), 3, "two full zones and a partial one");
 

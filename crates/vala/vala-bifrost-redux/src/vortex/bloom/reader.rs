@@ -31,8 +31,8 @@ use vortex::layout::LayoutReader;
 use vortex::layout::LayoutReaderContext;
 use vortex::layout::LayoutReaderRef;
 use vortex::layout::RowSplits;
-use vortex::layout::SplitPruning;
 use vortex::layout::SplitRange;
+use vortex::layout::scan::metrics::ScanUsage;
 use vortex::layout::segments::SegmentSource;
 use vortex::mask::Mask;
 use vortex::session::VortexSession;
@@ -232,17 +232,19 @@ impl LayoutReader for BloomReader {
         self.data.register_splits(field_mask, split_range, splits)
     }
 
-    /// A predicate the column's Bloom filters can probe is pruned by Bloom;
-    /// any other is pruned as the data layout prunes it.
-    fn split_pruning(&self, expr: &BoundExpression) -> VortexResult<SplitPruning> {
-        match Option::as_ref(&self.layout) {
-            Some(directory)
-                if !Probe::parse(expr, self.layout.dtype(), directory.kind()).is_unknown() =>
-            {
-                Ok(SplitPruning::Bloom)
-            }
-            _ => self.data.split_pruning(expr),
-        }
+    /// Prunes a split as [`Self::pruning_evaluation`] does, from the data layout's split
+    /// statistics, and counts in `usage` a split those statistics kept and Bloom alone rejected.
+    fn split_pruning_evaluation(
+        &self,
+        row_range: &Range<u64>,
+        expr: &BoundExpression,
+        mask: Mask,
+        usage: Option<&Arc<ScanUsage>>,
+    ) -> VortexResult<MaskFuture> {
+        let data_eval = self
+            .data
+            .split_pruning_evaluation(row_range, expr, mask.clone(), usage)?;
+        Ok(self.bloom_evaluation(row_range, expr, mask, data_eval, usage))
     }
 
     fn pruning_evaluation(
@@ -254,17 +256,56 @@ impl LayoutReader for BloomReader {
         let data_eval = self
             .data
             .pruning_evaluation(row_range, expr, mask.clone())?;
+        Ok(self.bloom_evaluation(row_range, expr, mask, data_eval, None))
+    }
+
+    fn filter_evaluation(
+        &self,
+        row_range: &Range<u64>,
+        expr: &BoundExpression,
+        mask: MaskFuture,
+    ) -> VortexResult<MaskFuture> {
+        self.data.filter_evaluation(row_range, expr, mask)
+    }
+
+    fn projection_evaluation(
+        &self,
+        row_range: &Range<u64>,
+        expr: &BoundExpression,
+        mask: MaskFuture,
+    ) -> VortexResult<ArrayFuture> {
+        self.data.projection_evaluation(row_range, expr, mask)
+    }
+}
+
+impl BloomReader {
+    /// The rows of `mask` that the data layout's mask `data_eval` keeps and the column's Bloom
+    /// filters do not rule out.
+    ///
+    /// As Parquet probes Bloom filters only for the row groups its statistics keep, the data
+    /// layout's mask is awaited first and only the filters of zones overlapping rows it kept are
+    /// read: a zone the zone maps rule out costs no filter read. When `usage` is given and the
+    /// data layout kept rows that Bloom alone then removed, the range is counted there as one
+    /// Bloom-pruned split; rows Bloom removes from a range that keeps others are not counted.
+    ///
+    /// The returned mask fails when the data layout's mask fails or a zone's rows do not fit
+    /// `usize`.
+    fn bloom_evaluation(
+        &self,
+        row_range: &Range<u64>,
+        expr: &BoundExpression,
+        mask: Mask,
+        data_eval: MaskFuture,
+        usage: Option<&Arc<ScanUsage>>,
+    ) -> MaskFuture {
         let Some(directory) = Option::as_ref(&self.layout) else {
-            return Ok(data_eval);
+            return data_eval;
         };
         let probe = Probe::parse(expr, self.layout.dtype(), directory.kind());
         if probe.is_unknown() {
-            return Ok(data_eval);
+            return data_eval;
         }
 
-        // As Parquet probes Bloom filters only for the row groups its statistics keep, the
-        // data layout's zone maps prune first and only the filters of zones overlapping rows they
-        // keep are read: a zone the zone maps rule out costs no filter read.
         let overlapping = |zone: &&BloomZone| {
             zone.start < row_range.end && zone.start + zone.count > row_range.start
         };
@@ -277,8 +318,11 @@ impl LayoutReader for BloomReader {
         let source = Arc::clone(&self.segment_source);
         let name = Arc::clone(&self.name);
         let row_range = row_range.clone();
+        // Cloned only for a predicate the filters can probe; a range that keeps rows counts
+        // nothing, so the handle costs nothing more.
+        let usage = usage.cloned();
 
-        Ok(MaskFuture::new(mask.len(), async move {
+        MaskFuture::new(mask.len(), async move {
             let kept = data_eval.await?;
             if kept.all_false() {
                 return Ok(kept);
@@ -318,25 +362,14 @@ impl LayoutReader for BloomReader {
                         .is_none_or(|filter| probe.may_match(filter.as_ref()));
                 builder.append_n(keep, span.len());
             }
-            Ok(kept.bitand(&Mask::from(builder.freeze())))
-        }))
-    }
-
-    fn filter_evaluation(
-        &self,
-        row_range: &Range<u64>,
-        expr: &BoundExpression,
-        mask: MaskFuture,
-    ) -> VortexResult<MaskFuture> {
-        self.data.filter_evaluation(row_range, expr, mask)
-    }
-
-    fn projection_evaluation(
-        &self,
-        row_range: &Range<u64>,
-        expr: &BoundExpression,
-        mask: MaskFuture,
-    ) -> VortexResult<ArrayFuture> {
-        self.data.projection_evaluation(row_range, expr, mask)
+            let kept_rows = kept.true_count();
+            let pruned = kept.bitand(&Mask::from(builder.freeze()));
+            if let Some(usage) = usage
+                && pruned.all_false()
+            {
+                usage.prune_bloom_split(u64::try_from(kept_rows)?);
+            }
+            Ok(pruned)
+        })
     }
 }

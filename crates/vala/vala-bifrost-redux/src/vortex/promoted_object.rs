@@ -77,7 +77,7 @@ impl PromotedObjectFooter {
         let file = bifrost_session(runtime.handle())
             .open_options()
             .include_metadata()
-            .open_buffer(bytes.to_vec())
+            .open_buffer(bytes.clone())
             .map_err(|error| format!("promoted object footer does not parse: {error}"))?;
         let seal = VortexSeal::read_own(&file)
             .map_err(|refusal| format!("promoted object was not sealed by Bifrost: {refusal}"))?;

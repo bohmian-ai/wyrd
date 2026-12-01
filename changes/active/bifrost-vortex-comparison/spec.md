@@ -1,6 +1,6 @@
 ---
 id: SPEC-bifrost-vortex-comparison
-revision: 4
+revision: 8
 status: approved
 ---
 
@@ -123,14 +123,13 @@ partition/spec, sort identity and exact writer/layout recipe. These are
 file-bound writing facts, not a copy of mutable catalog authority or an
 independent authorization signature.
 
-Before payload decoding, the common reader validates metadata bounds,
-tenant/path/binding agreement, schema and IDs, the actual Vortex type/layout,
-and retained-definition/policy consistency. Missing, duplicated, malformed,
-foreign or inconsistent proof fails with the existing appropriate tenant,
-schema/corruption or resource error and emits no rows. Caches retain the
-existing object-existence/staleness checks and bind validation to immutable
-object, tenant and file-schema identity; schema adaptation also binds the
-requested schema identity.
+Before payload decoding, the common reader proves the file's tenant, as the
+Parquet reader does today; missing, duplicated or foreign tenant proof fails
+with the existing tenant error and emits no rows. A malformed file fails with
+the existing corruption error. Schema, seal, policy and metrics consistency
+are checked where Parquet checks them today (writing and promotion), not on
+every query open. Caches keep the existing path-keyed footer and range caches
+and the existing object-existence/staleness check.
 Schema adaptation follows the existing field-ID and retained-definition rules;
 renames, permitted widening and nullable additions do not become positional
 or name-only matches.
@@ -162,8 +161,9 @@ introducing a divergent candidate default.
 Membership is only necessary-condition pruning: no inserted/equivalent value
 may be excluded; positive or unsupported/lossy cases retain ordinary predicate
 evaluation. Null handling and AND/OR/IN composition preserve SQL semantics.
-Promotion verifies actual filter presence, headers and coverage against the
-file's policy, not just a recipe declaration. Do not persist Vortex's unstable
+Promotion checks which columns actually carry filters against the file's
+policy, as Parquet promotion does today. An unreadable filter is skipped and
+the predicate is evaluated normally, as on Parquet. Do not persist Vortex's unstable
 Bloom partials or disable edition enforcement.
 
 Use frozen core formats with the narrow owned versioned Variant/List/Bloom
@@ -188,17 +188,15 @@ ordinary surrounding SQL operators and the current error projection.
 
 Use the existing Scribe resources, governed Oracle memory, process caches,
 CPU lanes, runtime handle and node-wide object-store client/limiter.
-Keep the selected streaming V1 scan path and bounded strategy concurrency;
-do not substitute host-sized pools or a new runtime/governor.
+Keep the selected streaming V1 scan path with Vortex's default strategy
+concurrency on the existing runtime handle; do not add a new runtime/governor.
 
-Selected compression, metadata, layout, kernel and Arrow-export paths reserve
-actual buffer/scratch/queued-output capacity before allocation through fallible
-admission. Budget refusal returns a typed error rather than reaching an
-allocator abort. Growth preserves old state/charge on failure and accounts
-for transient capacity. Shared/exported buffers retain one backing charge
-until their last owner releases it; cache transfer is accounted. Non-buffer
-builders and codec scratch are included. No enabled uncharged/infallible
-quota-refusal path may remain.
+Memory governance is the current Parquet path's, unchanged. Oracle charges
+the admitted query's DataFusion memory pool at execution through the operators
+above the scan, as today; the Vortex scan holds no pool of its own. Scribe
+charges its existing claim/category reservations through `ScribeResources`,
+as today; process caches keep their existing charges. Vortex allocations are
+not individually reserved or made fallible.
 
 Cancellation withdraws queued work, keeps running chunks bounded, discards
 unwanted results, and releases task/IO/buffer ownership exactly once.
@@ -313,10 +311,10 @@ cover pure negative branches, not replacements for the connected path.
 | Situation exercised | Observable result / requirement mapping |
 |---|---|
 | Upgrade the retained forks and run the Parquet control's existing behavior | One interacting source graph; required query/schema/resource/lifecycle regressions remain correct and upstream-equivalent fixes are not duplicated. REQ-001. |
-| Write actual native-event and span batches, reopen the Vortex file through Oracle's source, extract a learned key and read the complete Variant | Exact expected values and wire types; the unrelated typed sibling segment remains unread for the supported extraction. Foreign/missing/malformed schema or tenant proof refuses before any payload request. REQ-003, REQ-004, REQ-006. |
+| Write actual native-event and span batches, reopen the Vortex file through Oracle's source, extract a learned key and read the complete Variant | Exact expected values and wire types; the unrelated typed sibling segment remains unread for the supported extraction. Foreign/missing tenant proof refuses before any payload request. REQ-003, REQ-004, REQ-006. |
 | Query mixed/residual/null/nested/list/constant values and literal/dynamic paths, with full reads as reference | Same rows and exact text as existing Variant semantics; conservative fallback and typed-statistics guards never discard matches. REQ-004, REQ-006. |
-| Write declared Bloom types, probe inserted/equivalent/absent values and inspect malformed policy evidence | Every inserted value survives pruning; ordinary SQL establishes final matches; invalid headers/coverage/policy fail validation. REQ-005. |
-| Deny initial/growing/scratch/output/cache-transfer memory and cancel queued/running work | Typed refusal without abort, leaked charge or poisoned state; retained outputs stay charged; one-lane execution completes/cancels without deadlock. REQ-007. |
+| Write declared Bloom types, probe inserted/equivalent/absent values and inspect malformed policy evidence | Every inserted value survives pruning; ordinary SQL establishes final matches; promotion refuses Bloom columns that differ from policy; an unreadable filter falls back to ordinary evaluation. REQ-005. |
+| Refuse an over-budget Oracle query or Scribe claim through the existing reservations, and cancel queued/running work | The existing resource error as on Parquet, no leaked reservation or poisoned state; one-lane execution completes/cancels without deadlock. REQ-007. |
 | Merge staged runs, interrupt upload/publication/restart and hold an active reader | Existing ordering, exact rows, custody and operation identity survive; deletion waits on the reader lease; ACK has no encoding/promotion/recording wait. REQ-002, REQ-007. |
 | Read through the SDK before and after real promotion, including retry/reconciliation and a distributed participant | The same object enters a genuine Vortex Iceberg manifest with exact evidence/lineage; hot and snapshot-backed results agree without row loss/duplication. Existing tenant refusals hold. REQ-003, REQ-008. |
 | Run A/C/B through the selected existing cases and inspect saved official reports | Format/residence evidence, all storage bytes and publication debt are visible; equivalent controls and repetition/validity rules hold; conclusion uses the reported evidence and states its limits. REQ-009, REQ-010. |
@@ -340,7 +338,31 @@ revision 2 adds the explicitly approved cross-repository branch arrangement;
 revision 3 makes the primary A-versus-B adoption decision and read-primary,
 write-secondary comparison explicit without changing the agreed workloads;
 revision 4 reserves the adoption decision to the maintainer and removes the
-requirement for an adoption recommendation.
+requirement for an adoption recommendation;
+revision 5 puts Vortex under the current Parquet path's memory governance
+(REQ-007) and removes per-allocation fallible budget admission, which
+Parquet does not have and parity does not need. Revision 5 is **approved** by
+the maintainer's explicit agreement to this amendment.
+Revision 6 removes checks the Parquet path does not perform: full
+consistency validation on every query open, versioned/composite cache keys,
+Bloom header/coverage attestation at promotion, fail-closed Bloom read errors
+and a blanket ban on CPU work on Tokio workers. Rule: the Vortex path does
+nothing the current Parquet path does not do. Revision 6 is **approved** by
+the maintainer's explicit agreement.
+Revision 7 drops the per-file concurrency cap: Vortex uses its default
+in-file parallelism on the existing runtime handle. The cap existed for the
+withdrawn per-chunk budget. Revision 7 is **approved** by the maintainer's
+explicit agreement.
+Revision 8 reports Vortex pruning in the existing Oracle pruning evidence
+under Vortex's own units: `files_pruned` is DataFusion's
+`files_ranges_pruned_statistics` at the pre-open file decision; row-group
+fields count Vortex scan splits pruned by statistics; the Bloom subset counts
+splits removed by the Bloom reader alone; page-index rows count rows zone maps
+remove inside retained splits. Scan sizing prunes whole files by the footer's
+file statistics, then sizes the rest from their zone maps through the shared
+segment cache the scan reads. Field and metric names are unchanged; journey
+assertions keep their form with counts from the Vortex layout. Revision 8 is
+**approved** by the maintainer's explicit agreement.
 Revision 4 is **approved** by the maintainer's instruction to write tasks
 based on this spec and the agreed design, following the stated approval
 prerequisites. The narrow architecture authorization is recorded before this

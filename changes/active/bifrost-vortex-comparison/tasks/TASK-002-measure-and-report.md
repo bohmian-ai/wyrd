@@ -54,7 +54,12 @@ format-neutral selection identically in all arms, without aliases or workload
 changes. The existing `parquet` label is a selector, not physical-format proof.
 Actual read setup must prove persisted format and real Iceberg-backed residence
 with compaction equivalently excluded. An unconverted Parquet candidate or
-hot-only read makes the affected case invalid.
+hot-only read makes the affected case invalid. The maintainer decided that the
+L1 read setup sets the existing table property
+`wyrd.forge.enable-compaction=false` on its tables, identically in every arm.
+Forge compaction is otherwise on by default with a 1 h interval
+(`design/follow-up-vortex-compaction.md`). The existing layout reads before
+and after each window show that no file changed.
 
 Evidence: not executed. Record snapshot/configuration identities and any
 missing prerequisite here; do not invent passing results.

@@ -62,7 +62,7 @@ paths are relative to `crates/vala/vala-bifrost-redux/src/`.
 | Existing format/footer/recipe owner and `parquet/writer_properties.rs` | Native tenant/schema/identity metadata, retained policy validation and shared resolved Bloom FPP. Arrow metadata/field IDs cannot be recovered from Vortex DType alone. |
 | Vortex structural layouts, persistent opener/factory and expression converter | Owned `wyrd.variant.v1`, `wyrd.list.v1`, `wyrd.bloom.v1` layouts in `wyrd2026.11.0` with frozen `core2026.08.3`, predecode validation/original-schema seam, native extraction/filtering and streaming V1 source. Default Variant layout and unstable Bloom partials do not supply the agreed persisted behavior. |
 | DataFusion `functions-variant/src/get.rs` | One shared definition of paths, required storage, stored-value proof and exact selected-value/text semantics, used by existing UDFs and Vortex. |
-| Vortex allocation/backing, selected codecs/layouts/export; existing Scribe/Oracle resources and CPU lanes | Fallible selected-path reservation and lifetime charges, bounded fanout and cancellation. An allocator callback alone cannot prevent native allocation-abort paths. |
+| Selected codecs/layouts/export; existing Scribe/Oracle resources and CPU lanes | Current Parquet memory governance (spec REQ-007 revision 5), bounded fanout and cancellation. |
 | Iceberg `spec/manifest/{data_file,_serde}.rs`; `forge/scribe_promotion.rs` | Genuine Vortex format/manifest evidence, truthful metrics and absent split offsets, unchanged fast append and v3 lineage. General Iceberg byte reading is unnecessary because Oracle already owns it. |
 | `oracle/exec.rs`, `nested_pushdown.rs`, existing cache/store/read sizing owners | Same validated source for staged/hot/manifest-planned files, ID-based adaptation, process-owned caches, current shared store limiter and resource admission. |
 | `crates/wyrd/wyrd-testing/src/bin/capacity/query/` and existing recorder/readers | Recognize actual files, all metadata/index bytes and real residence/promotion. Preserve fixture/query/load/phase semantics and report existing measurements; no separate runner or recorder. |
@@ -100,20 +100,16 @@ supported selective read. Full/dynamic unsupported reads remain exact.
 **Cases inside this outcome:** mixed/residual/null/constant/nested/list data;
 literal dotted/quoted/empty keys and existing index behavior; required
 ancestor/residual/type guards; ID rename, permitted widening and nullable
-addition; missing/foreign/duplicate/malformed schema/tenant/edition/layout
-proof; replacement-object/target-schema cache identity and retained existence
-checks. Invalid identity emits no rows and requests no payload. Test persisted
-Bloom insertion/probe encoding and SQL composition at the layout owner,
-including all eligible types, null/empty/duplicate inputs and malformed
-coverage/policy; a matching value must never be pruned.
+addition; missing/foreign/duplicate tenant proof and retained existence
+checks. Invalid tenant proof emits no rows and requests no payload. Test
+persisted Bloom insertion/probe encoding and SQL composition at the layout
+owner, including all eligible types and null/empty/duplicate inputs; a
+matching value must never be pruned.
 
-Exercise distinct resource failures at their owning seams: initial/growing
-buffers, metadata/builders, JSON/export output, codec scratch, queued work and
-cache transfer. Check typed refusal, unchanged valid state, retained backing
-charges through output ownership, last-owner release, queued/running
-cancellation and one-lane progress. Audit every selected reachable allocation
-path and record excluded codecs; primitive buffer tests cannot prove complete
-session coverage. Reuse upstream/retained fork assertions for unchanged
+Exercise the existing resource refusals at their owning seams (admitted
+Oracle pool, Scribe claim reservations): typed refusal as on Parquet,
+unchanged valid state, queued/running cancellation and one-lane progress.
+Reuse upstream/retained fork assertions for unchanged
 contracts, including planner/proto/IPC/distributed regressions, rather than
 re-proving dependency guarantees in Bifrost.
 
@@ -125,7 +121,31 @@ primitive roundtrip is insufficient. This is new integration, so do not
 manufacture RED for existing upstream behavior. The Parquet control must retain
 its existing connected correctness/resource proof before candidate integration.
 
-Evidence: not executed.
+Evidence (B `f800bd481`, Vortex fork `5c66fada0`):
+
+- File/source proof: `mise exec -- cargo nextest run --locked -p vala-bifrost-redux --lib -E 'test(/^vortex::/) | test(/^oracle::vortex/)'`
+  39/39 (sealed write/reopen, tenant seal refusal, Variant extraction and
+  `wyrd.variant_get` cases, Bloom insertion/probe, selective IO, compound
+  Variant pruning `vortex::variant::tests::compound_variant_predicates_prune_zones_for_and_or_between_and_in`,
+  manifest parity `vortex::evidence::tests::{nested_struct_and_variant_data_file_matches_parquet,variant_inside_nullable_struct_matches_parquet,utf8_exact_and_truncated_bounds_match_parquet}`
+  against iceberg-rust `parquet_to_data_file_builder`). Full lib 1066/1066
+  (Postgres-backed, `scripts/postgres/with-test-postgres.sh`).
+- Fork (`cargo test -p vortex-array -p vortex-layout -p vortex-file -p vortex-datafusion`,
+  clippy `-D warnings`): array 5471, layout 712, file 257, datafusion 1223
+  pass. Fork additions over 0.95.0 (77 commits): footer/metadata cache and
+  validate_file hook, FixedSizeBinary pushdown, VortexPhysicalCodec,
+  bytes_scanned/pruning metrics with Parquet semantics, exact zone maps and
+  file stats under nullable structs (lockstep ancestor validity), exact
+  Binary/Utf8 bounds (BoundedMin/MaxV2), all-null pruning for strict
+  functions, Utf8 to int/bool cast kernel matching arrow-cast.
+- Resources: existing Parquet memory governance (spec REQ-007 rev 5);
+  decode CPU on the spawner's lane (STATE 32); refusal/cancellation proven
+  by the Scribe/Oracle journeys below.
+- Limits: list/map element manifest metrics absent (maintainer decision,
+  STATE 90: upstream Vortex keeps List/Map opaque in file stats);
+  `array_element` not built (STATE 46), so
+  `peer_network::analytical::stage_graph_executes_representative_query_styles`
+  keeps its Parquet leaf assertion and fails on B.
 
 ### 2. Append, publish and recover the caller's rows
 
@@ -156,7 +176,13 @@ must expose an unconverted stage or silent Parquet fallback before declaring
 the connected candidate correct. The first scenario's file fixture alone
 cannot establish this lifecycle.
 
-Evidence: not executed.
+Evidence: `mise run test:bifrost:journey:scribe` 67/67 (+1 skipped),
+`mise run test:bifrost:journey:otlp` 21/21, `mise run test:bifrost:journey:sdk`
+39/39, `mise run test:bifrost:journey:server` 65/65 (Bloom layout assertions
+in `verification_runtime.rs` now read sealed Vortex objects and assert a
+non-zero count; they failed on B while filtering `.parquet`, fixed `f800bd481`).
+Staged/hot reads, merge, recovery and ACK use the existing owners with Vortex
+encoding (STATE 11, 30, 43).
 
 ### 3. Keep the same query result across real Iceberg promotion
 
@@ -174,7 +200,7 @@ the snapshot-backed scan actually consumes that object. Assert equal exact
 rows/text before and after handoff with no loss/duplication, including retry,
 ambiguous catalog completion, restart/reconciliation and the catalog-to-SQL
 interval. Retained definition/spec/sort/Bloom evidence governs older files;
-wrong physical evidence is refused. Missing optional metrics/split offsets
+Bloom columns that differ from policy are refused, as on Parquet. Missing optional metrics/split offsets
 remain absent, never fabricated. Existing tenant isolation holds on leader
 and follower readers. No data rewrite or compaction is used to make promotion
 succeed.
@@ -191,7 +217,26 @@ refusals. The absent Vortex manifest/evidence path and existing Parquet-only
 harness assumptions must be exposed before the candidate is accepted; a hot
 read or renamed file extension cannot pass this proof.
 
-Evidence: not executed.
+Evidence: `mise run test:bifrost:journey:forge` 14/24;
+`mise run test:bifrost:integration:redux` 1110/1141;
+`mise run test:bifrost:journey:oracle` 64/70. Promotion of unchanged Vortex
+objects passes, including
+`scribe_promotion::mixed_specifications_preserve_partition_and_sort_truth`
+through its promoted stage (helper converted from Parquet, `f800bd481`).
+Every failure is Forge managed rewrite/compaction, which reads only Parquet
+(deferred by maintainer, `design/follow-up-vortex-compaction.md`): redux 31
+(managed_rewrite 13, compaction_admission 8, publication 4,
+production_routes 4, orphan_cleanup 2), forge 10, oracle 5
+(held_query_survives_cleanup_until_the_retention_window_passes,
+canonical_signal_rows_survive_publication_recovery_and_compaction,
+bloom_policy_versions_answer_exactly_through_compaction,
+iceberg_filtering_mechanisms_cover_all_table_kinds,
+struct_and_variant_share_physical_pushdown), plus stage_graph (scenario 1
+limit). Manifests carry Vortex format, exact-only bounds, sizes and counts
+per field id matching C except list/map elements; split offsets absent.
+Capacity harness discovers `.vortex` objects and reads them through
+`SealedRun` (`capacity/query/mod.rs`, `telemetry.rs`, `ui/workload.rs`);
+`query::tests::parquet_bytes_count_only_the_tables_own_objects` passes.
 
 ## Verification and immutable outputs
 
@@ -244,9 +289,66 @@ Wyrd SHA, lockfile and active format/edition/settings. Record A's original SHA
 and any identical measurement-only patch separately. The output record must
 let TASK-002 create clean measurement worktrees without consulting a moving
 branch, downloading Cargo-cache edits or guessing missing configuration.
-Attach the correctness/resource and selected-path allocation evidence above;
+Attach the correctness/resource evidence above;
 unsupported integration remains a finding rather than a hidden fallback.
 No benchmark execution belongs to TASK-001; TASK-002 owns the explicitly
 requested measurement. Implementation difficulty does not authorize weakening
 parity, changing the selected foundation or adding a migration. Return a
 material conflict for spec revision before redesigning the approach.
+
+Evidence (checkpoints):
+
+- **A** Wyrd `66269308abd8ec9c8e0366aec9fda08c0753ff62`, Cargo.lock sha256
+  `cc502db7cd6f0feaab38cd1bc7d8de50cbcbec7be947333b58ea48635f80c091`; old pins
+  DF `1a0f1af0b`, arrow `cc90137ca`, iceberg `e849bc4fa`, compaction
+  `21ceaf717`, distributed `bbbd1d9af`, sqlparser `016ff514`.
+- **C** Wyrd `8875e825806d44fc8907b3626cc4abb2957aaca3` (local commit on
+  `wyrd-vortex`), Cargo.lock sha256
+  `d096f959f2ef986fab1a7b5ec207f8f87609a72fd3b3469d2a5d17efcb38f139`. Pins
+  (`git = "file:///home/thorrester/Documents/GitHub/<repo>"`, full-SHA rev):
+  arrow-rs 60.2.0 `47e2d999bbdb3f675dbe3bb673a260711600d812` (17 arrow/parquet
+  + 3 variant crates), datafusion 56.0.0
+  `735b25be4816b2315e2b457c8408bf544c8eeb97` (35 crates), distributed
+  `7f0aa22cb7904c08c263ec1e7a146f112609db73`, iceberg
+  `d1293e413e659823178ed5105c5f272165a838d8`, compaction
+  `1feca4f551b4c04cd4d684158873eebded9e958d`; sqlparser `016ff514`,
+  object_store 0.14.2 unchanged. `cargo tree -d` shows one package per
+  Arrow/Parquet/Variant/DataFusion/iceberg/sqlparser/object_store family; no
+  path sources.
+  - Lanes on C: `mise run fmt`, `mise run lints`, `check:deps`,
+    `check:workspace-hack`, `check:tenant-isolation` pass; encoder selector
+    above 1/1; `test:bifrost:integration:redux` 1096/1096;
+    journeys scribe 67 (+1 skipped), otlp 21/21, forge 24/24, oracle 70/70,
+    sdk 39 (47 filtered by lane).
+  - Diagnosis (redux first run 1094/1096):
+    `oracle::follower::tests::scribe_staged_scan_prunes_non_matching_row_groups`
+    — **Symptom:** scanned row groups 0, expected 1. **Evidence/Cause**
+    (read-only Codex diagnostician): DataFusion `102a16285` (#25822, in 56)
+    records Bloom metrics only for evaluated groups, skipping groups
+    statistics fully matched; `parquet_pruning` used `bloom_matched` as the
+    scanned count. **Fix site:** `oracle/exec.rs::parquet_pruning` (shared by
+    interactive scan stats, follower footers, analytical participant metrics)
+    now uses `statistics_matched - bloom_pruned`.
+    `oracle::codec` plan fingerprint: `ORACLE_DATAFUSION_REVISION` bound to
+    `735b25be4`; peers built on the old revision are refused at preflight as
+    designed.
+  - Mechanical deviations: the manifest-revision test matches the
+    `datafusion` git line by exact `rev` rather than the exact GitHub URL
+    while pins are local `file://` revs (restore the exact URL line when
+    pins are published); `SanityCheckPlan` (deprecated in DF56, planner now
+    runs the final sanity check) replaced by `check_plan_tree_sanity` in
+    `live.rs`/`analytical.rs` tests; `into_overall_row_selection` replaced
+    inline in test-only `nested_pushdown.rs`.
+- **B** Wyrd `f800bd481fb4dfb98415f8a7d8442becd4fdf08c` (local, `wyrd-vortex`;
+  66 commits over C), Cargo.lock sha256
+  `3ab13587230aea0addf83e23a0f5508c79fda0bf01877b44aebc852c190688d7`. Pins as C
+  except vortex `5c66fada0bde5d9779fa8b954cc0ac4da4e3e7b4` (0.95.0
+  `7c61ab62bd0e` + 77), iceberg `9850dfd7161fb7f654ad6ef02625142775ad5189`
+  (Vortex DataFileFormat), compaction `f06b5efd0c9ba6e066eee134db5a2c1eb9b4e196`;
+  `ORACLE_VORTEX_REVISION` matches. Edition `wyrd2026.11.0` over frozen
+  `core2026.08.3`.
+  - Checks on B: `mise run fmt`, `mise run lints`, `mise run codegen:check`,
+    `mise run check:deps`, `mise run check:tenant-isolation` pass.
+  - TDD: VIOLATED for early scenario 1/2 work (production conversion preceded
+    tests; 13 C tests weakened then restored, STATE 39-40). Later fixes
+    (STATE 69 onward) were RED then GREEN.

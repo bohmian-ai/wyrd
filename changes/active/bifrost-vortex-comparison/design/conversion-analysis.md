@@ -190,9 +190,7 @@ unchecked reader implementations.
   Native Tokio `spawn_cpu` runs the closure on Tokio workers.
   [Executor](https://github.com/vortex-data/vortex/blob/fbcb7f91dfdc4fe494c9fc6e19117f1a68fa2915/vortex-io/src/runtime/mod.rs#L64-L94),
   [Tokio behavior](https://github.com/vortex-data/vortex/blob/fbcb7f91dfdc4fe494c9fc6e19117f1a68fa2915/vortex-io/src/runtime/tokio.rs#L59-L73).
-- Explicitly configure compression/stat concurrency. The default strategy
-  constructs sub-strategies using host parallelism; expose bounded concurrency
-  through that existing builder rather than duplicating its whole pipeline.
+- Use the default strategy's compression/stat concurrency (spec revision 7).
 - Hold existing `ScribeResources` leases before decoding/encoding work; account
   for each live input, scratch buffer, output and queued chunk. Batch row count
   alone is insufficient for variable-width data. Preserve byte-shaped decoding.
@@ -496,6 +494,10 @@ claim/file-list identity/digest evidence. Where the existing path requires
 whole-object digest verification, retain that read; do not substitute the
 schema digest or call the seal cryptographic authentication.
 
+> Superseded by spec revision 6: the reader proves tenant before decode, as
+> Parquet does; the validation sequence, callback contents and cache key below
+> beyond that are not required. Caches stay path-keyed as today.
+
 Post-open validation is ordered as follows: bounded footer/metadata parse;
 authenticated tenant vs path vs both tenant declarations; retained table
 version lookup already held by caller; exact IPC digest/schema/field-ID and
@@ -692,6 +694,8 @@ through to normal min/max pruning/filtering. It is a necessary-condition
 filter, never a substitute for evaluating the SQL predicate. Equality to an
 existing value must retain every containing zone. Filter failure/corruption
 is a typed read error for an invalid v1 file, not silently accepted evidence.
+(Superseded by spec revision 6: an unreadable filter is skipped and the
+predicate evaluated normally, as on Parquet.)
 
 The writer holds one admitted filter per active declared column for one zone;
 flushes filters and data through existing SegmentSink sequencing, then releases
@@ -700,6 +704,8 @@ loads only relevant directory/filter segments under the existing range-store
 limiter and CPU lane. A filter/cache entry retains its charge until eviction.
 No global index service or unbounded eager load of every filter.
 
+(Superseded by spec revision 6: promotion compares the set of columns that
+actually carry filters with the policy, as Parquet promotion does.)
 Promotion checks actual layout IDs and child headers, exact field IDs/types/
 FPP, full row coverage and segment bounds against native row counts and the
 retained policy, and compares the ordered union with the seal/file-list.
@@ -718,6 +724,16 @@ are implementation-owned only if they preserve this contract; a changed
 representation gets a new owned ID/edition.
 
 ## 12. Concrete execution and memory contract
+
+> Superseded in part by spec REQ-007 revision 5: Vortex runs under the current
+> Parquet memory governance (admitted Oracle pool charged by operators above
+> the scan; Scribe claim reservations). The per-allocation fallible budget
+> interface, selected-path fallibility port and allocation-site audit below
+> are no longer required, nor is the codec/API exclusion list or disabled
+> dictionary layout they motivated: Vortex uses its default compressor. CPU
+> lanes, runtime handle and cancellation remain; concurrency uses Vortex's
+> default (spec revision 7). Rule:
+> the Vortex path does nothing the current Parquet path does not do.
 
 Resource integration needs a real Vortex fork patch; an allocator constructor
 and optimistic byte estimate do not solve it. Use the existing process
@@ -740,7 +756,7 @@ its result is discarded on cancellation. Never block a Tokio worker while
 acquiring a lane, and do not recursively wait on child CPU tasks while holding
 the only parent lane: orchestration/waiting is off-lane. `spawn_blocking_io`
 uses the existing blocking runtime with store/disk admission, not a CPU lane.
-No ad hoc runtime, Rayon pool, host-sized concurrency or new process governor.
+No ad hoc runtime, Rayon pool or new process governor.
 
 Add a **safe fallible budget interface in the Vortex fork**, separate from
 `allocator_api2::Allocator`:
@@ -788,6 +804,7 @@ type bounds (including escaping), reserve it, and produce bounded chunks.
 Do not charge one whole-query upper estimate and forget retained outputs.
 
 Freeze the session to core edition plus selected compression strategy and
+(Superseded by spec revision 7: Vortex default concurrency.)
 explicitly set compression/zoned concurrency to **one per admitted file scan
 or writer initially**; shared CPU lanes still allow separate admitted work.
 No spawned child queue may retain more than one charged chunk per active
@@ -854,7 +871,7 @@ Then adapt/extend the existing tests as follows; these are planned actions,
 | Same typed-statistics cases | String/integer/Boolean stored-value guards; objects/floats render exact JSON; nonnull residual prevents typed-only pruning; nullable ancestors never fabricate exact bounds. |
 | Owned layout unit/integration proof | Full Variant roundtrip canonical/shredded/residual/constant/nested wrappers, slots/types/offset bounds; corrupt/unknown ID rejected under edition enforcement. Compare partial extraction against full extraction for the same rows. |
 | Bloom existing recipe + new wrapper proof | All five type families, empty/all-null/duplicate values, every inserted value and equivalent exact literal retains all matching zones; absent values may prune. IN/AND/OR/null/lossy cast cases compared to unpruned SQL. Malformed sizes/coverage/type/FPP/columns fail validation; unchanged-object promotion preserves headers and digest. |
-| Resource owner failure injection + current lane tests | Deny initial allocation, grow, JSON output, filter/cache transfer, compressor scratch and queued child envelope; operation returns busy/resource error, no abort/leak/poison. Hold outputs across stream polls and show charge remains; cancellation queued/running, one CPU lane and blocked IO show no deadlock and no Tokio-worker CPU execution. |
+| Resource owner failure injection + current lane tests | Deny initial allocation, grow, JSON output, filter/cache transfer, compressor scratch and queued child envelope; operation returns busy/resource error, no abort/leak/poison. Hold outputs across stream polls and show charge remains; cancellation queued/running, one CPU lane and blocked IO show no deadlock (spec revision 6: no blanket Tokio-worker CPU ban). |
 | `claim_merge.rs` and staging/publication crash owners | Sorted multi-run merge, schema rejection before decode; crash/ambiguous upload/publication/reconciliation preserve row count, exact object/operation identity and custody; active reader delays stage deletion. |
 | `scribe/promotion.rs` exact DataFile/object mismatch | Native rows/size/metrics agree, IDs survive rename/widen/add-null evolution, absent split offsets remain absent, wrong physical policy fails; same object path/digest enters v3 snapshot with existing sequence/row lineage. |
 | SDK `scribe/write_read.rs`, promotion journey, `oracle/distributed.rs` | Read actual native-event/span shapes before and after authority handoff; compare hot vs snapshot rows/text and tenant errors, distributed follower uses same bounded validated source; no lost/duplicated rows. Forge compaction stays disabled. |

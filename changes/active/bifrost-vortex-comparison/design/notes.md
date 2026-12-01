@@ -218,9 +218,8 @@ an option list:
   frozen core formats plus a narrow owned edition for required layouts;
   do not enable all preview encodings.
 - Store the original Arrow IPC schema, nested field IDs and immutable sealing
-  facts in native file metadata. Validate them against the actual file and
-  retained definition before any payload decoding, using a narrow post-open
-  adapter hook and existing tenant/error/cache owners.
+  facts in native file metadata. Prove tenant before payload decoding and
+  check the rest where Parquet does (spec revision 6).
 - Add an owned Variant layout with independently readable validity,
   metadata, residual and typed children, and a frozen List layout for the
   nested paths. Reuse existing structural decomposition, learned shredding
@@ -228,13 +227,12 @@ an option list:
 - Add a versioned Bloom wrapper using our existing SBBF primitives and
   resolved writer policy. Store checked per-zone filters inside the file;
   pruning shares exact value encoding with insertion and never substitutes
-  membership for the SQL predicate. Promotion verifies actual coverage.
+  membership for the SQL predicate. Promotion checks filter columns as on Parquet.
 - Share the existing DataFusion Variant helper between its UDFs and the
   native converter/kernel, preserving exact text/JSON/null/path semantics.
-- Use streaming V1 scans and existing resource owners. Port selected Vortex
-  allocation paths to fallible budget leases, retain charges through Arrow
-  output/cache lifetimes, and dispatch CPU work through our admitted lanes.
-  This is substantive fork work, not allocator-constructor configuration.
+- Use streaming V1 scans and existing resource owners under the current
+  Parquet memory governance (spec REQ-007 revision 5), and dispatch CPU work
+  through our admitted lanes.
 - Derive truthful Vortex DataFile evidence through the existing promotion
   owner. Recompute required missing metrics in a bounded projected scan and
   include that cost; omit optional unavailable metrics honestly. Iceberg keeps

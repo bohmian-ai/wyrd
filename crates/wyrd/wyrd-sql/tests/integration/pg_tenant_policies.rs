@@ -425,6 +425,49 @@ mod pg_tests {
             Some(serde_json::to_value(&published).expect("snapshot json")),
             "a failed attempt keeps the last published snapshot"
         );
+
+        sqlx::query(
+            "UPDATE wyrd.tenant_policy_snapshots SET next_refresh_at = statement_timestamp()
+              WHERE data_tenant_id = $1",
+        )
+        .bind(tenant.as_uuid())
+        .execute(&fixture.superuser_pool().expect("superuser pool"))
+        .await
+        .expect("make due");
+        let held = mine(claim(&fixture, 120.0).await).expect("due again");
+        let disabled = write(
+            &fixture,
+            tenant,
+            edited.revision,
+            &TenantResourcePolicyV1::default(),
+        )
+        .await
+        .expect("budget disabled while claimed");
+        let row = schedule(&fixture, tenant).await.expect("row");
+        assert!(
+            !row.has_budget && !row.leased && row.snapshot.is_none(),
+            "disabling drops the claim and the measured snapshot"
+        );
+        let reenabled = write(&fixture, tenant, disabled.revision, &rejecting_storage())
+            .await
+            .expect("budget re-enabled");
+        assert!(
+            !tenant_policies::publish_tenant_policy_snapshot(
+                fixture.operator_pool(),
+                &held,
+                &snapshot_for(&held),
+                60.0
+            )
+            .await
+            .expect("publish runs"),
+            "a calculation from before the disable cannot publish"
+        );
+        let row = schedule(&fixture, tenant).await.expect("row");
+        assert_eq!(row.policy_revision, reenabled.revision);
+        assert!(
+            row.has_budget && row.due && row.snapshot.is_none(),
+            "re-enabling starts unmeasured, never from the old result"
+        );
     }
 
     /// The smaller of both sources' member limits refuses one more

@@ -10,11 +10,8 @@
 //!
 //! Retention is part of the tenant resource policy, so every write also
 //! advances the tenant's policy revision
-//! ([`crate::components::tenant_policy::advance_revision`]). The two stores
-//! cannot share a transaction: the revision's row lock is taken before the
-//! Vala write and committed after it, so concurrent policy writers serialize,
-//! and a Wyrd commit failing after the Vala commit leaves the rule stored
-//! with the previous revision until the next policy change.
+//! ([`crate::components::tenant_policy::advance_revision`]) in the same
+//! tenant transaction, so a stored rule and its revision commit together.
 
 use axum::Json;
 use axum::extract::rejection::{JsonRejection, QueryRejection};
@@ -379,18 +376,14 @@ pub(crate) async fn put(
     ) {
         return Err(refused(&mut conn, "put", &fqn, refusal).await);
     }
-    let revision = advance_revision(&state.postgres, caller.data_tenant_id).await?;
-    let policy = policies::put(&mut conn, &fqn, body.horizon)
+    advance_revision(&mut conn, caller.data_tenant_id).await?;
+    let (policy, inherited) = policies::put(&mut conn, &fqn, body.horizon)
         .await
         .map_err(|error| store_unavailable("put", &error))?
         .ok_or_else(|| WyrdError::from(BifrostError::TableNotFound { table: fqn.clone() }))?;
-    let inherited = policies::stored_retention(&mut conn, &fqn)
-        .await
-        .map_err(|error| store_unavailable("put", &error))?;
     conn.commit()
         .await
         .map_err(|error| store_unavailable("put", &error))?;
-    revision.commit().await?;
     view(&state, &table, &fqn, Some(policy), inherited).map(Json)
 }
 
@@ -465,20 +458,16 @@ pub(crate) async fn clear(
     if let Err(refusal) = table_expiration(table.namespace, &table.name).check_tenant_clear(&fqn) {
         return Err(refused(&mut conn, "clear", &fqn, refusal).await);
     }
-    let revision = advance_revision(&state.postgres, caller.data_tenant_id).await?;
-    if !policies::clear(&mut conn, &fqn)
+    advance_revision(&mut conn, caller.data_tenant_id).await?;
+    let Some(inherited) = policies::clear(&mut conn, &fqn)
         .await
         .map_err(|error| store_unavailable("clear", &error))?
-    {
+    else {
         return Err(WyrdError::from(BifrostError::TableNotFound { table: fqn }).into());
-    }
-    let inherited = policies::stored_retention(&mut conn, &fqn)
-        .await
-        .map_err(|error| store_unavailable("clear", &error))?;
+    };
     conn.commit()
         .await
         .map_err(|error| store_unavailable("clear", &error))?;
-    revision.commit().await?;
     view(&state, &table, &fqn, None, inherited).map(Json)
 }
 
@@ -584,20 +573,19 @@ pub(crate) async fn put_default(
         }
         .into());
     }
-    let revision = advance_revision(&state.postgres, caller.data_tenant_id).await?;
     let mut conn = state
         .postgres
         .vala()
         .tenant_conn(caller.data_tenant_id)
         .await
         .map_err(|error| store_unavailable("default.put", &error))?;
+    advance_revision(&mut conn, caller.data_tenant_id).await?;
     policies::put_tenant_default(&mut conn, body.horizon)
         .await
         .map_err(|error| store_unavailable("default.put", &error))?;
     conn.commit()
         .await
         .map_err(|error| store_unavailable("default.put", &error))?;
-    revision.commit().await?;
     Ok(Json(body))
 }
 

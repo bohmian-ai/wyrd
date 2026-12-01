@@ -137,37 +137,44 @@ pub async fn get_registered(
 
 /// Stores the bound tenant's rule for one active table, in one statement that
 /// locks the table's registration row for the rest of the caller's
-/// transaction. `None` stores an explicit retain.
+/// transaction and returns the rule with the retention the table inherits
+/// (the tenant default and the operator's ceiling). `None` stores an
+/// explicit retain.
 ///
 /// `PostgreSQL` stamps `updated_at` with `statement_timestamp()`. Returns
 /// `None`, writing nothing, when the tenant has no active table of that name.
 ///
 /// # Errors
 ///
-/// Returns [`SqlError`] when the statement fails.
+/// Returns [`SqlError`] when the statement fails or a stored inherited row
+/// does not decode.
 pub async fn put(
     conn: &mut TenantConn<'_>,
     fqn: &str,
     horizon: Option<ExpirationHorizon>,
-) -> Result<Option<TableExpirationPolicy>, SqlError> {
+) -> Result<Option<(TableExpirationPolicy, TenantRetention)>, SqlError> {
     let (amount, unit) = encode_horizon(horizon)?;
-    let row: Option<(DateTime<Utc>,)> = sqlx::query_as(
-        r"
+    let row: Option<WrittenRow> = sqlx::query_as(concat!(
+        "
         WITH t AS (
             SELECT data_tenant_id, fqn FROM vala.bifrost_tables
              WHERE data_tenant_id = $1 AND fqn = $2 AND status = 'active'
                FOR UPDATE
+        ), w AS (
+            INSERT INTO vala.table_expiration_policies
+                   (data_tenant_id, fqn, horizon_amount, horizon_unit, updated_at)
+            SELECT t.data_tenant_id, t.fqn, $3, $4, statement_timestamp() FROM t
+            ON CONFLICT (data_tenant_id, fqn) DO UPDATE
+               SET horizon_amount = EXCLUDED.horizon_amount,
+                   horizon_unit   = EXCLUDED.horizon_unit,
+                   updated_at     = EXCLUDED.updated_at
+            RETURNING fqn, updated_at
         )
-        INSERT INTO vala.table_expiration_policies
-               (data_tenant_id, fqn, horizon_amount, horizon_unit, updated_at)
-        SELECT t.data_tenant_id, t.fqn, $3, $4, statement_timestamp() FROM t
-        ON CONFLICT (data_tenant_id, fqn) DO UPDATE
-           SET horizon_amount = EXCLUDED.horizon_amount,
-               horizon_unit   = EXCLUDED.horizon_unit,
-               updated_at     = EXCLUDED.updated_at
-        RETURNING updated_at
-        ",
-    )
+        SELECT w.updated_at, ",
+        inherited_columns!(),
+        " FROM t JOIN w ON w.fqn = t.fqn",
+        inherited_joins!(),
+    ))
     .bind(conn.data_tenant_id().as_uuid())
     .bind(fqn)
     .bind(amount)
@@ -175,25 +182,49 @@ pub async fn put(
     .fetch_optional(&mut **conn.transaction())
     .await
     .map_err(SqlError::from)?;
-    Ok(row.map(|(updated_at,)| TableExpirationPolicy {
-        horizon,
-        updated_at,
-    }))
+    row.map(|row| {
+        Ok((
+            TableExpirationPolicy {
+                horizon,
+                updated_at: row.updated_at,
+            },
+            TenantRetention {
+                rule: Some(horizon),
+                ..row.inherited.decode()?
+            },
+        ))
+    })
+    .transpose()
+}
+
+/// A written rule's stamp with the retention its table inherits.
+#[derive(sqlx::FromRow)]
+struct WrittenRow {
+    /// When the rule was stored.
+    updated_at: DateTime<Utc>,
+    /// The tenant default and operator columns.
+    #[sqlx(flatten)]
+    inherited: InheritedRow,
 }
 
 /// Removes the bound tenant's policy for one active table, in one statement
 /// that locks the table's registration row for the rest of the caller's
-/// transaction; a table with no policy is a no-op.
+/// transaction and returns the retention the table then inherits; a table
+/// with no policy is a no-op.
 ///
-/// Returns `false`, removing nothing, when the tenant has no active table of
+/// Returns `None`, removing nothing, when the tenant has no active table of
 /// that name.
 ///
 /// # Errors
 ///
-/// Returns [`SqlError`] when the statement fails.
-pub async fn clear(conn: &mut TenantConn<'_>, fqn: &str) -> Result<bool, SqlError> {
-    sqlx::query_scalar(
-        r"
+/// Returns [`SqlError`] when the statement fails or a stored inherited row
+/// does not decode.
+pub async fn clear(
+    conn: &mut TenantConn<'_>,
+    fqn: &str,
+) -> Result<Option<TenantRetention>, SqlError> {
+    let row: Option<InheritedRow> = sqlx::query_as(concat!(
+        "
         WITH t AS (
             SELECT data_tenant_id, fqn FROM vala.bifrost_tables
              WHERE data_tenant_id = $1 AND fqn = $2 AND status = 'active'
@@ -202,14 +233,17 @@ pub async fn clear(conn: &mut TenantConn<'_>, fqn: &str) -> Result<bool, SqlErro
             DELETE FROM vala.table_expiration_policies p USING t
              WHERE p.data_tenant_id = t.data_tenant_id AND p.fqn = t.fqn
         )
-        SELECT EXISTS (SELECT 1 FROM t)
-        ",
-    )
+        SELECT ",
+        inherited_columns!(),
+        " FROM t",
+        inherited_joins!(),
+    ))
     .bind(conn.data_tenant_id().as_uuid())
     .bind(fqn)
-    .fetch_one(&mut **conn.transaction())
+    .fetch_optional(&mut **conn.transaction())
     .await
-    .map_err(SqlError::from)
+    .map_err(SqlError::from)?;
+    row.map(InheritedRow::decode).transpose()
 }
 
 /// One table's stored rule with the tenant default and operator ceilings it

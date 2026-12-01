@@ -41,10 +41,9 @@ use wyrd_spec::tenant_policy::{
     TenantPolicySnapshot, TenantPolicySnapshotV1, TenantResourcePolicyV1,
 };
 use wyrd_sql::queries::tenant_policies::{TenantPolicyEntryRow, advance, tenant_policy_entries};
-use wyrd_sql::{OperatorPool, TenantConn, WyrdPostgres};
+use wyrd_sql::{OperatorPool, TenantConn};
 
-use crate::postgres::ServerPostgres;
-use crate::state::EngineWorker;
+use crate::state::{AppState, EngineWorker};
 
 /// Postgres channel a committed policy or snapshot change notifies, with the
 /// tenant id as payload.
@@ -67,7 +66,8 @@ const RECONCILE_EVERY: Duration = Duration::from_secs(60);
 pub enum BudgetedResource {
     /// Accepted logical Bifrost ingress in the budget's UTC period.
     BifrostIngress,
-    /// Currently retained stored bytes.
+    /// Currently retained standalone object bytes; Bifrost files do not
+    /// count.
     ObjectStorage,
 }
 
@@ -160,7 +160,7 @@ impl TenantBudgets {
                         self.snapshot
                             .as_ref()
                             .and_then(|snapshot| snapshot.storage.as_ref())
-                            .map(|storage| storage.stored_bytes),
+                            .map(|storage| storage.standalone_bytes),
                         budget.bytes.get(),
                         budget.on_exhaustion,
                     )
@@ -197,6 +197,17 @@ struct Cached {
     fill: u64,
     /// The tenant's budgets.
     budgets: Arc<TenantBudgets>,
+}
+
+/// One cache read's place in fill order, and the listener session and hint
+/// count it began under.
+struct Fill {
+    /// Listener session at the start of the read.
+    session: u64,
+    /// Hints heard before the read.
+    heard: u64,
+    /// Fill order of the read.
+    order: u64,
 }
 
 /// Process-wide tenant budget cache; see the module docs.
@@ -278,9 +289,7 @@ impl TenantPolicies {
         operator: &OperatorPool,
         tenant: DataTenantId,
     ) -> Result<Option<Arc<TenantBudgets>>, WyrdError> {
-        let session = self.sessions.load(Ordering::Acquire);
-        let heard = self.heard.load(Ordering::Acquire);
-        let fill = self.fills.fetch_add(1, Ordering::AcqRel);
+        let fill = self.begin_fill();
         let row = tenant_policy_entries(operator, &[tenant.as_uuid()])
             .await
             .map_err(unavailable)?
@@ -290,34 +299,52 @@ impl TenantPolicies {
             return Ok(None);
         };
         let budgets = Arc::new(TenantBudgets::from_row(row)?);
-        if self.listening.load(Ordering::Acquire)
-            && self.sessions.load(Ordering::Acquire) == session
-        {
-            let mut entries = self.entries();
-            match entries.get_mut(&tenant) {
-                Some(cached) if cached.fill > fill => {}
-                Some(cached) => {
-                    *cached = Cached {
-                        fill,
-                        budgets: Arc::clone(&budgets),
-                    };
-                }
-                None => {
-                    entries.put(
-                        tenant,
-                        Cached {
-                            fill,
-                            budgets: Arc::clone(&budgets),
-                        },
-                    );
-                }
-            }
-            drop(entries);
-            if self.heard.load(Ordering::Acquire) != heard {
-                self.dirty().insert(tenant);
-            }
-        }
+        self.keep(tenant, &fill, Arc::clone(&budgets), true);
         Ok(Some(budgets))
+    }
+
+    /// Orders a read about to start against every other fill and records
+    /// the listener session and hints it starts under.
+    fn begin_fill(&self) -> Fill {
+        Fill {
+            session: self.sessions.load(Ordering::Acquire),
+            heard: self.heard.load(Ordering::Acquire),
+            order: self.fills.fetch_add(1, Ordering::AcqRel),
+        }
+    }
+
+    /// Stores `budgets`, read by `fill`, as `tenant`'s entry.
+    ///
+    /// Nothing is kept unless the listener has stayed live since the read
+    /// began, since a change in a listener gap went unheard; and a fill
+    /// never replaces a later one, so a late read cannot restore an obsolete
+    /// result. Only a cold read (`insert`) adds an absent tenant: a
+    /// background pull never revives an evicted one. A cold read that
+    /// overlapped a hint, which an uncached tenant does not record, is
+    /// marked for the next pull.
+    fn keep(&self, tenant: DataTenantId, fill: &Fill, budgets: Arc<TenantBudgets>, insert: bool) {
+        if !self.listening.load(Ordering::Acquire)
+            || self.sessions.load(Ordering::Acquire) != fill.session
+        {
+            return;
+        }
+        let mut entries = self.entries();
+        let cached = Cached {
+            fill: fill.order,
+            budgets,
+        };
+        match entries.peek_mut(&tenant) {
+            Some(current) if current.fill > fill.order => return,
+            Some(current) => *current = cached,
+            None if insert => {
+                entries.put(tenant, cached);
+            }
+            None => return,
+        }
+        drop(entries);
+        if insert && self.heard.load(Ordering::Acquire) != fill.heard {
+            self.dirty().insert(tenant);
+        }
     }
 
     /// Applies a committed change hint: a cached tenant is marked for the
@@ -362,7 +389,7 @@ impl TenantPolicies {
         if tenants.is_empty() {
             return;
         }
-        let fill = self.fills.fetch_add(1, Ordering::AcqRel);
+        let fill = self.begin_fill();
         let keys: Vec<Uuid> = tenants.iter().map(DataTenantId::as_uuid).collect();
         let rows = match tenant_policy_entries(operator, &keys).await {
             Ok(rows) => rows,
@@ -384,18 +411,11 @@ impl TenantPolicies {
                 }
             }
         }
-        let mut entries = self.entries();
         for tenant in tenants {
             match read.remove(&tenant.as_uuid()) {
-                Some(budgets) => {
-                    if let Some(cached) = entries.peek_mut(&tenant)
-                        && cached.fill < fill
-                    {
-                        *cached = Cached { fill, budgets };
-                    }
-                }
+                Some(budgets) => self.keep(tenant, &fill, budgets, false),
                 None => {
-                    entries.pop(&tenant);
+                    self.entries().pop(&tenant);
                 }
             }
         }
@@ -403,21 +423,26 @@ impl TenantPolicies {
 
     /// The engine worker that keeps this cache current and refreshes budget
     /// measurements: one listener on [`POLICY_CHANNEL`], the dirty-tenant
-    /// pull, and the background [`worker::PolicyRefresh`], all until
-    /// `shutdown`. `None` without an operator pool, since every read here
-    /// is cross-tenant; budget questions then fail closed as unavailable.
+    /// pull, and the background [`worker::PolicyRefresh`] measuring through
+    /// the Usage owner, all until `shutdown`. `None` without an operator
+    /// pool, since every read here is cross-tenant; budget questions then
+    /// fail closed as unavailable.
     pub(crate) fn refresh_worker(
         self: &Arc<Self>,
-        postgres: &WyrdPostgres,
+        state: &AppState,
         shutdown: CancellationToken,
     ) -> Option<EngineWorker> {
+        let postgres = state.postgres.wyrd();
         let operator = postgres.operator_pool()?;
         let listener = postgres.listener(POLICY_CHANNEL);
         let cache = Arc::clone(self);
+        let state = state.clone();
         Some((
             "tenant_policy_cache",
             Box::pin(async move {
-                let refresh = worker::PolicyRefresh::new(worker::usage_measurement);
+                let refresh = worker::PolicyRefresh::new(move |claim| {
+                    worker::usage_measurement(state.clone(), claim)
+                });
                 tokio::select! {
                     () = listener.watch(
                         shutdown.clone(),
@@ -429,6 +454,13 @@ impl TenantPolicies {
                 }
             }),
         ))
+    }
+
+    /// Marks every cached tenant, Disabled entries included, for a pull, so
+    /// a dropped hint heals.
+    fn reconcile(&self) {
+        let cached: Vec<DataTenantId> = self.entries().iter().map(|(tenant, _)| *tenant).collect();
+        self.dirty().extend(cached);
     }
 
     /// Pulls dirty tenants every [`PULL_EVERY`] and marks every cached
@@ -445,48 +477,31 @@ impl TenantPolicies {
             }
             if reconciled.elapsed() >= RECONCILE_EVERY {
                 reconciled = Instant::now();
-                let cached: Vec<DataTenantId> =
-                    self.entries().iter().map(|(tenant, _)| *tenant).collect();
-                self.dirty().extend(cached);
+                self.reconcile();
             }
             self.pull(operator).await;
         }
     }
 }
 
-/// Opens `tenant`'s Wyrd transaction and advances its policy revision after a
-/// change to a section stored elsewhere (retention), holding the policy row
-/// lock until the returned connection commits or drops.
-///
-/// Commit it after the other store's write commits; dropping it on a refusal
-/// changes nothing.
+/// Advances `tenant`'s policy revision in `conn`, the tenant transaction
+/// that also writes a policy section stored outside the policy row
+/// (retention), so the section and its revision commit together or not at
+/// all. The policy row stays locked until `conn` ends, serializing every
+/// policy writer of the tenant.
 ///
 /// # Errors
-/// Returns the retryable `ServiceUnavailable` when the store cannot be
-/// reached or the tenant has no policy row.
+/// Returns the retryable `ServiceUnavailable` when the write fails or the
+/// tenant has no policy row.
 pub(crate) async fn advance_revision(
-    postgres: &ServerPostgres,
+    conn: &mut TenantConn<'_>,
     tenant: DataTenantId,
-) -> Result<RevisionAdvance<'_>, WyrdError> {
-    let mut conn = postgres.tenant_conn(tenant).await.map_err(unavailable)?;
-    advance(&mut conn, tenant)
+) -> Result<(), WyrdError> {
+    advance(conn, tenant)
         .await
         .map_err(unavailable)?
-        .ok_or_else(|| unavailable("tenant has no policy row"))?;
-    Ok(RevisionAdvance(conn))
-}
-
-/// An uncommitted policy revision advance; see [`advance_revision`].
-pub(crate) struct RevisionAdvance<'a>(TenantConn<'a>);
-
-impl RevisionAdvance<'_> {
-    /// Commits the advance.
-    ///
-    /// # Errors
-    /// Returns the retryable `ServiceUnavailable` when the commit fails.
-    pub(crate) async fn commit(self) -> Result<(), WyrdError> {
-        self.0.commit().await.map_err(unavailable)
-    }
+        .map(|_| ())
+        .ok_or_else(|| unavailable("tenant has no policy row"))
 }
 
 /// The retryable refusal when the policy store cannot be read.
@@ -500,11 +515,14 @@ pub(crate) fn unavailable(error: impl std::fmt::Display) -> WyrdError {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashSet;
     use std::num::NonZeroU64;
+    use std::sync::Arc;
     use std::time::Instant;
 
     use chrono::{DateTime, TimeZone as _, Utc};
     use uuid::Uuid;
+    use wyrd_spec::DataTenantId;
     use wyrd_spec::accounting::{AccountingPeriod, BudgetExhaustionAction};
     use wyrd_spec::ids::TenantPolicyRevisionId;
     use wyrd_spec::tenant_policy::{
@@ -513,7 +531,7 @@ mod tests {
     };
     use wyrd_spec::usage::UsageStorage;
 
-    use super::{BudgetDecision, BudgetedResource, TenantBudgets};
+    use super::{BudgetDecision, BudgetedResource, TenantBudgets, TenantPolicies};
 
     /// `at` hours into 2026-11-30 UTC.
     fn hour(at: u32) -> DateTime<Utc> {
@@ -559,8 +577,10 @@ mod tests {
                 }),
                 ingress_month: None,
                 storage: Some(UsageStorage {
-                    stored_bytes: stored,
+                    stored_bytes: stored + 1_000,
+                    standalone_bytes: stored,
                     measured_at: hour(12),
+                    provisional: true,
                 }),
             }),
             loaded_at: Instant::now(),
@@ -621,10 +641,20 @@ mod tests {
             }),
             ..TenantResourcePolicyV1::default()
         };
-        let stored = budgets(TenantResourcePolicyV1::default(), storage, Some((0, 10)));
+        let stored = budgets(
+            TenantResourcePolicyV1::default(),
+            storage.clone(),
+            Some((0, 10)),
+        );
         assert_eq!(
             stored.decide(BudgetedResource::ObjectStorage, hour(12)),
             BudgetDecision::Rejected
+        );
+        assert_eq!(
+            budgets(TenantResourcePolicyV1::default(), storage, Some((0, 9)))
+                .decide(BudgetedResource::ObjectStorage, hour(12)),
+            BudgetDecision::Within,
+            "Bifrost files, stored beyond the standalone bytes, do not count"
         );
         assert_eq!(
             stored.decide(BudgetedResource::BifrostIngress, hour(12)),
@@ -640,6 +670,79 @@ mod tests {
         assert_eq!(
             disabled.decide(BudgetedResource::ObjectStorage, hour(12)),
             BudgetDecision::Unbudgeted
+        );
+    }
+
+    /// Fills are fenced without any database: a late cold fill never
+    /// replaces a newer entry (a disabled-then-enabled tenant keeps its
+    /// enabled view), a pull never revives an evicted tenant, a read begun
+    /// before the listener was lost and regained is not kept, a cold fill
+    /// that overlapped a hint is kept and pulled again, and reconciliation
+    /// marks every cached tenant, Disabled included.
+    ///
+    /// # Panics
+    /// Panics when a fill is kept, dropped or marked differently.
+    #[test]
+    fn late_fills_never_restore_obsolete_or_evicted_entries() {
+        let cache = TenantPolicies::default();
+        cache.listening(true);
+        let tenant = DataTenantId::new_v7();
+        let none = TenantResourcePolicyV1::default;
+        let disabled = Arc::new(budgets(none(), none(), None));
+        let enabled = Arc::new(budgets(
+            daily(10, BudgetExhaustionAction::Reject),
+            none(),
+            None,
+        ));
+        let cached = |cache: &TenantPolicies| {
+            cache
+                .entries()
+                .peek(&tenant)
+                .map(|entry| Arc::clone(&entry.budgets))
+        };
+
+        let older = cache.begin_fill();
+        let newer = cache.begin_fill();
+        cache.keep(tenant, &newer, Arc::clone(&enabled), true);
+        cache.keep(tenant, &older, Arc::clone(&disabled), true);
+        assert!(
+            Arc::ptr_eq(&cached(&cache).expect("cached"), &enabled),
+            "a late fill keeps the newer entry"
+        );
+
+        let pull = cache.begin_fill();
+        cache.entries().pop(&tenant);
+        cache.keep(tenant, &pull, Arc::clone(&enabled), false);
+        assert!(cached(&cache).is_none(), "a pull never revives an eviction");
+
+        let unheard = cache.begin_fill();
+        cache.listening(false);
+        cache.listening(true);
+        cache.keep(tenant, &unheard, Arc::clone(&enabled), true);
+        assert!(
+            cached(&cache).is_none(),
+            "a read across a listener gap is not kept"
+        );
+
+        let overlapped = cache.begin_fill();
+        cache.changed(&tenant.as_uuid().to_string());
+        assert!(cache.dirty().is_empty(), "an uncached hint marks nothing");
+        cache.keep(tenant, &overlapped, Arc::clone(&disabled), true);
+        assert!(Arc::ptr_eq(&cached(&cache).expect("cached"), &disabled));
+        assert!(
+            cache.dirty().contains(&tenant),
+            "a fill that overlapped a hint is pulled again"
+        );
+
+        let other = DataTenantId::new_v7();
+        let fill = cache.begin_fill();
+        cache.keep(other, &fill, enabled, true);
+        cache.dirty().clear();
+        cache.reconcile();
+        assert_eq!(
+            *cache.dirty(),
+            HashSet::from([tenant, other]),
+            "reconciliation marks Disabled and Enabled entries"
         );
     }
 }

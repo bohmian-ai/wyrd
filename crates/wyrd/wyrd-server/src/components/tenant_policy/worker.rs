@@ -18,6 +18,7 @@ use futures_util::StreamExt as _;
 use futures_util::stream::FuturesUnordered;
 use serde_json::json;
 use tokio_util::sync::CancellationToken;
+use wyrd_spec::DataTenantId;
 use wyrd_spec::error::WyrdError;
 use wyrd_spec::ids::TenantPolicyRevisionId;
 use wyrd_spec::tenant_policy::{TenantPolicySnapshot, TenantPolicySnapshotV1};
@@ -26,6 +27,9 @@ use wyrd_sql::queries::tenant_policies::{
     TenantPolicyClaim, claim_due_tenant_policies, publish_tenant_policy_snapshot,
     release_tenant_policy_claim,
 };
+
+use crate::components::usage::service::UsageReports;
+use crate::state::AppState;
 
 /// Interval between claim sweeps.
 const SWEEP: Duration = Duration::from_secs(1);
@@ -133,6 +137,17 @@ where
     }
 }
 
+/// The revision `claim` measures.
+///
+/// # Errors
+/// Returns the internal error when the claimed revision is not a UUIDv7.
+fn claimed_revision(claim: &TenantPolicyClaim) -> Result<TenantPolicyRevisionId, WyrdError> {
+    TenantPolicyRevisionId::new(claim.policy_revision).map_err(|error| WyrdError::Internal {
+        message: format!("claimed tenant policy revision is invalid: {error}"),
+        details: json!({}),
+    })
+}
+
 /// `snapshot` stamped with the revision `claim` measured.
 ///
 /// # Errors
@@ -141,33 +156,37 @@ fn stamped(
     claim: &TenantPolicyClaim,
     snapshot: TenantPolicySnapshotV1,
 ) -> Result<TenantPolicySnapshot, WyrdError> {
-    let policy_revision = TenantPolicyRevisionId::new(claim.policy_revision).map_err(|error| {
-        WyrdError::Internal {
-            message: format!("claimed tenant policy revision is invalid: {error}"),
-            details: json!({}),
-        }
-    })?;
     Ok(TenantPolicySnapshot::V1(TenantPolicySnapshotV1 {
-        policy_revision,
+        policy_revision: claimed_revision(claim)?,
         ..snapshot
     }))
 }
 
-/// The production measurement: the Usage owner's tenant aggregate.
-///
-/// The Usage owner has no system-side per-tenant measurement yet, so this
-/// fails closed: nothing is published, the claim is released and retried,
-/// and budgets stay not-measured rather than zero.
+/// The production measurement of one claim, by the Usage owner: the
+/// current day's and month's accepted ingress when either source budgets
+/// ingress, and current stored bytes when either budgets object storage.
 ///
 /// # Errors
-/// Always returns `ServiceUnavailable` until the Usage owner provides it.
+/// Returns the internal error for an invalid claimed tenant or revision, and
+/// the Usage owner's error when its reads fail; the claim is then released
+/// and the last published snapshot kept.
 pub(crate) async fn usage_measurement(
-    _claim: TenantPolicyClaim,
+    state: AppState,
+    claim: TenantPolicyClaim,
 ) -> Result<TenantPolicySnapshotV1, WyrdError> {
-    Err(WyrdError::ServiceUnavailable {
-        message: "tenant usage measurement is not available from the Usage owner".to_owned(),
+    let tenant = DataTenantId::new(claim.data_tenant_id).map_err(|error| WyrdError::Internal {
+        message: format!("claimed tenant is invalid: {error}"),
         details: json!({}),
-    })
+    })?;
+    let sources = [&claim.resources.0, &claim.operator_resources.0];
+    UsageReports::new(&state)
+        .measure(
+            tenant,
+            claimed_revision(&claim)?,
+            sources.iter().any(|rules| rules.bifrost_ingress.is_some()),
+            sources.iter().any(|rules| rules.object_storage.is_some()),
+        )
+        .await
 }
 
 #[cfg(test)]
@@ -201,7 +220,9 @@ mod pg_tests {
             ingress_month: None,
             storage: Some(UsageStorage {
                 stored_bytes,
+                standalone_bytes: stored_bytes,
                 measured_at: Utc::now(),
+                provisional: true,
             }),
         }
     }

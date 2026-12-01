@@ -1380,7 +1380,8 @@ administrators read the effective policy at `GET /v1/tenant/policy`
 (`policy:read`) and replace their own budgets and member limit at
 `PUT /v1/tenant/policy/resources` (`policy:write`) at an expected revision;
 retention is written through the table expiration routes and Gateway
-governance through the Gateway routes. Platform operators read and replace
+governance through the Gateway routes, each advancing the revision in the
+same transaction that stores its section. Platform operators read and replace
 the operator rules, retention ceilings included, at
 `/platform/tenants/{tenant_id}/policy` and schedule pricing at
 `/platform/tenants/{tenant_id}/pricing`. Every write, from any source, mints
@@ -1392,7 +1393,11 @@ issues no SQL; concurrent misses share one read; a committed change hints the
 tenant on `wyrd_tenant_policy`, and the replica re-reads hinted tenants in
 one batched statement. A background refresh claims due budget tenants from
 their scheduling rows under a lease, measures them, and publishes a snapshot
-only for the still-effective revision. A measurement counts only inside its
+only for the still-effective revision. The Usage owner measures with the
+Usage report's own aggregates under the tenant SYSTEM read authority: the
+current UTC day's and month's accepted ingress when either source budgets
+ingress, and current stored bytes when either budgets object storage, whose
+capacity counts standalone objects only. A measurement counts only inside its
 own period, so a new period is not measured, never refused, until the refresh
 publishes it.
 

@@ -440,20 +440,26 @@ async fn member_limit_refuses_users_and_pricing_is_operator_scheduled() {
 }
 
 /// From real startup, the background refresh claims a newly budgeted tenant
-/// that no request asked about, and the replica's cached budgets follow the
-/// committed change through the policy listener while every read stays a
-/// hit. Until the Usage owner measures, the claim is released and the budget
-/// stays not measured rather than zero.
+/// that no request asked about, measures it through the Usage owner and
+/// publishes the measurement for the new revision; the replica's cached
+/// budgets follow both commits through the policy listener while every read
+/// stays a hit. The measured standalone storage, which Bifrost files do not
+/// enter, is the inventory's and exhausts the rejecting capacity budget; the
+/// day's ingress is measured, not assumed zero, and within its budget.
 ///
 /// # Panics
-/// Panics when the listener, the pull or the background claim does not
-/// settle within its deadline, or a cached read issues SQL.
+/// Panics when the listener, the pull or the background measurement does
+/// not settle within its deadline, or a cached read issues SQL.
 #[tokio::test]
-async fn startup_refresh_claims_budget_tenants_and_the_cache_follows_changes() {
+async fn startup_refresh_measures_budget_tenants_and_the_cache_follows_changes() {
     use std::time::{Duration, Instant};
 
     use tracing::Instrument as _;
+    use wyrd_server::components::storage::inventory::ObjectInventory;
     use wyrd_server::components::tenant_policy::{BudgetDecision, BudgetedResource};
+    use wyrd_spec::auth::Sha256Hex;
+    use wyrd_spec::storage::{ObjectDetail, ObjectState, UploadId};
+    use wyrd_storage::tenant_path;
     use wyrd_testing::StatementCapture;
 
     let capture = StatementCapture::installed(&["tenant_policy_journey"]);
@@ -461,7 +467,6 @@ async fn startup_refresh_claims_budget_tenants_and_the_cache_follows_changes() {
     let tenant_id = srv.data_tenant_id();
     let admin = user(&srv, "budget-admin", &["admin"]).await;
     let operator_pool = srv.operator_pool();
-    let superuser = srv.pg_fixture().superuser_pool().expect("superuser pool");
     let cache = &srv.state().tenant_policies;
     let cached = || async {
         let budgets = cache
@@ -480,6 +485,31 @@ async fn startup_refresh_claims_budget_tenants_and_the_cache_follows_changes() {
     }
     let (before, _) = cached().await;
 
+    srv.record_object_for_test(
+        &tenant_path::evidence(
+            tenant_id,
+            &Sha256Hex::new(&"cd".repeat(32)).expect("a canonical digest"),
+            &UploadId::from_uuid(Uuid::now_v7()),
+        ),
+        ObjectState::Completed,
+        2_048,
+        ObjectDetail {
+            intake_id: Some("budget-object".to_owned()),
+            ..ObjectDetail::default()
+        },
+    )
+    .await
+    .expect("a standalone object records");
+    let standalone: u64 = ObjectInventory::new(srv.state())
+        .stored_bytes(tenant_id, chrono::Utc::now())
+        .await
+        .expect("stored bytes read")
+        .into_iter()
+        .filter(|(origin, _)| !origin.is_bifrost())
+        .map(|(_, bytes)| bytes)
+        .sum();
+    assert!(standalone >= 2_048, "the object is stored: {standalone}");
+
     let (status, body) = tenant(
         &srv,
         &admin,
@@ -487,53 +517,49 @@ async fn startup_refresh_claims_budget_tenants_and_the_cache_follows_changes() {
         "/v1/tenant/policy/resources",
         Some(json!({
             "expected_revision": before.revision,
-            "resources": { "object_storage": { "bytes": 1000, "on_exhaustion": "reject" } },
+            "resources": {
+                "bifrost_ingress": { "period": "calendar_day_utc", "bytes": 1_000_000_000_u64 },
+                "object_storage": { "bytes": 1_000, "on_exhaustion": "reject" },
+            },
         })),
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
     let revision = body["revision"].clone();
 
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(30);
     let after = loop {
         let (budgets, reads) = cached().await;
         assert_eq!(reads, 0, "a cached read issues no SQL");
-        if json!(budgets.revision) == revision {
+        if json!(budgets.revision) == revision && budgets.snapshot.is_some() {
             break budgets;
         }
         assert!(
             Instant::now() < deadline,
-            "the hint refreshes the cached tenant"
+            "the background refresh measures the tenant and the hint refreshes the cache"
         );
         tokio::time::sleep(Duration::from_millis(100)).await;
     };
     assert!(after.has_budget());
-
-    let deadline = Instant::now() + Duration::from_secs(10);
-    loop {
-        let released: bool = sqlx::query_scalar(
-            "SELECT lease_token IS NULL AND snapshot IS NULL
-                    AND next_refresh_at > now() + interval '30 seconds'
-               FROM wyrd.tenant_policy_snapshots
-              WHERE data_tenant_id = $1 AND policy_revision::text = $2",
-        )
-        .bind(tenant_id.as_uuid())
-        .bind(revision.as_str().expect("revision"))
-        .fetch_optional(&superuser)
-        .await
-        .expect("schedule reads")
-        .unwrap_or(false);
-        if released {
-            break;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "the background refresh claims the budget tenant"
-        );
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
+    let now = chrono::Utc::now();
+    let snapshot = after.snapshot.as_ref().expect("measured");
+    let storage = snapshot.storage.as_ref().expect("storage measured");
     assert_eq!(
-        after.decide(BudgetedResource::ObjectStorage, chrono::Utc::now()),
-        BudgetDecision::NotMeasured
+        storage.standalone_bytes, standalone,
+        "the budget measures the inventory's standalone bytes"
+    );
+    let day = snapshot.ingress_day.as_ref().expect("the day is measured");
+    assert!(day.from <= now && now < day.to && day.provisional);
+    assert!(
+        snapshot.ingress_month.is_some(),
+        "the month is measured alongside"
+    );
+    assert_eq!(
+        after.decide(BudgetedResource::ObjectStorage, now),
+        BudgetDecision::Rejected
+    );
+    assert_eq!(
+        after.decide(BudgetedResource::BifrostIngress, now),
+        BudgetDecision::Within
     );
 }

@@ -10,10 +10,9 @@ import {
   loadRecordTable,
   loadStatStrip,
   listQuery,
-  bucketPercentile,
-  histogramQuery,
-  histogramWindows,
-  metricQueries,
+  loadMetricCadence,
+  metricResolution,
+  snapCadence,
   seriesLabelsQuery,
   validatePanel,
   wyrdProblem,
@@ -27,7 +26,7 @@ import { load as loadDashboards } from '../routes/t/[tenantKey]/observe/dashboar
 import { GET as readDashboardAccess } from '../routes/t/[tenantKey]/observe/dashboards/[id]/access/+server';
 import { GET as readPickerCharts } from '../routes/t/[tenantKey]/observe/dashboards/charts/+server';
 import { actions as cardDetailActions } from '../routes/t/[tenantKey]/cards/detail/+page.server';
-import { DETAIL_PARAMS, closed, groupColumns, listInputs, listParams, moved, readState, selectedMetric, step, writeState, zoomed } from './observe-host';
+import { DETAIL_PARAMS, closed, groupColumns, listInputs, listParams, moved, population, readState, selectedMetric, step, writeState, zoomed } from './observe-host';
 
 const RANGE = { from: '2026-10-20T00:00:00Z', to: '2026-10-21T00:00:00Z' };
 const EMPTY = { columns: [], rows: [], terminal: { outcome: 'success', row_count: 0, warnings: [] } };
@@ -218,59 +217,31 @@ test('observe signal planning and interactions', async () => {
   const points = listQuery({ signal: 'metrics', columns: ['metric_name', 'int_value', 'double_value', 'histogram_count', 'bucket_counts', 'positive_buckets'] }, RANGE).sql;
   expect(points).toMatch(/^SELECT metric_name, CAST\(int_value AS VARCHAR\) AS int_value, double_value, CAST\(histogram_count AS VARCHAR\) AS histogram_count, CAST\(bucket_counts AS VARCHAR\[\]\) AS bucket_counts, /);
   expect(points).toContain("named_struct('offset', positive_buckets['offset'], 'bucket_counts', CAST(positive_buckets['bucket_counts'] AS VARCHAR[])) END AS positive_buckets");
-  // By default series aggregate across their meaning: per series by series_id, then sums add up and gauges average.
-  const aggregated = metricQueries({ metric: "o'clock", where: [{ column: 'unit', value: 'ms', not: true }] }, RANGE, 'service_name IS NOT NULL');
-  expect(aggregated.identity).toEqual(['metric_type', 'unit', 'aggregation_temporality', 'is_monotonic']);
-  expect(aggregated.chart.params).toEqual([RANGE.from, RANGE.to, "o'clock", 'ms', '15 minutes', 900]);
-  expect(aggregated.chart.sql).toContain('AND (service_name IS NOT NULL)');
-  expect(aggregated.chart.sql).toContain('date_bin($5::interval, time_unix_nano) AS w');
-  expect(aggregated.chart.sql).toContain("CAST(CASE WHEN count(vi) = count(*) THEN CASE WHEN metric_type = 'sum' THEN sum(vi) ELSE avg(vi) END END AS DECIMAL(38, 4)) AS gi, CASE WHEN metric_type = 'sum' THEN sum(v) ELSE avg(v) END AS gv");
-  expect(aggregated.chart.sql).toContain("COALESCE(CAST(gi AS DOUBLE), gv) / CASE WHEN metric_type = 'sum' AND (is_monotonic OR aggregation_temporality = 1) THEN $6 ELSE 1 END AS value");
-  // Integer points stay exact decimals while a window holds only integers, so increases past 2^53 are exact.
-  expect(aggregated.chart.sql).toContain('CAST(int_value AS DECIMAL(38, 0)) AS i');
-  expect(aggregated.chart.sql).toContain('bool_and(i IS NOT NULL AND (head OR ip IS NOT NULL)) AS exact');
-  expect(aggregated.chart.sql).toContain("CASE WHEN exact THEN CASE WHEN aggregation_temporality = 1 THEN it WHEN metric_type = 'sum' AND is_monotonic THEN id ELSE i1 END END AS vi");
-  // A monotonic cumulative sum adds each point's increase over the point before it, so a reset inside a window keeps the increase before it;
-  // a reset counts from zero, and a series begun before the range counts from its first point.
-  expect(aggregated.chart.sql).toContain('lag(t) OVER series IS NULL AS head, lag(s) OVER series AS sp, lag(x) OVER series AS xp, lag(i) OVER series AS ip FROM pts WINDOW series AS (PARTITION BY series_id ORDER BY t)');
-  expect(aggregated.chart.sql).toContain('sum(CASE WHEN head THEN CASE WHEN s < $1::timestamptz THEN 0 ELSE x END WHEN s = sp AND x >= xp THEN x - xp ELSE x END) AS xd');
-  // The twenty groups with the largest measure are read, each row naming how many there were; no read rebuilds a whole attribute set.
-  expect(aggregated.chart.sql).toContain('dense_rank() OVER (ORDER BY measure DESC NULLS LAST, metric_type, unit, aggregation_temporality, is_monotonic) AS rank');
-  expect(aggregated.chart.sql).toContain('FROM (SELECT *, max(rank) OVER () AS groups FROM ranked) WHERE rank <= 20)');
-  expect(aggregated.chart.sql).toContain('COALESCE(exact, CASE WHEN abs(value) < 1e19 THEN CAST(value AS DECIMAL(38, 0)) END) AS tie');
-  // Latest, Max and Mean are server text per plotted group: exact decimals for integer gauges, Max broken exactly on a rounded tie.
-  expect(aggregated.chart.sql).toContain('SELECT w AS at, metric_type, unit, aggregation_temporality, is_monotonic, value, groups, last_value(text) OVER (PARTITION BY metric_type, unit, aggregation_temporality, is_monotonic ORDER BY w ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) AS latest');
-  expect(aggregated.chart.sql).toContain('first_value(text) OVER (PARTITION BY metric_type, unit, aggregation_temporality, is_monotonic ORDER BY value DESC NULLS LAST, tie DESC NULLS LAST) AS max');
-  expect(aggregated.chart.sql).toMatch(/THEN CAST\(avg\(exact\) OVER \(PARTITION BY [^)]*\) AS VARCHAR\) ELSE CAST\(avg\(value\) OVER \(PARTITION BY [^)]*\) AS VARCHAR\) END AS mean FROM plotted ORDER BY at$/);
-  expect(aggregated.chart.sql).not.toMatch(/to_json|\battributes\b(?!\))/);
-  // Group keys read one key each, bound as text; a promoted column reads as itself.
-  const keyed = metricQueries({ metric: 'm', aggregation: 'max', by: ['service_name', 'attributes.http.route', 'resource.host.name'] }, RANGE);
-  expect(keyed.identity).toEqual(['metric_type', 'unit', 'aggregation_temporality', 'is_monotonic', 'service_name', 'attributes.http.route', 'resource.host.name']);
-  expect(keyed.chart.sql).toContain('service_name AS g1, variant_get_text(attributes, $4) AS g2, variant_get_text(resource_attributes, $5) AS g3');
-  expect(keyed.chart.params.slice(2, 5)).toEqual(['m', 'http.route', 'host.name']);
-  expect(keyed.chart.sql).toContain('THEN max(vi) END AS DECIMAL(38, 4)) AS gi, max(v) AS gv');
-  expect(() => metricQueries({ metric: 'm', where: [{ column: 'body_text', value: 'x' }] }, RANGE)).toThrow('body_text is not a metrics column');
-  for (const key of ['body_text', 'attributes.', 'links.x', 'metric_type']) expect(() => metricQueries({ metric: 'm', by: [key] }, RANGE)).toThrow(`${key} is not a metrics group key`);
-  expect(() => metricQueries({ metric: 'm', by: ['service_name', 'scope_name', 'service_version', 'run_id'] }, RANGE)).toThrow('at most 3 group keys');
-  // Every series apart keys by series id and ignores group keys; only the plotted ids' attribute sets are read, newest point first.
-  const apart = metricQueries({ metric: 'm', apart: true, by: ['service_name'] }, RANGE);
-  expect(apart.identity).toEqual(['metric_type', 'unit', 'aggregation_temporality', 'is_monotonic', 'series']);
-  expect(apart.chart.sql).toContain("encode(series_id, 'hex') AS series");
-  expect(apart.chart.sql).not.toContain('g1');
-  const labels = seriesLabelsQuery({ metric: 'm' }, RANGE, ['0a', '0b']);
-  expect(labels.sql).toContain("series_id IN (decode($4, 'hex'), decode($5, 'hex'))");
-  expect(labels.sql).toContain("to_json(attributes) AS attributes FROM (SELECT *, row_number() OVER (PARTITION BY series_id ORDER BY hour_unix_nano DESC) AS newest FROM bifrost.metrics.series WHERE hour_unix_nano >= date_bin(INTERVAL '1 hour', $1::timestamptz)");
-  expect(labels.sql).not.toContain('bifrost.metrics.points');
-  expect(labels.params).toEqual([RANGE.from, RANGE.to, 'm', '0a', '0b']);
-  // The host plans a series only for one selected metric, with the aggregation, keys or every-series view the URL names.
-  const metrics = readState(new URLSearchParams({ signal: 'metrics', where: JSON.stringify([{ column: 'metric_name', value: 'ui.requests' }]), agg: 'sum', by: JSON.stringify(['service_name']) }));
-  expect(selectedMetric(metrics)).toBe('ui.requests');
+  // The host plans a series only for one metric selected by name, type and unit, with the meaning, calculation and view the URL names.
+  const meaning = [
+    { column: 'metric_name', value: 'ui.requests' },
+    { column: 'metric_type', value: 'sum' },
+    { column: 'unit', value: '1' },
+    { column: 'aggregation_temporality', value: 2 },
+    { column: 'is_monotonic', value: true }
+  ];
+  const metrics = readState(new URLSearchParams({ signal: 'metrics', where: JSON.stringify(meaning), agg: 'sum', by: JSON.stringify(['service_name']) }));
+  expect(selectedMetric(metrics)).toEqual({ metric: 'ui.requests', type: 'sum', unit: '1', temporality: 2, monotonic: true });
   expect(groupColumns(metrics)).toContain('service_name');
   expect(readState(writeState(metrics))).toEqual(metrics);
-  expect(listInputs(metrics).series).toEqual({ metric: 'ui.requests', where: [{ column: 'metric_name', value: 'ui.requests' }], aggregation: 'sum', by: ['service_name'] });
-  expect(listInputs({ ...metrics, agg: undefined, by: undefined }).series).toEqual({ metric: 'ui.requests', where: [{ column: 'metric_name', value: 'ui.requests' }] });
-  expect(listInputs({ ...metrics, apart: true }).series).toEqual({ metric: 'ui.requests', where: [{ column: 'metric_name', value: 'ui.requests' }], apart: true });
-  expect(listInputs({ ...metrics, where: [] }).series).toBeUndefined();
+  const selected = { metric: 'ui.requests', type: 'sum', unit: '1', temporality: 2, monotonic: true, where: meaning };
+  expect(listInputs(metrics).series).toEqual({ ...selected, aggregation: 'sum', by: ['service_name'] });
+  expect(listInputs({ ...metrics, agg: undefined, by: undefined }).series).toEqual(selected);
+  expect(listInputs({ ...metrics, apart: true }).series).toEqual({ ...selected, apart: true });
+  expect(listInputs({ ...metrics, where: meaning.slice(0, 2) }).series).toBeUndefined();
+  // A histogram names its view and never an aggregation; the view survives the URL and a new population clears it.
+  const histogram = readState(new URLSearchParams({ signal: 'metrics', where: JSON.stringify([meaning[0], { column: 'metric_type', value: 'histogram' }, { column: 'unit', value: 's' }, { column: 'aggregation_temporality', value: 1 }]), agg: 'max', view: 'distribution' }));
+  expect(histogram.view).toBe('distribution');
+  expect(readState(writeState(histogram))).toEqual(histogram);
+  expect(listInputs(histogram).series).toMatchObject({ type: 'histogram', unit: 's', temporality: 1, view: 'distribution' });
+  expect(listInputs(histogram).series).not.toHaveProperty('aggregation');
+  expect(population(histogram).view).toBeUndefined();
+  expect(readState(new URLSearchParams({ view: 'heatmap' })).view).toBeUndefined();
 });
 
 test('lists sort by a column on the server and page by keyset cursor', async () => {
@@ -291,10 +262,13 @@ test('lists sort by a column on the server and page by keyset cursor', async () 
   expect(listQuery({ signal: 'logs', columns: ['body_text'], sort: { column: 'severity_number', desc: true } }, RANGE).sql).toMatch(
     /^SELECT body_text, encode\(trace_id, 'hex'\) AS trace_id, encode\(span_id, 'hex'\) AS span_id, observed_time_unix_nano, wyrd_request_id, severity_number, time_unix_nano FROM/
   );
-  // Ids and counts are not sortable, a cursor matches its sort, and metric points do not page.
+  // Ids and counts are not sortable, a cursor matches its sort, and metric points page by instant and series but never sort.
   expect(validatePanel('RecordTable', { signal: 'traces', sort: { column: 'trace_id', desc: true } })).toMatchObject({ code: 'WYRD_SPEC_400_VALIDATION' });
   expect(validatePanel('RecordTable', { signal: 'traces', after: ['2026-10-20T01:00:00Z', 'aa'] })).toMatchObject({ code: 'WYRD_SPEC_400_VALIDATION' });
   expect(validatePanel('RecordTable', { signal: 'metrics', after: ['2026-10-20T01:00:00Z'] })).toMatchObject({ code: 'WYRD_SPEC_400_VALIDATION' });
+  expect(validatePanel('RecordTable', { signal: 'metrics', after: ['2026-10-20T01:00:00Z', '0a'] })).not.toHaveProperty('code');
+  expect(validatePanel('RecordTable', { signal: 'metrics', sort: { column: 'metric_name', desc: false } })).toMatchObject({ code: 'WYRD_SPEC_400_VALIDATION' });
+  expect(listQuery({ signal: 'metrics', after: ['2026-10-20T01:00:00Z', '0a'] }, RANGE).params).toEqual([RANGE.from, RANGE.to, '2026-10-20T01:00:00Z', '0a']);
   expect(validatePanel('RecordTable', { signal: 'traces', sort: { column: 'duration_nano', desc: true }, after: [5, '2026-10-20T01:00:00Z', 'aa', 'bb'] })).not.toHaveProperty('code');
 
   // One row past the limit says an older page exists; its cursor is the last row shown.
@@ -312,6 +286,14 @@ test('lists sort by a column on the server and page by keyset cursor', async () 
   expect(start.calls).toHaveLength(2);
   expect((start.calls[1] as { sql: string }).sql).toContain('ORDER BY start_time_unix_nano DESC');
   expect(restarted.result).toMatchObject({ data: { page: { older: undefined, newer: undefined } } });
+  // Points of one series at one instant share a whole cursor: a page ends before such a group, so the next page starts at it.
+  const pointColumns = ['time_unix_nano', 'metric_name', 'series_id'].map((name) => ({ name, data_type: 'Utf8', nullable: true }));
+  const points = (keys: readonly (readonly [string, string])[]) => () => ({ ok: true, value: { ...EMPTY, columns: pointColumns, rows: keys.map(([time, series], at) => [time, `p${at}`, series]) } }) as never;
+  const tied = await loadRecordTable({ signal: 'metrics', limit: 2 }, { executor: recording(points([['t2', 'a'], ['t1', 'b'], ['t1', 'b']])).executor, range: RANGE });
+  expect(tied.result).toMatchObject({ data: { rows: { rows: [['t2', 'p0', 'a']] }, page: { older: ['t2', 'a'] } } });
+  // A group filling the whole page is shown whole, the one case a page still ends inside it.
+  const filled = await loadRecordTable({ signal: 'metrics', limit: 2 }, { executor: recording(points([['t1', 'b'], ['t1', 'b'], ['t1', 'b']])).executor, range: RANGE });
+  expect(filled.result).toMatchObject({ data: { rows: { rows: [['t1', 'p0', 'b'], ['t1', 'p1', 'b']] }, page: { older: ['t1', 'b'] } } });
 
   // The sort and cursor round-trip through the URL; sorting and another list return to the first page, opening a record keeps it.
   const paged = readState(new URLSearchParams({ sort: 'duration_nano:desc', after: JSON.stringify([5, 't', 'a', 'b']) }));
@@ -347,7 +329,7 @@ test('group keys are offered from at most 100 of the metric series index rows', 
   const { executor, calls } = recording((request) => ({ ok: true, value: request.op === 'bifrost.query' && request.sql.includes('LIMIT 100') ? sets : EMPTY }) as never);
   const sampled = (call: (typeof calls)[number]) => call.op === 'bifrost.query' && call.sql.includes('LIMIT 100');
   // Drawing a metric never samples its keys; the picker asks for them when the reader opens it.
-  await loadMetric({ metric: 'm' }, { executor, range: RANGE });
+  await loadMetric({ metric: 'm', type: 'gauge', unit: '1' }, { executor, range: RANGE });
   expect(calls.filter(sampled)).toEqual([]);
   const offered = await loadMetricKeys({ metric: 'm' }, { executor, range: RANGE });
   const [sample] = calls.filter(sampled);
@@ -359,146 +341,93 @@ test('group keys are offered from at most 100 of the metric series index rows', 
   expect(await loadMetricKeys({ metric: 'm' }, { executor: failing.executor, range: RANGE })).toEqual({ state: 'populated', data: METRIC_GROUP_KEYS });
 });
 
-test('histogram percentiles interpolate inside the bucket holding the rank', () => {
-  // Bounds 0.1, 0.5, 1 and an unbounded top bucket.
-  const bounds = [0.1, 0.5, 1];
-  // 10 counts: rank 5 of p50 falls in the second bucket, halfway through its 4 counts after 3 below.
-  expect(bucketPercentile(bounds, [3, 4, 2, 1], 50)).toEqual({ value: 0.1 + 0.4 * (2 / 4), atLeast: false });
-  // The first bucket starts at 0.
-  expect(bucketPercentile(bounds, [10, 0, 0, 0], 50)).toEqual({ value: 0.05, atLeast: false });
-  // A rank in the unbounded bucket reports its lower bound, at least.
-  expect(bucketPercentile(bounds, [0, 0, 1, 9], 99)).toEqual({ value: 1, atLeast: true });
-  expect(bucketPercentile([], [5], 50)).toBeUndefined();
-  expect(bucketPercentile(bounds, [0, 0, 0, 0], 50)).toBeUndefined();
+test('a metric reads only its selected calculation, at a fixed statement cost whatever its group count', async () => {
+  const column = (name: string) => ({ name, data_type: 'Utf8', nullable: true });
+  /** A selection of `n` groups, largest first, and an empty chart for any other read. */
+  const selecting = (n: number, cells: (index: number) => unknown[], names: readonly string[]) => (request: WireRequest): WireResult =>
+    ({ ok: true, value: request.op === 'bifrost.query' && request.max_rows === 21 ? { ...EMPTY, columns: names.map(column), rows: Array.from({ length: Math.min(n, 21) }, (_, at) => cells(at)) } : EMPTY }) as never;
+  const COUNTER = { metric: 'm', type: 'sum', unit: '1', temporality: 2, monotonic: true } as const;
+  const HISTOGRAM = { metric: 'h', type: 'histogram', unit: 's', temporality: 2 } as const;
+  const params = (call: WireRequest) => (call.op === 'bifrost.query' ? (call.params ?? []) : []);
+  for (const n of [1, 50]) {
+    // Ungrouped, one chart statement; grouped, the selection then the chart; apart, the labels beside the chart.
+    const plain = recording(selecting(n, () => [], []));
+    await loadMetric(COUNTER, { executor: plain.executor, range: RANGE });
+    expect(plain.calls).toHaveLength(1);
+    const grouped = recording(selecting(n, (at) => [`g${at}`, n - at], ['g1', 'measure']));
+    const keyed = await loadMetric({ ...COUNTER, by: ['service_name'] }, { executor: grouped.executor, range: RANGE });
+    expect(grouped.calls).toHaveLength(2);
+    // Up to twenty groups are all kept; past twenty, the first ten, and the title says so.
+    const kept = n > 20 ? 10 : n;
+    expect(params(grouped.calls[1])).toEqual(expect.arrayContaining(Array.from({ length: kept }, (_, at) => `g${at}`)));
+    expect(params(grouped.calls[1])).not.toContain(`g${kept}`);
+    expect(keyed.chart.input.title?.includes('the 10 largest of more than 20 groups')).toBe(n > 20);
+    const apart = recording(selecting(n, (at) => [`0${at}`, n - at], ['series', 'measure']));
+    await loadMetric({ ...COUNTER, apart: true }, { executor: apart.executor, range: RANGE });
+    expect(apart.calls).toHaveLength(3);
+    expect(params(apart.calls[2]).slice(3)).toEqual(Array.from({ length: kept }, (_, at) => `0${at}`));
+    // A histogram always selects its layouts first, then reads the one selected view.
+    for (const view of ['percentiles', 'rate', 'distribution'] as const) {
+      const layouts = recording(selecting(n, (at) => ['s', 2, [at], n - at], ['unit', 'aggregation_temporality', 'explicit_bounds', 'measure']));
+      await loadMetric({ ...HISTOGRAM, view }, { executor: layouts.executor, range: RANGE });
+      expect(layouts.calls).toHaveLength(2);
+    }
+  }
+  // An empty selection reads no chart; an unplotted type reads nothing.
+  const none = recording(selecting(0, () => [], []));
+  expect((await loadMetric({ ...COUNTER, by: ['service_name'] }, { executor: none.executor, range: RANGE })).chart.result.state).toBe('empty');
+  expect(none.calls).toHaveLength(1);
+  const summary = recording(selecting(0, () => [], []));
+  expect((await loadMetric({ metric: 'q', type: 'summary', unit: 's' }, { executor: summary.executor, range: RANGE })).chart.result).toMatchObject({ state: 'error' });
+  expect(summary.calls).toEqual([]);
+  // A refused key reads nothing, whether or not the chart is grouped.
+  for (const input of [{ ...COUNTER, by: ['body_text'] }, { ...COUNTER, where: [{ column: 'body_text', value: 'x' }] }]) {
+    const refused = recording(selecting(0, () => [], []));
+    expect((await loadMetric(input, { executor: refused.executor, range: RANGE })).chart.result).toMatchObject({ state: 'error' });
+    expect(refused.calls).toEqual([]);
+  }
+  // A validated WHERE costs one validation however many statements follow.
+  const validated = recording(normalizing('service_name IS NOT NULL'));
+  await loadMetric({ ...COUNTER, apart: true, where_sql: 'service_name IS NOT NULL' }, { executor: validated.executor, range: RANGE });
+  expect(validated.calls.filter((call) => call.op === 'bifrost.validate_predicate')).toHaveLength(1);
 });
 
-test('histograms fold on the server into the chart windows and shape into plots per group', () => {
-  const range = { from: '2026-10-20T00:00:00Z', to: '2026-10-20T01:00:00Z' };
-  const read = (rows: unknown[][], keys: string[] = []) => ({
-    columns: ['at', 'metric_type', 'unit', 'aggregation_temporality', 'is_monotonic', ...keys, 'bounds', 'count', 'sum', 'buckets', 'groups'].map((name) => ({ name, data_type: 'Utf8', nullable: true })),
-    rows,
-    terminal: { outcome: 'success', row_count: rows.length, warnings: [] }
-  }) as never;
-  const meaning = ['histogram', 's', 2, null];
-  const window = (at: string, count: number, sum: number | null, bounds: number[], buckets: number[], keys: unknown[] = []) => [`2026-10-20T00:${at}Z`, ...meaning, ...keys, bounds, String(count), sum, buckets.map(String), 2];
-  const windows = histogramWindows(
-    read([
-      window('00:00', 6, 1.0, [0.5, 1], [6, 0, 0]),
-      window('01:00', 2, 2.0, [0.5, 1], [0, 2, 0]),
-      window('02:00', 1, 2.0, [0.5, 1], [0, 0, 1]),
-      // Different bounds are another group, kept apart by its typed identity.
-      window('00:00', 1, 0.3, [0.25], [0, 1])
-    ]),
-    range
-  );
-  expect(windows.identity).toEqual(['metric_type', 'unit', 'aggregation_temporality', 'is_monotonic', 'bounds', 'measure']);
-  const line = (result: { columns: readonly { name: string }[]; rows: readonly (readonly unknown[])[] }, bounds: string, measure: string) => {
-    const [bi, mi, vi, ti] = ['bounds', 'measure', 'value', 'text'].map((name) => result.columns.findIndex((column) => column.name === name));
-    return result.rows.filter((row) => row[bi] === bounds && row[mi] === measure).map((row) => [row[0], row[vi], row[ti]]);
+test('cumulative timelines resolve by the measured export cadence, probing at most twice', async () => {
+  // At most 301 evaluations, at least 15 seconds apart; the window spans four cadences and at least one step past one.
+  expect(metricResolution({ from: '2026-10-20T00:00:00Z', to: '2026-10-20T01:00:00Z' })).toEqual({ step: 15, window: 60 });
+  expect(metricResolution({ from: '2026-10-20T00:00:00Z', to: '2026-10-20T01:00:00Z' }, 30)).toEqual({ step: 30, window: 120 });
+  expect(metricResolution(RANGE)).toEqual({ step: 288, window: 303 });
+  expect(metricResolution(RANGE, 60)).toEqual({ step: 300, window: 360 });
+  // A cadence wider than the range leaves the base step.
+  expect(metricResolution({ from: '2026-10-20T00:00:00Z', to: '2026-10-20T00:05:00Z' }, 600)).toEqual({ step: 15, window: 2400 });
+  // A sample count snaps to the nearest common cadence; fewer than two samples, or more than 900 seconds apart, measure none.
+  expect([snapCadence(600, 40), snapCadence(600, 21), snapCadence(600, 1), snapCadence(3600, 3)]).toEqual([15, 30, null, null]);
+  const probed = (samples: readonly (number | null)[]) => {
+    let at = 0;
+    return recording(() => ({ ok: true, value: { ...EMPTY, columns: [{ name: 'samples', data_type: 'Int64', nullable: true }], rows: [[samples[at++] ?? null]] } }) as never);
   };
-  expect(line(windows.rate, '[0.5,1]', 'per second').map(([at, value]) => [at, value])).toEqual([
-    ['2026-10-20T00:00:00.000Z', 6 / 60],
-    ['2026-10-20T00:01:00.000Z', 2 / 60],
-    ['2026-10-20T00:02:00.000Z', 1 / 60]
-  ]);
-  // The mean is the recorded sum over the count, never estimated; a percentile in the unbounded top bucket reads at least its lower bound.
-  expect(line(windows.latency, '[0.5,1]', 'mean')[0]).toEqual(['2026-10-20T00:00:00.000Z', 1 / 6, String(1 / 6)]);
-  const p99 = [[6, 0, 0], [0, 2, 0], [0, 0, 1]].map((buckets) => bucketPercentile([0.5, 1], buckets, 99)!.value);
-  expect(line(windows.latency, '[0.5,1]', 'p99 estimated')).toEqual([
-    ['2026-10-20T00:00:00.000Z', p99[0], String(p99[0])],
-    ['2026-10-20T00:01:00.000Z', p99[1], String(p99[1])],
-    ['2026-10-20T00:02:00.000Z', 1, '≥ 1']
-  ]);
-  // Each line's summary qualifies a Max or Mean over a lower bound, and keeps the mean of sums exact.
-  const summaryRow = (bounds: string, measure: string) => windows.latencySummary.rows.find((row) => row[4] === bounds && row[5] === measure)?.slice(6);
-  expect(summaryRow('[0.5,1]', 'p99 estimated')).toEqual(['≥ 1', '≥ 1', `≥ ${(p99[0] + p99[1] + 1) / 3}`]);
-  expect(summaryRow('[0.5,1]', 'mean')).toEqual(['2', '2', String((1 / 6 + 1 + 2) / 3)]);
-  expect(windows.distribution.rows).toEqual([
-    ['[0.5,1] ≤ 0.5', 6],
-    ['[0.5,1] 0.5–1', 2],
-    ['[0.5,1] > 1', 1],
-    ['[0.25] ≤ 0.25', 0],
-    ['[0.25] > 0.25', 1]
-  ]);
-  expect(histogramWindows(read([]), range).latency.rows).toEqual([]);
-
-  // Two groups whose key reads alike under different bounds, and an unset key beside the text "∅", stay four lines and never add up.
-  const keys = ['metric_type', 'unit', 'aggregation_temporality', 'is_monotonic', 'service_name'];
-  const alike = histogramWindows(
-    read(
-      [
-        window('00:00', 2, 1, [1], [2, 0], ['api']),
-        window('00:00', 2, 2, [2], [2, 0], ['api']),
-        window('00:00', 2, 3, [1], [2, 0], [null]),
-        window('00:00', 2, 4, [1], [2, 0], ['∅'])
-      ],
-      ['service_name']
-    ),
-    range,
-    keys
-  );
-  const identityOf = (result: { columns: readonly { name: string }[] }, row: readonly unknown[]) => JSON.stringify(alike.identity.map((name) => row[result.columns.findIndex((column) => column.name === name)]));
-  const means = alike.latency.rows.filter((row) => row.includes('mean'));
-  expect(means.map((row) => row[alike.latency.columns.findIndex((column) => column.name === 'value')])).toEqual([0.5, 1, 1.5, 2]);
-  expect(new Set(means.map((row) => identityOf(alike.latency, row))).size).toBe(4);
-  expect(new Set(alike.distribution.rows.map(([bucket]) => bucket)).size).toBe(alike.distribution.rows.length);
-
-  // A window whose sum was not recorded has no mean; a recorded zero sum is a zero mean; counts and estimates stay.
-  const sums = histogramWindows(read([window('00:00', 4, null, [1], [4, 0]), window('01:00', 4, 0, [1], [4, 0])]), range);
-  expect(line(sums.latency, '[1]', 'mean')).toEqual([
-    ['2026-10-20T00:00:00.000Z', null, null],
-    ['2026-10-20T00:01:00.000Z', 0, '0']
-  ]);
-  expect(line(sums.latency, '[1]', 'p50 estimated')).toHaveLength(2);
-  expect(line(sums.rate, '[1]', 'per second')).toHaveLength(2);
-
-  // The read keeps only explicit-bucket histogram points and folds them per series and window on the server.
-  const { sql, params } = histogramQuery({ metric: 'm', by: ['service_name', 'attributes.http.route'] }, range);
-  expect(params).toEqual([range.from, range.to, 'm', 'http.route', '1 minute']);
-  expect(sql).toContain("metric_type = 'histogram'");
-  expect(sql).toContain('date_bin($5::interval, time_unix_nano) AS w');
-  // Series are told apart by series_id; group keys read one key each.
-  expect(sql).toContain('service_name AS g1, variant_get_text(attributes, $4) AS g2, explicit_bounds AS bounds, series_id');
-  expect(sql).toContain('WINDOW series AS (PARTITION BY series_id ORDER BY t)');
-  expect(sql).not.toContain('to_json');
-  // A cumulative point counts its increase over the series' previous point, or nothing when it began before the range.
-  expect(sql).toContain('n - CASE WHEN head THEN CASE WHEN started < $1::timestamptz THEN n ELSE 0 END WHEN sp = started AND n >= np THEN np ELSE 0 END AS dn');
-  // A window's sum is known only when every merged sum was recorded.
-  expect(sql).toContain('CASE WHEN sum(kv) = sum(kn) THEN sum(dv) END AS sum');
-  // Delta points count as recorded; the twenty groups that counted most are read, each row naming how many there were.
-  expect(sql).toContain('FROM pts WHERE aggregation_temporality <> 2');
-  expect(sql).toContain('GROUP BY w, metric_type, unit, aggregation_temporality, is_monotonic, g1, g2, bounds)');
-  expect(sql).toContain('dense_rank() OVER (ORDER BY measure DESC, metric_type, unit, aggregation_temporality, is_monotonic, g1, g2, bounds) AS rank');
-  expect(sql).toMatch(/max\(rank\) OVER \(\) AS groups FROM ranked\) WHERE rank <= 20 ORDER BY at$/);
-  // Every series apart keys by series id instead of group keys.
-  const apart = histogramQuery({ metric: 'm', apart: true, by: ['service_name'] }, range);
-  expect(apart.sql).toContain("encode(series_id, 'hex') AS series, explicit_bounds AS bounds");
-  expect(apart.sql).toContain('GROUP BY w, metric_type, unit, aggregation_temporality, is_monotonic, series, bounds)');
-  expect(apart.sql).not.toContain('g1');
+  const COUNTER = { metric: 'm', type: 'sum', unit: '1', temporality: 2, monotonic: true } as const;
+  const ten = probed([40]);
+  expect(await loadMetricCadence(COUNTER, { executor: ten.executor, range: RANGE })).toEqual({ state: 'populated', data: { cadence: 15 } });
+  expect(ten.calls.map((call) => call.op === 'bifrost.query' && call.params?.[1])).toEqual(['600 seconds']);
+  const hour = probed([1, 12]);
+  expect(await loadMetricCadence(COUNTER, { executor: hour.executor, range: RANGE })).toEqual({ state: 'populated', data: { cadence: 300 } });
+  expect(hour.calls.map((call) => call.op === 'bifrost.query' && call.params?.[1])).toEqual(['600 seconds', '3600 seconds']);
+  const unmeasured = probed([null, 1]);
+  expect(await loadMetricCadence(COUNTER, { executor: unmeasured.executor, range: RANGE })).toEqual({ state: 'populated', data: { cadence: null } });
+  expect(unmeasured.calls).toHaveLength(2);
+  // Delta histograms, Distribution and every level probe nothing.
+  for (const input of [
+    { metric: 'h', type: 'histogram', unit: 's', temporality: 1 },
+    { metric: 'h', type: 'histogram', unit: 's', temporality: 2, view: 'distribution' as const },
+    { metric: 'g', type: 'gauge', unit: '1' }
+  ]) {
+    const quiet = probed([40]);
+    expect(await loadMetricCadence(input, { executor: quiet.executor, range: RANGE })).toEqual({ state: 'populated', data: { cadence: null } });
+    expect(quiet.calls).toEqual([]);
+  }
 });
 
-test('every histogram series apart is labelled from the series index, plotted ids only', async () => {
-  const columns = (names: string[]) => names.map((name) => ({ name, data_type: 'Utf8', nullable: true }));
-  const terminal = { outcome: 'success', row_count: 1, warnings: [] };
-  const histogram = {
-    columns: columns(['at', 'metric_type', 'unit', 'aggregation_temporality', 'is_monotonic', 'series', 'bounds', 'count', 'sum', 'buckets', 'groups']),
-    rows: ['0a', '0b'].map((id, index) => ['2026-10-20T00:00:00Z', 'histogram', 's', 2, null, id, [1], '2', index + 1, ['2', '0'], 2]),
-    terminal
-  };
-  const labels = { columns: columns(['series', 'resource', 'scope_name', 'scope_version', 'scope', 'attributes']), rows: [['0a', '{"service.name":"a"}', 's', null, '{}', '{}'], ['0b', '{"service.name":"b"}', 's', null, '{}', '{}']], terminal };
-  const { executor, calls } = recording((request) => ({ ok: true, value: request.op !== 'bifrost.query' ? EMPTY : request.sql.includes('explicit_bounds') ? histogram : request.sql.includes('row_number()') ? labels : EMPTY }) as never);
-  const loaded = await loadMetric({ metric: 'm', apart: true }, { executor, range: RANGE });
-  const read = calls.find((call) => call.op === 'bifrost.query' && call.sql.includes('row_number()'));
-  expect(read?.op === 'bifrost.query' && read.params?.slice(3)).toEqual(['0a', '0b']);
-  expect(loaded.histogram?.latency.identity).toEqual(['metric_type', 'unit', 'aggregation_temporality', 'is_monotonic', 'resource', 'scope_name', 'scope_version', 'scope', 'attributes', 'bounds', 'measure']);
-  expect(loaded.histogram?.latency.input.title).toContain('each series apart');
-  const plotted = loaded.histogram?.latency.result.state === 'populated' ? loaded.histogram.latency.result.data : undefined;
-  const at = (name: string) => plotted!.columns.findIndex((column) => column.name === name);
-  expect(plotted?.rows.filter((row) => row[at('measure')] === 'mean').map((row) => [row[at('resource')], row[at('value')]])).toEqual([
-    ['{"service.name":"a"}', 0.5],
-    ['{"service.name":"b"}', 1]
-  ]);
-});
 
 import { fireEvent, render, waitFor, within } from '@testing-library/svelte';
 import { vi } from 'vitest';

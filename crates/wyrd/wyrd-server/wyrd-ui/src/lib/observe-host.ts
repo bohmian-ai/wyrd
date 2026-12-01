@@ -8,12 +8,14 @@ import type { CreateAnalyticsAssetRequest } from 'wyrd-ai';
 import type { ActionIntent, QueryParam } from 'wyrd-ai-ui';
 import {
   MAX_GROUP_KEYS,
+  HISTOGRAM_VIEWS,
   METRIC_AGGREGATIONS,
   SIGNALS,
   overviewQueries,
   signalColumns,
   sortColumns,
   type AbsoluteRange,
+  type HistogramView,
   type ListSort,
   type MetricAggregation,
   type MetricInput
@@ -66,6 +68,8 @@ export interface ObserveState {
   readonly agg?: MetricAggregation;
   readonly by?: readonly string[];
   readonly apart?: boolean;
+  /** A histogram's selected view; absent, Percentiles. */
+  readonly view?: HistogramView;
   /** Metrics' recorded-points inspector is open; only then is the points list read. */
   readonly points?: boolean;
   readonly trace?: string;
@@ -128,6 +132,7 @@ export function readState(params: Params): ObserveState {
     agg,
     by: Array.isArray(by) && by.every((each) => typeof each === 'string') && by.length ? by : undefined,
     apart: params.get('apart') === '1',
+    view: HISTOGRAM_VIEWS.find((each) => each !== 'percentiles' && each === params.get('view')),
     points: signal === 'metrics' && params.get('points') === '1',
     trace: params.get('trace') ?? undefined,
     span: params.get('span') ?? undefined,
@@ -157,6 +162,7 @@ export function writeState(state: ObserveState): URLSearchParams {
   if (state.agg) params.set('agg', state.agg);
   if (state.by?.length) params.set('by', JSON.stringify(state.by));
   if (state.apart) params.set('apart', '1');
+  if (state.view) params.set('view', state.view);
   if (state.signal === 'metrics' && state.points) params.set('points', '1');
   if (state.trace) params.set('trace', state.trace);
   if (state.span) params.set('span', state.span);
@@ -180,10 +186,23 @@ export function groupColumns(state: ObserveState): readonly string[] {
   return [...new Set<string>([...signal.columns, ...signal.filters])];
 }
 
-/** The metric the WHERE selects: its one `metric_name =` clause. */
-export function selectedMetric(state: ObserveState): string | undefined {
-  const chosen = state.where.filter((each) => each.column === 'metric_name' && !each.not && typeof each.value === 'string');
-  return chosen.length === 1 ? String(chosen[0].value) : undefined;
+/** The metric the WHERE selects: one metric's name, type and unit, and the temporality and monotonicity it records. */
+export type SelectedMetric = Pick<MetricInput, 'metric' | 'type' | 'unit' | 'temporality' | 'monotonic'>;
+
+/**
+ * The metric the WHERE selects: its one `=` clause each on `metric_name`,
+ * `metric_type` and `unit`, with `aggregation_temporality` and
+ * `is_monotonic` where they hold one. Without a name, type and unit no
+ * metric is selected.
+ */
+export function selectedMetric(state: ObserveState): SelectedMetric | undefined {
+  const only = (column: string) => {
+    const chosen = state.where.filter((each) => each.column === column && !each.not);
+    return chosen.length === 1 ? chosen[0].value : undefined;
+  };
+  const [metric, type, unit, temporality, monotonic] = [only('metric_name'), only('metric_type'), only('unit'), only('aggregation_temporality'), only('is_monotonic')];
+  if (typeof metric !== 'string' || typeof type !== 'string' || typeof unit !== 'string') return undefined;
+  return { metric, type, unit, ...(typeof temporality === 'number' ? { temporality } : {}), ...(typeof monotonic === 'boolean' ? { monotonic } : {}) };
 }
 
 /** The applied range: the absolute bounds, else the relative preset. */
@@ -211,7 +230,12 @@ export function listInputs(state: ObserveState) {
   const sort = state.sort && sortColumns(signal).includes(state.sort.column) ? state.sort : undefined;
   const by = state.by?.slice(0, MAX_GROUP_KEYS);
   const series: MetricInput | undefined = metric
-    ? { metric, ...filter(state), ...(state.apart ? { apart: true } : { ...(state.agg ? { aggregation: state.agg } : {}), ...(by?.length ? { by } : {}) }) }
+    ? {
+        ...metric,
+        ...filter(state),
+        ...(state.apart ? { apart: true } : { ...(state.agg && metric.type !== 'histogram' ? { aggregation: state.agg } : {}), ...(by?.length ? { by } : {}) }),
+        ...(state.view && metric.type === 'histogram' ? { view: state.view } : {})
+      }
     : undefined;
   return {
     filter: filter(state),
@@ -250,7 +274,7 @@ export function closed(state: ObserveState): ObserveState {
  * or sorting names the same population and never reads its support again.
  */
 export function population(state: ObserveState): ObserveState {
-  return { ...closed(state), tz: 'utc', group: undefined, live: false, columns: undefined, sort: undefined, page: undefined, agg: undefined, by: undefined, apart: undefined, points: false };
+  return { ...closed(state), tz: 'utc', group: undefined, live: false, columns: undefined, sort: undefined, page: undefined, agg: undefined, by: undefined, apart: undefined, view: undefined, points: false };
 }
 
 /** The state over another absolute range, keeping the preset a reset returns to. */

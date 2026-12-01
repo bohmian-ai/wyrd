@@ -23,19 +23,18 @@ import type { ObserveState } from '$lib/observe-host';
 
 /**
  * Observe's overview, timeline and metric names for `state`'s signal, under
- * the rail's checked filter, each read independently. Only Metrics counts
- * its rail here, for its Service and Card choices; a Traces or Logs facet is
- * read on its own when the reader opens it.
+ * the rail's checked filter, each read independently. No facet is counted
+ * here: a Traces or Logs facet, and Metrics' Service and Card choices, are
+ * each read on their own when the reader opens them.
  */
 export async function observeSupport(state: ObserveState, rail: FacetRailInput, context: LoadContext) {
   const filter = { where: rail.where, where_sql: rail.where_sql };
-  const [overview, timeline, facets, metrics] = await Promise.all([
+  const [overview, timeline, metrics] = await Promise.all([
     state.signal === 'traces' ? loadTraceOverview(filter, context) : undefined,
     state.signal === 'logs' ? loadLogTimeline(filter, context) : undefined,
-    state.signal === 'metrics' ? loadFacetRail(rail, context) : undefined,
     state.signal === 'metrics' ? loadMetricNames(filter, context) : undefined
   ]);
-  return { overview, timeline, facets, metrics };
+  return { overview, timeline, metrics };
 }
 
 /** The Verifier UIDs the counted facets and the ranked chart show. */

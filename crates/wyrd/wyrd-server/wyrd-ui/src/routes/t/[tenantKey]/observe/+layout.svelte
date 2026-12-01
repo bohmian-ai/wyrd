@@ -17,9 +17,44 @@
   import { goto, invalidate } from '$app/navigation';
   import { page } from '$app/state';
   import { Chart, Drawer, EmptyState, FacetRail, RecordTable, fmtDuration, fmtNumber, type ActionIntent, type ActionState, type Problem } from 'wyrd-ai-ui';
-  import { MAX_GROUP_KEYS, METRIC_AGGREGATIONS, METRIC_GROUP_KEYS, METRIC_NAMES, SIGNALS, columnLabel, validateIntent, wyrdProblem, type ComponentName, type FacetRailProps } from 'wyrd-ai-ui/loaders';
+  import {
+    HISTOGRAM_VIEWS,
+    MAX_GROUP_KEYS,
+    METRIC_AGGREGATIONS,
+    METRIC_GROUP_KEYS,
+    METRIC_NAMES,
+    SIGNALS,
+    columnLabel,
+    familyOf,
+    metricResolution,
+    validateIntent,
+    wyrdProblem,
+    type ComponentName,
+    type FacetRailProps,
+    type MetricProps
+  } from 'wyrd-ai-ui/loaders';
   import TimePicker, { type PickedRange, type Zone } from '$lib/TimePicker.svelte';
-  import { FACETS, PRESETS, appliedRange, closed, groupColumns, listInputs, listSignal, moved, population, readState, selectedMetric, step, toOverview, writeOverview, writeState, zoomed, type HostFilter, type ObserveState } from '$lib/observe-host';
+  import {
+    FACETS,
+    PRESETS,
+    appliedRange,
+    closed,
+    groupColumns,
+    listInputs,
+    listSignal,
+    moved,
+    population,
+    readState,
+    selectedMetric,
+    step,
+    toOverview,
+    writeOverview,
+    writeState,
+    zoomed,
+    type HostFilter,
+    type ObserveState,
+    type SelectedMetric
+  } from '$lib/observe-host';
   import { Streamed } from '$lib/streamed.svelte';
   import Updating from '$lib/Updating.svelte';
   import type { LayoutProps } from './$types';
@@ -33,7 +68,6 @@
   const LEVELS = { debug: 'var(--border)', info: 'var(--level-info)', warn: 'var(--warn)', error: 'var(--danger)', unset: 'var(--muted)' } as const;
   /** The approved duration roles: p95 lime, p50 periwinkle. */
   const DURATIONS = { p95: 'var(--observe)', p50: 'var(--declare)' } as const;
-  const PERCENTILES = ['p50', 'p90', 'p99'] as const;
 
   const base = $derived(`/t/${encodeURIComponent(data.tenant.key)}`);
   const current = $derived(readState(page.url.searchParams));
@@ -103,6 +137,8 @@
   $effect.pre(() => {
     void populationKey;
     untrack(() => {
+      // Metrics' Service and Card choices are read again only when the reader next opens one.
+      facetReads = Object.fromEntries(Object.entries(facetReads).filter(([column]) => opened.includes(column)));
       void readFacets();
       if (!view) return streamed.follow(undefined, remembering());
       if (view.support) return streamed.follow(view.support, remembering());
@@ -139,6 +175,7 @@
     agg: undefined,
     by: undefined,
     apart: undefined,
+    view: undefined,
     points: false
   });
 
@@ -229,7 +266,13 @@
   const names = $derived(find.trim() && searched?.for === find.trim() ? searched.read : support?.metrics);
   const metricRows = $derived.by(() => {
     if (names?.state !== 'populated') return [];
-    return names.data.rows.slice(0, METRIC_NAMES).map(([name, type, unit]) => ({ name: String(name), type: String(type ?? ''), unit: unit ? String(unit) : '' }));
+    return names.data.rows.slice(0, METRIC_NAMES).map(([name, type, unit, temporality, monotonic]): SelectedMetric => ({
+      metric: String(name),
+      type: String(type ?? ''),
+      unit: String(unit ?? ''),
+      ...(temporality === null || temporality === undefined ? {} : { temporality: Number(temporality) }),
+      ...(typeof monotonic === 'boolean' ? { monotonic } : {})
+    }));
   });
   const moreNames = $derived(names?.state === 'populated' && names.data.rows.length > METRIC_NAMES);
   // Search the rail on the server a moment after the reader stops typing; a newer search cancels the older one.
@@ -252,11 +295,38 @@
       abort.abort();
     };
   });
-  const metricRow = $derived(metricRows.find((row) => row.name === metric));
+  /** The columns one selected meaning sets; choosing a rail row replaces every one of them. */
+  const MEANING = ['metric_name', 'metric_type', 'unit', 'aggregation_temporality', 'is_monotonic'] as const;
+  /** Select `row`: one `=` clause per column of its meaning, and its own default calculation. */
+  const choose = (row: SelectedMetric): ObserveState => ({
+    ...closed(current),
+    agg: undefined,
+    by: undefined,
+    apart: undefined,
+    view: undefined,
+    where: [
+      ...current.where.filter((each) => each.not || !(MEANING as readonly string[]).includes(each.column)),
+      { column: 'metric_name', value: row.metric },
+      { column: 'metric_type', value: row.type },
+      { column: 'unit', value: row.unit },
+      ...(row.temporality === undefined ? [] : [{ column: 'aggregation_temporality', value: row.temporality }]),
+      ...(row.monotonic === undefined ? [] : [{ column: 'is_monotonic', value: row.monotonic }])
+    ]
+  });
+  const sameMeaning = (a: SelectedMetric, b?: SelectedMetric) => !!b && JSON.stringify([a.metric, a.type, a.unit, a.temporality, a.monotonic]) === JSON.stringify([b.metric, b.type, b.unit, b.temporality, b.monotonic]);
+  /** What a sum's or histogram's temporality and monotonicity make it, as the rail and heading name it. */
+  const meaningOf = (row: SelectedMetric) =>
+    [row.type, row.type === 'sum' && row.temporality === 2 ? (row.monotonic ? 'counter' : 'non-monotonic') : '', row.temporality === 1 ? 'delta' : row.temporality === 2 && row.type === 'histogram' ? 'cumulative' : '', row.unit]
+      .filter(Boolean)
+      .join(' · ');
+  /** A Service or Card choice's values: read when the reader first opens it, never with the chart. */
   const facetValues = (column: string): readonly unknown[] => {
-    const read = support?.facets?.result;
+    const read = facetReads[column]?.facet?.result;
     if (read?.state !== 'populated') return [];
     return read.data.facets.find((facet) => facet.column === column)?.values.rows.map(([value]) => value) ?? [];
+  };
+  const openChoice = (column: string) => {
+    if (!facetReads[column]?.facet && !reading.has(column)) void readFacet(column);
   };
   const appliedValue = (column: string) => {
     const clause = current.where.find((each) => each.column === column && !each.not);
@@ -265,6 +335,41 @@
   /** The reader's visible series, per metric view and histogram plot; absent shows the Chart's default. */
   let picks = $state<Record<string, ReadonlySet<string>>>({});
   const seriesKey = $derived(view?.series ? JSON.stringify(view.series.input) : '');
+  /**
+   * The fallback-resolution chart refined by its measured export cadence: at
+   * most two probes, then one refresh only when the cadence changes its step
+   * or window. The displayed chart stays until the refresh settles; a newer
+   * view or range cancels both.
+   */
+  let refined = $state.raw<{ for: string; series: MetricProps }>();
+  const refineKey = $derived(`${seriesKey} ${data.range?.from} ${data.range?.to}`);
+  $effect(() => {
+    const series = view?.series;
+    const range = data.range;
+    const at = refineKey;
+    if (!series?.resolution?.refinable || !range) return;
+    const abort = new AbortController();
+    const read = async (mode: string, value: string) => {
+      const params = new URLSearchParams(page.url.searchParams);
+      params.set('from', range.from);
+      params.set('to', range.to);
+      params.set(mode, value);
+      const response = await fetch(`${base}/observe/metrics?${params}`, { signal: abort.signal }).catch(() => undefined);
+      return response?.ok ? response.json().catch(() => undefined) : undefined;
+    };
+    void (async () => {
+      const measured = await read('cadence', '');
+      const cadence = measured?.cadence;
+      if (typeof cadence !== 'number' || abort.signal.aborted) return;
+      const next = metricResolution(range, cadence);
+      if (next.step === series.resolution?.step && next.window === series.resolution?.window) return;
+      const body = await read('chart', String(cadence));
+      if (body && !abort.signal.aborted) refined = { for: at, series: body as MetricProps };
+    })();
+    return () => abort.abort();
+  });
+  /** The selected metric's chart as shown: refined once its cadence is measured, else as the view read it. */
+  const shown = $derived(refined?.for === refineKey ? refined.series : view?.series);
   /** The selected metric's group keys, read once per metric view when the reader first opens the picker. */
   let offered = $state<{ for: string; keys: readonly string[] }>();
   const offerKeys = async () => {
@@ -458,8 +563,11 @@
         {#each [['service_name', 'Service'], ['subject_card_uid', 'Card']] as const as [column, label] (column)}
           <label class="h">
             {label}
-            <select value={appliedValue(column)} onchange={(event) => go(only(column, event.currentTarget.value ? JSON.parse(event.currentTarget.value) : undefined))}>
+            <select value={appliedValue(column)} onfocus={() => openChoice(column)} onpointerdown={() => openChoice(column)} onchange={(event) => go(only(column, event.currentTarget.value ? JSON.parse(event.currentTarget.value) : undefined))}>
               <option value="">any</option>
+              {#if appliedValue(column) && !facetValues(column).some((value) => JSON.stringify(value) === appliedValue(column))}
+                <option value={appliedValue(column)}>{appliedValue(column) === 'null' ? 'not set' : String(JSON.parse(appliedValue(column)))}</option>
+              {/if}
               {#each facetValues(column) as value (JSON.stringify(value))}
                 <option value={JSON.stringify(value)}>{value === null ? 'not set' : String(value)}</option>
               {/each}
@@ -470,10 +578,10 @@
           <EmptyState state={names.state} problem={'problem' in names ? names.problem : undefined} detail={'reason' in names ? names.reason : undefined} />
         {:else}
           <ul aria-label="Metric names">
-            {#each metricRows as row (`${row.name} ${row.type} ${row.unit}`)}
+            {#each metricRows as row (JSON.stringify(row))}
               <li>
-                <a href={href({ ...only('metric_name', row.name), agg: undefined, by: undefined, apart: undefined })} aria-current={row.name === metric ? 'true' : undefined}>
-                  <span>{row.name}</span><span class="type">{row.type}{row.unit ? ` · ${row.unit}` : ''}</span>
+                <a href={href(choose(row))} aria-current={sameMeaning(row, metric) ? 'true' : undefined}>
+                  <span>{row.metric}</span><span class="type">{meaningOf(row)}</span>
                 </a>
               </li>
             {/each}
@@ -483,70 +591,54 @@
         <a class="points" href={href({ ...closed(current), points: true })} aria-current={current.points ? 'true' : undefined}>Recorded points</a>
       </aside>
       <div class="main">
-        {#if view?.series?.histogram && view.series.chart.result.state === 'empty'}
-          {@const histogram = view.series.histogram}
+        {#if metric && !familyOf(metric)}
+          <EmptyState state="empty" title="Inspect under Recorded points" detail="{metric.metric} records {metric.type} points, which Observe lists under Recorded points rather than plots." />
+        {:else if shown}
+          {@const series = shown}
+          {@const histogram = metric?.type === 'histogram'}
           <div data-panel="series">
             <Chart
-              {...histogram.latency}
-              shown={picks[`latency ${seriesKey}`]}
-              onseries={(shown) => (picks[`latency ${seriesKey}`] = shown)}
-              note="Percentiles are estimated from the recorded buckets; ≥ marks a percentile in the unbounded top bucket, at least that bucket's lower bound. Drag across the chart to zoom every Observe view to that window."
-              {actions}
-              onaction={onaction('Chart')}
-            >
-              {#snippet heading()}
-                <div class="metric">
-                  <h2>{metric}</h2>
-                  <p class="type">{metricRow ? `${metricRow.type}${metricRow.unit ? ` · ${metricRow.unit}` : ''} · ` : ''}{histogram.latency.input.title?.replace(`${metric} · `, '')}</p>
-                </div>
-                <span class="choices">
-                  <span class="segmented" role="group" aria-label="Calculation">
-                    <a href={href({ ...closed(current), agg: undefined, apart: undefined })} aria-current={!current.apart ? 'true' : undefined} title="Compatible series merge their buckets">default</a>
-                    <a href={href({ ...closed(current), agg: undefined, by: undefined, apart: true })} aria-current={current.apart ? 'true' : undefined} title="The 20 series that counted most, each apart">every series</a>
+                {...series.chart}
+                identity={series.identity}
+                summary={series.summary}
+                note={histogram && (current.view ?? 'percentiles') === 'percentiles'
+                  ? "Mean is the recorded sums over the recorded counts; percentiles are estimated from the recorded buckets, and ≥ marks one in the unbounded top bucket, at least that bucket's lower bound. Drag across the chart to zoom every Observe view to that window."
+                  : 'Drag across the chart to zoom every Observe view to that window.'}
+                shown={picks[seriesKey]}
+                onseries={(shown) => (picks[seriesKey] = shown)}
+                {actions}
+                onaction={onaction('Chart')}
+              >
+                {#snippet heading()}
+                  <div class="metric">
+                    <h2>{metric?.metric}</h2>
+                    <!-- The chart title's calculation and precision caveat stay visible under the metric name. -->
+                    <p class="type">{metric ? `${meaningOf(metric)} · ` : ''}{series.chart.input.title?.replace(`${metric?.metric} · `, '')}</p>
+                  </div>
+                  <span class="choices">
+                    {#if histogram}
+                      <span class="segmented" role="group" aria-label="View">
+                        {#each HISTOGRAM_VIEWS as each (each)}
+                          <a href={href({ ...closed(current), view: each === 'percentiles' ? undefined : each })} aria-current={(current.view ?? 'percentiles') === each ? 'true' : undefined}>{{ percentiles: 'Percentiles', rate: 'Observation rate', distribution: 'Distribution' }[each]}</a>
+                        {/each}
+                      </span>
+                      <span class="segmented" role="group" aria-label="Calculation">
+                        <a href={href({ ...closed(current), agg: undefined, apart: undefined })} aria-current={!current.apart ? 'true' : undefined} title="Compatible series merge their buckets">default</a>
+                        <a href={href({ ...closed(current), agg: undefined, by: undefined, apart: true })} aria-current={current.apart ? 'true' : undefined} title="The series that counted most, each apart">every series</a>
+                      </span>
+                    {:else}
+                      <span class="segmented" role="group" aria-label="Calculation">
+                        <a href={href({ ...closed(current), agg: undefined, apart: undefined })} aria-current={!current.agg && !current.apart ? 'true' : undefined} title="Sums add up and gauges average across series">default</a>
+                        {#each METRIC_AGGREGATIONS as aggregation (aggregation)}
+                          <a href={href({ ...closed(current), agg: aggregation, apart: undefined })} aria-current={current.agg === aggregation && !current.apart ? 'true' : undefined}>{aggregation}</a>
+                        {/each}
+                        <a href={href({ ...closed(current), agg: undefined, by: undefined, apart: true })} aria-current={current.apart ? 'true' : undefined} title="The largest series, each apart">every series</a>
+                      </span>
+                    {/if}
+                    {#if !current.apart}{@render keys()}{/if}
                   </span>
-                  {#if !current.apart}{@render keys()}{/if}
-                </span>
-              {/snippet}
-            </Chart>
-          </div>
-          <div class="histogram">
-            <div data-panel="rate"><Chart {...histogram.rate} shown={picks[`rate ${seriesKey}`]} onseries={(shown) => (picks[`rate ${seriesKey}`] = shown)} {actions} onaction={onaction('Chart')} /></div>
-            <div data-panel="distribution"><Chart {...histogram.distribution} {actions} onaction={onaction('Chart')} /></div>
-          </div>
-        {:else if view?.series}
-          {@const series = view.series}
-          <div data-panel="series">
-            <Chart
-              {...series.chart}
-              identity={series.identity}
-              summary={series.summary}
-              note="Drag across the chart to zoom every Observe view to that window."
-              shown={picks[seriesKey]}
-              onseries={(shown) => (picks[seriesKey] = shown)}
-              {actions}
-              onaction={onaction('Chart')}
-            >
-              {#snippet heading()}
-                <div class="metric">
-                  <h2>{metric}</h2>
-                  <!-- The chart title's calculation and precision caveat stay visible under the metric name. -->
-                  <p class="type">{metricRow ? `${metricRow.type}${metricRow.unit ? ` · ${metricRow.unit}` : ''} · ` : ''}{series.chart.input.title?.replace(`${metric} · `, '')}</p>
-                </div>
-                <span class="choices">
-                  <span class="segmented" role="group" aria-label="Calculation">
-                    <a href={href({ ...closed(current), agg: undefined, apart: undefined })} aria-current={!current.agg && !current.apart ? 'true' : undefined} title="Sums add up and gauges average across series">default</a>
-                    {#each METRIC_AGGREGATIONS as aggregation (aggregation)}
-                      <a href={href({ ...closed(current), agg: aggregation, apart: undefined })} aria-current={current.agg === aggregation && !current.apart ? 'true' : undefined}>{aggregation}</a>
-                    {/each}
-                    <a href={href({ ...closed(current), agg: undefined, by: undefined, apart: true })} aria-current={current.apart ? 'true' : undefined} title="The 20 largest series, each apart">every series</a>
-                    {#each PERCENTILES as percentile (percentile)}
-                      <span aria-disabled="true" title="Percentiles of recorded points are not available">{percentile}</span>
-                    {/each}
-                  </span>
-                  {#if !current.apart}{@render keys()}{/if}
-                </span>
-              {/snippet}
-            </Chart>
+                {/snippet}
+              </Chart>
           </div>
         {:else}
           <EmptyState state="empty" title="Choose a metric" detail="Pick a metric on the left to plot its recorded series." />
@@ -638,10 +730,6 @@
   .tabs a[aria-current='page'] {
     box-shadow: inset 0 -2px 0 var(--declare);
     color: var(--text);
-  }
-  [aria-disabled='true'] {
-    cursor: not-allowed;
-    opacity: 0.5;
   }
   .board {
     display: flex;
@@ -805,8 +893,7 @@
     flex-wrap: wrap;
     max-width: 100%;
   }
-  .segmented a,
-  .segmented span {
+  .segmented a {
     display: inline-flex;
     align-items: center;
     height: 30px;
@@ -976,11 +1063,6 @@
     color: var(--muted);
     font: 11px var(--font-mono);
   }
-  .histogram {
-    display: grid;
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-    gap: 16px;
-  }
   .main {
     display: flex;
     flex-direction: column;
@@ -1006,8 +1088,7 @@
   .choices .by {
     margin-left: 0;
   }
-  .choices .segmented a,
-  .choices .segmented span {
+  .choices .segmented a {
     height: 28px;
   }
   .points {
@@ -1020,9 +1101,6 @@
     text-decoration: none;
   }
   @media (max-width: 899px) {
-    .histogram {
-      grid-template-columns: minmax(0, 1fr);
-    }
     .split,
     .metrics {
       grid-template-columns: minmax(0, 1fr);

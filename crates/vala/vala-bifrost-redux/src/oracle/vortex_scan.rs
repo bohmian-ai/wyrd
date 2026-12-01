@@ -10,7 +10,7 @@
 //! is requested.
 
 use std::fmt;
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
 use arrow::datatypes::SchemaRef;
 use datafusion::datasource::listing::PartitionedFile;
@@ -20,7 +20,7 @@ use datafusion::execution::cache::cache_manager::{CachedFileMetadataEntry, FileM
 use datafusion::object_store::ObjectStore;
 use datafusion::object_store::local::LocalFileSystem;
 use datafusion_datasource::TableSchema;
-use futures_util::future::{BoxFuture, Shared};
+use futures_util::future::BoxFuture;
 use futures_util::{FutureExt, StreamExt as _};
 use object_store::ObjectStoreExt as _;
 use object_store::path::Path;
@@ -117,26 +117,14 @@ impl VortexReadAt for StaleMarkingReads {
 ///
 /// The cache and its charging are the ones Parquet hot scans use for byte
 /// ranges: warehouse objects are immutable, so a segment read once is
-/// served again without a store read. A hit reads no store, so before this
-/// object's first hit it confirms the object still exists, as Parquet does
-/// before its first cached range, and a pinned object that vanished fails
-/// as stale instead of being answered from the cache.
-///
-/// Vortex looks up every segment a scan will need concurrently and polls a
-/// lookup again only when the scan demands that segment, so the check is
-/// started once per object as its own task and shared by every lookup. A
-/// check run inside a lookup would hold a store request permit while that
-/// lookup waits unpolled, and enough of them starve the demanded lookups of
-/// permits.
+/// served again without a store read. An open answered wholly from the
+/// footer cache confirms the object still exists in
+/// [`TenantVortexReaderFactory::validate_file`], before any lookup here.
 struct CachedSegments {
     /// The node's byte cache.
     cache: Arc<RangeCache>,
-    /// The warehouse store the object lives in.
-    store: Arc<dyn ObjectStore>,
-    /// The object's path in `store` and in `cache`.
+    /// The object's path in the cache.
     path: Path,
-    /// The object's existence check, started by its first hit.
-    present: OnceLock<Shared<BoxFuture<'static, VortexResult<()>>>>,
 }
 
 #[async_trait::async_trait]
@@ -146,33 +134,12 @@ impl SegmentCache for CachedSegments {
     ///
     /// # Errors
     ///
-    /// Fails, marked stale, when the object no longer exists; the scan
-    /// treats a failed lookup as a miss, and the store read that follows
-    /// fails the same way.
+    /// Never fails; a segment not cached is `None`.
     async fn get(&self, id: SegmentId) -> VortexResult<Option<ByteBuffer>> {
-        let Some((bytes, alignment)) = self.cache.get_segment(&self.path, *id) else {
-            return Ok(None);
-        };
-        self.present
-            .get_or_init(|| {
-                let store = Arc::clone(&self.store);
-                let path = self.path.clone();
-                tokio::spawn(async move {
-                    store
-                        .head(&path)
-                        .await
-                        .map(drop)
-                        .map_err(|error| mark_vortex_stale(VortexError::from(error)))
-                })
-                .map(|joined| joined.map_err(VortexError::external)?)
-                .boxed()
-                .shared()
-            })
-            .clone()
-            .await?;
-        Ok(Some(
-            ByteBuffer::from(bytes).aligned(Alignment::new(alignment)),
-        ))
+        Ok(self
+            .cache
+            .get_segment(&self.path, *id)
+            .map(|(bytes, alignment)| ByteBuffer::from(bytes).aligned(Alignment::new(alignment))))
     }
 
     /// Caches a charged copy of segment `id` at its alignment.
@@ -212,6 +179,7 @@ impl fmt::Debug for TenantVortexReaderFactory {
     }
 }
 
+#[async_trait::async_trait]
 impl VortexReaderFactory for TenantVortexReaderFactory {
     /// Reads `file` from the leaf's store through the session allocator.
     ///
@@ -238,9 +206,7 @@ impl VortexReaderFactory for TenantVortexReaderFactory {
         let cache = self.ranges.as_ref()?;
         Some(Arc::new(CachedSegments {
             cache: Arc::clone(cache),
-            store: Arc::clone(&self.store),
             path: file.path().clone(),
-            present: OnceLock::new(),
         }))
     }
 
@@ -251,18 +217,29 @@ impl VortexReaderFactory for TenantVortexReaderFactory {
 
     /// Proves `vortex_file`'s tenant, as a Parquet scan proves its footer
     /// tenant, and returns its sealed storage schema, so the scan adapts the
-    /// file by its own field IDs.
+    /// file by its own field IDs. An open answered wholly from the footer
+    /// cache has read nothing from the store, so it first confirms the
+    /// object still exists, as Parquet does before its first cached range:
+    /// a pinned object that vanished fails as stale instead of being
+    /// answered from the caches.
     ///
     /// # Errors
     ///
+    /// Fails, marked stale, when a footer-cached object no longer exists.
     /// Returns [`BifrostError::QueryTenantInvariant`] in its catalog
     /// envelope when the file does not prove the reading tenant, and the
     /// [`SealRefusal`] when its schema segment is missing or malformed.
-    fn validate_file(
+    async fn validate_file(
         &self,
         file: &PartitionedFile,
         vortex_file: &VortexFile,
+        from_cache: bool,
     ) -> DataFusionResult<Option<SchemaRef>> {
+        if from_cache {
+            self.store.head(file.path()).await.map_err(|error| {
+                DataFusionError::External(Box::new(mark_vortex_stale(VortexError::from(error))))
+            })?;
+        }
         let schema =
             VortexSeal::read_schema(vortex_file, self.tenant).map_err(|refusal| match refusal {
                 SealRefusal::Tenant(detail) => {
@@ -854,18 +831,17 @@ pub(crate) mod tests {
     }
 
     /// A cached segment lookup that Vortex polled once and then left waiting
-    /// does not keep the object's existence check from finishing, so a lookup
-    /// the scan demands completes even when the store admits one request.
+    /// does not keep a lookup the scan demands from finishing: a lookup reads
+    /// no store, so each is answered on its first poll.
     ///
     /// # Panics
-    /// Panics when the demanded lookup does not return its cached segment
-    /// within the deadline.
+    /// Panics when a lookup is not answered on its first poll, or the
+    /// demanded lookup does not return its cached segment within the
+    /// deadline.
     #[tokio::test]
     async fn cached_segment_lookups_finish_beside_unpolled_lookups() {
         use futures_util::FutureExt as _;
 
-        let root = tempfile::tempdir().expect("warehouse root");
-        std::fs::write(root.path().join("object.vortex"), b"object").expect("object");
         let path = Path::from("object.vortex");
         let cache = Arc::new(RangeCache::new(
             1 << 20,
@@ -874,20 +850,12 @@ pub(crate) mod tests {
         for id in 0..8 {
             cache.put_segment(&path, id, &[1; 8], 8);
         }
-        let segments = CachedSegments {
-            cache,
-            store: Arc::new(object_store::limit::LimitStore::new(
-                LocalFileSystem::new_with_prefix(root.path()).expect("local store"),
-                1,
-            )),
-            path,
-            present: OnceLock::new(),
-        };
+        let segments = CachedSegments { cache, path };
         let mut waiting: Vec<_> = (0..7).map(|id| segments.get(SegmentId::from(id))).collect();
         for lookup in &mut waiting {
             assert!(
-                lookup.now_or_never().is_none(),
-                "the existence check is pending"
+                lookup.now_or_never().is_some(),
+                "a cached lookup is answered on its first poll"
             );
         }
         let demanded = tokio::time::timeout(

@@ -10,7 +10,7 @@
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
-use crate::gateway::GatewayDecimal;
+use crate::accounting::Decimal;
 
 /// The meter version every summary this server produces is computed under.
 ///
@@ -273,7 +273,7 @@ pub struct UsageStoragePeriod {
     pub measured_through: DateTime<Utc>,
     /// Exact byte-microseconds standalone objects occupied from `from`
     /// through `measured_through`, as an integer decimal.
-    pub standalone_byte_microseconds: GatewayDecimal,
+    pub standalone_byte_microseconds: Decimal,
     /// Whether accrual may still grow, because the range has not ended.
     pub provisional: bool,
 }

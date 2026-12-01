@@ -19,13 +19,12 @@ use vala_bifrost_redux::catalog::{
 use vala_bifrost_redux::namespaces::BifrostNamespace;
 use vala_sql::queries::usage::{DeliveryBounds, UsageCustody};
 use wyrd_client::usage::{Usage, UsageGranularity, UsageQuery, UsageReport, UsageSource};
-use wyrd_server::components::storage::inventory::{
-    ObjectFact, ObjectInventory, ObjectOrigin, ObjectState,
-};
 use wyrd_server::components::usage::projector::UsageProjector;
 use wyrd_server::config::BifrostRuntimeRole;
 use wyrd_spec::DataTenantId;
-use wyrd_spec::auth::Attribution;
+use wyrd_spec::auth::Sha256Hex;
+use wyrd_spec::storage::{ObjectDetail, ObjectState, UploadId};
+use wyrd_storage::tenant_path;
 use wyrd_testing::StatementCapture;
 use wyrd_testing::WyrdTestServer;
 use wyrd_testing::bifrost::{BifrostClusterSpec, WyrdTestCluster};
@@ -213,6 +212,10 @@ async fn accepted_rows_are_counted_once_and_read_by_their_tenant() {
         (0, "0"),
         "Bifrost files are never standalone object storage"
     );
+    assert!(
+        report.storage.stored_bytes > 0,
+        "published tables report their stored files"
+    );
     assert!(report.storage.measured_at <= Utc::now());
     assert!(
         report.storage.provisional && report.storage_period.provisional,
@@ -271,10 +274,6 @@ async fn accepted_rows_are_counted_once_and_read_by_their_tenant() {
         .expect_err("an over-long hourly range is refused");
     assert_eq!(invalid.code(), "WYRD_SPEC_400_VALIDATION");
 
-    assert!(
-        report.storage.stored_bytes > 0,
-        "published tables report their stored files"
-    );
     server.shutdown().await.expect("the pod stops");
 }
 
@@ -291,27 +290,18 @@ fn count(statements: &[(String, String)], needle: &str) -> usize {
 ///
 /// # Panics
 /// Panics when the inventory write is not acknowledged.
-async fn record_objects(server: &WyrdTestServer, tenant: DataTenantId, count: usize, size: i64) {
-    let facts: Vec<ObjectFact> = (0..count)
-        .map(|_| ObjectFact {
-            storage_path: format!("{tenant}/usage-objects/{}", Uuid::now_v7()),
-            upload_id: None,
-            backend: server.state().storage.backend().to_string(),
-            sha256: None,
-            size_bytes: size,
-            content_type: None,
-            sse_marker: None,
-            origin: ObjectOrigin::FileUpload,
-            card_uid: None,
-            relative_path: None,
-            state: ObjectState::Completed,
-            intake: None,
-        })
-        .collect();
-    ObjectInventory::new(server.state())
-        .record(tenant, Attribution::unresolved(), &facts)
-        .await
-        .expect("the objects record");
+async fn record_objects(server: &WyrdTestServer, tenant: DataTenantId, count: usize, size: u64) {
+    for _ in 0..count {
+        let path = tenant_path::evidence(
+            tenant,
+            &Sha256Hex::new(&"ab".repeat(32)).expect("a canonical digest"),
+            &UploadId::from_uuid(Uuid::now_v7()),
+        );
+        server
+            .record_object_for_test(&path, ObjectState::Completed, size, ObjectDetail::default())
+            .await
+            .expect("the object records");
+    }
 }
 
 /// One usage read issues three report-owned PostgreSQL reads, the

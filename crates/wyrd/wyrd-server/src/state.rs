@@ -2315,6 +2315,21 @@ impl Deref for AppState {
     }
 }
 
+/// Binds `storage`'s and `bifrost`'s object recorders to `outbox`, the one
+/// stage every confirmed object effect is recorded through; a recorder
+/// already bound keeps its binding.
+pub(crate) fn bind_object_inventory(
+    storage: &StorageHandle,
+    bifrost: Option<&vala_bifrost_redux::storage::BifrostStorage>,
+    outbox: &Arc<ScribeOutbox>,
+) {
+    let stage: Arc<dyn wyrd_runtime::objects::ObjectStage> = Arc::new(Arc::clone(outbox));
+    storage.recorder().bind(Arc::clone(&stage));
+    if let Some(bifrost) = bifrost {
+        bifrost.recorder().bind(stage);
+    }
+}
+
 /// The complete owners [`AppState`] shares.
 pub struct AppStateInner {
     /// Values the server runs under: profile, role, and HTTP limits.
@@ -2355,8 +2370,17 @@ pub struct AppStateInner {
 impl AppState {
     /// Share `inner`, the complete owner graph [`AppState::start`] or a
     /// test-tier fixture assembled.
+    ///
+    /// Binds the standalone and Bifrost storage recorders to the process
+    /// Scribe outbox, so every confirmed object effect is recorded; a
+    /// recorder boot already bound keeps its binding.
     #[must_use]
     pub(crate) fn assembled(inner: AppStateInner) -> Self {
+        bind_object_inventory(
+            &inner.storage,
+            inner.bifrost.bifrost_storage().map(AsRef::as_ref),
+            inner.bifrost.scribe_outbox(),
+        );
         Self(Arc::new(inner))
     }
 

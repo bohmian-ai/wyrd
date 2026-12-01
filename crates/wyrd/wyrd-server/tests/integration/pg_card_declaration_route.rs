@@ -25,23 +25,22 @@ use wyrd_client::transport::config::{GrpcConfig, HttpConfig};
 use wyrd_client::transport::credential::ResolvedCredential;
 use wyrd_client::{Bifrost, WyrdClient};
 use wyrd_loader::{build_declaration_input, load};
-use wyrd_server::components::storage::inventory::{
-    ObjectFact, ObjectIntake, ObjectInventory, ObjectOrigin, ObjectState,
-};
+use wyrd_server::components::storage::inventory::ObjectInventory;
 use wyrd_server::components::usage::projector::UsageProjector;
 use wyrd_server::verification::authority::BackgroundAuthority;
-use wyrd_spec::auth::{Attribution, TokenAudience};
+use wyrd_spec::auth::{Sha256Hex, TokenAudience};
 use wyrd_spec::envelope::{CardKind, Spec};
 use wyrd_spec::ids::{CardName, CardUid, DataTenantId};
 use wyrd_spec::reference::{CardRef, InlineableRef};
 use wyrd_spec::registry::{CardLifecycleStatus, DeclarationOutcomeKind};
-use wyrd_spec::storage::UploadId;
+use wyrd_spec::storage::{ObjectDetail, ObjectState, UploadId};
 use wyrd_sql::queries::cards::{get_card_by_uid, lock_version_line};
 use wyrd_sql::queries::verification::{InactivityTimeout, binding_activity};
 use wyrd_sql::queries::verifier_executions::{
     ScheduleOutcome, ScheduleSkip, VerifierExecutionQueue,
 };
 use wyrd_storage::settings::{BackendConfig, StorageSettings};
+use wyrd_storage::tenant_path;
 use wyrd_testing::github::GithubAppMock;
 use wyrd_testing::{Bootstrap, StatementCapture, WyrdTestServer};
 
@@ -6489,17 +6488,42 @@ async fn recorded_usage(server: &WyrdTestServer, jwt: &str) -> Value {
     panic!("published usage summaries were never recorded");
 }
 
-/// `tenant`'s stored bytes now, summed over every origin.
+/// `tenant`'s standalone stored bytes now, summed over every non-Bifrost
+/// origin; Bifrost files are excluded because background publication keeps
+/// adding them.
 ///
 /// # Panics
 /// Panics when the inventory cannot be read.
-async fn stored_now(inventory: &ObjectInventory<'_>, tenant: DataTenantId) -> u64 {
+async fn standalone_now(inventory: &ObjectInventory<'_>, tenant: DataTenantId) -> u64 {
     inventory
         .stored_bytes(tenant, Utc::now())
         .await
         .expect("stored bytes read")
-        .values()
+        .into_iter()
+        .filter(|(origin, _)| !origin.is_bifrost())
+        .map(|(_, bytes)| bytes)
         .sum()
+}
+
+/// The durable completion instant of upload `upload_id`, which every replay
+/// of its completion fact carries as `recorded_at`.
+///
+/// # Panics
+/// Panics when the tenant connection, query, or commit fails, or the upload
+/// is not completed.
+async fn upload_completed_at(server: &WyrdTestServer, upload_id: Uuid) -> DateTime<Utc> {
+    let mut conn = server
+        .tenant_conn_for(server.data_tenant_id())
+        .await
+        .expect("tenant connection opens");
+    let completed_at: Option<DateTime<Utc>> =
+        sqlx::query_scalar("SELECT completed_at FROM wyrd.storage_multipart_uploads WHERE id = $1")
+            .bind(upload_id)
+            .fetch_one(&mut **conn.transaction())
+            .await
+            .expect("upload row reads");
+    conn.commit().await.expect("assertion transaction commits");
+    completed_at.expect("the upload is completed")
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -6515,11 +6539,11 @@ async fn stored_now(inventory: &ObjectInventory<'_>, tenant: DataTenantId) -> u6
 /// its replays until a deletion names its path. The aggregates' selected
 /// plans each read the inventory through one scan. An object completed 120
 /// days ago, published in its own old day partition, still counts in current
-/// storage, which is the same whichever month the Usage report selects.
-/// Deleting the Card removes its bytes through existing cleanup; a later
-/// completion is refused because the object is gone, and a replay of an
-/// earlier completion that lands after the deletion keeps its recorded
-/// instant and revives nothing.
+/// standalone storage, which is the same whichever month the Usage report
+/// selects. Deleting the Card removes its bytes through existing cleanup; a
+/// later completion is refused because the object is gone, and a replay of
+/// the earlier completion that lands after the deletion keeps its recorded
+/// instant, revives nothing, and leaves the Card's storage freed.
 ///
 /// # Panics
 /// Panics when setup, a replay, an upload, the delete, or an inventory read
@@ -6530,9 +6554,9 @@ async fn deleted_objects_survive_completion_replay() {
     let server = &prompt.server;
     let tenant = server.data_tenant_id();
     let (upload_id, storage_path) = completed_upload(server, &prompt.card_uid).await;
-    let completed_at = Utc::now();
     let (status, body) = send_json(server, &prompt.jwt, complete_request(upload_id)).await;
     assert_eq!(status, StatusCode::OK, "{body}");
+    let completed_at = upload_completed_at(server, upload_id).await;
     let listed = prompt
         .cards
         .list_artifacts(CardSelector::uid(CardKind::Prompt, prompt.card_uid.clone()))
@@ -6549,7 +6573,7 @@ async fn deleted_objects_survive_completion_replay() {
     let card_bytes = u64::try_from(envelope_size).expect("size fits")
         + u64::try_from(prompt.artifact.len()).expect("size fits");
     assert_eq!(
-        stored_now(&inventory, tenant).await,
+        standalone_now(&inventory, tenant).await,
         card_bytes,
         "the thrice-recorded file and its envelope are each stored once"
     );
@@ -6583,37 +6607,32 @@ async fn deleted_objects_survive_completion_replay() {
         "no ingress category counts object content: {usage}"
     );
 
-    let unowned = |state| ObjectFact {
-        storage_path: format!("{tenant}/unowned.bin"),
-        upload_id: None,
-        backend: server.state().storage.backend().to_string(),
-        sha256: None,
-        size_bytes: 11,
-        content_type: None,
-        sse_marker: None,
-        origin: ObjectOrigin::FileUpload,
-        card_uid: None,
-        relative_path: None,
-        state,
-        intake: Some(ObjectIntake {
-            id: "unowned-intake".to_owned(),
-            accepted_at: completed_at,
-        }),
-    };
-    inventory
-        .record(
+    let file_path = || {
+        tenant_path::evidence(
             tenant,
-            Attribution::unresolved(),
-            &[
-                unowned(ObjectState::Completed),
-                unowned(ObjectState::Completed),
-            ],
+            &Sha256Hex::new(&"ab".repeat(32)).expect("a canonical digest"),
+            &UploadId::from_uuid(Uuid::now_v7()),
         )
-        .await
-        .expect("an unowned object records twice");
+    };
+    let unowned = file_path();
+    for _ in 0..2 {
+        server
+            .record_object_for_test(
+                &unowned,
+                ObjectState::Completed,
+                11,
+                ObjectDetail {
+                    intake_id: Some("unowned-intake".to_owned()),
+                    recorded_at: Some(completed_at),
+                    ..ObjectDetail::default()
+                },
+            )
+            .await
+            .expect("an unowned object records twice");
+    }
     let before_old = card_bytes + file_bytes + 11;
     assert_eq!(
-        stored_now(&inventory, tenant).await,
+        standalone_now(&inventory, tenant).await,
         before_old,
         "an object bound to no Card counts once, whatever its replays"
     );
@@ -6664,17 +6683,17 @@ async fn deleted_objects_survive_completion_replay() {
         );
     }
     let old = Utc::now() - chrono::TimeDelta::days(120);
-    let archived = ObjectFact {
-        storage_path: format!("{tenant}/archived.bin"),
-        size_bytes: 29,
-        intake: Some(ObjectIntake {
-            id: "archived-intake".to_owned(),
-            accepted_at: old,
-        }),
-        ..unowned(ObjectState::Completed)
-    };
-    inventory
-        .record(tenant, Attribution::unresolved(), &[archived])
+    server
+        .record_object_for_test(
+            &file_path(),
+            ObjectState::Completed,
+            29,
+            ObjectDetail {
+                intake_id: Some("archived-intake".to_owned()),
+                recorded_at: Some(old),
+                ..ObjectDetail::default()
+            },
+        )
         .await
         .expect("an old completion records");
     server
@@ -6703,7 +6722,7 @@ async fn deleted_objects_survive_completion_replay() {
         "the old completion is published in its own day's partition, months back"
     );
     assert_eq!(
-        stored_now(&inventory, tenant).await,
+        standalone_now(&inventory, tenant).await,
         before_old + 29,
         "an object completed months ago is still stored now"
     );
@@ -6729,26 +6748,19 @@ async fn deleted_objects_survive_completion_replay() {
             .expect("usage request builds");
         let (status, body) = send_json(server, &jwt, request).await;
         assert_eq!(status, StatusCode::OK, "{body}");
-        reported.push(body["storage"]["stored_bytes"].as_u64());
+        reported.push(body["storage"]["standalone_bytes"].as_u64());
     }
     assert_eq!(
         reported,
         [Some(before_old + 29); 2],
         "current storage holds the old object whichever month is selected"
     );
-    inventory
-        .record(
-            tenant,
-            Attribution::unresolved(),
-            &[ObjectFact {
-                intake: None,
-                ..unowned(ObjectState::Deleted)
-            }],
-        )
+    server
+        .record_object_for_test(&unowned, ObjectState::Deleted, 0, ObjectDetail::default())
         .await
         .expect("the path deletion records");
     assert_eq!(
-        stored_now(&inventory, tenant).await,
+        standalone_now(&inventory, tenant).await,
         before_old + 29 - 11,
         "a deletion naming one path removes only that path"
     );
@@ -6762,24 +6774,24 @@ async fn deleted_objects_survive_completion_replay() {
     let (status, body) = send_json(server, &prompt.jwt, complete_request(upload_id)).await;
     assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
     assert_eq!(body["code"], "WYRD_STORAGE_404_OBJECT_NOT_FOUND");
-    let stale = ObjectFact {
-        storage_path,
-        upload_id: Some(UploadId::from_uuid(upload_id).to_string()),
-        backend: server.state().storage.backend().to_string(),
-        sha256: Some(
-            base64::engine::general_purpose::STANDARD.encode(sha2::Sha256::digest(prompt.artifact)),
-        ),
-        size_bytes: i64::try_from(prompt.artifact.len()).expect("artifact size fits"),
-        content_type: Some("text/plain".to_owned()),
-        sse_marker: None,
-        origin: ObjectOrigin::CardFile,
-        card_uid: Some(prompt.card_uid.clone()),
-        relative_path: Some("prompt.txt".to_owned()),
-        state: ObjectState::Completed,
-        intake: None,
-    };
-    inventory
-        .record(tenant, Attribution::unresolved(), &[stale])
+    let stale = tenant_path::validate(&storage_path, tenant).expect("the Card file path validates");
+    server
+        .record_object_for_test(
+            &stale,
+            ObjectState::Completed,
+            u64::try_from(prompt.artifact.len()).expect("artifact size fits"),
+            ObjectDetail {
+                upload_id: Some(UploadId::from_uuid(upload_id).to_string()),
+                sha256: Some(
+                    base64::engine::general_purpose::STANDARD
+                        .encode(sha2::Sha256::digest(prompt.artifact)),
+                ),
+                content_type: Some("text/plain".to_owned()),
+                intake_id: Some(UploadId::from_uuid(upload_id).to_string()),
+                recorded_at: Some(completed_at),
+                ..ObjectDetail::default()
+            },
+        )
         .await
         .expect("a completion acknowledged after deletion still records");
     let objects = inventory
@@ -6789,6 +6801,230 @@ async fn deleted_objects_survive_completion_replay() {
     assert!(objects.deleted);
     assert!(objects.files.is_empty());
     assert_eq!(objects.envelope, None);
+    assert_eq!(
+        standalone_now(&inventory, tenant).await,
+        before_old + 29 - 11 - card_bytes,
+        "a deleted Card's objects are no longer stored, even after a late completion"
+    );
+
+    prompt
+        .server
+        .shutdown()
+        .await
+        .expect("test server shuts down");
+}
+
+/// DELETE standalone File `upload_id` as `jwt`, returning the status and
+/// the problem body, `Null` for an empty success.
+///
+/// # Panics
+/// Panics when the request does not respond or a non-empty body is not JSON.
+async fn delete_standalone_file(
+    server: &WyrdTestServer,
+    jwt: &str,
+    upload_id: &str,
+) -> (StatusCode, Value) {
+    let request = Request::builder()
+        .method(Method::DELETE)
+        .uri(format!("/v1/storage/files/{upload_id}"))
+        .body(Body::empty())
+        .expect("deletion request builds");
+    let response = server
+        .oneshot_authenticated(jwt, request)
+        .await
+        .expect("request responds");
+    let status = response.status();
+    let bytes = to_bytes(response.into_body(), 1 << 20)
+        .await
+        .expect("response body reads");
+    let body = if bytes.is_empty() {
+        Value::Null
+    } else {
+        serde_json::from_slice(&bytes).expect("problem body is JSON")
+    };
+    (status, body)
+}
+
+/// Sign in a user of the server's tenant holding `roles`.
+///
+/// # Panics
+/// Panics when the bootstrap fails or returns a non-user principal.
+async fn user_jwt(server: &WyrdTestServer, name: &str, roles: &[&str]) -> String {
+    let Bootstrap::User { jwt, .. } = server
+        .bootstrap_user(name, roles)
+        .await
+        .expect("user bootstraps")
+    else {
+        panic!("user bootstrap returned a non-user principal");
+    };
+    jwt
+}
+
+/// Whether the tenant still holds the upload row of `upload_id`.
+///
+/// # Panics
+/// Panics when the tenant connection, query, or commit fails.
+async fn upload_row_exists(server: &WyrdTestServer, upload_id: &str) -> bool {
+    let id = upload_id
+        .parse::<UploadId>()
+        .and_then(|id| id.as_uuid())
+        .expect("an upload id");
+    let mut conn = server
+        .tenant_conn_for(server.data_tenant_id())
+        .await
+        .expect("tenant connection opens");
+    let exists: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM wyrd.storage_multipart_uploads WHERE id = $1)",
+    )
+    .bind(id)
+    .fetch_one(&mut **conn.transaction())
+    .await
+    .expect("upload row reads");
+    conn.commit().await.expect("assertion transaction commits");
+    exists
+}
+
+/// Waits until the inventory no longer serves `bytes` as a File, which
+/// follows the confirmed deletion's fact becoming visible.
+///
+/// # Panics
+/// Panics when an inventory read fails or the File is still served.
+async fn wait_file_unserved(server: &WyrdTestServer, bytes: &[u8]) {
+    let inventory = ObjectInventory::new(server.state());
+    let size = u64::try_from(bytes.len()).expect("size fits");
+    for _ in 0..40 {
+        server
+            .flush_bifrost()
+            .await
+            .expect("inventory rows publish");
+        let served = inventory
+            .file_object(server.data_tenant_id(), &Sha256Hex::digest(bytes), size)
+            .await
+            .expect("inventory reads");
+        if served.is_none() {
+            return;
+        }
+        sleep(Duration::from_millis(250)).await;
+    }
+    panic!("a deleted File is still served from the inventory");
+}
+
+#[tokio::test(flavor = "current_thread")]
+/// Only a grant naming `storage:delete` deletes a standalone File, and only
+/// the caller's own completed File bound to no Card.
+///
+/// A built-in admin holding only the wildcard and a `verifier:run` holder
+/// are refused and the File survives. An admin also granted
+/// `storage:delete` is refused a Card's file (409) and another tenant's File
+/// (404), both left intact, then deletes the File: its bytes, upload row and
+/// inventory entry are gone and a repeat answers 404. A deletion whose
+/// object was already removed by an earlier attempt finishes on retry.
+///
+/// # Panics
+/// Panics when setup or a request fails, or when a refused deletion changes
+/// anything or an accepted one leaves the File behind.
+async fn explicit_storage_delete_removes_only_standalone_files() {
+    let prompt = declare_artifact_prompt("file-delete").await;
+    let server = &prompt.server;
+    let root = prompt.storage_root.path();
+    let document: &[u8] = b"{\"answer\": 1}";
+    let stored = crate::pg_verification_routes::upload_file(server, &prompt.jwt, document).await;
+    let upload_id = stored
+        .rsplit('/')
+        .next()
+        .expect("the path ends in its upload")
+        .to_owned();
+    assert!(root.join(&stored).exists());
+
+    server
+        .seed_role(
+            "file_runner",
+            &[wyrd_runtime::Permission::verifier_run_any()],
+        )
+        .await
+        .expect("runner role seeds");
+    server
+        .seed_role(
+            "file_deleter",
+            &[wyrd_runtime::Permission::storage_delete()],
+        )
+        .await
+        .expect("deleter role seeds");
+    let runner = user_jwt(server, "file-runner", &["file_runner"]).await;
+    let wildcard = user_jwt(server, "file-wildcard", &["admin"]).await;
+    let deleter = user_jwt(server, "file-deleter", &["admin", "file_deleter"]).await;
+    for jwt in [&runner, &wildcard] {
+        let (status, body) = delete_standalone_file(server, jwt, &upload_id).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        assert_eq!(body["code"], "WYRD_PERMISSION_403_DENIED_RBAC");
+    }
+    assert!(
+        root.join(&stored).exists(),
+        "a refused deletion leaves the File"
+    );
+
+    let (card_upload, card_path) = completed_upload(server, &prompt.card_uid).await;
+    let (status, body) = delete_standalone_file(
+        server,
+        &deleter,
+        &UploadId::from_uuid(card_upload).to_string(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["code"], "WYRD_STORAGE_409_UPLOAD_CARD_OWNED");
+    assert!(
+        root.join(&card_path).exists(),
+        "a Card file is deleted with its Card"
+    );
+
+    let other = server
+        .seed_tenant("file-delete-other")
+        .await
+        .expect("tenant seeds");
+    let foreign = server
+        .bootstrap_service_in_tenant(other, "file-delete-foreign", &["editor"])
+        .await
+        .expect("foreign editor bootstraps");
+    let foreign_jwt = server
+        .exchange_api_key(foreign.api_key().expect("foreign editor has an API key"))
+        .await
+        .expect("rootless exchange succeeds");
+    let foreign_stored =
+        crate::pg_verification_routes::upload_file(server, &foreign_jwt, document).await;
+    let foreign_upload = foreign_stored.rsplit('/').next().expect("an upload id");
+    let (status, body) = delete_standalone_file(server, &deleter, foreign_upload).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    assert_eq!(body["code"], "WYRD_STORAGE_404_UPLOAD_NOT_FOUND");
+    assert!(
+        root.join(&foreign_stored).exists(),
+        "another tenant's File survives"
+    );
+
+    let (status, body) = delete_standalone_file(server, &deleter, &upload_id).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    assert!(!root.join(&stored).exists(), "the File's bytes are deleted");
+    assert!(!upload_row_exists(server, &upload_id).await);
+    wait_file_unserved(server, document).await;
+    let (status, body) = delete_standalone_file(server, &deleter, &upload_id).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+
+    let retried: &[u8] = b"{\"answer\": 2}";
+    let stored = crate::pg_verification_routes::upload_file(server, &prompt.jwt, retried).await;
+    let upload_id = stored.rsplit('/').next().expect("an upload id").to_owned();
+    server
+        .state()
+        .storage
+        .delete_object(
+            &tenant_path::validate_evidence(&stored, server.data_tenant_id())
+                .expect("the File path validates"),
+        )
+        .await
+        .expect("an earlier attempt deletes the object");
+    assert!(upload_row_exists(server, &upload_id).await);
+    let (status, body) = delete_standalone_file(server, &deleter, &upload_id).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    assert!(!upload_row_exists(server, &upload_id).await);
+    wait_file_unserved(server, retried).await;
 
     prompt
         .server
@@ -7085,22 +7321,22 @@ async fn compensation_records_inventory_deletion() {
     assert_eq!(finished.0, "failed");
     assert_eq!(finished.2, "idle");
 
-    let stale = ObjectFact {
-        storage_path: path_a,
-        upload_id: Some(UploadId::from_uuid(upload_a).to_string()),
-        backend: server.state().storage.backend().to_string(),
-        sha256: Some(base64::engine::general_purpose::STANDARD.encode(sha2::Sha256::digest(b"a"))),
-        size_bytes: 1,
-        content_type: Some("text/plain".to_owned()),
-        sse_marker: None,
-        origin: ObjectOrigin::CardFile,
-        card_uid: Some(card_uid.clone()),
-        relative_path: Some("a.txt".to_owned()),
-        state: ObjectState::Completed,
-        intake: None,
-    };
-    ObjectInventory::new(server.state())
-        .record(server.data_tenant_id(), Attribution::unresolved(), &[stale])
+    let stale = tenant_path::validate(&path_a, server.data_tenant_id())
+        .expect("the Card file path validates");
+    server
+        .record_object_for_test(
+            &stale,
+            ObjectState::Completed,
+            1,
+            ObjectDetail {
+                upload_id: Some(UploadId::from_uuid(upload_a).to_string()),
+                sha256: Some(
+                    base64::engine::general_purpose::STANDARD.encode(sha2::Sha256::digest(b"a")),
+                ),
+                content_type: Some("text/plain".to_owned()),
+                ..ObjectDetail::default()
+            },
+        )
         .await
         .expect("a replayed completion records");
     let objects = ObjectInventory::new(server.state())

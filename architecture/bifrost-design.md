@@ -2413,18 +2413,30 @@ slot reserved before preparation, and only that record's acknowledgement
 admits the execution, in the transaction that moves the expected schedule
 cursor or consumes the selected pending group generation. A runner that
 still finds the record unreadable retries it as evidence unavailable.
-`bifrost.storage.objects` is the one completed-object inventory:
-each Card file completion, Card envelope write, and Card deletion stages one
-row (a retained Gateway capture object also stages a `gateway_capture` row,
-unreserved and unwaited like its capture record), keyed by `storage_path` and bound to its Card through `subject_card_uid`
-and `relative_path`, and a deletion row dominates every completion of that
-Card, earlier or later. A Card file's intake row carries the principals of
+`bifrost.storage.objects` is the one physical object inventory. Every
+Wyrd-managed object store, standalone and Bifrost, is wrapped by one recorded
+storage boundary that stages one row for each confirmed physical creation or
+deletion: Card files, Card envelopes, verification Files (`file_upload`), RUM
+sources, retained Gateway captures, and Bifrost data and metadata files
+(`bifrost_data`, `bifrost_metadata`). The trusted object path, never a caller,
+decides the origin; the inventory table's own files, the reserved system
+tenant's tables, and the review cache are never recorded. The boundary
+reserves an outbox slot without waiting before each mutation, and a full
+reservation refuses the mutation with the retryable
+`WYRD_STORAGE_503_BACKEND_UNAVAILABLE`. A failed or uncertain operation, a
+create that finds its object present, and multipart parts record nothing; a
+multipart completion records once, a bulk delete records only the members the
+backend confirmed, and a replay keeps its confirmed-effect `recorded_at`. Rows
+are keyed by `storage_path` and bound to a Card through `subject_card_uid`
+and `relative_path`; a Card deletion also stages one Card-wide deletion row
+that dominates every completion of that Card, earlier or later. A Card file's intake row carries the principals of
 the user who declared the Card and started its upload, whichever path
 completes it (the completion request or Card activation), so a second
 completion is the same row and Scribe absorbs it as a replay; the completing
 caller's accountability stays in the audit log. Each row is staged on its own reserved outbox slot,
-so audit traffic cannot shed it. A completion returns only after Scribe
-acknowledges its own inventory row, waiting for the slot and the
+so audit traffic cannot shed it. An upload completion, a Card activation, a Card
+envelope write, and a Card deletion return only after Scribe acknowledges
+their own inventory rows, waiting for the slot and the
 acknowledgement at most half the query deadline and otherwise
 answering `WYRD_VALA_503_BIFROST_WRITER_UNAVAILABLE`; no other producer waits
 on it. Card reads never read the inventory; they serve the Card's declared

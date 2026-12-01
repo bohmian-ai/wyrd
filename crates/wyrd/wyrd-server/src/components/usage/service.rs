@@ -26,8 +26,8 @@ use vala_sql::queries::usage::{UsageBacklog, UsageCustody};
 use wyrd_runtime::Permission;
 use wyrd_runtime::principal::PrincipalId;
 use wyrd_spec::DataTenantId;
+use wyrd_spec::accounting::Decimal;
 use wyrd_spec::error::WyrdError;
-use wyrd_spec::gateway::GatewayDecimal;
 use wyrd_spec::usage::{
     USAGE_HOURLY_TABLE, USAGE_METER_VERSION, UsageBucket, UsageFreshness, UsageGranularity,
     UsageQuery, UsageReport, UsageSource, UsageSourceTotal, UsageStorage, UsageStoragePeriod,
@@ -135,7 +135,7 @@ impl<'s> UsageReports<'s> {
             stored_bytes: stored.values().sum(),
             standalone_bytes: stored
                 .iter()
-                .filter(|(origin, _)| origin.standalone())
+                .filter(|(origin, _)| !origin.is_bifrost())
                 .map(|(_, bytes)| bytes)
                 .sum(),
             measured_at: now,
@@ -143,14 +143,14 @@ impl<'s> UsageReports<'s> {
         };
         let standalone_time: u128 = accrued
             .iter()
-            .filter(|(origin, _)| origin.standalone())
+            .filter(|(origin, _)| !origin.is_bifrost())
             .map(|(_, time)| time)
             .sum();
         let storage_period = UsageStoragePeriod {
             from: query.from,
             to: query.to,
             measured_through,
-            standalone_byte_microseconds: GatewayDecimal::new(&standalone_time.to_string())
+            standalone_byte_microseconds: Decimal::new(&standalone_time.to_string())
                 .map_err(|error| unavailable(&error))?,
             provisional: measured_through < query.to,
         };

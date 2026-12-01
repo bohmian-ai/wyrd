@@ -22,13 +22,12 @@ use serde_json::{Value, json};
 use sha2::Digest as _;
 use uuid::Uuid;
 use wyrd_runtime::Permission;
-use wyrd_server::components::storage::inventory::{
-    ObjectFact, ObjectInventory, ObjectOrigin, ObjectState,
-};
 use wyrd_spec::auth::{Attribution, PermissionScope, PrincipalId, Sha256Hex, TokenAudience};
 use wyrd_spec::ids::{BindingId, CardUid, DataTenantId, ExecutionId};
 use wyrd_spec::reference::CardRef;
+use wyrd_spec::storage::{ObjectDetail, ObjectState};
 use wyrd_sql::queries::cards::card_scopes;
+use wyrd_storage::tenant_path;
 use wyrd_testing::verification::{Published, VerificationFixture};
 use wyrd_testing::{Bootstrap, WyrdTestServer};
 
@@ -1253,50 +1252,33 @@ async fn file_reuse_requires_completed_file_inventory() {
     .await;
     assert_not_ready(status, &unready);
 
-    let state = server.state();
     let tenant = server.data_tenant_id();
-    let fact =
-        |storage_path: String, origin, card_uid: Option<CardUid>, object: ObjectState| ObjectFact {
-            storage_path,
-            upload_id: None,
-            backend: state.storage.backend().to_string(),
-            sha256: (object == ObjectState::Completed).then(|| {
-                base64::Engine::encode(
-                    &base64::engine::general_purpose::STANDARD,
-                    sha2::Sha256::digest(DOCUMENT),
-                )
-            }),
-            size_bytes: i64::try_from(DOCUMENT.len()).expect("the document size fits"),
-            content_type: None,
-            sse_marker: None,
-            origin,
-            relative_path: card_uid.as_ref().map(|_| "doc.json".to_owned()),
-            card_uid,
-            state: object,
-            intake: None,
-        };
-    let card_path = format!("{tenant}/cards/{}/doc.json", fixture.service);
-    ObjectInventory::new(state)
-        .record(
+    let detail = |sha256: Option<String>| ObjectDetail {
+        attribution: Some(Attribution::direct(PrincipalId::new(writer))),
+        sha256,
+        ..ObjectDetail::default()
+    };
+    let digest = base64::Engine::encode(
+        &base64::engine::general_purpose::STANDARD,
+        sha2::Sha256::digest(DOCUMENT),
+    );
+    let size = u64::try_from(DOCUMENT.len()).expect("the document size fits");
+    for relative in ["doc.json", "blob/doc.json"] {
+        let card_path = tenant_path::validate(
+            &tenant_path::build(tenant, fixture.service.as_str(), relative),
             tenant,
-            Attribution::direct(PrincipalId::new(writer)),
-            &[
-                fact(
-                    card_path.clone(),
-                    ObjectOrigin::CardFile,
-                    Some(fixture.service.clone()),
-                    ObjectState::Completed,
-                ),
-                fact(
-                    card_path,
-                    ObjectOrigin::CardEnvelope,
-                    Some(fixture.service.clone()),
-                    ObjectState::Completed,
-                ),
-            ],
         )
-        .await
-        .expect("the Card objects record");
+        .expect("the Card path validates");
+        server
+            .record_object_for_test(
+                &card_path,
+                ObjectState::Completed,
+                size,
+                detail(Some(digest.clone())),
+            )
+            .await
+            .expect("the Card objects record");
+    }
     let (status, card_only) = plan_file(&server, &jwt, DOCUMENT).await;
     assert_eq!(status, StatusCode::OK, "{card_only}");
     planned_upload(&card_only);
@@ -1335,16 +1317,12 @@ async fn file_reuse_requires_completed_file_inventory() {
     assert_eq!(status, StatusCode::OK, "{resized}");
     planned_upload(&resized);
 
-    ObjectInventory::new(state)
-        .record(
-            tenant,
-            Attribution::direct(PrincipalId::new(writer)),
-            &[fact(
-                completed,
-                ObjectOrigin::FileUpload,
-                None,
-                ObjectState::Deleted,
-            )],
+    server
+        .record_object_for_test(
+            &tenant_path::validate_evidence(&completed, tenant).expect("the File path validates"),
+            ObjectState::Deleted,
+            0,
+            detail(None),
         )
         .await
         .expect("the deletion records");

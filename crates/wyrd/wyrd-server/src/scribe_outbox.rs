@@ -1722,7 +1722,7 @@ impl ScribeSink {
                 // retried completion is absorbed rather than counted again.
                 ScribeWrite::Object { row, .. } => row
                     .text(vala_bifrost_redux::tables::storage::INTAKE_ID)
-                    .map(crate::components::storage::inventory::ObjectIntake::batch_key),
+                    .map(crate::components::storage::inventory::intake_batch_key),
                 ScribeWrite::ExecutionInputs { row, .. }
                     if row.row.text("origin") == Some("pull_request") =>
                 {
@@ -2528,9 +2528,11 @@ mod tests {
     use crate::components::gateway::CallCapture;
     use crate::components::gateway::capture_tests::{facts, policy};
     use crate::components::gateway::recording::{Received, RecordingScribe, TableGate};
-    use crate::components::storage::inventory::{ObjectFact, ObjectOrigin, ObjectState};
     use crate::grpc::capture_peer::ScribeCapturePeerGrpc;
     use crate::verification::results::{InputRecord, ResultPayloadBuilder, ResultRun};
+    use wyrd_spec::storage::{
+        ObjectDetail, ObjectFact, ObjectOrigin, ObjectState, StorageBackendKind,
+    };
 
     /// One validated `Metadata` capture for `tenant`: a call row naming its
     /// own admitting request and one attempt span.
@@ -3509,32 +3511,25 @@ mod tests {
 
     /// One completed storage object write at `path`, and the receiver its
     /// acknowledgement fires.
-    ///
-    /// # Panics
-    ///
-    /// Panics when the fact does not project.
     fn object(path: &str) -> (ScribeWrite, tokio::sync::oneshot::Receiver<()>) {
         let fact = ObjectFact {
             storage_path: path.to_owned(),
-            upload_id: None,
-            backend: "local".to_owned(),
-            sha256: Some(base64::engine::general_purpose::STANDARD.encode([7; 32])),
+            backend: StorageBackendKind::Local,
             size_bytes: 1,
-            content_type: None,
-            sse_marker: None,
             origin: ObjectOrigin::CardFile,
+            state: ObjectState::Completed,
+            recorded_at: chrono::Utc::now(),
             card_uid: Some(uid()),
             relative_path: Some("a.txt".to_owned()),
-            state: ObjectState::Completed,
-            intake: None,
+            detail: ObjectDetail {
+                attribution: Some(background()),
+                sha256: Some(base64::engine::general_purpose::STANDARD.encode([7; 32])),
+                ..ObjectDetail::default()
+            },
         };
-        let (sender, acked) = tokio::sync::oneshot::channel();
-        let write = ScribeWrite::Object {
-            row: fact.row().expect("the fact projects"),
-            attribution: background(),
-            acked: Mutex::new(Some(sender)),
-        };
-        (write, acked)
+        let (acked, receiver) = tokio::sync::oneshot::channel();
+        let write = ScribeWrite::from(wyrd_runtime::objects::StagedObject { fact, acked });
+        (write, receiver)
     }
 
     /// Whether `acked` has not fired yet.

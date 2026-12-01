@@ -960,6 +960,12 @@ pub async fn compose_bifrost(
         Some(postgres.wyrd().clone()),
         Some(bifrost_resources.process().memory()),
     );
+    // Every confirmed Bifrost object effect is recorded on the outbox from
+    // here on, before any role writes; standalone storage binds when the
+    // application state is assembled.
+    bifrost_storage
+        .recorder()
+        .bind(Arc::new(Arc::clone(&scribe_outbox)));
     let scribe = if let Some(parts) = scribe {
         let fragment_security_audit = Arc::new(
             crate::oracle::PostgresPeerSecurityAudit::try_new(

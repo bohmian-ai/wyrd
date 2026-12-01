@@ -4054,7 +4054,11 @@ async fn baseline_artifact(server: &WyrdTestServer, seed: &VerificationFixture, 
     let storage = &server.state().storage;
     let object = wyrd_storage::tenant_path::validate(&path, seed.tenant()).expect("valid path");
     storage
-        .put_object(&object, bytes.clone())
+        .put_object(
+            &object,
+            bytes.clone(),
+            wyrd_spec::storage::ObjectDetail::default(),
+        )
         .await
         .expect("artifact writes");
     let superuser = server

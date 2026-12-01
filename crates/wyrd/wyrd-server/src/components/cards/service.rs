@@ -44,7 +44,7 @@ use wyrd_spec::registry::{
     validate_artifact_manifest,
 };
 use wyrd_spec::request_id::RequestId;
-use wyrd_spec::storage::{UploadId, UploadInitRequest, UploadPlan};
+use wyrd_spec::storage::{ObjectDetail, ObjectState, UploadId, UploadInitRequest, UploadPlan};
 use wyrd_spec::vala::api::RegisterTableRequest;
 use wyrd_spec::verification::{GroupEndSettings, GroupSource};
 use wyrd_sql::CardStatus;
@@ -75,9 +75,9 @@ use wyrd_sql::queries::verification::{
     BindingActivation, FrozenTarget, NewBinding, owner_binding_ids, project_bindings,
 };
 use wyrd_sql::row_types::cards::{CardRow, ParsedCardRow};
-use wyrd_storage::StorageError;
 use wyrd_storage::service::{reconcile_upload, upload_abort, upload_init};
 use wyrd_storage::tenant_path;
+use wyrd_storage::{ObjectAcks, StorageError};
 use wyrd_types::json_schema_to_fieldspec;
 
 use crate::audit;
@@ -92,9 +92,6 @@ use crate::components::cards::resolve::{
 };
 use crate::components::cards::routes::authorize_card_at;
 use crate::components::github::service::GithubConnections;
-use crate::components::storage::inventory::{
-    ObjectFact, ObjectInventory, ObjectOrigin, ObjectState,
-};
 use crate::components::storage::routes::storage_caller;
 use crate::state::{AppState, registry_db_error};
 
@@ -3005,15 +3002,15 @@ fn validate_card_completion_status(
     Ok(())
 }
 
-/// Verify every manifest against the server-owned storage state, complete
-/// each upload through the shared storage completion owner, and record every
-/// file in the object inventory before activation, under `card`'s creation
+/// Verify every manifest against the server-owned storage state and
+/// complete each upload through the shared storage completion owner, which
+/// records every file in the object inventory under `card`'s creation
 /// attribution, the principals that started its uploads, as the completion
-/// route records them.
+/// route records them; activation waits for those acknowledgements.
 ///
 /// # Errors
 /// Returns the manifest verification and storage completion failures, and
-/// the inventory's retryable write failure.
+/// the inventory's retryable acknowledgement failure.
 async fn verify_card_manifests(
     state: &AppState,
     caller: &Caller,
@@ -3021,7 +3018,7 @@ async fn verify_card_manifests(
     manifests: &[CardManifestCompletionRow],
 ) -> Result<(), WyrdError> {
     let card_uid = &card.card_uid;
-    let mut facts = Vec::with_capacity(manifests.len());
+    let mut acks = ObjectAcks::default();
     for manifest in manifests {
         verify_manifest_storage(state, caller, card_uid, manifest).await?;
         let Some(upload_id) = manifest.upload_id else {
@@ -3029,29 +3026,20 @@ async fn verify_card_manifests(
         };
         // ponytail: completion re-heads each object verify_manifest_storage
         // already headed; fold the checks together if Card fan-out grows.
-        let upload_id = UploadId::from_uuid(upload_id);
-        let stored = reconcile_upload(
-            &state.storage,
-            state.postgres.wyrd(),
-            &storage_caller(caller),
-            upload_id.clone(),
-        )
-        .await?
-        .stored;
         // Activation may be the upload's first completion, so it records the
         // same intake the completion route does; whichever lands second is
         // absorbed by the intake's Scribe fence.
-        facts.push(crate::components::storage::routes::completed_card_file(
-            state,
-            caller.data_tenant_id,
-            &upload_id,
-            &stored,
-            card_uid.clone(),
-        )?);
+        let (_, completed) = reconcile_upload(
+            &state.storage,
+            state.postgres.wyrd(),
+            &storage_caller(caller),
+            UploadId::from_uuid(upload_id),
+            card.attribution,
+        )
+        .await?;
+        acks.extend(completed);
     }
-    ObjectInventory::new(state)
-        .record(caller.data_tenant_id, card.attribution, &facts)
-        .await
+    acks.wait(state.settings.limits.timeout / 2).await
 }
 
 /// Ensure the immutable Card blob exists before activation.
@@ -3203,24 +3191,41 @@ fn card_blob_path(caller: &Caller, card: &ParsedCardRow) -> String {
 }
 
 /// Record the existing lifecycle's deletion of every object of `card` in the
-/// object inventory, which no later completion replay undoes.
+/// object inventory, at its envelope path through the shared storage
+/// recorder, which no later completion replay undoes.
+///
+/// It is recorded after cleanup confirmed every object gone, and waits for
+/// its acknowledgement, so the Card's deletion survives a lost per-object
+/// fact.
 ///
 /// # Errors
-/// Returns the inventory's retryable write failure; the caller's cleanup
-/// reconciliation retries it.
+/// Returns the inventory's retryable capacity or acknowledgement failure;
+/// the caller's cleanup reconciliation retries it.
 async fn record_card_deletion(
     state: &AppState,
     caller: &Caller,
     card: &ParsedCardRow,
 ) -> Result<(), WyrdError> {
-    let deleted = ObjectFact::deleted(
-        &card.card_uid,
-        card_blob_path(caller, card),
-        state.storage.backend().to_string(),
-    );
-    ObjectInventory::new(state)
-        .record(caller.data_tenant_id, caller.attribution(), &[deleted])
-        .await
+    let path = tenant_path::validate(&card_blob_path(caller, card), caller.data_tenant_id)
+        .map_err(|error| {
+            WyrdError::internal(format!("card blob path failed validation: {error}"))
+        })?;
+    let mut acks = ObjectAcks::default();
+    if let Some(pending) = state
+        .storage
+        .reserve_fact(&path)
+        .map_err(map_storage_error)?
+    {
+        acks.push(pending.confirm(
+            ObjectState::Deleted,
+            0,
+            ObjectDetail {
+                attribution: Some(caller.attribution()),
+                ..ObjectDetail::default()
+            },
+        ));
+    }
+    acks.wait(state.settings.limits.timeout / 2).await
 }
 
 /// Remove the deterministic blob written before a declaration failure.
@@ -3431,18 +3436,19 @@ fn immutable_card_blob_bytes(card: Card) -> Result<Vec<u8>, WyrdError> {
 
 /// Persist the immutable resolved Card envelope and return its stable URI.
 ///
-/// Writes the deterministic envelope bytes, then records the envelope in
-/// `bifrost.storage.objects` and returns only after that row is
-/// acknowledged. A failed write records the blob failure on the Card row.
-/// An unacknowledged record leaves the bytes written but no URI returned;
-/// rewriting the same deterministic path and recording again is safe.
+/// Writes the deterministic envelope bytes, whose confirmed write the shared
+/// storage boundary records in `bifrost.storage.objects`, and returns only
+/// after that row is acknowledged. A failed write records the blob failure
+/// on the Card row. An unacknowledged record leaves the bytes written but no
+/// URI returned; rewriting the same deterministic path records again.
 ///
 /// # Errors
 /// Returns an internal error when the blob path, stored spec hash, or size is
 /// invalid or the envelope cannot be serialized, the registry errors of
 /// recording a blob failure, the mapped storage error when the write fails,
-/// and `WYRD_VALA_503_BIFROST_WRITER_UNAVAILABLE` when the envelope's
-/// inventory row is not acknowledged in time.
+/// including the retryable refusal of a full inventory, and
+/// `WYRD_VALA_503_BIFROST_WRITER_UNAVAILABLE` when the envelope's inventory
+/// row is not acknowledged in time.
 async fn write_card_blob(
     state: &AppState,
     caller: &Caller,
@@ -3477,40 +3483,35 @@ async fn write_card_blob(
         status: None,
     };
     let bytes = immutable_card_blob_bytes(envelope)?;
-    let envelope = ObjectFact {
-        storage_path: blob_path.clone(),
-        upload_id: None,
-        backend: state.storage.backend().to_string(),
-        sha256: None,
-        size_bytes: i64::try_from(bytes.len())
-            .map_err(|_| WyrdError::internal("card blob size overflows"))?,
+    let detail = ObjectDetail {
+        attribution: Some(caller.attribution()),
         content_type: Some("application/json".to_owned()),
-        sse_marker: None,
-        origin: ObjectOrigin::CardEnvelope,
-        card_uid: Some(card.card_uid.clone()),
-        relative_path: None,
-        state: ObjectState::Completed,
-        intake: None,
+        ..ObjectDetail::default()
     };
-    if let Err(error) = state.storage.put_object(&validated, bytes).await {
-        let mut conn = state
-            .postgres
-            .tenant_conn(caller.data_tenant_id)
-            .await
-            .map_err(registry_db_error)?;
-        tracing::warn!(
-            card_uid = %card.card_uid,
-            blob_path = %blob_path,
-            %error,
-            "immutable card blob write failed"
-        );
-        record_blob_failure(&mut conn, &card.card_uid).await?;
-        conn.commit().await.map_err(registry_db_error)?;
-        return Err(map_storage_error(error));
-    }
-    ObjectInventory::new(state)
-        .record(caller.data_tenant_id, caller.attribution(), &[envelope])
-        .await?;
+    let acks = match state
+        .storage
+        .put_object_acked(&validated, bytes, detail)
+        .await
+    {
+        Ok(acks) => acks,
+        Err(error) => {
+            let mut conn = state
+                .postgres
+                .tenant_conn(caller.data_tenant_id)
+                .await
+                .map_err(registry_db_error)?;
+            tracing::warn!(
+                card_uid = %card.card_uid,
+                blob_path = %blob_path,
+                %error,
+                "immutable card blob write failed"
+            );
+            record_blob_failure(&mut conn, &card.card_uid).await?;
+            conn.commit().await.map_err(registry_db_error)?;
+            return Err(map_storage_error(error));
+        }
+    };
+    acks.wait(state.settings.limits.timeout / 2).await?;
     Ok(format!("wyrd://{blob_path}"))
 }
 

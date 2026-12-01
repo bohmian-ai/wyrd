@@ -26,7 +26,6 @@ use chrono::{DateTime, Utc};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
-use uuid::Uuid;
 use vala_bifrost_redux::tables::DomainTable;
 use vala_bifrost_redux::tables::gateway::{CallsTable, REQUEST_PAYLOAD, RESPONSE_PAYLOAD};
 use vala_bifrost_redux::tables::signal::correlation_fields;
@@ -44,12 +43,14 @@ use wyrd_spec::gateway::{
 };
 use wyrd_spec::ids::CardUid;
 use wyrd_spec::request_id::RequestId;
+use wyrd_spec::storage::ObjectDetail;
 use wyrd_spec::trace::TraceContext;
 use wyrd_spec::vala::ids::RunId;
 use wyrd_spec::vala::{
     DEPLOYMENT_ENVIRONMENT, RUN_ID, SUBJECT_CARD_UID, WORKLOAD_CARD_UID, WYRD_REQUEST_ID,
 };
 use wyrd_storage::StorageError;
+use wyrd_storage::recorded::CAPTURED_OBJECT_OWNER;
 use wyrd_storage::tenant_path::{self, ValidatedPath};
 use wyrd_tonic::otlp::common::v1::any_value::Value as AnyValueKind;
 use wyrd_tonic::otlp::common::v1::{AnyValue, InstrumentationScope, KeyValue};
@@ -61,7 +62,6 @@ use wyrd_tonic::otlp::trace::v1::{ResourceSpans, ScopeSpans, Span, Status};
 use super::GatewayRecorder;
 use super::invocation::GatewayCallContext;
 use super::routes::SerializedLength;
-use crate::components::storage::inventory::{ObjectFact, ObjectIntake, ObjectOrigin, ObjectState};
 use crate::scribe_outbox::{Owner, ScribeTable, project_spans};
 use crate::state::AppState;
 
@@ -709,9 +709,8 @@ impl CallCapture {
     }
 
     /// Writes and verifies every object the row references, then releases
-    /// their bytes so the staged record holds only the row and spans, and
-    /// returns each object's inventory completion for the caller to stage
-    /// with the record.
+    /// their bytes so the staged record holds only the row and spans; the
+    /// shared storage boundary records each object it writes.
     ///
     /// Every referenced object is stored *before* the record is staged, so a
     /// published reference always had bytes behind it. Bytes that persist
@@ -722,22 +721,12 @@ impl CallCapture {
     ///
     /// Returns [`CaptureDrop::Storage`] when any object cannot be stored or
     /// verified; the held bytes are kept.
-    pub(crate) async fn persist(
-        &mut self,
-        state: &AppState,
-    ) -> Result<Vec<ObjectFact>, CaptureDrop> {
-        self.objects.persist(state, self.tenant).await?;
-        let facts = self
-            .objects
-            .facts(state, self.tenant, &self.payload.call_id)?;
+    pub(crate) async fn persist(&mut self, state: &AppState) -> Result<(), CaptureDrop> {
+        self.objects
+            .persist(state, self.tenant, &self.payload.call_id, self.attribution)
+            .await?;
         self.objects = PayloadObjects::default();
-        Ok(facts)
-    }
-
-    /// Subject and actor pair the record, and its objects' inventory rows,
-    /// are stamped with.
-    pub(crate) const fn attribution(&self) -> Attribution {
-        self.attribution
+        Ok(())
     }
 }
 
@@ -816,13 +805,6 @@ pub(crate) async fn request_content(
 pub(crate) fn selects(policy: &GatewayCapturePolicy, field: GatewayPayloadField) -> bool {
     policy.mode == GatewayCaptureMode::Payload && policy.payload_fields.contains(&field)
 }
-
-/// Reserved owner segment of every captured payload object.
-///
-/// Captured objects belong to a tenant's capture stream rather than to any
-/// Card, so they share one fixed owner segment inside the existing tenant-path
-/// grammar instead of widening that shared contract with an optional owner.
-const CAPTURED_OBJECT_OWNER: Uuid = Uuid::from_u128(0x0191_f3a6_7c41_7c9d_9f2e_4b61_0a83_d5e7);
 
 /// Tenant-scoped storage key of the object named by `digest`, or `None` when
 /// the digest is not the canonical `sha256:` form.
@@ -909,56 +891,6 @@ impl PayloadObjects {
         self.objects.keys().cloned().collect()
     }
 
-    /// The inventory completion of every held object under `tenant`, each
-    /// the new intake of call `call_id`.
-    ///
-    /// The intake identity is the call and the object's digest, so staging
-    /// the same capture again is absorbed by its Scribe fence, while another
-    /// call submitting identical bytes is its own intake; the stored object
-    /// is one path, which retained storage counts once.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CaptureDrop::Storage`] when a key cannot be derived or a
-    /// length or digest does not fit its inventory column.
-    fn facts(
-        &self,
-        state: &AppState,
-        tenant: DataTenantId,
-        call_id: &GatewayCallId,
-    ) -> Result<Vec<ObjectFact>, CaptureDrop> {
-        let accepted_at = Utc::now();
-        self.objects
-            .iter()
-            .map(|(reference, bytes)| {
-                let path = object_path(tenant, &reference.digest).ok_or(CaptureDrop::Storage)?;
-                let sha256 = reference
-                    .digest
-                    .strip_prefix("sha256:")
-                    .and_then(|digest| hex::decode(digest).ok())
-                    .map(|digest| STANDARD.encode(digest))
-                    .ok_or(CaptureDrop::Storage)?;
-                Ok(ObjectFact {
-                    storage_path: path.full,
-                    upload_id: None,
-                    backend: state.storage.backend().to_string(),
-                    sha256: Some(sha256),
-                    size_bytes: i64::try_from(bytes.len()).map_err(|_| CaptureDrop::Storage)?,
-                    content_type: Some(reference.content_type.clone()),
-                    sse_marker: None,
-                    origin: ObjectOrigin::GatewayCapture,
-                    card_uid: None,
-                    relative_path: None,
-                    state: ObjectState::Completed,
-                    intake: Some(ObjectIntake {
-                        id: format!("{}/{}", call_id.as_uuid(), reference.digest),
-                        accepted_at,
-                    }),
-                })
-            })
-            .collect()
-    }
-
     /// Persists and verifies every held object under `tenant`.
     ///
     /// An object already stored with identical bytes is left untouched, so a
@@ -966,14 +898,22 @@ impl PayloadObjects {
     /// otherwise the bytes are written and read back, and any disagreement in
     /// content or length fails closed rather than publishing a reference whose
     /// bytes may differ. Keys are tenant-derived, so identical bytes in two
-    /// tenants remain two independent objects.
+    /// tenants remain two independent objects. A write records the object
+    /// under `attribution` as the intake of call `call_id` and the object's
+    /// digest, so a retried write is absorbed by its Scribe fence.
     ///
     /// # Errors
     ///
     /// Returns [`CaptureDrop::Storage`] when a key cannot be derived or any
     /// read, write, or verification fails. The caller's own call, its first
     /// byte, streaming, terminal outcome, and accounting are unaffected.
-    async fn persist(&self, state: &AppState, tenant: DataTenantId) -> Result<(), CaptureDrop> {
+    async fn persist(
+        &self,
+        state: &AppState,
+        tenant: DataTenantId,
+        call_id: &GatewayCallId,
+        attribution: Attribution,
+    ) -> Result<(), CaptureDrop> {
         for (reference, bytes) in &self.objects {
             let path = object_path(tenant, &reference.digest).ok_or(CaptureDrop::Storage)?;
             match state.storage.get_object(&path).await {
@@ -981,9 +921,22 @@ impl PayloadObjects {
                 Err(StorageError::ObjectNotFound { .. }) => {}
                 Ok(_) | Err(_) => return Err(CaptureDrop::Storage),
             }
+            let sha256 = reference
+                .digest
+                .strip_prefix("sha256:")
+                .and_then(|digest| hex::decode(digest).ok())
+                .map(|digest| STANDARD.encode(digest))
+                .ok_or(CaptureDrop::Storage)?;
+            let detail = ObjectDetail {
+                attribution: Some(attribution),
+                sha256: Some(sha256),
+                content_type: Some(reference.content_type.clone()),
+                intake_id: Some(format!("{}/{}", call_id.as_uuid(), reference.digest)),
+                ..ObjectDetail::default()
+            };
             state
                 .storage
-                .put_object(&path, bytes.clone())
+                .put_object(&path, bytes.clone(), detail)
                 .await
                 .map_err(|_| CaptureDrop::Storage)?;
             let stored = state

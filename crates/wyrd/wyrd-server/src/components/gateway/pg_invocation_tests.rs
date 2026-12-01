@@ -4735,13 +4735,21 @@ async fn gateway_payload_objects_are_authorized_convergent_and_stable_when_expir
 
     state
         .storage
-        .put_object(&path, b"replaced-object-bytes".to_vec())
+        .put_object(
+            &path,
+            b"replaced-object-bytes".to_vec(),
+            wyrd_spec::storage::ObjectDetail::default(),
+        )
         .await
         .expect("the stored bytes are replaced under the digest key");
     unavailable(fetch(reader.clone(), digest.clone()).await).await;
     state
         .storage
-        .put_object(&path, PAYLOAD_OBJECT_BYTES.to_vec())
+        .put_object(
+            &path,
+            PAYLOAD_OBJECT_BYTES.to_vec(),
+            wyrd_spec::storage::ObjectDetail::default(),
+        )
         .await
         .expect("the original bytes are restored");
     let foreign_bytes = b"another-tenant-object-bytes";
@@ -4758,6 +4766,7 @@ async fn gateway_payload_objects_are_authorized_convergent_and_stable_when_expir
             )
             .expect("the digest derives a key"),
             foreign_bytes.to_vec(),
+            wyrd_spec::storage::ObjectDetail::default(),
         )
         .await
         .expect("another tenant's object is stored");
@@ -4857,7 +4866,11 @@ async fn gateway_payload_objects_are_authorized_convergent_and_stable_when_expir
     warm(&failing, [tenant]).await;
     failing
         .storage
-        .put_object(&prefix, b"not a directory".to_vec())
+        .put_object(
+            &prefix,
+            b"not a directory".to_vec(),
+            wyrd_spec::storage::ObjectDetail::default(),
+        )
         .await
         .expect("the blocker writes where the object directory must go");
     let (failing, unpublished) = RecordingScribe::attach(failing);

@@ -234,9 +234,22 @@ iceberg_filtering_mechanisms_cover_all_table_kinds,
 struct_and_variant_share_physical_pushdown), plus stage_graph (scenario 1
 limit). Manifests carry Vortex format, exact-only bounds, sizes and counts
 per field id matching C except list/map elements; split offsets absent.
-Capacity harness discovers `.vortex` objects and reads them through
-`SealedRun` (`capacity/query/mod.rs`, `telemetry.rs`, `ui/workload.rs`);
-`query::tests::parquet_bytes_count_only_the_tables_own_objects` passes.
+Capacity harness (`TASK-001-R1`) is format-neutral across A, C, and B:
+`capacity/query/format.rs` + `mod.rs` discover both `.parquet` and `.vortex`
+objects (ignoring metadata JSON and other tables); `telemetry.rs::shredded_keys`
+and `ui/workload.rs::published_rows_in` inspect actual Parquet and (on B) sealed
+Vortex footers and reject renamed/corrupt files; `isolated.rs::Isolated::prepare`
+for `Experiment::Parquet` waits for Forge Iceberg promotion across all four L1
+read tables (`traces.spans`, `logs.records`, `datasets.events_ingest`,
+`datasets.events`), proves declared `DataFileFormat` + physical footers + zero
+unpromoted hot disk files, and sets `wyrd.forge.enable-compaction=false` on each
+table. Cross-arm portability uses six byte-identical shared files
+(`format.rs`, `mod.rs`, `isolated.rs`, `telemetry.rs`, `ui/workload.rs`,
+`competing.rs`) plus a minimal `arm_format.rs` adapter (Parquet-only on A/C
+where `vala_bifrost_redux::vortex` and `DataFileFormat::Vortex` do not exist;
+Parquet + sealed Vortex on B).
+- RED on B before implementation: `mise exec -- cargo nextest run --locked -p wyrd-testing --bin capacity --no-capture -E 'test(=query::tests::parquet_bytes_count_only_the_tables_own_objects) | test(=query::telemetry::tests::shredded_keys_reads_parquet_and_rejects_corrupt_files)'` — 0/2 (`left: 4, right: 7` missing `.parquet`; `invalid magic bytes, got [80, 65, 82, 49]` rejecting Parquet in Vortex-only reader).
+- GREEN on all arms (`mise run fmt`, `mise run lints`, `mise exec -- cargo nextest run --locked -p wyrd-testing --bin capacity -E 'test(/^query::/)'`): B 45/45 (`c9226cf4bcd434cb5befa3b0223fbcab155dba22`), C 44/44 (`6f65e7af5e60820b9c3234449954768b8f381d51`), A 44/44 (`563c863baa15826321af7152ce408cf450187773`).
 
 ## Verification and immutable outputs
 
@@ -351,4 +364,9 @@ Evidence (checkpoints):
     `mise run check:deps`, `mise run check:tenant-isolation` pass.
   - TDD: VIOLATED for early scenario 1/2 work (production conversion preceded
     tests; 13 C tests weakened then restored, STATE 39-40). Later fixes
-    (STATE 69 onward) were RED then GREEN.
+    (STATE 69 onward) and `TASK-001-R1` were RED then GREEN.
+- **Measurement-only harness patches (`TASK-001-R1`, `crates/wyrd/wyrd-testing/src/bin/capacity/query/` only; zero server, fork, or `Cargo.toml` changes):**
+  - **A** branch `bifrost-vortex-arm-a` (worktree `/home/thorrester/Documents/GitHub/wyrd-worktrees/bifrost-vortex-arm-a`), commit `563c863baa15826321af7152ce408cf450187773` over `66269308abd8ec9c8e0366aec9fda08c0753ff62` (`fmt`, `lints`, `capacity` `test(/^query::/)` 44/44 PASS).
+  - **C** branch `bifrost-vortex-arm-c` (worktree `/home/thorrester/Documents/GitHub/wyrd-worktrees/bifrost-vortex-arm-c`), commit `6f65e7af5e60820b9c3234449954768b8f381d51` over `8875e825806d44fc8907b3626cc4abb2957aaca3` (`fmt`, `lints`, `capacity` `test(/^query::/)` 44/44 PASS).
+  - **B** branch `wyrd-vortex` (worktree `/home/thorrester/Documents/GitHub/wyrd-worktrees/wyrd-vortex`), commit `c9226cf4bcd434cb5befa3b0223fbcab155dba22` over `4acb12a853d8279e37305d5121a16e5c5d8d6c02` (`fmt`, `lints`, `capacity` `test(/^query::/)` 45/45 PASS).
+  - Shared files byte-identical across A/C/B: `format.rs`, `mod.rs`, `isolated.rs`, `telemetry.rs`, `ui/workload.rs`, `competing.rs`. Arm adapter `arm_format.rs` is byte-identical between A and C (Parquet-only) and adds sealed Vortex + `DataFileFormat::Vortex` support on B.

@@ -263,7 +263,7 @@
                 {/if}
                 {#each shown as row (JSON.stringify([row.name, row.version, row.env]))}
                   <tr data-service={row.name} data-env={row.env ?? ''}>
-                    <td class="svc"><a href={serviceHref(row)} data-testid="service-link">{row.name}</a>{#if row.version}<span class="muted small mono">{row.version}</span>{/if}</td>
+                    <td class="svc"><a href={serviceHref(row)} data-testid="service-link" title={row.name}>{row.name}</a>{#if row.version}<span class="muted small mono">{row.version}</span>{/if}</td>
                     <td>{row.env ?? '—'}</td>
                     <td class="num">{fmtNumber(row.requests)}</td>
                     <td class="num">{fmtNumber(row.errors)}</td>
@@ -334,6 +334,8 @@
   .grid3 { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(320px, 100%), 1fr)); gap: 16px; margin-bottom: 24px; }
   .grid3 > :global(.chart) { min-width: 0; }
   .svc a { font-weight: var(--weight-strong); }
+  /* A long Service name keeps its row one line high, ending in an ellipsis; its title names it in full. */
+  .svc a { display: block; max-width: min(32ch, 40vw); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .svc a, .open a { color: var(--declare); text-decoration: none; }
   .svc > span { display: block; white-space: nowrap; }
   td { padding: 10px 16px; }

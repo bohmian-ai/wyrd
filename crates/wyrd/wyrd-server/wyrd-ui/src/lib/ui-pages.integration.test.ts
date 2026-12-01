@@ -149,6 +149,16 @@ async function supportGate(target: string) {
 }
 
 /** One browser signed in to `tenant` with `apiKey` through the API-key page. */
+/** Press Tab from the page's start until `target` holds focus, at most `stops` times; whether the keyboard reached it. */
+async function tabsTo(page: Page, target: Locator, stops = 80): Promise<boolean> {
+  await page.evaluate(() => (document.activeElement as HTMLElement | null)?.blur());
+  for (let at = 0; at < stops; at += 1) {
+    await page.keyboard.press('Tab');
+    if (await target.evaluate((el) => el === document.activeElement)) return true;
+  }
+  return false;
+}
+
 async function signIn(browser: Browser, base: string, tenant: string, apiKey: string): Promise<Page> {
   const page = await (await browser.newContext()).newPage();
   await page.goto(`${base}/t/${tenant}/login/api-key`);
@@ -1066,6 +1076,13 @@ test('Observe Overview investigates one population and opens each signal with it
       expect(await page.locator('.app-root').getAttribute('data-mode')).toBe(mode);
       expect(await page.evaluate(() => document.documentElement.scrollWidth), `${mode} ${width}`).toBeLessThanOrEqual(width);
       for (const region of ['Services', 'Recent failures']) expect(await page.getByRole('region', { name: region, exact: true }).isVisible()).toBe(true);
+      // A long Service name keeps its row one line high, ending in an ellipsis, and its title names it in full.
+      const links = page.getByTestId('service-link');
+      await expect.poll(() => links.count()).toBe(12);
+      const named = await links.evaluateAll((each) => each.map((link) => ({ height: Math.round(link.getBoundingClientRect().height), full: link.getAttribute('title') === link.textContent, cut: link.scrollWidth > link.clientWidth })));
+      expect(new Set(named.map((link) => link.height)).size, `${mode} ${width}`).toBe(1);
+      expect(named.every((link) => link.full)).toBe(true);
+      if (width === 390) expect(named.some((link) => link.cut)).toBe(true);
       if (process.env.WYRD_UI_CAPTURE_DIR) await page.screenshot({ path: join(process.env.WYRD_UI_CAPTURE_DIR, `overview-${mode}-${width}.png`), fullPage: true });
     }
   }
@@ -2520,10 +2537,15 @@ judged('the Verify dashboard filters, groups, brushes, pages, opens an execution
     const region = page.locator('[aria-label="executions rows"]');
     await expect.poll(() => region.evaluate((el) => el.scrollWidth <= el.clientWidth)).toBe(true);
 
-    // On a phone-width screen the page does not scroll sideways, and a facet still filters.
+    // On a phone-width screen the page does not scroll sideways: the table keeps readable columns and scrolls inside its labeled region, which the keyboard reaches and scrolls; a facet still filters.
     await page.setViewportSize({ width: 390, height: 844 });
-    await expect.poll(() => region.evaluate((el) => el.scrollWidth <= el.clientWidth)).toBe(true);
+    await expect.poll(() => region.evaluate((el) => el.scrollWidth > el.clientWidth)).toBe(true);
     await expect.poll(() => page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
+    expect(Math.min(...(await region.locator('thead th').evaluateAll((heads) => heads.map((head) => head.getBoundingClientRect().width))))).toBeGreaterThanOrEqual(64);
+    expect(await tabsTo(page, region)).toBe(true);
+    await page.keyboard.press('End');
+    await page.keyboard.press('ArrowRight');
+    await expect.poll(() => region.evaluate((el) => el.scrollLeft)).toBeGreaterThan(0);
     await rail.getByRole('button', { name: /completed/ }).click();
     await expect.poll(async () => (await where.textContent())?.trim()).toBe("verdict = 'failed' AND status = 'completed'");
     await page.setViewportSize({ width: 1280, height: 720 });
@@ -4088,8 +4110,20 @@ reviewing('a pinned earlier review set member keeps its recorded GitHub delivery
     await phone.addCookies(await her.context().cookies());
     const touch = await phone.newPage();
     await touch.goto(pinned);
-    const touchMembers = touch.getByRole('region', { name: /^Members of review / }).locator('tbody tr');
+    const touchRegion = touch.getByRole('region', { name: /^Members of review / });
+    const touchMembers = touchRegion.locator('tbody tr');
     await expect.poll(() => touchMembers.count(), { timeout: 30_000 }).toBe(1);
+    // The members table scrolls inside its labeled region, which ends inside the screen; the keyboard reaches it, and its last column scrolls into view.
+    expect(await touch.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth)).toBeLessThanOrEqual(1);
+    const edge = (await touchRegion.boundingBox())!;
+    expect(edge.x + edge.width).toBeLessThanOrEqual(390);
+    expect(await touchRegion.evaluate((el) => el.scrollWidth > el.clientWidth)).toBe(true);
+    expect(await tabsTo(touch, touchRegion)).toBe(true);
+    await touch.keyboard.press('ArrowRight');
+    await expect.poll(() => touchRegion.evaluate((el) => el.scrollLeft)).toBeGreaterThan(0);
+    await touchRegion.getByRole('columnheader', { name: 'Verdict' }).scrollIntoViewIfNeeded();
+    const verdict = (await touchRegion.getByRole('columnheader', { name: 'Verdict' }).boundingBox())!;
+    expect([verdict.x >= edge.x, verdict.x + verdict.width <= edge.x + edge.width + 1]).toEqual([true, true]);
     await touchMembers.first().getByRole('link').first().tap();
     await touch.waitForURL(memberPage);
     await showsRecorded(touch);

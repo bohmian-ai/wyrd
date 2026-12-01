@@ -125,7 +125,8 @@
         {#if page.failed && page.failed.state !== 'populated'}
           <p class="note box">Failed requirements are unavailable: {page.failed.state === 'empty' ? page.failed.reason : `${page.failed.problem.title} (${page.failed.problem.code})`}</p>
         {/if}
-        <div class="outs-wrap" role="region" aria-label="Members of review {fmtShortId(review.generation)}" tabindex="-1">
+        <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+        <div class="outs-wrap" role="region" aria-label="Members of review {fmtShortId(review.generation)}" tabindex="0">
           <table class="outs">
             <thead>
               <tr><th scope="col">Execution</th><th scope="col">Verifier</th><th scope="col">Admission</th><th scope="col">Status</th><th scope="col">Verdict</th><th scope="col">Failed requirements</th><th scope="col">Review report</th></tr>

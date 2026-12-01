@@ -311,11 +311,13 @@
           <span class="tools">{@render hostTools?.()}{@render tools()}</span>
         </div>
       {/if}
+      <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
       <div
         class="scroll"
         class:wrap
         role="region"
         aria-label="{signal ?? 'Query'} rows"
+        tabindex="0"
         {onscroll}
         onmouseenter={() => (reading = true)}
         onmouseleave={(event) => (reading = event.currentTarget.scrollTop > 0)}
@@ -702,9 +704,10 @@
   .null {
     color: var(--muted);
   }
-  /* The executions table fits its region: columns share the width and long values end in an ellipsis. */
+  /* The executions table fits a wide region: columns share the width and long values end in an ellipsis. Narrower, it keeps its columns readable and scrolls inside its region. */
   [data-signal='executions'] table {
     table-layout: fixed;
+    min-width: 720px;
   }
   .pin {
     width: 112px;
@@ -822,7 +825,8 @@
     color: var(--warn);
   }
   button:focus-visible,
-  summary:focus-visible {
+  summary:focus-visible,
+  .scroll:focus-visible {
     outline: 2px solid var(--declare);
     outline-offset: 1px;
   }

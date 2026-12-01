@@ -163,7 +163,7 @@
   .repo :global(a.btn) {
     color: var(--text);
   }
-  .repo :global(:is(a, button, select, input):focus-visible) {
+  .repo :global(:is(a, button, select, input, .outs-wrap):focus-visible) {
     outline: 2px solid var(--declare);
     outline-offset: 2px;
   }

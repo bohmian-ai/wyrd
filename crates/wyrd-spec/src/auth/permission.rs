@@ -753,6 +753,26 @@ impl Permission {
         }
     }
 
+    /// Read the tenant's resource policy and its effective revision.
+    #[must_use]
+    pub const fn policy_read() -> Self {
+        Self {
+            resource: Resource::Policy,
+            action: Action::Read,
+            scope: PermissionScope::All,
+        }
+    }
+
+    /// Replace the tenant's own resource rules.
+    #[must_use]
+    pub const fn policy_write() -> Self {
+        Self {
+            resource: Resource::Policy,
+            action: Action::Write,
+            scope: PermissionScope::All,
+        }
+    }
+
     /// Create a tenant on the platform control plane.
     #[must_use]
     pub const fn tenant_create() -> Self {

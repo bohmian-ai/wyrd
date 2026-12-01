@@ -25,6 +25,8 @@ pub mod platform;
 /// Browser RUM applications, event receipts, and the source-artifact index.
 pub mod rum;
 pub mod storage;
+/// Tenant resource policy revisions, refresh scheduling and pricing revisions.
+pub mod tenant_policies;
 pub mod verification;
 /// Current per-author assessments of code review findings in `wyrd.verification_finding_feedback`.
 pub mod verification_feedback;

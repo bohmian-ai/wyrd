@@ -293,32 +293,107 @@ impl<'scope> ScanSizer<'scope> {
     }
 
     /// Returns the size of one Vortex file: the uncompressed bytes its
-    /// footer records for the scope's columns, or `on_disk` bytes when its
-    /// footer could not be read, recorded as
-    /// [`SizingFallback::UnreadFooter`].
+    /// footer records for the scope's columns, scaled to the rows the
+    /// scope's filters leave, or `on_disk` bytes when its footer could not be
+    /// read, recorded as [`SizingFallback::UnreadFooter`].
     ///
-    /// A Vortex file is one unit with no row groups, so the whole file
-    /// counts, as for a staged run (see
-    /// [`crate::scribe::hot_source::RunFooters::scoped_bytes`]). The scan
-    /// reports an unreadable file itself; sizing it by its whole size only
-    /// keeps more bytes.
-    #[must_use]
-    pub(crate) fn file_size(
+    /// The filters prune as the scan's own do: the footer's file statistics
+    /// rule out the whole file, then the zone maps rule out zones, read
+    /// through `file`'s segment source. The kept bytes are each covered
+    /// column's uncompressed bytes times the kept rows over the file's rows.
+    /// The scan reports an unreadable file itself; sizing it by its whole
+    /// size only keeps more bytes.
+    pub(crate) async fn file_size(
         &self,
-        footer: Option<&vortex::file::Footer>,
+        file: Option<&vortex::file::VortexFile>,
         on_disk: u64,
     ) -> ScanSize {
-        let bytes = footer.map_or_else(
-            || {
-                record_fallback(SizingFallback::UnreadFooter, "footer not cached");
-                on_disk
-            },
-            |footer| crate::vortex::evidence::column_bytes(footer, |name| self.scope.covers(name)),
-        );
+        let Some(file) = file else {
+            record_fallback(SizingFallback::UnreadFooter, "footer not cached");
+            return ScanSize {
+                bytes: on_disk,
+                row_groups: 0,
+            };
+        };
+        let bytes =
+            crate::vortex::evidence::column_bytes(file.footer(), |name| self.scope.covers(name));
+        let rows = file.row_count();
+        let kept = self.kept_rows(file).await;
+        let bytes = if rows == 0 {
+            0
+        } else {
+            u64::try_from(u128::from(bytes) * u128::from(kept) / u128::from(rows))
+                .unwrap_or(u64::MAX)
+        };
         ScanSize {
             bytes,
             row_groups: 0,
         }
+    }
+
+    /// Returns how many of `file`'s rows the scope's filters leave: none
+    /// when its file statistics rule it out, else the rows of the zones its
+    /// zone maps keep.
+    ///
+    /// A zone map that cannot be read keeps every row, recorded as
+    /// [`SizingFallback::UnreadFooter`]: zone maps are the Vortex
+    /// counterpart of the row-group bounds a Parquet footer holds.
+    async fn kept_rows(&self, file: &vortex::file::VortexFile) -> u64 {
+        let rows = file.row_count();
+        let Some(filter) = self.vortex_filter(file.session()) else {
+            return rows;
+        };
+        let kept = async {
+            if file.can_prune(&filter)? {
+                return Ok(0);
+            }
+            let rows = usize::try_from(rows).map_err(vortex::error::VortexError::external)?;
+            let mask = file
+                .layout_reader()?
+                .pruning_evaluation(
+                    &(0..file.row_count()),
+                    &filter.bind(file.dtype())?,
+                    vortex::mask::Mask::new_true(rows),
+                )?
+                .await?;
+            Ok::<_, vortex::error::VortexError>(mask.true_count())
+        };
+        match kept.await {
+            Ok(kept) => u64::try_from(kept).unwrap_or(rows),
+            Err(error) => {
+                record_fallback(SizingFallback::UnreadFooter, &error.to_string());
+                rows
+            }
+        }
+    }
+
+    /// The scope's planned filters as one Vortex filter, through the
+    /// expression converter the Bifrost Vortex scan uses, or `None` when no
+    /// conjunct converts. A conjunct that does not convert is dropped,
+    /// recorded as [`SizingFallback::DroppedConjunct`].
+    fn vortex_filter(
+        &self,
+        session: &vortex::session::VortexSession,
+    ) -> Option<vortex::expr::Expression> {
+        let predicate = self.pruning.as_ref()?.predicate();
+        let converter = crate::vortex::variant::get::expression_converter(session);
+        vortex::expr::and_collect(
+            datafusion::physical_expr::split_conjunction(predicate.orig_expr())
+                .into_iter()
+                .filter_map(|conjunct| {
+                    converter
+                        .try_convert(conjunct, predicate.schema())
+                        .inspect_err(|error| {
+                            record_fallback(SizingFallback::DroppedConjunct, &error.to_string());
+                        })
+                        .ok()
+                        .flatten()
+                        .or_else(|| {
+                            record_fallback(SizingFallback::DroppedConjunct, "not native");
+                            None
+                        })
+                }),
+        )
     }
 
     /// Returns the decoded bytes of the scope's columns in the memtable
@@ -680,8 +755,8 @@ mod tests {
     ///
     /// Panics when the fixture cannot be written, a covered subset does not
     /// size below the whole file, or an unread footer is not sized on disk.
-    #[test]
-    fn scan_sizer_counts_covered_vortex_columns() {
+    #[tokio::test]
+    async fn scan_sizer_counts_covered_vortex_columns() {
         use arrow::array::{Int64Array, StringArray};
         use arrow::datatypes::{DataType, Field, Schema};
         use arrow::record_batch::RecordBatch;
@@ -714,21 +789,26 @@ mod tests {
             &[],
             wyrd_spec::DataTenantId::new_v7(),
         ));
-        let footer = file.footer();
-        let size = |columns: &[&str]| {
+        let size = async |columns: &[&str]| {
             let scope = ScanScope {
                 columns: columns.iter().map(|name| (*name).to_owned()).collect(),
                 filters: Vec::new(),
             };
-            ScanSizer::new(&scope, &schema).file_size(Some(footer), 7)
+            ScanSizer::new(&scope, &schema)
+                .file_size(Some(&file), 7)
+                .await
         };
-        let everything = ScanSizer::new(&ScanScope::default(), &schema).file_size(Some(footer), 7);
-        let ids = size(&["id"]);
-        let payloads = size(&["payload"]);
+        let everything = ScanSizer::new(&ScanScope::default(), &schema)
+            .file_size(Some(&file), 7)
+            .await;
+        let ids = size(&["id"]).await;
+        let payloads = size(&["payload"]).await;
         assert!(ids.bytes > 0 && payloads.bytes > ids.bytes);
         assert_eq!(everything.bytes, ids.bytes + payloads.bytes);
         assert_eq!(
-            ScanSizer::new(&ScanScope::default(), &schema).file_size(None, 7),
+            ScanSizer::new(&ScanScope::default(), &schema)
+                .file_size(None, 7)
+                .await,
             ScanSize {
                 bytes: 7,
                 row_groups: 0
@@ -748,8 +828,8 @@ mod tests {
     /// chunks, the fixture's payload chunks do not exceed its compressed
     /// size, or a bare or table-qualified `id > 8342` filter does not size to
     /// the second chunk's `id` bytes alone.
-    #[test]
-    fn scan_sizer_counts_uncompressed_covered_kept_chunks() {
+    #[tokio::test]
+    async fn scan_sizer_counts_uncompressed_covered_kept_chunks() {
         use arrow::array::{Int64Array, StringArray};
         use arrow::datatypes::{DataType, Field, Schema};
         use arrow::record_batch::RecordBatch;
@@ -793,7 +873,8 @@ mod tests {
         let everything = ScanScope::default();
         assert_eq!(
             ScanSizer::new(&everything, &schema)
-                .file_size(Some(footer), compressed)
+                .file_size(Some(&file), compressed)
+                .await
                 .bytes,
             2 * chunk("id") + 2 * chunk("payload")
         );
@@ -806,7 +887,8 @@ mod tests {
         };
         assert_eq!(
             ScanSizer::new(&ids_over, &schema)
-                .file_size(Some(footer), compressed)
+                .file_size(Some(&file), compressed)
+                .await
                 .bytes,
             chunk("id")
         );
@@ -823,7 +905,8 @@ mod tests {
         };
         assert_eq!(
             ScanSizer::new(&qualified, &schema)
-                .file_size(Some(footer), compressed)
+                .file_size(Some(&file), compressed)
+                .await
                 .bytes,
             chunk("id"),
             "a plan's table-qualified filter prunes as the scan's own does"

@@ -1508,7 +1508,6 @@ pub(crate) struct OracleTableProvider {
 ///
 /// Each kept file's statistics are built and its footer looked up once per
 /// query here rather than once per caller.
-#[derive(Debug)]
 struct PlannedFiles {
     /// Every file the scan reads: the published files Iceberg keeps under the
     /// pushed filters, then the hot files.
@@ -1516,8 +1515,9 @@ struct PlannedFiles {
     /// The files whose declared bounds leave them possibly matching the
     /// pushed filters; a footer is read only for these.
     kept: Vec<HotFileSource>,
-    /// Each kept file's footer in `kept` order, `None` for one not read.
-    footers: Vec<Option<vortex::file::Footer>>,
+    /// Each kept file opened on its footer in `kept` order, `None` for one
+    /// not read.
+    footers: Vec<Option<vortex::file::VortexFile>>,
 }
 
 impl fmt::Debug for OracleTableProvider {
@@ -1620,13 +1620,14 @@ impl OracleTableProvider {
     /// A failed fetch is left to the scan, which reports it with its
     /// stale-object marker; a node without a cache does nothing.
     ///
-    /// Returns each file's footer in `files` order, `None` for one that was
-    /// not read; every footer is `None` on a node without a cache.
+    /// Returns each file opened on its footer in `files` order, its segments
+    /// read through the node's byte cache, `None` for one that was not read;
+    /// every file is `None` on a node without a cache.
     async fn cache_footers(
         &self,
         files: &[HotFileSource],
         options: &ConfigOptions,
-    ) -> Vec<Option<vortex::file::Footer>> {
+    ) -> Vec<Option<vortex::file::VortexFile>> {
         let Some(cache) = self.objects.storage().metadata_cache() else {
             return vec![None; files.len()];
         };
@@ -1639,7 +1640,14 @@ impl OracleTableProvider {
                     .relativize(&file.location)
                     .map_err(|error| DataFusionError::External(Box::new(error)))?;
                 let size = u64::try_from(file.size_bytes).unwrap_or(u64::MAX);
-                super::vortex_scan::cache_footer(store, cache, path, size).await
+                super::vortex_scan::cache_footer(
+                    store,
+                    cache,
+                    self.objects.storage().data_cache(),
+                    path,
+                    size,
+                )
+                .await
             })
             .collect();
         futures_util::stream::iter(fetches)
@@ -1741,7 +1749,7 @@ impl OracleTableProvider {
     ) -> DataFusionResult<crate::scan_sizing::ScanSize> {
         let sizer = crate::scan_sizing::ScanSizer::new(scope, &self.physical_schema);
         let planned = self.planned_files(state, pushed).await?;
-        let persisted = planned
+        let sizes: Vec<_> = planned
             .kept
             .iter()
             .zip(&planned.footers)
@@ -1753,9 +1761,21 @@ impl OracleTableProvider {
                     u64::try_from(file.size_bytes).unwrap_or(u64::MAX),
                 )
             })
-            .fold(crate::scan_sizing::ScanSize::default(), |total, size| {
-                total.plus(size)
-            });
+            .collect();
+        let persisted = futures_util::stream::iter(sizes)
+            .buffered(
+                state
+                    .config()
+                    .options()
+                    .execution
+                    .meta_fetch_concurrency
+                    .get(),
+            )
+            .fold(
+                crate::scan_sizing::ScanSize::default(),
+                |total, size| async move { total.plus(size) },
+            )
+            .await;
         let live = self.live.get().map_or(0, |live| {
             live.routes
                 .iter()

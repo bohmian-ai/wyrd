@@ -28,7 +28,7 @@ use vortex::array::buffer::BufferHandle;
 use vortex::array::memory::MemorySessionExt;
 use vortex::buffer::{Alignment, ByteBuffer};
 use vortex::error::{VortexError, VortexResult};
-use vortex::file::{Footer, OpenOptionsSessionExt, VortexFile};
+use vortex::file::{OpenOptionsSessionExt, VortexFile};
 use vortex::io::object_store::ObjectStoreReadAt;
 use vortex::io::session::RuntimeSessionExt;
 use vortex::io::{CoalesceConfig, ReadAtRequest, ReadAtStream, VortexReadAt};
@@ -343,7 +343,9 @@ fn tenant_reads(
 
 /// Loads one warehouse object's Vortex footer and metadata segments into the
 /// node's footer cache, keyed and validated exactly as the scan's opener
-/// keys them, and returns the footer; a valid cached entry costs one lookup.
+/// keys them, and returns the file opened on that footer, reading its
+/// segments through the node's byte cache `ranges` as the scan does; a
+/// valid cached entry costs one lookup.
 ///
 /// This is the Vortex counterpart of `DataFusion`'s `DFParquetMetadata`
 /// fetch Oracle planning runs for Parquet footers: it loads, it does not
@@ -356,11 +358,12 @@ fn tenant_reads(
 pub(super) async fn cache_footer(
     store: &Arc<dyn ObjectStore>,
     cache: &Arc<FileMetadataCache>,
+    ranges: Option<&Arc<RangeCache>>,
     path: String,
     size: u64,
-) -> DataFusionResult<Footer> {
+) -> DataFusionResult<VortexFile> {
     let meta = PartitionedFile::new(path, size).object_meta;
-    if let Some(footer) = cache
+    let cached = cache
         .get(&meta.location)
         .filter(|entry| entry.is_valid_for(&meta))
         .and_then(|entry| {
@@ -369,10 +372,7 @@ pub(super) async fn cache_footer(
                 .as_any()
                 .downcast_ref::<CachedVortexMetadata>()
                 .map(|cached| cached.footer().clone())
-        })
-    {
-        return Ok(footer);
-    }
+        });
     let session = bifrost_session(laned_vortex_runtime());
     let reads = Arc::new(StaleMarkingReads {
         inner: Arc::new(ObjectStoreReadAt::new(
@@ -381,20 +381,29 @@ pub(super) async fn cache_footer(
             session.handle(),
         )),
     });
-    let file = session
-        .open_options()
-        .with_file_size(size)
-        .include_metadata()
-        .open(reads)
-        .await
-        .map_err(|error| DataFusionError::External(Box::new(error)))?;
-    let footer = file.footer().clone();
+    let mut options = session.open_options().with_file_size(size);
+    if let Some(ranges) = ranges {
+        options = options.with_segment_cache(Arc::new(CachedSegments {
+            cache: Arc::clone(ranges),
+            path: meta.location.clone(),
+        }));
+    }
+    let open = |options: vortex::file::VortexOpenOptions| async move {
+        options
+            .open(reads)
+            .await
+            .map_err(|error| DataFusionError::External(Box::new(error)))
+    };
+    if let Some(footer) = cached {
+        return open(options.with_footer(footer)).await;
+    }
+    let file = open(options.include_metadata()).await?;
     let location = meta.location.clone();
     cache.put(
         &location,
         CachedFileMetadataEntry::new(meta, Arc::new(CachedVortexMetadata::new(&file))),
     );
-    Ok(footer)
+    Ok(file)
 }
 
 #[cfg(test)]

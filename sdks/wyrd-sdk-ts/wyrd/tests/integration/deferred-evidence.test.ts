@@ -212,7 +212,7 @@ test("another principal approves the pending signoff and the same execution pass
     await new Promise((resolve) => setTimeout(resolve, 100));
     before = await repositoryReader.status();
   }
-  expect(before.pull_request?.members).toEqual([id]);
+  expect(before.pull_request).toBeDefined();
   server.removeSettledExecutionRow(id);
   const after = await repositoryReader.status();
   expect(after.status).toBe("completed");

@@ -29,7 +29,9 @@ use datafusion::common::tree_node::{Transformed, TransformedResult as _, TreeNod
 use datafusion::common::{Statistics, plan_err};
 use datafusion::config::ConfigOptions;
 use datafusion::datasource::listing::PartitionedFile;
-use datafusion::datasource::physical_plan::parquet::metadata::DFParquetMetadata;
+use datafusion::datasource::physical_plan::parquet::metadata::{
+    CachedParquetMetaData, DFParquetMetadata,
+};
 use datafusion::datasource::physical_plan::parquet::{
     CachedParquetFileReaderFactory, DefaultParquetFileReaderFactory, ParquetFileReaderFactory,
 };
@@ -39,7 +41,6 @@ use datafusion::datasource::physical_plan::{
 use datafusion::datasource::source::{DataSource, DataSourceExec};
 use datafusion::datasource::{TableProvider, TableType};
 use datafusion::error::{DataFusionError, Result as DataFusionResult};
-use datafusion::execution::cache::cache_manager::FileMetadataCache;
 use datafusion::execution::object_store::ObjectStoreUrl;
 use datafusion::logical_expr::{Expr, TableProviderFilterPushDown};
 use datafusion::object_store::local::LocalFileSystem;
@@ -59,8 +60,8 @@ use datafusion_distributed::{
     WorkerPlanRewriteHandler,
 };
 use futures_util::FutureExt;
+use futures_util::TryStreamExt;
 use futures_util::future::BoxFuture;
-use futures_util::{StreamExt as _, TryStreamExt};
 use iceberg::scan::FileScanTask;
 use iceberg_datafusion::IcebergStaticTableProvider;
 use iceberg_datafusion::physical_plan::IcebergTableScan;
@@ -1241,7 +1242,11 @@ pub(super) fn hot_parquet_scan(
 /// Iceberg only lists the files, planned with the scan's pushed predicate so
 /// manifest statistics drop files, reading at most `concurrency` manifests and
 /// entries at once. A scan of a table with no snapshot returns no file without
-/// building an Iceberg scan.
+/// building an Iceberg scan. Each file declares the `time_column` interval its
+/// manifest partition covers (see
+/// [`crate::catalog::event_time::EventTimeStatistics::from_partition`]), so a
+/// pushed time filter or a `TopK` threshold can skip it before its footer is
+/// read.
 ///
 /// Wyrd writes no delete file and no encrypted file. A planned file with
 /// either is refused: the reader would ignore its deletes, and an encrypted
@@ -1255,6 +1260,7 @@ pub(super) fn hot_parquet_scan(
 pub(super) async fn published_files(
     scan: &IcebergTableScan,
     concurrency: usize,
+    time_column: &str,
 ) -> DataFusionResult<Vec<HotFileSource>> {
     // A scan of a table with no snapshot plans no file.
     if scan.snapshot_id().is_none() && scan.table().metadata().current_snapshot().is_none() {
@@ -1293,15 +1299,32 @@ pub(super) async fn published_files(
             "a published snapshot carries delete files, which Oracle does not apply".to_owned(),
         ));
     }
+    let time_field = scan
+        .table()
+        .metadata()
+        .current_schema()
+        .field_by_name(time_column)
+        .map(|field| field.id);
     Ok(tasks
         .into_iter()
-        .map(|task| HotFileSource {
-            location: task.data_file_path,
-            size_bytes: usize::try_from(task.file_size_in_bytes).unwrap_or(usize::MAX),
-            row_count: task.record_count,
-            event_time: crate::catalog::event_time::EventTimeStatistics::Unusable(
-                crate::catalog::event_time::EventTimeBoundsDefect::Missing,
-            ),
+        .map(|task| {
+            let event_time = match (time_field, &task.partition_spec, &task.partition) {
+                (Some(field_id), Some(spec), Some(partition)) => {
+                    crate::catalog::event_time::EventTimeStatistics::from_partition(
+                        spec, partition, field_id,
+                    )
+                }
+                _ => crate::catalog::event_time::EventTimeStatistics::Unusable(
+                    crate::catalog::event_time::EventTimeBoundsDefect::Missing,
+                ),
+            };
+            HotFileSource {
+                location: task.data_file_path,
+                size_bytes: usize::try_from(task.file_size_in_bytes).unwrap_or(usize::MAX),
+                row_count: task.record_count,
+                event_time,
+                footer: None,
+            }
         })
         .collect())
 }
@@ -1327,11 +1350,24 @@ pub(crate) struct HotFileSource {
     /// Carried from the durable `vala.file_list` row so a scan can decide the
     /// file before it is opened. Unusable statistics retain the file.
     pub(crate) event_time: crate::catalog::event_time::EventTimeStatistics,
+    /// The object's footer, when the node's footer cache already held it as
+    /// the query was planned.
+    ///
+    /// Its statistics replace the declared ones (see [`Self::statistics`]).
+    /// Planning never reads a footer: `None` for a footer not yet cached,
+    /// which the scan reads only if the file survives its pruning, and
+    /// always for a staged run.
+    pub(crate) footer: Option<Arc<ParquetMetaData>>,
 }
 
 impl HotFileSource {
     /// `DataFusion` statistics for this file under the scan's `schema`, or
     /// `None` when the file declares neither a row count nor usable bounds.
+    ///
+    /// A loaded footer gives every column's bounds, derived as a listing
+    /// table derives them: `DataFusion` drops a column's bounds when the
+    /// file's column order or byte-array statistics cannot be trusted. Its row
+    /// count is made inexact for the reason below.
     ///
     /// The row count is inexact, so `count(*)` still opens the file. Bounded
     /// statistics become exact `time_column` min/max through
@@ -1340,7 +1376,14 @@ impl HotFileSource {
     /// merged statistic inexact so only that pruner sees them. A `schema`
     /// without `time_column`, or no `time_column` at all, carries no bounds,
     /// and the file is kept.
-    fn statistics(&self, schema: &Schema, time_column: Option<&str>) -> Option<Statistics> {
+    fn statistics(&self, schema: &SchemaRef, time_column: Option<&str>) -> Option<Statistics> {
+        if let Some(footer) = &self.footer
+            && let Ok(mut statistics) =
+                DFParquetMetadata::statistics_from_parquet_metadata(footer, schema)
+        {
+            statistics.num_rows = statistics.num_rows.to_inexact();
+            return Some(statistics);
+        }
         let mut statistics = Statistics::new_unknown(schema);
         if let Some(rows) = self.row_count {
             statistics.num_rows = Precision::Inexact(usize::try_from(rows).unwrap_or(usize::MAX));
@@ -1358,7 +1401,9 @@ impl HotFileSource {
 }
 
 /// Records exact min/max of `time_column` in `statistics`, which describe one
-/// container under `schema`, from an inclusive microsecond interval.
+/// container under `schema`, from an inclusive microsecond interval, and a
+/// null count of zero when `schema` declares the column required and the
+/// interval spans more than one instant.
 ///
 /// Exact bounds are what `DataFusion`'s pruning requires to exclude a
 /// container. A nanosecond column is widened through [`TimePrecision`] to the
@@ -1396,6 +1441,15 @@ pub(crate) fn set_time_bounds(
     let column = &mut statistics.column_statistics[index];
     column.min_value = Precision::Exact(scalar(min));
     column.max_value = Precision::Exact(scalar(max));
+    // A required column holds no null, which a `TopK` threshold's
+    // `IS NULL OR ...` filter needs to know before it can skip the container.
+    // Not for a single instant: exact equal bounds with no null make
+    // `DataFusion`'s Parquet opener replace the column with a literal before
+    // it builds the file pruner, which then keeps the file and reads its
+    // footer even when the predicate excludes the instant.
+    if !schema.field(index).is_nullable() && min != max {
+        column.null_count = Precision::Exact(0);
+    }
 }
 
 /// Complete immutable inputs for constructing one authenticated table provider.
@@ -1561,62 +1615,42 @@ impl OracleTableProvider {
         self.time_axis.column()
     }
 
-    /// Loads each of `files`' footer and page index into the node's footer
-    /// cache, as `DataFusion`'s `ListingTable` does per file per scan when it
-    /// infers statistics; a file already cached costs one lookup.
+    /// Returns each of `files`' footer the node's footer cache already
+    /// holds, in `files` order, `None` for one it does not hold, without
+    /// reading any object.
     ///
-    /// The scan itself asks the cache for the footer alone, then loads the page
-    /// index outside the cache, so without this every query reads and decodes
-    /// the page index again. Fetches run `meta_fetch_concurrency` at a time,
-    /// as `DataFusion`'s do. A failed fetch is left to the scan, which reports
-    /// it with its stale-object marker; a node without a cache does nothing.
-    ///
-    /// Returns each file's footer in `files` order, `None` for one that was
-    /// not read; every footer is `None` on a node without a cache.
-    async fn cache_footers(
-        &self,
-        files: &[HotFileSource],
-        options: &ConfigOptions,
-    ) -> Vec<Option<Arc<ParquetMetaData>>> {
+    /// Planning never fetches a footer: the scan reads one only for a file
+    /// its pruner keeps, by the declared bounds and any `TopK` threshold, and
+    /// caches it there. A held footer gives sizing and the file pruner every
+    /// column's bounds for free. Presence is checked first, so a footer not
+    /// held counts no cache lookup and `bifrost_footer_cache_misses_total`
+    /// counts only the scans' reads; every footer is `None` on a node
+    /// without a cache.
+    fn cached_footers(&self, files: &[HotFileSource]) -> Vec<Option<Arc<ParquetMetaData>>> {
         let Some(cache) = self.objects.storage().metadata_cache() else {
             return vec![None; files.len()];
         };
-        let fetches: Vec<_> = files
+        files
             .iter()
-            .map(|file| self.cache_footer(file, cache, options))
-            .collect();
-        futures_util::stream::iter(fetches)
-            .buffered(options.execution.meta_fetch_concurrency.get())
-            .map(Result::ok)
+            .map(|file| {
+                let path = self.objects.relativize(&file.location).ok()?;
+                let meta =
+                    PartitionedFile::new(path, u64::try_from(file.size_bytes).unwrap_or(u64::MAX))
+                        .object_meta;
+                if !cache.contains_key(&meta.location) {
+                    return None;
+                }
+                let cached = cache.get(&meta.location)?;
+                if !cached.is_valid_for(&meta) {
+                    return None;
+                }
+                cached
+                    .file_metadata
+                    .as_any()
+                    .downcast_ref::<CachedParquetMetaData>()
+                    .map(|footer| Arc::clone(footer.parquet_metadata()))
+            })
             .collect()
-            .await
-    }
-
-    /// Fetches one warehouse file's footer and page index through
-    /// `DataFusion`'s `DFParquetMetadata` into `cache`, keyed exactly as the
-    /// scan's own reader keys it.
-    ///
-    /// # Errors
-    ///
-    /// Returns the `DataFusion` error of a location outside the warehouse or
-    /// a failed read.
-    async fn cache_footer(
-        &self,
-        file: &HotFileSource,
-        cache: &Arc<FileMetadataCache>,
-        options: &ConfigOptions,
-    ) -> DataFusionResult<Arc<ParquetMetaData>> {
-        let path = self
-            .objects
-            .relativize(&file.location)
-            .map_err(|error| DataFusionError::External(Box::new(error)))?;
-        let meta = PartitionedFile::new(path, u64::try_from(file.size_bytes).unwrap_or(u64::MAX))
-            .object_meta;
-        DFParquetMetadata::new(self.objects.storage().objects().as_ref(), &meta)
-            .with_metadata_size_hint(options.execution.parquet.metadata_size_hint)
-            .with_file_metadata_cache(Some(Arc::clone(cache)))
-            .fetch_metadata()
-            .await
     }
 
     /// Plans the files one scan under the pushed `filters` reads, reusing
@@ -1624,9 +1658,10 @@ impl OracleTableProvider {
     ///
     /// Lists the pinned snapshot's published files Iceberg keeps under
     /// `filters` and appends the hot files, keeps those [`Self::keep`] cannot
-    /// rule out under `filters`, and loads the kept files' footers through
-    /// [`Self::cache_footers`]. Sizing and the physical scan both call this,
-    /// so one query lists, prunes, and looks its footers up once.
+    /// rule out under `filters`, and takes the kept files' already cached
+    /// footers through [`Self::cached_footers`]. Sizing and the physical scan
+    /// both call this, so one query lists, prunes, and looks its footers up
+    /// once.
     ///
     /// # Errors
     ///
@@ -1649,7 +1684,12 @@ impl OracleTableProvider {
             .ok_or_else(|| {
                 DataFusionError::Plan("Oracle requires the pinned IcebergTableScan".to_owned())
             })?;
-        let mut files = published_files(published, state.config().target_partitions()).await?;
+        let mut files = published_files(
+            published,
+            state.config().target_partitions(),
+            self.time_axis.column(),
+        )
+        .await?;
         files.extend(self.hot_files.iter().cloned());
         let pushed = crate::scan_sizing::ScanScope {
             columns: Vec::new(),
@@ -1665,7 +1705,7 @@ impl OracleTableProvider {
             .filter(|(_, keep)| *keep)
             .map(|(file, _)| file.clone())
             .collect();
-        let footers = self.cache_footers(&kept, state.config().options()).await;
+        let footers = self.cached_footers(&kept);
         let planned = Arc::new(PlannedFiles {
             files,
             kept,
@@ -1695,9 +1735,10 @@ impl OracleTableProvider {
     /// same files [`Self::persisted_input`] scans, less those [`Self::keep`]
     /// rules out under the scope's filters, which may add conjuncts evaluated
     /// above the scan. Each remaining file is sized by
-    /// [`crate::scan_sizing::ScanSizer::file_size`] from the footer planning
-    /// already loaded, and the live routes count the bytes Scribe reported
-    /// for the same scope; live data has no row groups.
+    /// [`crate::scan_sizing::ScanSizer::file_size`] from its cached footer,
+    /// or by its size on disk when the footer is not cached, and the live
+    /// routes count the bytes Scribe reported for the same scope; live data
+    /// has no row groups.
     ///
     /// # Errors
     ///
@@ -1767,7 +1808,11 @@ impl OracleTableProvider {
     /// listing table plans one `DataSourceExec` over all of its files.
     ///
     /// The scan carries no predicate of its own; `DataFusion`'s filter
-    /// pushdown places the query's predicate in it.
+    /// pushdown places the query's predicate in it. Each kept file carries
+    /// the footer the node had cached, so its statistics cover every column;
+    /// any other carries its declared time bounds.
+    /// `limit` is `DataFusion`'s scan limit, which it passes only when no
+    /// filter or sort is left to apply above the scan.
     ///
     /// # Errors
     ///
@@ -1779,26 +1824,44 @@ impl OracleTableProvider {
         state: &dyn Session,
         required_schema: &SchemaRef,
         filters: &[Expr],
+        limit: Option<usize>,
     ) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
         let options = state.config().options();
         let planned = self.planned_files(state, filters).await?;
+        // `kept` is the in-order subsequence of `files` the filters keep.
+        let mut footers = planned.kept.iter().zip(&planned.footers).peekable();
+        let files = planned
+            .files
+            .iter()
+            .map(|file| {
+                let mut file = file.clone();
+                if let Some((kept, footer)) = footers.peek()
+                    && kept.location == file.location
+                {
+                    file.footer.clone_from(footer);
+                    footers.next();
+                }
+                file
+            })
+            .collect();
         // The row groups of the files the pushed filters keep, whose footers
-        // were loaded when the scan was sized; one not read leaves the row
+        // were cached when the scan was sized; one not cached leaves the row
         // groups unknown and the scan every partition.
         let max_partitions = planned
             .footers
             .iter()
             .map(|footer| footer.as_ref().map(|footer| footer.num_row_groups()))
             .sum();
-        hot_parquet_scan(
-            planned.files.clone(),
+        let scan = hot_parquet_scan(
+            files,
             HotObjects::Warehouse(Arc::clone(&self.objects)),
             self.context.data_tenant_id,
             required_schema,
             Some(self.time_axis.column()),
             options,
             max_partitions,
-        )
+        )?;
+        Ok(scan.with_fetch(limit).unwrap_or(scan))
     }
 }
 
@@ -1830,6 +1893,10 @@ impl TableProvider for OracleTableProvider {
 
     /// Builds the exact `Iceberg + hot + live` disjoint source.
     ///
+    /// `limit` caps the persisted leaf; `DataFusion` passes one only when no
+    /// filter or sort remains above the scan, and its own limit above the
+    /// union still bounds the live rows.
+    ///
     /// Planning reads Iceberg manifests to list the snapshot's files and loads
     /// the kept published files' footers into the node's footer cache; row
     /// bytes are first read only when `DataFusion` executes the already
@@ -1844,7 +1911,7 @@ impl TableProvider for OracleTableProvider {
         state: &dyn Session,
         projection: Option<&[usize]>,
         filters: &[Expr],
-        _limit: Option<usize>,
+        limit: Option<usize>,
     ) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
         // One closure, derived once, governs every leaf below and every
         // operator above. Nothing downstream recomputes a column set or order.
@@ -1855,7 +1922,7 @@ impl TableProvider for OracleTableProvider {
         )?;
         let required_schema = Arc::clone(&scan_projection.required_schema);
         let mut inputs = vec![
-            self.persisted_input(state, &required_schema, filters)
+            self.persisted_input(state, &required_schema, filters, limit)
                 .await?,
         ];
         // One live leaf over the discovered routes. It captures routes and the
@@ -2790,6 +2857,7 @@ pub(super) mod tests {
             size_bytes,
             row_count: None,
             event_time: unusable_event_time(),
+            footer: None,
         }
     }
 
@@ -3591,6 +3659,388 @@ pub(super) mod tests {
                 .unwrap_or(false),
             "{statistics:?}"
         );
+    }
+
+    /// Day files, which a scan lists by name and so oldest first, each holding the microsecond
+    /// instants `values`, with the footer a warm node's cache would hold.
+    ///
+    /// # Panics
+    /// Panics when a fixture file cannot be written or its footer read.
+    fn footered_files(
+        root: &std::path::Path,
+        schema: &SchemaRef,
+        days: &[(&str, &[i64])],
+    ) -> Vec<HotFileSource> {
+        days.iter()
+            .map(|(name, values)| {
+                let path = root.join(name);
+                let size = write_split_fixture(&path, schema, values);
+                let footer = ArrowReaderMetadata::load(
+                    &File::open(&path).expect("day file opens"),
+                    parquet::arrow::arrow_reader::ArrowReaderOptions::new(),
+                )
+                .expect("day footer reads")
+                .metadata()
+                .clone();
+                HotFileSource {
+                    footer: Some(footer),
+                    ..split_file(name, size)
+                }
+            })
+            .collect()
+    }
+
+    /// `ORDER BY event_time DESC LIMIT 2` as an Oracle session plans it over
+    /// `files`, read in one partition: `DataFusion`'s sort pushdown and its
+    /// `TopK` filter pushdown applied to the hot scan.
+    ///
+    /// # Panics
+    /// Panics when the scan or the sort does not plan.
+    fn newest_two(
+        root: &std::path::Path,
+        schema: &SchemaRef,
+        files: Vec<HotFileSource>,
+    ) -> Arc<dyn ExecutionPlan> {
+        use datafusion::physical_optimizer::PhysicalOptimizerRule as _;
+
+        let options = crate::resources::OracleSessionShape::for_test().config_options();
+        let scan = hot_parquet_scan(
+            files,
+            HotObjects::Warehouse(warehouse_objects(root)),
+            *FIXTURE_TENANT,
+            schema,
+            Some(FIXTURE_TIME_COLUMN),
+            &Arc::new(options.clone()),
+            Some(1),
+        )
+        .expect("hot scan plans");
+        let plan = newest_two_sort(scan);
+        let plan = datafusion::physical_optimizer::pushdown_sort::PushdownSort::new()
+            .optimize(plan, &options)
+            .expect("sort pushdown");
+        datafusion::physical_optimizer::filter_pushdown::FilterPushdown::new_post_optimization()
+            .optimize(plan, &options)
+            .expect("filter pushdown")
+    }
+
+    /// A `TopK` of the two newest `event_time` values over `input`, nulls
+    /// first as SQL's `ORDER BY event_time DESC` sorts them, so its
+    /// threshold filter is `event_time IS NULL OR event_time > t`.
+    fn newest_two_sort(input: Arc<dyn ExecutionPlan>) -> Arc<dyn ExecutionPlan> {
+        let newest = datafusion::physical_expr::PhysicalSortExpr::new(
+            Arc::new(Column::new(FIXTURE_TIME_COLUMN, 0)),
+            arrow::compute::SortOptions {
+                descending: true,
+                nulls_first: true,
+            },
+        );
+        Arc::new(
+            SortExec::new(
+                datafusion::physical_expr::LexOrdering::new([newest]).expect("one sort key"),
+                input,
+            )
+            .with_fetch(Some(2)),
+        )
+    }
+
+    /// The file names one hot scan's single file group reads, in order.
+    fn file_order(scan: &Arc<dyn ExecutionPlan>) -> Vec<String> {
+        let mut names = Vec::new();
+        scan.apply(|node| {
+            if let Some(config) = node.downcast_ref::<DataSourceExec>().and_then(|exec| {
+                exec.data_source()
+                    .downcast_ref::<datafusion::datasource::physical_plan::FileScanConfig>()
+            }) {
+                names.extend(config.file_groups.iter().flat_map(|group| {
+                    group
+                        .iter()
+                        .map(|file| file.object_meta.location.to_string())
+                }));
+            }
+            Ok(datafusion::common::tree_node::TreeNodeRecursion::Continue)
+        })
+        .expect("plan walks");
+        names
+    }
+
+    /// The newest values first, as microsecond instants.
+    async fn collected_instants(plan: Arc<dyn ExecutionPlan>) -> Vec<i64> {
+        datafusion::physical_plan::collect(plan, Arc::new(TaskContext::default()))
+            .await
+            .expect("the sorted limit reads")
+            .iter()
+            .flat_map(|batch| {
+                batch
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<arrow::array::TimestampMicrosecondArray>()
+                    .expect("event time stays a microsecond timestamp")
+                    .values()
+                    .to_vec()
+            })
+            .collect()
+    }
+
+    /// A sorted limit reads the newest footered file first, and its `TopK`
+    /// threshold then skips every older file unopened, while the answer stays
+    /// exact over overlapping, equal and unknown bounds.
+    ///
+    /// Files listed oldest first are reordered so the newest is read first,
+    /// by their footer statistics; the sort stays above the scan, because files overlap. Once
+    /// the newest file fills the `TopK`, the overlapping, the equal-bound and
+    /// the oldest file are each pruned by statistics. A file without a
+    /// footer keeps the listed order, and its rows still reach the answer.
+    ///
+    /// # Panics
+    /// Panics when a fixture cannot be built, the scan reads the wrong rows,
+    /// the files are read in the wrong order, or the wrong files are pruned.
+    #[tokio::test]
+    async fn sorted_limit_reads_newest_footered_files_first() {
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            FIXTURE_TIME_COLUMN,
+            DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())),
+            false,
+        )]));
+        let root = tempfile::tempdir().expect("day fixture directory");
+        let days: [(&str, &[i64]); 4] = [
+            ("day-1-oldest.parquet", &[10, 20]),
+            ("day-2-overlapping.parquet", &[15, 40]),
+            ("day-3-equal.parquet", &[40, 40]),
+            ("day-4-newest.parquet", &[50, 60]),
+        ];
+        let plan = newest_two(
+            root.path(),
+            &schema,
+            footered_files(root.path(), &schema, &days),
+        );
+        assert!(
+            plan.downcast_ref::<SortExec>().is_some(),
+            "overlapping files keep the sort"
+        );
+        assert_eq!(
+            file_order(&plan)[0],
+            "day-4-newest.parquet",
+            "the newest file is read first"
+        );
+        assert_eq!(collected_instants(Arc::clone(&plan)).await, [60, 50]);
+        let scan = plan.children()[0];
+        let pruned = match scan
+            .metrics()
+            .and_then(|metrics| metrics.sum_by_name("files_ranges_pruned_statistics"))
+        {
+            Some(MetricValue::PruningMetrics {
+                pruning_metrics, ..
+            }) => pruning_metrics.pruned(),
+            _ => 0,
+        };
+        assert_eq!(pruned, 3, "every file older than the newest is skipped");
+
+        let mut files = footered_files(root.path(), &schema, &days);
+        let size = write_split_fixture(
+            &root.path().join("day-0-unknown.parquet"),
+            &schema,
+            &[5, 55],
+        );
+        files.insert(0, split_file("day-0-unknown.parquet", size));
+        let plan = newest_two(root.path(), &schema, files);
+        assert_eq!(
+            file_order(&plan)[0],
+            "day-0-unknown.parquet",
+            "unknown bounds keep the listed order"
+        );
+        assert_eq!(collected_instants(plan).await, [60, 55]);
+    }
+
+    /// A sorted limit over files no footer has been read for orders them by
+    /// their declared time bounds, and its `TopK` threshold skips every older
+    /// file before its footer is opened.
+    ///
+    /// These are a cold node's published and hot files: each declares only
+    /// its manifest partition or catalog interval of the required time
+    /// column. The `TopK` filter is `event_time IS NULL OR event_time > t`,
+    /// so the file pruner needs the column's zero null count as well as its
+    /// bounds.
+    ///
+    /// # Panics
+    /// Panics when a fixture cannot be built, the scan reads the wrong rows,
+    /// the files are read in the wrong order, or the wrong files are pruned.
+    #[tokio::test]
+    async fn sorted_limit_skips_older_files_by_declared_bounds_unopened() {
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            FIXTURE_TIME_COLUMN,
+            DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())),
+            false,
+        )]));
+        let root = tempfile::tempdir().expect("day fixture directory");
+        let days: [(&str, i64, i64); 3] = [
+            ("day-1-oldest.parquet", 10, 20),
+            ("day-2-middle.parquet", 30, 40),
+            ("day-3-newest.parquet", 50, 60),
+        ];
+        let files = days
+            .iter()
+            .map(|(name, first, last)| HotFileSource {
+                event_time: crate::catalog::event_time::EventTimeStatistics::Bounded {
+                    min_micros: *first,
+                    max_micros: *last,
+                },
+                ..split_file(
+                    name,
+                    write_split_fixture(&root.path().join(name), &schema, &[*first, *last]),
+                )
+            })
+            .collect();
+        let plan = newest_two(root.path(), &schema, files);
+        assert_eq!(file_order(&plan)[0], "day-3-newest.parquet");
+        assert_eq!(collected_instants(Arc::clone(&plan)).await, [60, 50]);
+        let pruned = match plan.children()[0]
+            .metrics()
+            .and_then(|metrics| metrics.sum_by_name("files_ranges_pruned_statistics"))
+        {
+            Some(MetricValue::PruningMetrics {
+                pruning_metrics, ..
+            }) => pruning_metrics.pruned(),
+            _ => 0,
+        };
+        assert_eq!(pruned, 2, "both older files are skipped unopened");
+    }
+
+    /// Oracle's union boundary pushes a sort above a live union into the
+    /// persisted sibling, which `DataFusion` cannot push through a union.
+    ///
+    /// The persisted scan's files are reordered newest first and the sort
+    /// keeps its `TopK` fetch above the union, since the live leaf is
+    /// unordered.
+    ///
+    /// # Panics
+    /// Panics when a fixture cannot be built, the rule fails, or the plan
+    /// keeps the listed order or loses its sort.
+    #[test]
+    fn live_union_sort_reaches_the_persisted_scan() {
+        use datafusion::physical_optimizer::PhysicalOptimizerRule as _;
+
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            FIXTURE_TIME_COLUMN,
+            DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())),
+            false,
+        )]));
+        let root = tempfile::tempdir().expect("day fixture directory");
+        let options = crate::resources::OracleSessionShape::for_test().config_options();
+        let scan = hot_parquet_scan(
+            footered_files(
+                root.path(),
+                &schema,
+                &[("day-1.parquet", &[10, 20]), ("day-2.parquet", &[30, 40])],
+            ),
+            HotObjects::Warehouse(warehouse_objects(root.path())),
+            *FIXTURE_TENANT,
+            &schema,
+            Some(FIXTURE_TIME_COLUMN),
+            &Arc::new(options.clone()),
+            Some(1),
+        )
+        .expect("hot scan plans");
+        let live = Arc::new(crate::oracle::live::LiveScribeExec::new(
+            one_live_route(*FIXTURE_TENANT),
+            crate::catalog::TimeAxis::new(
+                FIXTURE_TIME_COLUMN,
+                crate::catalog::TimeGranularity::Hour,
+            ),
+            "f".repeat(64),
+            vec![FIXTURE_TIME_COLUMN.to_owned()],
+            Arc::clone(&schema),
+            1,
+        ));
+        let plan = newest_two_sort(UnionExec::try_new(vec![scan, live]).expect("the union plans"));
+        assert_eq!(file_order(&plan), ["day-1.parquet", "day-2.parquet"]);
+
+        let plan = crate::oracle::live::LiveUnionBoundary
+            .optimize(plan, &options)
+            .expect("the boundary rewrites");
+        let sort = plan.downcast_ref::<SortExec>().expect("the sort stays");
+        assert_eq!(sort.fetch(), Some(2));
+        assert_eq!(file_order(&plan), ["day-2.parquet", "day-1.parquet"]);
+    }
+
+    /// A sorted limit broken by a second key no file has statistics for, as a
+    /// newest-first page ordered by time and then id, still reads files
+    /// newest first: the union boundary orders them by the leading time key.
+    ///
+    /// These are a cold node's published files, which declare only their
+    /// time partition's bounds.
+    ///
+    /// # Panics
+    /// Panics when the scan or the sort does not plan, or the files keep their
+    /// listed order.
+    #[test]
+    fn live_union_sort_with_an_unbounded_tie_break_orders_files_by_time() {
+        use datafusion::physical_optimizer::PhysicalOptimizerRule as _;
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new(
+                FIXTURE_TIME_COLUMN,
+                DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())),
+                false,
+            ),
+            Field::new("generation", DataType::Utf8, false),
+        ]));
+        let root = tempfile::tempdir().expect("day fixture directory");
+        let options = crate::resources::OracleSessionShape::for_test().config_options();
+        let day = |name: &str, min_micros, max_micros| HotFileSource {
+            event_time: crate::catalog::event_time::EventTimeStatistics::Bounded {
+                min_micros,
+                max_micros,
+            },
+            ..split_file(name, 4_096)
+        };
+        let scan = hot_parquet_scan(
+            vec![day("day-1.parquet", 10, 20), day("day-2.parquet", 30, 40)],
+            HotObjects::Warehouse(warehouse_objects(root.path())),
+            *FIXTURE_TENANT,
+            &schema,
+            Some(FIXTURE_TIME_COLUMN),
+            &Arc::new(options.clone()),
+            Some(1),
+        )
+        .expect("hot scan plans");
+        let live = Arc::new(crate::oracle::live::LiveScribeExec::new(
+            one_live_route(*FIXTURE_TENANT),
+            crate::catalog::TimeAxis::new(
+                FIXTURE_TIME_COLUMN,
+                crate::catalog::TimeGranularity::Hour,
+            ),
+            "f".repeat(64),
+            vec![FIXTURE_TIME_COLUMN.to_owned()],
+            Arc::clone(&schema),
+            1,
+        ));
+        let newest = |name: &str, index| {
+            datafusion::physical_expr::PhysicalSortExpr::new(
+                Arc::new(Column::new(name, index)),
+                arrow::compute::SortOptions {
+                    descending: true,
+                    nulls_first: true,
+                },
+            )
+        };
+        let plan: Arc<dyn ExecutionPlan> = Arc::new(
+            SortExec::new(
+                datafusion::physical_expr::LexOrdering::new([
+                    newest(FIXTURE_TIME_COLUMN, 0),
+                    newest("generation", 1),
+                ])
+                .expect("two sort keys"),
+                UnionExec::try_new(vec![scan, live]).expect("the union plans"),
+            )
+            .with_fetch(Some(51)),
+        );
+
+        let plan = crate::oracle::live::LiveUnionBoundary
+            .optimize(plan, &options)
+            .expect("the boundary rewrites");
+        let sort = plan.downcast_ref::<SortExec>().expect("the sort stays");
+        assert_eq!(sort.expr().len(), 2, "the sort keeps its tie-break");
+        assert_eq!(file_order(&plan), ["day-2.parquet", "day-1.parquet"]);
     }
 
     /// Writes `values` as a Parquet file with two-row row groups.

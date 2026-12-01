@@ -45,8 +45,8 @@ use crate::tables::logs::LogInput;
 use crate::tables::traces::TraceInput;
 use crate::tables::{
     ApprovalsTable, CallsTable, DomainTable, EvidenceTable, ExecutionEventsTable,
-    ExecutionInputsTable, ExecutionOutputsTable, ObjectsTable, ResultsTable, RumEventsTable,
-    SeriesTable, TableError,
+    ExecutionInputsTable, ExecutionOutputsTable, ObjectsTable, PullRequestReviewsTable,
+    ResultsTable, RumEventsTable, SeriesTable, TableError,
 };
 use wyrd_runtime::principal::CardAttribution;
 use wyrd_spec::auth::Attribution;
@@ -644,6 +644,8 @@ impl<A: GateAudit + 'static> Gate<A> {
             || (table.namespace == BifrostNamespace::Gateway && table.name == CallsTable::NAME)
             || (table.namespace == BifrostNamespace::Storage && table.name == ObjectsTable::NAME)
             || (table.namespace == BifrostNamespace::Rum && table.name == RumEventsTable::NAME)
+            || (table.namespace == BifrostNamespace::Github
+                && table.name == PullRequestReviewsTable::NAME)
             || (table.namespace == BifrostNamespace::Metrics && table.name == SeriesTable::NAME)
         {
             return Ok(Err(IngestError::ReservedBuiltinWriteDenied {
@@ -2861,12 +2863,13 @@ mod tests {
         );
     }
 
-    /// Every public write to the server-owned verification tables and to
-    /// `bifrost.metrics.series` is refused as reserved, for every principal
-    /// kind — a SYSTEM principal and a wildcard administrator included — before
-    /// Scribe, with exactly one denied decision, because only the server writes
-    /// them: its internal writer the verification tables, and Scribe the series
-    /// rows it derives from admitted points.
+    /// Every public write to the server-owned verification tables, to
+    /// `bifrost.metrics.series` and to `bifrost.github.pull_request_reviews` is
+    /// refused as reserved, for every principal kind — a SYSTEM principal and
+    /// a wildcard administrator included — before Scribe, with exactly one
+    /// denied decision, because only the server writes them: its internal
+    /// writer the verification tables, Scribe the series rows it derives from
+    /// admitted points, and the GitHub owner the review history.
     ///
     /// # Panics
     /// Panics when a write is admitted, refused with another error, reaches
@@ -2898,6 +2901,7 @@ mod tests {
             "bifrost.verification.evidence",
             "bifrost.verification.approvals",
             "bifrost.metrics.series",
+            "bifrost.github.pull_request_reviews",
         ] {
             for (label, auth) in &principals {
                 let scribe_calls = Arc::new(AtomicUsize::new(0));

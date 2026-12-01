@@ -260,11 +260,14 @@ async fn prove_selective_predicate_pruning(
     let table = unique_table("oracle_predicate");
     register_table(ingest_server, tenant, &table).await?;
     let rows = writer(ingest_server, "predicate-writer").await?;
-    for (id, value) in [(1_i64, "alpha"), (2_i64, "target"), (3_i64, "zulu")] {
+    // Each object holds two ids under one key: a one-row object's footer
+    // bounds make every column a constant, which `DataFusion` answers without
+    // reading the column, so it could prove no projected or pruned bytes.
+    for (ids, value) in [([1_i64, 4], "alpha"), ([2, 5], "target"), ([3, 6], "zulu")] {
         rows.write(
             &format!("bifrost.bifrost.{table}"),
             &journey_schema(),
-            [journey_row(id, value)],
+            ids.map(|id| journey_row(id, value)),
         )
         .await?;
         ingest_server.flush_bifrost().await?;
@@ -296,8 +299,8 @@ async fn prove_selective_predicate_pruning(
         .checkpoint()
         .map_err(|error| error.to_string())?;
     let unfiltered_rows = query_rows(&reader, &table).await?;
-    if unfiltered_rows != 3 {
-        return Err(format!("unfiltered baseline expected 3 rows, saw {unfiltered_rows}").into());
+    if unfiltered_rows != 6 {
+        return Err(format!("unfiltered baseline expected 6 rows, saw {unfiltered_rows}").into());
     }
     let unfiltered_delta = cluster
         .telemetry()
@@ -330,9 +333,9 @@ async fn prove_selective_predicate_pruning(
         ),
     )
     .await?;
-    if broad_ids != vec![2_i64] {
+    if broad_ids != vec![2_i64, 5] {
         return Err(format!(
-            "selective predicate expected exactly the one target row, saw {broad_ids:?}"
+            "selective predicate expected exactly the two target rows, saw {broad_ids:?}"
         )
         .into());
     }
@@ -3564,9 +3567,11 @@ const CUSTOM_BLOOM_COLUMN: &str = "label";
 /// - **file-level min/max** — an event-time slice opens one file of three,
 ///   because the durable file-list bounds exclude the others before any
 ///   footer is read;
-/// - **row-group min/max** — a custom key and a `wyrd_request_id` lookup open
-///   every file but exclude the other files' only row groups by footer
-///   statistics, with no Bloom exclusion;
+/// - **cached footer min/max** — a custom key lookup skips the other files
+///   unopened by the footer statistics an earlier read cached;
+/// - **row-group min/max** — a `wyrd_request_id` lookup opens every file but
+///   excludes the other files' only row groups by footer statistics, with no
+///   Bloom exclusion;
 /// - **Bloom** — an absent `trace_id`, verified Bloom-negative and inside its
 ///   file's min/max, alone and in a four-value `IN` list, and an absent custom
 ///   label inside every file's bounds, are excluded by the Bloom filter after
@@ -4999,11 +5004,11 @@ impl FilteringFixture {
     /// Runs every table's query matrix and asserts each mechanism's evidence.
     ///
     /// Every case expects the same rows in every cut; only the level at which
-    /// each mechanism acts moves. A hot read opens every file the durable
-    /// event-time bounds keep and prunes their single row groups by footer
-    /// statistics. A promoted read prunes the same disjoint ranges one level
-    /// earlier, from Iceberg's per-file manifest bounds, so fewer files are
-    /// planned. A rewritten read plans one sorted file and prunes its several
+    /// each mechanism acts moves. A hot read skips the files the durable
+    /// event-time bounds or the key statistics of footers an earlier read
+    /// cached exclude, unopened, and prunes the single row groups of the files
+    /// it opens by footer statistics. A promoted read prunes the same disjoint
+    /// ranges at planning, from Iceberg's per-file manifest bounds. A rewritten read plans one sorted file and prunes its several
     /// row groups. Bloom exclusion always lands on row groups whose statistics
     /// cover the probe, so no other mechanism can account for it.
     ///
@@ -5095,12 +5100,11 @@ impl FilteringFixture {
             },
         )
         .await?;
-        // Hot: every file opens and footer statistics drop the other two
-        // groups. Promoted: manifest bounds plan only the key's file.
+        // Hot: the footers the unfiltered read cached skip the other two
+        // files unopened. Promoted: manifest bounds plan only the key's file.
         // Rewritten: the one file's other row groups are dropped.
         let (files, pruned) = match cut {
-            FilterCut::Hot => (3.0, 2.0),
-            FilterCut::Promoted => (1.0, 0.0),
+            FilterCut::Hot | FilterCut::Promoted => (1.0, 0.0),
             FilterCut::Rewritten => (1.0, groups - 1.0),
         };
         expect_measure("custom key", "files", point.files, files)?;
@@ -5323,14 +5327,11 @@ impl FilteringFixture {
             },
         )
         .await?;
-        // The probe lies inside file 1's trace bounds only. Hot reads open
-        // every file and drop files 0 and 2 by footer statistics; Iceberg
+        // The probe lies inside file 1's trace bounds only. Hot reads skip
+        // files 0 and 2 unopened by the footers earlier reads cached; Iceberg
         // reads plan only the object holding file 1's spans. Either way the
         // one row group whose bounds cover the probe falls to its Bloom filter.
-        let (files, pruned) = match cut {
-            FilterCut::Hot => (3.0, 3.0),
-            FilterCut::Promoted | FilterCut::Rewritten => (1.0, 1.0),
-        };
+        let (files, pruned) = (1.0, 1.0);
         expect_measure("spans absent trace", "files", absent.files, files)?;
         expect_measure(
             "spans absent trace",

@@ -5366,13 +5366,13 @@ export interface GithubPullRequestReviewRequest {
  */
 export interface GithubPullRequestReviewResponse {
   /**
-   * Every member execution in binding order, as each execution's
-   * `pull_request.members` records it.
+   * Every member execution in binding order, each recorded as its own
+   * `bifrost.github.pull_request_reviews` row.
    */
   readonly executions: readonly ExecutionId[];
   /**
-   * The admission every member shares, as each execution's
-   * `pull_request.generation` records it.
+   * The admission every member shares, as its
+   * `bifrost.github.pull_request_reviews` rows record it.
    */
   readonly generation: string;
 }
@@ -7616,7 +7616,7 @@ export interface PhysicalLayoutWire {
    */
   readonly partition_by: readonly PartitionFieldWire[];
   /**
-   * Ordered sort keys; at most four may be declared.
+   * Ordered sort keys; at most five may be declared.
    */
   readonly sort_keys: readonly SortKeyWire[];
   /**
@@ -8563,43 +8563,23 @@ export interface PublishEvidenceResponse {
 }
 
 /**
- * The pull request source one queued execution was admitted for.
+ * The pull request source one queued execution was admitted for: the
+ * pins its extractor reads and deferred evidence matches.
  *
- * Every execution of one admission shares its `generation` and lists the
- * generation's complete `members`, so a reader that sees fewer members'
- * records than `members` names knows the set is not yet fully visible. A
- * newer source of the same pull request supersedes the generation: its
- * unfinished executions are cancelled with code `pull_request_superseded`.
- * A close or draft conversion cancels them with `pull_request_closed` or
+ * A newer source of the same pull request supersedes the execution: an
+ * unfinished one is cancelled with code `pull_request_superseded`. A close
+ * or draft conversion cancels it with `pull_request_closed` or
  * `pull_request_draft`, and losing the repository through removal,
  * suspension or disconnect with `repository_access_lost`. Settled history
- * keeps these pins.
- *
- * A provider delivery admits a generation under its `delivery_id`; an
- * explicit fresh-review request admits one under its `request_key`
- * instead.
+ * keeps these pins. The review generation the execution belongs to, its
+ * complete membership and what admitted it are recorded once per
+ * generation in `bifrost.github.pull_request_reviews`, not here.
  */
 export interface PullRequestActivation {
   /**
    * Base branch and commit.
    */
   readonly base: PullRequestRef;
-  /**
-   * Provider delivery that admitted the source, for matching the
-   * provider's delivery log; absent for an explicit review request.
-   */
-  readonly delivery_id?: string | null;
-  /**
-   * The base repository's `owner/name` when this source was admitted, for
-   * linking to the pull request on the provider; display only, since a
-   * rename keeps `repository_id`. Absent on a source admitted before
-   * names were retained.
-   */
-  readonly full_name?: string | null;
-  /**
-   * The admission every execution of this source shares.
-   */
-  readonly generation: string;
   /**
    * Head branch and commit.
    */
@@ -8614,12 +8594,6 @@ export interface PullRequestActivation {
    */
   readonly host: string;
   /**
-   * Every execution of the generation, refused members included, in
-   * binding order; empty only on a generation recorded before
-   * membership was retained.
-   */
-  readonly members?: readonly ExecutionId[];
-  /**
    * Pull request number in the base repository.
    */
   readonly number: number;
@@ -8627,18 +8601,6 @@ export interface PullRequestActivation {
    * Stable provider id of the base repository.
    */
   readonly repository_id: RepositoryId;
-  /**
-   * Idempotency key of the explicit fresh-review request that admitted
-   * the source; absent for a provider delivery. A retry of the same key
-   * for the same pull request returns this generation.
-   */
-  readonly request_key?: string | null;
-  /**
-   * The pull request's title when this source was admitted, for display
-   * only: a later title edit admits nothing. Absent on a source admitted
-   * before titles were retained.
-   */
-  readonly title?: string | null;
 }
 
 /**

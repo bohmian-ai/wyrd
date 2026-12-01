@@ -51,9 +51,9 @@ mod approvals;
 mod pull_requests;
 
 pub use pull_requests::{
-    PullRequestBaseline, PullRequestBinding, PullRequestEnd, PullRequestExecution,
-    PullRequestGeneration, PullRequestHistory, PullRequestKey, PullRequestTarget, access_lost,
-    superseded,
+    PullRequestBaseline, PullRequestBinding, PullRequestCause, PullRequestEnd,
+    PullRequestExecution, PullRequestGeneration, PullRequestHistory, PullRequestKey,
+    PullRequestPins, PullRequestTarget, access_lost, superseded,
 };
 
 /// Resolve a binding target's frozen identities and readiness.
@@ -3418,7 +3418,7 @@ impl VerifierExecutionQueue {
                         .map(|uid| stored(CardUid::from_uuid(uid)))
                         .transpose()?,
                     group: None,
-                    pull_request: row.pull_request.map(|Json(pull_request)| pull_request),
+                    pull_request: row.pull_request.map(|Json(pins)| pins.source),
                     waiting: std::collections::BTreeSet::new(),
                     approvals: Vec::new(),
                     input_waits: Vec::new(),
@@ -3766,7 +3766,7 @@ struct ClaimedRow {
     /// Accepted deployment environment tag.
     deployment_environment: Option<String>,
     /// Admitted pull request pins of a `pull_request` execution.
-    pull_request: Option<Json<PullRequestActivation>>,
+    pull_request: Option<Json<PullRequestPins>>,
     /// Milliseconds the execution was claimable before this claim.
     queue_wait_ms: i64,
     /// Milliseconds since the execution was admitted.
@@ -3788,11 +3788,11 @@ fn frozen_input(
     start: Option<DateTime<Utc>>,
     end: Option<DateTime<Utc>>,
     run_id: Option<String>,
-    pull_request: Option<Json<PullRequestActivation>>,
+    pull_request: Option<Json<PullRequestPins>>,
 ) -> Result<ExecutionInput, SqlxError> {
-    if let (ExecutionOrigin::PullRequest, Some(Json(pull_request))) = (origin, pull_request) {
+    if let (ExecutionOrigin::PullRequest, Some(Json(pins))) = (origin, pull_request) {
         return Ok(ExecutionInput::PullRequest {
-            pull_request: Box::new(pull_request),
+            pull_request: Box::new(pins.source),
         });
     }
     match (origin, start, end) {
@@ -3966,7 +3966,7 @@ struct StatusRow {
     /// Deployment environment tag supplied at acceptance.
     deployment_environment: Option<String>,
     /// Admitted pull request pins of a `pull_request` execution.
-    pull_request: Option<Json<PullRequestActivation>>,
+    pull_request: Option<Json<PullRequestPins>>,
     /// Whether any claim ever set the lease token.
     claimed: bool,
     /// The Verifier's exact registered scope; `None` once its Card is gone.

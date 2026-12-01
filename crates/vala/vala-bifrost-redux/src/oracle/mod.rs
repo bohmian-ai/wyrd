@@ -2987,6 +2987,7 @@ impl Oracle {
                             file.min_event_time,
                             file.max_event_time,
                         ),
+                    footer: None,
                 })
             })
             .collect()
@@ -4023,10 +4024,12 @@ pub(super) fn resolved_table_scope(
 /// acceptance, and peer dispatch. One uncovered table denies the query
 /// outright: there is no partial plan and no silently narrowed result.
 ///
-/// A managed `bifrost.verification` table is covered instead by execution
+/// A managed `bifrost.verification` table, and the built-in
+/// `bifrost.github.pull_request_reviews`, is covered instead by execution
 /// read at any scope: [`restrict_verification_rows`] then keeps only the rows
 /// whose trusted parent that read reaches, so a table grant without it reads
-/// no row and execution read alone reads no other table.
+/// no row and execution read alone reads no other table, in `bifrost.github`
+/// or elsewhere.
 ///
 /// `bifrost.system.query_profiles` is read only by the tenant's SYSTEM
 /// principal: history reopens through the server's profile read, which checks
@@ -4057,7 +4060,8 @@ pub(super) fn authorize_resolved_tables(
             return Err(BifrostError::QueryForbidden);
         }
         if parent_reader
-            && binding.table_ref.namespace == crate::namespaces::BifrostNamespace::Verification
+            && (binding.table_ref.namespace == crate::namespaces::BifrostNamespace::Verification
+                || crate::tables::PullRequestReviewsTable::is(&binding.table_ref))
         {
             continue;
         }
@@ -4101,14 +4105,15 @@ fn any_of(
     exprs.pop()
 }
 
-/// Limits every scan of a managed `bifrost.verification` table to the rows
-/// whose trusted parent the principal's execution read reaches; Card read at
-/// a scope compiles to execution read at the same scope.
+/// Limits every scan of a managed `bifrost.verification` table, and of
+/// `bifrost.github.pull_request_reviews`, to the rows whose trusted parent
+/// the principal's execution read reaches; Card read at a scope compiles to
+/// execution read at the same scope.
 ///
-/// Scribe stamps each verification row's `subject_kind`, `subject_name` and
+/// Scribe stamps each such row's `subject_kind`, `subject_name` and
 /// `subject_card_uid` from the Card registry when the row is accepted, never
 /// from row labels: the subject Card, the Verifier of subjectless direct
-/// work, or the Repository of pull-request work. A row without all three has
+/// work, or the Repository of pull-request work and of a review generation. A row without all three has
 /// no provable parent and is read by nobody. Otherwise tenant-wide execution
 /// read keeps every row, a family grant every version's rows, an exact grant
 /// only its UID's, and no execution read none; a table grant alone never adds
@@ -4140,12 +4145,23 @@ pub(super) fn restrict_verification_rows(
         &wyrd_runtime::Resource::Executions,
         &wyrd_runtime::Action::Read,
     );
-    let managed = format!("bifrost.{}.", crate::tables::ResultsTable::NAMESPACE);
+    let managed = [
+        format!("bifrost.{}.", crate::tables::ResultsTable::NAMESPACE),
+        format!(
+            "bifrost.{}.{}",
+            crate::tables::PullRequestReviewsTable::NAMESPACE,
+            crate::tables::PullRequestReviewsTable::NAME
+        ),
+    ];
     plan.transform_up_with_subqueries(|node| {
         let datafusion::logical_expr::LogicalPlan::TableScan(scan) = &node else {
             return Ok(Transformed::no(node));
         };
-        if !scan.table_name.to_string().starts_with(&managed) {
+        let name = scan.table_name.to_string();
+        if !managed
+            .iter()
+            .any(|managed| name.starts_with(managed.as_str()))
+        {
             return Ok(Transformed::no(node));
         }
         let table = scan.table_name.clone();
@@ -5589,8 +5605,8 @@ mod tests {
     }
 
     /// Proves execution read at any scope admits the managed verification
-    /// tables and no other table, while a table grant still admits only its
-    /// own table.
+    /// tables and the PR review generations and no other table, `bifrost.github`
+    /// included, while a table grant still admits only its own table.
     ///
     /// # Panics
     ///
@@ -5626,10 +5642,17 @@ mod tests {
         let logs = resolved(BifrostNamespace::Logs, "records");
         authorize_resolved_tables(&family, &results)
             .expect("execution read admits the verification table");
-        assert!(matches!(
-            authorize_resolved_tables(&family, &logs),
-            Err(BifrostError::QueryForbidden)
-        ));
+        authorize_resolved_tables(
+            &family,
+            &resolved(BifrostNamespace::Github, "pull_request_reviews"),
+        )
+        .expect("execution read admits the PR review generations");
+        for denied in [logs.clone(), resolved(BifrostNamespace::Github, "other")] {
+            assert!(matches!(
+                authorize_resolved_tables(&family, &denied),
+                Err(BifrostError::QueryForbidden)
+            ));
+        }
         let table = context(&[Permission::bifrost_query_read()]);
         authorize_resolved_tables(&table, &logs).expect("the query grant admits its table");
         authorize_resolved_tables(&table, &results)

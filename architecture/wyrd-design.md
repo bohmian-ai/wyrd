@@ -3183,13 +3183,15 @@ due only when the outbox commits them. A delivery is answered 2xx only after
 every execution of its generation is due, or after durable obsolete or
 refusal settlement establishes that no work is owed; a refusal settles as an
 `errored` execution, and an unavailable authority store answers non-2xx. A
-retained admission records the exact generation, source, selected policy and
-full member identities, including terminal refusals that never become runnable.
-Interrupted handoff must remain distinguishable from complete retained membership;
-neither an observed subset nor delayed older records can define a complete or
-newer current set. The existing verification input/event family retains these
-facts under existing tenant/Card/Verifier/payload read authorization, without
-a new SQL evidence ledger or history service. A
+generation's exact source, selected policy and every member execution,
+including terminal refusals that never become runnable, are recorded as one
+`bifrost.github.pull_request_reviews` row per execution, staged after the
+handoff's activations commit and never awaited, so PR history is never an
+admission, input or activation prerequisite. An interrupted handoff records
+no rows until a replay completes it; neither an observed subset nor delayed
+older records can define a complete or newer current set. The newest observed
+generation is current. Verifier and Repository refs are frozen when bindings
+resolve, so later Card edits never rename a settled member. A
 redelivery of an accepted generation that is still current and not
 deactivated re-stages the stored pins, never a newer policy; a newer source
 is admitted under the selected policy instead, and a closed or draft pull

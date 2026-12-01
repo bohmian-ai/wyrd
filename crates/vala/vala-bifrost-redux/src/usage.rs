@@ -174,7 +174,8 @@ pub fn usage_source(tenant: DataTenantId, table: &TableRef) -> Option<UsageSourc
         BifrostNamespace::Audit
         | BifrostNamespace::Bifrost
         | BifrostNamespace::Storage
-        | BifrostNamespace::Rum => UsageSource::OtherManaged,
+        | BifrostNamespace::Rum
+        | BifrostNamespace::Github => UsageSource::OtherManaged,
         BifrostNamespace::Traces => UsageSource::Traces,
         BifrostNamespace::Metrics => UsageSource::Metrics,
         BifrostNamespace::Logs => UsageSource::Logs,

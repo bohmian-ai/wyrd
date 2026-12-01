@@ -552,6 +552,7 @@ pub(super) mod tests {
                     event_time: crate::catalog::event_time::EventTimeStatistics::Unusable(
                         crate::catalog::event_time::EventTimeBoundsDefect::Missing,
                     ),
+                    footer: None,
                 }],
                 HotObjects::Warehouse(warehouse_objects(self.root.path())),
                 *FIXTURE_TENANT,
@@ -1283,6 +1284,7 @@ pub(super) mod tests {
                         event_time: crate::catalog::event_time::EventTimeStatistics::Unusable(
                             crate::catalog::event_time::EventTimeBoundsDefect::Missing,
                         ),
+                        footer: None,
                     }],
                     None,
                     *FIXTURE_TENANT,

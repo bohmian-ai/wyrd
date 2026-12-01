@@ -2,7 +2,10 @@
 //!
 //! `DataFusion`'s default features, including its Variant functions and the
 //! `->`/`->>` planner, are built once per process; each query clones the
-//! result instead of rebuilding every registry.
+//! result instead of rebuilding every registry. The template carries
+//! [`super::live::LiveUnionBoundary`], so every session that plans a query,
+//! interactive or analytical, lets a sorted limit above a live union stop
+//! early.
 //!
 //! The analytical leader's distributed session is the one exception: it is
 //! built from `DataFusion`'s default features directly, with the attempt's own
@@ -18,7 +21,9 @@ use datafusion_proto::bytes::Serializeable as _;
 
 /// The process-wide template; it holds no tables and never changes.
 static SHARED: LazyLock<OracleSessionTemplate> = LazyLock::new(|| {
-    let template = SessionStateBuilder::new().with_default_features().build();
+    let template =
+        super::live::LiveUnionBoundary::install(SessionStateBuilder::new().with_default_features())
+            .build();
     OracleSessionTemplate {
         functions: TaskContext::from(&template),
         template,

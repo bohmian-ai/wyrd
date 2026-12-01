@@ -971,6 +971,74 @@ async fn advanced(conn: &mut TenantConn<'_>, tenant: DataTenantId) -> Uuid {
         .revision
 }
 
+/// A governance patch, a price added and a price retired each advance the
+/// policy revision, so a tenant read that already holds the Gateway section
+/// when one commits returns the write's revision with its Gateway section,
+/// never the old revision with either section.
+///
+/// # Panics
+/// Panics when a write fails, does not advance the revision, or a read
+/// mixes revisions.
+#[tokio::test]
+async fn gateway_section_writes_advance_the_policy_revision() {
+    let srv = WyrdTestServer::start_in_process()
+        .await
+        .expect("server starts");
+    let tenant_id = srv.data_tenant_id();
+    let admin = user(&srv, "gateway-admin", &["admin"]).await;
+    let superuser = srv
+        .pg_fixture()
+        .superuser_pool()
+        .expect("superuser pool opens");
+    let model = json!({"deployment": "openai", "model": "gpt-4o"});
+    let writes = [
+        (
+            Method::PATCH,
+            "/v1/admin/gateway/governance-policy",
+            json!({"unknown_cost": "reject"}),
+        ),
+        (
+            Method::POST,
+            "/v1/admin/gateway/model-prices",
+            json!({
+                "model": model, "currency": "USD", "effective_at": "2027-01-01T00:00:00Z",
+                "rates": [{"dimension": "input_tokens", "unit": "1m_tokens", "price": "3.00"}],
+            }),
+        ),
+        (
+            Method::POST,
+            "/v1/admin/gateway/model-prices/retire",
+            json!({"model": model}),
+        ),
+    ];
+
+    for (method, uri, body) in writes {
+        let (_, before) = tenant(&srv, &admin, Method::GET, "/v1/tenant/policy", None).await;
+        let stall = locked(&superuser, tenant_id, "vala.tenant_expiration_defaults").await;
+        let ((status, read), (written, response)) = tokio::join!(
+            tenant(&srv, &admin, Method::GET, "/v1/tenant/policy", None),
+            async {
+                blocked_on(&superuser, "%FROM vala.tenant_expiration_defaults WHERE%").await;
+                let written = tenant(&srv, &admin, method, uri, Some(body)).await;
+                stall.commit().await.expect("the stall releases");
+                written
+            }
+        );
+        assert!(written.is_success(), "{uri}: {response}");
+        assert_eq!(status, StatusCode::OK, "{read}");
+        let (_, after) = tenant(&srv, &admin, Method::GET, "/v1/tenant/policy", None).await;
+        assert_ne!(
+            after["revision"], before["revision"],
+            "{uri} advances the policy revision"
+        );
+        assert_eq!(
+            (&read["revision"], &read["document"]["spec"]["gateway"]),
+            (&after["revision"], &after["document"]["spec"]["gateway"]),
+            "{uri}: the read returns the write's revision with its Gateway section"
+        );
+    }
+}
+
 /// The tenant and operator policy reads cost the same statements with one
 /// retention rule as with fifty: each section is one statement, and the
 /// revision re-read that proves them coherent is one more.

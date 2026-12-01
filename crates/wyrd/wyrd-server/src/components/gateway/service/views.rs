@@ -28,6 +28,7 @@ use wyrd_sql::queries::gateway::{
     gateway_pricing_view, insert_gateway_pricing, lock_gateway_governance, retire_gateway_pricing,
     update_gateway_policies,
 };
+use wyrd_sql::queries::tenant_policies::advance;
 use wyrd_sql::row_types::gateway::GatewayPolicyRow;
 
 use super::super::ledger::GatewayLedger;
@@ -457,7 +458,8 @@ impl GatewayAdministration<'_> {
     /// omitted sections stay as stored, and the enforcement catalog is
     /// pinned as a full replacement pins it.
     ///
-    /// Three statements: ensure, lock with the active currency, update.
+    /// Three Gateway statements: ensure, lock with the active currency,
+    /// update; then the policy revision advances.
     ///
     /// # Errors
     /// Returns a permission error without `gateway:write`,
@@ -511,7 +513,8 @@ impl GatewayAdministration<'_> {
     /// `tenant-<date>` with the first free `-<n>` suffix; earlier versions
     /// are kept.
     ///
-    /// Four statements: ensure, lock with the model's facts, insert, update.
+    /// Four Gateway statements: ensure, lock with the model's facts, insert,
+    /// update; then the policy revision advances.
     ///
     /// # Errors
     /// Returns a permission error without `gateway:write`,
@@ -616,7 +619,8 @@ impl GatewayAdministration<'_> {
     /// Stops every active tenant pricing version of one model; versions are
     /// retained so recorded calls keep their provenance.
     ///
-    /// Four statements: ensure, lock, retire, update.
+    /// Four Gateway statements: ensure, lock, retire, update; then the
+    /// policy revision advances.
     ///
     /// # Errors
     /// Returns a permission error without `gateway:write` and storage errors.
@@ -653,7 +657,9 @@ impl GatewayAdministration<'_> {
     }
 
     /// Pins the enforcement catalog for `governance` and writes it, without
-    /// pricing, on the locked policy row.
+    /// pricing, on the locked policy row, and advances the tenant policy
+    /// revision in the same transaction: governance and pricing are sections
+    /// of the tenant policy, so every write to either names a new revision.
     ///
     /// # Errors
     /// Returns `Internal` when encoding fails and storage errors.
@@ -668,7 +674,10 @@ impl GatewayAdministration<'_> {
         policies.governance = Some(encode(&*governance)?);
         update_gateway_policies(conn, &policies)
             .await
-            .map_err(unavailable)
+            .map_err(unavailable)?;
+        let tenant = conn.data_tenant_id();
+        advance(conn, tenant).await.map_err(unavailable)?;
+        Ok(())
     }
 
     /// The catalog revision enforcement values `governance` against: this

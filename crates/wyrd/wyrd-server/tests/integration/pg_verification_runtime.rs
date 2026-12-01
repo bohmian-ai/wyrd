@@ -3661,19 +3661,40 @@ async fn exhaust_ingress(server: &WyrdTestServer, on_exhaustion: &str) {
 
 /// An exhausted ingress `reject` budget settles a due scheduled occurrence
 /// as skipped for the budget, creating no run and moving the cursor to the
-/// next occurrence; once the budget only tracks, the next due occurrence is
-/// scheduled.
+/// next occurrence; a run accepted before exhaustion is still claimed and
+/// completes with its outputs and result written; once the budget only
+/// tracks, the next due occurrence is scheduled.
 ///
 /// # Panics
 /// Panics when the refused occurrence creates a run, is settled otherwise
-/// or leaves the cursor due, or the tracked occurrence is not scheduled.
+/// or leaves the cursor due, the accepted run does not complete with its
+/// writes, or the tracked occurrence is not scheduled.
 #[tokio::test]
 async fn exhausted_ingress_budget_skips_scheduled_occurrences() {
     use wyrd_sql::queries::verifier_executions::ScheduleSkip;
 
     let harness = Harness::start().await;
-    let (binding, armed) = harness.due_schedule("owner").await;
+    let accepted = harness.submit().await;
     exhaust_ingress(&harness.server, "reject").await;
+    // The run's timeout counts from admission, so it runs before the
+    // occurrence's scheduling wait, and its runtime stops before the
+    // scheduler under test passes.
+    let script = EngineScript::default();
+    script.push(EngineOutcome::Completed(drifting_report()));
+    let runtime = harness.spawn(&Harness::limits(), &script);
+    let row = harness.wait_execution(accepted, status("completed")).await;
+    assert!(
+        row.result_id.is_some(),
+        "the accepted run writes its result"
+    );
+    assert_eq!(
+        harness.writes().await,
+        vec![OUTPUTS.to_owned(), RESULTS.to_owned()],
+        "the budget refuses none of the accepted run's writes"
+    );
+    runtime.stop().await;
+
+    let (binding, armed) = harness.due_schedule("owner").await;
     let scheduler = harness.scheduler();
 
     let ticks = Harness::due_pass(&scheduler).await;
@@ -3685,13 +3706,9 @@ async fn exhausted_ingress_budget_skips_scheduled_occurrences() {
         tick.outcome,
         ScheduleOutcome::Skipped(ScheduleSkip::BudgetRejected)
     );
-    assert!(
-        harness
-            .seed
-            .executions()
-            .await
-            .expect("executions read")
-            .is_empty(),
+    assert_eq!(
+        harness.seed.executions().await.expect("executions read"),
+        [accepted],
         "a refused occurrence creates no run"
     );
     let advanced = harness.cursor(binding).await;

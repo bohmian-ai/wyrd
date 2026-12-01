@@ -26,6 +26,7 @@ use wyrd_runtime::Permission;
 use wyrd_runtime::principal::PrincipalId;
 use wyrd_server::components::auth::Caller;
 use wyrd_server::components::gateway::GatewayCallContext;
+use wyrd_server::components::storage::inventory::ObjectInventory;
 use wyrd_server::query::scheduled::ScheduledQueryCaller;
 use wyrd_server::scribe_outbox::{ScribeOutbox, ScribeSink, ScribeWrite};
 use wyrd_server::verification::VerificationRuntime;
@@ -628,6 +629,128 @@ async fn server_produced_files_open_no_upload_session() {
     assert_eq!(
         leased.retained(&caller, limits, report.as_bytes()).await,
         report.as_bytes()
+    );
+    leased
+        .server
+        .shutdown()
+        .await
+        .expect("test server shuts down");
+}
+
+/// Sets the fixture tenant's own object-storage budget, with
+/// `on_exhaustion`, to 10 bytes and publishes 10 measured bytes, exhausting
+/// it.
+///
+/// # Panics
+/// Panics when the usage cannot be published.
+async fn exhaust_object_storage(server: &WyrdTestServer, on_exhaustion: &str) {
+    let state = server.state();
+    let rules = json!({ "object_storage": { "bytes": 10, "on_exhaustion": on_exhaustion } });
+    state
+        .tenant_policies
+        .set_usage_for_test(
+            &state.postgres,
+            server.data_tenant_id(),
+            &serde_json::from_value(rules).expect("valid resource rules"),
+            10,
+        )
+        .await;
+}
+
+/// An exhausted object-storage `reject` budget refuses a new `/work` File
+/// publication with the typed budget refusal before any File work: it
+/// leaves no entry and stores no File. A File published before exhaustion
+/// still replays its receipt and reads back, and a JSON value, which
+/// creates no File, still publishes. An exhausted `allow_and_report`
+/// budget admits the same File.
+///
+/// # Panics
+/// Panics when the refused File publishes, is refused with another code or
+/// is stored, or accepted, replayed, JSON or reported work fails.
+#[tokio::test(flavor = "multi_thread")]
+async fn exhausted_object_capacity_refuses_new_file_publications() {
+    let work = tokio_util::task::TaskTracker::new();
+    let leased = Leased::start().await;
+    let limits = HostedLimits::default();
+    let caller = leased.publisher([]);
+    let workspace = Arc::new(Workspace::materialize(Vec::new(), limits, None).expect("workspace"));
+    let (accepted, refused) = ("admitted before exhaustion\n", "refused while exhausted\n");
+    put(&workspace, "accepted.md", accepted.as_bytes());
+    put(&workspace, "refused.md", refused.as_bytes());
+    let publications = Publications::new(leased.server.state(), &caller, &leased.run, limits);
+    let producer = Producer {
+        step_id: TaskId::new("review").expect("task"),
+        item_index: None,
+        iteration_index: None,
+        attempt: 1,
+    };
+    let first = call("c1", &producer, "accepted");
+    publications
+        .path(&first, &workspace, "/work/accepted.md", &work)
+        .await
+        .expect("a File publishes before exhaustion");
+
+    exhaust_object_storage(&leased.server, "reject").await;
+    let error = publications
+        .path(
+            &call("c2", &producer, "refused"),
+            &workspace,
+            "/work/refused.md",
+            &work,
+        )
+        .await
+        .expect_err("a new File is refused");
+    assert_eq!(error.code(), "WYRD_USAGE_429_BUDGET_EXCEEDED", "{error}");
+    let details = error.safe_details().expect("structured refusal");
+    assert_eq!(
+        details["violations"][0]["resource"], "object_storage",
+        "{details}"
+    );
+    assert_eq!(
+        publications
+            .path(&first, &workspace, "/work/accepted.md", &work)
+            .await
+            .expect("the admitted publication replays"),
+        PublicationKind::File
+    );
+    assert_eq!(
+        publications
+            .json(&call("c3", &producer, "verdict"), json!({"agrees": true}))
+            .expect("a JSON value creates no File"),
+        PublicationKind::Json
+    );
+    leased.settled().await;
+    assert_eq!(leased.read(&producer, "refused").await, None);
+    assert_eq!(
+        leased.retained(&caller, limits, accepted.as_bytes()).await,
+        accepted.as_bytes(),
+        "the admitted File stays retained"
+    );
+    assert_eq!(
+        ObjectInventory::new(leased.server.state())
+            .file_object(
+                leased.server.data_tenant_id(),
+                &wyrd_spec::auth::Sha256Hex::digest(refused.as_bytes()),
+                refused.len() as u64,
+            )
+            .await
+            .expect("the inventory reads"),
+        None,
+        "the refused File was never stored"
+    );
+
+    exhaust_object_storage(&leased.server, "allow_and_report").await;
+    assert_eq!(
+        publications
+            .path(
+                &call("c4", &producer, "reported"),
+                &workspace,
+                "/work/refused.md",
+                &work,
+            )
+            .await
+            .expect("a tracking budget admits the File"),
+        PublicationKind::File
     );
     leased
         .server

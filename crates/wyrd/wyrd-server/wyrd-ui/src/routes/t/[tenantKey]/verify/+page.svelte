@@ -97,10 +97,10 @@
       .then(async (response) => {
         const body = await response.json();
         if (!response.ok) throw body;
-        extra = { ...extra, [column]: { facet: body.facets[column], labels: body.labels } };
+        if (reading.get(column) === controller) extra = { ...extra, [column]: { facet: body.facets[column], labels: body.labels } };
       })
       .catch((error: unknown) => {
-        if (controller.signal.aborted) return;
+        if (controller.signal.aborted || reading.get(column) !== controller) return;
         const problem = typeof error === 'object' && error !== null && 'code' in error ? (error as Problem) : wyrdProblem('upstream', 'The facet could not be read.');
         extra = { ...extra, [column]: { problem } };
       })

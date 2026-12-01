@@ -543,6 +543,91 @@ async fn test_short_filter_segment_is_skipped() -> VortexResult<()> {
     Ok(())
 }
 
+/// Bloom filters probe only the zones the data layout's zone maps keep, as Parquet probes Bloom
+/// filters only for the row groups its statistics keep: a filter whose zone the zone maps ruled
+/// out is never read.
+#[tokio::test]
+async fn test_bloom_reads_only_filters_of_zones_the_zone_maps_keep() -> VortexResult<()> {
+    use std::sync::Mutex;
+
+    use vortex::layout::layouts::zoned::writer::ZonedLayoutOptions;
+    use vortex::layout::layouts::zoned::writer::ZonedStrategy;
+
+    struct Recording(TestSegments, Arc<Mutex<Vec<SegmentId>>>);
+    impl SegmentSource for Recording {
+        fn request(&self, id: SegmentId) -> SegmentFuture {
+            self.1.lock().expect("requests lock").push(id);
+            self.0.request(id)
+        }
+    }
+
+    let session = new_session();
+    let segments = TestSegments::default();
+    let (ptr, eof) = SequenceId::root().split();
+    let data = ZonedStrategy::new(
+        ChunkedLayoutStrategy::new(FlatLayoutStrategy::default()),
+        FlatLayoutStrategy::default(),
+        ZonedLayoutOptions {
+            block_size: std::num::NonZeroUsize::new(MAX_ZONE_ROWS).expect("nonzero"),
+            ..ZonedLayoutOptions::default()
+        },
+    );
+    // The zoned child takes one block per chunk, as the edition's repartitioning feeds it.
+    let values = present_values();
+    let zoned_column = ChunkedArray::try_new(
+        values
+            .chunks(MAX_ZONE_ROWS)
+            .map(|chunk| column(Family::Int32, chunk))
+            .collect::<VortexResult<Vec<_>>>()?,
+        DType::Primitive(PType::I32, Nullability::Nullable),
+    )?
+    .into_array();
+    let layout = WyrdBloomStrategy::new(7, 0.01, Arc::new(data))?
+        .write_stream(
+            ArrayContext::empty().into(),
+            Arc::new(segments.clone()),
+            zoned_column.to_array_stream().sequenced(ptr),
+            eof,
+            &session,
+        )
+        .await?;
+    let zones = indexed(&layout).zones();
+    assert_eq!(zones.len(), 3, "two full zones and a partial one");
+
+    // Values are `row / 2`, so only the last zone holds values above the second zone's maximum,
+    // and only its bounds admit the probed value.
+    let above = i32::try_from(zones[1].start + zones[1].count - 1)? / 2;
+    let probed = i32::try_from(zones[2].start)? / 2;
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let source = Arc::new(Recording(segments, Arc::clone(&requests)));
+    let mask = prune(
+        &session,
+        &layout,
+        source,
+        and(gt(root(), lit(above)), eq(root(), lit(probed))),
+    )
+    .await?;
+    assert_eq!(
+        (mask.first(), mask.true_count()),
+        (
+            Some(usize::try_from(zones[2].start)?),
+            usize::try_from(zones[2].count)?
+        ),
+        "zone maps prune the first two zones and Bloom keeps the last"
+    );
+    let requested = requests.lock().expect("requests lock").clone();
+    let filters: Vec<bool> = zones
+        .iter()
+        .map(|zone| zone.segment.is_some_and(|id| requested.contains(&id)))
+        .collect();
+    assert_eq!(
+        filters,
+        [false, false, true],
+        "only the filter of the zone the zone maps keep is read"
+    );
+    Ok(())
+}
+
 /// The writer refuses a column type Bloom filters do not index.
 #[tokio::test]
 async fn test_unindexed_type_is_rejected() -> VortexResult<()> {

@@ -159,10 +159,10 @@ impl BloomReader {
     /// Returns the segment read error, or an error when the segment length differs from the
     /// directory entry.
     fn read_filter(
-        &self,
+        source: &dyn SegmentSource,
         zone: &BloomZone,
     ) -> impl Future<Output = VortexResult<Option<Sbbf>>> + use<> {
-        let request = zone.segment.map(|id| self.segment_source.request(id));
+        let request = zone.segment.map(|id| source.request(id));
         let expected = zone.bitset_length;
         async move {
             let Some(request) = request else {
@@ -194,7 +194,11 @@ impl BloomReader {
         };
         let probe = Probe::AnyOf(vec![BloomValue::Owned(value.to_vec())]);
         for zone in directory.zones() {
-            if probe.may_match(self.read_filter(zone).await?.as_ref()) {
+            if probe.may_match(
+                Self::read_filter(self.segment_source.as_ref(), zone)
+                    .await?
+                    .as_ref(),
+            ) {
                 return Ok(true);
             }
         }
@@ -258,7 +262,9 @@ impl LayoutReader for BloomReader {
             return Ok(data_eval);
         }
 
-        // Only the filters of zones overlapping the range are requested.
+        // As Parquet probes Bloom filters only for the row groups its statistics keep, the
+        // data layout's zone maps prune first and only the filters of zones overlapping rows they
+        // keep are read: a zone the zone maps rule out costs no filter read.
         let overlapping = |zone: &&BloomZone| {
             zone.start < row_range.end && zone.start + zone.count > row_range.start
         };
@@ -268,41 +274,51 @@ impl LayoutReader for BloomReader {
             .filter(overlapping)
             .cloned()
             .collect();
-        let filters = zones.iter().map(|zone| {
-            let read = self.read_filter(zone);
-            let name = Arc::clone(&self.name);
-            async move {
-                // An unreadable filter is skipped and its zone kept, as DataFusion's Parquet
-                // Bloom pruning keeps a row group whose filter it cannot read.
-                match read.await {
-                    Ok(filter) => Some(filter),
-                    Err(error) => {
-                        tracing::debug!(column = %name, %error, "skipping unreadable Bloom filter");
-                        None
-                    }
-                }
-            }
-        });
-        let filters = join_all(filters);
+        let source = Arc::clone(&self.segment_source);
+        let name = Arc::clone(&self.name);
         let row_range = row_range.clone();
 
         Ok(MaskFuture::new(mask.len(), async move {
-            let filters = filters.await;
-            let mut builder = BitBufferMut::with_capacity(mask.len());
-            for (zone, filter) in zones.iter().zip(&filters) {
-                let start = zone.start.max(row_range.start);
-                let end = (zone.start + zone.count).min(row_range.end);
-                let keep = filter
-                    .as_ref()
-                    .is_none_or(|filter| probe.may_match(filter.as_ref()));
-                builder.append_n(keep, usize::try_from(end - start)?);
+            let kept = data_eval.await?;
+            if kept.all_false() {
+                return Ok(kept);
             }
-            drop(filters);
-            let mut pruned = mask.bitand(&Mask::from(builder.freeze()));
-            if !pruned.all_false() {
-                pruned = pruned.bitand(&data_eval.await?);
+            // Each zone's rows relative to the range, and whether the zone maps kept any.
+            let spans: Vec<(Range<usize>, bool)> = zones
+                .iter()
+                .map(|zone| {
+                    let start = zone.start.max(row_range.start) - row_range.start;
+                    let end = (zone.start + zone.count).min(row_range.end) - row_range.start;
+                    let span = usize::try_from(start)?..usize::try_from(end)?;
+                    let live = !kept.slice(span.clone()).all_false();
+                    Ok((span, live))
+                })
+                .collect::<VortexResult<_>>()?;
+            let filters = join_all(zones.iter().zip(&spans).map(|(zone, (_, live))| {
+                let read = live.then(|| Self::read_filter(source.as_ref(), zone));
+                let name = &name;
+                async move {
+                    // An unreadable filter is skipped and its zone kept, as DataFusion's Parquet
+                    // Bloom pruning keeps a row group whose filter it cannot read.
+                    match read?.await {
+                        Ok(filter) => Some(filter),
+                        Err(error) => {
+                            tracing::debug!(column = %name, %error, "skipping unreadable Bloom filter");
+                            None
+                        }
+                    }
+                }
+            }))
+            .await;
+            let mut builder = BitBufferMut::with_capacity(kept.len());
+            for ((span, live), filter) in spans.iter().zip(&filters) {
+                let keep = *live
+                    && filter
+                        .as_ref()
+                        .is_none_or(|filter| probe.may_match(filter.as_ref()));
+                builder.append_n(keep, span.len());
             }
-            Ok(pruned)
+            Ok(kept.bitand(&Mask::from(builder.freeze())))
         }))
     }
 

@@ -114,8 +114,8 @@ Proof: real OTLP → server/Bifrost → shared loader and authenticated browser 
 Overview fixtures/assertions to these populations and meaningful approximate
 accuracy. Native scan/plan and count proof is recorded with this scenario.
 
-Evidence (commits `ddc34f2b0`, `d745f559e`; paths under
-`crates/wyrd/wyrd-server/wyrd-ui/`):
+Evidence (commits `ddc34f2b0`, `d745f559e`, `c9ad65328`, `8057e654e`;
+paths under `crates/wyrd/wyrd-server/wyrd-ui/`):
 
 - **Retained / adapted / removed.**
   - Retained: the root-span tiles and three trends, the entry-span Service
@@ -132,13 +132,24 @@ Evidence (commits `ddc34f2b0`, `d745f559e`; paths under
     LAST`, `LIMIT 12` (`OVERVIEW_SERVICES = 12`; selectors keep
     `OVERVIEW_CHOICES = 200`); a tenth read `count(DISTINCT service_name)`
     over the same entry spans and selection feeds "Traced services".
-    `loadObserveOverview` is now synchronous and returns each section as its
-    own promise, one `executor.run` per read; the host returns it unawaited so
-    SvelteKit streams each section. The page renders each tile, trend, table
-    and failure list in its own `{#await}` with local loading, denied/failed
-    (`Not readable`/`Unavailable` + code) and empty states; the Service
-    table's empty state distinguishes "No traces in this range" from "No
-    service matches these filters".
+    `loadObserveOverview` is synchronous and returns each section as its own
+    promise, one `executor.run` per read (library hosts keep it).
+  - Loading (maintainer decision A, 2026-12-01, `c9ad65328`): the page load
+    (`+page.server.ts`) resolves the range and reads no telemetry. The page
+    reads each of the ten sections (`OVERVIEW_SECTIONS`) in its own browser
+    request to the host route `observe/overview/support/+server.ts`, which
+    runs `loadOverviewSection` (the same section table `loadObserveOverview`
+    uses) inside the existing `untilDeparted` helper, as `observe/support`
+    and `verify/support` do. Each section uses the existing `Streamed` owner:
+    a newer selection aborts the superseded request and ignores its answer,
+    and `onDestroy` stops all ten. No new mechanism. Each tile, trend, table
+    and failure list keeps its own loading, denied/failed (`Not readable`/
+    `Unavailable` + code) and empty state; the Service table's empty state
+    distinguishes "No traces in this range" from "No service matches these
+    filters". The design owner `design/closeout-001-sql/observe/overview.md`
+    records the decision in its loading note.
+  - 390 px Service names (decision B, `8057e654e`): one line with an
+    ellipsis, full name in the link's `title`.
   - `plot.ts::timeSeries`: every row is one point as SQL produced it; the
     per-instant summation, total ranking and "other" tail fold are removed.
     `Chart` still draws the first `MAX_SERIES` and lists the rest to choose;
@@ -147,9 +158,11 @@ Evidence (commits `ddc34f2b0`, `d745f559e`; paths under
   - Removed: page-wide trace denied/error/empty gates and their "Try again"
     banner (sections fail locally; reload reruns), the `truncated` flag and
     its footer, the client-computed Service error rate, the 9-read batch.
-- **Unit** (`src/lib/ui-pages.test.ts`): :2000 trend layout and Open in
-  Query carrying the approximate SQL and range binds; :2086 ten separate
-  one-request reads; a held chart read leaves tiles (`9`, Services `2`),
+- **Unit** (`src/lib/ui-pages.test.ts`; `openOverview` :1895 answers the
+  page's own section requests through the route handler): :2000 trend
+  layout and Open in Query carrying the approximate SQL and range binds;
+  :2034 the page load reads nothing, then ten separate one-request reads,
+  one request per named section, all to `observe/overview/support`; a held chart read leaves tiles (`9`, Services `2`),
   rows and failures rendered while the trend shows "Running query", then
   draws on release; logs denied stays local; traces denied shows each trace
   tile/table/failures/chart refused with its code while logs count `1`;
@@ -173,7 +186,21 @@ Evidence (commits `ddc34f2b0`, `d745f559e`; paths under
   min/max; the 2-root p95 reads 900 against exact 857 (t-digest, expected).
 - **Statement counts**: 10 Bifrost `bifrost.query` requests, one wave, at
   10 roots/3 versions and at 202 roots/16 versions, and under selection and
-  foreign tenant (:714, :768, unit :2086). Saving a copy reads none.
+  foreign tenant (:714, :768, unit :2034). Saving a copy reads none.
+- **Browser HTTP per selection** (`ui-pages.integration.test.ts:1039`–`:1051`):
+  the first visit is 1 document + 10 section requests, one per section; a
+  newer selection is 1 `__data.json` + 10 section requests (22 for two
+  selections), each carrying the newer selection. The ten run concurrently
+  (one wave).
+- **Cancellation** (`:1042`–`:1058`, `supportGate` holding the three trend
+  reads): a newer Environment selection closes the three superseded
+  upstream reads (`['abandoned','abandoned','abandoned']`) while the newer
+  tiles read `1`; the newer trends still read "Running query", so old
+  answers never replace them; leaving for Verify closes the newer three
+  (`abandoned`); Back draws the newer selection.
+- **390 px Service names** (`:1082`–`:1085`): at 320–1440 in both modes every
+  Service link has one height and its `title` equals the full name; at 390
+  long names are cut.
 - **Browser** (`src/lib/ui-pages.integration.test.ts:747`): with 13 extra
   worker Services the tile reads `15`, the table lists the 12 expected rows
   in order (staging checkout row `1, 1, 100%, 1 s`); staging narrows tile to
@@ -202,15 +229,18 @@ Evidence (commits `ddc34f2b0`, `d745f559e`; paths under
   - `mise run ui:check`: exit 0, 198 passed, svelte-check 0 errors.
     `git diff --check`: clean. `codegen:check` not applicable (no
     schema/catalog/error change).
+  - After decisions A/B: `pnpm --dir crates/wyrd/wyrd-server/wyrd-ui exec vitest run src/lib/ui-pages.test.ts -t Overview`:
+    passed; the native `^Overview ` selection: 2 passed; the Overview
+    browser journey: 1 passed (an earlier run failed at a trend asserted
+    synchronously after the tiles, since sections now settle independently;
+    those checks became polls, no bound widened). `mise run ui:check`:
+    exit 0, 197 passed, svelte-check 0 errors.
 - **Limitations:**
   - Counts are Bifrost wire statements at the executor. PostgreSQL
     control/auth cost per read and the one browser request per selection
     are now proven under scenario 10.
-  - SSR HTML now carries section placeholders; values arrive as streamed
-    chunks in the same response (no extra browser request).
-  - **FAIL — obsolete Overview reads do not cancel** on supersede or
-    leave (scenario 10 records the observed failure and cause). Stale
-    values never replace a newer selection (asserted, scenario 10).
+  - SSR HTML carries section placeholders; values arrive from the ten
+    section requests after hydration.
 
 ### 2. Traces and Spans keep their different investigation populations
 
@@ -854,8 +884,8 @@ journeys plus changed loader tests. Capture the page's per-selection/UI-operatio
 ceilings and endpoint-internal SQL separately; preserve existing server-owned
 actions rather than rebuilding their workflow or adding a member API.
 
-Evidence (commits `c2fc6c2e8`, `101a01bcb`, `e0b723b96`; paths under
-`crates/wyrd/wyrd-server/wyrd-ui/`):
+Evidence (commits `c2fc6c2e8`, `101a01bcb`, `e0b723b96`, `f11d5a82e`;
+paths under `crates/wyrd/wyrd-server/wyrd-ui/` unless rooted):
 
 - **Retained / adapted / removed.**
   - Retained: server-owned status/result through `verification.get_execution`,
@@ -911,16 +941,25 @@ Evidence (commits `c2fc6c2e8`, `101a01bcb`, `e0b723b96`; paths under
   | Member page | 1 Bifrost (at 3, 5, 50 and 120-of-page members) |
   | Drift context (separate from normal load) | 2 Bifrost, whatever the history length (1, 2 or 4 points) |
   | Completed normal load | 0 Bifrost |
+  | `GET /v1/verification/executions/{id}` endpoint SQL | first read 6 PostgreSQL (authorization snapshot, `COMMIT`, execution row, `operator_dispatches`, system principal, `COMMIT`); later reads 4 at 1 member and 4 at 50 members |
+
+- **Endpoint-internal SQL** (decision D, `f11d5a82e`,
+  `crates/wyrd/wyrd-testing/tests/bifrost/server/verification_runtime.rs:8284`,
+  the existing `StatementCapture` over one caller span around the
+  in-process route): the `support` Service runs a 1-turn and a 50-turn
+  session through the production runtime; each session execution lists
+  exactly its own turns; the 50-member read runs as many statements as the
+  second 1-member read (4) and none the first read (6) did not. Command:
+  `mise exec -- scripts/postgres/with-test-postgres.sh -- bash -lc "mise run db:migrate:inner && cargo nextest run --locked -p wyrd-testing --test server --run-ignored=all -E 'test(=verification_runtime::an_execution_read_runs_the_same_postgres_statements_at_one_and_fifty_members)'"`:
+  1 passed. `mise run fmt`, `mise run lints`: exit 0.
 
 - **Limitations:**
   - The execution-page browser journey uses the 3-turn session; paging past
     fifty is proven natively and in the component, not by browser clicks.
   - The scenario-9 `REVIEW` read still runs beside status on a completed
     PR execution; it does not gate rendering.
-  - **FAIL — endpoint-internal SQL of `verification.*` is not captured**
-    separately (required by this scenario's proof). No TypeScript
-    StatementCapture bridge exists; scenario 10's Rust capture covers only
-    the analytical `POST /v1/query` path, not `get_execution`.
+  - The endpoint capture uses a `WyrdTestServer` (the cluster installs its
+    own global subscriber, which `StatementCapture` cannot share).
 
 ### 9. The PR UI consumes CLOSE-001's flat source and exact pins
 
@@ -1073,8 +1112,36 @@ Replace obsolete packing/string-shape assertions, preserving meaningful behavior
 and parameterization/budget checks. Reuse this shared proof rather than creating
 a second scenario/obligation matrix or another harness.
 
-Evidence (commits `17f49c289`, `4f0843d94`, `b99790614`, `23085fcab`; paths
-under `crates/wyrd/wyrd-server/wyrd-ui/` unless rooted):
+Evidence (commits `17f49c289`, `4f0843d94`, `b99790614`, `23085fcab`,
+`c9ad65328`, `8057e654e`, `20431796e`, `f11d5a82e`; paths under
+`crates/wyrd/wyrd-server/wyrd-ui/` unless rooted):
+
+- **Maintainer decisions (2026-12-01).**
+  - A. Move Overview's ten section reads off the streamed `+page.server.ts`
+    promises onto the existing browser-called, abortable route pattern
+    (`support` / `ui/load` with the existing stop-on-departure helper);
+    reuse that pattern and helper, build no new mechanism. Keep the ten
+    approved queries and their statement count; keep section independence
+    (each section its own loading/denied/failed/empty state, a held section
+    does not block others); keep the layout, contextual links and Save as
+    dashboard. Prove that a superseded selection and leaving the page abort
+    the in-flight Overview reads on the server, that stale values never
+    replace a newer selection, and the per-selection HTTP request count.
+    Update the S1 evidence and the design owner's loading note. Done:
+    `c9ad65328`, scenario 1.
+  - B. Keep the S1 approved contract as built: no restored description
+    line, no Error logs or Last signal columns, no Metrics link, same tile
+    label, same range line, same selector placement. Fix only the long
+    Service name wrapping to three lines at 390 px (truncate, with the full
+    name available). Record a ruling for each listed difference. Done:
+    `8057e654e`, rulings below.
+  - C. At 390 px the Verify table scrolls horizontally in a labeled local
+    scroll region instead of squeezing its columns; the PR members table
+    must not be cut off (same treatment). Done: `8057e654e`.
+  - D. Add a keyboard-reach assertion for the affected pages' primary
+    controls (filters, facet toggles, paging, row links) in the browser
+    journeys (`20431796e`); add S8's StatementCapture for the
+    `get_execution` endpoint's own SQL at two sizes (`f11d5a82e`).
 
 - **Section isolation and supersession.**
   - Already covered and cited once: Traces/Spans/Logs support (scenario 2,
@@ -1087,24 +1154,16 @@ under `crates/wyrd/wyrd-server/wyrd-ui/` unless rooted):
     opened Verifier facet's held read is `abandoned` when the facet closes,
     when a Status value changes the population and when the page is left;
     the 50-row list stays usable throughout.
-  - Added, Overview (`:1016`–`:1040`): with the three trend reads held, the
-    tiles, Services and failures render; changing Environment shows the newer
-    tiles (`1`), the released old answers are read to their end and never
-    replace the newer trends (still "Running query"); leaving and returning
-    draws the newer selection. One browser request per selection (`asked` =
-    2 for two selections; ten Bifrost reads each, scenario 1).
-  - **FAIL — Overview obsolete reads do not cancel.** The superseded and
-    departed Overview trend reads stay `open` upstream (observed RED:
-    `expected ['open','open','open'] to deeply equal ['abandoned',…]`, first
-    run of `:1028`). Cause: Overview streams each section in its SvelteKit
-    `+page.server.ts` load answer (scenario 1's approved design). SvelteKit
-    2.70.3's client (`load_data`/`process_stream` in
-    `@sveltejs/kit/src/runtime/client/client.js`) never aborts a superseded
-    or left `__data.json` stream, so the BFF is never told; the load also
-    passes `request.signal`, which the Node adapter does not abort after the
-    body is read. No in-owner fix exists without moving Overview sections to
-    a host route the page aborts (the `observe/support` + `Streamed`
-    pattern), which changes scenario 1's loading design: maintainer decision.
+  - Added, Overview (`:1039`–`:1058`, decision A): with the three trend
+    reads held, the tiles, Services and failures render; changing
+    Environment shows the newer tiles (`1`) and closes the three superseded
+    upstream reads (`abandoned`); the newer trends still read "Running
+    query", so old answers never replace them; leaving closes the newer
+    three (`abandoned`); Back draws the newer selection. Per selection: 1
+    document/`__data.json` + 10 section requests (scenario 1). Before
+    decision A the streamed load left them `open` (observed RED `expected
+    ['open','open','open'] to deeply equal ['abandoned',…]`), because the
+    SvelteKit client never aborts a superseded or left `__data.json` stream.
 - **Hover → navigation** (`:3461`, PR page → member execution): after the
   PR page renders, no browser request targets any `/verify/executions/`
   page; hovering the member link issues exactly one request for that exact
@@ -1122,7 +1181,8 @@ under `crates/wyrd/wyrd-server/wyrd-ui/` unless rooted):
     read's). Page control cost is therefore bounded by its read count,
     independent of rows. Every Observe/Verify/PR page cost in scenarios 1–9
     is in `bifrost.query` reads, so this applies to each.
-  - Browser HTTP: Overview 1 request per selection (above); Traces/Spans/
+  - Browser HTTP: Overview 1 document/data request + 10 section requests
+    per selection (scenario 1); Traces/Spans/
     Logs list + 1 `support` + 1 `ui/load` per opened facet (scenario 2);
     Verify list + 1 `support` + 1 per opened facet (scenario 7); Dashboards
     (scenario 6); PR 1 navigation request (above).
@@ -1130,9 +1190,10 @@ under `crates/wyrd/wyrd-server/wyrd-ui/` unless rooted):
     Metrics `[1,1]/[2,2]/[3,2]` (scenario 4).
   - Native pruning/EXPLAIN: scenarios 1–4 and 7 (time, Service, identity;
     the Verify ID-mode identity-only exception retained, scenario 7).
-  - Endpoint-internal SQL of `verification.get_execution` and `cards.*`
-    is not captured here (scenario 8 limitation; `cards.lookup` has its own
-    StatementCapture owner in `crates/wyrd/wyrd-sql/src/queries/cards/lookup.rs`).
+  - Endpoint-internal SQL of `GET /v1/verification/executions/{id}`: 6
+    PostgreSQL statements on the first read, then 4 at 1 and at 50 members
+    (scenario 8, decision D). `cards.lookup` has its own StatementCapture
+    owner in `crates/wyrd/wyrd-sql/src/queries/cards/lookup.rs`.
   - Packing assertions: no packed Observe/Verify/PR shape assertion remains
     in the touched owners. Remaining `GROUPING SETS` string checks belong to
     StatStrip, Gateway and Home (CLOSE-003 / out of scope); the
@@ -1144,26 +1205,49 @@ under `crates/wyrd/wyrd-server/wyrd-ui/` unless rooted):
   canvas test; Verify, execution, PR and Dashboards were compared for fit at
   390 and desktop in both modes. Remaining differences for the maintainer:
   1. Overview Service rows show no Card description line, no Error logs or
-     Last signal column and no Metrics link (mock has them).
+     Last signal column and no Metrics link (mock has them). Ruling B: keep
+     as built.
   2. Overview has no Signal coverage panel and no coverage prose (removed
-     by the approved amendment; recorded, not restored).
+     by the approved amendment; recorded, not restored). Ruling B: keep as
+     built.
   3. Overview fifth tile reads "Traced services" (approved full
      distinct-Service count) where the mock reads "Services reporting any
      signal"; Services subtitle "This range, highest error rate first"
-     vs "24 hours, most error spans first".
+     vs "24 hours, most error spans first". Ruling B: keep the tile label
+     and subtitle as built.
   4. Overview range line is absolute (`2026-10-20 00:00 to … UTC`) vs the
      mock's "Last 24 hours to 14:30 UTC"; Environment and Service selectors
      sit apart at desktop and stack full-width at 390 (mock keeps
      Environment beside the presets); production adds Save as dashboard and
-     per-chart Open in Query (approved).
-  5. At 390 long Service names wrap to three lines, making tall rows.
-  6. Verify at 390: the executions table crushes its columns to two-letter
-     headers (`TI VE CA RU SE SE`) instead of scrolling them locally.
-  7. PR page at 390: the members table is clipped at the right edge (Verdict
-     off-screen); whether it scrolls locally is not asserted.
-  - Keyboard reach: not separately asserted for these pages in this run
-    (Overview selectors and Verify facet toggles are native controls driven
-    by the journeys); **FAIL** as unproven.
+     per-chart Open in Query (approved). Ruling B: keep the range line,
+     selector placement and both actions as built.
+  5. At 390 long Service names wrapped to three lines. Ruling B: fixed. The
+     link is one line with an ellipsis (`max-width: min(32ch, 40vw)`) and
+     its `title` holds the full name (`:1082`–`:1085`, 320–1440, both modes).
+  6. Verify at 390 crushed its columns to two-letter headers. Ruling C:
+     fixed. The executions table keeps `table-layout: fixed` with
+     `min-width: 720px`, so it still fits its region at 1280 (existing
+     assertion) and at 390 scrolls inside the labeled `executions rows`
+     region, now keyboard-focusable with a visible focus ring
+     (`RecordTable.svelte`). `:2580`–`:2588`: the region scrolls, the page
+     does not, every header is at least 64 px wide, Tab reaches the region
+     and End/ArrowRight scroll it. This replaces the earlier assertion that
+     the table fits at 390.
+  7. PR page at 390: the members table looked clipped. Ruling C: the
+     `.outs-wrap` region already scrolled locally; it is now
+     keyboard-focusable with a focus ring (`ReviewSets.svelte`,
+     `RepositorySheet.svelte`). `:4156`–`:4167` (390 px touch): no page
+     sideways scroll, the region ends inside the screen and scrolls
+     locally, Tab reaches it, ArrowRight scrolls it, and the Verdict header
+     scrolls into view inside it.
+  - Keyboard reach (decision D; `tabsTo` at `:153` presses Tab from the page
+    start until the control has focus): Overview `:1095`–`:1105`
+    Environment selector (ArrowDown changes the selection), a Service row's
+    Traces link and the 7d range preset (Enter); Traces `:1553`–`:1564`
+    Older paging, the `+ Service` facet toggle, a facet value and the first
+    row (Enter opens the trace); Verify `:2518`–`:2523` Older/Newer paging,
+    plus the members region above; PR `:4140` the member link (Enter), plus
+    `:4161` the members region.
 - **Library hosts.** `mise run ui:check` (preamble imports
   `wyrd-ai-ui/loaders` and `wyrd-ai-ui/mcp`): exit 0, 197 passed, 0 errors.
   `pnpm --filter @wyrd/example-ui-app check`: 0 errors; `build`: done. Node
@@ -1197,21 +1281,29 @@ under `crates/wyrd/wyrd-server/wyrd-ui/` unless rooted):
   - `mise exec -- scripts/postgres/with-test-postgres.sh -- bash -lc "mise run db:migrate:inner && cargo nextest run --locked -p wyrd-testing --test server --run-ignored=all -E 'test(=query::an_http_read_runs_the_same_postgres_statements_at_one_and_fifty_rows)'"`: 1 passed.
   - `mise run fmt`, `mise run lints`, `mise run ui:check`: exit 0.
     `codegen:check` not applicable (no schema change).
+  - After decisions A–D (same prefix): `^Observe Overview investigates one population and opens each signal with its context$`,
+    `^Observe reads support once per population, stops it when superseded or left, and Live waits for it$`,
+    `^the Verify dashboard filters, groups, brushes, pages, opens an execution and returns to the same list$`
+    and the pinned review-set PR journey: each 1 passed. The scenario 8
+    nextest command: 1 passed. `mise run ui:check`: exit 0, 197 passed,
+    svelte-check 0 errors. `mise run fmt`, `mise run lints`: exit 0.
+    `codegen:check` not applicable (no schema, catalog or error change).
 
-Reconciliation (2026-12-01, after re-reading scenarios 1–10):
+Reconciliation (2026-12-01, after re-reading scenarios 1–10; updated after
+maintainer decisions A–D):
 
 | Scenario | Verdict | Open item |
 |---|---|---|
-| 1 Overview | FAIL | Obsolete reads do not cancel (scenario 10) |
+| 1 Overview | PASS | Cancellation closed by decision A |
 | 2 Traces/Spans | PASS | — |
 | 3 Logs | PASS | — |
 | 4 Metrics | PASS | — |
 | 5 Histograms | PASS | — |
 | 6 Overview copies / Dashboards | PASS | — |
 | 7 Verify discovery | PASS | Facet abort closed under scenario 10 |
-| 8 Exact execution | FAIL | Endpoint-internal `verification.*` SQL not captured |
+| 8 Exact execution | PASS | Endpoint SQL captured at 1 and 50 members (decision D) |
 | 9 PR UI | PASS | Wire counts instead of a TS bridge (recorded deviation) |
-| 10 Connected proof | FAIL | Overview cancellation; keyboard reach unasserted; Verify table at 390 crushed instead of locally scrolled; PR members table clipping unverified |
+| 10 Connected proof | PASS | Decisions A–D applied; mock differences 1–4 kept by ruling B |
 
 ## Focused verification and handoff
 

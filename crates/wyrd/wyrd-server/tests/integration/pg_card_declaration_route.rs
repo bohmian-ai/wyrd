@@ -6787,7 +6787,6 @@ async fn deleted_objects_survive_completion_replay() {
                         .encode(sha2::Sha256::digest(prompt.artifact)),
                 ),
                 content_type: Some("text/plain".to_owned()),
-                intake_id: Some(UploadId::from_uuid(upload_id).to_string()),
                 recorded_at: Some(completed_at),
                 ..ObjectDetail::default()
             },

@@ -1232,7 +1232,11 @@ async fn gateway_operations_publish_problem_json_refusals() {
         ("/v1/admin/gateway/fallback-policy", "put", &["400"]),
         ("/v1/admin/gateway/fallback-policy", "get", &[]),
         ("/v1/admin/gateway/fallback-policy", "delete", &[]),
-        ("/v1/admin/gateway/governance-policy", "put", &["400"]),
+        (
+            "/v1/admin/gateway/governance-policy",
+            "put",
+            &["400", "409"],
+        ),
         ("/v1/admin/gateway/governance-policy", "get", &[]),
         ("/v1/admin/gateway/governance-policy", "delete", &[]),
         ("/v1/admin/gateway/capture-policy", "put", &["400"]),
@@ -1243,7 +1247,7 @@ async fn gateway_operations_publish_problem_json_refusals() {
         assert_eq!(
             responses.get("409").is_some(),
             specific.contains(&"409"),
-            "{method} {path} publishes 409 only for reachable credential conflicts"
+            "{method} {path} publishes 409 only for a reachable credential or pricing conflict"
         );
         for status in ["401", "403", "503", "default"].iter().chain(specific) {
             assert_eq!(
@@ -1757,12 +1761,13 @@ async fn card_contract_publishes_typed_lifecycle_and_problem_shapes() {
     server.shutdown().await.expect("server shuts down");
 }
 
-/// The Verification surface is exactly fourteen typed operations.
+/// The Verification surface is exactly sixteen typed operations.
 ///
 /// Binding status, evidence planning, deferred evidence publication, direct
 /// execution, enqueue, execution
 /// status, invocation and publication pages, publication read, download, and
-/// local content, cancellation, and an approval decision publish their typed
+/// local content, cancellation, an approval decision, and finding feedback
+/// read and save publish their typed
 /// request and response schemas; local content answers `application/octet-stream` bytes,
 /// enqueue answers `202 Accepted`, direct execution answers `200` with its
 /// compact result and documents its stable refusals, execution details are
@@ -1789,7 +1794,7 @@ async fn card_contract_publishes_typed_lifecycle_and_problem_shapes() {
 /// disposition, or producer field is unpublished, or when the document names
 /// a retired evaluation identifier.
 #[tokio::test]
-async fn verification_contract_publishes_fourteen_typed_operations_and_the_local_upload() {
+async fn verification_contract_publishes_sixteen_typed_operations_and_the_local_upload() {
     let server = WyrdTestServer::start_in_process()
         .await
         .expect("test server starts");
@@ -1822,6 +1827,8 @@ async fn verification_contract_publishes_fourteen_typed_operations_and_the_local
             ),
             ("/v1/verification/executions/{execution_id}/cancel", "post"),
             ("/v1/verification/executions/{execution_id}/details", "get"),
+            ("/v1/verification/executions/{execution_id}/feedback", "get"),
+            ("/v1/verification/executions/{execution_id}/feedback", "put"),
             (
                 "/v1/verification/executions/{execution_id}/invocations",
                 "get"
@@ -1868,6 +1875,19 @@ async fn verification_contract_publishes_fourteen_typed_operations_and_the_local
     assert_eq!(
         schema_ref(decide, "200").as_deref(),
         Some("#/components/schemas/ApprovalReceipt")
+    );
+    let feedback = &paths["/v1/verification/executions/{execution_id}/feedback"];
+    assert_eq!(
+        schema_ref(&feedback["get"], "200").as_deref(),
+        Some("#/components/schemas/FindingFeedbackPage")
+    );
+    assert_eq!(
+        feedback["put"]["requestBody"]["content"]["application/json"]["schema"]["$ref"],
+        "#/components/schemas/SaveFindingFeedbackRequest"
+    );
+    assert_eq!(
+        schema_ref(&feedback["put"], "200").as_deref(),
+        Some("#/components/schemas/FindingFeedback")
     );
     let evidence = &paths["/v1/verification/evidence"]["post"];
     assert_eq!(

@@ -2837,13 +2837,17 @@ fn tallied() -> Value {
 }
 
 /// `details` without what only details carry: each requirement's check and
-/// provenance, and the outcome's steps and evidence.
+/// provenance, the outcome's steps and evidence, and the server's read-time
+/// review inspection.
 ///
 /// # Panics
 /// Panics when `details` has no `outcome` object or its `requirements` is
 /// not a list of objects.
 fn compacted(details: &Value) -> Value {
     let mut compact = details.clone();
+    if let Some(fields) = compact.as_object_mut() {
+        fields.remove("review");
+    }
     let outcome = compact["outcome"]
         .as_object_mut()
         .expect("an outcome object");

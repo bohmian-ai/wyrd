@@ -359,9 +359,7 @@ mod pg_tests {
 
     use sqlx::{PgPool, Row};
     use uuid::Uuid;
-    use vala_sql::queries::olap_catalog::{
-        TableMetadataLocation, list_table_metadata_locations, upsert_table,
-    };
+    use vala_sql::queries::olap_catalog::upsert_table;
     use vala_sql::queries::oracle_reader_authority::{
         BifrostTableMaintenanceAuthority, CutTableRef, OracleTableCuts, TableCut,
     };
@@ -369,8 +367,6 @@ mod pg_tests {
     use vala_sql::{SqlError, TenantConn};
     use wyrd_dev_fixtures::pg::PgFixture;
     use wyrd_spec::DataTenantId;
-
-    use crate::pg_scribe_batch_commits::pg_tests::StatementLog;
 
     /// Logical namespace every table in this module is registered under.
     const NAMESPACE: &str = "bifrost.bifrost";
@@ -820,94 +816,6 @@ mod pg_tests {
             .commit()
             .await
             .expect("forge surrenders its authority");
-    }
-
-    /// Proves the storage listing is one tenant-derived statement that joins
-    /// every registered table to its own pointer as a set, however many
-    /// tables there are, and reads no hot candidate.
-    ///
-    /// # Panics
-    ///
-    /// Panics when the definer's privileges differ, a pointer leaks across
-    /// tenants, a table is missing, or the listing costs another statement.
-    #[tokio::test]
-    async fn table_pointers_list_in_one_tenant_scoped_statement() {
-        let reads = CutReads::start().await;
-        let definer = sqlx::query(
-            "SELECT p.prosecdef, p.proowner = n.nspowner AS owned_by_platform, p.proconfig, \
-                    has_function_privilege('wyrd_tenant', p.oid, 'EXECUTE') AS app_exec, \
-                    pg_get_functiondef(p.oid) AS body \
-               FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace \
-              WHERE n.nspname = 'vala' AND p.proname = 'bifrost_table_metadata_locations'",
-        )
-        .fetch_one(&reads.superuser)
-        .await
-        .expect("the listing definer exists");
-        assert!(definer.get::<bool, _>("prosecdef"));
-        assert!(definer.get::<bool, _>("owned_by_platform"));
-        assert!(definer.get::<bool, _>("app_exec"));
-        assert_eq!(
-            definer.get::<Option<Vec<String>>, _>("proconfig"),
-            Some(vec!["search_path=\"\"".to_owned()])
-        );
-        assert!(
-            !definer
-                .get::<String, _>("body")
-                .contains("oracle_catalog_metadata_location"),
-            "no scalar pointer read runs per table"
-        );
-
-        let tenant_a = reads.tenant().await;
-        let tenant_b = reads.tenant().await;
-        reads
-            .register(tenant_a, "events", Some("s3://a/events/v1.metadata.json"))
-            .await;
-        reads.register(tenant_a, "unpublished", None).await;
-        reads
-            .register(tenant_b, "events", Some("s3://b/events/v1.metadata.json"))
-            .await;
-        reads
-            .hot_row(tenant_a, "events", "a/hot-1.parquet", false, None)
-            .await;
-        let list = async |tenant| {
-            let mut conn = reads.conn(tenant).await;
-            let (rows, log) = StatementLog::capture(list_table_metadata_locations(&mut conn)).await;
-            conn.commit().await.expect("commit");
-            assert_eq!(log.count(""), 1, "one listing statement");
-            rows.expect("the listing reads")
-        };
-        let entry = |table: &str, location: Option<&str>| TableMetadataLocation {
-            namespace_name: NAMESPACE.to_owned(),
-            table_name: table.to_owned(),
-            metadata_location: location.map(str::to_owned),
-        };
-        assert_eq!(
-            list(tenant_a).await,
-            [
-                entry("events", Some("s3://a/events/v1.metadata.json")),
-                entry("unpublished", None),
-            ]
-        );
-        assert_eq!(
-            list(tenant_b).await,
-            [entry("events", Some("s3://b/events/v1.metadata.json"))]
-        );
-
-        for index in 0..12 {
-            let table = format!("more_{index:02}");
-            reads
-                .register(
-                    tenant_a,
-                    &table,
-                    Some(&format!("s3://a/{table}/v1.metadata.json")),
-                )
-                .await;
-        }
-        assert_eq!(
-            list(tenant_a).await.len(),
-            14,
-            "every table, still in one statement"
-        );
     }
 
     /// Proves snapshot retention keeps a replaced snapshot for the window

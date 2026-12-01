@@ -238,11 +238,21 @@ async fn accepted_rows_are_counted_once_and_read_by_their_tenant() {
         Usage::connect_with(&endpoint_client(&server, &tenant_key(&server, other).await))
             .await
             .expect("usage connects");
+    record_objects(&server, tenant, 3, 100).await;
+    server
+        .flush_bifrost()
+        .await
+        .expect("inventory rows publish");
+    assert_eq!(
+        read(&usage).await.storage.standalone_bytes,
+        300,
+        "this tenant's recorded objects are its standalone storage"
+    );
     let theirs = read(&stranger).await;
     assert_eq!(
-        (custom(&theirs), theirs.storage.stored_bytes),
+        (custom(&theirs), theirs.storage.standalone_bytes),
         ((0, 0), 0),
-        "another tenant never sees this tenant's usage or storage"
+        "another tenant never sees this tenant's usage or stored objects"
     );
 
     let unprivileged = server
@@ -306,10 +316,9 @@ async fn record_objects(server: &WyrdTestServer, tenant: DataTenantId, count: us
 
 /// One usage read issues three report-owned PostgreSQL reads, the
 /// accounting start, the tenant's state, and its SYSTEM principal, each
-/// once, and no table pointer listing, whatever its range or the tenant's
-/// inventory size; a cold read looks up at most two table registrations
-/// and a warm read none; and current storage is the same whatever range is
-/// selected.
+/// once, whatever its range or the tenant's inventory size; a cold read
+/// looks up at most two table registrations and a warm read none; and
+/// current storage is the same whatever range is selected.
 ///
 /// # Panics
 /// Panics when the process already has a global subscriber, the pod cannot
@@ -365,11 +374,6 @@ async fn a_read_resolves_its_principal_state_and_accounting_start_once() {
                 (1, 1, 1),
                 "a {granularity:?} read over {objects} objects reads its accounting start, \
                  state, and SYSTEM principal once each"
-            );
-            assert_eq!(
-                count(&read, "bifrost_table_metadata_locations"),
-                0,
-                "no table pointer is listed for storage"
             );
             assert_eq!(
                 count(&read, "FROM vala.bifrost_tables"),

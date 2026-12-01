@@ -11,11 +11,18 @@
 //! leases. Admission charges one request and holds the call's bounded token
 //! exposure in its admission window; settlement replaces each hold by the
 //! actual tokens of the attempts its limit target covers, and an abandoned
-//! hold lapses with the window. Budgets reserve the bounded cost of every
-//! attempt the call may bill and are settled with the call's actual cost,
-//! zero when nothing was billed, or the whole reservation when billed cost is
-//! unknown. An unsettled reservation counts against its budget at its
-//! reserved cost, so a call that never settles is charged in full.
+//! hold lapses with the window. Each budget its target covers a candidate of
+//! reserves the bounded cost of every covered attempt the call may bill and
+//! is settled with the actual cost of the attempts its target covers, each
+//! charged to the model and deployment it actually ran on: zero when none
+//! was billed. A rejecting budget is charged the whole reservation when a
+//! covered billed cost is unknown; a report-only budget is charged only the
+//! known cost of its covered attempts, so an unpriced attempt's cost stays
+//! unknown rather than spent as zero or as another candidate's bound. An
+//! unsettled reservation counts against its budget at its
+//! reserved cost, so a call that never settles is charged in full. An
+//! exhausted budget refuses only when it is configured to reject; otherwise
+//! it reports spend past its amount and admits.
 //!
 //! [`Accounted::new`] prices the call's attempts in memory; its attempt and
 //! call entries travel only with the call's capture.
@@ -29,7 +36,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroU64;
 use std::sync::Arc;
 
-use chrono::{DateTime, Datelike, Months, NaiveDate, TimeDelta, Utc};
+use chrono::{DateTime, TimeDelta, Utc};
 use serde_json::json;
 use wyrd_gateway::{
     AttemptRecord, CallExecution, CallPlan, GatewayCost, GatewayTenantSnapshot, PriceBook,
@@ -37,14 +44,14 @@ use wyrd_gateway::{
 };
 use wyrd_runtime::Principal;
 use wyrd_spec::DataTenantId;
+use wyrd_spec::accounting::{BudgetExhaustionAction, Decimal};
 use wyrd_spec::auth::Attribution;
 use wyrd_spec::error::WyrdError;
 use wyrd_spec::gateway::{
     CurrencyCode, GatewayAccountingEntryId, GatewayAccountingEntryV1, GatewayBudget,
-    GatewayBudgetPeriod, GatewayBudgetReservationId, GatewayCallId, GatewayDecimal,
-    GatewayGovernancePolicy, GatewayLimit, GatewayLimitSubject, GatewayPolicySubject,
-    GatewayPolicyTarget, GatewayQuotaMeasure, GatewayQuotaScope, GatewayQuotaView,
-    GatewayUsageAmount, ModelRef, UnknownCostPolicy,
+    GatewayBudgetReservationId, GatewayCallId, GatewayGovernancePolicy, GatewayLimit,
+    GatewayLimitSubject, GatewayPolicySubject, GatewayPolicyTarget, GatewayQuotaMeasure,
+    GatewayQuotaScope, GatewayQuotaView, GatewayUsageAmount, ModelRef, UnknownCostPolicy,
 };
 
 use super::service::{encode, internal};
@@ -146,8 +153,13 @@ struct Hold {
 struct Reservation {
     /// Reservation identity.
     id: GatewayBudgetReservationId,
+    /// Budget target, so settlement charges only the attempts it covers.
+    target: GatewayPolicyTarget,
     /// Reserved cost.
     reserved: GatewayCost,
+    /// Whether the budget rejects when exhausted, so an unknown covered
+    /// cost settles at the reservation rather than at its known part.
+    reject: bool,
 }
 
 /// One call's priced accounting, computed in memory from its execution.
@@ -168,7 +180,7 @@ pub(crate) struct Accounted {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct BudgetValuation {
     /// Exact cost of every billed attempt.
-    pub cost: GatewayDecimal,
+    pub cost: Decimal,
     /// Currency of `cost`.
     pub currency: CurrencyCode,
     /// Pricing versions applied.
@@ -179,15 +191,15 @@ pub(crate) struct BudgetValuation {
 /// `None` when any billable attempt's usage or price is unknown, prices
 /// mix currencies, or the currency is not `required`. Zero attempts billed
 /// totals `None` too: there is nothing to value.
-fn valuation(
+fn valuation<'a>(
     book: &PriceBook<'_>,
-    attempts: &[AttemptRecord],
+    attempts: impl IntoIterator<Item = &'a AttemptRecord>,
     at: DateTime<Utc>,
     required: Option<&CurrencyCode>,
 ) -> Option<(GatewayCost, CurrencyCode, BTreeSet<String>)> {
     let mut total: Option<(GatewayCost, CurrencyCode)> = None;
     let mut versions = BTreeSet::new();
-    for attempt in attempts.iter().filter(|attempt| attempt.billable) {
+    for attempt in attempts.into_iter().filter(|attempt| attempt.billable) {
         let priced = book.select(&attempt.model, at)?;
         let cost = priced.cost(attempt.usage.normalized.as_ref()?)?;
         if required.is_some_and(|currency| currency != priced.currency())
@@ -223,10 +235,15 @@ impl Accounted {
     /// per-dimension sum and its cost the sum of attempt costs, each known
     /// only when every billable attempt's value is known in one currency.
     ///
-    /// Reservations settle at the call's enforcement valuation, priced
-    /// against the policy's pinned revision in the budget currency: zero when
-    /// no attempt was billed, or in full when that valuation is unknown. The
-    /// valuation is kept beside the analytics cost only when they differ. Each token hold is
+    /// Each reservation settles at the enforcement valuation of the attempts
+    /// its budget's target covers, priced against the policy's pinned
+    /// revision in the budget currency: zero when no covered attempt was
+    /// billed. When that valuation is unknown, a rejecting budget's
+    /// reservation settles in full, and a report-only budget's settles at the
+    /// sum of the covered billed attempts whose cost is known, leaving the
+    /// unpriced cost unknown on its attempt records. The call's whole
+    /// valuation is kept beside the analytics cost only when they differ.
+    /// Each token hold is
     /// replaced by the tokens of the billed attempts its limit target covers,
     /// released when none was billed, and kept when a covered billed
     /// attempt's usage is unknown. Pure: no IO.
@@ -334,8 +351,9 @@ impl Accounted {
         entry.validate().map_err(internal)?;
         entries.push(entry);
 
+        let enforcement = call.enforcement();
         let enforced = valuation(
-            &call.enforcement(),
+            &enforcement,
             &execution.attempts,
             call.admitted_at,
             call.budget_currency(),
@@ -356,13 +374,41 @@ impl Accounted {
             let settlements = admission
                 .reservations
                 .iter()
-                .map(|reservation| Settled {
-                    reservation: reservation.id.as_uuid(),
-                    actual: match &enforced {
-                        Some((total, ..)) => total.clone(),
-                        None if billed => reservation.reserved.clone(),
-                        None => GatewayCost::zero(),
-                    },
+                .map(|reservation| {
+                    let covered = || {
+                        execution
+                            .attempts
+                            .iter()
+                            .filter(|attempt| covers(&reservation.target, &attempt.model))
+                    };
+                    let valued = valuation(
+                        &enforcement,
+                        covered(),
+                        call.admitted_at,
+                        call.budget_currency(),
+                    );
+                    Settled {
+                        reservation: reservation.id.as_uuid(),
+                        actual: match valued {
+                            Some((total, ..)) => total,
+                            None if reservation.reject
+                                && covered().any(|attempt| attempt.billable) =>
+                            {
+                                reservation.reserved.clone()
+                            }
+                            None => covered()
+                                .filter_map(|attempt| {
+                                    valuation(
+                                        &enforcement,
+                                        [attempt],
+                                        call.admitted_at,
+                                        call.budget_currency(),
+                                    )
+                                })
+                                .map(|(cost, ..)| cost)
+                                .sum(),
+                        },
+                    }
                 })
                 .collect();
             let holds = admission
@@ -403,25 +449,28 @@ impl<'u> GatewayLedger<'u> {
     ///
     /// 1. drops candidates covered by a token limit whose exposure (the usage
     ///    bound's tokens per covered attempt) is unbounded;
-    /// 2. when a budget applies or unknown cost is rejected, drops candidates
-    ///    whose cost cannot be bounded from active pricing and the usage
-    ///    bound; and
-    /// 3. sums the bounded cost of every remaining candidate as the reserve
-    ///    of each applicable budget.
+    /// 2. when unknown cost is rejected, or a rejecting budget covers a
+    ///    candidate, drops that candidate if its cost cannot be bounded from
+    ///    active pricing and the usage bound; a report-only budget never
+    ///    drops an unpriced candidate; and
+    /// 3. sums the bounded cost of every remaining candidate a budget's
+    ///    target covers as that budget's reserve.
     ///
-    /// When no limit covers a remaining candidate and no budget applies, the
-    /// call is admitted without touching usage. Otherwise
-    /// [`GatewayUsage::admit`] checks every covering limit's request, token,
-    /// and concurrency use and every budget's period spend against local and
-    /// last refreshed shared usage, and charges all of them only when all
-    /// have room. A limit it reports exhausted removes the candidates it
-    /// covers, and the check runs again for what remains, so each repetition
-    /// removes at least one candidate. Nothing is charged by a rejection.
+    /// When no limit or budget covers a remaining candidate, the call is
+    /// admitted without touching usage. Otherwise [`GatewayUsage::admit`]
+    /// checks every covering limit's request, token, and concurrency use and
+    /// every covering budget's period spend against local and last refreshed
+    /// shared usage, and charges all of them only when every limit and
+    /// rejecting budget has room. A limit or rejecting budget it reports
+    /// exhausted removes the candidates it covers, so each fallback candidate
+    /// is checked before dispatch, and the check runs again for what remains;
+    /// each repetition removes at least one candidate. Nothing is charged by
+    /// a rejection.
     ///
     /// # Errors
     /// Returns `GatewayLimitExceeded` with `retry_after_seconds`,
     /// `GatewayCostUnbounded` (also for unbounded token exposure), or
-    /// `GatewayBudgetExceeded` when no candidate survives,
+    /// `GatewayBudgetExceeded`, by what removed the last candidate,
     /// `ServiceUnavailable` when the tenant's usage capacity or unsettled
     /// reservations are full, and `Internal` for a budget period out of
     /// range. Returns `None`, charging nothing, when a covering limit or
@@ -482,11 +531,16 @@ impl<'u> GatewayLedger<'u> {
         if plan.candidates.is_empty() {
             return Err(cost_unbounded());
         }
-        if !budgets.is_empty() || governance.unknown_cost == UnknownCostPolicy::Reject {
-            plan.retain(|model| bound(model).is_some());
-            if plan.candidates.is_empty() {
-                return Err(cost_unbounded());
-            }
+        let bounded_only = |model: &ModelRef| {
+            governance.unknown_cost == UnknownCostPolicy::Reject
+                || budgets.iter().any(|budget| {
+                    budget.on_exhaustion == BudgetExhaustionAction::Reject
+                        && covers(&budget.target, model)
+                })
+        };
+        plan.retain(|model| !bounded_only(model) || bound(model).is_some());
+        if plan.candidates.is_empty() {
+            return Err(cost_unbounded());
         }
 
         loop {
@@ -509,21 +563,24 @@ impl<'u> GatewayLedger<'u> {
                     lease: limit.concurrent_calls.is_some(),
                 })
                 .collect();
-            let reserve: GatewayCost = if budgets.is_empty() {
-                GatewayCost::zero()
-            } else {
-                plan.candidates
-                    .iter()
-                    .map(|candidate| &candidate.model)
-                    .filter_map(bound)
-                    .sum()
-            };
             let mut reservations = Vec::new();
             let mut budget_charges = Vec::with_capacity(budgets.len());
+            let mut budget_targets = Vec::with_capacity(budgets.len());
             for budget in &budgets {
-                let (charge, reservation) = reservation(call, budget, &reserve)?;
+                let mut covered = plan
+                    .candidates
+                    .iter()
+                    .map(|candidate| &candidate.model)
+                    .filter(|model| covers(&budget.target, model))
+                    .peekable();
+                if covered.peek().is_none() {
+                    continue;
+                }
+                let reserve: GatewayCost = covered.filter_map(bound).sum();
+                let (charge, reservation) = reservation(call, budget, reserve)?;
+                budget_targets.push((charge.period.key(), &budget.target));
                 budget_charges.push(charge);
-                reservations.extend(reservation);
+                reservations.push(reservation);
             }
             if charges.is_empty() && budget_charges.is_empty() {
                 return Ok(Some(Admission::default()));
@@ -555,7 +612,17 @@ impl<'u> GatewayLedger<'u> {
                         reservations,
                     }));
                 }
-                Outcome::BudgetExceeded => return Err(budget_exceeded()),
+                Outcome::BudgetExceeded(keys) => {
+                    let exhausted: Vec<&GatewayPolicyTarget> = budget_targets
+                        .iter()
+                        .filter(|(key, _)| keys.contains(key))
+                        .map(|(_, target)| *target)
+                        .collect();
+                    plan.retain(|model| !exhausted.iter().any(|target| covers(target, model)));
+                    if plan.candidates.is_empty() {
+                        return Err(budget_exceeded());
+                    }
+                }
                 Outcome::Exhausted(keys) => {
                     let exhausted: Vec<&GatewayPolicyTarget> = covering
                         .iter()
@@ -624,9 +691,11 @@ impl GatewayLedger<'_> {
             .budgets
             .iter()
             .map(|budget| {
-                let (start, end) = period_bounds(budget.period, now)
+                let (start, end) = budget
+                    .period
+                    .bounds(now)
                     .ok_or_else(|| internal("budget period is out of range"))?;
-                Ok((budget_key(&budget.subject, start, end), end))
+                Ok((budget_key(&budget.subject, &budget.target, start, end), end))
             })
             .collect::<Result<Vec<_>, WyrdError>>()?;
         let budget_keys: Vec<String> = periods.iter().map(|(key, _)| key.clone()).collect();
@@ -634,7 +703,7 @@ impl GatewayLedger<'_> {
             .usage
             .reading(tenant, window, &limit_keys, &budget_keys);
         let refreshed_at = reading.as_ref().map(|reading| reading.refreshed_at);
-        let decimal = |value: i64| GatewayDecimal::new(&value.max(0).to_string()).map_err(internal);
+        let decimal = |value: i64| Decimal::new(&value.max(0).to_string()).map_err(internal);
         let mut quotas = Vec::new();
         for (limit, key) in governance.limits.iter().zip(&limit_keys) {
             let used = reading.as_ref().and_then(|reading| reading.limits.get(key));
@@ -676,7 +745,7 @@ impl GatewayLedger<'_> {
                         .transpose()?,
                     currency: None,
                     resets_at,
-                    refusal_code: limit_exceeded(now).code().to_owned(),
+                    refusal_code: Some(limit_exceeded(now).code().to_owned()),
                     refreshed_at,
                     approximate: true,
                 });
@@ -688,6 +757,7 @@ impl GatewayLedger<'_> {
             quotas.push(GatewayQuotaView {
                 scope: GatewayQuotaScope::Budget {
                     subject: budget.subject.clone(),
+                    target: budget.target.clone(),
                     period: budget.period,
                 },
                 measure: GatewayQuotaMeasure::Spend,
@@ -696,7 +766,8 @@ impl GatewayLedger<'_> {
                 remaining: spent.map(|spent| amount.saturating_sub(spent).to_decimal()),
                 currency: Some(budget.currency.clone()),
                 resets_at: Some(end),
-                refusal_code: budget_exceeded().code().to_owned(),
+                refusal_code: (budget.on_exhaustion == BudgetExhaustionAction::Reject)
+                    .then(|| budget_exceeded().code().to_owned()),
                 refreshed_at,
                 approximate: true,
             });
@@ -705,38 +776,42 @@ impl GatewayLedger<'_> {
     }
 }
 
-/// The admission check of `budget` against `reserve`, and the reservation it
-/// creates, which is `None` for a zero reserve.
+/// The admission check of `budget` against `reserve`, and the reservation
+/// that settles the actual cost of the attempts its target covers. A zero
+/// reserve still reserves, so a covered attempt whose cost was unbounded
+/// before dispatch but known once billed is charged.
 ///
 /// # Errors
-/// Returns `Internal` when the budget period is out of range or the
-/// reservation entry violates the ledger contract.
+/// Returns `Internal` when the budget period is out of range.
 fn reservation(
     call: &LedgerCall<'_>,
     budget: &GatewayBudget,
-    reserve: &GatewayCost,
-) -> Result<(BudgetCharge, Option<Reservation>), WyrdError> {
-    let (period_start, period_end) = period_bounds(budget.period, call.admitted_at)
+    reserve: GatewayCost,
+) -> Result<(BudgetCharge, Reservation), WyrdError> {
+    let (period_start, period_end) = budget
+        .period
+        .bounds(call.admitted_at)
         .ok_or_else(|| internal("budget period is out of range"))?;
-    let mut charge = BudgetCharge {
+    let reject = budget.on_exhaustion == BudgetExhaustionAction::Reject;
+    let reservation = Reservation {
+        id: GatewayBudgetReservationId::new_v7(),
+        target: budget.target.clone(),
+        reserved: reserve.clone(),
+        reject,
+    };
+    let charge = BudgetCharge {
         period: BudgetPeriod {
             subject: budget.subject.clone(),
+            target: budget.target.clone(),
             start: period_start,
             end: period_end,
         },
         amount: GatewayCost::from_decimal(&budget.amount),
-        reserve: reserve.clone(),
-        reservation: None,
+        reserve,
+        reservation: Some(reservation.id.as_uuid()),
+        reject,
     };
-    if reserve.is_zero() {
-        return Ok((charge, None));
-    }
-    let reservation = Reservation {
-        id: GatewayBudgetReservationId::new_v7(),
-        reserved: reserve.clone(),
-    };
-    charge.reservation = Some(reservation.id.as_uuid());
-    Ok((charge, Some(reservation)))
+    Ok((charge, reservation))
 }
 
 /// True when a limit applies to `principal`.
@@ -809,25 +884,6 @@ fn whole_units(quantity: &GatewayCost) -> i64 {
     integer.parse().unwrap_or(i64::MAX)
 }
 
-/// UTC calendar period containing `at` as `[start, end)`.
-fn period_bounds(
-    period: GatewayBudgetPeriod,
-    at: DateTime<Utc>,
-) -> Option<(DateTime<Utc>, DateTime<Utc>)> {
-    let day = at.date_naive();
-    let (start, end) = match period {
-        GatewayBudgetPeriod::CalendarDayUtc => (day, day.succ_opt()?),
-        GatewayBudgetPeriod::CalendarMonthUtc => {
-            let first = NaiveDate::from_ymd_opt(day.year(), day.month(), 1)?;
-            (first, first.checked_add_months(Months::new(1))?)
-        }
-    };
-    Some((
-        start.and_hms_opt(0, 0, 0)?.and_utc(),
-        end.and_hms_opt(0, 0, 0)?.and_utc(),
-    ))
-}
-
 /// Stable limit rejection with seconds until the next minute window.
 fn limit_exceeded(now: DateTime<Utc>) -> WyrdError {
     let retry_after = 60 - now.timestamp().rem_euclid(60);
@@ -857,28 +913,11 @@ fn cost_unbounded() -> WyrdError {
 mod tests {
     use super::*;
 
-    /// Calendar periods and minute windows are the UTC boundaries containing
-    /// the admission time.
+    /// Minute windows are the UTC boundaries containing the admission time.
     #[test]
-    fn periods_and_windows_use_utc_boundaries() {
+    fn windows_use_utc_boundaries() {
         let at: DateTime<Utc> = "2026-12-31T23:59:59.5Z".parse().expect("time");
         let text = |value: DateTime<Utc>| value.to_rfc3339();
-        let (start, end) = period_bounds(GatewayBudgetPeriod::CalendarMonthUtc, at).expect("month");
-        assert_eq!(
-            (text(start), text(end)),
-            (
-                "2026-12-01T00:00:00+00:00".to_owned(),
-                "2027-01-01T00:00:00+00:00".to_owned()
-            )
-        );
-        let (start, end) = period_bounds(GatewayBudgetPeriod::CalendarDayUtc, at).expect("day");
-        assert_eq!(
-            (text(start), text(end)),
-            (
-                "2026-12-31T00:00:00+00:00".to_owned(),
-                "2027-01-01T00:00:00+00:00".to_owned()
-            )
-        );
         assert_eq!(text(minute_start(at)), "2026-12-31T23:59:00+00:00");
         assert_eq!(
             whole_units(&GatewayCost::parse("1500.75").expect("cost")),

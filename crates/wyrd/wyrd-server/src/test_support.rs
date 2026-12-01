@@ -184,6 +184,7 @@ pub fn shell_owners(
             None,
         )
         .expect("the default gateway builds"),
+        tenant_policies: Arc::default(),
         resources: wyrd_runtime::resources::ProcessResources::new(
             std::num::NonZeroUsize::MIN,
             u64::MAX,

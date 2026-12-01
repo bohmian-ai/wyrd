@@ -11,9 +11,9 @@ use datafusion::execution::cache::cache_manager::FileMetadataCache;
 use object_store::ObjectStore;
 use object_store::limit::LimitStore;
 use object_store::local::LocalFileSystem;
-use wyrd_storage::BackendConfig;
 #[cfg(feature = "cloud")]
 use wyrd_storage::CloudStore;
+use wyrd_storage::{BackendConfig, ObjectRecorder, ObjectScope, RecordedObjectStore};
 
 use crate::resources::{BifrostResourceError, OracleMetadataResources};
 use crate::storage::footer_cache::FooterCache;
@@ -31,12 +31,16 @@ pub use crate::storage::policy::{BifrostStorageConfig, BifrostStoragePolicy};
 /// configured backend behind one node-wide [`LimitStore`]; timeouts and
 /// retries are the cloud clients' own. The client is built by
 /// `wyrd_storage::CloudStore` constructors, the same ones its card and
-/// artifact storage uses.
+/// artifact storage uses. The limited store is wrapped in the shared
+/// [`RecordedObjectStore`], so every confirmed effect on a tenant table's
+/// data or metadata file stages one inventory fact.
 #[derive(Debug)]
 pub struct BifrostStorage {
     /// The backend store every Bifrost operation runs against, rooted at the
-    /// warehouse.
+    /// warehouse; it records every confirmed effect on a tenant's table file.
     objects: Arc<dyn ObjectStore>,
+    /// The recorder [`Self::objects`] stages through.
+    recorder: ObjectRecorder,
     /// The backend the store was built for; the Iceberg catalog derives its
     /// warehouse location from it.
     backend: BackendConfig,
@@ -62,6 +66,8 @@ impl BifrostStorage {
     /// retry bounds and `wyrd-storage`'s idle-connection lifetime for that
     /// backend. An endpoint selects an S3-compatible service, or a GCS or
     /// Azure emulator in builds with `wyrd-storage`'s `emulator` feature.
+    /// Its recorder starts unbound and records nothing until composition
+    /// binds it.
     ///
     /// # Errors
     /// Returns [`BifrostStorageError::InvalidConfiguration`] when the local
@@ -72,8 +78,15 @@ impl BifrostStorage {
         policy: BifrostStoragePolicy,
     ) -> Result<Self, BifrostStorageError> {
         let store = Self::backend_store(backend, policy)?;
+        let recorder = ObjectRecorder::default();
         Ok(Self {
-            objects: Arc::new(LimitStore::new(store, policy.max_concurrent_requests())),
+            objects: Arc::new(RecordedObjectStore::new(
+                Arc::new(LimitStore::new(store, policy.max_concurrent_requests())),
+                recorder.clone(),
+                ObjectScope::Bifrost,
+                backend.kind(),
+            )),
+            recorder,
             backend: backend.clone(),
             policy,
             metadata_cache: None,
@@ -166,6 +179,13 @@ impl BifrostStorage {
     #[must_use]
     pub fn objects(&self) -> &Arc<dyn ObjectStore> {
         &self.objects
+    }
+
+    /// Returns the recorder every Bifrost object effect stages through;
+    /// composition binds it to the process inventory stage.
+    #[must_use]
+    pub fn recorder(&self) -> &ObjectRecorder {
+        &self.recorder
     }
 
     /// Returns the backend this store was built for.

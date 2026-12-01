@@ -33,6 +33,9 @@ use wyrd_testing::{Bootstrap, WyrdTestServer, WyrdTestServerBuilder};
 
 use super::pg_hosted_artifacts::client;
 
+/// The pull request review history table.
+const REVIEWS: &str = "bifrost.github.pull_request_reviews";
+
 /// The connected repository.
 pub(crate) const REPOSITORY: u64 = 4242;
 /// A repository the installation reaches that the tenant did not select.
@@ -316,35 +319,14 @@ impl Deployment {
                ON e.execution_id = l.execution_id AND e.occurred_at = l.occurred_at \
             WHERE e.event = 'status' AND e.execution_id IN ({ids})"
         );
-        let sdk = client(self.base(), jwt);
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         loop {
-            let mut stream = Bifrost::query_only(&sdk)
-                .query(&BifrostQueryRequest {
-                    params: Vec::new(),
-                    sql: sql.clone(),
-                    deadline_ms: Some(30_000),
-                    profile: false,
-                    row_limit: None,
-                })
+            let newest: std::collections::BTreeMap<String, String> = self
+                .texts(jwt, &sql)
                 .await
-                .expect("status events query");
-            let mut newest = std::collections::BTreeMap::new();
-            while let Some(batch) = stream.next_batch().await.expect("status batch reads") {
-                let text = |column: usize| {
-                    arrow::compute::cast(batch.column(column), &DataType::Utf8)
-                        .expect("column casts to text")
-                };
-                let (ids, statuses) = (text(0), text(1));
-                let ids = ids.as_any().downcast_ref::<StringArray>().expect("text");
-                let statuses = statuses
-                    .as_any()
-                    .downcast_ref::<StringArray>()
-                    .expect("text");
-                for row in 0..batch.num_rows() {
-                    newest.insert(ids.value(row).to_owned(), statuses.value(row).to_owned());
-                }
-            }
+                .into_iter()
+                .map(|row| (row[0].clone(), row[1].clone()))
+                .collect();
             if executions.iter().all(|execution| {
                 newest.get(&execution.to_string()).map(String::as_str) == Some(expected)
             }) {
@@ -356,6 +338,107 @@ impl Deployment {
             );
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         }
+    }
+
+    /// Every row of Bifrost `sql` read as `jwt`, each column cast to text.
+    ///
+    /// # Panics
+    /// Panics when the query fails or a column does not cast to text.
+    pub(crate) async fn texts(&self, jwt: &str, sql: &str) -> Vec<Vec<String>> {
+        let sdk = client(self.base(), jwt);
+        let mut stream = Bifrost::query_only(&sdk)
+            .query(&BifrostQueryRequest {
+                params: Vec::new(),
+                sql: sql.to_owned(),
+                deadline_ms: Some(30_000),
+                profile: false,
+                row_limit: None,
+            })
+            .await
+            .expect("Bifrost query");
+        let mut rows = Vec::new();
+        while let Some(batch) = stream.next_batch().await.expect("batch reads") {
+            let columns: Vec<_> = batch
+                .columns()
+                .iter()
+                .map(|column| {
+                    arrow::compute::cast(column, &DataType::Utf8).expect("column casts to text")
+                })
+                .collect();
+            for row in 0..batch.num_rows() {
+                rows.push(
+                    columns
+                        .iter()
+                        .map(|column| {
+                            let text = column.as_any().downcast_ref::<StringArray>().expect("text");
+                            text.value(row).to_owned()
+                        })
+                        .collect(),
+                );
+            }
+        }
+        rows
+    }
+
+    /// Each recorded review generation of PR `number` with its member
+    /// executions, oldest first.
+    ///
+    /// # Panics
+    /// Panics when the rows cannot be published or read.
+    pub(crate) async fn reviews(&self, number: u64) -> Vec<(String, Vec<Uuid>)> {
+        self.server.flush_bifrost().await.expect("rows publish");
+        self.generations_as(&self.jwt, number)
+            .await
+            .expect("generations read")
+            .into_iter()
+            .map(|generation| (generation.id, generation.members))
+            .collect()
+    }
+
+    /// Each review generation of PR `number` visible to `jwt` in
+    /// `bifrost.github.pull_request_reviews`, oldest first, read once
+    /// through the SDK's Bifrost query.
+    ///
+    /// # Errors
+    /// Returns the query's refusal, such as a caller with no read.
+    pub(crate) async fn generations_as(
+        &self,
+        jwt: &str,
+        number: u64,
+    ) -> Result<Vec<Generation>, wyrd_client::bifrost::BifrostClientError> {
+        /// One execution row of a generation.
+        #[derive(serde::Deserialize)]
+        struct FrozenRow {
+            /// The generation.
+            generation: String,
+            /// Its observation time as text that orders chronologically.
+            observed_at: String,
+            /// The member execution.
+            member: Uuid,
+        }
+        let rows: Vec<FrozenRow> = Bifrost::query_only(&client(self.base(), jwt))
+            .sql_as(
+                &format!(
+                    "SELECT generation, CAST(observed_at AS VARCHAR) AS observed_at, \
+                            execution_id AS member \
+                       FROM {REVIEWS} WHERE pr_number = {number} \
+                     ORDER BY observed_at, generation, member"
+                ),
+                &[],
+            )
+            .await?;
+        let mut generations: Vec<Generation> = Vec::new();
+        for row in rows {
+            match generations.last_mut() {
+                Some(last) if last.id == row.generation => last.members.push(row.member),
+                _ => generations.push(Generation {
+                    id: row.generation,
+                    observed_at: row.observed_at,
+                    members: vec![row.member],
+                }),
+            }
+        }
+        Ok(generations)
     }
 
     /// The frozen Verifier name and version, the admitting Repository
@@ -600,16 +683,21 @@ async fn pull_request_lifecycle_admits_supersedes_and_ends_through_the_webhook()
             "host": mock.host(),
             "repository_id": "4242",
             "number": 7,
-            "title": "Change",
-            "full_name": "acme/policy",
             "base": {"ref": "main", "sha": "b1"},
             "head": {"ref": "feature", "sha": "a1"},
             "head_repository_id": "4242",
-            "delivery_id": opened,
-            "generation": served["pull_request"]["generation"],
-            "members": [a[0].execution_id.to_string(), a[1].execution_id.to_string()],
         }),
-        "the execution is pinned to GitHub's current source and its generation's members"
+        "the execution is pinned to GitHub's current source and nothing else"
+    );
+    assert_eq!(
+        deployment
+            .reviews(7)
+            .await
+            .into_iter()
+            .map(|(_, members)| members)
+            .collect::<Vec<_>>(),
+        [vec![a[0].execution_id, a[1].execution_id]],
+        "the generation is recorded once with every member"
     );
     let text = served.to_string();
     for secret in mock.secrets() {
@@ -1036,11 +1124,11 @@ async fn interrupted(number: u64) -> (Deployment, Vec<Row>) {
 /// answered with no 2xx; after a restart, failed-delivery recovery
 /// redelivers it and completes the same frozen fanout under the same
 /// execution IDs, never a second generation or a second run of the due
-/// binding.
+/// binding, and only then records the generation's review rows.
 ///
 /// # Panics
-/// Panics when the interrupted delivery is acknowledged, or recovery admits
-/// other or duplicate executions.
+/// Panics when the interrupted delivery is acknowledged, recovery admits
+/// other or duplicate executions, or the generation is not recorded once.
 #[tokio::test(flavor = "multi_thread")]
 async fn interrupted_handoff_completes_the_same_fanout_after_restart() {
     let (deployment, reserved) = interrupted(9).await;
@@ -1067,14 +1155,28 @@ async fn interrupted_handoff_completes_the_same_fanout_after_restart() {
         let served = deployment.status(row.execution_id).await;
         assert_eq!(served["execution_id"], row.execution_id.to_string());
     }
+    assert_eq!(
+        deployment
+            .reviews(9)
+            .await
+            .into_iter()
+            .map(|(_, members)| members)
+            .collect::<Vec<_>>(),
+        [sorted(ids(&rows))],
+        "the completed replay records the generation once"
+    );
 }
 
 /// An interrupted delivery whose PR moved to a new head before recovery
 /// admits the current source under the selected policy and cancels the
-/// interrupted generation, the binding already due included.
+/// interrupted generation, the binding already due included. Only the
+/// generation whose handoff completed is recorded in PR history: the
+/// superseded one stopped before its rows were staged and no recovery
+/// reconstructs them.
 ///
 /// # Panics
-/// Panics when recovery completes the stale generation.
+/// Panics when recovery completes the stale generation or records other
+/// review rows.
 #[tokio::test(flavor = "multi_thread")]
 async fn recovery_after_a_new_head_admits_the_current_source() {
     let (deployment, reserved) = interrupted(10).await;
@@ -1108,6 +1210,159 @@ async fn recovery_after_a_new_head_admits_the_current_source() {
             ("pending", None, "a2"),
         ]
     );
+    assert_eq!(
+        deployment
+            .reviews(10)
+            .await
+            .into_iter()
+            .map(|(_, members)| members)
+            .collect::<Vec<_>>(),
+        [sorted(ids(&rows[2..]))]
+    );
+}
+
+/// A pull request's review history never holds back its verification:
+/// while Scribe holds the generation's review write, the delivery is still
+/// answered 2xx with every binding due, the queued executions are claimed
+/// and run to completion, and the history lands once the write is
+/// released with each row's frozen admission facts, not the executions'
+/// later status. Ordinary keyed submissions, spread over every key lane,
+/// are admitted and complete meanwhile too.
+///
+/// # Panics
+/// Panics when the held history write delays the answer, activation or
+/// execution, an ordinary submission's admission or completion, or the
+/// released write does not record the generation as admitted.
+#[tokio::test(flavor = "multi_thread")]
+async fn held_review_history_never_holds_back_verification() {
+    let deployment = Deployment::start_with(true).await;
+    deployment
+        .mock
+        .set_pull_request(REPOSITORY, 12, PullRequest::open(REPOSITORY, "b1", "a1"));
+    deployment
+        .server
+        .flush_bifrost()
+        .await
+        .expect("setup settles");
+    let held = deployment
+        .server
+        .stall_next_bifrost_write_into(REVIEWS)
+        .expect("Scribe stalls");
+    let (status, _) = tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        deployment.send(12, "opened"),
+    )
+    .await
+    .expect("the held history write does not delay the answer");
+    assert_eq!(status, StatusCode::ACCEPTED);
+    held.wait_entered().await;
+    let rows = deployment.settled(12..=12).await;
+    assert_eq!(
+        summary(&rows),
+        [("completed", None, "a1"), ("completed", None, "a1")],
+        "every binding is claimed and runs while its history write is held"
+    );
+    deployment.submit_while_history_is_held().await;
+    held.release();
+    assert_eq!(
+        deployment
+            .reviews(12)
+            .await
+            .into_iter()
+            .map(|(_, members)| members)
+            .collect::<Vec<_>>(),
+        [sorted(ids(&rows))],
+        "the released write records the generation"
+    );
+    assert_eq!(
+        deployment
+            .texts(
+                &deployment.jwt,
+                &format!(
+                    "SELECT admission_disposition, COALESCE(refusal_code, '-') \
+                       FROM {REVIEWS} WHERE pr_number = 12"
+                ),
+            )
+            .await,
+        [["reserved", "-"], ["reserved", "-"]].map(|row| row.map(str::to_owned).to_vec()),
+        "rows keep the admission decision, not the completed status"
+    );
+}
+
+impl Deployment {
+    /// Enqueue 64 ordinary keyed submissions of the `a-review` Verifier over
+    /// the policy Repository, each under its own Idempotency-Key so they
+    /// spread over every submission lane, and wait for each to be admitted
+    /// and to complete.
+    ///
+    /// # Panics
+    /// Panics when a submission is not admitted within 30 seconds or its
+    /// execution does not complete within a minute.
+    async fn submit_while_history_is_held(&self) {
+        let mut conn = self.conn().await;
+        let verifier: Uuid = sqlx::query_scalar(
+            "SELECT card_uid FROM wyrd.cards WHERE kind = 'Verifier' AND name = 'a-review'",
+        )
+        .fetch_one(&mut **conn.transaction())
+        .await
+        .expect("the Verifier reads");
+        conn.commit().await.expect("read commits");
+        let body = json!({
+            "verifier_card_uid": verifier,
+            "card_uid": self.policy_uid("1.0.0").await,
+            "inputs": { "answer": { "kind": "json", "value": "approve" } }
+        })
+        .to_string();
+        let mut executions: Vec<Uuid> = Vec::new();
+        for key in 0..64 {
+            let request = Request::builder()
+                .method(Method::POST)
+                .uri("/v1/verification/enqueue")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("Idempotency-Key", format!("held-history-{key}"))
+                .body(Body::from(body.clone()))
+                .expect("request builds");
+            let response = tokio::time::timeout(
+                std::time::Duration::from_secs(30),
+                self.server.oneshot_authenticated(&self.jwt, request),
+            )
+            .await
+            .expect("the held history write does not delay an ordinary admission")
+            .expect("enqueue responds");
+            let status = response.status();
+            let bytes = to_bytes(response.into_body(), 1 << 20)
+                .await
+                .expect("body reads");
+            let accepted: Value = serde_json::from_slice(&bytes).expect("response is JSON");
+            assert_eq!(status, StatusCode::ACCEPTED, "{accepted}");
+            executions.push(
+                serde_json::from_value(accepted["execution_id"].clone())
+                    .expect("execution_id is an ID"),
+            );
+        }
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_mins(1);
+        loop {
+            let mut conn = self.conn().await;
+            let completed: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM wyrd.verifier_executions
+                  WHERE execution_id = ANY($1) AND status = 'completed'",
+            )
+            .bind(&executions)
+            .fetch_one(&mut **conn.transaction())
+            .await
+            .expect("executions read");
+            conn.commit().await.expect("read commits");
+            if usize::try_from(completed).expect("a count") == executions.len() {
+                return;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "{completed} of {} ordinary executions completed",
+                executions.len()
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+    }
 }
 
 /// When the declaring principal can no longer act, an open PR settles one
@@ -1159,6 +1414,75 @@ async fn revoked_accountable_principal_settles_a_durable_refusal() {
             .expect("claim runs")
             .is_empty(),
         "a refusal is not runnable work"
+    );
+}
+
+/// An exhausted ingress `reject` budget settles an open PR's bindings as
+/// it does a revoked principal: one errored execution per binding with the
+/// typed budget refusal, nothing runnable, and the delivery still answered;
+/// once the budget only tracks, the next PR's bindings are admitted.
+///
+/// # Panics
+/// Panics when a delivery is refused, refused work becomes runnable, or a
+/// tracked PR's binding is refused.
+#[tokio::test(flavor = "multi_thread")]
+async fn exhausted_ingress_budget_settles_pull_request_bindings_refused() {
+    let deployment = Deployment::start().await;
+    let server = &deployment.server;
+    let exhaust = |on_exhaustion: &'static str| async move {
+        let state = server.state();
+        state
+            .tenant_policies
+            .set_usage_for_test(
+                &state.postgres,
+                server.data_tenant_id(),
+                &serde_json::from_value(serde_json::json!({ "bifrost_ingress": {
+                    "period": "calendar_month_utc", "bytes": 10, "on_exhaustion": on_exhaustion,
+                } }))
+                .expect("valid resource rules"),
+                10,
+            )
+            .await;
+    };
+    exhaust("reject").await;
+    deployment
+        .mock
+        .set_pull_request(REPOSITORY, 3, PullRequest::open(REPOSITORY, "b1", "a1"));
+
+    assert_eq!(deployment.send(3, "opened").await.0, StatusCode::ACCEPTED);
+    let rows = deployment.rows(3).await;
+    assert_eq!(rows.len(), 2);
+    assert!(
+        rows.iter().all(|row| row.status == "errored"
+            && row.code.as_deref() == Some("WYRD_USAGE_429_BUDGET_EXCEEDED")),
+        "{rows:?}"
+    );
+    let queue = VerifierExecutionQueue::default();
+    let mut conn = deployment
+        .server
+        .tenant_conn_for(deployment.server.data_tenant_id())
+        .await
+        .expect("tenant connection opens");
+    assert!(
+        queue
+            .claim(&mut conn, Duration::minutes(5), Duration::minutes(5), 10)
+            .await
+            .expect("claim runs")
+            .is_empty(),
+        "a refusal is not runnable work"
+    );
+    conn.commit().await.expect("the claim read commits");
+
+    exhaust("allow_and_report").await;
+    deployment
+        .mock
+        .set_pull_request(REPOSITORY, 4, PullRequest::open(REPOSITORY, "b2", "a1"));
+    assert_eq!(deployment.send(4, "opened").await.0, StatusCode::ACCEPTED);
+    let rows = deployment.rows(4).await;
+    assert_eq!(rows.len(), 2);
+    assert!(
+        rows.iter().all(|row| row.status != "errored"),
+        "a tracking budget admits: {rows:?}"
     );
 }
 
@@ -2155,8 +2479,7 @@ async fn pull_request_inspection_requires_repository_read() {
     let (code, body) = read_as(&deployment, &both, &status).await;
     assert_eq!(code, StatusCode::OK, "{body}");
     assert_eq!(body["status"], "completed");
-    let members = body["pull_request"]["members"].as_array().expect("members");
-    assert!(members.contains(&json!(execution)), "{body}");
+    assert_eq!(body["pull_request"]["number"], 30, "{body}");
 
     // A custom role reading only executions of this Repository, with no
     // Verifier definition or GitHub configuration grant, reads the same
@@ -2236,6 +2559,18 @@ async fn pull_request_inspection_requires_repository_read() {
     let (code, body) = read_as(&deployment, &foreign, &status).await;
     assert_eq!(code, StatusCode::NOT_FOUND, "{body}");
     assert_eq!(body["code"], "WYRD_VERIFICATION_404_EXECUTION_NOT_FOUND");
+}
+
+/// One recorded review generation of a PR, as an authorized SDK Bifrost
+/// query returns it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Generation {
+    /// The generation's opaque identity.
+    pub(crate) id: String,
+    /// Its PostgreSQL observation time, as text that orders chronologically.
+    pub(crate) observed_at: String,
+    /// Its frozen member executions, in id order.
+    pub(crate) members: Vec<Uuid>,
 }
 
 /// One PR execution's retained input record, as an authorized SDK Bifrost
@@ -2328,28 +2663,30 @@ impl Deployment {
     }
 }
 
-/// Assert `retained` holds exactly `rows`' executions, each naming the same
-/// generation, the selected `policy`, and the complete member list in
-/// binding order.
+/// Assert `retained` holds exactly `rows`' executions, each under the
+/// selected `policy`, and that PR `number`'s newest recorded generation
+/// froze exactly those members.
 ///
 /// # Panics
 /// Panics when a member is missing, duplicated or names other membership.
-fn assert_complete(retained: &[Retained], rows: &[Row], policy: &str) {
-    let members: Vec<Value> = rows
-        .iter()
-        .map(|row| json!(row.execution_id.to_string()))
-        .collect();
+async fn assert_complete(
+    deployment: &Deployment,
+    number: u64,
+    retained: &[Retained],
+    rows: &[Row],
+    policy: &str,
+) {
     let mut ids: Vec<Uuid> = retained.iter().map(|row| row.execution_id).collect();
     ids.sort_unstable();
     let mut expected: Vec<Uuid> = rows.iter().map(|row| row.execution_id).collect();
     expected.sort_unstable();
     assert_eq!(ids, expected, "every member is retained once");
-    let generation = &retained[0].inputs["generation"];
     for row in retained {
-        assert_eq!(&row.inputs["generation"], generation, "{row:?}");
-        assert_eq!(row.inputs["members"], json!(members), "{row:?}");
         assert_eq!(row.workload_card_uid.as_deref(), Some(policy), "{row:?}");
     }
+    let reviews = deployment.reviews(number).await;
+    let (_, members) = reviews.last().expect("the generation is recorded");
+    assert_eq!(members, &expected, "the generation froze every member");
 }
 
 /// Every member of an admitted generation is retained with its generation,
@@ -2394,10 +2731,68 @@ async fn every_admitted_member_is_retained_with_its_status() {
     statuses.sort_unstable();
     assert_eq!(statuses, ["errored", "pending"], "{mixed:?}");
     assert_complete(
+        &deployment,
+        21,
         &deployment.retained_as(&reader, 21, 2).await,
         &mixed,
         &policy,
+    )
+    .await;
+    // Each execution is one row repeating what GitHub reported and what
+    // admitted the generation, with its own Verifier and admission decision.
+    deployment
+        .server
+        .settle_bifrost_outbox()
+        .await
+        .expect("history settles");
+    let flat_sql = format!(
+        "SELECT execution_id, verifier_card_uid, verifier_ref['uid'], \
+                verifier_ref['name'], admission_disposition, \
+                COALESCE(refusal_code, '-'), COALESCE(refusal_message, '-'), \
+                title, full_name, admission_cause, head_sha, \
+                repository_policy_ref['uid'], COALESCE(request_key, '-'), \
+                delivery_id IS NOT NULL, generation, CAST(observed_at AS VARCHAR) \
+           FROM {REVIEWS} WHERE pr_number = 21 ORDER BY execution_id"
     );
+    let flat = deployment.texts(&deployment.jwt, &flat_sql).await;
+    assert_eq!(
+        flat.iter()
+            .map(|row| Uuid::parse_str(&row[0]).expect("an execution id"))
+            .collect::<Vec<_>>(),
+        sorted(ids(&mixed)),
+        "one row per admitted execution: {flat:?}"
+    );
+    let mut verifiers: Vec<&str> = flat.iter().map(|row| row[3].as_str()).collect();
+    verifiers.sort_unstable();
+    assert_eq!(verifiers, ["a-review", "z-review"]);
+    for row in &flat {
+        assert_eq!(row[1], row[2], "the UID is its frozen reference's: {row:?}");
+        assert_eq!(
+            row[7..14],
+            [
+                "Change",
+                "acme/policy",
+                "opened",
+                "m1",
+                &policy,
+                "-",
+                "true"
+            ],
+            "{row:?}"
+        );
+        assert_eq!(row[14..], flat[0][14..], "one generation and observation");
+        let execution = mixed
+            .iter()
+            .find(|execution| execution.execution_id.to_string() == row[0])
+            .expect("an admitted execution");
+        if execution.status == "errored" {
+            assert_eq!(row[4], "refused", "{row:?}");
+            assert_eq!(Some(row[5].as_str()), execution.code.as_deref(), "{row:?}");
+            assert_ne!(row[6], "-", "{row:?}");
+        } else {
+            assert_eq!(row[4..7], ["reserved", "-", "-"], "{row:?}");
+        }
+    }
     let refused: Vec<Uuid> = mixed
         .iter()
         .filter(|row| row.status == "errored")
@@ -2418,6 +2813,36 @@ async fn every_admitted_member_is_retained_with_its_status() {
             .map(|row| row.execution_id)
             .collect::<Vec<_>>(),
         "only the runnable member is claimable"
+    );
+    // Running and completing the member rewrites none of its metadata row.
+    let mut conn = deployment.conn().await;
+    for claim in claimed {
+        let settled = VerifierExecutionQueue::default()
+            .complete(
+                &mut conn,
+                &Completion {
+                    lease: claim.lease,
+                    result_id: VerificationResultId::new_v7(),
+                    verdict: VerificationVerdict::Passed,
+                    summary: "the member passes".into(),
+                    drift: None,
+                    pr_source_extracted: true,
+                },
+            )
+            .await
+            .expect("the member completes");
+        assert_eq!(settled, Settlement::Applied);
+    }
+    conn.commit().await.expect("completion commits");
+    deployment
+        .server
+        .settle_bifrost_outbox()
+        .await
+        .expect("history settles");
+    assert_eq!(
+        deployment.texts(&deployment.jwt, &flat_sql).await,
+        flat,
+        "execution transitions leave the frozen rows unchanged"
     );
 
     sqlx::query(
@@ -2440,10 +2865,13 @@ async fn every_admitted_member_is_retained_with_its_status() {
         "{refusals:?}"
     );
     assert_complete(
+        &deployment,
+        22,
         &deployment.retained_as(&reader, 22, 2).await,
         &refusals,
         &policy,
-    );
+    )
+    .await;
     deployment
         .await_newest_as(
             &reader,
@@ -2511,6 +2939,12 @@ impl Deployment {
 /// The execution ids of `rows`.
 fn ids(rows: &[Row]) -> Vec<Uuid> {
     rows.iter().map(|row| row.execution_id).collect()
+}
+
+/// `ids` in ascending order, as [`Deployment::reviews`] lists members.
+fn sorted(mut ids: Vec<Uuid>) -> Vec<Uuid> {
+    ids.sort_unstable();
+    ids
 }
 
 /// The execution ids a review response accepted.
@@ -2823,43 +3257,41 @@ async fn refused_review_requests_accept_nothing() {
     );
 }
 
-/// The newest retained generation in `retained` by its observation time,
-/// and whether every member it names is visible.
-fn current(retained: &[Retained]) -> Option<(Value, bool)> {
-    let newest = retained
+/// The newest generation in `generations` by its observation time, and
+/// whether every member it froze has a visible record in `retained`.
+fn current(generations: &[Generation], retained: &[Retained]) -> Option<(String, bool)> {
+    let newest = generations
         .iter()
-        .max_by(|a, b| a.recorded_at.cmp(&b.recorded_at))?;
-    let generation = &newest.inputs["generation"];
-    let visible: Vec<Value> = retained
-        .iter()
-        .filter(|row| &row.inputs["generation"] == generation)
-        .map(|row| json!(row.execution_id.to_string()))
-        .collect();
-    let members = newest.inputs["members"].as_array()?;
+        .max_by(|a, b| (&a.observed_at, &a.id).cmp(&(&b.observed_at, &b.id)))?;
     Some((
-        generation.clone(),
-        members.iter().all(|member| visible.contains(member)),
+        newest.id.clone(),
+        newest
+            .members
+            .iter()
+            .all(|member| retained.iter().any(|row| row.execution_id == *member)),
     ))
 }
 
-/// The retained records of `generation` in `retained`.
-fn of<'r>(retained: &'r [Retained], generation: &Value) -> Vec<&'r Retained> {
+/// The retained records of the members of `generation` in `retained`.
+fn of<'r>(retained: &'r [Retained], generation: &Generation) -> Vec<&'r Retained> {
     retained
         .iter()
-        .filter(|row| &row.inputs["generation"] == generation)
+        .filter(|row| generation.members.contains(&row.execution_id))
         .collect()
 }
 
 /// Authorized retained reads resolve a pull request's current review set
 /// and history from its records alone: while a generation's handoff is
-/// interrupted its visible records are fewer than the members the domain
-/// read names, so it is never presented as complete, and recovery completes
-/// it; the current set is the one with the latest PostgreSQL observation
-/// time its records carry, whatever order they are read in, and every
-/// earlier set keeps its complete membership; a time bound selects history
-/// before it. A caller with no read is refused before any row or count, a
-/// reader of another Repository family sees none of them and counts none,
-/// and another tenant's reader sees none of them.
+/// interrupted its visible records are fewer than the members its recorded
+/// generation names, so it is never presented as complete, and recovery
+/// completes it; the current set is the generation with the latest
+/// PostgreSQL observation, whatever order generations are read in, and
+/// every earlier set keeps its complete membership; a time bound selects
+/// history before it. A caller with no read is refused before any row or
+/// count, a table grant alone and a reader of another Repository family see
+/// none of them and count none, a custom role reading this Repository's
+/// executions reads the generations with no GitHub table grant, and another
+/// tenant's reader sees none of them.
 ///
 /// # Panics
 /// Panics when visibility is reported complete early, latest regresses,
@@ -2883,9 +3315,26 @@ async fn retained_reads_resolve_current_and_history_membership() {
         .review_pull_request(&deployment.review(51), "history-51-a")
         .await
         .expect("the first review is accepted");
-    let first_generation = json!(first.generation.to_string());
+    let first_generation = first.generation.to_string();
+    let generations_of = |jwt: String| {
+        let deployment = &deployment;
+        async move {
+            deployment
+                .generations_as(&jwt, 51)
+                .await
+                .expect("generations read")
+        }
+    };
     let retained = deployment.retained_as(&reader, 51, 2).await;
-    assert_eq!(current(&retained), Some((first_generation.clone(), true)));
+    deployment
+        .server
+        .settle_bifrost_outbox()
+        .await
+        .expect("history settles");
+    assert_eq!(
+        current(&generations_of(reader.clone()).await, &retained),
+        Some((first_generation.clone(), true))
+    );
 
     deployment
         .server
@@ -2913,67 +3362,149 @@ async fn retained_reads_resolve_current_and_history_membership() {
         4,
         "the delayed generation is reserved: {rows:?}"
     );
-    let pending = deployment.status(rows[2].execution_id).await;
-    let delayed_generation = pending["pull_request"]["generation"].clone();
-    assert_eq!(
-        pending["pull_request"]["members"],
-        json!([rows[2].execution_id, rows[3].execution_id]),
-        "the domain read names the whole interrupted set"
-    );
+    let reserved = sorted(vec![rows[2].execution_id, rows[3].execution_id]);
+    let interrupted = generations_of(reader.clone()).await;
     let during = deployment
         .history_as(&reader, 51, "TRUE")
         .await
         .expect("history reads");
     assert!(
-        of(&during, &delayed_generation).len() < 2,
+        during
+            .iter()
+            .filter(|row| reserved.contains(&row.execution_id))
+            .count()
+            < 2,
         "the interrupted set is not fully visible: {during:?}"
     );
-    assert_ne!(
-        current(&during),
-        Some((delayed_generation.clone(), true)),
-        "an interrupted set is never complete"
+    assert_eq!(
+        current(&interrupted, &during),
+        Some((first_generation.clone(), true)),
+        "an interrupted handoff records no history, so it is never presented as current"
     );
 
     held.release();
     let recovered = delayed.await.expect("the delayed review joins");
-    assert_eq!(json!(recovered.generation.to_string()), delayed_generation);
     let after = deployment.retained_as(&reader, 51, 4).await;
+    deployment
+        .server
+        .settle_bifrost_outbox()
+        .await
+        .expect("history settles");
+    let recorded = generations_of(reader.clone()).await;
+    let delayed_generation = recorded
+        .last()
+        .expect("the completed generation is recorded")
+        .clone();
+    assert_eq!(recovered.generation.to_string(), delayed_generation.id);
     assert_eq!(
-        current(&after),
-        Some((delayed_generation.clone(), true)),
+        delayed_generation.members, reserved,
+        "the recorded generation names the whole set"
+    );
+    assert_eq!(
+        current(&recorded, &after),
+        Some((delayed_generation.id.clone(), true)),
         "recovery completes the interrupted set"
     );
 
+    // A later title edit never rewrites the frozen facts of earlier reviews.
+    deployment.mock.edit_pull_request(REPOSITORY, 51, |pr| {
+        "Renamed".clone_into(&mut pr.title);
+    });
     let newest = github
         .review_pull_request(&deployment.review(51), "history-51-c")
         .await
         .expect("the newer review is accepted");
-    let newest_generation = json!(newest.generation.to_string());
-    let mut history = deployment.retained_as(&reader, 51, 6).await;
-    assert_eq!(current(&history), Some((newest_generation.clone(), true)));
-    let observed: Vec<&String> = [&first_generation, &delayed_generation, &newest_generation]
-        .iter()
-        .map(|generation| {
-            let members = of(&history, generation);
-            assert_eq!(members.len(), 2, "{generation}: {history:?}");
-            assert!(members.iter().all(|row| {
-                row.inputs["members"].as_array().map(Vec::len) == Some(2)
-                    && row.recorded_at == members[0].recorded_at
-            }));
-            &members[0].recorded_at
-        })
-        .collect();
-    assert!(
-        observed.windows(2).all(|pair| pair[0] < pair[1]),
-        "each generation records its own later observation: {observed:?}"
-    );
-    history.sort_by(|a, b| b.recorded_at.cmp(&a.recorded_at));
+    let newest_generation = newest.generation.to_string();
+    let history = deployment.retained_as(&reader, 51, 6).await;
+    deployment
+        .server
+        .settle_bifrost_outbox()
+        .await
+        .expect("history settles");
+    let generations = generations_of(reader.clone()).await;
     assert_eq!(
-        current(&history),
-        Some((newest_generation.clone(), true)),
-        "older records read last do not replace the current set"
+        deployment
+            .texts(
+                &deployment.jwt,
+                &format!(
+                    "SELECT DISTINCT generation, title, admission_cause, request_key, \
+                            CAST(observed_at AS VARCHAR) AS observed \
+                       FROM {REVIEWS} WHERE pr_number = 51 ORDER BY observed, generation"
+                ),
+            )
+            .await
+            .into_iter()
+            .map(|row| row[..4].to_vec())
+            .collect::<Vec<_>>(),
+        [
+            [&first_generation, "Change", "fresh_review", "history-51-a"],
+            [
+                &delayed_generation.id,
+                "Change",
+                "fresh_review",
+                "history-51-b"
+            ],
+            [
+                &newest_generation,
+                "Renamed",
+                "fresh_review",
+                "history-51-c"
+            ],
+        ]
+        .map(|row| row.map(str::to_owned).to_vec()),
+        "each fresh review of the same head is its own generation with its frozen facts"
     );
-    let cutoff = &of(&history, &newest_generation)[0].recorded_at;
+    assert_eq!(
+        current(&generations, &history),
+        Some((newest_generation.clone(), true))
+    );
+    assert_eq!(
+        generations
+            .iter()
+            .map(|generation| generation.id.as_str())
+            .collect::<Vec<_>>(),
+        [
+            &first_generation,
+            &delayed_generation.id,
+            &newest_generation
+        ],
+        "each generation records its own later observation"
+    );
+    for generation in &generations {
+        assert_eq!(generation.members.len(), 2, "{generation:?}");
+        assert_eq!(of(&history, generation).len(), 2, "{generation:?}");
+    }
+    // The reader orders history newest first by observation, generation
+    // breaking ties; each review's own observation decides it.
+    assert_eq!(
+        deployment
+            .texts(
+                &reader,
+                &format!(
+                    "SELECT generation, COUNT(*) OVER (PARTITION BY observed_at) \
+                       FROM {REVIEWS} WHERE pr_number = 51 \
+                      GROUP BY generation, observed_at \
+                      ORDER BY observed_at DESC, generation DESC"
+                ),
+            )
+            .await,
+        [
+            &newest_generation,
+            &delayed_generation.id,
+            &first_generation
+        ]
+        .map(|generation| vec![generation.clone(), "1".to_owned()]),
+        "the latest review leads and no two reviews tie"
+    );
+    let mut reversed = generations.clone();
+    reversed.reverse();
+    assert_eq!(
+        current(&reversed, &history),
+        Some((newest_generation.clone(), true)),
+        "older generations read last do not replace the current set"
+    );
+    let newest_set = generations.last().expect("the newest generation");
+    let cutoff = &of(&history, newest_set)[0].recorded_at;
     let earlier = deployment
         .history_as(
             &reader,
@@ -2982,14 +3513,11 @@ async fn retained_reads_resolve_current_and_history_membership() {
         )
         .await
         .expect("bounded history reads");
-    let mut generations: Vec<Value> = earlier
-        .iter()
-        .map(|row| row.inputs["generation"].clone())
-        .collect();
-    generations.dedup();
     assert_eq!(earlier.len(), 4, "{earlier:?}");
     assert!(
-        !generations.contains(&newest_generation),
+        earlier
+            .iter()
+            .all(|row| !newest_set.members.contains(&row.execution_id)),
         "a bound before the current set selects only history"
     );
 
@@ -3030,8 +3558,24 @@ async fn retained_reads_resolve_current_and_history_membership() {
         .await
         .expect_err("membership is refused");
     assert_eq!(refusal(members), "WYRD_PERMISSION_403_DENIED_RBAC");
+    let generations_refused = deployment
+        .generations_as(&blind, 51)
+        .await
+        .expect_err("generations are refused");
+    assert_eq!(
+        refusal(generations_refused),
+        "WYRD_PERMISSION_403_DENIED_RBAC"
+    );
     let refused = counted(blind).await.expect_err("counts are refused");
     assert_eq!(refusal(refused), "WYRD_PERMISSION_403_DENIED_RBAC");
+
+    // A table grant alone proves no parent, so it reads no generation.
+    let table_only = reader_of(
+        "pull_request_table_only",
+        vec![wyrd_runtime::Permission::bifrost_query_read()],
+    )
+    .await;
+    assert!(generations_of(table_only).await.is_empty());
 
     // A reader of another Repository family sees no membership and counts none.
     let other_family =
@@ -3051,6 +3595,7 @@ async fn retained_reads_resolve_current_and_history_membership() {
             .expect("another family's history reads")
             .is_empty()
     );
+    assert!(generations_of(elsewhere.clone()).await.is_empty());
     assert_eq!(
         counted(elsewhere.clone())
             .await
@@ -3083,6 +3628,8 @@ async fn retained_reads_resolve_current_and_history_membership() {
         .expect("the viewer's history reads");
     assert_eq!(ids(&scoped), ids(&viewed));
     assert_eq!(scoped.len(), 6, "{scoped:?}");
+    // The same custom role reads the generations with no GitHub table grant.
+    assert_eq!(generations_of(policy.clone()).await, generations);
     assert_eq!(
         counted(policy.clone())
             .await
@@ -3135,6 +3682,7 @@ async fn retained_reads_resolve_current_and_history_membership() {
             .expect("foreign history reads")
             .is_empty()
     );
+    assert!(generations_of(foreign.clone()).await.is_empty());
     let counted: Vec<Value> = Bifrost::query_only(&client(deployment.base(), &foreign))
         .sql_as(
             "SELECT count(*) AS members FROM bifrost.verification.execution_inputs",
@@ -3227,11 +3775,23 @@ async fn a_lost_review_set_superseded_before_its_retry_is_still_retained() {
         .expect("the lost key replays");
     assert_eq!(accepted(&retried), ids(&lost_rows));
     let retained = deployment.retained_as(&deployment.jwt, 61, 4).await;
-    let lost_generation = json!(retried.generation.to_string());
-    assert_eq!(of(&retained, &lost_generation).len(), 2, "{retained:?}");
+    deployment
+        .server
+        .settle_bifrost_outbox()
+        .await
+        .expect("history settles");
+    let generations = deployment
+        .generations_as(&deployment.jwt, 61)
+        .await
+        .expect("generations read");
+    let lost_generation = generations
+        .iter()
+        .find(|generation| generation.id == retried.generation.to_string())
+        .expect("the lost generation is recorded");
+    assert_eq!(of(&retained, lost_generation).len(), 2, "{retained:?}");
     assert_eq!(
-        current(&retained),
-        Some((json!(newer.generation.to_string()), true)),
+        current(&generations, &retained),
+        Some((newer.generation.to_string(), true)),
         "the retried older set does not become current"
     );
 }

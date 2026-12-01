@@ -406,8 +406,9 @@ Tenant usage follows the same rule. `GET /v1/usage`, the MCP read tool
 TypeScript (`Usage`) projections, and Settings → Workspace → Usage all read one
 server-owned `UsageReport`: exact accepted-ingress totals by UTC hour or day and
 closed source, the meter version, accounting start, retained-from bound,
-recording freshness and provisional status, and the tenant's stored bytes now,
-reported apart from ingress. The caller needs `usage:read`. No surface
+recording freshness and provisional status, the tenant's stored and
+standalone object bytes now, and standalone storage accrued over the range,
+both reported apart from ingress. The caller needs `usage:read`. No surface
 regroups sources, infers compression, or owns a billing cap; mechanics are in
 `architecture/bifrost-design.md` § Ingress accounting.
 
@@ -1197,7 +1198,8 @@ held view. A tenant with no current shared view awaits one read-through load,
 shared by its concurrent calls and bounded by the call's deadline, then is
 admitted or denied as usual. The existing Gateway background lifecycle persists
 shared usage as per-server aggregates (window counts, concurrency leases and one
-absolute spend total per budget subject and period), never per-call rows, and
+absolute spend total per budget subject, target and period), never per-call
+rows, and
 refreshes shared state; a usage change another server commits is announced on
 `LISTEN`/`NOTIFY` and reloads that tenant's view in the background. This
 guarantee excludes explicit authentication/token exchanges and administration.
@@ -1238,8 +1240,10 @@ governance policy pinned: a governance `PUT` with a budget or with
 policy pins none, so a catalog refresh never changes what an existing budget
 charges until the policy is saved again. `budget_cost`, `budget_currency` and
 `budget_pricing_versions` are set only when enforcement differs from
-analytics. A call with no usable price keeps a null cost, never zero; budget-
-covered or `reject` work without one is refused before dispatch. Tiered rates
+analytics. A call with no usable price keeps a null cost, never zero. Without one,
+work a rejecting budget covers, or any work when `unknown_cost` is `reject`,
+is refused before dispatch; a report-only budget admits it with an unknown
+cost. Tiered rates
 apply by input token count. A usage dimension no rate names leaves the call
 unpriced, except a subset such as cached input, which its parent's rate
 already charges; a subset with its own rate is charged at it and removed from
@@ -1262,7 +1266,8 @@ owners hold: catalog source, state (`current`, `stale` past two intervals, or
 `unavailable`), revision and age; the pinned enforcement revision; the
 analytics and enforcement price in force per model; one quota entry per limit
 measure and budget with limit, consumption, remaining, reset, currency and the
-refusal code a covered call meets, always labelled approximate with its
+refusal code a covered call meets (null for a budget that only reports),
+always labelled approximate with its
 refresh time; replica-local deployment cooldown; and recording counts.
 Unknown values stay null. Status is not a strict cluster-wide total.
 
@@ -1287,6 +1292,123 @@ pickers. `bifrost.gateway.calls` carries `requested_deployment`, the requested
 model's deployment as a Bloom-filtered scalar, so a deployment filter prunes
 other deployments' files; a warehouse holding the older built-in schema is
 rebuilt under the built-in schema rule.
+
+A spending budget (`GatewayBudget`) names its `subject`, its `target`
+(`all`, one deployment, or one model), its `period` and a positive amount;
+at most one budget exists per subject, target and period. Every provider
+attempt, including a chargeable failed or fallback attempt, counts against the
+budgets whose target matches its actual deployment and model. An omitted
+`on_exhaustion` is `allow_and_report`, which reports an exhausted budget
+without refusing; only an explicit `reject` refuses new covered calls.
+Admission checks each fallback candidate before dispatch: an exhausted
+rejecting budget removes only the candidates it covers, and the call is
+refused only when no candidate remains. An unpriced candidate's cost stays
+unknown; it is admitted unless a rejecting budget covers it or `unknown_cost`
+is `reject`, because a rejecting budget needs a bounded maximum cost. A
+report-only budget's spend counts only the known cost of the attempts it
+covers, so an unpriced attempt adds nothing to it and its cost stays
+unknown on its call and attempt records. `unknown_cost` stays a separate setting.
+
+#### Tenant resource policy and pricing
+
+Wyrd carries generic, versioned resource-policy and pricing contracts
+(`wyrd_spec::tenant_policy`). Core ships no plan names, prices or included
+commercial allowances. Operators supply values through these contracts, and
+enterprise billing owns agreements, invoices and payments.
+
+- **Shared primitives** (`wyrd_spec::accounting`). `Decimal` is the one
+  non-negative exact decimal carried as canonical text, used by Gateway prices
+  and costs and by resource pricing. `AccountingPeriod` is `calendar_day_utc`
+  or `calendar_month_utc`. `BudgetExhaustionAction` is `allow_and_report`
+  (the default when omitted) or `reject`. Currencies reuse the Gateway
+  `CurrencyCode`.
+- **Tenant policy.** `TenantPolicyDocument` is
+  `{"schema_version": "1", "spec": TenantPolicyV1}`, where `TenantPolicyV1`
+  holds `resources` and the tenant's Gateway `gateway` governance. A
+  `TenantPolicyRevision` pins one immutable server-minted
+  `TenantPolicyRevisionId`, its tenant, its PostgreSQL-derived `effective_from`
+  and the document. The document's schema version, the policy revision, the
+  usage meter version and Gateway price versions are independent identities.
+  An incompatible definition needs a new schema version.
+- **Resources** (`TenantResourcePolicyV1`). Every field is optional:
+  - `bifrost_ingress` (`IngressBudget`: period, positive bytes, action) limits
+    accepted logical Bifrost data per UTC period.
+  - `object_storage` (`StorageCapacityBudget`: positive bytes, action) limits
+    current retained standalone-object bytes, with no period.
+  - `default_retention` is an `ExpirationHorizon`; absent retains.
+  - `retention` holds exact-table `TableRetentionRule`s, at most one per
+    table. A horizon selects that duration, an explicit `null` retains, and a
+    table without a rule inherits the default. Retention reaches only eligible
+    Bifrost tables, under the existing expiration owner and its minimums. It
+    never expires Cards or standalone Files.
+  - `member_limit` is a positive tenant-member count enforced by the
+    membership provisioning owner. It is not a byte counter.
+
+  An absent budget is not configured. Budgets never reset when the policy
+  changes. Operator rules use the same types, are stored apart from the tenant
+  document under operator-only authority, and are evaluated alongside it. A
+  tenant edit cannot relax them: the smaller member limit applies, and each
+  budget is decided against both sources, the most severe answer winning.
+  Operator retention is a ceiling. A tenant-owned table's effective horizon is
+  the shorter of the tenant's choice and the operator's; a tenant retain does
+  not lift an operator horizon, an operator rule with `null` lifts the
+  operator default for that table, and table minimums still bind.
+  Deployment-configured tables keep their declared horizon.
+- **Resource pricing.** `UsagePricingDocument` is
+  `{"schema_version": "1", "spec": UsagePricing}`, and each
+  `UsagePricingRevision` has its own `UsagePricingRevisionId`. `UsagePricing`
+  has a `currency`, a monthly `base_fee`, an optional `bifrost_ingress`
+  (`IngressPricing`: `included_bytes` plus an overage `ByteRate`, an exact
+  `amount` per explicit `per_bytes` denominator) and an optional
+  `object_storage` (`StoragePricing`: `included_gib_month` and
+  `overage_per_gib_month`). Zero amounts are valid. An absent category has no
+  configured charge, and no pricing means no estimate. Included amounts never
+  refuse work; only budgets do. One pricing revision applies to a whole UTC
+  calendar month, and a change takes effect the next month without
+  repricing or proration. A usage report of exactly one UTC calendar month
+  carries a `UsageEstimate` under that month's revision: base, ingress,
+  storage and total amounts as exact decimals at the Gateway cost precision
+  (12 fractional digits, truncated). An unpriced category is zero; a charge
+  whose usage is not completely measured is `null`, and so is the total.
+- **Serving snapshot.** `TenantPolicySnapshot` (`schema_version` `"1"`) is
+  derived, rebuildable state. It holds the policy revision it was calculated
+  for, the meter version, and optional current-day ingress, current-month
+  ingress and current-storage slots. It has no history, and a missing slot is
+  unknown, never zero.
+
+Documents decode with unknown fields refused. `TenantPolicyDocument::validate`
+refuses an out-of-range horizon, a duplicated retention table, and any Gateway
+governance violation, which it reports under `gateway.`. The server write
+owner validates each retention table name with the Bifrost table-name owner
+(`TableRef::parse_fqn`) and reports the offending
+`resources.retention[i].table`.
+
+Administration keeps each section with its existing owner. Tenant
+administrators read the effective policy at `GET /v1/tenant/policy`
+(`policy:read`) and replace their own budgets and member limit at
+`PUT /v1/tenant/policy/resources` (`policy:write`) at an expected revision;
+retention is written through the table expiration routes and Gateway
+governance through the Gateway routes, each advancing the revision in the
+same transaction that stores its section. Platform operators read and replace
+the operator rules, retention ceilings included, at
+`/platform/tenants/{tenant_id}/policy` and schedule pricing at
+`/platform/tenants/{tenant_id}/pricing`. Every write, from any source, mints
+one new effective revision; a stale expected revision is refused with 409 and
+changes nothing.
+
+Each replica caches tenants' rules and published snapshot lazily. A hit
+issues no SQL; concurrent misses share one read; a committed change hints the
+tenant on `wyrd_tenant_policy`, and the replica re-reads hinted tenants in
+one batched statement. A background refresh claims due budget tenants from
+their scheduling rows under a lease, measures them, and publishes their
+snapshots in bulk, each only under its live claim on the still-effective
+revision; a stale result is discarded without holding back the others. The Usage owner measures with the
+Usage report's own aggregates under the tenant SYSTEM read authority: the
+current UTC day's and month's accepted ingress when either source budgets
+ingress, and current stored bytes when either budgets object storage, whose
+capacity counts standalone objects only. A measurement counts only inside its
+own period, so a new period is not measured, never refused, until the refresh
+publishes it.
 
 #### Request correlator — `Wyrd-Request-Id`
 
@@ -3111,13 +3233,16 @@ due only when the outbox commits them. A delivery is answered 2xx only after
 every execution of its generation is due, or after durable obsolete or
 refusal settlement establishes that no work is owed; a refusal settles as an
 `errored` execution, and an unavailable authority store answers non-2xx. A
-retained admission records the exact generation, source, selected policy and
-full member identities, including terminal refusals that never become runnable.
-Interrupted handoff must remain distinguishable from complete retained membership;
-neither an observed subset nor delayed older records can define a complete or
-newer current set. The existing verification input/event family retains these
-facts under existing tenant/Card/Verifier/payload read authorization, without
-a new SQL evidence ledger or history service. A
+generation's exact source, selected policy and every member execution,
+including terminal refusals that never become runnable, are recorded as one
+`bifrost.github.pull_request_reviews` row per execution, staged after the
+handoff's activations commit and never awaited, on a Scribe outbox lane no
+other write shares, so PR history is never an admission, input, activation or
+execution prerequisite. An interrupted handoff records
+no rows until a replay completes it; neither an observed subset nor delayed
+older records can define a complete or newer current set. The newest observed
+generation is current. Verifier and Repository refs are frozen when bindings
+resolve, so later Card edits never rename a settled member. A
 redelivery of an accepted generation that is still current and not
 deactivated re-stages the stored pins, never a newer policy; a newer source
 is admitted under the selected policy instead, and a closed or draft pull
@@ -3509,9 +3634,12 @@ complicates recovery for negligible authoring benefit, so v1 refuses
 it. Presigned upload URLs are tenant-scoped, `PUT`-only,
 single-artifact, and expire after 3600s.
 
-PostgreSQL coordinates manifests and upload sessions. Every completed
-artifact, envelope, and deletion is also a row in `bifrost.storage.objects`
-(see the Bifrost authority), the durable object record. Card reads never
+PostgreSQL coordinates manifests and upload sessions. Every confirmed
+physical creation or deletion of an artifact, envelope, or File is also a row
+in `bifrost.storage.objects` (see the Bifrost authority), the durable object
+record. A standalone completed File bound to no Card is deleted through
+`DELETE /v1/storage/files/{upload_id}` under an explicit `storage:delete`
+grant; a Card's files are deleted only with the Card. Card reads never
 query Bifrost: Card listing, hydration, downloads, verifier Card resolution,
 workspace Artifact files, and drift baseline fitting serve a Card's
 declared files that storage completed, from its PostgreSQL manifest, read in

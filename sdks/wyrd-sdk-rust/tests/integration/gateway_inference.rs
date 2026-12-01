@@ -123,7 +123,15 @@ impl Inference {
     /// # Panics
     /// Panics when the server does not restart.
     async fn restart(self) -> Self {
-        let builder = Self::routed(&self.upstream, WyrdTestServer::builder());
+        self.restart_with(WyrdTestServer::builder()).await
+    }
+
+    /// [`Self::restart`] onto `builder`, routed to the same upstream.
+    ///
+    /// # Panics
+    /// Panics when the server does not restart.
+    async fn restart_with(self, builder: wyrd_testing::server::WyrdTestServerBuilder) -> Self {
+        let builder = Self::routed(&self.upstream, builder);
         Self {
             deployment: self.deployment.restart(builder).await,
             upstream: self.upstream,

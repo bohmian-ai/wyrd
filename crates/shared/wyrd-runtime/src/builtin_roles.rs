@@ -305,6 +305,8 @@ mod tests {
             Permission::tenant_create(),
             Permission::table_expiration_read(),
             Permission::table_expiration_write(),
+            Permission::policy_read(),
+            Permission::policy_write(),
         ] {
             let granting = BUILTIN_ROLES
                 .iter()

@@ -409,12 +409,13 @@ impl UsageCustody {
     /// enforces for its table `fqn` declared by `declaration`, read in one
     /// statement on its own RLS-bound connection.
     ///
-    /// The cutoff is the earliest one the declaration's bounding horizons
-    /// reach back from `statement_timestamp()`, taking the tenant's stored
-    /// policy for `fqn` when the declaration honors one, exactly as
-    /// [`ExpirationDeclaration::bounding_horizons`] and
-    /// [`crate::queries::table_expiration::earliest_cutoff`] derive it: days
-    /// are exact 24-hour days and months are calendar months counted in UTC.
+    /// The cutoff is the one Forge enforces, exactly as
+    /// [`ExpirationDeclaration::bounds`] and
+    /// [`crate::queries::table_expiration::cutoff`] derive it: when the
+    /// declaration honors tenant state, the shorter of the tenant's rule for
+    /// `fqn` (an explicit retain included), else its default, and the
+    /// operator's ceiling, never shorter than the minimum. Days are exact
+    /// 24-hour days and months are calendar months counted in UTC.
     /// `None` when every partition is retained.
     ///
     /// # Errors
@@ -451,26 +452,44 @@ impl UsageCustody {
             Instant,
         ) = sqlx::query_as(
             r"
-            WITH chosen AS (
-                SELECT COALESCE(p.horizon_amount, $4::int4) AS amount,
-                       COALESCE(p.horizon_unit, $5::text) AS unit
+            WITH stored AS (
+                SELECT CASE WHEN p.fqn IS NOT NULL THEN p.horizon_amount
+                            ELSE COALESCE(d.horizon_amount, $4::int4) END AS amount,
+                       CASE WHEN p.fqn IS NOT NULL THEN p.horizon_unit
+                            ELSE COALESCE(d.horizon_unit, $5::text) END AS unit,
+                       CASE WHEN o.fqn IS NOT NULL THEN o.horizon_amount
+                            ELSE od.horizon_amount END AS ceiling_amount,
+                       CASE WHEN o.fqn IS NOT NULL THEN o.horizon_unit
+                            ELSE od.horizon_unit END AS ceiling_unit
                   FROM (VALUES (1)) AS one (x)
                   LEFT JOIN vala.table_expiration_policies p
                     ON $3::bool AND p.data_tenant_id = $1 AND p.fqn = $2
-            ), horizons AS (
-                SELECT amount, unit FROM chosen WHERE amount IS NOT NULL
-                UNION ALL
-                SELECT $6::int4, $7::text FROM chosen
-                 WHERE amount IS NOT NULL AND $6::int4 IS NOT NULL
+                  LEFT JOIN vala.tenant_expiration_defaults d
+                    ON $3::bool AND d.data_tenant_id = $1
+                  LEFT JOIN vala.operator_expiration_rules o
+                    ON $3::bool AND o.data_tenant_id = $1 AND o.fqn = $2
+                  LEFT JOIN vala.operator_expiration_defaults od
+                    ON $3::bool AND od.data_tenant_id = $1
+            ), ceiling AS (
+                SELECT max((statement_timestamp() AT TIME ZONE 'UTC'
+                            - CASE h.unit WHEN 'days' THEN make_interval(days => h.amount)
+                                          ELSE make_interval(months => h.amount) END)
+                           AT TIME ZONE 'UTC') AS at
+                  FROM stored s
+                 CROSS JOIN LATERAL (VALUES (s.amount, s.unit),
+                                            (s.ceiling_amount, s.ceiling_unit)) AS h (amount, unit)
+                 WHERE h.amount IS NOT NULL
             )
             SELECT (SELECT last_projected_at FROM vala.usage_projection_state
                      WHERE data_tenant_id = $1),
                    count(*), min(published_at),
-                   (SELECT min((statement_timestamp() AT TIME ZONE 'UTC'
-                                - CASE h.unit WHEN 'days' THEN make_interval(days => h.amount)
-                                              ELSE make_interval(months => h.amount) END)
-                               AT TIME ZONE 'UTC')
-                      FROM horizons h)
+                   (SELECT CASE WHEN c.at IS NULL THEN NULL
+                                ELSE LEAST(c.at,
+                                    (statement_timestamp() AT TIME ZONE 'UTC'
+                                     - CASE $7::text WHEN 'days' THEN make_interval(days => $6::int4)
+                                                     ELSE make_interval(months => $6::int4) END)
+                                    AT TIME ZONE 'UTC') END
+                      FROM ceiling c)
               FROM vala.usage_contributions WHERE data_tenant_id = $1
             ",
         )

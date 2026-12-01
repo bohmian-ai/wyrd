@@ -197,6 +197,15 @@ pub mod storage {
             remediation = "Inspect upload status; only pending uploads can be completed or aborted."
         )]
         UploadNotPending,
+        /// A standalone File deletion named a Card-owned upload.
+        #[error("upload belongs to a Card")]
+        #[wyrd_error(
+            code = "WYRD_STORAGE_409_UPLOAD_CARD_OWNED",
+            status = 409,
+            title = "Card files are deleted with their Card",
+            remediation = "Delete the owning Card through its Card deletion operation; only standalone Files are deleted by upload id."
+        )]
+        UploadCardOwned,
         /// Backend encryption verification failed.
         #[error("encryption required but backend HEAD did not advertise SSE")]
         #[wyrd_error(
@@ -1000,6 +1009,20 @@ pub enum WyrdError {
         /// Structured detail payload.
         details: serde_json::Value,
     },
+    /// A new tenant member would exceed the tenant's member limit.
+    #[error("[WYRD_AUTH_409_MEMBER_LIMIT_REACHED] {message}")]
+    #[wyrd_error(
+        code = "WYRD_AUTH_409_MEMBER_LIMIT_REACHED",
+        status = 409,
+        title = "Tenant member limit reached",
+        remediation = "Delete a member, or raise the tenant's member_limit through the tenant or platform policy route, then retry."
+    )]
+    MemberLimitReached {
+        /// Human-readable error message.
+        message: String,
+        /// Structured detail payload.
+        details: serde_json::Value,
+    },
     /// Tenant-admin get/delete targeted a row absent from the tenant.
     #[error("[WYRD_AUTH_404_ADMIN_NOT_FOUND] {message}")]
     #[wyrd_error(
@@ -1174,7 +1197,7 @@ pub enum WyrdError {
         code = "WYRD_GATEWAY_422_COST_UNBOUNDED",
         status = 422,
         title = "Gateway call cost cannot be bounded",
-        remediation = "A budget applies or unknown cost is rejected, so the call needs active pricing for its model and a bounded request such as a maximum output token count."
+        remediation = "A rejecting budget covers the call or unknown cost is rejected, so the call needs active pricing for its model and a bounded request such as a maximum output token count."
     )]
     GatewayCostUnbounded {
         /// Human-readable error message.
@@ -1205,6 +1228,22 @@ pub enum WyrdError {
         remediation = "Wait for the next budget period, request a smaller bounded call, or ask a tenant administrator to raise the budget."
     )]
     GatewayBudgetExceeded {
+        /// Human-readable error message.
+        message: String,
+        /// Structured detail payload.
+        details: serde_json::Value,
+    },
+    /// An exhausted tenant resource budget with an explicit `reject` refused
+    /// new covered work; `details.violations` lists every blocking budget as a
+    /// [`crate::tenant_policy::ResourceBudgetViolation`].
+    #[error("[WYRD_USAGE_429_BUDGET_EXCEEDED] {message}")]
+    #[wyrd_error(
+        code = "WYRD_USAGE_429_BUDGET_EXCEEDED",
+        status = 429,
+        title = "Tenant resource budget exceeded",
+        remediation = "Wait for the ingress budget's next period, delete stored objects through their owners and wait for storage to be measured again, or ask an administrator to raise the budget named in details.violations."
+    )]
+    ResourceBudgetExceeded {
         /// Human-readable error message.
         message: String,
         /// Structured detail payload.
@@ -4416,6 +4455,7 @@ impl WyrdError {
             | Self::DelegationDepthExceededVerify { message, details }
             | Self::PrincipalNotFound { message, details }
             | Self::AdminConflict { message, details }
+            | Self::MemberLimitReached { message, details }
             | Self::AdminNotFound { message, details }
             | Self::HumanConnectionRequired { message, details }
             | Self::ConnectionConflict { message, details }
@@ -4431,6 +4471,7 @@ impl WyrdError {
             | Self::GatewayCostUnbounded { message, details }
             | Self::GatewayLimitExceeded { message, details }
             | Self::GatewayBudgetExceeded { message, details }
+            | Self::ResourceBudgetExceeded { message, details }
             | Self::GatewayCaptureStagingFull { message, details }
             | Self::GatewayUpstreamUnavailable { message, details }
             | Self::GatewayDeadlineExceeded { message, details }
@@ -5793,6 +5834,11 @@ mod error_storage_tests {
                     "Cannot complete or abort a terminal upload",
                 ),
                 (
+                    "WYRD_STORAGE_409_UPLOAD_CARD_OWNED",
+                    409,
+                    "Card files are deleted with their Card",
+                ),
+                (
                     "WYRD_STORAGE_409_ENCRYPTION_MISSING",
                     409,
                     "Server-side encryption verification failed",
@@ -5897,6 +5943,7 @@ mod error_storage_tests {
             },
             WyrdStorageError::UploadNotFound,
             WyrdStorageError::UploadNotPending,
+            WyrdStorageError::UploadCardOwned,
             WyrdStorageError::EncryptionMissing,
             WyrdStorageError::PreconditionFailed,
             WyrdStorageError::RangeNotSatisfiable,

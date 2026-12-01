@@ -608,33 +608,21 @@ class PullRequestRef(TypedDict):
 class PullRequestActivation(TypedDict):
     """The pull request source a queued execution was admitted for.
 
-    Every execution of one admission shares its ``generation``. A newer source
-    of the same pull request cancels unfinished work with
+    A newer source of the same pull request cancels unfinished work with
     ``pull_request_superseded``; close, draft conversion and lost repository
     access cancel it with ``pull_request_closed``, ``pull_request_draft`` and
-    ``repository_access_lost``. Settled history keeps these pins. ``members``
-    lists every execution the generation admitted, refused ones included, so
-    fewer visible retained records than members means the set is incomplete.
+    ``repository_access_lost``. Settled history keeps these pins. The review
+    generation, its complete membership and what admitted it are recorded once
+    per generation in ``bifrost.github.pull_request_reviews``.
     """
 
-    generation: str
     host: str
     repository_id: str
     number: int
-    title: NotRequired[str]
-    """The pull request's title when this source was admitted; absent on older sources."""
-    full_name: NotRequired[str]
-    """The base repository's ``owner/name`` when this source was admitted; absent on older sources."""
     base: PullRequestRef
     head: PullRequestRef
     head_repository_id: NotRequired[str | None]
     """Differs from ``repository_id`` for a fork; absent once the fork is deleted."""
-    delivery_id: NotRequired[str]
-    """Provider delivery that admitted the source; absent for a review request."""
-    request_key: NotRequired[str]
-    """Idempotency key of the review request that admitted the source."""
-    members: NotRequired[list[str]]
-    """Every execution ID the generation admitted."""
 
 class AnchorProblem(TypedDict):
     """A report finding anchor the retained source does not hold."""

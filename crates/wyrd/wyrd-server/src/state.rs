@@ -101,6 +101,9 @@ pub struct BifrostBuildInputs {
     pub data_root: BifrostDataRoot,
     /// Process shutdown signal injected into every selected owner.
     pub shutdown: CancellationToken,
+    /// The process tenant policy cache, whose budget admission Gate asks
+    /// before accepting each new public write.
+    pub tenant_policies: Arc<crate::components::tenant_policy::TenantPolicies>,
     /// Focused production-control overrides consumed only by the shared test composer.
     #[cfg(feature = "test-support")]
     pub test_controls: Option<BifrostTestControls>,
@@ -2315,6 +2318,21 @@ impl Deref for AppState {
     }
 }
 
+/// Binds `storage`'s and `bifrost`'s object recorders to `outbox`, the one
+/// stage every confirmed object effect is recorded through; a recorder
+/// already bound keeps its binding.
+pub(crate) fn bind_object_inventory(
+    storage: &StorageHandle,
+    bifrost: Option<&vala_bifrost_redux::storage::BifrostStorage>,
+    outbox: &Arc<ScribeOutbox>,
+) {
+    let stage: Arc<dyn wyrd_runtime::objects::ObjectStage> = Arc::new(Arc::clone(outbox));
+    storage.recorder().bind(Arc::clone(&stage));
+    if let Some(bifrost) = bifrost {
+        bifrost.recorder().bind(stage);
+    }
+}
+
 /// The complete owners [`AppState`] shares.
 pub struct AppStateInner {
     /// Values the server runs under: profile, role, and HTTP limits.
@@ -2331,6 +2349,9 @@ pub struct AppStateInner {
     pub auth: ServerAuth,
     /// The governed gateway: configuration, engine, caches, and call tasks.
     pub gateway: Gateway,
+    /// Per-process cache of tenant resource policies and their budget
+    /// measurements; admission owners ask it for budget decisions.
+    pub tenant_policies: Arc<crate::components::tenant_policy::TenantPolicies>,
     /// The process resource plan every owner composes from: the one memory
     /// ledger and the workload manager that admits and shares work.
     pub resources: wyrd_runtime::resources::ProcessResources,
@@ -2355,8 +2376,17 @@ pub struct AppStateInner {
 impl AppState {
     /// Share `inner`, the complete owner graph [`AppState::start`] or a
     /// test-tier fixture assembled.
+    ///
+    /// Binds the standalone and Bifrost storage recorders to the process
+    /// Scribe outbox, so every confirmed object effect is recorded; a
+    /// recorder boot already bound keeps its binding.
     #[must_use]
     pub(crate) fn assembled(inner: AppStateInner) -> Self {
+        bind_object_inventory(
+            &inner.storage,
+            inner.bifrost.bifrost_storage().map(AsRef::as_ref),
+            inner.bifrost.scribe_outbox(),
+        );
         Self(Arc::new(inner))
     }
 
@@ -2409,6 +2439,25 @@ impl AppState {
     #[must_use]
     pub fn bifrost_ingest(&self) -> Option<&Arc<Scribe>> {
         self.bifrost.scribe()
+    }
+
+    /// Admits new work using `resources` for `tenant` against its resource
+    /// budgets through the process tenant policy cache; see
+    /// [`crate::components::tenant_policy::TenantPolicies::admit`].
+    ///
+    /// # Errors
+    ///
+    /// Returns `WYRD_USAGE_429_BUDGET_EXCEEDED` listing every exhausted
+    /// explicit `reject` budget, and the retryable `ServiceUnavailable` when
+    /// the policy cannot be read.
+    pub(crate) async fn admit(
+        &self,
+        tenant: DataTenantId,
+        resources: &[wyrd_spec::tenant_policy::BudgetedResource],
+    ) -> Result<(), WyrdError> {
+        self.tenant_policies
+            .admit(self.postgres.operator_pool().as_ref(), tenant, resources)
+            .await
     }
 
     /// Get a tenant-scoped Postgres connection for registry operations.

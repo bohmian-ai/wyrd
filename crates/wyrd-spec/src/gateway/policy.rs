@@ -8,9 +8,8 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
-use super::{
-    CurrencyCode, GatewayContractError, GatewayDecimal, GatewayOperation, ModelRef, validate_text,
-};
+use super::{CurrencyCode, GatewayContractError, GatewayOperation, ModelRef, validate_text};
+use crate::accounting::{AccountingPeriod, BudgetExhaustionAction, Decimal};
 use crate::auth::PrincipalId;
 use crate::ids::{ProviderDeploymentName, RoleName};
 
@@ -271,17 +270,6 @@ pub struct GatewayLimit {
     pub concurrent_calls: Option<NonZeroU64>,
 }
 
-/// UTC calendar accounting period for a budget.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, schemars::JsonSchema)]
-#[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
-#[serde(rename_all = "snake_case")]
-pub enum GatewayBudgetPeriod {
-    /// One UTC calendar day.
-    CalendarDayUtc,
-    /// One UTC calendar month.
-    CalendarMonthUtc,
-}
-
 /// Admission of a call whose cost cannot be bounded.
 #[derive(
     Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize, schemars::JsonSchema,
@@ -291,24 +279,34 @@ pub enum GatewayBudgetPeriod {
 pub enum UnknownCostPolicy {
     /// Reject the call.
     Reject,
-    /// Admit it with an explicit unpriced outcome when no budget applies.
+    /// Admit it with an explicit unpriced outcome unless a budget that
+    /// rejects on exhaustion covers it.
     #[default]
     AllowUnpriced,
 }
 
-/// Spending budget for one subject and period.
+/// Spending budget for one subject, target, and period.
+///
+/// Each provider attempt, including a chargeable failed or fallback attempt,
+/// counts against the budgets whose target matches its actual deployment and
+/// model. An omitted `on_exhaustion` reports without refusing.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
 #[serde(deny_unknown_fields)]
 pub struct GatewayBudget {
     /// Budgeted principal set.
     pub subject: GatewayPolicySubject,
+    /// Budgeted calls.
+    pub target: GatewayPolicyTarget,
     /// Accounting period.
-    pub period: GatewayBudgetPeriod,
+    pub period: AccountingPeriod,
     /// Positive budget amount.
-    pub amount: GatewayDecimal,
+    pub amount: Decimal,
     /// Budget currency.
     pub currency: CurrencyCode,
+    /// What admission does once the budget is exhausted.
+    #[serde(default)]
+    pub on_exhaustion: BudgetExhaustionAction,
 }
 
 /// Price for one provider billing dimension.
@@ -321,7 +319,7 @@ pub struct GatewayPriceRate {
     /// Billing unit, such as `1m_tokens`.
     pub unit: String,
     /// Non-negative price per unit.
-    pub price: GatewayDecimal,
+    pub price: Decimal,
     /// Lowest call input-token count this rate applies from, for tiered
     /// prices whose rate changes for every token once the input crosses a
     /// threshold. Of a dimension's rates, the one with the greatest threshold
@@ -423,10 +421,10 @@ impl GatewayGovernancePolicy {
         let mut currency: Option<&CurrencyCode> = None;
         let mut budgets = HashSet::new();
         for (index, budget) in self.budgets.iter().enumerate() {
-            if !budgets.insert((&budget.subject, budget.period)) {
+            if !budgets.insert((&budget.subject, &budget.target, budget.period)) {
                 return Err(GatewayContractError::new(
                     format!("budgets[{index}]"),
-                    "duplicate subject and period",
+                    "duplicate subject, target, and period",
                 ));
             }
             if budget.amount.is_zero() {
@@ -607,6 +605,7 @@ mod tests {
         GatewayCapturePolicyWrite, GatewayFallbackOverride, GatewayFallbackPolicy,
         GatewayGovernancePolicy, MAX_FALLBACK_HEADER_BYTES,
     };
+    use crate::accounting::BudgetExhaustionAction;
     use crate::gateway::ModelRef;
     use serde_json::{Value, json};
 
@@ -707,7 +706,7 @@ mod tests {
                 "rates": [{"dimension": "input_tokens", "unit": "1m_tokens", "price": "2.50"}],
             })
         };
-        let budget = |subject: serde_json::Value, currency: &str, amount: &str| json!({"subject": subject, "period": "calendar_month_utc", "amount": amount, "currency": currency});
+        let budget = |subject: serde_json::Value, currency: &str, amount: &str| json!({"subject": subject, "target": "all", "period": "calendar_month_utc", "amount": amount, "currency": currency});
         let valid = json!({
             "limits": [{"subject": "tenant", "target": "all", "requests_per_minute": 60, "tokens_per_minute": null, "concurrent_calls": null}],
             "budgets": [budget(json!("tenant"), "USD", "100")],
@@ -718,6 +717,35 @@ mod tests {
         policy
             .validate()
             .expect("valid; retired pricing may keep an old currency");
+        assert_eq!(
+            policy.budgets[0].on_exhaustion,
+            BudgetExhaustionAction::AllowAndReport,
+            "an omitted action reports"
+        );
+        let mut targeted = budget(json!("tenant"), "USD", "5");
+        targeted["target"] = json!({"model": {"model": model("openai", "gpt-4o")}});
+        targeted["on_exhaustion"] = json!("reject");
+        let distinct_targets: GatewayGovernancePolicy = serde_json::from_value(json!({
+            "limits": [], "pricing": [], "unknown_cost": "allow_unpriced",
+            "budgets": [budget(json!("tenant"), "USD", "100"), targeted],
+        }))
+        .expect("decodes");
+        distinct_targets
+            .validate()
+            .expect("one subject and period may budget different targets");
+        assert_eq!(
+            distinct_targets.budgets[1].on_exhaustion,
+            BudgetExhaustionAction::Reject
+        );
+        let mut untargeted = budget(json!("tenant"), "USD", "1");
+        untargeted.as_object_mut().expect("object").remove("target");
+        assert!(
+            serde_json::from_value::<GatewayGovernancePolicy>(json!({
+                "limits": [], "pricing": [], "unknown_cost": "allow_unpriced", "budgets": [untargeted],
+            }))
+            .is_err(),
+            "a budget names its target"
+        );
 
         let invalid = [
             json!({"budgets": [budget(json!("tenant"), "USD", "1"), budget(json!("tenant"), "USD", "2")]}),

@@ -14,7 +14,7 @@ use chrono::{DateTime, Utc};
 use sqlx::Error;
 use sqlx::types::Json;
 use uuid::Uuid;
-use wyrd_spec::gateway::GatewayPolicySubject;
+use wyrd_spec::gateway::{GatewayPolicySubject, GatewayPolicyTarget};
 
 use crate::TenantConn;
 
@@ -40,12 +40,14 @@ pub struct GatewayUsageConcurrency {
     pub active: i64,
 }
 
-/// Spend of one budget subject in one period: one server's absolute total
-/// when written, other servers' summed total when read.
+/// Spend of one budget subject and target in one period: one server's
+/// absolute total when written, other servers' summed total when read.
 #[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
 pub struct GatewayBudgetSpend {
     /// Budget subject.
     pub subject: Json<GatewayPolicySubject>,
+    /// Budget target: the provider attempts whose spend this row counts.
+    pub target: Json<GatewayPolicyTarget>,
     /// Period start.
     pub period_start: DateTime<Utc>,
     /// Period end.
@@ -135,12 +137,12 @@ const UPSERT_CONCURRENCY_SQL: &str = r"
 /// Replaces the server's spend totals.
 const UPSERT_SPEND_SQL: &str = r"
     INSERT INTO wyrd.gateway_usage_spend AS s (
-        data_tenant_id, subject, period_start, period_end, server_id, spend
+        data_tenant_id, subject, target, period_start, period_end, server_id, spend
     )
-    SELECT $1, u.subject, u.period_start, u.period_end, $2, u.spend::numeric
-      FROM UNNEST($3::jsonb[], $4::timestamptz[], $5::timestamptz[], $6::text[])
-           AS u(subject, period_start, period_end, spend)
-    ON CONFLICT (data_tenant_id, subject, period_start, period_end, server_id)
+    SELECT $1, u.subject, u.target, u.period_start, u.period_end, $2, u.spend::numeric
+      FROM UNNEST($3::jsonb[], $4::jsonb[], $5::timestamptz[], $6::timestamptz[], $7::text[])
+           AS u(subject, target, period_start, period_end, spend)
+    ON CONFLICT (data_tenant_id, subject, target, period_start, period_end, server_id)
     DO UPDATE SET spend = EXCLUDED.spend
 ";
 
@@ -183,17 +185,17 @@ const CONCURRENCY_SQL: &str = r"
      GROUP BY limit_key
 ";
 
-/// Other servers' spend per budget subject and unfinished period.
+/// Other servers' spend per budget subject, target and unfinished period.
 const SPEND_SQL: &str = r"
-    SELECT subject, period_start, period_end, SUM(spend)::text AS spend
+    SELECT subject, target, period_start, period_end, SUM(spend)::text AS spend
       FROM wyrd.gateway_usage_spend
      WHERE server_id <> $1 AND period_end > statement_timestamp()
-     GROUP BY subject, period_start, period_end
+     GROUP BY subject, target, period_start, period_end
 ";
 
 /// This server's own spend per unfinished budget period.
 const OWN_SPEND_SQL: &str = r"
-    SELECT subject, period_start, period_end, spend::text AS spend
+    SELECT subject, target, period_start, period_end, spend::text AS spend
       FROM wyrd.gateway_usage_spend
      WHERE server_id = $1 AND period_end > statement_timestamp()
 ";
@@ -298,6 +300,7 @@ async fn publish(conn: &mut TenantConn<'_>, write: &GatewayUsageWrite<'_>) -> Re
             .bind(tenant)
             .bind(write.server_id)
             .bind(write.spend.iter().map(|s| &s.subject).collect::<Vec<_>>())
+            .bind(write.spend.iter().map(|s| &s.target).collect::<Vec<_>>())
             .bind(
                 write
                     .spend

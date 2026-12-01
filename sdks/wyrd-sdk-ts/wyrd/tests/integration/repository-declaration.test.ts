@@ -219,14 +219,14 @@ test("pull requests admit pinned executions and supersede them", async ({ server
   github.setPullRequest(1, 7, "b1", "a1");
   const opened = await deliver("opened");
   expect(opened.status).toBe("pending");
-  expect(opened.pull_request).toMatchObject({
+  expect(opened.pull_request).toEqual({
+    host: github.host,
     number: 7,
     repository_id: "1",
     base: { ref: "main", sha: "b1" },
     head: { ref: "feature", sha: "a1" },
     head_repository_id: "1",
   });
-  expect(opened.pull_request?.delivery_id).toBeTruthy();
 
   github.setPullRequest(1, 7, "b1", "b2");
   const pushed = await deliver("synchronize");
@@ -255,11 +255,7 @@ test("a review request admits a new generation and replays by key", async ({ ser
 
   const first = await review("ts-review-a");
   const [member] = first.executions;
-  expect((await inspect(member)).pull_request).toMatchObject({
-    generation: first.generation,
-    members: [member],
-    request_key: "ts-review-a",
-  });
+  expect((await inspect(member)).pull_request?.head.sha).toBe("a1");
   expect(await review("ts-review-a")).toEqual(first);
 
   const second = await review("ts-review-b");

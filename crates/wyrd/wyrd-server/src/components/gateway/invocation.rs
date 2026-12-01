@@ -40,6 +40,7 @@ use wyrd_spec::gateway::{
 };
 use wyrd_spec::ids::{CardUid, ProviderDeploymentName};
 use wyrd_spec::request_id::RequestId;
+use wyrd_spec::tenant_policy::BudgetedResource;
 use wyrd_spec::trace::TraceContext;
 use wyrd_spec::vala::api::AuditOutcome;
 use wyrd_spec::vala::error::BifrostError;
@@ -58,7 +59,6 @@ use crate::app::metrics::{
 };
 use crate::audit;
 use crate::components::auth::Caller;
-use crate::components::storage::inventory::ObjectInventory;
 use crate::http::error::permission_deny_reason_to_wyrd;
 use crate::scribe_outbox::ScribeSink;
 use crate::state::AppState;
@@ -712,6 +712,7 @@ impl<'a> GatewayInvocation<'a> {
             let started = std::time::Instant::now();
             self.decide(caller, OPERATION, &request.model, &snapshot)
                 .map_err(permission_deny_reason_to_wyrd)?;
+            self.admit_resources(tenant, &request, &snapshot).await?;
             // A caller's own call is owned by its verified workload root; a
             // server-derived context already names its accepted owner.
             let subject = Some(match request.subject.take() {
@@ -817,6 +818,46 @@ impl<'a> GatewayInvocation<'a> {
         let admission = self.admit(&mut call, &mut plan).await?;
         telemetry.since(Phase::Admit, started);
         Ok((call, plan, admission))
+    }
+
+    /// Admits a standalone call's new work against the tenant's resource
+    /// budgets before anything is charged or dispatched: its call record is
+    /// Bifrost ingress, and a payload capture also stores a standalone object.
+    ///
+    /// A nested call belongs to work its initiator already admitted, and a
+    /// batch retrieval, cancellation or file read or deletion starts no new
+    /// work, so neither is checked. Fallback candidates share the tenant's
+    /// budgets, so one check covers every candidate.
+    ///
+    /// # Errors
+    /// Returns `WYRD_USAGE_429_BUDGET_EXCEEDED` for an exhausted explicit
+    /// `reject` budget, and `ServiceUnavailable` when the policy cannot be
+    /// read.
+    async fn admit_resources(
+        &self,
+        tenant: DataTenantId,
+        request: &GatewayCallRequest,
+        snapshot: &GatewayTenantSnapshot,
+    ) -> Result<(), WyrdError> {
+        let new_work = request.batch.as_ref().is_none_or(|action| {
+            matches!(
+                action,
+                BatchAction::UploadFile { .. } | BatchAction::CreateBatch
+            )
+        });
+        if self.workload != Workload::Gateway || !new_work {
+            return Ok(());
+        }
+        let resources: &[BudgetedResource] = if snapshot.capture.mode == GatewayCaptureMode::Payload
+        {
+            &[
+                BudgetedResource::BifrostIngress,
+                BudgetedResource::ObjectStorage,
+            ]
+        } else {
+            &[BudgetedResource::BifrostIngress]
+        };
+        self.state.admit(tenant, resources).await
     }
 
     /// Reserves one Scribe outbox slot for a capturing call's capture,
@@ -1320,26 +1361,16 @@ impl<'a> GatewayInvocation<'a> {
             if let Some(drop) = unavailable {
                 capture.drop_payload(drop);
             }
-            let objects = match tokio::time::timeout_at(call.deadline, capture.persist(state)).await
-            {
-                Ok(Ok(objects)) => objects,
-                Ok(Err(drop)) => {
-                    capture.drop_payload(drop);
-                    Vec::new()
-                }
-                Err(_) => {
-                    capture.drop_payload(CaptureDrop::Unavailable);
-                    Vec::new()
-                }
-            };
-            Ok((capture, objects))
+            match tokio::time::timeout_at(call.deadline, capture.persist(state)).await {
+                Ok(Ok(())) => {}
+                Ok(Err(drop)) => capture.drop_payload(drop),
+                Err(_) => capture.drop_payload(CaptureDrop::Unavailable),
+            }
+            Ok(capture)
         }
         .instrument(tracing::debug_span!("gateway.capture"));
         let result = match work.await {
-            Ok((mut capture, objects)) => {
-                // The retained objects' intake rides the outbox beside the
-                // record and, like it, never waits.
-                ObjectInventory::new(state).stage(tenant, capture.attribution(), &objects);
+            Ok(mut capture) => {
                 let payload = capture.payload_drop();
                 let staged = match (&call.capture_slot, capture.take_custody()) {
                     (Some(slot), Some(custody)) => {

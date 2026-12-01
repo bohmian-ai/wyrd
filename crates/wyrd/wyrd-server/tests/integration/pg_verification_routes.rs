@@ -22,13 +22,12 @@ use serde_json::{Value, json};
 use sha2::Digest as _;
 use uuid::Uuid;
 use wyrd_runtime::Permission;
-use wyrd_server::components::storage::inventory::{
-    ObjectFact, ObjectInventory, ObjectOrigin, ObjectState,
-};
 use wyrd_spec::auth::{Attribution, PermissionScope, PrincipalId, Sha256Hex, TokenAudience};
 use wyrd_spec::ids::{BindingId, CardUid, DataTenantId, ExecutionId};
 use wyrd_spec::reference::CardRef;
+use wyrd_spec::storage::{ObjectDetail, ObjectState};
 use wyrd_sql::queries::cards::card_scopes;
+use wyrd_storage::tenant_path;
 use wyrd_testing::verification::{Published, VerificationFixture};
 use wyrd_testing::{Bootstrap, WyrdTestServer};
 
@@ -852,7 +851,11 @@ fn single_put() -> Value {
 ///
 /// # Panics
 /// Panics when the request cannot be built or the route fails to respond.
-async fn plan_file(server: &WyrdTestServer, jwt: &str, bytes: &[u8]) -> (StatusCode, Value) {
+pub(crate) async fn plan_file(
+    server: &WyrdTestServer,
+    jwt: &str,
+    bytes: &[u8],
+) -> (StatusCode, Value) {
     let sha256 = Sha256Hex::digest(bytes).to_string();
     let plan = json!({ "files": [{ "sha256": sha256, "size_bytes": bytes.len() }] });
     send(
@@ -1253,50 +1256,33 @@ async fn file_reuse_requires_completed_file_inventory() {
     .await;
     assert_not_ready(status, &unready);
 
-    let state = server.state();
     let tenant = server.data_tenant_id();
-    let fact =
-        |storage_path: String, origin, card_uid: Option<CardUid>, object: ObjectState| ObjectFact {
-            storage_path,
-            upload_id: None,
-            backend: state.storage.backend().to_string(),
-            sha256: (object == ObjectState::Completed).then(|| {
-                base64::Engine::encode(
-                    &base64::engine::general_purpose::STANDARD,
-                    sha2::Sha256::digest(DOCUMENT),
-                )
-            }),
-            size_bytes: i64::try_from(DOCUMENT.len()).expect("the document size fits"),
-            content_type: None,
-            sse_marker: None,
-            origin,
-            relative_path: card_uid.as_ref().map(|_| "doc.json".to_owned()),
-            card_uid,
-            state: object,
-            intake: None,
-        };
-    let card_path = format!("{tenant}/cards/{}/doc.json", fixture.service);
-    ObjectInventory::new(state)
-        .record(
+    let detail = |sha256: Option<String>| ObjectDetail {
+        attribution: Some(Attribution::direct(PrincipalId::new(writer))),
+        sha256,
+        ..ObjectDetail::default()
+    };
+    let digest = base64::Engine::encode(
+        &base64::engine::general_purpose::STANDARD,
+        sha2::Sha256::digest(DOCUMENT),
+    );
+    let size = u64::try_from(DOCUMENT.len()).expect("the document size fits");
+    for relative in ["doc.json", "blob/doc.json"] {
+        let card_path = tenant_path::validate(
+            &tenant_path::build(tenant, fixture.service.as_str(), relative),
             tenant,
-            Attribution::direct(PrincipalId::new(writer)),
-            &[
-                fact(
-                    card_path.clone(),
-                    ObjectOrigin::CardFile,
-                    Some(fixture.service.clone()),
-                    ObjectState::Completed,
-                ),
-                fact(
-                    card_path,
-                    ObjectOrigin::CardEnvelope,
-                    Some(fixture.service.clone()),
-                    ObjectState::Completed,
-                ),
-            ],
         )
-        .await
-        .expect("the Card objects record");
+        .expect("the Card path validates");
+        server
+            .record_object_for_test(
+                &card_path,
+                ObjectState::Completed,
+                size,
+                detail(Some(digest.clone())),
+            )
+            .await
+            .expect("the Card objects record");
+    }
     let (status, card_only) = plan_file(&server, &jwt, DOCUMENT).await;
     assert_eq!(status, StatusCode::OK, "{card_only}");
     planned_upload(&card_only);
@@ -1335,16 +1321,12 @@ async fn file_reuse_requires_completed_file_inventory() {
     assert_eq!(status, StatusCode::OK, "{resized}");
     planned_upload(&resized);
 
-    ObjectInventory::new(state)
-        .record(
-            tenant,
-            Attribution::direct(PrincipalId::new(writer)),
-            &[fact(
-                completed,
-                ObjectOrigin::FileUpload,
-                None,
-                ObjectState::Deleted,
-            )],
+    server
+        .record_object_for_test(
+            &tenant_path::validate_evidence(&completed, tenant).expect("the File path validates"),
+            ObjectState::Deleted,
+            0,
+            detail(None),
         )
         .await
         .expect("the deletion records");
@@ -1788,15 +1770,97 @@ async fn direct_execution_judges_inline_without_enqueueing() {
     server.shutdown().await.expect("test server shuts down");
 }
 
-/// A direct execution's one deadline, `verify_timeout` after its arrival,
-/// also bounds its wait for process memory: a request that waits it out
-/// behind occupied memory is 504 `WYRD_VERIFICATION_504_EXECUTION_TIMED_OUT`
-/// at that deadline, never a retryable 503, and once memory frees the same
-/// request judges normally.
+/// Sets the fixture tenant's own ingress budget, with `on_exhaustion`, to 10
+/// bytes and publishes 10 measured bytes, exhausting it.
 ///
 /// # Panics
-/// Panics when the server or seeding fails, the waiting request is not a
-/// timely 504, or the freed request does not pass.
+/// Panics when the usage cannot be published.
+async fn exhaust_ingress(server: &WyrdTestServer, on_exhaustion: &str) {
+    let state = server.state();
+    let rules = json!({ "bifrost_ingress": {
+        "period": "calendar_month_utc", "bytes": 10, "on_exhaustion": on_exhaustion,
+    } });
+    state
+        .tenant_policies
+        .set_usage_for_test(
+            &state.postgres,
+            server.data_tenant_id(),
+            &serde_json::from_value(rules).expect("valid resource rules"),
+            10,
+        )
+        .await;
+}
+
+/// An exhausted ingress `reject` budget refuses a new enqueue and a new
+/// direct execution with the typed budget refusal before either stages a
+/// row, while an execution accepted earlier stays readable and pending; an
+/// exhausted `allow_and_report` budget admits both.
+///
+/// # Panics
+/// Panics when refused work is accepted, refused with another code or
+/// leaves an execution or inputs row, or reported work is refused.
+#[tokio::test(flavor = "current_thread")]
+async fn exhausted_ingress_budget_refuses_new_verification_work() {
+    let server = WyrdTestServer::start_in_process()
+        .await
+        .expect("test server starts");
+    let fixture = Fixture::seed(&server).await;
+    let (_, jwt) = user(&server, "vb-writer", &["editor"]).await;
+    let body = fixture.request(&fixture.assertion, json!(1));
+    let (status, accepted) = enqueue(&server, &jwt, &body, None).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{accepted}");
+    let accepted = execution_id(&accepted);
+    visible_execution(&server, &jwt, accepted).await;
+
+    exhaust_ingress(&server, "reject").await;
+    for (route, (status, refused)) in [
+        (
+            "enqueue",
+            enqueue(&server, &jwt, &body, Some("vb-refused")).await,
+        ),
+        ("execute", execute(&server, &jwt, body.to_string()).await),
+    ] {
+        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{route}: {refused}");
+        assert_eq!(refused["code"], "WYRD_USAGE_429_BUDGET_EXCEEDED", "{route}");
+        assert_eq!(
+            refused["details"]["violations"][0]["resource"], "bifrost_ingress",
+            "{route}: {refused}"
+        );
+    }
+    let execution = visible_execution(&server, &jwt, accepted).await;
+    assert_eq!(
+        execution["status"], "pending",
+        "accepted work stays readable"
+    );
+    assert_eq!(
+        input_rows(&server, accepted).await,
+        (1, 1),
+        "nothing refused staged inputs"
+    );
+
+    exhaust_ingress(&server, "allow_and_report").await;
+    let (status, judged) = execute(&server, &jwt, body.to_string()).await;
+    assert_eq!(status, StatusCode::OK, "a tracking budget admits: {judged}");
+    assert_eq!(judged["outcome"]["verdict"], "passed", "{judged}");
+    assert_eq!(
+        fixture.queued_before_sentinel(&server, &jwt).await,
+        1,
+        "the refused enqueue queued nothing"
+    );
+    server.shutdown().await.expect("test server shuts down");
+}
+
+/// A direct execution's one deadline, `verify_timeout` after its arrival,
+/// also bounds its wait for process memory and for a cold tenant policy
+/// read: a request that waits it out behind occupied memory, or behind a
+/// held policy table once the policy cache is cold, is 504
+/// `WYRD_VERIFICATION_504_EXECUTION_TIMED_OUT` at that deadline, never a
+/// retryable 503, the policy wait stages no inputs, and once memory frees or
+/// the table is released the same request judges normally.
+///
+/// # Panics
+/// Panics when the server or seeding fails, a waiting request is not a
+/// timely 504 or stages inputs, or a freed request does not pass.
 #[tokio::test(flavor = "multi_thread")]
 async fn direct_execution_waits_end_at_the_arrival_deadline() {
     let limits = wyrd_server::verification::hosted::HostedLimits {
@@ -1869,6 +1933,42 @@ async fn direct_execution_waits_end_at_the_arrival_deadline() {
     held.set(0);
     workloads.sample(0);
     workloads.sample(0);
+    let (status, response) = execute(&server, &jwt, body.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{response}");
+    assert_eq!(response["outcome"]["verdict"], "passed", "{response}");
+
+    let (inputs, _) = input_rows(&server, ExecutionId::new_v7()).await;
+    let superuser = server
+        .pg_fixture()
+        .superuser_pool()
+        .expect("superuser pool opens");
+    let mut policy_lock = superuser.begin().await.expect("lock transaction opens");
+    sqlx::query("LOCK TABLE wyrd.tenant_policies IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut *policy_lock)
+        .await
+        .expect("the policy table locks");
+    server.state().tenant_policies.forget_for_test();
+    let started = std::time::Instant::now();
+    let (status, response) = execute(&server, &jwt, body.clone()).await;
+    assert_eq!(status, StatusCode::GATEWAY_TIMEOUT, "{response}");
+    assert_eq!(
+        response["code"],
+        "WYRD_VERIFICATION_504_EXECUTION_TIMED_OUT"
+    );
+    assert!(
+        started.elapsed() < limits.verify_timeout + Duration::from_secs(3),
+        "the cold policy wait ends at the deadline: {:?}",
+        started.elapsed()
+    );
+    policy_lock
+        .rollback()
+        .await
+        .expect("the policy table is released");
+    assert_eq!(
+        input_rows(&server, ExecutionId::new_v7()).await.0,
+        inputs,
+        "the timed-out request staged no inputs"
+    );
     let (status, response) = execute(&server, &jwt, body).await;
     assert_eq!(status, StatusCode::OK, "{response}");
     assert_eq!(response["outcome"]["verdict"], "passed", "{response}");
@@ -2859,13 +2959,17 @@ fn tallied() -> Value {
 }
 
 /// `details` without what only details carry: each requirement's check and
-/// provenance, and the outcome's steps and evidence.
+/// provenance, the outcome's steps and evidence, and the server's read-time
+/// review inspection.
 ///
 /// # Panics
 /// Panics when `details` has no `outcome` object or its `requirements` is
 /// not a list of objects.
 fn compacted(details: &Value) -> Value {
     let mut compact = details.clone();
+    if let Some(fields) = compact.as_object_mut() {
+        fields.remove("review");
+    }
     let outcome = compact["outcome"]
         .as_object_mut()
         .expect("an outcome object");

@@ -965,7 +965,7 @@ pub enum BifrostError {
         code = "WYRD_VALA_400_BIFROST_INVALID_PHYSICAL_LAYOUT",
         status = 400,
         title = "Invalid Bifrost physical layout",
-        remediation = "Declare a non-null UTC timestamp time column partitioned by hour or day plus at most two identity, bucket (2 to 1024), or truncate dimensions over string or integer columns, at most four unique scalar sort keys, and at most sixteen string, integer, or binary Bloom columns."
+        remediation = "Declare a non-null UTC timestamp time column partitioned by hour or day plus at most two identity, bucket (2 to 1024), or truncate dimensions over string or integer columns, at most five unique scalar sort keys, and at most sixteen string, integer, or binary Bloom columns."
     )]
     InvalidPhysicalLayout {
         /// Canonical `<namespace>.<name>` of the table being registered.

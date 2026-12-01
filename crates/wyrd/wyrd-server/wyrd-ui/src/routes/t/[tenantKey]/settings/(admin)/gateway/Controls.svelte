@@ -152,7 +152,7 @@
         if (typeof q.scope === 'string' || !('budget' in q.scope)) return false;
         const b = q.scope.budget;
         const key = b.subject === 'tenant' ? 'tenant' : 'principal' in b.subject ? `principal:${b.subject.principal.principal_id}` : `role:${b.subject.role.role_name}`;
-        return key === budget.subject && b.period === (budget.period === 'day' ? 'calendar_day_utc' : 'calendar_month_utc');
+        return key === budget.subject && JSON.stringify(b.target) === JSON.stringify(budget.target) && b.period === (budget.period === 'day' ? 'calendar_day_utc' : 'calendar_month_utc');
       }) ?? null
     );
   }
@@ -280,8 +280,8 @@
                   {#if q === 'unknown'}Enforcement status could not be read.
                   {:else}
                     {@const money = (v: string | null | undefined) => (v ? fmtMoney(v, q.currency ?? CURRENCY) : 'unknown')}
-                    Limit {money(q.limit)}, {money(q.remaining)} left · {q.resets_at ? `resets ${fmtWhen(Date.parse(q.resets_at))}` : 'reset unknown'}, then refused with
-                    <code>{q.refusal_code}</code> · {q.approximate ? 'approximate across servers' : 'exact'}, {q.refreshed_at ? `refreshed ${fmtClock(Date.parse(q.refreshed_at))} UTC` : 'never refreshed'}
+                    Limit {money(q.limit)}, {money(q.remaining)} left · {q.resets_at ? `resets ${fmtWhen(Date.parse(q.resets_at))}` : 'reset unknown'}, {#if q.refusal_code}then refused with
+                    <code>{q.refusal_code}</code>{:else}then reported, not refused{/if} · {q.approximate ? 'approximate across servers' : 'exact'}, {q.refreshed_at ? `refreshed ${fmtClock(Date.parse(q.refreshed_at))} UTC` : 'never refreshed'}
                   {/if}
                 </td>
               </tr>
@@ -293,10 +293,10 @@
       </table>
     </div>
     <div class="cardbody unknowncost">
-      <button class="app-control" type="button" onclick={() => draft!.budgets.push({ id: newId(), subject: 'tenant', period: 'month', amount: '' })}>Add budget</button>
+      <button class="app-control" type="button" onclick={() => draft!.budgets.push({ id: newId(), subject: 'tenant', period: 'month', amount: '', target: 'all' })}>Add budget</button>
       <fieldset>
         <legend>Calls whose cost is unknown</legend>
-        <label class="check"><input type="radio" name="unknown" value="allow_unpriced" bind:group={draft.unknown.cost} />Admit them as unpriced when no budget applies</label>
+        <label class="check"><input type="radio" name="unknown" value="allow_unpriced" bind:group={draft.unknown.cost} />Admit them as unpriced unless a rejecting budget covers them</label>
         <label class="check"><input type="radio" name="unknown" value="reject" bind:group={draft.unknown.cost} />Refuse them</label>
         <span class="hint" data-testid="unpriced-month">
           {#if data.unpricedMonth === null}Calls without a usable price this month could not be counted.{:else}{fmtInt(data.unpricedMonth)} calls this month had no usable price.{/if}

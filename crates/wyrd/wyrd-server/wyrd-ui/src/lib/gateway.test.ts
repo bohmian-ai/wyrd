@@ -27,14 +27,14 @@ const NOW = Date.UTC(2026, 10, 24, 13, 30);
 const PRINCIPAL = '01890f28-7c4a-7cc3-98e7-4f4a3c2d1b07';
 const governance = {
   limits: [{ subject: 'tenant', target: 'all', requests_per_minute: 1200, tokens_per_minute: null, concurrent_calls: 64 }],
-  budgets: [{ subject: 'tenant', period: 'calendar_month_utc', amount: '900', currency: 'USD' }],
+  budgets: [{ subject: 'tenant', target: 'all', period: 'calendar_month_utc', amount: '900', currency: 'USD', on_exhaustion: 'reject' }],
   unknown_cost: 'allow_unpriced'
 };
 const openai = { name: 'openai', adapter: 'openai', auth: { bearer: { credential: 'openai-key' } }, models: ['gpt-4o'], access: 'open' };
 const recording = { staged: 41, dropped: 2, last_staged_at: '2026-11-24T13:28:00Z', last_dropped_at: '2026-11-24T13:20:00Z', last_drop_reason: 'shed' };
 const quotas = [
   {
-    scope: { budget: { subject: 'tenant', period: 'calendar_month_utc' } },
+    scope: { budget: { subject: 'tenant', target: 'all', period: 'calendar_month_utc' } },
     measure: 'spend',
     limit: '900',
     consumed: '12.5',
@@ -351,6 +351,10 @@ test('Budgets show the stored budget enforcement facts, unchanged by unsaved edi
   expect(unknown.getByTestId('spent')).toHaveTextContent(/^Unknown$/);
   expect(unknown.getByTestId('budget-enforcement')).toHaveTextContent('Limit $900.00, unknown left · reset unknown, then refused with WYRD_GATEWAY_429_BUDGET_EXCEEDED · approximate across servers, never refreshed');
   unknown.unmount();
+  // A report-only budget never refuses.
+  const reported = render(ControlsTab, { data: { ...data, quotas: [{ ...quotas[0], refusal_code: null }] }, form: null, to: () => '/' } as never);
+  expect(reported.getByTestId('budget-enforcement')).toHaveTextContent('then reported, not refused');
+  reported.unmount();
   const unread = render(ControlsTab, { data: { ...data, quotas: null }, form: null, to: () => '/' } as never);
   expect(unread.getByTestId('spent')).toHaveTextContent(/^Unknown$/);
   expect(unread.getByTestId('budget-enforcement')).toHaveTextContent(/^Enforcement status could not be read\.$/);

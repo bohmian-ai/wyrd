@@ -6814,12 +6814,12 @@ impl AnalyticalExecutionHandle {
                 .set_distributed_file_scan_config_bytes_per_partition(bytes)
                 .map_err(|_| BifrostError::QueryExecutionFailed)?;
         }
-        let state = super::live::LiveUnionBoundary::install(
-            datafusion::execution::session_state::SessionStateBuilder::new_from_existing(
-                local.state(),
-            )
-            .with_config(config),
+        // `local` is built from the Oracle session template, which already
+        // carries the live union boundary.
+        let state = datafusion::execution::session_state::SessionStateBuilder::new_from_existing(
+            local.state(),
         )
+        .with_config(config)
         .with_distributed_planner()
         .build();
         Ok(SessionContext::new_with_state(state))

@@ -491,6 +491,8 @@ async fn list_artifacts_http(
         ("Idempotency-Key" = String, Header, description = "Stable key reused for retries", example = "card-register-001")
     ),
     responses(
+        (status = 429, description = "An exhausted tenant object_storage budget rejects new work; \
+          details.violations names each budget (WYRD_USAGE_429_BUDGET_EXCEEDED)", body = WyrdProblem),
         (status = 201, description = "Card registered",
          body = wyrd_spec::registry::DeclareCardResponse),
         (status = 400, description = "The submission is not a valid Card, or its idempotency key is missing or malformed (WYRD_REGISTRY_400_INVALID_CARD_SPEC, WYRD_REGISTRY_400_SPEC_TOO_LARGE, WYRD_REGISTRY_400_IDEMPOTENCY_KEY_REQUIRED, WYRD_REGISTRY_400_IDEMPOTENCY_KEY_INVALID, WYRD_SPEC_400_VALIDATION)", body = WyrdProblem),

@@ -26,6 +26,7 @@ use wyrd_runtime::Permission;
 use wyrd_runtime::principal::PrincipalId;
 use wyrd_server::components::auth::Caller;
 use wyrd_server::components::gateway::GatewayCallContext;
+use wyrd_server::components::storage::inventory::ObjectInventory;
 use wyrd_server::query::scheduled::ScheduledQueryCaller;
 use wyrd_server::scribe_outbox::{ScribeOutbox, ScribeSink, ScribeWrite};
 use wyrd_server::verification::VerificationRuntime;
@@ -92,14 +93,25 @@ struct Leased {
 }
 
 impl Leased {
-    /// Start a server, submit one execution, and claim it and its state.
+    /// Start an in-process server, submit one execution, and claim it and
+    /// its state.
     ///
     /// # Panics
     /// Panics when the server, fixture, submission, or claim fails.
     async fn start() -> Self {
-        let server = WyrdTestServer::start_in_process()
-            .await
-            .expect("test server starts");
+        Self::on(
+            WyrdTestServer::start_in_process()
+                .await
+                .expect("test server starts"),
+        )
+        .await
+    }
+
+    /// Submit one execution on `server` and claim it and its state.
+    ///
+    /// # Panics
+    /// Panics when the fixture, submission, or claim fails.
+    async fn on(server: WyrdTestServer) -> Self {
         let fixture = VerificationFixture::provision(server.state(), server.data_tenant_id())
             .await
             .expect("the tenant provisions");
@@ -628,6 +640,349 @@ async fn server_produced_files_open_no_upload_session() {
     assert_eq!(
         leased.retained(&caller, limits, report.as_bytes()).await,
         report.as_bytes()
+    );
+    leased
+        .server
+        .shutdown()
+        .await
+        .expect("test server shuts down");
+}
+
+/// An explicitly granted administrator reclaims a File the hosted owner
+/// produced, by the existing UploadId its inventory fact records.
+///
+/// The publication opens no upload session. Once its fact is visible, a
+/// wildcard admin and a `verifier:run` holder are refused and the File
+/// survives, as does another tenant's server-produced File the deleter
+/// names. A `reject` object-storage budget at the measured bytes refuses a
+/// new File; the granted deletion removes the bytes, the inventory stops
+/// serving the File, a repeat answers 404, and the next measurement admits
+/// new Files.
+///
+/// # Panics
+/// Panics when setup or a request fails, a refused deletion changes
+/// anything, or the accepted one leaves the File or its capacity behind.
+#[tokio::test(flavor = "multi_thread")]
+async fn server_produced_files_are_reclaimed_by_explicit_deletion() {
+    use crate::pg_card_declaration_route::{
+        delete_standalone_file, plan_until, send_json, standalone_now, user_jwt, wait_file_unserved,
+    };
+    use axum::body::Body;
+    use axum::http::{Method, Request, StatusCode, header};
+    use wyrd_spec::auth::Sha256Hex;
+    use wyrd_storage::service::{StorageCaller, put_file};
+
+    let work = tokio_util::task::TaskTracker::new();
+    // A bound server runs the background usage refresh that measures
+    // capacity.
+    let leased = Leased::on(
+        WyrdTestServer::builder()
+            .start_bound()
+            .await
+            .expect("bound test server starts"),
+    )
+    .await;
+    let server = &leased.server;
+    let tenant = server.data_tenant_id();
+    let limits = HostedLimits::default();
+    let caller = leased.publisher([]);
+    let workspace = Arc::new(Workspace::materialize(Vec::new(), limits, None).expect("workspace"));
+    let report = "reclaimed\n";
+    put(&workspace, "report.md", report.as_bytes());
+    let producer = Producer {
+        step_id: TaskId::new("review").expect("task"),
+        item_index: None,
+        iteration_index: None,
+        attempt: 1,
+    };
+    Publications::new(server.state(), &caller, &leased.run, limits)
+        .path(
+            &call("c1", &producer, "report"),
+            &workspace,
+            "/work/report.md",
+            &work,
+        )
+        .await
+        .expect("the file publishes");
+    assert_eq!(
+        leased.retained(&caller, limits, report.as_bytes()).await,
+        report.as_bytes()
+    );
+    let mut conn = server
+        .tenant_conn_for(tenant)
+        .await
+        .expect("tenant connection opens");
+    let sessions: i64 = sqlx::query_scalar("SELECT count(*) FROM wyrd.storage_multipart_uploads")
+        .fetch_one(&mut **conn.transaction())
+        .await
+        .expect("upload sessions count");
+    conn.commit().await.expect("read commits");
+    assert_eq!(
+        sessions, 0,
+        "a server-produced file opens no upload session"
+    );
+    let inventory = ObjectInventory::new(server.state());
+    let stored = inventory
+        .file_object(
+            tenant,
+            &Sha256Hex::digest(report.as_bytes()),
+            report.len() as u64,
+        )
+        .await
+        .expect("inventory reads")
+        .expect("the published File is recorded");
+    let upload_id = stored
+        .full
+        .rsplit('/')
+        .next()
+        .expect("the path ends in its upload")
+        .to_owned();
+    let head = async |path| {
+        server
+            .state()
+            .storage
+            .signer()
+            .head_for_verification(path)
+            .await
+    };
+
+    server
+        .seed_role("file_runner", &[Permission::verifier_run_any()])
+        .await
+        .expect("runner role seeds");
+    server
+        .seed_role("file_deleter", &[Permission::storage_delete()])
+        .await
+        .expect("deleter role seeds");
+    let runner = user_jwt(server, "produced-runner", &["file_runner"]).await;
+    let wildcard = user_jwt(server, "produced-wildcard", &["admin"]).await;
+    let deleter = user_jwt(server, "produced-deleter", &["admin", "file_deleter"]).await;
+    let editor = user_jwt(server, "produced-editor", &["editor"]).await;
+    for jwt in [&runner, &wildcard] {
+        let (status, body) = delete_standalone_file(server, jwt, &upload_id).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        assert_eq!(body["code"], "WYRD_PERMISSION_403_DENIED_RBAC");
+    }
+    assert!(
+        head(&stored).await.is_ok(),
+        "a refused deletion leaves the File"
+    );
+
+    let other = server
+        .seed_tenant("produced-other")
+        .await
+        .expect("tenant seeds");
+    let foreign = b"another tenant's report";
+    let foreign_sha = Sha256Hex::digest(foreign);
+    let produced = put_file(
+        &server.state().storage,
+        &StorageCaller {
+            data_tenant_id: other,
+        },
+        &foreign_sha,
+        foreign.to_vec(),
+        Attribution::unresolved(),
+    )
+    .await
+    .expect("the other tenant's File is produced");
+    server
+        .flush_bifrost()
+        .await
+        .expect("inventory rows publish");
+    let foreign_path = inventory
+        .file_object(other, &foreign_sha, foreign.len() as u64)
+        .await
+        .expect("inventory reads")
+        .expect("the other tenant's File is recorded");
+    let (status, body) =
+        delete_standalone_file(server, &deleter, &produced.upload_id.to_string()).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    assert_eq!(body["code"], "WYRD_STORAGE_404_UPLOAD_NOT_FOUND");
+    assert!(
+        head(&foreign_path).await.is_ok(),
+        "another tenant's File survives"
+    );
+
+    let used = standalone_now(&inventory, tenant).await;
+    let request = Request::builder()
+        .method(Method::GET)
+        .uri("/v1/tenant/policy")
+        .body(Body::empty())
+        .expect("policy request builds");
+    let (status, policy) = send_json(server, &deleter, request).await;
+    assert_eq!(status, StatusCode::OK, "{policy}");
+    let request = Request::builder()
+        .method(Method::PUT)
+        .uri("/v1/tenant/policy/resources")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(
+            json!({
+                "expected_revision": policy["revision"],
+                "resources": { "object_storage": { "bytes": used, "on_exhaustion": "reject" } },
+            })
+            .to_string(),
+        ))
+        .expect("policy write builds");
+    let (status, body) = send_json(server, &deleter, request).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let refused = plan_until(server, &editor, b"next File", false).await;
+    assert_eq!(
+        refused["code"], "WYRD_USAGE_429_BUDGET_EXCEEDED",
+        "{refused}"
+    );
+
+    let (status, body) = delete_standalone_file(server, &deleter, &upload_id).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    assert!(head(&stored).await.is_err(), "the File's bytes are deleted");
+    wait_file_unserved(server, report.as_bytes()).await;
+    let (status, body) = delete_standalone_file(server, &deleter, &upload_id).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    assert_eq!(body["code"], "WYRD_STORAGE_404_UPLOAD_NOT_FOUND");
+    assert_eq!(
+        standalone_now(&inventory, tenant).await,
+        used - report.len() as u64,
+        "only the confirmed deletion leaves the measurement"
+    );
+    // The next refresh is otherwise a minute away; making it due now lets
+    // the running background refresh measure the deletion at once.
+    sqlx::query(
+        "UPDATE wyrd.tenant_policy_snapshots SET next_refresh_at = statement_timestamp() \
+         WHERE data_tenant_id = $1",
+    )
+    .bind(tenant.as_uuid())
+    .execute(
+        server
+            .state()
+            .postgres
+            .operator_pool()
+            .expect("the pod owns an operator pool")
+            .pool(),
+    )
+    .await
+    .expect("the refresh is made due");
+    plan_until(server, &editor, b"next File", true).await;
+
+    leased
+        .server
+        .shutdown()
+        .await
+        .expect("test server shuts down");
+}
+
+/// Sets the fixture tenant's own object-storage budget, with
+/// `on_exhaustion`, to 10 bytes and publishes 10 measured bytes, exhausting
+/// it.
+///
+/// # Panics
+/// Panics when the usage cannot be published.
+async fn exhaust_object_storage(server: &WyrdTestServer, on_exhaustion: &str) {
+    let state = server.state();
+    let rules = json!({ "object_storage": { "bytes": 10, "on_exhaustion": on_exhaustion } });
+    state
+        .tenant_policies
+        .set_usage_for_test(
+            &state.postgres,
+            server.data_tenant_id(),
+            &serde_json::from_value(rules).expect("valid resource rules"),
+            10,
+        )
+        .await;
+}
+
+/// An exhausted object-storage `reject` budget refuses a new `/work` File
+/// publication with the typed budget refusal before any File work: it
+/// leaves no entry and stores no File. A File published before exhaustion
+/// still replays its receipt and reads back, and a JSON value, which
+/// creates no File, still publishes. An exhausted `allow_and_report`
+/// budget admits the same File.
+///
+/// # Panics
+/// Panics when the refused File publishes, is refused with another code or
+/// is stored, or accepted, replayed, JSON or reported work fails.
+#[tokio::test(flavor = "multi_thread")]
+async fn exhausted_object_capacity_refuses_new_file_publications() {
+    let work = tokio_util::task::TaskTracker::new();
+    let leased = Leased::start().await;
+    let limits = HostedLimits::default();
+    let caller = leased.publisher([]);
+    let workspace = Arc::new(Workspace::materialize(Vec::new(), limits, None).expect("workspace"));
+    let (accepted, refused) = ("admitted before exhaustion\n", "refused while exhausted\n");
+    put(&workspace, "accepted.md", accepted.as_bytes());
+    put(&workspace, "refused.md", refused.as_bytes());
+    let publications = Publications::new(leased.server.state(), &caller, &leased.run, limits);
+    let producer = Producer {
+        step_id: TaskId::new("review").expect("task"),
+        item_index: None,
+        iteration_index: None,
+        attempt: 1,
+    };
+    let first = call("c1", &producer, "accepted");
+    publications
+        .path(&first, &workspace, "/work/accepted.md", &work)
+        .await
+        .expect("a File publishes before exhaustion");
+
+    exhaust_object_storage(&leased.server, "reject").await;
+    let error = publications
+        .path(
+            &call("c2", &producer, "refused"),
+            &workspace,
+            "/work/refused.md",
+            &work,
+        )
+        .await
+        .expect_err("a new File is refused");
+    assert_eq!(error.code(), "WYRD_USAGE_429_BUDGET_EXCEEDED", "{error}");
+    let details = error.safe_details().expect("structured refusal");
+    assert_eq!(
+        details["violations"][0]["resource"], "object_storage",
+        "{details}"
+    );
+    assert_eq!(
+        publications
+            .path(&first, &workspace, "/work/accepted.md", &work)
+            .await
+            .expect("the admitted publication replays"),
+        PublicationKind::File
+    );
+    assert_eq!(
+        publications
+            .json(&call("c3", &producer, "verdict"), json!({"agrees": true}))
+            .expect("a JSON value creates no File"),
+        PublicationKind::Json
+    );
+    leased.settled().await;
+    assert_eq!(leased.read(&producer, "refused").await, None);
+    assert_eq!(
+        leased.retained(&caller, limits, accepted.as_bytes()).await,
+        accepted.as_bytes(),
+        "the admitted File stays retained"
+    );
+    assert_eq!(
+        ObjectInventory::new(leased.server.state())
+            .file_object(
+                leased.server.data_tenant_id(),
+                &wyrd_spec::auth::Sha256Hex::digest(refused.as_bytes()),
+                refused.len() as u64,
+            )
+            .await
+            .expect("the inventory reads"),
+        None,
+        "the refused File was never stored"
+    );
+
+    exhaust_object_storage(&leased.server, "allow_and_report").await;
+    assert_eq!(
+        publications
+            .path(
+                &call("c4", &producer, "reported"),
+                &workspace,
+                "/work/refused.md",
+                &work,
+            )
+            .await
+            .expect("a tracking budget admits the File"),
+        PublicationKind::File
     );
     leased
         .server

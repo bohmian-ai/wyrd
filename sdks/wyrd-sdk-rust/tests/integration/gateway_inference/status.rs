@@ -19,12 +19,12 @@ use wiremock::MockServer;
 use wyrd_ai::Gateway;
 use wyrd_ai::bifrost::BifrostOptions;
 use wyrd_ai::gateway_admin::{
-    CurrencyCode, GatewayBudget, GatewayBudgetPeriod, GatewayModelPricing, GatewayPolicySubject,
-    GatewayPriceRate, ModelRef,
+    AccountingPeriod, BudgetExhaustionAction, CurrencyCode, GatewayBudget, GatewayModelPricing,
+    GatewayPolicySubject, GatewayPriceRate, ModelRef,
 };
 use wyrd_ai::gateway_admin::{
-    GatewayCaptureMode, GatewayCapturePolicyWrite, GatewayDecimal, GatewayGovernancePolicy,
-    GatewayLimit, GatewayLimitSubject, GatewayPolicyTarget, GatewayQuotaMeasure, GatewayQuotaScope,
+    Decimal, GatewayCaptureMode, GatewayCapturePolicyWrite, GatewayGovernancePolicy, GatewayLimit,
+    GatewayLimitSubject, GatewayPolicyTarget, GatewayQuotaMeasure, GatewayQuotaScope,
     UnknownCostPolicy,
 };
 use wyrd_testing::principal::within_propagation;
@@ -107,16 +107,13 @@ async fn disabled_capture_records_metadata_and_status_reports_quota() {
             target: GatewayPolicyTarget::All
         }
     ));
-    assert_eq!(quota.limit, GatewayDecimal::new("1").expect("decimal"));
+    assert_eq!(quota.limit, Decimal::new("1").expect("decimal"));
+    assert_eq!(quota.consumed, Some(Decimal::new("1").expect("decimal")));
+    assert_eq!(quota.remaining, Some(Decimal::new("0").expect("decimal")));
     assert_eq!(
-        quota.consumed,
-        Some(GatewayDecimal::new("1").expect("decimal"))
+        quota.refusal_code.as_deref(),
+        Some("WYRD_GATEWAY_429_LIMIT_EXCEEDED")
     );
-    assert_eq!(
-        quota.remaining,
-        Some(GatewayDecimal::new("0").expect("decimal"))
-    );
-    assert_eq!(quota.refusal_code, "WYRD_GATEWAY_429_LIMIT_EXCEEDED");
     assert!(quota.resets_at.is_some() && quota.approximate && quota.currency.is_none());
     assert!(
         status
@@ -176,8 +173,9 @@ async fn disabled_capture_records_metadata_and_status_reports_quota() {
 /// its row still answers at once, and status reports the shed row to the
 /// calling tenant, with its reason and time, and to no other tenant.
 ///
-/// The outbox holds four writes, so one write fills the share unreserved rows
-/// such as call metadata may use; a barrier holds the next audit write, the
+/// The neighbor tenant is seeded first and the server then restarts with an
+/// outbox of four writes, so one write fills the share unreserved rows such
+/// as call metadata may use; a barrier holds the next audit write, the
 /// administrator's status read, in that share until the call has answered.
 ///
 /// # Panics
@@ -185,9 +183,14 @@ async fn disabled_capture_records_metadata_and_status_reports_quota() {
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires the repository-managed Postgres journey lifecycle"]
 async fn shed_call_row_answers_and_status_reports_the_loss_to_its_tenant() {
-    let inference =
-        Inference::start_with(WyrdTestServer::builder().with_scribe_outbox_capacity_for_test(4))
-            .await;
+    let inference = Inference::start().await;
+    let neighbor_key = inference
+        .deployment
+        .other_tenant_admin("recording-neighbor")
+        .await;
+    let inference = inference
+        .restart_with(WyrdTestServer::builder().with_scribe_outbox_capacity_for_test(4))
+        .await;
     let admin = inference.deployment.admin();
     let gateway = Gateway::connect_with(&admin)
         .await
@@ -199,16 +202,9 @@ async fn shed_call_row_answers_and_status_reports_the_loss_to_its_tenant() {
         })
         .await
         .expect("capture turns off");
-    let neighbor = Gateway::connect_with(
-        &inference.deployment.client(
-            &inference
-                .deployment
-                .other_tenant_admin("recording-neighbor")
-                .await,
-        ),
-    )
-    .await
-    .expect("neighbor handle connects");
+    let neighbor = Gateway::connect_with(&inference.deployment.client(&neighbor_key))
+        .await
+        .expect("neighbor handle connects");
     let server = inference.deployment.server();
     server.flush_bifrost().await.expect("setup settles");
     let before = gateway.status().await.expect("status reads").recording;
@@ -352,7 +348,7 @@ async fn early_in_minute() {
 ///
 /// # Panics
 /// Panics when status fails or reports no request limit.
-async fn requests_counted(gateway: &Gateway) -> Option<GatewayDecimal> {
+async fn requests_counted(gateway: &Gateway) -> Option<Decimal> {
     gateway
         .status()
         .await
@@ -409,16 +405,18 @@ fn budgeted() -> GatewayGovernancePolicy {
     let rate = |dimension: &str, price: &str| GatewayPriceRate {
         dimension: dimension.to_owned(),
         unit: "tokens".to_owned(),
-        price: GatewayDecimal::new(price).expect("decimal"),
+        price: Decimal::new(price).expect("decimal"),
         min_input_tokens: None,
     };
     GatewayGovernancePolicy {
         limits: Vec::new(),
         budgets: vec![GatewayBudget {
             subject: GatewayPolicySubject::Tenant,
-            period: GatewayBudgetPeriod::CalendarMonthUtc,
-            amount: GatewayDecimal::new("1").expect("decimal"),
+            target: GatewayPolicyTarget::All,
+            period: AccountingPeriod::CalendarMonthUtc,
+            amount: Decimal::new("1").expect("decimal"),
             currency: CurrencyCode::new("USD").expect("currency"),
+            on_exhaustion: BudgetExhaustionAction::Reject,
         }],
         pricing: vec![GatewayModelPricing {
             model: ModelRef::from_projection("openai/gpt-4o").expect("model"),
@@ -474,7 +472,7 @@ async fn gateway_cache_budget_drain() {
         .expect("the budget is reported");
     assert_eq!(
         spend.consumed,
-        Some(GatewayDecimal::new("0.038").expect("decimal"))
+        Some(Decimal::new("0.038").expect("decimal"))
     );
 
     inference
@@ -739,7 +737,7 @@ async fn gateway_cache_shared_changes() {
     let gateway = Gateway::connect_with(&inference.deployment.admin())
         .await
         .expect("handle connects");
-    let two = Some(GatewayDecimal::new("2").expect("decimal"));
+    let two = Some(Decimal::new("2").expect("decimal"));
     let counted = within_propagation(&two, || requests_counted(&gateway)).await;
     assert_eq!(counted, two, "the other replica's request is counted");
     assert_eq!(ask_at(&inference.deployment, &here).await, 429);

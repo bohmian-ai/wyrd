@@ -12,7 +12,7 @@ use sqlx::types::Json;
 use uuid::Uuid;
 use wyrd_dev_fixtures::pg::{PgFixture, UnmigratedDatabase};
 use wyrd_spec::DataTenantId;
-use wyrd_spec::gateway::GatewayPolicySubject;
+use wyrd_spec::gateway::{GatewayPolicySubject, GatewayPolicyTarget};
 use wyrd_sql::queries::gateway_admission::{
     GatewayBudgetSpend, GatewayUsageConcurrency, GatewayUsageView, GatewayUsageWindow,
     GatewayUsageWrite, sync_gateway_usage,
@@ -24,9 +24,17 @@ const KEY: &str = "k";
 /// Version of the migration immediately before the spend-total migration.
 const PRE_SPEND_VERSION: i64 = 20_261_126_020_000;
 
-/// One `wyrd.gateway_usage_spend` row: tenant, subject, period start and
-/// end, owning server, and spend as text.
-type SpendRow = (Uuid, Value, DateTime<Utc>, DateTime<Utc>, Uuid, String);
+/// One `wyrd.gateway_usage_spend` row: tenant, subject, target, period
+/// start and end, owning server, and spend as text.
+type SpendRow = (
+    Uuid,
+    Value,
+    Value,
+    DateTime<Utc>,
+    DateTime<Utc>,
+    Uuid,
+    String,
+);
 
 /// Version of the migration immediately before the batch projection.
 const PRE_PROJECTION_VERSION: i64 = 20_261_126_040_000;
@@ -53,13 +61,21 @@ fn today() -> (DateTime<Utc>, DateTime<Utc>) {
     (start, start + TimeDelta::days(1))
 }
 
-/// A tenant budget's spend `total` in `period`.
-fn spend(
+/// A tenant budget's spend `total` over every call in `period`.
+fn spend(period: (DateTime<Utc>, DateTime<Utc>), total: &str) -> GatewayBudgetSpend {
+    targeted(GatewayPolicyTarget::All, period, total)
+}
+
+/// A tenant budget's spend `total` over the calls `target` covers in
+/// `period`.
+fn targeted(
+    target: GatewayPolicyTarget,
     (period_start, period_end): (DateTime<Utc>, DateTime<Utc>),
     total: &str,
 ) -> GatewayBudgetSpend {
     GatewayBudgetSpend {
         subject: Json(GatewayPolicySubject::Tenant),
+        target: Json(target),
         period_start,
         period_end,
         spend: total.to_owned(),
@@ -288,6 +304,77 @@ async fn gateway_cache_spend_server_totals() {
     );
 }
 
+/// Budgets sharing a subject and period but naming different targets keep
+/// separate absolute totals: another server reads each target's spend
+/// apart, and replacing one target's total leaves the other's unchanged.
+///
+/// # Panics
+/// Panics when the fixture or a statement fails, or a target's spend is
+/// read other than once and apart from the other.
+#[tokio::test]
+async fn gateway_budget_spend_targets_are_independent() {
+    let fixture = PgFixture::start().await.expect("fixture starts");
+    let tenant = fixture.data_tenant_id();
+    let window = this_minute();
+    let day = today();
+    let (a, b) = (Uuid::new_v4(), Uuid::new_v4());
+    let deployment = GatewayPolicyTarget::Deployment {
+        deployment: wyrd_spec::ids::ProviderDeploymentName::new("dep-a").expect("deployment name"),
+    };
+    let by_target = |view: &GatewayUsageView| {
+        let mut rows: Vec<_> = view
+            .spend
+            .iter()
+            .map(|row| (row.target.0.clone(), row.spend.clone()))
+            .collect();
+        rows.sort_by_key(|(target, _)| serde_json::to_string(target).expect("target encodes"));
+        rows
+    };
+
+    sync(
+        &fixture,
+        tenant,
+        a,
+        window,
+        (0, 0),
+        (0, 30.0),
+        &[
+            spend(day, "0.012"),
+            targeted(deployment.clone(), day, "0.004"),
+        ],
+    )
+    .await;
+    let view = sync(&fixture, tenant, b, window, (0, 0), (0, 30.0), &[]).await;
+    assert_eq!(
+        by_target(&view),
+        [
+            (GatewayPolicyTarget::All, "0.012".to_owned()),
+            (deployment.clone(), "0.004".to_owned()),
+        ],
+        "each target's spend is read apart"
+    );
+
+    sync(
+        &fixture,
+        tenant,
+        a,
+        window,
+        (0, 0),
+        (0, 30.0),
+        &[targeted(deployment.clone(), day, "0.005")],
+    )
+    .await;
+    let view = sync(&fixture, tenant, b, window, (0, 0), (0, 30.0), &[]).await;
+    assert_eq!(
+        by_target(&view),
+        [
+            (GatewayPolicyTarget::All, "0.012".to_owned()),
+            (deployment, "0.005".to_owned()),
+        ],
+        "replacing one target's total leaves the other's"
+    );
+}
+
 /// A fresh database migrated through `version` only, so a test can stage
 /// previous-release data before the migrations after it run.
 ///
@@ -481,7 +568,7 @@ async fn gateway_cache_spend_cutover() {
         .await
         .expect("operator session");
     let rows: Vec<SpendRow> = sqlx::query_as(
-        "SELECT data_tenant_id, subject, period_start, period_end, server_id, spend::text \
+        "SELECT data_tenant_id, subject, target, period_start, period_end, server_id, spend::text \
            FROM wyrd.gateway_usage_spend ORDER BY data_tenant_id = $1 DESC, period_end",
     )
     .bind(tenant.as_uuid())
@@ -493,6 +580,7 @@ async fn gateway_cache_spend_cutover() {
         (
             owner.as_uuid(),
             json!("tenant"),
+            json!("all"),
             start,
             end,
             migration,
@@ -504,10 +592,11 @@ async fn gateway_cache_spend_cutover() {
         row(tenant, month, "0.025"),
         row(other, day, "0.007"),
     ];
-    expected.sort_by_key(|r| (r.0 != tenant.as_uuid(), r.3));
+    expected.sort_by_key(|r| (r.0 != tenant.as_uuid(), r.4));
     assert_eq!(
         rows, expected,
-        "settled actual plus unsettled reserve, per tenant and period"
+        "settled actual plus unsettled reserve, per tenant and period, \
+         counted against every call"
     );
 
     let (ledger, admit, settle): (Option<String>, Option<String>, Option<String>) = sqlx::query_as(

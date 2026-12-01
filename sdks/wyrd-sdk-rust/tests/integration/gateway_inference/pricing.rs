@@ -14,11 +14,11 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 use wyrd_ai::Gateway;
 use wyrd_ai::bifrost::BifrostOptions;
 use wyrd_ai::gateway_admin::{
-    CurrencyCode, DeploymentAccess, GatewayBudget, GatewayBudgetPeriod, GatewayCatalogState,
-    GatewayDecimal, GatewayGovernancePolicy, GatewayModelPricing, GatewayOperation,
-    GatewayPolicySubject, GatewayPriceRate, GatewayPriceSource, GatewayStatusView, ModelId,
-    ModelRef, ProviderAdapter, ProviderAuth, ProviderCredentialName, ProviderDeployment,
-    ProviderDeploymentName, UnknownCostPolicy,
+    AccountingPeriod, BudgetExhaustionAction, CurrencyCode, Decimal, DeploymentAccess,
+    GatewayBudget, GatewayCatalogState, GatewayGovernancePolicy, GatewayModelPricing,
+    GatewayOperation, GatewayPolicySubject, GatewayPolicyTarget, GatewayPriceRate,
+    GatewayPriceSource, GatewayStatusView, ModelId, ModelRef, ProviderAdapter, ProviderAuth,
+    ProviderCredentialName, ProviderDeployment, ProviderDeploymentName, UnknownCostPolicy,
 };
 use wyrd_testing::server::WyrdTestServer;
 
@@ -203,9 +203,11 @@ fn budgeted(pricing: Vec<GatewayModelPricing>) -> GatewayGovernancePolicy {
         limits: Vec::new(),
         budgets: vec![GatewayBudget {
             subject: GatewayPolicySubject::Tenant,
-            period: GatewayBudgetPeriod::CalendarMonthUtc,
-            amount: GatewayDecimal::new("1").expect("decimal"),
+            target: GatewayPolicyTarget::All,
+            period: AccountingPeriod::CalendarMonthUtc,
+            amount: Decimal::new("1").expect("decimal"),
             currency: CurrencyCode::new("USD").expect("currency"),
+            on_exhaustion: BudgetExhaustionAction::Reject,
         }],
         pricing,
         unknown_cost: UnknownCostPolicy::AllowUnpriced,
@@ -304,13 +306,13 @@ async fn catalog_refresh_moves_analytics_and_budgets_stay_pinned() {
             GatewayPriceRate {
                 dimension: "input_tokens".to_owned(),
                 unit: "tokens".to_owned(),
-                price: GatewayDecimal::new("0.001").expect("decimal"),
+                price: Decimal::new("0.001").expect("decimal"),
                 min_input_tokens: None,
             },
             GatewayPriceRate {
                 dimension: "output_tokens".to_owned(),
                 unit: "tokens".to_owned(),
-                price: GatewayDecimal::new("0.002").expect("decimal"),
+                price: Decimal::new("0.002").expect("decimal"),
                 min_input_tokens: None,
             },
         ],

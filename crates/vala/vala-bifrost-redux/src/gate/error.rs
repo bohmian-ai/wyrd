@@ -122,6 +122,10 @@ pub enum IngestError {
     /// batch was accepted.
     #[error("batch identity already committed with different rows")]
     BatchConflict,
+    /// The tenant's resource policy refused new Bifrost data, or could not
+    /// be read; carries the shared refusal unchanged.
+    #[error("tenant resource policy refused the write: {0}")]
+    PolicyRefused(WyrdError),
     /// An internal failure with no stable client remediation.
     #[error("internal ingest error: {0}")]
     Internal(String),
@@ -135,7 +139,7 @@ pub enum IngestError {
 /// absent series and a zero series are never distinguishable, and it emits
 /// through [`IngestError::rejection_reason`] so the taxonomy is never restated
 /// at a call site.
-pub const GATE_REJECTION_REASONS: [&str; 8] = [
+pub const GATE_REJECTION_REASONS: [&str; 9] = [
     "auth",
     "permission",
     "validation",
@@ -144,6 +148,7 @@ pub const GATE_REJECTION_REASONS: [&str; 8] = [
     "role_unavailable",
     "scribe_admission",
     "oracle_admission",
+    "policy",
 ];
 
 impl IngestError {
@@ -188,6 +193,7 @@ impl IngestError {
             Self::TableNotFound { .. } | Self::SchemaMismatch { .. } => "catalog",
             Self::IngressClosed => "role_unavailable",
             Self::IngestBusy { .. } | Self::WalDiskFull => "scribe_admission",
+            Self::PolicyRefused(_) => "policy",
             Self::Unauthenticated(_) | Self::PrincipalUnresolved | Self::RequestContext(_) => {
                 "auth"
             }
@@ -217,7 +223,7 @@ impl IngestError {
             }
             .into(),
             Self::PrincipalUnresolved => BifrostError::PrincipalUnresolved.into(),
-            Self::RequestContext(error) => error.clone(),
+            Self::RequestContext(error) | Self::PolicyRefused(error) => error.clone(),
             Self::ContractViolation(error) => error.clone().into(),
             Self::RequestValidation(detail) | Self::Decode(detail) => {
                 BifrostError::OtlpRequestMalformed {
@@ -575,6 +581,15 @@ mod tests {
                 IngestError::WalDiskFull,
                 "WYRD_VALA_507_WAL_DISK_FULL",
                 507,
+                Code::ResourceExhausted,
+            ),
+            (
+                IngestError::PolicyRefused(wyrd_spec::error::WyrdError::ResourceBudgetExceeded {
+                    message: "exhausted".to_owned(),
+                    details: serde_json::json!({ "violations": [] }),
+                }),
+                "WYRD_USAGE_429_BUDGET_EXCEEDED",
+                429,
                 Code::ResourceExhausted,
             ),
         ]

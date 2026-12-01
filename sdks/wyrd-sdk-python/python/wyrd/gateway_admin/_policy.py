@@ -18,10 +18,13 @@ GatewayCaptureMode = Literal["disabled", "metadata", "payload"]
 ``"metadata"`` capture no content, and ``"payload"`` adds the selected redacted
 payload fields."""
 GatewayPayloadField = Literal["request", "response"]
-GatewayBudgetPeriod = Literal["calendar_day_utc", "calendar_month_utc"]
+AccountingPeriod = Literal["calendar_day_utc", "calendar_month_utc"]
+BudgetExhaustionAction = Literal["allow_and_report", "reject"]
+"""What admission does once a budget is exhausted: ``"allow_and_report"``
+admits the work and reports the budget; ``"reject"`` refuses new covered work."""
 UnknownCostPolicy = Literal["reject", "allow_unpriced"]
 """Admission of a call whose cost cannot be bounded: ``"reject"`` refuses it;
-``"allow_unpriced"`` admits it as unpriced when no budget applies."""
+``"allow_unpriced"`` admits it as unpriced unless a ``"reject"`` budget covers it."""
 
 
 class ModelRef(TypedDict):
@@ -140,7 +143,7 @@ for the provider of the same name. OpenAI-protocol adapters serve every operatio
 ``{"model", "state", "questions"}`` requests answered by typed ``answers``, and
 a ``chat_completions`` pass-through whose last user message is the JSON text of
 ``{"state", "questions"}`` and whose answer content is Jev's answer as JSON.
-Jev calls carry no usage bound, so a tenant budget or token limit refuses them.
+Jev calls carry no usage bound, so a rejecting budget or token limit refuses them.
 """
 
 
@@ -312,18 +315,21 @@ class GatewayLimit(TypedDict):
 
 
 class GatewayBudget(TypedDict):
-    """Spending budget for one subject and period.
+    """Spending budget for one subject, target, and period.
 
     ``amount`` is a positive decimal string such as ``"100.50"`` and
     ``currency`` an ISO-4217 code of three uppercase letters. Budgets and
     active pricing must share one currency; at most one budget exists per
-    subject and period.
+    subject, target, and period. An omitted ``on_exhaustion`` reports without
+    refusing; only ``"reject"`` refuses new covered calls.
     """
 
     subject: GatewayPolicySubject
-    period: GatewayBudgetPeriod
+    target: GatewayPolicyTarget
+    period: AccountingPeriod
     amount: str
     currency: str
+    on_exhaustion: NotRequired[BudgetExhaustionAction]
 
 
 class GatewayPriceRate(TypedDict):
@@ -452,7 +458,8 @@ class _LimitQuotaScope(TypedDict):
 
 class _BudgetQuotaScope(TypedDict):
     subject: GatewayPolicySubject
-    period: GatewayBudgetPeriod
+    target: GatewayPolicyTarget
+    period: AccountingPeriod
 
 
 class LimitQuotaScope(TypedDict):
@@ -477,7 +484,8 @@ class GatewayQuotaView(TypedDict):
     when the answering server holds no usable view. Consumption is approximate
     across servers (``approximate`` is always true) and ``refreshed_at`` names
     when the view of other servers was refreshed. ``refusal_code`` is the
-    stable error a covered call meets once the quota is exhausted.
+    stable error a covered call meets once the quota is exhausted, or ``None``
+    for a budget that reports spend past its amount without refusing.
     """
 
     scope: GatewayQuotaScope
@@ -487,7 +495,7 @@ class GatewayQuotaView(TypedDict):
     remaining: str | None
     currency: str | None
     resets_at: str | None
-    refusal_code: str
+    refusal_code: str | None
     refreshed_at: str | None
     approximate: bool
 

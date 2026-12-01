@@ -34,6 +34,9 @@ pub enum Cell {
     Micros(Option<i64>),
     /// An already-validated Variant, or null.
     Variant(Option<EncodedVariant>),
+    /// A one-element array of a nested column's own type, such as a Struct;
+    /// its one element may be null.
+    Nested(ArrayRef),
 }
 
 impl Cell {
@@ -52,7 +55,7 @@ impl Cell {
                 | Self::Float(None)
                 | Self::Micros(None)
                 | Self::Variant(None)
-        )
+        ) || matches!(self, Self::Nested(value) if value.is_null(0))
     }
 
     /// Whether this cell's kind fills a column declared as `field`.
@@ -67,6 +70,7 @@ impl Cell {
                 DataType::Timestamp(TimeUnit::Microsecond, _)
             ),
             Self::Variant(_) => is_variant(field),
+            Self::Nested(value) => value.len() == 1 && value.data_type() == field.data_type(),
         }
     }
 
@@ -75,6 +79,7 @@ impl Cell {
         match self {
             Self::Text(value) => value.as_ref().map_or(0, |value| value.len()),
             Self::Variant(value) => value.as_ref().map_or(0, EncodedVariant::encoded_bytes),
+            Self::Nested(value) => value.get_array_memory_size(),
             Self::Flag(_) | Self::Int(_) | Self::Float(_) | Self::Micros(_) => 0,
         }
     }
@@ -175,7 +180,7 @@ impl StagedRow {
             .iter()
             .enumerate()
             .map(|(index, field)| Self::column(rows, index, field.data_type()))
-            .collect::<Vec<_>>();
+            .collect::<Result<Vec<_>, _>>()?;
         RecordBatch::try_new(schema, columns)
     }
 
@@ -184,13 +189,30 @@ impl StagedRow {
     /// [`Self::new`] checked every cell against its field, so a column's
     /// cells are all of the kind its first row's is.
     ///
+    /// # Errors
+    ///
+    /// Returns the Arrow error when nested values cannot be concatenated.
+    ///
     /// # Panics
     ///
     /// Panics when `rows` is empty or a row has no cell at `index`; callers
     /// pass a non-empty run of one schema's rows.
-    fn column<R: Borrow<Self>>(rows: &[R], index: usize, data_type: &DataType) -> ArrayRef {
+    fn column<R: Borrow<Self>>(
+        rows: &[R],
+        index: usize,
+        data_type: &DataType,
+    ) -> Result<ArrayRef, ArrowError> {
         let cells = rows.iter().map(|row| &row.borrow().cells[index]);
-        match &rows[0].borrow().cells[index] {
+        Ok(match &rows[0].borrow().cells[index] {
+            Cell::Nested(_) => {
+                let values: Vec<&dyn arrow::array::Array> = cells
+                    .filter_map(|cell| match cell {
+                        Cell::Nested(value) => Some(value.as_ref()),
+                        _ => None,
+                    })
+                    .collect();
+                arrow::compute::concat(&values)?
+            }
             Cell::Text(_) => {
                 let bytes = cells.clone().map(Cell::owned_bytes).sum();
                 let mut column = StringBuilder::with_capacity(rows.len(), bytes);
@@ -258,7 +280,7 @@ impl StagedRow {
                 }
                 column.finish()
             }
-        }
+        })
     }
 }
 

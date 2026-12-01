@@ -44,6 +44,8 @@ mod pg_operator_delivery;
 /// Principal discovery and Role assignment over the authenticated HTTP routes.
 mod pg_principal_roles;
 mod pg_router_smoke;
+/// Browser RUM admission against tenant resource budgets.
+mod pg_rum_admission;
 mod pg_verification_routes;
 // Arms one-shot query faults, which exist only under `test-support`.
 #[cfg(feature = "test-support")]

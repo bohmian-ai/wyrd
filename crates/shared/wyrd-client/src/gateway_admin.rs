@@ -21,6 +21,7 @@ use wyrd_spec::error::WyrdError;
 
 /// Gateway contracts, so SDK callers construct every administration input
 /// and decode every response without depending on `wyrd-spec` directly.
+pub use wyrd_spec::accounting::{AccountingPeriod, BudgetExhaustionAction, Decimal};
 pub use wyrd_spec::auth::{AbsoluteUrl, PrincipalId};
 pub use wyrd_spec::gateway::*;
 pub use wyrd_spec::ids::{

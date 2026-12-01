@@ -2,6 +2,9 @@
 
 use crate::error::StorageError;
 use crate::local::LocalSigner;
+use crate::recorded::{
+    ObjectAcks, ObjectRecorder, ObjectScope, PendingObject, RecordedObjectStore,
+};
 use crate::settings::{BackendConfig, StorageSettings};
 use crate::signer::BackendSigner;
 use crate::telemetry::{ActiveOperation, StorageOperation};
@@ -13,7 +16,7 @@ use object_store::path::Path;
 use object_store::{ObjectStore, ObjectStoreExt as _};
 use std::sync::Arc;
 use std::time::Duration;
-use wyrd_spec::storage::StorageBackendKind;
+use wyrd_spec::storage::{ObjectDetail, ObjectState, StorageBackendKind};
 
 /// Error returned by [`StorageHandle::health_probe`].
 #[derive(Debug, thiserror::Error)]
@@ -42,8 +45,9 @@ pub enum StorageHealthError {
 pub struct StorageHandle {
     /// Signer for client presigning, multipart control, and verification.
     signer: BackendSigner,
-    /// Data plane for server-side reads, writes, listing, and deletes.
-    objects: Arc<dyn ObjectStore>,
+    /// Data plane for server-side reads, writes, listing, and deletes; it
+    /// records every confirmed effect on a managed object.
+    objects: Arc<RecordedObjectStore>,
     /// Backend label recorded on every storage metric.
     metrics_backend: &'static str,
     /// Backend settings the handle was built from.
@@ -103,6 +107,12 @@ impl StorageHandle {
     ) -> Self {
         let metrics_backend = crate::telemetry::backend_label(backend_config.kind());
         crate::telemetry::register(metrics_backend);
+        let objects = Arc::new(RecordedObjectStore::new(
+            objects,
+            ObjectRecorder::default(),
+            ObjectScope::Standalone,
+            signer.kind(),
+        ));
         Self {
             signer,
             objects,
@@ -161,6 +171,27 @@ impl StorageHandle {
             multipart_threshold_bytes: settings.multipart_threshold_bytes,
             ..handle
         })
+    }
+
+    /// The recorder every managed object effect of this handle stages
+    /// through; composition binds it to the process inventory stage.
+    #[must_use]
+    pub fn recorder(&self) -> &ObjectRecorder {
+        self.objects.recorder()
+    }
+
+    /// Reserves the inventory fact of one mutation of `path` that bypasses
+    /// [`Self::put_object`] and [`Self::delete_object`], such as a verified
+    /// upload completion; `None` for a path that is never recorded.
+    ///
+    /// # Errors
+    /// Returns [`StorageError::InventoryFull`] when no slot is free; the
+    /// caller refuses its mutation.
+    pub fn reserve_fact(
+        &self,
+        path: &ValidatedPath,
+    ) -> Result<Option<PendingObject>, StorageError> {
+        self.objects.reserve(&path.location())
     }
 
     /// Return the configured backend kind.
@@ -357,37 +388,73 @@ impl StorageHandle {
         active.finish(result, 0)
     }
 
-    /// Write an object's bytes directly to the backend.
-    ///
-    /// The local backend stages and renames the file through
-    /// [`LocalSigner::write_atomically`]; cloud backends issue one `PUT`,
-    /// which never retries.
+    /// Write an object's bytes directly to the backend and record it,
+    /// without waiting for the recorded fact; [`Self::put_object_acked`]
+    /// describes the write.
     ///
     /// # Errors
-    /// Returns [`StorageError::Backend`] when the backend write fails.
-    #[tracing::instrument(skip(self, bytes), fields(backend = ?self.backend(), len = bytes.len()))]
+    /// Returns the errors of [`Self::put_object_acked`].
     pub async fn put_object(
         &self,
         path: &ValidatedPath,
         bytes: Vec<u8>,
+        detail: ObjectDetail,
     ) -> Result<(), StorageError> {
+        self.put_object_acked(path, bytes, detail).await.map(drop)
+    }
+
+    /// Write an object's bytes directly to the backend, record it, and
+    /// return the acknowledgement of its recorded fact for a caller that
+    /// promised to wait for it.
+    ///
+    /// The local backend stages and renames the file through
+    /// [`LocalSigner::write_atomically`]; cloud backends issue one `PUT`,
+    /// which never retries. A managed path's inventory fact is reserved
+    /// before the write and staged, carrying `detail`, once it succeeds.
+    ///
+    /// # Errors
+    /// Returns [`StorageError::InventoryFull`] before writing when no
+    /// inventory slot is free, and [`StorageError::Backend`] when the backend
+    /// write fails.
+    #[tracing::instrument(skip(self, bytes, detail), fields(backend = ?self.backend(), len = bytes.len()))]
+    pub async fn put_object_acked(
+        &self,
+        path: &ValidatedPath,
+        bytes: Vec<u8>,
+        detail: ObjectDetail,
+    ) -> Result<ObjectAcks, StorageError> {
         let len = bytes.len() as u64;
+        let mut acks = ObjectAcks::default();
         let active = self.start(StorageOperation::Put);
         let result = match &self.signer {
-            BackendSigner::Local(local) => {
-                local
-                    .write_atomically(std::path::Path::new(&path.full), &bytes)
-                    .await
-            }
+            BackendSigner::Local(local) => match self.reserve_fact(path) {
+                Ok(pending) => {
+                    let written = local
+                        .write_atomically(std::path::Path::new(&path.full), &bytes)
+                        .await;
+                    if let (Ok(()), Some(pending)) = (&written, pending) {
+                        acks.push(pending.confirm(ObjectState::Completed, len, detail));
+                    }
+                    written
+                }
+                Err(error) => Err(error),
+            },
             #[cfg(feature = "cloud")]
-            BackendSigner::Cloud(_) => self
-                .objects
-                .put(&path.location(), object_store::PutPayload::from(bytes))
-                .await
-                .map(|_| ())
-                .map_err(|error| self.store_error(&error, "put_object", path)),
+            BackendSigner::Cloud(_) => {
+                let mut options = object_store::PutOptions::default();
+                options.extensions.insert(detail);
+                self.objects
+                    .put_recorded(
+                        &path.location(),
+                        object_store::PutPayload::from(bytes),
+                        options,
+                    )
+                    .await
+                    .map(|(_, acked)| acks.push(acked))
+                    .map_err(|error| self.store_error(&error, "put_object", path))
+            }
         };
-        active.finish(result, len)
+        active.finish(result, len).map(|()| acks)
     }
 
     /// Create an object only when its path is free.
@@ -454,9 +521,13 @@ impl StorageHandle {
     /// Delete an object directly from the backend.
     ///
     /// Deleting an absent object succeeds, so a repeated delete is idempotent.
+    /// A managed path's deletion is recorded only when the backend confirms
+    /// it; an absent object the backend reports as such records nothing.
     ///
     /// # Errors
-    /// Returns [`StorageError::Backend`] when the backend delete fails.
+    /// Returns [`StorageError::InventoryFull`] before deleting when no
+    /// inventory slot is free, and [`StorageError::Backend`] when the backend
+    /// delete fails.
     #[tracing::instrument(skip(self), fields(backend = ?self.backend()))]
     pub async fn delete_object(&self, path: &ValidatedPath) -> Result<(), StorageError> {
         let active = self.start(StorageOperation::Delete);
@@ -483,6 +554,8 @@ impl StorageHandle {
             StorageError::ObjectNotFound {
                 storage_path: path.full.clone(),
             }
+        } else if RecordedObjectStore::is_inventory_full(error) {
+            StorageError::InventoryFull
         } else {
             StorageError::Backend {
                 backend: self.signer.kind(),
@@ -536,13 +609,54 @@ mod tests {
             crate::tenant_path::validate(&full, tenant).expect("nested object path is valid");
 
         handle
-            .put_object(&path, b"card".to_vec())
+            .put_object(
+                &path,
+                b"card".to_vec(),
+                wyrd_spec::storage::ObjectDetail::default(),
+            )
             .await
             .expect("nested local write succeeds");
 
         assert_eq!(
             std::fs::read(dir.path().join(full)).expect("written object is readable"),
             b"card"
+        );
+    }
+
+    /// The local atomic write records its object once written, and a full
+    /// inventory refuses it before any byte lands.
+    ///
+    /// # Panics
+    /// Panics when a write misbehaves or the recorded facts differ.
+    #[tokio::test]
+    async fn put_object_local_records_only_written_objects() {
+        let dir = TempDir::new().expect("tempdir");
+        let handle = local_handle(dir.path());
+        let captured = crate::recorded::tests::Captured::new(1);
+        handle.recorder().bind(Arc::new(captured.clone()));
+        let tenant = wyrd_spec::DataTenantId::new_v7();
+        let card = uuid::Uuid::now_v7().to_string();
+        let path = |name: &str| {
+            crate::tenant_path::validate(&crate::tenant_path::build(tenant, &card, name), tenant)
+                .expect("the Card path is valid")
+        };
+
+        handle
+            .put_object(&path("a.txt"), b"abc".to_vec(), ObjectDetail::default())
+            .await
+            .expect("the first write has a slot");
+        let refused = handle
+            .put_object(&path("b.txt"), b"abc".to_vec(), ObjectDetail::default())
+            .await
+            .expect_err("no slot is free");
+
+        assert!(matches!(refused, StorageError::InventoryFull));
+        assert!(!dir.path().join(path("b.txt").full).exists());
+        let facts = captured.facts();
+        assert_eq!(facts.len(), 1, "{facts:?}");
+        assert_eq!(
+            (facts[0].storage_path.as_str(), facts[0].size_bytes),
+            (path("a.txt").full.as_str(), 3)
         );
     }
 
@@ -559,7 +673,11 @@ mod tests {
                 .expect("object path is valid")
         };
         handle
-            .put_object(&path("body"), b"0123456789".to_vec())
+            .put_object(
+                &path("body"),
+                b"0123456789".to_vec(),
+                wyrd_spec::storage::ObjectDetail::default(),
+            )
             .await
             .expect("the object writes");
 
@@ -593,7 +711,14 @@ mod tests {
             crate::tenant_path::validate(&crate::tenant_path::build(tenant, &card, "dir"), tenant)
                 .expect("prefix path is valid");
 
-        handle.put_object(&path, vec![1_u8; 3]).await.expect("put");
+        handle
+            .put_object(
+                &path,
+                vec![1_u8; 3],
+                wyrd_spec::storage::ObjectDetail::default(),
+            )
+            .await
+            .expect("put");
         assert_eq!(handle.get_object(&path).await.expect("get").len(), 3);
         assert_eq!(handle.object_len(&path).await.expect("head"), 3);
         assert_eq!(

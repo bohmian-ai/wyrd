@@ -27,6 +27,8 @@ mod pg_platform_social;
 mod pg_query_compile;
 /// Cross-tenant stored-secret maintenance slots.
 mod pg_stored_secrets;
+/// Tenant resource policy lifecycle, refresh claims, member limit and pricing.
+mod pg_tenant_policies;
 mod pg_tenant_slug;
 mod pg_verification_bindings;
 /// Per-author finding feedback revisions, paging and tenant isolation.

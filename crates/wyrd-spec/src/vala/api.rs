@@ -587,7 +587,7 @@ pub struct PhysicalLayoutWire {
     /// Ordered partition fields; at most three may be declared.
     #[serde(default)]
     pub partition_by: Vec<PartitionFieldWire>,
-    /// Ordered sort keys; at most four may be declared.
+    /// Ordered sort keys; at most five may be declared.
     #[serde(default)]
     pub sort_keys: Vec<SortKeyWire>,
     /// Bloom-filtered columns; at most sixteen may be declared.

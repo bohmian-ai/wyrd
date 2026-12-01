@@ -26,7 +26,8 @@
 //! tenant's writes spread over [`SCRIBE_LANES`] lanes by request or
 //! Verifier execution, so one call's decision and capture, or one
 //! execution's inputs and result, keep their order while different calls
-//! and executions are written concurrently. These producer lanes are not
+//! and executions are written concurrently; pull request review history
+//! has a lane of its own, so no Verifier write waits behind it. These producer lanes are not
 //! Scribe shards: Scribe routes every frame it admits by its own key. Each
 //! delivery, from the start of its encoding until Scribe answers it, holds
 //! one of the process's [`SCRIBE_DELIVERIES`] permits, so encoding work a
@@ -91,8 +92,8 @@ use vala_bifrost_redux::tables::storage::ObjectsTable;
 use vala_bifrost_redux::tables::traces::project_resource_spans;
 use vala_bifrost_redux::tables::{
     ApprovalsTable, AuditLogTable, DomainTable, EvidenceTable, ExecutionEventsTable,
-    ExecutionInputsTable, ExecutionOutputsTable, QueryProfilesTable, ResultsTable, RumEventsTable,
-    SpansTable, UsageHourlyTable,
+    ExecutionInputsTable, ExecutionOutputsTable, PullRequestReviewsTable, QueryProfilesTable,
+    ResultsTable, RumEventsTable, SpansTable, UsageHourlyTable,
 };
 use wyrd_queue::variant::EncodedVariant;
 use wyrd_runtime::outbox::{LossReason, Outbox, OutboxLimits, OutboxSink, Reservation, count_lost};
@@ -137,9 +138,17 @@ pub type ScribeOutbox = Outbox<ScribeSink>;
 /// Most slices written at once, across every tenant and lane.
 pub(crate) const SCRIBE_WRITERS: usize = 4;
 
-/// Lanes each tenant's Scribe writes spread over; see
-/// [`ScribeSink::lane`].
-pub(crate) const SCRIBE_LANES: usize = 4;
+/// Lanes each tenant's Scribe writes spread over: [`HASHED_LANES`] shared
+/// by key, then [`PULL_REQUEST_HISTORY_LANE`]; see [`ScribeSink::lane`].
+pub(crate) const SCRIBE_LANES: usize = HASHED_LANES + 1;
+
+/// Lanes a tenant's keyed writes are hashed over.
+const HASHED_LANES: usize = 4;
+
+/// The lane of every pull request review history row, apart from the
+/// hashed lanes, so a slow, refused or retried history write never holds
+/// back a Verifier execution's inputs, state or result behind it.
+const PULL_REQUEST_HISTORY_LANE: u64 = HASHED_LANES as u64;
 
 pub(crate) const SCRIBE_CAPACITY: usize = 1 << 20;
 
@@ -338,8 +347,10 @@ pub enum ScribeWrite {
     },
     /// One first-wins acceptance, staged as its row of `table`: a
     /// subscriber's acceptance of published deferred evidence
-    /// ([`ScribeTable::Evidence`]) or a decision of an approval occurrence
-    /// ([`ScribeTable::Approvals`]).
+    /// ([`ScribeTable::Evidence`]), a decision of an approval occurrence
+    /// ([`ScribeTable::Approvals`]), a GitHub delivery outcome
+    /// ([`ScribeTable::ExecutionEvents`]), or one execution admitted for a
+    /// pull request review generation ([`ScribeTable::PullRequestReviews`]).
     ///
     /// The acceptance is its own frame and its own Scribe batch, identified
     /// by `batch`, which the accepted identity derives, so a resubmission
@@ -347,8 +358,7 @@ pub enum ScribeWrite {
     /// different content under the same identity is refused as a batch
     /// conflict. Its batch fence is [`fenced_batch_id`].
     Fenced {
-        /// The destination, [`ScribeTable::Evidence`] or
-        /// [`ScribeTable::Approvals`].
+        /// The destination, one of those listed above.
         table: ScribeTable,
         /// The acceptance's batch identity.
         batch: Uuid,
@@ -741,7 +751,8 @@ impl ScribeWrite {
 
 /// The destinations the Scribe outbox writes: retained audit history and
 /// executed query profiles, the two gateway capture tables, the four Verifier
-/// tables, the storage object inventory, and the tenant usage table.
+/// tables, the storage object inventory, the tenant usage table, and the pull
+/// request review generations.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ScribeTable {
     /// `bifrost.system.audit_log`, one row per authorization decision.
@@ -775,11 +786,14 @@ pub enum ScribeTable {
     /// `bifrost.system.usage_hourly`, one row per tenant, ingestion hour,
     /// source, and meter version of a usage delivery.
     UsageHourly,
+    /// `bifrost.github.pull_request_reviews`, one row per execution admitted
+    /// for a pull request review generation.
+    PullRequestReviews,
 }
 
 impl ScribeTable {
     /// Every destination, in a fixed order.
-    const ALL: [Self; 13] = [
+    const ALL: [Self; 14] = [
         Self::AuditLog,
         Self::QueryProfiles,
         Self::Calls,
@@ -793,6 +807,7 @@ impl ScribeTable {
         Self::Approvals,
         Self::RumEvents,
         Self::UsageHourly,
+        Self::PullRequestReviews,
     ];
 
     /// Fully qualified table name, which the peer RPC carries.
@@ -812,6 +827,7 @@ impl ScribeTable {
             Self::Approvals => "bifrost.verification.approvals",
             Self::RumEvents => "bifrost.rum.events",
             Self::UsageHourly => wyrd_spec::usage::USAGE_HOURLY_TABLE,
+            Self::PullRequestReviews => "bifrost.github.pull_request_reviews",
         }
     }
 
@@ -848,6 +864,9 @@ impl ScribeTable {
             Self::Approvals => TableRef::new(BifrostNamespace::Verification, ApprovalsTable::NAME),
             Self::RumEvents => TableRef::new(BifrostNamespace::Rum, RumEventsTable::NAME),
             Self::UsageHourly => TableRef::new(BifrostNamespace::Audit, UsageHourlyTable::NAME),
+            Self::PullRequestReviews => {
+                TableRef::new(BifrostNamespace::Github, PullRequestReviewsTable::NAME)
+            }
         }
     }
 }
@@ -1709,10 +1728,10 @@ impl ScribeSink {
                 ScribeWrite::Fenced { batch, .. } | ScribeWrite::Rum { batch, .. } => Some(*batch),
                 ScribeWrite::UsageDelivery { delivery, .. } => Some(*delivery),
                 // An object intake travels under its own stable fence, so a
-                // retried completion is absorbed rather than counted again.
+                // retried completion is absorbed rather than recorded again.
                 ScribeWrite::Object { row, .. } => row
                     .text(vala_bifrost_redux::tables::storage::INTAKE_ID)
-                    .map(crate::components::storage::inventory::ObjectIntake::batch_key),
+                    .map(crate::components::storage::inventory::intake_batch_key),
                 ScribeWrite::ExecutionInputs { row, .. }
                     if row.row.text("origin") == Some("pull_request") =>
                 {
@@ -2283,16 +2302,20 @@ impl OutboxSink for ScribeSink {
     /// different calls spread. A Verifier execution's inputs record and its
     /// result lane by their `execution_id`, so the inputs, staged first,
     /// commit no later than the result while different executions spread. A
-    /// queued execution's inputs record lanes as
-    /// [`SubmissionSink::admission_lane`] does, so requests sharing an
-    /// idempotency key, or a tenant's scheduled and group candidates, are acknowledged, and
-    /// handed to that outbox, in arrival order; its result is staged only
+    /// queued execution's inputs record lanes by
+    /// [`SubmissionSink::admission_lane`] over the hashed lanes, so requests
+    /// sharing an idempotency key, or a tenant's scheduled and group
+    /// candidates, are acknowledged, and handed to that outbox, in arrival
+    /// order; its result is staged only
     /// after the execution was admitted. A revision of an execution's state
     /// lanes by its `execution_id`, so different executions' revisions are
     /// written concurrently. A storage object write lanes by its
     /// `storage_path`, so one object's completion and deletion keep their
-    /// order. Server spans take lane 0. No reader relies on cross-batch commit
-    /// order: group lists order by the recorded input time or a declared key.
+    /// order. Server spans take lane 0. A pull request review history row
+    /// takes [`PULL_REQUEST_HISTORY_LANE`], which no other write shares,
+    /// because no Verifier stage waits for PR history. No reader relies on
+    /// cross-batch commit order: group lists order by the recorded input
+    /// time or a declared key.
     fn lane(item: &ScribeWrite) -> u64 {
         let execution;
         let key = match item {
@@ -2307,10 +2330,11 @@ impl OutboxSink for ScribeSink {
             ScribeWrite::ExecutionInputs {
                 queued: Some((_, queued)),
                 ..
-            } => return SubmissionSink::admission_lane(&queued.admission),
+            } => return SubmissionSink::admission_lane(&queued.admission) % HASHED_LANES as u64,
             ScribeWrite::ExecutionInputs { row, .. } => row.row.text("execution_id"),
             ScribeWrite::Object { row, .. } => row.text("storage_path"),
             ScribeWrite::Fenced { table, row, .. } => match table {
+                ScribeTable::PullRequestReviews => return PULL_REQUEST_HISTORY_LANE,
                 ScribeTable::Evidence => row.text("commit"),
                 _ => row.text("execution_id"),
             },
@@ -2331,7 +2355,7 @@ impl OutboxSink for ScribeSink {
         key.map_or(0, |key| {
             let mut hasher = DefaultHasher::new();
             key.hash(&mut hasher);
-            hasher.finish()
+            hasher.finish() % HASHED_LANES as u64
         })
     }
 
@@ -2518,9 +2542,11 @@ mod tests {
     use crate::components::gateway::CallCapture;
     use crate::components::gateway::capture_tests::{facts, policy};
     use crate::components::gateway::recording::{Received, RecordingScribe, TableGate};
-    use crate::components::storage::inventory::{ObjectFact, ObjectOrigin, ObjectState};
     use crate::grpc::capture_peer::ScribeCapturePeerGrpc;
     use crate::verification::results::{InputRecord, ResultPayloadBuilder, ResultRun};
+    use wyrd_spec::storage::{
+        ObjectDetail, ObjectFact, ObjectOrigin, ObjectState, StorageBackendKind,
+    };
 
     /// One validated `Metadata` capture for `tenant`: a call row naming its
     /// own admitting request and one attempt span.
@@ -2834,6 +2860,75 @@ mod tests {
             .collect();
         assert!(lanes.len() > 1, "one tenant's calls spread over lanes");
         assert_eq!(ScribeSink::lane(&ScribeWrite::Audit(None)), 0);
+    }
+
+    /// A queued execution's inputs record never takes the pull request
+    /// history lane, so held PR history never delays verification
+    /// admission, and every submission under one key keeps one lane, so its
+    /// retries are acknowledged in arrival order.
+    ///
+    /// # Panics
+    ///
+    /// Panics when a queued inputs record selects the history lane or one
+    /// key's records are split across lanes.
+    #[tokio::test]
+    async fn queued_inputs_stay_off_the_history_lane() {
+        use wyrd_sql::WyrdPostgres;
+        use wyrd_sql::queries::verifier_executions::{Admission, Submission};
+
+        use super::{PULL_REQUEST_HISTORY_LANE, Queued, SubmissionSink};
+        use crate::verification::submissions::tests::submissions;
+
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy_with(sqlx::postgres::PgConnectOptions::new());
+        let queue = SubmissionSink::outbox(
+            WyrdPostgres::from_pools(pool, None),
+            ScribeSink::bounded_outbox(
+                None,
+                BIFROST_INGEST_REQUEST_LIMIT_BYTES,
+                ScribeSink::DEFAULT_LIMITS,
+                None,
+                None,
+            ),
+        );
+        let lane = |submission: Submission| {
+            let ScribeWrite::ExecutionInputs {
+                row, attribution, ..
+            } = direct_inputs(submission.execution_id, background())
+            else {
+                unreachable!("direct_inputs builds an inputs record");
+            };
+            let write = ScribeWrite::ExecutionInputs {
+                row,
+                attribution,
+                queued: Some((
+                    queue.reserve(1).expect("an empty queue admits one"),
+                    Box::new(Queued {
+                        admission: Admission::Submitted(submission),
+                        claim: None,
+                        reply: None,
+                    }),
+                )),
+            };
+            ScribeSink::lane(&write) % SCRIBE_LANES as u64
+        };
+        let mut homes: HashMap<String, u64> = HashMap::new();
+        for submission in submissions(256, Some(31)) {
+            let key = submission.key.as_ref().expect("keyed").key.clone();
+            let lane = lane(submission);
+            assert_ne!(
+                lane, PULL_REQUEST_HISTORY_LANE,
+                "a keyed submission took PR history"
+            );
+            assert_eq!(*homes.entry(key).or_insert(lane), lane, "a key was split");
+        }
+        for submission in submissions(256, None) {
+            assert_ne!(
+                lane(submission),
+                PULL_REQUEST_HISTORY_LANE,
+                "an unkeyed submission took PR history"
+            );
+        }
     }
 
     /// One direct execution's inputs record with no declarations, attributed
@@ -3499,32 +3594,25 @@ mod tests {
 
     /// One completed storage object write at `path`, and the receiver its
     /// acknowledgement fires.
-    ///
-    /// # Panics
-    ///
-    /// Panics when the fact does not project.
     fn object(path: &str) -> (ScribeWrite, tokio::sync::oneshot::Receiver<()>) {
         let fact = ObjectFact {
             storage_path: path.to_owned(),
-            upload_id: None,
-            backend: "local".to_owned(),
-            sha256: Some(base64::engine::general_purpose::STANDARD.encode([7; 32])),
+            backend: StorageBackendKind::Local,
             size_bytes: 1,
-            content_type: None,
-            sse_marker: None,
             origin: ObjectOrigin::CardFile,
+            state: ObjectState::Completed,
+            recorded_at: chrono::Utc::now(),
             card_uid: Some(uid()),
             relative_path: Some("a.txt".to_owned()),
-            state: ObjectState::Completed,
-            intake: None,
+            detail: ObjectDetail {
+                attribution: Some(background()),
+                sha256: Some(base64::engine::general_purpose::STANDARD.encode([7; 32])),
+                ..ObjectDetail::default()
+            },
         };
-        let (sender, acked) = tokio::sync::oneshot::channel();
-        let write = ScribeWrite::Object {
-            row: fact.row().expect("the fact projects"),
-            attribution: background(),
-            acked: Mutex::new(Some(sender)),
-        };
-        (write, acked)
+        let (acked, receiver) = tokio::sync::oneshot::channel();
+        let write = ScribeWrite::from(wyrd_runtime::objects::StagedObject { fact, acked });
+        (write, receiver)
     }
 
     /// Whether `acked` has not fired yet.

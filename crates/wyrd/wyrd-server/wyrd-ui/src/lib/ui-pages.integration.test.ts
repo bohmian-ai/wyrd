@@ -5733,7 +5733,7 @@ routed('an administrator reads Gateway calls, prices a model, saves limits and b
     expect(await page.getByTestId('status-limits').textContent()).toContain('No changes.');
     expect(reloads).toEqual([]);
     const stored = await governance();
-    expect(stored.budgets).toEqual([{ subject: 'tenant', period: 'calendar_month_utc', amount: '50', currency: 'USD' }]);
+    expect(stored.budgets).toEqual([{ subject: 'tenant', target: 'all', period: 'calendar_month_utc', amount: '50', currency: 'USD', on_exhaustion: 'allow_and_report' }]);
     expect(stored.limits).toHaveLength(1);
     expect(stored.pricing).toHaveLength(1);
     // A bounded, priced call is charged to the budget; the row shows enforcement's facts, which an unsaved edit leaves alone.
@@ -5741,9 +5741,9 @@ routed('an administrator reads Gateway calls, prices a model, saves limits and b
     await page.reload();
     expect(await page.getByTestId('unpriced-month').textContent()).toContain('2 calls this month had no usable price.');
     const quota = (await status()).quotas.find((q) => typeof q.scope !== 'string' && 'budget' in q.scope)!;
-    expect(quota).toMatchObject({ limit: '50', currency: 'USD', refusal_code: 'WYRD_GATEWAY_429_BUDGET_EXCEEDED', approximate: true });
+    expect(quota).toMatchObject({ limit: '50', currency: 'USD', refusal_code: null, approximate: true });
     expect(Number(quota.consumed)).toBeGreaterThan(0);
-    const facts = `Limit ${fmtMoney('50', 'USD')}, ${fmtMoney(quota.remaining!, 'USD')} left · resets ${fmtWhen(Date.parse(quota.resets_at!))}, then refused with WYRD_GATEWAY_429_BUDGET_EXCEEDED · approximate across servers, refreshed ${fmtClock(Date.parse(quota.refreshed_at!))} UTC`;
+    const facts = `Limit ${fmtMoney('50', 'USD')}, ${fmtMoney(quota.remaining!, 'USD')} left · resets ${fmtWhen(Date.parse(quota.resets_at!))}, then reported, not refused · approximate across servers, refreshed ${fmtClock(Date.parse(quota.refreshed_at!))} UTC`;
     const shown = async () => [(await budgets.getByTestId('spent').textContent())!.trim(), (await budgets.getByTestId('budget-enforcement').textContent())!.replace(/\s+/g, ' ').trim()];
     expect(await shown()).toEqual([fmtMoney(quota.consumed!, 'USD'), facts]);
     await budgets.getByLabel('Amount in USD').fill('75');

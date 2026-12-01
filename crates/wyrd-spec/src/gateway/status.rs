@@ -13,9 +13,10 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 use super::{
-    CurrencyCode, GatewayBudgetPeriod, GatewayDecimal, GatewayLimitSubject, GatewayPolicySubject,
-    GatewayPolicyTarget, GatewayPriceRate, ModelRef,
+    CurrencyCode, GatewayLimitSubject, GatewayPolicySubject, GatewayPolicyTarget, GatewayPriceRate,
+    ModelRef,
 };
+use crate::accounting::{AccountingPeriod, Decimal};
 use crate::ids::ProviderDeploymentName;
 
 /// Tenant Gateway status as one replica's enforcement owners hold it.
@@ -129,8 +130,10 @@ pub enum GatewayQuotaScope {
     Budget {
         /// Budgeted principals.
         subject: GatewayPolicySubject,
+        /// Budgeted calls.
+        target: GatewayPolicyTarget,
         /// Accounting period.
-        period: GatewayBudgetPeriod,
+        period: AccountingPeriod,
     },
 }
 
@@ -160,17 +163,19 @@ pub struct GatewayQuotaView {
     /// Measured quantity.
     pub measure: GatewayQuotaMeasure,
     /// Configured limit.
-    pub limit: GatewayDecimal,
+    pub limit: Decimal,
     /// Current consumption, or null when this replica holds no usable view.
-    pub consumed: Option<GatewayDecimal>,
+    pub consumed: Option<Decimal>,
     /// Limit minus consumption floored at zero, or null when unknown.
-    pub remaining: Option<GatewayDecimal>,
+    pub remaining: Option<Decimal>,
     /// Budget currency; null for limits.
     pub currency: Option<CurrencyCode>,
     /// When the window or period resets; null for concurrency.
     pub resets_at: Option<DateTime<Utc>>,
-    /// Stable error code a covered call is refused with when exhausted.
-    pub refusal_code: String,
+    /// Stable error code a covered call is refused with when exhausted, or
+    /// null for a budget that reports spend past its amount without
+    /// refusing.
+    pub refusal_code: Option<String>,
     /// When the shared view of other replicas was last refreshed, or null
     /// when it is not loaded; consumption older than 30 seconds is refused
     /// by enforcement as unhealthy.

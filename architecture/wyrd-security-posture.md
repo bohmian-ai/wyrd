@@ -972,8 +972,17 @@ PermissionScope is a closed domain-tagged union:
 - `Tool(BuiltinTool)` addresses one exact built-in tool.
 
 `usage:read` is `All`-scoped within the verified tenant and reads only that
-tenant's accepted-ingress totals, freshness and stored bytes. Each check is
+tenant's accepted-ingress totals, freshness, stored bytes and storage
+accrued over the range. Each check is
 audited; it never reads another tenant's usage or the delivery queues.
+
+`storage:delete` is explicit-only and `All`-scoped within the verified tenant:
+only a grant that names `storage` and `delete` satisfies it. The built-in
+admin wildcard, any `storage:*` or `*:delete` wildcard, and `verifier:run`
+never do, and delegation never mints it from a wildcard. It authorizes
+`DELETE /v1/storage/files/{upload_id}` for a completed File bound to no Card;
+another tenant's File is not found and a Card-owned File is refused. Each
+check is audited.
 
 Bindings apply only to compatible operations at that scope or its applicable
 descendants. Reject unknown, cross-tenant and wholly inapplicable assignments;
@@ -1256,6 +1265,15 @@ is not an SSRF control.
   deployment-configured horizon. Forge alone enumerates policies across
   tenants, through one named `OperatorPool` read, and re-reads a table's
   policy under its claim before removing data.
+- Tenant resource policy is tenant state under forced RLS. `policy:read` and
+  `policy:write`, held by the tenant `admin` role, read the effective policy
+  and replace only the tenant's own resource rules at an expected revision.
+  The operator's rules, retention ceilings included, and resource pricing are
+  written only on the platform plane under `/platform/tenants/{tenant_id}`,
+  in an operator session; protect triggers refuse a tenant session that
+  tries. Each plane refuses the other's credential. The background refresh
+  and the replica cache read across tenants only through named
+  `OperatorPool` operations fenced by lease and revision.
 - Bifrost object keys, Iceberg namespaces, WAL, staged runs, Scribe objects,
   Oracle spill, caches, and telemetry are tenant-qualified.
 - Encryption keys are scoped so compromise or erasure of one tenant does not

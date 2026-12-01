@@ -229,7 +229,7 @@ def test_a_person_approves_the_pending_signoff(
     ):
         assert time.monotonic() < deadline, before
         time.sleep(0.1)
-    assert before["pull_request"]["members"] == [execution_id]
+    assert before["pull_request"]["head"]["sha"] == HEAD
     server.remove_settled_execution_row(execution_id)
     after = repository_reader.status()
     assert after["status"] == "completed"

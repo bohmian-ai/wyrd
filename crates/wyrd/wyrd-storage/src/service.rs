@@ -11,6 +11,7 @@ use sqlx::types::Uuid;
 use tracing::instrument;
 use url::form_urlencoded::byte_serialize;
 use wyrd_spec::DataTenantId;
+use wyrd_spec::auth::Attribution;
 use wyrd_spec::error::WyrdError;
 use wyrd_spec::error::storage::WyrdStorageError;
 use wyrd_spec::ids::CardUid;
@@ -18,9 +19,9 @@ use wyrd_spec::ids::IdempotencyKey;
 use wyrd_spec::registry::StoredArtifactEntry;
 use wyrd_spec::storage::{
     AbortResponse, AzureBlockBlobComplete, DownloadInitRequest, DownloadInitResponse, DownloadPlan,
-    MultipartComplete, PartUrlResponse, StorageBackendKind, StoredObjectRef, UploadCompleteRequest,
-    UploadCompleteResponse, UploadId, UploadIdParseError, UploadInitRequest, UploadInitResponse,
-    UploadPlan, WireProtocol,
+    MultipartComplete, ObjectDetail, ObjectState, PartUrlResponse, StorageBackendKind,
+    StoredObjectRef, UploadCompleteRequest, UploadCompleteResponse, UploadId, UploadIdParseError,
+    UploadInitRequest, UploadInitResponse, UploadPlan, WireProtocol,
 };
 use wyrd_sql::queries::storage::multipart_uploads::{self, MultipartUploadRow, UploadStatus};
 use wyrd_sql::{TenantConn, WyrdPostgres};
@@ -28,6 +29,7 @@ use wyrd_sql::{TenantConn, WyrdPostgres};
 use crate::StorageHandle;
 use crate::error::StorageError;
 use crate::plan::{MAX_OBJECT_SIZE_BYTES, PlannedUpload, plan_upload};
+use crate::recorded::ObjectAcks;
 use crate::signer::{CompletePayload, HeadInfo, MultipartInit, UploadPlanReplayInput};
 use crate::tenant_path::{self, TenantPathError, ValidatedPath};
 
@@ -559,7 +561,8 @@ pub async fn upload_complete(
     upload_id: UploadId,
     idempotency_key: Option<IdempotencyKey>,
     body: UploadCompleteRequest,
-) -> Result<UploadCompleteResponse, WyrdError> {
+    attribution: Attribution,
+) -> Result<(UploadCompleteResponse, ObjectAcks), WyrdError> {
     let state = StorageServiceState { storage, postgres };
     let upload_uuid = upload_id_uuid(&upload_id)?;
 
@@ -580,7 +583,19 @@ pub async fn upload_complete(
         row.block_count_planned,
     )?;
     conn.commit().await.map_err(|error| map_sql_error(&error))?;
-    finish_upload(&state, caller, upload_uuid, validated, row, replay, payload).await
+    finish_upload(
+        &state,
+        caller,
+        upload_uuid,
+        validated,
+        row,
+        Completion {
+            replay,
+            payload,
+            attribution,
+        },
+    )
+    .await
 }
 
 /// Complete an upload on the server's behalf, without a client payload.
@@ -602,7 +617,8 @@ pub async fn reconcile_upload(
     postgres: &WyrdPostgres,
     caller: &StorageCaller,
     upload_id: UploadId,
-) -> Result<UploadCompleteResponse, WyrdError> {
+    attribution: Attribution,
+) -> Result<(UploadCompleteResponse, ObjectAcks), WyrdError> {
     let state = StorageServiceState { storage, postgres };
     let upload_uuid = upload_id_uuid(&upload_id)?;
     let mut conn = state.storage_tenant_conn(caller.data_tenant_id).await?;
@@ -617,17 +633,42 @@ pub async fn reconcile_upload(
         _ => return Err(WyrdStorageError::UploadNotPending.into()),
     };
     let validated = row_path(&row, caller.data_tenant_id)?;
-    finish_upload(&state, caller, upload_uuid, validated, row, replay, payload).await
+    finish_upload(
+        &state,
+        caller,
+        upload_uuid,
+        validated,
+        row,
+        Completion {
+            replay,
+            payload,
+            attribution,
+        },
+    )
+    .await
+}
+
+/// How one [`finish_upload`] call completes its upload.
+struct Completion {
+    /// Whether the upload already completed, so only verification reruns.
+    replay: bool,
+    /// The backend commit payload, `None` when the protocol needs none.
+    payload: Option<CompletePayload>,
+    /// The principals the completed object's inventory fact is stamped with.
+    attribution: Attribution,
 }
 
 /// Commit, verify, and record one upload's completion.
 ///
-/// `replay` marks an already completed upload, which re-verifies the stored
-/// object without a backend commit; otherwise `payload` is the backend
-/// commit payload, `None` when the protocol needs none.
+/// The inventory fact is reserved before the backend commit, so a full
+/// inventory refuses the completion before anything changes, and staged
+/// once the completion is durable, stamped with its commit instant so a
+/// replay stages the identical intake fact. The returned acknowledgement is
+/// the caller's to wait for.
 ///
 /// # Errors
-/// Returns the backend commit, head, size, encryption, or persistence
+/// Returns `WYRD_STORAGE_503_BACKEND_UNAVAILABLE` when no inventory slot is
+/// free, and the backend commit, head, size, encryption, or persistence
 /// failure; each verification failure marks the upload failed first.
 async fn finish_upload(
     state: &StorageServiceState<'_>,
@@ -635,11 +676,22 @@ async fn finish_upload(
     upload_uuid: Uuid,
     validated: ValidatedPath,
     row: MultipartUploadRow,
-    replay: bool,
-    payload: Option<CompletePayload>,
-) -> Result<UploadCompleteResponse, WyrdError> {
-    if !replay {
-        complete_backend_upload(state, caller, upload_uuid, &validated, &row, payload).await?;
+    completion: Completion,
+) -> Result<(UploadCompleteResponse, ObjectAcks), WyrdError> {
+    let pending = state
+        .storage
+        .reserve_fact(&validated)
+        .map_err(map_storage_error)?;
+    if !completion.replay {
+        complete_backend_upload(
+            state,
+            caller,
+            upload_uuid,
+            &validated,
+            &row,
+            completion.payload,
+        )
+        .await?;
     }
     let head = verified_object_head(state, caller, upload_uuid, &validated, &row).await?;
     verify_object_head(state, caller, upload_uuid, &validated, &row, &head).await?;
@@ -648,16 +700,32 @@ async fn finish_upload(
     let completed_at = persist_completed_upload(&mut conn, upload_uuid, &row).await?;
     conn.commit().await.map_err(|error| map_sql_error(&error))?;
 
-    Ok(UploadCompleteResponse {
-        stored: StoredObjectRef {
-            storage_path: validated.full,
-            size_bytes: head.size_bytes,
-            sha256: row.expected_sha256,
-            content_type: head.content_type.or(row.content_type),
-            sse_marker: head.sse_marker,
-            created_at: completed_at,
-        },
-    })
+    let stored = StoredObjectRef {
+        storage_path: validated.full,
+        size_bytes: head.size_bytes,
+        sha256: row.expected_sha256,
+        content_type: head.content_type.or(row.content_type),
+        sse_marker: head.sse_marker,
+        created_at: completed_at,
+    };
+    let mut acks = ObjectAcks::default();
+    if let Some(pending) = pending {
+        let upload_id = UploadId::from_uuid(upload_uuid).to_string();
+        acks.push(pending.confirm(
+            ObjectState::Completed,
+            stored.size_bytes,
+            ObjectDetail {
+                attribution: Some(completion.attribution),
+                upload_id: Some(upload_id.clone()),
+                sha256: Some(stored.sha256.clone()),
+                content_type: stored.content_type.clone(),
+                sse_marker: stored.sse_marker.clone(),
+                intake_id: Some(upload_id),
+                recorded_at: Some(completed_at),
+            },
+        ));
+    }
+    Ok((UploadCompleteResponse { stored }, acks))
 }
 
 /// A File the server itself produced, stored by [`put_file`].
@@ -677,7 +745,7 @@ pub struct StoredFile {
 /// The server already holds the bytes, so no upload session exists: the
 /// size limit, tenant evidence path, backend write, and head verification
 /// of [`file_upload_init`] and [`reconcile_upload`] run without their
-/// session SQL. Recording the File in the object inventory is the caller's.
+/// session SQL. The write records the File's intake under `attribution`.
 ///
 /// # Errors
 /// Returns the size-limit refusal, the backend write or head failure, and
@@ -688,6 +756,7 @@ pub async fn put_file(
     caller: &StorageCaller,
     sha256: &wyrd_spec::auth::Sha256Hex,
     bytes: Vec<u8>,
+    attribution: Attribution,
 ) -> Result<StoredFile, WyrdError> {
     let expected = bytes.len() as u64;
     plan_upload(
@@ -703,8 +772,18 @@ pub async fn put_file(
     })?;
     let upload_id = UploadId::new();
     let validated = tenant_path::evidence(caller.data_tenant_id, sha256, &upload_id);
+    let digest = base64::engine::general_purpose::STANDARD.encode(sha256.as_bytes());
+    let created_at = chrono::Utc::now();
+    let detail = ObjectDetail {
+        attribution: Some(attribution),
+        upload_id: Some(upload_id.to_string()),
+        sha256: Some(digest.clone()),
+        intake_id: Some(upload_id.to_string()),
+        recorded_at: Some(created_at),
+        ..ObjectDetail::default()
+    };
     storage
-        .put_object(&validated, bytes)
+        .put_object(&validated, bytes, detail)
         .await
         .map_err(map_storage_error)?;
     let head = storage
@@ -720,12 +799,77 @@ pub async fn put_file(
         stored: StoredObjectRef {
             storage_path: validated.full,
             size_bytes: head.size_bytes,
-            sha256: base64::engine::general_purpose::STANDARD.encode(sha256.as_bytes()),
+            sha256: digest,
             content_type: head.content_type,
             sse_marker: head.sse_marker,
-            created_at: chrono::Utc::now(),
+            created_at,
         },
     })
+}
+
+/// Delete standalone verification File `upload_id` of the caller's tenant:
+/// its object, through the recorded store, which records the confirmed
+/// deletion, and then any upload metadata.
+///
+/// A completed File upload resolves through its upload session; a
+/// Card-owned upload is refused, since Card files are deleted with their
+/// Card. A File the server produced with [`put_file`] has no session and
+/// resolves through `produced`, which returns its recorded tenant File
+/// object, or `None` when none is available. A retry after a partial failure
+/// finds the metadata or record still present and finishes the deletion;
+/// once both are gone the File no longer exists. The caller authorizes
+/// `storage:delete` first.
+///
+/// # Errors
+/// Returns `WYRD_STORAGE_400_INVALID_UPLOAD_ID` for an identifier this server
+/// never minted, `WYRD_STORAGE_404_UPLOAD_NOT_FOUND` for an upload absent
+/// from the caller's tenant or not completed,
+/// `WYRD_STORAGE_409_UPLOAD_CARD_OWNED` for a Card's upload, the errors of
+/// `produced`, the retryable refusal of a full inventory, and the mapped
+/// backend or SQL failure.
+#[instrument(skip(storage, postgres, caller, produced), fields(tenant = %caller.data_tenant_id, upload_id = %upload_id))]
+pub async fn delete_file(
+    storage: &StorageHandle,
+    postgres: &WyrdPostgres,
+    caller: &StorageCaller,
+    upload_id: &UploadId,
+    produced: impl AsyncFnOnce() -> Result<Option<ValidatedPath>, WyrdError>,
+) -> Result<(), WyrdError> {
+    let upload_uuid = upload_id_uuid(upload_id)?;
+    let mut conn = postgres
+        .tenant_conn(caller.data_tenant_id)
+        .await
+        .map_err(|error| map_sql_error(&error))?;
+    let row = multipart_uploads::find_by_id(&mut conn, upload_uuid)
+        .await
+        .map_err(|error| map_sql_error(&error))?;
+    conn.commit().await.map_err(|error| map_sql_error(&error))?;
+    let Some(row) = row else {
+        let validated = produced().await?.ok_or(WyrdStorageError::UploadNotFound)?;
+        return storage
+            .delete_object(&validated)
+            .await
+            .map_err(map_storage_error);
+    };
+    if row.card_uid.is_some() {
+        return Err(WyrdStorageError::UploadCardOwned.into());
+    }
+    if row.status != UploadStatus::Completed {
+        return Err(WyrdStorageError::UploadNotFound.into());
+    }
+    let validated = row_path(&row, caller.data_tenant_id)?;
+    storage
+        .delete_object(&validated)
+        .await
+        .map_err(map_storage_error)?;
+    let mut conn = postgres
+        .tenant_conn(caller.data_tenant_id)
+        .await
+        .map_err(|error| map_sql_error(&error))?;
+    multipart_uploads::delete_file_upload(&mut conn, upload_uuid)
+        .await
+        .map_err(|error| map_sql_error(&error))?;
+    conn.commit().await.map_err(|error| map_sql_error(&error))
 }
 
 /// Abort an in-flight upload; an already terminal upload answers
@@ -1915,6 +2059,65 @@ mod tests {
         let json = serde_json::to_value(plan).expect("plan serializes");
 
         assert_eq!(json["protocol"], "single_put");
+    }
+
+    /// A server-side File put never repeats an effect: each call, even of the
+    /// same bytes, mints a new upload identity and evidence path, and records
+    /// one fact for that path stamped with the File's own creation instant.
+    ///
+    /// # Panics
+    /// Panics when a put fails or the recorded facts differ.
+    #[tokio::test]
+    async fn put_file_writes_a_new_object_identity_on_every_call() {
+        let root = tempfile::tempdir().expect("temp dir");
+        let storage = StorageHandle::from_settings(StorageSettings {
+            backend: BackendConfig::Local {
+                root: root.path().to_path_buf(),
+            },
+            require_encryption: false,
+            presign_ttl: Duration::from_mins(10),
+            part_size_bytes: 16 * 1024 * 1024,
+            multipart_threshold_bytes: 100 * 1024 * 1024,
+        })
+        .await
+        .expect("local storage handle");
+        let captured = crate::recorded::tests::Captured::new(2);
+        storage
+            .recorder()
+            .bind(std::sync::Arc::new(captured.clone()));
+        let caller = StorageCaller {
+            data_tenant_id: DataTenantId::new_v7(),
+        };
+        let bytes = b"verification output".to_vec();
+        let sha256 = wyrd_spec::auth::Sha256Hex::digest(&bytes);
+
+        let mut files = Vec::new();
+        for _ in 0..2 {
+            files.push(
+                put_file(
+                    &storage,
+                    &caller,
+                    &sha256,
+                    bytes.clone(),
+                    Attribution::unresolved(),
+                )
+                .await
+                .expect("the File stores"),
+            );
+        }
+
+        assert_ne!(files[0].upload_id, files[1].upload_id);
+        assert_ne!(files[0].stored.storage_path, files[1].stored.storage_path);
+        let recorded: Vec<_> = captured
+            .facts()
+            .into_iter()
+            .map(|fact| (fact.storage_path, fact.recorded_at))
+            .collect();
+        let stored: Vec<_> = files
+            .iter()
+            .map(|file| (file.stored.storage_path.clone(), file.stored.created_at))
+            .collect();
+        assert_eq!(recorded, stored);
     }
 
     /// A local upload plan targets the root-relative mounted blob route.

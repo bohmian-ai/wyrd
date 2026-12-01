@@ -222,7 +222,7 @@ impl InputRow {
         }
     }
 
-    /// A pull-request record's frozen PR source, generation and members,
+    /// A pull-request record's frozen source pins its extractor reads,
     /// `None` for any other origin.
     ///
     /// # Errors

@@ -51,9 +51,9 @@ mod approvals;
 mod pull_requests;
 
 pub use pull_requests::{
-    PullRequestBaseline, PullRequestBinding, PullRequestEnd, PullRequestExecution,
-    PullRequestGeneration, PullRequestHistory, PullRequestKey, PullRequestTarget, access_lost,
-    superseded,
+    PullRequestBaseline, PullRequestBinding, PullRequestCause, PullRequestEnd,
+    PullRequestExecution, PullRequestGeneration, PullRequestHistory, PullRequestKey,
+    PullRequestPins, PullRequestTarget, access_lost, superseded,
 };
 
 /// Resolve a binding target's frozen identities and readiness.
@@ -1409,6 +1409,9 @@ pub enum ScheduleSkip {
     Refused(EnqueueRefusal),
     /// The stored schedule no longer parses; the cursor was disarmed.
     InvalidSchedule,
+    /// An exhausted tenant resource budget with an explicit `reject` refused
+    /// the occurrence's new work.
+    BudgetRejected,
 }
 
 /// What a claimed due occurrence calls for, decided before any authority is
@@ -2496,10 +2499,12 @@ impl VerifierExecutionQueue {
     /// `authority`, the owner's resolved authority with the SYSTEM actor, and
     /// returned as [`DueSettlement::Candidate`] without any write: its cursor
     /// moves only when [`Self::accept_scheduled`] admits it after Scribe
-    /// acknowledges its input record. Every other tick settles here: without
-    /// `authority` the occurrence is skipped as
-    /// [`ScheduleSkip::AuthorityUnavailable`] rather than run under any other
-    /// identity, and inactive, unready, missed, and already-executed
+    /// acknowledges its input record. Every other tick settles here: when
+    /// `authority` is the skip the caller decided instead, such as
+    /// [`ScheduleSkip::AuthorityUnavailable`] or
+    /// [`ScheduleSkip::BudgetRejected`], an occurrence that would run is
+    /// skipped with it rather than run under any other identity, and
+    /// inactive, unready, missed, and already-executed
     /// occurrences are skipped without backfill. Each such tick moves the
     /// cursor to the first boundary strictly after the schedule clock in the
     /// same transaction, and an unparseable schedule is disarmed. The caller
@@ -2512,7 +2517,7 @@ impl VerifierExecutionQueue {
         &self,
         conn: &mut TenantConn<'_>,
         due: DueBinding,
-        authority: Option<ExecutionAuthority>,
+        authority: Result<ExecutionAuthority, ScheduleSkip>,
     ) -> Result<DueSettlement, SqlxError> {
         timed("schedule_due", async {
             let (outcome, next_run_at) = match due.decision {
@@ -2529,8 +2534,8 @@ impl VerifierExecutionQueue {
                     ..
                 } => {
                     let outcome = match authority {
-                        None => ScheduleOutcome::Skipped(ScheduleSkip::AuthorityUnavailable),
-                        Some(authority) => match self
+                        Err(skip) => ScheduleOutcome::Skipped(skip),
+                        Ok(authority) => match self
                             .prepare_scheduled(
                                 conn,
                                 due.binding_id,
@@ -2577,6 +2582,7 @@ impl VerifierExecutionQueue {
         due: DueBinding,
         authority: Option<ExecutionAuthority>,
     ) -> Result<Admitted<ScheduleTick>, SqlxError> {
+        let authority = authority.ok_or(ScheduleSkip::AuthorityUnavailable);
         let admission = match self.settle_due(conn, due, authority).await? {
             DueSettlement::Settled(tick) => return Ok(Admitted::settled(tick)),
             DueSettlement::Candidate(admission) => admission,
@@ -3418,7 +3424,7 @@ impl VerifierExecutionQueue {
                         .map(|uid| stored(CardUid::from_uuid(uid)))
                         .transpose()?,
                     group: None,
-                    pull_request: row.pull_request.map(|Json(pull_request)| pull_request),
+                    pull_request: row.pull_request.map(|Json(pins)| pins.source),
                     waiting: std::collections::BTreeSet::new(),
                     approvals: Vec::new(),
                     input_waits: Vec::new(),
@@ -3766,7 +3772,7 @@ struct ClaimedRow {
     /// Accepted deployment environment tag.
     deployment_environment: Option<String>,
     /// Admitted pull request pins of a `pull_request` execution.
-    pull_request: Option<Json<PullRequestActivation>>,
+    pull_request: Option<Json<PullRequestPins>>,
     /// Milliseconds the execution was claimable before this claim.
     queue_wait_ms: i64,
     /// Milliseconds since the execution was admitted.
@@ -3788,11 +3794,11 @@ fn frozen_input(
     start: Option<DateTime<Utc>>,
     end: Option<DateTime<Utc>>,
     run_id: Option<String>,
-    pull_request: Option<Json<PullRequestActivation>>,
+    pull_request: Option<Json<PullRequestPins>>,
 ) -> Result<ExecutionInput, SqlxError> {
-    if let (ExecutionOrigin::PullRequest, Some(Json(pull_request))) = (origin, pull_request) {
+    if let (ExecutionOrigin::PullRequest, Some(Json(pins))) = (origin, pull_request) {
         return Ok(ExecutionInput::PullRequest {
-            pull_request: Box::new(pull_request),
+            pull_request: Box::new(pins.source),
         });
     }
     match (origin, start, end) {
@@ -3966,7 +3972,7 @@ struct StatusRow {
     /// Deployment environment tag supplied at acceptance.
     deployment_environment: Option<String>,
     /// Admitted pull request pins of a `pull_request` execution.
-    pull_request: Option<Json<PullRequestActivation>>,
+    pull_request: Option<Json<PullRequestPins>>,
     /// Whether any claim ever set the lease token.
     claimed: bool,
     /// The Verifier's exact registered scope; `None` once its Card is gone.

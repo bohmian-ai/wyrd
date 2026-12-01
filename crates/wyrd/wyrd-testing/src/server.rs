@@ -2756,6 +2756,44 @@ impl WyrdTestServer {
         &self.inner.state
     }
 
+    /// Records one confirmed effect on the managed object at `path` through
+    /// the server's shared storage recorder, exactly as a storage writer
+    /// would after its backend confirmed it, and waits until the inventory
+    /// accepts the fact.
+    ///
+    /// Tests use it to replay a fact that lands late, such as a completion
+    /// acknowledged after its Card was deleted, without touching the bytes.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`WyrdTestServerError::Io`] when `path` is never recorded,
+    /// the inventory is full or unbound, or the fact is not acknowledged.
+    pub async fn record_object_for_test(
+        &self,
+        path: &wyrd_storage::tenant_path::ValidatedPath,
+        state: wyrd_spec::storage::ObjectState,
+        size_bytes: u64,
+        detail: wyrd_spec::storage::ObjectDetail,
+    ) -> Result<(), WyrdTestServerError> {
+        let io = |error: &dyn std::fmt::Display| WyrdTestServerError::Io(error.to_string());
+        let pending = self
+            .inner
+            .state
+            .storage
+            .reserve_fact(path)
+            .map_err(|error| io(&error))?
+            .ok_or_else(|| io(&format!("{} is never recorded", path.full)))?;
+        let mut acks = wyrd_storage::recorded::ObjectAcks::default();
+        acks.push(Some(
+            pending
+                .confirm(state, size_bytes, detail)
+                .ok_or_else(|| io(&"the inventory recorder is unbound"))?,
+        ));
+        acks.wait(Duration::from_secs(30))
+            .await
+            .map_err(|error| io(&error))
+    }
+
     /// Reclaim expired Forge attempts through a production worker instance.
     ///
     /// # Errors
@@ -4476,6 +4514,44 @@ impl WyrdTestServer {
         .execute(&pool)
         .await
         .map_err(sql)?;
+        Ok(())
+    }
+
+    /// Moves every usage pricing revision of `tenant` back `months` UTC
+    /// calendar months.
+    ///
+    /// A pricing write applies from the next UTC month, which a journey
+    /// cannot wait for; moving the scheduled start back is the equivalent of
+    /// the operator having written it `months` months earlier, so the
+    /// journey can read a month that revision prices. Runs on the fixture
+    /// superuser in an operator session, because only operators change
+    /// pricing.
+    ///
+    /// # Errors
+    /// Returns a harness SQL error when the superuser pool or the update fails.
+    pub async fn backdate_usage_pricing_for_test(
+        &self,
+        tenant: DataTenantId,
+        months: u32,
+    ) -> Result<(), WyrdTestServerError> {
+        let pool = self.inner.fixture.superuser_pool().map_err(sql)?;
+        let mut tx = pool.begin().await.map_err(sql)?;
+        sqlx::query("SET LOCAL app.operator = 'on'")
+            .execute(&mut *tx)
+            .await
+            .map_err(sql)?;
+        sqlx::query(
+            "UPDATE wyrd.usage_pricing_revisions \
+                SET effective_from = ((effective_from AT TIME ZONE 'UTC') \
+                    - make_interval(months => $2)) AT TIME ZONE 'UTC' \
+              WHERE data_tenant_id = $1",
+        )
+        .bind(tenant.as_uuid())
+        .bind(i32::try_from(months).unwrap_or(i32::MAX))
+        .execute(&mut *tx)
+        .await
+        .map_err(sql)?;
+        tx.commit().await.map_err(sql)?;
         Ok(())
     }
 

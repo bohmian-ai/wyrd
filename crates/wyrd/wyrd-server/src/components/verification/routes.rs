@@ -135,6 +135,8 @@ async fn get_binding(
     path = "/verification/evidence",
     request_body = EvidencePlanRequest,
     responses(
+        (status = 429, description = "An exhausted tenant object_storage budget rejects new work; \
+          details.violations names each budget (WYRD_USAGE_429_BUDGET_EXCEEDED)", body = WyrdProblem),
         (status = 200, description = "Upload sessions for files without a completed File \
           upload only", body = EvidencePlanResponse),
         (status = 400, description = "The body is malformed \
@@ -245,6 +247,8 @@ async fn publish_evidence(
     params(("Idempotency-Key" = Option<String>, Header, description = "Optional retry key; a \
         retry with the same key and body returns the same execution_id")),
     responses(
+        (status = 429, description = "An exhausted tenant bifrost_ingress budget rejects new work; \
+          details.violations names each budget (WYRD_USAGE_429_BUDGET_EXCEEDED)", body = WyrdProblem),
         (status = 202, description = "Execution durably admitted; poll its status",
          body = EnqueueVerificationResponse),
         (status = 400, description = "The body or Idempotency-Key is invalid \
@@ -926,6 +930,8 @@ async fn get_execution_details(
     path = "/verification/execute",
     request_body = VerificationRequest,
     responses(
+        (status = 429, description = "An exhausted tenant bifrost_ingress budget rejects new work; \
+          details.violations names each budget (WYRD_USAGE_429_BUDGET_EXCEEDED)", body = WyrdProblem),
         (status = 200, description = "The result; a failed verdict is a success",
          body = VerificationResult),
         (status = 400, description = "The body or input is malformed \

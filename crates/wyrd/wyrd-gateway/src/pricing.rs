@@ -7,15 +7,17 @@
 //! `None` — never zero. [`PriceBook`] consults the tenant's own prices before
 //! a [`PriceCatalog`] revision, so tenant overrides always win.
 
+use std::num::NonZeroU128;
 use std::ops::Add;
 use std::str::FromStr;
 
 use bigdecimal::{BigDecimal, Zero};
 use chrono::{DateTime, Utc};
+use wyrd_spec::accounting::Decimal;
 use wyrd_spec::gateway::{
-    CurrencyCode, GATEWAY_USAGE_SUBSETS, GatewayContractError, GatewayDecimal,
-    GatewayGovernancePolicy, GatewayModelPricing, GatewayPriceRate, GatewayUsageAmount, ModelRef,
-    ProviderAdapter, ProviderDeployment,
+    CurrencyCode, GATEWAY_USAGE_SUBSETS, GatewayContractError, GatewayGovernancePolicy,
+    GatewayModelPricing, GatewayPriceRate, GatewayUsageAmount, ModelRef, ProviderAdapter,
+    ProviderDeployment,
 };
 
 /// Fractional digits kept in computed costs; longer fractions truncate.
@@ -34,8 +36,8 @@ impl GatewayCost {
 
     /// Converts a contract decimal.
     #[must_use]
-    pub fn from_decimal(value: &GatewayDecimal) -> Self {
-        // A GatewayDecimal is always `digits[.digits]`, which BigDecimal parses.
+    pub fn from_decimal(value: &Decimal) -> Self {
+        // A Decimal is always `digits[.digits]`, which BigDecimal parses.
         Self(BigDecimal::from_str(value.as_str()).unwrap_or_default())
     }
 
@@ -45,7 +47,7 @@ impl GatewayCost {
     ///
     /// Returns the contract error when `value` is not a non-negative decimal.
     pub fn parse(value: &str) -> Result<Self, GatewayContractError> {
-        GatewayDecimal::new(value).map(|decimal| Self::from_decimal(&decimal))
+        Ok(Self::from_decimal(&Decimal::new(value)?))
     }
 
     /// True when the amount is exactly zero.
@@ -64,6 +66,16 @@ impl GatewayCost {
         }
     }
 
+    /// `self * factor / divisor`, as a rate prices a quantity per unit.
+    ///
+    /// Multiplication is exact; a division whose quotient does not
+    /// terminate keeps far more digits than [`Self::to_decimal`] renders,
+    /// so rendering truncates it exactly as it truncates any other cost.
+    #[must_use]
+    pub fn mul_div(&self, factor: &Self, divisor: NonZeroU128) -> Self {
+        Self(&self.0 * &factor.0 / BigDecimal::from(divisor.get()))
+    }
+
     /// Renders the canonical contract decimal, truncated to 12 fractional
     /// digits.
     ///
@@ -72,9 +84,16 @@ impl GatewayCost {
     /// Never for amounts built by this module: they are non-negative, so
     /// their plain rendering satisfies the decimal grammar.
     #[must_use]
-    pub fn to_decimal(&self) -> GatewayDecimal {
+    pub fn to_decimal(&self) -> Decimal {
         let text = self.0.with_scale(COST_SCALE).normalized().to_plain_string();
-        GatewayDecimal::new(&text).expect("non-negative plain decimal text is a gateway decimal")
+        Decimal::new(&text).expect("non-negative plain decimal text is a gateway decimal")
+    }
+}
+
+impl From<u128> for GatewayCost {
+    /// The exact whole amount `value`, such as a measured byte count.
+    fn from(value: u128) -> Self {
+        Self(BigDecimal::from(value))
     }
 }
 
@@ -609,13 +628,13 @@ fn catalog_rates(set: &serde_json::Value) -> Option<Vec<GatewayPriceRate>> {
 }
 
 /// The exact non-negative decimal of a JSON number price.
-fn catalog_decimal(price: &serde_json::Value) -> Option<GatewayDecimal> {
+fn catalog_decimal(price: &serde_json::Value) -> Option<Decimal> {
     let number = price.as_number()?;
     let exact = BigDecimal::from_str(&number.to_string()).ok()?;
     if exact < BigDecimal::zero() {
         return None;
     }
-    GatewayDecimal::new(&exact.normalized().to_plain_string()).ok()
+    Decimal::new(&exact.normalized().to_plain_string()).ok()
 }
 
 /// Divisor turning a usage quantity in `usage_unit` into billing `rate_unit`s.
@@ -649,9 +668,39 @@ mod tests {
             .map(|(dimension, unit, quantity)| GatewayUsageAmount {
                 dimension: (*dimension).to_owned(),
                 unit: (*unit).to_owned(),
-                quantity: GatewayDecimal::new(quantity).expect("quantity"),
+                quantity: Decimal::new(quantity).expect("quantity"),
             })
             .collect()
+    }
+
+    /// A whole quantity priced per unit multiplies exactly, and a repeating
+    /// quotient renders truncated to 12 fractional digits, never rounded.
+    ///
+    /// # Panics
+    /// Panics when a product or its rendering differs.
+    #[test]
+    fn scaled_amounts_are_exact_and_render_truncated() {
+        let per = |value: u128| NonZeroU128::new(value).expect("nonzero divisor");
+        let rate = GatewayCost::parse("0.25").expect("rate");
+        assert_eq!(
+            GatewayCost::from(1_073_741_824 * 3)
+                .mul_div(&rate, per(1_073_741_824))
+                .to_decimal()
+                .as_str(),
+            "0.75"
+        );
+        assert_eq!(
+            GatewayCost::from(2)
+                .mul_div(&GatewayCost::from(1), per(3))
+                .to_decimal()
+                .as_str(),
+            "0.666666666666"
+        );
+        assert!(
+            GatewayCost::from(7)
+                .mul_div(&GatewayCost::zero(), per(9))
+                .is_zero()
+        );
     }
 
     /// The latest active effective entry prices usage exactly, and missing

@@ -23,7 +23,9 @@ mod pg_tests {
     use uuid::Uuid;
     use vala_sql::TenantConn;
     use vala_sql::queries::olap_catalog::upsert_table;
-    use vala_sql::queries::table_expiration::put;
+    use vala_sql::queries::table_expiration::{
+        clear, put, put_tenant_default, replace_operator_retention,
+    };
     use vala_sql::queries::usage::{DeliveryBounds, UsageCustody, UsageDeliveryRow};
     use wyrd_dev_fixtures::pg::PgFixture;
     use wyrd_spec::DataTenantId;
@@ -352,8 +354,10 @@ mod pg_tests {
 
     /// One tenant-state statement reads the backlog and the retention
     /// cutoff together: an absent policy keeps the default, a stored policy
-    /// replaces it but never cuts past the minimum, a deployment horizon
-    /// ignores the policy, and a retained table has no cutoff. Months are
+    /// replaces it but never cuts past the minimum, an operator ceiling caps
+    /// the tenant's horizon (a tenant retain included) but not the minimum
+    /// or a deployment horizon, which ignores tenant state, and a retained
+    /// table has no cutoff. Months are
     /// calendar months in UTC, as the spec's horizon derives them.
     ///
     /// # Panics
@@ -432,7 +436,7 @@ mod pg_tests {
         )
         .await
         .expect("registration");
-        put(&mut conn, USAGE, ExpirationHorizon::months(24))
+        put(&mut conn, USAGE, Some(ExpirationHorizon::months(24)))
             .await
             .expect("put")
             .expect("the registered table takes a policy");
@@ -446,6 +450,89 @@ mod pg_tests {
         );
         put_shorter(&fixture, tenant).await;
         within(state(tenant_owned).await, thirteen);
+
+        let mut conn = TenantConn::acquire(fixture.app_pool(), tenant)
+            .await
+            .expect("tenant connection");
+        put_tenant_default(&mut conn, Some(ExpirationHorizon::months(36)))
+            .await
+            .expect("store the tenant default");
+        put(&mut conn, USAGE, None)
+            .await
+            .expect("put")
+            .expect("the registered table takes an explicit retain");
+        conn.commit().await.expect("commit retain");
+        assert_eq!(
+            state(tenant_owned).await.1,
+            None,
+            "an explicit retain never inherits the tenant default"
+        );
+        let mut conn = TenantConn::acquire(fixture.app_pool(), tenant)
+            .await
+            .expect("tenant connection");
+        assert!(
+            clear(&mut conn, USAGE)
+                .await
+                .expect("clear the rule")
+                .is_some()
+        );
+        conn.commit().await.expect("commit clear");
+        within(state(tenant_owned).await, ExpirationHorizon::months(36));
+
+        let eighteen = ExpirationHorizon::months(18);
+        ceilings(&fixture, tenant, Some(eighteen), &[]).await;
+        within(state(tenant_owned).await, eighteen);
+        within(
+            state(ExpirationDeclaration::Deployment { horizon: seven }).await,
+            seven,
+        );
+        let mut conn = TenantConn::acquire(fixture.app_pool(), tenant)
+            .await
+            .expect("tenant connection");
+        put(&mut conn, USAGE, None)
+            .await
+            .expect("put")
+            .expect("the registered table takes an explicit retain");
+        conn.commit().await.expect("commit retain");
+        within(state(tenant_owned).await, eighteen);
+        ceilings(
+            &fixture,
+            tenant,
+            Some(eighteen),
+            &[(USAGE.to_owned(), Some(ExpirationHorizon::months(1)))],
+        )
+        .await;
+        within(state(tenant_owned).await, thirteen);
+        ceilings(
+            &fixture,
+            tenant,
+            Some(eighteen),
+            &[(USAGE.to_owned(), None)],
+        )
+        .await;
+        assert_eq!(
+            state(tenant_owned).await.1,
+            None,
+            "an operator rule without a horizon lifts the operator default"
+        );
+    }
+
+    /// Replaces the operator's retention ceilings for `tenant`.
+    async fn ceilings(
+        fixture: &PgFixture,
+        tenant: DataTenantId,
+        default: Option<ExpirationHorizon>,
+        rules: &[(String, Option<ExpirationHorizon>)],
+    ) {
+        let mut operator = fixture
+            .operator_pool()
+            .begin_platform_audited()
+            .await
+            .expect("operator transaction");
+        replace_operator_retention(&mut operator, tenant, default, rules)
+            .await
+            .expect("operator ceilings");
+        operator.commit().await.expect("commit ceilings");
     }
 
     /// Stores a one-month policy, shorter than the 13-month minimum.
@@ -453,7 +540,7 @@ mod pg_tests {
         let mut conn = TenantConn::acquire(fixture.app_pool(), tenant)
             .await
             .expect("tenant connection");
-        put(&mut conn, USAGE, ExpirationHorizon::months(1))
+        put(&mut conn, USAGE, Some(ExpirationHorizon::months(1)))
             .await
             .expect("put")
             .expect("the registered table takes a policy");

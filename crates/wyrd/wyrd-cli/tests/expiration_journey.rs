@@ -2,9 +2,11 @@
 //!
 //! A tenant administrator lists expirable tables, sets a horizon in days and
 //! then calendar months, reads it back and clears it through the shipped
-//! `wyrd expiration` verbs. A principal without tenant-admin authority and a
-//! retained table are refused with their stable codes, and the policy stays
-//! as the administrator left it.
+//! `wyrd expiration` verbs, then sets the tenant default retention, which a
+//! table without a rule inherits and an explicit retain overrides, and which
+//! advances the tenant policy revision. A principal without tenant-admin
+//! authority and a retained table are refused with their stable codes, and
+//! the policy stays as the administrator left it.
 
 /// Real-server and PostgreSQL cases, placed for the `pg-servers` test group.
 mod pg_tests {
@@ -206,6 +208,87 @@ mod pg_tests {
             (cleared["policy"].clone(), cleared["effective"].clone()),
             (Value::Null, Value::Null)
         );
+
+        let ninety = json!({ "amount": 90, "unit": "days" });
+        let before = revision(&server, user.jwt().expect("a user carries a token")).await;
+        let default = json(
+            "set-default --days",
+            &expiration(&["set-default", "--days", "90"], &base, &admin).await,
+        );
+        assert_eq!(default["horizon"], ninety);
+        assert_ne!(
+            revision(&server, user.jwt().expect("a user carries a token")).await,
+            before,
+            "a default write advances the tenant policy revision"
+        );
+        let inherited = json(
+            "get",
+            &expiration(&["get", "--table", &table], &base, &admin).await,
+        );
+        assert_eq!(
+            (
+                inherited["tenant_default"].clone(),
+                inherited["effective"].clone()
+            ),
+            (ninety.clone(), ninety.clone()),
+            "a table without a rule inherits the tenant default"
+        );
+        let retained = json(
+            "set --retain",
+            &expiration(&["set", "--table", &table, "--retain"], &base, &admin).await,
+        );
+        assert_eq!(
+            (
+                retained["policy"]["horizon"].clone(),
+                retained["effective"].clone()
+            ),
+            (Value::Null, Value::Null),
+            "an explicit retain overrides the tenant default"
+        );
+        failed_with(
+            "a viewer's set-default",
+            &expiration(&["set-default", "--clear"], &base, &viewer).await,
+            "WYRD_PERMISSION_403_DENIED_RBAC",
+        );
+        assert_eq!(
+            json(
+                "get-default",
+                &expiration(&["get-default"], &base, &admin).await
+            )["horizon"],
+            ninety,
+            "the viewer's refusal changed nothing"
+        );
+        let removed = json(
+            "set-default --clear",
+            &expiration(&["set-default", "--clear"], &base, &admin).await,
+        );
+        assert_eq!(removed["horizon"], Value::Null);
         server.shutdown().await.expect("server stops");
+    }
+
+    /// The tenant policy revision `jwt`'s tenant reads now.
+    ///
+    /// # Panics
+    /// Panics when the read fails or carries no revision.
+    async fn revision(server: &WyrdTestServer, jwt: &str) -> Value {
+        let response = server
+            .oneshot_authenticated(
+                jwt,
+                Request::builder()
+                    .uri("/v1/tenant/policy")
+                    .body(Body::empty())
+                    .expect("request builds"),
+            )
+            .await
+            .expect("policy request");
+        assert_eq!(
+            response.status(),
+            StatusCode::OK,
+            "the admin reads the policy"
+        );
+        let body = axum::body::to_bytes(response.into_body(), 1 << 20)
+            .await
+            .expect("policy body");
+        serde_json::from_slice::<Value>(&body).expect("policy JSON")["revision"].clone()
     }
 }

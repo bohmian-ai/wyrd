@@ -7,6 +7,8 @@
 mod pg_tests {
     use std::path::Path;
 
+    use serde_json::json;
+    use wyrd_ai::bifrost::BifrostOptions;
     use wyrd_ai::cards::{
         CardKind, CardRef, CardSelector, Cards, DeclarationReceipt, ListCardsRequest,
         ListRepositoriesRequest, ListRepositoriesResponse, RepositoryReadiness, RepositoryShow,
@@ -753,6 +755,7 @@ mod pg_tests {
             .await
             .expect("minimal wyrd.toml declares")
             .root;
+        let repository = root.name.to_string();
         let binding = cards
             .get(CardSelector::exact(root))
             .await
@@ -784,10 +787,6 @@ mod pg_tests {
             pins.head_repository_id.as_ref().map(RepositoryId::as_str),
             Some("1")
         );
-        assert!(
-            pins.delivery_id.as_deref().is_some_and(|id| !id.is_empty()),
-            "the admitting delivery is named"
-        );
 
         mock.edit_pull_request(1, 7, |pr| pr.head_sha = "b2".to_owned());
         deliver(&mock, &deployment, "synchronize").await;
@@ -817,20 +816,7 @@ mod pg_tests {
         let fresh = newest(&deployment, &binding).await;
         assert_eq!(requested.executions, [fresh.execution_id]);
         let pins = fresh.pull_request.as_ref().expect("PR pins are served");
-        assert_eq!(
-            (
-                pins.generation,
-                pins.members.as_slice(),
-                pins.request_key.as_deref(),
-                pins.head.sha.as_str()
-            ),
-            (
-                requested.generation,
-                requested.executions.as_slice(),
-                Some("rust-review-7"),
-                "b2"
-            )
-        );
+        assert_eq!(pins.head.sha, "b2");
         assert_eq!(
             connection
                 .review_pull_request(&review, "rust-review-7")
@@ -843,6 +829,52 @@ mod pg_tests {
             inspect(&deployment, pushed.execution_id).await.status,
             VerificationExecutionStatus::Cancelled,
             "the fresh review supersedes the pushed head's set"
+        );
+        deployment
+            .server()
+            .flush_bifrost()
+            .await
+            .expect("rows publish");
+        let reviews: Vec<serde_json::Value> =
+            wyrd_ai::Bifrost::connect_with(&deployment.admin(), BifrostOptions::default())
+                .await
+                .expect("Bifrost connects")
+                .sql_as(
+                    "SELECT generation, request_key, delivery_id IS NOT NULL AS delivered, \
+                     repository_policy_ref['name'] AS repository, \
+                     execution_id AS member, \
+                     verifier_ref['kind'] AS verifier_kind, \
+                     admission_disposition AS disposition \
+                     FROM bifrost.github.pull_request_reviews \
+                     WHERE pr_number = 7 ORDER BY observed_at",
+                    &[],
+                )
+                .await
+                .expect("review generations read back");
+        assert_eq!(
+            reviews
+                .iter()
+                .map(|row| (row["delivered"].clone(), row["request_key"].clone()))
+                .collect::<Vec<_>>(),
+            [
+                (json!(true), json!(null)),
+                (json!(true), json!(null)),
+                (json!(false), json!("rust-review-7")),
+            ],
+            "each admission records one generation, and the retry adds none"
+        );
+        assert_eq!(
+            reviews[2],
+            json!({
+                "generation": requested.generation.to_string(),
+                "request_key": "rust-review-7",
+                "delivered": false,
+                "repository": repository,
+                "member": fresh.execution_id.to_string(),
+                "verifier_kind": "Verifier",
+                "disposition": "reserved",
+            }),
+            "each member row freezes the Repository ref and its own execution"
         );
 
         mock.edit_pull_request(1, 7, |pr| pr.open = false);

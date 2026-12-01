@@ -507,6 +507,7 @@ pub async fn compose_bifrost(
         advertise_addr,
         data_root,
         shutdown,
+        tenant_policies,
         #[cfg(feature = "test-support")]
         test_controls,
     } = inputs;
@@ -960,6 +961,12 @@ pub async fn compose_bifrost(
         Some(postgres.wyrd().clone()),
         Some(bifrost_resources.process().memory()),
     );
+    // Every confirmed Bifrost object effect is recorded on the outbox from
+    // here on, before any role writes; standalone storage binds when the
+    // application state is assembled.
+    bifrost_storage
+        .recorder()
+        .bind(Arc::new(Arc::clone(&scribe_outbox)));
     let scribe = if let Some(parts) = scribe {
         let fragment_security_audit = Arc::new(
             crate::oracle::PostgresPeerSecurityAudit::try_new(
@@ -1060,7 +1067,8 @@ pub async fn compose_bifrost(
         Arc::clone(&query_forwarder) as Arc<dyn vala_bifrost_redux::contracts::OracleQueryDispatch>
     )
     .with_audit(Arc::clone(&scribe_outbox))
-    .with_card_registry(cards);
+    .with_card_registry(cards)
+    .with_ingress_admission(tenant_policies.ingress_admission(operator_pool.clone()));
     Ok(crate::state::ComposedBifrost {
         bifrost: crate::state::Bifrost::assembled(crate::state::BifrostComposition {
             gate,
@@ -1329,6 +1337,7 @@ impl AppState {
             auth.token_verifier = None;
         }
         let process = dependencies.resources.process();
+        let tenant_policies = Arc::<crate::components::tenant_policy::TenantPolicies>::default();
         let crate::state::ComposedBifrost {
             bifrost,
             coordination_runtime,
@@ -1350,6 +1359,7 @@ impl AppState {
             advertise_addr: dependencies.advertise_addr,
             data_root: dependencies.data_root,
             shutdown: shutdown.clone(),
+            tenant_policies: Arc::clone(&tenant_policies),
             #[cfg(feature = "test-support")]
             test_controls: bifrost_test_controls,
         })
@@ -1443,6 +1453,7 @@ impl AppState {
             bifrost,
             auth,
             gateway,
+            tenant_policies,
             resources: process.clone(),
             verification,
             mcp: Mcp::default(),
@@ -1518,6 +1529,7 @@ impl AppState {
         workers.extend(self.auth.maintenance_worker(shutdown.clone()));
         workers.extend(self.auth.directory_worker(postgres, shutdown.clone()));
         workers.push(self.gateway.refresh_worker(postgres, shutdown.clone()));
+        workers.extend(self.tenant_policies.refresh_worker(self, shutdown.clone()));
         workers.extend(self.verification.refresh_worker(postgres, shutdown.clone()));
         #[cfg(feature = "test-support")]
         let held = self.test_hooks.hold_verification_runner;

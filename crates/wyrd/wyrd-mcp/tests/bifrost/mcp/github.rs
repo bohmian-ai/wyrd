@@ -503,11 +503,6 @@ mod pg_tests {
         assert_eq!(admitted["pull_request"]["head"]["sha"], "a1");
         assert_eq!(admitted["pull_request"]["head"]["ref"], "feature");
         assert_eq!(admitted["pull_request"]["head_repository_id"], "2");
-        assert!(
-            admitted["pull_request"]["delivery_id"]
-                .as_str()
-                .is_some_and(|id| !id.is_empty())
-        );
         mock.edit_pull_request(2, 7, |pr| pr.head_sha = "b2".to_owned());
         let pushed = mock.pull_request_event(101, 2, 7, "synchronize");
         assert_eq!(mock.deliver(base, "pull_request", &pushed).await?, 202);
@@ -540,9 +535,6 @@ mod pg_tests {
         let fresh = execution(&members[0]).await?;
         assert_eq!(fresh["status"], "pending");
         assert_eq!(fresh["pull_request"]["head"]["sha"], "b2");
-        assert_eq!(fresh["pull_request"]["generation"], requested["generation"]);
-        assert_eq!(fresh["pull_request"]["members"], members);
-        assert_eq!(fresh["pull_request"]["request_key"], "mcp-review-7-a");
         assert_eq!(
             structured(
                 agent

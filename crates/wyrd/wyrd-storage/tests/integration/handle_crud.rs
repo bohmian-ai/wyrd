@@ -40,15 +40,27 @@ async fn run_handle_crud(handle: &StorageHandle) {
     };
 
     handle
-        .put_object(&path("crud/a.bin"), b"aaa".to_vec())
+        .put_object(
+            &path("crud/a.bin"),
+            b"aaa".to_vec(),
+            wyrd_spec::storage::ObjectDetail::default(),
+        )
         .await
         .expect("put a");
     handle
-        .put_object(&path("crud/b.bin"), b"bbb".to_vec())
+        .put_object(
+            &path("crud/b.bin"),
+            b"bbb".to_vec(),
+            wyrd_spec::storage::ObjectDetail::default(),
+        )
         .await
         .expect("put b");
     handle
-        .put_object(&path("crud/c.bin"), b"ccc".to_vec())
+        .put_object(
+            &path("crud/c.bin"),
+            b"ccc".to_vec(),
+            wyrd_spec::storage::ObjectDetail::default(),
+        )
         .await
         .expect("put c");
 

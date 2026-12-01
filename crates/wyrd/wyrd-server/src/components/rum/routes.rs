@@ -216,6 +216,8 @@ pub(crate) async fn delete_application(
     params(("name" = String, Path, description = "Application name")),
     request_body = RumBatch,
     responses(
+        (status = 429, description = "An exhausted tenant bifrost_ingress budget rejects new work; \
+          details.violations names each budget (WYRD_USAGE_429_BUDGET_EXCEEDED)", body = WyrdProblem),
         (status = 202, body = RumBatchReceipt),
         (status = 400, description = "Invalid batch, release, or environment (WYRD_RUM_400_INVALID_REQUEST)", body = WyrdProblem, content_type = "application/problem+json"),
         (status = 403, description = "bifrost_record:write required (WYRD_PERMISSION_403_DENIED_RBAC)", body = WyrdProblem, content_type = "application/problem+json"),
@@ -247,6 +249,8 @@ pub(crate) async fn ingest_batch(
     params(("name" = String, Path, description = "Application name"), RumSourceArtifactIdentity),
     request_body(content = Vec<u8>, content_type = "application/json", description = "Source Map v3 document"),
     responses(
+        (status = 429, description = "An exhausted tenant object_storage budget rejects new work; \
+          details.violations names each budget (WYRD_USAGE_429_BUDGET_EXCEEDED)", body = WyrdProblem),
         (status = 201, body = RumSourceArtifact),
         (status = 400, description = "Invalid identity or map (WYRD_RUM_400_INVALID_REQUEST)", body = WyrdProblem, content_type = "application/problem+json"),
         (status = 403, description = "rum_source:write required (WYRD_PERMISSION_403_DENIED_RBAC)", body = WyrdProblem, content_type = "application/problem+json"),

@@ -34,6 +34,7 @@ use vala_bifrost_redux::namespaces::BifrostNamespace;
 use vala_bifrost_redux::tables::builtin_tables;
 use vala_sql::row_types::forge_tasks::ForgeTaskTableIdentity;
 use wyrd_queue::variant::{EncodedVariant, VariantColumnBuilder};
+use wyrd_spec::storage::{ObjectOrigin, ObjectState};
 use wyrd_types::variant::variant_field;
 
 use super::rewrite_support::{AttemptRun, PromotedRewriteFixture, RewriteOutputBreak};
@@ -778,16 +779,18 @@ async fn managed_rewrite_scaled_geometry_has_no_legacy_file_or_group_ceiling() {
 /// present in the store, byte for byte; and the object store was never asked to
 /// delete anything at all. A pinned cut that still names an input can therefore
 /// keep reading it until retention and cleanup independently permit deletion.
-/// The tenant's stored bytes follow the live cut: the inputs before the
-/// rewrite, the replacements after it, though no replacement has a
-/// `vala.file_list` row.
+/// The shared recorded store records what compaction physically wrote, for
+/// the tenant: each replacement data file at its size and the table's new
+/// metadata, and no deletion. The rewrite also records no accepted ingress:
+/// the tenant's usage contributions are exactly those its sealed rows'
+/// publications recorded.
 ///
 /// # Panics
 ///
-/// Panics when the rewrite publishes no snapshot or more than one, when the
-/// stored bytes differ from the live cut's file sizes, when an
+/// Panics when the rewrite publishes no snapshot or more than one, when an
 /// input survives in the live cut, when an input object was mutated or removed,
-/// or when compaction issued any delete.
+/// when compaction issued any delete, when the recorded facts differ from
+/// the objects compaction wrote, or when it recorded accepted ingress.
 #[tokio::test]
 async fn compaction_publishes_replacements_without_deleting_inputs() {
     let promoted = PromotedRewriteFixture::start_unpromoted("rewrite_nondestructive").await;
@@ -806,18 +809,6 @@ async fn compaction_publishes_replacements_without_deleting_inputs() {
         !inputs.is_empty(),
         "the rewrite starts from a promoted live set"
     );
-    let tenant = promoted.fixture.binding.tenant;
-    let stored = |files: &[DataFile]| files.iter().map(DataFile::file_size_in_bytes).sum::<u64>();
-    assert_eq!(
-        promoted
-            .fixture
-            .catalog
-            .stored_bytes(tenant)
-            .await
-            .expect("stored bytes before the rewrite"),
-        stored(&input_files),
-        "stored bytes are the promoted live files"
-    );
     let before = promoted.load_table().await;
     let snapshots_before = before.metadata().snapshots().count();
     let base_snapshot = before
@@ -826,10 +817,21 @@ async fn compaction_publishes_replacements_without_deleting_inputs() {
         .expect("the promoted table has a current snapshot");
     let digests_before = promoted.fixture.object_digests().await;
     let deletes_before = object_store.deletes();
+    let recorded = promoted.fixture.record_objects();
+    let contributions_before = usage_contributions(&promoted).await;
+    assert!(
+        !contributions_before.is_empty(),
+        "the sealed rows' publications recorded their accepted ingress"
+    );
 
     supervisor.restart_worker();
     supervisor.run_one_success().await;
     supervisor.shutdown().await;
+    assert_eq!(
+        usage_contributions(&promoted).await,
+        contributions_before,
+        "compaction rewrites files without recording any accepted ingress"
+    );
 
     let after = promoted.load_table().await;
     // One snapshot per admitted plan: each plan publishes independently, so
@@ -853,19 +855,39 @@ async fn compaction_publishes_replacements_without_deleting_inputs() {
         !live.is_empty(),
         "the new cut is made of the replacement objects"
     );
-    assert_eq!(
-        promoted
-            .fixture
-            .catalog
-            .stored_bytes(tenant)
-            .await
-            .expect("stored bytes after the rewrite"),
-        stored(&live_files),
-        "stored bytes count the replacements compaction wrote and drop the inputs it replaced"
-    );
     assert!(
         live.is_disjoint(&inputs),
         "a new cut reads replacements, never the inputs they replaced: {live:?}"
+    );
+    let facts = recorded.facts();
+    assert!(
+        facts
+            .iter()
+            .all(|(tenant, fact)| *tenant == promoted.fixture.tenant
+                && fact.state == ObjectState::Completed),
+        "compaction records only the tenant's created objects: {facts:?}"
+    );
+    for file in &live_files {
+        let written: Vec<_> = facts
+            .iter()
+            .filter(|(_, fact)| {
+                file.file_path()
+                    .ends_with(&format!("/{}", fact.storage_path))
+            })
+            .map(|(_, fact)| (fact.origin, fact.size_bytes))
+            .collect();
+        assert_eq!(
+            written,
+            [(ObjectOrigin::BifrostData, file.file_size_in_bytes())],
+            "each replacement is recorded once at its size: {}",
+            file.file_path()
+        );
+    }
+    assert!(
+        facts
+            .iter()
+            .any(|(_, fact)| fact.origin == ObjectOrigin::BifrostMetadata),
+        "the published table metadata is recorded: {facts:?}"
     );
 
     let digests_after = promoted.fixture.object_digests().await;
@@ -891,6 +913,23 @@ async fn compaction_publishes_replacements_without_deleting_inputs() {
         deletes_before, 0,
         "nothing before the rewrite deleted either"
     );
+}
+
+/// The fixture tenant's recorded ingress contributions, as publication
+/// identity and metered entries, in identity order.
+///
+/// # Panics
+///
+/// Panics when the read-only inspection fails.
+async fn usage_contributions(promoted: &PromotedRewriteFixture) -> Vec<(i64, i64, String)> {
+    sqlx::query_as(
+        "SELECT wal_lsn_min, wal_lsn_max, entries::text FROM vala.usage_contributions \
+         WHERE data_tenant_id = $1 ORDER BY node_id, writer_epoch, wal_lsn_min, wal_lsn_max",
+    )
+    .bind(promoted.fixture.tenant.as_uuid())
+    .fetch_all(promoted.fixture.operator_pool.pool())
+    .await
+    .expect("usage contributions read")
 }
 
 /// Rows in every staged object the small-files scenario seals.

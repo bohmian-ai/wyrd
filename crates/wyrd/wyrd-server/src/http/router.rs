@@ -36,6 +36,9 @@ use crate::components::platform::{
 use crate::components::principals::principals_router;
 use crate::components::rum::rum_router;
 use crate::components::storage::storage_router;
+use crate::components::tenant_policy::routes::{
+    platform_tenant_policy_router, tenant_policy_router,
+};
 use crate::components::usage::usage_router;
 use crate::components::verification::verification_router;
 use crate::http::error::WyrdErrorResponse;
@@ -93,6 +96,7 @@ pub fn build_router(state: AppState) -> Router {
         .merge(rum_router())
         .merge(github_router())
         .merge(usage_router())
+        .merge(tenant_policy_router())
         .layer(middleware::from_fn_with_state(
             state.clone(),
             require_tenant_authenticated,
@@ -140,6 +144,7 @@ pub fn build_router(state: AppState) -> Router {
         .merge(platform_login_router())
         .merge(platform_console_router())
         .merge(platform_router())
+        .merge(platform_tenant_policy_router())
         .merge(platform_identity_router())
         .merge(platform_social_router())
         .merge(platform_credentials_router())

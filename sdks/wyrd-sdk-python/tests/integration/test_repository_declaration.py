@@ -266,12 +266,14 @@ def test_pull_requests_admit_pinned_executions_and_supersede_them(
     mock.set_pull_request(1, 7, "b1", "a1")
     opened = deliver("opened")
     assert opened["status"] == "pending"
-    pins = opened["pull_request"]
-    assert (pins["number"], pins["repository_id"]) == (7, "1")
-    assert pins["base"] == {"ref": "main", "sha": "b1"}
-    assert pins["head"] == {"ref": "feature", "sha": "a1"}
-    assert pins["head_repository_id"] == "1"
-    assert pins["delivery_id"]
+    assert opened["pull_request"] == {
+        "host": mock.host,
+        "repository_id": "1",
+        "number": 7,
+        "base": {"ref": "main", "sha": "b1"},
+        "head": {"ref": "feature", "sha": "a1"},
+        "head_repository_id": "1",
+    }
 
     mock.set_pull_request(1, 7, "b1", "b2")
     pushed = deliver("synchronize")
@@ -304,13 +306,7 @@ def test_a_review_request_admits_a_new_generation_and_replays_by_key(
 
     first = review("python-review-a")
     [member] = first["executions"]
-    pins = verify.Execution(member, admin).status()["pull_request"]
-    assert (pins["generation"], pins["members"], pins["request_key"]) == (
-        first["generation"],
-        [member],
-        "python-review-a",
-    )
-    assert "delivery_id" not in pins
+    assert verify.Execution(member, admin).status()["pull_request"]["head"]["sha"] == "a1"
     assert review("python-review-a") == first
 
     second = review("python-review-b")

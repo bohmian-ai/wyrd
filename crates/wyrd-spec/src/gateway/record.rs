@@ -19,10 +19,8 @@ use std::num::{NonZeroU32, NonZeroU64};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
-use super::{
-    CurrencyCode, GatewayContractError, GatewayDecimal, GatewayOperation, GatewayPolicySubject,
-    ModelRef,
-};
+use super::{CurrencyCode, GatewayContractError, GatewayOperation, GatewayPolicySubject, ModelRef};
+use crate::accounting::Decimal;
 use crate::auth::PrincipalId;
 use crate::ids::{DataTenantId, ProviderDeploymentName};
 
@@ -114,7 +112,7 @@ pub struct GatewayUsageAmount {
     #[schemars(length(min = 1, max = 128))]
     pub unit: String,
     /// Non-negative quantity.
-    pub quantity: GatewayDecimal,
+    pub quantity: Decimal,
 }
 
 impl GatewayUsageAmount {
@@ -164,7 +162,7 @@ pub enum GatewayAccountingEntryV1 {
         /// Budgeted subject.
         subject: GatewayPolicySubject,
         /// Positive reserved cost.
-        reserved_cost: GatewayDecimal,
+        reserved_cost: Decimal,
         /// Reservation currency.
         currency: CurrencyCode,
         /// Admission time.
@@ -187,9 +185,9 @@ pub enum GatewayAccountingEntryV1 {
         /// Tenant.
         data_tenant_id: DataTenantId,
         /// Non-negative actual cost.
-        actual_cost: GatewayDecimal,
+        actual_cost: Decimal,
         /// Non-negative released remainder.
-        released_cost: GatewayDecimal,
+        released_cost: Decimal,
         /// Settlement currency.
         currency: CurrencyCode,
         /// Settlement time.
@@ -221,7 +219,7 @@ pub enum GatewayAccountingEntryV1 {
         /// Normalized usage, or null when unknown.
         normalized_usage: Option<Vec<GatewayUsageAmount>>,
         /// Cost, or null when unknown.
-        cost: Option<GatewayDecimal>,
+        cost: Option<Decimal>,
         /// Currency, present exactly when cost is.
         currency: Option<CurrencyCode>,
         /// Pricing version, present exactly when cost is.
@@ -248,7 +246,7 @@ pub enum GatewayAccountingEntryV1 {
         /// Normalized usage, or null when unknown.
         normalized_usage: Option<Vec<GatewayUsageAmount>>,
         /// Cost, or null when unknown.
-        cost: Option<GatewayDecimal>,
+        cost: Option<Decimal>,
         /// Currency, present exactly when cost is.
         currency: Option<CurrencyCode>,
         /// Pricing versions used by billed attempts; empty when unpriced.
@@ -327,7 +325,7 @@ fn validate_usage(
 ///
 /// Returns [`GatewayContractError`] for field `cost` or `pricing_version`.
 fn validate_attempt_billing(
-    cost: Option<&GatewayDecimal>,
+    cost: Option<&Decimal>,
     currency: Option<&CurrencyCode>,
     pricing_version: Option<&str>,
 ) -> Result<(), GatewayContractError> {
@@ -349,7 +347,7 @@ fn validate_attempt_billing(
 ///
 /// Returns [`GatewayContractError`] for field `pricing_versions`.
 fn validate_pricing_versions(
-    cost: Option<&GatewayDecimal>,
+    cost: Option<&Decimal>,
     versions: &BTreeSet<String>,
 ) -> Result<(), GatewayContractError> {
     versions
@@ -425,7 +423,7 @@ fn validate_error_code(code: Option<&str>) -> Result<(), GatewayContractError> {
 ///
 /// Returns [`GatewayContractError`] for field `cost`.
 fn validate_cost_pair(
-    cost: Option<&GatewayDecimal>,
+    cost: Option<&Decimal>,
     currency: Option<&CurrencyCode>,
 ) -> Result<(), GatewayContractError> {
     if cost.is_some() == currency.is_some() {
@@ -594,7 +592,7 @@ pub struct GatewayCallPayloadV1 {
     /// Normalized usage, or null when unknown.
     pub usage: Option<Vec<GatewayUsageAmount>>,
     /// Cost, or null when unknown.
-    pub cost: Option<GatewayDecimal>,
+    pub cost: Option<Decimal>,
     /// Currency, present exactly when cost is.
     pub currency: Option<CurrencyCode>,
     /// Pricing versions used by billed attempts; empty when unpriced.
@@ -645,7 +643,7 @@ pub struct GatewayCallPayloadV1 {
     /// monetary policy pinned, analytics against the active catalog. It is an
     /// estimate, not a provider invoice.
     #[serde(default)]
-    pub budget_cost: Option<GatewayDecimal>,
+    pub budget_cost: Option<Decimal>,
     /// Currency of `budget_cost`, present exactly when it is.
     #[serde(default)]
     pub budget_currency: Option<CurrencyCode>,
@@ -746,7 +744,7 @@ pub struct GatewayCallAttemptV1 {
     /// Normalized usage, or null when unknown.
     pub usage: Option<Vec<GatewayUsageAmount>>,
     /// Analytics cost, or null when unknown.
-    pub cost: Option<GatewayDecimal>,
+    pub cost: Option<Decimal>,
     /// Currency, present exactly when cost is.
     pub currency: Option<CurrencyCode>,
     /// Pricing version, present exactly when cost is.
@@ -868,7 +866,7 @@ pub struct GatewayAttemptSpanFieldsV1 {
     /// Normalized usage, or null when unknown.
     pub normalized_usage: Option<Vec<GatewayUsageAmount>>,
     /// Cost, or null when unknown.
-    pub cost: Option<GatewayDecimal>,
+    pub cost: Option<Decimal>,
     /// Currency, present exactly when cost is.
     pub currency: Option<CurrencyCode>,
     /// Pricing version, present exactly when cost is.

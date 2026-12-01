@@ -564,6 +564,7 @@ impl<T> ScribeTailResolver<T> {
                     event_time: crate::catalog::event_time::EventTimeStatistics::Unusable(
                         crate::catalog::event_time::EventTimeBoundsDefect::Missing,
                     ),
+                    footer: None,
                 });
             }
             let staged = staged_scan(

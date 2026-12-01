@@ -510,15 +510,29 @@ typed columns:
     terminal decision and its result rows; the runner retains that terminal state
     in memory until then. There is no execution-head table, separate finalizer or
     second writer. Existing inputs/results/outputs retain their meanings.
-  - PR admission retains its exact generation/source/selected-policy and frozen
-    member identities through existing verification input/event records,
-    including terminal admission refusals. Accepted explicit Wyrd rerequest keys
-    identify that generation across retries, restart and later policy/source
-    changes. Incomplete handoff visibility stays distinguishable from complete
-    membership; the retained records are not another verdict. Existing tenant,
-    trusted Repository-parent and sensitive-payload checks govern reads before
-    counts/member disclosure; no separate referenced-Verifier read is required. PostgreSQL coordinates admission; it is not the
-    sole custody of this history. No additional table or storage family is added.
+  - Each Verifier execution admitted for a PR review generation, reserved or
+    refused, is one immutable row of `bifrost.github.pull_request_reviews`.
+    Every row of a generation repeats its frozen facts: host, provider
+    repository id, PR number, head commit, title, repository `owner/name`,
+    admission cause, generation, server observation time, the exact selected
+    Repository policy ref, and the delivery id or explicit Wyrd request key
+    that admitted it. Each row adds its execution id, exact Verifier ref and
+    that ref's UID, and the admission disposition with any refusal code and
+    message. There are no member arrays or ordinals; the logical identity is
+    host, repository id, PR number, generation and execution id. The GitHub
+    admission owner is its only writer: once a handoff's activations commit,
+    it stages each row under a first-wins fence keyed by its execution, so a
+    replay stages it again harmlessly, and nothing awaits the write. PR
+    history is therefore never an admission, input or activation
+    prerequisite, and it has no recovery of its own: a generation superseded
+    before its handoff completed may have no rows, and missing rows never
+    imply that no execution ran. Verification inputs keep only the source
+    pins. Rows sort by host, repository id, PR number, descending observation
+    time and descending generation, and reads go through the existing tenant,
+    trusted Repository-parent and sensitive-payload checks; the row is not
+    another verdict, and status, results and verdicts stay in the
+    verification tables. PostgreSQL coordinates admission; it is not the sole
+    custody of this history.
   - A pull request extraction's output, with its exact pinned source and
     selected context, is retained as ordinary step output in the queued
     execution's checkpoint revisions and result rows. Recovery reuses it from
@@ -1215,11 +1229,12 @@ version 1 counts logical bytes of accepted values (declared widths, content
 lengths, expanded encodings, compact canonical Variant JSON of the
 reconstructed value, shredded or not) by UTC
 `wyrd_ingested_at` hour and closed source. Platform bookkeeping and the usage
-table itself are excluded. Object completion meters accepted content length
-through the same outbox → memtable path: an inventory row with an intake
-identity counts its content once, and Scribe's batch fence absorbs a replayed
-completion within its receipt retry history. Each retained Gateway capture object stages its own `gateway_capture`
-inventory row whose intake is the call and digest. The append path gains no traversal,
+table itself are excluded, and so are `bifrost.storage.objects` and the
+standalone object content it records: object content is retained storage,
+never ingress. A retained Gateway capture object is a `gateway_capture`
+inventory fact recorded by the shared storage boundary when a call writes it,
+with that call and digest as its intake; a call that finds the identical bytes
+already stored writes nothing and records no fact. The append path gains no traversal,
 lock, send, WAL field, SQL or wait.
 
 The summary is stored in the staged record (`usage`, absent for records staged
@@ -1242,15 +1257,28 @@ each `delivery_id`'s rows once, so it still counts once. One tenant's retry neve
 cleanup keeps a usage receipt while its delivery is unresolved. Late deltas
 land in their original hour.
 
-`UsageReports::read` authorizes `usage:read`, runs one grouped Oracle query
-over `usage_hourly`. The query is bounded by the requested range and the
-retained-from bound, both bound as parameters, and it
-reads only the caller tenant's own physical table binding. It reads accounting start and the tenant's backlog
-freshness on an RLS tenant connection. In parallel, it measures stored bytes:
-the alive data files of each table's current Iceberg snapshot, read through one
-cut statement for every table and the shared metadata and manifest caches, plus
-completed, undeleted objects in `bifrost.storage.objects`. Missing accounting is reported
-as pending backlog, never as zero. `usage_hourly` declares tenant-owned
+`UsageReports::read` authorizes `usage:read`, reads accounting start, the
+tenant's backlog freshness, and its SYSTEM principal once each, the last in
+one registry statement with the pricing revision pinned to the range's month,
+and resolves one restricted system read over `usage_hourly` and
+`bifrost.storage.objects`.
+It then runs three Oracle aggregates in parallel, each reading only the caller
+tenant's own physical table binding: the grouped ingress sum over
+`usage_hourly`, bounded by the requested range and the retained-from bound
+bound as parameters; current stored bytes by origin, each physical object's
+latest recorded state at the measurement instant summed when completed; and
+standalone storage-time by origin, each completed object's size times its
+stored interval inside the requested range through `min(to, now)`. `storage`
+reports all origins and standalone origins apart and is always provisional;
+`storage_period` is provisional while the range has not ended. Missing
+accounting is reported as pending backlog, never as zero. A range of exactly
+one UTC calendar month with a pricing revision in effect at its start also
+carries `estimate`: the base fee, ingress overage above `included_bytes` at
+its `ByteRate`, and standalone storage-time overage in GiB-months of the full
+calendar month, each exact and rendered with 12 fractional digits, truncated.
+An unpriced category charges zero; ingress of a month that starts before
+`accounting_start` or `retained_from` is unknown, and an unknown charge makes
+the total unknown. `usage_hourly` declares tenant-owned
 expiration with a 13-calendar-month default and minimum, so a tenant
 administrator may keep longer history and Forge background expiration removes
 its whole daily partitions past the effective cutoff. The retained-from bound
@@ -1590,8 +1618,9 @@ default), at least one. Scanned bytes are measured by one owner,
 `scan_sizing::ScanSizer`, on every tier: the query's projected columns in the
 units its filters cannot rule out by their recorded bounds, counted in decoded
 bytes. A Parquet unit is a row group of a published file, hot file, or staged
-run, counted by its uncompressed column chunks from the footer (a file whose
-footer cannot be read counts its size on disk); a memtable unit is an append
+run, counted by its uncompressed column chunks from the footer the node already
+caches (planning reads no footer, so a file whose footer is not cached counts
+its size on disk); a memtable unit is an append
 batch, counted by each column's Arrow data, recorded once at append so sizing
 adds stored numbers. Oracle sizes published and hot
 files; each Scribe reports its memtable batches and staged runs for the same
@@ -1798,7 +1827,9 @@ which the generic background expiration owner removes. Reopen authority is in
 `bifrost.system.audit_log` is the authoritative retained audit history. Every
 audit event is staged in memory on the process Scribe outbox, whose one
 logical dispatcher cuts each tenant's writes into its fixed producer lanes keyed by
-request, Verifier execution, or a queued submission's idempotency key, hands
+request, Verifier execution, or a queued submission's idempotency key, plus
+one lane holding only pull request review history so no Verifier write waits
+behind it, hands
 independent lanes' slices to concurrent slice writers, lets a
 lane's slice linger until its oldest write is 50 ms old or it holds 4,096 writes
 or 32 MiB of accounted bytes, as a Kafka producer's `linger.ms` and `batch.size`
@@ -2395,18 +2426,30 @@ slot reserved before preparation, and only that record's acknowledgement
 admits the execution, in the transaction that moves the expected schedule
 cursor or consumes the selected pending group generation. A runner that
 still finds the record unreadable retries it as evidence unavailable.
-`bifrost.storage.objects` is the one completed-object inventory:
-each Card file completion, Card envelope write, and Card deletion stages one
-row (a retained Gateway capture object also stages a `gateway_capture` row,
-unreserved and unwaited like its capture record), keyed by `storage_path` and bound to its Card through `subject_card_uid`
-and `relative_path`, and a deletion row dominates every completion of that
-Card, earlier or later. A Card file's intake row carries the principals of
+`bifrost.storage.objects` is the one physical object inventory. Every
+Wyrd-managed object store, standalone and Bifrost, is wrapped by one recorded
+storage boundary that stages one row for each confirmed physical creation or
+deletion: Card files, Card envelopes, verification Files (`file_upload`), RUM
+sources, retained Gateway captures, and Bifrost data and metadata files
+(`bifrost_data`, `bifrost_metadata`). The trusted object path, never a caller,
+decides the origin; the inventory table's own files, the reserved system
+tenant's tables, and the review cache are never recorded. The boundary
+reserves an outbox slot without waiting before each mutation, and a full
+reservation refuses the mutation with the retryable
+`WYRD_STORAGE_503_BACKEND_UNAVAILABLE`. A failed or uncertain operation, a
+create that finds its object present, and multipart parts record nothing; a
+multipart completion records once, a bulk delete records only the members the
+backend confirmed, and a replay keeps its confirmed-effect `recorded_at`. Rows
+are keyed by `storage_path` and bound to a Card through `subject_card_uid`
+and `relative_path`; a Card deletion also stages one Card-wide deletion row
+that dominates every completion of that Card, earlier or later. A Card file's intake row carries the principals of
 the user who declared the Card and started its upload, whichever path
 completes it (the completion request or Card activation), so a second
 completion is the same row and Scribe absorbs it as a replay; the completing
 caller's accountability stays in the audit log. Each row is staged on its own reserved outbox slot,
-so audit traffic cannot shed it. A completion returns only after Scribe
-acknowledges its own inventory row, waiting for the slot and the
+so audit traffic cannot shed it. An upload completion, a Card activation, a Card
+envelope write, and a Card deletion return only after Scribe acknowledges
+their own inventory rows, waiting for the slot and the
 acknowledgement at most half the query deadline and otherwise
 answering `WYRD_VALA_503_BIFROST_WRITER_UNAVAILABLE`; no other producer waits
 on it. Card reads never read the inventory; they serve the Card's declared

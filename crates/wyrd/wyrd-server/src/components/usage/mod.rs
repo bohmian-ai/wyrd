@@ -8,6 +8,6 @@
 
 pub mod projector;
 pub mod routes;
-pub(crate) mod service;
+pub mod service;
 
 pub use routes::usage_router;

@@ -1232,7 +1232,11 @@ async fn gateway_operations_publish_problem_json_refusals() {
         ("/v1/admin/gateway/fallback-policy", "put", &["400"]),
         ("/v1/admin/gateway/fallback-policy", "get", &[]),
         ("/v1/admin/gateway/fallback-policy", "delete", &[]),
-        ("/v1/admin/gateway/governance-policy", "put", &["400"]),
+        (
+            "/v1/admin/gateway/governance-policy",
+            "put",
+            &["400", "409"],
+        ),
         ("/v1/admin/gateway/governance-policy", "get", &[]),
         ("/v1/admin/gateway/governance-policy", "delete", &[]),
         ("/v1/admin/gateway/capture-policy", "put", &["400"]),
@@ -1243,7 +1247,7 @@ async fn gateway_operations_publish_problem_json_refusals() {
         assert_eq!(
             responses.get("409").is_some(),
             specific.contains(&"409"),
-            "{method} {path} publishes 409 only for reachable credential conflicts"
+            "{method} {path} publishes 409 only for reachable conflicts"
         );
         for status in ["401", "403", "503", "default"].iter().chain(specific) {
             assert_eq!(
@@ -1757,7 +1761,7 @@ async fn card_contract_publishes_typed_lifecycle_and_problem_shapes() {
     server.shutdown().await.expect("server shuts down");
 }
 
-/// The Verification surface is exactly fourteen typed operations.
+/// The Verification surface is exactly sixteen typed operations.
 ///
 /// Binding status, evidence planning, deferred evidence publication, direct
 /// execution, enqueue, execution
@@ -1789,7 +1793,7 @@ async fn card_contract_publishes_typed_lifecycle_and_problem_shapes() {
 /// disposition, or producer field is unpublished, or when the document names
 /// a retired evaluation identifier.
 #[tokio::test]
-async fn verification_contract_publishes_fourteen_typed_operations_and_the_local_upload() {
+async fn verification_contract_publishes_sixteen_typed_operations_and_the_local_upload() {
     let server = WyrdTestServer::start_in_process()
         .await
         .expect("test server starts");
@@ -1822,6 +1826,8 @@ async fn verification_contract_publishes_fourteen_typed_operations_and_the_local
             ),
             ("/v1/verification/executions/{execution_id}/cancel", "post"),
             ("/v1/verification/executions/{execution_id}/details", "get"),
+            ("/v1/verification/executions/{execution_id}/feedback", "get"),
+            ("/v1/verification/executions/{execution_id}/feedback", "put"),
             (
                 "/v1/verification/executions/{execution_id}/invocations",
                 "get"

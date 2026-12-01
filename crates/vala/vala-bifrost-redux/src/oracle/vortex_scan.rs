@@ -20,9 +20,6 @@ use datafusion::error::{DataFusionError, Result as DataFusionResult};
 use datafusion::execution::cache::cache_manager::{CachedFileMetadataEntry, FileMetadataCache};
 use datafusion::object_store::ObjectStore;
 use datafusion::object_store::local::LocalFileSystem;
-use datafusion::physical_plan::metrics::{
-    Count, ExecutionPlanMetricsSet, MetricBuilder, MetricType,
-};
 use datafusion_datasource::TableSchema;
 use futures_util::FutureExt;
 use futures_util::future::BoxFuture;
@@ -53,15 +50,10 @@ use crate::vortex::{SealRefusal, VortexSeal, bifrost_session, storage_schema};
 ///
 /// A hot leaf's objects are pinned by its Oracle cut; one that vanished
 /// was expired underneath the query, so its not-found read is classified
-/// as the stale-object refusal Parquet hot scans raise. A scan's reads
-/// count their bytes in the scan's `bytes_scanned`, as `DataFusion`'s
-/// Parquet reader counts every byte it reads; planning's footer loads, like
-/// Parquet's, count nowhere.
+/// as the stale-object refusal Parquet hot scans raise.
 struct StaleMarkingReads {
     /// The store reads.
     inner: Arc<dyn VortexReadAt>,
-    /// The scan's `bytes_scanned` for this object, when a scan reads it.
-    scanned: Option<Count>,
 }
 
 impl VortexReadAt for StaleMarkingReads {
@@ -90,8 +82,7 @@ impl VortexReadAt for StaleMarkingReads {
             .boxed()
     }
 
-    /// Reads `length` bytes at `offset` from the store, counting them as
-    /// scanned.
+    /// Reads `length` bytes at `offset` from the store.
     ///
     /// # Errors
     ///
@@ -103,16 +94,9 @@ impl VortexReadAt for StaleMarkingReads {
         length: usize,
         alignment: Alignment,
     ) -> BoxFuture<'static, VortexResult<BufferHandle>> {
-        let scanned = self.scanned.clone();
         self.inner
             .read_at(offset, length, alignment)
-            .map(move |read| {
-                let read = read.map_err(mark_vortex_stale)?;
-                if let Some(scanned) = &scanned {
-                    scanned.add(read.len());
-                }
-                Ok(read)
-            })
+            .map(|read| read.map_err(mark_vortex_stale))
             .boxed()
     }
 }
@@ -124,8 +108,7 @@ impl VortexReadAt for StaleMarkingReads {
 /// served again without a store read. A hit reads no store, so before this
 /// object's first hit it confirms the object still exists, as Parquet does
 /// before its first cached range, and a pinned object that vanished fails
-/// as stale instead of being answered from the cache. A hit counts its
-/// bytes in the scan's `bytes_scanned`, as a Parquet range hit does.
+/// as stale instead of being answered from the cache.
 struct CachedSegments {
     /// The node's byte cache.
     cache: Arc<RangeCache>,
@@ -135,8 +118,6 @@ struct CachedSegments {
     path: Path,
     /// Whether this object has been confirmed to exist.
     present: AtomicBool,
-    /// The scan's `bytes_scanned` for this object, which hits add to.
-    scanned: Count,
 }
 
 #[async_trait::async_trait]
@@ -160,7 +141,6 @@ impl SegmentCache for CachedSegments {
                 .map_err(|error| mark_vortex_stale(VortexError::from(error)))?;
             self.present.store(true, Ordering::Release);
         }
-        self.scanned.add(bytes.len());
         Ok(Some(
             ByteBuffer::from(bytes).aligned(Alignment::new(alignment)),
         ))
@@ -192,19 +172,6 @@ struct TenantVortexReaderFactory {
     ranges: Option<Arc<RangeCache>>,
     /// Authenticated tenant every seal must name.
     tenant: DataTenantId,
-    /// The scan's metric set, where each object's `bytes_scanned` lives.
-    metrics: ExecutionPlanMetricsSet,
-}
-
-impl TenantVortexReaderFactory {
-    /// The scan's `bytes_scanned` counter for `file`, labelled by file as
-    /// `DataFusion`'s Parquet scan labels its own.
-    fn scanned(&self, file: &PartitionedFile) -> Count {
-        MetricBuilder::new(&self.metrics)
-            .with_new_label("filename", file.object_meta.location.to_string())
-            .with_type(MetricType::Summary)
-            .bytes_counter("bytes_scanned", 0)
-    }
 }
 
 impl fmt::Debug for TenantVortexReaderFactory {
@@ -217,8 +184,7 @@ impl fmt::Debug for TenantVortexReaderFactory {
 }
 
 impl VortexReaderFactory for TenantVortexReaderFactory {
-    /// Reads `file` from the leaf's store through the session allocator,
-    /// counting its bytes as scanned.
+    /// Reads `file` from the leaf's store through the session allocator.
     ///
     /// # Errors
     ///
@@ -234,10 +200,7 @@ impl VortexReaderFactory for TenantVortexReaderFactory {
             session.handle(),
             session.allocator(),
         ));
-        Ok(Arc::new(StaleMarkingReads {
-            inner,
-            scanned: Some(self.scanned(file)),
-        }))
+        Ok(Arc::new(StaleMarkingReads { inner }))
     }
 
     /// The node's byte cache for `file`'s segments when the leaf reads
@@ -249,7 +212,6 @@ impl VortexReaderFactory for TenantVortexReaderFactory {
             store: Arc::clone(&self.store),
             path: file.path().clone(),
             present: AtomicBool::new(false),
-            scanned: self.scanned(file),
         }))
     }
 
@@ -363,7 +325,6 @@ fn tenant_reads(
         store,
         ranges,
         tenant,
-        metrics: source.metrics().clone(),
     };
     let source = source
         .with_expression_converter(crate::vortex::variant::get::expression_converter(session))
@@ -413,7 +374,6 @@ pub(super) async fn cache_footer(
             meta.location.clone(),
             session.handle(),
         )),
-        scanned: None,
     });
     let file = session
         .open_options()

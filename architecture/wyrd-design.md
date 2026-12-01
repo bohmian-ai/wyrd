@@ -3234,8 +3234,9 @@ refusal settlement establishes that no work is owed; a refusal settles as an
 generation's exact source, selected policy and every member execution,
 including terminal refusals that never become runnable, are recorded as one
 `bifrost.github.pull_request_reviews` row per execution, staged after the
-handoff's activations commit and never awaited, so PR history is never an
-admission, input or activation prerequisite. An interrupted handoff records
+handoff's activations commit and never awaited, on a Scribe outbox lane no
+other write shares, so PR history is never an admission, input, activation or
+execution prerequisite. An interrupted handoff records
 no rows until a replay completes it; neither an observed subset nor delayed
 older records can define a complete or newer current set. The newest observed
 generation is current. Verifier and Repository refs are frozen when bindings

@@ -1827,7 +1827,9 @@ which the generic background expiration owner removes. Reopen authority is in
 `bifrost.system.audit_log` is the authoritative retained audit history. Every
 audit event is staged in memory on the process Scribe outbox, whose one
 logical dispatcher cuts each tenant's writes into its fixed producer lanes keyed by
-request, Verifier execution, or a queued submission's idempotency key, hands
+request, Verifier execution, or a queued submission's idempotency key, plus
+one lane holding only pull request review history so no Verifier write waits
+behind it, hands
 independent lanes' slices to concurrent slice writers, lets a
 lane's slice linger until its oldest write is 50 ms old or it holds 4,096 writes
 or 32 MiB of accounted bytes, as a Kafka producer's `linger.ms` and `batch.size`

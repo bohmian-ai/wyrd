@@ -1164,3 +1164,29 @@ impl VerifierExecutionQueue {
         .await
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use chrono::{Duration, TimeZone as _, Utc};
+
+    use super::PullRequestHistory;
+
+    /// An observation at or before the PR's latest is obsolete, so no two
+    /// generations of one PR share an observation time and the latest review
+    /// never ties its predecessor.
+    #[test]
+    fn an_observation_tying_the_latest_is_obsolete() {
+        let latest = Utc
+            .timestamp_opt(1_764_000_000, 123_456_000)
+            .single()
+            .expect("a valid instant");
+        let history = PullRequestHistory {
+            latest_at: Some(latest),
+            current: None,
+        };
+        assert!(history.obsolete(latest - Duration::microseconds(1)));
+        assert!(history.obsolete(latest), "a tie is obsolete");
+        assert!(!history.obsolete(latest + Duration::microseconds(1)));
+        assert!(!PullRequestHistory::default().obsolete(latest));
+    }
+}

@@ -1221,17 +1221,20 @@ async fn recovery_after_a_new_head_admits_the_current_source() {
     );
 }
 
-/// A pull request's review history never holds back its admission: while
-/// Scribe holds the generation's review write, the delivery is still
-/// answered 2xx with every binding due, and the history lands once the
-/// write is released.
+/// A pull request's review history never holds back its verification:
+/// while Scribe holds the generation's review write, the delivery is still
+/// answered 2xx with every binding due, the queued executions are claimed
+/// and run to completion, and the history lands once the write is
+/// released with each row's frozen admission facts, not the executions'
+/// later status.
 ///
 /// # Panics
-/// Panics when the held history write delays the answer or activation, or
-/// the released write does not record the generation.
+/// Panics when the held history write delays the answer, activation or
+/// execution, or the released write does not record the generation as
+/// admitted.
 #[tokio::test(flavor = "multi_thread")]
-async fn held_review_history_never_holds_back_admission() {
-    let deployment = Deployment::start().await;
+async fn held_review_history_never_holds_back_verification() {
+    let deployment = Deployment::start_with(true).await;
     deployment
         .mock
         .set_pull_request(REPOSITORY, 12, PullRequest::open(REPOSITORY, "b1", "a1"));
@@ -1251,14 +1254,13 @@ async fn held_review_history_never_holds_back_admission() {
     .await
     .expect("the held history write does not delay the answer");
     assert_eq!(status, StatusCode::ACCEPTED);
-    let rows = deployment.rows(12).await;
+    held.wait_entered().await;
+    let rows = deployment.settled(12..=12).await;
     assert_eq!(
         summary(&rows),
-        [("pending", None, "a1"), ("pending", None, "a1")],
-        "every binding is due while its history write is held"
+        [("completed", None, "a1"), ("completed", None, "a1")],
+        "every binding is claimed and runs while its history write is held"
     );
-    assert!(rows.iter().all(|row| !row.reserved), "{rows:?}");
-    held.wait_entered().await;
     held.release();
     assert_eq!(
         deployment
@@ -1269,6 +1271,19 @@ async fn held_review_history_never_holds_back_admission() {
             .collect::<Vec<_>>(),
         [sorted(ids(&rows))],
         "the released write records the generation"
+    );
+    assert_eq!(
+        deployment
+            .texts(
+                &deployment.jwt,
+                &format!(
+                    "SELECT admission_disposition, COALESCE(refusal_code, '-') \
+                       FROM {REVIEWS} WHERE pr_number = 12"
+                ),
+            )
+            .await,
+        [["reserved", "-"], ["reserved", "-"]].map(|row| row.map(str::to_owned).to_vec()),
+        "rows keep the admission decision, not the completed status"
     );
 }
 
@@ -2652,20 +2667,16 @@ async fn every_admitted_member_is_retained_with_its_status() {
         .settle_bifrost_outbox()
         .await
         .expect("history settles");
-    let flat = deployment
-        .texts(
-            &deployment.jwt,
-            &format!(
-                "SELECT execution_id, verifier_card_uid, verifier_ref['uid'], \
-                        verifier_ref['name'], admission_disposition, \
-                        COALESCE(refusal_code, '-'), COALESCE(refusal_message, '-'), \
-                        title, full_name, admission_cause, head_sha, \
-                        repository_policy_ref['uid'], COALESCE(request_key, '-'), \
-                        delivery_id IS NOT NULL, generation, CAST(observed_at AS VARCHAR) \
-                   FROM {REVIEWS} WHERE pr_number = 21 ORDER BY execution_id"
-            ),
-        )
-        .await;
+    let flat_sql = format!(
+        "SELECT execution_id, verifier_card_uid, verifier_ref['uid'], \
+                verifier_ref['name'], admission_disposition, \
+                COALESCE(refusal_code, '-'), COALESCE(refusal_message, '-'), \
+                title, full_name, admission_cause, head_sha, \
+                repository_policy_ref['uid'], COALESCE(request_key, '-'), \
+                delivery_id IS NOT NULL, generation, CAST(observed_at AS VARCHAR) \
+           FROM {REVIEWS} WHERE pr_number = 21 ORDER BY execution_id"
+    );
+    let flat = deployment.texts(&deployment.jwt, &flat_sql).await;
     assert_eq!(
         flat.iter()
             .map(|row| Uuid::parse_str(&row[0]).expect("an execution id"))
@@ -2724,6 +2735,36 @@ async fn every_admitted_member_is_retained_with_its_status() {
             .map(|row| row.execution_id)
             .collect::<Vec<_>>(),
         "only the runnable member is claimable"
+    );
+    // Running and completing the member rewrites none of its metadata row.
+    let mut conn = deployment.conn().await;
+    for claim in claimed {
+        let settled = VerifierExecutionQueue::default()
+            .complete(
+                &mut conn,
+                &Completion {
+                    lease: claim.lease,
+                    result_id: VerificationResultId::new_v7(),
+                    verdict: VerificationVerdict::Passed,
+                    summary: "the member passes".into(),
+                    drift: None,
+                    pr_source_extracted: true,
+                },
+            )
+            .await
+            .expect("the member completes");
+        assert_eq!(settled, Settlement::Applied);
+    }
+    conn.commit().await.expect("completion commits");
+    deployment
+        .server
+        .settle_bifrost_outbox()
+        .await
+        .expect("history settles");
+    assert_eq!(
+        deployment.texts(&deployment.jwt, &flat_sql).await,
+        flat,
+        "execution transitions leave the frozen rows unchanged"
     );
 
     sqlx::query(
@@ -3355,6 +3396,28 @@ async fn retained_reads_resolve_current_and_history_membership() {
         assert_eq!(generation.members.len(), 2, "{generation:?}");
         assert_eq!(of(&history, generation).len(), 2, "{generation:?}");
     }
+    // The reader orders history newest first by observation, generation
+    // breaking ties; each review's own observation decides it.
+    assert_eq!(
+        deployment
+            .texts(
+                &reader,
+                &format!(
+                    "SELECT generation, COUNT(*) OVER (PARTITION BY observed_at) \
+                       FROM {REVIEWS} WHERE pr_number = 51 \
+                      GROUP BY generation, observed_at \
+                      ORDER BY observed_at DESC, generation DESC"
+                ),
+            )
+            .await,
+        [
+            &newest_generation,
+            &delayed_generation.id,
+            &first_generation
+        ]
+        .map(|generation| vec![generation.clone(), "1".to_owned()]),
+        "the latest review leads and no two reviews tie"
+    );
     let mut reversed = generations.clone();
     reversed.reverse();
     assert_eq!(

@@ -261,6 +261,9 @@ pub struct BifrostVortexWriter<W> {
     session: VortexSession,
     /// The logical schema the seal records.
     schema: SchemaRef,
+    /// The last batch schema written and its storage schema, so a file's
+    /// batches, which share one schema, resolve their storage once.
+    storage: Option<(SchemaRef, SchemaRef)>,
     /// The Bloom columns the recipe records.
     blooms: Vec<StoredBloom>,
     /// The writing facts the seal binds.
@@ -341,6 +344,7 @@ impl<W: Write + Send + 'static> BifrostVortexWriter<W> {
             sink,
             session,
             schema,
+            storage: None,
             blooms,
             object,
         })
@@ -356,7 +360,16 @@ impl<W: Write + Send + 'static> BifrostVortexWriter<W> {
     /// Returns the Arrow or Vortex error when the batch cannot be converted,
     /// does not match the writer's dtype, or the budget refuses a buffer.
     pub fn write(&mut self, batch: &RecordBatch) -> Result<(), VortexFormatError> {
-        let storage = storage_schema(batch.schema_ref());
+        let storage = match &self.storage {
+            Some((source, storage)) if Arc::ptr_eq(source, batch.schema_ref()) => {
+                Arc::clone(storage)
+            }
+            _ => {
+                let storage = storage_schema(batch.schema_ref());
+                self.storage = Some((batch.schema(), Arc::clone(&storage)));
+                storage
+            }
+        };
         let columns = batch
             .columns()
             .iter()

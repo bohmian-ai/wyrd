@@ -188,14 +188,21 @@ impl ProviderDispatch for LaneProbe {
     }
 }
 
-/// Starts `state`'s gateway background work, as a booted server does, and
-/// waits until its snapshot listener is live, so administrative writes warm
-/// the replica's caches and calls are admitted from them.
+/// Starts `state`'s gateway background work and its tenant policy listener,
+/// as a booted server does, and waits until its gateway snapshot listener is
+/// live, so administrative writes warm the replica's caches and calls are
+/// admitted from them. The policy listener holds no clone of `state`, so
+/// tests may still take its owners back.
 async fn serving(state: AppState) -> AppState {
     let (_, worker) = state
         .gateway
         .refresh_worker(state.postgres.wyrd(), state.shutdown_token.clone());
     tokio::spawn(worker);
+    tokio::spawn(
+        state
+            .tenant_policies
+            .follow_for_test(&state, state.shutdown_token.clone()),
+    );
     state.gateway.snapshots().listening().await;
     state
 }
@@ -512,11 +519,17 @@ fn failed_before_dispatch() -> AttemptResult {
     }
 }
 
-/// Loads `tenants`' snapshots and usage into a replica started after their
-/// configuration, as its background reload would.
+/// Loads `tenants`' snapshots, usage and resource budgets into a replica
+/// started after their configuration, as its background reload and first
+/// admitted call would.
 async fn warm(state: &AppState, tenants: impl IntoIterator<Item = DataTenantId>) {
+    let operator = state
+        .postgres
+        .operator_pool()
+        .expect("the fixture has an operator pool");
     for tenant in tenants {
         GatewayAdministration::new(state).warm(tenant).await;
+        state.tenant_policies.warm_for_test(&operator, tenant).await;
     }
 }
 
@@ -4948,8 +4961,11 @@ async fn gateway_payload_objects_are_authorized_convergent_and_stable_when_expir
     );
 
     let path = object_path(tenant, &digest).expect("the digest derives a key");
-    // Each call's retained object is its own completed intake in the object
-    // inventory, at the object's one path and exact length, beside the record.
+    // The inventory records physical writes, not calls: a call that finds the
+    // identical bytes already stored writes nothing and adds no fact, while
+    // two calls that both find the object absent both write it. Whatever the
+    // interleaving, every fact is a completed write of the one object, at one
+    // backend and path and its exact length, by one of the calls.
     let mut intakes = Vec::new();
     for frame in scribe
         .received()
@@ -4980,7 +4996,7 @@ async fn gateway_payload_objects_are_authorized_convergent_and_stable_when_expir
             for row in 0..batch.num_rows() {
                 intakes.push((
                     text("origin", row),
-                    text("storage_path", row),
+                    (text("backend", row), text("storage_path", row)),
                     text("state", row),
                     sizes.value(row),
                     text(vala_bifrost_redux::tables::storage::INTAKE_ID, row),
@@ -4988,12 +5004,17 @@ async fn gateway_payload_objects_are_authorized_convergent_and_stable_when_expir
             }
         }
     }
-    assert_eq!(
-        intakes.len(),
-        2,
-        "one inventory row per capturing call: {intakes:?}"
+    assert!(
+        !intakes.is_empty(),
+        "the stored object is a completed inventory fact: {intakes:?}"
     );
-    for (origin, stored, state, size, _) in &intakes {
+    let locations: BTreeSet<_> = intakes.iter().map(|intake| intake.1.clone()).collect();
+    assert_eq!(
+        locations.len(),
+        1,
+        "every fact names the one physical object: {intakes:?}"
+    );
+    for (origin, (_, stored), state, size, identity) in &intakes {
         assert_eq!(origin.as_deref(), Some("gateway_capture"));
         assert_eq!(stored.as_deref(), Some(path.full.as_str()));
         assert_eq!(state.as_deref(), Some("completed"));
@@ -5001,18 +5022,11 @@ async fn gateway_payload_objects_are_authorized_convergent_and_stable_when_expir
             *size,
             i64::try_from(PAYLOAD_OBJECT_BYTES.len()).expect("fits")
         );
+        assert!(
+            identity.as_deref().is_some_and(|id| id.ends_with(&digest)),
+            "a fact's intake is the call that wrote the digest: {identity:?}"
+        );
     }
-    let identities: BTreeSet<_> = intakes.iter().map(|intake| intake.4.clone()).collect();
-    assert_eq!(
-        identities.len(),
-        2,
-        "each call is its own intake: {identities:?}"
-    );
-    assert!(
-        identities
-            .iter()
-            .all(|identity| identity.as_deref().is_some_and(|id| id.ends_with(&digest)))
-    );
     let parent = path.full.rsplit_once('/').expect("the key has a parent").0;
     let prefix = wyrd_storage::tenant_path::validate(parent, tenant).expect("the prefix validates");
     assert_eq!(

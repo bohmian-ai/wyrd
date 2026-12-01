@@ -10,7 +10,9 @@
 use std::sync::Arc;
 
 use vala_bifrost_redux::catalog::{BifrostCatalog, BifrostCatalogError};
-use vala_bifrost_redux::tables::{AuditLogTable, DomainTable, SpansTable, builtin_tables};
+use vala_bifrost_redux::tables::{
+    AuditLogTable, BuiltinTableDefinition, DomainTable, ObjectsTable, SpansTable, builtin_tables,
+};
 use wyrd_spec::DataTenantId;
 use wyrd_spec::auth::Attribution;
 use wyrd_sql::queries::platform::tenants::list_active_tenant_ids;
@@ -64,9 +66,12 @@ impl BuiltinTables {
     /// lets it own: the audit log, where system-attributed security decisions
     /// are published, and the spans table, where the server's safe
     /// self-collected diagnostics are written. Each ensure is idempotent, so a repeat — a resumed provisioning or a
-    /// restart — registers nothing new and returns success. Tables are ensured
-    /// in inventory order and the first failure stops the loop; tables ensured
-    /// before it remain registered, which a retry absorbs. `attribution` is
+    /// restart — registers nothing new and returns success. The object
+    /// inventory (`bifrost.storage.objects`) is ensured first, since every
+    /// other table's metadata file stages an inventory fact that can land
+    /// only once that table exists; the rest follow in inventory order. The
+    /// first failure stops the loop; tables ensured before it remain
+    /// registered, which a retry absorbs. `attribution` is
     /// the verified creator pair each newly registered table records; a table
     /// that already exists keeps its first pair.
     ///
@@ -79,7 +84,15 @@ impl BuiltinTables {
         attribution: Attribution,
     ) -> Result<(), BuiltinTablesError> {
         let system_owner = tenant == DataTenantId::SYSTEM_OWNER;
-        for definition in builtin_tables().iter().filter(|definition| {
+        let inventory = |definition: &&BuiltinTableDefinition| {
+            (definition.namespace, definition.name) == (ObjectsTable::NAMESPACE, ObjectsTable::NAME)
+        };
+        let ordered = builtin_tables().iter().filter(inventory).chain(
+            builtin_tables()
+                .iter()
+                .filter(|definition| !inventory(definition)),
+        );
+        for definition in ordered.filter(|definition| {
             !system_owner
                 || [
                     (AuditLogTable::NAMESPACE, AuditLogTable::NAME),

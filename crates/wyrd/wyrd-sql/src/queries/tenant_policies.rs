@@ -93,6 +93,8 @@ pub struct UsagePricingRow {
     pub document: Json<UsagePricingDocument>,
 }
 
+/// Reads one tenant's policy row: its revision, effective time and both
+/// rule sources.
 const POLICY_SQL: &str = "
 SELECT data_tenant_id, revision, effective_from, resources, operator_resources
   FROM wyrd.tenant_policies
@@ -125,6 +127,9 @@ WITH policy AS (
 )
 SELECT data_tenant_id, revision, effective_from, resources, operator_resources FROM policy";
 
+/// Reads the cache entries of a set of tenants in one statement: each
+/// policy with its scheduling row, keeping the snapshot only when it was
+/// measured at the current revision.
 const ENTRIES_SQL: &str = "
 SELECT p.data_tenant_id, p.revision, s.has_budget, p.resources, p.operator_resources,
        CASE WHEN s.policy_revision = p.revision THEN s.snapshot END AS snapshot
@@ -170,6 +175,8 @@ UPDATE wyrd.tenant_policy_snapshots s
    AND s.lease_expires_at > statement_timestamp()
 RETURNING s.data_tenant_id";
 
+/// Releases a held claim without publishing and schedules its retry; a
+/// claim another worker has taken since matches no row.
 const RELEASE_SQL: &str = "
 UPDATE wyrd.tenant_policy_snapshots
    SET next_refresh_at = statement_timestamp() + make_interval(secs => $3),
@@ -178,6 +185,8 @@ UPDATE wyrd.tenant_policy_snapshots
        refresh_started_at = NULL
  WHERE data_tenant_id = $1 AND lease_token = $2";
 
+/// Schedules a new pricing revision from the start of the next UTC month,
+/// so a month already begun keeps the revision it started with.
 const PUT_PRICING_SQL: &str = "
 INSERT INTO wyrd.usage_pricing_revisions (data_tenant_id, revision, effective_from, document)
 VALUES ($1, wyrd.uuid_v7(),

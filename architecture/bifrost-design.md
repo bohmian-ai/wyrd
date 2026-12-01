@@ -1231,8 +1231,10 @@ reconstructed value, shredded or not) by UTC
 `wyrd_ingested_at` hour and closed source. Platform bookkeeping and the usage
 table itself are excluded, and so are `bifrost.storage.objects` and the
 standalone object content it records: object content is retained storage,
-never ingress. Each retained Gateway capture object stages its own `gateway_capture`
-inventory row whose intake is the call and digest. The append path gains no traversal,
+never ingress. A retained Gateway capture object is a `gateway_capture`
+inventory fact recorded by the shared storage boundary when a call writes it,
+with that call and digest as its intake; a call that finds the identical bytes
+already stored writes nothing and records no fact. The append path gains no traversal,
 lock, send, WAL field, SQL or wait.
 
 The summary is stored in the staged record (`usage`, absent for records staged

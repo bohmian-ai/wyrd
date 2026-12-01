@@ -23,13 +23,14 @@ pub(crate) mod worker;
 
 use std::collections::HashSet;
 use std::num::NonZeroUsize;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
 use lru::LruCache;
 use serde_json::json;
+use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 use wyrd_runtime::Flights;
@@ -302,7 +303,7 @@ pub struct TenantPolicies {
     /// kept, since hints during the gap went unheard.
     sessions: AtomicU64,
     /// Whether the listener is live; fills are kept only while it is.
-    listening: AtomicBool,
+    live: watch::Sender<bool>,
 }
 
 impl Default for TenantPolicies {
@@ -315,7 +316,7 @@ impl Default for TenantPolicies {
             fills: AtomicU64::new(0),
             heard: AtomicU64::new(0),
             sessions: AtomicU64::new(0),
-            listening: AtomicBool::new(false),
+            live: watch::Sender::new(false),
         }
     }
 }
@@ -508,6 +509,71 @@ impl TenantPolicies {
         }
     }
 
+    /// The listener and bounded pulls of [`Self::refresh_worker`] without its
+    /// refresh calculations, which hold a clone of `state`: a fixture that
+    /// later takes `state`'s owners back keeps fills cached through this.
+    ///
+    /// # Panics
+    /// Panics when `state` has no operator pool.
+    #[cfg(test)]
+    pub(crate) fn follow_for_test(
+        self: &Arc<Self>,
+        state: &AppState,
+        shutdown: CancellationToken,
+    ) -> impl std::future::Future<Output = ()> + Send + 'static {
+        let postgres = state.postgres.wyrd();
+        let operator = postgres
+            .operator_pool()
+            .expect("the fixture has an operator pool");
+        let listener = postgres.listener(POLICY_CHANNEL);
+        let cache = Arc::clone(self);
+        async move {
+            tokio::select! {
+                () = listener.watch(
+                    shutdown.clone(),
+                    |live| cache.listening(live),
+                    |payload| cache.changed(payload),
+                ) => {}
+                () = cache.run(&operator, shutdown.clone()) => {}
+            }
+        }
+    }
+
+    /// Waits until the listener is live.
+    ///
+    /// # Panics
+    /// Panics if the cache's own watch sender is gone, which cannot happen
+    /// while `self` is borrowed.
+    #[cfg(test)]
+    pub(crate) async fn listening_for_test(&self) {
+        self.live
+            .subscribe()
+            .wait_for(|live| *live)
+            .await
+            .expect("the cache owns its sender");
+    }
+
+    /// Caches `tenant` the way a replica's first admitted call does, so a
+    /// caller measuring the warm path sees no policy SQL: waits for the
+    /// listener of [`Self::refresh_worker`], since a fill is kept only while
+    /// it is live, then reads the tenant once.
+    ///
+    /// # Panics
+    /// Panics when the read fails, the tenant has no policy, or the listener
+    /// restarted during the read, so the fill was not kept.
+    #[cfg(test)]
+    pub(crate) async fn warm_for_test(&self, operator: &OperatorPool, tenant: DataTenantId) {
+        self.listening_for_test().await;
+        self.budgets(operator, tenant)
+            .await
+            .expect("budgets read")
+            .expect("the tenant has a policy");
+        assert!(
+            self.entries().contains(&tenant),
+            "the replica caches the tenant"
+        );
+    }
+
     /// Reads `tenant` cold and caches it while the listener is live.
     async fn load(
         &self,
@@ -548,9 +614,7 @@ impl TenantPolicies {
     /// overlapped a hint, which an uncached tenant does not record, is
     /// marked for the next pull.
     fn keep(&self, tenant: DataTenantId, fill: &Fill, budgets: Arc<TenantBudgets>, insert: bool) {
-        if !self.listening.load(Ordering::Acquire)
-            || self.sessions.load(Ordering::Acquire) != fill.session
-        {
+        if !*self.live.borrow() || self.sessions.load(Ordering::Acquire) != fill.session {
             return;
         }
         let mut entries = self.entries();
@@ -592,7 +656,7 @@ impl TenantPolicies {
     /// uncached.
     pub(crate) fn listening(&self, live: bool) {
         self.sessions.fetch_add(1, Ordering::AcqRel);
-        self.listening.store(live, Ordering::Release);
+        self.live.send_replace(live);
         if !live {
             self.entries().clear();
             self.dirty().clear();

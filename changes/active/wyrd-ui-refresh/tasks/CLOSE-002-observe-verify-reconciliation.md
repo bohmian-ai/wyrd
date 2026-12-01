@@ -625,14 +625,19 @@ Evidence (commits `c2fc6c2e8`, `101a01bcb`, `e0b723b96`, `f6770645f`, `ced0ba006
   - These reads are Bifrost (DataFusion over Iceberg) requests, not
     PostgreSQL. `StatementCapture` counts PostgreSQL statements, so counts
     are wire `bifrost.query` statements at the executor.
-  - A retry result the checkpoint did not select cannot be produced by an
-    existing owner. `RunState::select` returns the accepted selection on
-    reclaim (`pg_durable_verifier_work.rs::terminal_selection_and_inspection_use_run_state`),
-    `runner.rs::conclude` persists it before `deliver`, and every delivery
-    writes `build_as(selected.result_id)`. Direct work has no checkpoint.
-    Client writes to `bifrost.verification.results` are refused
-    (`gate::record_write_verdict`, `ReservedBuiltinWriteDenied`). A fixture
-    would need a new test-only native hook that appends a result row.
+  - Retry result not checkpoint-selected: PASS by the writer's idempotent
+    result (maintainer, 2026-12-01: test shared machinery once, at its owner).
+    A retry reuses the accepted result instead of writing a competing one:
+    `RunState::select` returns the accepted selection on reclaim, proven by
+    `crates/wyrd/wyrd-server/tests/integration/pg_durable_verifier_work.rs::terminal_selection_and_inspection_use_run_state`;
+    `runner.rs::conclude` persists the selection before `deliver`, and every
+    delivery writes `build_as(selected.result_id)`. Direct work has no
+    checkpoint; client writes to `bifrost.verification.results` are refused
+    (`gate::record_write_verdict`, `ReservedBuiltinWriteDenied`). Verify
+    therefore adds no unselected-retry fixture or test-only write hook; its
+    approved checkpoint join reads the accepted result. Task wording note:
+    the scenario's "retry result that was not checkpoint-selected" names a
+    state the writer makes unreachable; the property is owned and proven there.
   - Reading `pull_request_reviews` is admitted by the same execution read
     as the verification tables
     (`oracle::execution_read_admits_only_managed_verification_tables`), so a

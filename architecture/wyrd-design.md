@@ -1392,8 +1392,9 @@ Each replica caches tenants' rules and published snapshot lazily. A hit
 issues no SQL; concurrent misses share one read; a committed change hints the
 tenant on `wyrd_tenant_policy`, and the replica re-reads hinted tenants in
 one batched statement. A background refresh claims due budget tenants from
-their scheduling rows under a lease, measures them, and publishes a snapshot
-only for the still-effective revision. The Usage owner measures with the
+their scheduling rows under a lease, measures them, and publishes their
+snapshots in bulk, each only under its live claim on the still-effective
+revision; a stale result is discarded without holding back the others. The Usage owner measures with the
 Usage report's own aggregates under the tenant SYSTEM read authority: the
 current UTC day's and month's accepted ingress when either source budgets
 ingress, and current stored bytes when either budgets object storage, whose

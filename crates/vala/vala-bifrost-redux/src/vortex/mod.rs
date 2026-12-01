@@ -878,9 +878,9 @@ pub(crate) mod tests {
         .expect("batch")
     }
 
-    /// A sealed file proves its tenant, schema and recipe; each way a seal
-    /// can fail to prove them is refused with its reason, a tenant failure
-    /// apart from every other.
+    /// A sealed file proves its tenant and yields its schema; a missing or
+    /// foreign tenant is a tenant refusal, and a missing or malformed schema
+    /// or identity segment is an invalid seal.
     #[test]
     fn seal_refuses_every_unproven_file() {
         let tenant = DataTenantId::new_v7();
@@ -888,14 +888,6 @@ pub(crate) mod tests {
         let sealed = VortexSeal::read(&open(write_sealed(&batch, &["id"], tenant)), tenant)
             .expect("a sealed file proves its tenant");
         assert_eq!(sealed.schema().as_ref(), batch.schema().as_ref());
-        assert_eq!(
-            sealed.identity().recipe.blooms,
-            [StoredBloom {
-                column: "id".to_owned(),
-                field_id: 1,
-                fpp: BLOOM_FPP,
-            }]
-        );
         assert!(matches!(
             VortexSeal::read(
                 &open(write_sealed(&batch, &[], tenant)),
@@ -914,41 +906,8 @@ pub(crate) mod tests {
         .segments()
         .expect("segments");
         let [tenant_segment, schema_segment, identity_segment] = segments;
-        let identity: serde_json::Value =
-            serde_json::from_slice(identity_segment.1.as_slice()).expect("identity JSON");
-        let edited = |edit: &dyn Fn(&mut serde_json::Value)| {
-            let mut identity = identity.clone();
-            edit(&mut identity);
-            (
-                KEY_IDENTITY,
-                ByteBuffer::from(serde_json::to_vec(&identity).expect("identity encodes")),
-            )
-        };
-        let foreign_identity = edited(&|identity| {
-            identity["tenant"] = DataTenantId::new_v7().to_string().into();
-        });
-        let unknown_field = edited(&|identity| identity["extra"] = 1.into());
-        let unknown_edition = edited(&|identity| {
-            identity["recipe"]["editions"][1] = "wyrd2027.01.0".into();
-        });
-        let undeclared_bloom = edited(&|identity| {
-            identity["recipe"]["blooms"] = serde_json::json!([
-                {"column": "id", "field_id": 1, "fpp": BLOOM_FPP}
-            ]);
-        });
-        let other_schema = edited(&|identity| {
-            identity["schema_sha256"] = hex::encode([0_u8; 32]).into();
-        });
         for (segments, tenant_refusal) in [
             (vec![schema_segment.clone(), identity_segment.clone()], true),
-            (
-                vec![
-                    tenant_segment.clone(),
-                    schema_segment.clone(),
-                    foreign_identity,
-                ],
-                true,
-            ),
             (vec![tenant_segment.clone(), schema_segment.clone()], false),
             (
                 vec![tenant_segment.clone(), identity_segment.clone()],
@@ -960,34 +919,6 @@ pub(crate) mod tests {
                     schema_segment.clone(),
                     (KEY_IDENTITY, ByteBuffer::copy_from(b"{\"tenant\":")),
                 ],
-                false,
-            ),
-            (
-                vec![
-                    tenant_segment.clone(),
-                    schema_segment.clone(),
-                    unknown_field,
-                ],
-                false,
-            ),
-            (
-                vec![
-                    tenant_segment.clone(),
-                    schema_segment.clone(),
-                    unknown_edition,
-                ],
-                false,
-            ),
-            (
-                vec![
-                    tenant_segment.clone(),
-                    schema_segment.clone(),
-                    undeclared_bloom,
-                ],
-                false,
-            ),
-            (
-                vec![tenant_segment.clone(), schema_segment.clone(), other_schema],
                 false,
             ),
         ] {

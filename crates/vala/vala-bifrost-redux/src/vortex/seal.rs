@@ -10,9 +10,10 @@
 //! deterministic JSON document. The [`KEY_TENANT`] segment keeps the Parquet footer's tenant
 //! spelling, so the per-file tenant proof is the same check in either format.
 //!
-//! This is a consistency seal, not a signature: it proves a file was written
-//! for the tenant, schema and recipe it names, and that its own segments
-//! agree. The whole-object digest stays with the sink and file list, because a
+//! This is a record of writing facts, not a signature: a query open proves
+//! only the tenant segment and decodes the schema, as a Parquet scan proves
+//! only its footer tenant; the facts are compared at writing and promotion.
+//! The whole-object digest stays with the sink and file list, because a
 //! file cannot contain its own digest.
 
 use std::sync::Arc;
@@ -23,16 +24,11 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use vortex::buffer::ByteBuffer;
 use vortex::file::VortexFile;
-use vortex::layout::LayoutRef;
-use vortex_wyrd::bloom::WyrdBloom;
 use wyrd_spec::DataTenantId;
 use wyrd_spec::vala::api::PhysicalLayoutWire;
 use wyrd_spec::vala::ids::TableVersion;
 
-use super::{
-    StoredBloom, VortexFormatError, WRITTEN_LAYOUTS, storage_dtype, storage_schema,
-    written_editions,
-};
+use super::{StoredBloom, VortexFormatError, WRITTEN_LAYOUTS, written_editions};
 use crate::catalog::layout::PhysicalLayout;
 use crate::catalog::physical_partition::PhysicalPartition;
 use crate::parquet::footer::schema_fingerprint;
@@ -48,9 +44,8 @@ pub const KEY_IDENTITY: &str = "wyrd.bifrost.identity.v1";
 /// The writer recipe a sealed file was produced with.
 ///
 /// Immutable writing facts only: the editions and owned layouts the writer
-/// enabled, and the ordered Bloom columns with their resolved policy. A reader
-/// refuses a recipe this build does not write, so an unknown edition or
-/// layout fails closed.
+/// enabled, and the ordered Bloom columns with their resolved policy. The
+/// session's edition enforcement, not the recipe, refuses an unknown layout.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct VortexRecipeV1 {
@@ -134,11 +129,11 @@ pub struct VortexFileIdentityV1 {
 /// Why an opened file's seal was refused.
 #[derive(Debug, thiserror::Error)]
 pub enum SealRefusal {
-    /// The file does not prove the reading tenant: its tenant segment or
-    /// identity is missing, malformed, or names another tenant.
+    /// The file does not prove the reading tenant: its tenant segment is
+    /// missing or names another tenant.
     #[error("Bifrost Vortex seal does not prove the reading tenant: {0}")]
     Tenant(String),
-    /// The file's seal is missing, malformed or disagrees with the file.
+    /// The file's schema or identity segment is missing or malformed.
     #[error("Bifrost Vortex seal is invalid: {0}")]
     Invalid(String),
 }
@@ -221,96 +216,55 @@ impl VortexSeal {
         &self.schema
     }
 
-    /// Reads and validates the seal of `file`, opened with its metadata
-    /// segments, for a read by `tenant`.
+    /// Proves `file`'s tenant for a read by `tenant` and decodes the original
+    /// Arrow schema from its metadata segments.
     ///
-    /// Checks, in order: the tenant segment; the identity document and its
-    /// tenant; the schema digest, IPC decode and exact fingerprint; the recipe
-    /// against what this build writes; the file's Vortex dtype against the
-    /// storage dtype of the sealed schema; and the file's Bloom layouts
-    /// against the recipe's Bloom columns. Nothing is decoded from a data
-    /// segment.
+    /// This is the whole per-open check, as a Parquet scan proves only its
+    /// footer tenant; the writing facts are compared where Parquet compares
+    /// them, at writing ([`Self::verify`]) and promotion. Nothing is decoded
+    /// from a data segment.
     ///
     /// # Errors
     ///
-    /// Returns [`SealRefusal::Tenant`] when the file does not prove `tenant`,
-    /// and [`SealRefusal::Invalid`] for every other disagreement.
-    pub fn read(file: &VortexFile, tenant: DataTenantId) -> Result<Self, SealRefusal> {
-        let expected_tenant = tenant.to_string();
+    /// Returns [`SealRefusal::Tenant`] when the tenant segment is missing or
+    /// names another tenant, and [`SealRefusal::Invalid`] when the schema
+    /// segment is missing or malformed.
+    pub fn read_schema(file: &VortexFile, tenant: DataTenantId) -> Result<Schema, SealRefusal> {
         let tenant_segment = file
             .metadata_segment(KEY_TENANT)
             .ok_or_else(|| SealRefusal::Tenant("the tenant segment is missing".to_owned()))?;
-        if tenant_segment.as_slice() != expected_tenant.as_bytes() {
+        if tenant_segment.as_slice() != tenant.to_string().as_bytes() {
             return Err(SealRefusal::Tenant(
                 "the tenant segment names another tenant".to_owned(),
             ));
         }
+        let schema_ipc = file
+            .metadata_segment(KEY_SCHEMA)
+            .ok_or_else(|| SealRefusal::Invalid("the schema segment is missing".to_owned()))?;
+        arrow::ipc::convert::try_schema_from_flatbuffer_bytes(schema_ipc.as_slice()).map_err(
+            |error| SealRefusal::Invalid(format!("the schema segment is malformed: {error}")),
+        )
+    }
+
+    /// Reads the seal of `file`, opened with its metadata segments, for a
+    /// read by `tenant`: [`Self::read_schema`] plus the identity document.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::read_schema`], and [`SealRefusal::Invalid`] when the
+    /// identity segment is missing or malformed.
+    pub fn read(file: &VortexFile, tenant: DataTenantId) -> Result<Self, SealRefusal> {
+        let schema = Self::read_schema(file, tenant)?;
         let identity: VortexFileIdentityV1 = serde_json::from_slice(
             file.metadata_segment(KEY_IDENTITY)
                 .ok_or_else(|| SealRefusal::Invalid("the identity segment is missing".to_owned()))?
                 .as_slice(),
         )
         .map_err(|error| SealRefusal::Invalid(format!("the identity is malformed: {error}")))?;
-        if identity.tenant != expected_tenant {
-            return Err(SealRefusal::Tenant(
-                "the identity names another tenant".to_owned(),
-            ));
-        }
         let schema_ipc = file
             .metadata_segment(KEY_SCHEMA)
             .ok_or_else(|| SealRefusal::Invalid("the schema segment is missing".to_owned()))?
             .clone();
-        if hex::encode(Sha256::digest(schema_ipc.as_slice())) != identity.schema_sha256 {
-            return Err(SealRefusal::Invalid(
-                "the schema segment does not match its digest".to_owned(),
-            ));
-        }
-        let schema: Schema =
-            arrow::ipc::convert::try_schema_from_flatbuffer_bytes(schema_ipc.as_slice()).map_err(
-                |error| SealRefusal::Invalid(format!("the schema segment is malformed: {error}")),
-            )?;
-        if hex::encode(schema_fingerprint(&schema).0) != identity.schema_fingerprint {
-            return Err(SealRefusal::Invalid(
-                "the schema does not match its fingerprint".to_owned(),
-            ));
-        }
-        if identity.recipe.editions != written_editions()
-            || !identity
-                .recipe
-                .layouts
-                .iter()
-                .map(String::as_str)
-                .eq(WRITTEN_LAYOUTS)
-        {
-            return Err(SealRefusal::Invalid(
-                "the recipe names an edition or layout this build does not read".to_owned(),
-            ));
-        }
-        let storage = storage_schema(&schema);
-        let dtype = storage_dtype(&storage)
-            .map_err(|error| SealRefusal::Invalid(format!("the schema has no dtype: {error}")))?;
-        if &dtype != file.dtype() {
-            return Err(SealRefusal::Invalid(
-                "the file's dtype differs from its sealed schema".to_owned(),
-            ));
-        }
-        let mut stored = stored_blooms(file.footer().layout())
-            .map_err(|error| SealRefusal::Invalid(format!("the layout is unreadable: {error}")))?;
-        let mut declared = identity
-            .recipe
-            .blooms
-            .iter()
-            .map(|bloom| (bloom.field_id, bloom.fpp.to_bits()))
-            .collect::<Vec<_>>();
-        // The file stores Blooms in column order; the recipe keeps the
-        // layout's declared order. Only the set is a fact.
-        stored.sort_unstable();
-        declared.sort_unstable();
-        if stored != declared {
-            return Err(SealRefusal::Invalid(
-                "the file's Bloom layouts differ from its recipe".to_owned(),
-            ));
-        }
         Ok(Self {
             identity,
             schema: Arc::new(schema),
@@ -323,7 +277,7 @@ impl VortexSeal {
     ///
     /// This is the comparison a writer re-inspecting its own object and a
     /// promoter holding the facts it recorded apply after [`Self::read`] has
-    /// proved the tenant and the seal's internal consistency.
+    /// proved the tenant.
     ///
     /// # Errors
     ///
@@ -355,21 +309,4 @@ impl VortexSeal {
             None => Ok(()),
         }
     }
-}
-
-/// The `(field ID, FPP bits)` of every `wyrd.bloom.v1` layout under `root`,
-/// in file order.
-///
-/// # Errors
-///
-/// Returns the layout error when a child layout cannot be read.
-fn stored_blooms(root: &LayoutRef) -> vortex::error::VortexResult<Vec<(i32, u64)>> {
-    let mut blooms = Vec::new();
-    for layout in root.depth_first_traversal() {
-        let layout = layout?;
-        if let Some(bloom) = layout.as_opt::<WyrdBloom>() {
-            blooms.push((bloom.data().field_id(), bloom.data().fpp().to_bits()));
-        }
-    }
-    Ok(blooms)
 }

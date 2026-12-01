@@ -662,13 +662,8 @@ pub(super) mod tests {
             };
             let objects = HotObjects::Warehouse(Arc::clone(objects));
             super::super::exec::hot_file_scan(
-                super::super::vortex_scan::vortex_source(
-                    &objects,
-                    *FIXTURE_TENANT,
-                    &self.schema,
-                    tokio::runtime::Handle::current(),
-                )
-                .expect("Vortex source"),
+                super::super::vortex_scan::vortex_source(&objects, *FIXTURE_TENANT, &self.schema)
+                    .expect("Vortex source"),
                 vec![file(Self::VORTEX_OBJECT)],
                 &objects,
                 &self.schema,
@@ -1389,8 +1384,7 @@ pub(super) mod tests {
                     *FIXTURE_TENANT,
                     &schema,
                     Some(&requirements),
-                    &table.context().state(),
-                    tokio::runtime::Handle::current(),
+                    table.context().state().config().options(),
                 )
                 .expect("staged leaf plans");
                 let staged_rows = table.run(staged).await;

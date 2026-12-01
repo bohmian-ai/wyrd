@@ -571,8 +571,7 @@ impl<T> ScribeTailResolver<T> {
                 assignment.binding.tenant_id,
                 required_schema,
                 requirements,
-                session,
-                tokio::runtime::Handle::current(),
+                session.config().options(),
             )
             .map_err(|_| fault("Scribe staged scan construction failed"))?;
             leaves.push(staged);
@@ -587,8 +586,7 @@ impl<T> ScribeTailResolver<T> {
 
 /// Builds a Scribe follower's staged leaf: the shared hot Vortex scan of
 /// `files` at the signed closure `required_schema`, evaluated to the
-/// requirements' outputs when `requirements` is present. The scan plans with
-/// `session`'s options, charges its memory pool and runs its I/O on `tokio`.
+/// requirements' outputs when `requirements` is present.
 ///
 /// The files are read through [`super::vortex_scan::vortex_source`] as
 /// [`super::exec::HotObjects::Staged`], so they share the published files'
@@ -608,17 +606,15 @@ pub(super) fn staged_scan(
     tenant: DataTenantId,
     required_schema: &SchemaRef,
     requirements: Option<&ReadRequirements>,
-    session: &SessionState,
-    tokio: tokio::runtime::Handle,
+    options: &Arc<datafusion::config::ConfigOptions>,
 ) -> datafusion::error::Result<Arc<dyn ExecutionPlan>> {
-    let options = session.config().options();
     // A staged run's footer is never cached, so its row groups are
     // unknown; one partition per run is the split a decoded follower
     // plan has always had.
     let runs = files.len();
     let objects = super::exec::HotObjects::Staged(lease);
     let mut staged = super::exec::hot_file_scan(
-        super::vortex_scan::vortex_source(&objects, tenant, required_schema, tokio)?,
+        super::vortex_scan::vortex_source(&objects, tenant, required_schema)?,
         files,
         &objects,
         required_schema,

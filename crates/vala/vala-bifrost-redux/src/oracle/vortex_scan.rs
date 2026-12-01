@@ -1,9 +1,10 @@
 //! Oracle's hot scan over Bifrost Vortex objects.
 //!
 //! A hot leaf reads Vortex objects through `vortex-datafusion`'s
-//! [`VortexSource`] on a bounded session whose every CPU chunk runs on a CPU
-//! lane as the query's own work. The session holds no memory pool: the
-//! query's pool is charged by the operators above the scan, as over Parquet. Wyrd adds only the reader factory, which
+//! [`VortexSource`] on a bounded session whose work runs on the polling Tokio
+//! runtime, where Oracle polls the query's stream on its CPU lanes as it polls
+//! a Parquet scan. The session holds no memory pool: the query's pool is
+//! charged by the operators above the scan, as over Parquet. Wyrd adds only the reader factory, which
 //! opens each object through the node's store and proves its seal — tenant,
 //! schema and recipe — after the footer is read and before any data segment
 //! is requested.
@@ -29,43 +30,19 @@ use vortex::buffer::{Alignment, ByteBuffer};
 use vortex::error::{VortexError, VortexResult};
 use vortex::file::VortexFile;
 use vortex::io::object_store::ObjectStoreReadAt;
-use vortex::io::runtime::dispatch::{CpuDispatch, CpuTask, DispatchedRuntime};
+use vortex::io::runtime::tokio::TokioRuntime;
 use vortex::io::session::RuntimeSessionExt;
 use vortex::io::{CoalesceConfig, VortexReadAt};
 use vortex::layout::segments::{SegmentCache, SegmentId};
 use vortex::session::VortexSession;
 use vortex_datafusion::VortexSource;
 use vortex_datafusion::reader::VortexReaderFactory;
-use wyrd_runtime::resources::Inherited;
 use wyrd_spec::DataTenantId;
 use wyrd_spec::vala::error::BifrostError;
 
 use super::exec::{HotObjects, mark_vortex_stale};
 use crate::storage::RangeCache;
 use crate::vortex::{SealRefusal, VortexSeal, bounded_session, storage_schema};
-
-/// Runs each Vortex CPU chunk on a CPU lane as the work that spawned it.
-///
-/// A chunk spawned from laned query work waits for a lane without taking a
-/// blocking worker and is withdrawn if the scan drops it first. Unlaned work
-/// (no lanes on this thread) runs on a blocking worker.
-struct LaneDispatch;
-
-impl CpuDispatch for LaneDispatch {
-    /// Admits and runs `task`.
-    fn dispatch(&self, task: CpuTask) -> BoxFuture<'static, ()> {
-        let inherited = Inherited::current();
-        Box::pin(async move {
-            let ran = match inherited {
-                Some(inherited) => inherited.dispatch_blocking(task).await,
-                None => tokio::task::spawn_blocking(task).await,
-            };
-            if let Err(error) = ran {
-                tracing::error!(error = %error, "Vortex scan CPU chunk did not complete");
-            }
-        })
-    }
-}
 
 /// One object's Vortex reads, failing as stale when the object is gone.
 ///
@@ -190,9 +167,6 @@ struct TenantVortexReaderFactory {
     ranges: Option<Arc<RangeCache>>,
     /// Authenticated tenant every seal must name.
     tenant: DataTenantId,
-    /// The executor the leaf's session schedules on; its handle is weak, so
-    /// the factory keeps it alive for as long as the scan.
-    _runtime: Arc<DispatchedRuntime>,
 }
 
 impl fmt::Debug for TenantVortexReaderFactory {
@@ -241,37 +215,38 @@ impl VortexReaderFactory for TenantVortexReaderFactory {
         true
     }
 
-    /// Proves `vortex_file`'s seal and returns its sealed storage schema, so
-    /// the scan adapts the file by its own field IDs.
+    /// Proves `vortex_file`'s tenant, as a Parquet scan proves its footer
+    /// tenant, and returns its sealed storage schema, so the scan adapts the
+    /// file by its own field IDs.
     ///
     /// # Errors
     ///
     /// Returns [`BifrostError::QueryTenantInvariant`] in its catalog
-    /// envelope when the seal does not prove the reading tenant, and the
-    /// [`SealRefusal`] when the seal is otherwise invalid.
+    /// envelope when the file does not prove the reading tenant, and the
+    /// [`SealRefusal`] when its schema segment is missing or malformed.
     fn validate_file(
         &self,
         file: &PartitionedFile,
         vortex_file: &VortexFile,
     ) -> DataFusionResult<Option<SchemaRef>> {
-        let seal = VortexSeal::read(vortex_file, self.tenant).map_err(|refusal| match refusal {
-            SealRefusal::Tenant(detail) => {
-                tracing::error!(
-                    detail = %detail,
-                    path = %file.path(),
-                    "scanned Vortex object does not prove the authenticated tenant"
-                );
-                super::QueryCatalogError::external(BifrostError::QueryTenantInvariant)
-            }
-            refusal @ SealRefusal::Invalid(_) => DataFusionError::External(Box::new(refusal)),
-        })?;
-        Ok(Some(storage_schema(seal.schema())))
+        let schema =
+            VortexSeal::read_schema(vortex_file, self.tenant).map_err(|refusal| match refusal {
+                SealRefusal::Tenant(detail) => {
+                    tracing::error!(
+                        detail = %detail,
+                        path = %file.path(),
+                        "scanned Vortex object does not prove the authenticated tenant"
+                    );
+                    super::QueryCatalogError::external(BifrostError::QueryTenantInvariant)
+                }
+                refusal @ SealRefusal::Invalid(_) => DataFusionError::External(Box::new(refusal)),
+            })?;
+        Ok(Some(storage_schema(&schema)))
     }
 }
 
 /// The file source of a hot leaf over Vortex objects in `objects`, read as
-/// `tenant` against table `schema`, running its I/O on `tokio`, the caller's
-/// runtime.
+/// `tenant` against table `schema`.
 ///
 /// Plan it with [`super::exec::hot_file_scan`]. Warehouse objects are
 /// immutable, so their footers are cached in the node's footer cache and
@@ -287,10 +262,8 @@ pub(super) fn vortex_source(
     objects: &HotObjects,
     tenant: DataTenantId,
     schema: &SchemaRef,
-    tokio: tokio::runtime::Handle,
 ) -> DataFusionResult<Arc<dyn FileSource>> {
-    let runtime = DispatchedRuntime::new(tokio, Arc::new(LaneDispatch));
-    let session = bounded_session(runtime.handle())
+    let session = bounded_session(TokioRuntime::current())
         .map_err(|error| DataFusionError::External(Box::new(error)))?;
     let (store, cache, ranges) = match objects {
         HotObjects::Warehouse(storage) => (
@@ -308,7 +281,6 @@ pub(super) fn vortex_source(
         store,
         ranges,
         tenant,
-        _runtime: runtime,
     };
     let source = VortexSource::new(TableSchema::from(Arc::clone(schema)), session)
         .with_vortex_reader_factory(Arc::new(factory))
@@ -858,15 +830,16 @@ pub(in crate::oracle) mod tests {
         );
     }
 
-    /// An object whose seal is foreign, missing or forged is refused when it
-    /// is opened: the scan fails with the tenant invariant for a tenant
-    /// failure and the seal refusal otherwise, emits no rows, and reads only
-    /// the object's tail, while a sealed object reads its payload.
+    /// An object with a foreign or missing tenant, or no schema segment, is
+    /// refused when it is opened: the scan fails with the tenant invariant
+    /// for a tenant failure and the seal refusal otherwise, emits no rows,
+    /// and reads only the object's tail, while a sealed object reads its
+    /// payload.
     #[tokio::test]
     async fn vortex_hot_scan_refuses_unproven_objects_before_their_payload() {
         let batch = large_batch(100_000);
         let schema = batch.schema();
-        let forged_identity = vec![
+        let no_schema = vec![
             (
                 KEY_TENANT,
                 vortex::buffer::ByteBuffer::copy_from(FIXTURE_TENANT.to_string().as_bytes()),
@@ -879,7 +852,7 @@ pub(in crate::oracle) mod tests {
         for (file, tenant_refusal) in [
             (write_sealed(&batch, &[], DataTenantId::new_v7()), true),
             (write_with_segments(&batch, Vec::new()), true),
-            (write_with_segments(&batch, forged_identity), false),
+            (write_with_segments(&batch, no_schema), false),
         ] {
             let len = file.len() as u64;
             assert!(

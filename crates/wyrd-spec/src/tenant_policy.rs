@@ -338,6 +338,87 @@ pub struct UsagePricingRevision {
     pub document: UsagePricingDocument,
 }
 
+/// Replace one source of a tenant's resource rules, guarded by the
+/// effective revision.
+///
+/// A tenant administrator replaces the tenant's own rules; a platform
+/// operator replaces the separately protected operator rules. Either write
+/// preserves the other source, and a stale `expected_revision` changes
+/// nothing. A tenant administers its retention through the Bifrost table
+/// expiration routes, so its request carries none ([`Self::validate`]); an
+/// operator's request carries its retention ceilings, which cap the
+/// tenant's horizons, and is checked by
+/// [`TenantResourcePolicyV1::validate`] alone.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
+#[serde(deny_unknown_fields)]
+pub struct PutTenantResourcesRequest {
+    /// Revision the caller read; the write is refused once it is replaced.
+    pub expected_revision: TenantPolicyRevisionId,
+    /// Budgets and member limit replacing this source's rules, and for the
+    /// operator its retention ceilings.
+    pub resources: TenantResourcePolicyV1,
+}
+
+impl PutTenantResourcesRequest {
+    /// Rejects invalid resource rules and any retention value: the tenant's
+    /// write.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TenantPolicyError`] naming the first offending value under
+    /// `resources.`.
+    pub fn validate(&self) -> Result<(), TenantPolicyError> {
+        self.resources.validate()?;
+        if self.resources.default_retention.is_some() {
+            return Err(TenantPolicyError::new(
+                "resources.default_retention",
+                "set through the Bifrost table expiration routes",
+            ));
+        }
+        if !self.resources.retention.is_empty() {
+            return Err(TenantPolicyError::new(
+                "resources.retention",
+                "set through the Bifrost table expiration routes",
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// One source of a tenant's resource rules at the effective revision.
+///
+/// The platform operator reads and writes its own protected rules through
+/// this shape; the tenant's view is [`TenantPolicyRevision`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
+#[serde(deny_unknown_fields)]
+pub struct TenantResourcesRevision {
+    /// Owning tenant.
+    pub tenant_id: DataTenantId,
+    /// Effective revision of the whole tenant policy.
+    pub revision: TenantPolicyRevisionId,
+    /// Instant the revision became effective.
+    pub effective_from: DateTime<Utc>,
+    /// This source's rules.
+    pub resources: TenantResourcePolicyV1,
+}
+
+/// A tenant's pricing in effect now and the revision scheduled after it.
+///
+/// A write applies from the next UTC calendar month, so `current` is absent
+/// until the first scheduled month begins; absent pricing yields no
+/// monetary estimate.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
+#[serde(deny_unknown_fields)]
+pub struct UsagePricingSchedule {
+    /// Revision in effect now.
+    pub current: Option<UsagePricingRevision>,
+    /// Revision taking effect at the next UTC month start.
+    pub next: Option<UsagePricingRevision>,
+}
+
 /// Versioned fixed-slot serving snapshot of one tenant's measurements.
 ///
 /// Encoded as `{"schema_version": "1", "spec": {...}}`. Derived, rebuildable
@@ -392,8 +473,8 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::{
-        TenantPolicyDocument, TenantPolicyRevision, TenantPolicySnapshot, UsagePricingDocument,
-        UsagePricingRevision,
+        PutTenantResourcesRequest, TenantPolicyDocument, TenantPolicyRevision,
+        TenantPolicySnapshot, UsagePricingDocument, UsagePricingRevision,
     };
     use crate::accounting::BudgetExhaustionAction;
 
@@ -630,5 +711,49 @@ mod tests {
         let TenantPolicySnapshot::V1(slots) = &decoded;
         assert!(slots.ingress_day.is_none() && slots.storage.is_none());
         assert_eq!(serde_json::to_value(decoded).expect("encodes"), snapshot);
+    }
+
+    /// Proves a resource write carries budgets and the member limit, while
+    /// retention is refused because the table expiration routes own it.
+    ///
+    /// # Panics
+    /// Panics when the accepted fields or refusals change.
+    #[test]
+    fn resource_writes_refuse_retention() {
+        let request = |resources: Value| {
+            serde_json::from_value::<PutTenantResourcesRequest>(json!({
+                "expected_revision": "01936b2e-7a3c-7d4e-8f00-000000000001",
+                "resources": resources,
+            }))
+            .map_err(|error| error.to_string())?
+            .validate()
+            .map_err(|error| error.field)
+        };
+        assert_eq!(
+            request(json!({
+                "bifrost_ingress": {"period": "calendar_month_utc", "bytes": 10},
+                "object_storage": {"bytes": 20, "on_exhaustion": "reject"},
+                "default_retention": null,
+                "member_limit": 3,
+            })),
+            Ok(())
+        );
+        assert_eq!(
+            request(json!({"bifrost_ingress": null, "object_storage": null,
+                "default_retention": {"amount": 30, "unit": "days"}, "member_limit": null})),
+            Err("resources.default_retention".to_owned())
+        );
+        assert_eq!(
+            request(json!({"bifrost_ingress": null, "object_storage": null,
+                "default_retention": null, "member_limit": null,
+                "retention": [{"table": "app.events", "horizon": null}]})),
+            Err("resources.retention".to_owned())
+        );
+        assert!(
+            request(json!({"bifrost_ingress": null, "object_storage": null,
+                "default_retention": null, "member_limit": 0}))
+            .is_err(),
+            "a zero member limit is malformed"
+        );
     }
 }

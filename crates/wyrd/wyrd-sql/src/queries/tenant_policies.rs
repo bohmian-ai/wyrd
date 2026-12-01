@@ -1,0 +1,476 @@
+//! Tenant resource policy revisions, their refresh scheduling, and pricing.
+//!
+//! `wyrd.tenant_policies` holds each tenant's current effective revision with
+//! its tenant-editable and operator-protected resource rules;
+//! `wyrd.tenant_policy_snapshots` is the one scheduling and serving row the
+//! background worker claims and publishes into. A tenant's two rows are
+//! created by the tenant creation trigger and removed by its cascade.
+//!
+//! Every policy change goes through [`write_resources`] or [`advance`]: one
+//! statement that mints the revision and, with it, resets the scheduling row
+//! (budget presence, due now, no claim, no snapshot). A worker therefore
+//! cannot publish against a replaced revision or claim, and a stale
+//! expected-revision write changes nothing.
+// raw-query grep allowlist: the policy tables post-date the sqlx offline cache; run `mise run sqlx:prepare` to promote to macros.
+
+use chrono::{DateTime, Utc};
+use sqlx::Error;
+use sqlx::types::Json;
+use uuid::Uuid;
+use wyrd_spec::DataTenantId;
+use wyrd_spec::tenant_policy::{
+    TenantPolicySnapshot, TenantResourcePolicyV1, UsagePricingDocument,
+};
+
+use crate::{OperatorPool, TenantConn};
+
+/// One tenant's current resource policy row.
+#[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
+pub struct TenantPolicyRow {
+    /// Tenant the row belongs to.
+    pub data_tenant_id: Uuid,
+    /// Effective revision, a UUIDv7 minted by PostgreSQL.
+    pub revision: Uuid,
+    /// When the revision took effect, by the database clock.
+    pub effective_from: DateTime<Utc>,
+    /// Tenant-editable resource rules, without retention.
+    pub resources: Json<TenantResourcePolicyV1>,
+    /// Operator-protected resource rules.
+    pub operator_resources: Json<TenantResourcePolicyV1>,
+}
+
+/// One tenant's policy with its published snapshot, as a replica caches it.
+#[derive(Debug, Clone, PartialEq, sqlx::FromRow)]
+pub struct TenantPolicyEntryRow {
+    /// Tenant the entry belongs to.
+    pub data_tenant_id: Uuid,
+    /// Effective revision.
+    pub revision: Uuid,
+    /// Whether either source configures a budget.
+    pub has_budget: bool,
+    /// Tenant-editable resource rules.
+    pub resources: Json<TenantResourcePolicyV1>,
+    /// Operator-protected resource rules.
+    pub operator_resources: Json<TenantResourcePolicyV1>,
+    /// Snapshot published for this revision; absent until measured.
+    pub snapshot: Option<Json<TenantPolicySnapshot>>,
+}
+
+/// One claimed refresh: the tenant, the revision it measures and its lease.
+#[derive(Debug, Clone, PartialEq, sqlx::FromRow)]
+pub struct TenantPolicyClaim {
+    /// Tenant to measure.
+    pub data_tenant_id: Uuid,
+    /// Revision the result must still match to publish.
+    pub policy_revision: Uuid,
+    /// Lease token the result must still hold to publish.
+    pub lease_token: Uuid,
+    /// Tenant-editable resource rules of that revision.
+    pub resources: Json<TenantResourcePolicyV1>,
+    /// Operator-protected resource rules of that revision.
+    pub operator_resources: Json<TenantResourcePolicyV1>,
+}
+
+/// The source a resource write replaces; the other source is preserved.
+#[derive(Debug, Clone, Copy)]
+pub enum ResourceWrite<'a> {
+    /// Replace the tenant-editable rules.
+    Tenant(&'a TenantResourcePolicyV1),
+    /// Replace the operator-protected rules; needs an operator session.
+    Operator(&'a TenantResourcePolicyV1),
+}
+
+/// One stored pricing revision.
+#[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
+pub struct UsagePricingRow {
+    /// Tenant the revision prices.
+    pub data_tenant_id: Uuid,
+    /// Pricing revision, a UUIDv7 minted by PostgreSQL.
+    pub revision: Uuid,
+    /// Start of the UTC calendar month it applies from.
+    pub effective_from: DateTime<Utc>,
+    /// The pricing document.
+    pub document: Json<UsagePricingDocument>,
+}
+
+const POLICY_SQL: &str = "
+SELECT data_tenant_id, revision, effective_from, resources, operator_resources
+  FROM wyrd.tenant_policies
+ WHERE data_tenant_id = $1";
+
+/// Mints a revision on a matching row and resets its scheduling row in the
+/// same statement. `$2` NULL skips the expected-revision check; `$3`/`$4`
+/// NULL keep that source.
+const WRITE_SQL: &str = "
+WITH policy AS (
+    UPDATE wyrd.tenant_policies
+       SET revision = wyrd.uuid_v7(),
+           effective_from = statement_timestamp(),
+           resources = COALESCE($3, resources),
+           operator_resources = COALESCE($4, operator_resources)
+     WHERE data_tenant_id = $1 AND ($2::uuid IS NULL OR revision = $2)
+    RETURNING data_tenant_id, revision, effective_from, resources, operator_resources, has_budget
+), schedule AS (
+    UPDATE wyrd.tenant_policy_snapshots s
+       SET policy_revision = policy.revision,
+           has_budget = policy.has_budget,
+           next_refresh_at = statement_timestamp(),
+           lease_token = NULL,
+           lease_expires_at = NULL,
+           refresh_started_at = NULL,
+           refreshed_at = NULL,
+           snapshot = NULL
+      FROM policy
+     WHERE s.data_tenant_id = policy.data_tenant_id
+)
+SELECT data_tenant_id, revision, effective_from, resources, operator_resources FROM policy";
+
+const ENTRIES_SQL: &str = "
+SELECT p.data_tenant_id, p.revision, s.has_budget, p.resources, p.operator_resources,
+       CASE WHEN s.policy_revision = p.revision THEN s.snapshot END AS snapshot
+  FROM wyrd.tenant_policies p
+  JOIN wyrd.tenant_policy_snapshots s USING (data_tenant_id)
+ WHERE p.data_tenant_id = ANY($1) AND s.data_tenant_id = ANY($1)";
+
+/// Claims the oldest due budget rows. The claim moves `next_refresh_at` to
+/// the lease expiry, so a held row is not due again until its lease lapses.
+const CLAIM_SQL: &str = "
+WITH due AS (
+    SELECT data_tenant_id
+      FROM wyrd.tenant_policy_snapshots
+     WHERE has_budget AND next_refresh_at <= statement_timestamp()
+     ORDER BY next_refresh_at, data_tenant_id
+     LIMIT $1
+       FOR UPDATE SKIP LOCKED
+)
+UPDATE wyrd.tenant_policy_snapshots s
+   SET lease_token = gen_random_uuid(),
+       lease_expires_at = statement_timestamp() + make_interval(secs => $2),
+       next_refresh_at = statement_timestamp() + make_interval(secs => $2),
+       refresh_started_at = statement_timestamp()
+  FROM wyrd.tenant_policies p
+ WHERE s.data_tenant_id = ANY(ARRAY(SELECT data_tenant_id FROM due))
+   AND p.data_tenant_id = s.data_tenant_id
+RETURNING s.data_tenant_id, s.policy_revision, s.lease_token, p.resources, p.operator_resources";
+
+const PUBLISH_SQL: &str = "
+UPDATE wyrd.tenant_policy_snapshots
+   SET snapshot = $4,
+       refreshed_at = statement_timestamp(),
+       next_refresh_at = statement_timestamp() + make_interval(secs => $5),
+       lease_token = NULL,
+       lease_expires_at = NULL,
+       refresh_started_at = NULL
+ WHERE data_tenant_id = $1 AND lease_token = $2 AND policy_revision = $3
+   AND lease_expires_at > statement_timestamp()";
+
+const RELEASE_SQL: &str = "
+UPDATE wyrd.tenant_policy_snapshots
+   SET next_refresh_at = statement_timestamp() + make_interval(secs => $3),
+       lease_token = NULL,
+       lease_expires_at = NULL,
+       refresh_started_at = NULL
+ WHERE data_tenant_id = $1 AND lease_token = $2";
+
+const PUT_PRICING_SQL: &str = "
+INSERT INTO wyrd.usage_pricing_revisions (data_tenant_id, revision, effective_from, document)
+VALUES ($1, wyrd.uuid_v7(),
+        (date_trunc('month', statement_timestamp() AT TIME ZONE 'UTC') + interval '1 month')
+            AT TIME ZONE 'UTC',
+        $2)
+ON CONFLICT (data_tenant_id, effective_from)
+DO UPDATE SET revision = EXCLUDED.revision, document = EXCLUDED.document
+RETURNING data_tenant_id, revision, effective_from, document";
+
+/// The revision in effect now and any scheduled after it.
+const PRICING_SQL: &str = "
+SELECT data_tenant_id, revision, effective_from, document
+  FROM wyrd.usage_pricing_revisions
+ WHERE data_tenant_id = $1
+   AND effective_from >= COALESCE(
+       (SELECT max(effective_from) FROM wyrd.usage_pricing_revisions
+         WHERE data_tenant_id = $1 AND effective_from <= statement_timestamp()),
+       '-infinity')
+ ORDER BY effective_from";
+
+/// Reads `tenant`'s current policy row.
+///
+/// A tenant connection sees only its own tenant; an operator transaction
+/// sees any. `None` means the tenant does not exist.
+///
+/// # Errors
+/// Returns a SQLx error when Postgres rejects the query or a stored source
+/// no longer decodes.
+pub async fn tenant_policy(
+    conn: &mut TenantConn<'_>,
+    tenant: DataTenantId,
+) -> Result<Option<TenantPolicyRow>, Error> {
+    sqlx::query_as::<_, TenantPolicyRow>(POLICY_SQL)
+        .bind(tenant.as_uuid())
+        .fetch_optional(&mut **conn.transaction())
+        .await
+}
+
+/// Replaces one resource source when `expected` is still the effective
+/// revision, minting a new revision and resetting its refresh state.
+///
+/// Returns the new row, or `None` when the tenant is missing or `expected`
+/// is stale; a stale write changes nothing.
+///
+/// # Errors
+/// Returns a SQLx error when Postgres rejects the write, including an
+/// operator write outside an operator session.
+pub async fn write_resources(
+    conn: &mut TenantConn<'_>,
+    tenant: DataTenantId,
+    expected: Uuid,
+    write: ResourceWrite<'_>,
+) -> Result<Option<TenantPolicyRow>, Error> {
+    let (tenant_rules, operator_rules) = match write {
+        ResourceWrite::Tenant(rules) => (Some(Json(rules)), None),
+        ResourceWrite::Operator(rules) => (None, Some(Json(rules))),
+    };
+    sqlx::query_as::<_, TenantPolicyRow>(WRITE_SQL)
+        .bind(tenant.as_uuid())
+        .bind(Some(expected))
+        .bind(tenant_rules)
+        .bind(operator_rules)
+        .fetch_optional(&mut **conn.transaction())
+        .await
+}
+
+/// Advances `tenant`'s effective revision after a change to a policy section
+/// owned elsewhere (Gateway governance, retention), resetting its refresh
+/// state. Holds the policy row lock until the transaction ends.
+///
+/// Returns the new row, or `None` when the tenant has no policy row.
+///
+/// # Errors
+/// Returns a SQLx error when Postgres rejects the write.
+pub async fn advance(
+    conn: &mut TenantConn<'_>,
+    tenant: DataTenantId,
+) -> Result<Option<TenantPolicyRow>, Error> {
+    sqlx::query_as::<_, TenantPolicyRow>(WRITE_SQL)
+        .bind(tenant.as_uuid())
+        .bind(None::<Uuid>)
+        .bind(None::<Json<&TenantResourcePolicyV1>>)
+        .bind(None::<Json<&TenantResourcePolicyV1>>)
+        .fetch_optional(&mut **conn.transaction())
+        .await
+}
+
+/// Reads the policy and its revision's snapshot of each tenant in `tenants`
+/// in one statement, whether or not it has a budget.
+///
+/// A tenant without a row is absent from the result.
+///
+/// # Errors
+/// Returns a SQLx error when Postgres rejects the query or a stored document
+/// no longer decodes.
+// tenant-isolation: cross-tenant OperatorPool
+pub async fn tenant_policy_entries(
+    operator: &OperatorPool,
+    tenants: &[Uuid],
+) -> Result<Vec<TenantPolicyEntryRow>, Error> {
+    sqlx::query_as::<_, TenantPolicyEntryRow>(ENTRIES_SQL)
+        .bind(tenants)
+        .fetch_all(operator.pool())
+        .await
+}
+
+/// Claims up to `limit` due budget tenants for `lease_secs`, oldest due first,
+/// skipping rows another worker holds.
+///
+/// Commits on return; no lock is held while the caller measures.
+///
+/// # Errors
+/// Returns a SQLx error when Postgres rejects the claim.
+// tenant-isolation: cross-tenant OperatorPool
+pub async fn claim_due_tenant_policies(
+    operator: &OperatorPool,
+    limit: i64,
+    lease_secs: f64,
+) -> Result<Vec<TenantPolicyClaim>, Error> {
+    sqlx::query_as::<_, TenantPolicyClaim>(CLAIM_SQL)
+        .bind(limit)
+        .bind(lease_secs)
+        .fetch_all(operator.pool())
+        .await
+}
+
+/// Publishes `snapshot` for `claim` while its lease is live and its revision
+/// is still effective, scheduling the next refresh `refresh_secs` later.
+///
+/// Returns `false` when the claim expired or was replaced; the result is
+/// then discarded.
+///
+/// # Errors
+/// Returns a SQLx error when Postgres rejects the write.
+// tenant-isolation: cross-tenant OperatorPool
+pub async fn publish_tenant_policy_snapshot(
+    operator: &OperatorPool,
+    claim: &TenantPolicyClaim,
+    snapshot: &TenantPolicySnapshot,
+    refresh_secs: f64,
+) -> Result<bool, Error> {
+    let done = sqlx::query(PUBLISH_SQL)
+        .bind(claim.data_tenant_id)
+        .bind(claim.lease_token)
+        .bind(claim.policy_revision)
+        .bind(Json(snapshot))
+        .bind(refresh_secs)
+        .execute(operator.pool())
+        .await?;
+    Ok(done.rows_affected() == 1)
+}
+
+/// Releases a failed claim, keeping the last published snapshot and retrying
+/// `retry_secs` later. A replaced claim is left alone.
+///
+/// # Errors
+/// Returns a SQLx error when Postgres rejects the write.
+// tenant-isolation: cross-tenant OperatorPool
+pub async fn release_tenant_policy_claim(
+    operator: &OperatorPool,
+    claim: &TenantPolicyClaim,
+    retry_secs: f64,
+) -> Result<(), Error> {
+    sqlx::query(RELEASE_SQL)
+        .bind(claim.data_tenant_id)
+        .bind(claim.lease_token)
+        .bind(retry_secs)
+        .execute(operator.pool())
+        .await
+        .map(|_| ())
+}
+
+/// Schedules `document` as `tenant`'s pricing from the next UTC calendar
+/// month, replacing a revision already scheduled for that month.
+///
+/// Needs an operator transaction: tenants read pricing but never write it.
+///
+/// # Errors
+/// Returns a SQLx error when Postgres rejects the write, including a foreign
+/// key violation for a missing tenant.
+pub async fn put_usage_pricing(
+    conn: &mut TenantConn<'_>,
+    tenant: DataTenantId,
+    document: &UsagePricingDocument,
+) -> Result<UsagePricingRow, Error> {
+    sqlx::query_as::<_, UsagePricingRow>(PUT_PRICING_SQL)
+        .bind(tenant.as_uuid())
+        .bind(Json(document))
+        .fetch_one(&mut **conn.transaction())
+        .await
+}
+
+/// Reads `tenant`'s pricing in effect now followed by any scheduled revision,
+/// oldest first; empty when none was ever set.
+///
+/// # Errors
+/// Returns a SQLx error when Postgres rejects the query or a stored document
+/// no longer decodes.
+pub async fn usage_pricing_schedule(
+    conn: &mut TenantConn<'_>,
+    tenant: DataTenantId,
+) -> Result<Vec<UsagePricingRow>, Error> {
+    sqlx::query_as::<_, UsagePricingRow>(PRICING_SQL)
+        .bind(tenant.as_uuid())
+        .fetch_all(&mut **conn.transaction())
+        .await
+}
+
+#[cfg(test)]
+mod pg_tests {
+    use serde_json::Value;
+    use sqlx::AssertSqlSafe;
+    use sqlx::types::Json;
+    use wyrd_dev_fixtures::pg::PgFixture;
+
+    use super::{CLAIM_SQL, ENTRIES_SQL};
+
+    /// Tenants seeded so a scan would show; few of them carry a budget.
+    const TENANTS: i32 = 5_000;
+
+    /// Every node type in `plan`, with the relation or index it reads.
+    fn nodes(plan: &Value) -> Vec<String> {
+        let mut found = Vec::new();
+        let mut pending = vec![&plan[0]["Plan"]];
+        while let Some(node) = pending.pop() {
+            found.push(format!(
+                "{} {} {}",
+                node["Node Type"].as_str().unwrap_or_default(),
+                node["Relation Name"].as_str().unwrap_or_default(),
+                node["Index Name"].as_str().unwrap_or_default(),
+            ));
+            pending.extend(node["Plans"].as_array().into_iter().flatten());
+        }
+        found
+    }
+
+    /// The replica cache read seeks its tenants by key, and the refresh
+    /// claim reads only due budget rows through their partial index in its
+    /// order, with no sort or full scan however many tenants exist.
+    ///
+    /// # Panics
+    /// Panics when the fixture, seeding or `EXPLAIN` fails, or a plan scans
+    /// or sorts.
+    #[tokio::test]
+    async fn cache_read_and_claim_use_their_indexes() {
+        let fixture = PgFixture::start().await.expect("fixture starts");
+        let superuser = fixture.superuser_pool().expect("superuser pool");
+        let tenants: Vec<uuid::Uuid> = sqlx::query_scalar(
+            "INSERT INTO platform.tenants (data_tenant_id, slug, display_name, status)
+             SELECT wyrd.uuid_v7(), 'plan-' || g, 'Plan', 'active' FROM generate_series(1, $1) g
+             RETURNING data_tenant_id",
+        )
+        .bind(TENANTS)
+        .fetch_all(&superuser)
+        .await
+        .expect("tenants seed");
+        sqlx::query(
+            "UPDATE wyrd.tenant_policy_snapshots SET has_budget = true
+              WHERE data_tenant_id = ANY($1)",
+        )
+        .bind(&tenants[..20])
+        .execute(&superuser)
+        .await
+        .expect("budgets seed");
+        sqlx::query("ANALYZE wyrd.tenant_policies, wyrd.tenant_policy_snapshots")
+            .execute(&superuser)
+            .await
+            .expect("analyzes");
+
+        let (Json(entries),): (Json<Value>,) = sqlx::query_as(AssertSqlSafe(format!(
+            "EXPLAIN (FORMAT JSON) {ENTRIES_SQL}"
+        )))
+        .bind(&tenants[..50])
+        .fetch_one(&superuser)
+        .await
+        .expect("cache read explains");
+        let (Json(claim),): (Json<Value>,) =
+            sqlx::query_as(AssertSqlSafe(format!("EXPLAIN (FORMAT JSON) {CLAIM_SQL}")))
+                .bind(256_i64)
+                .bind(120.0_f64)
+                .fetch_one(&superuser)
+                .await
+                .expect("claim explains");
+        for (plan, index) in [
+            (&entries, "tenant_policies_pkey"),
+            (&claim, "tenant_policy_snapshots_due"),
+        ] {
+            let nodes = nodes(plan);
+            assert!(
+                nodes
+                    .iter()
+                    .all(|node| !node.starts_with("Seq Scan") && !node.starts_with("Sort")),
+                "no scan or sort: {nodes:?}"
+            );
+            assert!(
+                nodes.iter().any(|node| node.ends_with(index)),
+                "reads through {index}: {nodes:?}"
+            );
+        }
+    }
+}

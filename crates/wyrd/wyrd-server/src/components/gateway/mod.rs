@@ -46,6 +46,7 @@ pub use recorder::GatewayRecorder;
 pub use routes::gateway_router;
 pub use service::GatewayAdministration;
 pub(crate) use service::invalid;
+pub(crate) use service::load_governance;
 pub(crate) use snapshots::CARD_CHANNEL;
 pub use snapshots::GatewaySnapshots;
 pub use usage::GatewayUsage;

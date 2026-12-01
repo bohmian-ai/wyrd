@@ -1236,6 +1236,17 @@ async fn gateway_governance_retains_referenced_pricing() {
     .expect("legacy version seeds");
     conn.commit().await.expect("seed commits");
     let legacy = price_contents(&fixture, tenant).await;
+    let superuser = fixture.superuser_pool().expect("superuser pool");
+    let revision = || async {
+        sqlx::query_scalar::<_, uuid::Uuid>(
+            "SELECT revision FROM wyrd.tenant_policies WHERE data_tenant_id = $1",
+        )
+        .bind(tenant.as_uuid())
+        .fetch_one(&superuser)
+        .await
+        .expect("policy revision reads")
+    };
+    let unsaved = revision().await;
 
     let stored = gateway
         .put_governance(
@@ -1248,6 +1259,11 @@ async fn gateway_governance_retains_referenced_pricing() {
         .await
         .expect("put");
     assert_eq!(stored.pricing.len(), 3);
+    let saved = revision().await;
+    assert_ne!(
+        saved, unsaved,
+        "a governance save advances the tenant policy"
+    );
     let written = price_contents(&fixture, tenant).await;
     assert_eq!(
         written[0], legacy[0],
@@ -1269,6 +1285,7 @@ async fn gateway_governance_retains_referenced_pricing() {
         )
         .await
         .expect("an identical resend is accepted");
+    let resent = revision().await;
     let changed = gateway
         .put_governance(
             &admin,
@@ -1283,6 +1300,11 @@ async fn gateway_governance_retains_referenced_pricing() {
         other => panic!("expected a pricing version conflict, got {other:?}"),
     }
     assert_eq!(price_contents(&fixture, tenant).await, written);
+    assert_eq!(
+        revision().await,
+        resent,
+        "a refused save changes no revision"
+    );
 
     let replaced = gateway
         .put_governance(
@@ -1311,7 +1333,13 @@ async fn gateway_governance_retains_referenced_pricing() {
         .await
         .expect("retire");
     assert_eq!(retired.retired, 1);
+    let before_delete = revision().await;
     gateway.delete_governance(&admin).await.expect("delete");
+    assert_ne!(
+        revision().await,
+        before_delete,
+        "a governance delete advances the tenant policy"
+    );
     gateway.delete_governance(&admin).await.expect("idempotent");
     assert_eq!(
         price_contents(&fixture, tenant).await,

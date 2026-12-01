@@ -36,6 +36,9 @@ mod signup;
 /// Wrapping-key lifecycle and stored-secret maintenance journeys.
 mod stored_secrets;
 
+/// Tenant resource policy over its tenant and platform routes.
+mod tenant_policy;
+
 /// The one header every Wyrd plane authenticates on.
 ///
 /// Spelled here rather than imported because the server keeps it private: a test

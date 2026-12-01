@@ -6,8 +6,10 @@
 //! it may expire and who owns its horizon ([`ExpirationDeclaration`]); a tenant
 //! administrator stores a horizon for a tenant-owned table through the server,
 //! and Forge removes whole UTC time partitions older than the resolved cutoff
-//! in the background. A tenant table with no policy and no declared default is
-//! retained. The server validates every write with
+//! in the background. A tenant table resolves its horizon from the tenant's
+//! exact rule for it, else the tenant default retention, else its declared
+//! default, capped by the operator's retention ceiling ([`TenantRetention`]);
+//! with none of them it is retained. The server validates every write with
 //! [`ExpirationDeclaration::check_tenant_write`] and Forge enforces
 //! [`ExpirationDeclaration::effective`], so the two can never disagree about a
 //! bound.
@@ -145,10 +147,12 @@ impl ExpirationDeclaration {
         }
     }
 
-    /// Validates one tenant write of `horizon` for the table `fqn` at `now`.
+    /// Validates one tenant rule for the table `fqn` at `now`: `Some` keeps
+    /// that horizon and `None` explicitly retains every partition.
     ///
     /// The minimum is compared by cutoff at `now`, so a horizon in days and a
-    /// minimum in months compare by the instants they actually reach.
+    /// minimum in months compare by the instants they actually reach; an
+    /// explicit retain keeps more than any minimum.
     ///
     /// # Errors
     ///
@@ -160,7 +164,7 @@ impl ExpirationDeclaration {
     pub fn check_tenant_write(
         self,
         fqn: &str,
-        horizon: ExpirationHorizon,
+        horizon: Option<ExpirationHorizon>,
         now: DateTime<Utc>,
     ) -> Result<(), BifrostError> {
         let minimum = match self {
@@ -175,6 +179,9 @@ impl ExpirationDeclaration {
                 });
             }
             Self::Tenant { minimum, .. } => minimum,
+        };
+        let Some(horizon) = horizon else {
+            return Ok(());
         };
         if !horizon.is_valid() {
             return Err(BifrostError::ExpirationHorizonInvalid {
@@ -211,48 +218,141 @@ impl ExpirationDeclaration {
         }
     }
 
-    /// The horizon Forge enforces, given the tenant's stored `policy`.
+    /// The horizon Forge enforces at `now`, given the tenant's `stored`
+    /// retention: the horizon whose cutoff [`Self::bounds`] yields.
     ///
     /// A retained table enforces nothing; a deployment table enforces its
-    /// declared horizon and ignores tenant state; a tenant table enforces its
-    /// policy or else its default, never shorter than its minimum at `now`.
-    /// `None` retains every partition.
+    /// declared horizon and ignores tenant state; a tenant table enforces the
+    /// shorter of [`TenantRetention::chosen`] and the operator's
+    /// [`TenantRetention::ceiling`], never shorter than its minimum. `None`
+    /// retains every partition.
     #[must_use]
     pub fn effective(
         self,
-        policy: Option<ExpirationHorizon>,
+        stored: TenantRetention,
         now: DateTime<Utc>,
     ) -> Option<ExpirationHorizon> {
+        let bounds = self.bounds(stored);
+        let shortest = bounds.ceilings.into_iter().reduce(|kept, next| {
+            if reaches_later(next, kept, now) {
+                next
+            } else {
+                kept
+            }
+        })?;
+        Some(match bounds.minimum {
+            Some(minimum) if reaches_later(shortest, minimum, now) => minimum,
+            _ => shortest,
+        })
+    }
+
+    /// The bounds whose cutoff Forge enforces, given the tenant's `stored`
+    /// retention; [`ExpirationBounds::retains`] when every partition is
+    /// retained.
+    ///
+    /// The cutoff of these bounds is the cutoff of [`Self::effective`] at any
+    /// instant, so an owner that derives cutoffs from its own clock
+    /// (`PostgreSQL` for Forge) needs no `now` here. A tenant table is
+    /// bounded by [`TenantRetention::chosen`] and the operator's
+    /// [`TenantRetention::ceiling`], and by its minimum whenever either
+    /// applies.
+    #[must_use]
+    pub fn bounds(self, stored: TenantRetention) -> ExpirationBounds {
         match self {
-            Self::Retained => None,
-            Self::Deployment { horizon } => Some(horizon),
+            Self::Retained => ExpirationBounds::default(),
+            Self::Deployment { horizon } => ExpirationBounds {
+                ceilings: vec![horizon],
+                minimum: None,
+            },
             Self::Tenant { minimum, default } => {
-                let chosen = policy.or(default)?;
-                Some(match minimum {
-                    Some(minimum) if reaches_later(chosen, minimum, now) => minimum,
-                    _ => chosen,
-                })
+                let ceilings: Vec<ExpirationHorizon> = stored
+                    .chosen(default)
+                    .into_iter()
+                    .chain(stored.ceiling())
+                    .collect();
+                ExpirationBounds {
+                    minimum: minimum.filter(|_| !ceilings.is_empty()),
+                    ceilings,
+                }
             }
         }
     }
+}
 
-    /// The horizons whose earliest cutoff Forge enforces, given the tenant's
-    /// stored `policy`; empty when every partition is retained.
-    ///
-    /// The earliest cutoff of these horizons is the cutoff of
-    /// [`Self::effective`] at any instant, so an owner that derives cutoffs
-    /// from its own clock (`PostgreSQL` for Forge) needs no `now` here. A
-    /// tenant table yields its policy or else its default, plus its minimum.
+/// The horizons that bound one table's expiration cutoff.
+///
+/// The cutoff is the latest cutoff of `ceilings` (the shortest of them wins),
+/// moved back to the cutoff of `minimum` when that is earlier, so a minimum
+/// always keeps its data. No ceiling retains every partition.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ExpirationBounds {
+    /// Horizons each of which caps what the table keeps.
+    pub ceilings: Vec<ExpirationHorizon>,
+    /// The shortest horizon the table may keep, when declared.
+    pub minimum: Option<ExpirationHorizon>,
+}
+
+impl ExpirationBounds {
+    /// Whether no ceiling applies, so every partition is retained.
     #[must_use]
-    pub fn bounding_horizons(self, policy: Option<ExpirationHorizon>) -> Vec<ExpirationHorizon> {
-        match self {
-            Self::Retained => Vec::new(),
-            Self::Deployment { horizon } => vec![horizon],
-            Self::Tenant { minimum, default } => policy
-                .or(default)
-                .into_iter()
-                .chain(policy.or(default).and(minimum))
-                .collect(),
+    pub fn retains(&self) -> bool {
+        self.ceilings.is_empty()
+    }
+
+    /// The cutoff these bounds reach back to from `now`; `None` retains.
+    #[must_use]
+    pub fn cutoff(&self, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
+        let ceiling = self
+            .ceilings
+            .iter()
+            .filter_map(|horizon| horizon.cutoff(now))
+            .max()?;
+        Some(
+            self.minimum
+                .and_then(|minimum| minimum.cutoff(now))
+                .map_or(ceiling, |minimum| ceiling.min(minimum)),
+        )
+    }
+}
+
+/// The stored retention bearing on one tenant-owned table: the tenant's own
+/// choices and the operator's ceiling.
+///
+/// A rule for the exact table wins within its source, and a rule that
+/// explicitly retains stays distinct from one that is absent: only an absent
+/// rule inherits that source's default, and only an absent tenant default
+/// inherits the table's declared default. The operator's horizon caps the
+/// tenant's; a tenant retain never lifts it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TenantRetention {
+    /// The tenant's rule: `Some(Some(h))` keeps `h`, `Some(None)` explicitly
+    /// retains, and `None` (no rule) inherits.
+    pub rule: Option<Option<ExpirationHorizon>>,
+    /// The tenant default retention; `None` stores no default.
+    pub default: Option<ExpirationHorizon>,
+    /// The operator's rule for the table, read like `rule`.
+    pub operator_rule: Option<Option<ExpirationHorizon>>,
+    /// The operator's default ceiling; `None` stores none.
+    pub operator_default: Option<ExpirationHorizon>,
+}
+
+impl TenantRetention {
+    /// The tenant's horizon before any ceiling or minimum, for a table whose
+    /// declared default is `declared`; `None` retains.
+    #[must_use]
+    pub fn chosen(self, declared: Option<ExpirationHorizon>) -> Option<ExpirationHorizon> {
+        match self.rule {
+            Some(rule) => rule,
+            None => self.default.or(declared),
+        }
+    }
+
+    /// The operator's ceiling for the table; `None` imposes none.
+    #[must_use]
+    pub fn ceiling(self) -> Option<ExpirationHorizon> {
+        match self.operator_rule {
+            Some(rule) => rule,
+            None => self.operator_default,
         }
     }
 }
@@ -266,23 +366,41 @@ fn reaches_later(horizon: ExpirationHorizon, bound: ExpirationHorizon, now: Date
     )
 }
 
-/// `PUT /v1/bifrost/tables/{namespace}/{name}/expiration` body.
+/// `PUT /v1/bifrost/tables/{namespace}/{name}/expiration` body: the
+/// tenant's exact rule for one table.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
 #[serde(deny_unknown_fields)]
 pub struct PutTableExpirationRequest {
     /// Horizon the tenant's table keeps; older complete partitions expire.
-    pub horizon: ExpirationHorizon,
+    /// `null` explicitly retains every partition, overriding the tenant
+    /// default; delete the rule to inherit that default instead.
+    pub horizon: Option<ExpirationHorizon>,
 }
 
-/// One tenant's stored expiration policy for one table.
+/// One tenant's stored expiration rule for one table.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
 pub struct TableExpirationPolicy {
-    /// Stored horizon.
-    pub horizon: ExpirationHorizon,
-    /// When the policy was last written.
+    /// Stored horizon; `null` explicitly retains every partition.
+    pub horizon: Option<ExpirationHorizon>,
+    /// When the rule was last written.
     pub updated_at: DateTime<Utc>,
+}
+
+/// The tenant default retention: the body of
+/// `PUT /v1/bifrost/expiration/default` and the reply of both its routes.
+///
+/// It applies to every tenant-owned table without an exact rule, ahead of the
+/// table's declared default, and never below the table's minimum. It never
+/// expires Cards or standalone Files.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
+#[serde(deny_unknown_fields)]
+pub struct TenantDefaultRetention {
+    /// Default horizon; `null` stores no default, so tables keep their
+    /// declared default or are retained.
+    pub horizon: Option<ExpirationHorizon>,
 }
 
 /// One expirable table's declaration, stored tenant policy, and the horizon
@@ -298,16 +416,24 @@ pub struct TableExpirationView {
     pub owner: ExpirationOwner,
     /// Shortest horizon a tenant may store, when declared.
     pub minimum: Option<ExpirationHorizon>,
-    /// Horizon enforced without a tenant policy, when declared.
+    /// Horizon the table declares for a tenant without a rule or default.
     pub default: Option<ExpirationHorizon>,
-    /// The tenant's stored policy; always `null` for a deployment table.
+    /// The tenant default retention, which applies without a rule ahead of
+    /// `default`; always `null` for a deployment table.
+    pub tenant_default: Option<ExpirationHorizon>,
+    /// The tenant's exact rule; always `null` for a deployment table.
     pub policy: Option<TableExpirationPolicy>,
+    /// The operator's retention ceiling for this table, which the tenant's
+    /// choices cannot lift; always `null` for a deployment table.
+    pub ceiling: Option<ExpirationHorizon>,
     /// Horizon Forge enforces now; `null` retains every partition.
     pub effective: Option<ExpirationHorizon>,
 }
 
 impl TableExpirationView {
-    /// Projects one expirable table for the calling tenant at `now`.
+    /// Projects one expirable table for the calling tenant at `now`, from its
+    /// exact rule `policy` and the defaults and operator ceiling in
+    /// `inherited`, whose own `rule` is ignored.
     ///
     /// Returns `None` for a retained table, which has no expiration view.
     #[must_use]
@@ -316,6 +442,7 @@ impl TableExpirationView {
         name: &str,
         declaration: ExpirationDeclaration,
         policy: Option<TableExpirationPolicy>,
+        inherited: TenantRetention,
         now: DateTime<Utc>,
     ) -> Option<Self> {
         let (owner, minimum, default) = match declaration {
@@ -327,14 +454,21 @@ impl TableExpirationView {
                 (ExpirationOwner::Deployment, None, Some(horizon))
             }
         };
-        let policy = policy.filter(|_| owner == ExpirationOwner::Tenant);
+        let tenant_owned = owner == ExpirationOwner::Tenant;
+        let policy = policy.filter(|_| tenant_owned);
+        let stored = TenantRetention {
+            rule: policy.as_ref().map(|policy| policy.horizon),
+            ..inherited
+        };
         Some(Self {
             namespace: namespace.to_owned(),
             name: name.to_owned(),
             owner,
             minimum,
             default,
-            effective: declaration.effective(policy.as_ref().map(|policy| policy.horizon), now),
+            tenant_default: stored.default.filter(|_| tenant_owned),
+            ceiling: stored.ceiling().filter(|_| tenant_owned),
+            effective: declaration.effective(stored, now),
             policy,
         })
     }
@@ -401,8 +535,17 @@ mod tests {
         default: Some(ExpirationHorizon::months(13)),
     };
 
+    /// A stored rule for one table, with no tenant default.
+    fn rule(horizon: Option<ExpirationHorizon>) -> TenantRetention {
+        TenantRetention {
+            rule: Some(horizon),
+            ..TenantRetention::default()
+        }
+    }
+
     /// Retained and deployment tables refuse tenant writes with distinct codes;
-    /// a tenant table accepts any valid horizon at or above its minimum.
+    /// a tenant table accepts an explicit retain or any valid horizon at or
+    /// above its minimum.
     ///
     /// # Panics
     ///
@@ -413,18 +556,16 @@ mod tests {
         let deployment = ExpirationDeclaration::Deployment {
             horizon: ExpirationHorizon::days(7),
         };
-        assert!(matches!(
-            ExpirationDeclaration::Retained.check_tenant_write(
-                fqn,
-                ExpirationHorizon::days(1),
-                now()
-            ),
-            Err(BifrostError::ExpirationNotSupported { .. })
-        ));
-        assert!(matches!(
-            deployment.check_tenant_write(fqn, ExpirationHorizon::days(30), now()),
-            Err(BifrostError::ExpirationDeploymentOwned { .. })
-        ));
+        for horizon in [Some(ExpirationHorizon::days(1)), None] {
+            assert!(matches!(
+                ExpirationDeclaration::Retained.check_tenant_write(fqn, horizon, now()),
+                Err(BifrostError::ExpirationNotSupported { .. })
+            ));
+            assert!(matches!(
+                deployment.check_tenant_write(fqn, horizon, now()),
+                Err(BifrostError::ExpirationDeploymentOwned { .. })
+            ));
+        }
         assert!(matches!(
             deployment.check_tenant_clear(fqn),
             Err(BifrostError::ExpirationDeploymentOwned { .. })
@@ -435,25 +576,26 @@ mod tests {
             ExpirationHorizon::months(ExpirationHorizon::MAX_MONTHS + 1),
         ] {
             assert!(matches!(
-                ExpirationDeclaration::TENANT.check_tenant_write(fqn, invalid, now()),
+                ExpirationDeclaration::TENANT.check_tenant_write(fqn, Some(invalid), now()),
                 Err(BifrostError::ExpirationHorizonInvalid { .. })
             ));
         }
         assert!(
             ExpirationDeclaration::TENANT
-                .check_tenant_write(fqn, ExpirationHorizon::days(1), now())
+                .check_tenant_write(fqn, Some(ExpirationHorizon::days(1)), now())
                 .is_ok()
         );
         for short in [ExpirationHorizon::months(12), ExpirationHorizon::days(390)] {
             assert!(matches!(
-                USAGE.check_tenant_write(fqn, short, now()),
+                USAGE.check_tenant_write(fqn, Some(short), now()),
                 Err(BifrostError::ExpirationBelowMinimum { .. })
             ));
         }
         for long in [
-            ExpirationHorizon::months(13),
-            ExpirationHorizon::months(24),
-            ExpirationHorizon::days(400),
+            Some(ExpirationHorizon::months(13)),
+            Some(ExpirationHorizon::months(24)),
+            Some(ExpirationHorizon::days(400)),
+            None,
         ] {
             assert!(
                 USAGE.check_tenant_write(fqn, long, now()).is_ok(),
@@ -462,88 +604,179 @@ mod tests {
         }
     }
 
-    /// No tenant policy retains a tenant table; a default applies without a
-    /// policy; a deployment table ignores tenant state; the minimum clamps.
+    /// A rule wins, an explicit retain stays distinct from an absent rule,
+    /// the tenant default precedes the declared default, a deployment table
+    /// ignores tenant state, and the minimum clamps.
     ///
     /// # Panics
     ///
     /// Panics when an enforced horizon differs from the declared rule.
     #[test]
-    fn effective_horizon_resolves_policy_default_and_minimum() {
-        assert_eq!(ExpirationDeclaration::TENANT.effective(None, now()), None);
+    fn effective_horizon_resolves_rule_defaults_and_minimum() {
+        let tenant_default = TenantRetention {
+            default: Some(ExpirationHorizon::days(90)),
+            ..TenantRetention::default()
+        };
+        let none = TenantRetention::default();
+        assert_eq!(ExpirationDeclaration::TENANT.effective(none, now()), None);
         assert_eq!(
-            ExpirationDeclaration::Retained.effective(Some(ExpirationHorizon::days(1)), now()),
+            ExpirationDeclaration::Retained
+                .effective(rule(Some(ExpirationHorizon::days(1))), now()),
             None
         );
         assert_eq!(
-            ExpirationDeclaration::TENANT.effective(Some(ExpirationHorizon::days(3)), now()),
+            ExpirationDeclaration::TENANT.effective(rule(Some(ExpirationHorizon::days(3))), now()),
             Some(ExpirationHorizon::days(3))
         );
         assert_eq!(
-            USAGE.effective(None, now()),
-            Some(ExpirationHorizon::months(13))
+            ExpirationDeclaration::TENANT.effective(tenant_default, now()),
+            Some(ExpirationHorizon::days(90))
         );
         assert_eq!(
-            USAGE.effective(Some(ExpirationHorizon::months(36)), now()),
+            ExpirationDeclaration::TENANT.effective(
+                TenantRetention {
+                    rule: Some(None),
+                    ..tenant_default
+                },
+                now()
+            ),
+            None,
+            "an explicit retain never inherits the tenant default"
+        );
+        assert_eq!(
+            USAGE.effective(none, now()),
+            Some(ExpirationHorizon::months(13))
+        );
+        assert_eq!(USAGE.effective(rule(None), now()), None);
+        assert_eq!(
+            USAGE.effective(
+                TenantRetention {
+                    default: Some(ExpirationHorizon::months(36)),
+                    ..none
+                },
+                now()
+            ),
             Some(ExpirationHorizon::months(36))
         );
         assert_eq!(
-            USAGE.effective(Some(ExpirationHorizon::days(30)), now()),
+            USAGE.effective(tenant_default, now()),
             Some(ExpirationHorizon::months(13)),
-            "a stored policy below the minimum is never enforced"
+            "a tenant default below the minimum is never enforced"
+        );
+        assert_eq!(
+            USAGE.effective(rule(Some(ExpirationHorizon::days(30))), now()),
+            Some(ExpirationHorizon::months(13)),
+            "a stored rule below the minimum is never enforced"
+        );
+        let capped = |stored: TenantRetention| TenantRetention {
+            operator_default: Some(ExpirationHorizon::days(60)),
+            ..stored
+        };
+        assert_eq!(
+            ExpirationDeclaration::TENANT.effective(capped(rule(None)), now()),
+            Some(ExpirationHorizon::days(60)),
+            "a tenant retain never lifts the operator ceiling"
+        );
+        assert_eq!(
+            ExpirationDeclaration::TENANT.effective(capped(tenant_default), now()),
+            Some(ExpirationHorizon::days(60)),
+            "the operator ceiling caps a longer tenant default"
+        );
+        assert_eq!(
+            ExpirationDeclaration::TENANT
+                .effective(capped(rule(Some(ExpirationHorizon::days(7)))), now()),
+            Some(ExpirationHorizon::days(7)),
+            "a shorter tenant rule stays within the ceiling"
+        );
+        assert_eq!(
+            ExpirationDeclaration::TENANT.effective(
+                TenantRetention {
+                    operator_rule: Some(None),
+                    ..capped(none)
+                },
+                now()
+            ),
+            None,
+            "an operator retain rule lifts the operator default for its table"
+        );
+        assert_eq!(
+            USAGE.effective(capped(none), now()),
+            Some(ExpirationHorizon::months(13)),
+            "the table minimum still binds under a ceiling"
         );
         assert_eq!(
             ExpirationDeclaration::Deployment {
                 horizon: ExpirationHorizon::days(7)
             }
-            .effective(Some(ExpirationHorizon::days(365)), now()),
+            .effective(capped(tenant_default), now()),
             Some(ExpirationHorizon::days(7))
         );
     }
 
-    /// The earliest cutoff of the bounding horizons is the effective cutoff.
+    /// The bounds' cutoff is the effective horizon's cutoff, including
+    /// under an operator ceiling in days against a tenant horizon in months.
     ///
     /// # Panics
     ///
-    /// Panics when a declaration's bounding horizons enforce another cutoff.
+    /// Panics when a declaration's bounds enforce another cutoff.
     #[test]
-    fn bounding_horizons_enforce_the_effective_cutoff() {
-        let earliest = |horizons: Vec<ExpirationHorizon>| {
-            horizons
-                .into_iter()
-                .filter_map(|horizon| horizon.cutoff(now()))
-                .min()
-        };
+    fn bounds_enforce_the_effective_cutoff() {
         let deployment = ExpirationDeclaration::Deployment {
             horizon: ExpirationHorizon::days(7),
         };
-        for (declaration, policy) in [
+        let tenant_default = TenantRetention {
+            default: Some(ExpirationHorizon::days(30)),
+            ..TenantRetention::default()
+        };
+        let ceiling = |horizon: ExpirationHorizon, stored: TenantRetention| TenantRetention {
+            operator_default: Some(horizon),
+            ..stored
+        };
+        for (declaration, stored) in [
             (
                 ExpirationDeclaration::Retained,
-                Some(ExpirationHorizon::days(1)),
+                ceiling(ExpirationHorizon::days(1), rule(None)),
             ),
-            (ExpirationDeclaration::TENANT, None),
+            (ExpirationDeclaration::TENANT, TenantRetention::default()),
             (
                 ExpirationDeclaration::TENANT,
-                Some(ExpirationHorizon::days(3)),
+                rule(Some(ExpirationHorizon::days(3))),
             ),
-            (USAGE, None),
-            (USAGE, Some(ExpirationHorizon::months(36))),
-            (USAGE, Some(ExpirationHorizon::days(30))),
-            (deployment, Some(ExpirationHorizon::days(365))),
+            (ExpirationDeclaration::TENANT, tenant_default),
+            (
+                ExpirationDeclaration::TENANT,
+                ceiling(
+                    ExpirationHorizon::days(45),
+                    rule(Some(ExpirationHorizon::months(2))),
+                ),
+            ),
+            (
+                ExpirationDeclaration::TENANT,
+                ceiling(
+                    ExpirationHorizon::days(90),
+                    rule(Some(ExpirationHorizon::months(2))),
+                ),
+            ),
+            (USAGE, TenantRetention::default()),
+            (USAGE, rule(None)),
+            (USAGE, tenant_default),
+            (USAGE, ceiling(ExpirationHorizon::days(30), rule(None))),
+            (USAGE, rule(Some(ExpirationHorizon::months(36)))),
+            (USAGE, rule(Some(ExpirationHorizon::days(30)))),
+            (deployment, rule(Some(ExpirationHorizon::days(365)))),
         ] {
             assert_eq!(
-                earliest(declaration.bounding_horizons(policy)),
+                declaration.bounds(stored).cutoff(now()),
                 declaration
-                    .effective(policy, now())
+                    .effective(stored, now())
                     .and_then(|horizon| horizon.cutoff(now())),
-                "{declaration:?} with {policy:?}"
+                "{declaration:?} with {stored:?}"
             );
         }
         assert!(
             ExpirationDeclaration::TENANT
-                .bounding_horizons(None)
-                .is_empty()
+                .bounds(TenantRetention::default())
+                .retains()
         );
     }
 
@@ -574,10 +807,17 @@ mod tests {
     fn horizon_wire_spelling_is_closed() {
         assert_eq!(
             serde_json::to_value(PutTableExpirationRequest {
-                horizon: ExpirationHorizon::months(13)
+                horizon: Some(ExpirationHorizon::months(13))
             })
             .expect("serializes"),
             serde_json::json!({ "horizon": { "amount": 13, "unit": "months" } })
+        );
+        assert_eq!(
+            serde_json::from_value::<PutTableExpirationRequest>(
+                serde_json::json!({ "horizon": null })
+            )
+            .expect("an explicit retain decodes"),
+            PutTableExpirationRequest { horizon: None }
         );
         assert!(
             serde_json::from_value::<PutTableExpirationRequest>(

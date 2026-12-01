@@ -658,8 +658,8 @@ mod pg_tests {
         let fixture = PgFixture::start().await.expect("fixture starts");
         let superuser = fixture.superuser_pool().expect("superuser pool");
         let tenant = fixture.data_tenant_id().as_uuid();
-        let mut seed = superuser.begin().await.expect("seed transaction");
-        sqlx::query("SET LOCAL session_replication_role = replica")
+        let mut seed = superuser.acquire().await.expect("seed connection");
+        sqlx::query("SET session_replication_role = replica")
             .execute(&mut *seed)
             .await
             .expect("seeding skips foreign keys");
@@ -702,7 +702,11 @@ mod pg_tests {
         .fetch_all(&mut *seed)
         .await
         .expect("asked-for bindings seed");
-        seed.commit().await.expect("seed commits");
+        sqlx::query("RESET session_replication_role")
+            .execute(&mut *seed)
+            .await
+            .expect("seeding restores foreign keys");
+        drop(seed);
         sqlx::query("ANALYZE wyrd.auth_role_bindings, wyrd.auth_roles")
             .execute(&superuser)
             .await

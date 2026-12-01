@@ -172,7 +172,7 @@ async fn store_policy(
         .tenant_conn(tenant)
         .await
         .expect("tenant connection");
-    table_expiration::put(&mut conn, &binding.table_ref.fqn(), horizon)
+    table_expiration::put(&mut conn, &binding.table_ref.fqn(), Some(horizon))
         .await
         .expect("policy write")
         .expect("registered table");

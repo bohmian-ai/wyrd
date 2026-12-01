@@ -14,6 +14,8 @@ pub mod platform;
 pub mod principals;
 pub mod rum;
 pub mod storage;
+/// Tenant resource policy administration, the budget cache and its refresh.
+pub mod tenant_policy;
 /// Tenant ingress accounting reads and the background usage projector.
 pub mod usage;
 pub mod verification;

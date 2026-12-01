@@ -1,15 +1,18 @@
-//! Tenant table expiration policies from the command line.
+//! Tenant table retention from the command line.
 //!
 //! Each verb is one call to the server's expiration routes and prints the
-//! server's view as JSON. Setting or clearing a policy deletes nothing; Forge
-//! applies the horizon on its next background maintenance pass.
+//! server's view as JSON. A table's exact rule keeps a horizon or explicitly
+//! retains; clearing it inherits the tenant default retention, else the
+//! table's declared default. Nothing here deletes data; Forge applies the
+//! result on its next background maintenance pass.
 
 use std::process::ExitCode;
 
-use clap::{Args, Subcommand};
+use clap::{ArgGroup, Args, Subcommand};
 use reqwest::Method;
 use wyrd_spec::vala::expiration::{
     ExpirationHorizon, PutTableExpirationRequest, TableExpirationList, TableExpirationView,
+    TenantDefaultRetention,
 };
 
 use crate::card::print_json;
@@ -25,11 +28,26 @@ pub enum ExpirationCommand {
     List(ListArgs),
     /// Read one table's expiration (GET /v1/bifrost/tables/{namespace}/{name}/expiration).
     Get(TableArgs),
-    /// Set one table's horizon (PUT /v1/bifrost/tables/{namespace}/{name}/expiration).
+    /// Set one table's rule: a horizon, or `--retain` to keep every
+    /// partition regardless of the tenant default
+    /// (PUT /v1/bifrost/tables/{namespace}/{name}/expiration).
     Set(SetArgs),
-    /// Clear one table's policy, leaving its declared default if any
-    /// (DELETE /v1/bifrost/tables/{namespace}/{name}/expiration).
+    /// Clear one table's rule, so it inherits the tenant default, else its
+    /// declared default (DELETE /v1/bifrost/tables/{namespace}/{name}/expiration).
     Clear(TableArgs),
+    /// Read the tenant default retention (GET /v1/bifrost/expiration/default).
+    GetDefault(EndpointArgs),
+    /// Set the tenant default retention, or `--clear` it
+    /// (PUT /v1/bifrost/expiration/default).
+    SetDefault(SetDefaultArgs),
+}
+
+/// Address the tenant.
+#[derive(Debug, Args)]
+pub struct EndpointArgs {
+    /// Deployment; the credential comes from the ambient chain.
+    #[command(flatten)]
+    pub endpoint: TenantEndpoint,
 }
 
 /// Select one page of the expirable-table listing.
@@ -57,24 +75,65 @@ pub struct TableArgs {
     pub endpoint: TenantEndpoint,
 }
 
-/// Set one table's horizon in whole UTC days or calendar months.
+/// Set one table's rule: a horizon in whole UTC days or calendar months, or
+/// an explicit retain.
 #[derive(Debug, Args)]
+#[command(group(
+    ArgGroup::new("rule")
+        .required(true)
+        .multiple(false)
+        .args(["days", "months", "retain"])
+))]
 pub struct SetArgs {
     /// Table and deployment.
     #[command(flatten)]
     pub table: TableArgs,
     /// Expire whole partitions older than this many days.
-    #[arg(
-        long,
-        value_name = "N",
-        conflicts_with = "months",
-        required_unless_present = "months"
-    )]
+    #[arg(long, value_name = "N")]
     pub days: Option<u32>,
     /// Expire whole partitions older than this many calendar months.
     #[arg(long, value_name = "N")]
     pub months: Option<u32>,
+    /// Keep every partition, overriding the tenant default.
+    #[arg(long)]
+    pub retain: bool,
 }
+
+/// Set the tenant default retention in whole UTC days or calendar months, or
+/// clear it.
+#[derive(Debug, Args)]
+#[command(group(
+    ArgGroup::new("default")
+        .required(true)
+        .multiple(false)
+        .args(["days", "months", "clear"])
+))]
+pub struct SetDefaultArgs {
+    /// Expire whole partitions of tables without a rule older than this many
+    /// days.
+    #[arg(long, value_name = "N")]
+    pub days: Option<u32>,
+    /// Expire whole partitions of tables without a rule older than this many
+    /// calendar months.
+    #[arg(long, value_name = "N")]
+    pub months: Option<u32>,
+    /// Remove the default; tables without a rule keep their declared default.
+    #[arg(long)]
+    pub clear: bool,
+    /// Deployment; the credential comes from the ambient chain.
+    #[command(flatten)]
+    pub endpoint: TenantEndpoint,
+}
+
+/// The horizon `--days` or `--months` names, if either.
+fn horizon(days: Option<u32>, months: Option<u32>) -> Option<ExpirationHorizon> {
+    months
+        .map(ExpirationHorizon::months)
+        .or_else(|| days.map(ExpirationHorizon::days))
+}
+
+/// The server route of the tenant default retention.
+const DEFAULT_PATH: &str = "/v1/bifrost/expiration/default";
 
 /// The server route of one table's expiration policy.
 ///
@@ -136,11 +195,8 @@ pub async fn dispatch(command: ExpirationCommand) -> Result<ExitCode, WyrdCliErr
                 .await?,
         ),
         ExpirationCommand::Set(args) => {
-            // Clap requires exactly one of `--days` and `--months`.
-            let horizon = args.months.map_or_else(
-                || ExpirationHorizon::days(args.days.unwrap_or_default()),
-                ExpirationHorizon::months,
-            );
+            // Clap requires exactly one of `--days`, `--months` and `--retain`.
+            let horizon = horizon(args.days, args.months);
             print_json(
                 &server(&args.table.endpoint)?
                     .request_json::<_, TableExpirationView>(
@@ -160,6 +216,61 @@ pub async fn dispatch(command: ExpirationCommand) -> Result<ExitCode, WyrdCliErr
                 )
                 .await?,
         ),
+        ExpirationCommand::GetDefault(args) => print_json(
+            &server(&args.endpoint)?
+                .request_json::<(), TenantDefaultRetention>(Method::GET, DEFAULT_PATH, None)
+                .await?,
+        ),
+        ExpirationCommand::SetDefault(args) => print_json(
+            // Clap requires exactly one of `--days`, `--months` and `--clear`.
+            &server(&args.endpoint)?
+                .request_json::<_, TenantDefaultRetention>(
+                    Method::PUT,
+                    DEFAULT_PATH,
+                    Some(&TenantDefaultRetention {
+                        horizon: horizon(args.days, args.months),
+                    }),
+                )
+                .await?,
+        ),
     };
     printed.map(|()| ExitCode::SUCCESS)
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::Parser;
+
+    use super::ExpirationCommand;
+
+    /// The expiration verbs as the binary parses them.
+    #[derive(Debug, Parser)]
+    struct Verbs {
+        /// The parsed verb.
+        #[command(subcommand)]
+        command: ExpirationCommand,
+    }
+
+    /// Parses `args` after the binary name and the fixed server.
+    fn parse(args: &[&str]) -> Result<Verbs, clap::Error> {
+        Verbs::try_parse_from(
+            ["wyrd"]
+                .iter()
+                .chain(args)
+                .chain(&["--server", "http://127.0.0.1:1"]),
+        )
+    }
+
+    /// A rule or default write names exactly one choice, so a bare `set`
+    /// never stores a retain and a bare `set-default` never clears.
+    #[test]
+    fn writes_require_exactly_one_choice() {
+        let table = ["--table", "bifrost.datasets.events"];
+        assert!(parse(&[&["set"][..], &table].concat()).is_err());
+        assert!(parse(&[&["set", "--days", "7", "--retain"][..], &table].concat()).is_err());
+        assert!(parse(&[&["set", "--retain"][..], &table].concat()).is_ok());
+        assert!(parse(&["set-default"]).is_err());
+        assert!(parse(&["set-default", "--months", "3", "--clear"]).is_err());
+        assert!(parse(&["set-default", "--clear"]).is_ok());
+    }
 }

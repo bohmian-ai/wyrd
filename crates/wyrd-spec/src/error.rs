@@ -1009,6 +1009,20 @@ pub enum WyrdError {
         /// Structured detail payload.
         details: serde_json::Value,
     },
+    /// A new tenant member would exceed the tenant's member limit.
+    #[error("[WYRD_AUTH_409_MEMBER_LIMIT_REACHED] {message}")]
+    #[wyrd_error(
+        code = "WYRD_AUTH_409_MEMBER_LIMIT_REACHED",
+        status = 409,
+        title = "Tenant member limit reached",
+        remediation = "Delete a member, or raise the tenant's member_limit through the tenant or platform policy route, then retry."
+    )]
+    MemberLimitReached {
+        /// Human-readable error message.
+        message: String,
+        /// Structured detail payload.
+        details: serde_json::Value,
+    },
     /// Tenant-admin get/delete targeted a row absent from the tenant.
     #[error("[WYRD_AUTH_404_ADMIN_NOT_FOUND] {message}")]
     #[wyrd_error(
@@ -4425,6 +4439,7 @@ impl WyrdError {
             | Self::DelegationDepthExceededVerify { message, details }
             | Self::PrincipalNotFound { message, details }
             | Self::AdminConflict { message, details }
+            | Self::MemberLimitReached { message, details }
             | Self::AdminNotFound { message, details }
             | Self::HumanConnectionRequired { message, details }
             | Self::ConnectionConflict { message, details }

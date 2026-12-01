@@ -2346,6 +2346,9 @@ pub struct AppStateInner {
     pub auth: ServerAuth,
     /// The governed gateway: configuration, engine, caches, and call tasks.
     pub gateway: Gateway,
+    /// Per-process cache of tenant resource policies and their budget
+    /// measurements; admission owners ask it for budget decisions.
+    pub tenant_policies: Arc<crate::components::tenant_policy::TenantPolicies>,
     /// The process resource plan every owner composes from: the one memory
     /// ledger and the workload manager that admits and shares work.
     pub resources: wyrd_runtime::resources::ProcessResources,

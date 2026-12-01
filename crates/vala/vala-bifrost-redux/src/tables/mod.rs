@@ -2029,12 +2029,12 @@ mod tests {
     /// The managed envelope Bifrost appends after a verification table's
     /// authored columns, in physical order.
     ///
-    /// This is the seven-field envelope the Bifrost design fixes for every
+    /// This is the eight-field envelope the Bifrost design fixes for every
     /// table: nullable `workload_card_uid`, `subject_card_uid`, and `run_id`,
-    /// the required `sub_principal_id`/`act_principal_id` pair, and the
-    /// required request and ingestion-time columns. The tenant is a property of
-    /// the physical table and of each Parquet footer, never a row column, and
-    /// Bifrost stamps no per-row position.
+    /// the required `sub_principal_id`/`act_principal_id` pair, the required
+    /// request and ingestion-time columns, and the required server-stamped
+    /// UUIDv7 `wyrd_row_id`. The tenant is a property of the physical table and
+    /// of each Parquet footer, never a row column.
     fn verification_managed_envelope() -> Vec<Field> {
         vec![
             utf8(WORKLOAD_CARD_UID, true),
@@ -2044,6 +2044,7 @@ mod tests {
             utf8(ACT_PRINCIPAL_ID, false),
             utf8(wyrd_spec::vala::WYRD_REQUEST_ID, false),
             ts_us_utc(WYRD_INGESTED_AT, false),
+            Field::new(wyrd_spec::vala::WYRD_ROW_ID, DataType::FixedSizeBinary(16), false),
         ]
     }
 
@@ -2454,9 +2455,9 @@ mod tests {
         assert_resource_promotions(&metrics, "metrics");
 
         for (fields, width) in [
-            (traces::spans::SPAN_FIELDS, 65),
-            (logs::records::LOG_FIELDS, 46),
-            (metrics::points::METRIC_FIELDS, 59),
+            (traces::spans::SPAN_FIELDS, 66),
+            (logs::records::LOG_FIELDS, 47),
+            (metrics::points::METRIC_FIELDS, 60),
         ] {
             assert_eq!(
                 managed_columns::canonical_physical_fields(fields).len(),

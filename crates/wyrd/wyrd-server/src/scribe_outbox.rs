@@ -26,7 +26,8 @@
 //! tenant's writes spread over [`SCRIBE_LANES`] lanes by request or
 //! Verifier execution, so one call's decision and capture, or one
 //! execution's inputs and result, keep their order while different calls
-//! and executions are written concurrently. These producer lanes are not
+//! and executions are written concurrently; pull request review history
+//! has a lane of its own, so no Verifier write waits behind it. These producer lanes are not
 //! Scribe shards: Scribe routes every frame it admits by its own key. Each
 //! delivery, from the start of its encoding until Scribe answers it, holds
 //! one of the process's [`SCRIBE_DELIVERIES`] permits, so encoding work a
@@ -137,9 +138,17 @@ pub type ScribeOutbox = Outbox<ScribeSink>;
 /// Most slices written at once, across every tenant and lane.
 pub(crate) const SCRIBE_WRITERS: usize = 4;
 
-/// Lanes each tenant's Scribe writes spread over; see
-/// [`ScribeSink::lane`].
-pub(crate) const SCRIBE_LANES: usize = 4;
+/// Lanes each tenant's Scribe writes spread over: [`HASHED_LANES`] shared
+/// by key, then [`PULL_REQUEST_HISTORY_LANE`]; see [`ScribeSink::lane`].
+pub(crate) const SCRIBE_LANES: usize = HASHED_LANES + 1;
+
+/// Lanes a tenant's keyed writes are hashed over.
+const HASHED_LANES: usize = 4;
+
+/// The lane of every pull request review history row, apart from the
+/// hashed lanes, so a slow, refused or retried history write never holds
+/// back a Verifier execution's inputs, state or result behind it.
+const PULL_REQUEST_HISTORY_LANE: u64 = HASHED_LANES as u64;
 
 pub(crate) const SCRIBE_CAPACITY: usize = 1 << 20;
 
@@ -2301,8 +2310,11 @@ impl OutboxSink for ScribeSink {
     /// lanes by its `execution_id`, so different executions' revisions are
     /// written concurrently. A storage object write lanes by its
     /// `storage_path`, so one object's completion and deletion keep their
-    /// order. Server spans take lane 0. No reader relies on cross-batch commit
-    /// order: group lists order by the recorded input time or a declared key.
+    /// order. Server spans take lane 0. A pull request review history row
+    /// takes [`PULL_REQUEST_HISTORY_LANE`], which no other write shares,
+    /// because no Verifier stage waits for PR history. No reader relies on
+    /// cross-batch commit order: group lists order by the recorded input
+    /// time or a declared key.
     fn lane(item: &ScribeWrite) -> u64 {
         let execution;
         let key = match item {
@@ -2321,6 +2333,7 @@ impl OutboxSink for ScribeSink {
             ScribeWrite::ExecutionInputs { row, .. } => row.row.text("execution_id"),
             ScribeWrite::Object { row, .. } => row.text("storage_path"),
             ScribeWrite::Fenced { table, row, .. } => match table {
+                ScribeTable::PullRequestReviews => return PULL_REQUEST_HISTORY_LANE,
                 ScribeTable::Evidence => row.text("commit"),
                 _ => row.text("execution_id"),
             },
@@ -2341,7 +2354,7 @@ impl OutboxSink for ScribeSink {
         key.map_or(0, |key| {
             let mut hasher = DefaultHasher::new();
             key.hash(&mut hasher);
-            hasher.finish()
+            hasher.finish() % HASHED_LANES as u64
         })
     }
 

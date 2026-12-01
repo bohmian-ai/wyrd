@@ -32,6 +32,7 @@ use arrow::array::{ArrayRef as ArrowArrayRef, RecordBatch, RecordBatchOptions};
 use arrow::datatypes::{DataType, Field, FieldRef, Fields, Schema, SchemaRef};
 use arrow::error::ArrowError;
 use serde::{Deserialize, Serialize};
+use variant::WyrdVariant;
 use vortex::VortexSessionDefault;
 use vortex::arrow::ArrowSessionExt;
 use vortex::dtype::{DType, FieldPath};
@@ -47,7 +48,6 @@ use vortex::io::session::RuntimeSessionExt;
 use vortex::io::{IoBuf, VortexWrite};
 use vortex::layout::scan::split_by::SplitBy;
 use vortex::session::VortexSession;
-use variant::WyrdVariant;
 use wyrd_spec::DataTenantId;
 use wyrd_types::variant::{is_variant, variant_storage_type};
 
@@ -111,33 +111,35 @@ pub enum VortexFormatError {
     Refused(#[from] SealRefusal),
 }
 
-/// The process session every bounded session forks: the default registry
-/// plus Wyrd's owned layouts and edition.
+/// The process-wide Bifrost session, built once: the default registry plus
+/// Wyrd's owned layouts, enabling only the frozen core edition and
+/// `wyrd2026.11.0` for writing. Every writer, open and scan forks it.
 ///
 /// # Panics
 ///
-/// Panics on first use only if the default session already declares the
-/// `wyrd` edition family, which a fresh session never does.
+/// Panics on first use only if a fresh default session already declares the
+/// `wyrd` edition family or cannot enable the frozen core edition, which a
+/// fresh session never does.
 static PROCESS: LazyLock<VortexSession> = LazyLock::new(|| {
     let session = VortexSession::default();
     edition::initialize(&session)
         .expect("a fresh Vortex session has no wyrd edition family declared");
+    session.register(EnabledEditions::default());
+    session
+        .enable_edition(CORE_EDITION)
+        .and_then(|()| session.enable_edition(WYRD_2026_11_0))
+        .expect("a fresh Vortex session enables the frozen core and wyrd editions");
     session
 });
 
-/// A session of the process session that enables the frozen core edition
-/// and `wyrd2026.11.0` for writing and places async, IO and CPU work through
-/// `handle`. Allocation, compression and decoding are upstream's.
+/// A fork of the process-wide Bifrost session that places async, IO and CPU
+/// work through `handle`.
 ///
-/// # Errors
-///
-/// Returns the Vortex error when an edition cannot be enabled.
-pub fn bifrost_session(handle: Handle) -> VortexResult<VortexSession> {
-    let session = PROCESS.fork();
-    session.register(EnabledEditions::default());
-    session.enable_edition(CORE_EDITION)?;
-    session.enable_edition(WYRD_2026_11_0)?;
-    Ok(session.with_handle(handle))
+/// The fork copies the session's variable map, so setting this call's handle
+/// leaves the process session and every other fork unchanged. Allocation,
+/// compression, decoding and concurrency are upstream's.
+pub fn bifrost_session(handle: Handle) -> VortexSession {
+    PROCESS.fork().with_handle(handle)
 }
 
 /// The schema Bifrost stores in a Vortex file for `schema`.
@@ -257,7 +259,7 @@ pub struct BifrostVortexWriter<W> {
     writer: Writer<'static>,
     /// The sink, shared with `writer` until it finishes.
     sink: Arc<Mutex<W>>,
-    /// The bounded session the writer charges.
+    /// The writer's fork of the Bifrost session.
     session: VortexSession,
     /// The logical schema the seal records.
     schema: SchemaRef,
@@ -281,8 +283,8 @@ impl<W: Write + Send + 'static> BifrostVortexWriter<W> {
     /// # Errors
     ///
     /// Returns [`VortexFormatError::BloomColumn`] for a Bloom column without a
-    /// top-level field ID, and the Vortex error when a type has no bounded
-    /// Vortex import or the session or a Bloom column cannot be built.
+    /// top-level field ID, and the Vortex error when a type has no
+    /// Vortex import or a Bloom column cannot be built.
     pub fn try_new(
         sink: W,
         schema: &Schema,
@@ -327,7 +329,7 @@ impl<W: Write + Send + 'static> BifrostVortexWriter<W> {
             })
             .collect::<VortexResult<Vec<_>>>()?;
         let runtime = CurrentThreadRuntime::new();
-        let session = bifrost_session(runtime.handle())?;
+        let session = bifrost_session(runtime.handle());
         let strategy = WriteStrategyBuilder::from_session(&session)
             .with_table_customizer(move |table| wyrd_table_strategy(table, &columns))
             .build();
@@ -464,7 +466,7 @@ impl SealedRun {
     /// not prove `tenant` or is inconsistent.
     pub fn open(path: &std::path::Path, tenant: DataTenantId) -> Result<Self, VortexFormatError> {
         let runtime = CurrentThreadRuntime::new();
-        let session = bifrost_session(runtime.handle())?;
+        let session = bifrost_session(runtime.handle());
         let file = runtime.block_on(session.open_options().include_metadata().open_path(path))?;
         let seal = VortexSeal::read(&file, tenant)?;
         Ok(Self {
@@ -486,7 +488,7 @@ impl SealedRun {
     /// names no tenant.
     pub fn open_recovered(path: &std::path::Path) -> Result<Self, VortexFormatError> {
         let runtime = CurrentThreadRuntime::new();
-        let session = bifrost_session(runtime.handle())?;
+        let session = bifrost_session(runtime.handle());
         let file = runtime.block_on(session.open_options().include_metadata().open_path(path))?;
         let tenant = file
             .metadata_segment(KEY_TENANT)
@@ -854,13 +856,12 @@ pub(crate) mod tests {
             .expect("the sink is not poisoned")
     }
 
-    /// Opens `bytes` on a bounded session with its metadata segments.
+    /// Opens `bytes` on a Bifrost session with its metadata segments.
     ///
     /// # Panics
     /// Panics when the file does not open.
     pub(crate) fn open(bytes: Vec<u8>) -> vortex::file::VortexFile {
         bifrost_session(CurrentThreadRuntime::new().handle())
-            .expect("session")
             .open_options()
             .include_metadata()
             .open_buffer(bytes)

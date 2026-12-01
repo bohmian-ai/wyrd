@@ -66,9 +66,8 @@ pub static DECLARATION: EditionDeclaration = EditionDeclaration {
 /// edition with `session`, and enable the edition for writing alongside whatever `core` edition
 /// the session already enables.
 ///
-/// Call it on a process session and on each session forked from one that registers its own
-/// scalar functions, such as a bounded session. A fork shares its parent's edition registry, so
-/// the family and edition are declared only where they are not declared yet.
+/// Call it once on a session; the family and edition are declared only where they are not
+/// declared yet.
 ///
 /// # Errors
 ///

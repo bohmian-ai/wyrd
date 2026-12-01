@@ -31,7 +31,6 @@ use vortex::array::scalar_fn::ScalarFnId;
 use vortex::array::scalar_fn::ScalarFnVTable;
 use vortex::arrow::ArrowExportOptions;
 use vortex::arrow::ArrowSessionExt;
-use vortex::arrow::try_charge_arrow_array;
 use vortex::encodings::parquet_variant::ParquetVariant;
 use vortex::encodings::parquet_variant::ParquetVariantArrayExt;
 use vortex::encodings::parquet_variant::to_parquet_variant_storage;
@@ -146,10 +145,6 @@ impl ScalarFnVTable for WyrdVariantGet {
             .path
             .evaluate(&root, options.text)
             .map_err(|error| vortex_err!("variant_get failed: {error}"))?;
-        // Arrow allocates the extraction outside the budget, with a size the Variant values decide
-        // rather than the row count, so it is charged once it exists and stays charged until its
-        // last owner drops it.
-        let output = try_charge_arrow_array(&output, ctx.allocator())?;
         ctx.session()
             .arrow()
             .from_arrow_array(output, &options.output_field())

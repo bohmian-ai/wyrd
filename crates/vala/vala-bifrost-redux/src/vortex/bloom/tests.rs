@@ -447,10 +447,10 @@ async fn test_malformed_directory_is_rejected() -> VortexResult<()> {
     Ok(())
 }
 
-/// A filter segment whose length differs from its directory entry fails the read instead of
-/// probing a truncated filter.
+/// A filter segment whose length differs from its directory entry is skipped: its zone is kept
+/// for ordinary evaluation instead of probing a truncated filter.
 #[tokio::test]
-async fn test_short_filter_segment_is_rejected() -> VortexResult<()> {
+async fn test_short_filter_segment_is_skipped() -> VortexResult<()> {
     struct Truncating(TestSegments, SegmentId);
     impl SegmentSource for Truncating {
         fn request(&self, id: SegmentId) -> SegmentFuture {
@@ -471,14 +471,18 @@ async fn test_short_filter_segment_is_rejected() -> VortexResult<()> {
         }
     }
 
-    let (_, _, segments, test_segments, layout) = directory().await?;
+    let (metadata, _, segments, test_segments, layout) = directory().await?;
     let session = new_session();
     let source = Arc::new(Truncating(test_segments, segments[0]));
-    assert!(
-        prune(&session, &layout, source, eq(root(), lit(1i32)))
-            .await
-            .is_err()
+    let mask = prune(&session, &layout, source, eq(root(), lit(-1i32))).await?;
+    let first = &metadata.zones[0];
+    let kept = usize::try_from(first.row_start + first.row_count)?;
+    assert_eq!(
+        mask.true_count(),
+        kept,
+        "only the zone whose filter is unreadable survives a value in no zone"
     );
+    assert!(mask.value(kept - 1) && !mask.value(kept));
     Ok(())
 }
 

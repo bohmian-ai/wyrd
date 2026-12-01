@@ -8,12 +8,11 @@ use std::ops::BitAnd;
 use std::ops::Range;
 use std::sync::Arc;
 
-use futures_util::future::try_join_all;
+use futures_util::future::join_all;
 use parquet::bloom_filter::Sbbf;
 use vortex::array::MaskFuture;
 use vortex::array::dtype::DType;
 use vortex::array::dtype::FieldMask;
-use vortex::array::memory::MemorySessionExt;
 use vortex::array::scalar::Scalar;
 use vortex::array::scalar_fn::builtin::boolean::Boolean;
 use vortex::array::scalar_fn::builtin::compare::Compare;
@@ -21,7 +20,6 @@ use vortex::array::scalar_fn::builtin::literal::Literal;
 use vortex::array::scalar_fn::builtin::operators::BooleanOperator;
 use vortex::array::scalar_fn::builtin::operators::CompareOperator;
 use vortex::buffer::BitBufferMut;
-use vortex::buffer::BufferAllocatorRef;
 use vortex::error::VortexError;
 use vortex::error::VortexResult;
 use vortex::error::vortex_ensure_eq;
@@ -51,8 +49,6 @@ pub(super) struct BloomReader {
     name: Arc<str>,
     segment_source: Arc<dyn SegmentSource>,
     data: LayoutReaderRef,
-    /// Charges the probe's filters and its pruning mask.
-    allocator: BufferAllocatorRef,
 }
 
 impl BloomReader {
@@ -74,7 +70,6 @@ impl BloomReader {
             name,
             segment_source,
             data,
-            allocator: session.allocator(),
         })
     }
 }
@@ -200,16 +195,6 @@ impl LayoutReader for BloomReader {
         let overlapping = |zone: &&BloomZone| {
             zone.start < row_range.end && zone.start + zone.count > row_range.start
         };
-        // The probe holds the zone list and one parsed copy of each zone's filter, whose length
-        // the directory fixes and `filter_bytes` caps, until the mask is built.
-        let envelope = self
-            .layout
-            .zones()
-            .iter()
-            .filter(overlapping)
-            .map(|zone| zone.bitset_length + size_of::<BloomZone>())
-            .sum();
-        let lease = self.allocator.try_charge(envelope)?;
         let zones: Vec<BloomZone> = self
             .layout
             .zones()
@@ -220,38 +205,48 @@ impl LayoutReader for BloomReader {
         let filters = zones.iter().map(|zone| {
             let request = zone.segment.map(|id| self.segment_source.request(id));
             let expected = zone.bitset_length;
+            let name = Arc::clone(&self.name);
             async move {
                 let Some(request) = request else {
-                    return Ok(None);
+                    return Some(None);
                 };
-                let bytes = request.await?.try_into_host()?.await?;
-                // `Sbbf::new` silently drops a trailing partial block, so the length is checked
-                // against the directory first.
-                vortex_ensure_eq!(
-                    bytes.len(),
-                    expected,
-                    "Bloom filter segment length does not match its directory entry"
-                );
-                Ok::<_, VortexError>(Some(Sbbf::new(bytes.as_slice())))
+                let read = async {
+                    let bytes = request.await?.try_into_host()?.await?;
+                    // `Sbbf::new` silently drops a trailing partial block, so the length is
+                    // checked against the directory first.
+                    vortex_ensure_eq!(
+                        bytes.len(),
+                        expected,
+                        "Bloom filter segment length does not match its directory entry"
+                    );
+                    Ok::<_, VortexError>(Sbbf::new(bytes.as_slice()))
+                };
+                // An unreadable filter is skipped and its zone kept, as DataFusion's Parquet
+                // Bloom pruning keeps a row group whose filter it cannot read.
+                match read.await {
+                    Ok(filter) => Some(Some(filter)),
+                    Err(error) => {
+                        tracing::debug!(column = %name, %error, "skipping unreadable Bloom filter");
+                        None
+                    }
+                }
             }
         });
-        let filters = try_join_all(filters);
+        let filters = join_all(filters);
         let row_range = row_range.clone();
-        let allocator = self.allocator.clone();
 
         Ok(MaskFuture::new(mask.len(), async move {
-            let filters = filters.await?;
-            let mut builder = BitBufferMut::try_with_capacity_in(mask.len(), allocator)?;
+            let filters = filters.await;
+            let mut builder = BitBufferMut::with_capacity(mask.len());
             for (zone, filter) in zones.iter().zip(&filters) {
                 let start = zone.start.max(row_range.start);
                 let end = (zone.start + zone.count).min(row_range.end);
-                builder.append_n(
-                    probe.may_match(filter.as_ref()),
-                    usize::try_from(end - start)?,
-                );
+                let keep = filter
+                    .as_ref()
+                    .is_none_or(|filter| probe.may_match(filter.as_ref()));
+                builder.append_n(keep, usize::try_from(end - start)?);
             }
             drop(filters);
-            drop(lease);
             let mut pruned = mask.bitand(&Mask::from(builder.freeze()));
             if !pruned.all_false() {
                 pruned = pruned.bitand(&data_eval.await?);

@@ -662,8 +662,7 @@ pub(super) mod tests {
             };
             let objects = HotObjects::Warehouse(Arc::clone(objects));
             super::super::exec::hot_file_scan(
-                super::super::vortex_scan::vortex_source(&objects, *FIXTURE_TENANT, &self.schema)
-                    .expect("Vortex source"),
+                super::super::vortex_scan::vortex_source(&objects, *FIXTURE_TENANT, &self.schema),
                 vec![file(Self::VORTEX_OBJECT)],
                 &objects,
                 &self.schema,

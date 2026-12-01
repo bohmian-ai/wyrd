@@ -252,19 +252,14 @@ impl VortexReaderFactory for TenantVortexReaderFactory {
 /// immutable, so their footers are cached in the node's footer cache and
 /// their segments in the node's byte cache; staged runs can be rewritten
 /// and are opened uncached from local disk.
-/// Projection and predicate pushdown run natively in the Vortex scan; each
-/// scan stage keeps one CPU chunk in flight.
-///
-/// # Errors
-///
-/// Returns a `DataFusion` error when the bounded session cannot be built.
+/// Projection and predicate pushdown run natively in the Vortex scan at
+/// Vortex's default concurrency.
 pub(super) fn vortex_source(
     objects: &HotObjects,
     tenant: DataTenantId,
     schema: &SchemaRef,
-) -> DataFusionResult<Arc<dyn FileSource>> {
-    let session = bifrost_session(TokioRuntime::current())
-        .map_err(|error| DataFusionError::External(Box::new(error)))?;
+) -> Arc<dyn FileSource> {
+    let session = bifrost_session(TokioRuntime::current());
     let (store, cache, ranges) = match objects {
         HotObjects::Warehouse(storage) => (
             Arc::clone(storage.storage().objects()),
@@ -286,12 +281,11 @@ pub(super) fn vortex_source(
     let source = VortexSource::new(TableSchema::from(Arc::clone(schema)), session)
         .with_expression_converter(converter)
         .with_vortex_reader_factory(Arc::new(factory))
-        .with_projection_pushdown(true)
-        .with_scan_concurrency(1);
-    Ok(Arc::new(match cache {
+        .with_projection_pushdown(true);
+    Arc::new(match cache {
         Some(cache) => source.with_file_metadata_cache(cache),
         None => source,
-    }))
+    })
 }
 
 #[cfg(test)]

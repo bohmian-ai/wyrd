@@ -614,7 +614,7 @@ pub(super) fn staged_scan(
     let runs = files.len();
     let objects = super::exec::HotObjects::Staged(lease);
     let mut staged = super::exec::hot_file_scan(
-        super::vortex_scan::vortex_source(&objects, tenant, required_schema)?,
+        super::vortex_scan::vortex_source(&objects, tenant, required_schema),
         files,
         &objects,
         required_schema,

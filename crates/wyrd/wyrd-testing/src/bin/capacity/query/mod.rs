@@ -2242,8 +2242,9 @@ pub fn parquet_bytes(root: &Path, table: &str) -> u64 {
         .sum()
 }
 
-/// Every Vortex data object under the `file://` store rooted at `root`, with
-/// its size.
+/// Every published data object, Parquet or Vortex, under the `file://` store
+/// rooted at `root`, with its size, so a file in the other format is counted
+/// rather than hidden.
 fn parquet(root: &Path) -> Vec<(std::path::PathBuf, u64)> {
     let mut found = Vec::new();
     let mut pending = vec![root.to_path_buf()];
@@ -2256,10 +2257,9 @@ fn parquet(root: &Path) -> Vec<(std::path::PathBuf, u64)> {
         {
             if path.is_dir() {
                 pending.push(path);
-            } else if path
-                .extension()
-                .is_some_and(|extension| extension == vala_bifrost_redux::vortex::VORTEX_EXTENSION)
-            {
+            } else if path.extension().is_some_and(|extension| {
+                extension == "parquet" || extension == vala_bifrost_redux::vortex::VORTEX_EXTENSION
+            }) {
                 let bytes = std::fs::metadata(&path).map_or(0, |metadata| metadata.len());
                 found.push((path, bytes));
             }
@@ -2415,8 +2415,8 @@ mod tests {
         assert_eq!(WriteOp::selected(None), WriteOp::ALL);
     }
 
-    /// A table's stored bytes sum only its own Parquet objects, never a
-    /// sibling table's or a non-Parquet object.
+    /// A table's stored bytes sum its own Parquet and Vortex objects, never
+    /// a sibling table's or a metadata object.
     ///
     /// # Panics
     ///
@@ -2427,6 +2427,7 @@ mod tests {
         for (key, bytes) in [
             ("tenants/t/traces/spans/data/a.vortex", 3),
             ("tenants/t/traces/spans/data/b.vortex", 4),
+            ("tenants/t/traces/spans/data/e.parquet", 5),
             ("tenants/t/traces/spans/metadata/v1.json", 50),
             ("tenants/t/traces/spans_old/data/c.vortex", 100),
             ("tenants/t/logs/records/data/d.vortex", 200),
@@ -2435,7 +2436,7 @@ mod tests {
             std::fs::create_dir_all(path.parent().expect("parent")).expect("directory");
             std::fs::write(path, vec![0; bytes]).expect("object");
         }
-        assert_eq!(parquet_bytes(root.path(), WriteOp::Spans.table()), 7);
+        assert_eq!(parquet_bytes(root.path(), WriteOp::Spans.table()), 12);
         assert_eq!(parquet_bytes(root.path(), WriteOp::Native.table()), 0);
     }
 

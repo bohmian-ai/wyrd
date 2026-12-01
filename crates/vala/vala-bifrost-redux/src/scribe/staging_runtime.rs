@@ -2616,18 +2616,24 @@ mod tests {
         let (_root, artifacts) = encode_direct_at_raw_size(&frozen, &memory);
 
         assert_eq!(artifacts.len(), 1);
-        let object = read_object(artifacts[0].local_file().expect("local artifact"));
-        let DataType::Struct(storage) = object
-            .schema()
-            .field_with_name("v")
-            .expect("v")
-            .data_type()
-            .clone()
-        else {
-            panic!("Variant storage is a struct");
-        };
+        let object = crate::vortex::SealedRun::open_recovered(
+            artifacts[0].local_file().expect("local artifact"),
+            crate::vortex::uncharged(),
+        )
+        .expect("sealed object");
+        let shredded = object
+            .footer()
+            .compressed_field_sizes()
+            .expect("the footer attributes field sizes")
+            .iter()
+            .any(|(path, _)| {
+                matches!(
+                    crate::vortex::evidence::field_names(path).as_slice(),
+                    ["v", _, "typed_value"]
+                )
+            });
         assert!(
-            storage.find("typed_value").is_some(),
+            shredded,
             "the final object is shredded with the claim's sampled layout"
         );
         assert!(

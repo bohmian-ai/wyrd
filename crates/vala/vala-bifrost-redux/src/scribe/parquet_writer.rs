@@ -3222,7 +3222,7 @@ mod tests {
     }
 
     /// The shredded `typed_value` field names of column `v` in one sealed
-    /// artifact's physical layout, in file order, and its JSON values.
+    /// artifact's physical layout, sorted, and its JSON values.
     fn read_variant_artifact(path: &Path) -> (Vec<String>, Vec<String>) {
         let mut shredded = Vec::<String>::new();
         for (field, _) in sealed(path)
@@ -3238,6 +3238,7 @@ mod tests {
                 shredded.push((*name).to_owned());
             }
         }
+        shredded.sort_unstable();
         let batches = read_sealed(path);
         let batch = concat_batches(&batches[0].schema(), &batches).expect("artifact batch");
         let column = batch.column_by_name("v").expect("variant column");
@@ -3732,7 +3733,7 @@ mod tests {
         Ok((artifacts, variant_layout, merge.converted_rows()))
     }
 
-    /// The field names `layout` shreds in column `v` of `logical`.
+    /// The field names `layout` shreds in column `v` of `logical`, sorted.
     fn shredded_names(layout: &VariantLayout, logical: &Arc<Schema>) -> Vec<String> {
         let physical = layout.physical_schema(logical).expect("physical schema");
         let DataType::Struct(storage) = physical.field_with_name("v").expect("v").data_type()
@@ -3743,7 +3744,11 @@ mod tests {
             .find("typed_value")
             .map(|(_, field)| field.data_type())
         {
-            Some(DataType::Struct(fields)) => fields.iter().map(|f| f.name().clone()).collect(),
+            Some(DataType::Struct(fields)) => {
+                let mut names = fields.iter().map(|f| f.name().clone()).collect::<Vec<_>>();
+                names.sort_unstable();
+                names
+            }
             _ => Vec::new(),
         }
     }

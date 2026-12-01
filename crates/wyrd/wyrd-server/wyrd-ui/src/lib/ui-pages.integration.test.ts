@@ -82,13 +82,15 @@ const outcome = (answer: HeldAnswer) => Promise.race([answer.ended, Promise.reso
  * the read) or reads it to the end once released (it kept reading).
  * Supporting answers are the grouped queries (facets, overview, timeline,
  * Verify's facets and charts) and, held at the head, the Card lookup; every
- * other request passes untouched.
+ * other request passes untouched. A hold given `only` holds just the queries
+ * it matches, as supporting answers.
  */
 async function supportGate(target: string) {
   const held: HeldAnswer[] = [];
   const supporting: string[] = [];
   const cardReads: { method: string; url: string; body: string }[] = [];
   let holding: false | 'head' | 'body' = false;
+  let only: RegExp | undefined;
   const server = createHttpServer((req, res) => {
     const chunks: Buffer[] = [];
     req.on('data', (chunk: Buffer) => chunks.push(chunk));
@@ -96,7 +98,7 @@ async function supportGate(target: string) {
       const body = Buffer.concat(chunks);
       if (/^\/v1\/cards(\/lookup|\/related|\/by-ref)?(\?|$)/.test(req.url ?? '')) cardReads.push({ method: req.method ?? '', url: req.url ?? '', body: body.toString() });
       const sql = req.method === 'POST' && req.url === '/v1/query' ? String((JSON.parse(body.toString()) as { sql?: string }).sql ?? '') : '';
-      const grouped = /GROUPING SETS|grouping\(at\)|^SELECT \w+ AS value, (count|approx_distinct)|^SELECT date_bin|^WITH counts AS|^SELECT count\(\*\) AS spans, approx_distinct|^SELECT approx_percentile_cont/.test(sql);
+      const grouped = only ? only.test(sql) : /GROUPING SETS|grouping\(at\)|^SELECT \w+ AS value, (count|approx_distinct)|^SELECT date_bin|^WITH counts AS|^SELECT count\(\*\) AS spans, approx_distinct|^SELECT approx_percentile_cont/.test(sql);
       if (grouped) supporting.push(sql);
       const kind = grouped ? 'sql' : req.method === 'POST' && req.url === '/v1/cards/lookup' ? 'cards' : undefined;
       const stage = kind === 'sql' || (kind === 'cards' && holding === 'head') ? holding : false;
@@ -142,8 +144,11 @@ async function supportGate(target: string) {
     supporting: () => supporting.length,
     /** Every Card list, lookup and related request that reached the gate, in order. */
     cardReads,
-    /** Hold supporting answers after their head (`true`), before it (`'head'`), or not at all. */
-    hold: (on: boolean | 'head') => void (holding = on === true ? 'body' : on),
+    /** Hold supporting answers after their head (`true`), before it (`'head'`), or not at all; with `pattern`, only the queries it matches. */
+    hold: (on: boolean | 'head', pattern?: RegExp) => {
+      holding = on === true ? 'body' : on;
+      only = pattern;
+    },
     stop: () => server.close()
   };
 }
@@ -828,6 +833,42 @@ test('authenticated metrics investigation', async ({ server, ui }) => {
   await list.locator('summary', { hasText: 'Columns' }).click();
   await list.locator('label[title="exponential_zero_count"] input').check();
   await expect.poll(() => JSON.parse(new URL(page.url()).searchParams.get('columns') ?? '[]')).toContain('exponential_zero_count');
+
+  // Through a gate that holds the cadence probe and the group-key read: a newer metric or leaving Observe stops each upstream.
+  const gate = await supportGate(ui.serverUrl);
+  const bff = await startBff(gate.url);
+  try {
+    const held = await signIn(ui.browser, bff.url, TENANT, ui.adminKey);
+    const gated = (url: string) => url.replace(ui.base, bff.url);
+    const heldNames = held.locator('[data-panel="metrics"]').getByRole('list', { name: 'Metric names' }).getByRole('link');
+    const heldChart = held.locator('[data-panel="series"]');
+    gate.hold(true, /^SELECT max\(samples\) AS samples/);
+    // A newer metric supersedes the held cadence probe: its upstream read is closed unread and the newer chart shows.
+    await held.goto(gated(ticks));
+    await expect.poll(() => gate.held.length, { timeout: 30_000 }).toBe(1);
+    await heldNames.filter({ hasText: /ui\.queue\s*gauge · By/ }).click();
+    await expect.poll(() => outcome(gate.held[0]), { timeout: 30_000 }).toBe('abandoned');
+    await expect.poll(() => heldChart.locator('.metric h2').textContent(), { timeout: 30_000 }).toBe('ui.queue');
+    // Leaving Observe while a cadence probe is held closes it too.
+    await held.goto(gated(ticks));
+    await expect.poll(() => gate.held.length, { timeout: 30_000 }).toBe(2);
+    await held.getByRole('navigation', { name: 'Destinations' }).getByRole('link', { name: 'Verify' }).click();
+    await held.waitForURL(/\/verify/);
+    await expect.poll(() => outcome(gate.held[1]), { timeout: 30_000 }).toBe('abandoned');
+    // The group-key read starts when the reader opens the picker, and a newer metric stops it.
+    gate.hold(true, /^SELECT to_json\(attributes\) AS attributes/);
+    await held.goto(gated(selecting('ui.queue', 'gauge', 'By')));
+    await heldChart.getByRole('group', { name: 'Group series by' }).getByLabel('Add a group key').focus();
+    await expect.poll(() => gate.held.length, { timeout: 30_000 }).toBe(3);
+    await heldNames.filter({ hasText: /ui\.ticks/ }).first().click();
+    await expect.poll(() => outcome(gate.held[2]), { timeout: 30_000 }).toBe('abandoned');
+    gate.hold(false);
+    for (const answer of gate.held) answer.release();
+    await held.context().close();
+  } finally {
+    bff.stop();
+    gate.stop();
+  }
 });
 
 /** The canonical palette, resolved per mode to the `rgb(r, g, b)` a computed style reports. */

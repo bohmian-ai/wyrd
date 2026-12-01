@@ -1,13 +1,12 @@
--- Approved standard cursor-paged drawer behavior; SQL remains a review draft.
+-- Approved standard cursor-paged drawer behavior.
 -- Replaces current 50-row unpaged preview with read 51/show 50.
 -- $1/$2: frozen absolute range. Existing owner adds selected metric/active WHERE.
--- series_id is a cursor key, not an additional visible default column.
--- Native identity/tie/paging behavior must be verified before implementation.
+-- wyrd_row_id is a unique server-stamped cursor key, not an additional visible default column.
 SELECT time_unix_nano, metric_name, metric_type, unit,
        CAST(int_value AS VARCHAR) AS int_value, double_value,
-       encode(series_id, 'hex') AS series_id
+       encode(wyrd_row_id, 'hex') AS wyrd_row_id
 FROM bifrost.metrics.points
 WHERE time_unix_nano >= $1::timestamptz
   AND time_unix_nano < $2::timestamptz
-ORDER BY time_unix_nano DESC, encode(series_id, 'hex') ASC
+ORDER BY time_unix_nano DESC, encode(wyrd_row_id, 'hex') ASC
 LIMIT 51;

@@ -60,12 +60,16 @@ round trips; it permits no arbitrary bare-pool workflow.
 
 ## Table and row identity
 
-Every Bifrost table has seven server-owned managed columns: nullable
+Every Bifrost table has eight server-owned managed columns: nullable
 workload_card_uid (Service only), subject_card_uid and run_id; required
-sub_principal_id, act_principal_id, wyrd_request_id and wyrd_ingested_at.
+sub_principal_id, act_principal_id, wyrd_request_id, wyrd_ingested_at and
+wyrd_row_id (`FixedSizeBinary(16)`, UUIDv7, monotonic within a batch).
 The request ID is the existing request/batch-fence correlator. The ingestion
 instant is taken once at admission from the PostgreSQL-anchored clock and
-retained across retry. Callers never supply managed identity as user fields.
+retained across retry. `wyrd_row_id` is stamped per row at Scribe admission so
+every stored row has a unique address for keyset pagination and single-row
+inspection, and is excluded from logical batch identity on retry. Callers never
+supply managed identity as user fields.
 
 The eleven system tables (spans, logs, metric points, metric series, gateway
 calls, drift observations, verification results, execution inputs, drift
@@ -73,7 +77,7 @@ result features, storage objects and audit) additionally share six nullable Utf8
 service_name, service_version, deployment_environment, subject_kind,
 subject_name and subject_version. Registered UIDs determine identity labels;
 accepted workload context determines environment. Existing signal columns occur
-once. Dynamic tables keep the seven universal fields without these mandatory
+once. Dynamic tables keep the eight universal fields without these mandatory
 dimensions; audit targets remain separate from observation subjects.
 `bifrost.rum.events` carries the same six dimensions, with `workload_card_uid`
 and `subject_card_uid` the exact Service version a browser batch's release
@@ -251,11 +255,13 @@ Globally it is:
 (data_tenant_id, logical_table, wyrd_batch_id)
 ```
 
-Bifrost stamps no per-row position. Rows inside a batch are addressed by their
-own payload; nothing downstream consumes a server-assigned row address, so none
-is stored. Gate validates the batch identity and routes the authenticated
-write, while table-owned validation prevents payload columns from supplying
-server-owned fields. A retry preserves
+Scribe stamps one non-null `wyrd_row_id` (`FixedSizeBinary(16)`, UUIDv7,
+monotonic within a batch) per row at admission so every stored row has a unique
+tiebreak for keyset pagination and single-row lookup even when payload rows are
+byte-identical. `wyrd_row_id` is row-scoped and volatile, so it is excluded from
+logical batch identity and never alters retry recognition. Gate validates the
+batch identity and routes the authenticated write, while table-owned validation
+prevents payload columns from supplying server-owned fields. A retry preserves
 the batch ID. Within the idempotency-retention window,
 reusing an accepted ID requires the same source schema, row count, row
 order, and payload digest; any mismatch is a stable batch-identity conflict.

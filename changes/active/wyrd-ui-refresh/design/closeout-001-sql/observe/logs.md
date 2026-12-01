@@ -23,12 +23,13 @@ only the displayed rows. Invalid predicates retain existing refusal behavior.
 SELECT time_unix_nano, severity_text, service_name, body_text, exception_type,
        encode(trace_id, 'hex') AS trace_id,
        encode(span_id, 'hex') AS span_id,
-       observed_time_unix_nano, wyrd_request_id, severity_number
+       encode(wyrd_row_id, 'hex') AS wyrd_row_id,
+       severity_number
 FROM bifrost.logs.records
 WHERE time_unix_nano >= $1::timestamptz
   AND time_unix_nano < $2::timestamptz
 ORDER BY time_unix_nano DESC,
-         observed_time_unix_nano ASC, wyrd_request_id ASC
+         encode(wyrd_row_id, 'hex') ASC
 LIMIT 51;
 ```
 
@@ -40,10 +41,7 @@ filter binds in this unfiltered example, is:
 AND (
     time_unix_nano < $3::timestamptz
     OR (time_unix_nano = $3::timestamptz
-        AND observed_time_unix_nano > $4::timestamptz)
-    OR (time_unix_nano = $3::timestamptz
-        AND observed_time_unix_nano = $4::timestamptz
-        AND wyrd_request_id > $5)
+        AND encode(wyrd_row_id, 'hex') > $4)
 )
 ```
 
@@ -142,11 +140,11 @@ query ("Agree"):
 SELECT *
 FROM bifrost.logs.records
 WHERE time_unix_nano = $1::timestamptz
-  AND observed_time_unix_nano = $2::timestamptz
-  AND wyrd_request_id = $3;
+  AND wyrd_row_id = decode($2, 'hex');
 ```
 
-The selected list row supplies all three identity values. Opening it loads
+The selected list row supplies both identity values (`time_unix_nano` and hex
+`wyrd_row_id`). Opening it loads
 the complete stored record, including body and attributes. One on-demand
 statement; no eager detail reads for list rows or reapplication of discovery
 filters. Preserve detailQuery/loadRecordDetail's existing ten-record executor

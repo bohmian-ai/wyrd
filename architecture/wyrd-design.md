@@ -1635,10 +1635,13 @@ Consequences, stated so they stop drifting:
   validates the client-generated UUIDv7 `wyrd_batch_id` request field (the
   idempotency key; it is not a row column), stamps request-scoped
   `wyrd_request_id` and `wyrd_ingested_at` — the PostgreSQL admission instant,
-  read once per batch and never caller-supplied. Each table partitions on its
+  read once per batch and never caller-supplied — and stamps one row-scoped
+  `wyrd_row_id` (`FixedSizeBinary(16)`, UUIDv7, monotonic within a batch) per
+  row at Scribe admission. Each table partitions on its
   one declared time column, `wyrd_ingested_at` unless the registration names
-  another non-null timestamp column; any time value is accepted. Row
-  identity is batch-level; no per-row position is stamped.
+  another non-null timestamp column; any time value is accepted. Batch
+  idempotency remains batch-level; `wyrd_row_id` is volatile and excluded from
+  logical batch identity on retry.
 
 - **`card_uid` is optional and authorized, not trusted.** Its absence is valid
   generic telemetry and produces null `card_uid`; the authenticated publisher

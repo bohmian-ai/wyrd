@@ -128,7 +128,7 @@ All sources below are `bifrost.metrics.points` or `bifrost.metrics.series`.
 | Group-by key suggestions | [bounded series metadata sample](sql/metrics/group-key-suggestions.sql) | 1 on picker open; retain existing bounded suggestions and manual key entry; approved |
 | Labels for separate series | [latest metadata by selected IDs](sql/metrics/series-labels.sql) | 1 batch after selection; approved foundation; grouped mode 0 |
 | Cadence-aware cumulative rates | [sample-density probe](sql/metrics/cadence-probe.sql) | 1 or at most 2 background statements; counter foundation approved; histogram reuse must use its own metric-type predicate |
-| Recorded points drawer | [first page](sql/metrics/recorded-points.sql), [next page](sql/metrics/recorded-points-next.sql) | 1 on open/page; standard cursor paging read 51/show 50 approved; native identity/tie verification remains pending |
+| Recorded points drawer | [first page](sql/metrics/recorded-points.sql), [next page](sql/metrics/recorded-points-next.sql) | 1 on open/page; standard cursor paging read 51/show 50 keyed on `(time_unix_nano, wyrd_row_id)` approved |
 
 Supporting-control behavior approved 2026-11-29: Service/Card choices load
 when opened; selections update both the active chart and Recorded points.

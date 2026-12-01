@@ -672,6 +672,10 @@ test('an exact execution page keeps its selection in the URL and cancels once th
   iterated.unmount();
   expect(readExecution('exec_1', new URLSearchParams())).toEqual({ executionId: 'exec_1' });
   expect(writeExecution({})).toBe('');
+  // A session member page is its offset in the URL; the first page writes none.
+  expect(writeExecution({ node: 'input:turns', members: 50 })).toBe('?node=input%3Aturns&members=50');
+  expect(readExecution('exec_1', new URLSearchParams('node=input%3Aturns&members=50'))).toEqual({ executionId: 'exec_1', node: 'input:turns', members: 50 });
+  expect(writeExecution({ node: 'input:turns', members: 0 })).toBe('?node=input%3Aturns');
 
   // Opening the exact URL shows that execution with the URL's attempt and output selected; no list is read to get there.
   const page = await open('exec_settled?node=step%3Ascore&attempt=2&output=units');

@@ -56,9 +56,9 @@ import {
   type QueryResult,
   type WireRequest,
   bucketFor,
-  facetsQuery,
+  facetQuery,
   statQueries,
-  traceOverviewReads
+  traceOverviewQueries
 } from 'wyrd-ai-ui/loaders';
 import { mcpExecutor } from 'wyrd-ai-ui/mcp';
 import { nodeExecutor } from 'wyrd-ai-ui/node';
@@ -524,10 +524,6 @@ async function executedWork(executor: Executor, reads: readonly Read[]) {
   return { ...work, compute_ms: Math.round(work.compute_ms * 1000) / 1000 };
 }
 
-/** The value and its counts for facet `index` of a grouping-set facet read over `facets` columns. */
-const facetRows = (result: QueryResult, index: number, facets: number, counts = 1) =>
-  result.rows.filter((row) => Number(row[0]) === index).map((row) => [row[1 + index], ...row.slice(1 + facets, 1 + facets + counts)]);
-
 /** Add bundle comparisons to the diagnostic report, kept only where the run names a file. */
 function recordDiagnostics(bundles: Record<string, unknown>) {
   const path = process.env.WYRD_QUERY_DIAGNOSTICS;
@@ -552,45 +548,41 @@ test('consolidated Observe bundles return the original results; EXPLAIN ANALYZE 
   const original = (id: string) => originalRead(id, bucket);
   const report: Record<string, unknown> = {};
 
-  // Traces overview and facets: five plus five reads were one overview pair plus one facet read.
+  // Traces: the five overview reads and each opened facet are plain reads that answer what the audited originals did.
   const facetColumns = ['service_name', 'name', 'status_code', 'http_response_status_code', 'gen_ai_operation_name'];
   const traceOriginal = [...['trace-spans', 'trace-errors', 'trace-duration', 'trace-totals', 'trace-durations'].map(original), ...facetColumns.map((column) => original(`trace-facet-${column}`))];
-  const overview = traceOverviewReads({}, RANGE, bucket);
-  const traceNew = [overview.spans, overview.roots, facetsQuery({ signal: 'traces', facets: facetColumns }, RANGE)];
+  const overview = traceOverviewQueries({}, RANGE, bucket);
+  const traceNew = [overview.spans, overview.errors, overview.duration, overview.totals, overview.durations, ...facetColumns.map((column) => facetQuery(column, { signal: 'traces', facets: facetColumns }, RANGE))];
   const [before, after] = [await readAll(run, traceOriginal), await readAll(run, traceNew)];
-  expect(multiset(wholeRows(after.values[0], 0, ['at', 'spans']))).toEqual(multiset(before.values[0].rows));
-  expect(multiset(wholeRows(after.values[0], 0, ['at', 'errors']))).toEqual(multiset(before.values[1].rows));
-  expect(multiset(wholeRows(after.values[1], 0, ['at', 'p95', 'p50']))).toEqual(multiset(before.values[2].rows));
-  expect([...wholeRows(after.values[0], 1, ['spans', 'traces', 'error_traces', 'span_p95_ms'])[0], ...wholeRows(after.values[1], 1, ['p95', 'p50'])[0]]).toEqual([...before.values[3].rows[0], ...before.values[4].rows[0]]);
+  for (const index of [0, 1, 2]) expect(multiset(after.values[index].rows)).toEqual(multiset(before.values[index].rows));
+  // Distinct traces are estimates; at this size they equal the exact counts.
+  expect([...after.values[3].rows[0], ...after.values[4].rows[0]].map(Number)).toEqual([...before.values[3].rows[0], ...before.values[4].rows[0]].map(Number));
   // Independent fixture facts: seventeen spans of fifteen traces, one span an error.
   expect(before.values[3].rows[0].slice(0, 3)).toEqual([17, 15, 1]);
-  facetColumns.forEach((_, index) => {
-    expect(multiset(facetRows(after.values[2], index, facetColumns.length)), facetColumns[index]).toEqual(multiset(before.values[5 + index].rows));
-  });
+  const traceFacets = after.values.slice(5).map((values) => values.rows.map(([value, n]) => [value, Number(n)]));
+  facetColumns.forEach((column, index) => expect(multiset(traceFacets[index]), column).toEqual(multiset(before.values[5 + index].rows)));
   // Each facet keeps its own first ten values plus the eleventh, by trace count then value; an empty value ranks by its count.
   const ten = (prefix: string, from = 0) => Array.from({ length: 10 }, (_, n) => [`${prefix}-${String(n + from).padStart(2, '0')}`, 1]);
-  const [services, names, , statuses, operations] = facetColumns.map((_, index) => facetRows(after.values[2], index, facetColumns.length));
+  const [services, names, , statuses, operations] = traceFacets;
   expect(services).toEqual([['svc-00', 2], ...ten('svc', 1)]);
   expect(names).toEqual([['chat ranker', 1], ['execute_tool search', 1], ['invoke_agent support', 1], ...ten('op').slice(0, 8)]);
   expect(statuses).toEqual([[null, 2], ...Array.from({ length: 10 }, (_, n) => [200 + n, 1])]);
   expect(operations).toEqual([[null, 3], ...ten('gen')]);
-  report.traces = { original: { ...(await executedWork(run, traceOriginal)), elapsed_ms: Math.round(before.elapsed) }, consolidated: { ...(await executedWork(run, traceNew)), elapsed_ms: Math.round(after.elapsed) } };
+  report.traces = { original: { ...(await executedWork(run, traceOriginal)), elapsed_ms: Math.round(before.elapsed) }, plain: { ...(await executedWork(run, traceNew)), elapsed_ms: Math.round(after.elapsed) } };
 
-  // Logs facets: four reads were one.
+  // Logs facets: each opened facet is its own read, as the original was.
   const logColumns = ['severity_text', 'service_name', 'event_name', 'exception_type'];
   const logOriginal = logColumns.map((column) => original(`logs-facet-${column}`));
-  const logNew = [facetsQuery({ signal: 'logs', facets: logColumns }, RANGE)];
+  const logNew = logColumns.map((column) => facetQuery(column, { signal: 'logs', facets: logColumns }, RANGE));
   const [logBefore, logAfter] = [await readAll(run, logOriginal), await readAll(run, logNew)];
-  logColumns.forEach((_, index) => {
-    // Severity also carries its number.
-    expect(multiset(facetRows(logAfter.values[0], index, logColumns.length, index === 0 ? 2 : 1)), logColumns[index]).toEqual(multiset(logBefore.values[index].rows));
-  });
-  const [severities, logServices, events, exceptions] = logColumns.map((_, index) => facetRows(logAfter.values[0], index, logColumns.length, index === 0 ? 2 : 1));
+  // Severity also carries its number.
+  logColumns.forEach((column, index) => expect(multiset(logAfter.values[index].rows), column).toEqual(multiset(logBefore.values[index].rows)));
+  const [severities, logServices, events, exceptions] = logAfter.values.map((values) => values.rows);
   expect(severities).toEqual([['INFO', 14, 9], ['ERROR', 1, 17]]);
   expect(logServices).toEqual([['svc-00', 2], ...ten('svc', 1)]);
   expect(events).toEqual([[null, 2], ...ten('event')]);
   expect(exceptions).toEqual([[null, 2], ...ten('Err')]);
-  report.logs = { original: { ...(await executedWork(run, logOriginal)), elapsed_ms: Math.round(logBefore.elapsed) }, consolidated: { ...(await executedWork(run, logNew)), elapsed_ms: Math.round(logAfter.elapsed) } };
+  report.logs = { original: { ...(await executedWork(run, logOriginal)), elapsed_ms: Math.round(logBefore.elapsed) }, plain: { ...(await executedWork(run, logNew)), elapsed_ms: Math.round(logAfter.elapsed) } };
 
   // The stat strip: a total and a bucket read per stat were one read per population.
   const stats = ['traces', 'spans', 'errors', 'duration_p95', 'invocations', 'logs', 'log_errors', 'tokens', 'calls', 'cost'] as const;

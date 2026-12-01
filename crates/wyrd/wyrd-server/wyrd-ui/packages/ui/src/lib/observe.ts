@@ -268,6 +268,14 @@ export function statQueries(input: StatStripInput, range: AbsoluteRange, bucket:
   });
 }
 
+/** The bucket (`whole` 0) or range (`whole` 1) rows of a grouping-set read, keeping only `names`, optionally renamed. */
+function wholeRows(read: QueryResult, whole: 0 | 1, names: readonly (string | readonly [string, string])[]): QueryResult {
+  const picks = names.map((name) => (typeof name === 'string' ? [name, name] : name));
+  const at = picks.map(([from]) => read.columns.findIndex((each) => each.name === from));
+  const rows = read.rows.filter((row) => Number(row[0]) === whole).map((row) => at.map((index) => row[index]));
+  return { columns: at.map((index, i) => ({ ...read.columns[index], name: picks[i][1] })), rows, terminal: { ...read.terminal, row_count: rows.length } };
+}
+
 /** Load the strip's population reads in one batch; one refusal refuses the strip. */
 export async function loadStatStrip(input: StatStripInput, context: LoadContext): Promise<StatStripProps> {
   const range = rangeOf(input.range, context);
@@ -310,80 +318,37 @@ function emptyList(signal: Signal, where: readonly Filter[] = []): string {
 }
 
 /**
- * Value counts of every facet under the list's own WHERE and range, in one
- * grouping-set aggregate: one grouping set per distinct facet column, a
- * `facet` index naming the set, each facet's value in its own typed `f<i>`
- * column, and the first {@link FACET_VALUES} + 1 values per facet by count,
- * then value, so an eleventh row still reports that more exist.
+ * One facet's value counts under the list's own WHERE and range: the first
+ * {@link FACET_VALUES} + 1 values by count, then value, so an eleventh row
+ * still reports that more exist. A trace facet estimates the traces with a
+ * span of each value; any other counts matching rows. A log severity text
+ * also reads the highest severity number recorded with it, so its level
+ * comes from the number.
  */
-export function facetsQuery(input: FacetRailInput, range: AbsoluteRange, predicate?: string): Executed {
-  const signal = SIGNALS[input.signal];
-  const binds = Binds.over(signal.time, range);
-  binds.where(input.where).predicate(predicate);
-  const columns = [...new Set(input.facets)];
-  // A trace facet counts the traces with a span of each value, under the same span-level WHERE.
-  const n = input.signal === 'traces' ? 'count(DISTINCT trace_id)' : 'count(*)';
-  // A severity text value reads the highest severity number recorded with it, so its level comes from the number.
-  const level = input.signal === 'logs' && columns.includes('severity_text') ? ', severity_number' : '';
-  const values = columns.map((_, index) => `f${index}`);
-  const facet =
-    columns.length === 1
-      ? '0'
-      : `CASE ${columns
-          .slice(0, -1)
-          .map((column, index) => `WHEN grouping(${column}) = 0 THEN ${index}`)
-          .join(' ')} ELSE ${columns.length - 1} END`;
-  const grouped =
-    `SELECT ${facet} AS facet, ${columns.map((column, index) => `${column} AS ${values[index]}`).join(', ')}, ${n} AS n${level ? ', max(severity_number) AS severity_number' : ''} ` +
-    `FROM ${signal.table} WHERE ${binds.sql} GROUP BY GROUPING SETS (${columns.map((column) => `(${column})`).join(', ')})`;
-  const shown = `facet, ${values.join(', ')}, n${level}`;
+export function facetQuery(column: string, input: FacetRailInput, range: AbsoluteRange, predicate?: string): Executed {
+  const binds = Binds.over(SIGNALS[input.signal].time, range).where(input.where).predicate(predicate);
+  const n = input.signal === 'traces' ? 'approx_distinct(trace_id)' : 'count(*)';
+  const level = input.signal === 'logs' && column === 'severity_text' ? ', max(severity_number) AS severity_number' : '';
+  const table = sourceOf(input.signal, [column, ...whereColumns(input.where)]);
   return {
-    sql:
-      `SELECT ${shown} FROM (SELECT ${shown}, row_number() OVER (PARTITION BY facet ORDER BY n DESC, ${values.join(', ')}) AS rank FROM (${grouped}) AS grouped) AS ranked ` +
-      `WHERE rank <= ${FACET_VALUES + 1} ORDER BY facet, rank`,
+    sql: `SELECT ${column} AS value, ${n} AS n${level} FROM ${table} WHERE ${binds.sql} GROUP BY ${column} ORDER BY n DESC, value LIMIT ${FACET_VALUES + 1}`,
     params: binds.params
   };
 }
 
-/** Splits one {@link facetsQuery} read into one facet's `value, n` rows, keeping its typed value column. */
-function facetValues(read: QueryResult, columns: readonly string[], column: string, input: FacetRailInput): QueryResult {
-  const index = columns.indexOf(column);
-  const level = input.signal === 'logs' && column === 'severity_text';
-  const at = (name: string) => read.columns.findIndex((each) => each.name === name);
-  const [value, n, severity] = [at(`f${index}`), at('n'), at('severity_number')];
-  const rows = read.rows.filter((row) => Number(row[0]) === index).map((row) => (level ? [row[value], row[n], row[severity]] : [row[value], row[n]]));
-  return {
-    columns: [{ ...read.columns[value], name: 'value' }, read.columns[n], ...(level ? [read.columns[severity]] : [])],
-    rows,
-    terminal: { ...read.terminal, row_count: rows.length }
-  };
-}
-
-/** Load every facet in one aggregate; its refusal refuses the rail. */
+/** Load each facet as its own read, run together; one refusal refuses the rail. */
 export async function loadFacetRail(input: FacetRailInput, context: LoadContext): Promise<FacetRailProps> {
   const range = rangeOf(input.range, context);
   if ('code' in range) return { input, result: { state: 'error', problem: range } };
   const predicate = await predicateFor(SIGNALS[input.signal].table, input.where_sql, context);
   if ('state' in predicate) return { input, result: predicate };
-  if (input.signal === 'executions') {
-    const columns = [...new Set(input.facets)];
-    const plans = columns.map((column) => executionFacetQuery(column, input, range, predicate.sql));
-    const reads = await context.executor.run(plans.map((plan) => query(plan.sql, plan.params, FACET_VALUES + 1)), context.signal);
-    const counts = new Map<string, QueryResult>();
-    for (const [index, read] of reads.entries()) {
-      if (!read.ok) return { input, result: failed(read.problem) };
-      counts.set(columns[index], read.value as QueryResult);
-    }
-    const facets = input.facets.map((column) => ({ column, values: counts.get(column)! }));
-    return { input, result: facets.every(({ values }) => values.rows.length === 0)
-      ? { state: 'empty', data: { facets }, reason: emptyList('executions', input.where) }
-      : { state: 'populated', data: { facets } } };
-  }
-  const plan = facetsQuery(input, range, predicate.sql);
-  const [read] = await context.executor.run([query(plan.sql, plan.params)], context.signal);
-  if (!read.ok) return { input, result: failed(read.problem) };
   const columns = [...new Set(input.facets)];
-  const facets = input.facets.map((column) => ({ column, values: facetValues(read.value as QueryResult, columns, column, input) }));
+  const plans = columns.map((column) => facetQuery(column, input, range, predicate.sql));
+  const reads = await context.executor.run(plans.map((plan) => query(plan.sql, plan.params, FACET_VALUES + 1)), context.signal);
+  const failure = firstFailure(reads);
+  if (failure) return { input, result: failure };
+  const counts = new Map(columns.map((column, index) => [column, (reads[index] as { value: QueryResult }).value]));
+  const facets = input.facets.map((column) => ({ column, values: counts.get(column)! }));
   if (facets.every(({ values }) => values.rows.length === 0))
     return { input, result: { state: 'empty', data: { facets }, reason: emptyList(input.signal, input.where) } };
   return { input, result: { state: 'populated', data: { facets } } };
@@ -1092,14 +1057,21 @@ export interface TraceOverviewProps {
   readonly spans: ChartProps;
   readonly errors: ChartProps;
   readonly duration: ChartProps;
-  /** `spans, traces, error_traces, span_p95_ms, p95_ms, p50_ms` over the whole range, or the state that stopped them; `span_p95_ms` is over every span, the others over roots. */
+  /**
+   * `spans, traces, error_traces, span_p95_ms, p95_ms, p50_ms` over the whole
+   * range, or the state that stopped either read: the first four over
+   * matching spans (`traces` and `error_traces` estimated), the percentiles
+   * over the roots of matching traces.
+   */
   readonly totals: Loaded<QueryResult>;
 }
 
 /**
- * The trace overview reads: spans and error spans per bucket, root duration
- * p95 and p50 per bucket, and the range totals, all under one range, WHERE
- * and predicate. Durations read in milliseconds.
+ * The five trace overview reads, each a plain statement under one range,
+ * WHERE and predicate: matching spans and error spans per bucket, root
+ * duration p95 and p50 per bucket of traces with a matching span, the
+ * matching-span totals, and the root-duration totals. Durations read in
+ * milliseconds.
  */
 export function traceOverviewQueries(input: { readonly where?: readonly Filter[] }, range: AbsoluteRange, bucket: string, predicate?: string) {
   const spans = SIGNALS.spans;
@@ -1118,43 +1090,12 @@ export function traceOverviewQueries(input: { readonly where?: readonly Filter[]
     spans: plan('count(*) AS spans', false, true),
     errors: plan(`count(*) FILTER (WHERE status_code = ${STATUS_ERROR}) AS errors`, false, true),
     duration: plan(`${p(0.95)} AS p95, ${p(0.5)} AS p50`, true, true),
-    totals: plan(`count(*) AS spans, count(DISTINCT trace_id) AS traces, count(DISTINCT trace_id) FILTER (WHERE status_code = ${STATUS_ERROR}) AS error_traces, ${p(0.95)} AS span_p95_ms`, false, false),
+    totals: plan(`count(*) AS spans, approx_distinct(trace_id) AS traces, approx_distinct(trace_id) FILTER (WHERE status_code = ${STATUS_ERROR}) AS error_traces, ${p(0.95)} AS span_p95_ms`, false, false),
     durations: plan(`${p(0.95)} AS p95_ms, ${p(0.5)} AS p50_ms`, true, false)
   };
 }
 
-/**
- * The two reads the trace overview issues: every matching span, then every
- * matching root, each scanned once and grouped per bucket and over the whole
- * range by `GROUPING SETS ((at), ())`. `whole` is 1 on the range row, so
- * range totals and percentiles come from the data, never from buckets.
- */
-export function traceOverviewReads(input: { readonly where?: readonly Filter[] }, range: AbsoluteRange, bucket: string, predicate?: string) {
-  const spans = SIGNALS.spans;
-  const plan = (select: string, roots: boolean) => {
-    const binds = Binds.over(spans.time, range);
-    const bin = `date_bin(${binds.bind(bucket)}::interval, ${spans.time})`;
-    binds.where(input.where).predicate(predicate);
-    if (roots) binds.roots(spans.table);
-    const scoped = `SELECT ${bin} AS at, trace_id, status_code, duration_nano FROM ${spans.table} WHERE ${binds.sql}`;
-    return { sql: `SELECT grouping(at) AS whole, at, ${select} FROM (${scoped}) AS scoped GROUP BY GROUPING SETS ((at), ()) ORDER BY whole, at`, params: binds.params };
-  };
-  const p = (share: number) => `approx_percentile_cont(duration_nano, ${share}) / 1e6`;
-  return {
-    spans: plan(`count(*) AS spans, count(*) FILTER (WHERE status_code = ${STATUS_ERROR}) AS errors, count(DISTINCT trace_id) AS traces, count(DISTINCT trace_id) FILTER (WHERE status_code = ${STATUS_ERROR}) AS error_traces, ${p(0.95)} AS span_p95_ms`, false),
-    roots: plan(`${p(0.95)} AS p95, ${p(0.5)} AS p50`, true)
-  };
-}
-
-/** The bucket (`whole` 0) or range (`whole` 1) rows of a grouping-set read, keeping only `names`, optionally renamed. */
-function wholeRows(read: QueryResult, whole: 0 | 1, names: readonly (string | readonly [string, string])[]): QueryResult {
-  const picks = names.map((name) => (typeof name === 'string' ? [name, name] : name));
-  const at = picks.map(([from]) => read.columns.findIndex((each) => each.name === from));
-  const rows = read.rows.filter((row) => Number(row[0]) === whole).map((row) => at.map((index) => row[index]));
-  return { columns: at.map((index, i) => ({ ...read.columns[index], name: picks[i][1] })), rows, terminal: { ...read.terminal, row_count: rows.length } };
-}
-
-/** Load the trace overview in one batch; one refused predicate refuses every chart with no dependent read. */
+/** Load the trace overview's five reads together; a failed read fails only what it answers, and one refused predicate refuses every chart with no dependent read. */
 export async function loadTraceOverview(input: { readonly where?: readonly Filter[]; readonly where_sql?: string; readonly range?: Range }, context: LoadContext): Promise<TraceOverviewProps> {
   const charts: Record<'spans' | 'errors' | 'duration', Extract<ChartInput, { type: 'timeseries' }>> = {
     spans: { type: 'timeseries', title: 'Spans', sql: '-', x: 'at', y: ['spans'] },
@@ -1171,24 +1112,21 @@ export async function loadTraceOverview(input: { readonly where?: readonly Filte
   if ('code' in range) return all({ state: 'error', problem: range });
   const predicate = await predicateFor(SIGNALS.spans.table, input.where_sql, context);
   if ('state' in predicate) return all(predicate);
-  const bucket = bucketFor(range);
-  const plans = traceOverviewQueries(input, range, bucket, predicate.sql);
-  const reads = traceOverviewReads(input, range, bucket, predicate.sql);
-  const [spans, roots] = await context.executor.run([query(reads.spans.sql, reads.spans.params), query(reads.roots.sql, reads.roots.params)], context.signal);
-  // Charts keep their own portable SQL; `executed` names the read that answered them.
-  const chart = (name: 'spans' | 'errors' | 'duration', read: typeof spans, executed: Executed): ChartProps => ({
-    input: { ...charts[name], sql: plans[name].sql, range },
-    executed,
-    result: read.ok ? shapeChart({ ...charts[name], sql: plans[name].sql, range }, wholeRows(read.value, 0, ['at', ...charts[name].y])) : failed(read.problem)
-  });
-  const totals: Loaded<QueryResult> =
-    !spans.ok ? failed(spans.problem)
-    : !roots.ok ? failed(roots.problem)
-    : (() => {
-        const [all, root] = [wholeRows(spans.value, 1, ['spans', 'traces', 'error_traces', 'span_p95_ms']), wholeRows(roots.value, 1, [['p95', 'p95_ms'], ['p50', 'p50_ms']])];
-        return { state: 'populated', data: { ...all, columns: [...all.columns, ...root.columns], rows: [[...all.rows[0], ...root.rows[0]]] } };
-      })();
-  return { spans: chart('spans', spans, reads.spans), errors: chart('errors', spans, reads.spans), duration: chart('duration', roots, reads.roots), totals };
+  const plans = traceOverviewQueries(input, range, bucketFor(range), predicate.sql);
+  const names = ['spans', 'errors', 'duration', 'totals', 'durations'] as const;
+  const [spans, errors, duration, totals, durations] = await context.executor.run(
+    names.map((name) => query(plans[name].sql, plans[name].params)),
+    context.signal
+  );
+  const chart = (name: 'spans' | 'errors' | 'duration', read: typeof spans): ChartProps => {
+    const chartInput = { ...charts[name], sql: plans[name].sql, range };
+    return { input: chartInput, executed: plans[name], result: read.ok ? shapeChart(chartInput, read.value) : failed(read.problem) };
+  };
+  const whole: Loaded<QueryResult> =
+    !totals.ok ? failed(totals.problem)
+    : !durations.ok ? failed(durations.problem)
+    : { state: 'populated', data: { ...totals.value, columns: [...totals.value.columns, ...durations.value.columns], rows: [[...totals.value.rows[0], ...durations.value.rows[0]]] } };
+  return { spans: chart('spans', spans), errors: chart('errors', errors), duration: chart('duration', duration), totals: whole };
 }
 
 /** The Observe Overview's selection: one range, and optionally one Service and one environment. */
@@ -1460,16 +1398,6 @@ export const EXECUTION_VERDICTS = ['passed', 'failed', 'inconclusive'] as const;
 
 /** How many Verifiers the Verifier chart keys by name; the rest share one series, so its key stays on one line. */
 export const NAMED_VERIFIERS = 3;
-
-/** One execution facet's bounded value counts, under the same range and WHERE as the rows and charts. */
-function executionFacetQuery(column: string, input: FacetRailInput, range: AbsoluteRange, predicate?: string): Executed {
-  const binds = Binds.over(SIGNALS.executions.time, range).where(input.where).predicate(predicate);
-  const table = sourceOf('executions', [column, ...whereColumns(input.where)]);
-  return {
-    sql: `SELECT ${column} AS value, count(*) AS n FROM ${table} WHERE ${binds.sql} GROUP BY ${column} ORDER BY n DESC, value LIMIT ${FACET_VALUES + 1}`,
-    params: binds.params
-  };
-}
 
 /** Props of the Verify charts: executions by verdict, and by Verifier with its named Verifiers in place order and how many others it counts together. */
 export interface ExecutionChartsProps {

@@ -75,7 +75,7 @@ test('observe signal planning and interactions', async () => {
   const roots = await loadRecordTable({ signal: 'traces', where_sql: 'http_response_status_code=404' }, refresh);
   const queries = spans.calls.filter((call) => call.op === 'bifrost.query');
   expect(spans.calls.filter((call) => call.op === 'bifrost.validate_predicate')).toHaveLength(1);
-  expect(queries).toHaveLength(1 + 2 + 1);
+  expect(queries).toHaveLength(2 + 2 + 1);
   for (const call of queries) expect(call.op === 'bifrost.query' && call.sql).toContain('(http_response_status_code = 404)');
   expect(roots.executed?.sql).toContain('parent_span_id IS NULL AND trace_id IN (SELECT trace_id FROM bifrost.traces.spans WHERE');
 
@@ -1219,7 +1219,7 @@ import { GET as getObserveSupport } from '../routes/t/[tenantKey]/observe/suppor
 import { GET as getVerifySupport } from '../routes/t/[tenantKey]/verify/support/+server';
 
 /** The supporting reads of Observe and Verify: facets, overview, timeline, discovery charts and Card names. */
-const supporting = (request: WireRequest) => request.op === 'cards.list' || request.op === 'cards.lookup' || (request.op === 'bifrost.query' && /GROUPING SETS|grouping\(at\)|^SELECT \w+ AS value, count|^SELECT date_bin|^WITH counts AS/.test(request.sql));
+const supporting = (request: WireRequest) => request.op === 'cards.list' || request.op === 'cards.lookup' || (request.op === 'bifrost.query' && /GROUPING SETS|grouping\(at\)|^SELECT \w+ AS value, (count|approx_distinct)|^SELECT date_bin|^WITH counts AS|^SELECT count\(\*\) AS spans, approx_distinct|^SELECT approx_percentile_cont/.test(request.sql));
 /** One request as this tenant's browser session, over `socket` when one is given. */
 const asSession = (path: string, more: Record<string, unknown> = {}) => {
   const url = new URL(`http://ui.test/t/acme/${path}`);
@@ -1252,7 +1252,7 @@ test('a client navigation reads only its list, and support reads the population 
   };
   for (const [handler, path, list, facet] of [
     [getVerifySupport, 'verify/support?', `&sort=status:asc&after=${encodeURIComponent('["completed","2026-10-20T11:00:00Z","e1"]')}&group=run_id&live=1`, (body: { facets: Record<string, { result: { state: string } }> }) => body.facets.status],
-    [getObserveSupport, 'observe/support?', `&sort=name:asc&columns=${encodeURIComponent('["name"]')}&group=name&live=1&trace=${'a'.repeat(32)}`, (body: { facets: { result: { state: string } } }) => body.facets]
+    [getObserveSupport, 'observe/support?', `&sort=name:asc&columns=${encodeURIComponent('["name"]')}&group=name&live=1&trace=${'a'.repeat(32)}`, (body: { overview: { spans: { result: { state: string } } } }) => body.overview.spans]
   ] as const) {
     const whole = await read(handler, `${path}${WINDOW.slice(1)}`);
     expect(whole.status).toBe(200);
@@ -1265,9 +1265,15 @@ test('a client navigation reads only its list, and support reads the population 
     expect(refused).toMatchObject({ status: 400, body: { code: 'WYRD_SPEC_400_VALIDATION' }, requests: [] });
   }
 
-  // The first HTML still carries every section.
+  // The first HTML still carries every section; Observe streams its support after the list, with no facet read until one opens.
   const first = (await loadVerify(asSession('verify', { isDataRequest: false }))) as unknown as { verify: { support: { facets: Record<string, { result: { state: string } }> } } };
   expect(Object.values(first.verify.support.facets).map((facet) => facet.result.state)).toEqual(['populated', 'populated']);
+  const observed = (await loadObserve(asSession(`observe?${WINDOW.slice(1)}`, { isDataRequest: false }))) as unknown as { observe: { list: { result: { state: string } }; support: Promise<{ overview: { totals: { state: string } }; facets?: unknown }> } };
+  expect(observed.observe.list.result.state).toBe('populated');
+  expect(observed.observe.support).toBeInstanceOf(Promise);
+  const streamedSupport = await observed.observe.support;
+  expect(streamedSupport.overview.totals.state).toBe('populated');
+  expect(streamedSupport.facets).toBeUndefined();
 
 });
 
@@ -1311,7 +1317,7 @@ test('each Observe request validates its custom predicate once before reading, a
     const refused = await refresh();
     expect(refused.list).toEqual({ state, ops: ['bifrost.validate_predicate'] });
     expect(refused.support.ops).toEqual(['bifrost.validate_predicate']);
-    expect(refused.support.body.facets.result).toMatchObject({ state, problem: { code } });
+    expect(refused.support.body.overview.totals).toMatchObject({ state, problem: { code } });
   }
 });
 

@@ -386,6 +386,8 @@ export const executionsByVerifier = result(
 
 /** Facet counts: largest first, with a null value. */
 export const facet = result([col('value'), col('n', 'Int64')], [['agent-api', 42], ['search', 7], [null, 3]]);
+/** The OTLP severity number each fixture severity text records. */
+const SEVERITIES: Readonly<Record<string, number>> = { INFO: 9, WARN: 13, ERROR: 17 };
 /** Facet `value, n` rows by grouped column; span names read past the ten shown. */
 function facetRows(column: string, executions: boolean): unknown[][] {
   if (executions) {
@@ -402,15 +404,6 @@ function facetRows(column: string, executions: boolean): unknown[][] {
   return facet.rows.map((row) => [...row]);
 }
 
-/** A facet rail's one grouping-set read: per grouped column, its rows tagged with the facet index. */
-function facetsFor(sql: string): QueryResult {
-  const columns = [...(sql.match(/GROUP BY GROUPING SETS \((.*)\)\)(?: AS grouped|, ranked AS )/)?.[1] ?? '').matchAll(/\((\w+)\)/g)].map((match) => match[1]);
-  const executions = sql.includes(') AS executions');
-  const rows = columns.flatMap((column, index) =>
-    facetRows(column, executions).map(([value, n]) => [index, ...columns.map((_, at) => (at === index ? value : null)), n])
-  );
-  return result([col('facet', 'Int64'), ...columns.map((_, index) => col(`f${index}`)), col('n', 'Int64')], rows);
-}
 /** A stat or overview read grouped per bucket and over the range: `buckets` rows, then one range row of 128 per value (cost: per currency). */
 function wholeFor(sql: string): QueryResult {
   if (sql.includes('(at, currency), (currency)')) {
@@ -438,10 +431,24 @@ export const costs = result([col('value', 'Decimal128(38, 12)'), col('currency')
 /** The fixture answering one Observe read, chosen by its fixed SQL shape. */
 export function observeAnswer(sql: string): QueryResult | undefined {
   if (sql.startsWith('SELECT grouping(at) AS whole')) return wholeFor(sql);
-  if (sql.includes('GROUPING SETS')) return facetsFor(sql);
+  const faceted = sql.match(/^SELECT (\w+) AS value, (?:count\(\*\)|approx_distinct\(trace_id\)) AS n(, max\(severity_number\) AS severity_number)? FROM /);
+  if (faceted) {
+    const rows = facetRows(faceted[1], sql.includes(') AS executions'));
+    if (!faceted[2]) return result([col('value'), col('n', 'Int64')], rows);
+    return result([col('value'), col('n', 'Int64'), col('severity_number', 'Int32')], rows.map(([value, n]) => [value, n, SEVERITIES[String(value)] ?? null]));
+  }
+  // The trace overview's charts read the bucket rows per named value, and its totals 128 per value.
+  const traceChart = sql.match(/^SELECT date_bin\(\$\d+::interval, start_time_unix_nano\) AS at, (.*?) FROM bifrost\.traces\.spans /)?.[1];
+  if (traceChart) {
+    const names = [...traceChart.matchAll(/ AS (\w+)/g)].map((match) => match[1]);
+    return result([col('at', NS), ...names.map((name) => col(name, 'Int64'))], buckets.rows.map(([at, value]) => [at, ...names.map(() => value)]));
+  }
+  const traceTotals = sql.match(/^SELECT ((?:count\(\*\) AS spans, approx_distinct|approx_percentile_cont\(duration_nano, 0\.95\) \/ 1e6 AS p95_ms).*?) FROM bifrost\.traces\.spans /)?.[1];
+  if (traceTotals) {
+    const names = [...traceTotals.matchAll(/ AS (\w+)/g)].map((match) => match[1]);
+    return result(names.map((name) => col(name, 'Int64')), [names.map(() => 128)]);
+  }
   if (sql.includes(') AS executions')) {
-    const column = sql.match(/^SELECT (\w+) AS value, count\(\*\) AS n FROM /)?.[1];
-    if (column) return result([col('value'), col('n', 'Int64')], facetRows(column, true));
     if (sql.startsWith('WITH counts AS (')) return result(
       [col('at', NS), col('verifier'), col('place', 'UInt64'), col('verifiers', 'UInt64'), col('executions', 'Int64')],
       executionsByVerifier.rows.map(([at, uid, n]) => [at, uid, uid === VERIFIER_UIDS.policy ? 1 : 2, 2, n])

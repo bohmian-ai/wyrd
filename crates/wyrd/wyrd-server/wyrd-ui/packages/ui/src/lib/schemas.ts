@@ -245,8 +245,8 @@ const declareRepository = {
 /** A bind value: JSON null, boolean, number, or string. */
 const queryParam = z.union([z.null(), z.boolean(), z.number(), z.string()]);
 
-/** Wyrd ownership columns every canonical signal table carries. */
-const OWNERSHIP = ['workload_card_uid', 'subject_card_uid', 'run_id'] as const;
+/** Wyrd ownership columns every canonical signal table carries, with the subject identity stamped beside its Card UID. */
+const OWNERSHIP = ['workload_card_uid', 'subject_card_uid', 'subject_kind', 'subject_name', 'subject_version', 'run_id'] as const;
 /** Resource labels the signal tables promote; kept apart from Wyrd ownership. */
 const RESOURCE = ['service_name', 'service_version', 'service_namespace', 'deployment_environment', 'scope_name'] as const;
 

@@ -243,81 +243,68 @@ test('stacked bars pair colour with pattern, skip uncounted slots and keep one s
   bars.unmount();
 });
 
-test('a facet rail reads every facet in one ranked grouping-set aggregate', async () => {
+test('a facet rail reads each facet on its own under the same population, keeping its typed values', async () => {
   const column = (name: string, data_type: string) => ({ name, data_type, nullable: true });
-  const read = recording(() => ({
-    ok: true,
-    value: {
-      columns: [column('facet', 'Int64'), column('f0', 'Utf8'), column('f1', 'Int32'), column('n', 'Int64'), column('severity_number', 'Int32')],
-      rows: [
-        [0, 'ERROR', null, 4, 17],
-        [0, null, null, 1, null],
-        [1, null, 9, 5, 9]
-      ],
-      terminal: { outcome: 'success', row_count: 3, warnings: [] }
-    } as never
-  }));
+  const read = recording((request) => {
+    const severity = (request as { sql: string }).sql.includes('severity_text');
+    return {
+      ok: true,
+      value: severity
+        ? { columns: [column('value', 'Utf8'), column('n', 'Int64'), column('severity_number', 'Int32')], rows: [['ERROR', 4, 17], [null, 1, null]], terminal: { outcome: 'success', row_count: 2, warnings: [] } }
+        : { columns: [column('value', 'Int32'), column('n', 'Int64')], rows: [[9, 5]], terminal: { outcome: 'success', row_count: 1, warnings: [] } }
+    } as never;
+  });
   const loaded = await loadFacetRail(
     { signal: 'logs', facets: ['severity_text', 'severity_number'], where: [{ column: 'service_name', value: 'search' }] },
     { executor: read.executor, range: RANGE }
   );
 
-  expect(read.calls).toHaveLength(1);
-  expect(read.calls[0].request).toEqual({
-    op: 'bifrost.query',
-    sql:
-      'SELECT facet, f0, f1, n, severity_number FROM (SELECT facet, f0, f1, n, severity_number, row_number() OVER (PARTITION BY facet ORDER BY n DESC, f0, f1) AS rank FROM ' +
-      '(SELECT CASE WHEN grouping(severity_text) = 0 THEN 0 ELSE 1 END AS facet, severity_text AS f0, severity_number AS f1, count(*) AS n, max(severity_number) AS severity_number ' +
-      'FROM bifrost.logs.records WHERE time_unix_nano >= $1::timestamptz AND time_unix_nano < $2::timestamptz AND service_name = $3 ' +
-      'GROUP BY GROUPING SETS ((severity_text), (severity_number))) AS grouped) AS ranked WHERE rank <= 11 ORDER BY facet, rank',
-    params: [RANGE.from, RANGE.to, 'search']
-  });
+  // One bounded read per facet, each under the same range and bound WHERE.
+  expect(read.calls.map(({ request }) => request)).toEqual([
+    expect.objectContaining({ op: 'bifrost.query', params: [RANGE.from, RANGE.to, 'search'], max_rows: 11 }),
+    expect.objectContaining({ op: 'bifrost.query', params: [RANGE.from, RANGE.to, 'search'], max_rows: 11 })
+  ]);
   // Each facet keeps its own typed value column, its count, and severity only where it names a level.
   expect(loaded.result).toMatchObject({
     state: 'populated',
     data: {
       facets: [
-        {
-          column: 'severity_text',
-          values: { columns: [column('value', 'Utf8'), column('n', 'Int64'), column('severity_number', 'Int32')], rows: [['ERROR', 4, 17], [null, 1, null]] }
-        },
+        { column: 'severity_text', values: { columns: [column('value', 'Utf8'), column('n', 'Int64'), column('severity_number', 'Int32')], rows: [['ERROR', 4, 17], [null, 1, null]] } },
         { column: 'severity_number', values: { columns: [column('value', 'Int32'), column('n', 'Int64')], rows: [[9, 5]] } }
       ]
     }
   });
+  // A refused facet refuses its rail; it never shows another facet's counts as its own.
+  const refused = recording(() => ({ ok: false, problem: { code: 'WYRD_SPEC_403_QUERY_FORBIDDEN', title: 'Denied', status: 403 } }) as never);
+  expect((await loadFacetRail({ signal: 'traces', facets: ['service_name'] }, { executor: refused.executor, range: RANGE })).result).toMatchObject({ state: 'denied' });
 });
 
-test('the trace overview reads matching spans and roots once each, bucketed and whole-range', async () => {
+test('the trace overview reads three charts and two totals as five separate reads, a failed one failing only its own section', async () => {
   const column = (name: string, data_type = 'Int64') => ({ name, data_type, nullable: true });
-  const read = recording((request) => {
-    const roots = (request as { sql: string }).sql.includes('parent_span_id IS NULL');
-    return {
-      ok: true,
-      value: roots
-        ? { columns: [column('whole', 'Int32'), column('at', 'Timestamp(ns, "+00:00")'), column('p95', 'Float64'), column('p50', 'Float64')], rows: [[0, 'T1', 9, 4], [1, null, 8, 3]], terminal: { outcome: 'success', row_count: 2, warnings: [] } }
-        : {
-            columns: [column('whole', 'Int32'), column('at', 'Timestamp(ns, "+00:00")'), column('spans'), column('errors'), column('traces'), column('error_traces'), column('span_p95_ms', 'Float64')],
-            rows: [[0, 'T1', 12, 2, 5, 1, 7], [1, null, 12, 2, 5, 1, 7]],
-            terminal: { outcome: 'success', row_count: 2, warnings: [] }
-          }
-    } as never;
-  });
+  const result = (columns: string[], rows: unknown[][]) => ({ ok: true, value: { columns: columns.map((name) => column(name, name === 'at' ? 'Timestamp(ns, "+00:00")' : 'Int64')), rows, terminal: { outcome: 'success', row_count: rows.length, warnings: [] } } });
+  const answers = [
+    result(['at', 'spans'], [['T1', 12]]),
+    { ok: false, problem: { code: 'WYRD_SPEC_503_UNAVAILABLE', title: 'Unavailable', status: 503 } },
+    result(['at', 'p95', 'p50'], [['T1', 9, 4]]),
+    result(['spans', 'traces', 'error_traces', 'span_p95_ms'], [[12, 5, 1, 7]]),
+    result(['p95_ms', 'p50_ms'], [[8, 3]])
+  ];
+  let next = 0;
+  const read = recording(() => answers[next++] as never);
   const overview = await loadTraceOverview({ where: [{ column: 'service_name', value: 'api' }] }, { executor: read.executor, range: RANGE });
 
-  expect(read.calls).toHaveLength(2);
-  const [spans, roots] = read.calls.map((call) => (call.request as { sql: string }).sql);
-  expect(spans).toContain('GROUP BY GROUPING SETS ((at), ())');
-  expect(roots).toContain('parent_span_id IS NULL');
+  expect(read.calls).toHaveLength(5);
   expect(overview.spans.result).toMatchObject({ state: 'populated', data: { rows: [['T1', 12]] } });
-  expect(overview.errors.result).toMatchObject({ state: 'populated', data: { rows: [['T1', 2]] } });
+  expect(overview.errors.result).toMatchObject({ state: 'error', problem: { code: 'WYRD_SPEC_503_UNAVAILABLE' } });
   expect(overview.duration.result).toMatchObject({ state: 'populated', data: { rows: [['T1', 9, 4]] } });
-  // Range totals come from the whole-range grouping set, never summed from buckets.
+  // Range totals come from their own whole-range reads, never from buckets.
   expect(overview.totals).toMatchObject({
     state: 'populated',
     data: { columns: ['spans', 'traces', 'error_traces', 'span_p95_ms', 'p95_ms', 'p50_ms'].map((name) => expect.objectContaining({ name })), rows: [[12, 5, 1, 7, 8, 3]] }
   });
-  // Each chart keeps its own portable SQL for a Chart panel or Query.
-  expect(overview.spans.input.sql).toMatch(/^SELECT date_bin\(\$3::interval, start_time_unix_nano\) AS at, count\(\*\) AS spans FROM/);
+  // Each chart's Open in Query SQL is the read that answered it, with the same binds.
+  for (const [index, chart] of [overview.spans, overview.errors, overview.duration].entries())
+    expect(read.calls[index].request).toMatchObject({ sql: chart.input.sql, params: chart.executed?.params });
 });
 
 test('TASK-003: Validated portable rendering', async () => {

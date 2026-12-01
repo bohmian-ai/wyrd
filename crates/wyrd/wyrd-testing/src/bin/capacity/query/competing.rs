@@ -20,7 +20,6 @@ use wyrd_testing::release_server::PEAK_SAMPLE_INTERVAL_MS;
 use async_trait::async_trait;
 use iceberg::transaction::{ApplyTransactionAction, Transaction};
 use num_traits::ToPrimitive;
-use secrecy::ExposeSecret as _;
 use tokio::sync::mpsc;
 use tokio::task::JoinSet;
 use tokio::time::Instant;
@@ -30,7 +29,6 @@ use vala_bifrost_redux::namespaces::BifrostNamespace;
 use wyrd_benchmark::Distribution;
 use wyrd_client::transport::trace::with_benchmark_labels;
 use wyrd_spec::DataTenantId;
-use wyrd_storage::{BackendConfig, StorageHandle, StorageSettings};
 use wyrd_testing::capacity::{
     Expected, NANOS_PER_MS, Percentiles, Population, QUERY_BOUNDARY, Window,
 };
@@ -41,6 +39,7 @@ use wyrd_testing::release_server::LocalServer;
 
 use crate::client_queue::{self, Emitted, LANES};
 
+use crate::query::format::{ENABLE_COMPACTION, operator_catalog};
 use crate::query::isolated::{INSERTED, MIB, SUCCESS};
 use crate::query::run::{
     Admission, Bench, Overload, QUEUE_FULL, Sender, WRONG_RESULT, ask, micros,
@@ -77,9 +76,6 @@ const VISIBILITY_POLL: Duration = Duration::from_millis(50);
 /// How long a visibility probe asks before recording the row as not
 /// visible.
 const VISIBILITY_WAIT: Duration = Duration::from_secs(30);
-
-/// Iceberg property that opts one table into compaction.
-const ENABLE_COMPACTION: &str = "wyrd.forge.enable-compaction";
 
 /// Iceberg property naming the promotion commits that make a table due.
 const TRIGGER_SNAPSHOT_COUNT: &str = "wyrd.forge.compaction.trigger-snapshot-count";
@@ -922,33 +918,6 @@ fn read_lane(repetition: &mut Repetition, name: &str, emitted: &Emitted, phases:
     repetition.set(&id("bytes_growth"), Reading::exact(emitted.bytes_growth));
     repetition.set(&id("drain_s"), Reading::exact(emitted.drain_seconds));
     repetition.set(&id("achieved_rate"), Reading::exact(emitted.achieved_rate));
-}
-
-/// The Iceberg catalog over the serving platform login and the server's
-/// `file://` store, as an operator reaches it: the storage settings are the
-/// server's own store, never process environment.
-///
-/// # Errors
-///
-/// Returns missing DSN settings, or a storage or connection failure.
-async fn operator_catalog(server: &LocalServer) -> crate::query::Result<BifrostCatalog> {
-    let dsns = wyrd_sql::dsn::ResolvedDsns::from_env()?;
-    let storage = StorageHandle::from_settings(StorageSettings {
-        backend: BackendConfig::Local {
-            root: server.storage_dir(),
-        },
-        require_encryption: false,
-        presign_ttl: Duration::from_mins(10),
-        part_size_bytes: 16 * 1024 * 1024,
-        multipart_threshold_bytes: 100 * 1024 * 1024,
-    })
-    .await?;
-    Ok(BifrostCatalog::new(
-        dsns.catalog().expose_secret(),
-        wyrd_testing::server::test_storage_owner(&storage),
-        vala_sql::ValaPostgres::connect_from_dsns(&dsns).await?,
-    )
-    .await?)
 }
 
 /// Commits [`ENABLE_COMPACTION`] and a [`TRIGGER_SNAPSHOT_COUNT`] of

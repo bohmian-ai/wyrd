@@ -24,7 +24,9 @@
 //!   record, mixed queries open loop at 12/s with at most 32 in flight, and
 //!   three client-queue lanes, through capacity → overload → recovery.
 
+mod arm_format;
 mod competing;
+mod format;
 mod isolated;
 mod logs;
 mod run;
@@ -2242,8 +2244,8 @@ pub fn parquet_bytes(root: &Path, table: &str) -> u64 {
         .sum()
 }
 
-/// Every Vortex data object under the `file://` store rooted at `root`, with
-/// its size.
+/// Every persisted data object (`.parquet` or `.vortex`) under the `file://`
+/// store rooted at `root`, with its size.
 fn parquet(root: &Path) -> Vec<(std::path::PathBuf, u64)> {
     let mut found = Vec::new();
     let mut pending = vec![root.to_path_buf()];
@@ -2256,10 +2258,7 @@ fn parquet(root: &Path) -> Vec<(std::path::PathBuf, u64)> {
         {
             if path.is_dir() {
                 pending.push(path);
-            } else if path
-                .extension()
-                .is_some_and(|extension| extension == vala_bifrost_redux::vortex::VORTEX_EXTENSION)
-            {
+            } else if format::is_data_object(&path) {
                 let bytes = std::fs::metadata(&path).map_or(0, |metadata| metadata.len());
                 found.push((path, bytes));
             }
@@ -2415,27 +2414,30 @@ mod tests {
         assert_eq!(WriteOp::selected(None), WriteOp::ALL);
     }
 
-    /// A table's stored bytes sum only its own Parquet objects, never a
-    /// sibling table's or a non-Parquet object.
+    /// A table's stored bytes sum only its own Parquet and Vortex data objects,
+    /// never a sibling table's or a metadata object.
     ///
     /// # Panics
     ///
-    /// Panics when another object is counted.
+    /// Panics when another object is counted or a valid data object is missed.
     #[test]
     fn parquet_bytes_count_only_the_tables_own_objects() {
         let root = tempfile::tempdir().expect("store");
         for (key, bytes) in [
-            ("tenants/t/traces/spans/data/a.vortex", 3),
+            ("tenants/t/traces/spans/data/a.parquet", 3),
             ("tenants/t/traces/spans/data/b.vortex", 4),
             ("tenants/t/traces/spans/metadata/v1.json", 50),
-            ("tenants/t/traces/spans_old/data/c.vortex", 100),
-            ("tenants/t/logs/records/data/d.vortex", 200),
+            ("tenants/t/traces/spans_old/data/c.parquet", 100),
+            ("tenants/t/traces/spans_old/data/c2.vortex", 100),
+            ("tenants/t/logs/records/data/d.parquet", 200),
+            ("tenants/t/logs/records/data/d2.vortex", 200),
         ] {
             let path = root.path().join(key);
             std::fs::create_dir_all(path.parent().expect("parent")).expect("directory");
             std::fs::write(path, vec![0; bytes]).expect("object");
         }
         assert_eq!(parquet_bytes(root.path(), WriteOp::Spans.table()), 7);
+        assert_eq!(table_files(root.path(), WriteOp::Spans.table()).len(), 2);
         assert_eq!(parquet_bytes(root.path(), WriteOp::Native.table()), 0);
     }
 

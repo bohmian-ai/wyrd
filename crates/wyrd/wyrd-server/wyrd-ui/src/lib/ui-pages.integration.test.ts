@@ -18,7 +18,7 @@ import { AGREES, assistantTest, judgeReply } from '../../../../../../sdks/wyrd-s
 import { declared, fixture, groupExecution, runtimeAccount, scheduledResult, serverTest } from '../../../../../../sdks/wyrd-sdk-ts/wyrd/tests/support/server';
 import { Analytics, Bifrost, Cards, GithubConnection, Principals, WyrdClient, WyrdState, verify, type CardTypes } from 'wyrd-ai';
 import { z } from 'zod';
-import { bucketFor, loadExecution, loadRecordTable, overviewBucket, overviewQueries, type WireRequest } from 'wyrd-ai-ui/loaders';
+import { bucketFor, loadExecution, loadFacetRail, loadLogTimeline, loadRecordDetail, loadRecordTable, loadTraceOverview, loadTraceWaterfall, overviewBucket, overviewQueries, type Filter, type WireRequest } from 'wyrd-ai-ui/loaders';
 import { nodeExecutor } from 'wyrd-ai-ui/node';
 import { fmtClock, fmtMoney, fmtSeconds, fmtWhen, overviewRead, shapeOverview, windowOf } from '$lib/gateway';
 import { OVERVIEW_RANGE, declarePolicy, exportOtlp, nanos, seedOverview, seedSignals } from '$lib/ui-signals.integration';
@@ -96,7 +96,7 @@ async function supportGate(target: string) {
       const body = Buffer.concat(chunks);
       if (/^\/v1\/cards(\/lookup|\/related|\/by-ref)?(\?|$)/.test(req.url ?? '')) cardReads.push({ method: req.method ?? '', url: req.url ?? '', body: body.toString() });
       const sql = req.method === 'POST' && req.url === '/v1/query' ? String((JSON.parse(body.toString()) as { sql?: string }).sql ?? '') : '';
-      const grouped = /GROUPING SETS|grouping\(at\)|^SELECT \w+ AS value, count|^SELECT date_bin|^WITH counts AS/.test(sql);
+      const grouped = /GROUPING SETS|grouping\(at\)|^SELECT \w+ AS value, (count|approx_distinct)|^SELECT date_bin|^WITH counts AS|^SELECT count\(\*\) AS spans, approx_distinct|^SELECT approx_percentile_cont/.test(sql);
       if (grouped) supporting.push(sql);
       const kind = grouped ? 'sql' : req.method === 'POST' && req.url === '/v1/cards/lookup' ? 'cards' : undefined;
       const stage = kind === 'sql' || (kind === 'cards' && holding === 'head') ? holding : false;
@@ -253,14 +253,13 @@ test('authenticated traces and spans', async ({ ui }) => {
   expect(await rail.getByRole('link', { name: 'Verify' }).getAttribute('href')).toBe(`/t/${TENANT}/verify`);
   expect(await page.getByRole('button', { name: /Find or ask/ }).isDisabled()).toBe(true);
 
-  // The first HTML response already carries this tenant's evidence: no script runs the initial reads.
+  // The first HTML response already carries this tenant's rows: no script runs the list read. The overview streams after it.
   const ranged = `${observe}?from=${RANGE.from}&to=${RANGE.to}`;
   const html = await serverHtml(page, ranged);
   expect(html).toContain('invoke_agent support');
-  expect(html).toContain('Drag across any chart to zoom all three');
   expect(html).not.toContain('foreign-agent');
 
-  // Trace roots of this tenant only, with the three overview charts and facets under the same range.
+  // Trace roots of this tenant only, with the three overview charts under the same range.
   await page.goto(ranged);
   const list = page.locator('[data-panel="list"]');
   const overview = page.locator('[data-panel="overview"]');
@@ -285,7 +284,11 @@ test('authenticated traces and spans', async ({ ui }) => {
   await page.getByRole('button', { name: /^Filters/ }).click();
   expect(await page.locator('[data-panel="facets"]').count()).toBe(0);
   await page.getByRole('button', { name: /^Filters/ }).click();
-  await page.locator('[data-panel="facets"]').getByRole('button', { name: /chat ranker/ }).click();
+  // No facet is read until it is opened.
+  const facets = page.locator('[data-panel="facets"]');
+  expect(await facets.getByRole('button', { name: /chat ranker/ }).count()).toBe(0);
+  await facets.getByRole('button', { name: '+ Name' }).click();
+  await facets.getByRole('button', { name: /chat ranker/ }).click();
   await expect.poll(() => new URL(page.url()).searchParams.get('where')).toBe(JSON.stringify([{ column: 'name', value: 'chat ranker' }]));
   await expect.poll(() => list.locator('tbody tr').count()).toBe(1);
   await page.getByRole('link', { name: 'Remove name' }).click();
@@ -441,7 +444,8 @@ test('authenticated logs investigation', async ({ ui }) => {
   expect(await timeline.getByRole('application').getAttribute('aria-label')).toMatch(/: error$/);
   expect(await timeline.getByRole('button', { name: /Open in Query/ }).count()).toBe(0);
 
-  // Severity facets filter the timeline and the records alike.
+  // An opened Severity facet filters the timeline and the records alike.
+  await page.locator('[data-panel="facets"]').getByRole('button', { name: '+ Severity' }).click();
   await page.locator('[data-panel="facets"]').getByRole('button', { name: /ERROR/ }).click();
   await expect.poll(() => new URL(page.url()).searchParams.get('where')).toBe(JSON.stringify([{ column: 'severity_text', value: 'ERROR' }]));
   await expect.poll(() => list.locator('tbody tr').count()).toBe(1);
@@ -1006,7 +1010,7 @@ test('observe boards match approved canvas', async ({ server, ui }) => {
       if (desktop) expect(new Set(bottoms).size).toBe(1);
       else expect(bottoms[0] < bottoms[1] && bottoms[1] < bottoms[2]).toBe(true);
       expect(plots.every((plot) => plot.x >= 0 && plot.x + plot.width <= width)).toBe(true);
-      const [spans, errors, duration] = await overview.locator('.chart').all();
+      const [spans, errors, duration] = await overview.getByRole('region').all();
       expect(new Set(await computed(spans.locator('rect.segment'), 'fill'))).toEqual(new Set([token('--series-3')]));
       expect(new Set(await computed(errors.locator('rect.segment'), 'fill'))).toEqual(new Set([token('--danger')]));
       expect(new Set(await computed(overview.locator('rect.segment'), 'opacity'))).toEqual(new Set(['1']));
@@ -1074,7 +1078,9 @@ test('observe boards match approved canvas', async ({ server, ui }) => {
       // Group by sits in the records header with Wrap lines, Columns and CSV; severities read in their level's colour.
       expect(await list.locator('.bar').getByLabel('Group by').count()).toBe(1);
       expect(await computed(list.locator('tbody td .level-error'), 'color')).toEqual([token('--danger')]);
-      expect(await computed(page.locator('[data-panel="facets"] .value.error'), 'color')).toEqual([token('--danger')]);
+      // An opened Severity facet reads its values in their level's colour too.
+      await page.locator('[data-panel="facets"]').getByRole('button', { name: '+ Severity' }).click();
+      await expect.poll(() => computed(page.locator('[data-panel="facets"] .value.error'), 'color')).toEqual([token('--danger')]);
       await list.locator('tbody tr').first().click();
       const aside = page.getByRole('complementary', { name: 'Log record' });
       await expect.poll(() => aside.textContent(), { timeout: 30_000 }).toContain('search timed out');
@@ -1273,15 +1279,17 @@ test('Observe reads support once per population, stops it when superseded or lef
     const observe = `${bff.url}/t/${slug}/observe?from=${RANGE.from}&to=${RANGE.to}`;
     const ended = (answers: readonly HeldAnswer[]) => Promise.all(answers.map((answer) => answer.ended));
 
-    // The first HTML carries every section, read beside the list.
+    // The first HTML carries the list and streams the overview after it; no facet is read until it is opened.
     // Sign-in lands on Home, whose own grouped reads are not Observe's.
     const landed = gate.supporting();
     await page.goto(observe);
-    await expect.poll(() => facets.textContent(), { timeout: 30_000 }).toContain('ui-worker');
-    expect([await rows.count(), reads]).toEqual([50, []]);
-    // Traces support is three grouped queries per population.
+    await expect.poll(() => overview.getByRole('region').count(), { timeout: 30_000 }).toBe(3);
+    expect([await rows.count(), reads, gate.supporting() - landed]).toEqual([50, [], 5]);
+    await facets.getByRole('button', { name: '+ Service' }).click();
+    await expect.poll(() => facets.textContent()).toContain('ui-worker');
+    // Each population reads three charts and two totals, plus one read for the opened facet.
     const population = gate.supporting() - landed;
-    expect(population).toBe(3);
+    expect(population).toBe(6);
     const counts = await facets.textContent();
 
     // Paging, sorting and shown columns read only the list: no support read, and the facets and overview stay as they were.
@@ -1325,12 +1333,12 @@ test('Observe reads support once per population, stops it when superseded or lef
     await page.waitForURL(zoomed);
     await expect.poll(() => gate.held.length).toBeGreaterThanOrEqual(3 * population);
     await expect.poll(() => rows.count()).toBeGreaterThan(0);
-    await expect.poll(() => facets.locator('[data-state="loading"]', { hasText: 'Counting the facets' }).count()).toBe(1);
+    await expect.poll(() => facets.getByText('Counting…').count()).toBe(1);
     await expect.poll(() => overview.locator('[data-state="loading"]', { hasText: 'Reading the overview' }).count()).toBe(1);
     await captureLifecycle(page, 'observe-loading');
     gate.hold(false);
     for (const answer of gate.held) answer.release();
-    await expect.poll(() => facets.getByRole('button').count()).toBeGreaterThan(0);
+    await expect.poll(() => facets.textContent()).toContain('ui-worker');
     await expect.poll(() => page.locator('[aria-busy="true"]').count()).toBe(0);
     expect([await facets.textContent(), await overview.getByRole('region').count()]).not.toEqual([counts, 0]);
     await captureLifecycle(page, 'observe-settled');
@@ -1342,9 +1350,10 @@ test('Observe reads support once per population, stops it when superseded or lef
     await expect.poll(() => gate.held.length).toBe(population);
     for (const answer of gate.held) answer.fail();
     gate.hold(false);
-    await expect.poll(() => facets.locator('[data-state="error"]').count()).toBe(1);
+    // The opened facet says its own read failed, beside the list.
+    await expect.poll(() => facets.getByText(/\(WYRD_\w+\)$/).count()).toBe(1);
     // Each overview chart says its read failed, with no count in its place.
-    expect([await rows.count() > 0, await facets.getByRole('button').count(), await overview.locator('[data-state="error"]').count()]).toEqual([true, 0, 3]);
+    expect([await rows.count() > 0, await facets.getByRole('button', { name: /ui-worker/ }).count(), await overview.locator('[data-state="error"]').count()]).toEqual([true, 0, 3]);
     expect(await overview.textContent()).not.toMatch(/\d+ traces?|% of traces|p95 \d/);
     await captureLifecycle(page, 'observe-support-error');
 
@@ -1368,8 +1377,8 @@ test('Observe reads support once per population, stops it when superseded or lef
 
     // Back restores the filter, range, open span and scroll position, at the page's height, while support is read again.
     await page.goto(observe);
-    await expect.poll(() => facets.getByRole('button').count(), { timeout: 30_000 }).toBeGreaterThan(0);
-    await facets.getByRole('button', { name: /ui-worker/ }).click();
+    await facets.getByRole('button', { name: '+ Service' }).click({ timeout: 30_000 });
+    await facets.getByRole('button', { name: /ui-worker/ }).click({ timeout: 30_000 });
     await expect.poll(query).toHaveProperty('where');
     await expect.poll(() => rows.count()).toBe(50);
     await page.setViewportSize({ width: LIFECYCLE_VIEWPORT.width, height: 600 });
@@ -1386,10 +1395,11 @@ test('Observe reads support once per population, stops it when superseded or lef
     await expect.poll(() => gate.held.length).toBe(population);
     await expect.poll(() => page.evaluate(() => window.scrollY)).toBe(left.scroll);
     expect(await page.evaluate(() => document.documentElement.scrollHeight)).toBeGreaterThanOrEqual(left.height);
-    expect(await facets.getByRole('button', { name: /ui-worker/ }).count()).toBe(1);
     await captureLifecycle(page, 'observe-back');
     gate.hold(false);
     for (const answer of gate.held) answer.release();
+    // The facet opened before leaving is open again and reread.
+    await expect.poll(() => facets.getByRole('button', { name: /ui-worker/ }).count()).toBe(1);
   } finally {
     gate.hold(false);
     for (const answer of gate.held) answer.release();
@@ -5730,9 +5740,11 @@ reviewing('the Verify range read prunes retained execution input files by time',
  * its own files hours apart and from different Services, a range ending
  * before the second batch and a selection of the second Service each open one
  * file per table, while the selectors, which list the whole range's choices
- * whatever the selection, open both under a Service selection.
+ * whatever the selection, open both under a Service selection. The Traces,
+ * Spans and Logs boards' reads prune the same way, and the exact trace, span
+ * and log inspectors open one file by identity whatever the range.
  */
-test('the Overview reads prune span and log files by time and by Service', async ({ server }) => {
+test('the Overview, Traces, Spans and Logs reads prune span and log files by time and by Service, and inspectors by identity', async ({ server }) => {
   const key = server.bootstrapServiceInTenant(server.seedTenant('ui-overview-pruning'), ['admin'], 'ui-overview-pruning-admin');
   /** One root span, one child server span and one ERROR log of `service` at `at`, flushed to their own files. */
   const batch = async (service: string, environment: string, at: string, n: number) => {
@@ -5781,6 +5793,60 @@ test('the Overview reads prune span and log files by time and by Service', async
   expect(files(beta), JSON.stringify(beta)).toEqual({ ...everywhere(1), serviceChoices: 2, environmentChoices: 2 });
   expect([beta.services.rows, beta.serviceCount.rows, beta.serviceChoices.rows]).toEqual([1, 1, 2]);
   if (process.env.WYRD_QUERY_DIAGNOSTICS) writeFileSync(process.env.WYRD_QUERY_DIAGNOSTICS, JSON.stringify({ whole, early, beta }, null, 2));
+
+  // Traces, Spans and Logs: the files each read opens, as the board's loaders issue it.
+  type Context = Parameters<typeof loadRecordTable>[1];
+  const opened = async (loads: Record<string, (context: Context) => Promise<unknown>>, range: { from: string; to: string }) => {
+    const files: Record<string, number[]> = {};
+    for (const [name, load] of Object.entries(loads)) {
+      const issued: WireRequest[] = [];
+      await load({ executor: { run: (requests, signal) => (issued.push(...requests), executor.run(requests, signal)) }, range });
+      files[name] = [];
+      for (const read of issued) {
+        if (read.op !== 'bifrost.query') continue;
+        const [plan] = await executor.run([{ ...read, sql: `EXPLAIN ANALYZE ${read.sql}` }]);
+        if (!plan.ok) throw new Error(`${name}: ${JSON.stringify(plan.problem)}`);
+        files[name].push(scanWork(plan.value.rows.map((row) => String(row[1])).join('\n')).files);
+      }
+    }
+    return files;
+  };
+  const boards = (where: Filter[], range: { from: string; to: string }) =>
+    opened(
+      {
+        traces: (context) => loadRecordTable({ signal: 'traces', where }, context),
+        overview: (context) => loadTraceOverview({ where }, context),
+        traceFacet: (context) => loadFacetRail({ signal: 'traces', facets: ['service_name'], where }, context),
+        spans: (context) => loadRecordTable({ signal: 'spans', where }, context),
+        logs: (context) => loadRecordTable({ signal: 'logs', where }, context),
+        timeline: (context) => loadLogTimeline({ where }, context),
+        logFacet: (context) => loadFacetRail({ signal: 'logs', facets: ['severity_text'], where }, context)
+      },
+      range
+    );
+  const betaLog = await loadRecordTable({ signal: 'logs', where: [{ column: 'service_name', value: 'beta' }] }, { executor, range: OVERVIEW_RANGE });
+  if (betaLog.result.state !== 'populated') throw new Error(JSON.stringify(betaLog.result));
+  const { columns, rows } = betaLog.result.data.rows;
+  const cell = (name: string) => String(rows[0][columns.findIndex((column) => column.name === name)]);
+  const log = { time_unix_nano: cell('time_unix_nano'), observed_time_unix_nano: cell('observed_time_unix_nano'), wyrd_request_id: cell('wyrd_request_id') };
+  const trace = `c${'0'.repeat(30)}2`;
+  const inspectors = await opened(
+    {
+      waterfall: (context) => loadTraceWaterfall({ traceId: trace }, context),
+      span: (context) => loadRecordDetail({ traceId: trace, spanId: `b${'0'.repeat(14)}2` }, context),
+      log: (context) => loadRecordDetail({ log }, context)
+    },
+    OVERVIEW_RANGE
+  );
+  const each = (files: number, roots = files) => ({ traces: [roots, files], overview: [files, files, roots, files, roots], traceFacet: [files], spans: [files], logs: [files], timeline: [files], logFacet: [files] });
+  // The whole range opens both batches' files for every read; a range ending before the second batch opens one.
+  expect(await boards([], OVERVIEW_RANGE)).toEqual(each(2));
+  expect(await boards([], { from: OVERVIEW_RANGE.from, to: '2026-10-20T02:00:00.000Z' })).toEqual(each(1));
+  // Selecting beta prunes alpha's files from every read of matching spans or logs. A root read finds the roots of
+  // traces with any beta span, so its root scan keeps both time-matching files and its membership scan opens one.
+  expect(await boards([{ column: 'service_name', value: 'beta' }], OVERVIEW_RANGE)).toEqual(each(1, 3));
+  // Each exact inspector reads one file by its identity over the whole range: no discovery window, no Service.
+  expect(inspectors).toEqual({ waterfall: [1], span: [1], log: [1] });
 });
 
 routed('an administrator reads Gateway calls, prices a model, saves limits and budgets, and follows its key to Secrets and back', async ({ server }) => {

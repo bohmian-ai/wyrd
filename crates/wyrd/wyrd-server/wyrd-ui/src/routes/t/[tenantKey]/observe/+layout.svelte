@@ -7,6 +7,8 @@
 <script lang="ts" module>
   /** Each address's last settled sections, outliving a mount so Back keeps the page's height. */
   const remembered = new Map<string, unknown>();
+  /** The facets last opened, outliving a mount so Back reopens and rereads them. */
+  let reopened: readonly string[] = [];
 </script>
 
 <script lang="ts">
@@ -56,7 +58,7 @@
     return streamed.read(`${base}/observe/support?${search}`, remembering());
   };
   /** Traces and Logs facets the reader opened; none is open at first, and each open one is its own read. */
-  let opened = $state.raw<readonly string[]>([]);
+  let opened = $state.raw<readonly string[]>(reopened);
   /** Each open facet's newest settled read, kept shown until its successor settles; a superseded read never replaces it. */
   let facetReads = $state.raw<Readonly<Record<string, { facet?: FacetRailProps; problem?: Problem; pending?: boolean }>>>({});
   const reading = new Map<string, AbortController>();
@@ -94,9 +96,8 @@
     reading.delete(column);
     const { [column]: _, ...rest } = facetReads;
     facetReads = rest;
-    if (opened.includes(column)) return void (opened = opened.filter((each) => each !== column));
-    opened = [...opened, column];
-    void readFacet(column);
+    opened = reopened = opened.includes(column) ? opened.filter((each) => each !== column) : [...opened, column];
+    if (opened.includes(column)) void readFacet(column);
   }
   onDestroy(() => reading.forEach((each) => each.abort()));
   $effect.pre(() => {

@@ -258,6 +258,7 @@ const MANAGED_COLUMNS: &[&str] = &[
     "act_principal_id",
     "wyrd_request_id",
     "wyrd_ingested_at",
+    "wyrd_row_id",
 ];
 
 /// Assert every stored managed column is the table's own `Field` and value.

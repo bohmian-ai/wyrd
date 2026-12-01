@@ -161,6 +161,7 @@ test("table configuration preserves versions and values", async ({ server }) => 
     "act_principal_id",
     "wyrd_request_id",
     "wyrd_ingested_at",
+    "wyrd_row_id",
   ];
   expect(described.envelope_fields.map((field) => field.name)).toEqual(envelope);
   expect(described.user_fields.filter((field) => envelope.includes(field.name))).toEqual([]);

@@ -75,7 +75,7 @@ crc32c = { workspace = true }
 rustix = { workspace = true }
 sysinfo = { workspace = true }
 blake3 = { workspace = true }
-uuid = { workspace = true, features = ["v4"] }
+uuid = { workspace = true, features = ["v4", "v7"] }
 base64 = { workspace = true }
 secrecy = { workspace = true }
 wyrd-auth-verify = { workspace = true }

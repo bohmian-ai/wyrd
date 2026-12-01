@@ -228,7 +228,7 @@ mod tests {
     use crate::tables::{DomainTable, builtin_table};
     use wyrd_spec::vala::{
         ACT_PRINCIPAL_ID, RUN_ID, SUB_PRINCIPAL_ID, SUBJECT_CARD_UID, WORKLOAD_CARD_UID,
-        WYRD_INGESTED_AT, WYRD_REQUEST_ID,
+        WYRD_INGESTED_AT, WYRD_REQUEST_ID, WYRD_ROW_ID,
     };
 
     /// Pins the exact contract columns, their nullability, the two model
@@ -292,6 +292,7 @@ mod tests {
                 (ACT_PRINCIPAL_ID, false),
                 (WYRD_REQUEST_ID, false),
                 (WYRD_INGESTED_AT, false),
+                (WYRD_ROW_ID, false),
             ]
         );
         assert_eq!(

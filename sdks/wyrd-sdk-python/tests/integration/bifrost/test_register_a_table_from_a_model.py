@@ -170,6 +170,7 @@ def test_table_configuration_preserves_versions_and_values(wyrd_server: WyrdTest
         "act_principal_id",
         "wyrd_request_id",
         "wyrd_ingested_at",
+        "wyrd_row_id",
     ]
     assert [field["name"] for field in described["envelope_fields"]] == envelope
     assert not {field["name"] for field in described["user_fields"]} & set(envelope)

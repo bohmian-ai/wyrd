@@ -6,12 +6,15 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
-use arrow::array::{Array, ArrayRef, AsArray, StringArray, TimestampMicrosecondArray};
+use arrow::array::{
+    Array, ArrayRef, AsArray, FixedSizeBinaryBuilder, StringArray, TimestampMicrosecondArray,
+};
 use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use arrow::record_batch::RecordBatch;
 use futures_util::FutureExt as _;
 use iceberg::spec::Schema as IcebergSchema;
 use tokio::sync::{Notify, Semaphore, mpsc, oneshot};
+use uuid::{ContextV7, Timestamp, Uuid};
 use wyrd_runtime::resources::{Operation, Workload, WorkloadManager};
 
 use crate::catalog::TenantTableBinding;
@@ -32,7 +35,7 @@ use wyrd_spec::vala::BifrostError;
 use wyrd_spec::vala::managed_columns::{
     ACT_PRINCIPAL_ID, DEPLOYMENT_ENVIRONMENT, RUN_ID, SERVICE_NAME, SERVICE_VERSION,
     SUB_PRINCIPAL_ID, SUBJECT_CARD_UID, SUBJECT_KIND, SUBJECT_NAME, SUBJECT_VERSION,
-    WORKLOAD_CARD_UID, WYRD_INGESTED_AT, WYRD_REQUEST_ID,
+    WORKLOAD_CARD_UID, WYRD_INGESTED_AT, WYRD_REQUEST_ID, WYRD_ROW_ID,
 };
 
 use crate::tables::managed_columns::{
@@ -1752,6 +1755,7 @@ fn managed_arrays(
                     })
                 }
                 WYRD_INGESTED_AT => Arc::clone(&admitted_at),
+                WYRD_ROW_ID => stamp_row_ids(row_count)?,
                 other => {
                     return Err(ScribeError::Internal {
                         detail: format!("managed column {other} has no stamping rule"),
@@ -1760,6 +1764,29 @@ fn managed_arrays(
             })
         })
         .collect()
+}
+
+/// Mints `row_count` strictly monotonic 16-byte UUIDv7 values for `wyrd_row_id`.
+///
+/// Uses a per-batch [`ContextV7`] so even large batches admitted within one
+/// millisecond receive strictly increasing, unique 16-byte identifiers.
+///
+/// # Errors
+///
+/// Returns [`ScribeError::Internal`] if building the fixed-width Arrow array
+/// fails.
+fn stamp_row_ids(row_count: usize) -> Result<ArrayRef, ScribeError> {
+    let mut builder = FixedSizeBinaryBuilder::with_capacity(row_count, 16);
+    let context = ContextV7::new();
+    for _ in 0..row_count {
+        let id = Uuid::new_v7(Timestamp::now(&context));
+        builder
+            .append_value(id.as_bytes())
+            .map_err(|err| ScribeError::Internal {
+                detail: format!("failed to append {WYRD_ROW_ID}: {err}"),
+            })?;
+    }
+    Ok(Arc::new(builder.finish()) as ArrayRef)
 }
 
 /// Closed set of CPU work permitted after admission has returned.
@@ -2777,7 +2804,7 @@ mod tests {
     use wyrd_spec::vala::managed_columns::{
         ACT_PRINCIPAL_ID, DEPLOYMENT_ENVIRONMENT, SERVICE_NAME, SERVICE_VERSION, SUB_PRINCIPAL_ID,
         SUBJECT_CARD_UID, SUBJECT_KIND, SUBJECT_NAME, SUBJECT_VERSION, WORKLOAD_CARD_UID,
-        WYRD_INGESTED_AT, WYRD_REQUEST_ID,
+        WYRD_INGESTED_AT, WYRD_REQUEST_ID, WYRD_ROW_ID,
     };
 
     use bytes::Bytes;
@@ -3560,6 +3587,84 @@ mod tests {
         assert!(
             ingested.iter().all(|value| value == Some(ADMITTED_AT)),
             "every row carries the admission instant"
+        );
+    }
+
+    /// Stamping mints unique, strictly monotonic 16-byte UUIDv7 `wyrd_row_id`
+    /// values across byte-identical rows in one batch, and refuses a
+    /// caller-supplied `wyrd_row_id` column.
+    ///
+    /// # Panics
+    ///
+    /// Panics when `wyrd_row_id` is absent, wrong type, nullable, non-UUIDv7,
+    /// not strictly increasing across identical rows, or when a caller-supplied
+    /// `wyrd_row_id` is accepted.
+    #[test]
+    fn stamping_mints_unique_monotonic_row_ids_and_refuses_caller_supplied() {
+        let identical = batch(
+            vec![Field::new("value", DataType::Int64, false)],
+            vec![Arc::new(Int64Array::from(vec![42_i64; 64]))],
+        );
+        let principal = principal();
+        let request_id = RequestId::now_v7();
+        let mut context = stamping_context(&principal, None, &request_id);
+        context.expected_schema_fingerprint =
+            Some(source_schema_fingerprint(identical.schema().as_ref()));
+
+        let stamped =
+            decode_rows(&identical, &context, false).expect("decode_rows stamps identical batch");
+        let field = stamped
+            .schema()
+            .field_with_name(WYRD_ROW_ID)
+            .expect("wyrd_row_id field")
+            .clone();
+        assert_eq!(field.data_type(), &DataType::FixedSizeBinary(16));
+        assert!(!field.is_nullable());
+
+        let row_ids = stamped
+            .column_by_name(WYRD_ROW_ID)
+            .expect("wyrd_row_id column")
+            .as_any()
+            .downcast_ref::<arrow::array::FixedSizeBinaryArray>()
+            .expect("wyrd_row_id is FixedSizeBinary(16)");
+        assert_eq!(row_ids.len(), 64);
+        assert_eq!(row_ids.null_count(), 0);
+
+        let mut previous: Option<&[u8]> = None;
+        for row in 0..row_ids.len() {
+            let raw = row_ids.value(row);
+            let parsed = Uuid::from_slice(raw).expect("16-byte UUID");
+            assert_eq!(parsed.get_version(), Some(uuid::Version::SortRand));
+            if let Some(prev) = previous {
+                assert!(
+                    prev < raw,
+                    "wyrd_row_id must be strictly monotonic within one batch"
+                );
+            }
+            previous = Some(raw);
+        }
+
+        let forged = batch(
+            vec![
+                Field::new("value", DataType::Int64, false),
+                Field::new(WYRD_ROW_ID, DataType::FixedSizeBinary(16), false),
+            ],
+            vec![
+                Arc::new(Int64Array::from(vec![42_i64])),
+                Arc::new(
+                    arrow::array::FixedSizeBinaryArray::try_from_iter(std::iter::once(
+                        [0xaa_u8; 16],
+                    ))
+                    .expect("forged row id"),
+                ),
+            ],
+        );
+        assert!(
+            matches!(
+                decode_rows(&forged, &context, false),
+                Err(ScribeError::InvalidFrame)
+            ),
+            "caller-supplied wyrd_row_id must be refused"
         );
     }
 

@@ -516,7 +516,8 @@ async fn bifrost_lists_tables_and_describes_on_demand() {
             "sub_principal_id",
             "act_principal_id",
             "wyrd_request_id",
-            "wyrd_ingested_at"
+            "wyrd_ingested_at",
+            "wyrd_row_id"
         ],
         "describe groups the managed envelope apart from the declared fields"
     );

@@ -188,10 +188,11 @@ pub struct BifrostTableDescription {
     /// stored order, each with the field id its physical column holds.
     ///
     /// Exactly `workload_card_uid`, `subject_card_uid`, `run_id`,
-    /// `sub_principal_id`, `act_principal_id`, `wyrd_request_id` and
-    /// `wyrd_ingested_at`. Every one is readable in SQL, and no writer declares
-    /// one; the two writer-supplied correlation inputs appear here as stored
-    /// columns as well as in `correlation_fields` as write inputs.
+    /// `sub_principal_id`, `act_principal_id`, `wyrd_request_id`,
+    /// `wyrd_ingested_at` and `wyrd_row_id`. Every one is readable in SQL, and
+    /// no writer declares one; the two writer-supplied correlation inputs appear
+    /// here as stored columns as well as in `correlation_fields` as write
+    /// inputs.
     pub envelope_fields: Vec<FieldSpec>,
     /// Lower-case 64-character hex of the complete canonical physical
     /// fingerprint, present only for a canonical `OTel` signal built-in.

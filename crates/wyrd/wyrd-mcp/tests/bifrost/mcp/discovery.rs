@@ -596,7 +596,8 @@ mod pg_tests {
                 "sub_principal_id",
                 "act_principal_id",
                 "wyrd_request_id",
-                "wyrd_ingested_at"
+                "wyrd_ingested_at",
+                "wyrd_row_id"
             ],
             "the agent sees every managed envelope column, in stored order, as its own class"
         );

@@ -1616,6 +1616,12 @@ test('TASK-004: Canonical signal interactions', async () => {
   await fireEvent.click(rail.getByRole('button', { name: /not set/ }));
   expect(facetAction).toHaveBeenCalledWith({ name: 'facet.filter', input: { signal: 'traces', column: 'service_name', value: null } });
   expect(rail.getByText('Click a value to add it to WHERE')).toBeInTheDocument();
+  // A trace facet counts distinct traces by estimate, and says so on every count.
+  expect(rail.container.querySelectorAll('.count')).not.toHaveLength(0);
+  for (const count of rail.container.querySelectorAll('.count')) {
+    expect(count.textContent).toMatch(/^≈\d/);
+    expect(count).toHaveAttribute('title', 'Estimated distinct traces');
+  }
   rail.unmount();
   // A facet shows five values; "+ N more" counts the hidden values read, with "+" when the read found more than it returns.
   const names = { ...facet, rows: Array.from({ length: 11 }, (_, index) => [`span ${index + 1}`, 200 - index]) };
@@ -1631,6 +1637,11 @@ test('TASK-004: Canonical signal interactions', async () => {
   expect(longRail.getByText('More values exist; filter to narrow them.')).toBeInTheDocument();
   expect(longRail.getByText('error')).toHaveClass('error');
   expect(longRail.getByText('ok')).not.toHaveClass('error');
+  // A span facet's counts are exact and unmarked.
+  for (const count of longRail.container.querySelectorAll('.count')) {
+    expect(count.textContent).toMatch(/^\d/);
+    expect(count).not.toHaveAttribute('title');
+  }
   longRail.unmount();
 
   // RecordTable: typed cells, counts per trace, row open; a held live list offers new rows instead of moving.

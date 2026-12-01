@@ -372,6 +372,12 @@
   const shown = $derived(refined?.for === refineKey ? refined.series : view?.series);
   /** The selected metric's group keys, read once per metric view when the reader first opens the picker. */
   let offered = $state<{ for: string; keys: readonly string[] }>();
+  /** The group-key read in flight, stopped when the metric changes or Observe goes. */
+  let offering: AbortController | undefined;
+  $effect(() => {
+    void seriesKey;
+    return () => offering?.abort();
+  });
   const offerKeys = async () => {
     const at = seriesKey;
     if (!data.range || !at || offered?.for === at) return;
@@ -380,10 +386,13 @@
     params.set('to', data.range.to);
     params.set('keys', '');
     offered = { for: at, keys: METRIC_GROUP_KEYS };
-    const response = await fetch(`${base}/observe/metrics?${params}`).catch(() => undefined);
+    offering = new AbortController();
+    const response = await fetch(`${base}/observe/metrics?${params}`, { signal: offering.signal }).catch(() => undefined);
     const keys = response?.ok ? await response.json().catch(() => undefined) : undefined;
     if (Array.isArray(keys) && offered?.for === at) offered = { for: at, keys };
   };
+  /** A distinct-trace count marked as the estimate it is: "≈12 traces". */
+  const estimated = (count: string) => `≈${count}`;
   /** `n` `noun`s in words: "1 trace", "2 traces". */
   const plural = (n: number, noun: string) => `${fmtNumber(n)} ${noun}${n === 1 ? '' : 's'}`;
 </script>
@@ -489,7 +498,7 @@
             compact
             bars
             colors={{ spans: 'var(--series-3)' }}
-            headline={totals ? { value: fmtNumber(totals.spans / totals.minutes), detail: plural(totals.traces, 'trace') } : undefined}
+            headline={totals ? { value: fmtNumber(totals.spans / totals.minutes), detail: estimated(plural(totals.traces, 'trace')) } : undefined}
             {actions}
             onaction={onaction('Chart')}
           /></div>
@@ -498,7 +507,7 @@
             compact
             bars
             colors={{ errors: 'var(--danger)' }}
-            headline={totals ? { value: fmtNumber(totals.errorTraces), detail: `${fmtNumber(totals.errorShare)}% of traces`, tone: 'var(--danger)' } : undefined}
+            headline={totals ? { value: estimated(fmtNumber(totals.errorTraces)), detail: `${fmtNumber(totals.errorShare)}% of traces`, tone: 'var(--danger)' } : undefined}
             {actions}
             onaction={onaction('Chart')}
           /></div>
@@ -523,7 +532,7 @@
       {#if totals && current.mode === 'spans'}
         <span class="counts" aria-busy={streamed.pending ? 'true' : undefined}>{plural(totals.spans, 'span')} match · p95 {fmtDuration(totals.spanP95)}</span>
       {:else if totals}
-        <span class="counts" aria-busy={streamed.pending ? 'true' : undefined}>{plural(totals.traces, 'trace')} · <span class:bad={totals.errorShare > 0}>{fmtNumber(totals.errorShare)}% error</span> · p95 {fmtDuration(totals.p95)}</span>
+        <span class="counts" aria-busy={streamed.pending ? 'true' : undefined}><span title="Estimated distinct traces">{estimated(plural(totals.traces, 'trace'))}</span> · <span class:bad={totals.errorShare > 0}>{fmtNumber(totals.errorShare)}% error</span> · p95 {fmtDuration(totals.p95)}</span>
       {/if}
       {@render grouping()}
       <span class="listtools" bind:this={listTools}></span>

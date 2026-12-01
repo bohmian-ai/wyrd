@@ -8,7 +8,8 @@
   recorded with it. An execution facet shows four values first; its failed
   verdict and its errored and timed out statuses read in the danger colour,
   and an execution with no recorded verdict is counted as "no recorded
-  verdict". A host `link` puts an exact page beside a value, and a host that passes `labels` names a value it read, such as a
+  verdict". A trace facet counts distinct traces by estimate and marks each
+  count "≈". A host `link` puts an exact page beside a value, and a host that passes `labels` names a value it read, such as a
   Verifier Card UID; the filter still carries the value itself.
 -->
 <script lang="ts">
@@ -62,7 +63,7 @@
                      title={labels[String(value)] ? String(value) : undefined}
                     >{value === null ? (column === 'verdict' ? 'no recorded verdict' : 'not set') : column === 'status_code' ? (STATUS_NAMES[Number(value)] ?? String(value)) : column === 'status' && input.signal === 'executions' ? (EXECUTION_MARKS[String(value)]?.[1] ?? String(value)) : (labels[String(value)] ?? String(value))}</span
                   >
-                  <span class="count">{fmtCount(numeric(n))}</span>
+                  {#if input.signal === 'traces'}<span class="count" title="Estimated distinct traces">≈{fmtCount(numeric(n))}</span>{:else}<span class="count">{fmtCount(numeric(n))}</span>{/if}
                 </button>
                 {#if link?.(column, value)}{@const to = link(column, value)!}<a class="def" href={to.href} aria-label={to.label} title={to.label}>↗</a>{/if}
               </li>

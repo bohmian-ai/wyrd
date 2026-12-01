@@ -276,7 +276,9 @@ test('authenticated traces and spans', async ({ ui }) => {
   await expect.poll(() => list.textContent(), { timeout: 30_000 }).toContain('invoke_agent support');
   expect(await list.textContent()).not.toContain('foreign-agent');
   expect(await overview.getByRole('region').count()).toBe(3);
-  await expect.poll(() => overview.textContent()).toMatch(/1 trace(?!s)/);
+  await expect.poll(() => overview.textContent()).toMatch(/≈1 trace(?!s)/);
+  // Trace counts are estimates and say so; the span count beside them is exact.
+  expect(await page.locator('.listbar .counts [title="Estimated distinct traces"]').textContent()).toBe('≈1 trace');
   expect(await list.locator('tbody tr').count()).toBe(1);
   // Wrap, Columns and CSV sit in the list bar, once.
   const listbar = page.locator('.listbar');
@@ -1163,7 +1165,7 @@ test('observe boards match approved canvas', async ({ server, ui }) => {
       expect(await computed(duration.locator('svg.plot polyline'), 'stroke')).toEqual([token('--observe'), token('--declare')]);
       expect(await duration.getByLabel('Key').textContent()).toMatch(/p95.*p50/);
       expect(await computed(errors.locator('.headline'), 'color')).toEqual([token('--danger')]);
-      expect(await page.locator('.listbar .counts').textContent()).toMatch(/^1 trace · /);
+      expect(await page.locator('.listbar .counts').textContent()).toMatch(/^≈1 trace · /);
       await capture('traces', mode, width);
 
       // The time picker opens on the panel surface, inside the screen.

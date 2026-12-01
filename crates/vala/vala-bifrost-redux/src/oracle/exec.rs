@@ -10,6 +10,7 @@ use std::error::Error;
 use std::fmt;
 #[cfg(test)]
 use std::fs::File;
+#[cfg(test)]
 use std::ops::Range;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -21,6 +22,7 @@ use arrow::datatypes::Field;
 use arrow::datatypes::{Schema, SchemaRef};
 use arrow::record_batch::RecordBatch;
 use async_trait::async_trait;
+#[cfg(test)]
 use bytes::Bytes;
 use datafusion::catalog::Session;
 use datafusion::common::stats::Precision;
@@ -28,11 +30,14 @@ use datafusion::common::tree_node::{Transformed, TransformedResult as _, TreeNod
 use datafusion::common::{Statistics, plan_err};
 use datafusion::config::ConfigOptions;
 use datafusion::datasource::listing::PartitionedFile;
+#[cfg(test)]
+use datafusion::datasource::physical_plan::ParquetSource;
+#[cfg(test)]
 use datafusion::datasource::physical_plan::parquet::{
     CachedParquetFileReaderFactory, DefaultParquetFileReaderFactory, ParquetFileReaderFactory,
 };
 use datafusion::datasource::physical_plan::{
-    FileGroup, FileScanConfig, FileScanConfigBuilder, FileSource, ParquetSource,
+    FileGroup, FileScanConfig, FileScanConfigBuilder, FileSource,
 };
 use datafusion::datasource::source::{DataSource, DataSourceExec};
 use datafusion::datasource::{TableProvider, TableType};
@@ -43,9 +48,9 @@ use datafusion::physical_expr::expressions::Column;
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::physical_plan::aggregates::AggregateExec;
 use datafusion::physical_plan::joins::{HashJoinExec, SortMergeJoinExec};
-use datafusion::physical_plan::metrics::{
-    Count, ExecutionPlanMetricsSet, MetricBuilder, MetricType, MetricValue, MetricsSet,
-};
+#[cfg(test)]
+use datafusion::physical_plan::metrics::{Count, MetricBuilder, MetricType};
+use datafusion::physical_plan::metrics::{ExecutionPlanMetricsSet, MetricValue, MetricsSet};
 use datafusion::physical_plan::projection::ProjectionExec;
 use datafusion::physical_plan::sorts::sort::SortExec;
 use datafusion::physical_plan::union::UnionExec;
@@ -54,16 +59,23 @@ use datafusion_distributed::{
     DistributedLeafExec, WorkerPlanRewriteEvent, WorkerPlanRewriteEventResponse,
     WorkerPlanRewriteHandler,
 };
+#[cfg(test)]
 use futures_util::FutureExt;
+#[cfg(test)]
 use futures_util::future::BoxFuture;
 use futures_util::{StreamExt as _, TryStreamExt};
 use iceberg::scan::FileScanTask;
 use iceberg_datafusion::IcebergStaticTableProvider;
 use iceberg_datafusion::physical_plan::IcebergTableScan;
+#[cfg(test)]
 use object_store::{ObjectStore, ObjectStoreExt as _};
+#[cfg(test)]
 use parquet::arrow::arrow_reader::ArrowReaderOptions;
+#[cfg(test)]
 use parquet::arrow::async_reader::AsyncFileReader;
+#[cfg(test)]
 use parquet::errors::ParquetError;
+#[cfg(test)]
 use parquet::file::metadata::ParquetMetaData;
 use vortex_datafusion::VortexSource;
 use wyrd_spec::DataTenantId;
@@ -72,7 +84,9 @@ use wyrd_spec::vala::BifrostError;
 use crate::catalog::iceberg_storage::BifrostIcebergStorage;
 use crate::catalog::{TimeAxis, TimePrecision};
 use crate::scribe::hot_source::StagedSourceLease;
-use crate::storage::{RangeCache, error_chain_contains_not_found};
+#[cfg(test)]
+use crate::storage::RangeCache;
+use crate::storage::error_chain_contains_not_found;
 use wyrd_spec::vala::api::{QueryClass, WorkerScanStats};
 
 use super::live::LiveScribeExec;
@@ -710,6 +724,7 @@ where
     }
 }
 
+#[cfg(test)]
 /// Proves one scanned object's footer names the authenticated tenant.
 ///
 /// This is the one tenant check of the shared Parquet scan: published Iceberg
@@ -770,6 +785,7 @@ pub(crate) fn is_stale_iceberg_object_error(error: &DataFusionError) -> bool {
     false
 }
 
+#[cfg(test)]
 /// Opens every object an Oracle Parquet scan reads through `DataFusion`'s own
 /// reader factory, and proves each footer's tenant before a row is decoded.
 ///
@@ -788,6 +804,7 @@ struct TenantParquetReaderFactory {
     ranges: Option<(Arc<RangeCache>, Arc<dyn ObjectStore>)>,
 }
 
+#[cfg(test)]
 impl ParquetFileReaderFactory for TenantParquetReaderFactory {
     /// Opens `file` through the inner factory behind the tenant check.
     ///
@@ -821,6 +838,7 @@ impl ParquetFileReaderFactory for TenantParquetReaderFactory {
     }
 }
 
+#[cfg(test)]
 /// One opened object whose footer is tenant-proved when it is loaded.
 struct TenantParquetReader {
     /// `DataFusion`'s reader for the object.
@@ -832,6 +850,7 @@ struct TenantParquetReader {
     ranges: Option<CachedRanges>,
 }
 
+#[cfg(test)]
 /// One warehouse object's reads through the node's byte-range cache.
 ///
 /// A cache hit reads no store, so this keeps the two things a store read
@@ -852,6 +871,7 @@ struct CachedRanges {
     present: bool,
 }
 
+#[cfg(test)]
 impl CachedRanges {
     /// Returns the cached bytes of `range`, counting them as scanned, once
     /// the object is confirmed to exist.
@@ -876,6 +896,7 @@ impl CachedRanges {
     }
 }
 
+#[cfg(test)]
 /// Marks a read failure caused by a vanished object as stale.
 ///
 /// A pinned cut can name an object that Forge removed after the cut was
@@ -904,6 +925,7 @@ pub(super) fn mark_vortex_stale(error: vortex::error::VortexError) -> vortex::er
     }
 }
 
+#[cfg(test)]
 impl AsyncFileReader for TenantParquetReader {
     /// Reads one byte range from the range cache, else through the inner
     /// reader, caching what it read.
@@ -1030,7 +1052,9 @@ impl TenantWarehouseReads {
 
     /// Builds `DataFusion`'s warehouse reader factory — footer-cached when the
     /// node has a footer cache — behind the tenant proof and the node's
-    /// byte-range cache, when it has one.
+    /// byte-range cache, when it has one. Only the Parquet reference scan
+    /// tests read through it.
+    #[cfg(test)]
     fn reader_factory(&self) -> Arc<dyn ParquetFileReaderFactory> {
         let store = Arc::clone(self.objects.storage().objects());
         let inner: Arc<dyn ParquetFileReaderFactory> = match self.objects.storage().metadata_cache()
@@ -1061,11 +1085,9 @@ impl TenantWarehouseReads {
     ///
     /// # Errors
     ///
-    /// Returns a `DataFusion` plan error when a file scan is not a Vortex or
-    /// Parquet scan of warehouse-relative paths, the only file scans Oracle
-    /// plans.
+    /// Returns a `DataFusion` plan error when a file scan is not a Vortex scan
+    /// of warehouse-relative paths, the only file scan Oracle plans.
     fn bind(&self, plan: Arc<dyn ExecutionPlan>) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
-        let factory = self.reader_factory();
         plan.transform_up(|node| {
             let Some(exec) = node.downcast_ref::<DataSourceExec>() else {
                 return Ok(Transformed::no(node));
@@ -1076,20 +1098,12 @@ impl TenantWarehouseReads {
             if config.object_store_url != ObjectStoreUrl::local_filesystem() {
                 return plan_err!("Oracle stages read only warehouse-relative files");
             }
-            let source = config.file_source();
-            let file_source = if let Some(vortex) = source.downcast_ref::<VortexSource>() {
-                super::vortex_scan::bind_warehouse_source(vortex, &self.objects, self.tenant)
-            } else if let Some(parquet) = source.downcast_ref::<ParquetSource>() {
-                Arc::new(
-                    parquet
-                        .clone()
-                        .with_parquet_file_reader_factory(Arc::clone(&factory)),
-                )
-            } else {
-                return plan_err!("Oracle stages read only Vortex and Parquet file scans");
+            let Some(vortex) = config.file_source().downcast_ref::<VortexSource>() else {
+                return plan_err!("Oracle stages read only Vortex file scans");
             };
             let mut config = config.clone();
-            config.file_source = file_source;
+            config.file_source =
+                super::vortex_scan::bind_warehouse_source(vortex, &self.objects, self.tenant);
             let exec = exec.clone().with_data_source(Arc::new(config));
             Ok(Transformed::yes(Arc::new(exec) as Arc<dyn ExecutionPlan>))
         })
@@ -2992,71 +3006,6 @@ pub(super) mod tests {
                 "an unproven file is a tenant refusal, saw {refusal}"
             );
         }
-    }
-
-    /// A scan decoded from the wire reads its warehouse object only once a
-    /// worker binds it, and then only for the footer's own tenant.
-    ///
-    /// The hot scan is round-tripped through `DataFusion`'s own physical plan
-    /// protobuf, exactly as a distributed stage reaches a worker, which drops
-    /// its reader factory. Bound for the fixture tenant it reads every row;
-    /// bound for another tenant it refuses before any row.
-    ///
-    /// # Panics
-    ///
-    /// Panics when the decoded scan does not round-trip, the proven tenant
-    /// does not read every row, or the foreign tenant reads one.
-    #[tokio::test]
-    async fn decoded_stage_scans_read_only_as_the_bound_tenant() {
-        let root = tempfile::tempdir().expect("decoded-scan fixture directory");
-        let schema = Arc::new(Schema::new(vec![Field::new(
-            "value",
-            DataType::Int64,
-            false,
-        )]));
-        let size = write_split_fixture(&root.path().join("stage.parquet"), &schema, &[1, 2, 3]);
-        let scan = fixture_hot_scan(
-            root.path(),
-            vec![split_file("stage.parquet", size)],
-            *FIXTURE_TENANT,
-            &schema,
-            &crate::resources::OracleSessionShape::for_test().config_options(),
-        );
-        let context = Arc::new(TaskContext::default());
-        let decoded = datafusion_proto::bytes::physical_plan_from_bytes(
-            &datafusion_proto::bytes::physical_plan_to_bytes(scan).expect("the scan encodes"),
-            &context,
-        )
-        .expect("the scan decodes");
-
-        let proven = TenantWarehouseReads::new(warehouse_objects(root.path()), *FIXTURE_TENANT)
-            .bind(Arc::clone(&decoded))
-            .expect("the proven tenant binds");
-        let mut rows = collect_int64(
-            proven
-                .execute(0, Arc::clone(&context))
-                .expect("proven stream"),
-        )
-        .await;
-        rows.sort_unstable();
-        assert_eq!(rows, vec![1, 2, 3], "the proven tenant reads every row");
-
-        let foreign =
-            TenantWarehouseReads::new(warehouse_objects(root.path()), DataTenantId::new_v7())
-                .bind(decoded)
-                .expect("a foreign tenant binds");
-        let mut stream = foreign.execute(0, context).expect("foreign stream");
-        let refusal = loop {
-            match stream.next().await {
-                Some(Ok(batch)) => assert_eq!(batch.num_rows(), 0, "a foreign tenant reads no row"),
-                Some(Err(error)) => break error,
-                None => panic!("a foreign tenant's read must fail"),
-            }
-        };
-        assert!(
-            is_tenant_invariant_error(&refusal),
-            "a foreign tenant is a tenant refusal, saw {refusal}"
-        );
     }
 
     /// A Vortex stage scan crosses the wire with the stage codec and reads its

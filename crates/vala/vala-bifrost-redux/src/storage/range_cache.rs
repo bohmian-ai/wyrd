@@ -1,5 +1,6 @@
 //! The node's warehouse byte cache: Parquet byte ranges and Vortex segments.
 
+#[cfg(test)]
 use std::ops::Range;
 
 use bytes::Bytes;
@@ -33,7 +34,9 @@ pub(crate) struct RangeCache {
 /// What one entry holds of its object.
 #[derive(Clone, PartialEq, Eq, Hash)]
 enum Span {
-    /// An exact byte range of a Parquet object.
+    /// An exact byte range of a Parquet object, read only by the Parquet
+    /// reference scan tests.
+    #[cfg(test)]
     Range(Range<u64>),
     /// One segment of a Vortex object, by its footer segment ID.
     Segment(u32),
@@ -77,6 +80,7 @@ impl RangeCache {
     }
 
     /// Returns the cached bytes of `range` in `path`.
+    #[cfg(test)]
     ///
     /// Each lookup counts in `bifrost_range_cache_hits_total` or
     /// `bifrost_range_cache_misses_total`.
@@ -113,6 +117,7 @@ impl RangeCache {
     }
 
     /// Caches a charged copy of `bytes` as `range` of `path`.
+    #[cfg(test)]
     ///
     /// The copy is what makes an entry's weight and charge its true size: a
     /// range a store returns may be a slice of a larger coalesced read, which

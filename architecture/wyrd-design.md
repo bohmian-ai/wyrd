@@ -3509,9 +3509,12 @@ complicates recovery for negligible authoring benefit, so v1 refuses
 it. Presigned upload URLs are tenant-scoped, `PUT`-only,
 single-artifact, and expire after 3600s.
 
-PostgreSQL coordinates manifests and upload sessions. Every completed
-artifact, envelope, and deletion is also a row in `bifrost.storage.objects`
-(see the Bifrost authority), the durable object record. Card reads never
+PostgreSQL coordinates manifests and upload sessions. Every confirmed
+physical creation or deletion of an artifact, envelope, or File is also a row
+in `bifrost.storage.objects` (see the Bifrost authority), the durable object
+record. A standalone completed File bound to no Card is deleted through
+`DELETE /v1/storage/files/{upload_id}` under an explicit `storage:delete`
+grant; a Card's files are deleted only with the Card. Card reads never
 query Bifrost: Card listing, hydration, downloads, verifier Card resolution,
 workspace Artifact files, and drift baseline fitting serve a Card's
 declared files that storage completed, from its PostgreSQL manifest, read in

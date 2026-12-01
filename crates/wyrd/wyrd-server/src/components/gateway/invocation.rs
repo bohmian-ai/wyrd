@@ -58,7 +58,6 @@ use crate::app::metrics::{
 };
 use crate::audit;
 use crate::components::auth::Caller;
-use crate::components::storage::inventory::ObjectInventory;
 use crate::http::error::permission_deny_reason_to_wyrd;
 use crate::scribe_outbox::ScribeSink;
 use crate::state::AppState;
@@ -1320,26 +1319,16 @@ impl<'a> GatewayInvocation<'a> {
             if let Some(drop) = unavailable {
                 capture.drop_payload(drop);
             }
-            let objects = match tokio::time::timeout_at(call.deadline, capture.persist(state)).await
-            {
-                Ok(Ok(objects)) => objects,
-                Ok(Err(drop)) => {
-                    capture.drop_payload(drop);
-                    Vec::new()
-                }
-                Err(_) => {
-                    capture.drop_payload(CaptureDrop::Unavailable);
-                    Vec::new()
-                }
-            };
-            Ok((capture, objects))
+            match tokio::time::timeout_at(call.deadline, capture.persist(state)).await {
+                Ok(Ok(())) => {}
+                Ok(Err(drop)) => capture.drop_payload(drop),
+                Err(_) => capture.drop_payload(CaptureDrop::Unavailable),
+            }
+            Ok(capture)
         }
         .instrument(tracing::debug_span!("gateway.capture"));
         let result = match work.await {
-            Ok((mut capture, objects)) => {
-                // The retained objects' intake rides the outbox beside the
-                // record and, like it, never waits.
-                ObjectInventory::new(state).stage(tenant, capture.attribution(), &objects);
+            Ok(mut capture) => {
                 let payload = capture.payload_drop();
                 let staged = match (&call.capture_slot, capture.take_custody()) {
                     (Some(slot), Some(custody)) => {

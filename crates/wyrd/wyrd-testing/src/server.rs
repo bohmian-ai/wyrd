@@ -2756,6 +2756,44 @@ impl WyrdTestServer {
         &self.inner.state
     }
 
+    /// Records one confirmed effect on the managed object at `path` through
+    /// the server's shared storage recorder, exactly as a storage writer
+    /// would after its backend confirmed it, and waits until the inventory
+    /// accepts the fact.
+    ///
+    /// Tests use it to replay a fact that lands late, such as a completion
+    /// acknowledged after its Card was deleted, without touching the bytes.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`WyrdTestServerError::Io`] when `path` is never recorded,
+    /// the inventory is full or unbound, or the fact is not acknowledged.
+    pub async fn record_object_for_test(
+        &self,
+        path: &wyrd_storage::tenant_path::ValidatedPath,
+        state: wyrd_spec::storage::ObjectState,
+        size_bytes: u64,
+        detail: wyrd_spec::storage::ObjectDetail,
+    ) -> Result<(), WyrdTestServerError> {
+        let io = |error: &dyn std::fmt::Display| WyrdTestServerError::Io(error.to_string());
+        let pending = self
+            .inner
+            .state
+            .storage
+            .reserve_fact(path)
+            .map_err(|error| io(&error))?
+            .ok_or_else(|| io(&format!("{} is never recorded", path.full)))?;
+        let mut acks = wyrd_storage::recorded::ObjectAcks::default();
+        acks.push(Some(
+            pending
+                .confirm(state, size_bytes, detail)
+                .ok_or_else(|| io(&"the inventory recorder is unbound"))?,
+        ));
+        acks.wait(Duration::from_secs(30))
+            .await
+            .map_err(|error| io(&error))
+    }
+
     /// Reclaim expired Forge attempts through a production worker instance.
     ///
     /// # Errors

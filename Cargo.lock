@@ -11271,6 +11271,7 @@ dependencies = [
 name = "wyrd-storage"
 version = "0.4.2"
 dependencies = [
+ "async-trait",
  "base64 0.22.1",
  "bytes",
  "chrono",
@@ -11295,6 +11296,7 @@ dependencies = [
  "wiremock",
  "workspace-hack",
  "wyrd-dev-fixtures",
+ "wyrd-runtime",
  "wyrd-spec",
  "wyrd-sql",
  "wyrd-testing",

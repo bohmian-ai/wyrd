@@ -217,6 +217,13 @@ pub enum Resource {
     /// Reading it reveals how much data the tenant sent, never the data
     /// itself. The built-in `admin` role reaches it through its wildcard.
     Usage,
+    /// Deletion of the tenant's standalone completed Files.
+    ///
+    /// Only a grant that names `storage:delete` authorizes it: a wildcard or
+    /// any other broad grant, including the built-in `admin` role's, never
+    /// does, so an administrator holds it only when it is explicitly
+    /// assigned. Uploading or using a File (`verifier:run`) never implies it.
+    Storage,
     /// One of several resources.
     // `no_recursion` stops OpenAPI schema collection from re-entering
     // `Resource`; the variant still references it by name.
@@ -342,6 +349,7 @@ impl Resource {
             Self::Tool => "tool",
             Self::Analytics => "analytics",
             Self::Usage => "usage",
+            Self::Storage => "storage",
             Self::Wildcard => "wildcard",
             Self::AnyOf(_) => return None,
         })
@@ -406,10 +414,41 @@ impl Permission {
     /// Subsumption is [`Self::covers`] except that an `all`-scoped grant never
     /// subsumes an explicit gateway grant: `all` reaches only `open`
     /// deployments, while the explicit grant is the only one reaching a
-    /// `granted` deployment. Requirement matching still uses `covers`.
+    /// `granted` deployment. Likewise a grant never subsumes an
+    /// [`Self::explicit_only`] grant it does not [`Self::names`], since only
+    /// the naming grant authorizes that operation. Requirement matching still
+    /// uses `covers`.
     #[must_use]
     pub fn subsumes(&self, other: &Permission) -> bool {
-        self.covers(other) && !(self.scope == PermissionScope::All && other.scope.is_gateway())
+        self.covers(other)
+            && !(self.scope == PermissionScope::All && other.scope.is_gateway())
+            && (!other.explicit_only() || self.names(other))
+    }
+
+    /// True when this grant lists every resource and action `other` lists,
+    /// member by member, rather than reaching them through a wildcard.
+    #[must_use]
+    pub fn names(&self, other: &Permission) -> bool {
+        let resources = self.resource.members();
+        let actions = self.action.members();
+        other
+            .resource
+            .members()
+            .iter()
+            .all(|resource| resources.contains(resource))
+            && other
+                .action
+                .members()
+                .iter()
+                .all(|action| actions.contains(action))
+    }
+
+    /// True when this grant reaches an operation only a grant naming it may
+    /// authorize: today `storage:*`, whose deletion must be explicitly
+    /// assigned.
+    #[must_use]
+    pub fn explicit_only(&self) -> bool {
+        self.resource.members().contains(&&Resource::Storage)
     }
 
     /// Rejects a permission whose object scope cannot apply to its operation.
@@ -1091,6 +1130,19 @@ impl Permission {
         }
     }
 
+    /// Delete one of the tenant's standalone completed Files.
+    ///
+    /// Authorization requires a grant that names it, as
+    /// [`PermissionSet::contains`] decides; a wildcard never suffices.
+    #[must_use]
+    pub const fn storage_delete() -> Self {
+        Self {
+            resource: Resource::Storage,
+            action: Action::Delete,
+            scope: PermissionScope::All,
+        }
+    }
+
     /// All permissions.
     #[must_use]
     pub const fn wildcard() -> Self {
@@ -1170,6 +1222,7 @@ fn parse_resource(value: &str) -> Result<Resource, PermissionParseError> {
         "tool" => Resource::Tool,
         "analytics" => Resource::Analytics,
         "usage" => Resource::Usage,
+        "storage" => Resource::Storage,
         "wildcard" => Resource::Wildcard,
         _ => return Err(PermissionParseError),
     })
@@ -1239,9 +1292,16 @@ impl PermissionSet {
     }
 
     /// True if the set covers `required`.
+    ///
+    /// An operation whose authority must be explicitly assigned, such as
+    /// [`Permission::storage_delete`], is covered only by a grant that
+    /// [`Permission::names`] it, so a broad grant like the built-in `admin`
+    /// wildcard never reaches it. A grant listing it in an `AnyOf` names it.
     #[must_use]
     pub fn contains(&self, required: &Permission) -> bool {
-        self.0.iter().any(|permission| permission.covers(required))
+        self.0.iter().any(|permission| {
+            permission.covers(required) && (!required.explicit_only() || permission.names(required))
+        })
     }
 
     /// True if a grant naming specific objects, not [`PermissionScope::All`],
@@ -1281,6 +1341,10 @@ impl PermissionSet {
     /// yields the other grant, and a schema grant meeting a table grant in that
     /// schema yields the table grant.
     ///
+    /// An [`Permission::explicit_only`] meet survives only when both sides
+    /// name it, so a delegated token never turns a wildcard into an explicit
+    /// assignment.
+    ///
     /// The one meet no scope can state is `all` against an explicit gateway
     /// grant: `all` reaches only `open` deployments, so their shared authority
     /// is "that deployment, only while it is open". Such a meet is accepted only
@@ -1319,7 +1383,10 @@ impl PermissionSet {
                             action: action.clone(),
                             scope: scope.clone(),
                         };
-                        if permission.validate().is_err() {
+                        if permission.validate().is_err()
+                            || (permission.explicit_only()
+                                && !(left.names(&permission) && right.names(&permission)))
+                        {
                             continue;
                         }
                         if conditional {
@@ -1413,6 +1480,7 @@ mod tests {
             Resource::IdentityConnections,
             Resource::PersonalCredentials,
             Resource::TableExpiration,
+            Resource::Storage,
             Resource::AnyOf(vec![Resource::Operators, Resource::Triggers]),
             Resource::Wildcard,
         ];
@@ -2249,6 +2317,58 @@ mod tests {
 
         // A scoped grant never satisfies an object-wide requirement.
         assert!(!logs_schema_grant().covers(&Permission::bifrost_query_read()));
+    }
+
+    /// Only a grant naming `storage:delete` contains it: the admin wildcard, a
+    /// resource wildcard and an action wildcard cover it but never name it,
+    /// while a direct grant or an `AnyOf` member does, beside a wildcard too.
+    ///
+    /// # Panics
+    /// Panics when a broad grant names the permission or a naming grant does
+    /// not.
+    #[test]
+    fn contains_admits_only_a_grant_naming_storage_delete() {
+        let grant = |resource, action| Permission {
+            resource,
+            action,
+            scope: PermissionScope::All,
+        };
+        let required = Permission::storage_delete();
+        let broad = [
+            Permission::wildcard(),
+            grant(Resource::Wildcard, Action::Delete),
+            grant(Resource::Storage, Action::Wildcard),
+            Permission::verifier_run_any(),
+        ];
+        for grant in broad {
+            let set = PermissionSet::from_iter([grant.clone()]);
+            assert!(!set.contains(&required), "{grant} must not name it");
+        }
+        let named = [
+            Permission::storage_delete(),
+            grant(
+                Resource::AnyOf(vec![Resource::Usage, Resource::Storage]),
+                Action::AnyOf(vec![Action::Read, Action::Delete]),
+            ),
+        ];
+        for grant in named {
+            let set = PermissionSet::from_iter([Permission::wildcard(), grant.clone()]);
+            assert!(set.contains(&required), "{grant} names it");
+        }
+
+        // Delegation never turns a wildcard into an explicit assignment, and
+        // keeps one both sides name.
+        let admin = PermissionSet::from_iter([Permission::wildcard()]);
+        let asked = PermissionSet::from_iter([required.clone()]);
+        let minted = admin
+            .intersection(&asked)
+            .expect("the meet is representable");
+        assert!(!minted.contains(&required));
+        let assigned = PermissionSet::from_iter([Permission::wildcard(), required.clone()]);
+        let minted = assigned
+            .intersection(&asked)
+            .expect("the meet is representable");
+        assert!(minted.contains(&required));
     }
 
     /// Proves coarse operation admission and authoritative object coverage are

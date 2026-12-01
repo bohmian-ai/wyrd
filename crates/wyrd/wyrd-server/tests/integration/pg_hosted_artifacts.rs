@@ -516,7 +516,11 @@ async fn artifact_reads_refuse_before_use() {
     let storage = &registered.server.state().storage;
     for tampered in [&b"alpha\nbetA\n"[..], b"alpha\nbeta\ngamma\n"] {
         storage
-            .put_object(&object, tampered.to_vec())
+            .put_object(
+                &object,
+                tampered.to_vec(),
+                wyrd_spec::storage::ObjectDetail::default(),
+            )
             .await
             .expect("tamper");
         refused(readable.artifact(card, Some("notes.txt")).await);
@@ -649,7 +653,11 @@ async fn workspaces_stream_evidence_to_disk() {
     server
         .state()
         .storage
-        .put_object(&object, tampered)
+        .put_object(
+            &object,
+            tampered,
+            wyrd_spec::storage::ObjectDetail::default(),
+        )
         .await
         .expect("tamper");
     let refused = workspaces.open(&files, &evidence).await.map(drop);

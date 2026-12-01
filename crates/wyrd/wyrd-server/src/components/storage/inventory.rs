@@ -1,28 +1,27 @@
-//! The server's one owner of `bifrost.storage.objects`, the completed-object
+//! The server's one owner of `bifrost.storage.objects`, the physical object
 //! inventory.
 //!
-//! Completion, Card reconciliation, and envelope writes record each object
-//! through [`ObjectInventory::record`], which stages the row on the process
-//! Scribe outbox and waits, within half the request timeout, for that row's
-//! own acknowledgement; no other producer waits on it. Card deletion records
-//! one `deleted` row the same way. Card reads never consult it: they serve
-//! files from the Card's PostgreSQL manifest. One Card's recorded objects read
-//! back through [`ObjectInventory::card_objects`], and one completed
-//! verification File resolves through [`ObjectInventory::file_object`], under
-//! a SYSTEM principal granted only this table, after the caller's domain
+//! Facts are produced only by the shared storage boundary
+//! (`wyrd_storage::RecordedObjectStore` and its completion and deletion
+//! callers), which stages each confirmed effect as a [`StagedObject`]; this
+//! module projects it as one [`ScribeWrite::Object`] row. Card reads never
+//! consult the table: they serve files from the Card's PostgreSQL manifest.
+//! One Card's recorded objects read back through
+//! [`ObjectInventory::card_objects`], one completed verification File
+//! resolves through [`ObjectInventory::file_object`], and standalone stored
+//! bytes sum through [`ObjectInventory::stored_bytes`], under a SYSTEM
+//! principal granted only this table, after the caller's domain
 //! authorization; an absent row is retryable readiness, never proof of
 //! deletion.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, LazyLock, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use arrow::array::{Array as _, AsArray as _, RecordBatch};
 use arrow::datatypes::{DataType, Field, Int64Type, Schema, SchemaRef};
 use base64::Engine as _;
-use chrono::{DateTime, Utc};
 use sha2::{Digest as _, Sha256};
-use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 use vala_bifrost_redux::catalog::TableRef;
 use vala_bifrost_redux::namespaces::BifrostNamespace;
@@ -30,12 +29,14 @@ use vala_bifrost_redux::tables::DomainTable as _;
 use vala_bifrost_redux::tables::staged::{Cell, StagedRow};
 use vala_bifrost_redux::tables::storage::{INTAKE_ID, ObjectsTable};
 pub use vala_bifrost_redux::tables::storage::{ObjectOrigin, ObjectState};
+use wyrd_runtime::objects::StagedObject;
 use wyrd_runtime::principal::PrincipalId;
 use wyrd_spec::DataTenantId;
 use wyrd_spec::auth::{Attribution, Sha256Hex};
 use wyrd_spec::error::WyrdError;
 use wyrd_spec::ids::CardUid;
 use wyrd_spec::registry::{RelativeArtifactPath, StoredArtifactEntry};
+use wyrd_spec::storage::ObjectFact;
 use wyrd_spec::vala::BifrostError;
 use wyrd_spec::vala::api::BifrostQueryRequest;
 use wyrd_spec::vala::managed_columns::{RUN_ID, SUBJECT_CARD_UID, WORKLOAD_CARD_UID};
@@ -63,132 +64,80 @@ static SCHEMA: LazyLock<SchemaRef> = LazyLock::new(|| {
     Arc::new(Schema::new(fields))
 });
 
-/// One object fact to record.
-#[derive(Debug, Clone)]
-pub struct ObjectFact {
-    /// Tenant-qualified stored object path, the object's logical identity.
-    pub storage_path: String,
-    /// Upload session that completed the object; `None` for an envelope.
-    pub upload_id: Option<String>,
-    /// Configured storage backend spelling.
-    pub backend: String,
-    /// Declared SHA-256 as storage's base64; `None` for an envelope or a
-    /// deletion.
-    pub sha256: Option<String>,
-    /// Stored byte length.
-    pub size_bytes: i64,
-    /// Content type, when known.
-    pub content_type: Option<String>,
-    /// Server-side-encryption marker, when known.
-    pub sse_marker: Option<String>,
-    /// Where the object came from.
-    pub origin: ObjectOrigin,
-    /// Owning Card, stored as the row's `subject_card_uid`.
-    pub card_uid: Option<CardUid>,
-    /// Card-relative path; `None` for an envelope or deletion.
-    pub relative_path: Option<String>,
-    /// Completion or deletion.
-    pub state: ObjectState,
-    /// The logical completion that accepted this object, set only by its
-    /// completion owner; `None` for reconciliation, envelopes, and deletions.
-    pub intake: Option<ObjectIntake>,
-}
-
-/// The stable identity of one accepted object intake.
+/// The Scribe batch identity every submission of object intake `id`
+/// carries.
 ///
 /// Usage accounting counts an object's content once per intake. Every retry
-/// of one completion carries the same identity and instant, so its inventory
-/// row is identical and travels under one Scribe batch fence
-/// ([`Self::batch_key`]), which absorbs the resubmission instead of counting
-/// it again.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ObjectIntake {
-    /// The completing upload's id.
-    pub id: String,
-    /// The completion's durable instant, stamped as the row's `recorded_at`.
-    pub accepted_at: DateTime<Utc>,
+/// of one intake carries the same identity and confirmed-effect instant, so
+/// its row is identical and travels under one batch fence, which absorbs
+/// the resubmission instead of counting it again.
+#[must_use]
+pub fn intake_batch_key(id: &str) -> uuid::Uuid {
+    let digest: [u8; 32] = Sha256::new()
+        .chain_update(b"wyrd.storage.object-intake.v1\0")
+        .chain_update(id.as_bytes())
+        .finalize()
+        .into();
+    let mut bytes = [0_u8; 16];
+    bytes.copy_from_slice(&digest[..16]);
+    uuid::Builder::from_custom_bytes(bytes).into_uuid()
 }
 
-impl ObjectIntake {
-    /// The Scribe batch identity every submission of intake `id` carries.
-    #[must_use]
-    pub fn batch_key(id: &str) -> uuid::Uuid {
-        let digest: [u8; 32] = Sha256::new()
-            .chain_update(b"wyrd.storage.object-intake.v1\0")
-            .chain_update(id.as_bytes())
-            .finalize()
-            .into();
-        let mut bytes = [0_u8; 16];
-        bytes.copy_from_slice(&digest[..16]);
-        uuid::Builder::from_custom_bytes(bytes).into_uuid()
-    }
+/// `fact` as its staged `bifrost.storage.objects` row.
+///
+/// The projection never fails: the storage boundary's writers supply a
+/// standard-base64 digest, so one that does not decode is recorded null and
+/// logged, and a size beyond `i64` saturates.
+fn object_row(fact: &ObjectFact) -> StagedRow {
+    let sha256 = fact.detail.sha256.as_deref().and_then(|digest| {
+        base64::engine::general_purpose::STANDARD
+            .decode(digest)
+            .map(hex::encode)
+            .inspect_err(|error| {
+                tracing::warn!(%error, path = %fact.storage_path, "an object digest is not base64; it is recorded null");
+            })
+            .ok()
+    });
+    let card_uid = fact.card_uid.as_ref().map(ToString::to_string);
+    let backend = fact.backend.to_string();
+    let cells = SCHEMA
+        .fields()
+        .iter()
+        .map(|field| match field.name().as_str() {
+            "storage_path" => Cell::text(Some(fact.storage_path.as_str())),
+            "upload_id" => Cell::text(fact.detail.upload_id.as_deref()),
+            "backend" => Cell::text(Some(backend.as_str())),
+            "sha256" => Cell::text(sha256.as_deref()),
+            "size_bytes" => Cell::Int(Some(i64::try_from(fact.size_bytes).unwrap_or(i64::MAX))),
+            "content_type" => Cell::text(fact.detail.content_type.as_deref()),
+            "sse_marker" => Cell::text(fact.detail.sse_marker.as_deref()),
+            "origin" => Cell::text(Some(fact.origin.as_str())),
+            SUBJECT_CARD_UID => Cell::text(card_uid.as_deref()),
+            "relative_path" => Cell::text(fact.relative_path.as_deref()),
+            "state" => Cell::text(Some(fact.state.as_str())),
+            INTAKE_ID => Cell::text(fact.detail.intake_id.as_deref()),
+            "recorded_at" => Cell::Micros(Some(fact.recorded_at.timestamp_micros())),
+            // Shared dimensions and the workload and run columns.
+            _ => Cell::text(None::<&str>),
+        })
+        .collect();
+    StagedRow::new(Arc::clone(&SCHEMA), cells)
+        .expect("invariant: every object cell matches the inventory schema it is built from")
 }
 
-impl ObjectFact {
-    /// The deletion of every object of `card_uid`, recorded at its envelope
-    /// path so it lanes and dedupes like the Card's other rows.
-    pub fn deleted(card_uid: &CardUid, storage_path: String, backend: String) -> Self {
-        Self {
-            storage_path,
-            upload_id: None,
-            backend,
-            sha256: None,
-            size_bytes: 0,
-            content_type: None,
-            sse_marker: None,
-            origin: ObjectOrigin::CardEnvelope,
-            card_uid: Some(card_uid.clone()),
-            relative_path: None,
-            state: ObjectState::Deleted,
-            intake: None,
+impl From<StagedObject> for ScribeWrite {
+    /// Projects one confirmed effect as its inventory row, stamped with the
+    /// writer's attribution and carrying its acknowledgement sender.
+    fn from(staged: StagedObject) -> Self {
+        Self::Object {
+            row: object_row(&staged.fact),
+            attribution: staged
+                .fact
+                .detail
+                .attribution
+                .unwrap_or_else(Attribution::unresolved),
+            acked: Mutex::new(Some(staged.acked)),
         }
-    }
-
-    /// This fact as its staged row, stamped `recorded_at` with its intake's
-    /// accepted instant, else now.
-    ///
-    /// # Errors
-    /// Returns an internal error when the digest is not base64 or a value
-    /// does not fit its column.
-    pub(crate) fn row(&self) -> Result<StagedRow, WyrdError> {
-        let sha256 = self
-            .sha256
-            .as_deref()
-            .map(|digest| {
-                base64::engine::general_purpose::STANDARD
-                    .decode(digest)
-                    .map(hex::encode)
-                    .map_err(|error| WyrdError::internal(format!("object digest: {error}")))
-            })
-            .transpose()?;
-        let card_uid = self.card_uid.as_ref().map(ToString::to_string);
-        let recorded_at = self
-            .intake
-            .as_ref()
-            .map_or_else(Utc::now, |intake| intake.accepted_at);
-        let cells = SCHEMA
-            .fields()
-            .iter()
-            .map(|field| match field.name().as_str() {
-                "storage_path" => Cell::text(Some(self.storage_path.as_str())),
-                "upload_id" => Cell::text(self.upload_id.as_deref()),
-                "backend" => Cell::text(Some(self.backend.as_str())),
-                "sha256" => Cell::text(sha256.as_deref()),
-                "size_bytes" => Cell::Int(Some(self.size_bytes)),
-                "content_type" => Cell::text(self.content_type.as_deref()),
-                "sse_marker" => Cell::text(self.sse_marker.as_deref()),
-                "origin" => Cell::text(Some(self.origin.as_str())),
-                SUBJECT_CARD_UID => Cell::text(card_uid.as_deref()),
-                "relative_path" => Cell::text(self.relative_path.as_deref()),
-                "state" => Cell::text(Some(self.state.as_str())),
-                INTAKE_ID => Cell::text(self.intake.as_ref().map(|intake| intake.id.as_str())),
-                "recorded_at" => Cell::Micros(Some(recorded_at.timestamp_micros())),
-                // Shared dimensions and the workload and run columns.
-                _ => Cell::text(None::<&str>),
-            })
-            .collect();
-        StagedRow::new(Arc::clone(&SCHEMA), cells)
-            .map_err(|error| WyrdError::internal(format!("object row: {error}")))
     }
 }
 
@@ -231,107 +180,10 @@ impl<'s> ObjectInventory<'s> {
         self
     }
 
-    /// Longest an inventory write or read waits: half the request timeout,
-    /// so the request ends inside its own deadline.
+    /// Longest an inventory read waits: half the request timeout, so the
+    /// request ends inside its own deadline.
     fn budget(&self) -> Duration {
         self.state.settings.limits.timeout / 2
-    }
-
-    /// Record `facts` for `tenant` under `attribution` and wait for each
-    /// row's own Scribe acknowledgement.
-    ///
-    /// Each row is staged on its own reserved outbox slot, so unreserved
-    /// audit traffic cannot shed it; a full reserved share makes the call
-    /// wait for a slot instead.
-    ///
-    /// # Errors
-    /// Returns `WYRD_VALA_503_BIFROST_WRITER_UNAVAILABLE` when a row gets no
-    /// reserved slot, or is rejected, dropped, or unacknowledged, within
-    /// [`Self::budget`];
-    /// the outcome is unknown and the caller retries. Returns an internal
-    /// error when a fact cannot be projected.
-    #[tracing::instrument(skip_all, fields(%tenant, rows = facts.len()))]
-    pub async fn record(
-        &self,
-        tenant: DataTenantId,
-        attribution: Attribution,
-        facts: &[ObjectFact],
-    ) -> Result<(), WyrdError> {
-        let outbox = self.state.bifrost.scribe_outbox();
-        let deadline = Instant::now() + self.budget();
-        let unavailable = || {
-            WyrdError::from(BifrostError::WriterUnavailable {
-                table: OBJECTS.to_owned(),
-            })
-        };
-        let mut acks = Vec::with_capacity(facts.len());
-        for fact in facts {
-            let row = fact.row()?;
-            let slot = outbox.reserve_until(1, deadline).await.map_err(|full| {
-                tracing::warn!(
-                    admitted = full.admitted,
-                    limit = full.limit,
-                    unit = full.unit,
-                    "an object inventory write got no reserved slot"
-                );
-                unavailable()
-            })?;
-            let (sender, ack) = oneshot::channel();
-            slot.stage(
-                tenant,
-                ScribeWrite::Object {
-                    row,
-                    attribution,
-                    acked: Mutex::new(Some(sender)),
-                },
-            );
-            acks.push(ack);
-        }
-        let acked =
-            tokio::time::timeout_at(deadline.into(), futures_util::future::try_join_all(acks));
-        match acked.await {
-            Ok(Ok(_)) => Ok(()),
-            outcome => {
-                tracing::warn!(
-                    timed_out = outcome.is_err(),
-                    "an object inventory write was not acknowledged"
-                );
-                Err(unavailable())
-            }
-        }
-    }
-
-    /// Stage `facts` for `tenant` under `attribution` without waiting, for a
-    /// producer whose own write never waits, such as a Gateway capture.
-    ///
-    /// Each row travels like the producer's record: unreserved, so the
-    /// outbox may shed it under the same pressure, and a fact that cannot be
-    /// projected is logged and dropped.
-    pub(crate) fn stage(
-        &self,
-        tenant: DataTenantId,
-        attribution: Attribution,
-        facts: &[ObjectFact],
-    ) {
-        let outbox = self.state.bifrost.scribe_outbox();
-        for fact in facts {
-            match fact.row() {
-                Ok(row) => {
-                    // A shed row is counted by the outbox itself.
-                    outbox.stage(
-                        tenant,
-                        ScribeWrite::Object {
-                            row,
-                            attribution,
-                            acked: Mutex::new(None),
-                        },
-                    );
-                }
-                Err(error) => {
-                    tracing::warn!(%error, "an object inventory fact does not project; it is dropped");
-                }
-            }
-        }
     }
 
     /// Read `card_uid`'s recorded objects in `tenant`, after the caller's
@@ -401,8 +253,10 @@ impl<'s> ObjectInventory<'s> {
         Self::file_fold(tenant, size_bytes, &batches)
     }
 
-    /// Stored bytes of `tenant`'s objects that still exist: each completed
-    /// path counted once, unless a deletion names its path or its Card.
+    /// Stored bytes of `tenant`'s standalone objects that still exist: each
+    /// completed path counted once, unless a deletion names its path or its
+    /// Card. Bifrost data and metadata files are excluded; their storage is
+    /// included in Bifrost ingress.
     ///
     /// One aggregate over the whole inventory, since an object stored in
     /// any period is still held now. A tenant that never recorded an object
@@ -458,6 +312,12 @@ impl<'s> ObjectInventory<'s> {
     fn stored_bytes_sql() -> String {
         let deleted = ObservationWindow::text(ObjectState::Deleted.as_str());
         let completed = ObservationWindow::text(ObjectState::Completed.as_str());
+        let bifrost = ObjectOrigin::ALL
+            .into_iter()
+            .filter(|origin| origin.is_bifrost())
+            .map(|origin| ObservationWindow::text(origin.as_str()))
+            .collect::<Vec<_>>()
+            .join(", ");
         format!(
             "SELECT CAST(COALESCE(SUM(size_bytes), 0) AS BIGINT) AS bytes FROM ( \
              SELECT MAX(CASE WHEN state = {completed} AND NOT card_deleted \
@@ -466,7 +326,7 @@ impl<'s> ObjectInventory<'s> {
              FROM (SELECT storage_path, size_bytes, state, \
              subject_card_uid IS NOT NULL AND MAX(CASE WHEN state = {deleted} \
              THEN 1 ELSE 0 END) OVER (PARTITION BY subject_card_uid) = 1 AS card_deleted \
-             FROM {OBJECTS}) AS facts \
+             FROM {OBJECTS} WHERE origin NOT IN ({bifrost})) AS facts \
              GROUP BY storage_path) AS paths \
              WHERE path_deleted = 0"
         )

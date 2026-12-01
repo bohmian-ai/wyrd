@@ -197,6 +197,15 @@ pub mod storage {
             remediation = "Inspect upload status; only pending uploads can be completed or aborted."
         )]
         UploadNotPending,
+        /// A standalone File deletion named a Card-owned upload.
+        #[error("upload belongs to a Card")]
+        #[wyrd_error(
+            code = "WYRD_STORAGE_409_UPLOAD_CARD_OWNED",
+            status = 409,
+            title = "Card files are deleted with their Card",
+            remediation = "Delete the owning Card through its Card deletion operation; only standalone Files are deleted by upload id."
+        )]
+        UploadCardOwned,
         /// Backend encryption verification failed.
         #[error("encryption required but backend HEAD did not advertise SSE")]
         #[wyrd_error(
@@ -5793,6 +5802,11 @@ mod error_storage_tests {
                     "Cannot complete or abort a terminal upload",
                 ),
                 (
+                    "WYRD_STORAGE_409_UPLOAD_CARD_OWNED",
+                    409,
+                    "Card files are deleted with their Card",
+                ),
+                (
                     "WYRD_STORAGE_409_ENCRYPTION_MISSING",
                     409,
                     "Server-side encryption verification failed",
@@ -5897,6 +5911,7 @@ mod error_storage_tests {
             },
             WyrdStorageError::UploadNotFound,
             WyrdStorageError::UploadNotPending,
+            WyrdStorageError::UploadCardOwned,
             WyrdStorageError::EncryptionMissing,
             WyrdStorageError::PreconditionFailed,
             WyrdStorageError::RangeNotSatisfiable,

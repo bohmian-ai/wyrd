@@ -36,8 +36,6 @@ use super::HostedLimits;
 use super::tools::invocation;
 use super::workspace::{Frozen, Workspace};
 use crate::components::auth::Caller;
-use crate::components::storage::inventory::ObjectInventory;
-use crate::components::storage::routes::completed_file;
 use crate::components::verification::service::VerificationControl;
 use crate::state::AppState;
 use crate::verification::state::{
@@ -202,15 +200,12 @@ impl<'a> Publications<'a> {
     }
 
     /// Store `bytes`, whose digest is `sha256`, as one verification File
-    /// through the storage owner's validated server-side put, record it in
-    /// the object inventory in the background, and return its verified
+    /// through the storage owner's validated server-side put, which records
+    /// it in the object inventory without waiting, and return its verified
     /// descriptor.
     ///
-    /// The inventory write never gates the publication: a failure is logged
-    /// and the File's descriptor still names its bytes.
-    ///
     /// # Errors
-    /// Returns the storage failure or an inventory fact that cannot be built.
+    /// Returns the storage failure.
     async fn complete(
         &self,
         sha256: Sha256Hex,
@@ -219,21 +214,14 @@ impl<'a> Publications<'a> {
         let caller = StorageCaller {
             data_tenant_id: self.caller.data_tenant_id,
         };
-        let file = put_file(&self.state.storage, &caller, &sha256, bytes).await?;
-        let fact = completed_file(self.state, &file.upload_id, &file.stored)?;
-        let (state, tenant, attribution) = (
-            self.state.clone(),
-            self.caller.data_tenant_id,
+        let file = put_file(
+            &self.state.storage,
+            &caller,
+            &sha256,
+            bytes,
             self.caller.attribution(),
-        );
-        tokio::spawn(async move {
-            if let Err(error) = ObjectInventory::new(&state)
-                .record(tenant, attribution, &[fact])
-                .await
-            {
-                tracing::warn!(%error, "a publication file's inventory fact was not recorded");
-            }
-        });
+        )
+        .await?;
         Ok(file.stored)
     }
 

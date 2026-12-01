@@ -571,6 +571,31 @@ pub async fn mark_aborted_if_open(
     Ok(result.rows_affected())
 }
 
+/// Delete standalone File upload `id`, the File's only metadata, once its
+/// object is gone.
+///
+/// A Card-owned upload is never deleted here. Returns whether a row was
+/// deleted; zero means it was already gone, which a retried deletion treats
+/// as done.
+///
+/// # Errors
+/// Returns [`SqlError`] when Postgres rejects the delete.
+pub async fn delete_file_upload(conn: &mut TenantConn<'_>, id: Uuid) -> Result<bool, SqlError> {
+    let result = sqlx::query(
+        r"
+        DELETE FROM wyrd.storage_multipart_uploads
+        WHERE id = $1
+          AND card_uid IS NULL
+        ",
+    )
+    .bind(id)
+    .execute(&mut **conn.transaction())
+    .await
+    .map_err(SqlError::from)?;
+
+    Ok(result.rows_affected() == 1)
+}
+
 /// Mark an upload as failed.
 ///
 /// # Errors

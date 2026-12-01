@@ -975,6 +975,14 @@ PermissionScope is a closed domain-tagged union:
 tenant's accepted-ingress totals, freshness and stored bytes. Each check is
 audited; it never reads another tenant's usage or the delivery queues.
 
+`storage:delete` is explicit-only and `All`-scoped within the verified tenant:
+only a grant that names `storage` and `delete` satisfies it. The built-in
+admin wildcard, any `storage:*` or `*:delete` wildcard, and `verifier:run`
+never do, and delegation never mints it from a wildcard. It authorizes
+`DELETE /v1/storage/files/{upload_id}` for a completed File bound to no Card;
+another tenant's File is not found and a Card-owned File is refused. Each
+check is audited.
+
 Bindings apply only to compatible operations at that scope or its applicable
 descendants. Reject unknown, cross-tenant and wholly inapplicable assignments;
 never promote missing or incompatible scope to All. Resource, action and scope

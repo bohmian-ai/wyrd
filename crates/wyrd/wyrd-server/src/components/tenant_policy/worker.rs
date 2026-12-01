@@ -1,9 +1,9 @@
 //! The background budget measurement refresh.
 //!
-//! Once its previous batch is all started, the worker claims the next batch
-//! of at most [`BATCH`] oldest due budget tenants, each for [`LEASE`], in one
-//! short transaction that commits before measuring, and measures at most
-//! [`CONCURRENCY`] at once. Each measurement has [`ATTEMPT`] to finish; no
+//! Every [`SWEEP`] the worker claims only as many oldest due budget tenants
+//! as it has free execution slots, at most [`CONCURRENCY`] measuring at
+//! once, each for [`LEASE`], in one short transaction that commits before
+//! measuring, so a lease starts when its measurement does. Each measurement has [`ATTEMPT`] to finish; no
 //! database lock is held while it runs. Every [`SWEEP`] the successful
 //! results publish in bulk, at most [`BATCH`] per statement: each only under
 //! its still-live claim and still-effective revision, scheduling its next
@@ -13,7 +13,6 @@
 //! same scheduling. Tenants are discovered from their scheduling rows, never from
 //! requests or replica caches.
 
-use std::collections::VecDeque;
 use std::future::Future;
 use std::time::Duration;
 
@@ -40,7 +39,7 @@ const SWEEP: Duration = Duration::from_secs(1);
 /// Most measurements running at once.
 const CONCURRENCY: usize = 8;
 
-/// Most tenants one batch claims, and most results one publish writes.
+/// Most results one publish statement writes.
 const BATCH: usize = 256;
 
 /// How long one measurement may run.
@@ -72,10 +71,9 @@ where
         Self { measure }
     }
 
-    /// Claims, measures and publishes until `shutdown`; queued and
-    /// in-flight claims and unpublished results are dropped and lapse.
+    /// Claims, measures and publishes until `shutdown`; in-flight claims and
+    /// unpublished results are dropped and lapse.
     pub(crate) async fn run(&self, operator: &OperatorPool, shutdown: CancellationToken) {
-        let mut queued = VecDeque::new();
         let mut running = FuturesUnordered::new();
         let mut measured = Vec::new();
         let mut sweep = tokio::time::interval(SWEEP);
@@ -88,25 +86,25 @@ where
                 }
                 _ = sweep.tick() => {
                     publish(operator, &mut measured).await;
-                    if queued.is_empty() {
-                        match claim_due_tenant_policies(
-                            operator,
-                            i64::try_from(BATCH).unwrap_or(i64::MAX),
-                            LEASE.as_secs_f64(),
-                        )
-                        .await
-                        {
-                            Ok(claims) => queued.extend(claims),
-                            Err(error) => tracing::warn!(error = %error, "tenant policy claim failed"),
+                    let free = CONCURRENCY.saturating_sub(running.len());
+                    if free == 0 {
+                        continue;
+                    }
+                    match claim_due_tenant_policies(
+                        operator,
+                        i64::try_from(free).unwrap_or(i64::MAX),
+                        LEASE.as_secs_f64(),
+                    )
+                    .await
+                    {
+                        Ok(claims) => {
+                            for claim in claims {
+                                running.push(self.attempt(operator, claim));
+                            }
                         }
+                        Err(error) => tracing::warn!(error = %error, "tenant policy claim failed"),
                     }
                 }
-            }
-            while running.len() < CONCURRENCY {
-                let Some(claim) = queued.pop_front() else {
-                    break;
-                };
-                running.push(self.attempt(operator, claim));
             }
         }
     }
@@ -240,7 +238,9 @@ mod pg_tests {
     use tracing::Instrument as _;
     use wyrd_testing::StatementCapture;
 
-    use super::{LEASE, PolicyRefresh, publish};
+    use tokio_util::sync::CancellationToken;
+
+    use super::{CONCURRENCY, LEASE, PolicyRefresh, SWEEP, publish};
 
     /// A measurement of `stored_bytes`, stamped with a placeholder revision
     /// the worker must replace.
@@ -411,5 +411,57 @@ mod pg_tests {
             .expect("published count reads");
             assert_eq!(published, if size == 1 { 1 } else { 51 });
         }
+    }
+
+    /// The worker claims only as many tenants as it has free execution
+    /// slots: with every measurement stuck, 20 due tenants leave exactly
+    /// [`CONCURRENCY`] leased across sweeps.
+    ///
+    /// # Panics
+    /// Panics when the fixture fails or the worker claims past its slots.
+    #[tokio::test]
+    async fn claims_never_exceed_free_execution_slots() {
+        let fixture = PgFixture::start().await.expect("fixture starts");
+        let operator = fixture.operator_pool();
+        let superuser = fixture.superuser_pool().expect("superuser pool");
+        let seeded: Vec<Uuid> = sqlx::query_scalar(
+            "INSERT INTO platform.tenants (data_tenant_id, slug, display_name, status)
+             SELECT wyrd.uuid_v7(), 'slots-' || g, 'Slots', 'active'
+               FROM generate_series(1, 20) g
+             RETURNING data_tenant_id",
+        )
+        .fetch_all(&superuser)
+        .await
+        .expect("tenants seed");
+        sqlx::query(
+            "UPDATE wyrd.tenant_policy_snapshots SET has_budget = true
+              WHERE data_tenant_id = ANY($1)",
+        )
+        .bind(&seeded)
+        .execute(&superuser)
+        .await
+        .expect("budgets seed");
+        let shutdown = CancellationToken::new();
+        let refresh = PolicyRefresh::new(|_| std::future::pending());
+        let leased = || async {
+            sqlx::query_scalar::<_, i64>(
+                "SELECT count(*) FROM wyrd.tenant_policy_snapshots WHERE lease_token IS NOT NULL",
+            )
+            .fetch_one(&superuser)
+            .await
+            .expect("leases read")
+        };
+
+        tokio::select! {
+            () = refresh.run(operator, shutdown.clone()) => unreachable!("runs until shutdown"),
+            () = tokio::time::sleep(SWEEP * 3) => {}
+        }
+        shutdown.cancel();
+
+        assert_eq!(
+            leased().await,
+            i64::try_from(CONCURRENCY).expect("small"),
+            "three sweeps claim only the free slots"
+        );
     }
 }

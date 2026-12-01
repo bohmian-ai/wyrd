@@ -13,6 +13,7 @@ use axum::http::{Method, Request, StatusCode};
 use serde_json::{Value, json};
 use uuid::Uuid;
 use wyrd_spec::vala::api::{DataTypeSpec, FieldSpec, RegisterTableRequest};
+use wyrd_sql::queries::tenant_policies::tenant_policy_entries;
 use wyrd_testing::WyrdTestServer;
 
 use super::{
@@ -148,6 +149,71 @@ async fn tenant_and_operator_sources_compose_at_one_revision() {
     assert_eq!(body["resources"]["member_limit"], 50);
     let second = body["revision"].clone();
     assert_ne!(second, first, "a tenant write mints a revision");
+
+    let operator_pool = srv.operator_pool();
+    let entry = tenant_policy_entries(&operator_pool, &[tenant_id.as_uuid()])
+        .await
+        .expect("the policy reads")
+        .remove(0);
+    let budgets = srv
+        .state()
+        .tenant_policies
+        .budgets(&operator_pool, tenant_id)
+        .await
+        .expect("budgets read")
+        .expect("the tenant has a policy");
+    assert!(
+        !entry.has_budget && !budgets.has_budget(),
+        "a member limit is not a byte budget: nothing is measured or refused"
+    );
+
+    for resources in [
+        json!({ "object_storage": { "bytes": 0, "on_exhaustion": "reject" } }),
+        json!({ "bifrost_ingress": { "period": "calendar_day_utc", "bytes": -1 } }),
+        json!({ "object_storage": { "bytes": "1000" } }),
+    ] {
+        let (status, body) = tenant(
+            &srv,
+            &admin,
+            Method::PUT,
+            "/v1/tenant/policy/resources",
+            Some(json!({ "expected_revision": second, "resources": resources })),
+        )
+        .await;
+        assert_eq!(
+            (status, code(&body)),
+            (StatusCode::BAD_REQUEST, "WYRD_SPEC_400_VALIDATION"),
+            "a malformed amount is refused: {body}"
+        );
+    }
+    let (status, body) = tenant(
+        &srv,
+        &admin,
+        Method::PUT,
+        "/v1/tenant/policy/resources",
+        Some(json!({
+            "expected_revision": second,
+            "resources": { "member_limit": 40 },
+            "padding": "x".repeat(1_048_576),
+        })),
+    )
+    .await;
+    assert_eq!(
+        (status, code(&body)),
+        (
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "WYRD_SPEC_413_PAYLOAD_TOO_LARGE"
+        ),
+        "the shared request body limit applies: {body}"
+    );
+    let (status, body) = tenant(&srv, &admin, Method::GET, "/v1/tenant/policy", None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["revision"], second, "a refused write changes nothing");
+    assert_eq!(body["document"]["spec"]["resources"]["member_limit"], 50);
+    assert_eq!(
+        body["document"]["spec"]["resources"]["object_storage"],
+        Value::Null
+    );
 
     for resources in [
         json!({ "member_limit": 40 }),
@@ -427,6 +493,33 @@ async fn member_limit_refuses_users_and_pricing_is_operator_scheduled() {
         "pricing applies from next month"
     );
     assert_eq!(body["next"]["document"]["spec"]["base_fee"], "12.5");
+    let scheduled = body["next"]["revision"].clone();
+    for spec in [
+        json!({ "currency": "USD", "base_fee": "-1" }),
+        json!({ "currency": "USD", "base_fee": "1e3" }),
+        json!({ "currency": "USD", "base_fee": 12.5 }),
+    ] {
+        let (status, body) = platform(
+            &srv,
+            &session,
+            Method::PUT,
+            &uri,
+            Some(json!({ "schema_version": "1", "spec": spec })),
+        )
+        .await;
+        assert_eq!(
+            (status, code(&body)),
+            (StatusCode::BAD_REQUEST, "WYRD_SPEC_400_VALIDATION"),
+            "a malformed amount is refused: {body}"
+        );
+    }
+    let (status, body) = platform(&srv, &session, Method::GET, &uri, None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body["next"]["revision"], scheduled,
+        "a refused pricing write changes nothing"
+    );
+    assert_eq!(body["next"]["document"]["spec"]["base_fee"], "12.5");
     let (status, body) = platform(
         &srv,
         &session,
@@ -439,17 +532,20 @@ async fn member_limit_refuses_users_and_pricing_is_operator_scheduled() {
     assert_eq!(body["next"], Value::Null, "pricing never crosses tenants");
 }
 
-/// From real startup, the background refresh claims a newly budgeted tenant
-/// that no request asked about, measures it through the Usage owner and
-/// publishes the measurement for the new revision; the replica's cached
-/// budgets follow both commits through the policy listener while every read
-/// stays a hit. The measured standalone storage, which Bifrost files do not
-/// enter, is the inventory's and exhausts the rejecting capacity budget; the
-/// day's ingress is measured, not assumed zero, and within its budget.
+/// A server started over a budgeted tenant and an unbudgeted one measures
+/// the budgeted tenant with no request asking: the background refresh
+/// claims it, measures it through the Usage owner and publishes the
+/// measurement for its revision, and the replica's cached budgets follow
+/// that commit, and a later disabling write, through the policy listener
+/// while every read stays a hit. The unbudgeted tenant is never measured. The measured standalone
+/// storage, which Bifrost files do not enter, is the inventory's and
+/// exhausts the rejecting capacity budget; the day's ingress is measured,
+/// not assumed zero, and within its budget.
 ///
 /// # Panics
-/// Panics when the listener, the pull or the background measurement does
-/// not settle within its deadline, or a cached read issues SQL.
+/// Panics when the restart, the listener, the pull or the background
+/// measurement does not settle within its deadline, or a cached read
+/// issues SQL.
 #[tokio::test]
 async fn startup_refresh_measures_budget_tenants_and_the_cache_follows_changes() {
     use std::time::{Duration, Instant};
@@ -464,9 +560,67 @@ async fn startup_refresh_measures_budget_tenants_and_the_cache_follows_changes()
     use wyrd_testing::StatementCapture;
 
     let capture = StatementCapture::installed(&["tenant_policy_journey"]);
-    let srv = WyrdTestServer::start_bound().await.expect("server starts");
-    let tenant_id = srv.data_tenant_id();
-    let admin = user(&srv, "budget-admin", &["admin"]).await;
+    let configuring = WyrdTestServer::start_in_process()
+        .await
+        .expect("server starts");
+    let tenant_id = configuring.data_tenant_id();
+    let idle = configuring
+        .seed_tenant("budget-idle")
+        .await
+        .expect("an unbudgeted tenant seeds");
+    let admin = user(&configuring, "budget-admin", &["admin"]).await;
+    configuring
+        .record_object_for_test(
+            &tenant_path::evidence(
+                tenant_id,
+                &Sha256Hex::new(&"cd".repeat(32)).expect("a canonical digest"),
+                &UploadId::from_uuid(Uuid::now_v7()),
+            ),
+            ObjectState::Completed,
+            2_048,
+            ObjectDetail {
+                intake_id: Some("budget-object".to_owned()),
+                ..ObjectDetail::default()
+            },
+        )
+        .await
+        .expect("a standalone object records");
+    let (status, body) = tenant(&configuring, &admin, Method::GET, "/v1/tenant/policy", None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = tenant(
+        &configuring,
+        &admin,
+        Method::PUT,
+        "/v1/tenant/policy/resources",
+        Some(json!({
+            "expected_revision": body["revision"],
+            "resources": {
+                "bifrost_ingress": { "period": "calendar_day_utc", "bytes": 1_000_000_000_u64 },
+                "object_storage": { "bytes": 1_000, "on_exhaustion": "reject" },
+            },
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let revision = body["revision"].clone();
+    let entries = |pool: wyrd_sql::OperatorPool| async move {
+        tenant_policy_entries(&pool, &[tenant_id.as_uuid(), idle.as_uuid()])
+            .await
+            .expect("policies read")
+            .into_iter()
+            .map(|entry| (entry.data_tenant_id, entry))
+            .collect::<std::collections::HashMap<_, _>>()
+    };
+    let configured = entries(configuring.operator_pool()).await;
+    assert!(
+        configured[&tenant_id.as_uuid()].has_budget
+            && configured[&tenant_id.as_uuid()].snapshot.is_none(),
+        "the in-process server runs no refresh, so the budget starts unmeasured"
+    );
+
+    let srv = Box::pin(configuring.restart_bound(WyrdTestServer::builder()))
+        .await
+        .expect("the server starts over the configured tenants");
     let operator_pool = srv.operator_pool();
     let cache = &srv.state().tenant_policies;
     let cached = || async {
@@ -484,23 +638,21 @@ async fn startup_refresh_measures_budget_tenants_and_the_cache_follows_changes()
         assert!(Instant::now() < deadline, "the policy listener goes live");
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    let (before, _) = cached().await;
-
-    srv.record_object_for_test(
-        &tenant_path::evidence(
-            tenant_id,
-            &Sha256Hex::new(&"cd".repeat(32)).expect("a canonical digest"),
-            &UploadId::from_uuid(Uuid::now_v7()),
-        ),
-        ObjectState::Completed,
-        2_048,
-        ObjectDetail {
-            intake_id: Some("budget-object".to_owned()),
-            ..ObjectDetail::default()
-        },
-    )
-    .await
-    .expect("a standalone object records");
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let after = loop {
+        let (budgets, reads) = cached().await;
+        assert_eq!(reads, 0, "a cached read issues no SQL");
+        if budgets.snapshot.is_some() {
+            break budgets;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the background refresh measures the tenant and the hint refreshes the cache"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    assert_eq!(json!(after.revision), revision);
+    assert!(after.has_budget());
     let standalone: u64 = ObjectInventory::new(srv.state())
         .stored_bytes(tenant_id, chrono::Utc::now())
         .await
@@ -510,38 +662,6 @@ async fn startup_refresh_measures_budget_tenants_and_the_cache_follows_changes()
         .map(|(_, bytes)| bytes)
         .sum();
     assert!(standalone >= 2_048, "the object is stored: {standalone}");
-
-    let (status, body) = tenant(
-        &srv,
-        &admin,
-        Method::PUT,
-        "/v1/tenant/policy/resources",
-        Some(json!({
-            "expected_revision": before.revision,
-            "resources": {
-                "bifrost_ingress": { "period": "calendar_day_utc", "bytes": 1_000_000_000_u64 },
-                "object_storage": { "bytes": 1_000, "on_exhaustion": "reject" },
-            },
-        })),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "{body}");
-    let revision = body["revision"].clone();
-
-    let deadline = Instant::now() + Duration::from_secs(30);
-    let after = loop {
-        let (budgets, reads) = cached().await;
-        assert_eq!(reads, 0, "a cached read issues no SQL");
-        if json!(budgets.revision) == revision && budgets.snapshot.is_some() {
-            break budgets;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "the background refresh measures the tenant and the hint refreshes the cache"
-        );
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    };
-    assert!(after.has_budget());
     let now = chrono::Utc::now();
     let snapshot = after.snapshot.as_ref().expect("measured");
     let storage = snapshot.storage.as_ref().expect("storage measured");
@@ -563,6 +683,37 @@ async fn startup_refresh_measures_budget_tenants_and_the_cache_follows_changes()
         after.decide(BudgetedResource::BifrostIngress, now),
         BudgetDecision::Within
     );
+    let idle = &entries(srv.operator_pool()).await[&idle.as_uuid()];
+    assert!(
+        !idle.has_budget && idle.snapshot.is_none(),
+        "an unbudgeted tenant is never measured"
+    );
+
+    let admin = user(&srv, "budget-disabler", &["admin"]).await;
+    let (status, body) = tenant(
+        &srv,
+        &admin,
+        Method::PUT,
+        "/v1/tenant/policy/resources",
+        Some(json!({ "expected_revision": revision, "resources": {} })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let disabled = body["revision"].clone();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let (budgets, reads) = cached().await;
+        assert_eq!(reads, 0, "a cached read issues no SQL");
+        if json!(budgets.revision) == disabled {
+            assert!(!budgets.has_budget() && budgets.snapshot.is_none());
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the hint replaces the cached entry with the disabled revision"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
 }
 
 /// Either source's exhausted explicit `reject` ingress budget refuses a new

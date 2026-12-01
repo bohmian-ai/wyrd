@@ -2,7 +2,7 @@
 import { expect, vi } from "vitest";
 import { z } from "zod";
 
-import { Bifrost, TableConfig, Usage, type UsageQuery, WyrdClient } from "wyrd-ai";
+import { Bifrost, type CardTypes, TableConfig, Usage, type UsageQuery, WyrdClient } from "wyrd-ai";
 
 import { serverTest } from "../support/server.js";
 
@@ -178,4 +178,60 @@ test("a priced month is estimated exactly under its pinned revision, never with 
     provisional: false,
   });
   expect((await usage.read(hours(2))).estimate).toBeNull();
+});
+
+test("an administrator reads and replaces the tenant's own resource rules", async ({ server }) => {
+  const tenant = server.seedTenant("usage-policy");
+  const token = await WyrdClient.connect({
+    credential: server.bootstrapServiceInTenant(tenant, ["admin"], "usage-policy-admin"),
+  }).accessToken();
+  const call = (method: string, path: string, body?: unknown) =>
+    fetch(`${server.baseUrl}${path}`, {
+      method,
+      headers: { "x-wyrd-access-token": `Bearer ${token}`, "content-type": "application/json" },
+      body: body === undefined ? undefined : JSON.stringify(body),
+    });
+  const read = async (): Promise<CardTypes.TenantPolicyRevision> => {
+    const response = await call("GET", "/v1/tenant/policy");
+    expect(response.status).toBe(200);
+    return (await response.json()) as CardTypes.TenantPolicyRevision;
+  };
+
+  const initial = await read();
+  expect(initial.tenant_id).toBe(tenant);
+  expect(initial.document.schema_version).toBe("1");
+  expect(initial.document.spec.resources.object_storage ?? null).toBeNull();
+
+  const write: CardTypes.PutTenantResourcesRequest = {
+    expected_revision: initial.revision,
+    resources: {
+      object_storage: { bytes: 1_000_000, on_exhaustion: "reject" },
+      bifrost_ingress: { period: "calendar_month_utc", bytes: 5_000_000 },
+      member_limit: 5,
+    },
+  };
+  const written = await call("PUT", "/v1/tenant/policy/resources", write);
+  expect(written.status).toBe(200);
+  const replaced = (await written.json()) as CardTypes.TenantResourcesRevision;
+  expect(replaced.revision).not.toBe(initial.revision);
+  expect(replaced.resources).toMatchObject({
+    object_storage: { bytes: 1_000_000, on_exhaustion: "reject" },
+    bifrost_ingress: { period: "calendar_month_utc", bytes: 5_000_000, on_exhaustion: "allow_and_report" },
+    member_limit: 5,
+  });
+
+  const current = await read();
+  expect(current.revision).toBe(replaced.revision);
+  expect(current.document.spec.resources).toMatchObject(replaced.resources);
+
+  const stale = await call("PUT", "/v1/tenant/policy/resources", write);
+  expect(stale.status).toBe(409);
+  expect(await stale.json()).toMatchObject({ code: "WYRD_SPEC_409_CONFLICT" });
+  const malformed = await call("PUT", "/v1/tenant/policy/resources", {
+    expected_revision: replaced.revision,
+    resources: { object_storage: { bytes: 0 } },
+  });
+  expect(malformed.status).toBe(400);
+  expect(await malformed.json()).toMatchObject({ code: "WYRD_SPEC_400_VALIDATION" });
+  expect((await read()).revision).toBe(replaced.revision);
 });

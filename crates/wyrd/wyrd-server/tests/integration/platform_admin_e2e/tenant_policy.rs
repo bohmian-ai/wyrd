@@ -970,3 +970,80 @@ async fn advanced(conn: &mut TenantConn<'_>, tenant: DataTenantId) -> Uuid {
         .expect("the tenant has a policy")
         .revision
 }
+
+/// The tenant and operator policy reads cost the same statements with one
+/// retention rule as with fifty: each section is one statement, and the
+/// revision re-read that proves them coherent is one more.
+///
+/// # Panics
+/// Panics when a read fails, or its statements differ between sizes or
+/// from its budget.
+#[tokio::test]
+async fn policy_reads_cost_fixed_statements_however_many_rules() {
+    use wyrd_testing::StatementCapture;
+
+    let capture = StatementCapture::installed(&["read_policy", "read_operator_resources"]);
+    let srv = WyrdTestServer::start_in_process()
+        .await
+        .expect("server starts");
+    let session = operator(&srv).await;
+    let tenant_id = srv.data_tenant_id();
+    let admin = user(&srv, "budget-reader", &["admin"]).await;
+    let superuser = srv
+        .pg_fixture()
+        .superuser_pool()
+        .expect("superuser pool opens");
+    let operator_uri = format!("/platform/tenants/{tenant_id}/policy");
+    let mut counts = Vec::new();
+    for (first, last) in [(1, 1), (2, 50)] {
+        sqlx::query(
+            "WITH t AS (
+                 INSERT INTO vala.bifrost_tables (data_tenant_id, table_uid, fqn, fingerprint,
+                                                  physical_layout, sub_principal_id, act_principal_id)
+                 SELECT $1, uuid_send(gen_random_uuid()), 'bifrost.datasets.rule_' || g,
+                        sha256(g::text::bytea), '{}'::jsonb, gen_random_uuid(), gen_random_uuid()
+                   FROM generate_series($2::int, $3::int) g
+                 RETURNING fqn)
+             INSERT INTO vala.table_expiration_policies (data_tenant_id, fqn, horizon_amount, horizon_unit)
+             SELECT $1, fqn, 7, 'days' FROM t",
+        )
+        .bind(tenant_id.as_uuid())
+        .bind(first)
+        .bind(last)
+        .execute(&superuser)
+        .await
+        .expect("tenant rules seed");
+        let mut operator = superuser.begin().await.expect("operator transaction opens");
+        sqlx::query("SET LOCAL app.operator = 'on'")
+            .execute(&mut *operator)
+            .await
+            .expect("operator session");
+        sqlx::query(
+            "INSERT INTO vala.operator_expiration_rules (data_tenant_id, fqn, horizon_amount, horizon_unit)
+             SELECT $1, 'bifrost.datasets.rule_' || g, 30, 'days' FROM generate_series($2::int, $3::int) g",
+        )
+        .bind(tenant_id.as_uuid())
+        .bind(first)
+        .bind(last)
+        .execute(&mut *operator)
+        .await
+        .expect("operator rules seed");
+        operator.commit().await.expect("operator rules commit");
+
+        capture.take();
+        let (status, body) = tenant(&srv, &admin, Method::GET, "/v1/tenant/policy", None).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let tenant_read = capture.take();
+        let (status, body) = platform(&srv, &session, Method::GET, &operator_uri, None).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let operator_read = capture.take();
+        counts.push((tenant_read.len(), operator_read.len()));
+    }
+    assert_eq!(
+        counts[0], counts[1],
+        "the reads do not grow with rules: {counts:?}"
+    );
+    // Every statement in each handler span, authorization and COMMIT
+    // included; the capture records no BEGIN.
+    assert_eq!(counts[0], (7, 4), "each read keeps its statement budget");
+}

@@ -479,7 +479,7 @@ mod pg_tests {
     use sqlx::types::Json;
     use wyrd_dev_fixtures::pg::PgFixture;
 
-    use super::{CLAIM_SQL, ENTRIES_SQL, USAGE_REPORT_SQL};
+    use super::{CLAIM_SQL, ENTRIES_SQL, POLICY_SQL, USAGE_REPORT_SQL};
 
     /// Tenants seeded so a scan would show; few of them carry a budget.
     const TENANTS: i32 = 5_000;
@@ -500,9 +500,10 @@ mod pg_tests {
         found
     }
 
-    /// The replica cache read seeks its tenants by key, and the refresh
-    /// claim reads only due budget rows through their partial index in its
-    /// order, with no sort or full scan however many tenants exist.
+    /// The replica cache read and the policy document's revision read seek
+    /// their tenants by key, and the refresh claim reads only due budget
+    /// rows through their partial index in its order, with no sort or full
+    /// scan however many tenants exist.
     ///
     /// # Panics
     /// Panics when the fixture, seeding or `EXPLAIN` fails, or a plan scans
@@ -547,8 +548,15 @@ mod pg_tests {
                 .fetch_one(&superuser)
                 .await
                 .expect("claim explains");
+        let (Json(policy),): (Json<Value>,) =
+            sqlx::query_as(AssertSqlSafe(format!("EXPLAIN (FORMAT JSON) {POLICY_SQL}")))
+                .bind(tenants[17])
+                .fetch_one(&superuser)
+                .await
+                .expect("policy read explains");
         for (plan, index) in [
             (&entries, "tenant_policies_pkey"),
+            (&policy, "tenant_policies_pkey"),
             (&claim, "tenant_policy_snapshots_due"),
         ] {
             let nodes = nodes(plan);

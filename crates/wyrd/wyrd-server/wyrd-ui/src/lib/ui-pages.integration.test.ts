@@ -864,11 +864,11 @@ test('Observe Overview investigates one population and opens each signal with it
   // ten observed roots over the seeded range; fifteen traced Service names, checkout's two versions counted once, past the twelve-row preview.
   await page.goto(overview);
   await expect.poll(() => stat('requests').textContent(), { timeout: 30_000 }).toBe('10');
-  expect(await stat('errors').textContent()).toBe('20%');
+  await expect.poll(() => stat('errors').textContent()).toBe('20%');
   await expect.poll(() => stat('services').textContent()).toBe('15');
   const services = page.getByRole('region', { name: 'Services table' });
   // The preview is the twelve highest error rates, then names: both checkout versions, inventory and the first nine workers.
-  expect(await services.locator('tbody tr').evaluateAll((rows) => rows.map((row) => `${row.getAttribute('data-service')} ${row.getAttribute('data-env')}`))).toEqual([
+  await expect.poll(() => services.locator('tbody tr').evaluateAll((rows) => rows.map((row) => `${row.getAttribute('data-service')} ${row.getAttribute('data-env')}`))).toEqual([
     'checkout staging',
     'checkout production',
     'inventory production',
@@ -909,7 +909,7 @@ test('Observe Overview investigates one population and opens each signal with it
   await expect.poll(() => stat('requests').textContent()).toBe('1');
   // The count and the preview narrow together.
   await expect.poll(() => stat('services').textContent()).toBe('1');
-  expect(await services.locator('tbody tr').count()).toBe(1);
+  await expect.poll(() => services.locator('tbody tr').count()).toBe(1);
   await page.reload();
   await expect.poll(() => stat('requests').textContent()).toBe('1');
   expect(await page.getByLabel('Environment', { exact: true }).inputValue()).toBe('staging');
@@ -920,7 +920,7 @@ test('Observe Overview investigates one population and opens each signal with it
   await page.waitForURL((url) => url.searchParams.get('service') === 'inventory');
   // inventory starts no trace: no root requests, and its own nine server spans in its row.
   await expect.poll(() => stat('requests').textContent()).toBe('—');
-  expect(await page.locator('tr[data-service="inventory"] td.num').first().textContent()).toBe('9');
+  await expect.poll(() => page.locator('tr[data-service="inventory"] td.num').first().textContent()).toBe('9');
   await page.goBack();
   await expect.poll(() => stat('requests').textContent()).toBe('10');
 
@@ -994,7 +994,7 @@ test('Observe Overview investigates one population and opens each signal with it
   expect([(await analytics.get(copyId)).revision, (await analytics.get(copyId)).title]).toEqual([2, 'Checkout in production']);
   await page.goto(overview);
   await expect.poll(() => stat('requests').textContent()).toBe('10');
-  expect(await page.getByRole('region', { name: 'Requests', exact: true }).locator('svg.plot').count()).toBe(1);
+  await expect.poll(() => page.getByRole('region', { name: 'Requests', exact: true }).locator('svg.plot').count()).toBe(1);
   expect(await owned()).toEqual([copyId]);
 
   // a principal that may read traces but not logs keeps every trace section, with the refusal named.
@@ -1004,8 +1004,8 @@ test('Observe Overview investigates one population and opens each signal with it
   const reader = await signIn(ui.browser, ui.base, server.tenantSlug, server.scopedApiKey('ui_overview_traces', [tracesOnly]));
   await reader.goto(`${ui.base}/t/${server.tenantSlug}/observe/overview?${range}`);
   await expect.poll(() => reader.getByTestId('stat-requests').locator('.v').textContent(), { timeout: 30_000 }).toBe('10');
-  expect(await reader.getByTestId('stat-logs').textContent()).toMatch(/not readable.*WYRD_VALA_403_QUERY_FORBIDDEN/is);
-  expect(await reader.locator('tr[data-service="checkout"][data-env="production"]').textContent()).toContain('9');
+  await expect.poll(() => reader.getByTestId('stat-logs').textContent()).toMatch(/not readable.*WYRD_VALA_403_QUERY_FORBIDDEN/is);
+  await expect.poll(() => reader.locator('tr[data-service="checkout"][data-env="production"]').textContent()).toContain('9');
   await reader.context().close();
 
   // A held source holds only its own sections: with the three trend reads held, the tiles, Services and failures render beside them.
@@ -1013,28 +1013,38 @@ test('Observe Overview investigates one population and opens each signal with it
   const bff = await startBff(gate.url);
   try {
     const held = await signIn(ui.browser, bff.url, tenant, adminKey);
-    // Every browser request the Overview makes for itself: one per selection, each section streamed in its answer.
-    const asked: string[] = [];
-    held.on('request', (request) => new URL(request.url()).pathname.startsWith(`${base}/observe/overview`) && asked.push(request.url()));
+    // Every browser request the Overview makes for itself: the page and, per selection, one request per section.
+    const asked: URL[] = [];
+    held.on('request', (request) => new URL(request.url()).pathname.startsWith(`${base}/observe/overview`) && asked.push(new URL(request.url())));
+    const sections = () => asked.filter((url) => url.pathname.endsWith('/overview/support')).map((url) => url.searchParams.get('section'));
+    const abandoned = ['abandoned', 'abandoned', 'abandoned'];
     gate.hold(true);
     await held.goto(`${bff.url}${base}/observe/overview?${range}`, { waitUntil: 'commit' });
     await expect.poll(() => gate.held.length, { timeout: 30_000 }).toBe(3);
     await expect.poll(() => held.getByTestId('stat-requests').locator('.v').textContent(), { timeout: 30_000 }).toBe('10');
-    expect(await held.getByTestId('stat-services').locator('.v').textContent()).toBe('15');
-    expect(await held.getByRole('region', { name: 'Services table' }).locator('tbody tr').count()).toBe(12);
-    expect(await held.getByTestId('observe-failures').textContent()).toContain('failed POST /checkout');
+    await expect.poll(() => held.getByTestId('stat-services').locator('.v').textContent()).toBe('15');
+    await expect.poll(() => held.getByRole('region', { name: 'Services table' }).locator('tbody tr').count()).toBe(12);
+    await expect.poll(() => held.getByTestId('observe-failures').textContent()).toContain('failed POST /checkout');
     for (const trend of ['Requests', 'Error rate', 'Latency']) expect(await held.getByRole('region', { name: trend, exact: true }).textContent()).toContain('Running query');
-    // A newer selection supersedes the held trends: its tiles render, and released old answers never replace the newer selection.
+    // The first selection is the document and ten section requests, one per section.
+    expect(asked.map((url) => url.pathname.split('/').pop())).toEqual(['overview', ...Array(10).fill('support')]);
+    expect([...sections()].sort()).toEqual(['environmentChoices', 'errorRate', 'failures', 'latency', 'logTotals', 'requests', 'serviceChoices', 'serviceCount', 'services', 'totals']);
+    // A newer selection supersedes the held trends: their upstream reads are closed unread, and the newer tiles render.
     await held.getByLabel('Environment', { exact: true }).selectOption('staging');
+    expect(await Promise.all(gate.held.slice(0, 3).map((answer) => answer.ended))).toEqual(abandoned);
     await expect.poll(() => gate.held.length, { timeout: 30_000 }).toBe(6);
     await expect.poll(() => held.getByTestId('stat-requests').locator('.v').textContent()).toBe('1');
-    expect(asked).toHaveLength(2);
-    for (const answer of gate.held.slice(0, 3)) answer.release();
-    await Promise.all(gate.held.slice(0, 3).map((answer) => answer.ended));
+    // The newer selection is one data request and ten section requests, each section asked once more.
+    await expect.poll(() => sections().length).toBe(20);
+    expect(asked.filter((url) => url.pathname.endsWith('/__data.json'))).toHaveLength(1);
+    expect(asked).toHaveLength(22);
+    expect(asked.slice(11).every((url) => url.pathname.endsWith('/__data.json') || url.searchParams.get('environment') === 'staging')).toBe(true);
+    // The old trends never replace the newer selection's: they still read.
     for (const trend of ['Requests', 'Error rate', 'Latency']) expect(await held.getByRole('region', { name: trend, exact: true }).textContent()).toContain('Running query');
-    // Leaving while the newer trends are held keeps the next page usable; returning draws the newer selection.
+    // Leaving while the newer trends are held closes their upstream reads, and the next page is usable; returning draws the newer selection.
     await held.getByRole('navigation', { name: 'Destinations' }).getByRole('link', { name: 'Verify' }).click();
     await held.waitForURL(/\/verify/);
+    expect(await Promise.all(gate.held.slice(3, 6).map((answer) => answer.ended))).toEqual(abandoned);
     gate.hold(false);
     for (const answer of gate.held) answer.release();
     await held.goBack();

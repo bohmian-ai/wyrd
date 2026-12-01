@@ -1559,6 +1559,42 @@ function first(read: QueryResult, count: number): QueryResult {
  * or holds only its own section.
  */
 export function loadObserveOverview(input: ObserveOverviewInput, context: LoadContext & { readonly range: AbsoluteRange }): ObserveOverviewProps {
+  const read = overviewSections(input, context);
+  const { range, bucket } = read;
+  return {
+    input,
+    range,
+    bucket,
+    requests: read.requests(),
+    errorRate: read.errorRate(),
+    latency: read.latency(),
+    totals: read.totals(),
+    logTotals: read.logTotals(),
+    services: read.services(),
+    serviceCount: read.serviceCount(),
+    failures: read.failures(),
+    choices: { services: read.serviceChoices(), environments: read.environmentChoices() }
+  };
+}
+
+/** The Overview's ten sections by name: three trends, five counts and lists, and the two selectors' choices. */
+export const OVERVIEW_SECTIONS = ['requests', 'errorRate', 'latency', 'totals', 'logTotals', 'services', 'serviceCount', 'failures', 'serviceChoices', 'environmentChoices'] as const;
+/** One Overview section's name. */
+export type OverviewSection = (typeof OVERVIEW_SECTIONS)[number];
+/** What one Overview section reads: a trend's chart, or a count's, list's or selector's rows. */
+export type OverviewSectionProps<S extends OverviewSection> = S extends 'requests' | 'errorRate' | 'latency' ? ChartProps : Loaded<QueryResult>;
+
+/**
+ * Load one section of the Observe Overview, as {@link loadObserveOverview}
+ * reads it: one plain Bifrost read. A host that reads each section in its own
+ * request uses this, so a held or abandoned section stops only itself.
+ */
+export function loadOverviewSection<S extends OverviewSection>(section: S, input: ObserveOverviewInput, context: LoadContext & { readonly range: AbsoluteRange }): Promise<OverviewSectionProps<S>> {
+  return overviewSections(input, context)[section]() as Promise<OverviewSectionProps<S>>;
+}
+
+/** Each Overview section's read, unstarted, over the resolved range and its bucket. */
+function overviewSections(input: ObserveOverviewInput, context: LoadContext & { readonly range: AbsoluteRange }) {
   const { range } = context;
   const bucket = overviewBucket(range);
   const plans = overviewQueries(input, range, bucket);
@@ -1567,7 +1603,7 @@ export function loadObserveOverview(input: ObserveOverviewInput, context: LoadCo
     const answer = await read(executed);
     return { input, executed, result: answer.ok ? shapeChart(input, answer.value) : failed(answer.problem) };
   };
-  const loaded = async (plan: Executed, reason: string, count = OVERVIEW_CHOICES) => {
+  const loaded = async (plan: Executed, reason: string, count = OVERVIEW_CHOICES): Promise<Loaded<QueryResult>> => {
     const answer = await read(plan);
     return answer.ok ? section(first(answer.value, count), reason) : failed(answer.problem);
   };
@@ -1578,19 +1614,19 @@ export function loadObserveOverview(input: ObserveOverviewInput, context: LoadCo
     return Number(answer.value.rows[0]?.[columnIndex(answer.value, column)] ?? 0) ? section(answer.value, reason) : { state: 'empty', data: answer.value, reason };
   };
   return {
-    input,
     range,
     bucket,
-    requests: chart({ type: 'timeseries', title: 'Requests', sql: plans.charts.requests.sql, x: 'at', y: ['requests'], series: 'environment', range }, plans.charts.requests),
-    errorRate: chart({ type: 'timeseries', title: 'Error rate', sql: plans.charts.errorRate.sql, x: 'at', y: ['error_rate'], unit: '%', range }, plans.charts.errorRate),
-    latency: chart({ type: 'timeseries', title: 'Latency', sql: plans.charts.latency.sql, x: 'at', y: ['p50', 'p95'], unit: 'ms', range }, plans.charts.latency),
-    totals: counted(plans.totals, 'requests', 'No root span was observed for this selection in the range.'),
-    logTotals: counted(plans.logTotals, 'records', 'No log record was observed for this selection in the range.'),
-    services: loaded(plans.services, 'No span was observed for this selection in the range.'),
-    serviceCount: loaded(plans.serviceCount, 'No Service was observed for this selection in the range.'),
-    failures: loaded(plans.failures, 'No failed root span in this range.'),
-    choices: { services: loaded(plans.serviceChoices, 'No span in this range.'), environments: loaded(plans.environmentChoices, 'No environment in this range.') }
-  };
+    requests: () => chart({ type: 'timeseries', title: 'Requests', sql: plans.charts.requests.sql, x: 'at', y: ['requests'], series: 'environment', range }, plans.charts.requests),
+    errorRate: () => chart({ type: 'timeseries', title: 'Error rate', sql: plans.charts.errorRate.sql, x: 'at', y: ['error_rate'], unit: '%', range }, plans.charts.errorRate),
+    latency: () => chart({ type: 'timeseries', title: 'Latency', sql: plans.charts.latency.sql, x: 'at', y: ['p50', 'p95'], unit: 'ms', range }, plans.charts.latency),
+    totals: () => counted(plans.totals, 'requests', 'No root span was observed for this selection in the range.'),
+    logTotals: () => counted(plans.logTotals, 'records', 'No log record was observed for this selection in the range.'),
+    services: () => loaded(plans.services, 'No span was observed for this selection in the range.'),
+    serviceCount: () => loaded(plans.serviceCount, 'No Service was observed for this selection in the range.'),
+    failures: () => loaded(plans.failures, 'No failed root span in this range.'),
+    serviceChoices: () => loaded(plans.serviceChoices, 'No span in this range.'),
+    environmentChoices: () => loaded(plans.environmentChoices, 'No environment in this range.')
+  } satisfies Record<OverviewSection, () => Promise<unknown>> & { range: AbsoluteRange; bucket: string };
 }
 
 /** Log levels by OTLP severity number: 17 and up error, 13 and up warn, 9 and up info, 1 and up debug (TRACE and DEBUG), else unset. */

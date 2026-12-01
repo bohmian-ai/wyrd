@@ -1882,24 +1882,40 @@ import { overviewExecutor } from '$lib/ui-fixtures';
 import { Chart, type QueryResult } from 'wyrd-ai-ui';
 import { fromOverview, readOverview, toOverview, writeOverview } from '$lib/observe-host';
 import { load as loadOverview } from '../routes/t/[tenantKey]/observe/overview/+page.server';
+import { GET as getOverviewSection } from '../routes/t/[tenantKey]/observe/overview/support/+server';
 import OverviewPage from '../routes/t/[tenantKey]/observe/overview/+page@[tenantKey].svelte';
 import { tick } from 'svelte';
-import type { ObserveOverviewProps } from 'wyrd-ai-ui/loaders';
 
-/** Every streamed section of an Overview load, settled. */
-const overviewSettled = async (data: unknown) => {
-  const overview = (data as { overview?: ObserveOverviewProps }).overview;
-  const names = ['requests', 'errorRate', 'latency', 'totals', 'logTotals', 'services', 'serviceCount', 'failures'] as const;
-  if (!overview) throw new Error('the Overview was not loaded');
-  const settled = await Promise.all([...names.map((name) => overview[name]), overview.choices.services, overview.choices.environments]);
-  return Object.fromEntries(names.map((name, at) => [name, settled[at]])) as Record<(typeof names)[number], { state: string }>;
-};
-/** The Overview page for a load's `data`, rendered once every streamed section has settled. */
-const renderOverview = async (data: unknown) => {
+/**
+ * The Overview page for `search`: its load, then the page's own section
+ * requests, each answered by the `overview/support` route as this session.
+ * Resolves once every requested section has settled, with each section's
+ * state by name and every request the page made.
+ */
+const openOverview = async (search: string) => {
+  const data = await loadOverview(asSession(`observe/overview?${search}`));
+  const asked: URL[] = [];
+  const answers: Promise<Response>[] = [];
+  const sections: Record<string, { state: string }> = {};
+  vi.stubGlobal('fetch', (href: string, init?: RequestInit) => {
+    const url = new URL(href, 'http://ui.test');
+    asked.push(url);
+    const path = `${url.pathname.slice('/t/acme/'.length)}${url.search}`;
+    const answer = Promise.resolve(getOverviewSection(asSession(path, { request: new Request(url, { signal: init?.signal }) }))).then(async (response) => {
+      const body = await response.clone().json();
+      sections[url.searchParams.get('section') ?? ''] = 'result' in body ? body.result : body;
+      return response;
+    });
+    answers.push(answer);
+    return answer;
+  });
   const page = render(OverviewPage, { data: { ...(data as object), tenant: { key: 'acme', name: 'Acme' } } } as never);
-  if ('overview' in (data as object)) await overviewSettled(data);
   await tick();
-  return page;
+  await Promise.allSettled(answers);
+  await new Promise((resolve) => setTimeout(resolve));
+  await tick();
+  vi.unstubAllGlobals();
+  return { data, page, sections, asked };
 };
 
 test('the Overview selection lives in the URL and opens each signal over the same population', () => {
@@ -1932,7 +1948,7 @@ test('the Overview selection lives in the URL and opens each signal over the sam
 test('the Overview trends and freshness follow the approved mock', async () => {
   const open = async (executor: Executor, search: string) => {
     host.executor = executor;
-    return renderOverview(await loadOverview(asSession(`observe/overview?${search}`)));
+    return (await openOverview(search)).page;
   };
   const page = await open(overviewExecutor(), `from=${encodeURIComponent(RANGE.from)}&to=${encodeURIComponent(RANGE.to)}`);
   // Each trend is a 140px plot with a unit, five value gridlines and time labels, a key naming each series with its latest value, and Open in Query; no SQL footer.
@@ -2002,7 +2018,7 @@ test('the Overview spells counts compactly, durations in ms or s, ages to the mi
   };
   host.executor = { run: async (batch, signal) => (await base.run(batch, signal)).map((each) => (each.ok && 'columns' in (each.value as object) ? { ...each, value: scaled(each.value as QueryResult) } : each)) as never };
   const week = { from: '2026-10-13T01:00:00Z', to: '2026-10-20T01:00:00Z' };
-  const page = await renderOverview(await loadOverview(asSession(`observe/overview?from=${encodeURIComponent(week.from)}&to=${encodeURIComponent(week.to)}`)));
+  const { page } = await openOverview(`from=${encodeURIComponent(week.from)}&to=${encodeURIComponent(week.to)}`);
   expect(page.getByTestId('stat-requests')).toHaveTextContent(/^12\.4k/);
   expect(page.getByTestId('stat-logs')).toHaveTextContent(/^12\.4k/);
   expect(page.getByTestId('stat-p95')).toHaveTextContent(/^1\.2 s/);
@@ -2018,17 +2034,22 @@ test('the Overview spells counts compactly, durations in ms or s, ages to the mi
 test('each Overview section reads on its own, and missing or refused telemetry is never a zero', async () => {
   const open = async (executor: Executor, search = `from=${encodeURIComponent(RANGE.from)}&to=${encodeURIComponent(RANGE.to)}`) => {
     host.executor = executor;
-    const data = await loadOverview(asSession(`observe/overview?${search}`));
-    return { data, sections: await overviewSettled(data), page: await renderOverview(data) };
+    return openOverview(search);
   };
   const denied = { code: 'WYRD_VALA_403_QUERY_FORBIDDEN', title: 'Query forbidden', status: 403 };
   const down = { code: 'WYRD_SERVER_503_SERVICE_UNAVAILABLE', title: 'Unavailable', status: 503 };
 
-  // One load is ten plain Bifrost reads, each its own request, one per section, chart, count and selector, never a read per row.
+  // The page load reads nothing; the page asks for its ten sections, each one plain Bifrost read in its own request, never a read per row.
   const batches: (readonly WireRequest[])[] = [];
   const counted = overviewExecutor();
-  (await open({ run: (batch, signal) => (batches.push(batch), counted.run(batch, signal)) })).page.unmount();
+  host.executor = { run: (batch, signal) => (batches.push(batch), counted.run(batch, signal)) };
+  await loadOverview(asSession(`observe/overview?from=${encodeURIComponent(RANGE.from)}&to=${encodeURIComponent(RANGE.to)}`));
+  expect(batches).toEqual([]);
+  const ten = await open({ run: (batch, signal) => (batches.push(batch), counted.run(batch, signal)) });
+  ten.page.unmount();
   expect(batches.map((batch) => batch.length)).toEqual(Array(10).fill(1));
+  expect(ten.asked.map((url) => url.searchParams.get('section')).sort()).toEqual([...OVERVIEW_SECTIONS].sort());
+  expect(new Set(ten.asked.map((url) => url.pathname))).toEqual(new Set(['/t/acme/observe/overview/support']));
   // Every read is a bounded Bifrost read over the resolved range, so Bifrost prunes to its partitions.
   expect(batches.flat().every((request) => request.op === 'bifrost.query' && request.sql.includes('::timestamptz') && request.params?.includes(RANGE.from))).toBe(true);
 
@@ -2042,16 +2063,18 @@ test('each Overview section reads on its own, and missing or refused telemetry i
     }
   };
   host.executor = slow;
-  const holding = await loadOverview(asSession(`observe/overview?from=${encodeURIComponent(RANGE.from)}&to=${encodeURIComponent(RANGE.to)}`));
-  const waiting = render(OverviewPage, { data: { ...(holding as object), tenant: { key: 'acme', name: 'Acme' } } } as never);
+  const holding = openOverview(`from=${encodeURIComponent(RANGE.from)}&to=${encodeURIComponent(RANGE.to)}`);
+  await vi.waitFor(() => expect(document.querySelector('[data-testid="stat-requests"]')).not.toBeNull());
+  const waiting = within(document.body);
   await vi.waitFor(() => expect(waiting.getByTestId('stat-requests')).toHaveTextContent(/^9/));
   expect(waiting.getByTestId('stat-services')).toHaveTextContent(/^2/);
-  expect(waiting.container.querySelector('tr[data-service="checkout"]')).toHaveTextContent('9');
+  expect(document.querySelector('tr[data-service="checkout"]')).toHaveTextContent('9');
   expect(waiting.getByTestId('observe-failures')).toHaveTextContent('failed POST /checkout');
   expect(waiting.getByRole('region', { name: 'Requests' })).toHaveTextContent('Running query');
   release();
-  await vi.waitFor(() => expect(waiting.getByRole('region', { name: 'Requests' }).querySelector('svg.plot')).not.toBeNull());
-  waiting.unmount();
+  const released = (await holding).page;
+  await vi.waitFor(() => expect(released.getByRole('region', { name: 'Requests' }).querySelector('svg.plot')).not.toBeNull());
+  released.unmount();
 
   // Logs refused leave every trace section working, and the error-log tile says why.
   const partial = await open(overviewExecutor({ logs: denied }));
@@ -2117,7 +2140,7 @@ test('each Overview section reads on its own, and missing or refused telemetry i
 });
 
 import { overviewDashboard } from '$lib/observe-host';
-import { overviewQueries } from 'wyrd-ai-ui/loaders';
+import { OVERVIEW_SECTIONS, overviewQueries } from 'wyrd-ai-ui/loaders';
 import { actions as overviewActions } from '../routes/t/[tenantKey]/observe/overview/+page.server';
 
 test('Save as dashboard creates one editable copy of the Overview trends and reads no telemetry', async () => {

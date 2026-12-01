@@ -67,8 +67,17 @@ a NULL name is not a named Service. A successful empty population returns zero;
 a refused/failed count is unavailable, never a zero. Do not derive the count
 from preview rows or capped selectors. This separate scalar follows conventional
 whole-population totals and keeps the query readable. It increases the fixed
-Overview ceiling from nine to ten Bifrost statements/streamed query requests,
-with no extra browser request or dependency wave. No Card or per-Service read.
+Overview ceiling from nine to ten Bifrost statements, in one dependency wave.
+No Card or per-Service read.
+
+Loading (maintainer decision, 2026-12-01): the page load resolves the range
+and reads no telemetry. The page reads each of the ten sections in its own
+browser request to the host `observe/overview/support` route, which wraps
+`loadOverviewSection` in the shared `untilDeparted` helper; each section
+follows the existing `Streamed` owner. A newer selection or leaving the page
+aborts the requests in flight, which stops their upstream reads, and a
+superseded answer never replaces a newer one. A selection therefore costs one
+SvelteKit data request (or the document) plus ten section requests.
 The other nine reads retain their existing roles and bounds.
 
 `loadObserveOverview` adds a separate count result and the host renders that

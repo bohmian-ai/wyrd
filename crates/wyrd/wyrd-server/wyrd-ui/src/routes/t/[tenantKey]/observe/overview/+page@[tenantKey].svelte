@@ -1,20 +1,23 @@
 <!--
   The Observe Overview: what the tenant's traced Services did over one range.
   Requests, errors and latency count observed root spans; each Service row
-  counts its own entry spans. Each section renders as its own read settles,
-  and a signal the reader cannot read says so in that section instead of
-  reading zero. Every control and link is a URL, so the selection survives
+  counts its own entry spans. Each section is its own request to
+  `overview/support` and renders as it settles; a newer selection or leaving
+  the page cancels the requests in flight, and a signal the reader cannot
+  read says so in that section instead of reading zero. Every control and link is a URL, so the selection survives
   reload, Back and a shared link, and each signal opens over the same range,
   Service and environment.
 -->
 <script lang="ts">
   import '$lib/console.css';
+  import { onDestroy, untrack } from 'svelte';
   import { goto } from '$app/navigation';
   import { page } from '$app/state';
   import { Chart, fmtInstant, fmtNumber, parseInstant, type ActionIntent, type ChartProps, type Loaded, type QueryResult } from 'wyrd-ai-ui';
-  import { OVERVIEW_SERVICES, validateIntent } from 'wyrd-ai-ui/loaders';
+  import { OVERVIEW_SECTIONS, OVERVIEW_SERVICES, failed, validateIntent, type OverviewSection, type OverviewSectionProps } from 'wyrd-ai-ui/loaders';
   import { fmtCompact, fmtSeconds } from '$lib/gateway';
   import { OVERVIEW_PRESETS, fromOverview, writeOverview, writeState, type HostFilter, type ObserveState, type OverviewState } from '$lib/observe-host';
+  import { Streamed } from '$lib/streamed.svelte';
   import type { PageProps } from './$types';
 
   let { data, form }: PageProps = $props();
@@ -26,6 +29,39 @@
   const base = $derived(`/t/${encodeURIComponent(data.tenant.key)}`);
   const sel = $derived(data.selection);
   const ov = $derived('overview' in data ? data.overview : undefined);
+
+  /** Each section's newest read: a newer selection cancels the one it supersedes, and a superseded answer never replaces it. */
+  const reads = Object.fromEntries(OVERVIEW_SECTIONS.map((name) => [name, new Streamed()])) as { [S in OverviewSection]: Streamed<OverviewSectionProps<S>> };
+  /** Read every section for the selection under the range the load resolved, each in its own request. */
+  $effect(() => {
+    if (!ov) return;
+    const search = writeOverview({ ...sel, from: ov.range.from, to: ov.range.to });
+    untrack(() => {
+      for (const name of OVERVIEW_SECTIONS) {
+        const href = `${base}/observe/overview/support?${search}&section=${name}`;
+        void reads[name].read(href, href);
+      }
+    });
+  });
+  onDestroy(() => OVERVIEW_SECTIONS.forEach((name) => reads[name].stop()));
+  /** A section's answer for the current selection, its refusal as a failed read, or `undefined` while it is read. */
+  function settled<S extends OverviewSection>(name: S): OverviewSectionProps<S> | Loaded<never> | undefined {
+    const read = reads[name];
+    if (read.pending) return undefined;
+    return read.value ?? (read.problem ? failed(read.problem) : undefined);
+  }
+  /** A trend's chart for the current selection, or `undefined` while it is read. */
+  function trend(name: 'requests' | 'errorRate' | 'latency', input: ChartProps['input']): ChartProps | undefined {
+    const read = settled(name);
+    return read === undefined || 'input' in read ? read : { input, result: read };
+  }
+  /** A count's, list's or selector's rows for the current selection, or `undefined` while they are read. */
+  const rows = (name: Exclude<OverviewSection, 'requests' | 'errorRate' | 'latency'>) => settled(name) as Loaded<QueryResult> | undefined;
+  const totals = $derived(rows('totals'));
+  const logTotals = $derived(rows('logTotals'));
+  const serviceCount = $derived(rows('serviceCount'));
+  const services = $derived(rows('services'));
+  const failures = $derived(rows('failures'));
 
   /** A read's rows as records keyed by column name; none unless it is populated. */
   const records = (read: Loaded<QueryResult> | undefined) =>
@@ -73,15 +109,16 @@
   };
   /** Milliseconds as `110 ms` or `1.2 s`. */
   const ms = (value: unknown) => fmtSeconds(Number(value) / 1000);
-  const trends = $derived(
-    ov
-      ? [
-          { title: 'Requests', chart: ov.requests, unit: 'spans', format: fmtCompact, note: `root spans per ${ov.bucket}${sel.environment ? '' : ', by environment'}` },
-          { title: 'Error rate', chart: ov.errorRate.then(captioned), unit: '% of spans', format: share, note: 'share of root spans with status Error' },
-          { title: 'Latency', chart: ov.latency, unit: 'seconds', format: (value: number) => ms(value), note: 'root-span duration, p50 and p95' }
-        ]
-      : []
-  );
+  const loading = (title: string, unit: string): ChartProps['input'] => ({ type: 'timeseries', title, sql: '', x: 'at', y: [], unit });
+  const trends = $derived.by(() => {
+    if (!ov) return [];
+    const errorRate = trend('errorRate', loading('Error rate', '% of spans'));
+    return [
+      { title: 'Requests', chart: trend('requests', loading('Requests', 'spans')), unit: 'spans', format: fmtCompact, note: `root spans per ${ov.bucket}${sel.environment ? '' : ', by environment'}` },
+      { title: 'Error rate', chart: errorRate && captioned(errorRate), unit: '% of spans', format: share, note: 'share of root spans with status Error' },
+      { title: 'Latency', chart: trend('latency', loading('Latency', 'seconds')), unit: 'seconds', format: (value: number) => ms(value), note: 'root-span duration, p50 and p95' }
+    ];
+  });
   const clock = (value: string) => fmtInstant(Date.parse(value));
   /** A brushed range narrows every section, keeping the preset a range change returns to; Open in Query opens the chart's own SQL and binds, returning here. */
   const onaction = (intent: ActionIntent) => {
@@ -146,20 +183,12 @@
       <label class="sr-only" for="ob-env">Environment</label>
       <select id="ob-env" class="app-input" value={sel.environment ?? ''} onchange={pick('environment')}>
         <option value="">All environments</option>
-        {#await ov.choices.environments}
-          {#if sel.environment}<option value={sel.environment}>{sel.environment}</option>{/if}
-        {:then read}
-          {#each listed(read, 'deployment_environment', sel.environment) as environment (environment)}<option value={environment}>{environment}</option>{/each}
-        {/await}
+        {#each listed(rows('environmentChoices'), 'deployment_environment', sel.environment) as environment (environment)}<option value={environment}>{environment}</option>{/each}
       </select>
       <label class="sr-only" for="ob-service">Service</label>
       <select id="ob-service" class="app-input" value={sel.service ?? ''} onchange={pick('service')}>
         <option value="">All services</option>
-        {#await ov.choices.services}
-          {#if sel.service}<option value={sel.service}>{sel.service}</option>{/if}
-        {:then read}
-          {#each listed(read, 'service_name', sel.service) as service (service)}<option value={service}>{service}</option>{/each}
-        {/await}
+        {#each listed(rows('serviceChoices'), 'service_name', sel.service) as service (service)}<option value={service}>{service}</option>{/each}
       </select>
       {#if sel.environment || sel.service}<a class="app-control" href={here({ environment: undefined, service: undefined })}>Clear filters</a>{/if}
       <form method="POST" action="?/save{page.url.search ? `&${page.url.search.slice(1)}` : ''}">
@@ -171,32 +200,32 @@
     </div>
 
     <div class="stats" data-testid="observe-stats">
-      {#await ov.totals}
+      {#if !totals}
         {@render pending('requests', 'Requests · root spans')}{@render pending('errors', 'Root spans with status Error')}{@render pending('p95', 'p95 root-span duration')}
-      {:then totals}
+      {:else}
         {@render stat('requests', totals, (record) => fmtCompact(Number(record.requests)), () => 'Requests · root spans')}
         {@render stat('errors', totals, (record) => pct(record.error_rate), (record) => (record ? `${fmtNumber(Number(record.errors))} root spans with status Error` : 'No traces'))}
         {@render stat('p95', totals, (record) => ms(record.p95_ms), () => 'p95 root-span duration')}
-      {/await}
-      {#await ov.logTotals}
+      {/if}
+      {#if !logTotals}
         {@render pending('logs', 'Error logs · severity ERROR or above')}
-      {:then logTotals}
+      {:else}
         {@render stat('logs', logTotals, (record) => fmtCompact(Number(record.error_logs)), (record) => (record ? 'Error logs · severity ERROR or above' : 'No logs'))}
-      {/await}
-      {#await ov.serviceCount}
+      {/if}
+      {#if !serviceCount}
         {@render pending('services', 'Traced services')}
-      {:then serviceCount}
+      {:else}
         {@render stat('services', serviceCount, (record) => fmtNumber(Number(record.services)), () => 'Traced services')}
-      {/await}
+      {/if}
     </div>
 
     <div class="grid3">
       {#each trends as tile (tile.title)}
-        {#await tile.chart}
-          <Chart input={{ type: 'timeseries', title: tile.title, sql: '', x: 'at', y: [], unit: tile.unit }} result={{ state: 'loading' }} trend note={tile.note} />
-        {:then chart}
-          <Chart {...chart} input={{ ...chart.input, unit: tile.unit }} trend note={tile.note} format={tile.format} {onaction} />
-        {/await}
+        {#if !tile.chart}
+          <Chart input={loading(tile.title, tile.unit)} result={{ state: 'loading' }} trend note={tile.note} />
+        {:else}
+          <Chart {...tile.chart} input={{ ...tile.chart.input, unit: tile.unit }} trend note={tile.note} format={tile.format} {onaction} />
+        {/if}
       {/each}
     </div>
 
@@ -205,10 +234,10 @@
         <h2 id="ob-services">Services</h2><span class="muted small">{sel.from ? 'This range' : LABELS[sel.last]}, highest error rate first</span>
         <span class="right"><a class="app-control" href={signalHref('traces', undefined, [{ column: 'status_code', value: 2 }])}>Open failing traces</a></span>
       </header>
-      {#await ov.services}
+      {#if !services}
         <p class="muted pad" aria-busy="true">Reading services…</p>
-      {:then services}
-        {@const rows = rowsOf(services)}
+      {:else}
+        {@const shown = rowsOf(services)}
         {#if services.state === 'empty' && !sel.service && !sel.environment}
           <div class="empty" data-testid="observe-empty">
             <b>No traces in this range</b>
@@ -232,7 +261,7 @@
                 {#if unread(services)}
                   <tr><td colspan="7"><span class="unknown">{why(services)}</span> <span class="mono">{unread(services)?.problem.code}</span></td></tr>
                 {/if}
-                {#each rows as row (JSON.stringify([row.name, row.version, row.env]))}
+                {#each shown as row (JSON.stringify([row.name, row.version, row.env]))}
                   <tr data-service={row.name} data-env={row.env ?? ''}>
                     <td class="svc"><a href={serviceHref(row)} data-testid="service-link">{row.name}</a>{#if row.version}<span class="muted small mono">{row.version}</span>{/if}</td>
                     <td>{row.env ?? '—'}</td>
@@ -249,7 +278,7 @@
             </table>
           </div>
         {/if}
-      {/await}
+      {/if}
       <div class="cardfoot">
         <span>Each service counts its entry spans: its server and consumer spans, and the traces it starts. At most {OVERVIEW_SERVICES} service versions are listed; choose a service or environment to see others.</span>
       </div>
@@ -258,9 +287,9 @@
     <section class="card" aria-labelledby="ob-failures">
       <header><h2 id="ob-failures">Recent failures</h2><span class="muted small">root spans with status Error, newest first</span></header>
       <ul class="failures" data-testid="observe-failures">
-        {#await ov.failures}
+        {#if !failures}
           <li class="muted" aria-busy="true">Reading failures…</li>
-        {:then failures}
+        {:else}
           {#if unread(failures)}
             <li class="muted">{why(failures)} <span class="mono">{unread(failures)?.problem.code}</span></li>
           {:else}
@@ -279,7 +308,7 @@
               <li class="muted">No failed root spans in this range.</li>
             {/each}
           {/if}
-        {/await}
+        {/if}
       </ul>
     </section>
   {/if}

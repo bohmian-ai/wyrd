@@ -62,7 +62,11 @@ pub fn time_interval(footer: &Footer, time_column: &str) -> Option<(i64, i64)> {
 }
 
 /// `scalar` as an Iceberg bound of `primitive`, for the types Bifrost bounds.
-fn bound(primitive: &PrimitiveType, scalar: &Scalar) -> Option<Datum> {
+///
+/// A binary or fixed-size bound is projected only when `exact`, as Iceberg's
+/// Parquet metrics take a byte-array bound only from exact statistics; a fixed
+/// bound must also have the type's length.
+fn bound(primitive: &PrimitiveType, scalar: &Scalar, exact: bool) -> Option<Datum> {
     let storage = scalar
         .as_extension_opt()
         .map_or_else(|| scalar.clone(), |extension| extension.to_storage_scalar());
@@ -79,6 +83,14 @@ fn bound(primitive: &PrimitiveType, scalar: &Scalar) -> Option<Datum> {
         PrimitiveType::TimestampNs => Datum::timestamp_nanos(value()?.typed_value::<i64>()?),
         PrimitiveType::TimestamptzNs => Datum::timestamptz_nanos(value()?.typed_value::<i64>()?),
         PrimitiveType::String => Datum::string(storage.as_utf8_opt()?.value()?.as_str()),
+        PrimitiveType::Binary if exact => Datum::binary(storage.as_binary_opt()?.value()?.to_vec()),
+        PrimitiveType::Fixed(len) if exact => {
+            let bytes = storage.as_binary_opt()?.value()?;
+            if u64::try_from(bytes.len()).ok()? != *len {
+                return None;
+            }
+            Datum::fixed(bytes.to_vec())
+        }
         _ => return None,
     })
 }
@@ -125,13 +137,13 @@ pub fn iceberg_data_file(
         {
             null_value_counts.insert(field.id, nulls);
         }
-        if let Some(min) =
-            stat(footer, &field.name, Stat::Min).and_then(|(scalar, _)| bound(primitive, &scalar))
+        if let Some(min) = stat(footer, &field.name, Stat::Min)
+            .and_then(|(scalar, exact)| bound(primitive, &scalar, exact))
         {
             lower_bounds.insert(field.id, min);
         }
-        if let Some(max) =
-            stat(footer, &field.name, Stat::Max).and_then(|(scalar, _)| bound(primitive, &scalar))
+        if let Some(max) = stat(footer, &field.name, Stat::Max)
+            .and_then(|(scalar, exact)| bound(primitive, &scalar, exact))
         {
             upper_bounds.insert(field.id, max);
         }

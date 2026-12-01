@@ -1,7 +1,8 @@
 //! The elected leader's partition-expiry pass.
 //!
 //! Each maintenance pass reads, in one operator statement, every active table
-//! with a stored tenant policy or a declared horizon that applies without one,
+//! with a stored tenant rule, a tenant default retention, or a declared horizon
+//! that applies without either,
 //! including the system owner's private platform diagnostics binding.
 //! For each, the table's declaration resolves the horizons that bound it and
 //! `PostgreSQL` derives the cutoff from `statement_timestamp()`, so a skewed
@@ -33,6 +34,7 @@ use vala_sql::row_types::forge_tasks::{
     FORGE_TASK_PAYLOAD_VERSION, ForgeTaskEstimates, ForgeTaskPlan, ForgeTaskStrategy,
     ForgeTaskTableIdentity, NewForgeTask,
 };
+use wyrd_spec::vala::expiration::TenantRetention;
 
 use super::error::ForgeError;
 use super::leader::{ForgeSchedule, ForgeTableKey};
@@ -102,7 +104,7 @@ impl Forge {
         stop: &CancellationToken,
     ) -> Result<(), ForgeError> {
         let declared = expirable_builtins()
-            .filter(|(_, _, declaration)| !declaration.bounding_horizons(None).is_empty())
+            .filter(|(_, _, declaration)| !declaration.bounds(TenantRetention::default()).retains())
             .map(|(namespace, name, _)| format!("{}.{name}", namespace.as_str()))
             // ponytail: listing the diagnostics name returns every tenant's
             // spans binding; all but the system owner's resolve no horizon and
@@ -152,13 +154,13 @@ impl Forge {
             TableRef::parse_fqn(&candidate.fqn).ok_or_else(|| ForgeError::Invariant {
                 detail: "registered table name is not a Bifrost table reference".to_owned(),
             })?;
-        let horizons = self
+        let bounds = self
             .declaration(candidate.data_tenant_id, &table_ref)
-            .bounding_horizons(candidate.stored);
-        if horizons.is_empty() {
+            .bounds(candidate.stored);
+        if bounds.retains() {
             return Ok(());
         }
-        let Some(cutoff) = expiration_cutoff_for_operator(&self.core.operator_pool, &horizons)
+        let Some(cutoff) = expiration_cutoff_for_operator(&self.core.operator_pool, &bounds)
             .await
             .map_err(ForgeError::Sql)?
         else {
@@ -232,13 +234,13 @@ impl Forge {
                 .tenant_conn(binding.tenant)
                 .await
                 .map_err(ForgeError::Sql)?;
-            let stored = table_expiration::stored_horizon(&mut conn, &binding.table_ref.fqn())
+            let stored = table_expiration::stored_retention(&mut conn, &binding.table_ref.fqn())
                 .await
                 .map_err(ForgeError::Sql)?;
-            let horizons = self
+            let bounds = self
                 .declaration(binding.tenant, &binding.table_ref)
-                .bounding_horizons(stored);
-            table_expiration::earliest_cutoff(&mut conn, &horizons)
+                .bounds(stored);
+            table_expiration::cutoff(&mut conn, &bounds)
                 .await
                 .map_err(ForgeError::Sql)?
         };

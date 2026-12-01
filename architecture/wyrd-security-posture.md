@@ -1256,6 +1256,15 @@ is not an SSRF control.
   deployment-configured horizon. Forge alone enumerates policies across
   tenants, through one named `OperatorPool` read, and re-reads a table's
   policy under its claim before removing data.
+- Tenant resource policy is tenant state under forced RLS. `policy:read` and
+  `policy:write`, held by the tenant `admin` role, read the effective policy
+  and replace only the tenant's own resource rules at an expected revision.
+  The operator's rules, retention ceilings included, and resource pricing are
+  written only on the platform plane under `/platform/tenants/{tenant_id}`,
+  in an operator session; protect triggers refuse a tenant session that
+  tries. Each plane refuses the other's credential. The background refresh
+  and the replica cache read across tenants only through named
+  `OperatorPool` operations fenced by lease and revision.
 - Bifrost object keys, Iceberg namespaces, WAL, staged runs, Scribe objects,
   Oracle spill, caches, and telemetry are tenant-qualified.
 - Encryption keys are scoped so compromise or erasure of one tenant does not

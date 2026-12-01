@@ -344,20 +344,25 @@ pub struct UsagePricingRevision {
 /// A tenant administrator replaces the tenant's own rules; a platform
 /// operator replaces the separately protected operator rules. Either write
 /// preserves the other source, and a stale `expected_revision` changes
-/// nothing. Retention is administered through the Bifrost table expiration
-/// routes, which own that store, so this request carries none.
+/// nothing. A tenant administers its retention through the Bifrost table
+/// expiration routes, so its request carries none ([`Self::validate`]); an
+/// operator's request carries its retention ceilings, which cap the
+/// tenant's horizons, and is checked by
+/// [`TenantResourcePolicyV1::validate`] alone.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
 #[serde(deny_unknown_fields)]
 pub struct PutTenantResourcesRequest {
     /// Revision the caller read; the write is refused once it is replaced.
     pub expected_revision: TenantPolicyRevisionId,
-    /// Budgets and member limit replacing this source's rules.
+    /// Budgets and member limit replacing this source's rules, and for the
+    /// operator its retention ceilings.
     pub resources: TenantResourcePolicyV1,
 }
 
 impl PutTenantResourcesRequest {
-    /// Rejects invalid resource rules and any retention value.
+    /// Rejects invalid resource rules and any retention value: the tenant's
+    /// write.
     ///
     /// # Errors
     ///

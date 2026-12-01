@@ -15,11 +15,11 @@ mod pg_tests {
     use wyrd_spec::DataTenantId;
     use wyrd_spec::accounting::{AccountingPeriod, BudgetExhaustionAction, Decimal};
     use wyrd_spec::gateway::CurrencyCode;
+    use wyrd_spec::ids::TenantPolicyRevisionId;
     use wyrd_spec::tenant_policy::{
         IngressBudget, StorageCapacityBudget, TenantPolicySnapshot, TenantPolicySnapshotV1,
         TenantResourcePolicyV1, UsagePricing, UsagePricingDocument,
     };
-    use wyrd_spec::ids::TenantPolicyRevisionId;
     use wyrd_sql::queries::tenant_policies::{
         self, ResourceWrite, TenantPolicyClaim, TenantPolicyRow,
     };
@@ -178,7 +178,10 @@ mod pg_tests {
         let schedule = schedule(&fixture, tenant).await.expect("schedule row");
         assert_eq!(schedule.policy_revision, row.revision);
         assert!(!schedule.has_budget);
-        assert!(schedule.snapshot.is_none(), "no snapshot means not measured");
+        assert!(
+            schedule.snapshot.is_none(),
+            "no snapshot means not measured"
+        );
         assert!(
             claim(&fixture, 120.0)
                 .await
@@ -264,7 +267,7 @@ mod pg_tests {
         assert_eq!(
             refused
                 .as_database_error()
-                .and_then(|error| error.code())
+                .and_then(sqlx::error::DatabaseError::code)
                 .as_deref(),
             Some("42501")
         );
@@ -306,7 +309,10 @@ mod pg_tests {
         };
         assert_eq!(policy(&fixture, tenant).await, winner);
         assert_eq!(
-            schedule(&fixture, tenant).await.expect("row").policy_revision,
+            schedule(&fixture, tenant)
+                .await
+                .expect("row")
+                .policy_revision,
             winner.revision
         );
     }
@@ -353,7 +359,13 @@ mod pg_tests {
             .expect("publish runs"),
             "a replaced revision discards the stale result"
         );
-        assert!(schedule(&fixture, tenant).await.expect("row").snapshot.is_none());
+        assert!(
+            schedule(&fixture, tenant)
+                .await
+                .expect("row")
+                .snapshot
+                .is_none()
+        );
 
         let current = mine(claim(&fixture, 120.0).await).expect("edit made it due");
         assert_eq!(current.policy_revision, edited.revision);
@@ -452,9 +464,15 @@ mod pg_tests {
                 result.map(|_| ())
             }
         };
-        insert("gone@example.test", "deleted").await.expect("deleted rows do not count");
-        insert("one@example.test", "active").await.expect("first member");
-        insert("two@example.test", "suspended").await.expect("second member");
+        insert("gone@example.test", "deleted")
+            .await
+            .expect("deleted rows do not count");
+        insert("one@example.test", "active")
+            .await
+            .expect("first member");
+        insert("two@example.test", "suspended")
+            .await
+            .expect("second member");
         let refused = insert("three@example.test", "active")
             .await
             .expect_err("the operator's smaller limit refuses a third member");
@@ -530,7 +548,9 @@ mod pg_tests {
         .execute(fixture.operator_pool().pool())
         .await
         .expect("tenant inserts");
-        let mut listener = PgListener::connect_with(&superuser).await.expect("listener");
+        let mut listener = PgListener::connect_with(&superuser)
+            .await
+            .expect("listener");
         listener.listen("wyrd_tenant_policy").await.expect("listen");
 
         let created = policy(&fixture, tenant).await;
@@ -572,7 +592,10 @@ mod pg_tests {
             listener.recv().await.expect("hint").payload(),
             tenant.as_uuid().to_string()
         );
-        assert!(schedule(&fixture, tenant).await.is_none(), "schedule row cascades");
+        assert!(
+            schedule(&fixture, tenant).await.is_none(),
+            "schedule row cascades"
+        );
         let mut conn = fixture
             .operator_pool()
             .begin_platform_audited()

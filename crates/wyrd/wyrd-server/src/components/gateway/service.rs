@@ -41,6 +41,7 @@ use wyrd_sql::queries::gateway::{
     update_gateway_policies, upsert_gateway_credential, upsert_gateway_deployment,
     upsert_gateway_pricing_set,
 };
+use wyrd_sql::queries::tenant_policies::advance;
 use wyrd_sql::row_types::gateway::{GatewayCredentialRow, GatewayPricingRow};
 use wyrd_sql::{SqlError, TenantConn, WyrdPostgres};
 
@@ -1307,7 +1308,8 @@ fn sealed(ciphertext: Option<String>) -> Vec<u8> {
 /// content is refused, and only new versions and eligibility changes are
 /// written, in one set statement, so the
 /// statement count is constant: ensure, lock, read pricing, write set,
-/// update policy.
+/// update policy, and advance the tenant policy revision, since governance
+/// is part of that policy.
 ///
 /// # Errors
 /// Returns `GatewayResourceConflict` when a resent pricing version's content
@@ -1392,6 +1394,10 @@ async fn replace_governance(
     update_gateway_policies(conn, &policies)
         .await
         .map_err(unavailable)?;
+    // Governance is part of the tenant policy, so this transaction also
+    // advances its revision.
+    let tenant = conn.data_tenant_id();
+    advance(conn, tenant).await.map_err(unavailable)?;
     // The stored order: deployment, model, then effective time.
     merged.pricing.sort_by(|a, b| {
         (
@@ -1412,7 +1418,9 @@ async fn replace_governance(
 ///
 /// # Errors
 /// Returns storage errors and `Internal` for undecodable documents.
-async fn load_governance(conn: &mut TenantConn<'_>) -> Result<GatewayGovernancePolicy, WyrdError> {
+pub(crate) async fn load_governance(
+    conn: &mut TenantConn<'_>,
+) -> Result<GatewayGovernancePolicy, WyrdError> {
     let policies = gateway_policies(conn).await.map_err(unavailable)?;
     let pricing = gateway_pricing(conn).await.map_err(unavailable)?;
     let mut governance: GatewayGovernancePolicy = decode_or_default(policies.governance)?;

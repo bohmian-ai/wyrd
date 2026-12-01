@@ -130,7 +130,7 @@ SELECT p.data_tenant_id, p.revision, s.has_budget, p.resources, p.operator_resou
        CASE WHEN s.policy_revision = p.revision THEN s.snapshot END AS snapshot
   FROM wyrd.tenant_policies p
   JOIN wyrd.tenant_policy_snapshots s USING (data_tenant_id)
- WHERE p.data_tenant_id = ANY($1)";
+ WHERE p.data_tenant_id = ANY($1) AND s.data_tenant_id = ANY($1)";
 
 /// Claims the oldest due budget rows. The claim moves `next_refresh_at` to
 /// the lease expiry, so a held row is not due again until its lease lapses.
@@ -148,8 +148,8 @@ UPDATE wyrd.tenant_policy_snapshots s
        lease_expires_at = statement_timestamp() + make_interval(secs => $2),
        next_refresh_at = statement_timestamp() + make_interval(secs => $2),
        refresh_started_at = statement_timestamp()
-  FROM due, wyrd.tenant_policies p
- WHERE s.data_tenant_id = due.data_tenant_id
+  FROM wyrd.tenant_policies p
+ WHERE s.data_tenant_id = ANY(ARRAY(SELECT data_tenant_id FROM due))
    AND p.data_tenant_id = s.data_tenant_id
 RETURNING s.data_tenant_id, s.policy_revision, s.lease_token, p.resources, p.operator_resources";
 
@@ -379,4 +379,98 @@ pub async fn usage_pricing_schedule(
         .bind(tenant.as_uuid())
         .fetch_all(&mut **conn.transaction())
         .await
+}
+
+#[cfg(test)]
+mod pg_tests {
+    use serde_json::Value;
+    use sqlx::AssertSqlSafe;
+    use sqlx::types::Json;
+    use wyrd_dev_fixtures::pg::PgFixture;
+
+    use super::{CLAIM_SQL, ENTRIES_SQL};
+
+    /// Tenants seeded so a scan would show; few of them carry a budget.
+    const TENANTS: i32 = 5_000;
+
+    /// Every node type in `plan`, with the relation or index it reads.
+    fn nodes(plan: &Value) -> Vec<String> {
+        let mut found = Vec::new();
+        let mut pending = vec![&plan[0]["Plan"]];
+        while let Some(node) = pending.pop() {
+            found.push(format!(
+                "{} {} {}",
+                node["Node Type"].as_str().unwrap_or_default(),
+                node["Relation Name"].as_str().unwrap_or_default(),
+                node["Index Name"].as_str().unwrap_or_default(),
+            ));
+            pending.extend(node["Plans"].as_array().into_iter().flatten());
+        }
+        found
+    }
+
+    /// The replica cache read seeks its tenants by key, and the refresh
+    /// claim reads only due budget rows through their partial index in its
+    /// order, with no sort or full scan however many tenants exist.
+    ///
+    /// # Panics
+    /// Panics when the fixture, seeding or `EXPLAIN` fails, or a plan scans
+    /// or sorts.
+    #[tokio::test]
+    async fn cache_read_and_claim_use_their_indexes() {
+        let fixture = PgFixture::start().await.expect("fixture starts");
+        let superuser = fixture.superuser_pool().expect("superuser pool");
+        let tenants: Vec<uuid::Uuid> = sqlx::query_scalar(
+            "INSERT INTO platform.tenants (data_tenant_id, slug, display_name, status)
+             SELECT wyrd.uuid_v7(), 'plan-' || g, 'Plan', 'active' FROM generate_series(1, $1) g
+             RETURNING data_tenant_id",
+        )
+        .bind(TENANTS)
+        .fetch_all(&superuser)
+        .await
+        .expect("tenants seed");
+        sqlx::query(
+            "UPDATE wyrd.tenant_policy_snapshots SET has_budget = true
+              WHERE data_tenant_id = ANY($1)",
+        )
+        .bind(&tenants[..20])
+        .execute(&superuser)
+        .await
+        .expect("budgets seed");
+        sqlx::query("ANALYZE wyrd.tenant_policies, wyrd.tenant_policy_snapshots")
+            .execute(&superuser)
+            .await
+            .expect("analyzes");
+
+        let (Json(entries),): (Json<Value>,) = sqlx::query_as(AssertSqlSafe(format!(
+            "EXPLAIN (FORMAT JSON) {ENTRIES_SQL}"
+        )))
+        .bind(&tenants[..50])
+        .fetch_one(&superuser)
+        .await
+        .expect("cache read explains");
+        let (Json(claim),): (Json<Value>,) =
+            sqlx::query_as(AssertSqlSafe(format!("EXPLAIN (FORMAT JSON) {CLAIM_SQL}")))
+                .bind(256_i64)
+                .bind(120.0_f64)
+                .fetch_one(&superuser)
+                .await
+                .expect("claim explains");
+        for (plan, index) in [
+            (&entries, "tenant_policies_pkey"),
+            (&claim, "tenant_policy_snapshots_due"),
+        ] {
+            let nodes = nodes(plan);
+            assert!(
+                nodes
+                    .iter()
+                    .all(|node| !node.starts_with("Seq Scan") && !node.starts_with("Sort")),
+                "no scan or sort: {nodes:?}"
+            );
+            assert!(
+                nodes.iter().any(|node| node.ends_with(index)),
+                "reads through {index}: {nodes:?}"
+            );
+        }
+    }
 }

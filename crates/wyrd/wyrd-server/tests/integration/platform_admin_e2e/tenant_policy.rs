@@ -1,0 +1,539 @@
+//! Tenant resource policy, administered by the tenant and by the platform
+//! operator over their own routes, against a real server.
+//!
+//! A tenant administrator reads the effective policy and replaces its own
+//! rules; a platform operator replaces the separately protected operator
+//! rules, retention ceilings included, and schedules pricing. Every source
+//! advances one revision, a stale revision changes nothing, each plane
+//! refuses the other's credential, and the smaller member limit refuses a
+//! new User.
+
+use axum::body::Body;
+use axum::http::{Method, Request, StatusCode};
+use serde_json::{Value, json};
+use uuid::Uuid;
+use wyrd_spec::vala::api::{DataTypeSpec, FieldSpec, RegisterTableRequest};
+use wyrd_testing::WyrdTestServer;
+
+use super::{
+    body_json, initialize_platform_root, platform_post, platform_request, platform_session,
+    token_exchange,
+};
+
+/// Sends one tenant-plane request as `jwt` and returns its status and body.
+///
+/// # Panics
+/// Panics when the request cannot be built, the route fails to respond, or
+/// the body is not JSON.
+async fn tenant(
+    srv: &WyrdTestServer,
+    jwt: &str,
+    method: Method,
+    uri: &str,
+    body: Option<Value>,
+) -> (StatusCode, Value) {
+    let request = Request::builder()
+        .method(method)
+        .uri(uri)
+        .header("content-type", "application/json")
+        .body(body.map_or_else(Body::empty, |body| Body::from(body.to_string())))
+        .expect("request builds");
+    let response = srv
+        .oneshot_authenticated(jwt, request)
+        .await
+        .expect("route responds");
+    (response.status(), body_json(response).await)
+}
+
+/// Sends one platform-plane request as `session` and returns its status and
+/// body.
+///
+/// # Panics
+/// Panics when the route fails to respond or the body is not JSON.
+async fn platform(
+    srv: &WyrdTestServer,
+    session: &str,
+    method: Method,
+    uri: &str,
+    body: Option<Value>,
+) -> (StatusCode, Value) {
+    let response = srv
+        .oneshot(platform_request(method, uri, session, body))
+        .await
+        .expect("route responds");
+    (response.status(), body_json(response).await)
+}
+
+/// A platform session for a freshly initialized deployment.
+///
+/// # Panics
+/// Panics when initialization or the credential exchange fails.
+async fn operator(srv: &WyrdTestServer) -> String {
+    let root = initialize_platform_root(srv)
+        .await
+        .expect("deployment initializes");
+    platform_session(srv, secrecy::ExposeSecret::expose_secret(&root)).await
+}
+
+/// A tenant-plane access token for a user of the fixture tenant holding
+/// `roles`.
+///
+/// # Panics
+/// Panics when the user cannot be bootstrapped.
+async fn user(srv: &WyrdTestServer, name: &str, roles: &[&str]) -> String {
+    srv.bootstrap_user(name, roles)
+        .await
+        .expect("user bootstraps")
+        .jwt()
+        .expect("a user carries a token")
+        .to_owned()
+}
+
+/// The stable error code of a problem body.
+fn code(body: &Value) -> &str {
+    body["code"].as_str().unwrap_or_default()
+}
+
+/// The tenant and the operator each replace only their own source at one
+/// shared revision; the operator's retention ceiling caps a tenant retain
+/// in the tenant's table view; a stale revision, a retention value on the
+/// tenant route, an unnamed table, the wrong plane and a viewer are all
+/// refused, and a tenant's retention write advances the same revision.
+///
+/// # Panics
+/// Panics when a response differs from the documented contract.
+#[tokio::test]
+async fn tenant_and_operator_sources_compose_at_one_revision() {
+    let srv = WyrdTestServer::start_in_process()
+        .await
+        .expect("server starts");
+    let session = operator(&srv).await;
+    let tenant_id = srv.data_tenant_id();
+    let admin = user(&srv, "policy-admin", &["admin"]).await;
+    let viewer = user(&srv, "policy-viewer", &["viewer"]).await;
+    let operator_uri = format!("/platform/tenants/{tenant_id}/policy");
+
+    let (status, body) = tenant(&srv, &viewer, Method::GET, "/v1/tenant/policy", None).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(code(&body), "WYRD_PERMISSION_403_DENIED_RBAC");
+
+    let (status, body) = tenant(&srv, &admin, Method::GET, "/v1/tenant/policy", None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["tenant_id"], tenant_id.to_string());
+    let first = body["revision"].clone();
+
+    let (status, body) = tenant(
+        &srv,
+        &viewer,
+        Method::PUT,
+        "/v1/tenant/policy/resources",
+        Some(json!({ "expected_revision": first, "resources": { "member_limit": 50 } })),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::FORBIDDEN,
+        "a viewer cannot write: {body}"
+    );
+
+    let (status, body) = tenant(
+        &srv,
+        &admin,
+        Method::PUT,
+        "/v1/tenant/policy/resources",
+        Some(json!({ "expected_revision": first, "resources": { "member_limit": 50 } })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["resources"]["member_limit"], 50);
+    let second = body["revision"].clone();
+    assert_ne!(second, first, "a tenant write mints a revision");
+
+    for resources in [
+        json!({ "member_limit": 40 }),
+        json!({ "default_retention": { "amount": 30, "unit": "days" } }),
+    ] {
+        let expected = if resources.get("member_limit").is_some() {
+            &first
+        } else {
+            &second
+        };
+        let (status, body) = tenant(
+            &srv,
+            &admin,
+            Method::PUT,
+            "/v1/tenant/policy/resources",
+            Some(json!({ "expected_revision": expected, "resources": resources })),
+        )
+        .await;
+        let refused = if expected == &first {
+            (StatusCode::CONFLICT, "WYRD_SPEC_409_CONFLICT")
+        } else {
+            (StatusCode::BAD_REQUEST, "WYRD_SPEC_400_VALIDATION")
+        };
+        assert_eq!((status, code(&body)), refused, "{body}");
+    }
+
+    let (status, body) = platform(&srv, &session, Method::GET, &operator_uri, None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["revision"], second, "both sources share the revision");
+    assert_eq!(body["resources"]["member_limit"], Value::Null);
+
+    let (status, body) = platform(
+        &srv,
+        &session,
+        Method::PUT,
+        &operator_uri,
+        Some(json!({
+            "expected_revision": second,
+            "resources": { "retention": [{ "table": "events", "horizon": null }] },
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["details"]["field"], "resources.retention[0].table");
+
+    let suffix = Uuid::now_v7().simple().to_string();
+    let table = format!("events_{suffix}");
+    let ceilings = json!({
+        "bifrost_ingress": null,
+        "object_storage": null,
+        "member_limit": 10,
+        "default_retention": { "amount": 60, "unit": "days" },
+        "retention": [{ "table": format!("bifrost.datasets.lifted_{suffix}"), "horizon": null }],
+    });
+    let (status, body) = platform(
+        &srv,
+        &session,
+        Method::PUT,
+        &operator_uri,
+        Some(json!({ "expected_revision": second, "resources": ceilings })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body["resources"], ceilings,
+        "the reply carries the ceilings"
+    );
+    let third = body["revision"].clone();
+    assert_ne!(third, second, "an operator write mints a revision");
+
+    let (status, body) = platform(&srv, &session, Method::GET, &operator_uri, None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["revision"], third);
+    assert_eq!(body["resources"], ceilings, "the ceilings read back");
+
+    let (status, body) = tenant(&srv, &admin, Method::GET, "/v1/tenant/policy", None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["revision"], third);
+    let own = &body["document"]["spec"]["resources"];
+    assert_eq!(own["member_limit"], 50, "the tenant keeps its own rules");
+    assert_eq!(own["default_retention"], Value::Null);
+
+    let (status, body) = tenant(
+        &srv,
+        &admin,
+        Method::POST,
+        "/v1/bifrost/tables",
+        Some(
+            serde_json::to_value(RegisterTableRequest {
+                namespace: "bifrost.datasets".to_owned(),
+                name: table.clone(),
+                fields: vec![FieldSpec {
+                    name: "value".to_owned(),
+                    data_type: DataTypeSpec::Int64,
+                    nullable: false,
+                    metadata: std::collections::BTreeMap::new(),
+                }],
+                physical_layout: None,
+                compaction_target_file_size_bytes: None,
+                compaction_type: None,
+            })
+            .expect("the request encodes"),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "register {table}: {body}");
+    let rule = format!("/v1/bifrost/tables/bifrost.datasets/{table}/expiration");
+    let sixty = json!({ "amount": 60, "unit": "days" });
+    let (status, body) = tenant(
+        &srv,
+        &admin,
+        Method::PUT,
+        &rule,
+        Some(json!({ "horizon": null })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["policy"]["horizon"], Value::Null);
+    assert_eq!(body["ceiling"], sixty);
+    assert_eq!(
+        body["effective"], sixty,
+        "a tenant retain never lifts the ceiling"
+    );
+    let seven = json!({ "amount": 7, "unit": "days" });
+    let (status, body) = tenant(
+        &srv,
+        &admin,
+        Method::PUT,
+        &rule,
+        Some(json!({ "horizon": seven })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["effective"], seven, "a shorter tenant horizon applies");
+
+    let (status, body) = tenant(&srv, &admin, Method::GET, "/v1/tenant/policy", None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_ne!(
+        body["revision"], third,
+        "a retention write advances the revision"
+    );
+    assert_eq!(
+        body["document"]["spec"]["resources"]["retention"],
+        json!([{ "table": format!("bifrost.datasets.{table}"), "horizon": seven }])
+    );
+
+    let (status, _) = tenant(&srv, &admin, Method::GET, &operator_uri, None).await;
+    assert_eq!(
+        status,
+        StatusCode::UNAUTHORIZED,
+        "a tenant token is not a platform session"
+    );
+    let (status, _) = platform(&srv, &session, Method::GET, "/v1/tenant/policy", None).await;
+    assert_eq!(
+        status,
+        StatusCode::UNAUTHORIZED,
+        "a platform session is not a tenant token"
+    );
+    let (status, body) = platform(
+        &srv,
+        &session,
+        Method::GET,
+        &format!("/platform/tenants/{}/policy", Uuid::now_v7()),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+}
+
+/// A platform-provisioned tenant holds the smaller of both sources' member
+/// limits: once it holds that many Users, User creation answers the stable
+/// limit error. Pricing the operator schedules reads back for that tenant
+/// only.
+///
+/// # Panics
+/// Panics when a response differs from the documented contract.
+#[tokio::test]
+async fn member_limit_refuses_users_and_pricing_is_operator_scheduled() {
+    let srv = WyrdTestServer::start_in_process()
+        .await
+        .expect("server starts");
+    let session = operator(&srv).await;
+    let response = srv
+        .oneshot(platform_post(
+            "/platform/tenants",
+            &session,
+            json!({ "slug": "capped", "display_name": "Capped" }),
+        ))
+        .await
+        .expect("tenant route responds");
+    assert_eq!(response.status(), StatusCode::OK);
+    let created = body_json(response).await;
+    let capped = created["tenant"]["id"]
+        .as_str()
+        .expect("the tenant id is returned")
+        .to_owned();
+    let response = srv
+        .oneshot(token_exchange(
+            "/auth/token",
+            created["admin"]["credential"]
+                .as_str()
+                .expect("the credential is returned once"),
+        ))
+        .await
+        .expect("token exchange responds");
+    let admin = body_json(response).await["access_token"]
+        .as_str()
+        .expect("the administrator authenticates")
+        .to_owned();
+
+    let (status, body) = tenant(&srv, &admin, Method::GET, "/v1/tenant/policy", None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body["tenant_id"], capped,
+        "each tenant reads its own policy"
+    );
+    let (status, body) = tenant(
+        &srv,
+        &admin,
+        Method::PUT,
+        "/v1/tenant/policy/resources",
+        Some(json!({ "expected_revision": body["revision"], "resources": { "member_limit": 5 } })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = platform(
+        &srv,
+        &session,
+        Method::PUT,
+        &format!("/platform/tenants/{capped}/policy"),
+        Some(json!({ "expected_revision": body["revision"], "resources": { "member_limit": 1 } })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let create = |username: &str| {
+        json!({
+            "username": username,
+            "password": "Quiet harbor lantern for capped",
+            "assignments": [{ "role": "viewer", "scope": "all" }],
+        })
+    };
+    let (status, body) = tenant(
+        &srv,
+        &admin,
+        Method::POST,
+        "/v1/principals/users",
+        Some(create("first")),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let (status, body) = tenant(
+        &srv,
+        &admin,
+        Method::POST,
+        "/v1/principals/users",
+        Some(create("second")),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(code(&body), "WYRD_AUTH_409_MEMBER_LIMIT_REACHED");
+
+    let pricing = json!({
+        "schema_version": "1",
+        "spec": { "currency": "USD", "base_fee": "12.5" },
+    });
+    let uri = format!("/platform/tenants/{capped}/pricing");
+    let (status, body) = platform(&srv, &session, Method::PUT, &uri, Some(pricing.clone())).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["tenant_id"], capped);
+    assert_eq!(body["document"]["spec"]["base_fee"], "12.5");
+    let (status, body) = platform(&srv, &session, Method::GET, &uri, None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body["current"],
+        Value::Null,
+        "pricing applies from next month"
+    );
+    assert_eq!(body["next"]["document"]["spec"]["base_fee"], "12.5");
+    let (status, body) = platform(
+        &srv,
+        &session,
+        Method::GET,
+        &format!("/platform/tenants/{}/pricing", srv.data_tenant_id()),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["next"], Value::Null, "pricing never crosses tenants");
+}
+
+/// From real startup, the background refresh claims a newly budgeted tenant
+/// that no request asked about, and the replica's cached budgets follow the
+/// committed change through the policy listener while every read stays a
+/// hit. Until the Usage owner measures, the claim is released and the budget
+/// stays not measured rather than zero.
+///
+/// # Panics
+/// Panics when the listener, the pull or the background claim does not
+/// settle within its deadline, or a cached read issues SQL.
+#[tokio::test]
+async fn startup_refresh_claims_budget_tenants_and_the_cache_follows_changes() {
+    use std::time::{Duration, Instant};
+
+    use tracing::Instrument as _;
+    use wyrd_server::components::tenant_policy::{BudgetDecision, BudgetedResource};
+    use wyrd_testing::StatementCapture;
+
+    let capture = StatementCapture::installed(&["tenant_policy_journey"]);
+    let srv = WyrdTestServer::start_bound().await.expect("server starts");
+    let tenant_id = srv.data_tenant_id();
+    let admin = user(&srv, "budget-admin", &["admin"]).await;
+    let operator_pool = srv.operator_pool();
+    let superuser = srv.pg_fixture().superuser_pool().expect("superuser pool");
+    let cache = &srv.state().tenant_policies;
+    let cached = || async {
+        let budgets = cache
+            .budgets(&operator_pool, tenant_id)
+            .instrument(tracing::info_span!("tenant_policy_journey"))
+            .await
+            .expect("budgets read")
+            .expect("tenant exists");
+        (budgets, capture.take_touching(&["tenant_policies"]).len())
+    };
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while cached().await.1 + cached().await.1 > 1 {
+        assert!(Instant::now() < deadline, "the policy listener goes live");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let (before, _) = cached().await;
+
+    let (status, body) = tenant(
+        &srv,
+        &admin,
+        Method::PUT,
+        "/v1/tenant/policy/resources",
+        Some(json!({
+            "expected_revision": before.revision,
+            "resources": { "object_storage": { "bytes": 1000, "on_exhaustion": "reject" } },
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let revision = body["revision"].clone();
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let after = loop {
+        let (budgets, reads) = cached().await;
+        assert_eq!(reads, 0, "a cached read issues no SQL");
+        if json!(budgets.revision) == revision {
+            break budgets;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the hint refreshes the cached tenant"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    assert!(after.has_budget());
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let released: bool = sqlx::query_scalar(
+            "SELECT lease_token IS NULL AND snapshot IS NULL
+                    AND next_refresh_at > now() + interval '30 seconds'
+               FROM wyrd.tenant_policy_snapshots
+              WHERE data_tenant_id = $1 AND policy_revision::text = $2",
+        )
+        .bind(tenant_id.as_uuid())
+        .bind(revision.as_str().expect("revision"))
+        .fetch_optional(&superuser)
+        .await
+        .expect("schedule reads")
+        .unwrap_or(false);
+        if released {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the background refresh claims the budget tenant"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(
+        after.decide(BudgetedResource::ObjectStorage, chrono::Utc::now()),
+        BudgetDecision::NotMeasured
+    );
+}

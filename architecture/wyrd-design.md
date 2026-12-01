@@ -1335,7 +1335,13 @@ enterprise billing owns agreements, invoices and payments.
   An absent budget is not configured. Budgets never reset when the policy
   changes. Operator rules use the same types, are stored apart from the tenant
   document under operator-only authority, and are evaluated alongside it. A
-  tenant edit cannot relax them.
+  tenant edit cannot relax them: the smaller member limit applies, and each
+  budget is decided against both sources, the most severe answer winning.
+  Operator retention is a ceiling. A tenant-owned table's effective horizon is
+  the shorter of the tenant's choice and the operator's; a tenant retain does
+  not lift an operator horizon, an operator rule with `null` lifts the
+  operator default for that table, and table minimums still bind.
+  Deployment-configured tables keep their declared horizon.
 - **Resource pricing.** `UsagePricingDocument` is
   `{"schema_version": "1", "spec": UsagePricing}`, and each
   `UsagePricingRevision` has its own `UsagePricingRevisionId`. `UsagePricing`
@@ -1355,10 +1361,32 @@ enterprise billing owns agreements, invoices and payments.
   unknown, never zero.
 
 Documents decode with unknown fields refused. `TenantPolicyDocument::validate`
-refuses an out-of-range horizon, an empty, over-long or duplicated retention
-table, and any Gateway governance violation, which it reports under
-`gateway.`. The server write owner additionally resolves each retention table
-through the Bifrost table-name and expiration owners.
+refuses an out-of-range horizon, a duplicated retention table, and any Gateway
+governance violation, which it reports under `gateway.`. The server write
+owner validates each retention table name with the Bifrost table-name owner
+(`TableRef::parse_fqn`) and reports the offending
+`resources.retention[i].table`.
+
+Administration keeps each section with its existing owner. Tenant
+administrators read the effective policy at `GET /v1/tenant/policy`
+(`policy:read`) and replace their own budgets and member limit at
+`PUT /v1/tenant/policy/resources` (`policy:write`) at an expected revision;
+retention is written through the table expiration routes and Gateway
+governance through the Gateway routes. Platform operators read and replace
+the operator rules, retention ceilings included, at
+`/platform/tenants/{tenant_id}/policy` and schedule pricing at
+`/platform/tenants/{tenant_id}/pricing`. Every write, from any source, mints
+one new effective revision; a stale expected revision is refused with 409 and
+changes nothing.
+
+Each replica caches tenants' rules and published snapshot lazily. A hit
+issues no SQL; concurrent misses share one read; a committed change hints the
+tenant on `wyrd_tenant_policy`, and the replica re-reads hinted tenants in
+one batched statement. A background refresh claims due budget tenants from
+their scheduling rows under a lease, measures them, and publishes a snapshot
+only for the still-effective revision. A measurement counts only inside its
+own period, so a new period is not measured, never refused, until the refresh
+publishes it.
 
 #### Request correlator — `Wyrd-Request-Id`
 

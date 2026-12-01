@@ -1443,6 +1443,7 @@ impl AppState {
             bifrost,
             auth,
             gateway,
+            tenant_policies: Arc::default(),
             resources: process.clone(),
             verification,
             mcp: Mcp::default(),
@@ -1518,6 +1519,10 @@ impl AppState {
         workers.extend(self.auth.maintenance_worker(shutdown.clone()));
         workers.extend(self.auth.directory_worker(postgres, shutdown.clone()));
         workers.push(self.gateway.refresh_worker(postgres, shutdown.clone()));
+        workers.extend(
+            self.tenant_policies
+                .refresh_worker(postgres, shutdown.clone()),
+        );
         workers.extend(self.verification.refresh_worker(postgres, shutdown.clone()));
         #[cfg(feature = "test-support")]
         let held = self.test_hooks.hold_verification_runner;

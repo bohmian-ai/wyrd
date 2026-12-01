@@ -258,7 +258,7 @@ five default/twelve all-nine-open Bifrost statements at 1/50 rows, with at most
 one separately counted Card lookup. Keep ordinary failed-verdict filtering;
 assert no requirement-discovery field/facet/output batch was introduced.
 
-Evidence (commits `c2fc6c2e8`, `101a01bcb`, `e0b723b96`; paths under
+Evidence (commits `c2fc6c2e8`, `101a01bcb`, `e0b723b96`, `f6770645f`, `ced0ba006`, `84f8d4c58`; paths under
 `crates/wyrd/wyrd-server/wyrd-ui/`):
 
 - **Retained / adapted / removed.**
@@ -329,7 +329,15 @@ Evidence (commits `c2fc6c2e8`, `101a01bcb`, `e0b723b96`; paths under
     `repository = api`, PR label, `pr_host`, `pr_repository_id = '1'`,
     `pr_number = 7` and a generation; the Repository filter returns them;
     the Repository facet counts `[api, 3]` without reading reviews; a PR
-    filter finds the same 3.
+    filter finds the same 3. Then a Service Card also named `api` records
+    a direct execution: it lists with `repository = null`; the Repository
+    filter still returns the 3 and the facet's non-null rows stay `[api, 3]`,
+    while `subject_name = api` returns 4. A custom role (`putRole` Card
+    read) at the Repository `api` family lists the 3 with a PR filter and
+    the 3, not 4, under `subject_name = api`; its Verifier and PR facets
+    count 3 while its Verifier names are refused (no label), and the chart
+    stays readable. A custom `verifier:read` role gets `denied` for the
+    PR-filtered list and facet, never the unfiltered population.
 - **Browser** (`src/lib/ui-pages.integration.test.ts`):
   - :2178: Status/Verdict on load and Verifier on open, with one lookup per
     read and none of 201 unrelated Verifiers. Older shows 7; Newer returns
@@ -348,6 +356,9 @@ Evidence (commits `c2fc6c2e8`, `101a01bcb`, `e0b723b96`; paths under
     reads support once per population`, :2082|:2758, and :3375|`a pinned
     earlier review set member keeps`: 2, 3 (one rerun after a test race,
     below), 2 passed.
+  - :2088 again after `f6770645f`; `ui-pages.integration.test.ts -t
+    'prunes retained execution input files'` after `84f8d4c58`: 1 passed
+    each.
   - `mise run ui:check`: exit 0, 198 passed, svelte-check 0 errors.
   - `mise run codegen:check`: exit 0. `git diff --check`: clean.
 - **Diagnosis (test, not product):** the first browser run compared page 1
@@ -357,18 +368,35 @@ Evidence (commits `c2fc6c2e8`, `101a01bcb`, `e0b723b96`; paths under
 - **Supporting gate:** `supportGate` now classifies Verify's facet and chart
   statements (`^SELECT \w+ AS value, count`, `^SELECT date_bin`,
   `^WITH counts AS`) as support, matching the unit `supporting` predicate.
+- **Pruning** (`ui-pages.integration.test.ts`, `the Verify range read
+  prunes retained execution input files by time`, reusing the Gateway
+  test's `scanWork` over `EXPLAIN ANALYZE`): two batches (direct + queued)
+  flushed to separate files. The real list statement over the whole range
+  opens 2 `execution_inputs` files and lists 4; a range ending between the
+  batches opens 1 and lists the first batch's 2. Measured in the same plans:
+  events/results in the early range report `files_ranges_pruned_statistics
+  2 total → 1 matched` (join dynamic filter); they are unbounded above by
+  design. The ID-mode read (`executionsById`) of one execution reads
+  `2 total → 2 matched` on inputs and results: no identity pruning, because
+  queued execution IDs are not time-ordered (e.g. `44f04389-…` beside direct
+  `01a232b0-…`), so per-file min/max ranges overlap. Not pinned as a test.
 - **Limitations:**
   - These reads are Bifrost (DataFusion over Iceberg) requests, not
-    PostgreSQL. `StatementCapture` counts PostgreSQL statements and an index
-    EXPLAIN has no meaning here, so counts are wire `bifrost.query`
-    statements at the executor.
-  - No fixture writes a retry result the checkpoint did not select, or a
-    non-Repository subject that shares a Repository's name. Selection and
-    the `subject_kind` guard rest on the approved SQL and the null-only
-    native facet.
-  - A refused `pull_request_reviews` read fails the whole list or facet
-    (never drops the filter); this is not exercised natively. Custom-role
-    refusal is not separately exercised.
+    PostgreSQL. `StatementCapture` counts PostgreSQL statements, so counts
+    are wire `bifrost.query` statements at the executor.
+  - A retry result the checkpoint did not select cannot be produced by an
+    existing owner. `RunState::select` returns the accepted selection on
+    reclaim (`pg_durable_verifier_work.rs::terminal_selection_and_inspection_use_run_state`),
+    `runner.rs::conclude` persists it before `deliver`, and every delivery
+    writes `build_as(selected.result_id)`. Direct work has no checkpoint.
+    Client writes to `bifrost.verification.results` are refused
+    (`gate::record_write_verdict`, `ReservedBuiltinWriteDenied`). A fixture
+    would need a new test-only native hook that appends a result row.
+  - Reading `pull_request_reviews` is admitted by the same execution read
+    as the verification tables
+    (`oracle::execution_read_admits_only_managed_verification_tables`), so a
+    refusal of the PR join alone is unreachable; a refusal refuses the whole
+    statement.
   - Per-facet abort on close and on population change is not asserted.
 
 ### 8. Exact execution inspection stays bounded and selected-result correct

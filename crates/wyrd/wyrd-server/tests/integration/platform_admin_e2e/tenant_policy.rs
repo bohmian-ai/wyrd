@@ -11,9 +11,14 @@
 use axum::body::Body;
 use axum::http::{Method, Request, StatusCode};
 use serde_json::{Value, json};
+use sqlx::{AssertSqlSafe, PgPool};
 use uuid::Uuid;
+use vala_sql::queries::table_expiration;
+use wyrd_spec::DataTenantId;
 use wyrd_spec::vala::api::{DataTypeSpec, FieldSpec, RegisterTableRequest};
-use wyrd_sql::queries::tenant_policies::tenant_policy_entries;
+use wyrd_spec::vala::expiration::{ExpirationHorizon, ExpirationUnit};
+use wyrd_sql::TenantConn;
+use wyrd_sql::queries::tenant_policies::{advance, tenant_policy_entries};
 use wyrd_testing::WyrdTestServer;
 
 use super::{
@@ -828,4 +833,140 @@ async fn either_source_rejects_new_ingress_whatever_the_other_reports() {
     compose("allow_and_report", "allow_and_report").await;
     let (status, body) = export().await;
     assert_eq!(status, StatusCode::OK, "neither source rejects: {body}");
+}
+
+/// A tenant read and an operator read each return one committed revision
+/// with that revision's sections while a retention write commits between
+/// the read's first statement and its retention statement: the write's new
+/// revision with its new retention, never the old revision with the new
+/// retention.
+///
+/// # Panics
+/// Panics when a read mixes revisions or a step fails.
+#[tokio::test]
+async fn policy_reads_return_one_revision_while_retention_changes() {
+    let srv = WyrdTestServer::start_in_process()
+        .await
+        .expect("server starts");
+    let session = operator(&srv).await;
+    let tenant_id = srv.data_tenant_id();
+    let admin = user(&srv, "policy-admin", &["admin"]).await;
+    let superuser = srv
+        .pg_fixture()
+        .superuser_pool()
+        .expect("superuser pool opens");
+    let horizon = ExpirationHorizon {
+        amount: 45,
+        unit: ExpirationUnit::Days,
+    };
+
+    let mut writer = locked(&superuser, tenant_id, "vala.tenant_expiration_defaults").await;
+    let ((status, body), revision) = tokio::join!(
+        tenant(&srv, &admin, Method::GET, "/v1/tenant/policy", None),
+        async {
+            blocked_on(&superuser, "%FROM vala.tenant_expiration_defaults WHERE%").await;
+            let revision = advanced(&mut writer, tenant_id).await;
+            table_expiration::put_tenant_default(&mut writer, Some(horizon))
+                .await
+                .expect("the default writes");
+            writer.commit().await.expect("the write commits");
+            revision
+        }
+    );
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        (
+            body["revision"].clone(),
+            body["document"]["spec"]["resources"]["default_retention"].clone()
+        ),
+        (json!(revision), json!(horizon)),
+        "the tenant read returns the write's revision with its retention"
+    );
+
+    let uri = format!("/platform/tenants/{tenant_id}/policy");
+    let mut writer = locked(&superuser, tenant_id, "vala.operator_expiration_defaults").await;
+    let ((status, body), revision) =
+        tokio::join!(platform(&srv, &session, Method::GET, &uri, None), async {
+            blocked_on(&superuser, "%LEFT JOIN vala.operator_expiration_defaults%").await;
+            let revision = advanced(&mut writer, tenant_id).await;
+            sqlx::query("SET LOCAL app.operator = 'on'")
+                .execute(&mut **writer.transaction())
+                .await
+                .expect("the operator session binds");
+            table_expiration::replace_operator_retention(
+                &mut writer,
+                tenant_id,
+                Some(horizon),
+                &[],
+            )
+            .await
+            .expect("the ceiling writes");
+            writer.commit().await.expect("the write commits");
+            revision
+        });
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        (
+            body["revision"].clone(),
+            body["resources"]["default_retention"].clone()
+        ),
+        (json!(revision), json!(horizon)),
+        "the operator read returns the write's revision with its ceiling"
+    );
+}
+
+/// A superuser transaction bound to `tenant` holding `table` exclusively, so
+/// a policy read blocks when it reaches that table.
+///
+/// # Panics
+/// Panics when the transaction or lock fails.
+async fn locked<'a>(pool: &'a PgPool, tenant: DataTenantId, table: &str) -> TenantConn<'a> {
+    let mut conn = TenantConn::acquire(pool, tenant)
+        .await
+        .expect("the writer opens");
+    sqlx::query(AssertSqlSafe(format!(
+        "LOCK TABLE {table} IN ACCESS EXCLUSIVE MODE"
+    )))
+    .execute(&mut **conn.transaction())
+    .await
+    .expect("the table locks");
+    conn
+}
+
+/// Wait until a statement matching `pattern` waits on a lock.
+///
+/// # Panics
+/// Panics when none does within 30 seconds.
+async fn blocked_on(pool: &PgPool, pattern: &str) {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+    loop {
+        let waiting: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM pg_stat_activity \
+              WHERE wait_event_type = 'Lock' AND query LIKE $1",
+        )
+        .bind(pattern)
+        .fetch_one(pool)
+        .await
+        .expect("activity reads");
+        if waiting > 0 {
+            return;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "no read reached {pattern}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+}
+
+/// Advance `tenant`'s policy revision on `conn` and return the new one.
+///
+/// # Panics
+/// Panics when the statement fails or the tenant has no policy.
+async fn advanced(conn: &mut TenantConn<'_>, tenant: DataTenantId) -> Uuid {
+    advance(conn, tenant)
+        .await
+        .expect("the revision advances")
+        .expect("the tenant has a policy")
+        .revision
 }

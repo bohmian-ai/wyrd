@@ -25,12 +25,14 @@ use wyrd_auth::platform_authz::{PlatformAuthorization, PlatformAuthzError, tenan
 use wyrd_runtime::Permission;
 use wyrd_spec::DataTenantId;
 use wyrd_spec::error::{WyrdError, WyrdProblem};
+use wyrd_spec::gateway::GatewayGovernancePolicy;
 use wyrd_spec::ids::{TenantPolicyRevisionId, UsagePricingRevisionId};
 use wyrd_spec::tenant_policy::{
     PutTenantResourcesRequest, TableRetentionRule, TenantPolicyDocument, TenantPolicyError,
     TenantPolicyRevision, TenantPolicyV1, TenantResourcesRevision, UsagePricingDocument,
     UsagePricingRevision, UsagePricingSchedule,
 };
+use wyrd_spec::vala::expiration::ExpirationHorizon;
 use wyrd_sql::TenantConn;
 use wyrd_sql::queries::tenant_policies::{
     ResourceWrite, TenantPolicyRow, UsagePricingRow, put_usage_pricing, tenant_policy,
@@ -92,35 +94,13 @@ async fn read_policy(
         "tenant_policy",
     )?;
     let tenant = caller.data_tenant_id;
-    let (row, gateway) = {
-        let mut conn = state
-            .postgres
-            .tenant_conn(tenant)
-            .await
-            .map_err(unavailable)?;
-        let row = tenant_policy(&mut conn, tenant)
-            .await
-            .map_err(unavailable)?
-            .ok_or_else(|| unavailable("tenant has no policy row"))?;
-        let gateway = load_governance(&mut conn).await?;
-        conn.commit().await.map_err(unavailable)?;
-        (row, gateway)
-    };
-    let (default_retention, rules) = {
-        let mut conn = state
-            .postgres
-            .vala()
-            .tenant_conn(tenant)
-            .await
-            .map_err(unavailable)?;
-        let default = table_expiration::tenant_default(&mut conn)
-            .await
-            .map_err(unavailable)?;
-        let rules = table_expiration::tenant_rules(&mut conn)
-            .await
-            .map_err(unavailable)?;
-        (default, rules)
-    };
+    let mut conn = state
+        .postgres
+        .tenant_conn(tenant)
+        .await
+        .map_err(unavailable)?;
+    let (row, gateway, default_retention, rules) = tenant_sections(&mut conn, tenant).await?;
+    conn.commit().await.map_err(unavailable)?;
     let revision = revision_id(row.revision)?;
     let mut resources = row.resources.0;
     resources.default_retention = default_retention;
@@ -229,13 +209,7 @@ async fn read_operator_resources(
     let Path(tenant) = tenant_id.map_err(|rejection| path_rejection(&rejection))?;
     let authz = platform(&state)?;
     let mut decision = decide(&authz, &caller, &Permission::tenant_read(), tenant).await?;
-    let row = tenant_policy(&mut decision, tenant)
-        .await
-        .map_err(unavailable)?
-        .ok_or_else(no_tenant)?;
-    let (default_retention, rules) = table_expiration::operator_retention(&mut decision, tenant)
-        .await
-        .map_err(unavailable)?;
+    let (row, (default_retention, rules)) = operator_sections(&mut decision, tenant).await?;
     decision.commit().await.map_err(unavailable)?;
     let mut revision = source(row, true)?;
     revision.resources.default_retention = default_retention;
@@ -514,6 +488,94 @@ fn no_tenant() -> WyrdError {
         message: "no such tenant".to_owned(),
         details: json!({ "resource": "tenant" }),
     }
+}
+
+/// Attempts to read one revision's sections before the read gives up as
+/// unavailable; each retry follows a policy write committed mid-read.
+const SECTION_READ_ATTEMPTS: usize = 3;
+
+/// The tenant's policy row, Gateway governance and retention, all as of one
+/// committed revision.
+///
+/// Every section writer advances the revision in the transaction that
+/// changes its section, and each statement here sees every commit before
+/// it, so a revision re-read last that still matches the first proves no
+/// section changed in between. A write that lands mid-read is retried on
+/// the same transaction, which then sees it.
+///
+/// # Errors
+/// Returns `ServiceUnavailable` when the store fails, the tenant has no
+/// policy row, or writes keep landing for [`SECTION_READ_ATTEMPTS`] reads.
+async fn tenant_sections(
+    conn: &mut TenantConn<'_>,
+    tenant: DataTenantId,
+) -> Result<
+    (
+        TenantPolicyRow,
+        GatewayGovernancePolicy,
+        Option<ExpirationHorizon>,
+        Vec<(String, Option<ExpirationHorizon>)>,
+    ),
+    WyrdError,
+> {
+    for _ in 0..SECTION_READ_ATTEMPTS {
+        let row = tenant_policy(conn, tenant)
+            .await
+            .map_err(unavailable)?
+            .ok_or_else(|| unavailable("tenant has no policy row"))?;
+        let gateway = load_governance(conn).await?;
+        let default = table_expiration::tenant_default(conn)
+            .await
+            .map_err(unavailable)?;
+        let rules = table_expiration::tenant_rules(conn)
+            .await
+            .map_err(unavailable)?;
+        if still_effective(conn, tenant, row.revision).await? {
+            return Ok((row, gateway, default, rules));
+        }
+    }
+    Err(unavailable("tenant policy kept changing during the read"))
+}
+
+/// The tenant's policy row and operator retention ceilings, as of one
+/// committed revision, as [`tenant_sections`] proves it.
+///
+/// # Errors
+/// Returns `NotFound` for no such tenant and `ServiceUnavailable` when the
+/// store fails or writes keep landing for [`SECTION_READ_ATTEMPTS`] reads.
+async fn operator_sections(
+    conn: &mut TenantConn<'_>,
+    tenant: DataTenantId,
+) -> Result<(TenantPolicyRow, table_expiration::OperatorRetention), WyrdError> {
+    for _ in 0..SECTION_READ_ATTEMPTS {
+        let row = tenant_policy(conn, tenant)
+            .await
+            .map_err(unavailable)?
+            .ok_or_else(no_tenant)?;
+        let retention = table_expiration::operator_retention(conn, tenant)
+            .await
+            .map_err(unavailable)?;
+        if still_effective(conn, tenant, row.revision).await? {
+            return Ok((row, retention));
+        }
+    }
+    Err(unavailable("tenant policy kept changing during the read"))
+}
+
+/// Whether `revision` is still the tenant's effective revision.
+///
+/// # Errors
+/// Returns `ServiceUnavailable` when the store fails or the row is gone.
+async fn still_effective(
+    conn: &mut TenantConn<'_>,
+    tenant: DataTenantId,
+    revision: Uuid,
+) -> Result<bool, WyrdError> {
+    let row = tenant_policy(conn, tenant)
+        .await
+        .map_err(unavailable)?
+        .ok_or_else(|| unavailable("tenant has no policy row"))?;
+    Ok(row.revision == revision)
 }
 
 /// A stored revision id.

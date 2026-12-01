@@ -23,6 +23,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::{Notify, Semaphore, mpsc};
 use tokio::task::{JoinHandle, JoinSet};
 use tokio_util::sync::CancellationToken;
+use tracing::Instrument as _;
 use tracing_subscriber::fmt::MakeWriter;
 use tracing_subscriber::fmt::format::FmtSpan;
 use uuid::Uuid;
@@ -444,8 +445,8 @@ async fn seed_spend(
     let mut conn = fixture.tenant_conn_for(tenant).await.expect("tenant conn");
     sqlx::query(
         "INSERT INTO wyrd.gateway_usage_spend \
-         (data_tenant_id, subject, period_start, period_end, server_id, spend) \
-         VALUES (wyrd.current_tenant(), '\"tenant\"', $1, $2, $3, $4::numeric)",
+         (data_tenant_id, subject, target, period_start, period_end, server_id, spend) \
+         VALUES (wyrd.current_tenant(), '\"tenant\"', '\"all\"', $1, $2, $3, $4::numeric)",
     )
     .bind(start)
     .bind(end)
@@ -1777,6 +1778,164 @@ async fn gateway_budget_reservations_cover_attempts_in_exact_periods() {
         "an unbilled call releases its whole reservation"
     );
     drain_gateway(&state).await;
+}
+
+/// Each `(subject, target)` budget's committed spend of today's day
+/// periods, summed over servers, as `(subject, target, spend)` JSON text
+/// triples sorted bytewise.
+///
+/// # Panics
+/// Panics when the tenant connection, read, or commit fails.
+async fn day_spend_by_budget(
+    fixture: &PgFixture,
+    tenant: DataTenantId,
+) -> Vec<(String, String, String)> {
+    let mut conn = fixture.tenant_conn_for(tenant).await.expect("tenant conn");
+    let mut rows: Vec<(String, String, String)> = sqlx::query_as(
+        "SELECT subject::text, target::text, SUM(spend)::text FROM wyrd.gateway_usage_spend \
+         WHERE period_end - period_start = interval '1 day' GROUP BY subject, target",
+    )
+    .fetch_all(&mut **conn.transaction())
+    .await
+    .expect("spend reads");
+    conn.commit().await.expect("spend read commits");
+    rows.sort();
+    rows
+}
+
+/// Budgets with Tenant, Principal, and Role subjects over All, Deployment,
+/// and Model targets each charge the actual provider attempts their target
+/// covers, through in-memory reservation and settlement with no SQL on the
+/// warm path:
+///
+/// 1. a billed failure on the requested deployment and its fallback's
+///    completion charge the deployment and model budgets one attempt each,
+///    and the tenant-wide budget their sum once;
+/// 2. a report-only budget past its amount admits, while an exhausted
+///    rejecting deployment budget removes only the candidate it covers, so
+///    the call falls back before dispatch and the rejecting budget is not
+///    charged;
+/// 3. an unbounded call drops the candidate a rejecting budget covers, is
+///    admitted where only report-only budgets apply, and its known actual
+///    cost is still charged.
+///
+/// # Panics
+/// Panics when the Postgres fixture, a call, or an assertion fails.
+#[tokio::test]
+async fn gateway_budgets_charge_actual_attempts_by_target_and_action() {
+    let capture = wyrd_testing::StatementCapture::installed(&["gateway_cache"]);
+    let fixture = PgFixture::start().await.expect("fixture starts");
+    let tenant = fixture.data_tenant_id();
+    let dispatch = Scripted::shared();
+    let state = replica(&fixture, dispatch.clone()).await;
+    let caller_id = principal(1);
+    configure(
+        &state,
+        tenant,
+        json!([]),
+        json!([
+            {"subject": "tenant", "target": "all", "period": "calendar_day_utc",
+             "amount": "0.001", "currency": "USD"},
+            {"subject": {"principal": {"principal_id": caller_id}},
+             "target": {"deployment": {"deployment": "dep-a"}},
+             "period": "calendar_day_utc", "amount": "0.008", "currency": "USD",
+             "on_exhaustion": "reject"},
+            {"subject": {"role": {"role_name": "ops"}},
+             "target": {"model": {"model": model("dep-b/b")}},
+             "period": "calendar_day_utc", "amount": "1", "currency": "USD",
+             "on_exhaustion": "allow_and_report"},
+        ]),
+        "allow_unpriced",
+    )
+    .await;
+    warm(&state, [tenant]).await;
+    let mut caller = invoker(tenant, 1, [open_access()]);
+    caller
+        .principal
+        .roles
+        .push(wyrd_runtime::RoleRef::new("ops").expect("role name"));
+    let invocation = GatewayInvocation::new(&state);
+    let bounded = || request("dep-a/a", Some((1000, 500)), Duration::from_secs(10));
+    let expect = |all: &str, deployment: &str, model: &str| {
+        let caller_id = caller_id.as_uuid();
+        let mut rows = vec![
+            (
+                "\"tenant\"".to_owned(),
+                "\"all\"".to_owned(),
+                all.to_owned(),
+            ),
+            (
+                format!("{{\"principal\": {{\"principal_id\": \"{caller_id}\"}}}}"),
+                "{\"deployment\": {\"deployment\": \"dep-a\"}}".to_owned(),
+                deployment.to_owned(),
+            ),
+            (
+                "{\"role\": {\"role_name\": \"ops\"}}".to_owned(),
+                "{\"model\": {\"model\": {\"model\": \"b\", \"deployment\": \"dep-b\"}}}"
+                    .to_owned(),
+                model.to_owned(),
+            ),
+        ];
+        rows.sort();
+        rows
+    };
+    let span = || tracing::info_span!("gateway_cache_budgets");
+
+    // Each bounded attempt costs 1000 * 2 / 1M + 500 * 8 / 1M = 0.006.
+    dispatch.push(Step::Return(failed(1000, 500)));
+    dispatch.push(Step::Return(completed(1000, 500)));
+    capture.take();
+    invocation
+        .invoke(&caller, bounded())
+        .instrument(span())
+        .await
+        .expect("a report-only budget past its amount admits");
+    assert_eq!(capture.take(), Vec::new(), "warm budgets issue no SQL");
+    assert_eq!(dispatch.seen(), ["dep-a", "dep-b"]);
+    drain_gateway(&state).await;
+    assert_eq!(
+        day_spend_by_budget(&fixture, tenant).await,
+        expect("0.012", "0.006", "0.006"),
+        "each attempt charges the budgets its actual deployment and model match"
+    );
+
+    // dep-a's budget holds 0.006 of 0.008: another 0.006 cannot fit.
+    dispatch.push(Step::Return(completed(100, 50)));
+    capture.take();
+    invocation
+        .invoke(&caller, bounded())
+        .instrument(span())
+        .await
+        .expect("the uncovered fallback is admitted");
+    assert_eq!(capture.take(), Vec::new(), "warm budgets issue no SQL");
+    assert_eq!(
+        dispatch.seen(),
+        ["dep-a", "dep-b", "dep-b"],
+        "the exhausted rejecting budget's candidate is never dispatched"
+    );
+    drain_gateway(&state).await;
+    assert_eq!(
+        day_spend_by_budget(&fixture, tenant).await,
+        expect("0.0126", "0.006", "0.0066"),
+        "the fallback's 0.0006 is charged where its target matches"
+    );
+
+    dispatch.push(Step::Return(completed(100, 50)));
+    invocation
+        .invoke(&caller, request("dep-a/a", None, Duration::from_secs(10)))
+        .await
+        .expect("report-only budgets admit an unbounded call");
+    assert_eq!(
+        dispatch.seen(),
+        ["dep-a", "dep-b", "dep-b", "dep-b"],
+        "a rejecting budget's unbounded candidate is never dispatched"
+    );
+    drain_gateway(&state).await;
+    assert_eq!(
+        day_spend_by_budget(&fixture, tenant).await,
+        expect("0.0132", "0.006", "0.0072"),
+        "a known actual cost is charged though it was unbounded at admission"
+    );
 }
 
 /// A token limit holds the call's bounded token exposure at admission so a
@@ -6491,7 +6650,7 @@ async fn background_usage_reconciles_retries_and_remote_updates() {
             .expect("key encodes")
             .to_string();
         let spend: Vec<wyrd_sql::queries::gateway_admission::GatewayBudgetSpend> = sqlx::query_as(
-            "SELECT subject, period_start, period_end, spend::text AS spend \
+            "SELECT subject, target, period_start, period_end, spend::text AS spend \
                  FROM wyrd.gateway_usage_spend",
         )
         .fetch_all(&mut **conn.transaction())

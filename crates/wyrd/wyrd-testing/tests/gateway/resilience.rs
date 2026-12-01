@@ -200,6 +200,151 @@ async fn a_retryable_refusal_fails_over_and_a_limit_refuses_before_dispatch() {
     );
 }
 
+/// Proves Gateway budgets charge and refuse per target through the public
+/// server, with a real provider exchange, fallback, and settlement.
+///
+/// A rejecting budget on the requested deployment cannot cover the call's
+/// bounded cost, so admission removes that candidate and the call is
+/// answered by its fallback deployment; only the fallback's provider is
+/// called. Report-only budgets far past their amounts still admit. Status
+/// then reports each budget with its own target: the fallback's actual cost
+/// on the tenant-wide and fallback-model budgets, nothing on the rejecting
+/// deployment budget, and a refusal code only for the budget that rejects.
+/// Once a rejecting tenant-wide budget is exhausted, the next call is
+/// refused with the stable budget code before any provider is called.
+///
+/// # Panics
+/// Panics when a status, body, quota, refusal code, or dispatch-count
+/// expectation fails.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the repository-managed Postgres journey lifecycle"]
+async fn gateway_budgets_fall_back_and_report_per_target() {
+    let journey = Journey::start().await;
+    for prefix in ["/first", "/second"] {
+        Mock::given(method("POST"))
+            .and(path(format!("{prefix}/v1/chat/completions")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(GatewayCapture::completion()))
+            .mount(&journey.upstream)
+            .await;
+    }
+    deploy_compatible(&journey, "acme-first", "/first").await;
+    deploy_compatible(&journey, "acme-second", "/second").await;
+    journey
+        .put(
+            "fallback-policy",
+            json!({"rules": [{"scope": {"model": {"model": {"deployment": "acme-first", "model": "m"}}},
+                              "candidates": [{"deployment": "acme-second", "model": "m"}]}]}),
+        )
+        .await;
+    let price = |deployment: &str| {
+        json!({
+            "model": {"deployment": deployment, "model": "m"}, "version": "v1",
+            "currency": "USD", "effective_at": "2020-01-01T00:00:00Z", "active": true,
+            "rates": [
+                {"dimension": "input_tokens", "unit": "1m_tokens", "price": "1000"},
+                {"dimension": "output_tokens", "unit": "1m_tokens", "price": "1000"},
+            ],
+        })
+    };
+    let pricing = json!([price("acme-first"), price("acme-second")]);
+    let budgets = json!([
+        {"subject": "tenant", "target": "all", "period": "calendar_day_utc",
+         "amount": "0.000001", "currency": "USD"},
+        {"subject": "tenant", "target": {"deployment": {"deployment": "acme-first"}},
+         "period": "calendar_day_utc", "amount": "0.000001", "currency": "USD",
+         "on_exhaustion": "reject"},
+        {"subject": "tenant",
+         "target": {"model": {"model": {"deployment": "acme-second", "model": "m"}}},
+         "period": "calendar_day_utc", "amount": "100", "currency": "USD"},
+    ]);
+    journey
+        .put(
+            "governance-policy",
+            json!({"limits": [], "budgets": budgets, "pricing": pricing,
+                   "unknown_cost": "allow_unpriced"}),
+        )
+        .await;
+    let bearer = vec![("authorization", format!("Bearer {}", journey.caller))];
+
+    let answered = journey
+        .post("/v1/chat/completions", &bearer, &chat(PROJECTION))
+        .await;
+    assert_eq!(answered.status().as_u16(), 200);
+    let sent: Vec<String> = journey
+        .upstream_calls()
+        .await
+        .iter()
+        .map(|call| call.url.path().to_owned())
+        .collect();
+    assert_eq!(
+        sent,
+        ["/second/v1/chat/completions"],
+        "the exhausted rejecting budget's deployment is never called"
+    );
+
+    // The fallback's 11 input and 4 output tokens at 1000 per million.
+    let status: Value = journey
+        .http
+        .get(format!("{}/v1/admin/gateway/status", journey.base))
+        .header("x-wyrd-access-token", format!("Bearer {}", journey.admin))
+        .send()
+        .await
+        .expect("status request sends")
+        .json()
+        .await
+        .expect("status json");
+    let quota = |target: Value| {
+        status["quotas"]
+            .as_array()
+            .expect("quotas")
+            .iter()
+            .find(|quota| quota["scope"]["budget"]["target"] == target)
+            .cloned()
+            .unwrap_or_else(|| panic!("no budget quota for {target}: {status}"))
+    };
+    let all = quota(json!("all"));
+    let first = quota(json!({"deployment": {"deployment": "acme-first"}}));
+    let second = quota(json!({"model": {"model": {"deployment": "acme-second", "model": "m"}}}));
+    let consumed = |quota: &Value| quota["consumed"].as_str().map(str::parse::<f64>);
+    assert_eq!(consumed(&all), Some(Ok(0.015)), "{all}");
+    assert_eq!(consumed(&second), Some(Ok(0.015)), "{second}");
+    assert_eq!(consumed(&first), Some(Ok(0.0)), "{first}");
+    assert_eq!(
+        all["refusal_code"],
+        Value::Null,
+        "a report-only budget never refuses"
+    );
+    assert_eq!(second["refusal_code"], Value::Null);
+    assert_eq!(first["refusal_code"], "WYRD_GATEWAY_429_BUDGET_EXCEEDED");
+
+    journey
+        .put(
+            "governance-policy",
+            json!({
+                "limits": [],
+                "budgets": [{"subject": "tenant", "target": "all", "period": "calendar_day_utc",
+                             "amount": "0.000001", "currency": "USD", "on_exhaustion": "reject"}],
+                "pricing": pricing,
+                "unknown_cost": "allow_unpriced",
+            }),
+        )
+        .await;
+    refusal(
+        journey
+            .post("/v1/chat/completions", &bearer, &chat(PROJECTION))
+            .await,
+        429,
+        "WYRD_GATEWAY_429_BUDGET_EXCEEDED",
+        openai_code,
+    )
+    .await;
+    assert_eq!(
+        journey.upstream_calls().await.len(),
+        1,
+        "a refused call reaches no provider"
+    );
+}
+
 /// Proves governed calls answer from the server's in-memory governance while
 /// their usage persists in the background, and that a restarted server
 /// enforces the committed usage.

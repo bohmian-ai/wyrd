@@ -130,6 +130,8 @@ pub enum GatewayQuotaScope {
     Budget {
         /// Budgeted principals.
         subject: GatewayPolicySubject,
+        /// Budgeted calls.
+        target: GatewayPolicyTarget,
         /// Accounting period.
         period: AccountingPeriod,
     },
@@ -170,8 +172,10 @@ pub struct GatewayQuotaView {
     pub currency: Option<CurrencyCode>,
     /// When the window or period resets; null for concurrency.
     pub resets_at: Option<DateTime<Utc>>,
-    /// Stable error code a covered call is refused with when exhausted.
-    pub refusal_code: String,
+    /// Stable error code a covered call is refused with when exhausted, or
+    /// null for a budget that reports spend past its amount without
+    /// refusing.
+    pub refusal_code: Option<String>,
     /// When the shared view of other replicas was last refreshed, or null
     /// when it is not loaded; consumption older than 30 seconds is refused
     /// by enforcement as unhealthy.

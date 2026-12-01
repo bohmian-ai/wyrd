@@ -5666,7 +5666,8 @@ reviewing('the Verify range read prunes retained execution input files by time',
     const [plan] = await executor.run([{ ...read, sql: `EXPLAIN ANALYZE ${read.sql}` }]);
     if (!plan.ok) throw new Error(JSON.stringify(plan.problem));
     const { lines } = scanWork(plan.value.rows.map((row) => String(row[1])).join('\n'));
-    const inputs = lines.find((line) => line.includes('projection=[execution_id, verifier_card_uid'));
+    // Of the three execution tables, only the input records carry `recorded_at`.
+    const inputs = lines.find((line) => /projection=\[[^\]]*\brecorded_at\b/.test(line));
     const { columns, rows } = loaded.result.data.rows;
     const at = columns.findIndex((column) => column.name === 'execution_id');
     const ids = rows.map((row) => String(row[at])).sort();

@@ -1143,6 +1143,7 @@ import { connectionExecutor, REVIEW } from '$lib/ui-fixtures';
 import { EventEmitter } from 'node:events';
 import { GET as getObserveSupport } from '../routes/t/[tenantKey]/observe/support/+server';
 import { GET as getVerifySupport } from '../routes/t/[tenantKey]/verify/support/+server';
+import { GET as getObserveMetrics } from '../routes/t/[tenantKey]/observe/metrics/+server';
 
 /** The supporting reads of Observe and Verify: facets, overview, timeline, discovery charts and Card names. */
 const supporting = (request: WireRequest) => request.op === 'cards.list' || request.op === 'cards.lookup' || (request.op === 'bifrost.query' && /GROUPING SETS|grouping\(at\)|^SELECT \w+ AS value, (count|approx_distinct)|^SELECT date_bin|^WITH counts AS|^SELECT count\(\*\) AS spans, approx_distinct|^SELECT approx_percentile_cont/.test(request.sql));
@@ -1275,6 +1276,67 @@ test('a support read stops its upstream reads when the browser closes the connec
   const socket = new EventEmitter();
   expect((await getVerifySupport(asSession('verify/support', { platform: { req: { socket } } }))).status).toBe(200);
   expect(socket.listenerCount('close')).toBe(0);
+});
+
+test('every Metrics read stops upstream when the browser closes the connection', async () => {
+  const signals: AbortSignal[] = [];
+  host.executor = {
+    run: async (_batch, signal) => {
+      if (signal) signals.push(signal);
+      return new Promise((_, reject) => signal?.addEventListener('abort', () => reject(signal.reason)));
+    }
+  };
+  const counter = [
+    { column: 'metric_name', value: 'ui.ticks' },
+    { column: 'metric_type', value: 'sum' },
+    { column: 'unit', value: '1' },
+    { column: 'aggregation_temporality', value: 2 },
+    { column: 'is_monotonic', value: true }
+  ];
+  const at = `signal=metrics&from=${RANGE.from}&to=${RANGE.to}&where=${encodeURIComponent(JSON.stringify(counter))}`;
+  // The cadence probe, the refined chart, the group keys and the rail search.
+  for (const mode of ['cadence=', 'chart=30', 'keys=', 'q=ui']) {
+    signals.length = 0;
+    const socket = new EventEmitter();
+    const read = getObserveMetrics(asSession(`observe/metrics?${at}&${mode}`, { platform: { req: { socket } } }));
+    await vi.waitFor(() => expect(signals.length).toBeGreaterThan(0));
+    expect(signals.some((signal) => signal.aborted)).toBe(false);
+    socket.emit('close');
+    expect(signals.every((signal) => signal.aborted)).toBe(true);
+    await expect(read).rejects.toBeDefined();
+    expect(socket.listenerCount('close')).toBe(0);
+  }
+});
+
+test('a Verify facet answer that settles after its population changed never shows under the newer population', async () => {
+  host.executor = fixtureExecutor;
+  const open = async (search: string) => {
+    const url = new URL(`http://ui.test/t/acme/verify${search}`);
+    return { ...((await loadVerify({ locals: { browserSession: { client: () => ({}) } }, url, request: new Request(url), depends: () => {} } as never)) as object), tenant: { key: 'acme', name: 'Acme' } };
+  };
+  // The Verifier facet answer for the first population, held until the population has changed; its counts are marked 999.
+  let deliver = (_: Response) => {};
+  const held = new Promise<Response>((resolve) => (deliver = resolve));
+  const fetched = vi.spyOn(globalThis, 'fetch').mockImplementation(async (path) => {
+    const search = new URL(String(path), 'http://ui.test').searchParams;
+    return search.get('facets') === 'verifier_card_uid' && search.get('charts') === '0' ? held : getVerifySupport(asSession(`verify/support?${search}`));
+  });
+  const page = render(VerifyPage, { data: await open('') } as never);
+  await waitFor(() => expect(page.getByRole('region', { name: 'executions rows' })).toBeInTheDocument());
+  await fireEvent.click(within(page.getByRole('list', { name: 'More facets' })).getByRole('button', { name: '+ Verifier' }));
+  await vi.waitFor(() => expect(fetched).toHaveBeenCalled());
+  const stale = await (await getVerifySupport(asSession('verify/support?facets=verifier_card_uid&charts=0'))).json();
+  const facet = stale.facets.verifier_card_uid.result.data.facets[0];
+  facet.values.rows = facet.values.rows.map(([value, , ...rest]: unknown[]) => [value, 999, ...rest]);
+  // The reader narrows to failed executions, then the first population's answer arrives.
+  await page.rerender({ data: await open(`?where=${encodeURIComponent(JSON.stringify([{ column: 'verdict', value: 'failed' }]))}`) } as never);
+  deliver(Response.json(stale));
+  await new Promise((resolve) => setTimeout(resolve));
+  await tick();
+  expect(page.getByRole('list', { name: 'More facets' })).toHaveTextContent('− Verifier');
+  expect(page.getByRole('navigation', { name: 'Filter executions' })).not.toHaveTextContent('999');
+  fetched.mockRestore();
+  page.unmount();
 });
 
 test('Live starts no refresh until the last refresh has read its support, and stops when the page goes', async () => {

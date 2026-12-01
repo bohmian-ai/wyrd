@@ -3589,6 +3589,7 @@ impl Harness {
             VerifierExecutionQueue::default(),
             BackgroundAuthority::new(state.auth.tenant_issuer(state.bifrost.scribe_outbox())),
             DriftEngine::new(state.clone(), Duration::from_secs(30)),
+            Arc::clone(&state.tenant_policies),
             Duration::from_secs(1),
         )
     }
@@ -3635,6 +3636,81 @@ impl Harness {
             tokio::time::sleep(Duration::from_millis(250)).await;
         }
     }
+}
+
+/// Sets the fixture tenant's own ingress budget, with `on_exhaustion`, to 10
+/// bytes and publishes 10 measured bytes, exhausting it.
+///
+/// # Panics
+/// Panics when the usage cannot be published.
+async fn exhaust_ingress(server: &WyrdTestServer, on_exhaustion: &str) {
+    let state = server.state();
+    let rules = serde_json::json!({ "bifrost_ingress": {
+        "period": "calendar_month_utc", "bytes": 10, "on_exhaustion": on_exhaustion,
+    } });
+    state
+        .tenant_policies
+        .set_usage_for_test(
+            &state.postgres,
+            server.data_tenant_id(),
+            &serde_json::from_value(rules).expect("valid resource rules"),
+            10,
+        )
+        .await;
+}
+
+/// An exhausted ingress `reject` budget settles a due scheduled occurrence
+/// as skipped for the budget, creating no run and moving the cursor to the
+/// next occurrence; once the budget only tracks, the next due occurrence is
+/// scheduled.
+///
+/// # Panics
+/// Panics when the refused occurrence creates a run, is settled otherwise
+/// or leaves the cursor due, or the tracked occurrence is not scheduled.
+#[tokio::test]
+async fn exhausted_ingress_budget_skips_scheduled_occurrences() {
+    use wyrd_sql::queries::verifier_executions::ScheduleSkip;
+
+    let harness = Harness::start().await;
+    let (binding, armed) = harness.due_schedule("owner").await;
+    exhaust_ingress(&harness.server, "reject").await;
+    let scheduler = harness.scheduler();
+
+    let ticks = Harness::due_pass(&scheduler).await;
+    let [tick] = ticks.as_slice() else {
+        panic!("one occurrence is due: {ticks:?}");
+    };
+    assert_eq!(tick.binding_id, binding);
+    assert_eq!(
+        tick.outcome,
+        ScheduleOutcome::Skipped(ScheduleSkip::BudgetRejected)
+    );
+    assert!(
+        harness
+            .seed
+            .executions()
+            .await
+            .expect("executions read")
+            .is_empty(),
+        "a refused occurrence creates no run"
+    );
+    let advanced = harness.cursor(binding).await;
+    assert_ne!(advanced, armed, "the cursor moves to the next occurrence");
+    assert_eq!(advanced, tick.next_run_at);
+
+    exhaust_ingress(&harness.server, "allow_and_report").await;
+    harness.make_due(binding).await;
+    let ticks = Harness::due_pass(&scheduler).await;
+    assert!(
+        matches!(
+            ticks.as_slice(),
+            [ScheduleTick {
+                outcome: ScheduleOutcome::Enqueued(_),
+                ..
+            }]
+        ),
+        "a tracking budget schedules the occurrence: {ticks:?}"
+    );
 }
 
 /// A scheduled run is admitted only by its own input record's
@@ -7245,6 +7321,7 @@ async fn accepted_origins_run_without_local_notification() {
         VerifierExecutionQueue::default(),
         BackgroundAuthority::new(state.auth.tenant_issuer(state.bifrost.scribe_outbox())),
         DriftEngine::new(state.clone(), Duration::from_secs(30)),
+        Arc::clone(&state.tenant_policies),
         Duration::from_secs(1),
     )
     .with_groups(

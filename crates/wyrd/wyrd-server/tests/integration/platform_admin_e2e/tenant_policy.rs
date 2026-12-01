@@ -453,7 +453,8 @@ async fn startup_refresh_claims_budget_tenants_and_the_cache_follows_changes() {
     use std::time::{Duration, Instant};
 
     use tracing::Instrument as _;
-    use wyrd_server::components::tenant_policy::{BudgetDecision, BudgetedResource};
+    use wyrd_server::components::tenant_policy::BudgetDecision;
+    use wyrd_spec::tenant_policy::BudgetedResource;
     use wyrd_testing::StatementCapture;
 
     let capture = StatementCapture::installed(&["tenant_policy_journey"]);

@@ -559,7 +559,7 @@ impl GithubConnections<'_> {
                 !generation.deactivated && generation.reviews(&pins.source)
             });
         if !replay {
-            let targets = match self.targets(&mut conn, key, requester).await? {
+            let targets = match self.targets(&mut conn, tenant, key, requester).await? {
                 Some(targets) => targets,
                 None if requester.is_some() => {
                     conn.commit().await.map_err(registry_db_error)?;
@@ -660,15 +660,18 @@ impl GithubConnections<'_> {
     /// [`Self::may_request`] for every binding's Verifier, or nothing is
     /// admitted. The principal's current authority is then resolved once
     /// and `verifier:run` is decided, and audited, for each binding's
-    /// Verifier; a refusal becomes that binding's settled error.
+    /// Verifier; a refusal becomes that binding's settled error. `tenant`'s
+    /// Bifrost ingress budget is admitted once for the review, and an
+    /// exhausted rejecting budget is every binding's settled error.
     ///
     /// # Errors
     /// Returns the requester's permission denial,
-    /// [`WyrdError::ServiceUnavailable`] when the authority cannot be
-    /// decided now, or a registry error.
+    /// [`WyrdError::ServiceUnavailable`] when the authority or the tenant
+    /// policy cannot be decided now, or a registry error.
     async fn targets(
         &self,
         conn: &mut wyrd_sql::TenantConn<'_>,
+        tenant: DataTenantId,
         key: PullRequestKey<'_>,
         requester: Option<&Caller>,
     ) -> Result<Option<Vec<PullRequestTarget>>, WyrdError> {
@@ -716,6 +719,21 @@ impl GithubConnections<'_> {
                 });
             }
         };
+        // Each review's results are Bifrost rows; an exhausted rejecting
+        // ingress budget settles every binding refused, as a permission
+        // refusal does, and an unreadable policy leaves the review to retry.
+        let budget = match self
+            .state
+            .admit(
+                tenant,
+                &[wyrd_spec::tenant_policy::BudgetedResource::BifrostIngress],
+            )
+            .await
+        {
+            Ok(()) => Ok(()),
+            Err(error @ WyrdError::ResourceBudgetExceeded { .. }) => Err(error),
+            Err(error) => return Err(error),
+        };
         let refused = |error: &WyrdError| VerificationError {
             code: error.code().to_owned(),
             message: error.to_string(),
@@ -742,6 +760,7 @@ impl GithubConnections<'_> {
                                         &format!("binding:{}", binding.binding_id),
                                     )
                                 })
+                                .and_then(|()| budget.clone())
                                 .map(|()| authority.clone())
                                 .map_err(|error| (authority.attribution(), refused(&error)))
                         }

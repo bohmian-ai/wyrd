@@ -452,6 +452,7 @@ This page is generated from the error definitions in the Wyrd source.
 | `WYRD_STORAGE_404_OBJECT_NOT_FOUND` | 404 | Object not found in backend | Verify card_uid and relative_path; re-upload if the object was deleted. |
 | `WYRD_STORAGE_404_UPLOAD_NOT_FOUND` | 404 | Upload id not found | Use the upload_id returned by POST /v1/cards/upload/init. |
 | `WYRD_STORAGE_409_ENCRYPTION_MISSING` | 409 | Server-side encryption verification failed | Configure backend server-side encryption and retry. |
+| `WYRD_STORAGE_409_UPLOAD_CARD_OWNED` | 409 | Card files are deleted with their Card | Delete the owning Card through its Card deletion operation; only standalone Files are deleted by upload id. |
 | `WYRD_STORAGE_409_UPLOAD_NOT_PENDING` | 409 | Cannot complete or abort a terminal upload | Inspect upload status; only pending uploads can be completed or aborted. |
 | `WYRD_STORAGE_412_PRECONDITION` | 412 | Object changed during download | Delete the partial file and re-issue download init for a fresh URL. |
 | `WYRD_STORAGE_416_RANGE_NOT_SATISFIABLE` | 416 | Source changed mid-download | Delete the partial file and sidecar, then re-download. |
@@ -478,6 +479,12 @@ This page is generated from the error definitions in the Wyrd source.
 | Code | Status | Title | Fix |
 | --- | ---: | --- | --- |
 | `WYRD_TS_501_HEAVY_UPLOAD_DEFERRED` | 501 | TypeScript heavy upload is deferred | Use the CLI or Python SDK for heavy artifact uploads. |
+
+## WYRD_USAGE
+
+| Code | Status | Title | Fix |
+| --- | ---: | --- | --- |
+| `WYRD_USAGE_429_BUDGET_EXCEEDED` | 429 | Tenant resource budget exceeded | Wait for the ingress budget's next period, delete stored objects through their owners and wait for storage to be measured again, or ask an administrator to raise the budget named in details.violations. |
 
 ## WYRD_VALA
 

@@ -1198,6 +1198,93 @@ async fn a_price_change_values_only_calls_admitted_after_it() {
     assert_cost(&row_cost(&after), "0.0012");
 }
 
+/// A tenant ingress budget, with `on_exhaustion`, of 10 bytes, exhausted by
+/// 10 published measured bytes.
+async fn exhaust_ingress(fixture: &PgFixture, state: &AppState, on_exhaustion: &str) {
+    let rules = json!({ "bifrost_ingress": {
+        "period": "calendar_day_utc", "bytes": 10, "on_exhaustion": on_exhaustion,
+    } });
+    state
+        .tenant_policies
+        .set_usage_for_test(
+            &state.postgres,
+            fixture.data_tenant_id(),
+            &serde_json::from_value(rules).expect("valid resource rules"),
+            10,
+        )
+        .await;
+}
+
+/// An exhausted tenant ingress `reject` budget refuses a new standalone call
+/// with the typed budget refusal before any candidate, fallback included,
+/// dispatches, while a call admitted earlier completes and settles and a
+/// nested call of already admitted verification work still runs; an
+/// exhausted `allow_and_report` budget admits a new call.
+///
+/// # Panics
+/// Panics when the Postgres fixture, a seed or call, or an assertion fails.
+#[tokio::test]
+async fn exhausted_resource_budget_refuses_new_calls_before_dispatch() {
+    use wyrd_runtime::resources::Workload;
+
+    let fixture = PgFixture::start().await.expect("fixture starts");
+    let tenant = fixture.data_tenant_id();
+    let dispatch = Scripted::shared();
+    let state = replica(&fixture, dispatch.clone()).await;
+    configure(&state, tenant, json!([]), json!([]), "allow_unpriced").await;
+    let caller = invoker(tenant, 1, [open_access()]);
+    let call = || request("dep-a/a", None, Duration::from_secs(30));
+
+    dispatch.push(Step::Park(completed(100, 50)));
+    let parked = tokio::spawn({
+        let (state, caller, request) = (state.clone(), caller.clone(), call());
+        async move {
+            GatewayInvocation::new(&state)
+                .invoke(&caller, request)
+                .await
+        }
+    });
+    dispatch.entered.notified().await;
+    exhaust_ingress(&fixture, &state, "reject").await;
+
+    dispatch.push(Step::Return(failed(1, 1)));
+    let refused = GatewayInvocation::new(&state)
+        .invoke(&caller, call())
+        .await
+        .expect_err("a new call is refused");
+    let WyrdError::ResourceBudgetExceeded { details, .. } = &refused else {
+        panic!("a budget refusal, got {refused:?}");
+    };
+    assert_eq!(details["violations"][0]["resource"], "bifrost_ingress");
+    assert_eq!(dispatch.seen(), ["dep-a"], "no candidate dispatched");
+
+    dispatch.release.notify_one();
+    parked
+        .await
+        .expect("parked task joins")
+        .expect("the admitted call completes");
+    dispatch.push(Step::Return(completed(1, 1)));
+    GatewayInvocation::new(&state)
+        .nested(Workload::Verification)
+        .invoke(&caller, call())
+        .await
+        .expect("dep-a's failure falls back to dep-b");
+    assert_eq!(
+        dispatch.seen(),
+        ["dep-a", "dep-a", "dep-b"],
+        "admitted verification work still calls, fallback included"
+    );
+    drain_gateway(&state).await;
+
+    exhaust_ingress(&fixture, &state, "allow_and_report").await;
+    dispatch.push(Step::Return(completed(1, 1)));
+    GatewayInvocation::new(&state)
+        .invoke(&caller, call())
+        .await
+        .expect("a tracking budget admits");
+    drain_gateway(&state).await;
+}
+
 /// Two replicas share limits and budgets once their usage synchronizes: a
 /// parked call's concurrency and reservation on one replica, persisted in the
 /// background, refuse admission on the other before any dispatch, settlement

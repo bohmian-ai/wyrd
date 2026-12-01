@@ -1233,6 +1233,22 @@ pub enum WyrdError {
         /// Structured detail payload.
         details: serde_json::Value,
     },
+    /// An exhausted tenant resource budget with an explicit `reject` refused
+    /// new covered work; `details.violations` lists every blocking budget as a
+    /// [`crate::tenant_policy::ResourceBudgetViolation`].
+    #[error("[WYRD_USAGE_429_BUDGET_EXCEEDED] {message}")]
+    #[wyrd_error(
+        code = "WYRD_USAGE_429_BUDGET_EXCEEDED",
+        status = 429,
+        title = "Tenant resource budget exceeded",
+        remediation = "Wait for the ingress budget's next period, delete stored objects through their owners and wait for storage to be measured again, or ask an administrator to raise the budget named in details.violations."
+    )]
+    ResourceBudgetExceeded {
+        /// Human-readable error message.
+        message: String,
+        /// Structured detail payload.
+        details: serde_json::Value,
+    },
     /// The process Scribe outbox had no capture slot for a capturing call
     /// before its deadline.
     ///
@@ -4455,6 +4471,7 @@ impl WyrdError {
             | Self::GatewayCostUnbounded { message, details }
             | Self::GatewayLimitExceeded { message, details }
             | Self::GatewayBudgetExceeded { message, details }
+            | Self::ResourceBudgetExceeded { message, details }
             | Self::GatewayCaptureStagingFull { message, details }
             | Self::GatewayUpstreamUnavailable { message, details }
             | Self::GatewayDeadlineExceeded { message, details }

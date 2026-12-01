@@ -781,6 +781,14 @@ pub async fn declare_card(
         if let Some(replayed) = replay(state, caller, idempotency_key, &request_hash).await? {
             replayed
         } else {
+            // A new declaration stores Card envelopes and attached files:
+            // standalone objects, never Bifrost ingress.
+            state
+                .admit(
+                    caller.data_tenant_id,
+                    &[wyrd_spec::tenant_policy::BudgetedResource::ObjectStorage],
+                )
+                .await?;
             resolve_repositories(state, caller, &mut request).await?;
             validate_request(&request)?;
             let tables = declared_tables(&request.submissions)?;

@@ -466,6 +466,13 @@ impl<'s> Rum<'s> {
             &format!("rum_application:{name}"),
         )?;
         batch.validate().map_err(|error| invalid(&error))?;
+        // RUM events reach Scribe on the outbox, not through Gate.
+        self.state
+            .admit(
+                caller.data_tenant_id,
+                &[wyrd_spec::tenant_policy::BudgetedResource::BifrostIngress],
+            )
+            .await?;
         let mut conn = self.conn(caller).await?;
         let application = rum::rum_application(&mut conn, name.as_str())
             .await
@@ -613,6 +620,12 @@ impl<'s> Rum<'s> {
             &format!("rum_application:{name}"),
         )?;
         identity.validate().map_err(|error| invalid(&error))?;
+        self.state
+            .admit(
+                caller.data_tenant_id,
+                &[wyrd_spec::tenant_policy::BudgetedResource::ObjectStorage],
+            )
+            .await?;
         if bytes.len() > MAX_SOURCE_MAP_BYTES {
             return Err(invalid(&RumContractError::new(
                 "source_map",

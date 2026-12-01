@@ -1409,6 +1409,9 @@ pub enum ScheduleSkip {
     Refused(EnqueueRefusal),
     /// The stored schedule no longer parses; the cursor was disarmed.
     InvalidSchedule,
+    /// An exhausted tenant resource budget with an explicit `reject` refused
+    /// the occurrence's new work.
+    BudgetRejected,
 }
 
 /// What a claimed due occurrence calls for, decided before any authority is
@@ -2496,10 +2499,12 @@ impl VerifierExecutionQueue {
     /// `authority`, the owner's resolved authority with the SYSTEM actor, and
     /// returned as [`DueSettlement::Candidate`] without any write: its cursor
     /// moves only when [`Self::accept_scheduled`] admits it after Scribe
-    /// acknowledges its input record. Every other tick settles here: without
-    /// `authority` the occurrence is skipped as
-    /// [`ScheduleSkip::AuthorityUnavailable`] rather than run under any other
-    /// identity, and inactive, unready, missed, and already-executed
+    /// acknowledges its input record. Every other tick settles here: when
+    /// `authority` is the skip the caller decided instead, such as
+    /// [`ScheduleSkip::AuthorityUnavailable`] or
+    /// [`ScheduleSkip::BudgetRejected`], an occurrence that would run is
+    /// skipped with it rather than run under any other identity, and
+    /// inactive, unready, missed, and already-executed
     /// occurrences are skipped without backfill. Each such tick moves the
     /// cursor to the first boundary strictly after the schedule clock in the
     /// same transaction, and an unparseable schedule is disarmed. The caller
@@ -2512,7 +2517,7 @@ impl VerifierExecutionQueue {
         &self,
         conn: &mut TenantConn<'_>,
         due: DueBinding,
-        authority: Option<ExecutionAuthority>,
+        authority: Result<ExecutionAuthority, ScheduleSkip>,
     ) -> Result<DueSettlement, SqlxError> {
         timed("schedule_due", async {
             let (outcome, next_run_at) = match due.decision {
@@ -2529,8 +2534,8 @@ impl VerifierExecutionQueue {
                     ..
                 } => {
                     let outcome = match authority {
-                        None => ScheduleOutcome::Skipped(ScheduleSkip::AuthorityUnavailable),
-                        Some(authority) => match self
+                        Err(skip) => ScheduleOutcome::Skipped(skip),
+                        Ok(authority) => match self
                             .prepare_scheduled(
                                 conn,
                                 due.binding_id,
@@ -2577,6 +2582,7 @@ impl VerifierExecutionQueue {
         due: DueBinding,
         authority: Option<ExecutionAuthority>,
     ) -> Result<Admitted<ScheduleTick>, SqlxError> {
+        let authority = authority.ok_or(ScheduleSkip::AuthorityUnavailable);
         let admission = match self.settle_due(conn, due, authority).await? {
             DueSettlement::Settled(tick) => return Ok(Admitted::settled(tick)),
             DueSettlement::Candidate(admission) => admission,

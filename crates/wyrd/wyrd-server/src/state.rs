@@ -101,6 +101,9 @@ pub struct BifrostBuildInputs {
     pub data_root: BifrostDataRoot,
     /// Process shutdown signal injected into every selected owner.
     pub shutdown: CancellationToken,
+    /// The process tenant policy cache, whose budget admission Gate asks
+    /// before accepting each new public write.
+    pub tenant_policies: Arc<crate::components::tenant_policy::TenantPolicies>,
     /// Focused production-control overrides consumed only by the shared test composer.
     #[cfg(feature = "test-support")]
     pub test_controls: Option<BifrostTestControls>,
@@ -2436,6 +2439,25 @@ impl AppState {
     #[must_use]
     pub fn bifrost_ingest(&self) -> Option<&Arc<Scribe>> {
         self.bifrost.scribe()
+    }
+
+    /// Admits new work using `resources` for `tenant` against its resource
+    /// budgets through the process tenant policy cache; see
+    /// [`crate::components::tenant_policy::TenantPolicies::admit`].
+    ///
+    /// # Errors
+    ///
+    /// Returns `WYRD_USAGE_429_BUDGET_EXCEEDED` listing every exhausted
+    /// explicit `reject` budget, and the retryable `ServiceUnavailable` when
+    /// the policy cannot be read.
+    pub(crate) async fn admit(
+        &self,
+        tenant: DataTenantId,
+        resources: &[wyrd_spec::tenant_policy::BudgetedResource],
+    ) -> Result<(), WyrdError> {
+        self.tenant_policies
+            .admit(self.postgres.operator_pool().as_ref(), tenant, resources)
+            .await
     }
 
     /// Get a tenant-scoped Postgres connection for registry operations.

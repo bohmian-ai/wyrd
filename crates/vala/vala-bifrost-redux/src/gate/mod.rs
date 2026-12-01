@@ -50,6 +50,7 @@ use crate::tables::{
 };
 use wyrd_runtime::principal::CardAttribution;
 use wyrd_spec::auth::Attribution;
+use wyrd_spec::error::WyrdError;
 use wyrd_spec::ids::DataTenantId;
 use wyrd_spec::vala::api::{AuditDetail, AuditEvent, AuditOutcome, BifrostQueryRequest};
 use wyrd_spec::vala::error::BifrostError;
@@ -343,6 +344,18 @@ impl<T: AuditStage> GateAudit for T {
     }
 }
 
+/// The server's new-work admission for one tenant's Bifrost ingress: `Ok`
+/// admits, `Err` is the public refusal Gate returns unchanged.
+///
+/// Gate asks it once per new public write, after authorization and before
+/// the write reaches Scribe; replay, recovery and server-internal producers
+/// never pass through it.
+pub type IngressAdmission = Arc<
+    dyn Fn(DataTenantId) -> futures_util::future::BoxFuture<'static, Result<(), WyrdError>>
+        + Send
+        + Sync,
+>;
+
 /// The concrete Bifrost write boundary.
 ///
 /// Gate owns authentication, request bounds, and transport response ordering.
@@ -375,6 +388,9 @@ pub struct Gate<A: GateAudit + 'static> {
     /// public write as Bifrost work before accepting it; absent with no
     /// production Scribe.
     fresh: Option<crate::scribe::execution_lanes::ScribeIngressCpuPool>,
+    /// The server's tenant budget admission each new public write passes;
+    /// absent, writes are not budgeted.
+    admission: Option<IngressAdmission>,
 }
 
 impl<A: GateAudit + 'static> Clone for Gate<A> {
@@ -394,6 +410,7 @@ impl<A: GateAudit + 'static> Clone for Gate<A> {
             auth: self.auth.clone(),
             closed: Arc::clone(&self.closed),
             fresh: self.fresh.clone(),
+            admission: self.admission.clone(),
         }
     }
 }
@@ -450,6 +467,7 @@ impl<A: GateAudit + 'static> Gate<A> {
             limits,
             auth,
             closed: Arc::new(AtomicBool::new(false)),
+            admission: None,
         }
     }
 
@@ -470,6 +488,7 @@ impl<A: GateAudit + 'static> Gate<A> {
             auth,
             closed: Arc::new(AtomicBool::new(false)),
             fresh: None,
+            admission: None,
         }
     }
 
@@ -490,6 +509,7 @@ impl<A: GateAudit + 'static> Gate<A> {
             auth,
             closed: Arc::new(AtomicBool::new(false)),
             fresh: None,
+            admission: None,
         }
     }
 
@@ -502,6 +522,27 @@ impl<A: GateAudit + 'static> Gate<A> {
     pub fn with_query_dispatch(mut self, query: Arc<dyn OracleQueryDispatch>) -> Self {
         self.query = Some(query);
         self
+    }
+
+    /// Attaches the server's tenant budget admission, which every new public
+    /// native or OTLP write passes before it reaches Scribe.
+    #[must_use]
+    pub fn with_ingress_admission(mut self, admission: IngressAdmission) -> Self {
+        self.admission = Some(admission);
+        self
+    }
+
+    /// Asks the attached admission whether `tenant` may write new Bifrost
+    /// data now.
+    ///
+    /// # Errors
+    /// Returns [`IngestError::PolicyRefused`] carrying the admission's
+    /// refusal unchanged.
+    async fn admit_ingress(&self, tenant: DataTenantId) -> Result<(), IngestError> {
+        match &self.admission {
+            Some(admit) => admit(tenant).await.map_err(IngestError::PolicyRefused),
+            None => Ok(()),
+        }
     }
 
     /// Attaches the tenant registry unbound writers' Card attribution
@@ -1117,6 +1158,7 @@ impl<A: GateAudit + 'static> Gate<A> {
         if batch.num_rows() == 0 {
             return Ok(());
         }
+        self.admit_ingress(auth.tenant).await?;
         let (logical_digest, _) =
             logical_data_identity(&batch).map_err(IngestError::from_scribe)?;
         let batch_id = otlp_batch_id(
@@ -1220,6 +1262,7 @@ impl<A: GateAudit + 'static> Gate<A> {
         }
         let table = TableRef::new(namespace, name);
         self.authorize_record_write(auth, &table).await?;
+        self.admit_ingress(auth.tenant).await?;
         let attributed_cards = self
             .attributed_cards(auth, || attribution::native_card_uids(&frame.arrow_ipc))
             .await?;

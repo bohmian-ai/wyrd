@@ -49,6 +49,7 @@ use wyrd_runtime::principal::PrincipalId;
 use wyrd_spec::DataTenantId;
 use wyrd_spec::error::WyrdError;
 use wyrd_spec::ids::{BindingId, ExecutionId, GroupId};
+use wyrd_spec::tenant_policy::BudgetedResource;
 use wyrd_spec::verification::VerificationError;
 use wyrd_sql::queries::auth::service_accounts::system_principal_id;
 use wyrd_sql::queries::verifier_executions::{
@@ -63,6 +64,7 @@ use super::groups::{GroupPollError, GroupPoller};
 use super::inputs::ScheduleSelector;
 use super::results::{InputRecord, ResultPayloadBuilder, ResultPayloadError, ResultRow, ResultRun};
 use super::submissions::{Queued, SubmissionSink};
+use crate::components::tenant_policy::TenantPolicies;
 use crate::scribe_outbox::{ScribeSink, ScribeWrite};
 
 #[cfg(feature = "test-support")]
@@ -186,6 +188,9 @@ pub struct VerificationScheduler {
     authority: BackgroundAuthority,
     /// Freezes each scheduled run's observation population.
     drift: DriftEngine,
+    /// The process tenant policy cache each tenant's new scheduled work is
+    /// admitted against.
+    policies: Arc<TenantPolicies>,
     /// Idle wait between passes.
     poll_interval: Duration,
     /// Pending group handoff, present only where Verifier blocks are hosted.
@@ -202,8 +207,9 @@ pub struct VerificationScheduler {
 
 impl VerificationScheduler {
     /// Build a scheduler over the Wyrd Postgres owner, the operator pool, the
-    /// queue, the background authority resolver, and the Drift engine that
-    /// freezes each scheduled run's population.
+    /// queue, the background authority resolver, the Drift engine that
+    /// freezes each scheduled run's population, and the tenant policy cache
+    /// that admits each tenant's new scheduled work.
     ///
     /// The scheduler carries no clock: every due decision is PostgreSQL's, and
     /// `poll_interval` is only this process's idle wait between passes.
@@ -214,6 +220,7 @@ impl VerificationScheduler {
         queue: VerifierExecutionQueue,
         authority: BackgroundAuthority,
         drift: DriftEngine,
+        policies: Arc<TenantPolicies>,
         poll_interval: Duration,
     ) -> Self {
         Self {
@@ -222,6 +229,7 @@ impl VerificationScheduler {
             queue,
             authority,
             drift,
+            policies,
             poll_interval,
             groups: None,
             in_flight: Arc::default(),
@@ -450,6 +458,9 @@ impl VerificationScheduler {
         stop: &CancellationToken,
         ticks: &mut Vec<ScheduleTick>,
     ) -> Result<(), SqlError> {
+        let Some(rejected) = self.admit(tenant).await else {
+            return Ok(());
+        };
         for _ in 0..TICKS_PER_TENANT {
             let Ok(slots) = self.drift.reserve() else {
                 tracing::warn!(%tenant, "the Scribe or queue outbox share is full; occurrences stay due");
@@ -465,10 +476,13 @@ impl VerificationScheduler {
                     return Ok::<_, SqlError>(None);
                 };
                 let authority = match due.owner() {
-                    Some((owner, root)) => {
-                        self.authority.resolve(&mut conn, owner, root).await?.ok()
-                    }
-                    None => None,
+                    _ if rejected.is_some() => Err(ScheduleSkip::BudgetRejected),
+                    Some((owner, root)) => self
+                        .authority
+                        .resolve(&mut conn, owner, root)
+                        .await?
+                        .map_err(|_| ScheduleSkip::AuthorityUnavailable),
+                    None => Err(ScheduleSkip::AuthorityUnavailable),
                 };
                 let prepared = due.clone();
                 let admission = match self.queue.settle_due(&mut conn, due, authority).await? {
@@ -598,6 +612,9 @@ impl VerificationScheduler {
         stop: &CancellationToken,
         handed: &mut Vec<GroupHandoff>,
     ) -> Result<(), SqlError> {
+        let Some(rejected) = self.admit(tenant).await else {
+            return Ok(());
+        };
         for _ in 0..TICKS_PER_TENANT {
             let Ok(_permit) = groups.capacity.try_acquire() else {
                 return Ok(());
@@ -623,7 +640,10 @@ impl VerificationScheduler {
                     overdue: due.overdue || self.overdue,
                     ..due
                 };
-                match self.hand_off(groups, &mut conn, &due).await? {
+                match self
+                    .hand_off(groups, &mut conn, &due, rejected.as_ref())
+                    .await?
+                {
                     None => {
                         conn.rollback().await?;
                         Ok(None)
@@ -709,6 +729,7 @@ impl VerificationScheduler {
         groups: &Groups,
         conn: &mut TenantConn<'_>,
         due: &DueGroup,
+        rejected: Option<&WyrdError>,
     ) -> Result<Option<Result<GroupHandoff, (GroupedAdmission, ResultRow)>>, SqlError> {
         let pending = |label: &'static str, reason: &dyn std::fmt::Display| {
             metrics::counter!(
@@ -761,6 +782,9 @@ impl VerificationScheduler {
                     ));
                 }
             };
+            if let Some(rejected) = rejected {
+                break 'refusal rejected.clone();
+            }
             match groups
                 .poller
                 .poll(conn, &self.queue, due, &authority, system)
@@ -813,6 +837,31 @@ impl VerificationScheduler {
             "group refused; recorded a terminal errored execution"
         );
         Ok(Some(Ok(GroupHandoff::Errored(execution))))
+    }
+
+    /// Admits `tenant`'s new scheduled work against its Bifrost ingress
+    /// budget, whose results every scheduled run writes.
+    ///
+    /// Returns `Some(None)` to admit, `Some(Some(refusal))` when an exhausted
+    /// explicit `reject` budget refuses the tenant's new work this pass, and
+    /// `None` when the policy cannot be read, which leaves the work due.
+    async fn admit(&self, tenant: DataTenantId) -> Option<Option<WyrdError>> {
+        match self
+            .policies
+            .admit(
+                Some(&self.operator),
+                tenant,
+                &[BudgetedResource::BifrostIngress],
+            )
+            .await
+        {
+            Ok(()) => Some(None),
+            Err(error @ WyrdError::ResourceBudgetExceeded { .. }) => Some(Some(error)),
+            Err(error) => {
+                tracing::warn!(%tenant, %error, "tenant policy unavailable; scheduled work stays due");
+                None
+            }
+        }
     }
 
     /// Publish the cross-tenant queue depth gauges.
@@ -903,6 +952,7 @@ const fn tick_label(outcome: ScheduleOutcome) -> &'static str {
         ScheduleOutcome::Skipped(ScheduleSkip::AuthorityUnavailable) => "authority_unavailable",
         ScheduleOutcome::Skipped(ScheduleSkip::Refused(_)) => "refused",
         ScheduleOutcome::Skipped(ScheduleSkip::InvalidSchedule) => "invalid_schedule",
+        ScheduleOutcome::Skipped(ScheduleSkip::BudgetRejected) => "budget_rejected",
     }
 }
 

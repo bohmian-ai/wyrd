@@ -201,7 +201,9 @@ mod pg_tests {
             ingress_month: None,
             storage: Some(UsageStorage {
                 stored_bytes,
+                standalone_bytes: stored_bytes,
                 measured_at: Utc::now(),
+                provisional: false,
             }),
         }
     }

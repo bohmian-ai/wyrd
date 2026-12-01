@@ -3850,7 +3850,7 @@ async fn scheduled_candidate(
         .expect("the binding is due");
     let authority = background(conn, owner).await;
     match queue
-        .settle_due(conn, due, Some(authority))
+        .settle_due(conn, due, Ok(authority))
         .await
         .expect("due binding settles")
     {

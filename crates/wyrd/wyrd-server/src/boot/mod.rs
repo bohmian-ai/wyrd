@@ -507,6 +507,7 @@ pub async fn compose_bifrost(
         advertise_addr,
         data_root,
         shutdown,
+        tenant_policies,
         #[cfg(feature = "test-support")]
         test_controls,
     } = inputs;
@@ -1066,7 +1067,8 @@ pub async fn compose_bifrost(
         Arc::clone(&query_forwarder) as Arc<dyn vala_bifrost_redux::contracts::OracleQueryDispatch>
     )
     .with_audit(Arc::clone(&scribe_outbox))
-    .with_card_registry(cards);
+    .with_card_registry(cards)
+    .with_ingress_admission(tenant_policies.ingress_admission(operator_pool.clone()));
     Ok(crate::state::ComposedBifrost {
         bifrost: crate::state::Bifrost::assembled(crate::state::BifrostComposition {
             gate,
@@ -1335,6 +1337,7 @@ impl AppState {
             auth.token_verifier = None;
         }
         let process = dependencies.resources.process();
+        let tenant_policies = Arc::<crate::components::tenant_policy::TenantPolicies>::default();
         let crate::state::ComposedBifrost {
             bifrost,
             coordination_runtime,
@@ -1356,6 +1359,7 @@ impl AppState {
             advertise_addr: dependencies.advertise_addr,
             data_root: dependencies.data_root,
             shutdown: shutdown.clone(),
+            tenant_policies: Arc::clone(&tenant_policies),
             #[cfg(feature = "test-support")]
             test_controls: bifrost_test_controls,
         })
@@ -1449,7 +1453,7 @@ impl AppState {
             bifrost,
             auth,
             gateway,
-            tenant_policies: Arc::default(),
+            tenant_policies,
             resources: process.clone(),
             verification,
             mcp: Mcp::default(),

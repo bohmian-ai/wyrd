@@ -214,6 +214,65 @@ pub struct StorageCapacityBudget {
     pub on_exhaustion: BudgetExhaustionAction,
 }
 
+/// A resource a tenant budget covers, named by the operation admitting new
+/// work: Bifrost data ingestion checks `bifrost_ingress`, standalone object
+/// creation checks `object_storage`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, schemars::JsonSchema)]
+#[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum BudgetedResource {
+    /// Accepted logical Bifrost ingress in the budget's UTC period
+    /// ([`IngressBudget`]).
+    BifrostIngress,
+    /// Currently retained standalone-object bytes ([`StorageCapacityBudget`]).
+    ObjectStorage,
+}
+
+/// Which rule source a budget comes from: the tenant's own rules or the
+/// operator's protected rules.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, schemars::JsonSchema)]
+#[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum BudgetOrigin {
+    /// The tenant administrator's rules.
+    Tenant,
+    /// The platform operator's protected rules.
+    Operator,
+}
+
+/// One exhausted explicit `reject` budget that refused new work.
+///
+/// A refusal lists every blocking budget in the error's
+/// `details.violations`. Ingress recovers in a new period or under a raised
+/// limit; object capacity recovers after confirmed deletion is measured or
+/// under a raised limit.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
+#[serde(deny_unknown_fields)]
+pub struct ResourceBudgetViolation {
+    /// Resource the budget covers.
+    pub resource: BudgetedResource,
+    /// Rule source of the budget.
+    pub origin: BudgetOrigin,
+    /// Measured use, in bytes.
+    pub used_bytes: u64,
+    /// The budget's limit, in bytes.
+    pub limit_bytes: u64,
+    /// When the measured use was taken.
+    pub measured_at: DateTime<Utc>,
+    /// The ingress budget's period; absent for object capacity, which has
+    /// none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub period: Option<AccountingPeriod>,
+    /// Inclusive start of the measured period; absent for object capacity.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub period_from: Option<DateTime<Utc>>,
+    /// Exclusive end of the measured period, when ingress budgets reset;
+    /// absent for object capacity.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub period_to: Option<DateTime<Utc>>,
+}
+
 /// Retention override for one exact fully qualified Bifrost table.
 ///
 /// `Some(horizon)` selects that horizon; a present rule with `null` explicitly

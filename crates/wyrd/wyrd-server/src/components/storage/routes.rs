@@ -64,6 +64,8 @@ pub fn storage_router(state: &AppState) -> OpenApiRouter<AppState> {
     params(("Idempotency-Key" = Option<String>, Header, description = "Replays an \
       initialization instead of planning a second upload")),
     responses(
+        (status = 429, description = "An exhausted tenant object_storage budget rejects new work; \
+          details.violations names each budget (WYRD_USAGE_429_BUDGET_EXCEEDED)", body = WyrdProblem),
         (status = 200, description = "Upload plan, replayed unchanged for a repeated \
           idempotency key", body = wyrd_spec::storage::UploadInitResponse),
         (status = 400, description = "The idempotency key, the artifact path, or the declared \
@@ -100,6 +102,12 @@ async fn init(
         &body.card_uid,
     )
     .await?;
+    state
+        .admit(
+            caller.data_tenant_id,
+            &[wyrd_spec::tenant_policy::BudgetedResource::ObjectStorage],
+        )
+        .await?;
     let idempotency_key = extract_idempotency_key(&headers)?;
     let storage_caller = storage_caller(&caller);
     service::upload_init(
@@ -137,6 +145,8 @@ struct PartUrlQuery {
         ("part_number" = u32, Query, description = "One-based multipart part number")
     ),
     responses(
+        (status = 429, description = "An exhausted tenant object_storage budget rejects new work; \
+          details.violations names each budget (WYRD_USAGE_429_BUDGET_EXCEEDED)", body = WyrdProblem),
         (status = 200, description = "Part upload instructions", body = PartUrlResponse),
         (status = 400, description = "The upload identifier is not one this server minted \
           (WYRD_STORAGE_400_INVALID_UPLOAD_ID)", body = WyrdProblem),
@@ -167,6 +177,12 @@ async fn part_url(
 ) -> Result<Json<PartUrlResponse>, WyrdErrorResponse> {
     let upload_id = parse_upload_id(&id)?;
     authorize_upload(&state, &caller, "storage.upload.part_url", &upload_id).await?;
+    state
+        .admit(
+            caller.data_tenant_id,
+            &[wyrd_spec::tenant_policy::BudgetedResource::ObjectStorage],
+        )
+        .await?;
     let storage_caller = storage_caller(&caller);
     service::upload_part_url(
         &state.storage,

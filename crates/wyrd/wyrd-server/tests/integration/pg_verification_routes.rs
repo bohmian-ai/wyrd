@@ -1766,6 +1766,86 @@ async fn direct_execution_judges_inline_without_enqueueing() {
     server.shutdown().await.expect("test server shuts down");
 }
 
+/// Sets the fixture tenant's own ingress budget, with `on_exhaustion`, to 10
+/// bytes and publishes 10 measured bytes, exhausting it.
+///
+/// # Panics
+/// Panics when the usage cannot be published.
+async fn exhaust_ingress(server: &WyrdTestServer, on_exhaustion: &str) {
+    let state = server.state();
+    let rules = json!({ "bifrost_ingress": {
+        "period": "calendar_month_utc", "bytes": 10, "on_exhaustion": on_exhaustion,
+    } });
+    state
+        .tenant_policies
+        .set_usage_for_test(
+            &state.postgres,
+            server.data_tenant_id(),
+            &serde_json::from_value(rules).expect("valid resource rules"),
+            10,
+        )
+        .await;
+}
+
+/// An exhausted ingress `reject` budget refuses a new enqueue and a new
+/// direct execution with the typed budget refusal before either stages a
+/// row, while an execution accepted earlier stays readable and pending; an
+/// exhausted `allow_and_report` budget admits both.
+///
+/// # Panics
+/// Panics when refused work is accepted, refused with another code or
+/// leaves an execution or inputs row, or reported work is refused.
+#[tokio::test(flavor = "current_thread")]
+async fn exhausted_ingress_budget_refuses_new_verification_work() {
+    let server = WyrdTestServer::start_in_process()
+        .await
+        .expect("test server starts");
+    let fixture = Fixture::seed(&server).await;
+    let (_, jwt) = user(&server, "vb-writer", &["editor"]).await;
+    let body = fixture.request(&fixture.assertion, json!(1));
+    let (status, accepted) = enqueue(&server, &jwt, &body, None).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{accepted}");
+    let accepted = execution_id(&accepted);
+    visible_execution(&server, &jwt, accepted).await;
+
+    exhaust_ingress(&server, "reject").await;
+    for (route, (status, refused)) in [
+        (
+            "enqueue",
+            enqueue(&server, &jwt, &body, Some("vb-refused")).await,
+        ),
+        ("execute", execute(&server, &jwt, body.to_string()).await),
+    ] {
+        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{route}: {refused}");
+        assert_eq!(refused["code"], "WYRD_USAGE_429_BUDGET_EXCEEDED", "{route}");
+        assert_eq!(
+            refused["details"]["violations"][0]["resource"], "bifrost_ingress",
+            "{route}: {refused}"
+        );
+    }
+    let execution = visible_execution(&server, &jwt, accepted).await;
+    assert_eq!(
+        execution["status"], "pending",
+        "accepted work stays readable"
+    );
+    assert_eq!(
+        input_rows(&server, accepted).await,
+        (1, 1),
+        "nothing refused staged inputs"
+    );
+
+    exhaust_ingress(&server, "allow_and_report").await;
+    let (status, judged) = execute(&server, &jwt, body.to_string()).await;
+    assert_eq!(status, StatusCode::OK, "a tracking budget admits: {judged}");
+    assert_eq!(judged["outcome"]["verdict"], "passed", "{judged}");
+    assert_eq!(
+        fixture.queued_before_sentinel(&server, &jwt).await,
+        1,
+        "the refused enqueue queued nothing"
+    );
+    server.shutdown().await.expect("test server shuts down");
+}
+
 /// A direct execution's one deadline, `verify_timeout` after its arrival,
 /// also bounds its wait for process memory: a request that waits it out
 /// behind occupied memory is 504 `WYRD_VERIFICATION_504_EXECUTION_TIMED_OUT`

@@ -562,8 +562,17 @@ async fn ingest_logical_batch(
     table_name: &str,
     producers: Vec<ProducerTraceContext>,
 ) -> Result<(), Status> {
-    let state = server.state();
     let tenant = DataTenantId::new_v7();
+    register_logical_dataset(server, tenant, table_name).await;
+    insert_logical_batch(server, tenant, table_name, producers).await
+}
+
+/// Seeds `tenant` holding logical dataset `table_name`.
+///
+/// # Panics
+/// Panics when seeding or dataset registration fails.
+async fn register_logical_dataset(server: &WyrdTestServer, tenant: DataTenantId, table_name: &str) {
+    let state = server.state();
     seed_tenant(server, tenant, table_name).await;
     let mut tenant_conn = TenantConn::acquire(state.postgres.app_pool(), tenant)
         .await
@@ -585,6 +594,24 @@ async fn ingest_logical_batch(
         )
         .await
         .expect("logical dataset registers for the authenticated tenant");
+}
+
+/// Serves the application gRPC router and sends it one valid Arrow batch for
+/// `tenant`'s logical dataset `table_name`, carrying `producers`, as an admin
+/// of that tenant.
+///
+/// # Errors
+/// Returns the router's refusal of the batch.
+///
+/// # Panics
+/// Panics when the router fails or the acknowledgement names another batch.
+async fn insert_logical_batch(
+    server: &WyrdTestServer,
+    tenant: DataTenantId,
+    table_name: &str,
+    producers: Vec<ProducerTraceContext>,
+) -> Result<(), Status> {
+    let state = server.state();
     let jwt = mint_user_jwt(server, tenant, &["admin"]).await;
     let batch_id = uuid::Uuid::now_v7();
 
@@ -708,6 +735,148 @@ async fn critical_pressure_refuses_public_appends_until_it_recovers() {
     ingest_logical_batch(&server, "recovered_append", Vec::new())
         .await
         .expect("a public append is acknowledged once pressure recovers");
+    server.shutdown().await.expect("server shuts down");
+}
+
+/// Sets `tenant`'s own resource `rules` and publishes `used_bytes` as its
+/// measured ingress and standalone object bytes.
+///
+/// # Panics
+/// Panics when the rules do not decode or the usage cannot be published.
+async fn tenant_usage(
+    server: &WyrdTestServer,
+    tenant: DataTenantId,
+    rules: serde_json::Value,
+    used_bytes: u64,
+) {
+    let state = server.state();
+    state
+        .tenant_policies
+        .set_usage_for_test(
+            &state.postgres,
+            tenant,
+            &serde_json::from_value(rules).expect("valid resource rules"),
+            used_bytes,
+        )
+        .await;
+}
+
+/// Posts one OTLP/HTTP JSON span for `tenant` as an admin of that tenant and
+/// returns the answer's status and body.
+///
+/// # Panics
+/// Panics when the request cannot be built or the route does not answer.
+async fn post_otlp_span(server: &WyrdTestServer, tenant: DataTenantId) -> (u16, serde_json::Value) {
+    let jwt = mint_user_jwt(server, tenant, &["admin"]).await;
+    let span = serde_json::json!({ "resourceSpans": [{
+        "resource": { "attributes": [
+            { "key": "service.name", "value": { "stringValue": "budget" } }
+        ] },
+        "scopeSpans": [{ "spans": [{
+            "traceId": "5b8efff798038103d269b633813fc60c",
+            "spanId": "eee19b7ec3c1b174",
+            "name": "budgeted",
+            "kind": 1,
+            "startTimeUnixNano": Utc::now().timestamp_nanos_opt().expect("now fits").to_string(),
+            "endTimeUnixNano": Utc::now().timestamp_nanos_opt().expect("now fits").to_string(),
+        }] }],
+    }] });
+    let response = server
+        .oneshot_authenticated(
+            &jwt,
+            axum::http::Request::post("/v1/traces")
+                .header("content-type", "application/json")
+                .body(axum::body::Body::from(span.to_string()))
+                .expect("request builds"),
+        )
+        .await
+        .expect("route answers");
+    let status = response.status().as_u16();
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .expect("body collects");
+    (status, serde_json::from_slice(&body).unwrap_or_default())
+}
+
+/// The fully qualified tables holding acknowledged WAL records of `tenant`.
+///
+/// # Panics
+/// Panics when the server has no WAL root or the WAL does not replay.
+fn acknowledged_tables(server: &WyrdTestServer, tenant: DataTenantId) -> Vec<String> {
+    replay_wal_directory(
+        server
+            .scribe_wal_root_for_test()
+            .expect("Scribe owns a WAL root"),
+    )
+    .expect("acknowledged WAL replays")
+    .values()
+    .filter(|stream| stream.seal_key.tenant == tenant && !stream.data_records.is_empty())
+    .map(|stream| stream.seal_key.table.fqn())
+    .collect()
+}
+
+/// An exhausted ingress `reject` budget refuses a public native append and
+/// an OTLP export at the shared Gate before Scribe acknowledges any row,
+/// with the typed budget refusal on each transport; an exhausted
+/// `allow_and_report` budget admits both.
+///
+/// # Panics
+/// Panics when a refused write is acknowledged or refused with another
+/// answer, or a tracking-budget write is refused.
+#[tokio::test]
+async fn exhausted_ingress_budget_refuses_public_appends_at_the_gate() {
+    const TABLE_NAME: &str = "budgeted_append";
+    let server = WyrdTestServer::start_in_process()
+        .await
+        .expect("test server starts");
+    let tenant = DataTenantId::new_v7();
+    register_logical_dataset(&server, tenant, TABLE_NAME).await;
+    let rules = |action: &str| {
+        serde_json::json!({ "bifrost_ingress": {
+            "period": "calendar_day_utc", "bytes": 10, "on_exhaustion": action,
+        } })
+    };
+    tenant_usage(&server, tenant, rules("reject"), 10).await;
+
+    let refused = insert_logical_batch(&server, tenant, TABLE_NAME, Vec::new())
+        .await
+        .expect_err("a native append is refused");
+    assert_eq!(refused.code(), Code::ResourceExhausted, "{refused:?}");
+    assert!(
+        refused.message().contains("budget"),
+        "the refusal names the budget: {refused:?}"
+    );
+    let (status, problem) = post_otlp_span(&server, tenant).await;
+    assert_eq!(status, 429, "{problem}");
+    assert_eq!(problem["code"], "WYRD_USAGE_429_BUDGET_EXCEEDED");
+    let violation = &problem["details"]["violations"][0];
+    assert_eq!(violation["resource"], "bifrost_ingress");
+    assert_eq!(violation["period"], "calendar_day_utc");
+    assert_eq!(violation["used_bytes"], 10);
+    let acknowledged = acknowledged_tables(&server, tenant);
+    assert!(
+        !acknowledged
+            .iter()
+            .any(|table| table.ends_with(TABLE_NAME) || table.ends_with("traces.spans")),
+        "no refused row is acknowledged: {acknowledged:?}"
+    );
+
+    tenant_usage(&server, tenant, rules("allow_and_report"), 10).await;
+    insert_logical_batch(&server, tenant, TABLE_NAME, Vec::new())
+        .await
+        .expect("a tracking budget admits a native append");
+    let (status, problem) = post_otlp_span(&server, tenant).await;
+    assert_eq!(
+        status, 200,
+        "a tracking budget admits an OTLP export: {problem}"
+    );
+    let acknowledged = acknowledged_tables(&server, tenant);
+    for suffix in [TABLE_NAME, "traces.spans"] {
+        assert!(
+            acknowledged.iter().any(|table| table.ends_with(suffix)),
+            "{suffix} is acknowledged: {acknowledged:?}"
+        );
+    }
     server.shutdown().await.expect("server shuts down");
 }
 

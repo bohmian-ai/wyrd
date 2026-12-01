@@ -543,6 +543,14 @@ impl<'a> VerificationControl<'a> {
             {
                 continue;
             }
+            if uploads.is_empty() {
+                self.state
+                    .admit(
+                        caller.data_tenant_id,
+                        &[wyrd_spec::tenant_policy::BudgetedResource::ObjectStorage],
+                    )
+                    .await?;
+            }
             let init = wyrd_storage::service::file_upload_init(
                 &self.state.storage,
                 self.state.postgres.wyrd(),
@@ -724,6 +732,17 @@ impl<'a> VerificationControl<'a> {
             Ok(staged) => staged,
             Err(error) => return ("refused", Err(error)),
         };
+        // Results and pinned inputs are Bifrost rows staged on the outbox.
+        if let Err(error) = self
+            .state
+            .admit(
+                caller.data_tenant_id,
+                &[wyrd_spec::tenant_policy::BudgetedResource::BifrostIngress],
+            )
+            .await
+        {
+            return ("refused", Err(error));
+        }
         let Some(_admitted) = blocks.admit_direct() else {
             return (
                 "unavailable",
@@ -952,6 +971,12 @@ impl<'a> VerificationControl<'a> {
         };
         self.authorize_verifier(caller, required, ENQUEUE, &resource)?;
         environment_tag(&request)?;
+        self.state
+            .admit(
+                caller.data_tenant_id,
+                &[wyrd_spec::tenant_policy::BudgetedResource::BifrostIngress],
+            )
+            .await?;
         let cause = wyrd_telemetry::current_context().and_then(|context| {
             Some(Cause {
                 trace_id: TraceId::from_hex(&context.trace_id).ok()?,

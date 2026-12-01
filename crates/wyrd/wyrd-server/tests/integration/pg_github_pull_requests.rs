@@ -1324,6 +1324,75 @@ async fn revoked_accountable_principal_settles_a_durable_refusal() {
     );
 }
 
+/// An exhausted ingress `reject` budget settles an open PR's bindings as
+/// it does a revoked principal: one errored execution per binding with the
+/// typed budget refusal, nothing runnable, and the delivery still answered;
+/// once the budget only tracks, the next PR's bindings are admitted.
+///
+/// # Panics
+/// Panics when a delivery is refused, refused work becomes runnable, or a
+/// tracked PR's binding is refused.
+#[tokio::test(flavor = "multi_thread")]
+async fn exhausted_ingress_budget_settles_pull_request_bindings_refused() {
+    let deployment = Deployment::start().await;
+    let server = &deployment.server;
+    let exhaust = |on_exhaustion: &'static str| async move {
+        let state = server.state();
+        state
+            .tenant_policies
+            .set_usage_for_test(
+                &state.postgres,
+                server.data_tenant_id(),
+                &serde_json::from_value(serde_json::json!({ "bifrost_ingress": {
+                    "period": "calendar_month_utc", "bytes": 10, "on_exhaustion": on_exhaustion,
+                } }))
+                .expect("valid resource rules"),
+                10,
+            )
+            .await;
+    };
+    exhaust("reject").await;
+    deployment
+        .mock
+        .set_pull_request(REPOSITORY, 3, PullRequest::open(REPOSITORY, "b1", "a1"));
+
+    assert_eq!(deployment.send(3, "opened").await.0, StatusCode::ACCEPTED);
+    let rows = deployment.rows(3).await;
+    assert_eq!(rows.len(), 2);
+    assert!(
+        rows.iter().all(|row| row.status == "errored"
+            && row.code.as_deref() == Some("WYRD_USAGE_429_BUDGET_EXCEEDED")),
+        "{rows:?}"
+    );
+    let queue = VerifierExecutionQueue::default();
+    let mut conn = deployment
+        .server
+        .tenant_conn_for(deployment.server.data_tenant_id())
+        .await
+        .expect("tenant connection opens");
+    assert!(
+        queue
+            .claim(&mut conn, Duration::minutes(5), Duration::minutes(5), 10)
+            .await
+            .expect("claim runs")
+            .is_empty(),
+        "a refusal is not runnable work"
+    );
+    conn.commit().await.expect("the claim read commits");
+
+    exhaust("allow_and_report").await;
+    deployment
+        .mock
+        .set_pull_request(REPOSITORY, 4, PullRequest::open(REPOSITORY, "b2", "a1"));
+    assert_eq!(deployment.send(4, "opened").await.0, StatusCode::ACCEPTED);
+    let rows = deployment.rows(4).await;
+    assert_eq!(rows.len(), 2);
+    assert!(
+        rows.iter().all(|row| row.status != "errored"),
+        "a tracking budget admits: {rows:?}"
+    );
+}
+
 /// P completed, A running, B pushed: B cancels A and fences its worker, and
 /// P's completed results stay as B's usable baseline.
 ///

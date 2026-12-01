@@ -226,7 +226,8 @@ where
           bounds (WYRD_VALA_413_PAYLOAD_TOO_LARGE)",
          body = WyrdProblem),
         (status = 429, description = "Ingest is saturated; retry the whole export, none of it \
-          was written (WYRD_VALA_429_INGEST_BUSY)", body = WyrdProblem),
+          was written (WYRD_VALA_429_INGEST_BUSY); or an exhausted tenant bifrost_ingress budget \
+          rejects new appends, details.violations names each budget (WYRD_USAGE_429_BUDGET_EXCEEDED)", body = WyrdProblem),
         (status = 500, description = "Ingest failed internally \
           (WYRD_VALA_500_BIFROST_INTERNAL)",
          body = WyrdProblem),
@@ -354,7 +355,8 @@ fn trace_response(encoding: OtlpEncoding, outcome: &IngestOutcome) -> Response {
           bounds (WYRD_VALA_413_PAYLOAD_TOO_LARGE)",
          body = WyrdProblem),
         (status = 429, description = "Ingest is saturated; retry the whole export, none of it \
-          was written (WYRD_VALA_429_INGEST_BUSY)", body = WyrdProblem),
+          was written (WYRD_VALA_429_INGEST_BUSY); or an exhausted tenant bifrost_ingress budget \
+          rejects new appends, details.violations names each budget (WYRD_USAGE_429_BUDGET_EXCEEDED)", body = WyrdProblem),
         (status = 500, description = "Ingest failed internally \
           (WYRD_VALA_500_BIFROST_INTERNAL)",
          body = WyrdProblem),
@@ -469,7 +471,8 @@ async fn export_metrics(
           bounds (WYRD_VALA_413_PAYLOAD_TOO_LARGE)",
          body = WyrdProblem),
         (status = 429, description = "Ingest is saturated; retry the whole export, none of it \
-          was written (WYRD_VALA_429_INGEST_BUSY)", body = WyrdProblem),
+          was written (WYRD_VALA_429_INGEST_BUSY); or an exhausted tenant bifrost_ingress budget \
+          rejects new appends, details.violations names each budget (WYRD_USAGE_429_BUDGET_EXCEEDED)", body = WyrdProblem),
         (status = 500, description = "Ingest failed internally \
           (WYRD_VALA_500_BIFROST_INTERNAL)",
          body = WyrdProblem),

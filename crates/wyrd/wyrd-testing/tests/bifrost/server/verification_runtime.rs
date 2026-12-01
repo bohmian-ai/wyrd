@@ -8259,6 +8259,172 @@ async fn group_lookup_preserves_source_occurrences() -> Result<(), ServerJourney
     Ok(())
 }
 
+/// Reading one execution costs the same PostgreSQL work whatever its session
+/// holds (REQ-034).
+///
+/// The Verify execution page reads a session execution through
+/// `GET /v1/verification/executions/{id}` once per selection, then pages its
+/// recorded members through one analytical read. The `support` Service
+/// enqueues one conversation of one turn and another of fifty; the
+/// production runtime judges the turns and hands each group off once. Read
+/// inside one caller span, the one-member execution is read twice and the
+/// fifty-member execution once: each lists exactly its own turns, and the
+/// later reads run no PostgreSQL statement the first did not, nor more of
+/// them, so the endpoint's own SQL never grows with the session's members.
+///
+/// # Errors
+/// Returns cluster, declaration, credential, route, runtime, or decoding
+/// errors.
+///
+/// # Panics
+/// Panics when a read fails, lists other members, or a later read runs a
+/// PostgreSQL statement the first did not.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires the serialized Postgres-backed journey lane"]
+async fn an_execution_read_runs_the_same_postgres_statements_at_one_and_fifty_members()
+-> Result<(), ServerJourneyError> {
+    use tracing::Instrument as _;
+    use wyrd_client::verify::Execution;
+    use wyrd_spec::verification::execution::VerificationExecutionState;
+
+    let statements = wyrd_testing::StatementCapture::installed(&["ui.execution"]);
+    let started = Box::pin(WyrdTestServer::start_bound()).await?;
+    let server = &started;
+    let tenant = server.data_tenant_id();
+    for table in ["execution_inputs", "results"] {
+        server
+            .ensure_builtin_table_for_test(tenant, "verification", table)
+            .await?;
+    }
+    let seed = VerificationFixture::provision(server.state(), tenant).await?;
+    let bootstrap = server
+        .bootstrap_service("members-admin", &["admin"])
+        .await?;
+    let admin = native_client(
+        server,
+        bootstrap
+            .api_key()
+            .ok_or("the admin has an API key")?
+            .expose_secret(),
+    )?;
+    let receipt = Box::pin(
+        wyrd_client::cards::Cards::connect_with(&admin)
+            .await?
+            .declare_from_path(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../../fixtures/cards/verify_in_real_time/support.yaml"
+            )),
+    )
+    .await?;
+    let uid = |name: &str| {
+        receipt
+            .outcomes
+            .iter()
+            .find(|outcome| outcome.card_ref.name.as_str() == name)
+            .and_then(|outcome| outcome.card_ref.uid.clone())
+            .ok_or(format!("the receipt names {name}"))
+    };
+    let (agent, turn_check) = (uid("assistant-agent")?, uid("turn-check")?);
+    let root = receipt.root.uid.clone().ok_or("the Service has a UID")?;
+    let machine = server
+        .credential_registered_service(&receipt.root, &["editor"])
+        .await?;
+    let token = server
+        .exchange_api_key_for_workload(
+            machine.api_key().ok_or("the Service has an API key")?,
+            &root,
+        )
+        .await?;
+    let service = native_client(server, &token)?;
+    let mut turns: BTreeMap<&str, Vec<ExecutionId>> = BTreeMap::new();
+    for (group, count) in [("one", 1), ("fifty", 50)] {
+        for _ in 0..count {
+            let accepted: Value = service
+                .request_json(
+                    reqwest::Method::POST,
+                    "/v1/verification/enqueue",
+                    Some(&json!({
+                        "verifier_card_uid": turn_check,
+                        "card_uid": agent,
+                        "group_id": group,
+                        "inputs": {"turn": {"kind": "json", "value": {"answer": "a"}}},
+                    })),
+                )
+                .await?;
+            turns
+                .entry(group)
+                .or_default()
+                .push(await_queued(&seed, &accepted).await?);
+        }
+    }
+    settle_all(server, &seed, 51 + 2).await?;
+    let mut sessions = BTreeMap::new();
+    for execution in seed.executions().await? {
+        let state = Execution::connect_with(execution, &admin)
+            .await?
+            .status()
+            .await?;
+        if let (Some(group), Some(_)) = (state.group_id, state.group) {
+            sessions.insert(group.to_string(), execution);
+        }
+    }
+
+    let reader = server.bootstrap_user("members-reader", &["admin"]).await?;
+    let jwt = reader.jwt().ok_or("a user carries a token")?.to_owned();
+    let mut costs = Vec::new();
+    for group in ["one", "one", "fifty"] {
+        let execution = sessions
+            .get(group)
+            .ok_or(format!("the {group} session ran: {sessions:?}"))?;
+        let read = async {
+            let request = axum::http::Request::builder()
+                .method("GET")
+                .uri(format!("/v1/verification/executions/{execution}"))
+                .body(axum::body::Body::empty())?;
+            let response = server.oneshot_authenticated(&jwt, request).await?;
+            let status = response.status();
+            let bytes = axum::body::to_bytes(response.into_body(), 16 << 20).await?;
+            assert_eq!(status, axum::http::StatusCode::OK, "{bytes:?}");
+            Ok::<_, ServerJourneyError>(bytes)
+        };
+        statements.take();
+        let bytes = read.instrument(tracing::info_span!("ui.execution")).await?;
+        let executed = statements
+            .take()
+            .into_iter()
+            .map(|(_, sql)| sql)
+            .collect::<Vec<_>>();
+        let state: VerificationExecutionState = serde_json::from_slice(&bytes)?;
+        let listed: Vec<Vec<ExecutionId>> = state
+            .group
+            .ok_or("a session execution names its members")?
+            .sources
+            .into_values()
+            .map(|source| source.execution_ids)
+            .collect();
+        assert_eq!(
+            listed,
+            vec![turns[group].clone(), turns[group].clone()],
+            "{group} lists exactly its own turns under both slots"
+        );
+        costs.push(executed);
+    }
+    assert!(!costs[0].is_empty(), "the first read loads its execution");
+    for cost in &costs[1..] {
+        assert!(
+            cost.len() <= costs[0].len() && cost.iter().all(|sql| costs[0].contains(sql)),
+            "the member count adds no PostgreSQL work: {costs:#?}"
+        );
+    }
+    assert_eq!(
+        costs[2].len(),
+        costs[1].len(),
+        "fifty members cost what one does: {costs:#?}"
+    );
+    started.shutdown().await?;
+    Ok(())
+}
+
 /// Every queued origin waits for its own input record's acknowledgement
 /// before the queue holds it, and then reads back the input it was admitted
 /// with (REQ-035, REQ-036; AC-015, AC-016).

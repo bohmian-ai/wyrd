@@ -2302,10 +2302,11 @@ impl OutboxSink for ScribeSink {
     /// different calls spread. A Verifier execution's inputs record and its
     /// result lane by their `execution_id`, so the inputs, staged first,
     /// commit no later than the result while different executions spread. A
-    /// queued execution's inputs record lanes as
-    /// [`SubmissionSink::admission_lane`] does, so requests sharing an
-    /// idempotency key, or a tenant's scheduled and group candidates, are acknowledged, and
-    /// handed to that outbox, in arrival order; its result is staged only
+    /// queued execution's inputs record lanes by
+    /// [`SubmissionSink::admission_lane`] over the hashed lanes, so requests
+    /// sharing an idempotency key, or a tenant's scheduled and group
+    /// candidates, are acknowledged, and handed to that outbox, in arrival
+    /// order; its result is staged only
     /// after the execution was admitted. A revision of an execution's state
     /// lanes by its `execution_id`, so different executions' revisions are
     /// written concurrently. A storage object write lanes by its
@@ -2329,7 +2330,7 @@ impl OutboxSink for ScribeSink {
             ScribeWrite::ExecutionInputs {
                 queued: Some((_, queued)),
                 ..
-            } => return SubmissionSink::admission_lane(&queued.admission),
+            } => return SubmissionSink::admission_lane(&queued.admission) % HASHED_LANES as u64,
             ScribeWrite::ExecutionInputs { row, .. } => row.row.text("execution_id"),
             ScribeWrite::Object { row, .. } => row.text("storage_path"),
             ScribeWrite::Fenced { table, row, .. } => match table {

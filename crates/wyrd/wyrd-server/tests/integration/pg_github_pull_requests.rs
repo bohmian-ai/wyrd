@@ -1226,12 +1226,13 @@ async fn recovery_after_a_new_head_admits_the_current_source() {
 /// answered 2xx with every binding due, the queued executions are claimed
 /// and run to completion, and the history lands once the write is
 /// released with each row's frozen admission facts, not the executions'
-/// later status.
+/// later status. Ordinary keyed submissions, spread over every key lane,
+/// are admitted and complete meanwhile too.
 ///
 /// # Panics
 /// Panics when the held history write delays the answer, activation or
-/// execution, or the released write does not record the generation as
-/// admitted.
+/// execution, an ordinary submission's admission or completion, or the
+/// released write does not record the generation as admitted.
 #[tokio::test(flavor = "multi_thread")]
 async fn held_review_history_never_holds_back_verification() {
     let deployment = Deployment::start_with(true).await;
@@ -1261,6 +1262,7 @@ async fn held_review_history_never_holds_back_verification() {
         [("completed", None, "a1"), ("completed", None, "a1")],
         "every binding is claimed and runs while its history write is held"
     );
+    deployment.submit_while_history_is_held().await;
     held.release();
     assert_eq!(
         deployment
@@ -1285,6 +1287,82 @@ async fn held_review_history_never_holds_back_verification() {
         [["reserved", "-"], ["reserved", "-"]].map(|row| row.map(str::to_owned).to_vec()),
         "rows keep the admission decision, not the completed status"
     );
+}
+
+impl Deployment {
+    /// Enqueue 64 ordinary keyed submissions of the `a-review` Verifier over
+    /// the policy Repository, each under its own Idempotency-Key so they
+    /// spread over every submission lane, and wait for each to be admitted
+    /// and to complete.
+    ///
+    /// # Panics
+    /// Panics when a submission is not admitted within 30 seconds or its
+    /// execution does not complete within a minute.
+    async fn submit_while_history_is_held(&self) {
+        let mut conn = self.conn().await;
+        let verifier: Uuid = sqlx::query_scalar(
+            "SELECT card_uid FROM wyrd.cards WHERE kind = 'Verifier' AND name = 'a-review'",
+        )
+        .fetch_one(&mut **conn.transaction())
+        .await
+        .expect("the Verifier reads");
+        conn.commit().await.expect("read commits");
+        let body = json!({
+            "verifier_card_uid": verifier,
+            "card_uid": self.policy_uid("1.0.0").await,
+            "inputs": { "answer": { "kind": "json", "value": "approve" } }
+        })
+        .to_string();
+        let mut executions: Vec<Uuid> = Vec::new();
+        for key in 0..64 {
+            let request = Request::builder()
+                .method(Method::POST)
+                .uri("/v1/verification/enqueue")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("Idempotency-Key", format!("held-history-{key}"))
+                .body(Body::from(body.clone()))
+                .expect("request builds");
+            let response = tokio::time::timeout(
+                std::time::Duration::from_secs(30),
+                self.server.oneshot_authenticated(&self.jwt, request),
+            )
+            .await
+            .expect("the held history write does not delay an ordinary admission")
+            .expect("enqueue responds");
+            let status = response.status();
+            let bytes = to_bytes(response.into_body(), 1 << 20)
+                .await
+                .expect("body reads");
+            let accepted: Value = serde_json::from_slice(&bytes).expect("response is JSON");
+            assert_eq!(status, StatusCode::ACCEPTED, "{accepted}");
+            executions.push(
+                serde_json::from_value(accepted["execution_id"].clone())
+                    .expect("execution_id is an ID"),
+            );
+        }
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_mins(1);
+        loop {
+            let mut conn = self.conn().await;
+            let completed: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM wyrd.verifier_executions
+                  WHERE execution_id = ANY($1) AND status = 'completed'",
+            )
+            .bind(&executions)
+            .fetch_one(&mut **conn.transaction())
+            .await
+            .expect("executions read");
+            conn.commit().await.expect("read commits");
+            if usize::try_from(completed).expect("a count") == executions.len() {
+                return;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "{completed} of {} ordinary executions completed",
+                executions.len()
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+    }
 }
 
 /// When the declaring principal can no longer act, an open PR settles one

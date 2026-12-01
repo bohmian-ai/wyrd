@@ -819,6 +819,30 @@ impl SealedRun {
             .collect()
     }
 
+    /// The rows each chunk of top-level `column`'s chunked layout holds, in
+    /// chunk order: the row extents behind [`Self::chunk_offsets`], which a
+    /// scan reading the column splits at. An unchunked column has one.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VortexFormatError::Seal`] when the run has no such column,
+    /// and the Vortex error when a layout's children cannot be read.
+    pub fn chunk_rows(&self, column: &str) -> Result<Vec<u64>, VortexFormatError> {
+        use vortex::layout::layouts::chunked::Chunked;
+        let layout = self.column_layout(column)?;
+        for node in layout.depth_first_traversal() {
+            let node = node?;
+            if node.as_opt::<Chunked>().is_some() {
+                return Ok(node
+                    .children()?
+                    .iter()
+                    .map(|chunk| chunk.row_count())
+                    .collect());
+            }
+        }
+        Ok(vec![layout.row_count()])
+    }
+
     /// Whether any `wyrd.bloom.v1` zone filter of top-level `column` may contain the value
     /// hashed as `value` (the value's bytes, or an integer's little-endian bytes): the probe the
     /// reader prunes an equality literal with, for journeys that choose Bloom-negative values.

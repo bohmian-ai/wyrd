@@ -5911,8 +5911,8 @@ fn with_event_time(batch: &RecordBatch, micros: Vec<i64>) -> Result<RecordBatch,
     )?)
 }
 
-/// Rows the binary-key dataset seals: above the 20,000-row page limit, so
-/// its one row group spans several pages of the binary sort key.
+/// Rows the binary-key dataset seals: several zones of the binary sort key,
+/// so the chunk holding a probed key spans more than one zone.
 const BINARY_KEY_ROWS: i64 = 45_000;
 
 /// The binary-key row the page probes look up.
@@ -5922,14 +5922,14 @@ const BINARY_PROBE_ROW: i64 = 30_000;
 /// and selects pages from both binary key columns once Forge promotes it.
 ///
 /// Every key is non-UTF-8 (its leading bytes are `0xff`/`0xfd`), so a reader
-/// that decoded binary page bounds as text would fail or guess. The promoted
-/// file's one row group spans several pages of the sorted key, so the
-/// Iceberg reader's page index is the only mechanism that can skip rows of a
-/// point lookup: row-group statistics keep the group, and there is no other
-/// file. Equality on the fixed-size key, on the variable-length key, and the
-/// fixed-size key combined with a selective event-time bound each return the
-/// one written row while skipping rows by the page index; an absent key
-/// returns nothing.
+/// that decoded binary page bounds as text would fail or guess. In the
+/// promoted file, the chunk of each key column that holds the probed row
+/// spans several zones, so a point lookup keeps that chunk's split and skips
+/// rows inside it by the zones' statistics, which the scan reports as
+/// page-index rows. Equality on the fixed-size key, on the variable-length
+/// key, and the fixed-size key combined with a selective event-time bound
+/// each return the one written row while skipping rows that way; an absent
+/// key returns nothing.
 ///
 /// # Errors
 ///
@@ -6027,8 +6027,29 @@ async fn binary_sort_key_page_pruning() -> Result<(), JourneyError> {
             .into());
         }
     }
-    if object.run.column_units("fixed_key")?.chunks != 1 {
-        return Err("the promoted file must hold one row group".into());
+    // Rows are stored in key order, so the probed row sits at its own index.
+    let probe = u64::try_from(BINARY_PROBE_ROW)?;
+    for column in ["fixed_key", "variable_key"] {
+        let chunks = object.run.chunk_rows(column)?;
+        let rows: u64 = chunks.iter().sum();
+        let zones = u64::try_from(object.run.column_units(column)?.zones)?;
+        let mut start = 0;
+        let held = chunks
+            .iter()
+            .find(|len| {
+                start += **len;
+                probe < start
+            })
+            .ok_or_else(|| format!("{column}: no chunk holds row {probe}"))?;
+        // `zones` zones of equal length cover `rows`, so one zone holds fewer
+        // than `rows / (zones - 1)` rows; a chunk at least that long spans two.
+        if held * (zones - 1) < rows {
+            return Err(format!(
+                "{column}: the chunk holding the probe must span several zones: \
+                 {held} of {rows} rows in {zones} zones, chunks {chunks:?}"
+            )
+            .into());
+        }
     }
 
     let reader = client(server, "binary-key-reader").await?;

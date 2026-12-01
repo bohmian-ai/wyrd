@@ -15,7 +15,7 @@
 //! totals under its random `server` identity, and the shared view excludes
 //! that identity, so neither a retried write nor a refresh counts a local
 //! charge twice. Budget spend is persisted the same way: one absolute total
-//! per budget period, holding the reserved cost of unsettled calls and the
+//! per budget subject, target and period, holding the reserved cost of unsettled calls and the
 //! actual cost of settled ones. Reservations live only in memory and no row
 //! names a call.
 //!
@@ -48,7 +48,7 @@ use wyrd_gateway::GatewayCost;
 use wyrd_runtime::Flights;
 use wyrd_spec::DataTenantId;
 use wyrd_spec::error::WyrdError;
-use wyrd_spec::gateway::GatewayPolicySubject;
+use wyrd_spec::gateway::{GatewayPolicySubject, GatewayPolicyTarget};
 use wyrd_sql::WyrdPostgres;
 use wyrd_sql::queries::gateway_admission::{
     GatewayBudgetSpend, GatewayUsageConcurrency, GatewayUsageView, GatewayUsageWindow,
@@ -113,21 +113,28 @@ pub(crate) struct LimitCharge {
 /// One budget an admission checks and reserves against.
 #[derive(Debug)]
 pub(crate) struct BudgetCharge {
-    /// The budget's subject and period; its key is their [`budget_key`].
+    /// The budget's subject, target and period; its key is their
+    /// [`budget_key`].
     pub period: BudgetPeriod,
     /// Budget amount.
     pub amount: GatewayCost,
     /// Cost the call reserves.
     pub reserve: GatewayCost,
-    /// The reservation's identity, or `None` for a zero reserve.
+    /// The reservation's identity, or `None` when the call charges nothing
+    /// to the budget.
     pub reservation: Option<Uuid>,
+    /// Whether an exhausted budget refuses the call; otherwise it reports
+    /// spend past its amount and admits.
+    pub reject: bool,
 }
 
-/// One budget subject's period.
+/// One budget subject and target's period.
 #[derive(Debug, Clone)]
 pub(crate) struct BudgetPeriod {
     /// Budget subject.
     pub subject: GatewayPolicySubject,
+    /// Budget target.
+    pub target: GatewayPolicyTarget,
     /// Period start.
     pub start: DateTime<Utc>,
     /// Period end.
@@ -137,7 +144,7 @@ pub(crate) struct BudgetPeriod {
 impl BudgetPeriod {
     /// The period's [`budget_key`].
     pub(crate) fn key(&self) -> String {
-        budget_key(&self.subject, self.start, self.end)
+        budget_key(&self.subject, &self.target, self.start, self.end)
     }
 }
 
@@ -182,23 +189,24 @@ pub(crate) enum Outcome {
     Unready,
     /// These limit keys are exhausted; nothing was charged.
     Exhausted(Vec<String>),
-    /// No limit is exhausted but a budget cannot cover its reserve; nothing
-    /// was charged.
-    BudgetExceeded,
+    /// No limit is exhausted but these keys' refusing budgets cannot cover
+    /// their reserves; nothing was charged.
+    BudgetExceeded(Vec<String>),
 }
 
 /// The key matching a budget's local reservations to its committed spend.
 pub(crate) fn budget_key(
     subject: &GatewayPolicySubject,
+    target: &GatewayPolicyTarget,
     period_start: DateTime<Utc>,
     period_end: DateTime<Utc>,
 ) -> String {
-    json!([subject, period_start, period_end]).to_string()
+    json!([subject, target, period_start, period_end]).to_string()
 }
 
 /// The [`budget_key`] of one spend row.
 fn spend_key(row: &GatewayBudgetSpend) -> String {
-    budget_key(&row.subject, row.period_start, row.period_end)
+    budget_key(&row.subject, &row.target, row.period_start, row.period_end)
 }
 
 /// Requests and tokens in one window.
@@ -412,7 +420,9 @@ impl GatewayUsage {
     }
 
     /// Checks `limits` and `budgets` against local plus shared usage in
-    /// `window_start` and charges all of them only when all have room.
+    /// `window_start` and charges all of them only when every limit and
+    /// every refusing budget has room. A budget that only reports is
+    /// charged past its amount rather than refusing.
     ///
     /// Charges stay in memory until [`Self::run`] persists them.
     ///
@@ -471,10 +481,17 @@ impl GatewayUsage {
         if !exhausted.is_empty() {
             return Ok(Outcome::Exhausted(exhausted));
         }
-        for budget in &budgets {
-            if usage.spent(shared, &budget.period.key()) + budget.reserve.clone() > budget.amount {
-                return Ok(Outcome::BudgetExceeded);
-            }
+        let exceeded: Vec<String> = budgets
+            .iter()
+            .filter(|budget| {
+                budget.reject
+                    && usage.spent(shared, &budget.period.key()) + budget.reserve.clone()
+                        > budget.amount
+            })
+            .map(|budget| budget.period.key())
+            .collect();
+        if !exceeded.is_empty() {
+            return Ok(Outcome::BudgetExceeded(exceeded));
         }
 
         for limit in limits {
@@ -708,6 +725,7 @@ impl GatewayUsage {
                 .values()
                 .map(|spend| GatewayBudgetSpend {
                     subject: Json(spend.period.subject.clone()),
+                    target: Json(spend.period.target.clone()),
                     period_start: spend.period.start,
                     period_end: spend.period.end,
                     spend: spend.total.to_decimal().as_str().to_owned(),
@@ -766,6 +784,7 @@ impl GatewayUsage {
                 usage.spend.entry(spend_key(&row)).or_insert_with(|| Spend {
                     period: BudgetPeriod {
                         subject: row.subject.0,
+                        target: row.target.0,
                         start: row.period_start,
                         end: row.period_end,
                     },
@@ -961,18 +980,21 @@ mod tests {
         }
     }
 
-    /// A charge against a 10-unit tenant budget for the day starting at
-    /// `start`, reserving `reserve` under `reservation`.
+    /// A charge against a refusing 10-unit tenant budget over every call
+    /// for the day starting at `start`, reserving `reserve` under
+    /// `reservation`.
     fn budget(start: DateTime<Utc>, reserve: &str, reservation: Option<Uuid>) -> BudgetCharge {
         BudgetCharge {
             period: BudgetPeriod {
                 subject: GatewayPolicySubject::Tenant,
+                target: GatewayPolicyTarget::All,
                 start,
                 end: start + TimeDelta::days(1),
             },
             amount: cost("10"),
             reserve: cost(reserve),
             reservation,
+            reject: true,
         }
     }
 
@@ -1060,7 +1082,10 @@ mod tests {
                 .expect("decides")
         };
         assert_eq!(admit(budget(window, "6", Some(first))), Outcome::Admitted);
-        assert_eq!(admit(budget(window, "5", None)), Outcome::BudgetExceeded);
+        assert_eq!(
+            admit(budget(window, "5", None)),
+            Outcome::BudgetExceeded(vec![key.clone()])
+        );
         assert_eq!(spent(&usage), cost("6"));
         settle(first, "2");
         settle(first, "1");
@@ -1094,6 +1119,67 @@ mod tests {
         let next = usage.batch(tenant).expect("batch");
         assert_eq!(cost(&next.spend[0].spend), cost("6"));
         assert!(next.publish);
+    }
+
+    /// A report-only budget is charged past its amount and never refuses;
+    /// an exhausted refusing budget names only its own key, and a budget of
+    /// another target keeps its own total.
+    ///
+    /// # Panics
+    /// Panics when a decision or total differs from the one described.
+    #[test]
+    fn budget_exhaustion_actions_and_targets_are_independent() {
+        let usage = GatewayUsage::default();
+        let tenant = DataTenantId::new_v7();
+        let window = window_floor(Utc::now());
+        fresh(&usage, tenant);
+        let report = |reserve: &str| BudgetCharge {
+            reject: false,
+            ..budget(window, reserve, Some(Uuid::new_v4()))
+        };
+        let deployment = |reserve: &str| {
+            let mut charge = budget(window, reserve, Some(Uuid::new_v4()));
+            charge.period.target = GatewayPolicyTarget::Deployment {
+                deployment: wyrd_spec::ids::ProviderDeploymentName::new("dep-a")
+                    .expect("deployment name"),
+            };
+            charge
+        };
+        let (all_key, deployment_key) = (report("0").period.key(), deployment("0").period.key());
+        assert_ne!(all_key, deployment_key, "targets key budgets apart");
+        let admit = |charges| usage.admit(tenant, window, &[], charges).expect("decides");
+        let spent = || {
+            let reading = usage
+                .reading(
+                    tenant,
+                    window,
+                    &[],
+                    &[all_key.clone(), deployment_key.clone()],
+                )
+                .expect("a view");
+            (
+                reading.spend.get(&all_key).cloned(),
+                reading.spend.get(&deployment_key).cloned(),
+            )
+        };
+
+        assert_eq!(admit(vec![report("12")]), Outcome::Admitted);
+        assert_eq!(
+            admit(vec![report("3"), deployment("4")]),
+            Outcome::Admitted,
+            "a report-only budget past its amount admits"
+        );
+        assert_eq!(spent(), (Some(cost("15")), Some(cost("4"))));
+        assert_eq!(
+            admit(vec![report("1"), deployment("7")]),
+            Outcome::BudgetExceeded(vec![deployment_key.clone()]),
+            "only the exhausted refusing budget is named"
+        );
+        assert_eq!(
+            spent(),
+            (Some(cost("15")), Some(cost("4"))),
+            "a refusal charges neither budget"
+        );
     }
 
     /// A full reservation buffer refuses with the retryable 503, charges
@@ -1349,12 +1435,14 @@ mod pg_tests {
             let charge = BudgetCharge {
                 period: BudgetPeriod {
                     subject: GatewayPolicySubject::Tenant,
+                    target: GatewayPolicyTarget::All,
                     start: window,
                     end: window + TimeDelta::days(1),
                 },
                 amount: GatewayCost::parse("10").expect("cost"),
                 reserve: GatewayCost::parse("1").expect("cost"),
                 reservation: Some(reservation),
+                reject: true,
             };
             assert_eq!(
                 usage

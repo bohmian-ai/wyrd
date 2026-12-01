@@ -279,7 +279,8 @@ pub struct GatewayLimit {
 pub enum UnknownCostPolicy {
     /// Reject the call.
     Reject,
-    /// Admit it with an explicit unpriced outcome when no budget applies.
+    /// Admit it with an explicit unpriced outcome unless a budget that
+    /// rejects on exhaustion covers it.
     #[default]
     AllowUnpriced,
 }

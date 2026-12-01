@@ -5061,6 +5061,10 @@ export interface GatewayQuotaScopeBudgetBudget {
    * Budgeted principals.
    */
   readonly subject: GatewayPolicySubject;
+  /**
+   * Budgeted calls.
+   */
+  readonly target: GatewayPolicyTarget;
 }
 
 /**
@@ -5113,9 +5117,11 @@ export interface GatewayQuotaView {
    */
   readonly refreshed_at?: string | null;
   /**
-   * Stable error code a covered call is refused with when exhausted.
+   * Stable error code a covered call is refused with when exhausted, or
+   * null for a budget that reports spend past its amount without
+   * refusing.
    */
-  readonly refusal_code: string;
+  readonly refusal_code?: string | null;
   /**
    * Limit minus consumption floored at zero, or null when unknown.
    */

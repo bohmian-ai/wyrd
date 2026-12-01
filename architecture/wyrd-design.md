@@ -1197,7 +1197,8 @@ held view. A tenant with no current shared view awaits one read-through load,
 shared by its concurrent calls and bounded by the call's deadline, then is
 admitted or denied as usual. The existing Gateway background lifecycle persists
 shared usage as per-server aggregates (window counts, concurrency leases and one
-absolute spend total per budget subject and period), never per-call rows, and
+absolute spend total per budget subject, target and period), never per-call
+rows, and
 refreshes shared state; a usage change another server commits is announced on
 `LISTEN`/`NOTIFY` and reloads that tenant's view in the background. This
 guarantee excludes explicit authentication/token exchanges and administration.
@@ -1262,7 +1263,8 @@ owners hold: catalog source, state (`current`, `stale` past two intervals, or
 `unavailable`), revision and age; the pinned enforcement revision; the
 analytics and enforcement price in force per model; one quota entry per limit
 measure and budget with limit, consumption, remaining, reset, currency and the
-refusal code a covered call meets, always labelled approximate with its
+refusal code a covered call meets (null for a budget that only reports),
+always labelled approximate with its
 refresh time; replica-local deployment cooldown; and recording counts.
 Unknown values stay null. Status is not a strict cluster-wide total.
 
@@ -1295,6 +1297,11 @@ attempt, including a chargeable failed or fallback attempt, counts against the
 budgets whose target matches its actual deployment and model. An omitted
 `on_exhaustion` is `allow_and_report`, which reports an exhausted budget
 without refusing; only an explicit `reject` refuses new covered calls.
+Admission checks each fallback candidate before dispatch: an exhausted
+rejecting budget removes only the candidates it covers, and the call is
+refused only when no candidate remains. An unpriced candidate's cost stays
+unknown; it is admitted unless a rejecting budget covers it or `unknown_cost`
+is `reject`, because a rejecting budget needs a bounded maximum cost.
 `unknown_cost` stays a separate setting.
 
 #### Tenant resource policy and pricing

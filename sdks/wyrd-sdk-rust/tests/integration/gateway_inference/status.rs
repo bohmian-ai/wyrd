@@ -110,7 +110,10 @@ async fn disabled_capture_records_metadata_and_status_reports_quota() {
     assert_eq!(quota.limit, Decimal::new("1").expect("decimal"));
     assert_eq!(quota.consumed, Some(Decimal::new("1").expect("decimal")));
     assert_eq!(quota.remaining, Some(Decimal::new("0").expect("decimal")));
-    assert_eq!(quota.refusal_code, "WYRD_GATEWAY_429_LIMIT_EXCEEDED");
+    assert_eq!(
+        quota.refusal_code.as_deref(),
+        Some("WYRD_GATEWAY_429_LIMIT_EXCEEDED")
+    );
     assert!(quota.resets_at.is_some() && quota.approximate && quota.currency.is_none());
     assert!(
         status

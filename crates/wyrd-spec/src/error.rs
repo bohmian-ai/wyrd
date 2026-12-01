@@ -1174,7 +1174,7 @@ pub enum WyrdError {
         code = "WYRD_GATEWAY_422_COST_UNBOUNDED",
         status = 422,
         title = "Gateway call cost cannot be bounded",
-        remediation = "A budget applies or unknown cost is rejected, so the call needs active pricing for its model and a bounded request such as a maximum output token count."
+        remediation = "A rejecting budget covers the call or unknown cost is rejected, so the call needs active pricing for its model and a bounded request such as a maximum output token count."
     )]
     GatewayCostUnbounded {
         /// Human-readable error message.

@@ -5741,9 +5741,9 @@ routed('an administrator reads Gateway calls, prices a model, saves limits and b
     await page.reload();
     expect(await page.getByTestId('unpriced-month').textContent()).toContain('2 calls this month had no usable price.');
     const quota = (await status()).quotas.find((q) => typeof q.scope !== 'string' && 'budget' in q.scope)!;
-    expect(quota).toMatchObject({ limit: '50', currency: 'USD', refusal_code: 'WYRD_GATEWAY_429_BUDGET_EXCEEDED', approximate: true });
+    expect(quota).toMatchObject({ limit: '50', currency: 'USD', refusal_code: null, approximate: true });
     expect(Number(quota.consumed)).toBeGreaterThan(0);
-    const facts = `Limit ${fmtMoney('50', 'USD')}, ${fmtMoney(quota.remaining!, 'USD')} left · resets ${fmtWhen(Date.parse(quota.resets_at!))}, then refused with WYRD_GATEWAY_429_BUDGET_EXCEEDED · approximate across servers, refreshed ${fmtClock(Date.parse(quota.refreshed_at!))} UTC`;
+    const facts = `Limit ${fmtMoney('50', 'USD')}, ${fmtMoney(quota.remaining!, 'USD')} left · resets ${fmtWhen(Date.parse(quota.resets_at!))}, then reported, not refused · approximate across servers, refreshed ${fmtClock(Date.parse(quota.refreshed_at!))} UTC`;
     const shown = async () => [(await budgets.getByTestId('spent').textContent())!.trim(), (await budgets.getByTestId('budget-enforcement').textContent())!.replace(/\s+/g, ' ').trim()];
     expect(await shown()).toEqual([fmtMoney(quota.consumed!, 'USD'), facts]);
     await budgets.getByLabel('Amount in USD').fill('75');

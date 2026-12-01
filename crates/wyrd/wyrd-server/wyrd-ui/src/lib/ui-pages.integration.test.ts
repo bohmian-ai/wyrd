@@ -1086,6 +1086,25 @@ test('Observe Overview investigates one population and opens each signal with it
       if (process.env.WYRD_UI_CAPTURE_DIR) await page.screenshot({ path: join(process.env.WYRD_UI_CAPTURE_DIR, `overview-${mode}-${width}.png`), fullPage: true });
     }
   }
+  // By keyboard alone, from Tab and Enter: a range preset, the Environment selector and a Service row's signal link.
+  await page.setViewportSize({ width: 1280, height: 900 });
+  await page.goto(overview);
+  await expect.poll(() => stat('requests').textContent(), { timeout: 30_000 }).toBe('10');
+  const environment = page.getByLabel('Environment', { exact: true });
+  await expect.poll(() => environment.locator('option').count(), { timeout: 30_000 }).toBeGreaterThan(1);
+  expect(await tabsTo(page, environment)).toBe(true);
+  await page.keyboard.press('ArrowDown');
+  await page.waitForURL((url) => url.searchParams.has('environment'));
+  const traces = page.getByTestId('open-traces').first();
+  await expect.poll(() => traces.count(), { timeout: 30_000 }).toBe(1);
+  expect(await tabsTo(page, traces)).toBe(true);
+  await page.keyboard.press('Enter');
+  await page.waitForURL((url) => url.pathname === `${base}/observe` && url.searchParams.has('where'));
+  await page.goBack();
+  await expect.poll(() => stat('requests').textContent(), { timeout: 30_000 }).not.toBe('…');
+  expect(await tabsTo(page, page.getByRole('navigation', { name: 'Range' }).getByRole('link', { name: '7d' }))).toBe(true);
+  await page.keyboard.press('Enter');
+  await page.waitForURL((url) => url.searchParams.get('last') === '7d');
   await page.context().close();
 });
 
@@ -1527,6 +1546,24 @@ test('Observe reads support once per population, stops it when superseded or lef
     for (const answer of gate.held) answer.release();
     // The facet opened before leaving is open again and reread.
     await expect.poll(() => facets.getByRole('button', { name: /ui-worker/ }).count()).toBe(1);
+
+    // By keyboard alone, from Tab and Enter: the list pages, a facet opens, its value filters, and a row opens its trace.
+    await page.goto(observe);
+    await expect.poll(() => rows.count(), { timeout: 30_000 }).toBe(50);
+    expect(await tabsTo(page, list.getByRole('navigation', { name: 'Pages' }).getByRole('button', { name: /Older/ }), 200)).toBe(true);
+    await page.keyboard.press('Enter');
+    await expect.poll(query).toHaveProperty('after');
+    expect(await tabsTo(page, facets.getByRole('button', { name: '+ Service' }), 200)).toBe(true);
+    await page.keyboard.press('Enter');
+    const worker = facets.getByRole('button', { name: /ui-worker/ });
+    await expect.poll(() => worker.count(), { timeout: 30_000 }).toBe(1);
+    expect(await tabsTo(page, worker, 200)).toBe(true);
+    await page.keyboard.press('Enter');
+    await expect.poll(query).toHaveProperty('where');
+    await expect.poll(() => rows.count()).toBe(50);
+    expect(await tabsTo(page, rows.first(), 200)).toBe(true);
+    await page.keyboard.press('Enter');
+    await expect.poll(query).toHaveProperty('trace');
   } finally {
     gate.hold(false);
     for (const answer of gate.held) answer.release();
@@ -2477,11 +2514,14 @@ judged('the Verify dashboard filters, groups, brushes, pages, opens an execution
     // Verifier names stream in after the rows; read the page once they have.
     await expect.poll(() => rows.getByText('turn-check').count()).toBeGreaterThan(0);
     const firstPage = await rows.locator('td:not(.pin-status)').allTextContents();
-    await page.getByRole('button', { name: 'Older ›' }).click();
+    // Paging is reached and pressed from the keyboard.
+    expect(await tabsTo(page, page.getByRole('button', { name: 'Older ›' }), 200)).toBe(true);
+    await page.keyboard.press('Enter');
     await expect.poll(() => 'after' in query()).toBe(true);
     await expect.poll(() => rows.count()).toBe(7);
     expect(await page.getByRole('button', { name: 'Older ›' }).isDisabled()).toBe(true);
-    await page.getByRole('button', { name: '‹ Newer' }).click();
+    expect(await tabsTo(page, page.getByRole('button', { name: '‹ Newer' }), 200)).toBe(true);
+    await page.keyboard.press('Enter');
     await expect.poll(() => 'before' in query()).toBe(true);
     await expect.poll(() => rows.count()).toBe(50);
     await expect.poll(() => rows.locator('td:not(.pin-status)').allTextContents()).toEqual(firstPage);
@@ -4097,7 +4137,7 @@ reviewing('a pinned earlier review set member keeps its recorded GitHub delivery
     await expect.poll(() => members.count()).toBe(1);
 
     // From the keyboard alone: the member link opens on Enter, the pull request link on the page returns to its own pinned set.
-    await members.first().getByRole('link').first().focus();
+    expect(await tabsTo(her, members.first().getByRole('link').first())).toBe(true);
     await her.keyboard.press('Enter');
     await her.waitForURL(memberPage);
     await showsRecorded();

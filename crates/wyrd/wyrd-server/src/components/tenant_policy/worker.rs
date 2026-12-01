@@ -320,6 +320,15 @@ mod pg_tests {
             snapshot.storage.map(|storage| storage.stored_bytes),
             Some(7)
         );
+        let target: bool = sqlx::query_scalar(
+            "SELECT next_refresh_at - refreshed_at = interval '60 seconds'
+               FROM wyrd.tenant_policy_snapshots WHERE data_tenant_id = $1",
+        )
+        .bind(tenant.as_uuid())
+        .fetch_one(&superuser)
+        .await
+        .expect("schedule reads");
+        assert!(target, "a published tenant is next due 60 seconds later");
 
         sqlx::query("UPDATE wyrd.tenant_policy_snapshots SET next_refresh_at = now()")
             .execute(&superuser)
@@ -336,8 +345,9 @@ mod pg_tests {
         assert!(failed.is_none(), "a failed attempt has nothing to publish");
         let kept = published().await.expect("still published");
         assert_eq!(kept.storage.map(|storage| storage.stored_bytes), Some(7));
-        let (leased, due): (bool, bool) = sqlx::query_as(
-            "SELECT lease_token IS NOT NULL, next_refresh_at <= now()
+        let (leased, retry): (bool, bool) = sqlx::query_as(
+            "SELECT lease_token IS NOT NULL,
+                    next_refresh_at - now() BETWEEN interval '50 seconds' AND interval '60 seconds'
                FROM wyrd.tenant_policy_snapshots WHERE data_tenant_id = $1",
         )
         .bind(tenant.as_uuid())
@@ -345,13 +355,79 @@ mod pg_tests {
         .await
         .expect("schedule reads");
         assert!(
-            !leased && !due,
-            "the failed claim is released and retried later"
+            !leased && retry,
+            "the failed claim is released and retried 60 seconds later"
         );
     }
 
+    /// A measurement still running at its 30-second attempt deadline is
+    /// abandoned: its claim is released for a retry and the last published
+    /// snapshot, here none, is kept rather than replaced by zero.
+    ///
+    /// # Panics
+    /// Panics when the fixture fails or the attempt ends at another time or
+    /// settles differently.
+    #[tokio::test]
+    async fn a_measurement_past_its_attempt_deadline_releases_its_claim() {
+        /// Resumes the paused clock when the abandoned measurement is
+        /// dropped, recording when, so the release runs in real time.
+        struct Abandoned(std::sync::mpsc::Sender<tokio::time::Instant>);
+        impl Drop for Abandoned {
+            fn drop(&mut self) {
+                let _ = self.0.send(tokio::time::Instant::now());
+                tokio::time::resume();
+            }
+        }
+        let fixture = PgFixture::start().await.expect("fixture starts");
+        let operator = fixture.operator_pool();
+        let superuser = fixture.superuser_pool().expect("superuser pool");
+        let tenant = fixture.data_tenant_id();
+        sqlx::query(
+            "UPDATE wyrd.tenant_policy_snapshots SET has_budget = true WHERE data_tenant_id = $1",
+        )
+        .bind(tenant.as_uuid())
+        .execute(&superuser)
+        .await
+        .expect("budget seeds");
+        let claim = claim_due_tenant_policies(operator, 8, LEASE.as_secs_f64())
+            .await
+            .expect("claims")
+            .remove(0);
+
+        let (dropped, abandoned_at) = std::sync::mpsc::channel();
+        let refresh = PolicyRefresh::new(move |_| {
+            let guard = Abandoned(dropped.clone());
+            async move {
+                let _guard = guard;
+                std::future::pending::<Result<TenantPolicySnapshotV1, WyrdError>>().await
+            }
+        });
+        tokio::time::pause();
+        let started = tokio::time::Instant::now();
+        let result = refresh.attempt(operator, claim).await;
+        let elapsed = abandoned_at.recv().expect("the measurement is dropped") - started;
+
+        let deadline = std::time::Duration::from_secs(30);
+        assert!(result.is_none(), "a late attempt has nothing to publish");
+        assert!(
+            elapsed >= deadline && elapsed < deadline + SWEEP,
+            "abandoned at its 30-second deadline: {elapsed:?}"
+        );
+        let (snapshot, leased, retry): (bool, bool, bool) = sqlx::query_as(
+            "SELECT snapshot IS NULL, lease_token IS NOT NULL,
+                    next_refresh_at - now() BETWEEN interval '50 seconds' AND interval '60 seconds'
+               FROM wyrd.tenant_policy_snapshots WHERE data_tenant_id = $1",
+        )
+        .bind(tenant.as_uuid())
+        .fetch_one(&superuser)
+        .await
+        .expect("schedule reads");
+        assert!(snapshot, "no zero measurement is invented");
+        assert!(!leased && retry, "the claim is released for a retry");
+    }
+
     /// Publishing measured tenants writes them all in one statement at 1 and
-    /// 50 tenants.
+    /// 50 tenants, and at most 256 per statement: 257 take two.
     ///
     /// # Panics
     /// Panics when the fixture fails or a publish writes differently.
@@ -362,7 +438,9 @@ mod pg_tests {
         let operator = fixture.operator_pool();
         let superuser = fixture.superuser_pool().expect("superuser pool");
         let refresh = PolicyRefresh::new(|_| async { Ok(measured(7)) });
-        for size in [1_i64, 50] {
+        let mut total = 0;
+        for (size, statements) in [(1_i64, 1), (50, 1), (257, 2)] {
+            total += size;
             let seeded: Vec<Uuid> = sqlx::query_scalar(
                 "INSERT INTO platform.tenants (data_tenant_id, slug, display_name, status)
                  SELECT wyrd.uuid_v7(), 'publish-' || $1 || '-' || g, 'Publish', 'active'
@@ -381,7 +459,7 @@ mod pg_tests {
             .execute(&superuser)
             .await
             .expect("budgets seed");
-            let claims = claim_due_tenant_policies(operator, 256, LEASE.as_secs_f64())
+            let claims = claim_due_tenant_policies(operator, size, LEASE.as_secs_f64())
                 .await
                 .expect("claims");
             assert_eq!(
@@ -399,8 +477,8 @@ mod pg_tests {
                 .await;
             assert_eq!(
                 capture.take_touching(&["tenant_policy_snapshots"]).len(),
-                1,
-                "{size} measured tenants publish in one statement"
+                statements,
+                "{size} measured tenants publish in {statements} statements"
             );
             let published: i64 = sqlx::query_scalar(
                 "SELECT count(*) FROM wyrd.tenant_policy_snapshots
@@ -409,16 +487,19 @@ mod pg_tests {
             .fetch_one(&superuser)
             .await
             .expect("published count reads");
-            assert_eq!(published, if size == 1 { 1 } else { 51 });
+            assert_eq!(published, total);
         }
     }
 
     /// The worker claims only as many tenants as it has free execution
     /// slots: with every measurement stuck, 20 due tenants leave exactly
-    /// [`CONCURRENCY`] leased across sweeps.
+    /// [`CONCURRENCY`] leased across sweeps, each for a 120-second lease
+    /// that is also when it is next due, and no database lock is held while
+    /// those measurements run.
     ///
     /// # Panics
-    /// Panics when the fixture fails or the worker claims past its slots.
+    /// Panics when the fixture fails, the worker claims past its slots or
+    /// for another lease, or a claimed row stays locked.
     #[tokio::test]
     async fn claims_never_exceed_free_execution_slots() {
         let fixture = PgFixture::start().await.expect("fixture starts");
@@ -452,16 +533,110 @@ mod pg_tests {
             .expect("leases read")
         };
 
-        tokio::select! {
+        let measuring = async {
+            tokio::time::sleep(SWEEP * 3).await;
+            sqlx::query(
+                "SELECT 1 FROM wyrd.tenant_policy_snapshots
+                  WHERE lease_token IS NOT NULL FOR UPDATE NOWAIT",
+            )
+            .fetch_all(&superuser)
+            .await
+            .map(|rows| rows.len())
+        };
+        let locked = tokio::select! {
             () = refresh.run(operator, shutdown.clone()) => unreachable!("runs until shutdown"),
-            () = tokio::time::sleep(SWEEP * 3) => {}
-        }
+            locked = measuring => locked,
+        };
         shutdown.cancel();
+        assert_eq!(
+            locked.expect("no claimed row is locked during its measurement"),
+            CONCURRENCY
+        );
+        let leases: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM wyrd.tenant_policy_snapshots
+              WHERE lease_expires_at - refresh_started_at = interval '120 seconds'
+                AND next_refresh_at = lease_expires_at",
+        )
+        .fetch_one(&superuser)
+        .await
+        .expect("leases read");
+        assert_eq!(leases, 8, "each claim holds a 120-second lease");
 
         assert_eq!(
             leased().await,
             i64::try_from(CONCURRENCY).expect("small"),
             "three sweeps claim only the free slots"
+        );
+    }
+
+    /// Overdue tenants are worked off sweep after sweep, never held for the
+    /// 60-second refresh target: with eight slots, 20 due tenants take three
+    /// one-second sweeps to claim and one more to publish the last, and every
+    /// one publishes well before 60 seconds.
+    ///
+    /// # Panics
+    /// Panics when the fixture fails, a tenant is not published within 60
+    /// seconds, or the sweeps run faster than once a second.
+    #[tokio::test]
+    async fn overdue_tenants_publish_every_sweep_until_none_remain() {
+        use std::collections::HashSet;
+        use std::time::{Duration, Instant};
+
+        use crate::components::tenant_policy::POLICY_CHANNEL;
+
+        let fixture = PgFixture::start().await.expect("fixture starts");
+        let operator = fixture.operator_pool();
+        let superuser = fixture.superuser_pool().expect("superuser pool");
+        let seeded: HashSet<Uuid> = sqlx::query_scalar(
+            "INSERT INTO platform.tenants (data_tenant_id, slug, display_name, status)
+             SELECT wyrd.uuid_v7(), 'overdue-' || g, 'Overdue', 'active'
+               FROM generate_series(1, 20) g
+             RETURNING data_tenant_id",
+        )
+        .fetch_all(&superuser)
+        .await
+        .expect("tenants seed")
+        .into_iter()
+        .collect();
+        let ids: Vec<Uuid> = seeded.iter().copied().collect();
+        sqlx::query(
+            "UPDATE wyrd.tenant_policy_snapshots SET has_budget = true
+              WHERE data_tenant_id = ANY($1)",
+        )
+        .bind(&ids)
+        .execute(&superuser)
+        .await
+        .expect("budgets seed");
+        let mut hints = sqlx::postgres::PgListener::connect_with(&superuser)
+            .await
+            .expect("listener connects");
+        hints.listen(POLICY_CHANNEL).await.expect("listens");
+        let shutdown = CancellationToken::new();
+        let refresh = PolicyRefresh::new(|_| async { Ok(measured(7)) });
+        let started = Instant::now();
+        let published = async {
+            let mut heard = HashSet::new();
+            while heard.len() < seeded.len() {
+                let hint = hints.recv().await.expect("a hint arrives");
+                if let Ok(tenant) = Uuid::parse_str(hint.payload())
+                    && seeded.contains(&tenant)
+                {
+                    heard.insert(tenant);
+                }
+            }
+        };
+
+        tokio::select! {
+            () = refresh.run(operator, shutdown.clone()) => unreachable!("runs until shutdown"),
+            published = tokio::time::timeout(Duration::from_secs(60), published) => {
+                published.expect("every overdue tenant publishes before the 60-second target");
+            }
+        }
+        shutdown.cancel();
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed >= Duration::from_secs(3),
+            "one claim per one-second sweep: {elapsed:?}"
         );
     }
 }

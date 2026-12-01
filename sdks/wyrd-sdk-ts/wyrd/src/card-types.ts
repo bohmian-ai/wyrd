@@ -8639,6 +8639,31 @@ export interface PutRoleRequest {
 }
 
 /**
+ * Replace one source of a tenant's resource rules, guarded by the
+ * effective revision.
+ *
+ * A tenant administrator replaces the tenant's own rules; a platform
+ * operator replaces the separately protected operator rules. Either write
+ * preserves the other source, and a stale `expected_revision` changes
+ * nothing. A tenant administers its retention through the Bifrost table
+ * expiration routes, so its request carries none ([`Self::validate`]); an
+ * operator's request carries its retention ceilings, which cap the
+ * tenant's horizons, and is checked by
+ * [`TenantResourcePolicyV1::validate`] alone.
+ */
+export interface PutTenantResourcesRequest {
+  /**
+   * Revision the caller read; the write is refused once it is replaced.
+   */
+  readonly expected_revision: TenantPolicyRevisionId;
+  /**
+   * Budgets and member limit replacing this source's rules, and for the
+   * operator its retention ceilings.
+   */
+  readonly resources: TenantResourcePolicyV1Input;
+}
+
+/**
  * Server-derived class of one query: how Oracle admits and executes it.
  *
  * Never a request field. Oracle reads it from the one physical root it built:
@@ -12512,6 +12537,31 @@ export interface TenantResourcePolicyV1Input {
    * Exact per-table overrides; at most one rule per table.
    */
   readonly retention?: readonly TableRetentionRule[];
+}
+
+/**
+ * One source of a tenant's resource rules at the effective revision.
+ *
+ * The platform operator reads and writes its own protected rules through
+ * this shape; the tenant's view is [`TenantPolicyRevision`].
+ */
+export interface TenantResourcesRevision {
+  /**
+   * Instant the revision became effective.
+   */
+  readonly effective_from: string;
+  /**
+   * This source's rules.
+   */
+  readonly resources: TenantResourcePolicyV1;
+  /**
+   * Effective revision of the whole tenant policy.
+   */
+  readonly revision: TenantPolicyRevisionId;
+  /**
+   * Owning tenant.
+   */
+  readonly tenant_id: DataTenantId;
 }
 
 /**

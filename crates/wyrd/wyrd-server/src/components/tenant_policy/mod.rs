@@ -971,6 +971,97 @@ mod tests {
             disabled.decide(BudgetedResource::ObjectStorage, hour(12)),
             BudgetDecision::Unbudgeted
         );
+
+        let members = || TenantResourcePolicyV1 {
+            member_limit: Some(std::num::NonZeroU32::MIN),
+            ..TenantResourcePolicyV1::default()
+        };
+        let limited = budgets(members(), members(), Some((1_000, 1_000)));
+        assert!(!limited.has_budget(), "a member limit is not a byte budget");
+        for resource in [
+            BudgetedResource::BifrostIngress,
+            BudgetedResource::ObjectStorage,
+        ] {
+            assert_eq!(
+                limited.decide(resource, hour(12)),
+                BudgetDecision::Unbudgeted,
+                "a member limit never decides byte usage"
+            );
+        }
+    }
+
+    /// A replica caches at most 4,096 tenants, evicting the least recently
+    /// used one to admit another.
+    ///
+    /// # Panics
+    /// Panics when the cache holds more entries or evicts another tenant.
+    #[test]
+    fn cache_holds_at_most_4096_tenants() {
+        let cache = TenantPolicies::default();
+        cache.listening(true);
+        let entry = Arc::new(budgets(
+            TenantResourcePolicyV1::default(),
+            TenantResourcePolicyV1::default(),
+            None,
+        ));
+        let tenants: Vec<DataTenantId> = (0..4_097).map(|_| DataTenantId::new_v7()).collect();
+        for tenant in &tenants[..4_096] {
+            cache.keep(*tenant, &cache.begin_fill(), Arc::clone(&entry), true);
+        }
+        assert_eq!(cache.entries().len(), 4_096);
+        assert!(
+            cache.entries().get(&tenants[0]).is_some(),
+            "touch the oldest"
+        );
+        cache.keep(tenants[4_096], &cache.begin_fill(), entry, true);
+        let entries = cache.entries();
+        assert_eq!(entries.len(), 4_096, "the ceiling holds");
+        assert!(entries.contains(&tenants[4_096]));
+        assert!(
+            entries.contains(&tenants[0]),
+            "a recently used tenant stays"
+        );
+        assert!(
+            !entries.contains(&tenants[1]),
+            "the least recently used tenant is evicted"
+        );
+    }
+
+    /// A cold lookup that cannot read the policy store is the retryable
+    /// unavailable error, never an unbudgeted admission, and caches nothing;
+    /// a replica without an operator pool refuses the same way.
+    ///
+    /// # Panics
+    /// Panics when a failed lookup admits, answers another error or caches.
+    #[tokio::test]
+    async fn failed_cold_lookup_is_retryable_unavailable() {
+        use wyrd_spec::error::WyrdError;
+
+        let unreachable = wyrd_sql::OperatorPool::from(
+            sqlx::postgres::PgPoolOptions::new()
+                .acquire_timeout(std::time::Duration::from_millis(200))
+                .connect_lazy("postgres://wyrd@127.0.0.1:1/wyrd")
+                .expect("a lazy pool builds"),
+        );
+        let cache = TenantPolicies::default();
+        cache.listening(true);
+        let tenant = DataTenantId::new_v7();
+        let resources = [BudgetedResource::ObjectStorage];
+
+        let refused = cache
+            .admit(Some(&unreachable), tenant, &resources)
+            .await
+            .expect_err("an unknown configuration is not admitted");
+        assert!(
+            matches!(refused, WyrdError::ServiceUnavailable { .. }),
+            "{refused:?}"
+        );
+        assert_eq!(refused.code(), "WYRD_SERVER_503_SERVICE_UNAVAILABLE");
+        assert!(cache.entries().is_empty(), "a failed lookup caches nothing");
+        assert!(matches!(
+            cache.admit(None, tenant, &resources).await,
+            Err(WyrdError::ServiceUnavailable { .. })
+        ));
     }
 
     /// A refusal names every blocking budget with its source, use, limit,
@@ -1305,5 +1396,123 @@ mod pg_tests {
             "a pull never inserts"
         );
         assert_eq!(cache.entries().len(), 49);
+
+        let overflow: Vec<DataTenantId> = (0..300).map(|_| DataTenantId::new_v7()).collect();
+        cache.dirty().extend(overflow);
+        cache
+            .pull(operator)
+            .instrument(tracing::info_span!("tenant_policy_cache"))
+            .await;
+        assert_eq!(reads(capture), 1, "one pull is one read");
+        assert_eq!(
+            cache.dirty().len(),
+            300 - 256,
+            "a pull reads at most 256 tenants and leaves the rest queued"
+        );
+    }
+
+    /// A budget tenant not yet measured is Pending: new work is admitted
+    /// under approximate enforcement and decided as not measured, never as
+    /// zero use. The miss is one read and the next admission none, and
+    /// neither starts, claims nor schedules a calculation.
+    ///
+    /// # Panics
+    /// Panics when the fixture fails, a Pending tenant is refused, or an
+    /// admission writes or reads differently.
+    #[tokio::test]
+    async fn pending_budgets_admit_without_starting_a_calculation() {
+        use chrono::Utc;
+        use wyrd_spec::accounting::AccountingPeriod;
+        use wyrd_spec::tenant_policy::{BudgetedResource, IngressBudget};
+
+        use super::BudgetDecision;
+
+        let capture = StatementCapture::installed(&["tenant_policy_cache"]);
+        let fixture = PgFixture::start().await.expect("fixture starts");
+        let operator = fixture.operator_pool();
+        let superuser = fixture.superuser_pool().expect("superuser pool");
+        let tenant = fixture.data_tenant_id();
+        let mut conn = fixture.tenant_conn().await.expect("tenant conn");
+        let current: Uuid = sqlx::query_scalar(
+            "SELECT revision FROM wyrd.tenant_policies WHERE data_tenant_id = $1",
+        )
+        .bind(tenant.as_uuid())
+        .fetch_one(&mut **conn.transaction())
+        .await
+        .expect("revision reads");
+        let one = NonZeroU64::new(1).expect("non-zero");
+        let rules = TenantResourcePolicyV1 {
+            bifrost_ingress: Some(IngressBudget {
+                period: AccountingPeriod::CalendarDayUtc,
+                bytes: one,
+                on_exhaustion: BudgetExhaustionAction::Reject,
+            }),
+            object_storage: Some(StorageCapacityBudget {
+                bytes: one,
+                on_exhaustion: BudgetExhaustionAction::Reject,
+            }),
+            ..TenantResourcePolicyV1::default()
+        };
+        write_resources(&mut conn, tenant, current, ResourceWrite::Tenant(&rules))
+            .await
+            .expect("writes")
+            .expect("current revision");
+        conn.commit().await.expect("commits");
+        let schedule = || async {
+            sqlx::query_as::<_, (bool, bool, bool)>(
+                "SELECT snapshot IS NULL, lease_token IS NULL, refresh_started_at IS NULL
+                   FROM wyrd.tenant_policy_snapshots WHERE data_tenant_id = $1",
+            )
+            .bind(tenant.as_uuid())
+            .fetch_one(&superuser)
+            .await
+            .expect("schedule reads")
+        };
+        let before = schedule().await;
+        let cache = TenantPolicies::default();
+        cache.listening(true);
+        let resources = [
+            BudgetedResource::BifrostIngress,
+            BudgetedResource::ObjectStorage,
+        ];
+        capture.take();
+
+        cache
+            .admit(Some(operator), tenant, &resources)
+            .instrument(tracing::info_span!("tenant_policy_cache"))
+            .await
+            .expect("a Pending tenant is admitted");
+        let statements = capture.take();
+        assert_eq!(statements.len(), 1, "the miss is one statement");
+        assert!(
+            statements[0].1.trim_start().starts_with("SELECT"),
+            "the miss only reads: {}",
+            statements[0].1
+        );
+        cache
+            .admit(Some(operator), tenant, &resources)
+            .instrument(tracing::info_span!("tenant_policy_cache"))
+            .await
+            .expect("a Pending hit is admitted");
+        assert!(capture.take().is_empty(), "a Pending hit issues no SQL");
+
+        let pending = cache
+            .budgets(operator, tenant)
+            .await
+            .expect("reads")
+            .expect("tenant exists");
+        assert!(pending.has_budget() && pending.snapshot.is_none());
+        for resource in resources {
+            assert_eq!(
+                pending.decide(resource, Utc::now()),
+                BudgetDecision::NotMeasured
+            );
+        }
+        assert_eq!(before, (true, true, true), "the tenant is unmeasured");
+        assert_eq!(
+            schedule().await,
+            before,
+            "no admission measures, claims or reschedules the tenant"
+        );
     }
 }

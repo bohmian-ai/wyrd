@@ -27,28 +27,14 @@ const ROWS_PER_BATCH: i64 = 6_000;
 /// writer still rolling groups at that size would close a second group here.
 const BATCHES: i64 = 24;
 
-/// Rows one Parquet row group holds before the writer rolls.
-///
-/// The shared writer recipe keeps parquet-rs's row ceiling beside its soft
-/// 128 MiB encoded target; these tiny rows stay far below that target, so the
-/// row ceiling alone decides how few groups a packed object needs.
-const ROW_GROUP_ROWS: u64 = parquet::file::properties::DEFAULT_MAX_ROW_GROUP_ROW_COUNT as u64;
-
 /// One publication covers a table's generations exactly once, in packed
 /// objects.
 ///
 /// Every batch of the table routes to its key's one shard, where its rows are
 /// staged as many runs. A publication assembles those runs into hot objects.
 /// Three things have to hold at once: every run's rows reach exactly one
-/// published object, every object packs its runs into the fewest row groups
-/// its rows allow, and a second publication pass finds nothing left to do.
-///
-/// The group count is asserted exactly. A claim merges many staged runs, most
-/// of them far smaller than a group; writing one group per run would make the
-/// footer grow with the number of runs merged instead of with the object's
-/// size. The fewest-groups-its-rows-allow form is the one that separates packed
-/// groups from per-run groups, and it reads the sealed footer's split offsets
-/// rather than trusting the object count.
+/// published object, every object is a Vortex object with no row-group split
+/// offsets, and a second publication pass finds nothing left to do.
 ///
 /// The pod runs [`SHARD_COUNT`] shards and the case drives real appends
 /// through the production router, so the publication it proves is the one a
@@ -56,8 +42,8 @@ const ROW_GROUP_ROWS: u64 = parquet::file::properties::DEFAULT_MAX_ROW_GROUP_ROW
 ///
 /// # Panics
 ///
-/// Panics when a public append or read fails, when a published object closed
-/// with a non-ascending or unpacked set of row groups, when the published
+/// Panics when a public append or read fails, when a published object
+/// records split offsets, when the published
 /// objects do not account for exactly the acknowledged rows, or when a second
 /// publication pass republishes them.
 #[tokio::test]
@@ -129,23 +115,9 @@ async fn scribe_multi_shard_generations_publish_packed_objects_once() {
     );
 
     for file in &published {
-        let offsets = file
-            .promotion_record
-            .data_file
-            .split_offsets
-            .as_deref()
-            .expect("a Parquet object carries split offsets");
-        assert!(
-            offsets.windows(2).all(|pair| pair[0] < pair[1]),
-            "row-group offsets must be strictly ascending in {}: {offsets:?}",
-            file.object_key
-        );
-        let rows = file.promotion_record.data_file.record_count;
         assert_eq!(
-            offsets.len() as u64,
-            rows.div_ceil(ROW_GROUP_ROWS),
-            "a published object must hold the fewest groups its {rows} rows allow, \
-             not one per input run, in {}: {offsets:?}",
+            file.promotion_record.data_file.split_offsets, None,
+            "a Vortex object has no row groups to offset in {}",
             file.object_key
         );
     }

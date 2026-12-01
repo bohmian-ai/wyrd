@@ -553,7 +553,7 @@ fn source(row: TenantPolicyRow, operator: bool) -> Result<TenantResourcesRevisio
 ///
 /// # Errors
 /// Returns `Internal` for an invalid stored id.
-fn pricing(row: UsagePricingRow) -> Result<UsagePricingRevision, WyrdError> {
+pub(crate) fn pricing(row: UsagePricingRow) -> Result<UsagePricingRevision, WyrdError> {
     let internal = |error: &dyn std::fmt::Display| WyrdError::Internal {
         message: format!("stored usage pricing revision is invalid: {error}"),
         details: json!({}),

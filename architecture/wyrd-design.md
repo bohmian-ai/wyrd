@@ -1361,7 +1361,11 @@ enterprise billing owns agreements, invoices and payments.
   configured charge, and no pricing means no estimate. Included amounts never
   refuse work; only budgets do. One pricing revision applies to a whole UTC
   calendar month, and a change takes effect the next month without
-  repricing or proration.
+  repricing or proration. A usage report of exactly one UTC calendar month
+  carries a `UsageEstimate` under that month's revision: base, ingress,
+  storage and total amounts as exact decimals at the Gateway cost precision
+  (12 fractional digits, truncated). An unpriced category is zero; a charge
+  whose usage is not completely measured is `null`, and so is the total.
 - **Serving snapshot.** `TenantPolicySnapshot` (`schema_version` `"1"`) is
   derived, rebuildable state. It holds the policy revision it was calculated
   for, the meter version, and optional current-day ingress, current-month

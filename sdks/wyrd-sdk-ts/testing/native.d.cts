@@ -112,7 +112,9 @@ export declare class NativeHeldMemory {
  * `withdrawPlatformPermission`, and, for
  * contended process memory, `occupyHostedMemory` and `waitForHostedWaiters`.
  * One more, `removeSettledExecutionRow`, stands in for cleanup of terminal
- * coordination state, which no production owner performs yet. One probe,
+ * coordination state, which no production owner performs yet, and
+ * `backdateUsagePricing` for the passage of the months a pricing revision
+ * waits before it applies. One probe,
  * `bifrostReadDecisionCount`, reads the audited Bifrost reads so a page
  * journey asserts how many queries it ran. The remaining members start,
  * address, or credential the server.
@@ -184,6 +186,18 @@ export declare class NativeWyrdTestServer {
    * bound.
    */
   projectUsage(): void
+  /**
+   * Move every usage pricing revision of tenant `tenant_id` back `months`
+   * UTC calendar months, as if the operator had written it that much
+   * earlier, so a journey can read a month it prices.
+   *
+   * # Errors
+   *
+   * Returns a napi error when `tenant_id` is not a tenant ID; throws a
+   * `WyrdError`-shaped error when the harness is closed or the update
+   * fails.
+   */
+  backdateUsagePricing(tenantId: string, months: number): void
   /**
    * Bring binding `binding_id`'s schedule cursor to database time, so the
    * verification runtime schedules its next occurrence now.

@@ -199,6 +199,78 @@ SELECT data_tenant_id, revision, effective_from, document
        '-infinity')
  ORDER BY effective_from";
 
+/// The usage report's one registry read: the tenant's SYSTEM principal and
+/// the pricing revision in effect at `$2`, the latest scheduled at or before
+/// it.
+const USAGE_REPORT_SQL: &str = "
+SELECT (SELECT id FROM wyrd.auth_service_accounts
+         WHERE principal_kind = 'system' AND status = 'active') AS system_principal,
+       pricing.data_tenant_id, pricing.revision, pricing.effective_from, pricing.document
+  FROM (SELECT 1) AS report
+  LEFT JOIN LATERAL (
+      SELECT data_tenant_id, revision, effective_from, document
+        FROM wyrd.usage_pricing_revisions
+       WHERE data_tenant_id = $1 AND effective_from <= $2
+       ORDER BY effective_from DESC
+       LIMIT 1) AS pricing ON true";
+
+/// [`USAGE_REPORT_SQL`]'s row; the pricing columns are all `NULL` when no
+/// revision is in effect.
+#[derive(sqlx::FromRow)]
+struct UsageReportRow {
+    /// The tenant's active SYSTEM principal.
+    system_principal: Option<Uuid>,
+    /// Tenant the pricing revision prices.
+    data_tenant_id: Option<Uuid>,
+    /// The pricing revision.
+    revision: Option<Uuid>,
+    /// Month start the revision applies from.
+    effective_from: Option<DateTime<Utc>>,
+    /// The pricing document.
+    document: Option<Json<UsagePricingDocument>>,
+}
+
+/// Reads `tenant`'s SYSTEM principal and the pricing revision pinned to the
+/// UTC month starting `month_start`, in the usage report's one registry
+/// statement.
+///
+/// A revision applies from the month start it was scheduled for until the
+/// next one, so the revision returned for a month never changes once the
+/// month has begun. `None` pricing means the month has no configured
+/// pricing. Runs on the tenant's RLS-bound connection.
+///
+/// # Errors
+/// Returns a SQLx error when Postgres rejects the query or a stored document
+/// no longer decodes.
+pub async fn usage_report_reader(
+    conn: &mut TenantConn<'_>,
+    tenant: DataTenantId,
+    month_start: DateTime<Utc>,
+) -> Result<(Option<Uuid>, Option<UsagePricingRow>), Error> {
+    let row = sqlx::query_as::<_, UsageReportRow>(USAGE_REPORT_SQL)
+        .bind(tenant.as_uuid())
+        .bind(month_start)
+        .fetch_one(&mut **conn.transaction())
+        .await?;
+    let pricing = match (
+        row.data_tenant_id,
+        row.revision,
+        row.effective_from,
+        row.document,
+    ) {
+        (Some(data_tenant_id), Some(revision), Some(effective_from), Some(document)) => {
+            Some(UsagePricingRow {
+                data_tenant_id,
+                revision,
+                effective_from,
+                document,
+            })
+        }
+        _ => None,
+    };
+    Ok((row.system_principal, pricing))
+}
+
 /// Reads `tenant`'s current policy row.
 ///
 /// A tenant connection sees only its own tenant; an operator transaction
@@ -398,7 +470,7 @@ mod pg_tests {
     use sqlx::types::Json;
     use wyrd_dev_fixtures::pg::PgFixture;
 
-    use super::{CLAIM_SQL, ENTRIES_SQL};
+    use super::{CLAIM_SQL, ENTRIES_SQL, USAGE_REPORT_SQL};
 
     /// Tenants seeded so a scan would show; few of them carry a budget.
     const TENANTS: i32 = 5_000;
@@ -482,5 +554,87 @@ mod pg_tests {
                 "reads through {index}: {nodes:?}"
             );
         }
+    }
+
+    /// The usage report's registry read, run as the tenant, seeks the
+    /// tenant's SYSTEM principal and its pinned pricing revision by key:
+    /// no scan or sort however many tenants, principals and months of
+    /// pricing exist.
+    ///
+    /// # Panics
+    /// Panics when the fixture, seeding or `EXPLAIN` fails, or the plan scans
+    /// or sorts.
+    #[tokio::test]
+    async fn usage_report_read_seeks_its_pricing_revision() {
+        let fixture = PgFixture::start().await.expect("fixture starts");
+        let superuser = fixture.superuser_pool().expect("superuser pool");
+        let tenants: Vec<uuid::Uuid> = sqlx::query_scalar(
+            "INSERT INTO platform.tenants (data_tenant_id, slug, display_name, status)
+             SELECT wyrd.uuid_v7(), 'priced-' || g, 'Priced', 'active' FROM generate_series(1, $1) g
+             RETURNING data_tenant_id",
+        )
+        .bind(TENANTS)
+        .fetch_all(&superuser)
+        .await
+        .expect("tenants seed");
+        let mut seed = superuser.begin().await.expect("seed transaction");
+        sqlx::query("SET LOCAL app.operator = 'on'")
+            .execute(&mut *seed)
+            .await
+            .expect("operator session");
+        sqlx::query(
+            "INSERT INTO wyrd.usage_pricing_revisions (data_tenant_id, revision, effective_from, document)
+             SELECT tenant, wyrd.uuid_v7(),
+                    date_trunc('month', statement_timestamp()) - make_interval(months => month),
+                    '{}'
+               FROM unnest($1::uuid[]) AS tenant, generate_series(0, 5) AS month",
+        )
+        .bind(&tenants)
+        .execute(&mut *seed)
+        .await
+        .expect("pricing seeds");
+        sqlx::query(
+            "INSERT INTO wyrd.auth_service_accounts
+                 (id, data_tenant_id, principal_kind, name, description, status,
+                  sub_principal_id, act_principal_id)
+             SELECT wyrd.uuid_v7(), tenant, 'system', 'verification-results-writer',
+                    'Internal verification-result writer', 'active',
+                    '00000000-0000-0000-0000-007779726401', '00000000-0000-0000-0000-007779726401'
+               FROM unnest($1::uuid[]) AS tenant",
+        )
+        .bind(&tenants)
+        .execute(&mut *seed)
+        .await
+        .expect("system principals seed");
+        seed.commit().await.expect("seed commits");
+        sqlx::query("ANALYZE wyrd.usage_pricing_revisions, wyrd.auth_service_accounts")
+            .execute(&superuser)
+            .await
+            .expect("analyzes");
+
+        let tenant = wyrd_spec::DataTenantId::new(tenants[17]).expect("tenant id");
+        let mut conn = fixture.tenant_conn_for(tenant).await.expect("tenant conn");
+        let (Json(plan),): (Json<Value>,) = sqlx::query_as(AssertSqlSafe(format!(
+            "EXPLAIN (FORMAT JSON) {USAGE_REPORT_SQL}"
+        )))
+        .bind(tenants[17])
+        .bind(chrono::Utc::now())
+        .fetch_one(&mut **conn.transaction())
+        .await
+        .expect("report read explains");
+        let nodes = nodes(&plan);
+        assert!(
+            nodes
+                .iter()
+                .all(|node| !node.starts_with("Seq Scan") && !node.starts_with("Sort")),
+            "no scan or sort: {nodes:?}"
+        );
+        assert!(
+            nodes
+                .iter()
+                .any(|node| node
+                    .ends_with("usage_pricing_revisions_data_tenant_id_effective_from_key")),
+            "reads pricing through its tenant and month key: {nodes:?}"
+        );
     }
 }

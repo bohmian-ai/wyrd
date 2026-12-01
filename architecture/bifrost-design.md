@@ -1256,8 +1256,10 @@ cleanup keeps a usage receipt while its delivery is unresolved. Late deltas
 land in their original hour.
 
 `UsageReports::read` authorizes `usage:read`, reads accounting start, the
-tenant's backlog freshness, and its SYSTEM principal once each, and resolves
-one restricted system read over `usage_hourly` and `bifrost.storage.objects`.
+tenant's backlog freshness, and its SYSTEM principal once each, the last in
+one registry statement with the pricing revision pinned to the range's month,
+and resolves one restricted system read over `usage_hourly` and
+`bifrost.storage.objects`.
 It then runs three Oracle aggregates in parallel, each reading only the caller
 tenant's own physical table binding: the grouped ingress sum over
 `usage_hourly`, bounded by the requested range and the retained-from bound
@@ -1267,7 +1269,14 @@ standalone storage-time by origin, each completed object's size times its
 stored interval inside the requested range through `min(to, now)`. `storage`
 reports all origins and standalone origins apart and is always provisional;
 `storage_period` is provisional while the range has not ended. Missing
-accounting is reported as pending backlog, never as zero. `usage_hourly` declares tenant-owned
+accounting is reported as pending backlog, never as zero. A range of exactly
+one UTC calendar month with a pricing revision in effect at its start also
+carries `estimate`: the base fee, ingress overage above `included_bytes` at
+its `ByteRate`, and standalone storage-time overage in GiB-months of the full
+calendar month, each exact and rendered with 12 fractional digits, truncated.
+An unpriced category charges zero; ingress of a month that starts before
+`accounting_start` or `retained_from` is unknown, and an unknown charge makes
+the total unknown. `usage_hourly` declares tenant-owned
 expiration with a 13-calendar-month default and minimum, so a tenant
 administrator may keep longer history and Forge background expiration removes
 its whole daily partitions past the effective cutoff. The retained-from bound

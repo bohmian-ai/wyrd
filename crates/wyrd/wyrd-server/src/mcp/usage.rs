@@ -30,7 +30,10 @@ pub(super) fn descriptors() -> Vec<Tool> {
          earliest retained hour, freshness (last projection, pending summaries and the oldest \
          one), provisional, true while the totals may still grow, and storage: the compressed \
          bytes the tenant's data occupies now, measured apart from ingress and independent of \
-         the range. Requires usage:read.",
+         the range. A range of exactly one UTC calendar month with operator pricing in effect \
+         at its start carries estimate: the pinned pricing revision, currency, and base, \
+         ingress, storage and total charges as exact decimal strings; a charge whose usage is \
+         not completely measured is null, and so is the total. Requires usage:read.",
         true,
     )]
 }

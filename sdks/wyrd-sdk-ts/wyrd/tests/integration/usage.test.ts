@@ -84,3 +84,83 @@ test("written rows read back as exact daily usage of their tenant", async ({ ser
   const other = await (await Usage.connect()).read(query);
   expect(other.totals.find((total) => total.source === "custom_data")).toMatchObject({ bytes: 0, rows: 0 });
 });
+
+/** The UTC calendar month `offset` months from this one, as a daily usage range. */
+function month(offset: number): UsageQuery {
+  const now = new Date();
+  const start = (shift: number) => new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() + shift, 1)).toISOString();
+  return { from: start(offset), to: start(offset + 1) };
+}
+
+/** A platform-plane caller holding `root`'s session, returning each 200 response's JSON. */
+async function operator(baseUrl: string, root: string) {
+  const exchanged = await fetch(`${baseUrl}/auth/platform/token`, {
+    method: "POST",
+    headers: { "content-type": "application/x-www-form-urlencoded" },
+    body: new URLSearchParams({
+      grant_type: "urn:ietf:params:oauth:grant-type:token-exchange",
+      subject_token: root,
+      subject_token_type: "urn:wyrd:oauth:token-type:api_key",
+    }),
+  });
+  expect(exchanged.status).toBe(200);
+  const { access_token: token } = (await exchanged.json()) as { access_token: string };
+  return async (method: string, path: string, body: unknown): Promise<Record<string, unknown>> => {
+    const response = await fetch(`${baseUrl}${path}`, {
+      method,
+      headers: { "x-wyrd-access-token": `Bearer ${token}`, "content-type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    expect(response.status, `${method} ${path}`).toBe(200);
+    return (await response.json()) as Record<string, unknown>;
+  };
+}
+
+test("a priced month is estimated exactly under its pinned revision, never with unknown usage", async ({ server }) => {
+  const tenant = server.seedTenant("usage-priced");
+  const client = WyrdClient.connect({
+    credential: server.bootstrapServiceInTenant(tenant, ["admin"], "usage-priced-admin"),
+  });
+  const usage = await Usage.connect({ client });
+  const platform = await operator(server.baseUrl, server.initializePlatformRoot());
+  const scheduled = await platform("PUT", `/platform/tenants/${tenant}/pricing`, {
+    schema_version: "1",
+    spec: {
+      currency: "USD",
+      base_fee: "12.50",
+      bifrost_ingress: { included_bytes: 0, overage: { amount: "0.25", per_bytes: 1_073_741_824 } },
+      object_storage: { included_gib_month: "0", overage_per_gib_month: "0.023" },
+    },
+  });
+
+  // Pricing applies from the next month, so this month stays unestimated.
+  expect((await usage.read(month(0))).estimate).toBeNull();
+  const next = await usage.read(month(1));
+  expect(next.total_bytes).toBe(0);
+  expect(next.storage_period.standalone_byte_microseconds).toBe("0");
+  expect(next.estimate).toEqual({
+    pricing_revision: scheduled.revision,
+    currency: "USD",
+    base_amount: "12.5",
+    ingress_amount: "0",
+    storage_amount: "0",
+    total_amount: "12.5",
+    provisional: true,
+  });
+
+  // Written fifteen months earlier, the revision prices a month older than the
+  // retained ingress history: its ingress charge and total are unknown, not zero.
+  server.backdateUsagePricing(tenant, 15);
+  const old = await usage.read(month(-14));
+  expect(old.retained_from > old.from).toBe(true);
+  expect(old.estimate).toEqual({
+    pricing_revision: scheduled.revision,
+    currency: "USD",
+    base_amount: "12.5",
+    ingress_amount: null,
+    storage_amount: "0",
+    total_amount: null,
+    provisional: false,
+  });
+  expect((await usage.read(hours(2))).estimate).toBeNull();
+});

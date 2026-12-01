@@ -88,6 +88,26 @@ inside the range, through ``measured_through``. ``provisional`` is true
 while the range has not ended.
 """
 
+class UsageEstimate(TypedDict):
+    """Estimated charges of one UTC calendar month under its pinned pricing.
+
+    ``pricing_revision`` prices the whole month: a pricing change applies
+    from the next month, without repricing or proration. Amounts are exact
+    decimal strings in ``currency`` with at most 12 fractional digits,
+    longer fractions truncated; display formatting is the reader's. An
+    unpriced category is ``"0"``. A charge whose usage is not completely
+    measured is ``None``, and then so is ``total_amount``. ``provisional``
+    is true while an amount may still grow.
+    """
+
+    pricing_revision: str
+    currency: str
+    base_amount: str
+    ingress_amount: str | None
+    storage_amount: str | None
+    total_amount: str | None
+    provisional: bool
+
 UsageReport = TypedDict(
     "UsageReport",
     {
@@ -104,6 +124,7 @@ UsageReport = TypedDict(
         "freshness": UsageFreshness,
         "storage": UsageStorage,
         "storage_period": UsageStoragePeriod,
+        "estimate": UsageEstimate | None,
     },
 )
 """Exact accepted ingress over the widened range ``from``/``to``.
@@ -113,6 +134,8 @@ lists every source. Intake before ``accounting_start`` or before
 ``retained_from`` is not counted. ``provisional`` is true while the totals
 may still grow. ``storage`` reports retained storage apart from ingress and
 ``storage_period`` the standalone storage accrued over the range.
+``estimate`` is present only for a range of exactly one UTC calendar month
+with pricing in effect at its start.
 """
 
 class Usage:

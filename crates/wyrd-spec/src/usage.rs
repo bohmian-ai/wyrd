@@ -4,13 +4,16 @@
 //! accepted, and records the counts as hourly deltas in the managed
 //! `bifrost.system.usage_hourly` table. These types are the meter's closed
 //! vocabulary and the tenant read contract every surface (HTTP, MCP, SDKs,
-//! the UI) projects. They carry no commercial plan, cap, or price: billing
-//! consumers read the same totals and own their own terms.
+//! the UI) projects. They carry no commercial plan, cap, or price: a report
+//! estimates charges only from the operator-supplied pricing revision of its
+//! month, and billing consumers own their own terms.
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::accounting::Decimal;
+use crate::gateway::CurrencyCode;
+use crate::ids::UsagePricingRevisionId;
 
 /// The meter version every summary this server produces is computed under.
 ///
@@ -278,6 +281,40 @@ pub struct UsageStoragePeriod {
     pub provisional: bool,
 }
 
+/// Estimated charges of one UTC calendar month under the pricing revision
+/// pinned to it.
+///
+/// The revision in effect at the month's start prices the whole month; a
+/// later pricing change applies from the next month, so a month is never
+/// repriced or prorated. Amounts are exact sums of exact per-category
+/// charges, rendered with at most 12 fractional digits (longer fractions
+/// truncate), in `currency`; formatting them for display is the reader's.
+/// An unpriced category contributes a known zero. A category whose usage is
+/// unknown, such as ingress of a month that began before accounting or
+/// retained history, is `None`, and so is `total_amount`: an incomplete sum
+/// is never a claimed total.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
+#[serde(deny_unknown_fields, rename_all = "snake_case")]
+pub struct UsageEstimate {
+    /// The pricing revision the month is priced under.
+    pub pricing_revision: UsagePricingRevisionId,
+    /// Currency of every amount.
+    pub currency: CurrencyCode,
+    /// The monthly base fee.
+    pub base_amount: Decimal,
+    /// Charge for accepted Bifrost ingress above the included bytes; `None`
+    /// when the month's ingress is not completely measured.
+    pub ingress_amount: Option<Decimal>,
+    /// Charge for standalone object storage-time above the included
+    /// GiB-months; `None` when it is not completely measured.
+    pub storage_amount: Option<Decimal>,
+    /// The base fee plus both charges; `None` while either is unknown.
+    pub total_amount: Option<Decimal>,
+    /// Whether an amount may still grow, as the report's totals may.
+    pub provisional: bool,
+}
+
 /// One tenant's accepted ingress over a range, with its storage now.
 ///
 /// Totals are sums of recorded hourly deltas. Hours before
@@ -317,6 +354,9 @@ pub struct UsageReport {
     pub storage: UsageStorage,
     /// Standalone object storage accrued over the range.
     pub storage_period: UsageStoragePeriod,
+    /// Estimated charges when the range is exactly one UTC calendar month
+    /// with a pricing revision in effect at its start; `None` otherwise.
+    pub estimate: Option<UsageEstimate>,
 }
 
 #[cfg(test)]

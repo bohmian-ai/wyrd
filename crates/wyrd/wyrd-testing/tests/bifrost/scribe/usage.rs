@@ -22,8 +22,11 @@ use wyrd_client::usage::{Usage, UsageGranularity, UsageQuery, UsageReport, Usage
 use wyrd_server::components::usage::projector::UsageProjector;
 use wyrd_server::config::BifrostRuntimeRole;
 use wyrd_spec::DataTenantId;
+use wyrd_spec::accounting::AccountingPeriod;
 use wyrd_spec::auth::Sha256Hex;
 use wyrd_spec::storage::{ObjectDetail, ObjectState, UploadId};
+use wyrd_spec::tenant_policy::UsagePricingDocument;
+use wyrd_sql::queries::tenant_policies;
 use wyrd_storage::tenant_path;
 use wyrd_testing::StatementCapture;
 use wyrd_testing::WyrdTestServer;
@@ -314,16 +317,56 @@ async fn record_objects(server: &WyrdTestServer, tenant: DataTenantId, count: us
     }
 }
 
+/// Schedules `tenant`'s pricing as the operator does and backdates it one
+/// month, so it prices this month, and returns its revision.
+///
+/// # Panics
+/// Panics when the pricing cannot be written or backdated.
+async fn price(server: &WyrdTestServer, tenant: DataTenantId) -> uuid::Uuid {
+    let document: UsagePricingDocument = serde_json::from_value(serde_json::json!({
+        "schema_version": "1",
+        "spec": {
+            "currency": "USD",
+            "base_fee": "12.5",
+            "bifrost_ingress": {
+                "included_bytes": 0,
+                "overage": { "amount": "0.25", "per_bytes": 1_073_741_824_u64 },
+            },
+            "object_storage": { "included_gib_month": "0", "overage_per_gib_month": "0.023" },
+        },
+    }))
+    .expect("the pricing decodes");
+    let operator = server.operator_pool();
+    let mut conn = operator
+        .begin_platform_audited()
+        .await
+        .expect("an operator connection opens");
+    let row = tenant_policies::put_usage_pricing(&mut conn, tenant, &document)
+        .await
+        .expect("the operator schedules pricing");
+    conn.commit().await.expect("the pricing commits");
+    server
+        .backdate_usage_pricing_for_test(tenant, 1)
+        .await
+        .expect("the pricing prices this month");
+    row.revision
+}
+
 /// One usage read issues three report-owned PostgreSQL reads, the
-/// accounting start, the tenant's state, and its SYSTEM principal, each
-/// once, whatever its range or the tenant's inventory size; a cold read
-/// looks up at most two table registrations and a warm read none; and
-/// current storage is the same whatever range is selected.
+/// accounting start, the tenant's state, and its SYSTEM principal with the
+/// pricing pinned to the range's month in one statement, each once,
+/// whatever its range or the tenant's inventory size and with pricing
+/// configured; a cold read looks up at most two table registrations and a
+/// warm read none; current storage is the same whatever range is selected;
+/// and only the calendar-month range carries an estimate, under the
+/// pinned revision, whose ingress charge is unknown, with the total, while
+/// the month's ingress is not completely measured.
 ///
 /// # Panics
 /// Panics when the process already has a global subscriber, the pod cannot
-/// start, a read issues another number of those statements, or current
-/// storage changes with the selected range or misses a recorded object.
+/// start, a read issues another number of those statements, current
+/// storage changes with the selected range or misses a recorded object, or
+/// an estimate differs.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires Postgres and object storage"]
 async fn a_read_resolves_its_principal_state_and_accounting_start_once() {
@@ -332,6 +375,7 @@ async fn a_read_resolves_its_principal_state_and_accounting_start_once() {
     let tenant = server.data_tenant_id();
     let client = endpoint_client(&server, &tenant_key(&server, tenant).await);
     let usage = Usage::connect_with(&client).await.expect("usage connects");
+    let revision = price(&server, tenant).await;
     let table = register(&server, tenant).await;
     append_batch(&client, &table, Uuid::now_v7(), &rows())
         .await
@@ -350,15 +394,27 @@ async fn a_read_resolves_its_principal_state_and_accounting_start_once() {
             "a cold read looks up at most two table registrations, not {lookups}"
         );
         let now = Utc::now();
+        let (month_start, month_end) = AccountingPeriod::CalendarMonthUtc
+            .bounds(now)
+            .expect("this month");
         let mut stored = Vec::new();
-        for (from, granularity) in [
-            (now - chrono::TimeDelta::hours(1), UsageGranularity::Hour),
-            (now - chrono::TimeDelta::days(366), UsageGranularity::Day),
+        for (from, to, granularity) in [
+            (
+                now - chrono::TimeDelta::hours(1),
+                now,
+                UsageGranularity::Hour,
+            ),
+            (
+                now - chrono::TimeDelta::days(366),
+                now,
+                UsageGranularity::Day,
+            ),
+            (month_start, month_end, UsageGranularity::Day),
         ] {
             let report = usage
                 .read(&UsageQuery {
                     from,
-                    to: now,
+                    to,
                     granularity,
                 })
                 .await
@@ -368,13 +424,43 @@ async fn a_read_resolves_its_principal_state_and_accounting_start_once() {
             assert_eq!(
                 (
                     count(&read, "SELECT accounting_start FROM vala.usage_accounting"),
-                    count(&read, "WITH chosen AS ("),
+                    count(&read, "FROM vala.usage_contributions"),
                     count(&read, "principal_kind = 'system'"),
+                    read.iter()
+                        .filter(|(_, sql)| sql.contains("principal_kind = 'system'")
+                            && sql.contains("FROM wyrd.usage_pricing_revisions"))
+                        .count(),
+                    count(&read, "usage_pricing_revisions"),
                 ),
-                (1, 1, 1),
+                (1, 1, 1, 1, 1),
                 "a {granularity:?} read over {objects} objects reads its accounting start, \
-                 state, and SYSTEM principal once each"
+                 state, and SYSTEM principal with its month's pricing once each"
             );
+            if from == month_start {
+                let estimate = report.estimate.expect("a priced month is estimated");
+                assert_eq!(estimate.pricing_revision.as_uuid(), revision);
+                assert_eq!(estimate.currency.as_str(), "USD");
+                assert_eq!(estimate.base_amount.as_str(), "12.5");
+                assert!(estimate.provisional, "the month has not ended");
+                let complete =
+                    report.accounting_start <= month_start && report.retained_from <= month_start;
+                assert_eq!(
+                    estimate.ingress_amount.is_some(),
+                    complete,
+                    "ingress is charged only when the whole month is measured"
+                );
+                assert!(
+                    estimate.storage_amount.is_some(),
+                    "storage-time is measured"
+                );
+                assert_eq!(
+                    estimate.total_amount.is_some(),
+                    complete,
+                    "an unknown charge is never a claimed total"
+                );
+            } else {
+                assert_eq!(report.estimate, None, "only a calendar month is estimated");
+            }
             assert_eq!(
                 count(&read, "FROM vala.bifrost_tables"),
                 0,
@@ -383,7 +469,7 @@ async fn a_read_resolves_its_principal_state_and_accounting_start_once() {
         }
         assert_eq!(
             stored,
-            [100 * objects; 2],
+            [100 * objects; 3],
             "current storage is every recorded object whatever range is selected"
         );
     }
@@ -727,7 +813,8 @@ async fn late_summaries_update_their_original_hours_and_days() {
 }
 
 /// One usage read issues exactly three Oracle queries, whatever its range,
-/// granularity, number of sources, or inventory size: the grouped sum over
+/// granularity, number of sources, or inventory size, with pricing
+/// configured, which adds no Oracle query: the grouped sum over
 /// the usage table and the current-storage and storage-time aggregates over
 /// the object inventory. A read takes at most the three queries' cuts
 /// however many tables the tenant holds, and a repeated read of unchanged
@@ -757,6 +844,7 @@ async fn a_read_issues_three_queries_whatever_its_range_sources_or_inventory() {
     let tenant = server.data_tenant_id();
     let client = endpoint_client(server, &tenant_key(server, tenant).await);
     let usage = Usage::connect_with(&client).await.expect("usage connects");
+    price(server, tenant).await;
     for name in ["usage_read_a", "usage_read_b", "usage_read_c"] {
         let table = register_named(server, tenant, name).await;
         append_batch(&client, &table, Uuid::now_v7(), &rows())

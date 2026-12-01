@@ -12913,6 +12913,53 @@ export interface UsageBucket {
 }
 
 /**
+ * Estimated charges of one UTC calendar month under the pricing revision
+ * pinned to it.
+ *
+ * The revision in effect at the month's start prices the whole month; a
+ * later pricing change applies from the next month, so a month is never
+ * repriced or prorated. Amounts are exact sums of exact per-category
+ * charges, rendered with at most 12 fractional digits (longer fractions
+ * truncate), in `currency`; formatting them for display is the reader's.
+ * An unpriced category contributes a known zero. A category whose usage is
+ * unknown, such as ingress of a month that began before accounting or
+ * retained history, is `None`, and so is `total_amount`: an incomplete sum
+ * is never a claimed total.
+ */
+export interface UsageEstimate {
+  /**
+   * The monthly base fee.
+   */
+  readonly base_amount: Decimal;
+  /**
+   * Currency of every amount.
+   */
+  readonly currency: CurrencyCode;
+  /**
+   * Charge for accepted Bifrost ingress above the included bytes; `None`
+   * when the month's ingress is not completely measured.
+   */
+  readonly ingress_amount?: Decimal | null;
+  /**
+   * The pricing revision the month is priced under.
+   */
+  readonly pricing_revision: UsagePricingRevisionId;
+  /**
+   * Whether an amount may still grow, as the report's totals may.
+   */
+  readonly provisional: boolean;
+  /**
+   * Charge for standalone object storage-time above the included
+   * GiB-months; `None` when it is not completely measured.
+   */
+  readonly storage_amount?: Decimal | null;
+  /**
+   * The base fee plus both charges; `None` while either is unknown.
+   */
+  readonly total_amount?: Decimal | null;
+}
+
+/**
  * How current the recorded totals are.
  *
  * Accounting is eventual: accepted data is counted after it is staged and
@@ -13058,6 +13105,11 @@ export interface UsageReport {
    * Nonzero buckets in start, then source order.
    */
   readonly buckets: readonly UsageBucket[];
+  /**
+   * Estimated charges when the range is exactly one UTC calendar month
+   * with a pricing revision in effect at its start; `None` otherwise.
+   */
+  readonly estimate?: UsageEstimate | null;
   /**
    * Recording freshness.
    */

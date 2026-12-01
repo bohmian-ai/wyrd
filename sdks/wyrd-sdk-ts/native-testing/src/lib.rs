@@ -32,7 +32,9 @@ pub mod github;
 /// `withdrawPlatformPermission`, and, for
 /// contended process memory, `occupyHostedMemory` and `waitForHostedWaiters`.
 /// One more, `removeSettledExecutionRow`, stands in for cleanup of terminal
-/// coordination state, which no production owner performs yet. One probe,
+/// coordination state, which no production owner performs yet, and
+/// `backdateUsagePricing` for the passage of the months a pricing revision
+/// waits before it applies. One probe,
 /// `bifrostReadDecisionCount`, reads the audited Bifrost reads so a page
 /// journey asserts how many queries it ran. The remaining members start,
 /// address, or credential the server.
@@ -163,6 +165,26 @@ impl NativeWyrdTestServer {
     pub fn project_usage(&self, env: Env) -> Result<()> {
         self.control(|server| wyrd_runtime::runtime().block_on(server.project_usage()))
             .map_err(|error| thrown(env, &error))
+    }
+
+    /// Move every usage pricing revision of tenant `tenant_id` back `months`
+    /// UTC calendar months, as if the operator had written it that much
+    /// earlier, so a journey can read a month it prices.
+    ///
+    /// # Errors
+    ///
+    /// Returns a napi error when `tenant_id` is not a tenant ID; throws a
+    /// `WyrdError`-shaped error when the harness is closed or the update
+    /// fails.
+    #[napi]
+    pub fn backdate_usage_pricing(&self, env: Env, tenant_id: String, months: u32) -> Result<()> {
+        let tenant = tenant_id
+            .parse::<wyrd_spec::DataTenantId>()
+            .map_err(reason)?;
+        self.control(|server| {
+            wyrd_runtime::runtime().block_on(server.backdate_usage_pricing_for_test(tenant, months))
+        })
+        .map_err(|error| thrown(env, &error))
     }
 
     /// Bring binding `binding_id`'s schedule cursor to database time, so the

@@ -7,12 +7,15 @@
 //! caller tenant's own custody rows on an RLS-bound connection, so a caller
 //! never sees another tenant's totals or queues. Storage is measured apart,
 //! from the object inventory: stored bytes now and standalone storage-time
-//! over the range. The accounting start and the tenant's state and SYSTEM
-//! principal are read concurrently; one read authority granting the usage
-//! table and the inventory is then resolved, and the sums and both inventory
-//! aggregates start together under it.
+//! over the range. The accounting start, the tenant's state, and its SYSTEM
+//! principal with the pricing revision pinned to the range's month are read
+//! concurrently; one read authority granting the usage table and the
+//! inventory is then resolved, and the sums and both inventory aggregates
+//! start together under it. A range of exactly one UTC calendar month with
+//! pricing in effect at its start is estimated from those measures.
 
 use std::collections::BTreeMap;
+use std::num::NonZeroU128;
 
 use arrow::array::{Array as _, AsArray as _, RecordBatch};
 use arrow::datatypes::{Int64Type, TimestampMicrosecondType};
@@ -23,6 +26,7 @@ use vala_bifrost_redux::namespaces::BifrostNamespace;
 use vala_bifrost_redux::tables::storage::ObjectsTable;
 use vala_bifrost_redux::tables::{DomainTable as _, UsageHourlyTable};
 use vala_sql::queries::usage::{UsageBacklog, UsageCustody};
+use wyrd_gateway::GatewayCost;
 use wyrd_runtime::Permission;
 use wyrd_runtime::principal::PrincipalId;
 use wyrd_spec::DataTenantId;
@@ -30,17 +34,21 @@ use wyrd_spec::accounting::{AccountingPeriod, Decimal};
 use wyrd_spec::error::WyrdError;
 use wyrd_spec::ids::TenantPolicyRevisionId;
 use wyrd_spec::tenant_policy::{IngressUsage, TenantPolicySnapshotV1};
+use wyrd_spec::tenant_policy::{UsagePricingDocument, UsagePricingRevision};
 use wyrd_spec::usage::{
-    USAGE_HOURLY_TABLE, USAGE_METER_VERSION, UsageBucket, UsageFreshness, UsageGranularity,
-    UsageQuery, UsageReport, UsageSource, UsageSourceTotal, UsageStorage, UsageStoragePeriod,
+    USAGE_HOURLY_TABLE, USAGE_METER_VERSION, UsageBucket, UsageEstimate, UsageFreshness,
+    UsageGranularity, UsageQuery, UsageReport, UsageSource, UsageSourceTotal, UsageStorage,
+    UsageStoragePeriod,
 };
 use wyrd_spec::vala::BifrostError;
 use wyrd_spec::vala::api::{BifrostQueryRequest, QueryParam};
 use wyrd_sql::queries::auth::service_accounts::system_principal_id;
+use wyrd_sql::queries::tenant_policies::usage_report_reader;
 
 use crate::audit;
 use crate::components::auth::Caller;
 use crate::components::storage::inventory::{ObjectInventory, ObjectOrigin};
+use crate::components::tenant_policy::routes::pricing;
 use crate::query::scheduled::ScheduledQueryCaller;
 use crate::state::AppState;
 use crate::verification::authority::SystemReadAuthority;
@@ -51,6 +59,9 @@ const READ: &str = "usage.read";
 
 /// Summed bytes, rows, and objects of one bucket and source.
 type Sums = (u64, u64, u64);
+
+/// Bytes in one GiB, the storage-time pricing unit's size.
+const GIB: u128 = 1 << 30;
 
 /// The tenant usage read.
 pub(crate) struct UsageReports<'s> {
@@ -68,7 +79,9 @@ impl<'s> UsageReports<'s> {
     ///
     /// Hours before the configured history retention are not served, and the
     /// report is provisional while any of the tenant's summaries await
-    /// recording or the range reaches past now.
+    /// recording or the range reaches past now. A range of exactly one UTC
+    /// calendar month carries an estimate when a pricing revision is in
+    /// effect at its start.
     ///
     /// # Errors
     /// Returns [`WyrdError::PermissionDeniedRbac`] without `usage:read`,
@@ -97,7 +110,7 @@ impl<'s> UsageReports<'s> {
         );
         let now = Utc::now();
         let measured_through = query.to.min(now);
-        let (accounting_start, (backlog, retained_from, batches, stored, accrued)) = tokio::try_join!(
+        let (accounting_start, (backlog, retained_from, pricing, batches, stored, accrued)) = tokio::try_join!(
             async {
                 custody
                     .accounting_start()
@@ -105,8 +118,10 @@ impl<'s> UsageReports<'s> {
                     .map_err(|error| unavailable(&error))
             },
             async {
-                let ((backlog, retained_from), system) =
-                    tokio::try_join!(self.tenant_state(tenant), self.system_principal(tenant))?;
+                let ((backlog, retained_from), (system, pricing)) = tokio::try_join!(
+                    self.tenant_state(tenant),
+                    self.report_reader(tenant, query.from)
+                )?;
                 let tables = [
                     TableRef::new(BifrostNamespace::Audit, UsageHourlyTable::NAME),
                     TableRef::new(BifrostNamespace::Storage, ObjectsTable::NAME),
@@ -130,7 +145,7 @@ impl<'s> UsageReports<'s> {
                     )
                 })
                 .await?;
-                Ok((backlog, retained_from, batches, stored, accrued))
+                Ok((backlog, retained_from, pricing, batches, stored, accrued))
             },
         )?;
         let storage = current_storage(&stored, now);
@@ -176,6 +191,21 @@ impl<'s> UsageReports<'s> {
             })
             .collect();
         let pending_summaries = u64::try_from(backlog.pending).unwrap_or(0);
+        let total_bytes = totals.iter().map(|total| total.bytes).sum();
+        let provisional = pending_summaries > 0 || query.to > now;
+        let month = AccountingPeriod::CalendarMonthUtc
+            .bounds(query.from)
+            .filter(|month| *month == (query.from, query.to));
+        let estimate = month.zip(pricing).map(|(month, pricing)| {
+            let complete = accounting_start <= month.0 && retained_from <= month.0;
+            estimate(
+                &pricing,
+                month,
+                complete.then_some(total_bytes),
+                standalone_time,
+                provisional,
+            )
+        });
         Ok(UsageReport {
             meter_version: USAGE_METER_VERSION,
             accounting_start,
@@ -183,10 +213,10 @@ impl<'s> UsageReports<'s> {
             granularity: query.granularity,
             from: query.from,
             to: query.to,
-            total_bytes: totals.iter().map(|total| total.bytes).sum(),
+            total_bytes,
             buckets,
             totals,
-            provisional: pending_summaries > 0 || query.to > now,
+            provisional,
             freshness: UsageFreshness {
                 last_projected_at: backlog.last_projected_at,
                 pending_summaries,
@@ -194,6 +224,7 @@ impl<'s> UsageReports<'s> {
             },
             storage,
             storage_period,
+            estimate,
         })
     }
 
@@ -315,6 +346,27 @@ impl<'s> UsageReports<'s> {
             .map_err(|error| unavailable(&error))?;
         conn.commit().await.map_err(|error| unavailable(&error))?;
         Ok(system.map(PrincipalId::new))
+    }
+
+    /// `tenant`'s SYSTEM principal and the pricing revision pinned to the
+    /// UTC month starting at `month_start`, read in the report's one registry
+    /// statement so pricing adds no read.
+    ///
+    /// # Errors
+    /// Returns `WYRD_VALA_503_QUERY_VISIBILITY_UNAVAILABLE` when they cannot
+    /// be read, the registry connection's error, and `Internal` for an
+    /// invalid stored revision.
+    async fn report_reader(
+        &self,
+        tenant: DataTenantId,
+        month_start: DateTime<Utc>,
+    ) -> Result<(Option<PrincipalId>, Option<UsagePricingRevision>), WyrdError> {
+        let mut conn = self.state.registry_tenant_conn(tenant).await?;
+        let (system, row) = usage_report_reader(&mut conn, tenant, month_start)
+            .await
+            .map_err(|error| unavailable(&error))?;
+        conn.commit().await.map_err(|error| unavailable(&error))?;
+        Ok((system.map(PrincipalId::new), row.map(pricing).transpose()?))
     }
 
     /// `tenant`'s recording backlog and the first hour its history still
@@ -441,6 +493,71 @@ fn current_storage(stored: &BTreeMap<ObjectOrigin, u64>, now: DateTime<Utc>) -> 
             .sum(),
         measured_at: now,
         provisional: true,
+    }
+}
+
+/// The estimate of `month` under `pricing`, from its accepted ingress bytes,
+/// `None` when not completely measured, and its standalone byte-microseconds.
+///
+/// Each category's charge is exact and the total sums the exact charges
+/// before rendering truncates to the shared cost precision. An unpriced
+/// category charges a known zero; a priced one whose usage is unknown is
+/// `None`, and so is the total. Storage is rated in GiB-months of the full
+/// calendar month, so the included allowance and overage use that unit
+/// even while the month is in progress.
+fn estimate(
+    pricing: &UsagePricingRevision,
+    (from, to): (DateTime<Utc>, DateTime<Utc>),
+    ingress_bytes: Option<u64>,
+    standalone_byte_microseconds: u128,
+    provisional: bool,
+) -> UsageEstimate {
+    let UsagePricingDocument::V1(terms) = &pricing.document;
+    let base = GatewayCost::from_decimal(&terms.base_fee);
+    let ingress = match (&terms.bifrost_ingress, ingress_bytes) {
+        (None, _) => Some(GatewayCost::zero()),
+        (Some(_), None) => None,
+        (Some(price), Some(bytes)) => Some(
+            GatewayCost::from(u128::from(bytes.saturating_sub(price.included_bytes))).mul_div(
+                &GatewayCost::from_decimal(&price.overage.amount),
+                NonZeroU128::from(price.overage.per_bytes),
+            ),
+        ),
+    };
+    let gib_month = (to - from)
+        .num_microseconds()
+        .and_then(|micros| u128::try_from(micros).ok())
+        .and_then(|micros| GIB.checked_mul(micros))
+        .and_then(NonZeroU128::new);
+    let storage = match (&terms.object_storage, gib_month) {
+        (None, _) => Some(GatewayCost::zero()),
+        (Some(_), None) => None,
+        (Some(price), Some(gib_month)) => {
+            let one = NonZeroU128::MIN;
+            let included = GatewayCost::from_decimal(&price.included_gib_month)
+                .mul_div(&GatewayCost::from(gib_month.get()), one);
+            Some(
+                GatewayCost::from(standalone_byte_microseconds)
+                    .saturating_sub(&included)
+                    .mul_div(
+                        &GatewayCost::from_decimal(&price.overage_per_gib_month),
+                        gib_month,
+                    ),
+            )
+        }
+    };
+    let total = ingress
+        .clone()
+        .zip(storage.clone())
+        .map(|(ingress, storage)| (base.clone() + ingress + storage).to_decimal());
+    UsageEstimate {
+        pricing_revision: pricing.revision,
+        currency: terms.currency.clone(),
+        base_amount: base.to_decimal(),
+        ingress_amount: ingress.map(|amount| amount.to_decimal()),
+        storage_amount: storage.map(|amount| amount.to_decimal()),
+        total_amount: total,
+        provisional,
     }
 }
 
@@ -578,5 +695,173 @@ mod tests {
         );
         assert!(fold(&[batch(vec!["traces", "requests"], [late, early])]).is_err());
         assert!(fold(&[batch(vec!["traces", "traces"], [late, late])]).is_err());
+    }
+    /// `pricing` as revision `revision` of the test tenant.
+    ///
+    /// # Panics
+    /// Panics when the pricing does not decode.
+    fn priced(pricing: serde_json::Value) -> UsagePricingRevision {
+        UsagePricingRevision {
+            tenant_id: DataTenantId::new_v7(),
+            revision: wyrd_spec::ids::UsagePricingRevisionId::new_v7(),
+            effective_from: at("2026-01-01T00:00:00Z"),
+            document: serde_json::from_value(
+                serde_json::json!({ "schema_version": "1", "spec": pricing }),
+            )
+            .expect("test pricing decodes"),
+        }
+    }
+
+    /// The UTC calendar month holding `text`.
+    ///
+    /// # Panics
+    /// Panics when `text` does not parse.
+    fn month_of(text: &str) -> (DateTime<Utc>, DateTime<Utc>) {
+        AccountingPeriod::CalendarMonthUtc
+            .bounds(at(text))
+            .expect("test month")
+    }
+
+    /// Byte-microseconds of `numerator / denominator` GiB-months in `month`.
+    fn gib_months(
+        month: (DateTime<Utc>, DateTime<Utc>),
+        numerator: u128,
+        denominator: u128,
+    ) -> u128 {
+        let micros = u128::try_from((month.1 - month.0).num_microseconds().unwrap_or_default())
+            .unwrap_or_default();
+        GIB * micros * numerator / denominator
+    }
+
+    /// `estimate`'s amounts as text, `None` for an unknown amount.
+    fn amounts(estimate: &UsageEstimate) -> [Option<&str>; 4] {
+        [
+            Some(estimate.base_amount.as_str()),
+            estimate.ingress_amount.as_ref().map(Decimal::as_str),
+            estimate.storage_amount.as_ref().map(Decimal::as_str),
+            estimate.total_amount.as_ref().map(Decimal::as_str),
+        ]
+    }
+
+    /// A priced month charges overage above its included ingress bytes and
+    /// GiB-months exactly, in the revision's currency, and totals the base
+    /// fee with both charges.
+    ///
+    /// # Panics
+    /// Panics when an amount, the currency, or the revision differs.
+    #[test]
+    fn a_priced_month_charges_exact_overage_above_its_allowances() {
+        let pricing = priced(serde_json::json!({
+            "currency": "EUR",
+            "base_fee": "12.5",
+            "bifrost_ingress": {
+                "included_bytes": 1000,
+                "overage": { "amount": "0.25", "per_bytes": 1_073_741_824_u64 },
+            },
+            "object_storage": { "included_gib_month": "0.5", "overage_per_gib_month": "0.023" },
+        }));
+        let month = month_of("2026-11-10T00:00:00Z");
+        let estimate = estimate(
+            &pricing,
+            month,
+            Some(3 * 1_073_741_824 + 1000),
+            gib_months(month, 5, 2),
+            true,
+        );
+        assert_eq!(
+            amounts(&estimate),
+            [Some("12.5"), Some("0.75"), Some("0.046"), Some("13.296")]
+        );
+        assert_eq!(estimate.currency.as_str(), "EUR");
+        assert_eq!(estimate.pricing_revision, pricing.revision);
+        assert!(estimate.provisional);
+        let under = super::estimate(&pricing, month, Some(999), gib_months(month, 1, 4), false);
+        assert_eq!(
+            amounts(&under),
+            [Some("12.5"), Some("0"), Some("0"), Some("12.5")],
+            "usage within its allowances is never a negative charge"
+        );
+    }
+
+    /// An unpriced category charges a known zero; a priced category whose
+    /// usage is unknown has no amount, and then neither does the total.
+    ///
+    /// # Panics
+    /// Panics when an unknown amount is claimed or an unpriced one is not
+    /// zero.
+    #[test]
+    fn unknown_usage_is_never_a_claimed_total_and_unpriced_is_zero() {
+        let month = month_of("2026-11-10T00:00:00Z");
+        let base = priced(serde_json::json!({ "currency": "USD", "base_fee": "0" }));
+        assert_eq!(
+            amounts(&estimate(
+                &base,
+                month,
+                None,
+                gib_months(month, 7, 1),
+                false
+            )),
+            [Some("0"), Some("0"), Some("0"), Some("0")]
+        );
+        let metered = priced(serde_json::json!({
+            "currency": "USD",
+            "base_fee": "3",
+            "bifrost_ingress": {
+                "included_bytes": 0,
+                "overage": { "amount": "1", "per_bytes": 1 },
+            },
+            "object_storage": { "included_gib_month": "0", "overage_per_gib_month": "2" },
+        }));
+        assert_eq!(
+            amounts(&estimate(
+                &metered,
+                month,
+                None,
+                gib_months(month, 1, 2),
+                false
+            )),
+            [Some("3"), None, Some("1"), None]
+        );
+    }
+
+    /// Storage-time rates GiB-months of the full calendar month, not the
+    /// elapsed part, and repeating charges sum exactly before the total
+    /// truncates to 12 fractional digits.
+    ///
+    /// # Panics
+    /// Panics when a month's length or the rendering differs.
+    #[test]
+    fn storage_rates_whole_months_and_totals_truncate_once() {
+        let pricing = priced(serde_json::json!({
+            "currency": "USD",
+            "base_fee": "0",
+            "bifrost_ingress": {
+                "included_bytes": 0,
+                "overage": { "amount": "2", "per_bytes": 3 },
+            },
+            "object_storage": { "included_gib_month": "0", "overage_per_gib_month": "1" },
+        }));
+        let february = month_of("2026-02-14T00:00:00Z");
+        let half = gib_months(february, 1, 2);
+        assert_eq!(
+            estimate(&pricing, february, Some(0), half, true).storage_amount,
+            Some(Decimal::new("0.5").expect("decimal")),
+            "half of February's byte-time is half a GiB-month"
+        );
+        assert_eq!(
+            amounts(&estimate(
+                &pricing,
+                february,
+                Some(1),
+                gib_months(february, 2, 3),
+                false
+            )),
+            [
+                Some("0"),
+                Some("0.666666666666"),
+                Some("0.666666666666"),
+                Some("1.333333333333"),
+            ]
+        );
     }
 }

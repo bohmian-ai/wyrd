@@ -4517,6 +4517,44 @@ impl WyrdTestServer {
         Ok(())
     }
 
+    /// Moves every usage pricing revision of `tenant` back `months` UTC
+    /// calendar months.
+    ///
+    /// A pricing write applies from the next UTC month, which a journey
+    /// cannot wait for; moving the scheduled start back is the equivalent of
+    /// the operator having written it `months` months earlier, so the
+    /// journey can read a month that revision prices. Runs on the fixture
+    /// superuser in an operator session, because only operators change
+    /// pricing.
+    ///
+    /// # Errors
+    /// Returns a harness SQL error when the superuser pool or the update fails.
+    pub async fn backdate_usage_pricing_for_test(
+        &self,
+        tenant: DataTenantId,
+        months: u32,
+    ) -> Result<(), WyrdTestServerError> {
+        let pool = self.inner.fixture.superuser_pool().map_err(sql)?;
+        let mut tx = pool.begin().await.map_err(sql)?;
+        sqlx::query("SET LOCAL app.operator = 'on'")
+            .execute(&mut *tx)
+            .await
+            .map_err(sql)?;
+        sqlx::query(
+            "UPDATE wyrd.usage_pricing_revisions \
+                SET effective_from = ((effective_from AT TIME ZONE 'UTC') \
+                    - make_interval(months => $2)) AT TIME ZONE 'UTC' \
+              WHERE data_tenant_id = $1",
+        )
+        .bind(tenant.as_uuid())
+        .bind(i32::try_from(months).unwrap_or(i32::MAX))
+        .execute(&mut *tx)
+        .await
+        .map_err(sql)?;
+        tx.commit().await.map_err(sql)?;
+        Ok(())
+    }
+
     /// Return the durable Scribe WAL root this fixture composed the server with.
     ///
     /// Durability assertions replay the WAL directly rather than trusting an

@@ -648,6 +648,111 @@ mod pg_tests {
             .expect_err("a tenant session cannot write pricing");
     }
 
+    /// The usage report reads one month's pinned pricing with the tenant's
+    /// SYSTEM principal: a revision written two months ago prices that
+    /// month and this one, an edit made now prices only next month, a month
+    /// before any revision has none, and another tenant reads none of it.
+    #[tokio::test]
+    async fn the_report_reads_the_revision_pinned_to_its_month() {
+        if database_url().is_none() {
+            return;
+        }
+        let fixture = PgFixture::start().await.expect("fixture starts");
+        let tenant = seed(&fixture, "policy-pinned").await;
+        let other = seed(&fixture, "policy-unpriced").await;
+        let document = |fee: &str| {
+            UsagePricingDocument::V1(UsagePricing {
+                currency: CurrencyCode::new("USD").expect("currency"),
+                base_fee: fee.parse::<Decimal>().expect("decimal"),
+                bifrost_ingress: None,
+                object_storage: None,
+            })
+        };
+        let schedule = |fee: &'static str| {
+            let fixture = &fixture;
+            async move {
+                let mut conn = fixture
+                    .operator_pool()
+                    .begin_platform_audited()
+                    .await
+                    .expect("operator conn");
+                let row = tenant_policies::put_usage_pricing(&mut conn, tenant, &document(fee))
+                    .await
+                    .expect("pricing scheduled");
+                conn.commit().await.expect("commit");
+                row
+            }
+        };
+        let earlier = schedule("10").await;
+        let superuser = fixture.superuser_pool().expect("superuser pool");
+        let mut backdate = superuser.begin().await.expect("backdate transaction");
+        sqlx::query("SET LOCAL app.operator = 'on'")
+            .execute(&mut *backdate)
+            .await
+            .expect("operator session");
+        sqlx::query(
+            "UPDATE wyrd.usage_pricing_revisions
+                SET effective_from = ((effective_from AT TIME ZONE 'UTC')
+                    - interval '3 months') AT TIME ZONE 'UTC'
+              WHERE revision = $1",
+        )
+        .bind(earlier.revision)
+        .execute(&mut *backdate)
+        .await
+        .expect("the earlier revision dates two months back");
+        backdate.commit().await.expect("backdate commits");
+        let later = schedule("12").await;
+
+        let month = |offset: i32| {
+            let (start, _) = AccountingPeriod::CalendarMonthUtc
+                .bounds(Utc::now())
+                .expect("this month");
+            if offset < 0 {
+                start - chrono::Months::new(offset.unsigned_abs())
+            } else {
+                start + chrono::Months::new(offset.unsigned_abs())
+            }
+        };
+        let read = |reader: DataTenantId, at| {
+            let fixture = &fixture;
+            async move {
+                let mut conn = fixture.tenant_conn_for(reader).await.expect("tenant conn");
+                tenant_policies::usage_report_reader(&mut conn, tenant, at)
+                    .await
+                    .expect("the report reads")
+            }
+        };
+        let mut conn = fixture.tenant_conn_for(tenant).await.expect("tenant conn");
+        let system = wyrd_sql::queries::auth::service_accounts::system_principal_id(&mut conn)
+            .await
+            .expect("system principal reads");
+        drop(conn);
+        assert!(system.is_some(), "a tenant has a SYSTEM principal");
+
+        let revision = |found: (Option<Uuid>, Option<tenant_policies::UsagePricingRow>)| {
+            assert_eq!(
+                found.0, system,
+                "the same statement resolves the SYSTEM principal"
+            );
+            found.1.map(|row| row.revision)
+        };
+        assert_eq!(revision(read(tenant, month(-3)).await), None);
+        for offset in [-2, -1, 0] {
+            assert_eq!(
+                revision(read(tenant, month(offset)).await),
+                Some(earlier.revision),
+                "month {offset} keeps the revision in effect at its start"
+            );
+        }
+        assert_eq!(
+            revision(read(tenant, month(1)).await),
+            Some(later.revision),
+            "an edit applies from the next month"
+        );
+        let (_, foreign) = read(other, month(1)).await;
+        assert_eq!(foreign, None, "pricing never crosses tenants");
+    }
+
     /// Policy changes hint replicas after commit; claims and publication
     /// bookkeeping hint only when the published snapshot changes. Deleting a
     /// tenant cascades both rows and hints its removal.

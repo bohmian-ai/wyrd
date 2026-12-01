@@ -7,6 +7,7 @@
 //! `None` — never zero. [`PriceBook`] consults the tenant's own prices before
 //! a [`PriceCatalog`] revision, so tenant overrides always win.
 
+use std::num::NonZeroU128;
 use std::ops::Add;
 use std::str::FromStr;
 
@@ -65,6 +66,16 @@ impl GatewayCost {
         }
     }
 
+    /// `self * factor / divisor`, as a rate prices a quantity per unit.
+    ///
+    /// Multiplication is exact; a division whose quotient does not
+    /// terminate keeps far more digits than [`Self::to_decimal`] renders,
+    /// so rendering truncates it exactly as it truncates any other cost.
+    #[must_use]
+    pub fn mul_div(&self, factor: &Self, divisor: NonZeroU128) -> Self {
+        Self(&self.0 * &factor.0 / BigDecimal::from(divisor.get()))
+    }
+
     /// Renders the canonical contract decimal, truncated to 12 fractional
     /// digits.
     ///
@@ -76,6 +87,13 @@ impl GatewayCost {
     pub fn to_decimal(&self) -> Decimal {
         let text = self.0.with_scale(COST_SCALE).normalized().to_plain_string();
         Decimal::new(&text).expect("non-negative plain decimal text is a gateway decimal")
+    }
+}
+
+impl From<u128> for GatewayCost {
+    /// The exact whole amount `value`, such as a measured byte count.
+    fn from(value: u128) -> Self {
+        Self(BigDecimal::from(value))
     }
 }
 
@@ -653,6 +671,36 @@ mod tests {
                 quantity: Decimal::new(quantity).expect("quantity"),
             })
             .collect()
+    }
+
+    /// A whole quantity priced per unit multiplies exactly, and a repeating
+    /// quotient renders truncated to 12 fractional digits, never rounded.
+    ///
+    /// # Panics
+    /// Panics when a product or its rendering differs.
+    #[test]
+    fn scaled_amounts_are_exact_and_render_truncated() {
+        let per = |value: u128| NonZeroU128::new(value).expect("nonzero divisor");
+        let rate = GatewayCost::parse("0.25").expect("rate");
+        assert_eq!(
+            GatewayCost::from(1_073_741_824 * 3)
+                .mul_div(&rate, per(1_073_741_824))
+                .to_decimal()
+                .as_str(),
+            "0.75"
+        );
+        assert_eq!(
+            GatewayCost::from(2)
+                .mul_div(&GatewayCost::from(1), per(3))
+                .to_decimal()
+                .as_str(),
+            "0.666666666666"
+        );
+        assert!(
+            GatewayCost::from(7)
+                .mul_div(&GatewayCost::zero(), per(9))
+                .is_zero()
+        );
     }
 
     /// The latest active effective entry prices usage exactly, and missing

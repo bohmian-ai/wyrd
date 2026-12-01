@@ -208,7 +208,9 @@ no warm-up job, restores one Rust cache (`test`, `clippy`, `napi`, a
 per-architecture `image-*`, or the RunsOn job's `journeys-typescript`), and lets
 Cargo build whatever is still missing. GitHub-hosted jobs use GitHub's cache
 and the RunsOn job uses RunsOn's S3 cache; equal keys on the two never share
-entries. One selected job per cache and backend saves it, on main only. CI
+entries. One selected job per cache and backend saves it after success. Pull
+requests restore main's cache and save in their own scope; main updates the
+shared cache for future pull requests. CI
 sets no linker: Rust links with rustc's platform default, except the arm64
 image build, which `scripts/build.sh` links with lld.
 

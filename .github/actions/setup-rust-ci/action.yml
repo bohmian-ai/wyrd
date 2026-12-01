@@ -30,9 +30,9 @@ inputs:
     default: test
   save-cache:
     description: >-
-      "true" saves the cache after a successful job on main only, so pull
-      requests restore main's cache instead of evicting it with their own. One
-      job per cache-key and backend saves.
+      "true" saves the cache after a successful job. Pull requests restore
+      main's cache and save in their own scope; main updates its shared cache.
+      One job per cache-key and backend saves.
     default: "false"
 
 outputs:
@@ -85,4 +85,4 @@ runs:
         # v1: every earlier entry was linked with forced GNU BFD.
         prefix-key: v1-rust
         shared-key: ${{ inputs.cache-key }}
-        save-if: ${{ inputs.save-cache == 'true' && github.ref == 'refs/heads/main' }}
+        save-if: ${{ inputs.save-cache == 'true' }}

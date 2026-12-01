@@ -496,7 +496,7 @@ test('authenticated logs investigation', async ({ ui }) => {
 const UNSAFE = ['9007199254740993', '9007199254740995'] as const;
 
 test('authenticated metrics investigation', async ({ server, ui }) => {
-  // One metric name recorded with two meanings and unsafe integers; every recorded structure with unsafe nested counts.
+  // One metric name recorded with two meanings and unsafe integers; a steady counter; every recorded structure with unsafe nested counts.
   const point = (at: string, value: Record<string, unknown>) => ({ timeUnixNano: nanos(at), ...value });
   const scope = { name: 'wyrd-ui-metrics' };
   const resource = (service: string) => ({ attributes: [{ key: 'service.name', value: { stringValue: service } }] });
@@ -553,6 +553,26 @@ test('authenticated metrics investigation', async ({ server, ui }) => {
           }
         ]
       },
+      // A counter exported every 30 seconds through the range's last half hour, one per second.
+      {
+        resource: resource('ui-ticker'),
+        scopeMetrics: [
+          {
+            scope,
+            metrics: [
+              {
+                name: 'ui.ticks',
+                unit: '1',
+                sum: {
+                  aggregationTemporality: 2,
+                  isMonotonic: true,
+                  dataPoints: Array.from({ length: 61 }, (_, at) => ({ startTimeUnixNano: nanos('2026-10-19T11:00:00Z'), ...point(new Date(Date.parse('2026-10-19T11:30:00Z') + at * 30_000).toISOString(), { asInt: String(at * 30) }) }))
+                }
+              }
+            ]
+          }
+        ]
+      },
       { resource: resource('ui-worker'), scopeMetrics: [{ scope, metrics: [{ name: 'ui.queue', unit: 'By', gauge: { dataPoints: [point('2026-10-19T04:00:00Z', { asDouble: 2.5 }), point('2026-10-19T04:01:00Z', { asInt: '100' })] } }] }] },
       // A service recorded as the text "not set", and a resource with no service at all.
       { resource: resource('not set'), scopeMetrics: [{ scope, metrics: [{ name: 'ui.queue', unit: 'By', gauge: { dataPoints: [point('2026-10-19T04:00:00Z', { asDouble: 1 })] } }] }] },
@@ -563,25 +583,49 @@ test('authenticated metrics investigation', async ({ server, ui }) => {
 
   const page = await signIn(ui.browser, ui.base, TENANT, ui.adminKey);
   const metrics = `${ui.base}/t/${TENANT}/observe?signal=metrics&from=${RANGE.from}&to=${RANGE.to}`;
+  /** Metrics with one meaning selected: its name, type and unit, plus any temporality and monotonicity. */
+  const selecting = (metric: string, type: string, unit: string, ...more: { column: string; value: unknown }[]) =>
+    `${metrics}&where=${encodeURIComponent(JSON.stringify([{ column: 'metric_name', value: metric }, { column: 'metric_type', value: type }, { column: 'unit', value: unit }, ...more]))}`;
+  const COUNTER = [{ column: 'aggregation_temporality', value: 2 }, { column: 'is_monotonic', value: true }];
+  // Every Metrics request the page makes after the first HTML, by its mode.
+  const requests: URLSearchParams[] = [];
+  page.on('request', (request) => {
+    const url = new URL(request.url());
+    if (url.pathname.endsWith('/observe/metrics')) requests.push(url.searchParams);
+    if (url.pathname.endsWith('/ui/load') && request.postData()?.includes('"FacetRail"')) requests.push(new URLSearchParams({ facet: '1' }));
+  });
+  const modes = () => requests.map((params) => ['cadence', 'chart', 'keys', 'facet', 'q'].find((mode) => params.has(mode)));
   await page.goto(metrics);
   const list = page.locator('[data-panel="list"]');
   const rail = page.locator('[data-panel="metrics"]');
 
   // No raw points by default; Recorded points opens the bounded list on request, and closing it leaves the board.
+  // The rail lists each recorded meaning of a name apart, with its type, temporality and unit; no chart until one is chosen.
   const names = rail.getByRole('list', { name: 'Metric names' }).getByRole('link');
   await expect.poll(() => names.count(), { timeout: 30_000 }).toBeGreaterThan(0);
   expect(await list.count()).toBe(0);
   await rail.getByRole('link', { name: 'Recorded points' }).click();
   await expect.poll(() => new URL(page.url()).searchParams.get('points')).toBe('1');
   const points = page.getByRole('dialog', { name: 'Recorded points' });
-  // Points list exact integers; the rail lists each recorded metric with its type and unit; no chart until one is chosen.
-  await expect.poll(() => points.locator('[data-panel="list"]').textContent(), { timeout: 30_000 }).toContain(UNSAFE[1]);
-  expect(await list.textContent()).toContain(UNSAFE[0]);
+  // Points page newest first through real cursors: fifty of the counter's sixty fill the first page, and Older reads its other ten and every older point, exact integers included.
+  const pointRows = list.locator('tbody tr');
+  await expect.poll(() => list.textContent(), { timeout: 30_000 }).toContain('Showing 50 points');
+  expect(await pointRows.count()).toBe(50);
+  await list.getByRole('navigation', { name: 'Pages' }).getByRole('button', { name: /Older/ }).click();
+  await expect.poll(() => new URL(page.url()).searchParams.has('after')).toBe(true);
+  await expect.poll(() => list.textContent(), { timeout: 30_000 }).toContain(UNSAFE[1]);
+  expect([await pointRows.filter({ hasText: 'ui.ticks' }).count(), await list.textContent()]).toEqual([10, expect.stringContaining(UNSAFE[0])]);
+  expect(await list.getByRole('navigation', { name: 'Pages' }).getByRole('button', { name: /Older/ }).isDisabled()).toBe(true);
   await page.getByRole('button', { name: 'Close Recorded points' }).click();
   await expect.poll(() => new URL(page.url()).searchParams.has('points')).toBe(false);
   expect(await list.count()).toBe(0);
   expect(await names.allTextContents()).toEqual(
-    expect.arrayContaining([expect.stringMatching(/ui\.latency\s*histogram · s/), expect.stringMatching(/ui\.queue\s*gauge · By/), expect.stringMatching(/ui\.queue\s*sum · 1/)])
+    expect.arrayContaining([
+      expect.stringMatching(/ui\.latency\s*histogram · delta · s/),
+      expect.stringMatching(/ui\.queue\s*gauge · By/),
+      expect.stringMatching(/ui\.queue\s*sum · counter · 1/),
+      expect.stringMatching(/ui\.spread\s*exponential_histogram · ms/)
+    ])
   );
   expect(await page.locator('[data-panel="series"]').count()).toBe(0);
   // The rail searches on the server, ignoring case, and says so when nothing holds the text.
@@ -590,6 +634,15 @@ test('authenticated metrics investigation', async ({ server, ui }) => {
   await rail.getByRole('searchbox', { name: 'Find a metric' }).fill('no-such-metric');
   await expect.poll(() => rail.textContent(), { timeout: 30_000 }).toContain('No metric names hold “no-such-metric”.');
   await rail.getByRole('searchbox', { name: 'Find a metric' }).fill('');
+  // Service and Card choices are read only when the reader opens one, and a choice narrows the rail.
+  expect(modes()).not.toContain('facet');
+  const service = rail.getByLabel('Service');
+  await service.focus();
+  await expect.poll(() => service.locator('option').allTextContents(), { timeout: 30_000 }).toEqual(expect.arrayContaining(['any', 'ui-agent', 'ui-worker', 'not set']));
+  expect(modes().filter((mode) => mode === 'facet')).toHaveLength(1);
+  await service.selectOption({ label: 'ui-worker' });
+  await expect.poll(() => names.allTextContents(), { timeout: 30_000 }).toEqual([expect.stringMatching(/ui\.queue\s*gauge · By/)]);
+  expect(await service.inputValue()).toBe('"ui-worker"');
 
   // One series exported under two Service releases is indexed under each accepted context, so the rail lists it under either.
   const client = WyrdClient.connect({ serverUrl: ui.serverUrl, credential: ui.adminKey });
@@ -616,111 +669,142 @@ test('authenticated metrics investigation', async ({ server, ui }) => {
   await page.goto(metrics);
   await expect.poll(() => names.count(), { timeout: 30_000 }).toBeGreaterThan(1);
 
-  // Selecting the metric aggregates across series by default: one line per recorded meaning, counters as rates.
-  await names.filter({ hasText: /ui\.queue/ }).first().click();
+  // Selecting a counter plots its reset-aware rate across its series; with no samples near the range's end its cadence probe measures nothing, so nothing more is read.
+  requests.length = 0;
+  await names.filter({ hasText: /ui\.queue\s*sum · counter · 1/ }).click();
   const chart = page.locator('[data-panel="series"]');
   const legend = chart.locator('table.legend tbody tr');
-  await expect.poll(() => legend.count(), { timeout: 30_000 }).toBe(2);
-  expect(await chart.textContent()).toContain('counters per second · plotted as double precision');
+  await expect.poll(() => legend.count(), { timeout: 30_000 }).toBe(1);
+  expect(await chart.locator('.metric').textContent()).toContain('sum · counter · 1 · rate per second, reset-aware · sum across series');
   const calculation = chart.getByRole('group', { name: 'Calculation' });
-  expect(await calculation.getByText('p90').getAttribute('aria-disabled')).toBe('true');
-
-  // Every series on request: each apart, named by its recorded resource and attributes.
+  expect(await calculation.getByRole('link').allTextContents()).toEqual(['default', 'sum', 'mean', 'min', 'max', 'every series']);
+  await expect.poll(modes).toEqual(['cadence']);
+  // Another route at the same instant stays its own series.
   await calculation.getByRole('link', { name: 'every series' }).click();
   await expect.poll(() => new URL(page.url()).searchParams.get('apart')).toBe('1');
-  await expect.poll(() => legend.count(), { timeout: 30_000 }).toBe(5);
-  const rows = await legend.allTextContents();
-  // A gauge window plots its last point: the worker's 2.5 then 100 in one window plot 100.
-  expect(rows.find((row) => row.includes('ui-worker'))).toMatch(/100(\.0)?\s*100(\.0)?\s*100(\.0)?/);
-  // Another route at the same instant stays its own series.
-  expect(rows.some((row) => row.includes('{"route":"not set"}'))).toBe(true);
+  await expect.poll(async () => (await legend.allTextContents()).join('\n'), { timeout: 30_000 }).toContain('ui-agent');
+  // The key list offers what the metric's series record, read only once the reader opens the picker; an attribute key splits the rate by route.
+  await calculation.getByRole('link', { name: 'default' }).click();
+  await expect.poll(() => new URL(page.url()).searchParams.has('apart')).toBe(false);
+  const keys = chart.getByRole('group', { name: 'Group series by' });
+  expect(await chart.locator('datalist#group-keys option[value="attributes.route"]').count()).toBe(0);
+  expect(modes()).not.toContain('keys');
+  await keys.getByLabel('Add a group key').fill('attr');
+  await expect.poll(() => chart.locator('datalist#group-keys option[value="attributes.route"]').count()).toBe(1);
+  expect(modes().filter((mode) => mode === 'keys')).toHaveLength(1);
+  await keys.getByLabel('Add a group key').fill('attributes.route');
+  await keys.getByLabel('Add a group key').press('Enter');
+  await expect.poll(() => new URL(page.url()).searchParams.get('by')).toBe(JSON.stringify(['attributes.route']));
+  expect(await serverHtml(page, page.url())).not.toContain('to_json');
 
+  // A gauge plots each window's last point: every series apart names its recorded resource, and the worker's 2.5 then 100 in one window plot 100.
+  await page.goto(selecting('ui.queue', 'gauge', 'By'));
+  await expect.poll(() => legend.count(), { timeout: 30_000 }).toBe(1);
+  expect(await chart.locator('.metric').textContent()).toContain('gauge · By · latest value per window · mean across series');
+  await calculation.getByRole('link', { name: 'every series' }).click();
+  await expect.poll(() => legend.count(), { timeout: 30_000 }).toBe(3);
+  const rows = await legend.allTextContents();
+  expect(rows.find((row) => row.includes('ui-worker'))).toMatch(/100(\.0+)?\s*100(\.0+)?\s*100(\.0+)?/);
   // Unticking a series hides its line; the table and the chart name the same series.
   const lines = () => chart.locator('svg.plot polyline').count();
-  expect(await lines()).toBe(5);
+  expect(await lines()).toBe(3);
   await chart.getByRole('checkbox').first().uncheck();
-  await expect.poll(() => chart.textContent()).toContain('4 shown');
-  expect(await lines()).toBe(4);
+  await expect.poll(() => chart.textContent()).toContain('2 shown');
+  expect(await lines()).toBe(2);
+  // An explicit aggregation applies across series; a group key keeps the services apart, an unset service and the text "not set" two groups.
+  await calculation.getByRole('link', { name: 'max' }).click();
+  await expect.poll(() => new URL(page.url()).searchParams.get('agg')).toBe('max');
+  await expect.poll(() => legend.count()).toBe(1);
+  await keys.getByLabel('Add a group key').fill('service_name');
+  await keys.getByLabel('Add a group key').press('Enter');
+  await expect.poll(() => new URL(page.url()).searchParams.get('by')).toBe(JSON.stringify(['service_name']));
+  await expect.poll(() => legend.count()).toBe(3);
+  // Captions name only the cells that differ; the service is the last of them.
+  const services = (await legend.locator('th[scope="row"]').allTextContents()).map((caption) => caption.trim().split(' · ').at(-1));
+  expect(services.toSorted()).toEqual(['not set', 'ui-worker', '∅']);
 
   // Max of samples that round to one double is the exactly larger one, whichever representation it has, in the first response too.
   for (const [metric, max] of [['ui.low', '-9007199254740992'], ['ui.high', UNSAFE[0]]] as const) {
-    await page.goto(`${metrics}&where=${encodeURIComponent(JSON.stringify([{ column: 'metric_name', value: metric }]))}`);
+    await page.goto(selecting(metric, 'gauge', '1'));
     await expect.poll(() => legend.count(), { timeout: 30_000 }).toBe(1);
     const [, , latest, largest] = await legend.first().locator('td, th').allTextContents();
     expect([latest.trim(), largest.trim().replace(/\.0+$/, '')]).toEqual([expect.stringMatching(/^-?9007199254740992(\.0+)?$/), max]);
     expect(await serverHtml(page, page.url())).toContain(max);
   }
 
-  // An explicit aggregation applies across series; group keys keep a recorded dimension apart, one key read at a time.
-  await page.goto(`${metrics}&where=${encodeURIComponent(JSON.stringify([{ column: 'metric_name', value: 'ui.queue' }]))}`);
-  await expect.poll(() => legend.count(), { timeout: 30_000 }).toBe(2);
-  await calculation.getByRole('link', { name: 'max' }).click();
-  await expect.poll(() => new URL(page.url()).searchParams.get('agg')).toBe('max');
-  await expect.poll(() => legend.count()).toBe(2);
-  const keys = chart.getByRole('group', { name: 'Group series by' });
-  await keys.getByLabel('Add a group key').fill('service_name');
-  await keys.getByLabel('Add a group key').press('Enter');
-  await expect.poll(() => new URL(page.url()).searchParams.get('by')).toBe(JSON.stringify(['service_name']));
-  // An unset service and the text "not set" stay two groups.
-  await expect.poll(() => legend.count()).toBe(4);
-  // Captions name only the cells that differ; the service is the last of them.
-  const services = (await legend.locator('th[scope="row"]').allTextContents()).map((caption) => caption.trim().split(' · ').at(-1));
-  expect(services.toSorted()).toEqual(['not set', 'ui-agent', 'ui-worker', '∅']);
-  // The key list offers what the metric's series record, read only once the reader opens the picker; an attribute key splits the sum by route.
-  expect(await chart.locator('datalist#group-keys option[value="attributes.route"]').count()).toBe(0);
-  await keys.getByLabel('Add a group key').fill('attr');
-  await expect.poll(() => chart.locator('datalist#group-keys option[value="attributes.route"]').count()).toBe(1);
-  await keys.getByRole('button', { name: 'Stop grouping by service_name' }).click();
-  await expect.poll(() => new URL(page.url()).searchParams.get('by')).toBeNull();
-  await keys.getByLabel('Add a group key').fill('attributes.route');
-  await keys.getByLabel('Add a group key').press('Enter');
-  await expect.poll(() => legend.count()).toBe(3);
-  expect(await serverHtml(page, page.url())).not.toContain('to_json');
+  // A cumulative counter exported every 30 seconds first plots at the fallback resolution, then its cadence probe refines it with one more chart read.
+  const ticks = selecting('ui.ticks', 'sum', '1', ...COUNTER);
+  requests.length = 0;
+  const refreshed = page.waitForResponse((response) => new URL(response.url()).searchParams.get('chart') === '30');
+  await page.goto(ticks);
+  expect(await (await refreshed).json()).toMatchObject({ resolution: { step: 150, window: 180, refinable: true } });
+  await expect.poll(modes).toEqual(['cadence', 'chart']);
+  await expect.poll(() => legend.count()).toBe(1);
+  // A refresh still running when the reader moves on never replaces the newer chart.
+  let release = () => {};
+  const held = new Promise<void>((resolve) => (release = resolve));
+  let delivered = () => {};
+  const answered = new Promise<void>((resolve) => (delivered = resolve));
+  const late = (url: URL) => url.pathname.endsWith('/observe/metrics') && url.searchParams.get('chart') === '30';
+  await page.route(late, async (route) => {
+    const response = await route.fetch();
+    await held;
+    await route.fulfill({ response }).catch(() => {});
+    delivered();
+  });
+  await page.goto(ticks);
+  await expect.poll(() => requests.filter((params) => params.get('chart') === '30').length).toBe(2);
+  await names.filter({ hasText: /ui\.queue\s*gauge · By/ }).click();
+  await expect.poll(() => chart.locator('.metric h2').textContent()).toBe('ui.queue');
+  release();
+  await answered;
+  await page.evaluate(() => new Promise(requestAnimationFrame));
+  expect(await chart.locator('.metric').textContent()).toContain('gauge · By');
+  await page.unroute(late);
 
-  // An explicit-bucket histogram offers its default merge or every series apart, each line keyed by its recorded identity.
-  await page.goto(`${metrics}&where=${encodeURIComponent(JSON.stringify([{ column: 'metric_name', value: 'ui.latency' }]))}`);
-  await expect.poll(() => chart.textContent(), { timeout: 30_000 }).toContain('mean of recorded sums and percentiles estimated from buckets');
+  // An explicit-bucket histogram opens on Percentiles: Mean and the three percentiles of its one layout, with no cadence probe for a delta timeline.
+  requests.length = 0;
+  await page.goto(selecting('ui.latency', 'histogram', 's', { column: 'aggregation_temporality', value: 1 }));
+  await expect.poll(() => legend.count(), { timeout: 30_000 }).toBe(4);
+  const views = chart.getByRole('group', { name: 'View' });
+  expect(await views.getByRole('link').allTextContents()).toEqual(['Percentiles', 'Observation rate', 'Distribution']);
+  expect(await views.getByRole('link', { name: 'Percentiles' }).getAttribute('aria-current')).toBe('true');
   expect(await calculation.getByRole('link').allTextContents()).toEqual(['default', 'every series']);
-  // A hidden line belongs to one plot of one view: rate keeps its lines, and regrouping or every series draws the new view's lines.
-  const rate = page.locator('[data-panel="rate"]');
-  const plotted = (panel: typeof chart) => panel.locator('svg.plot polyline').count();
-  await expect.poll(() => plotted(chart), { timeout: 30_000 }).toBeGreaterThan(1);
-  const [latencyLines, rateLines] = [await plotted(chart), await plotted(rate)];
-  expect(rateLines).toBeGreaterThan(0);
+  expect(await chart.locator('.metric').textContent()).toContain('mean of recorded sums and p50, p95, p99 estimated from buckets');
+  expect((await legend.locator('th[scope="row"]').allTextContents()).map((caption) => caption.trim().split(' · ').at(-1)).toSorted()).toEqual(['mean', 'p50', 'p95', 'p99']);
+  expect(modes()).toEqual([]);
+  // A hidden line belongs to one view: Observation rate draws its own line, and returning keeps the reader's choice there.
   await chart.getByRole('checkbox').first().uncheck();
-  await expect.poll(() => plotted(chart)).toBe(latencyLines - 1);
-  expect(await plotted(rate)).toBe(rateLines);
-  await keys.getByLabel('Add a group key').fill('service_name');
-  await keys.getByLabel('Add a group key').press('Enter');
-  await expect.poll(() => new URL(page.url()).searchParams.get('by')).toBe(JSON.stringify(['service_name']));
-  // The one recorded series is one group, so the new view draws every line of both plots.
-  await expect.poll(() => plotted(chart), { timeout: 30_000 }).toBe(latencyLines);
-  expect(await plotted(rate)).toBe(rateLines);
+  await expect.poll(() => chart.textContent()).toContain('3 shown');
+  await views.getByRole('link', { name: 'Observation rate' }).click();
+  await expect.poll(() => new URL(page.url()).searchParams.get('view')).toBe('rate');
+  await expect.poll(() => chart.locator('.metric').textContent(), { timeout: 30_000 }).toContain('observations per second');
+  await expect.poll(() => legend.count()).toBe(1);
+  expect(await lines()).toBe(1);
+  await page.goBack();
+  await expect.poll(() => new URL(page.url()).searchParams.has('view')).toBe(false);
+  await expect.poll(() => chart.textContent(), { timeout: 30_000 }).toContain('3 shown');
+  // Distribution plots whole-range bars per bucket, and Percentiles' group and apart choices apply to it too.
+  await views.getByRole('link', { name: 'Distribution' }).click();
+  await expect.poll(() => new URL(page.url()).searchParams.get('view')).toBe('distribution');
+  await expect.poll(() => chart.locator('.metric').textContent(), { timeout: 30_000 }).toContain('observations per bucket over the range');
   await calculation.getByRole('link', { name: 'every series' }).click();
-  await expect.poll(() => new URL(page.url()).searchParams.get('apart')).toBe('1');
-  await expect.poll(() => chart.textContent(), { timeout: 30_000 }).toContain('each series apart');
-  await expect.poll(() => plotted(chart)).toBe(latencyLines);
-  expect(await plotted(rate)).toBe(rateLines);
-  // Returning to the first view keeps the reader's choice there.
-  await page.goBack();
-  await page.goBack();
-  await expect.poll(() => new URL(page.url()).searchParams.get('by')).toBeNull();
-  await expect.poll(() => plotted(chart), { timeout: 30_000 }).toBe(latencyLines - 1);
-  expect(await plotted(rate)).toBe(rateLines);
-  await page.goForward();
-  await page.goForward();
-  await expect.poll(() => chart.textContent(), { timeout: 30_000 }).toContain('each series apart');
-  await legend.first().getByRole('button').click();
-  expect(await legend.first().locator('dl').textContent()).toContain('ui-agent');
+  await expect.poll(() => chart.locator('.metric').textContent(), { timeout: 30_000 }).toContain('largest series apart');
+  expect(new URL(page.url()).searchParams.get('view')).toBe('distribution');
+  expect(modes()).toEqual([]);
+  // Exponential histograms and summaries are listed under Recorded points rather than plotted.
+  await page.goto(selecting('ui.window', 'summary', 'ms'));
+  await expect.poll(() => page.getByText('Inspect under Recorded points').count(), { timeout: 30_000 }).toBe(1);
+  expect(await chart.count()).toBe(0);
 
-  // An explicit-bucket histogram plots estimated percentiles; every structure's points list exact nested counts.
+  // Every structure's points list exact nested counts.
   const structures = ['metric_name', 'histogram_count', 'bucket_counts', 'explicit_bounds', 'positive_buckets', 'negative_buckets', 'summary_count', 'summary_sum', 'quantile_values', 'exemplars'];
-  await page.goto(`${metrics}&where=${encodeURIComponent(JSON.stringify([{ column: 'metric_name', value: 'ui.latency' }]))}&columns=${encodeURIComponent(JSON.stringify(structures))}&points=1`);
-  await expect.poll(() => chart.textContent(), { timeout: 30_000 }).toContain('mean of recorded sums and percentiles estimated from buckets');
+  await page.goto(`${selecting('ui.latency', 'histogram', 's', { column: 'aggregation_temporality', value: 1 })}&columns=${encodeURIComponent(JSON.stringify(structures))}&points=1`);
+  await expect.poll(() => chart.textContent(), { timeout: 30_000 }).toContain('mean of recorded sums and p50, p95, p99 estimated from buckets');
   await expect.poll(() => list.textContent()).toContain(`["${UNSAFE[0]}","2"]`);
   expect(await list.textContent()).toContain('9007199254740995');
   // Without the metric filter the inspector lists every recorded structure.
-  await page.goto(`${metrics}&columns=${encodeURIComponent(JSON.stringify(structures))}&points=1`);
+  await page.goto(`${metrics}&where=${encodeURIComponent(JSON.stringify([{ column: 'metric_name', value: 'ui.ticks', not: true }]))}&columns=${encodeURIComponent(JSON.stringify(structures))}&points=1`);
   await expect.poll(() => list.textContent()).toContain(`"bucket_counts":["${UNSAFE[0]}","1"]`);
   const all = await list.textContent();
   expect(all).toContain('"offset":-1');

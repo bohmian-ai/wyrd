@@ -598,47 +598,47 @@
           {@const histogram = metric?.type === 'histogram'}
           <div data-panel="series">
             <Chart
-                {...series.chart}
-                identity={series.identity}
-                summary={series.summary}
-                note={histogram && (current.view ?? 'percentiles') === 'percentiles'
-                  ? "Mean is the recorded sums over the recorded counts; percentiles are estimated from the recorded buckets, and ≥ marks one in the unbounded top bucket, at least that bucket's lower bound. Drag across the chart to zoom every Observe view to that window."
-                  : 'Drag across the chart to zoom every Observe view to that window.'}
-                shown={picks[seriesKey]}
-                onseries={(shown) => (picks[seriesKey] = shown)}
-                {actions}
-                onaction={onaction('Chart')}
-              >
-                {#snippet heading()}
-                  <div class="metric">
-                    <h2>{metric?.metric}</h2>
-                    <!-- The chart title's calculation and precision caveat stay visible under the metric name. -->
-                    <p class="type">{metric ? `${meaningOf(metric)} · ` : ''}{series.chart.input.title?.replace(`${metric?.metric} · `, '')}</p>
-                  </div>
-                  <span class="choices">
-                    {#if histogram}
-                      <span class="segmented" role="group" aria-label="View">
-                        {#each HISTOGRAM_VIEWS as each (each)}
-                          <a href={href({ ...closed(current), view: each === 'percentiles' ? undefined : each })} aria-current={(current.view ?? 'percentiles') === each ? 'true' : undefined}>{{ percentiles: 'Percentiles', rate: 'Observation rate', distribution: 'Distribution' }[each]}</a>
-                        {/each}
-                      </span>
-                      <span class="segmented" role="group" aria-label="Calculation">
-                        <a href={href({ ...closed(current), agg: undefined, apart: undefined })} aria-current={!current.apart ? 'true' : undefined} title="Compatible series merge their buckets">default</a>
-                        <a href={href({ ...closed(current), agg: undefined, by: undefined, apart: true })} aria-current={current.apart ? 'true' : undefined} title="The series that counted most, each apart">every series</a>
-                      </span>
-                    {:else}
-                      <span class="segmented" role="group" aria-label="Calculation">
-                        <a href={href({ ...closed(current), agg: undefined, apart: undefined })} aria-current={!current.agg && !current.apart ? 'true' : undefined} title="Sums add up and gauges average across series">default</a>
-                        {#each METRIC_AGGREGATIONS as aggregation (aggregation)}
-                          <a href={href({ ...closed(current), agg: aggregation, apart: undefined })} aria-current={current.agg === aggregation && !current.apart ? 'true' : undefined}>{aggregation}</a>
-                        {/each}
-                        <a href={href({ ...closed(current), agg: undefined, by: undefined, apart: true })} aria-current={current.apart ? 'true' : undefined} title="The largest series, each apart">every series</a>
-                      </span>
-                    {/if}
-                    {#if !current.apart}{@render keys()}{/if}
-                  </span>
-                {/snippet}
-              </Chart>
+              {...series.chart}
+              identity={series.identity}
+              summary={series.summary}
+              note={histogram && (current.view ?? 'percentiles') === 'percentiles'
+                ? "Mean is the recorded sums over the recorded counts; percentiles are estimated from the recorded buckets, and ≥ marks one in the unbounded top bucket, at least that bucket's lower bound. Drag across the chart to zoom every Observe view to that window."
+                : 'Drag across the chart to zoom every Observe view to that window.'}
+              shown={picks[seriesKey]}
+              onseries={(shown) => (picks[seriesKey] = shown)}
+              {actions}
+              onaction={onaction('Chart')}
+            >
+              {#snippet heading()}
+                <div class="metric">
+                  <h2>{metric?.metric}</h2>
+                  <!-- The chart title's calculation and precision caveat stay visible under the metric name. -->
+                  <p class="type">{metric ? `${meaningOf(metric)} · ` : ''}{series.chart.input.title?.replace(`${metric?.metric} · `, '')}</p>
+                </div>
+                <span class="choices">
+                  {#if histogram}
+                    <span class="segmented" role="group" aria-label="View">
+                      {#each HISTOGRAM_VIEWS as each (each)}
+                        <a href={href({ ...closed(current), view: each === 'percentiles' ? undefined : each })} aria-current={(current.view ?? 'percentiles') === each ? 'true' : undefined}>{{ percentiles: 'Percentiles', rate: 'Observation rate', distribution: 'Distribution' }[each]}</a>
+                      {/each}
+                    </span>
+                    <span class="segmented" role="group" aria-label="Calculation">
+                      <a href={href({ ...closed(current), agg: undefined, apart: undefined })} aria-current={!current.apart ? 'true' : undefined} title="Compatible series merge their buckets">default</a>
+                      <a href={href({ ...closed(current), agg: undefined, by: undefined, apart: true })} aria-current={current.apart ? 'true' : undefined} title="The series that counted most, each apart">every series</a>
+                    </span>
+                  {:else}
+                    <span class="segmented" role="group" aria-label="Calculation">
+                      <a href={href({ ...closed(current), agg: undefined, apart: undefined })} aria-current={!current.agg && !current.apart ? 'true' : undefined} title="Sums add up and gauges average across series">default</a>
+                      {#each METRIC_AGGREGATIONS as aggregation (aggregation)}
+                        <a href={href({ ...closed(current), agg: aggregation, apart: undefined })} aria-current={current.agg === aggregation && !current.apart ? 'true' : undefined}>{aggregation}</a>
+                      {/each}
+                      <a href={href({ ...closed(current), agg: undefined, by: undefined, apart: true })} aria-current={current.apart ? 'true' : undefined} title="The largest series, each apart">every series</a>
+                    </span>
+                  {/if}
+                  {#if !current.apart}{@render keys()}{/if}
+                </span>
+              {/snippet}
+            </Chart>
           </div>
         {:else}
           <EmptyState state="empty" title="Choose a metric" detail="Pick a metric on the left to plot its recorded series." />

@@ -10,8 +10,7 @@
 //! is requested.
 
 use std::fmt;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 
 use arrow::datatypes::SchemaRef;
 use datafusion::datasource::listing::PartitionedFile;
@@ -22,7 +21,7 @@ use datafusion::object_store::ObjectStore;
 use datafusion::object_store::local::LocalFileSystem;
 use datafusion_datasource::TableSchema;
 use futures_util::FutureExt;
-use futures_util::future::BoxFuture;
+use futures_util::future::{BoxFuture, Shared};
 use object_store::ObjectStoreExt as _;
 use object_store::path::Path;
 use vortex::array::buffer::BufferHandle;
@@ -109,6 +108,13 @@ impl VortexReadAt for StaleMarkingReads {
 /// object's first hit it confirms the object still exists, as Parquet does
 /// before its first cached range, and a pinned object that vanished fails
 /// as stale instead of being answered from the cache.
+///
+/// Vortex looks up every segment a scan will need concurrently and polls a
+/// lookup again only when the scan demands that segment, so the check is
+/// started once per object as its own task and shared by every lookup. A
+/// check run inside a lookup would hold a store request permit while that
+/// lookup waits unpolled, and enough of them starve the demanded lookups of
+/// permits.
 struct CachedSegments {
     /// The node's byte cache.
     cache: Arc<RangeCache>,
@@ -116,8 +122,8 @@ struct CachedSegments {
     store: Arc<dyn ObjectStore>,
     /// The object's path in `store` and in `cache`.
     path: Path,
-    /// Whether this object has been confirmed to exist.
-    present: AtomicBool,
+    /// The object's existence check, started by its first hit.
+    present: OnceLock<Shared<BoxFuture<'static, VortexResult<()>>>>,
 }
 
 #[async_trait::async_trait]
@@ -134,13 +140,23 @@ impl SegmentCache for CachedSegments {
         let Some((bytes, alignment)) = self.cache.get_segment(&self.path, *id) else {
             return Ok(None);
         };
-        if !self.present.load(Ordering::Acquire) {
-            self.store
-                .head(&self.path)
-                .await
-                .map_err(|error| mark_vortex_stale(VortexError::from(error)))?;
-            self.present.store(true, Ordering::Release);
-        }
+        self.present
+            .get_or_init(|| {
+                let store = Arc::clone(&self.store);
+                let path = self.path.clone();
+                tokio::spawn(async move {
+                    store
+                        .head(&path)
+                        .await
+                        .map(drop)
+                        .map_err(|error| mark_vortex_stale(VortexError::from(error)))
+                })
+                .map(|joined| joined.map_err(VortexError::external)?)
+                .boxed()
+                .shared()
+            })
+            .clone()
+            .await?;
         Ok(Some(
             ByteBuffer::from(bytes).aligned(Alignment::new(alignment)),
         ))
@@ -211,7 +227,7 @@ impl VortexReaderFactory for TenantVortexReaderFactory {
             cache: Arc::clone(cache),
             store: Arc::clone(&self.store),
             path: file.path().clone(),
-            present: AtomicBool::new(false),
+            present: OnceLock::new(),
         }))
     }
 
@@ -822,6 +838,53 @@ pub(in crate::oracle) mod tests {
             super::super::exec::is_stale_iceberg_object_error(&error),
             "{error}"
         );
+    }
+
+    /// A cached segment lookup that Vortex polled once and then left waiting
+    /// does not keep the object's existence check from finishing, so a lookup
+    /// the scan demands completes even when the store admits one request.
+    ///
+    /// # Panics
+    /// Panics when the demanded lookup does not return its cached segment
+    /// within the deadline.
+    #[tokio::test]
+    async fn cached_segment_lookups_finish_beside_unpolled_lookups() {
+        use futures_util::FutureExt as _;
+
+        let root = tempfile::tempdir().expect("warehouse root");
+        std::fs::write(root.path().join("object.vortex"), b"object").expect("object");
+        let path = Path::from("object.vortex");
+        let cache = Arc::new(RangeCache::new(
+            1 << 20,
+            crate::resources::OracleResources::for_test().metadata(),
+        ));
+        for id in 0..8 {
+            cache.put_segment(&path, id, &[1; 8], 8);
+        }
+        let segments = CachedSegments {
+            cache,
+            store: Arc::new(object_store::limit::LimitStore::new(
+                LocalFileSystem::new_with_prefix(root.path()).expect("local store"),
+                1,
+            )),
+            path,
+            present: OnceLock::new(),
+        };
+        let mut waiting: Vec<_> = (0..7).map(|id| segments.get(SegmentId::from(id))).collect();
+        for lookup in &mut waiting {
+            assert!(
+                lookup.now_or_never().is_none(),
+                "the existence check is pending"
+            );
+        }
+        let demanded = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            segments.get(SegmentId::from(7)),
+        )
+        .await
+        .expect("the demanded lookup finishes")
+        .expect("the object exists");
+        assert_eq!(demanded.as_deref(), Some(&[1_u8; 8][..]));
     }
 
     /// The placement counter `name` summed over the Vortex scan in `plan`.

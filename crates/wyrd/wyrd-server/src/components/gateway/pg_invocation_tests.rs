@@ -1285,6 +1285,100 @@ async fn exhausted_resource_budget_refuses_new_calls_before_dispatch() {
     drain_gateway(&state).await;
 }
 
+/// Under the `Payload` capture policy a new call's record is Bifrost ingress
+/// and its captured object a standalone object, so exhausted `reject` budgets
+/// on both refuse it at admission naming both violations, before any
+/// provider sees it; a call admitted before exhaustion still completes and
+/// records both its call row and its captured object's inventory row.
+///
+/// # Panics
+/// Panics when the Postgres fixture, a seed or call, or an assertion fails.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn exhausted_budgets_refuse_new_capturing_calls_and_keep_admitted_captures() {
+    let fixture = PgFixture::start().await.expect("fixture starts");
+    let tenant = fixture.data_tenant_id();
+    let dispatch = Scripted::shared();
+    let state = replica_with_fixture_catalog(&fixture, dispatch.clone()).await;
+    configure(&state, tenant, json!([]), json!([]), "allow_unpriced").await;
+    GatewayAdministration::new(&state)
+        .put_capture(
+            &admin(tenant),
+            GatewayCapturePolicyWrite {
+                mode: GatewayCaptureMode::Payload,
+                payload_fields: BTreeSet::from([GatewayPayloadField::Response]),
+            },
+        )
+        .await
+        .expect("payload policy stores");
+    let (state, scribe) = RecordingScribe::attach(state);
+    let caller = invoker(tenant, 1, [open_access()]);
+    let call = || request("dep-a/a", None, Duration::from_secs(30));
+
+    dispatch.push(Step::Park(media_completed(PAYLOAD_OBJECT_BYTES)));
+    let parked = tokio::spawn({
+        let (state, caller, request) = (state.clone(), caller.clone(), call());
+        async move {
+            GatewayInvocation::new(&state)
+                .invoke(&caller, request)
+                .await
+        }
+    });
+    dispatch.entered.notified().await;
+    let rules = json!({
+        "bifrost_ingress": {"period": "calendar_day_utc", "bytes": 10, "on_exhaustion": "reject"},
+        "object_storage": {"bytes": 10, "on_exhaustion": "reject"},
+    });
+    state
+        .tenant_policies
+        .set_usage_for_test(
+            &state.postgres,
+            tenant,
+            &serde_json::from_value(rules).expect("valid resource rules"),
+            10,
+        )
+        .await;
+
+    let refused = GatewayInvocation::new(&state)
+        .invoke(&caller, call())
+        .await
+        .expect_err("a new capturing call is refused");
+    let WyrdError::ResourceBudgetExceeded { details, .. } = &refused else {
+        panic!("a budget refusal, got {refused:?}");
+    };
+    let resources: Vec<_> = details["violations"]
+        .as_array()
+        .expect("violations")
+        .iter()
+        .map(|violation| violation["resource"].clone())
+        .collect();
+    assert_eq!(
+        resources,
+        [json!("bifrost_ingress"), json!("object_storage")]
+    );
+    assert_eq!(
+        dispatch.seen(),
+        ["dep-a"],
+        "the refused call dispatched nothing"
+    );
+
+    dispatch.release.notify_one();
+    let admitted = parked
+        .await
+        .expect("parked task joins")
+        .expect("the admitted call completes");
+    drain_gateway(&state).await;
+    captured(&scribe, admitted.call_id);
+    let inventory = scribe
+        .received()
+        .iter()
+        .filter(|frame| frame.table == crate::scribe_outbox::ScribeTable::Objects.fqn())
+        .count();
+    assert_eq!(
+        inventory, 1,
+        "the admitted call's captured object is inventoried"
+    );
+}
+
 /// Two replicas share limits and budgets once their usage synchronizes: a
 /// parked call's concurrency and reservation on one replica, persisted in the
 /// background, refuse admission on the other before any dispatch, settlement
@@ -3706,6 +3800,180 @@ async fn batch_deployment(replica: &AppState, tenant: DataTenantId, base_url: &s
             deployment: ProviderDeploymentName::new("deepseek").expect("name"),
         })],
     )
+}
+
+/// An exhausted tenant ingress `reject` budget refuses new provider batch
+/// work, a file upload or a batch creation, with the typed budget refusal
+/// before any provider request, while retrieving, cancelling and reading or
+/// deleting the files of a batch created earlier still reach the provider;
+/// an exhausted `allow_and_report` budget admits a new upload.
+///
+/// # Panics
+///
+/// Panics when the fixture, provider mock, or configuration cannot be set up,
+/// or when a status, refusal, or provider-request assertion differs.
+#[tokio::test]
+async fn exhausted_resource_budget_refuses_new_batch_work_and_keeps_accepted_batches() {
+    let fixture = PgFixture::start().await.expect("fixture starts");
+    let tenant = fixture.data_tenant_id();
+    let upstream = MockServer::start().await;
+    let provider_batch = |status: &str| {
+        json!({"id": "b-up-1", "object": "batch", "status": status, "endpoint": "/v1/chat/completions",
+               "input_file_id": "file-up-1", "output_file_id": "out-up-1", "error_file_id": null})
+    };
+    Mock::given(method("POST"))
+        .and(path("/v1/files"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(json!({"id": "file-up-1", "object": "file", "purpose": "batch"})),
+        )
+        .mount(&upstream)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/v1/batches"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(provider_batch("validating")))
+        .mount(&upstream)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/v1/batches/b-up-1"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(provider_batch("completed")))
+        .mount(&upstream)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/v1/batches/b-up-1/cancel"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(provider_batch("cancelling")))
+        .mount(&upstream)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/v1/files/out-up-1/content"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_raw("{\"custom_id\":\"a\"}\n", "application/octet-stream"),
+        )
+        .mount(&upstream)
+        .await;
+    Mock::given(method("DELETE"))
+        .and(path("/v1/files/file-up-1"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(json!({"id": "file-up-1", "object": "file", "deleted": true})),
+        )
+        .mount(&upstream)
+        .await;
+    let secret = tempfile::NamedTempFile::new().expect("secret file");
+    std::fs::write(secret.path(), "sk-deepseek\n").expect("secret writes");
+    let state = http_replica(&fixture, tenant, secret.path()).await;
+    let caller = batch_deployment(&state, tenant, &format!("{}/v1", upstream.uri())).await;
+    let upload = || {
+        let line = json!({"custom_id": "a", "method": "POST", "url": "/v1/chat/completions",
+            "body": {"model": "deepseek/deepseek-chat", "messages": [{"role": "user", "content": "hi"}]}});
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            axum::http::header::CONTENT_TYPE,
+            axum::http::HeaderValue::from_static("multipart/form-data; boundary=wyrd"),
+        );
+        let form = format!(
+            "--wyrd\r\nContent-Disposition: form-data; name=\"purpose\"\r\n\r\nbatch\r\n--wyrd\r\nContent-Disposition: form-data; name=\"file\"; filename=\"in.jsonl\"\r\nContent-Type: application/jsonl\r\n\r\n{line}\r\n--wyrd--\r\n"
+        );
+        super::routes::upload_file(
+            State(state.clone()),
+            Ok(caller.clone()),
+            headers,
+            Ok(axum::body::Bytes::from(form)),
+        )
+    };
+    let create = |file_id: &str, n: &str| {
+        super::routes::create_batch(
+            State(state.clone()),
+            Ok(caller.clone()),
+            HeaderMap::new(),
+            Ok(JsonBody::from(json!({
+                "input_file_id": file_id, "endpoint": "/v1/chat/completions",
+                "completion_window": "24h", "metadata": {"n": n},
+            }))),
+        )
+    };
+    let received = |route: &'static str, verb: &'static str| {
+        let upstream = &upstream;
+        async move {
+            upstream
+                .received_requests()
+                .await
+                .expect("recording")
+                .into_iter()
+                .filter(|request| request.url.path() == route && request.method.as_str() == verb)
+                .count()
+        }
+    };
+    let assert_refused = |response: Response| async move {
+        assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(
+            body_json(response).await["error"]["code"],
+            "WYRD_USAGE_429_BUDGET_EXCEEDED"
+        );
+    };
+
+    let uploaded = upload().await;
+    assert_eq!(uploaded.status(), StatusCode::OK);
+    let file_id = body_json(uploaded).await["id"]
+        .as_str()
+        .expect("file id")
+        .to_owned();
+    let created = create(&file_id, "accepted").await;
+    assert_eq!(created.status(), StatusCode::OK);
+    let batch_id = body_json(created).await["id"]
+        .as_str()
+        .expect("batch id")
+        .to_owned();
+
+    exhaust_ingress(&fixture, &state, "reject").await;
+    assert_refused(upload().await).await;
+    assert_refused(create(&file_id, "new").await).await;
+    assert_eq!(received("/v1/files", "POST").await, 1, "no new upload");
+    assert_eq!(received("/v1/batches", "POST").await, 1, "no new batch");
+
+    let batch = |id: String| axum::extract::Path(id);
+    let read = super::routes::get_batch(
+        State(state.clone()),
+        Ok(caller.clone()),
+        HeaderMap::new(),
+        batch(batch_id.clone()),
+    )
+    .await;
+    assert_eq!(body_json(read).await["status"], "completed");
+    let output = format!("file-{}-output", batch_id.trim_start_matches("batch_"));
+    let content = super::routes::file_content(
+        State(state.clone()),
+        Ok(caller.clone()),
+        HeaderMap::new(),
+        batch(output),
+    )
+    .await;
+    assert_eq!(content.status(), StatusCode::OK);
+    let cancelled = super::routes::cancel_batch(
+        State(state.clone()),
+        Ok(caller.clone()),
+        HeaderMap::new(),
+        batch(batch_id),
+    )
+    .await;
+    assert_eq!(body_json(cancelled).await["status"], "cancelling");
+    let deleted = super::routes::delete_file(
+        State(state.clone()),
+        Ok(caller.clone()),
+        HeaderMap::new(),
+        batch(file_id),
+    )
+    .await;
+    assert_eq!(body_json(deleted).await["deleted"], true);
+    assert_eq!(received("/v1/batches/b-up-1", "GET").await, 1);
+    assert_eq!(received("/v1/batches/b-up-1/cancel", "POST").await, 1);
+    assert_eq!(received("/v1/files/out-up-1/content", "GET").await, 1);
+    assert_eq!(received("/v1/files/file-up-1", "DELETE").await, 1);
+
+    exhaust_ingress(&fixture, &state, "allow_and_report").await;
+    assert_eq!(upload().await.status(), StatusCode::OK, "tracking admits");
+    drain_gateway(&state).await;
 }
 
 /// Batch creations release their replay claim exactly when no provider can

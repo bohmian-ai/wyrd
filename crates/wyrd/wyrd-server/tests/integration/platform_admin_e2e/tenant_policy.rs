@@ -564,3 +564,98 @@ async fn startup_refresh_measures_budget_tenants_and_the_cache_follows_changes()
         BudgetDecision::Within
     );
 }
+
+/// Either source's exhausted explicit `reject` ingress budget refuses a new
+/// OTLP export at the Gate, naming only that source's violation, whatever
+/// the other source says: an operator `reject` is not lifted by the
+/// tenant's `allow_and_report`, nor a tenant `reject` by the operator's,
+/// and with neither rejecting the export is accepted.
+///
+/// # Panics
+/// Panics when a write fails or an export's admission differs.
+#[tokio::test]
+async fn either_source_rejects_new_ingress_whatever_the_other_reports() {
+    let srv = WyrdTestServer::start_in_process()
+        .await
+        .expect("server starts");
+    let session = operator(&srv).await;
+    let admin = user(&srv, "budget-admin", &["admin"]).await;
+    let operator_uri = format!("/platform/tenants/{}/policy", srv.data_tenant_id());
+    let ingress = |on_exhaustion: &str| {
+        json!({ "bifrost_ingress": {
+            "period": "calendar_day_utc", "bytes": 10, "on_exhaustion": on_exhaustion,
+        } })
+    };
+    let compose = |operator_action: &'static str, tenant_action: &'static str| {
+        let (srv, session, operator_uri) = (&srv, &session, &operator_uri);
+        async move {
+            let (_, current) = platform(srv, session, Method::GET, operator_uri, None).await;
+            let (status, body) = platform(
+                srv,
+                session,
+                Method::PUT,
+                operator_uri,
+                Some(json!({
+                    "expected_revision": current["revision"],
+                    "resources": ingress(operator_action),
+                })),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            let state = srv.state();
+            state
+                .tenant_policies
+                .set_usage_for_test(
+                    &state.postgres,
+                    srv.data_tenant_id(),
+                    &serde_json::from_value(ingress(tenant_action)).expect("valid rules"),
+                    10,
+                )
+                .await;
+        }
+    };
+    let export = || {
+        let now = chrono::Utc::now()
+            .timestamp_nanos_opt()
+            .expect("now fits")
+            .to_string();
+        tenant(
+            &srv,
+            &admin,
+            Method::POST,
+            "/v1/traces",
+            Some(json!({ "resourceSpans": [{
+                "resource": { "attributes": [
+                    { "key": "service.name", "value": { "stringValue": "budget" } }
+                ] },
+                "scopeSpans": [{ "spans": [{
+                    "traceId": "5b8efff798038103d269b633813fc60c",
+                    "spanId": "eee19b7ec3c1b174",
+                    "name": "budgeted",
+                    "kind": 1,
+                    "startTimeUnixNano": now,
+                    "endTimeUnixNano": now,
+                }] }],
+            }] })),
+        )
+    };
+    let refused_by = |(status, body): (StatusCode, Value)| {
+        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{body}");
+        assert_eq!(code(&body), "WYRD_USAGE_429_BUDGET_EXCEEDED");
+        let origins: Vec<_> = body["details"]["violations"]
+            .as_array()
+            .expect("violations")
+            .iter()
+            .map(|violation| violation["origin"].clone())
+            .collect();
+        origins
+    };
+
+    compose("reject", "allow_and_report").await;
+    assert_eq!(refused_by(export().await), [json!("operator")]);
+    compose("allow_and_report", "reject").await;
+    assert_eq!(refused_by(export().await), [json!("tenant")]);
+    compose("allow_and_report", "allow_and_report").await;
+    let (status, body) = export().await;
+    assert_eq!(status, StatusCode::OK, "neither source rejects: {body}");
+}

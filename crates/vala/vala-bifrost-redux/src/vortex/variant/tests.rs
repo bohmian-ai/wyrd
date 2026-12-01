@@ -470,3 +470,143 @@ fn subtree_segments(layout: &LayoutRef) -> VortexResult<HashSet<SegmentId>> {
     }
     Ok(segments)
 }
+
+/// The `typed_value` of a Variant whose `a` is shredded as `a_type`.
+fn shredded_a(a_type: &DataType) -> DataType {
+    DataType::Struct(Fields::from(vec![Field::new("a", a_type.clone(), true)]))
+}
+
+/// Typed Variant statistics prune a zone only when its residual is all null and the comparison
+/// fits the shredded type: the zone holding a residual `"10"` is always read and its row still
+/// matches, an all-typed zone outside the literal is skipped whether `a` is shredded as `Int64`
+/// or narrowed to `Int16` or `Int8`, a `Utf8` comparison against an integer shredding prunes
+/// nothing, a `BIGINT` literal outside an `Int8` leaf's range prunes every all-typed zone and
+/// matches nothing, and the scan returns the same rows as the filter over every row.
+#[tokio::test]
+async fn test_typed_variant_statistics_prune_only_with_all_null_residuals() -> VortexResult<()> {
+    for a_type in [DataType::Int64, DataType::Int16, DataType::Int8] {
+        typed_statistics_prune_at(&a_type).await?;
+    }
+    Ok(())
+}
+
+/// Runs the cases of [`test_typed_variant_statistics_prune_only_with_all_null_residuals`] with
+/// `a` shredded as `a_type`, over three two-row zones.
+async fn typed_statistics_prune_at(a_type: &DataType) -> VortexResult<()> {
+    use vortex::VortexSessionDefault;
+    use vortex::array::arrays::PrimitiveArray;
+    use vortex::array::arrays::StructArray;
+    use vortex::array::builtins::ArrayBuiltins;
+    use vortex::array::dtype::DType;
+    use vortex::array::dtype::FieldNames;
+    use vortex::array::dtype::Nullability;
+    use vortex::array::dtype::PType;
+    use vortex::array::scalar_fn::builtin::operators::CompareOperator;
+    use vortex::array::stream::ArrayStreamExt;
+    use vortex::array::validity::Validity;
+    use vortex::buffer::ByteBufferMut;
+    use vortex::expr::cast;
+    use vortex::expr::compare;
+    use vortex::expr::get_item;
+    use vortex::expr::lit;
+    use vortex::file::OpenOptionsSessionExt;
+    use vortex::file::WriteOptionsSessionExt;
+    use vortex::file::WriteStrategyBuilder;
+
+    use crate::vortex::edition::initialize;
+    use crate::vortex::edition::wyrd_table_strategy;
+
+    let session = VortexSession::default();
+    initialize(&session)?;
+    let json: ArrowArrayRef = Arc::new(StringArray::from(vec![
+        r#"{"a":1}"#,
+        r#"{"a":2}"#,
+        r#"{"a":10}"#,
+        r#"{"a":"10"}"#,
+        r#"{"a":20}"#,
+        r#"{"a":21}"#,
+    ]));
+    let variant = ParquetVariant::from_arrow_variant(
+        &shred_variant(&json_to_variant(&json)?, &shredded_a(a_type))?,
+        &session.arrow(),
+    )?;
+    let table = StructArray::try_new(
+        FieldNames::from(["id", "v"]),
+        vec![PrimitiveArray::from_iter(1..=6i64).into_array(), variant],
+        6,
+        Validity::NonNullable,
+    )?
+    .into_array();
+    let strategy = WriteStrategyBuilder::from_session(&session)
+        .with_row_block_size(2)
+        .with_table_customizer(|table| wyrd_table_strategy(table, &[]))
+        .build();
+    let mut bytes = ByteBufferMut::empty();
+    session
+        .write_options()
+        .with_strategy(strategy)
+        .write(&mut bytes, table.to_array_stream())
+        .await?;
+    let file = session.open_options().open_buffer(bytes.freeze())?;
+    let reader = file.layout_reader()?;
+
+    let a = VariantGetPath::new(vec![VariantPathStep::Key("a".to_owned())])
+        .ok_or_else(|| vortex_err!("path a"))?;
+    let text = || {
+        WyrdVariantGet.new_expr(
+            WyrdVariantGetOptions::new(a.clone(), true),
+            [get_item("v", root())],
+        )
+    };
+    let number = || cast(text(), DType::Primitive(PType::I64, Nullability::Nullable));
+    let eq = |left: Expression, right: Expression| compare(CompareOperator::Eq, left, right);
+    let cases = [
+        (eq(number(), lit(2_i64)), vec![0, 1], vec![2_i64]),
+        (eq(number(), lit(10_i64)), vec![1], vec![3, 4]),
+        (eq(text(), lit("2")), vec![0, 1, 2], vec![2]),
+        (eq(number(), lit(1_000_i64)), vec![1], vec![]),
+    ];
+    let mut exec = session.create_execution_ctx();
+    let ids =
+        |array: &ArrayRef, exec: &mut vortex::array::ExecutionCtx| -> VortexResult<Vec<i64>> {
+            let ids = array.clone().apply(&get_item("id", root()))?;
+            (0..ids.len())
+                .map(|row| {
+                    i64::try_from(&ids.execute_scalar(row, exec)?)
+                        .map_err(|error| vortex_err!("id {row}: {error}"))
+                })
+                .collect()
+        };
+    for (filter, retained, expected) in cases {
+        let bound = filter.bind(file.dtype())?;
+        let mask = reader
+            .pruning_evaluation(&(0..6), &bound, Mask::new_true(6))?
+            .await?;
+        let zones: Vec<usize> = (0..3).filter(|zone| mask.value(zone * 2)).collect();
+        assert_eq!(zones, retained, "{filter} at {a_type}");
+
+        let pruned = file
+            .scan()?
+            .with_filter(bound)
+            .into_array_stream()?
+            .read_all()
+            .await?;
+        assert_eq!(
+            ids(&pruned, &mut exec)?,
+            expected,
+            "{filter} at {a_type} pruning=true"
+        );
+        let matches = table
+            .clone()
+            .apply(&filter)?
+            .fill_null(false)?
+            .execute::<Mask>(&mut exec)?;
+        let unpruned: Vec<i64> = (1..=6)
+            .zip(0..6)
+            .filter(|(_, row)| matches.value(*row))
+            .map(|(id, _)| id)
+            .collect();
+        assert_eq!(unpruned, expected, "{filter} at {a_type} pruning=false");
+    }
+    Ok(())
+}

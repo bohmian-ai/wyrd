@@ -539,6 +539,9 @@ impl WorkerSessionBuilder for AnalyticalSessionBuilder {
                     "Oracle analytical stage was never authorized on this node".to_owned(),
                 )
             })?;
+        // The leader's only user codec, at the same position: a stage's
+        // Vortex scans decode with it and are then bound to this tenant.
+        config.set_distributed_user_codec(super::vortex_scan::vortex_stage_codec());
         config.set_distributed_worker_plan_rewrite_handler(TenantWarehouseReads::new(
             Arc::clone(&self.objects),
             tenant,
@@ -6860,6 +6863,10 @@ impl AnalyticalExecutionHandle {
         config
             .set_distributed_children_isolator_unions(false)
             .map_err(|_| BifrostError::QueryExecutionFailed)?;
+        // The leader's only user codec. The execution session is built from
+        // this session's configuration, so it carries the codec without
+        // installing it again.
+        config.set_distributed_user_codec(super::vortex_scan::vortex_stage_codec());
         if let Some(bytes) = self.config.file_scan_bytes_per_task {
             config
                 .set_distributed_file_scan_config_bytes_per_partition(bytes)
@@ -6978,13 +6985,12 @@ impl AnalyticalExecutionHandle {
         );
         config.set_distributed_worker_resolver(AnalyticalWorkerResolver { urls });
         config.set_distributed_channel_resolver(resolver);
-        // No user codec is installed on this path: every node the plan
-        // carries is `DataFusion`'s own. Anyone who adds one must install it
-        // exactly once and in the same position on followers. Upstream stores
-        // user codecs as an ordered list and encodes the position of the codec
-        // that matched, so an extra entry shifts every position past it and
-        // the follower refuses the plan with "Can't find required codec in
-        // codec list".
+        // `config` comes from the planning session, which installed the Vortex
+        // stage codec as its only user codec; followers install the same one
+        // codec. Install no other here: upstream stores user codecs as an
+        // ordered list and encodes the position of the codec that matched, so
+        // an extra entry shifts every position past it and the follower
+        // refuses the plan with "Can't find required codec in codec list".
         let state = datafusion::execution::session_state::SessionStateBuilder::new()
             .with_default_features()
             .with_config(config)

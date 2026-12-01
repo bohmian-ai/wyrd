@@ -65,6 +65,7 @@ use parquet::arrow::arrow_reader::ArrowReaderOptions;
 use parquet::arrow::async_reader::AsyncFileReader;
 use parquet::errors::ParquetError;
 use parquet::file::metadata::ParquetMetaData;
+use vortex_datafusion::VortexSource;
 use wyrd_spec::DataTenantId;
 use wyrd_spec::vala::BifrostError;
 
@@ -1004,15 +1005,15 @@ impl AsyncFileReader for TenantParquetReader {
     }
 }
 
-/// Reads a tenant's warehouse Parquet objects through the node's object store,
-/// proving every footer's tenant before a row is decoded.
+/// Reads a tenant's warehouse objects through the node's object store,
+/// proving every file's tenant before a row is decoded.
 ///
-/// The leader's own scans take their reader factory from here. A distributed
-/// stage reaches a worker as plain `DataFusion` protobuf, which carries the
-/// scan but never its reader factory, so the decoded scan would read through
-/// the default factory and skip the proof; [`Self::bind`] restores the same
-/// factory there through upstream's [`WorkerPlanRewriteHandler`] seam. A footer
-/// is therefore proved identically wherever its scan runs.
+/// A distributed stage reaches a worker as protobuf, which carries the scan
+/// but never its reads, so the decoded scan would read without the proof;
+/// [`Self::bind`] restores the reads the leader composed through upstream's
+/// [`WorkerPlanRewriteHandler`] seam: [`super::vortex_scan::vortex_source`]'s
+/// for a Vortex scan, this tenant's Parquet reader factory for a Parquet
+/// scan. A file is therefore proved identically wherever its scan runs.
 #[derive(Debug)]
 pub(crate) struct TenantWarehouseReads {
     /// The node's warehouse store and footer cache.
@@ -1053,15 +1054,16 @@ impl TenantWarehouseReads {
     }
 
     /// Rebinds every file scan in a decoded stage plan to this tenant's
-    /// warehouse reader factory.
+    /// warehouse reads.
     ///
-    /// Only the scan's reader factory changes; its files, projection,
-    /// predicate, and partitioning are the ones the coordinator planned.
+    /// Only the scan's reads change; its files, projection, predicates, and
+    /// partitioning are the ones the coordinator planned.
     ///
     /// # Errors
     ///
-    /// Returns a `DataFusion` plan error when a file scan is not a Parquet
-    /// scan of warehouse-relative paths, the only file scan Oracle plans.
+    /// Returns a `DataFusion` plan error when a file scan is not a Vortex or
+    /// Parquet scan of warehouse-relative paths, the only file scans Oracle
+    /// plans.
     fn bind(&self, plan: Arc<dyn ExecutionPlan>) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
         let factory = self.reader_factory();
         plan.transform_up(|node| {
@@ -1071,18 +1073,23 @@ impl TenantWarehouseReads {
             let Some(config) = exec.data_source().downcast_ref::<FileScanConfig>() else {
                 return Ok(Transformed::no(node));
             };
-            let Some(parquet) = config.file_source().downcast_ref::<ParquetSource>() else {
-                return plan_err!("Oracle stages read only Parquet file scans");
-            };
             if config.object_store_url != ObjectStoreUrl::local_filesystem() {
-                return plan_err!("Oracle stages read only warehouse-relative Parquet files");
+                return plan_err!("Oracle stages read only warehouse-relative files");
             }
+            let source = config.file_source();
+            let file_source = if let Some(vortex) = source.downcast_ref::<VortexSource>() {
+                super::vortex_scan::bind_warehouse_source(vortex, &self.objects, self.tenant)
+            } else if let Some(parquet) = source.downcast_ref::<ParquetSource>() {
+                Arc::new(
+                    parquet
+                        .clone()
+                        .with_parquet_file_reader_factory(Arc::clone(&factory)),
+                )
+            } else {
+                return plan_err!("Oracle stages read only Vortex and Parquet file scans");
+            };
             let mut config = config.clone();
-            config.file_source = Arc::new(
-                parquet
-                    .clone()
-                    .with_parquet_file_reader_factory(Arc::clone(&factory)),
-            );
+            config.file_source = file_source;
             let exec = exec.clone().with_data_source(Arc::new(config));
             Ok(Transformed::yes(Arc::new(exec) as Arc<dyn ExecutionPlan>))
         })
@@ -3046,6 +3053,78 @@ pub(super) mod tests {
                 None => panic!("a foreign tenant's read must fail"),
             }
         };
+        assert!(
+            is_tenant_invariant_error(&refusal),
+            "a foreign tenant is a tenant refusal, saw {refusal}"
+        );
+    }
+
+    /// A Vortex stage scan crosses the wire with the stage codec and reads its
+    /// warehouse object only as the tenant a worker binds it to.
+    ///
+    /// The planned scan, its pushed predicate and projection included, is
+    /// round-tripped through the stage codec as a distributed stage reaches a
+    /// worker, which drops its reads. Bound for the fixture tenant it returns
+    /// exactly what the leader's own scan returns; bound for another tenant it
+    /// is refused as a tenant invariant.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the scan does not round-trip, the proven tenant reads other
+    /// rows than the leader, or the foreign tenant is not refused.
+    #[tokio::test]
+    async fn decoded_vortex_stage_scans_read_only_as_the_bound_tenant() {
+        use datafusion_proto::bytes::{
+            physical_plan_from_bytes_with_extension_codec,
+            physical_plan_to_bytes_with_extension_codec,
+        };
+
+        let batch = super::super::vortex_scan::tests::large_batch(20_000);
+        let table = super::super::nested_pushdown::tests::HotTable::new_vortex(
+            &bytes::Bytes::from(crate::vortex::tests::write_sealed(
+                &batch,
+                &[],
+                *FIXTURE_TENANT,
+            )),
+            batch.schema(),
+        );
+        let sql = "SELECT name FROM t WHERE id >= 19990 ORDER BY name";
+        let expected = table.sql(sql).await;
+        assert_eq!(
+            expected.num_rows(),
+            10,
+            "the leader's scan keeps the predicate's rows"
+        );
+
+        let codec = super::super::vortex_scan::vortex_stage_codec();
+        let context = table.context().task_ctx();
+        let decoded = physical_plan_from_bytes_with_extension_codec(
+            &physical_plan_to_bytes_with_extension_codec(table.plan(sql).await, &codec)
+                .expect("the stage encodes"),
+            &context,
+            &codec,
+        )
+        .expect("the stage decodes");
+
+        let proven = TenantWarehouseReads::new(Arc::clone(table.warehouse()), *FIXTURE_TENANT)
+            .bind(Arc::clone(&decoded))
+            .expect("the proven tenant binds");
+        let read = datafusion::physical_plan::collect(proven, Arc::clone(&context))
+            .await
+            .expect("the proven tenant reads");
+        assert_eq!(
+            arrow::compute::concat_batches(&expected.schema(), &read).expect("rows"),
+            expected,
+            "the bound stage reads what the leader reads"
+        );
+
+        let foreign =
+            TenantWarehouseReads::new(Arc::clone(table.warehouse()), DataTenantId::new_v7())
+                .bind(decoded)
+                .expect("a foreign tenant binds");
+        let refusal = datafusion::physical_plan::collect(foreign, context)
+            .await
+            .expect_err("a foreign tenant's read must fail");
         assert!(
             is_tenant_invariant_error(&refusal),
             "a foreign tenant is a tenant refusal, saw {refusal}"

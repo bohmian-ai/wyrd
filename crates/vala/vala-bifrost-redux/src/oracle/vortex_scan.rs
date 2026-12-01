@@ -40,11 +40,12 @@ use vortex::io::{CoalesceConfig, VortexReadAt};
 use vortex::layout::segments::{SegmentCache, SegmentId};
 use vortex::session::VortexSession;
 use vortex_datafusion::reader::VortexReaderFactory;
-use vortex_datafusion::{CachedVortexMetadata, VortexSource};
+use vortex_datafusion::{CachedVortexMetadata, VortexPhysicalCodec, VortexSource};
 use wyrd_spec::DataTenantId;
 use wyrd_spec::vala::error::BifrostError;
 
 use super::exec::{HotObjects, mark_vortex_stale};
+use crate::catalog::iceberg_storage::BifrostIcebergStorage;
 use crate::storage::RangeCache;
 use crate::vortex::{SealRefusal, VortexSeal, bifrost_session, storage_schema};
 
@@ -302,6 +303,50 @@ pub(super) fn vortex_source(
     schema: &SchemaRef,
 ) -> Arc<dyn FileSource> {
     let session = bifrost_session(TokioRuntime::current());
+    let source = VortexSource::new(TableSchema::from(Arc::clone(schema)), session.clone())
+        .with_projection_pushdown(true);
+    tenant_reads(source, &session, objects, tenant)
+}
+
+/// The codec that carries a Vortex file scan in a distributed stage plan.
+///
+/// The leader's planning session and every follower's stage session install
+/// it once, as their only user codec, so both encode it at the same position;
+/// decoded scans read with the Bifrost session and are bound to the
+/// follower's tenant reads by [`bind_warehouse_source`].
+pub(super) fn vortex_stage_codec() -> VortexPhysicalCodec {
+    VortexPhysicalCodec::new(bifrost_session(TokioRuntime::current()))
+}
+
+/// `source`, a Vortex scan a distributed stage decoded, bound to `tenant`'s
+/// reads of this node's warehouse `storage`.
+///
+/// The wire carries the scan, never its process-local reads, as it carries a
+/// Parquet scan without its reader factory; this installs the same reads
+/// [`vortex_source`] composes. The decoded files, byte ranges, predicates,
+/// projection and options are kept.
+pub(super) fn bind_warehouse_source(
+    source: &VortexSource,
+    storage: &Arc<BifrostIcebergStorage>,
+    tenant: DataTenantId,
+) -> Arc<dyn FileSource> {
+    tenant_reads(
+        source.clone(),
+        &bifrost_session(TokioRuntime::current()),
+        &HotObjects::Warehouse(Arc::clone(storage)),
+        tenant,
+    )
+}
+
+/// Installs on `source` the reads of `objects` as `tenant`: the tenant-proving
+/// reader factory over the objects' store and byte cache, the footer cache for
+/// warehouse objects, and the Variant-aware expression converter of `session`.
+fn tenant_reads(
+    source: VortexSource,
+    session: &VortexSession,
+    objects: &HotObjects,
+    tenant: DataTenantId,
+) -> Arc<dyn FileSource> {
     let (store, cache, ranges) = match objects {
         HotObjects::Warehouse(storage) => (
             Arc::clone(storage.storage().objects()),
@@ -314,8 +359,6 @@ pub(super) fn vortex_source(
             None,
         ),
     };
-    let converter = crate::vortex::variant::get::expression_converter(&session);
-    let source = VortexSource::new(TableSchema::from(Arc::clone(schema)), session);
     let factory = TenantVortexReaderFactory {
         store,
         ranges,
@@ -323,9 +366,8 @@ pub(super) fn vortex_source(
         metrics: source.metrics().clone(),
     };
     let source = source
-        .with_expression_converter(converter)
-        .with_vortex_reader_factory(Arc::new(factory))
-        .with_projection_pushdown(true);
+        .with_expression_converter(crate::vortex::variant::get::expression_converter(session))
+        .with_vortex_reader_factory(Arc::new(factory));
     Arc::new(match cache {
         Some(cache) => source.with_file_metadata_cache(cache),
         None => source,
@@ -753,7 +795,7 @@ pub(in crate::oracle) mod tests {
     }
 
     /// A file too large for the opening footer read: `rows` ids and names.
-    fn large_batch(rows: i64) -> RecordBatch {
+    pub(in crate::oracle) fn large_batch(rows: i64) -> RecordBatch {
         let id = |field: Field, id: &str| {
             field.with_metadata(HashMap::from([(
                 PARQUET_FIELD_ID.to_owned(),

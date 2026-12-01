@@ -31,14 +31,25 @@ pub const ORACLE_REMOTE_SCAN_TAG: &str = "wyrd.oracle.remote_scan";
 /// `datafusion` revision in the workspace `[patch.crates-io]`.
 pub const ORACLE_DATAFUSION_REVISION: &str = "735b25be4816b2315e2b457c8408bf544c8eeb97";
 
-/// Commits `revision`, length-prefixed, to a peer digest.
+/// The pinned Vortex fork revision every Oracle peer must be built from.
+///
+/// A stage plan carries its Vortex scans in `vortex-datafusion`'s own
+/// encoding, whose meaning changes with that build as `DataFusion`'s does
+/// with its own. It must equal the `vortex-datafusion` revision in the
+/// workspace manifest.
+pub const ORACLE_VORTEX_REVISION: &str = "2d137ed6a082d1de99aa38268af92038a3fbb577";
+
+/// Commits `revision` and [`ORACLE_VORTEX_REVISION`], each length-prefixed,
+/// to a peer digest.
 ///
 /// The one place both peer digests ([`physical_plan_fingerprint`] and
 /// [`super::peer::stage_body_digest`]) bind the engine build they were
 /// produced by.
 pub(super) fn bind_datafusion_revision(digest: &mut Sha256, revision: &str) {
-    digest.update((revision.len() as u64).to_be_bytes());
-    digest.update(revision.as_bytes());
+    for revision in [revision, ORACLE_VORTEX_REVISION] {
+        digest.update((revision.len() as u64).to_be_bytes());
+        digest.update(revision.as_bytes());
+    }
 }
 
 /// Fingerprints the exact versioned physical-plan bytes shared by all followers.
@@ -503,12 +514,12 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     /// The plan fingerprint commits to the `DataFusion` revision, and that
-    /// revision is the one the workspace pins.
+    /// revision and the Vortex revision are the ones the workspace pins.
     ///
     /// # Panics
     ///
     /// Panics when another revision fingerprints the same bytes identically,
-    /// or the constant drifts from the root manifest's `datafusion` pin.
+    /// or either constant drifts from the root manifest's pin.
     #[test]
     fn plan_fingerprint_binds_the_pinned_datafusion_revision() {
         assert_ne!(
@@ -522,6 +533,14 @@ mod tests {
                 .lines()
                 .any(|line| line.starts_with("datafusion = { git = \"") && line.ends_with(&pin)),
             "ORACLE_DATAFUSION_REVISION must equal the root Cargo.toml datafusion rev"
+        );
+        let pin = format!("rev = \"{ORACLE_VORTEX_REVISION}\" }}");
+        assert!(
+            manifest
+                .lines()
+                .any(|line| line.starts_with("vortex-datafusion = { git = \"")
+                    && line.ends_with(&pin)),
+            "ORACLE_VORTEX_REVISION must equal the root Cargo.toml vortex-datafusion rev"
         );
     }
 

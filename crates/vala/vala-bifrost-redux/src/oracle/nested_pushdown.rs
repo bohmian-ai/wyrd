@@ -571,6 +571,20 @@ pub(super) mod tests {
             &self.context
         }
 
+        /// The logged warehouse every Vortex scan of this table reads through.
+        ///
+        /// # Panics
+        /// Panics when the table is a Parquet table.
+        pub(in crate::oracle) fn warehouse(
+            &self,
+        ) -> &Arc<crate::catalog::iceberg_storage::BifrostIcebergStorage> {
+            &self
+                .vortex
+                .as_ref()
+                .expect("a Vortex table reads a warehouse")
+                .1
+        }
+
         /// The ranged reads of every Vortex scan of this table so far.
         ///
         /// # Panics

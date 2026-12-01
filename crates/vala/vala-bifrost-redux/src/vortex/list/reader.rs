@@ -265,21 +265,8 @@ impl ListReader {
             )?;
             let (elements, validity) = try_join!(elements_fut, validity_fut)?;
 
-            // The rebase runs here rather than inside `try_new`, which executes the offsets
-            // anyway, so an offset below the first one names the unsorted offsets it comes from.
             let mut ctx = reader.session.create_execution_ctx();
-            let start = elements_range.start;
-            let offsets = rebase_offsets(offsets, start)?
-                .execute::<PrimitiveArray>(&mut ctx)
-                .map_err(|err| {
-                    err.with_context(format!(
-                        "rebasing list offsets to the first offset {start}, which underflows when \
-                         the offsets are not sorted"
-                    ))
-                })?
-                .into_array();
-            // The file is untrusted: `try_new` checks that the rebased offsets are sorted,
-            // non-negative and within the selected elements before the list is built.
+            let offsets = rebase_offsets(offsets, elements_range.start)?;
             let list = ListArray::try_new(
                 elements,
                 offsets,
@@ -323,9 +310,6 @@ impl ListReader {
             let validity_fut = fetch_validity(reader.validity.as_ref(), &row_range, validity_mask)?;
 
             let offsets = offsets.await?;
-            // No list is built on this path, so the offsets are checked here before their
-            // differences become lengths.
-            validate_offsets(&offsets, reader.elements.row_count(), &reader.session)?;
             let lengths = list_lengths_from_offsets(offsets)?;
             let lengths = if mask.all_true() {
                 lengths
@@ -343,17 +327,29 @@ impl ListReader {
     /// Fire the offsets read for `row_range` in list row space. The offsets child has an extra entry, so reading
     /// `row_range` maps to offsets in `[row_range.start..row_range.end + 1)`.
     ///
-    /// No mask or expression is applied, and the offsets are not checked: each caller checks them
-    /// once before using them.
+    /// No mask or expression is applied. The file is untrusted, so the offsets are checked
+    /// sorted, non-negative and within the elements before any caller uses them.
+    ///
+    /// # Errors
+    ///
+    /// The future fails naming the first offset that breaks that contract.
     fn fetch_raw_offsets(&self, row_range: &Range<u64>) -> VortexResult<ArrayFuture> {
         let offsets_range = row_range.start..(row_range.end + 1);
         let offsets_count = usize::try_from(offsets_range.end - offsets_range.start)?;
         let root = root().bind(self.offsets.dtype())?;
-        self.offsets.projection_evaluation(
+        let offsets = self.offsets.projection_evaluation(
             &offsets_range,
             &root,
             MaskFuture::new_true(offsets_count),
-        )
+        )?;
+        let elements_row_count = self.elements.row_count();
+        let session = self.session.clone();
+        Ok(async move {
+            let offsets = offsets.await?;
+            validate_offsets(&offsets, elements_row_count, &session)?;
+            Ok(offsets)
+        }
+        .boxed())
     }
 
     /// Fire the elements read for `row_range` in element space.

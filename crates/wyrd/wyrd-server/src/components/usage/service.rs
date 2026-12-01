@@ -64,14 +64,14 @@ type Sums = (u64, u64, u64);
 const GIB: u128 = 1 << 30;
 
 /// The tenant usage read.
-pub(crate) struct UsageReports<'s> {
+pub struct UsageReports<'s> {
     /// Server state providing authorization, Oracle, and Postgres.
     state: &'s AppState,
 }
 
 impl<'s> UsageReports<'s> {
     /// The usage reads of `state`.
-    pub(crate) const fn new(state: &'s AppState) -> Self {
+    pub const fn new(state: &'s AppState) -> Self {
         Self { state }
     }
 
@@ -426,10 +426,55 @@ impl<'s> UsageReports<'s> {
         from: DateTime<Utc>,
         to: DateTime<Utc>,
     ) -> Result<Vec<RecordBatch>, WyrdError> {
-        let mut batches = Vec::new();
         if from >= to {
-            return Ok(batches);
+            return Ok(Vec::new());
         }
+        self.run(read, ingress_sql(granularity), from, to).await
+    }
+
+    /// The executed plan of [`Self::rows`]' daily sum of `tenant`'s hours in
+    /// `[from, to)`, analyzed under the same SYSTEM authority and query path:
+    /// `plan_type` and `plan` text rows whose `Plan with Metrics` row reports
+    /// what each scan read, so a caller can see which partition files the
+    /// time bounds left unopened.
+    ///
+    /// # Errors
+    /// Returns `WYRD_VALA_503_QUERY_VISIBILITY_UNAVAILABLE` when the SYSTEM
+    /// principal or read authority is unavailable, and the query's own error
+    /// when it fails.
+    #[cfg(any(test, feature = "test-support"))]
+    pub async fn explain_ingress(
+        &self,
+        tenant: DataTenantId,
+        from: DateTime<Utc>,
+        to: DateTime<Utc>,
+    ) -> Result<Vec<RecordBatch>, WyrdError> {
+        let system = self.system_principal(tenant).await?;
+        let tables = [TableRef::new(
+            BifrostNamespace::Audit,
+            UsageHourlyTable::NAME,
+        )];
+        let read = SystemReadAuthority::resolve(self.state, tenant, system, &tables)
+            .await
+            .map_err(|error| unavailable(&error))?;
+        let sql = format!("EXPLAIN ANALYZE {}", ingress_sql(UsageGranularity::Day));
+        self.run(read, sql, from, to).await
+    }
+
+    /// Run `sql`, binding `from` and `to` as `$1` and `$2`, under `read`
+    /// within half the request timeout. A table the tenant never wrote reads
+    /// as no rows.
+    ///
+    /// # Errors
+    /// Returns the query's own error when it fails.
+    async fn run(
+        &self,
+        read: SystemReadAuthority,
+        sql: String,
+        from: DateTime<Utc>,
+        to: DateTime<Utc>,
+    ) -> Result<Vec<RecordBatch>, WyrdError> {
+        let mut batches = Vec::new();
         let query = ScheduledQueryCaller::new(
             self.state.clone(),
             read.into_context(),
@@ -438,23 +483,10 @@ impl<'s> UsageReports<'s> {
         let instant = |at: DateTime<Utc>| {
             QueryParam::String(at.to_rfc3339_opts(chrono::SecondsFormat::Micros, true))
         };
-        let unit = match granularity {
-            UsageGranularity::Hour => "hour",
-            UsageGranularity::Day => "day",
-        };
         let budget = self.state.settings.limits.timeout / 2;
         let run = query.run_with(
             BifrostQueryRequest {
-                sql: format!(
-                    "SELECT date_trunc('{unit}', hour_start) AS bucket, source, \
-                     sum(bytes_delta) AS bytes, sum(rows_delta) AS row_count, \
-                     sum(object_count_delta) AS objects \
-                     FROM (SELECT DISTINCT delivery_id, hour_start, source, bytes_delta, \
-                     rows_delta, object_count_delta FROM {USAGE_HOURLY_TABLE} \
-                     WHERE meter_version = {USAGE_METER_VERSION} \
-                     AND hour_start >= $1 AND hour_start < $2) AS delivered \
-                     GROUP BY 1, source"
-                ),
+                sql,
                 params: vec![instant(from), instant(to)],
                 deadline_ms: Some(i64::try_from(budget.as_millis()).unwrap_or(i64::MAX)),
                 profile: false,
@@ -472,6 +504,25 @@ impl<'s> UsageReports<'s> {
         }
         Ok(batches)
     }
+}
+
+/// The ingress sum of the delivered hours in `[$1, $2)` per `granularity`
+/// bucket and source, each delivered delta counted once.
+fn ingress_sql(granularity: UsageGranularity) -> String {
+    let unit = match granularity {
+        UsageGranularity::Hour => "hour",
+        UsageGranularity::Day => "day",
+    };
+    format!(
+        "SELECT date_trunc('{unit}', hour_start) AS bucket, source, \
+         sum(bytes_delta) AS bytes, sum(rows_delta) AS row_count, \
+         sum(object_count_delta) AS objects \
+         FROM (SELECT DISTINCT delivery_id, hour_start, source, bytes_delta, \
+         rows_delta, object_count_delta FROM {USAGE_HOURLY_TABLE} \
+         WHERE meter_version = {USAGE_METER_VERSION} \
+         AND hour_start >= $1 AND hour_start < $2) AS delivered \
+         GROUP BY 1, source"
+    )
 }
 
 /// The unavailable-read error, logged with its cause.

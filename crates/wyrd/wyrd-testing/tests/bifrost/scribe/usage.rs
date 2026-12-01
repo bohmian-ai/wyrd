@@ -9,7 +9,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use arrow::array::{Int64Array, RecordBatch, StringArray};
+use arrow::array::{AsArray as _, Int64Array, RecordBatch, StringArray};
 use arrow::datatypes::{DataType, Field, Schema};
 use chrono::{DurationRound as _, Utc};
 use uuid::Uuid;
@@ -20,12 +20,14 @@ use vala_bifrost_redux::namespaces::BifrostNamespace;
 use vala_sql::queries::usage::{DeliveryBounds, UsageCustody};
 use wyrd_client::usage::{Usage, UsageGranularity, UsageQuery, UsageReport, UsageSource};
 use wyrd_server::components::usage::projector::UsageProjector;
+use wyrd_server::components::usage::service::UsageReports;
 use wyrd_server::config::BifrostRuntimeRole;
 use wyrd_spec::DataTenantId;
 use wyrd_spec::accounting::AccountingPeriod;
 use wyrd_spec::auth::Sha256Hex;
 use wyrd_spec::storage::{ObjectDetail, ObjectState, UploadId};
 use wyrd_spec::tenant_policy::UsagePricingDocument;
+use wyrd_spec::usage::USAGE_HOURLY_TABLE;
 use wyrd_sql::queries::tenant_policies;
 use wyrd_storage::tenant_path;
 use wyrd_testing::StatementCapture;
@@ -145,8 +147,9 @@ async fn project_until(server: &WyrdTestServer, usage: &Usage, expected: u64) ->
 /// Accepted rows are counted once, at their logical size, through staging,
 /// publication, and delivery; a retried append, a second publication, and a
 /// second projection pass add nothing, stored files are reported apart and
-/// never as standalone object storage, the read is tenant-isolated, and a
-/// caller without `usage:read` is refused.
+/// never as standalone object storage, the read is tenant-isolated, a member
+/// holding only `usage:read` reads the summary but no raw usage or inventory
+/// table, and a caller without `usage:read` is refused.
 ///
 /// # Panics
 /// Panics when a total, isolation, or refusal differs from the story.
@@ -258,6 +261,34 @@ async fn accepted_rows_are_counted_once_and_read_by_their_tenant() {
         "another tenant never sees this tenant's usage or stored objects"
     );
 
+    server
+        .seed_role("usage_reader", &[wyrd_runtime::Permission::usage_read()])
+        .await
+        .expect("the usage-only role seeds");
+    let member = server
+        .bootstrap_service_in_tenant(tenant, &unique_table("usage_only"), &["usage_reader"])
+        .await
+        .expect("a usage-only member bootstraps");
+    let member = endpoint_client(&server, member.api_key().expect("service API key"));
+    let summary = read(&Usage::connect_with(&member).await.expect("usage connects")).await;
+    let admins = read(&usage).await;
+    assert_eq!(
+        (custom(&summary), summary.storage.standalone_bytes),
+        (custom(&admins), admins.storage.standalone_bytes),
+        "a member holding only usage:read reads the tenant's summary"
+    );
+    for table in [USAGE_HOURLY_TABLE, "bifrost.storage.objects"] {
+        let refused = wyrd_client::Bifrost::query_only(&member)
+            .sql(&format!("SELECT count(*) FROM {table}"), &[])
+            .await
+            .expect_err("the summary grants no raw table read");
+        assert_eq!(
+            wyrd_spec::error::WyrdError::from(&refused).code(),
+            "WYRD_PERMISSION_403_DENIED_RBAC",
+            "a usage-only member cannot query {table}"
+        );
+    }
+
     let unprivileged = server
         .bootstrap_service_in_tenant(tenant, &unique_table("usage_none"), &[])
         .await
@@ -288,6 +319,30 @@ async fn accepted_rows_are_counted_once_and_read_by_their_tenant() {
     assert_eq!(invalid.code(), "WYRD_SPEC_400_VALIDATION");
 
     server.shutdown().await.expect("the pod stops");
+}
+
+/// The `kind` rows of an EXPLAIN result, `logical_plan` or `physical_plan`,
+/// joined.
+///
+/// # Panics
+/// Panics when the result has no text `plan_type` or `plan` column.
+fn plan_text(plan: &[RecordBatch], kind: &str) -> String {
+    plan.iter()
+        .flat_map(|batch| {
+            let column = |name: &str| {
+                batch
+                    .column_by_name(name)
+                    .and_then(|column| column.as_string_opt::<i32>())
+                    .expect("an EXPLAIN text column")
+                    .clone()
+            };
+            let (kinds, texts) = (column("plan_type"), column("plan"));
+            (0..batch.num_rows())
+                .filter(|&row| kinds.value(row) == kind)
+                .map(|row| texts.value(row).to_owned())
+                .collect::<Vec<_>>()
+        })
+        .collect()
 }
 
 /// How many of the captured `statements` contain `needle`.
@@ -352,9 +407,10 @@ async fn price(server: &WyrdTestServer, tenant: DataTenantId) -> uuid::Uuid {
     row.revision
 }
 
-/// One usage read issues three report-owned PostgreSQL reads, the
-/// accounting start, the tenant's state, and its SYSTEM principal with the
-/// pricing pinned to the range's month in one statement, each once,
+/// One usage read issues exactly three report-owned PostgreSQL data reads,
+/// the accounting start, the tenant's state, and its SYSTEM principal with
+/// the pricing pinned to the range's month in one statement, each once and
+/// no other beside transaction control and Oracle's own cut reads,
 /// whatever its range or the tenant's inventory size and with pricing
 /// configured; a cold read looks up at most two table registrations and a
 /// warm read none; current storage is the same whatever range is selected;
@@ -421,6 +477,17 @@ async fn a_read_resolves_its_principal_state_and_accounting_start_once() {
                 .expect("the tenant reads its usage");
             stored.push(report.storage.standalone_bytes);
             let read = statements.take();
+            let data_reads = read
+                .iter()
+                .map(|(_, sql)| sql.trim_start())
+                .filter(|sql| sql.starts_with("SELECT") || sql.starts_with("WITH"))
+                .filter(|sql| !sql.contains("vala.oracle_read_table_cut"))
+                .count();
+            assert_eq!(
+                data_reads, 3,
+                "a {granularity:?} read over {objects} objects issues exactly three \
+                 report-owned data SELECTs beside Oracle's own cut reads: {read:#?}"
+            );
             assert_eq!(
                 (
                     count(&read, "SELECT accounting_start FROM vala.usage_accounting"),
@@ -719,11 +786,13 @@ async fn staged_summaries_survive_restart_and_an_ambiguous_publication_once() {
 /// other, as after a stalled projector or a recovered pod: two in hours of
 /// yesterday and one in the last hour of the day before. Each adds to its
 /// original hour, none lands in the hour it was recorded, and the daily read
-/// combines yesterday's two hours into one bucket.
+/// combines yesterday's two hours into one bucket. The executed daily sum
+/// opens only the published partition files of the days its range covers.
 ///
 /// # Panics
 /// Panics when a contribution cannot be recorded, a total lands in another
-/// hour or day, or a daily bucket is not the sum of its hours.
+/// hour or day, a daily bucket is not the sum of its hours, or a range opens
+/// a partition file outside its days.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires Postgres and object storage"]
 async fn late_summaries_update_their_original_hours_and_days() {
@@ -809,6 +878,39 @@ async fn late_summaries_update_their_original_hours_and_days() {
     assert_eq!(custom(&daily), (47, 3));
     assert_eq!(daily.total_bytes, 47, "nothing else was accepted");
 
+    server.flush_bifrost().await.expect("usage rows publish");
+    let files = server
+        .published_hot_files_for_test(tenant, BifrostNamespace::Audit.as_str(), "usage_hourly")
+        .await
+        .expect("published usage files are inspectable");
+    let reports = UsageReports::new(server.state());
+    for (from, to) in [(yesterday, today), (before, today), (before, yesterday)] {
+        let plan = reports
+            .explain_ingress(tenant, from, to)
+            .await
+            .expect("the ingress sum explains");
+        let executed = plan_text(&plan, "Plan with Metrics");
+        let opened: usize = executed
+            .split("files_opened=")
+            .nth(1)
+            .and_then(|rest| rest.split(',').next())
+            .and_then(|count| count.parse().ok())
+            .expect("the scan reports the files it opened");
+        let in_range = files
+            .iter()
+            .filter(|file| (from..to).contains(&file.promotion_record.partition.time.start_utc()))
+            .count();
+        assert!(
+            0 < in_range && in_range < files.len(),
+            "{from}..{to} selects some of the {} daily partition files",
+            files.len()
+        );
+        assert_eq!(
+            opened, in_range,
+            "the ingress sum over {from}..{to} opens only its days' partition files: {executed}"
+        );
+    }
+
     server.shutdown().await.expect("the pod stops");
 }
 
@@ -820,9 +922,14 @@ async fn late_summaries_update_their_original_hours_and_days() {
 /// however many tables the tenant holds, and a repeated read of unchanged
 /// snapshots reads no metadata document again.
 ///
+/// Each read is one HTTP request that lists no object, and adding 49
+/// inventory objects adds fewer than 49 object HEADs: the scans read the
+/// inventory's files, never each recorded object.
+///
 /// # Panics
 /// Panics when the cluster cannot start, telemetry cannot be read, or a read
-/// issues another number of queries, cuts, or metadata reads.
+/// issues another number of queries, cuts, metadata reads, HTTP requests,
+/// listings, or per-object HEADs.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires Postgres and object storage"]
 async fn a_read_issues_three_queries_whatever_its_range_sources_or_inventory() {
@@ -854,6 +961,8 @@ async fn a_read_issues_three_queries_whatever_its_range_sources_or_inventory() {
     project_until(server, &usage, 3 * BYTES).await;
 
     let telemetry = cluster.telemetry();
+    let probe = server.object_reads_for_test();
+    let mut heads_by_inventory = Vec::new();
     for recorded in [1, 49] {
         record_objects(server, tenant, recorded, 100).await;
         server.flush_bifrost().await.expect("accepted rows publish");
@@ -868,6 +977,7 @@ async fn a_read_issues_three_queries_whatever_its_range_sources_or_inventory() {
             let checkpoint = telemetry.checkpoint().expect("telemetry reads");
             reset_cut_reads_for_test();
             reset_metadata_reads_for_test();
+            let (heads, listings) = (probe.heads(), probe.listings());
             usage
                 .read(&UsageQuery {
                     from,
@@ -876,14 +986,22 @@ async fn a_read_issues_three_queries_whatever_its_range_sources_or_inventory() {
                 })
                 .await
                 .expect("the tenant reads its usage");
-            let queries: f64 = telemetry
-                .delta_since(&checkpoint)
-                .expect("telemetry reads")
-                .metrics
-                .iter()
-                .filter(|sample| sample.family == "oracle_query_profiles_total")
-                .map(|sample| sample.value)
-                .sum();
+            let delta = telemetry.delta_since(&checkpoint).expect("telemetry reads");
+            let sum = |family: &str| -> f64 {
+                delta
+                    .metrics
+                    .iter()
+                    .filter(|sample| sample.family == family)
+                    .map(|sample| sample.value)
+                    .sum()
+            };
+            assert!(
+                (sum("wyrd_http_requests_total") - 1.0).abs() < 0.5,
+                "a read is one HTTP request"
+            );
+            assert_eq!(probe.listings(), listings, "a read lists no objects");
+            heads_by_inventory.push((recorded, probe.heads() - heads));
+            let queries = sum("oracle_query_profiles_total");
             assert!(
                 (queries - 3.0).abs() < 0.5,
                 "a {granularity:?} read from {from} issues three queries, not {queries}"
@@ -897,6 +1015,124 @@ async fn a_read_issues_three_queries_whatever_its_range_sources_or_inventory() {
             );
         }
     }
+    let most = |inventory: usize| {
+        heads_by_inventory
+            .iter()
+            .filter(|(recorded, _)| *recorded == inventory)
+            .map(|(_, heads)| *heads)
+            .max()
+            .unwrap_or_default()
+    };
+    assert!(
+        most(49).saturating_sub(most(1)) < 49,
+        "a read's object HEADs follow the inventory's files, never one per \
+         recorded object: {heads_by_inventory:?}"
+    );
 
     cluster.shutdown().await.expect("the cluster stops");
+}
+
+/// The background budget refresh measures a tenant's month of accepted
+/// ingress exactly as its Usage report sums that month.
+///
+/// The tenant's rows are accepted and recorded; its administrator then
+/// configures a monthly ingress budget over HTTP. The production refresh
+/// worker measures the tenant under the new revision, and the month it
+/// measured carries the same bytes the report returns for that UTC month.
+///
+/// # Panics
+/// Panics when the pod cannot start, a write or read fails, the refresh
+/// never publishes a measurement of the revision, or the two months differ.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires Postgres and object storage"]
+async fn the_budget_refresh_measures_the_reports_month_of_ingress() {
+    let server = WyrdTestServer::start_bound().await.expect("the pod starts");
+    let tenant = server.data_tenant_id();
+    let table = register(&server, tenant).await;
+    let client = endpoint_client(&server, &tenant_key(&server, tenant).await);
+    let usage = Usage::connect_with(&client).await.expect("usage connects");
+    append_batch(&client, &table, Uuid::now_v7(), &rows())
+        .await
+        .expect("the rows are accepted");
+    project_until(&server, &usage, BYTES).await;
+
+    let operator = server.operator_pool();
+    let policies = &server.state().tenant_policies;
+    let before = policies
+        .budgets(&operator, tenant)
+        .await
+        .expect("budgets read")
+        .expect("the tenant exists");
+    let wyrd_testing::Bootstrap::User { jwt, .. } = server
+        .bootstrap_user("usage-budget-admin", &["admin"])
+        .await
+        .expect("the administrator bootstraps")
+    else {
+        panic!("user bootstrap returned a non-user principal");
+    };
+    let response = server
+        .oneshot_authenticated(
+            &jwt,
+            axum::http::Request::builder()
+                .method(axum::http::Method::PUT)
+                .uri("/v1/tenant/policy/resources")
+                .header("content-type", "application/json")
+                .body(axum::body::Body::from(
+                    serde_json::json!({
+                        "expected_revision": before.revision,
+                        "resources": { "bifrost_ingress": {
+                            "period": "calendar_month_utc", "bytes": 1_000_000_000_u64,
+                        } },
+                    })
+                    .to_string(),
+                ))
+                .expect("the policy request builds"),
+        )
+        .await
+        .expect("the policy request responds");
+    let status = response.status();
+    let body = axum::body::to_bytes(response.into_body(), 1 << 20)
+        .await
+        .expect("the policy body reads");
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+    let revision = serde_json::from_slice::<serde_json::Value>(&body).expect("the policy is JSON")
+        ["revision"]
+        .clone();
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    let measured = loop {
+        let budgets = policies
+            .budgets(&operator, tenant)
+            .await
+            .expect("budgets read")
+            .expect("the tenant exists");
+        if serde_json::json!(budgets.revision) == revision
+            && let Some(month) = budgets
+                .snapshot
+                .as_ref()
+                .and_then(|snapshot| snapshot.ingress_month.clone())
+        {
+            break month;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the refresh worker measures the tenant under its new revision"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    let report = usage
+        .read(&UsageQuery {
+            from: measured.from,
+            to: measured.to,
+            granularity: UsageGranularity::Day,
+        })
+        .await
+        .expect("the tenant reads its month");
+    assert!(custom(&report).0 >= BYTES, "the month holds the rows");
+    assert_eq!(
+        measured.bytes, report.total_bytes,
+        "the budget and the report measure the month alike"
+    );
+
+    server.shutdown().await.expect("the pod stops");
 }

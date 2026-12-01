@@ -49,6 +49,21 @@ test("a caller without usage:read is refused", async ({ server }) => {
   await expect(writer.read(hours(2))).rejects.toMatchObject({ code: "WYRD_PERMISSION_403_DENIED_RBAC" });
 });
 
+test("a member holding only usage:read reads the report but never the rows behind it", async ({ server }) => {
+  const client = WyrdClient.connect({ credential: server.scopedApiKey("usage_reader", ["usage:read"]) });
+  const report = await (await Usage.connect({ client })).read(hours(2));
+  const admins = await (await Usage.connect()).read(hours(2));
+
+  expect(report.totals).toEqual(admins.totals);
+  expect(report.storage.standalone_bytes).toBe(admins.storage.standalone_bytes);
+  const bifrost = await Bifrost.connect({ client });
+  for (const table of ["bifrost.system.usage_hourly", "bifrost.storage.objects"]) {
+    await expect(bifrost.sql(`SELECT count(*) FROM ${table}`)).rejects.toMatchObject({
+      code: "WYRD_PERMISSION_403_DENIED_RBAC",
+    });
+  }
+});
+
 /** The UTC day `at` falls in, as the wire spells a bucket start. */
 function dayStart(at: number): string {
   return `${new Date(at).toISOString().slice(0, 10)}T00:00:00Z`;

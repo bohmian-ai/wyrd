@@ -6535,7 +6535,9 @@ async fn upload_completed_at(server: &WyrdTestServer, upload_id: Uuid) -> DateTi
 /// the upload still leaves one listed file; the file and its envelope are
 /// stored once each. A standalone File upload adds exactly its bytes to
 /// current standalone storage and nothing to accepted ingress, which has no
-/// object-content category. An object bound to no Card counts once whatever
+/// object-content category; this artifact-only tenant accepts no typed ingress
+/// at all, only managed bookkeeping, while physical storage holds its content.
+/// An object bound to no Card counts once whatever
 /// its replays until a deletion names its path. The aggregates' selected
 /// plans each read the inventory through one scan. An object completed 120
 /// days ago, published in its own old day partition, still counts in current
@@ -6605,6 +6607,20 @@ async fn deleted_objects_survive_completion_replay() {
             .iter()
             .all(|total| total["source"] != "object_content"),
         "no ingress category counts object content: {usage}"
+    );
+    assert!(
+        usage["totals"]
+            .as_array()
+            .expect("totals list")
+            .iter()
+            .filter(|total| total["source"] != "other_managed")
+            .all(|total| total["bytes"] == 0 && total["rows"] == 0),
+        "an artifact-only tenant accepts no typed ingress; only its managed \
+         bookkeeping counts: {usage}"
+    );
+    assert!(
+        usage["storage"]["stored_bytes"].as_u64() >= Some(card_bytes + file_bytes),
+        "physical storage holds the standalone content and Bifrost's own files: {usage}"
     );
 
     let file_path = || {

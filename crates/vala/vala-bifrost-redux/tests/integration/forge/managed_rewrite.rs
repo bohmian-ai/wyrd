@@ -778,12 +778,14 @@ async fn managed_rewrite_scaled_geometry_has_no_legacy_file_or_group_ceiling() {
 /// present in the store, byte for byte; and the object store was never asked to
 /// delete anything at all. A pinned cut that still names an input can therefore
 /// keep reading it until retention and cleanup independently permit deletion.
+/// The rewrite also records no accepted ingress: the tenant's usage
+/// contributions are exactly those its sealed rows' publications recorded.
 ///
 /// # Panics
 ///
 /// Panics when the rewrite publishes no snapshot or more than one, when an
 /// input survives in the live cut, when an input object was mutated or removed,
-/// or when compaction issued any delete.
+/// when compaction issued any delete, or when it recorded accepted ingress.
 #[tokio::test]
 async fn compaction_publishes_replacements_without_deleting_inputs() {
     let promoted = PromotedRewriteFixture::start_unpromoted("rewrite_nondestructive").await;
@@ -810,10 +812,20 @@ async fn compaction_publishes_replacements_without_deleting_inputs() {
         .expect("the promoted table has a current snapshot");
     let digests_before = promoted.fixture.object_digests().await;
     let deletes_before = object_store.deletes();
+    let contributions_before = usage_contributions(&promoted).await;
+    assert!(
+        !contributions_before.is_empty(),
+        "the sealed rows' publications recorded their accepted ingress"
+    );
 
     supervisor.restart_worker();
     supervisor.run_one_success().await;
     supervisor.shutdown().await;
+    assert_eq!(
+        usage_contributions(&promoted).await,
+        contributions_before,
+        "compaction rewrites files without recording any accepted ingress"
+    );
 
     let after = promoted.load_table().await;
     // One snapshot per admitted plan: each plan publishes independently, so
@@ -865,6 +877,23 @@ async fn compaction_publishes_replacements_without_deleting_inputs() {
         deletes_before, 0,
         "nothing before the rewrite deleted either"
     );
+}
+
+/// The fixture tenant's recorded ingress contributions, as publication
+/// identity and metered entries, in identity order.
+///
+/// # Panics
+///
+/// Panics when the read-only inspection fails.
+async fn usage_contributions(promoted: &PromotedRewriteFixture) -> Vec<(i64, i64, String)> {
+    sqlx::query_as(
+        "SELECT wal_lsn_min, wal_lsn_max, entries::text FROM vala.usage_contributions \
+         WHERE data_tenant_id = $1 ORDER BY node_id, writer_epoch, wal_lsn_min, wal_lsn_max",
+    )
+    .bind(promoted.fixture.tenant.as_uuid())
+    .fetch_all(promoted.fixture.operator_pool.pool())
+    .await
+    .expect("usage contributions read")
 }
 
 /// Rows in every staged object the small-files scenario seals.

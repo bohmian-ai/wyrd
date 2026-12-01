@@ -30,8 +30,9 @@ use wyrd_spec::vala::api::PhysicalLayoutWire;
 /// bound to a Card dominates every completion row of that Card, earlier or
 /// replayed later, and the Card deletion also records one such row at its
 /// envelope path. `intake_id` is the stable identity of the object's one
-/// logical intake, set only by the writer that accepted its bytes; the usage
-/// meter counts an object's content once, from its intake row. `recorded_at`
+/// logical intake, set only by the writer that accepted its bytes; object
+/// content is never ingress, and storage accounting reads each physical
+/// object's latest recorded state. `recorded_at`
 /// is the confirmed-effect instant, preserved by a replayed intake. Only the
 /// server writes the table; Gate refuses public appends.
 pub struct ObjectsTable;

@@ -42,7 +42,6 @@ use crate::vortex::bloom::WyrdBloom;
 use crate::vortex::edition::BloomColumn;
 use crate::vortex::edition::initialize;
 use crate::vortex::edition::wyrd_table_strategy;
-use crate::vortex::list::WyrdList;
 use crate::vortex::variant::WyrdVariant;
 
 /// A file metadata key for the round trip; the embedder owns real keys.
@@ -94,7 +93,7 @@ fn layout_ids(layout: &LayoutRef, ids: &mut Vec<String>) -> VortexResult<()> {
     Ok(())
 }
 
-/// A file written with the Wyrd edition uses all three owned layouts, keeps its keyed metadata,
+/// A file written with the Wyrd edition uses both owned layouts and the native list layout, keeps its keyed metadata,
 /// reads back the rows written, and prunes by the Bloom filter.
 #[tokio::test]
 async fn test_file_round_trip_uses_owned_layouts() -> VortexResult<()> {
@@ -109,7 +108,7 @@ async fn test_file_round_trip_uses_owned_layouts() -> VortexResult<()> {
         .open_buffer(bytes)?;
     let mut ids = Vec::new();
     layout_ids(file.footer().layout(), &mut ids)?;
-    for owned in [WyrdBloom.id(), WyrdList.id(), WyrdVariant.id()] {
+    for owned in [WyrdBloom.id(), WyrdVariant.id(), "vortex.list".into()] {
         assert!(ids.contains(&owned.to_string()), "{owned} not in {ids:?}");
     }
     assert_eq!(

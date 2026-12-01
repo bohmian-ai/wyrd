@@ -2,7 +2,6 @@
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
 use std::sync::Arc;
-use std::sync::LazyLock;
 use std::sync::Mutex;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
@@ -21,7 +20,6 @@ use vortex::error::VortexResult;
 use vortex::error::vortex_err;
 
 use vortex::io::session::RuntimeSession;
-use vortex::io::session::RuntimeSessionExt;
 use vortex::layout::segments::SegmentFuture;
 use vortex::layout::segments::SegmentId;
 use vortex::layout::segments::SegmentSink;
@@ -29,8 +27,6 @@ use vortex::layout::segments::SegmentSource;
 use vortex::layout::sequence::SequenceId;
 use vortex::layout::session::LayoutSession;
 use vortex::session::VortexSession;
-
-pub static SESSION: LazyLock<VortexSession> = LazyLock::new(|| new_session().with_tokio());
 
 pub fn new_session() -> VortexSession {
     let session = VortexSession::empty()

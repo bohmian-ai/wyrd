@@ -18,7 +18,6 @@
 pub mod bloom;
 pub mod edition;
 pub mod evidence;
-pub mod list;
 pub mod promoted_object;
 pub mod seal;
 #[cfg(test)]
@@ -65,9 +64,9 @@ pub use seal::{
 /// File extension of every Bifrost Vortex object.
 pub const VORTEX_EXTENSION: &str = "vortex";
 
-/// The owned structural layouts every Bifrost Vortex writer routes through,
+/// The structural layouts every Bifrost Vortex writer routes through,
 /// exactly the members of [`WYRD_2026_11_0`].
-pub(crate) const WRITTEN_LAYOUTS: [&str; 3] = ["wyrd.bloom.v1", "wyrd.list.v1", "wyrd.variant.v1"];
+pub(crate) const WRITTEN_LAYOUTS: [&str; 3] = ["vortex.list", "wyrd.bloom.v1", "wyrd.variant.v1"];
 
 /// The frozen core edition every Bifrost Vortex writer enables.
 const CORE_EDITION: EditionId = CORE_2026_08_3;

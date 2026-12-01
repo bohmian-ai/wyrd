@@ -31,8 +31,6 @@ use vortex::session::VortexSession;
 
 use crate::vortex::bloom::WyrdBloom;
 use crate::vortex::bloom::writer::WyrdBloomStrategy;
-use crate::vortex::list::WyrdList;
-use crate::vortex::list::writer::WyrdListStrategy;
 use crate::vortex::variant::WyrdVariant;
 use crate::vortex::variant::get::WyrdVariantGet;
 use crate::vortex::variant::writer::WyrdVariantStrategy;
@@ -48,7 +46,9 @@ so a Vortex upgrade cannot change how stored evidence decodes.",
 /// The November 2026 `wyrd` edition.
 pub const WYRD_2026_11_0: EditionId = EditionId::new("wyrd", 2026, 11, 0);
 
-/// The layouts that [`WYRD_2026_11_0`] adds to the `wyrd` family.
+/// The layouts that [`WYRD_2026_11_0`] adds to the `wyrd` family. Upstream's own `vortex.list`
+/// layout joins it too, so the writer decomposes lists natively without enabling the preview
+/// edition's other components.
 pub static DECLARATION: EditionDeclaration = EditionDeclaration {
     edition: Edition {
         id: WYRD_2026_11_0,
@@ -57,7 +57,7 @@ pub static DECLARATION: EditionDeclaration = EditionDeclaration {
     },
     added: &[
         EditionMember::layout(&"wyrd.bloom.v1"),
-        EditionMember::layout(&"wyrd.list.v1"),
+        EditionMember::layout(&"vortex.list"),
         EditionMember::layout(&"wyrd.variant.v1"),
     ],
 };
@@ -75,7 +75,6 @@ pub static DECLARATION: EditionDeclaration = EditionDeclaration {
 pub fn initialize(session: &VortexSession) -> VortexResult<()> {
     let layouts = session.layouts();
     layouts.register(&WyrdBloom as &dyn LayoutPlugin);
-    layouts.register(&WyrdList as &dyn LayoutPlugin);
     layouts.register(&WyrdVariant as &dyn LayoutPlugin);
     drop(layouts);
     session.scalar_fns().register(WyrdVariantGet);
@@ -117,11 +116,12 @@ impl BloomColumn {
     }
 }
 
-/// Route `table`'s Variant and list streams through the Wyrd layouts and wrap each of `blooms`
-/// in a `wyrd.bloom.v1` writer around the table's leaf strategy.
+/// Route `table`'s Variant streams through the Wyrd layout and wrap each of `blooms` in a
+/// `wyrd.bloom.v1` writer around the table's leaf strategy.
 ///
-/// Pass this to the file writer's table customizer. Variant children and list elements are
-/// written through the same dispatcher, so nested fields get the ordinary field writers.
+/// Pass this to the file writer's table customizer. Variant children are written through the
+/// same dispatcher, so nested fields get the ordinary field writers; lists take the native
+/// `vortex.list` writer that the enabled edition selects.
 pub fn wyrd_table_strategy(table: TableStrategy, blooms: &[BloomColumn]) -> TableStrategy {
     let mut table =
         table.with_structural_factory(|dtype, table| -> Option<Arc<dyn LayoutStrategy>> {
@@ -129,13 +129,6 @@ pub fn wyrd_table_strategy(table: TableStrategy, blooms: &[BloomColumn]) -> Tabl
                 DType::Variant(_) => {
                     Some(Arc::new(WyrdVariantStrategy::new(Arc::new(table.clone()))))
                 }
-                DType::List(..) => Some(Arc::new(
-                    WyrdListStrategy::default()
-                        .with_elements(Arc::new(table.clone()))
-                        .with_offsets(Arc::clone(table.leaf()))
-                        .with_validity(Arc::clone(table.validity()))
-                        .with_fallback(Arc::clone(table.leaf())),
-                )),
                 _ => None,
             }
         });

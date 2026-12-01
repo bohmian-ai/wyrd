@@ -928,7 +928,7 @@ type OverviewSignal = 'traces' | 'logs';
 /**
  * The Observe Overview's reads over one 24-hour range: `checkout` sends nine
  * root spans in production, one failing, and `inventory` serves nine of its
- * own; `ledger` sends logs. Each signal named in `refuse` answers its reads
+ * own, two distinct traced Services; `ledger` sends logs. Each signal named in `refuse` answers its reads
  * with that problem instead, and `empty` answers every read with no rows.
  * `late` moves every trace record to that instant.
  */
@@ -939,6 +939,7 @@ export function overviewExecutor(refuse: Partial<Record<OverviewSignal, { code: 
   const rows = (...each: unknown[][]) => (empty ? [] : each);
   const answer = (sql: string): QueryResult => {
     if (sql.includes('bifrost.logs.records')) return result([n('error_logs'), n('records')], [empty ? [0, 0] : [1, 2]]);
+    if (sql.includes('count(DISTINCT service_name)')) return result([n('services')], [[empty ? 0 : 2]]);
     if (sql.startsWith('SELECT DISTINCT service_name')) return result([col('service_name')], rows(['checkout'], ['inventory']));
     if (sql.startsWith('SELECT DISTINCT deployment_environment')) return result([col('deployment_environment')], rows(['production']));
     if (sql.includes('AS environment')) return result([col('at', NS), col('environment'), n('requests')], rows([at, 'production', 9]));
@@ -951,7 +952,10 @@ export function overviewExecutor(refuse: Partial<Record<OverviewSignal, { code: 
         rows(['e'.repeat(30) + '08', 'a000000000000008', 'POST /checkout', 'checkout', 'production', at, 100, 'failed POST /checkout'])
       );
     if (sql.includes('GROUP BY service_name'))
-      return result([col('service_name'), col('service_version'), col('deployment_environment'), n('requests'), n('errors'), f('p95_ms')], rows(['checkout', 'v1.0.0', 'production', 9, 1, 110], ['inventory', 'v3.2.0', 'production', 9, 0, 20]));
+      return result(
+        [col('service_name'), col('service_version'), col('deployment_environment'), n('requests'), n('errors'), f('error_rate'), f('p95_ms')],
+        rows(['checkout', 'v1.0.0', 'production', 9, 1, 11.1, 110], ['inventory', 'v3.2.0', 'production', 9, 0, 0, 20])
+      );
     throw new Error(`overviewExecutor has no answer for ${sql}`);
   };
   return {

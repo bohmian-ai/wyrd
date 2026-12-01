@@ -684,127 +684,190 @@ metered('gateway usage stats count tokens apart from calls and never add currenc
   view.unmount();
 });
 
+/** Every section of a loaded Overview, settled, and the Bifrost reads that loading issued. */
+async function settledOverview(input: Parameters<typeof loadObserveOverview>[0], context: Parameters<typeof loadObserveOverview>[1]) {
+  const reads: WireRequest[] = [];
+  const counted = { ...context, executor: { run: ((batch, signal) => (reads.push(...batch), context.executor.run(batch, signal))) as typeof context.executor.run } };
+  const loaded = loadObserveOverview(input, counted);
+  const [requests, errorRate, latency, totals, logTotals, services, serviceCount, failures, serviceChoices, environmentChoices] = await Promise.all([
+    loaded.requests,
+    loaded.errorRate,
+    loaded.latency,
+    loaded.totals,
+    loaded.logTotals,
+    loaded.services,
+    loaded.serviceCount,
+    loaded.failures,
+    loaded.choices.services,
+    loaded.choices.environments
+  ]);
+  return { reads, requests, errorRate, latency, totals, logTotals, services, serviceCount, failures, choices: { services: serviceChoices, environments: environmentChoices } };
+}
+
+/** The `names` cells of every row of a populated section. */
+function overviewCells(result: { state: string; data?: QueryResult }, ...names: string[]) {
+  expect(result.state, JSON.stringify(result)).toBe('populated');
+  const index = names.map((name) => result.data!.columns.findIndex((column) => column.name === name));
+  return result.data!.rows.map((row) => index.map((at) => row[at]));
+}
+
 test('Overview counts each observed root once and each Service its own entry spans', async ({ server }) => {
   const key = server.bootstrapServiceInTenant(server.seedTenant('ui-overview'), ['admin'], 'ui-overview-admin');
   await seedOverview(server, key);
   const context = { executor: nodeExecutor(WyrdClient.connect({ credential: key })), range: OVERVIEW_RANGE };
-  const cells = (result: { state: string; data?: QueryResult }, ...names: string[]) => {
-    expect(result.state, JSON.stringify(result)).toBe('populated');
-    const index = names.map((name) => result.data!.columns.findIndex((column) => column.name === name));
-    return result.data!.rows.map((row) => index.map((at) => row[at]));
-  };
+  const cells = overviewCells;
   // ten observed roots, not the 29 spans their traces hold nor the retried export's copy.
-  await vi.waitFor(async () => expect(cells((await loadObserveOverview({}, context)).totals, 'requests')).toEqual([[10]]), { timeout: 30_000 });
-  const all = await loadObserveOverview({}, context);
+  await vi.waitFor(async () => expect(cells(await loadObserveOverview({}, context).totals, 'requests')).toEqual([[10]]), { timeout: 30_000 });
+  const all = await settledOverview({}, context);
+  // Ten plain Bifrost reads, one per section, chart, count and selector.
+  expect(all.reads.map((read) => read.op)).toEqual(Array(10).fill('bifrost.query'));
   // errors and latency come from the same roots; pooled p50 is the 100 ms most roots took, never a mean of medians.
   expect(cells(all.totals, 'requests', 'errors', 'error_rate', 'p50_ms')).toEqual([[10, 2, 20, 100]]);
+  // Buckets start at the range start: 01:00 and 03:00 are whole 15-minute buckets from 00:00.
   expect(cells(all.requests.result, 'at', 'environment', 'requests')).toEqual([
     [expect.stringMatching(/^2026-10-20T01:00:00/), 'production', 9],
     [expect.stringMatching(/^2026-10-20T03:00:00/), 'staging', 1]
   ]);
   expect(cells(all.errorRate.result, 'error_rate').map(([rate]) => Number(rate).toFixed(2))).toEqual(['11.11', '100.00']);
   expect(cells(all.latency.result, 'p50', 'p95')).toEqual([[100, 100], [1000, 1000]]);
-  // Each Service counts its own entry spans: checkout its roots, inventory the server spans it answered, never checkout's internal span.
+  // Each Service counts its own entry spans, highest error rate first: checkout its roots, inventory the server spans it answered, never checkout's internal span.
   expect(cells(all.services, 'service_name', 'service_version', 'deployment_environment', 'requests', 'errors')).toEqual([
-    ['checkout', '1.0.0', 'production', 9, 1],
     ['checkout', 'v1.1.0', 'staging', 1, 1],
+    ['checkout', '1.0.0', 'production', 9, 1],
     ['inventory', 'v3.2.0', 'production', 9, 0]
   ]);
+  expect(cells(all.services, 'error_rate').map(([rate]) => Number(rate).toFixed(2))).toEqual(['100.00', '11.11', '0.00']);
+  // checkout in two versions and environments is one traced Service.
+  expect(cells(all.serviceCount, 'services')).toEqual([[2]]);
   expect(cells(all.logTotals, 'error_logs', 'records')).toEqual([[1, 2]]);
   expect(cells(all.failures, 'trace_id', 'service_name', 'status_message')).toEqual([
     [`${'e'.repeat(30)}09`, 'checkout', 'failed POST /checkout'],
     [`${'e'.repeat(30)}08`, 'checkout', 'failed POST /checkout']
   ]);
   // The choices stay the whole range's traced Services and environments, whatever the selection.
-  const staging = await loadObserveOverview({ environment: 'staging' }, context);
+  const staging = await settledOverview({ environment: 'staging' }, context);
   expect(cells(staging.totals, 'requests', 'errors', 'p50_ms')).toEqual([[1, 1, 1000]]);
   expect(cells(staging.services, 'service_name', 'deployment_environment')).toEqual([['checkout', 'staging']]);
+  expect(cells(staging.serviceCount, 'services')).toEqual([[1]]);
   expect(staging.logTotals.state).toBe('empty');
   expect(cells(staging.choices.services, 'service_name')).toEqual([['checkout'], ['inventory']]);
   expect(cells(staging.choices.environments, 'deployment_environment')).toEqual([['production'], ['staging']]);
   // A Service that starts no trace has requests of its own and no roots.
-  const inventory = await loadObserveOverview({ service: 'inventory' }, context);
+  const inventory = await settledOverview({ service: 'inventory' }, context);
   expect(inventory.totals.state).toBe('empty');
   expect(cells(inventory.services, 'service_name', 'requests')).toEqual([['inventory', 9]]);
-  // Another tenant's principal reads none of it.
+  expect(cells(inventory.serviceCount, 'services')).toEqual([[1]]);
+  // Another tenant's principal reads none of it: its Service count is a counted zero.
   const other = server.bootstrapServiceInTenant(server.seedTenant('ui-overview-other'), ['admin'], 'ui-overview-other-admin');
-  const foreign = await loadObserveOverview({}, { ...context, executor: nodeExecutor(WyrdClient.connect({ credential: other })) });
+  const foreign = await settledOverview({}, { ...context, executor: nodeExecutor(WyrdClient.connect({ credential: other })) });
   expect([foreign.totals.state, foreign.services.state, foreign.logTotals.state, foreign.failures.state, foreign.choices.services.state]).toEqual(['empty', 'empty', 'empty', 'empty', 'empty']);
+  expect(cells(foreign.serviceCount, 'services')).toEqual([[0]]);
+  expect(foreign.reads).toHaveLength(10);
 });
 
-test('Overview latency is exact and its Services list stops at its bound', async ({ server }) => {
+test('Overview percentiles approximate their own roots, and its twelve-row preview never caps the Service count', async ({ server }) => {
   const key = server.bootstrapServiceInTenant(server.seedTenant('ui-overview-scale'), ['admin'], 'ui-overview-scale-admin');
-  const resource = (service: string, version: string) => ({
+  const resource = (service: string, version: string, environment: string) => ({
     attributes: [
       { key: 'service.name', value: { stringValue: service } },
       { key: 'service.version', value: { stringValue: version } },
-      { key: 'deployment.environment', value: { stringValue: 'production' } }
+      { key: 'deployment.environment', value: { stringValue: environment } }
     ]
   });
   const scope = { name: 'wyrd-ui-overview-scale' };
-  // Unequal single-span roots: five from fast at 01:00 and three from slow at 03:00, every duration in whole milliseconds.
-  const durations = { fast: [12, 30, 47, 95, 160], slow: [210, 333, 870] };
-  const span = (n: number, at: string, ms: number, parent?: string) => ({
-    traceId: `f${String(n).padStart(31, '0')}`,
-    spanId: `f${String(n).padStart(15, '0')}`,
-    ...(parent ? { parentSpanId: parent } : {}),
-    name: 'GET /',
-    kind: 2,
-    startTimeUnixNano: nanos(at),
-    endTimeUnixNano: String(BigInt(nanos(at)) + BigInt(ms) * 1_000_000n),
-    status: { code: 1 }
-  });
-  // 201 more Services, named like real workers, each answer one server span inside a trace they do not start.
-  const workers = Array.from({ length: OVERVIEW_SERVICES + 1 }, (_, n) => `payments-reconciliation-worker-${String(n).padStart(3, '0')}`);
+  /** One span of `ms` milliseconds, `step` quarter-seconds after `at`, failing when `failing`. */
+  const span = (n: number, at: string, step: number, ms: number, failing: boolean, parent?: string) => {
+    const start = BigInt(Date.parse(at) + step * 250) * 1_000_000n;
+    return {
+      traceId: `f${n.toString(16).padStart(31, '0')}`,
+      spanId: `f${n.toString(16).padStart(15, '0')}`,
+      ...(parent ? { parentSpanId: parent } : {}),
+      name: 'GET /',
+      kind: 2,
+      startTimeUnixNano: String(start),
+      endTimeUnixNano: String(start + BigInt(ms) * 1_000_000n),
+      status: { code: failing ? 2 : 1 }
+    };
+  };
+  // Unequal root populations: 120 fast roots at 01:00, a quarter failing; 80 slow roots at 03:00, every tenth failing; fast 2.0.0 in staging, two roots, one failing.
+  type Seeded = { name: string; version: string; environment: string; ms: number; failing: boolean; root: boolean; bucket?: number };
+  const seeded: Seeded[] = [
+    ...Array.from({ length: 120 }, (_, n) => ({ name: 'fast', version: '1.0.0', environment: 'production', ms: 5 + ((n * 37) % 190), failing: n % 4 === 0, root: true, bucket: 0 })),
+    ...Array.from({ length: 80 }, (_, n) => ({ name: 'slow', version: '1.0.0', environment: 'production', ms: 200 + ((n * 53) % 1700), failing: n % 10 === 0, root: true, bucket: 1 })),
+    ...[40, 900].map((ms, n) => ({ name: 'fast', version: '2.0.0', environment: 'staging', ms, failing: n === 1, root: true, bucket: 2 })),
+    // 13 more Services, named like real workers, each answering one server span inside a trace it does not start; every third fails.
+    ...Array.from({ length: 13 }, (_, n) => ({ name: `payments-reconciliation-worker-${String(n).padStart(2, '0')}`, version: '1.0.0', environment: 'production', ms: 5, failing: n % 3 === 0, root: false }))
+  ];
+  const at = ['2026-10-20T01:00:00Z', '2026-10-20T03:00:00Z', '2026-10-20T04:00:00Z'];
+  const groups = Map.groupBy(seeded.map((each, n) => ({ ...each, n })), (each) => JSON.stringify([each.name, each.version, each.environment]));
   await exportOtlp(server, key, '/v1/traces', {
-    resourceSpans: [
-      { resource: resource('fast', '1.0.0'), scopeSpans: [{ scope, spans: durations.fast.map((ms, n) => span(n, `2026-10-20T01:00:0${n}Z`, ms)) }] },
-      { resource: resource('slow', '1.0.0'), scopeSpans: [{ scope, spans: durations.slow.map((ms, n) => span(10 + n, `2026-10-20T03:00:0${n}Z`, ms)) }] },
-      ...workers.map((name, n) => ({ resource: resource(name, '1.0.0'), scopeSpans: [{ scope, spans: [span(1000 + n, '2026-10-20T02:00:00Z', 5, 'a000000000000001')] }] }))
-    ]
+    resourceSpans: [...groups.entries()].map(([identity, spans]) => {
+      const [name, version, environment] = JSON.parse(identity) as string[];
+      return { resource: resource(name, version, environment), scopeSpans: [{ scope, spans: spans.map((each) => span(each.n, each.root ? at[each.bucket!] : '2026-10-20T02:00:00Z', each.n, each.ms, each.failing, each.root ? undefined : 'a000000000000001')) }] };
+    })
   });
   server.flushBifrost();
 
-  const batches: number[] = [];
-  const client = nodeExecutor(WyrdClient.connect({ credential: key }));
-  const context = { executor: { run: ((batch, signal) => (batches.push(batch.length), client.run(batch, signal))) as typeof client.run }, range: OVERVIEW_RANGE };
-  const cells = (result: { state: string; data?: QueryResult }, ...names: string[]) => {
-    expect(result.state, JSON.stringify(result)).toBe('populated');
-    const index = names.map((name) => result.data!.columns.findIndex((column) => column.name === name));
-    return result.data!.rows.map((row) => index.map((at) => row[at]));
-  };
-  // Continuous percentiles, interpolated between the two nearest sorted durations by a weight Bifrost keeps to six decimal places.
-  const percentile = (values: readonly number[], share: number) => {
+  const context = { executor: nodeExecutor(WyrdClient.connect({ credential: key })), range: OVERVIEW_RANGE };
+  const cells = overviewCells;
+  const roots = seeded.filter((each) => each.root);
+  await vi.waitFor(async () => expect(cells(await loadObserveOverview({}, context).totals, 'requests')).toEqual([[roots.length]]), { timeout: 30_000 });
+  const all = await settledOverview({}, context);
+  // The same ten reads at 202 roots and 16 Service versions as at ten roots and three.
+  expect(all.reads.map((read) => read.op)).toEqual(Array(10).fill('bifrost.query'));
+
+  // Continuous percentiles of the seeded durations, interpolated between the two nearest.
+  const exact = (values: readonly number[], share: number) => {
     const sorted = [...values].sort((a, b) => a - b);
-    const at = share * (sorted.length - 1);
-    const weight = Math.trunc((at - Math.floor(at)) * 1e6) / 1e6;
-    return sorted[Math.floor(at)] + (sorted[Math.ceil(at)] - sorted[Math.floor(at)]) * weight;
+    const rank = share * (sorted.length - 1);
+    return sorted[Math.floor(rank)] + (sorted[Math.ceil(rank)] - sorted[Math.floor(rank)]) * (rank - Math.floor(rank));
   };
-  const close = (value: unknown, expected: number) => expect(Number(value)).toBeCloseTo(expected, 6);
-  await vi.waitFor(async () => expect(cells((await loadObserveOverview({}, context)).totals, 'requests')).toEqual([[8]]), { timeout: 30_000 });
-  batches.length = 0;
-  const all = await loadObserveOverview({}, context);
-  // The whole range, each bucket and each Service read the exact percentile of their own spans.
-  const [whole] = cells(all.totals, 'p50_ms', 'p95_ms');
-  close(whole[0], percentile([...durations.fast, ...durations.slow], 0.5));
-  close(whole[1], percentile([...durations.fast, ...durations.slow], 0.95));
-  const buckets = cells(all.latency.result, 'p50', 'p95');
-  expect(buckets).toHaveLength(2);
-  buckets.forEach(([p50, p95], index) => {
-    const own = [durations.fast, durations.slow][index];
-    close(p50, percentile(own, 0.5));
-    close(p95, percentile(own, 0.95));
+  /** Approximate percentiles stay within 5% of the exact one of the same population, never a mean of other buckets'. */
+  const errors: number[] = [];
+  const near = (value: unknown, values: readonly number[], share: number) => {
+    const truth = exact(values, share);
+    const error = Math.abs(Number(value) - truth) / truth;
+    errors.push(error);
+    expect(error, `${value} against ${truth}`).toBeLessThanOrEqual(0.05);
+  };
+  const [[p50, p95]] = cells(all.totals, 'p50_ms', 'p95_ms');
+  near(p50, roots.map((each) => each.ms), 0.5);
+  near(p95, roots.map((each) => each.ms), 0.95);
+  const buckets = cells(all.latency.result, 'at', 'p50', 'p95');
+  expect(buckets.map(([bucket]) => String(bucket).slice(0, 19))).toEqual(at.map((each) => each.slice(0, 19)));
+  buckets.forEach(([, bucketP50, bucketP95], index) => {
+    const own = roots.filter((each) => each.bucket === index).map((each) => each.ms);
+    near(bucketP50, own, 0.5);
+    near(bucketP95, own, 0.95);
   });
+
+  // The preview is the twelve Service versions of highest error rate, then by name, version and environment.
+  const expected = [...groups.entries()]
+    .map(([identity, spans]) => {
+      const failing = spans.filter((each) => each.failing).length;
+      return { identity: JSON.parse(identity) as string[], requests: spans.length, errors: failing, rate: (failing * 100) / spans.length, durations: spans.map((each) => each.ms) };
+    })
+    .sort((a, b) => b.rate - a.rate || a.identity.join('\0').localeCompare(b.identity.join('\0')));
+  expect(expected.length).toBeGreaterThan(OVERVIEW_SERVICES);
+  const preview = cells(all.services, 'service_name', 'service_version', 'deployment_environment', 'requests', 'errors');
+  expect(preview).toEqual(expected.slice(0, OVERVIEW_SERVICES).map((each) => [...each.identity, each.requests, each.errors]));
+  // Each listed Service's p95 approximates its own entry spans.
+  cells(all.services, 'p95_ms').forEach(([value], index) => near(value, expected[index].durations, 0.95));
+  // Fifteen distinct names, past the twelve-row preview: fast in two versions and environments counts once.
+  expect(cells(all.serviceCount, 'services')).toEqual([[new Set(seeded.map((each) => each.name)).size]]);
+  expect(new Set(seeded.map((each) => each.name)).size).toBe(15);
+  // A selection narrows the count and the preview together.
+  const staging = await settledOverview({ environment: 'staging' }, context);
+  expect(cells(staging.serviceCount, 'services')).toEqual([[1]]);
+  expect(cells(staging.services, 'service_name', 'service_version', 'requests', 'errors')).toEqual([['fast', '2.0.0', 2, 1]]);
+  const last = `payments-reconciliation-worker-12`;
+  const chosen = await settledOverview({ service: last }, context);
+  expect(cells(chosen.services, 'service_name', 'requests')).toEqual([[last, 1]]);
+  expect(cells(chosen.serviceCount, 'services')).toEqual([[1]]);
+  expect(chosen.reads).toHaveLength(10);
   // The saved copy's Latency panel reruns the chart's own SQL.
   expect(JSON.stringify(overviewDashboard({ last: '24h' }, OVERVIEW_RANGE).definition)).toContain(JSON.stringify(all.latency.executed!.sql));
-  // One batch, whatever the number of Services; 203 Services list their first 200 and say more exist.
-  expect(batches).toEqual([9]);
-  expect(all.services.state === 'populated' && all.services.data.rows).toHaveLength(OVERVIEW_SERVICES);
-  expect(all.truncated).toBe(true);
-  // A selection is a WHERE: the last-sorted Service is found past the bound.
-  const chosen = await loadObserveOverview({ service: workers.at(-1) }, context);
-  expect(cells(chosen.services, 'service_name', 'requests')).toEqual([[workers.at(-1), 1]]);
-  expect(chosen.truncated).toBe(false);
+  if (process.env.WYRD_QUERY_DIAGNOSTICS) writeFileSync(process.env.WYRD_QUERY_DIAGNOSTICS, JSON.stringify({ max_relative_error: Math.max(...errors), errors }, null, 2));
 });
 
 /** An assistant whose upstream reports five input and three output tokens, except for `gpt-4o-nano`, which reports no usage. */

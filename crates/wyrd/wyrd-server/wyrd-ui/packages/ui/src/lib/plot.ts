@@ -12,7 +12,7 @@ export interface Series {
   readonly points: readonly { readonly x: number; readonly y: number; readonly text?: string }[];
 }
 
-/** Series past this count fold into one summed "other" series (REQ-025). */
+/** Series a chart draws until the reader chooses others; every series stays listed. */
 export const MAX_SERIES = 20;
 
 /**
@@ -34,46 +34,30 @@ export function numeric(value: unknown): number {
 
 /**
  * Build time series: one per `y` column, or per `series` value × `y` when a
- * series column is bound. Groups are keyed by the typed (value, `y`) pair, so
- * distinct groups never merge however their text reads. Past
- * {@link MAX_SERIES}, the largest totals keep their own line and the rest are
- * summed per instant as "other", or "other (aggregate)" when an authored
- * series is already called "other".
+ * series column is bound, in the order the query first returns them. Groups
+ * are keyed by the typed (value, `y`) pair, so distinct groups never merge
+ * however their text reads. Every row is one point as the query produced it:
+ * nothing is summed, ranked or folded here, so any ranking or "other" series
+ * is the SQL's own.
  */
 export function timeSeries(result: QueryResult, x: string, ys: readonly string[], series?: string): Series[] {
   const xi = columnIndex(result, x);
   const si = series === undefined ? -1 : columnIndex(result, series);
-  const lines = new Map<string, { group: unknown; y: string; points: Map<number, number> }>();
+  const lines = new Map<string, { group: unknown; y: string; points: { x: number; y: number }[] }>();
   for (const row of result.rows) {
     const at = parseInstant(row[xi]);
     for (const y of ys) {
       const value = row[columnIndex(result, y)];
       if (value === null || Number.isNaN(at)) continue;
       const key = si < 0 ? y : JSON.stringify([row[si], y]);
-      const line = lines.get(key) ?? { group: si < 0 ? undefined : row[si], y, points: new Map<number, number>() };
-      line.points.set(at, (line.points.get(at) ?? 0) + numeric(value));
+      const line = lines.get(key) ?? { group: si < 0 ? undefined : row[si], y, points: [] };
+      line.points.push({ x: at, y: numeric(value) });
       lines.set(key, line);
     }
   }
-  let entries = [...lines.values()];
-  let other: Map<number, number> | undefined;
-  if (entries.length > MAX_SERIES) {
-    const total = (points: Map<number, number>) => [...points.values()].reduce((sum, value) => sum + value, 0);
-    entries.sort((a, b) => total(b.points) - total(a.points));
-    other = new Map<number, number>();
-    for (const { points } of entries.slice(MAX_SERIES - 1))
-      for (const [at, value] of points) other.set(at, (other.get(at) ?? 0) + value);
-    entries = entries.slice(0, MAX_SERIES - 1);
-  }
+  const entries = [...lines.values()];
   const labels = captions(entries, si >= 0, ys.length > 1);
-  const plotted = entries.map(({ points }, index) => [labels[index], points] as const);
-  // An authored series may already be called "other"; the aggregate's caption must still name only itself.
-  if (other) plotted.push([labels.includes('other') ? 'other (aggregate)' : 'other', other]);
-  return plotted.map(([label, points]) => ({
-    key: label,
-    label,
-    points: [...points].sort(([a], [b]) => a - b).map(([x, y]) => ({ x, y }))
-  }));
+  return entries.map(({ points }, index) => ({ key: labels[index], label: labels[index], points: points.sort((a, b) => a.x - b.x) }));
 }
 
 /** The typed identity of a row: the JSON of its `identity` cells, so null never meets the text "null" or "not set". */

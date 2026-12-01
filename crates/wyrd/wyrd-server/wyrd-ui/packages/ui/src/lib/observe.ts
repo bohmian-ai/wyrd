@@ -1198,39 +1198,44 @@ export interface ObserveOverviewInput {
 }
 
 /**
- * Props of the Observe Overview. Each section is one plain read and loads,
- * fails or is refused on its own, so a signal the reader cannot read never
+ * Props of the Observe Overview. Each section is its own plain read and its
+ * own promise, so a section renders as soon as its read settles and a signal
+ * the reader cannot read, or a read that is slow or fails, never holds or
  * blanks the others. `totals` is `requests, errors, error_rate, p50_ms,
- * p95_ms` over the selected root spans of the range; it is `empty` when no
- * root was observed. Each chart's `executed` is the SQL that answered it, so
- * Open in Query and a saved copy rerun exactly what it plots. `services` is
- * one row per `service_name, service_version, deployment_environment`
- * counting that Service's entry spans (its server and consumer spans, and
- * trace roots): `requests, errors, p95_ms`, most errors first. `logTotals`
- * is the selected log records' `error_logs, records`. `failures` are the
- * newest failed roots. `choices` are the distinct traced Services and
- * environments of the whole range, whatever the selection, so a selection
- * can always change.
+ * p95_ms` over the selected root spans of the range, its percentiles
+ * approximate; it is `empty` when no root was observed. Each chart's
+ * `executed` is the SQL that answered it, so Open in Query and a saved copy
+ * rerun exactly what it plots. `services` is a preview of at most
+ * {@link OVERVIEW_SERVICES} rows, one per `service_name, service_version,
+ * deployment_environment`, counting that Service's entry spans (its server
+ * and consumer spans, and trace roots): `requests, errors, error_rate,
+ * p95_ms`, highest error rate first. `serviceCount` is `services`, the
+ * distinct Service names over the same entry spans, whatever the preview
+ * lists, zero when none was observed. `logTotals` is the selected log records' `error_logs, records`.
+ * `failures` are the newest failed roots. `choices` are the distinct traced
+ * Services and environments of the whole range, whatever the selection, so
+ * a selection can always change.
  */
 export interface ObserveOverviewProps {
   readonly input: ObserveOverviewInput;
   readonly range: AbsoluteRange;
   /** The interval every chart buckets by. */
   readonly bucket: string;
-  readonly requests: ChartProps;
-  readonly errorRate: ChartProps;
-  readonly latency: ChartProps;
-  readonly totals: Loaded<QueryResult>;
-  readonly logTotals: Loaded<QueryResult>;
-  readonly services: Loaded<QueryResult>;
-  readonly failures: Loaded<QueryResult>;
-  readonly choices: { readonly services: Loaded<QueryResult>; readonly environments: Loaded<QueryResult> };
-  /** Whether more Service versions were observed than `services` lists. */
-  readonly truncated: boolean;
+  readonly requests: Promise<ChartProps>;
+  readonly errorRate: Promise<ChartProps>;
+  readonly latency: Promise<ChartProps>;
+  readonly totals: Promise<Loaded<QueryResult>>;
+  readonly logTotals: Promise<Loaded<QueryResult>>;
+  readonly services: Promise<Loaded<QueryResult>>;
+  readonly serviceCount: Promise<Loaded<QueryResult>>;
+  readonly failures: Promise<Loaded<QueryResult>>;
+  readonly choices: { readonly services: Promise<Loaded<QueryResult>>; readonly environments: Promise<Loaded<QueryResult>> };
 }
 
-/** Service rows and selector choices the Overview lists; one more is read only to report that more exist. */
-export const OVERVIEW_SERVICES = 200;
+/** Service rows the Overview previews; its Service count reads every Service apart from them. */
+export const OVERVIEW_SERVICES = 12;
+/** Selector choices the Overview lists; one more is read, a bound on what is listed, not on the count. */
+export const OVERVIEW_CHOICES = 200;
 /** Failed roots the Overview lists. */
 export const OVERVIEW_FAILURES = 6;
 /** Chart points the Overview keeps a range at or under, so its trends read at a glance. */
@@ -1262,32 +1267,35 @@ function overviewWhere(input: ObserveOverviewInput): Filter[] {
 const ENTRY = `(kind IN (2, 5) OR ${ROOT})`;
 const ERRORS = `count(*) FILTER (WHERE status_code = ${STATUS_ERROR})`;
 const ERROR_RATE = `CAST(${ERRORS} AS DOUBLE) * 100 / nullif(count(*), 0) AS error_rate`;
-/** A duration percentile in milliseconds. */
-const P = (share: number) => `percentile_cont(duration_nano, ${share}) / 1e6`;
+/** An approximate duration percentile in milliseconds. */
+const P = (share: number) => `approx_percentile_cont(duration_nano, ${share}) / 1e6`;
 
 /**
- * The Overview reads, each a plain SELECT over one table. Chart SQL binds
- * `$1`/`$2` to the range and `$3` to the bucket, then the selection, so a
- * saved copy reruns it under its own range, bucket and variables.
+ * The Overview's ten reads, each a plain SELECT over one table. Every read
+ * binds `$1`/`$2` to the range; chart SQL binds `$3` to the bucket and bins
+ * from the range start `$1`, then the selection, so a saved copy reruns it
+ * under its own range, bucket and variables.
  */
 export function overviewQueries(input: ObserveOverviewInput, range: AbsoluteRange, bucket: string) {
   const spans = SIGNALS.spans;
   const logs = SIGNALS.logs;
   const where = overviewWhere(input);
   const roots = () => Binds.over(spans.time, range).where([...where]).predicate(ROOT);
+  const entries = () => Binds.over(spans.time, range).where(where).predicate(ENTRY);
   const chart = (select: string, group: string) => {
     const binds = Binds.over(spans.time, range);
-    const bin = `date_bin(${binds.bind(bucket)}::interval, ${spans.time})`;
+    const bin = `date_bin(${binds.bind(bucket)}::interval, ${spans.time}, $1::timestamptz)`;
     binds.where(where).predicate(ROOT);
     return { sql: `SELECT ${bin} AS at, ${select} FROM ${spans.table} WHERE ${binds.sql} GROUP BY ${group} ORDER BY ${group}`, params: binds.params };
   };
   const totals = roots();
   const logTotals = Binds.over(logs.time, range).where(where);
-  const services = Binds.over(spans.time, range).where(where).predicate(ENTRY);
+  const services = entries();
+  const serviceCount = entries();
   const failures = roots();
   const distinct = (column: string) => {
     const binds = Binds.over(spans.time, range);
-    return { sql: `SELECT DISTINCT ${column} FROM ${spans.table} WHERE ${binds.sql} AND ${column} IS NOT NULL ORDER BY ${column} LIMIT ${OVERVIEW_SERVICES + 1}`, params: binds.params };
+    return { sql: `SELECT DISTINCT ${column} FROM ${spans.table} WHERE ${binds.sql} AND ${column} IS NOT NULL ORDER BY ${column} LIMIT ${OVERVIEW_CHOICES + 1}`, params: binds.params };
   };
   return {
     charts: {
@@ -1299,11 +1307,12 @@ export function overviewQueries(input: ObserveOverviewInput, range: AbsoluteRang
     logTotals: { sql: `SELECT count(*) FILTER (WHERE severity_number >= 17) AS error_logs, count(*) AS records FROM ${logs.table} WHERE ${logTotals.sql}`, params: logTotals.params },
     services: {
       sql:
-        `SELECT service_name, service_version, deployment_environment, count(*) AS requests, ${ERRORS} AS errors, ${P(0.95)} AS p95_ms ` +
+        `SELECT service_name, service_version, deployment_environment, count(*) AS requests, ${ERRORS} AS errors, ${ERROR_RATE}, ${P(0.95)} AS p95_ms ` +
         `FROM ${spans.table} WHERE ${services.sql} GROUP BY service_name, service_version, deployment_environment ` +
-        `ORDER BY errors DESC, requests DESC, service_name, service_version, deployment_environment LIMIT ${OVERVIEW_SERVICES + 1}`,
+        `ORDER BY error_rate DESC NULLS LAST, service_name ASC NULLS LAST, service_version ASC NULLS LAST, deployment_environment ASC NULLS LAST LIMIT ${OVERVIEW_SERVICES}`,
       params: services.params
     },
+    serviceCount: { sql: `SELECT count(DISTINCT service_name) AS services FROM ${spans.table} WHERE ${serviceCount.sql}`, params: serviceCount.params },
     failures: {
       sql:
         `SELECT encode(trace_id, 'hex') AS trace_id, encode(span_id, 'hex') AS span_id, name, service_name, deployment_environment, ` +
@@ -1328,41 +1337,43 @@ function first(read: QueryResult, count: number): QueryResult {
 }
 
 /**
- * Load the Observe Overview as the context's principal: one batch of
- * independent plain Bifrost reads, one per section, chart and selector. A
- * refused or failed read stops only its own section.
+ * Load the Observe Overview as the context's principal: ten independent
+ * plain Bifrost reads, one per section, chart and selector, each started at
+ * once and returned as its own promise. A refused, failed or slow read stops
+ * or holds only its own section.
  */
-export async function loadObserveOverview(input: ObserveOverviewInput, context: LoadContext & { readonly range: AbsoluteRange }): Promise<ObserveOverviewProps> {
+export function loadObserveOverview(input: ObserveOverviewInput, context: LoadContext & { readonly range: AbsoluteRange }): ObserveOverviewProps {
   const { range } = context;
   const bucket = overviewBucket(range);
   const plans = overviewQueries(input, range, bucket);
-  const read = (plan: { readonly sql: string; readonly params: readonly QueryParam[] }) => query(plan.sql, plan.params);
-  const [requests, errorRate, latency, totals, logTotals, services, failures, serviceChoices, environmentChoices] = await context.executor.run(
-    [plans.charts.requests, plans.charts.errorRate, plans.charts.latency, plans.totals, plans.logTotals, plans.services, plans.failures, plans.serviceChoices, plans.environmentChoices].map(read),
-    context.signal
-  );
-  const chart = (input: Extract<ChartInput, { type: 'timeseries' }>, answer: typeof requests, executed: Executed): ChartProps => ({
-    input,
-    executed,
-    result: answer.ok ? shapeChart(input, answer.value) : failed(answer.problem)
-  });
-  const loaded = (answer: typeof requests, reason: string, count = OVERVIEW_SERVICES) => (answer.ok ? section(first(answer.value, count), reason) : failed(answer.problem));
+  const read = async (plan: Executed) => (await context.executor.run([query(plan.sql, plan.params)], context.signal))[0];
+  const chart = async (input: Extract<ChartInput, { type: 'timeseries' }>, executed: Executed): Promise<ChartProps> => {
+    const answer = await read(executed);
+    return { input, executed, result: answer.ok ? shapeChart(input, answer.value) : failed(answer.problem) };
+  };
+  const loaded = async (plan: Executed, reason: string, count = OVERVIEW_CHOICES) => {
+    const answer = await read(plan);
+    return answer.ok ? section(first(answer.value, count), reason) : failed(answer.problem);
+  };
   // A whole-range aggregate always returns one row; it is empty when its `column` count is zero.
-  const counted = (answer: typeof requests, column: string, reason: string) =>
-    answer.ok && !Number(answer.value.rows[0]?.[columnIndex(answer.value, column)] ?? 0) ? { state: 'empty' as const, data: answer.value, reason } : loaded(answer, reason);
+  const counted = async (plan: Executed, column: string, reason: string): Promise<Loaded<QueryResult>> => {
+    const answer = await read(plan);
+    if (!answer.ok) return failed(answer.problem);
+    return Number(answer.value.rows[0]?.[columnIndex(answer.value, column)] ?? 0) ? section(answer.value, reason) : { state: 'empty', data: answer.value, reason };
+  };
   return {
     input,
     range,
     bucket,
-    requests: chart({ type: 'timeseries', title: 'Requests', sql: plans.charts.requests.sql, x: 'at', y: ['requests'], series: 'environment', range }, requests, plans.charts.requests),
-    errorRate: chart({ type: 'timeseries', title: 'Error rate', sql: plans.charts.errorRate.sql, x: 'at', y: ['error_rate'], unit: '%', range }, errorRate, plans.charts.errorRate),
-    latency: chart({ type: 'timeseries', title: 'Latency', sql: plans.charts.latency.sql, x: 'at', y: ['p50', 'p95'], unit: 'ms', range }, latency, plans.charts.latency),
-    totals: counted(totals, 'requests', 'No root span was observed for this selection in the range.'),
-    logTotals: counted(logTotals, 'records', 'No log record was observed for this selection in the range.'),
-    services: loaded(services, 'No span was observed for this selection in the range.'),
-    failures: loaded(failures, 'No failed root span in this range.'),
-    choices: { services: loaded(serviceChoices, 'No span in this range.'), environments: loaded(environmentChoices, 'No environment in this range.') },
-    truncated: services.ok && services.value.rows.length > OVERVIEW_SERVICES
+    requests: chart({ type: 'timeseries', title: 'Requests', sql: plans.charts.requests.sql, x: 'at', y: ['requests'], series: 'environment', range }, plans.charts.requests),
+    errorRate: chart({ type: 'timeseries', title: 'Error rate', sql: plans.charts.errorRate.sql, x: 'at', y: ['error_rate'], unit: '%', range }, plans.charts.errorRate),
+    latency: chart({ type: 'timeseries', title: 'Latency', sql: plans.charts.latency.sql, x: 'at', y: ['p50', 'p95'], unit: 'ms', range }, plans.charts.latency),
+    totals: counted(plans.totals, 'requests', 'No root span was observed for this selection in the range.'),
+    logTotals: counted(plans.logTotals, 'records', 'No log record was observed for this selection in the range.'),
+    services: loaded(plans.services, 'No span was observed for this selection in the range.'),
+    serviceCount: loaded(plans.serviceCount, 'No Service was observed for this selection in the range.'),
+    failures: loaded(plans.failures, 'No failed root span in this range.'),
+    choices: { services: loaded(plans.serviceChoices, 'No span in this range.'), environments: loaded(plans.environmentChoices, 'No environment in this range.') }
   };
 }
 

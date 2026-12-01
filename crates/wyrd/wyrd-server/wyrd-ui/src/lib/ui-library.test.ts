@@ -349,42 +349,33 @@ test('TASK-003: Validated portable rendering', async () => {
   expect(stackedPlot.container.querySelectorAll('svg.plot polyline')).toHaveLength(0);
   stackedPlot.unmount();
 
-  // Up to twenty series keep their own line and a distinct dash and marker; past twenty, the smallest totals sum into "other".
+  // Every series the SQL returns keeps its own line and values; the first twenty are drawn and the rest listed to choose, never summed into "other".
   const models = (count: number): QueryResult => ({ ...series, rows: Array.from({ length: count }, (_, index) => ['2026-10-20T10:00:00Z', `m${index + 1}`, index + 1]), terminal: terminal(count) });
+  const captions = (view: { container: Element }) => [...view.container.querySelectorAll('.legend tbody th')].map((item) => item.textContent?.trim());
   for (const count of [5, 20, 21]) {
     const many = render(Chart, { input: timeseries, result: { state: 'populated', data: models(count) } });
-    const labels = [...many.container.querySelectorAll('.legend tbody th')].map((item) => item.textContent?.trim());
-    expect(labels).toHaveLength(Math.min(count, 20));
-    expect(labels.at(-1)).toBe(count > 20 ? 'other' : `m${count}`);
-    const cues = [...many.container.querySelectorAll('.legend svg')].map((icon) => `${icon.querySelector('line')?.getAttribute('stroke-dasharray')}|${icon.querySelector('path')?.getAttribute('d')}`);
-    expect(new Set(cues).size).toBe(labels.length);
-    expect(many.container.querySelectorAll('svg.plot polyline')).toHaveLength(labels.length);
+    const labels = captions(many);
+    expect(labels).toEqual(Array.from({ length: count }, (_, index) => `m${index + 1}`));
+    const drawn = Math.min(count, 20);
+    const cues = [...many.container.querySelectorAll('.legend svg')].slice(0, drawn).map((icon) => `${icon.querySelector('line')?.getAttribute('stroke-dasharray')}|${icon.querySelector('path')?.getAttribute('d')}`);
+    expect(new Set(cues).size).toBe(drawn);
+    expect(many.container.querySelectorAll('svg.plot polyline')).toHaveLength(drawn);
     await fireEvent.focus(many.getByRole('application'));
-    expect(many.getByRole('status')).toHaveTextContent(count > 20 ? 'other: 3 ms' : 'm1: 1 ms');
+    expect(many.getByRole('status')).toHaveTextContent('m1: 1 ms');
+    expect(many.getByRole('status')).not.toHaveTextContent('other');
     many.unmount();
   }
-  // Authored series named "other" keep their values; the aggregate's caption stays distinct from every one of them.
+  // An authored series named "other" is one more series, plotted as the SQL returned it.
   const grouped = (groups: [string, number][]): QueryResult => ({ ...series, rows: groups.map(([name, value]) => ['2026-10-20T10:00:00Z', name, value]), terminal: terminal(groups.length) });
-  const captions = (view: { container: Element }) => [...view.container.querySelectorAll('.legend tbody th')].map((item) => item.textContent?.trim());
   const readings = (view: { container: Element }) => [...view.container.querySelectorAll('.tooltip span')].map((item) => item.textContent);
-  const taken: [string, number][] = [['other', 21], ...Array.from({ length: 20 }, (_, index): [string, number] => [`s${index + 1}`, index + 1])];
-  const named = render(Chart, { input: timeseries, result: { state: 'populated', data: grouped(taken) } });
-  expect(captions(named)).toHaveLength(20);
-  expect(new Set(captions(named)).size).toBe(20);
-  expect(captions(named).slice(0, 2)).toEqual(['other', 's20']);
-  expect(captions(named).at(-1)).toBe('other (aggregate)');
-  expect(named.container.querySelectorAll('svg.plot polyline')).toHaveLength(20);
-  expect(named.getByRole('application').getAttribute('aria-label')).toContain('other, s20, s19');
+  const named = render(Chart, { input: timeseries, result: { state: 'populated', data: grouped([['s1', 1], ['other', 21], ['s2', 2]]) } });
+  expect(captions(named)).toEqual(['s1', 'other', 's2']);
   await fireEvent.focus(named.getByRole('application'));
-  expect(named.getByRole('status')).toHaveTextContent(/other: 21 ms.*other \(aggregate\): 3 ms/);
-  // A smaller authored "other" folds into the aggregate, which then needs no qualifier; at five series it keeps its own line.
-  await named.rerender({ result: { state: 'populated', data: grouped([...taken.slice(1), ['x', 30], ['y', 40], ['other', 0.5]]) } });
-  expect(captions(named)).toHaveLength(20);
-  expect(captions(named).slice(0, 2)).toEqual(['y', 'x']);
-  expect(captions(named).at(-1)).toBe('other');
-  expect(named.getByRole('status')).toHaveTextContent('other: 6.5 ms');
-  await named.rerender({ result: { state: 'populated', data: grouped([['other', 21], ['s1', 1], ['s2', 2]]) } });
-  expect(captions(named)).toEqual(['other', 's1', 's2']);
+  expect(named.getByRole('status')).toHaveTextContent(/s1: 1 ms.*other: 21 ms.*s2: 2 ms/);
+  // Two rows of one series at one instant stay two points as the SQL returned them, never one sum.
+  await named.rerender({ result: { state: 'populated', data: grouped([['s1', 1], ['s1', 4]]) } });
+  expect(captions(named)).toEqual(['s1']);
+  expect(named.getByRole('status')).not.toHaveTextContent('5 ms');
   named.unmount();
 
   // Distinct (series, y) groups never merge; captions that would collide name their typed group instead.

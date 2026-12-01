@@ -17,6 +17,7 @@
 pub mod evidence;
 pub mod seal;
 
+use std::collections::HashMap;
 use std::io::Write;
 use std::sync::{Arc, LazyLock, Mutex};
 
@@ -39,6 +40,7 @@ use vortex::io::session::RuntimeSessionExt;
 use vortex::io::{IoBuf, VortexWrite};
 use vortex::layout::scan::split_by::SplitBy;
 use vortex::session::VortexSession;
+use vortex_wyrd::variant::WyrdVariant;
 use vortex_wyrd::{BloomColumn, WYRD_2026_11_0, wyrd_table_strategy};
 use wyrd_spec::DataTenantId;
 use wyrd_types::variant::{is_variant, variant_storage_type};
@@ -544,8 +546,120 @@ impl SealedRun {
             Some(columns) => Arc::new(self.seal.schema().project(columns)?),
             None => Arc::clone(self.seal.schema()),
         };
-        let storage = storage_schema(&logical);
-        let names = logical
+        self.into_batches_as(logical, batch_rows)
+    }
+
+    /// The run's sealed schema with each top-level Variant column in the
+    /// storage its `wyrd.variant.v1` layout records: the shredded columns a
+    /// decode in this schema returns without reconstructing a value.
+    ///
+    /// A Variant column whose chunks record different storages, or no
+    /// Variant layout, keeps its unshredded logical storage.
+    ///
+    /// # Errors
+    ///
+    /// Returns the Vortex error when the footer's layouts cannot be read or a
+    /// stored `typed_value` dtype has no Arrow export.
+    pub fn stored_schema(&self) -> Result<SchemaRef, VortexFormatError> {
+        let storages = self.variant_storages()?;
+        let fields = self
+            .seal
+            .schema()
+            .fields()
+            .iter()
+            .map(|field| {
+                let Some((has_value, typed_value)) = storages
+                    .get(field.name().as_str())
+                    .and_then(|storages| single(storages))
+                else {
+                    return Ok(Arc::clone(field));
+                };
+                let mut children = vec![Field::new("metadata", DataType::Binary, false)];
+                if *has_value {
+                    children.push(Field::new("value", DataType::Binary, true));
+                }
+                if let Some(typed_value) = typed_value {
+                    let typed = PROCESS.arrow().to_arrow_field("typed_value", typed_value)?;
+                    children.push(plain_field(&typed));
+                }
+                Ok(Arc::new(
+                    Field::new(
+                        field.name(),
+                        DataType::Struct(children.into()),
+                        field.is_nullable(),
+                    )
+                    .with_metadata(field.metadata().clone()),
+                ))
+            })
+            .collect::<VortexResult<Fields>>()?;
+        Ok(Arc::new(Schema::new_with_metadata(
+            fields,
+            self.seal.schema().metadata().clone(),
+        )))
+    }
+
+    /// Whether every top-level Variant column of `physical` is stored in
+    /// exactly the storage `physical` names: the same residual `value` child
+    /// and the same `typed_value` dtype in every chunk. Such a run decodes in
+    /// `physical` with [`Self::into_batches_as`] without reconstruction.
+    ///
+    /// # Errors
+    ///
+    /// Returns the Vortex error when the footer's layouts cannot be read or a
+    /// `typed_value` field of `physical` has no Vortex import.
+    pub fn stores(&self, physical: &Schema) -> Result<bool, VortexFormatError> {
+        let storages = self.variant_storages()?;
+        for field in physical.fields().iter().filter(|field| is_variant(field)) {
+            let DataType::Struct(children) = field.data_type() else {
+                return Ok(false);
+            };
+            let typed_value = children
+                .find("typed_value")
+                .map(|(_, typed)| PROCESS.arrow().from_arrow_field(typed))
+                .transpose()?;
+            let expected = (children.find("value").is_some(), typed_value);
+            let stored = storages
+                .get(field.name().as_str())
+                .and_then(|storages| single(storages));
+            if stored != Some(&expected) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// The storages of the `wyrd.variant.v1` layouts under each top-level
+    /// column, deduplicated in footer order.
+    ///
+    /// # Errors
+    ///
+    /// Returns the Vortex error when a layout's children cannot be read.
+    fn variant_storages(&self) -> VortexResult<HashMap<String, Vec<VariantStorage>>> {
+        let mut storages = HashMap::new();
+        collect_variant_storages(self.file.footer().layout(), None, &mut storages)?;
+        Ok(storages)
+    }
+
+    /// Decodes the top-level columns `schema` names in order, at most
+    /// `batch_rows` rows per batch, each in `schema`'s types. `schema` is a
+    /// projection of the sealed schema whose Variant columns may take their
+    /// stored storage ([`Self::stored_schema`], [`Self::stores`]), which
+    /// passes the stored children through, or the unshredded logical one,
+    /// which reconstructs every value. A batch of no columns keeps its row
+    /// count, as a filter-only read counts rows. The iterator owns the run.
+    ///
+    /// # Errors
+    ///
+    /// Returns the Vortex error when the scan cannot be planned. Each batch
+    /// carries its own decode error, including a column the run cannot
+    /// export in `schema`'s type.
+    pub fn into_batches_as(
+        self,
+        schema: SchemaRef,
+        batch_rows: usize,
+    ) -> Result<SealedBatches, VortexFormatError> {
+        let storage = storage_schema(&schema);
+        let names = schema
             .fields()
             .iter()
             .map(|field| field.name().as_str())
@@ -567,7 +681,7 @@ impl SealedRun {
             let columns = batch
                 .columns()
                 .iter()
-                .zip(logical.fields())
+                .zip(schema.fields())
                 .map(|(column, field)| {
                     if column.data_type() == field.data_type() {
                         Ok(Arc::clone(column))
@@ -578,13 +692,73 @@ impl SealedRun {
                 .collect::<Result<Vec<ArrowArrayRef>, _>>()?;
             let rows = RecordBatchOptions::new().with_row_count(Some(batch.num_rows()));
             Ok(RecordBatch::try_new_with_options(
-                Arc::clone(&logical),
+                Arc::clone(&schema),
                 columns,
                 &rows,
             )?)
         });
         Ok(SealedBatches(Box::new(batches)))
     }
+}
+
+/// One Variant layout's stored storage: whether it has a residual `value`
+/// child, and the dtype of its `typed_value` child.
+type VariantStorage = (bool, Option<DType>);
+
+/// The one storage every chunk of a column records, if they agree.
+fn single(storages: &[VariantStorage]) -> Option<&VariantStorage> {
+    match storages {
+        [storage] => Some(storage),
+        _ => None,
+    }
+}
+
+/// Records the storage of every `wyrd.variant.v1` layout under `layout`
+/// against the top-level column it belongs to, `column` once a struct field
+/// child has named it.
+///
+/// # Errors
+///
+/// Returns the Vortex error when a layout's children cannot be read.
+fn collect_variant_storages(
+    layout: &vortex::layout::LayoutRef,
+    column: Option<&str>,
+    storages: &mut HashMap<String, Vec<VariantStorage>>,
+) -> VortexResult<()> {
+    if let (Some(column), Some(variant)) = (column, layout.as_opt::<WyrdVariant>()) {
+        let storage = (variant.has_value(), variant.typed_value().cloned());
+        let column = storages.entry(column.to_owned()).or_default();
+        if !column.contains(&storage) {
+            column.push(storage);
+        }
+        return Ok(());
+    }
+    for (child, kind) in layout.children()?.iter().zip(layout.child_types()) {
+        let name = match (&kind, column) {
+            (vortex::layout::LayoutChildType::Field(name), None) => Some(name.as_ref()),
+            _ => column,
+        };
+        collect_variant_storages(child, name, storages)?;
+    }
+    Ok(())
+}
+
+/// `field` with Arrow's view types replaced by their offset forms at any
+/// depth, the types Wyrd's Variant layouts shred to.
+fn plain_field(field: &Field) -> Field {
+    let data_type = match field.data_type() {
+        DataType::Utf8View => DataType::Utf8,
+        DataType::BinaryView => DataType::Binary,
+        DataType::List(element) => DataType::List(Arc::new(plain_field(element))),
+        DataType::Struct(children) => DataType::Struct(
+            children
+                .iter()
+                .map(|child| plain_field(child))
+                .collect::<Fields>(),
+        ),
+        other => other.clone(),
+    };
+    field.clone().with_data_type(data_type)
 }
 
 /// A sealed run's decoded batches, owning the run and the runtime that

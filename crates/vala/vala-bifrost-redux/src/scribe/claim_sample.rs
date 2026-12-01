@@ -200,9 +200,10 @@ impl<'a> ClaimVariantSample<'a> {
     /// Opens one run, its seal proved for `tenant`, projected to the named
     /// top-level columns.
     ///
-    /// A run decodes in its sealed logical schema whatever Variant layout it
-    /// stores, so each logical field is the column at the same index in
-    /// every run. Batches are shaped by the projected columns' footer width;
+    /// A run decodes in the Variant layout it stores
+    /// ([`SealedRun::stored_schema`]), so the sampler reconstructs only the
+    /// values it selects. Shredding never adds or reorders top-level fields,
+    /// so each logical field is the column at the same index in every run. Batches are shaped by the projected columns' footer width;
     /// the returned workspace is twice the bytes one batch may hold.
     ///
     /// # Errors
@@ -226,9 +227,16 @@ impl<'a> ClaimVariantSample<'a> {
             .filter_map(|name| self.schema.index_of(name.as_ref()).ok())
             .collect();
         let (batch_rows, row_bytes) = shaped_batch_rows(&sealed, Some(&roots), MERGE_BATCH_ROWS);
-        let reader = sealed
-            .into_batches(Some(&roots), batch_rows)
-            .map_err(refuse)?;
+        let stored = Arc::new(
+            sealed
+                .stored_schema()
+                .map_err(refuse)?
+                .project(&roots)
+                .map_err(|error| ScribeError::Internal {
+                    detail: format!("project the staged run for Variant sampling: {error}"),
+                })?,
+        );
+        let reader = sealed.into_batches_as(stored, batch_rows).map_err(refuse)?;
         Ok((
             reader,
             batch_rows.saturating_mul(row_bytes).saturating_mul(2),

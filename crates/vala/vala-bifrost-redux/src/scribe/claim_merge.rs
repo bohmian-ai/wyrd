@@ -385,9 +385,11 @@ impl StagedRunMerge {
     /// a caller passing a run list that outlived its rows.
     ///
     /// The run's seal must prove the claim's tenant and name the claim's
-    /// logical schema ([`Self::is_claim_schema`]); its rows then decode in that
-    /// schema whatever Variant layout they were stored in, and are converted
-    /// to the claim's physical layout unless it is the logical one.
+    /// logical schema ([`Self::is_claim_schema`]). A run that stores the
+    /// claim's physical Variant layout ([`SealedRun::stores`]) decodes
+    /// straight into the physical schema, its shredded children passed
+    /// through; any other run decodes in the logical schema and is shredded
+    /// with the selected layout.
     ///
     /// # Errors
     ///
@@ -410,7 +412,9 @@ impl StagedRunMerge {
                 field_names(&self.schema)
             )));
         }
-        let converts = !self.is_claim_schema(&self.physical);
+        let converts = !sealed
+            .stores(&self.physical)
+            .map_err(|error| refuse(error.to_string()))?;
         let (batch_rows, row_bytes) = shaped_batch_rows(&sealed, None, self.batch_rows);
         let workspace = batch_rows
             .saturating_mul(row_bytes)
@@ -418,9 +422,12 @@ impl StagedRunMerge {
         let mut lease = self
             .memory
             .try_reserve_maintenance(MemoryCategory::Persistence, workspace)?;
-        let mut reader = sealed
-            .into_batches(None, batch_rows)
-            .map_err(|error| refuse(error.to_string()))?;
+        let reader = if converts {
+            sealed.into_batches(None, batch_rows)
+        } else {
+            sealed.into_batches_as(Arc::clone(&self.physical), batch_rows)
+        };
+        let mut reader = reader.map_err(|error| refuse(error.to_string()))?;
         let Some(batch) = decode_next(&mut reader)? else {
             return Ok(None);
         };

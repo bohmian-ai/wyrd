@@ -81,8 +81,8 @@ const outcome = (answer: HeldAnswer) => Promise.race([answer.ended, Promise.reso
  * waiting for the server). The BFF then either closes the answer (it stopped
  * the read) or reads it to the end once released (it kept reading).
  * Supporting answers are the grouped queries (facets, overview, timeline,
- * discovery) and, held at the head, the Card lookup; every other request
- * passes untouched.
+ * Verify's facets and charts) and, held at the head, the Card lookup; every
+ * other request passes untouched.
  */
 async function supportGate(target: string) {
   const held: HeldAnswer[] = [];
@@ -96,7 +96,7 @@ async function supportGate(target: string) {
       const body = Buffer.concat(chunks);
       if (/^\/v1\/cards(\/lookup|\/related|\/by-ref)?(\?|$)/.test(req.url ?? '')) cardReads.push({ method: req.method ?? '', url: req.url ?? '', body: body.toString() });
       const sql = req.method === 'POST' && req.url === '/v1/query' ? String((JSON.parse(body.toString()) as { sql?: string }).sql ?? '') : '';
-      const grouped = /GROUPING SETS|grouping\(at\)/.test(sql);
+      const grouped = /GROUPING SETS|grouping\(at\)|^SELECT \w+ AS value, count|^SELECT date_bin|^WITH counts AS/.test(sql);
       if (grouped) supporting.push(sql);
       const kind = grouped ? 'sql' : req.method === 'POST' && req.url === '/v1/cards/lookup' ? 'cards' : undefined;
       const stage = kind === 'sql' || (kind === 'cards' && holding === 'head') ? holding : false;
@@ -2261,17 +2261,20 @@ judged('the Verify dashboard filters, groups, brushes, pages, opens an execution
     expect(await where.textContent()).toContain('select facet values to filter');
     // The charts stream in after the list.
     for (const title of ['Executions', 'By Verifier']) await expect.poll(() => page.getByRole('region', { name: title }).locator('svg.plot').count()).toBe(1);
-    // The Verifier is named from its Card; the pending execution is counted under its recorded status.
+    // Status and Verdict are counted as the page opens; the Verifier facet is counted once opened, and names its Verifiers from their Cards.
+    await expect.poll(() => rail.getByRole('heading').allTextContents()).toEqual(['Status', 'Verdict']);
+    await expect.poll(() => gate.cardReads.filter((read) => read.url === '/v1/cards/lookup').length).toBe(1);
+    await page.getByRole('list', { name: 'More facets' }).getByRole('button', { name: '+ Verifier' }).click();
     await expect.poll(() => rail.getByRole('button', { name: /turn-check@1\.0\.0/ }).count()).toBe(1);
     await expect.poll(() => rail.getByRole('button', { name: /answer-check@/ }).count()).toBe(1);
-    // Past 201 unrelated Verifiers, the names come from one lookup of only the UIDs the page shows, never a Verifier listing.
+    // Past 201 unrelated Verifiers, each read names its Verifiers with one lookup of only the UIDs it shows, never a Verifier listing.
     const lookups = gate.cardReads.filter((read) => read.url === '/v1/cards/lookup');
-    expect(lookups).toHaveLength(1);
+    expect(lookups).toHaveLength(2);
     expect(gate.cardReads.filter((read) => read.method === 'GET' && read.url.startsWith('/v1/cards?'))).toEqual([]);
-    const asked = (JSON.parse(lookups[0].body) as { uids: string[] }).uids;
-    expect(asked).toContain(assistant.answerCheck.uid);
-    expect(new Set(asked).size).toBe(asked.length);
-    expect(asked.filter((uid) => unrelated.has(uid))).toEqual([]);
+    const asked = lookups.map((lookup) => (JSON.parse(lookup.body) as { uids: string[] }).uids);
+    expect(asked[1]).toContain(assistant.answerCheck.uid);
+    for (const uids of asked) expect(new Set(uids).size).toBe(uids.length);
+    expect(asked.flat().filter((uid) => unrelated.has(uid))).toEqual([]);
     const unfinished = rail.getByRole('button', { name: /^(queued|pending) 1$/ });
     await expect.poll(() => unfinished.count()).toBe(1);
     await captureExecution(page, 'verify-dashboard');
@@ -2289,12 +2292,19 @@ judged('the Verify dashboard filters, groups, brushes, pages, opens an execution
     await page.waitForURL(list);
     await expect.poll(() => rows.count()).toBe(50);
 
-    // Show more keeps the population: the list grows to hold the rest, and the address holds how many it shows.
-    await expect.poll(() => page.getByText('Showing 50 of 57 · newest first').count()).toBe(1);
-    await page.getByRole('button', { name: 'Show 7 more' }).click();
-    await expect.poll(query).toMatchObject({ shown: '100' });
-    await expect.poll(() => rows.count()).toBe(57);
-    await expect.poll(() => page.getByRole('button', { name: /Show \d+ more/ }).count()).toBe(0);
+    // Pages are real cursors: Older reads the next 50 after the last row's order keys, the address holds the cursor, and Newer returns to the first page.
+    await expect.poll(() => page.getByText('Showing 50 executions').count()).toBe(1);
+    // Verifier names stream in after the rows; read the page once they have.
+    await expect.poll(() => rows.getByText('turn-check').count()).toBeGreaterThan(0);
+    const firstPage = await rows.locator('td:not(.pin-status)').allTextContents();
+    await page.getByRole('button', { name: 'Older ›' }).click();
+    await expect.poll(() => 'after' in query()).toBe(true);
+    await expect.poll(() => rows.count()).toBe(7);
+    expect(await page.getByRole('button', { name: 'Older ›' }).isDisabled()).toBe(true);
+    await page.getByRole('button', { name: '‹ Newer' }).click();
+    await expect.poll(() => 'before' in query()).toBe(true);
+    await expect.poll(() => rows.count()).toBe(50);
+    await expect.poll(() => rows.locator('td:not(.pin-status)').allTextContents()).toEqual(firstPage);
 
     // Open a row and come back: the same rows of the same list, at the same scroll position.
     await page.setViewportSize({ width: 1280, height: 420 });
@@ -2308,7 +2318,7 @@ judged('the Verify dashboard filters, groups, brushes, pages, opens an execution
     await expect.poll(() => page.locator('[data-execution-status]').getAttribute('data-execution-status')).toBe('completed');
     await page.goBack();
     await page.waitForURL(before.url);
-    await expect.poll(() => rows.count()).toBe(57);
+    await expect.poll(() => rows.count()).toBe(50);
     // Card names stream in after the rows.
     await expect.poll(identity).toEqual(before.first);
     await expect.poll(() => page.evaluate(() => window.scrollY)).toBe(before.scroll);
@@ -2317,7 +2327,7 @@ judged('the Verify dashboard filters, groups, brushes, pages, opens an execution
     // Status and verdict filters combine; the WHERE box projects them and the list starts from its first rows.
     await rail.getByRole('button', { name: /failed/ }).click();
     await expect.poll(() => rows.count()).toBe(1);
-    expect(query()).not.toHaveProperty('shown');
+    expect(query()).not.toHaveProperty('before');
     await rail.getByRole('button', { name: /completed/ }).click();
     await expect.poll(async () => (await where.textContent())?.trim()).toBe("verdict = 'failed' AND status = 'completed'");
     await expect.poll(() => rows.count()).toBe(1);
@@ -2424,7 +2434,7 @@ judged('the Verify dashboard filters, groups, brushes, pages, opens an execution
     await captureExecution(page, 'verify-dashboard');
     await page.setViewportSize({ width: 1280, height: 720 });
 
-    // Support is read once per population: showing more, sorting and grouping read only the list, and the facets and charts stay as they were.
+    // Support is read once per population: paging, sorting and grouping read only the list, and the facets and charts stay as they were.
     await page.setViewportSize(LIFECYCLE_VIEWPORT);
     await page.goto(list);
     await expect.poll(() => rail.getByRole('button', { name: /failed/ }).count(), { timeout: 30_000 }).toBe(1);
@@ -2432,8 +2442,8 @@ judged('the Verify dashboard filters, groups, brushes, pages, opens an execution
     page.on('request', (request) => new URL(request.url()).pathname.endsWith('/support') && reads.push(new URL(request.url()).pathname));
     const ended = (answers: readonly HeldAnswer[]) => Promise.all(answers.map((answer) => answer.ended));
     const supported = { queries: gate.supporting(), rail: await rail.textContent(), charts: await page.locator('[data-panel="charts"] svg.plot').count() };
-    await page.getByRole('button', { name: 'Show 7 more' }).click();
-    await expect.poll(() => rows.count()).toBe(57);
+    await page.getByRole('button', { name: 'Older ›' }).click();
+    await expect.poll(() => rows.count()).toBe(7);
     await page.locator('[aria-label="executions rows"] th button.sort').first().click();
     await expect.poll(query).toHaveProperty('sort');
     await page.getByRole('group', { name: 'Group by' }).getByRole('button', { name: 'session' }).click();
@@ -2450,15 +2460,15 @@ judged('the Verify dashboard filters, groups, brushes, pages, opens an execution
     await rail.getByRole('button', { name: /failed/ }).click();
     await expect.poll(() => gate.held.length).toBeGreaterThan(0);
     await expect.poll(() => rows.count()).toBe(1);
-    // Verify support is one discovery query per population.
+    // Verify support is one read per population: a statement for each of the two open facets and each chart.
     const population = gate.held.length;
-    expect([population, reads.length]).toEqual([1, 1]);
+    expect([population, reads.length]).toEqual([4, 1]);
     // Meanwhile the old facets and charts stay, each marked as updating, and the list stays usable.
     const updating = (panel: string) => page.locator(`[data-panel="${panel}"] [aria-busy="true"]`, { has: page.getByRole('status', { name: 'Updating' }) });
     await expect.poll(() => Promise.all([updating('facets').count(), updating('charts').count()])).toEqual([1, 1]);
     expect(await page.locator('.listbar .total').getAttribute('aria-busy')).toBe('true');
     // The list never pages or counts against the old total.
-    expect([await page.getByRole('button', { name: /Show \d+ more/ }).count(), await page.locator('[data-panel="list"]').textContent()]).toEqual([0, expect.not.stringMatching(/Showing 1 of \d/)]);
+    expect([await page.getByRole('button', { name: 'Older ›' }).isDisabled(), await page.locator('[data-panel="list"]').textContent()]).toEqual([true, expect.not.stringMatching(/Showing 1 of \d/)]);
     await expect.poll(() => rows.first().isVisible()).toBe(true);
     await captureLifecycle(page, 'verify-updating');
     // A newer filter supersedes it: its upstream queries are closed unread.
@@ -2506,17 +2516,17 @@ judged('the Verify dashboard filters, groups, brushes, pages, opens an execution
     gate.held.length = 0;
     gate.hold('head');
     await rail.getByRole('button', { name: /failed/ }).click();
-    await expect.poll(() => kinds(gate.held)).toEqual(['sql']);
+    await expect.poll(() => kinds(gate.held)).toEqual(Array(population).fill('sql'));
     await expect.poll(() => rows.count()).toBe(1);
     await rail.getByRole('button', { name: /completed/ }).click();
-    await expect.poll(() => gate.held.length).toBe(2);
-    expect(kinds(gate.held.slice(1))).toEqual(['sql']);
-    await expect.poll(() => outcome(gate.held[0])).toBe('abandoned');
+    await expect.poll(() => gate.held.length).toBe(2 * population);
+    expect(kinds(gate.held.slice(population))).toEqual(Array(population).fill('sql'));
+    await expect.poll(() => Promise.all(gate.held.slice(0, population).map(outcome))).toEqual(Array(population).fill('abandoned'));
     await page.getByRole('navigation', { name: 'Destinations' }).getByRole('link', { name: 'Observe' }).click();
     gate.hold(false);
-    for (const answer of gate.held.slice(2)) answer.release();
+    for (const answer of gate.held.slice(2 * population)) answer.release();
     await page.waitForURL(/\/observe/);
-    await expect.poll(() => outcome(gate.held[1])).toBe('abandoned');
+    await expect.poll(() => Promise.all(gate.held.slice(population, 2 * population).map(outcome))).toEqual(Array(population).fill('abandoned'));
     for (const answer of gate.held) answer.release();
 
     // Live waits for its support before its next refresh, and stops when paused or left.
@@ -2525,8 +2535,6 @@ judged('the Verify dashboard filters, groups, brushes, pages, opens an execution
     // Back from an execution restores the shown rows and scroll position, at the page's height, while support is read again.
     await page.goto(list);
     await expect.poll(() => rail.getByRole('button', { name: /failed/ }).count(), { timeout: 30_000 }).toBe(1);
-    await page.getByRole('button', { name: 'Show 7 more' }).click();
-    await expect.poll(() => rows.count()).toBe(57);
     await page.setViewportSize({ width: LIFECYCLE_VIEWPORT.width, height: 600 });
     await rows.last().scrollIntoViewIfNeeded();
     const left = { url: page.url(), scroll: await page.evaluate(() => window.scrollY), height: await page.evaluate(() => document.documentElement.scrollHeight) };
@@ -2540,7 +2548,7 @@ judged('the Verify dashboard filters, groups, brushes, pages, opens an execution
     await page.waitForURL(left.url);
     await expect.poll(() => gate.held.length).toBe(population);
     await expect.poll(() => page.evaluate(() => window.scrollY)).toBe(left.scroll);
-    expect([await rows.count(), await page.evaluate(() => document.documentElement.scrollHeight) >= left.height, await rail.getByRole('button', { name: /failed/ }).count()]).toEqual([57, true, 1]);
+    expect([await rows.count(), await page.evaluate(() => document.documentElement.scrollHeight) >= left.height, await rail.getByRole('button', { name: /failed/ }).count()]).toEqual([50, true, 1]);
     await captureLifecycle(page, 'verify-back');
     gate.hold(false);
     for (const answer of gate.held) answer.release();
@@ -3591,11 +3599,11 @@ reviewing('Alice is given payments in Settings and sees only payments in her bro
     await her.goto(`${base}/repositories/payments?version=${paymentsCard.version}`);
     const activity = her.getByRole('region', { name: 'Verification activity', exact: true }).locator('tbody tr');
     await expect.poll(() => activity.count(), { timeout: 30_000 }).toBe(1);
-    // The row names its pull request, which opens its reviews by provider identity: one member, passed, and nothing of ledger.
+    // The row names its pull request, which opens the exact review that admitted it by provider identity: one member, passed, and nothing of ledger.
     const identity = new URLSearchParams({ host: github.host, repository_id: '1' });
     const pinned = `${base}/repositories/payments/pulls/7?${identity}`;
     await activity.first().getByRole('button', { name: 'payments#7' }).click();
-    await her.waitForURL(pinned);
+    await her.waitForURL(`${pinned}&set=${review.generation}`);
     const setMembers = her.getByRole('region', { name: /^Members of review / }).locator('tbody tr');
     await expect.poll(() => setMembers.count(), { timeout: 30_000 }).toBe(1);
     expect(await setMembers.first().textContent()).toContain('passed');

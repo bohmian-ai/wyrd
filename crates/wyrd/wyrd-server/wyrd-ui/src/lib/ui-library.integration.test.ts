@@ -1550,7 +1550,7 @@ judged('a judged execution shows its judgments, accepted inputs, completed detai
   server.makeBindingDue(schedule);
   const drifted = (await scheduledResult(server, schedule, 90_000)).execution_id;
 
-  // A session: three turns of one conversation, judged together when it ends.
+  // A session: fifty-five turns of one conversation, judged together when it ends.
   const support = await cards.declareFromPath(fixture('cards/verify_in_real_time/support.yaml'));
   const bundle = mkdtempSync(join(tmpdir(), 'wyrd-ui-session-'));
   await cards.pull(support.root, bundle);
@@ -1558,7 +1558,7 @@ judged('a judged execution shows its judgments, accepted inputs, completed detai
   const desk = WyrdState.fromPath(bundle, { client: WyrdClient.connect({ credential: key }) });
   await desk.startBifrost();
   const conversation = desk.run('agent');
-  for (const turn of [1, 2, 3]) await conversation.observe.verify('turn-check', { turn, answer: `answer ${turn}` }, { positional: true, group_id: 'ui-conversation' });
+  for (let turn = 1; turn <= 55; turn += 1) await conversation.observe.verify('turn-check', { turn, answer: `answer ${turn}` }, { positional: true, group_id: 'ui-conversation' });
   await desk.shutdown();
   const session = await groupExecution(server, await bindingWith(exact(declared(support)), 'group_end'), 90_000);
   server.flushBifrost();
@@ -1604,14 +1604,21 @@ judged('a judged execution shows its judgments, accepted inputs, completed detai
       // A requirement that is not drift reads no drift history.
       expect(open.drift, surface).toBeUndefined();
 
-      // Session: the group execution names its owner and its members, each read as its own exact execution.
-      const group = data(await loadExecution({ executionId: session.execution_id, node: 'input:turns' }, context), surface);
-      expect(group.status, surface).toMatchObject({ group_id: 'ui-conversation', owner_card_uid: declared(support).uid, result: { outcome: { verdict: 'passed' } } });
-      expect(group.members?.page.map((member) => [member.execution_id, member.status]), surface).toEqual(
-        (session.group?.sources.turns.execution_ids ?? []).map((id) => [id, 'completed'])
-      );
-      expect([group.members?.offset, group.members?.total], surface).toEqual([0, 3]);
-      expect(group.inputs, surface).toBeUndefined();
+      // Session: the group execution names its owner and pages its fifty-five recorded members fifty at a time, in source order,
+      // each page's statuses and verdicts read by one identity-mode summary query, never one inspection per member.
+      const turnIds = session.group?.sources.turns.execution_ids ?? [];
+      expect(turnIds, surface).toHaveLength(55);
+      for (const [offset, shown] of [[0, turnIds.slice(0, 50)], [50, turnIds.slice(50)]] as const) {
+        const requests: WireRequest[] = [];
+        const counting: Executor = { run: (batch, signal) => (requests.push(...batch), executor.run(batch, signal)) };
+        const group = data(await loadExecution({ executionId: session.execution_id, node: 'input:turns', members: offset }, { executor: counting }), surface);
+        expect(group.status, surface).toMatchObject({ group_id: 'ui-conversation', owner_card_uid: declared(support).uid, result: { outcome: { verdict: 'passed' } } });
+        expect(group.members?.page.map((member) => [member.execution_id, member.status, member.verdict]), surface).toEqual(shown.map((id) => [id, 'completed', 'passed']));
+        expect([group.members?.offset, group.members?.total], surface).toEqual([offset, 55]);
+        expect(group.inputs, surface).toBeUndefined();
+        expect(requests.filter((request) => request.op === 'bifrost.query'), surface).toHaveLength(1);
+        expect(requests.filter((request) => request.op === 'verification.get_execution'), surface).toHaveLength(1);
+      }
     }
   } finally {
     await mcp.close();
@@ -1622,14 +1629,14 @@ judged('a judged execution shows its judgments, accepted inputs, completed detai
   expect([late.status, await late.json()]).toEqual([200, { execution_id: refused, status: 'completed' }]);
   expect(data(await loadExecution({ executionId: refused }, { executor: nodeExecutor(client) }), 'late').status.result?.outcome.verdict).toBe('failed');
 
-  // A turn observed after the session was judged joins no recorded membership: the judged execution keeps its three pinned members and verdict.
+  // A turn observed after the session was judged joins no recorded membership: the judged execution keeps its fifty-five pinned members and verdict.
   const later = WyrdState.fromPath(bundle, { client: WyrdClient.connect({ credential: key }) });
   await later.startBifrost();
-  await later.run('agent').observe.verify('turn-check', { turn: 4, answer: 'answer 4' }, { positional: true, group_id: 'ui-conversation' });
+  await later.run('agent').observe.verify('turn-check', { turn: 56, answer: 'answer 56' }, { positional: true, group_id: 'ui-conversation' });
   await later.shutdown();
   server.flushBifrost();
   const pinned = data(await loadExecution({ executionId: session.execution_id, node: 'input:turns' }, { executor: nodeExecutor(client) }), 'later turn');
-  expect(pinned.members?.page.map((member) => member.execution_id)).toEqual(session.group?.sources.turns.execution_ids);
+  expect([pinned.members?.total, pinned.members?.page.map((member) => member.execution_id)]).toEqual([55, session.group?.sources.turns.execution_ids.slice(0, 50)]);
   expect(pinned.status.result?.outcome.verdict).toBe('passed');
 
   // A second drift window of the same binding: its history holds both windows, oldest first, ending at the viewed one; the first window's own history is unchanged.
@@ -1767,6 +1774,9 @@ judged('Verify lists executions with and without a recorded result as one author
   }
   const verifierCount = new Set(listed.map((each) => each.verifier_card_uid)).size;
   expect([discovered.charts.verifierSeries.top.length, discovered.charts.verifierSeries.more]).toEqual([Math.min(3, verifierCount), Math.max(0, verifierCount - 3)]);
+  // No execution here recorded a Repository subject, whatever its subject's name: the Repository facet counts all of them as none.
+  const repositories = await loadFacetRail({ signal: 'executions', facets: ['repository'] }, { executor: nodeExecutor(client), range });
+  expect(repositories.result).toMatchObject({ state: 'populated', data: { facets: [{ column: 'repository', values: { rows: [[null, listed.length]] } }] } });
 
   // Separate facets and charts preserve the original aggregates, including the top-three/other series.
   const discoveryColumns = ['status', 'verdict', 'verifier_card_uid', 'service_name', 'subject_name', 'run_id', 'group_id'];
@@ -1778,15 +1788,23 @@ judged('Verify lists executions with and without a recorded result as one author
   const verifyBefore = await readAll(nodeExecutor(client), verifyOriginal);
   if (separate.facets.result.state !== 'populated' || separate.charts.verdicts.result.state !== 'populated' || separate.charts.verifiers.result.state !== 'populated') throw new Error(JSON.stringify(separate));
   separate.facets.result.data.facets.forEach((facet, index) => expect(multiset(facet.values.rows), facet.column).toEqual(multiset(verifyBefore.values[index].rows)));
-  expect(multiset(separate.charts.verdicts.result.data.rows)).toEqual(multiset(verifyBefore.values[7].rows));
+  // Both charts bin from the range start (the original binned from the epoch), so each bar starts a whole number of buckets after it and each series keeps the original's total.
+  const fromRange = (rows: readonly (readonly unknown[])[]) => rows.every((row) => (Date.parse(String(row[0])) - Date.parse(range.from)) % bucket === 0);
+  const perSeries = (rows: readonly (readonly unknown[])[], series = 1, count = 2) => {
+    const sums = new Map<unknown, number>();
+    for (const row of rows) sums.set(row[series], (sums.get(row[series]) ?? 0) + Number(row[count]));
+    return sums;
+  };
+  expect(fromRange(separate.charts.verdicts.result.data.rows)).toBe(true);
+  expect(perSeries(separate.charts.verdicts.result.data.rows)).toEqual(perSeries(verifyBefore.values[7].rows));
   const chartRows = named(separate.charts.verifiers.result.data);
+  expect(fromRange(separate.charts.verifiers.result.data.rows)).toBe(true);
   const kept = chartRows.filter((row) => row.verifier !== null).map((row) => [row.at, row.verifier, row.executions]);
-  const folded = new Map(chartRows.filter((row) => row.verifier === null).map((row) => [String(row.at), Number(row.executions)]));
   const namedUids = new Set(kept.map((row) => row[1]));
-  expect(multiset(kept)).toEqual(multiset(verifyBefore.values[8].rows.filter((row) => namedUids.has(row[1]))));
-  const others = new Map<string, number>();
-  for (const row of verifyBefore.values[8].rows.filter((each) => !namedUids.has(each[1]))) others.set(String(row[0]), (others.get(String(row[0])) ?? 0) + Number(row[2]));
-  expect(folded).toEqual(others);
+  const original = perSeries(verifyBefore.values[8].rows);
+  expect(perSeries(kept)).toEqual(new Map([...original].filter(([uid]) => namedUids.has(uid))));
+  const folded = chartRows.filter((row) => row.verifier === null).reduce((sum, row) => sum + Number(row.executions), 0);
+  expect(folded).toBe([...original].filter(([uid]) => !namedUids.has(uid)).reduce((sum, [, n]) => sum + n, 0));
 
   // Unfinished work: under contended memory each claim returns a queued execution to the queue, so it is listed once, unfinished,
   // with no verdict.
@@ -2098,6 +2116,34 @@ reviewed('Verify lists pending work admitted for a pull request by its recorded 
   expect(live.ok && live.value.status).toBe('pending');
   // Status and verdict combine: unfinished work has no verdict, so pending work that passed matches nothing.
   expect(await list([{ column: 'status', value: 'pending' }, { column: 'verdict', value: 'passed' }])).toEqual([]);
+
+  // A changed policy is a new version of the same Repository Card; the next push admits an execution under it.
+  await declarePolicy(await Cards.connect({ client: admin }), github.host, 'acme/api', 'reviewed');
+  github.setPullRequest(1, 7, 'b1', 'b3');
+  expect(github.deliverPullRequest(server.baseUrl, 101, 1, 7, 'synchronize')).toBe(202);
+  const shown = async (where: { column: string; value: string }[]) => {
+    server.flushBifrost();
+    const loaded = await loadRecordTable({ signal: 'executions', columns: ['subject_kind', 'subject_name', 'subject_version', 'repository', 'pull_request'], where }, context);
+    if (loaded.result.state !== 'populated') return [];
+    const { columns, rows } = loaded.result.data.rows;
+    return rows.map((row) => Object.fromEntries(columns.map((column, at) => [column.name, row[at]])));
+  };
+  await vi.waitFor(async () => expect(await shown([])).toHaveLength(3), { timeout: 30_000, interval: 500 });
+  const rows = await shown([]);
+  const name = rows[0].subject_name as string;
+  // Every row is the Repository it recorded as its subject, across both versions, and names its pull request with the provider identity and generation its review record holds.
+  expect(rows.map((row) => [row.subject_kind, row.repository])).toEqual(Array(3).fill(['Repository', name]));
+  expect(new Set(rows.map((row) => row.subject_version)).size).toBe(2);
+  expect(rows.map((row) => [row.pull_request, row.pr_host, row.pr_repository_id, Number(row.pr_number)])).toEqual(Array(3).fill([`${name}#7`, github.host, '1', 7]));
+  expect(rows.every((row) => typeof row.review_set === 'string')).toBe(true);
+  // The Repository filter and facet name the same rows by that identity alone; no pull request review record is read to count them.
+  expect((await shown([{ column: 'repository', value: name }])).map((row) => row.execution_id).sort()).toEqual(rows.map((row) => row.execution_id).sort());
+  const reads: WireRequest[] = [];
+  const counted = await loadFacetRail({ signal: 'executions', facets: ['repository'] }, { ...context, executor: { run: (requests, signal) => (reads.push(...requests), context.executor.run(requests, signal)) } });
+  expect(counted.result).toMatchObject({ state: 'populated', data: { facets: [{ column: 'repository', values: { rows: [[name, 3]] } }] } });
+  expect(reads.map((read) => read.op === 'bifrost.query' && read.sql.includes('pull_request_reviews'))).toEqual([false]);
+  // A pull request filter reads the review record and finds the same rows.
+  expect((await shown([{ column: 'pull_request', value: `${name}#7` }])).length).toBe(3);
 });
 
 /** The `coding-verifier` statement every request of its `spans-reviewed` check carries. */

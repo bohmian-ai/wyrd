@@ -18,7 +18,7 @@ import { AGREES, assistantTest, judgeReply } from '../../../../../../sdks/wyrd-s
 import { declared, fixture, groupExecution, runtimeAccount, scheduledResult, serverTest } from '../../../../../../sdks/wyrd-sdk-ts/wyrd/tests/support/server';
 import { Analytics, Bifrost, Cards, GithubConnection, Principals, WyrdClient, WyrdState, verify, type CardTypes } from 'wyrd-ai';
 import { z } from 'zod';
-import { bucketFor, loadExecution } from 'wyrd-ai-ui/loaders';
+import { bucketFor, loadExecution, loadRecordTable, type WireRequest } from 'wyrd-ai-ui/loaders';
 import { nodeExecutor } from 'wyrd-ai-ui/node';
 import { fmtClock, fmtMoney, fmtSeconds, fmtWhen, overviewRead, shapeOverview, windowOf } from '$lib/gateway';
 import { OVERVIEW_RANGE, declarePolicy, exportOtlp, nanos, seedOverview, seedSignals } from '$lib/ui-signals.integration';
@@ -5623,6 +5623,61 @@ routed('the Gateway Overview reads its calls in one scan, and a deployment filte
   expect(nested.files, nested.lines.join('\n')).toBe(2);
   expect(shapeOverview('24h', window, (await query(filtered.sql, filtered.params)) as never).totals.requests).toBe(2);
   if (process.env.WYRD_QUERY_DIAGNOSTICS) writeFileSync(process.env.WYRD_QUERY_DIAGNOSTICS, JSON.stringify({ reference, whole, backup, nested }, null, 2));
+});
+
+/**
+ * Verify's range read prunes retained input files by time: with two batches
+ * of executions each flushed to its own files, a range ending before the
+ * second batch never opens that batch's input file, and reads only the first
+ * batch's rows.
+ */
+reviewing('the Verify range read prunes retained execution input files by time', async ({ server }) => {
+  const cards = await Cards.connect();
+  const { root } = await cards.declareFromPath(fixture('cards/observe_a_run/configured-service.yaml'));
+  const bundle = mkdtempSync(join(tmpdir(), 'wyrd-ui-pruning-'));
+  await cards.pull(root, bundle);
+  const { key } = await runtimeAccount({ kind: 'Service', name: 'configured-service' });
+  /** One direct and one queued execution, retained in their own files. */
+  const batch = async () => {
+    const state = WyrdState.fromPath(bundle, { client: WyrdClient.connect({ credential: key }) });
+    const run = state.run();
+    const direct = await run.observe.verify('service-check', 'yes');
+    const submitted = await run.forCard('agent').observe.submit('agent-check', 'yes');
+    if (submitted.kind !== 'queued') throw new Error('Run evidence queues an execution');
+    await submitted.execution.wait({ timeoutMs: 60_000 });
+    await state.shutdown();
+    server.flushBifrost();
+    return [direct.execution_id, submitted.execution.id].sort();
+  };
+  const from = new Date(Date.now() - 60_000).toISOString();
+  const first = await batch();
+  await new Promise((settle) => setTimeout(settle, 1_500));
+  const between = new Date().toISOString();
+  await new Promise((settle) => setTimeout(settle, 1_500));
+  await batch();
+
+  const executor = nodeExecutor(WyrdClient.connect());
+  /** The list statement Verify issues over the range from `from` to `to`, its rows' IDs, and the files its execution input scan opened. */
+  const listed = async (to: string) => {
+    const reads: WireRequest[] = [];
+    const loaded = await loadRecordTable({ signal: 'executions' }, { executor: { run: (requests, signal) => (reads.push(...requests), executor.run(requests, signal)) }, range: { from, to } });
+    const [read] = reads;
+    if (read.op !== 'bifrost.query' || loaded.result.state !== 'populated') throw new Error(JSON.stringify(loaded.result));
+    const [plan] = await executor.run([{ ...read, sql: `EXPLAIN ANALYZE ${read.sql}` }]);
+    if (!plan.ok) throw new Error(JSON.stringify(plan.problem));
+    const { lines } = scanWork(plan.value.rows.map((row) => String(row[1])).join('\n'));
+    const inputs = lines.find((line) => line.includes('projection=[execution_id, verifier_card_uid'));
+    const { columns, rows } = loaded.result.data.rows;
+    const at = columns.findIndex((column) => column.name === 'execution_id');
+    const ids = rows.map((row) => String(row[at])).sort();
+    return { ids, files: scanWork(inputs ?? '').files, plan: lines.join('\n') };
+  };
+  const whole = await listed(new Date(Date.now() + 60_000).toISOString());
+  const early = await listed(between);
+  expect(whole.ids).toHaveLength(4);
+  expect(whole.files, whole.plan).toBe(2);
+  expect(early.ids).toEqual(first);
+  expect(early.files, early.plan).toBe(1);
 });
 
 routed('an administrator reads Gateway calls, prices a model, saves limits and budgets, and follows its key to Secrets and back', async ({ server }) => {

@@ -39,6 +39,7 @@ use vortex::layout::sequence::SendableSequentialStream;
 use vortex::layout::sequence::SequencePointer;
 use vortex::layout::sequence::SequentialStreamAdapter;
 use vortex::layout::sequence::SequentialStreamExt;
+use vortex::mask::Mask;
 use vortex::session::VortexSession;
 
 use crate::vortex::variant::VariantBytes;
@@ -83,16 +84,45 @@ impl LayoutStrategy for WyrdVariantStrategy {
         let dtype = stream.dtype().clone();
         let nullability = dtype.nullability();
 
-        // Empty chunks carry no storage shape; drop them so the first chunk decides it.
-        let mut chunks = stream.filter(|chunk| {
-            future::ready(chunk.as_ref().map_or(true, |(_, array)| !array.is_empty()))
+        // Take any enclosing struct's composed validity before descending to storage children,
+        // pairing every chunk (including empty ones) with its mask in lockstep so the bounded(1)
+        // validity channel never blocks.
+        let nullable_ancestor = ctx.has_ancestor_validity();
+        let ancestor_validity = ctx.take_ancestor_validity();
+        let ctx = ctx.without_ancestor_validity();
+        let exact_null_count = !nullable_ancestor || ancestor_validity.is_some();
+
+        let paired = stream::try_unfold(
+            (stream, ancestor_validity),
+            |(mut stream, mut validity)| async move {
+                let Some(item) = stream.next().await else {
+                    return VortexResult::Ok(None);
+                };
+                let (id, array) = item?;
+                let mask = match validity.as_mut() {
+                    Some(validity) => Some(validity.next_mask(array.len()).await?),
+                    None => None,
+                };
+                Ok(Some(((id, array, mask), (stream, validity))))
+            },
+        )
+        .boxed();
+
+        // Empty chunks carry no storage shape; drop them after consuming their validity masks
+        // so the first non-empty chunk decides the storage shape.
+        let mut chunks = paired.filter(|chunk| {
+            future::ready(
+                chunk
+                    .as_ref()
+                    .map_or(true, |(_, array, _)| !array.is_empty()),
+            )
         });
         let Some(first) = chunks.next().await.transpose()? else {
             // As the flat and list writers do, no input rows write no child segments.
             return Ok(ChunkedLayout::new(0, dtype, layout_children(vec![])).into_layout());
         };
-        let (first_id, first) = first;
-        let first = storage_children(first, nullability, session)?;
+        let (first_id, first, first_mask) = first;
+        let first = storage_children(first, first_mask.as_ref(), nullability, session)?;
         let data = VariantData::try_new(
             first.value.is_some(),
             first
@@ -108,8 +138,9 @@ impl LayoutStrategy for WyrdVariantStrategy {
         let session_for_chunks = session.clone();
         let chunk_metrics = Arc::clone(&metrics);
         let rest = chunks.map(move |chunk| {
-            let (id, array) = chunk?;
-            let children = storage_children(array, nullability, &session_for_chunks)?;
+            let (id, array, mask) = chunk?;
+            let children =
+                storage_children(array, mask.as_ref(), nullability, &session_for_chunks)?;
             let mut guard = chunk_metrics
                 .lock()
                 .map_err(|_| vortex_err!("Variant metrics accumulator poisoned"))?;
@@ -129,13 +160,20 @@ impl LayoutStrategy for WyrdVariantStrategy {
         let (bytes, null_count) = *metrics
             .lock()
             .map_err(|_| vortex_err!("Variant metrics accumulator poisoned"))?;
-        Ok(new_variant_layout(
-            dtype,
-            written.row_count(),
-            data.with_bytes(bytes).with_null_count(null_count),
-            written.children()?,
-        )
-        .into_layout())
+        let data = data.with_bytes(bytes);
+        let data = if exact_null_count {
+            data.with_null_count(null_count)
+        } else {
+            data
+        };
+        Ok(new_variant_layout(dtype, written.row_count(), data, written.children()?).into_layout())
+    }
+
+    /// Consumes the composed ancestor-validity stream in lockstep with input chunks so the
+    /// recorded Variant null count reflects both enclosing struct nulls and the Variant's own
+    /// validity.
+    fn consumes_ancestor_validity(&self, _ctx: &LayoutWriterContext, _dtype: &DType) -> bool {
+        true
     }
 }
 
@@ -199,6 +237,7 @@ fn storage_fields(nullability: Nullability, data: &VariantData) -> StructFields 
 /// Convert one Variant chunk to its storage children.
 fn storage_children(
     array: ArrayRef,
+    ancestor_validity: Option<&Mask>,
     nullability: Nullability,
     session: &VortexSession,
 ) -> VortexResult<StorageChildren> {
@@ -212,12 +251,20 @@ fn storage_children(
         .transpose()?;
     let typed_value = storage.typed_value().cloned();
     let (validity, null_count) = if nullability.is_nullable() {
-        let mask = storage.parquet_variant_validity();
-        let nulls = u64::try_from(mask.execute_mask(len, &mut exec)?.false_count())
+        let own = storage.parquet_variant_validity();
+        let own_mask = own.execute_mask(len, &mut exec)?;
+        let logical_nulls = match ancestor_validity {
+            Some(ancestor) => (ancestor & &own_mask).false_count(),
+            None => own_mask.false_count(),
+        };
+        let nulls = u64::try_from(logical_nulls)
             .map_err(|_| vortex_err!("Variant null count exceeds u64"))?;
-        (Some(mask.to_array(len)), nulls)
+        (Some(own.to_array(len)), nulls)
     } else {
-        (None, 0)
+        let logical_nulls = ancestor_validity.map_or(0, Mask::false_count);
+        let nulls = u64::try_from(logical_nulls)
+            .map_err(|_| vortex_err!("Variant null count exceeds u64"))?;
+        (None, nulls)
     };
     let metadata = binary(
         storage.metadata().clone(),

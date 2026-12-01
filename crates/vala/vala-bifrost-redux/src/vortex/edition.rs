@@ -60,6 +60,8 @@ pub static DECLARATION: EditionDeclaration = EditionDeclaration {
         EditionMember::layout(&"wyrd.bloom.v1"),
         EditionMember::layout(&"vortex.list"),
         EditionMember::layout(&"wyrd.variant.v1"),
+        EditionMember::aggregate(&"vortex.bounded_max_v2"),
+        EditionMember::aggregate(&"vortex.bounded_min_v2"),
         EditionMember::aggregate(&"vortex.uncompressed_size_in_bytes"),
     ],
 };

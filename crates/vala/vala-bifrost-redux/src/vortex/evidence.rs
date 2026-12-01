@@ -3,9 +3,9 @@
 //! A Vortex object has no row groups. Its footer records, per column, the
 //! exact aggregates the writer accumulated over every row; this module reads
 //! them back as the object's time interval and its Iceberg `DataFile`
-//! metrics. Counts and the time interval are exact; a variable-width column's
-//! bounds are the footer's truncated bounds, which still enclose every value,
-//! as a Parquet footer's truncated statistics do.
+//! metrics. Counts, the time interval, and all exported bounds are exact;
+//! truncated variable-width bounds are omitted, matching Iceberg's Parquet
+//! `MinMaxColAggregator`.
 
 use std::collections::HashMap;
 
@@ -63,9 +63,10 @@ pub fn time_interval(footer: &Footer, time_column: &str) -> Option<(i64, i64)> {
 
 /// `scalar` as an Iceberg bound of `primitive`, for the types Bifrost bounds.
 ///
-/// A binary or fixed-size bound is projected only when `exact`, as Iceberg's
-/// Parquet metrics take a byte-array bound only from exact statistics; a fixed
-/// bound must also have the type's length.
+/// Variable-width (`String`, `Binary`) and `Fixed` bounds are projected only
+/// when `exact`, matching Iceberg's `MinMaxColAggregator` which drops bounds
+/// unless Parquet reports `min_is_exact`/`max_is_exact`; a fixed bound must
+/// also have the type's length.
 fn bound(primitive: &PrimitiveType, scalar: &Scalar, exact: bool) -> Option<Datum> {
     let storage = scalar
         .as_extension_opt()
@@ -82,7 +83,7 @@ fn bound(primitive: &PrimitiveType, scalar: &Scalar, exact: bool) -> Option<Datu
         PrimitiveType::Timestamptz => Datum::timestamptz_micros(value()?.typed_value::<i64>()?),
         PrimitiveType::TimestampNs => Datum::timestamp_nanos(value()?.typed_value::<i64>()?),
         PrimitiveType::TimestamptzNs => Datum::timestamptz_nanos(value()?.typed_value::<i64>()?),
-        PrimitiveType::String => Datum::string(storage.as_utf8_opt()?.value()?.as_str()),
+        PrimitiveType::String if exact => Datum::string(storage.as_utf8_opt()?.value()?.as_str()),
         PrimitiveType::Binary if exact => Datum::binary(storage.as_binary_opt()?.value()?.to_vec()),
         PrimitiveType::Fixed(len) if exact => {
             let bytes = storage.as_binary_opt()?.value()?;
@@ -148,7 +149,6 @@ fn variant_null_count(footer: &Footer, path: &FieldPath) -> Option<u64> {
 fn collect_struct_metrics(
     fields: &[NestedFieldRef],
     prefix: &FieldPath,
-    nullable_ancestor: bool,
     footer: &Footer,
     sizes: &vortex::file::CompressedFieldSizes,
     rows: u64,
@@ -158,15 +158,7 @@ fn collect_struct_metrics(
         let path = prefix.clone().push(FieldName::from(field.name.as_str()));
         match field.field_type.as_ref() {
             Type::Struct(nested) => {
-                collect_struct_metrics(
-                    nested.fields(),
-                    &path,
-                    nullable_ancestor || !field.required,
-                    footer,
-                    sizes,
-                    rows,
-                    out,
-                );
+                collect_struct_metrics(nested.fields(), &path, footer, sizes, rows, out);
             }
             Type::Primitive(primitive) => {
                 if let Some(size) = sizes.get(&path) {
@@ -194,7 +186,7 @@ fn collect_struct_metrics(
                     out.column_sizes.insert(field.id, size);
                 }
                 out.value_counts.insert(field.id, rows);
-                if !nullable_ancestor && let Some(nulls) = variant_null_count(footer, &path) {
+                if let Some(nulls) = variant_null_count(footer, &path) {
                     out.null_value_counts.insert(field.id, nulls);
                 }
             }
@@ -240,7 +232,6 @@ pub fn iceberg_data_file(
     collect_struct_metrics(
         iceberg.as_struct().fields(),
         &FieldPath::root(),
-        false,
         footer,
         &sizes,
         rows,
@@ -700,5 +691,324 @@ mod tests {
             );
         }
         assert!(row_bytes(file.footer(), &schema, None) > 0);
+    }
+
+    fn compare_vortex_and_parquet_data_file(
+        schema: &Arc<Schema>,
+        batch: &RecordBatch,
+    ) -> (iceberg::spec::DataFile, iceberg::spec::DataFile) {
+        use std::collections::BTreeSet;
+
+        use iceberg::writer::file_writer::ParquetWriter;
+        use parquet::arrow::ArrowWriter;
+        use parquet::file::properties::{EnabledStatistics, WriterProperties};
+
+        use super::iceberg_data_file;
+
+        let mut parquet_bytes = Vec::new();
+        let props = WriterProperties::builder()
+            .set_statistics_enabled(EnabledStatistics::Chunk)
+            .build();
+        let mut pw = ArrowWriter::try_new(&mut parquet_bytes, Arc::clone(schema), Some(props))
+            .expect("parquet writer");
+        pw.write(batch).expect("parquet write");
+        let parquet_meta = pw.close().expect("parquet close");
+        let iceberg_schema =
+            Arc::new(crate::tables::iceberg_schema_for(schema).expect("iceberg schema"));
+        let parquet_df = ParquetWriter::parquet_to_data_file_builder(
+            iceberg_schema,
+            Arc::new(parquet_meta),
+            parquet_bytes.len(),
+            "memory://ref.parquet".to_owned(),
+            std::collections::HashMap::new(),
+        )
+        .expect("parquet data file builder")
+        .build()
+        .expect("parquet data file");
+
+        let vortex_bytes = write_sealed(batch, &[], DataTenantId::new_v7());
+        let vortex_len = u64::try_from(vortex_bytes.len()).expect("len");
+        let file = open(vortex_bytes);
+        let vortex_df = iceberg_data_file(schema, file.footer(), "memory://ref.vortex", vortex_len)
+            .expect("vortex data file");
+
+        assert_eq!(vortex_df.record_count(), parquet_df.record_count());
+        let vortex_size_keys: BTreeSet<_> = vortex_df.column_sizes().keys().copied().collect();
+        let parquet_size_keys: BTreeSet<_> = parquet_df.column_sizes().keys().copied().collect();
+        assert_eq!(
+            vortex_size_keys, parquet_size_keys,
+            "column_sizes keys differ"
+        );
+        for (&id, &size) in vortex_df.column_sizes() {
+            assert!(size > 0, "field {id} reported zero compressed size");
+        }
+        assert_eq!(
+            vortex_df.value_counts(),
+            parquet_df.value_counts(),
+            "value_counts differ"
+        );
+        assert_eq!(
+            vortex_df.null_value_counts(),
+            parquet_df.null_value_counts(),
+            "null_value_counts differ"
+        );
+        assert_eq!(
+            vortex_df.lower_bounds(),
+            parquet_df.lower_bounds(),
+            "lower_bounds differ"
+        );
+        assert_eq!(
+            vortex_df.upper_bounds(),
+            parquet_df.upper_bounds(),
+            "upper_bounds differ"
+        );
+        (vortex_df, parquet_df)
+    }
+
+    #[test]
+    fn variant_inside_nullable_struct_matches_parquet() {
+        use arrow::array::{Int64Array, StructArray};
+        use arrow::buffer::NullBuffer;
+        use arrow::datatypes::Fields;
+
+        let make_variant = |values: Vec<Option<&str>>| -> ArrayRef {
+            let json: ArrayRef = Arc::new(StringArray::from(values));
+            let variant: ArrayRef = parquet_variant_compute::json_to_variant(&json)
+                .expect("valid JSON")
+                .into();
+            arrow::compute::cast(&variant, &wyrd_types::variant::variant_storage_type())
+                .expect("Variant storage")
+        };
+
+        let wrapper_fields = Fields::from(vec![
+            variant_field_with_id("nullable_v", true, 3),
+            variant_field_with_id("required_v", false, 4),
+        ]);
+        let schema = Arc::new(Schema::new(vec![
+            field_with_id("id", DataType::Int64, false, 1),
+            field_with_id("wrapper", DataType::Struct(wrapper_fields.clone()), true, 2),
+        ]));
+
+        // Row 0: struct valid, nullable_v valid, required_v valid
+        // Row 1: struct NULL, nullable_v valid (hidden), required_v valid (hidden)
+        // Row 2: struct valid, nullable_v NULL, required_v valid
+        // Row 3: struct NULL, nullable_v NULL, required_v valid (hidden)
+        let ids: ArrayRef = Arc::new(Int64Array::from(vec![1, 2, 3, 4]));
+        let nullable_v = make_variant(vec![Some(r#"{"a":1}"#), Some(r#"{"a":2}"#), None, None]);
+        let required_v = make_variant(vec![
+            Some(r#"{"b":1}"#),
+            Some(r#"{"b":2}"#),
+            Some(r#"{"b":3}"#),
+            Some(r#"{"b":4}"#),
+        ]);
+        let wrapper: ArrayRef = Arc::new(StructArray::new(
+            wrapper_fields,
+            vec![nullable_v, required_v],
+            Some(NullBuffer::from(vec![true, false, true, false])),
+        ));
+        let batch = RecordBatch::try_new(Arc::clone(&schema), vec![ids, wrapper]).expect("batch");
+
+        let (vortex_df, _) = compare_vortex_and_parquet_data_file(&schema, &batch);
+        assert_eq!(vortex_df.null_value_counts().get(&3), Some(&3));
+        assert_eq!(vortex_df.null_value_counts().get(&4), Some(&2));
+        assert!(!vortex_df.lower_bounds().contains_key(&3));
+        assert!(!vortex_df.upper_bounds().contains_key(&3));
+        assert!(!vortex_df.lower_bounds().contains_key(&4));
+        assert!(!vortex_df.upper_bounds().contains_key(&4));
+    }
+
+    #[test]
+    fn utf8_exact_and_truncated_bounds_match_parquet() {
+        let schema = Arc::new(Schema::new(vec![
+            field_with_id("short_s", DataType::Utf8, true, 1),
+            field_with_id("exact64_s", DataType::Utf8, true, 2),
+            field_with_id("long_ascii_s", DataType::Utf8, true, 3),
+            field_with_id("long_multibyte_s", DataType::Utf8, true, 4),
+            field_with_id("mixed_s", DataType::Utf8, true, 5),
+        ]));
+
+        let exact64_a = "a".repeat(64);
+        let exact64_z = "z".repeat(64);
+        let long_a = "a".repeat(80);
+        let long_z = "z".repeat(80);
+        // 62 ASCII bytes + 3-byte UTF-8 char '€' = 65 bytes; truncating at 64 bytes
+        // cuts on a char boundary to 62 bytes (< 64), so length alone cannot prove exactness.
+        let mb_a = format!("{}€", "a".repeat(62));
+        let mb_z = format!("{}€", "z".repeat(62));
+
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(StringArray::from(vec![Some("alpha"), None, Some("omega")])) as ArrayRef,
+                Arc::new(StringArray::from(vec![
+                    Some(exact64_a.as_str()),
+                    Some(exact64_z.as_str()),
+                    None,
+                ])) as ArrayRef,
+                Arc::new(StringArray::from(vec![
+                    Some(long_a.as_str()),
+                    Some(long_z.as_str()),
+                    None,
+                ])) as ArrayRef,
+                Arc::new(StringArray::from(vec![
+                    Some(mb_a.as_str()),
+                    Some(mb_z.as_str()),
+                    None,
+                ])) as ArrayRef,
+                // Min is short (exact), max is >64 bytes (truncated).
+                Arc::new(StringArray::from(vec![
+                    Some("aaa"),
+                    Some(long_z.as_str()),
+                    None,
+                ])) as ArrayRef,
+            ],
+        )
+        .expect("batch");
+
+        let (vortex_df, _) = compare_vortex_and_parquet_data_file(&schema, &batch);
+        assert!(vortex_df.lower_bounds().contains_key(&1));
+        assert!(vortex_df.upper_bounds().contains_key(&1));
+        assert!(vortex_df.lower_bounds().contains_key(&2));
+        assert!(vortex_df.upper_bounds().contains_key(&2));
+        assert!(!vortex_df.lower_bounds().contains_key(&3));
+        assert!(!vortex_df.upper_bounds().contains_key(&3));
+        assert!(!vortex_df.lower_bounds().contains_key(&4));
+        assert!(!vortex_df.upper_bounds().contains_key(&4));
+        assert!(vortex_df.lower_bounds().contains_key(&5));
+        assert!(!vortex_df.upper_bounds().contains_key(&5));
+    }
+
+    /// Documents what Arm C (`ParquetWriter::parquet_to_data_file_builder`)
+    /// records for `List` and `Map` element leaves versus Vortex, where
+    /// `FileStatistics` (`postorder_stats_layout`) and `CompressedFieldSizes`
+    /// treat `List` and `Map` as opaque leaves without element-level paths or
+    /// Dremel empty/null-container counts.
+    #[test]
+    fn list_and_map_element_metrics_parquet_reference() {
+        use std::collections::{BTreeSet, HashMap};
+
+        use arrow::array::{Int64Array, ListArray, MapArray, StructArray};
+        use arrow::buffer::{NullBuffer, OffsetBuffer};
+        use arrow::datatypes::Fields;
+        use iceberg::spec::Datum;
+        use iceberg::writer::file_writer::ParquetWriter;
+        use parquet::arrow::ArrowWriter;
+        use parquet::file::properties::{EnabledStatistics, WriterProperties};
+
+        use super::iceberg_data_file;
+
+        let list_element = Arc::new(field_with_id("element", DataType::Int64, true, 2));
+        let map_entries = Arc::new(Field::new(
+            "key_value",
+            DataType::Struct(Fields::from(vec![
+                field_with_id("key", DataType::Utf8, false, 4),
+                field_with_id("value", DataType::Int64, true, 5),
+            ])),
+            false,
+        ));
+        let schema = Arc::new(Schema::new(vec![
+            field_with_id("tags", DataType::List(Arc::clone(&list_element)), true, 1),
+            field_with_id(
+                "attrs",
+                DataType::Map(Arc::clone(&map_entries), false),
+                true,
+                3,
+            ),
+        ]));
+
+        // Row 0: [10, 20], {"a": 1, "b": 2}
+        // Row 1: [30, null], {"c": null}
+        // Row 2: [], {}
+        // Row 3: null, null
+        let list_values: ArrayRef =
+            Arc::new(Int64Array::from(vec![Some(10), Some(20), Some(30), None]));
+        let tags: ArrayRef = Arc::new(ListArray::new(
+            list_element,
+            OffsetBuffer::from_lengths([2, 2, 0, 0]),
+            list_values,
+            Some(NullBuffer::from(vec![true, true, true, false])),
+        ));
+
+        let map_keys: ArrayRef = Arc::new(StringArray::from(vec!["a", "b", "c"]));
+        let map_vals: ArrayRef = Arc::new(Int64Array::from(vec![Some(1), Some(2), None]));
+        let DataType::Struct(map_struct_fields) = map_entries.data_type() else {
+            unreachable!();
+        };
+        let map_struct =
+            StructArray::new(map_struct_fields.clone(), vec![map_keys, map_vals], None);
+        let attrs: ArrayRef = Arc::new(MapArray::new(
+            map_entries,
+            OffsetBuffer::from_lengths([2, 1, 0, 0]),
+            map_struct,
+            Some(NullBuffer::from(vec![true, true, true, false])),
+            false,
+        ));
+
+        let batch = RecordBatch::try_new(Arc::clone(&schema), vec![tags, attrs]).expect("batch");
+
+        let mut parquet_bytes = Vec::new();
+        let props = WriterProperties::builder()
+            .set_statistics_enabled(EnabledStatistics::Chunk)
+            .build();
+        let mut pw = ArrowWriter::try_new(&mut parquet_bytes, Arc::clone(&schema), Some(props))
+            .expect("parquet writer");
+        pw.write(&batch).expect("parquet write");
+        let parquet_meta = pw.close().expect("parquet close");
+        let iceberg_schema =
+            Arc::new(crate::tables::iceberg_schema_for(&schema).expect("iceberg schema"));
+        let parquet_df = ParquetWriter::parquet_to_data_file_builder(
+            iceberg_schema,
+            Arc::new(parquet_meta),
+            parquet_bytes.len(),
+            "memory://ref.parquet".to_owned(),
+            HashMap::new(),
+        )
+        .expect("parquet data file builder")
+        .build()
+        .expect("parquet data file");
+
+        // Arm C records element leaf metrics using Parquet's Dremel counts
+        // (each empty or null list/map contributes +1 to both value_counts and null_value_counts).
+        let parquet_size_keys: BTreeSet<_> = parquet_df.column_sizes().keys().copied().collect();
+        assert_eq!(parquet_size_keys, BTreeSet::from([2, 4, 5]));
+        assert_eq!(
+            parquet_df.value_counts(),
+            &HashMap::from([(2, 6), (4, 5), (5, 5)])
+        );
+        assert_eq!(
+            parquet_df.null_value_counts(),
+            &HashMap::from([(2, 3), (4, 2), (5, 3)])
+        );
+        assert_eq!(
+            parquet_df.lower_bounds(),
+            &HashMap::from([
+                (2, Datum::long(10)),
+                (4, Datum::string("a")),
+                (5, Datum::long(1)),
+            ])
+        );
+        assert_eq!(
+            parquet_df.upper_bounds(),
+            &HashMap::from([
+                (2, Datum::long(30)),
+                (4, Datum::string("c")),
+                (5, Datum::long(2)),
+            ])
+        );
+
+        // Arm B currently leaves List/Map element metrics empty (Vortex treats
+        // List and Map as opaque leaves in FileStatistics and CompressedFieldSizes).
+        let vortex_bytes = write_sealed(&batch, &[], DataTenantId::new_v7());
+        let vortex_len = u64::try_from(vortex_bytes.len()).expect("len");
+        let file = open(vortex_bytes);
+        let vortex_df =
+            iceberg_data_file(&schema, file.footer(), "memory://ref.vortex", vortex_len)
+                .expect("vortex data file");
+        assert_eq!(vortex_df.record_count(), parquet_df.record_count());
+        assert!(vortex_df.column_sizes().is_empty());
+        assert!(vortex_df.value_counts().is_empty());
+        assert!(vortex_df.null_value_counts().is_empty());
+        assert!(vortex_df.lower_bounds().is_empty());
+        assert!(vortex_df.upper_bounds().is_empty());
     }
 }

@@ -26,6 +26,7 @@ pub mod variant;
 
 use std::collections::HashMap;
 use std::io::Write;
+use std::num::NonZeroUsize;
 use std::sync::{Arc, LazyLock, Mutex};
 
 use arrow::array::{ArrayRef as ArrowArrayRef, RecordBatch, RecordBatchOptions};
@@ -33,6 +34,11 @@ use arrow::datatypes::{DataType, Field, FieldRef, Fields, Schema, SchemaRef};
 use arrow::error::ArrowError;
 use variant::WyrdVariant;
 use vortex::VortexSessionDefault;
+use vortex::array::aggregate_fn::fns::bounded_max::{BoundedMaxOptions, BoundedMaxV2};
+use vortex::array::aggregate_fn::fns::bounded_min::{BoundedMinOptions, BoundedMinV2};
+use vortex::array::aggregate_fn::fns::null_count::NullCount;
+use vortex::array::aggregate_fn::fns::uncompressed_size_in_bytes::UncompressedSizeInBytes;
+use vortex::array::aggregate_fn::{AggregateFnRef, AggregateFnVTableExt, EmptyOptions};
 use vortex::arrow::ArrowSessionExt;
 use vortex::dtype::{DType, FieldPath};
 use vortex::editions::{CORE_2026_08_3, EditionId, EditionSessionExt, EnabledEditions};
@@ -132,6 +138,51 @@ pub fn storage_schema(schema: &Schema) -> SchemaRef {
         .map(storage_field)
         .collect::<Fields>();
     Arc::new(Schema::new_with_metadata(fields, schema.metadata().clone()))
+}
+
+/// Byte limit for bounded file-level min/max statistics, matching Parquet's
+/// default 64-byte statistics truncation length.
+const BOUNDED_STAT_MAX_BYTES: NonZeroUsize = match NonZeroUsize::new(64) {
+    Some(limit) => limit,
+    None => unreachable!(),
+};
+
+/// File-level aggregates recorded for `Utf8` and `Binary` leaves.
+///
+/// Uses [`BoundedMinV2`] / [`BoundedMaxV2`] so bounds stay capped at 64 bytes
+/// in the footer while recording an explicit `truncated` flag; Iceberg
+/// manifest export then keeps exact bounds (including exact 64-byte values)
+/// and omits truncated ones, matching Parquet.
+fn varlen_file_statistics() -> Vec<AggregateFnRef> {
+    vec![
+        BoundedMaxV2.bind(BoundedMaxOptions {
+            max_bytes: BOUNDED_STAT_MAX_BYTES,
+        }),
+        BoundedMinV2.bind(BoundedMinOptions {
+            max_bytes: BOUNDED_STAT_MAX_BYTES,
+        }),
+        NullCount.bind(EmptyOptions),
+        UncompressedSizeInBytes.bind(EmptyOptions),
+    ]
+}
+
+/// Collects the [`FieldPath`] of every `Utf8` and `Binary` leaf in `dtype`,
+/// recursing through nested structs.
+fn varlen_field_paths(dtype: &DType) -> Vec<FieldPath> {
+    fn walk(dtype: &DType, path: FieldPath, out: &mut Vec<FieldPath>) {
+        match dtype {
+            DType::Struct(fields, _) => {
+                for (name, field_dtype) in fields.names().iter().zip(fields.fields()) {
+                    walk(&field_dtype, path.clone().push(name.clone()), out);
+                }
+            }
+            DType::Utf8(_) | DType::Binary(_) => out.push(path),
+            _ => {}
+        }
+    }
+    let mut paths = Vec::new();
+    walk(dtype, FieldPath::root(), &mut paths);
+    paths
 }
 
 /// The Vortex dtype of a storage schema.
@@ -342,11 +393,15 @@ impl<W: Write + Send + 'static> BifrostVortexWriter<W> {
         }
         let strategy = strategy.build();
         let sink = Arc::new(Mutex::new(sink));
-        let writer = session
+        let mut write_options = session
             .write_options()
             .include_nested_statistics()
-            .with_strategy(strategy)
-            .writer(SharedSink(Arc::clone(&sink)), dtype);
+            .with_strategy(strategy);
+        let varlen_stats = varlen_file_statistics();
+        for path in varlen_field_paths(&dtype) {
+            write_options = write_options.with_field_file_statistics(path, varlen_stats.clone());
+        }
+        let writer = write_options.writer(SharedSink(Arc::clone(&sink)), dtype);
         Ok(Self {
             runtime,
             writer,

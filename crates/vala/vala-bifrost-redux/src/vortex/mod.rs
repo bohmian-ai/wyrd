@@ -563,8 +563,9 @@ impl SealedRun {
             .fields()
             .iter()
             .map(|field| {
-                let Some((has_value, typed_value)) = storages
-                    .get(field.name().as_str())
+                let Some((has_value, typed_value)) = is_variant(field)
+                    .then(|| storages.get(field.name().as_str()))
+                    .flatten()
                     .and_then(|storages| single(storages))
                 else {
                     return Ok(Arc::clone(field));

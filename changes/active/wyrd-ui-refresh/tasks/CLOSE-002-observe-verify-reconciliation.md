@@ -258,6 +258,119 @@ five default/twelve all-nine-open Bifrost statements at 1/50 rows, with at most
 one separately counted Card lookup. Keep ordinary failed-verdict filtering;
 assert no requirement-discovery field/facet/output batch was introduced.
 
+Evidence (commits `c2fc6c2e8`, `101a01bcb`; paths under
+`crates/wyrd/wyrd-server/wyrd-ui/`):
+
+- **Retained / adapted / removed.**
+  - Retained: the one shared source `schemas.ts::executionSource` (status
+    from the latest `status` event, result from the latest `checkpoint`,
+    direct results apart) with its range mode `EXECUTIONS` and ID mode
+    `executionsById`. Also retained: ordinary status/verdict/Verifier/Card/
+    Service/Run/session filters, grouping without a computed verdict, one
+    bounded `cards.lookup` per read, `Streamed` support with stale-response
+    abort, and the `loadExecutionDiscovery` library export (it now composes
+    `loadFacetRail` and `loadExecutionCharts`).
+  - Adapted:
+    - The source adds a binding mode `executionsOfBinding` and the columns
+      `repository` (`CASE WHEN subject_kind = 'Repository' THEN
+      subject_name END`), `started_at`, `ended_at`, `window_start` and
+      `window_end`.
+    - PR columns come from `withReviews`, a left join of
+      `bifrost.github.pull_request_reviews` on `execution_id` and
+      `verifier_card_uid`. `observe.ts::sourceOf` applies it only when a
+      shown, filtered, sorted, grouped or faceted column is in
+      `REVIEW_COLUMNS`.
+    - Verify (`verify-host.ts::verifyInputs`, `server/support.ts::verifySupport`,
+      `verify/+page.server.ts`, `verify/support/+server.ts`,
+      `verify/+page.svelte`): nine facets in rail order (`VERIFY_FACETS`,
+      Repository after Verifier). Status and Verdict load first; each other
+      facet is one FacetRail read on open, and its failure is shown beside
+      its own toggle. The list pages with 51/50 cursors through
+      `record.page`. Grouping adds its column. Charts bin with
+      `date_bin(…, recorded_at, $1::timestamptz)`.
+    - Repository activity (`repositories-host.ts::activityWhere`) filters
+      `repository = name`.
+    - The open item from scenario 9 is resolved: `RecordTable.openPull` sends
+      the review row's `pr_repository`, `pr_number`, `pr_host`,
+      `pr_repository_id` and the exact `review_set` generation. A row with
+      no review record has no pin; no generation is invented.
+  - Removed: the `shown` growing-prefix list (`VERIFY_PAGE`, `VERIFY_MOST`,
+    `readShown`, "Show N more" on Verify) and the PR JSON columns from the
+    execution source.
+  - Mechanical deviation: a facet opens through the existing
+    `verify/support?facets=<column>&charts=0` route rather than `ui/load`,
+    because the Verifier facet needs its label lookup. No endpoint was added.
+- **Unit tier** (`src/lib/ui-pages.test.ts`):
+  - :933: list keys; PR join only when named (shown column, filter, facet);
+    `PULL_LINK` columns; Repository facet/filter bind `repository` with no
+    join; both charts anchor at `$1`.
+  - :1010: **5 Bifrost + 1 `cards.lookup` on first load; 12 + 1 with all
+    nine facets open** (data request list + support with nine facets and
+    two charts), identical at 1 and 50 rows.
+  - :1041: Status/Verdict rail; seven toggles in approved order with no
+    requirement facet; opening Verifier reads only `verifier_card_uid`;
+    refused Run shown in place while others stay counted; closing drops
+    counts; 5 statements per population; Older gives `after` =
+    `[recorded_at, e49]`; that page binds the cursor with `LIMIT 51`;
+    facet values reset the cursor; refusals end at 5 reads.
+  - :1227: cursor/sort/group navigation reads only the list; support
+    ignores list choices.
+  - :1410 Repository activity binds `repository = $3`; :1833 activity link
+    carries host, repository id and generation.
+  - `src/lib/ui-library.test.ts:4722`: `pull_request.open` carries provider
+    identity and generation.
+- **Native, Node and MCP** (`src/lib/ui-library.integration.test.ts`):
+  - :1689: facets, charts and cursor pages count one population (direct,
+    queued/pending/running, cancelled, session, drift); Repository facet is
+    all null for non-Repository subjects; range-anchored bins sit on
+    whole buckets from `from` and keep the audited per-series totals;
+    foreign tenant empty; `verifier:read` refused per panel (5 reads).
+  - :2088: three PR executions across two Repository Card versions all have
+    `repository = api`, PR label, `pr_host`, `pr_repository_id = '1'`,
+    `pr_number = 7` and a generation; the Repository filter returns them;
+    the Repository facet counts `[api, 3]` without reading reviews; a PR
+    filter finds the same 3.
+- **Browser** (`src/lib/ui-pages.integration.test.ts`):
+  - :2178: Status/Verdict on load and Verifier on open, with one lookup per
+    read and none of 201 unrelated Verifiers. Older shows 7; Newer returns
+    the same 50; filters drop the cursor. Paging/sort/group read no
+    support. One support read holds 4 statements; superseded/left reads
+    are abandoned; Back restores scroll.
+  - :2758 Repository activity → Verify `repository` filter; :3375 activity
+    opens `pulls/7?host=…&repository_id=1&set=<generation>`.
+- **Commands:**
+  - `pnpm --dir crates/wyrd/wyrd-server/wyrd-ui exec vitest run src/lib`:
+    198 passed.
+  - `mise exec -- scripts/postgres/with-test-postgres.sh -- env WYRD_UI_INTEGRATION=1 pnpm --dir crates/wyrd/wyrd-server/wyrd-ui test src/lib/ui-library.integration.test.ts -t '<name>'`
+    for :2088, then for :1520|:1689|`a session judgment cites an exact trace`:
+    1 passed; 3 passed.
+  - The same with `src/lib/ui-pages.integration.test.ts` for :2178|`Observe
+    reads support once per population`, :2082|:2758, and :3375|`a pinned
+    earlier review set member keeps`: 2, 3 (one rerun after a test race,
+    below), 2 passed.
+  - `mise run ui:check`: exit 0, 198 passed, svelte-check 0 errors.
+  - `mise run codegen:check`: exit 0. `git diff --check`: clean.
+- **Diagnosis (test, not product):** the first browser run compared page 1
+  captured before Verifier names streamed in with the Newer page after.
+  Cause: capture raced the label lookup. Fix site: the test waits for a
+  name before capturing.
+- **Supporting gate:** `supportGate` now classifies Verify's facet and chart
+  statements (`^SELECT \w+ AS value, count`, `^SELECT date_bin`,
+  `^WITH counts AS`) as support, matching the unit `supporting` predicate.
+- **Limitations:**
+  - These reads are Bifrost (DataFusion over Iceberg) requests, not
+    PostgreSQL. `StatementCapture` counts PostgreSQL statements and an index
+    EXPLAIN has no meaning here, so counts are wire `bifrost.query`
+    statements at the executor.
+  - No fixture writes a retry result the checkpoint did not select, or a
+    non-Repository subject that shares a Repository's name. Selection and
+    the `subject_kind` guard rest on the approved SQL and the null-only
+    native facet.
+  - A refused `pull_request_reviews` read fails the whole list or facet
+    (never drops the filter); this is not exercised natively. Custom-role
+    refusal is not separately exercised.
+  - Per-facet abort on close and on population change is not asserted.
+
 ### 8. Exact execution inspection stays bounded and selected-result correct
 
 Maps: REQ-001/034.
@@ -281,6 +394,72 @@ Proof: existing execution/publication/report/session browser and multi-host nati
 journeys plus changed loader tests. Capture the page's per-selection/UI-operation
 ceilings and endpoint-internal SQL separately; preserve existing server-owned
 actions rather than rebuilding their workflow or adding a member API.
+
+Evidence (commits `c2fc6c2e8`, `101a01bcb`; paths under
+`crates/wyrd/wyrd-server/wyrd-ui/`):
+
+- **Retained / adapted / removed.**
+  - Retained: server-owned status/result through `verification.get_execution`,
+    completed loads reusing recorded Verifier/subject references (only
+    `cards.get_by_ref`), the shared unfinished `VERIFIER_UID` read, 200-entry
+    invocation/publication/feedback cursors, the 65,536-byte preview,
+    download, cancel/approval/feedback actions, definition-denial fallback
+    and content permissions. The scenario-9 `REVIEW` read is kept.
+  - Adapted (`packages/ui/src/lib/execution.ts`,
+    `components/VerificationExecution.svelte`, `schemas.ts`,
+    `verify-host.ts`):
+    - Session members are `SessionMembers {offset, total, page, problem?}`:
+      fifty recorded IDs from `members` (a multiple of 50 in URL state and
+      the `execution.page` intent). One `executionsById` summary query
+      returns their status and verdict. On failure the IDs stay listed with
+      the problem. A missing row reads "no retained execution". A pager is
+      shown past fifty.
+    - Drift context reads `binding_id, result_id, windows, ended_at` from the
+      ID-mode source, so it uses the accepted result. History uses the
+      binding-mode source joined to `execution_outputs`, with `result_id IS
+      NOT NULL AND ended_at <= $2`, ordered `ended_at DESC, execution_id`,
+      `LIMIT 30`. It reads `output -> 'requirements'`, never JSON text.
+  - Removed: one `verification.get_execution` per member, and the
+    `results`-table drift reads.
+- **Unit tier** (`src/lib/ui-library.test.ts`):
+  - :3002, 3-member session: 1 `get_execution` plus 1 query binding the 3
+    IDs. 120-member source at offsets 0, 50 and 100: one query per page
+    binding exactly that page's IDs, `offset`/`total` correct. Drift: 2
+    statements with binds `[exec_drift]`/1 and `[bind_01, cutoff]`/30,
+    history oldest first.
+  - :3456: members render with status/verdict and "no retained execution";
+    `start="51"`, "Members 51–100 of 120"; Next/Previous emit
+    `execution.page {members: 100 | 0}` and validate.
+  - `src/lib/ui-pages.test.ts:649`: execution URL state round-trips
+    `members` (offset 0 writes none).
+- **Native, Node and MCP** (`src/lib/ui-library.integration.test.ts:1520`):
+  - A 55-turn session pages `[0, 50]` then `[50, 55]` in source order, each
+    member `completed/passed`. Each page costs **1 `bifrost.query` and 1
+    `get_execution`** (at 50 and 5 members).
+  - A later turn does not change the pinned 55.
+  - Drift history is `[drifted]`, then `[drifted, second]` after a second
+    window, and the first window's history stays unchanged.
+  - Completed loads read `get_execution, cards.get_by_ref` only (:1689).
+  - A foreign tenant gets 404; `executions:read` gets the definition denied
+    and keeps status.
+- **Browser** (`src/lib/ui-pages.integration.test.ts:2082`): session
+  members in recorded order; open a member and Back keeps the selection.
+- **Commands:** see scenario 7 (same unit, native and browser runs).
+- **Statement counts:**
+
+  | Selection | Statements |
+  |---|---|
+  | Member page | 1 Bifrost (at 3, 5, 50 and 120-of-page members) |
+  | Drift context (separate from normal load) | 2 Bifrost, whatever the history length (1, 2 or 4 points) |
+  | Completed normal load | 0 Bifrost |
+
+- **Limitations:**
+  - The execution-page browser journey uses the 3-turn session; paging past
+    fifty is proven natively and in the component, not by browser clicks.
+  - The scenario-9 `REVIEW` read still runs beside status on a completed
+    PR execution; it does not gate rendering.
+  - Endpoint-internal SQL of `verification.*` is not captured (no
+    TypeScript StatementCapture bridge).
 
 ### 9. The PR UI consumes CLOSE-001's flat source and exact pins
 
@@ -400,7 +579,8 @@ Evidence (commits `bc0ea100a`, `a0feaf7bb`, `562b46a8b`; paths under
     development, the hover preload was observed to rerun only the page node.
   - Open for scenario 7: the Verify/Repository activity `review_set` column is
     null after CLOSE-001, so activity rows open name-only links that resolve
-    to the latest review rather than an exact pin.
+    to the latest review rather than an exact pin. Resolved under scenario 7:
+    rows now link by provider identity with the review record's generation.
 
 ### 10. Connected navigation, rendering and source proof survive simplification
 

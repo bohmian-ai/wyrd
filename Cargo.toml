@@ -288,8 +288,8 @@ datafusion-distributed = { git = "file:///home/thorrester/Documents/GitHub/dataf
 # strategy hooks and per-function expression conversion. Bifrost's own layouts
 # live in `vala-bifrost-redux`. The crates.io patches below put it on the same
 # DataFusion 56 / Arrow 60.2 graph.
-vortex = { git = "file:///home/thorrester/Documents/GitHub/vortex", rev = "d7e8d4397245b7ff3ef8606d177e0ed9da933fa2", default-features = false, features = ["files", "parquet-variant", "zstd", "tokio", "object_store"] }
-vortex-datafusion = { git = "file:///home/thorrester/Documents/GitHub/vortex", rev = "d7e8d4397245b7ff3ef8606d177e0ed9da933fa2" }
+vortex = { git = "file:///home/thorrester/Documents/GitHub/vortex", rev = "3453a6ec60122d0291b1a774c1924914694c1c9a", default-features = false, features = ["files", "parquet-variant", "zstd", "tokio", "object_store"] }
+vortex-datafusion = { git = "file:///home/thorrester/Documents/GitHub/vortex", rev = "3453a6ec60122d0291b1a774c1924914694c1c9a" }
 
 # The Wyrd DataFusion fork (56.0.0 plus nested-field access, UDF input
 # requirements, nested statistics pruning, the Variant functions, the per-file

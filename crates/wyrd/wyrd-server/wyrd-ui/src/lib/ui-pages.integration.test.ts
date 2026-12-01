@@ -5583,6 +5583,16 @@ test('a dashboard reads every panel in one execution per range, edits as a draft
           }
     await page.setViewportSize({ width: 1440, height: 900 });
 
+    // Opening Share is one access-list read and no data read; the definition grants no source access.
+    await page.goto(`${root}/${board.id}`);
+    await page.getByRole('region', { name: 'Spare', exact: true }).waitFor();
+    tap.take();
+    before = reads();
+    await page.getByRole('link', { name: 'Share', exact: true }).click();
+    await page.getByText("Sharing grants the dashboard's definition only.").waitFor();
+    expect(tap.take()).toEqual([`GET /v1/analytics/assets/${board.id}/access`]);
+    expect(reads() - before).toBe(0);
+
     // Duplicating opens a private copy pinning the same charts.
     await page.goto(`${root}/${board.id}`);
     await page.getByRole('link', { name: 'Duplicate', exact: true }).click();

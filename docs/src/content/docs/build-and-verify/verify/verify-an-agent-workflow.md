@@ -24,14 +24,14 @@ The agent records each step as an OpenTelemetry span, and Wyrd stores the spans 
 <LangTab lang="python">
 
 ```bash
-uv add "wyrd-ai[otel,pydantic]==0.4.2"
+uv add "wyrd-ai[otel,pydantic]"
 ```
 
 </LangTab>
 <LangTab lang="rust">
 
 ```bash
-cargo add wyrd-ai@0.4.2 --features otel
+cargo add wyrd-ai --features otel
 cargo add opentelemetry@0.31 tracing@0.1 tracing-opentelemetry@0.32
 ```
 

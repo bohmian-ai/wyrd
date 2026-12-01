@@ -2047,6 +2047,65 @@ mod tests {
         assert_eq!(json["protocol"], "single_put");
     }
 
+    /// A server-side File put never repeats an effect: each call, even of the
+    /// same bytes, mints a new upload identity and evidence path, and records
+    /// one fact for that path stamped with the File's own creation instant.
+    ///
+    /// # Panics
+    /// Panics when a put fails or the recorded facts differ.
+    #[tokio::test]
+    async fn put_file_writes_a_new_object_identity_on_every_call() {
+        let root = tempfile::tempdir().expect("temp dir");
+        let storage = StorageHandle::from_settings(StorageSettings {
+            backend: BackendConfig::Local {
+                root: root.path().to_path_buf(),
+            },
+            require_encryption: false,
+            presign_ttl: Duration::from_mins(10),
+            part_size_bytes: 16 * 1024 * 1024,
+            multipart_threshold_bytes: 100 * 1024 * 1024,
+        })
+        .await
+        .expect("local storage handle");
+        let captured = crate::recorded::tests::Captured::new(2);
+        storage
+            .recorder()
+            .bind(std::sync::Arc::new(captured.clone()));
+        let caller = StorageCaller {
+            data_tenant_id: DataTenantId::new_v7(),
+        };
+        let bytes = b"verification output".to_vec();
+        let sha256 = wyrd_spec::auth::Sha256Hex::digest(&bytes);
+
+        let mut files = Vec::new();
+        for _ in 0..2 {
+            files.push(
+                put_file(
+                    &storage,
+                    &caller,
+                    &sha256,
+                    bytes.clone(),
+                    Attribution::unresolved(),
+                )
+                .await
+                .expect("the File stores"),
+            );
+        }
+
+        assert_ne!(files[0].upload_id, files[1].upload_id);
+        assert_ne!(files[0].stored.storage_path, files[1].stored.storage_path);
+        let recorded: Vec<_> = captured
+            .facts()
+            .into_iter()
+            .map(|fact| (fact.storage_path, fact.recorded_at))
+            .collect();
+        let stored: Vec<_> = files
+            .iter()
+            .map(|file| (file.stored.storage_path.clone(), file.stored.created_at))
+            .collect();
+        assert_eq!(recorded, stored);
+    }
+
     /// A local upload plan targets the root-relative mounted blob route.
     #[tokio::test]
     async fn local_single_put_plan_uses_mounted_http_blob_route() {

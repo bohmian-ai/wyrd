@@ -255,9 +255,12 @@ async fn purge_journey_objects(settings: &StorageSettings, tenant: DataTenantId)
 /// single-PUT or multipart plan against [`LOW_THRESHOLD_BYTES`]), uploads and completes it through `WyrdStorageClient`, uploads and
 /// completes the same bytes as two concurrently planned verification File sessions on the
 /// same protocol, plans a download, and
-/// streams it back with digest and size verification. The server is shut down
+/// streams it back with digest and size verification. Each verified
+/// completion, single-PUT or multipart, is recorded in the object inventory
+/// once as its completed object at its full size. The server is shut down
 /// and every object the run could produce is purged *before* the download
-/// outcome is asserted, so a failed transfer still cleans shared cloud buckets.
+/// and inventory outcomes are asserted, so a failed transfer still cleans
+/// shared cloud buckets.
 ///
 /// # Panics
 /// Panics when server start, bootstrap, upload init/transfer/complete, download
@@ -369,8 +372,58 @@ async fn run_client_server_journey(
         )
         .await;
     let downloaded = tokio::fs::read(destination.path()).await;
+    // Held like the download outcome, so a failed read still cleans up.
+    let uploads = [&init.upload_id]
+        .into_iter()
+        .chain(sessions.iter().map(|file| &file.upload_id))
+        .map(|upload_id| format!("'{upload_id}'"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let flushed = srv.flush_bifrost().await;
+    let recorded = srv
+        .retained_records(
+            tenant,
+            format!(
+                "SELECT DISTINCT intake_id, storage_path, origin, state, \
+                 CAST(size_bytes AS VARCHAR) FROM bifrost.storage.objects \
+                 WHERE intake_id IN ({uploads}) ORDER BY intake_id"
+            ),
+        )
+        .await;
     srv.shutdown().await.expect("shutdown server");
     purge_journey_objects(&settings, tenant).await;
+
+    flushed.expect("inventory rows publish");
+    let recorded = recorded.expect("the inventory reads");
+    let mut expected: Vec<_> = [(&init.upload_id, "card_file")]
+        .into_iter()
+        .chain(sessions.iter().map(|file| (&file.upload_id, "file_upload")))
+        .map(|(upload_id, origin)| {
+            vec![
+                Some(upload_id.to_string()),
+                Some(origin.to_owned()),
+                Some("completed".to_owned()),
+                Some(content_size.to_string()),
+            ]
+        })
+        .collect();
+    expected.sort();
+    let mut facts: Vec<_> = recorded
+        .iter()
+        .map(|row| {
+            [&row[0], &row[2], &row[3], &row[4]]
+                .into_iter()
+                .cloned()
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    facts.sort();
+    assert_eq!(
+        facts, expected,
+        "each verified completion records its one object at its size, never its parts or URLs"
+    );
+    let paths: std::collections::BTreeSet<_> = recorded.iter().map(|row| &row[1]).collect();
+    assert_eq!(paths.len(), 3, "each upload owns its object: {recorded:?}");
 
     outcome.expect("storage client downloads and verifies artifact");
     assert_eq!(

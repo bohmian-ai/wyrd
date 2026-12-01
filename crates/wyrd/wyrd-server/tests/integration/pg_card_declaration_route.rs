@@ -6557,6 +6557,36 @@ async fn deleted_objects_survive_completion_replay() {
     let (status, body) = send_json(server, &prompt.jwt, complete_request(upload_id)).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     let completed_at = upload_completed_at(server, upload_id).await;
+    server
+        .flush_bifrost()
+        .await
+        .expect("inventory rows publish");
+    let facts = server
+        .retained_records(
+            tenant,
+            format!(
+                "SELECT CAST(count(*) AS VARCHAR), \
+                 CAST(sum(CASE WHEN CAST(recorded_at AS BIGINT) = {} THEN 1 ELSE 0 END) AS VARCHAR) \
+                 FROM bifrost.storage.objects WHERE intake_id = '{}'",
+                completed_at.timestamp_micros(),
+                UploadId::from_uuid(upload_id),
+            ),
+        )
+        .await
+        .expect("the inventory reads");
+    let [row] = facts.as_slice() else {
+        panic!("one count row: {facts:?}");
+    };
+    let count = |at: usize| -> u64 {
+        row[at]
+            .as_deref()
+            .and_then(|value| value.parse().ok())
+            .expect("a count")
+    };
+    assert!(
+        count(0) >= 1 && count(1) == count(0),
+        "a re-completion records no fact with a new instant: {facts:?}"
+    );
     let listed = prompt
         .cards
         .list_artifacts(CardSelector::uid(CardKind::Prompt, prompt.card_uid.clone()))
@@ -6765,11 +6795,35 @@ async fn deleted_objects_survive_completion_replay() {
         "a deletion naming one path removes only that path"
     );
 
+    let viewer = user_jwt(server, "inventory-replay-viewer", &["viewer"]).await;
+    let request = Request::builder()
+        .method(Method::DELETE)
+        .uri(format!("/v1/cards/by-uid/Prompt/{}", prompt.card_uid))
+        .body(Body::empty())
+        .expect("delete request builds");
+    let (status, body) = send_json(server, &viewer, request).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(body["code"], "WYRD_PERMISSION_403_DENIED_RBAC");
+    assert_eq!(
+        card_status(server, &prompt.card_uid).await,
+        "active",
+        "a refused deletion leaves the Card registered"
+    );
+    assert!(
+        prompt.storage_root.path().join(&storage_path).exists(),
+        "a refused deletion leaves the Card's file"
+    );
     prompt
         .cards
         .delete(CardSelector::uid(CardKind::Prompt, prompt.card_uid.clone()))
         .await
         .expect("Card deletes");
+    assert_eq!(card_status(server, &prompt.card_uid).await, "deleted");
+    assert_eq!(
+        reconciliation_state(server, &prompt.card_uid).await,
+        ("idle".to_owned(), 0),
+        "the Card's cleanup finished with its deletion"
+    );
     assert!(!prompt.storage_root.path().join(&storage_path).exists());
     let (status, body) = send_json(server, &prompt.jwt, complete_request(upload_id)).await;
     assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
@@ -6811,6 +6865,24 @@ async fn deleted_objects_survive_completion_replay() {
         .shutdown()
         .await
         .expect("test server shuts down");
+}
+
+/// The registry status of `card_uid`, tombstones included.
+///
+/// # Panics
+/// Panics when the tenant connection, query, or commit fails.
+async fn card_status(server: &WyrdTestServer, card_uid: &CardUid) -> String {
+    let mut conn = server
+        .tenant_conn_for(server.data_tenant_id())
+        .await
+        .expect("tenant connection opens");
+    let status: String = sqlx::query_scalar("SELECT status FROM wyrd.cards WHERE card_uid = $1")
+        .bind(card_uid.as_uuid())
+        .fetch_one(&mut **conn.transaction())
+        .await
+        .expect("card state reads");
+    conn.commit().await.expect("assertion transaction commits");
+    status
 }
 
 /// DELETE standalone File `upload_id` as `jwt`, returning the status and
@@ -7024,6 +7096,138 @@ async fn explicit_storage_delete_removes_only_standalone_files() {
     assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
     assert!(!upload_row_exists(server, &upload_id).await);
     wait_file_unserved(server, retried).await;
+
+    prompt
+        .server
+        .shutdown()
+        .await
+        .expect("test server shuts down");
+}
+
+/// Plans `bytes` as a new File as `jwt` until its admission is `admitted`,
+/// returning the last answer; a refusal must be the capacity budget's.
+///
+/// # Panics
+/// Panics when a plan answers anything else, or admission never changes.
+async fn plan_until(server: &WyrdTestServer, jwt: &str, bytes: &[u8], admitted: bool) -> Value {
+    for _ in 0..120 {
+        let (status, body) = crate::pg_verification_routes::plan_file(server, jwt, bytes).await;
+        match status {
+            StatusCode::OK if admitted => return body,
+            StatusCode::TOO_MANY_REQUESTS if !admitted => return body,
+            StatusCode::OK | StatusCode::TOO_MANY_REQUESTS => {}
+            _ => panic!("a File plan answers {status}: {body}"),
+        }
+        sleep(Duration::from_millis(250)).await;
+    }
+    panic!("File admission never became {admitted}");
+}
+
+#[tokio::test(flavor = "current_thread")]
+/// A capacity rejection the background refresh measured from the object
+/// inventory clears only after an explicit deletion is visible and measured.
+///
+/// The tenant stores a Card file, its envelope and a File; a `reject`
+/// object-storage budget at exactly those bytes refuses a new File once the
+/// running refresh measures them, and nothing expires the Card or the File
+/// while the tenant is over capacity. Deleting the File through its owning
+/// operation frees its bytes, and the next measurement admits new Files.
+///
+/// # Panics
+/// Panics when setup or a request fails, when the refusal does not name the
+/// measured bytes, when a stored object disappears without its deletion, or
+/// when admission does not recover after it.
+async fn measured_capacity_refusal_clears_after_explicit_deletion() {
+    let prompt = declare_artifact_prompt("capacity-recovery").await;
+    let server = &prompt.server;
+    let tenant = server.data_tenant_id();
+    let root = prompt.storage_root.path();
+    let file = vec![3_u8; 4096];
+    let stored = crate::pg_verification_routes::upload_file(server, &prompt.jwt, &file).await;
+    let upload_id = stored.rsplit('/').next().expect("an upload id").to_owned();
+    let (_, card_path) = completed_upload(server, &prompt.card_uid).await;
+    server
+        .flush_bifrost()
+        .await
+        .expect("inventory rows publish");
+    let used = standalone_now(&ObjectInventory::new(server.state()), tenant).await;
+
+    server
+        .seed_role(
+            "capacity_deleter",
+            &[wyrd_runtime::Permission::storage_delete()],
+        )
+        .await
+        .expect("deleter role seeds");
+    let admin = user_jwt(server, "capacity-admin", &["admin", "capacity_deleter"]).await;
+    let request = Request::builder()
+        .method(Method::GET)
+        .uri("/v1/tenant/policy")
+        .body(Body::empty())
+        .expect("policy request builds");
+    let (status, policy) = send_json(server, &admin, request).await;
+    assert_eq!(status, StatusCode::OK, "{policy}");
+    let request = Request::builder()
+        .method(Method::PUT)
+        .uri("/v1/tenant/policy/resources")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(
+            json!({
+                "expected_revision": policy["revision"],
+                "resources": { "object_storage": { "bytes": used, "on_exhaustion": "reject" } },
+            })
+            .to_string(),
+        ))
+        .expect("policy write builds");
+    let (status, body) = send_json(server, &admin, request).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let refused = plan_until(server, &prompt.jwt, b"next File", false).await;
+    assert_eq!(
+        refused["code"], "WYRD_USAGE_429_BUDGET_EXCEEDED",
+        "{refused}"
+    );
+    let violation = &refused["details"]["violations"][0];
+    assert_eq!(
+        (
+            violation["resource"].as_str(),
+            violation["used_bytes"].as_u64(),
+            violation["limit_bytes"].as_u64()
+        ),
+        (Some("object_storage"), Some(used), Some(used)),
+        "the refusal names the measured inventory bytes: {refused}"
+    );
+    assert!(
+        root.join(&stored).exists() && root.join(&card_path).exists(),
+        "nothing expires the tenant's File or Card file over capacity"
+    );
+
+    let (status, body) = delete_standalone_file(server, &admin, &upload_id).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    assert!(!root.join(&stored).exists());
+    wait_file_unserved(server, &file).await;
+    // The next refresh is otherwise a minute away; making it due now lets
+    // the running background refresh measure the deletion at once.
+    sqlx::query(
+        "UPDATE wyrd.tenant_policy_snapshots SET next_refresh_at = statement_timestamp() \
+         WHERE data_tenant_id = $1",
+    )
+    .bind(tenant.as_uuid())
+    .execute(
+        server
+            .state()
+            .postgres
+            .operator_pool()
+            .expect("the pod owns an operator pool")
+            .pool(),
+    )
+    .await
+    .expect("the refresh is made due");
+    plan_until(server, &prompt.jwt, b"next File", true).await;
+    assert!(
+        root.join(&card_path).exists(),
+        "the Card file outlives the recovery"
+    );
 
     prompt
         .server

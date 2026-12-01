@@ -32,6 +32,9 @@ import {
   loadRepositoryIndex,
   loadRepositoryPolicy,
   loadReviewSets,
+  type PullRequestReviewPage,
+  type ReviewSetsInput,
+  type ReviewSetsProps,
   loadRunsOn,
   loadUsedBy,
   loadVerifierDefinition,
@@ -2411,6 +2414,22 @@ reviewed('Repository Cards join GitHub access by repository id through the Node 
 
 /** The head commit the reviewed pull request is at. */
 const REVIEW_HEAD = 'a1'.repeat(20);
+/** Pull request `number` of GitHub repository `repository_id` (1 is `acme/api`, 2 is `acme/web`), by the provider identity its reviews are keyed by. */
+const pullOf = (server: NativeWyrdTestServer, repository_id = '1', more: Partial<ReviewSetsInput> = {}): ReviewSetsInput => ({ host: server.githubApp.host, repository_id, number: 7, ...more });
+/** The history generations and selected review of `loaded`; anything but a populated history throws with its state. */
+function reviewsOf(loaded: ReviewSetsProps, label = '') {
+  if (loaded.result.state !== 'populated' || loaded.result.data.history.state !== 'populated') throw new Error(`${label}: ${JSON.stringify(loaded.result)}`);
+  const { history, selected } = loaded.result.data;
+  return { reviews: history.data.reviews, generations: history.data.reviews.map((review) => review.generation), selected: selected?.state === 'populated' ? selected.data : undefined, selectedState: selected?.state };
+}
+/** Each member of `page` with the execution state read for it, sorted by execution id. */
+const membersOf = (page: PullRequestReviewPage | undefined) =>
+  (page?.members ?? [])
+    .map((member) => {
+      const execution = page?.executions.state === 'populated' ? page.executions.data[member.execution_id] : undefined;
+      return { execution_id: member.execution_id, status: execution?.status ?? null, verdict: execution?.verdict ?? null, result_id: execution?.result_id ?? null };
+    })
+    .sort((a, b) => a.execution_id.localeCompare(b.execution_id));
 
 deferred('TASK-005: the current review set of a pull request loads its recorded members through the Node and MCP hosts', async ({ server }) => {
   // The tenant connects GitHub and declares a policy for `acme/api` that runs two Verifiers on every pull request.
@@ -2457,45 +2476,36 @@ deferred('TASK-005: the current review set of a pull request loads its recorded 
     expect(recorded.map((member) => member.result_id), host).not.toContain(null);
     expect(recorded.map((member) => member.verdict), host).toContain('passed');
 
-    const requests: WireRequest[] = [];
-    const recording: Executor = { run: (batch, signal) => (requests.push(...batch), executor.run(batch, signal)) };
+    const waves: (readonly WireRequest[])[] = [];
+    const recording: Executor = { run: (batch, signal) => (waves.push(batch), executor.run(batch, signal)) };
     await vi.waitFor(
       async () => {
         server.flushBifrost();
-        requests.length = 0;
-        const loaded = await loadReviewSets({ repository: policy.metadata.name, number: 7 }, { executor: recording });
-        if (loaded.result.state !== 'populated') throw new Error(`${host}: ${JSON.stringify(loaded.result)}`);
-        const { sets, current, selected } = loaded.result.data;
-        if (!selected) throw new Error(`${host}: no review set is selected`);
+        waves.length = 0;
+        const loaded = await loadReviewSets(pullOf(server), { executor: recording });
+        const { generations, selected } = reviewsOf(loaded, host);
+        if (!selected) throw new Error(`${host}: no review is selected`);
 
-        // The one retained set is current: its recorded source, exact policy and frozen members, complete.
-        expect(sets.map((set) => set.generation), host).toEqual([accepted.generation]);
-        expect(current, host).toBe(accepted.generation);
-        expect(selected, host).toMatchObject({
+        // The one retained generation is the latest: the facts admission froze and its members' exact Verifiers.
+        expect(generations, host).toEqual([accepted.generation]);
+        expect(selected.review, host).toMatchObject({
           generation: accepted.generation,
-          host: github.host,
-          repository_id: '1',
-          number: 7,
-          head: { ref: 'feature', sha: REVIEW_HEAD },
-          base: { ref: 'main', sha: 'b1'.repeat(20) },
-          policy: { name: policy.metadata.name, version: policy.metadata.version, uid: policy.metadata.uid },
-          request_key: 'task-005-current',
-          // The title GitHub showed when the review was admitted.
+          head_sha: REVIEW_HEAD,
+          // The title and full name GitHub showed when the review was admitted.
           title: 'Change',
-          // The repository's full name GitHub showed then, for linking back to it.
-          full_name: 'acme/api',
-          complete: true
+          full_name: 'acme/api'
         });
-        // Each member keeps its own status, selected result and verdict; the set has no verdict of its own.
-        expect(selected.members.map(({ execution_id, status, verdict, result_id }) => ({ execution_id, status, verdict, result_id })), host).toEqual(recorded);
-        expect(selected.members.map((member) => member.verifier_card_uid).every((uid) => typeof uid === 'string'), host).toBe(true);
+        expect(selected.review.admission_cause, host).toBeTruthy();
+        expect(selected.members.map((member) => [member.verifier.kind, member.admission_disposition, typeof member.verifier.uid]), host).toEqual(recorded.map(() => ['Verifier', 'reserved', 'string']));
+        // Each member keeps its own status, selected result and verdict; the review has no verdict of its own.
+        expect(membersOf(selected), host).toEqual([...recorded].sort((a, b) => a.execution_id.localeCompare(b.execution_id)));
+        expect(selected.failed, host).toMatchObject({ state: 'populated' });
         expect(Object.keys(selected), host).not.toContain('verdict');
-        expect(Object.keys(loaded.result.data), host).not.toContain('verdict');
       },
       { timeout: 30_000, interval: 500 }
     );
-    // The set is two bounded queries, whatever its size: no status or detail read per member.
-    expect(requests.map((request) => request.op), host).toEqual(['bifrost.query', 'bifrost.query']);
+    // The latest review is P1, P2, P3 and P4, one statement in each dependent wave, whatever its size: no status or detail read per member.
+    expect(waves.map((wave) => wave.map((request) => request.op)), host).toEqual([['bifrost.query'], ['bifrost.query'], ['bifrost.query'], ['bifrost.query']]);
   }
   await mcp.close();
 
@@ -2504,7 +2514,7 @@ deferred('TASK-005: the current review set of a pull request loads its recorded 
   await host.connect(new StreamableHTTPClientTransport(new URL('/mcp', server.baseUrl), { fetch: admin.httpAuth }));
   try {
     const range = { from: new Date(Date.now() - 3_600_000).toISOString(), to: new Date(Date.now() + 60_000).toISOString() };
-    const doc = { version: 'wyrd.view/v1', catalogId: 'wyrd.ui/v1', range, panels: [{ id: 'sets', component: 'ReviewSets', input: { repository: policy.metadata.name, number: 7 } }] };
+    const doc = { version: 'wyrd.view/v1', catalogId: 'wyrd.ui/v1', range, panels: [{ id: 'sets', component: 'ReviewSets', input: pullOf(server) }] };
     const built = await appBridgeView(doc, async (name, args) => ((await host.callTool({ name, arguments: args })).structuredContent ?? {}) as object);
     const panel = () => built.document.querySelector('[data-panel="sets"]') as Element;
     await vi.waitFor(() => expect(panel().querySelectorAll('.outs tbody tr')).toHaveLength(accepted.executions.length));
@@ -2518,11 +2528,11 @@ deferred('TASK-005: the current review set of a pull request loads its recorded 
 
   // A custom app's server loads the same set with its own key and never returns the key.
   const custom = await loadExamplePanel({
-    request: new Request('http://app.test/view/load', { method: 'POST', body: JSON.stringify({ component: 'ReviewSets', input: { repository: policy.metadata.name, number: 7 }, range: { from: new Date(Date.now() - 3_600_000).toISOString(), to: new Date(Date.now() + 60_000).toISOString() } }) })
+    request: new Request('http://app.test/view/load', { method: 'POST', body: JSON.stringify({ component: 'ReviewSets', input: pullOf(server), range: { from: new Date(Date.now() - 3_600_000).toISOString(), to: new Date(Date.now() + 60_000).toISOString() } }) })
   } as never);
   const customText = await custom.text();
   expect(customText).not.toContain(server.apiKey);
-  expect(JSON.parse(customText)).toMatchObject({ result: { state: 'populated', data: { current: accepted.generation, selected: { generation: accepted.generation, complete: true } } } });
+  expect(JSON.parse(customText)).toMatchObject({ result: { state: 'populated', data: { history: { data: { reviews: [{ generation: accepted.generation }] } }, selected: { state: 'populated', data: { review: { generation: accepted.generation } } } } } });
 
   // Verify's own list finds the same members by their pull request, each naming its review set and the head it reviewed.
   const hour = { from: new Date(Date.now() - 3_600_000).toISOString(), to: new Date(Date.now() + 60_000).toISOString() };
@@ -2537,7 +2547,7 @@ deferred('TASK-005: the current review set of a pull request loads its recorded 
   );
 });
 
-deferred('TASK-005: a pull request follows its newest review set while a pinned earlier set stays exact', async ({ server }) => {
+deferred('TASK-005: a pull request follows its newest review while a pinned earlier review stays exact', async ({ server }) => {
   const github = server.githubApp;
   const admin = await connectGithub(server);
   const cards = await Cards.connect({ client: admin });
@@ -2545,25 +2555,19 @@ deferred('TASK-005: a pull request follows its newest review set while a pinned 
   const policy = await declarePolicy(cards, github.host, 'acme/api', 'gated-review');
   const connection = await GithubConnection.connect({ client: admin });
   const review = (key: string) => connection.reviewPullRequest({ host: github.host, repository_id: '1', number: 7 }, key);
-  const PULL = { repository: policy.name, number: 7 };
-  // Verify's own range is a day long ago: review sets are read by their recorded observation, not by it.
+  // Verify's own range is a day long ago: reviews are read by provider identity, not by it.
   const context = { executor: nodeExecutor(admin), range: { from: '2020-01-01T00:00:00Z', to: '2020-01-02T00:00:00Z' } };
-  /** The review sets once `count` of them are retained. */
-  const load = async (count: number, generation?: string) => {
-    let data: Extract<Awaited<ReturnType<typeof loadReviewSets>>['result'], { state: 'populated' }>['data'] | undefined;
-    await vi.waitFor(
+  /** The reviews once `count` of them are retained. */
+  const load = async (count: number, generation?: string) =>
+    vi.waitFor(
       async () => {
         server.flushBifrost();
-        const loaded = await loadReviewSets({ ...PULL, ...(generation ? { generation } : {}) }, context);
-        if (loaded.result.state !== 'populated') throw new Error(JSON.stringify(loaded.result));
-        expect(loaded.result.data.sets).toHaveLength(count);
-        data = loaded.result.data;
+        const loaded = reviewsOf(await loadReviewSets(pullOf(server, '1', generation ? { generation } : {}), context));
+        expect(loaded.generations).toHaveLength(count);
+        return loaded;
       },
       { timeout: 30_000, interval: 500 }
     );
-    if (!data) throw new Error('no review set loaded');
-    return data;
-  };
 
   // The pull request is reviewed, reviewed again at the same head, and then pushed to.
   github.setPullRequest(1, 7, 'b1'.repeat(20), REVIEW_HEAD);
@@ -2573,36 +2577,33 @@ deferred('TASK-005: a pull request follows its newest review set while a pinned 
   github.setPullRequest(1, 7, 'b1'.repeat(20), PUSHED);
   expect(github.deliverPullRequest(server.baseUrl, 101, 1, 7, 'synchronize')).toBe(202);
 
-  // The plain link follows the newest set: the push. The rerequest and the first review are earlier sets on the same head.
+  // The plain link follows the newest generation: the push. The rerequest and the first review are earlier generations on the same head.
   const latest = await load(3);
-  const pushed = latest.selected;
-  expect(latest.current).toBe(pushed?.generation);
-  expect(latest.sets.map((set) => [set.generation, set.head.sha, set.request_key])).toEqual([
-    [pushed?.generation, PUSHED, undefined],
-    [again.generation, REVIEW_HEAD, 'task-005-again'],
-    [first.generation, REVIEW_HEAD, 'task-005-first']
+  const pushed = latest.selected?.review;
+  expect(latest.reviews.map((each) => [each.generation, each.head_sha])).toEqual([
+    [pushed?.generation, PUSHED],
+    [again.generation, REVIEW_HEAD],
+    [first.generation, REVIEW_HEAD]
   ]);
-  expect(pushed?.delivery_id).toBeTruthy();
-  // The newest set's frozen members are the ones the server's exact read of a member names.
-  const [member] = pushed?.member_ids ?? [];
-  const exact = await (await verify.Execution.connect(member, { client: admin })).status();
-  expect([exact.pull_request?.generation, exact.pull_request?.members]).toEqual([pushed?.generation, pushed?.member_ids]);
+  // The newest generation's members are the ones whose execution page names it.
+  const [member] = latest.selected?.members ?? [];
+  const exact = data(await loadExecution({ executionId: member.execution_id, node: 'none' }, context), 'newest member');
+  expect(exact.review).toEqual({ repository: policy.name, generation: pushed?.generation });
 
-  // A link pinned to the first review stays on it: its frozen members, each superseded, never the newest set's.
+  // A link pinned to the first review stays on it: its frozen members, each superseded, never the newest review's.
   const pinned = await load(3, first.generation);
-  expect(pinned.current).toBe(pushed?.generation);
-  expect(pinned.selected).toMatchObject({ generation: first.generation, head: { sha: REVIEW_HEAD }, complete: true });
-  expect(pinned.selected?.members.map((each) => [each.execution_id, each.status, each.verdict])).toEqual(first.executions.map((id) => [id, 'cancelled', null]));
+  expect(pinned.selected?.review).toMatchObject({ generation: first.generation, head_sha: REVIEW_HEAD });
+  expect(membersOf(pinned.selected).map((each) => [each.execution_id, each.status, each.verdict])).toEqual([...first.executions].sort().map((id) => [id, 'cancelled', null]));
 
   // The pull request is reviewed once more while that link is open: the pin does not move, and the plain link does.
   const newest = await review('task-005-newest');
   const still = await load(4, first.generation);
-  expect([still.current, still.selected?.generation]).toEqual([newest.generation, first.generation]);
-  expect((await load(4)).selected?.generation).toBe(newest.generation);
+  expect([still.generations[0], still.selected?.review.generation]).toEqual([newest.generation, first.generation]);
+  expect((await load(4)).selected?.review.generation).toBe(newest.generation);
 
-  // A pinned set that was never retained is reported as missing, not replaced by the newest.
+  // A pinned review that was never retained is reported as missing, not replaced by the newest.
   const missing = await load(4, '00000000-0000-7000-8000-000000000000');
-  expect([missing.current, missing.selected]).toEqual([newest.generation, undefined]);
+  expect([missing.generations[0], missing.selectedState, missing.selected]).toEqual([newest.generation, 'empty', undefined]);
 });
 
 deferred('TASK-005: a member whose Repository policy and Verifier Card were deleted still opens with what it recorded', async ({ server }) => {
@@ -2618,15 +2619,15 @@ deferred('TASK-005: a member whose Repository policy and Verifier Card were dele
   const before = await vi.waitFor(
     async () => {
       server.flushBifrost();
-      const loaded = await loadReviewSets({ repository: policy.name, number: 7 }, { executor });
-      expect(loaded.result.state === 'populated' && loaded.result.data.selected?.members.every((member) => member.retained)).toBe(true);
-      return loaded.result.state === 'populated' ? loaded.result.data.selected! : undefined;
+      const { selected } = reviewsOf(await loadReviewSets(pullOf(server), { executor }));
+      expect(membersOf(selected).every((member) => member.status !== null)).toBe(true);
+      return selected;
     },
     { timeout: 30_000, interval: 500 }
   );
   // The `code-review` member: only this policy references its Verifier, so deleting the policy frees it.
   const verifier = (await cards.list({ kind: 'Verifier' })).items.find((card) => card.name === 'code-review');
-  const deleted = before!.members.find((member) => member.verifier_card_uid === verifier?.card_uid);
+  const deleted = before!.members.find((member) => member.verifier.uid === verifier?.card_uid);
   if (!verifier || !deleted) throw new Error('no member runs code-review');
 
   // Action: the administrator deletes the Repository policy version that bound it, then that member's Verifier Card.
@@ -2634,16 +2635,15 @@ deferred('TASK-005: a member whose Repository policy and Verifier Card were dele
   await cards.delete({ kind: 'Verifier', name: verifier.name, version: verifier.version });
   await expect(cards.get({ kind: 'Verifier', name: verifier.name, version: verifier.version })).rejects.toMatchObject({ code: 'WYRD_REGISTRY_404_CARD_NOT_FOUND' });
 
-  // The review set still lists every member, each with its own status and verdict.
-  const after = await loadReviewSets({ repository: policy.name, number: 7 }, { executor });
-  expect(after.result.state === 'populated' && after.result.data.selected?.members.map(({ execution_id, retained, verifier_card_uid }) => ({ execution_id, retained, verifier_card_uid }))).toEqual(
-    before!.members.map(({ execution_id, verifier_card_uid }) => ({ execution_id, retained: true, verifier_card_uid }))
-  );
+  // The review still lists every member by the exact Verifier admission froze, each with its own status and verdict.
+  const after = reviewsOf(await loadReviewSets(pullOf(server), { executor })).selected;
+  expect(after?.members.map(({ execution_id, verifier }) => ({ execution_id, verifier }))).toEqual(before!.members.map(({ execution_id, verifier }) => ({ execution_id, verifier })));
+  expect(membersOf(after)).toEqual(membersOf(before));
   // The member opens with its recorded progress; its definition is reported missing, never drawn.
   const member = data(await loadExecution({ executionId: deleted.execution_id, node: 'none' }, { executor }), 'deleted Verifier');
-  expect([member.repository, member.definition.state, member.invocations?.state]).toEqual([policy.name, 'error', 'populated']);
+  expect([member.review?.repository, member.definition.state, member.invocations?.state]).toEqual([policy.name, 'error', 'populated']);
   expect(member.definition.state === 'error' && member.definition.problem.code).toBe('WYRD_REGISTRY_404_CARD_NOT_FOUND');
-  expect(member.status.status).toBe(deleted.status);
+  expect(member.status.status).toBe(membersOf(before).find((each) => each.execution_id === deleted.execution_id)?.status);
 });
 
 deferred('TASK-005: a requirement judged while its execution waits stays readable to a Repository reader who cannot read the Verifier', async ({ server }) => {
@@ -3060,20 +3060,21 @@ deferred('TASK-005: a Repository grant reads that Repository\'s review sets and 
   };
   /** Verify's time range for the facet read: the hour these reviews ran in. */
   const lastHour = { from: new Date(Date.now() - 3_600_000).toISOString(), to: new Date(Date.now() + 600_000).toISOString() };
-  /** What one reader's loader returns for a pull request: its set generations, the selected members, and the state. */
-  const sets = async (client: WyrdClient, repository: string, executor = nodeExecutor(client)) => {
-    const loaded = await loadReviewSets({ repository, number: 7 }, { executor });
+  /** What one reader's loader returns for a pull request of GitHub repository `repository_id`: its generations, the selected members with execution evidence, and the state. */
+  const sets = async (client: WyrdClient, repository_id: string, executor = nodeExecutor(client)) => {
+    const loaded = await loadReviewSets(pullOf(server, repository_id), { executor });
     if (loaded.result.state !== 'populated') return { state: loaded.result.state, generations: [], members: [] };
-    const { sets, selected } = loaded.result.data;
-    return { state: 'populated', generations: sets.map((set) => set.generation), members: selected?.members.filter((member) => member.retained).map((member) => member.execution_id) ?? [] };
+    const { generations, selected } = reviewsOf(loaded);
+    return { state: 'populated', generations, members: membersOf(selected).filter((member) => member.status !== null).map((member) => member.execution_id) };
   };
+  const sorted = (ids: readonly string[]) => [...ids].sort();
 
   // The administrator sees every set once all three are retained.
   await vi.waitFor(
     async () => {
       server.flushBifrost();
-      expect(await sets(admin, api)).toEqual({ state: 'populated', generations: [later.generation, earlier.generation], members: later.executions });
-      expect(await sets(admin, 'web')).toEqual({ state: 'populated', generations: [other.generation], members: other.executions });
+      expect(await sets(admin, '1')).toEqual({ state: 'populated', generations: [later.generation, earlier.generation], members: sorted(later.executions) });
+      expect(await sets(admin, '2')).toEqual({ state: 'populated', generations: [other.generation], members: sorted(other.executions) });
     },
     { timeout: 60_000, interval: 500 }
   );
@@ -3083,8 +3084,8 @@ deferred('TASK-005: a Repository grant reads that Repository\'s review sets and 
     const mcp = await mcpOver(server.baseUrl, client);
     try {
       for (const [host, executor] of [['node', nodeExecutor(client)], ['mcp', mcp.executor]] as const) {
-        expect(await sets(client, api, executor), `${role} ${host}`).toEqual({ state: 'populated', generations: [later.generation, earlier.generation], members: later.executions });
-        expect(await sets(client, 'web', executor), `${role} ${host}`).toEqual({ state: 'empty', generations: [], members: [] });
+        expect(await sets(client, '1', executor), `${role} ${host}`).toEqual({ state: 'populated', generations: [later.generation, earlier.generation], members: sorted(later.executions) });
+        expect(await sets(client, '2', executor), `${role} ${host}`).toEqual({ state: 'empty', generations: [], members: [] });
         // Verify's pull request facet and list count `api` alone.
         const rail = await loadFacetRail({ signal: 'executions', facets: ['pull_request'] }, { executor, range: lastHour });
         if (rail.result.state !== 'populated') throw new Error(`${role} ${host}: ${JSON.stringify(rail.result)}`);
@@ -3093,7 +3094,7 @@ deferred('TASK-005: a Repository grant reads that Repository\'s review sets and 
         expect((await loadExecution({ executionId: other.executions[0] }, { executor })).result, `${role} ${host}`).toMatchObject({ state: 'error', problem: { code: 'WYRD_VERIFICATION_404_EXECUTION_NOT_FOUND' } });
         // An `api` member opens with its recorded progress; its Verifier definition is a separate Card this reader was not granted.
         const member = data(await loadExecution({ executionId: later.executions[0], node: 'none' }, { executor }), `${role} ${host}`);
-        expect([member.repository, member.definition.state === 'populated', member.invocations?.state], `${role} ${host}`).toEqual([api, false, 'populated']);
+        expect([member.review?.repository, member.definition.state === 'populated', member.invocations?.state], `${role} ${host}`).toEqual([api, false, 'populated']);
       }
     } finally {
       await mcp.close();
@@ -3101,22 +3102,24 @@ deferred('TASK-005: a Repository grant reads that Repository\'s review sets and 
   }
 
   // A grant of the first policy version reads the set that version admitted, and not the set the second version admitted.
-  expect(await sets(readers.exact, api)).toEqual({ state: 'populated', generations: [earlier.generation], members: earlier.executions });
-  const pinned = await loadReviewSets({ repository: api, number: 7, generation: earlier.generation }, { executor: nodeExecutor(readers.exact) });
-  expect(pinned.result).toMatchObject({ state: 'populated', data: { selected: { generation: earlier.generation, complete: true } } });
-  expect((await loadReviewSets({ repository: api, number: 7, generation: later.generation }, { executor: nodeExecutor(readers.exact) })).result).toMatchObject({ state: 'populated', data: { current: earlier.generation } });
+  expect(await sets(readers.exact, '1')).toEqual({ state: 'populated', generations: [earlier.generation], members: sorted(earlier.executions) });
+  const pinned = reviewsOf(await loadReviewSets(pullOf(server, '1', { generation: earlier.generation }), { executor: nodeExecutor(readers.exact) }));
+  expect(pinned.selected?.review.generation).toBe(earlier.generation);
+  // The later generation's rows are not this reader's: pinned, it reads as not retained beside the history this reader can see.
+  const hidden = reviewsOf(await loadReviewSets(pullOf(server, '1', { generation: later.generation }), { executor: nodeExecutor(readers.exact) }));
+  expect([hidden.generations, hidden.selectedState]).toEqual([[earlier.generation], 'empty']);
 
   // Table permission alone unlocks no Repository's rows.
-  expect(await sets(readers.tableOnly, api)).toEqual({ state: 'empty', generations: [], members: [] });
-  expect(await sets(readers.tableOnly, 'web')).toEqual({ state: 'empty', generations: [], members: [] });
+  expect(await sets(readers.tableOnly, '1')).toEqual({ state: 'empty', generations: [], members: [] });
+  expect(await sets(readers.tableOnly, '2')).toEqual({ state: 'empty', generations: [], members: [] });
 
   // Removing the family grant ends the next read for the same client; granting it again restores it.
   const viewerId = (await principals.list({ kind: 'service' })).principals.find((principal) => principal.name === 'pr-family-viewer')!.principal_id;
   const [binding] = (await principals.bindings({ principal_id: viewerId })).bindings;
   await principals.unbind(binding.id);
-  await vi.waitFor(async () => expect((await sets(readers.viewer, api)).state).not.toBe('populated'), { timeout: 30_000, interval: 500 });
+  await vi.waitFor(async () => expect((await sets(readers.viewer, '1')).state).not.toBe('populated'), { timeout: 30_000, interval: 500 });
   await principals.bind({ subject: { principal: { id: viewerId, kind: 'service' } }, role: 'viewer', scope: family });
-  await vi.waitFor(async () => expect((await sets(readers.viewer, api)).generations).toEqual([later.generation, earlier.generation]), { timeout: 30_000, interval: 500 });
+  await vi.waitFor(async () => expect((await sets(readers.viewer, '1')).generations).toEqual([later.generation, earlier.generation]), { timeout: 30_000, interval: 500 });
 });
 
 deferred('TASK-007: a pull request execution keeps its recorded GitHub delivery apart from its verdict after its queue row is removed, through the Node and MCP hosts', async ({ server }) => {
@@ -3191,7 +3194,7 @@ deferred('TASK-007: a pull request execution keeps its recorded GitHub delivery 
         const recorded = before.get(id)!;
         // The same pull request, pinned review set, verdict and delivery the execution recorded before cleanup.
         for (const field of ['status', 'pull_request', 'result', 'github_delivery'] as const) expect(shown.status[field], `${host} ${outcome} ${field}`).toEqual(recorded[field]);
-        expect(shown.status.pull_request?.generation, host).toBe(generation);
+        expect(shown.review?.generation, host).toBe(generation);
         const view = render(VerificationExecution, loaded);
         const delivery = view.container.querySelector('[data-github-delivery]');
         expect(delivery, `${host} ${outcome}`).toHaveAttribute('data-github-delivery', outcome);
@@ -3345,13 +3348,13 @@ deferred('TASK-007: a pinned earlier review set and its member keep their record
   await (await verify.Evidence.connect({ client: admin })).publish('ci', { status: 'green' }, { repository: 'acme/api', commit: 'b3'.repeat(20) });
   expect((await newer.wait({ timeoutMs: 30_000 })).outcome.verdict).toBe('passed');
   const before = await (await verify.Execution.connect(member, { client: admin })).status();
-  expect([before.status, before.github_delivery, before.pull_request?.generation]).toEqual(['cancelled', { status: 'pending' }, earlier.generation]);
+  expect([before.status, before.github_delivery, before.pull_request?.head.sha]).toEqual(['cancelled', { status: 'pending' }, REVIEW_HEAD]);
 
   // Action: the member's scheduling row is removed, then the pull request receives a new head while the pinned link is open.
   server.removeSettledExecutionRow(member);
   github.setPullRequest(1, 7, 'b1'.repeat(20), 'c4'.repeat(20));
   expect(github.deliverPullRequest(server.baseUrl, 101, 1, 7, 'synchronize')).toBe(202);
-  const PINNED = { repository: api, number: 7, generation: earlier.generation };
+  const PINNED = pullOf(server, '1', { generation: earlier.generation });
   const MEMBER = { executionId: member, node: 'none' };
   const range = { from: new Date(Date.now() - 3_600_000).toISOString(), to: new Date(Date.now() + 60_000).toISOString() };
 
@@ -3368,18 +3371,18 @@ deferred('TASK-007: a pinned earlier review set and its member keep their record
         const sets = await vi.waitFor(
           async () => {
             server.flushBifrost();
-            const loaded = await loadReviewSets(PINNED, { executor, range });
-            if (loaded.result.state !== 'populated') throw new Error(`${host}: ${JSON.stringify(loaded.result)}`);
-            expect(loaded.result.data.sets, `${host} ${read}`).toHaveLength(3);
-            return loaded.result.data;
+            const loaded = reviewsOf(await loadReviewSets(PINNED, { executor, range }), host);
+            expect(loaded.generations, `${host} ${read}`).toHaveLength(3);
+            return loaded;
           },
           { timeout: 30_000, interval: 500 }
         );
-        expect(sets.current, `${host} ${read}`).not.toBe(earlier.generation);
-        expect(sets.selected?.generation, `${host} ${read}`).toBe(earlier.generation);
-        expect(sets.selected?.members.map(({ execution_id, status }) => [execution_id, status]), `${host} ${read}`).toEqual([[member, 'cancelled']]);
+        expect(sets.generations[0], `${host} ${read}`).not.toBe(earlier.generation);
+        expect(sets.selected?.review.generation, `${host} ${read}`).toBe(earlier.generation);
+        expect(membersOf(sets.selected).map(({ execution_id, status }) => [execution_id, status]), `${host} ${read}`).toEqual([[member, 'cancelled']]);
         const shown = data(await loadExecution(MEMBER, { executor }), `${host} ${read}`);
         for (const field of ['status', 'pull_request', 'result', 'github_delivery'] as const) expect(shown.status[field], `${host} ${read} ${field}`).toEqual(before[field]);
+        expect(shown.review, `${host} ${read}`).toEqual({ repository: api, generation: earlier.generation });
       }
     }
   } finally {
@@ -3393,8 +3396,8 @@ deferred('TASK-007: a pinned earlier review set and its member keep their record
     expect(text).not.toContain(server.apiKey);
     expect(JSON.parse(text), component).toMatchObject(
       component === 'ReviewSets'
-        ? { result: { state: 'populated', data: { selected: { generation: earlier.generation, members: [{ execution_id: member }] } } } }
-        : { result: { state: 'populated', data: { status: { status: 'cancelled', github_delivery: { status: 'pending' }, pull_request: { generation: earlier.generation } } } } }
+        ? { result: { state: 'populated', data: { selected: { state: 'populated', data: { review: { generation: earlier.generation }, members: [{ execution_id: member }] } } } } }
+        : { result: { state: 'populated', data: { status: { status: 'cancelled', github_delivery: { status: 'pending' }, pull_request: { head: { sha: REVIEW_HEAD } } }, review: { generation: earlier.generation } } } }
     );
   }
 
@@ -3429,8 +3432,8 @@ deferred('TASK-007: a pinned earlier review set and its member keep their record
   expect(refused.result).toMatchObject({ state: 'error', problem: { code: 'WYRD_VERIFICATION_404_EXECUTION_NOT_FOUND' } });
   const unseen = await loadReviewSets(PINNED, { executor: nodeExecutor(outsider), range });
   // The pinned set reads exactly as a pull request that was never reviewed.
-  const neverReviewed = await loadReviewSets({ repository: api, number: 99 }, { executor: nodeExecutor(admin), range });
+  const neverReviewed = await loadReviewSets(pullOf(server, '1', { number: 99, generation: earlier.generation }), { executor: nodeExecutor(admin), range });
   expect(unseen.result).toEqual(neverReviewed.result);
-  expect(unseen.result.state).toBe('empty');
+  expect(unseen.result).toMatchObject({ state: 'populated', data: { history: { state: 'empty' }, selected: { state: 'empty' } } });
   for (const answer of [refused, unseen]) expect(JSON.stringify(answer.result)).not.toMatch(/github_delivery|acme\/api|b1b1b1/);
 });

@@ -1134,6 +1134,7 @@ import RepositoryPage from '../routes/t/[tenantKey]/repositories/[name]/+page.sv
 import { load as loadUndeclared } from '../routes/t/[tenantKey]/repositories/github/[repositoryId]/+page.server';
 import UndeclaredPage from '../routes/t/[tenantKey]/repositories/github/[repositoryId]/+page.svelte';
 import { load as loadPull } from '../routes/t/[tenantKey]/repositories/[name]/pulls/[number]/+page.server';
+import { load as loadLayout } from '../routes/t/[tenantKey]/repositories/[name]/pulls/[number]/+layout.server';
 import PullPage from '../routes/t/[tenantKey]/repositories/[name]/pulls/[number]/+page.svelte';
 import { load as loadGithub } from '../routes/t/[tenantKey]/settings/(admin)/integrations/github/+page.server';
 import GithubPage from '../routes/t/[tenantKey]/settings/(admin)/integrations/github/+page.svelte';
@@ -1680,78 +1681,83 @@ test('Settings connects and disconnects GitHub once through the host and reads s
   opened.mockRestore();
 });
 
-test('a pull request page follows the latest review set, keeps a pinned set in its URL and opens a member', async () => {
+test('a pull request page follows the latest review, keeps a pinned review and both cursors in its URL and opens a member', async () => {
   const requests: WireRequest[] = [];
   const tenant = { key: 'acme', name: 'Acme' };
-  /** The page data of /t/acme/repositories/payments-api/pulls/`rest`. */
+  const IDENTITY = `host=${REVIEW.host}&repository_id=${REVIEW.repository_id}`;
+  /** The layout and page data of /t/acme/repositories/payments-api/pulls/`rest`, each load's requests kept apart. */
   const load = async (rest: string, executor: Executor = fixtureExecutor) => {
-    host.executor = { run: (batch, signal) => (requests.push(...batch), executor.run(batch, signal)) };
+    const waves: (readonly WireRequest[])[] = [];
+    host.executor = { run: (batch, signal) => (requests.push(...batch), waves.push(batch), executor.run(batch, signal)) };
     requests.length = 0;
     const url = new URL(`http://ui.test/t/acme/repositories/payments-api/pulls/${rest}`);
     const event = { locals: { browserSession: { client: () => ({}) } }, params: { tenantKey: 'acme', name: 'payments-api', number: rest.split('?')[0] }, url, request: new Request(url) };
-    return { data: { ...(await loadPull(event as never)), tenant } };
+    const layout = await loadLayout(event as never);
+    const page = (await loadPull({ ...event, parent: async () => layout } as never)) ?? {};
+    return { data: { ...layout, ...page, tenant }, waves };
   };
   /** The pull request page at `rest`. */
-  const pull = async (rest: string, executor?: Executor) => render(PullPage, (await load(rest, executor)) as never);
+  const pull = async (rest: string, executor?: Executor) => render(PullPage, { data: (await load(rest, executor)).data } as never);
   vi.mocked(goto).mockClear();
-  expect(pullHref('/t/acme', 'a b', 7)).toBe('/t/acme/repositories/a%20b/pulls/7');
-  expect(pullHref('/t/acme', 'a b', 7, 'g 1')).toBe('/t/acme/repositories/a%20b/pulls/7?set=g+1');
+  expect(pullHref('/t/acme', { repository: 'a b', number: 7 })).toBe('/t/acme/repositories/a%20b/pulls/7');
+  expect(pullHref('/t/acme', { repository: 'a b', number: 7, host: 'github.com', repository_id: '1', generation: 'g 1', history: ['t', 'g'], members: ['v', '1', 'u', 'e'] })).toBe(
+    `/t/acme/repositories/a%20b/pulls/7?${new URLSearchParams({ host: 'github.com', repository_id: '1', set: 'g 1', history: '["t","g"]', members: '["v","1","u","e"]' })}`
+  );
 
-  // The plain link shows the latest set and its members, named by the Verifiers the page read.
-  const latest = await pull(String(REVIEW.number));
+  // A link by Repository name alone resolves its provider identity once through the Repository Card, then redirects to the identity link.
+  await expect(load('482?set=g1')).rejects.toMatchObject({ status: 307, location: `/t/acme/repositories/payments-api/pulls/482?set=g1&${IDENTITY}` });
+  expect(requests.map((request) => request.op)).toEqual(['cards.list', 'cards.get_by_ref']);
+
+  // The plain identity link shows the latest review and its members by the Verifiers admission froze: P1, P2, P3 and P4, one wave each.
+  const first = await load(`482?${IDENTITY}`);
+  expect(first.waves.map((wave) => wave.map((request) => request.op))).toEqual([['bifrost.query'], ['bifrost.query'], ['bifrost.query'], ['bifrost.query']]);
+  const latest = render(PullPage, { data: first.data } as never);
   expect(latest.getByRole('heading', { level: 1 })).toHaveTextContent('Refund window follows the 30-day policy');
-  // The Repository named in the header and in the crumbs leads to the policy version the set recorded.
-  expect(latest.getAllByRole('link', { name: 'payments-api' }).map((link) => link.getAttribute('href'))).toEqual(['/t/acme/repositories/payments-api?version=1.4.0', '/t/acme/repositories/payments-api?version=1.4.0']);
   expect(latest.queryByRole('status')).toBeNull();
-  expect(latest.getAllByRole('row').slice(1).map((row) => row.querySelectorAll('td')[1].textContent?.trim())).toEqual(['ticket-policy@1.1.0', 'latency-drift@1.0.0']);
-  // A set is two list reads and one lookup of its members' Verifier UIDs: no execution's status or detail is read per member.
-  expect(requests.map((request) => request.op)).toEqual(['bifrost.query', 'bifrost.query', 'cards.lookup']);
-  expect(requests[2]).toEqual({ op: 'cards.lookup', uids: [VERIFIER_UIDS.policy, VERIFIER_UIDS.drift] });
-
-  // Each set, member and Verifier is a link: the earlier set's URL pins it, a member leads to its exact execution
-  // and a Verifier to its exact definition.
-  const sets = within(latest.getByRole('navigation', { name: 'Review sets of #482' })).getAllByRole('link');
-  expect(sets.map((link) => link.getAttribute('href'))).toEqual(['/t/acme/repositories/payments-api/pulls/482', `/t/acme/repositories/payments-api/pulls/482?set=${REVIEW.earlier}`]);
+  expect(latest.getAllByRole('row').slice(1).map((row) => row.querySelectorAll('td')[1].textContent?.trim())).toEqual(['latency-drift@1.0.0', 'ticket-policy@1.1.0']);
+  // Each review, member and Verifier is a link: the earlier review's URL pins it, a member leads to its exact execution and a Verifier to its exact definition.
+  const reviews = within(latest.getByRole('navigation', { name: 'Reviews of #482' })).getAllByRole('link');
+  expect(reviews.map((link) => link.getAttribute('href'))).toEqual([`/t/acme/repositories/payments-api/pulls/482?${IDENTITY}`, `/t/acme/repositories/payments-api/pulls/482?${IDENTITY}&set=${REVIEW.earlier}`]);
   expect(latest.getByRole('link', { name: 'exec_failed' })).toHaveAttribute('href', '/t/acme/verify/executions/exec_failed');
   expect(latest.getByRole('link', { name: 'ticket-policy@1.1.0' })).toHaveAttribute('href', '/t/acme/cards/detail?kind=Verifier&name=ticket-policy&version=1.1.0');
   latest.unmount();
 
-  // The pinned link stays on its set and offers the latest.
-  const pinned = await pull(`482?set=${REVIEW.earlier}`);
-  expect(pinned.getByRole('status')).toHaveTextContent('You are viewing earlier review set');
-  // The earlier set was recorded before titles were retained, so it is headed by its number.
-  expect(pinned.getByRole('heading', { level: 1 })).toHaveTextContent('#482');
-  expect(pinned.getAllByRole('row').slice(1).map((row) => row.querySelector('td')?.textContent?.trim())).toEqual(['exec_cancelled', 'exec_waiting']);
-  expect(within(pinned.getByRole('status')).getByRole('link')).toHaveAttribute('href', '/t/acme/repositories/payments-api/pulls/482');
-  // Changing the pull request while that set is open shows the other pull request alone: no pinned banner, set or member carries over.
-  await pinned.rerender((await load('1')) as never);
-  expect(pinned.container).toHaveTextContent('No review set is retained for this pull request.');
-  expect(pinned.queryByRole('status')).toBeNull();
-  expect(pinned.container.querySelector('table')).toBeNull();
-  expect(pinned.container).not.toHaveTextContent('exec_cancelled');
+  // The pinned link stays on its review: a refused admission keeps its code beside its own recorded status.
+  const pinned = await pull(`482?${IDENTITY}&set=${REVIEW.earlier}`);
+  expect(pinned.getByRole('status')).toHaveTextContent('You are viewing earlier review');
+  expect(pinned.getAllByRole('row').slice(1).map((row) => [...row.querySelectorAll('td')].slice(0, 4).map((cell) => cell.textContent?.trim()))).toEqual([
+    ['exec_waiting', 'latency-drift@1.0.0', 'reserved', '◷waiting'],
+    ['exec_cancelled', 'ticket-policy@1.1.0', '✕ refusedWYRD_VERIFICATION_429_ADMISSION_LIMITED', '✕errored']
+  ]);
+  expect(within(pinned.getByRole('status')).getByRole('link')).toHaveAttribute('href', `/t/acme/repositories/payments-api/pulls/482?${IDENTITY}`);
   pinned.unmount();
 
-  // A pinned set that is not retained is reported and never replaced by the latest.
-  const gone = await pull('482?set=never-retained');
+  // Each continuation is its own load's read: a member page reads P2–P4 beside the history, and a history page reads P1 with no member read.
+  const more = await load(`482?${IDENTITY}&set=${REVIEW.latest}&${new URLSearchParams({ members: JSON.stringify(['latency-drift', '1.0.0', VERIFIER_UIDS.drift, 'exec_passed']) })}`);
+  expect(more.data).toMatchObject({ generation: REVIEW.latest, membersCursor: ['latency-drift', '1.0.0', VERIFIER_UIDS.drift, 'exec_passed'] });
+  const older = await load(`482?${IDENTITY}&${new URLSearchParams({ history: JSON.stringify(['2026-10-20T11:57:40.000000Z', REVIEW.latest]) })}`);
+  expect(older.waves).toHaveLength(1);
+  expect(older.data).toMatchObject({ historyCursor: ['2026-10-20T11:57:40.000000Z', REVIEW.latest] });
+  expect(older.data).not.toHaveProperty('selected');
+
+  // A pinned review that is not retained is reported and never replaced by the latest.
+  const gone = await pull(`482?${IDENTITY}&set=never-retained`);
   expect(gone.getByRole('status')).toHaveTextContent('is not retained for this pull request');
   expect(gone.container.querySelector('table')).toBeNull();
   gone.unmount();
 
-  // A refused Verifier-name read leaves the set readable, each member by its Verifier UID.
-  const unnamed = await pull('482', { run: (batch, signal) => (batch[0].op === 'cards.lookup' ? stateExecutors.denied.run(batch, signal) : fixtureExecutor.run(batch, signal)) });
-  expect(unnamed.getAllByRole('row')).toHaveLength(3);
-  expect(unnamed.container).not.toHaveTextContent('ticket-policy');
-  unnamed.unmount();
-
-  // A pull request with no retained set, a refused read and a malformed number each say so; the last reads nothing.
-  const none = await pull('1');
-  expect(none.container).toHaveTextContent('No review set is retained for this pull request.');
+  // Another pull request of the same repository has its own reviews: none retained.
+  const none = await pull(`1?${IDENTITY}`);
+  expect(none.container).toHaveTextContent('No review is retained for this pull request.');
+  expect(none.container.querySelector('table')).toBeNull();
   none.unmount();
-  const denied = await pull('482', stateExecutors.denied);
+  // A refused history read is that refusal, after one statement.
+  const denied = await pull(`482?${IDENTITY}`, stateExecutors.denied);
   expect(denied.container).toHaveTextContent('WYRD_AUTH_403_FORBIDDEN');
   expect(requests.map((request) => request.op)).toEqual(['bifrost.query']);
   denied.unmount();
-  const malformed = await pull('latest');
+  // A malformed number reads nothing.
+  const malformed = await pull(`latest?${IDENTITY}`);
   expect(malformed.container).toHaveTextContent('WYRD_SPEC_400_VALIDATION');
   expect(requests).toEqual([]);
 });
@@ -1780,6 +1786,8 @@ test('Repository activity, Verify and an execution each lead to the pull request
   expect(verifyInputs({ ...state, group: 'pull_request' }).list).toMatchObject({ groupBy: 'pull_request' });
   expect(verifyStep(state, { name: 'pull_request.open', input: { repository: 'a b', number: 7 } }, '')).toEqual({ pull: '/repositories/a%20b/pulls/7' });
   expect(verifyStep(state, { name: 'pull_request.open', input: { repository: 'api', number: 7, generation: 'g1' } }, '')).toEqual({ pull: '/repositories/api/pulls/7?set=g1' });
+  // An execution's link carries the provider identity its review row recorded, so the page reads no Repository Card.
+  expect(verifyStep(state, { name: 'pull_request.open', input: { repository: 'api', number: 7, host: 'github.com', repository_id: '1', generation: 'g1' } }, '')).toEqual({ pull: '/repositories/api/pulls/7?host=github.com&repository_id=1&set=g1' });
 });
 
 import WorkspacePage from '../routes/signup/workspace/+page.svelte';

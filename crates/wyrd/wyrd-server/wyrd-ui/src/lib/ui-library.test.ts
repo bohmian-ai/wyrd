@@ -117,7 +117,8 @@ import {
   loadRepositoryIndex,
   loadRepositoryPolicy,
   loadReviewSets,
-  REVIEW_SET_ROWS,
+  loadReview,
+  loadReviewHistory,
   loadRepositoryDeclare,
   loadGithubIntegration,
   loadVerifierDefinition,
@@ -3974,12 +3975,13 @@ test('an execution reads with one mark per recorded value, in one tone, on Verif
   list.unmount();
 
   // A review set: a running member and a completed failure.
-  const history = [admitted('g1', '2026-10-01T10:00:00Z', 'e1', ['e1', 'e2'], 'a1', 'Refund window')];
-  const members = [
-    ['e1', 'v1', 'running', null, null, null],
-    ['e2', 'v2', 'completed', 'failed', 'r2', JSON.stringify({ requirements: [{ id: 'approves', outcome: 'failed' }] })]
+  const review = generationOf('g1', '2026-10-01T10:00:00Z');
+  const members = [memberOf(review, 'e1', 'ci-gate'), memberOf(review, 'e2', 'code-review')];
+  const ran = [
+    ['e1', 'uid-ci-gate', 'running', null, null],
+    ['e2', 'uid-code-review', 'completed', 'failed', 'r2']
   ];
-  const set = render(ReviewSets, await loadReviewSets(PULL, { executor: reviewReads(history, members).executor }));
+  const set = render(ReviewSets, await loadReviewSets(PULL, { executor: reviewReads({ history: [review], members, executions: ran, outputs: [outputOf('r2', [{ id: 'approves', outcome: 'failed' }])] }).executor }));
   const [running, completed] = set.getAllByRole('row').slice(1);
   expect(marks(running)).toEqual([['●running', 'run']]);
   expect(marks(completed)).toEqual([['■completed', 'ok'], ['✕failed', 'danger']]);
@@ -4387,208 +4389,321 @@ test('the GitHub integration shows safe connection state and asks before disconn
   expect(cardless.container.textContent).not.toMatch(/no Card|Not declared/);
 });
 
-/** One retained admission record of pull request 7: a member of `generation`, which froze `members`. */
-function admitted(generation: string, recorded_at: string, execution_id: string, members: readonly string[], head = 'a1', title?: string, requested = true): unknown[] {
-  const origin = requested ? { request_key: `key-${generation}` } : { delivery_id: `delivery-${generation}` };
-  const inputs = { host: 'github.com', repository_id: '1', number: 7, ...(title && { title, full_name: 'acme/api' }), base: { ref: 'main', sha: 'b1' }, head: { ref: 'feature', sha: head }, generation, members, ...origin };
-  return ['1.0.0', 'policy-uid', recorded_at, JSON.stringify(inputs)];
-}
-const HISTORY_COLUMNS = ['subject_version', 'workload_card_uid', 'recorded_at', 'inputs'].map((name) => ({ name, data_type: 'Utf8', nullable: true }));
-const MEMBER_COLUMNS = ['execution_id', 'verifier_card_uid', 'status', 'verdict', 'result_id', 'output'].map((name) => ({ name, data_type: 'Utf8', nullable: true }));
-/** An executor answering the history read with `history`, the pinned-set read with its rows of the bound generation, and the member read with `members`. */
-function reviewReads(history: readonly unknown[][], members: readonly unknown[][]) {
-  return recording((request) => {
+const FACT_COLUMNS = ['generation', 'observed_at', 'head_sha', 'title', 'full_name', 'admission_cause'];
+const MEMBER_COLUMNS = [...FACT_COLUMNS, 'verifier_card_uid', 'verifier_ref', 'execution_id', 'admission_disposition', 'refusal_code', 'refusal_message'];
+/** One review generation of pull request 7 as admission froze it. */
+const generationOf = (generation: string, observed_at: string, head = 'a1', admission_cause = 'opened'): unknown[] => [generation, observed_at, head.padEnd(40, '0'), 'Refund window', 'acme/api', admission_cause];
+/** One member row of `review`: its execution of Verifier `name`, admitted or refused with `refusal`. */
+const memberOf = (review: readonly unknown[], execution_id: string, name: string, refusal?: readonly [string, string]): unknown[] => [
+  ...review,
+  `uid-${name}`,
+  JSON.stringify({ kind: 'Verifier', name, version: '1.0.0', uid: `uid-${name}` }),
+  execution_id,
+  refusal ? 'refused' : 'reserved',
+  refusal?.[0] ?? null,
+  refusal?.[1] ?? null
+];
+type ReviewRead = 'history' | 'members' | 'executions' | 'outputs';
+/**
+ * An executor over one pull request's flat review rows: P1 answers `history`,
+ * P2 the `members` of the bound generation, P3 the `executions` among the
+ * bound ids, P4 the `outputs` of the bound results; `refuse` denies that read.
+ * It keeps each statement and the dependent wave it was issued in: a read
+ * issued before any earlier read settled shares that read's wave.
+ */
+function reviewReads({ history = [], members = [], executions = [], outputs = [], refuse }: { history?: unknown[][]; members?: unknown[][]; executions?: unknown[][]; outputs?: unknown[][]; refuse?: ReviewRead }) {
+  const statements: { read: ReviewRead; sql: string; params: readonly unknown[]; wave: number }[] = [];
+  let settled = 0;
+  const kind = (sql: string): ReviewRead =>
+    sql.startsWith('SELECT result_id') ? 'outputs' : sql.startsWith('SELECT execution_id') ? 'executions' : sql.includes('GROUP BY') ? 'history' : 'members';
+  const answer = (request: WireRequest): WireResult => {
     if (request.op !== 'bifrost.query') return { ok: false, problem: denied };
-    if (!request.sql.includes('bifrost.verification.execution_inputs WHERE')) return { ok: true, value: { columns: MEMBER_COLUMNS, rows: members, terminal: terminal(members.length) } };
-    const rows = request.sql.includes("inputs ->> 'generation' =") ? history.filter((row) => (row[3] as string).includes(`"generation":"${request.params?.[2]}"`)) : history;
-    return { ok: true, value: { columns: HISTORY_COLUMNS, rows, terminal: terminal(rows.length) } };
-  });
+    const params: readonly unknown[] = request.params ?? [];
+    const read = kind(request.sql);
+    statements.push({ read, sql: request.sql, params, wave: settled });
+    if (read === refuse) return { ok: false, problem: denied };
+    const [names, rows] =
+      read === 'history'
+        ? [FACT_COLUMNS, history]
+        : read === 'members'
+          ? [MEMBER_COLUMNS, members.filter((row) => row[0] === params[3])]
+          : read === 'outputs'
+            ? [['result_id', 'execution_id', 'requirements'], outputs.filter((row) => params.includes(row[0]))]
+            : [['execution_id', 'verifier_card_uid', 'status', 'verdict', 'result_id'], executions.filter((row) => params.includes(row[0]))];
+    return { ok: true, value: { columns: names.map((name) => ({ name, data_type: 'Utf8', nullable: true })), rows, terminal: terminal(rows.length) } };
+  };
+  const executor: Executor = {
+    run: async (batch) => {
+      const results = batch.map(answer);
+      await Promise.resolve();
+      settled += 1;
+      return results as never;
+    }
+  };
+  /** The reads in order, and how many dependent waves they took. */
+  const reads = () => ({ statements: statements.map((statement) => statement.read), waves: new Set(statements.map((statement) => statement.wave)).size });
+  return { executor, statements, reads };
 }
-const PULL = { repository: 'api', number: 7 };
+const PULL = { host: 'github.com', repository_id: '1', number: 7 };
+const outputOf = (result_id: string, requirements: readonly { id: string; outcome: string }[]) => [result_id, null, JSON.stringify(requirements)];
 
-test('review sets follow the newest observation, keep a pinned set, and report a missing pin instead of replacing it', async () => {
-  // Three sets, newest first as the read orders them: a new head, a rerequest on the first head, and the first review.
-  const history = [
-    admitted('g3', '2026-11-20T12:00:00.000300Z', 'e5', ['e5', 'e6'], 'b2'),
-    admitted('g3', '2026-11-20T12:00:00.000300Z', 'e6', ['e5', 'e6'], 'b2'),
-    admitted('g2', '2026-11-20T11:00:00.000200Z', 'e3', ['e3', 'e4']),
-    admitted('g2', '2026-11-20T11:00:00.000200Z', 'e4', ['e3', 'e4']),
-    admitted('g1', '2026-10-01T10:00:00.000100Z', 'e1', ['e1', 'e2']),
-    admitted('g1', '2026-10-01T10:00:00.000100Z', 'e2', ['e1', 'e2'])
-  ];
-  const members = [
-    ['e1', 'v1', 'cancelled', null, null],
-    ['e2', 'v2', 'completed', 'failed', 'r2', JSON.stringify({ requirements: [{ id: 'approves', outcome: 'failed' }, { id: 'green', outcome: 'passed' }] })]
-  ];
+test('a pull request reads its latest review in four statements and four waves at one or fifty members, and each continuation reads only its own page', async () => {
+  for (const size of [1, 50]) {
+    const latest = generationOf('g2', '2026-10-02T10:00:00Z', 'b2', 'synchronize');
+    const members = Array.from({ length: size }, (_, n) => memberOf(latest, `e${n}`, `v${String(n).padStart(2, '0')}`));
+    const executions = members.map((member) => [member[8], member[6], 'completed', 'failed', `r${member[8]}`]);
+    const outputs = members.map((member) => outputOf(`r${member[8]}`, [{ id: 'approves', outcome: 'failed' }]));
+    const table = { history: [latest, generationOf('g1', '2026-10-01T10:00:00Z')], members, executions, outputs };
 
-  // No pin: the set with the newest observation is selected.
-  const latest = await loadReviewSets(PULL, { executor: reviewReads(history, [['e5', 'v1', 'pending', null, null], ['e6', 'v2', 'running', null, null]]).executor });
-  expect(latest.result.state === 'populated' && latest.result.data).toMatchObject({ current: 'g3', more: false, selected: { generation: 'g3', head: { sha: 'b2' }, policy: { name: 'api', version: '1.0.0', uid: 'policy-uid' }, complete: true } });
-  expect(latest.result.state === 'populated' && latest.result.data.sets.map((set) => [set.generation, set.head.sha, set.request_key])).toEqual([['g3', 'b2', 'key-g3'], ['g2', 'a1', 'key-g2'], ['g1', 'a1', 'key-g1']]);
+    // The plain link: P1, then the latest generation's P2, then P3 for its members, then P4 for their results.
+    const first = reviewReads(table);
+    const loaded = await loadReviewSets(PULL, { executor: first.executor });
+    expect(first.reads(), `${size}`).toEqual({ statements: ['history', 'members', 'executions', 'outputs'], waves: 4 });
+    expect(loaded.result.state === 'populated' && loaded.result.data.selected?.state === 'populated' && loaded.result.data.selected.data.members).toHaveLength(size);
+    // P1 is the approved history query, by provider identity, never by the Repository name.
+    expect(first.statements[0]).toMatchObject({
+      sql:
+        'SELECT generation, observed_at, head_sha, title, full_name, admission_cause FROM bifrost.github.pull_request_reviews WHERE host = $1 AND repository_id = $2 AND pr_number = $3 ' +
+        'GROUP BY generation, observed_at, head_sha, title, full_name, admission_cause ORDER BY observed_at DESC, generation DESC LIMIT 51',
+      params: ['github.com', '1', 7]
+    });
+    // P2 reads exactly the selected generation; P3 binds every shown member once; P4 every selected result once.
+    expect(first.statements[1].params).toEqual(['github.com', '1', 7, 'g2']);
+    expect(first.statements[2].params).toEqual(members.map((member) => member[8]));
+    expect(first.statements[3].params).toEqual(members.map((member) => `r${member[8]}`));
 
-  // A pin selects exactly that set and reads its members from its own observation time, weeks before the newest.
-  const pinned = reviewReads(history, members);
-  const earlier = await loadReviewSets({ ...PULL, generation: 'g1' }, { executor: pinned.executor, range: RANGE });
-  expect(earlier.result.state === 'populated' && earlier.result.data).toMatchObject({
-    current: 'g3',
-    selected: { generation: 'g1', complete: true, members: [{ execution_id: 'e1', status: 'cancelled', verdict: null, result_id: null }, { execution_id: 'e2', status: 'completed', verdict: 'failed', result_id: 'r2', failed: ['approves'] }] }
-  });
-  const memberRead = pinned.calls.map((call) => call.request).find((request) => request.op === 'bifrost.query' && !request.sql.includes('execution_inputs WHERE'));
-  expect(memberRead?.op === 'bifrost.query' && memberRead.params).toEqual(['2026-10-01T09:59:59.999Z', '2026-10-01T10:00:00.002Z', 'e1', 'e2']);
+    // A pinned generation reads P1 beside P2: three waves.
+    const pinned = reviewReads(table);
+    await loadReviewSets({ ...PULL, generation: 'g2' }, { executor: pinned.executor });
+    expect(pinned.reads(), `${size}`).toEqual({ statements: ['history', 'members', 'executions', 'outputs'], waves: 3 });
 
-  // A pin that is not retained is reported: nothing is selected, no member is read, and the newest set is still named.
-  const absent = reviewReads(history, members);
-  const missing = await loadReviewSets({ ...PULL, generation: 'gone' }, { executor: absent.executor });
-  expect(missing.result.state === 'populated' && [missing.result.data.current, missing.result.data.selected]).toEqual(['g3', undefined]);
-  expect(absent.calls.every((call) => call.request.op === 'bifrost.query' && call.request.sql.includes('execution_inputs WHERE'))).toBe(true);
+    // Following the members reads P2–P4 only; following the history reads P1 only.
+    const more = reviewReads(table);
+    await loadReview({ ...PULL, members: ['v00', '1.0.0', 'uid-v00', 'e0'] }, 'g2', { executor: more.executor });
+    expect(more.reads(), `${size}`).toEqual({ statements: ['members', 'executions', 'outputs'], waves: 3 });
+    const older = reviewReads(table);
+    await loadReviewHistory({ ...PULL, history: ['2026-10-02T10:00:00Z', 'g2'] }, { executor: older.executor });
+    expect(older.reads(), `${size}`).toEqual({ statements: ['history'], waves: 1 });
+  }
 });
 
-test('a review set is complete only when every frozen member is visible, within the history bound', async () => {
-  // One of the two frozen members has no visible record yet: the set is incomplete and that member has no status.
-  const interrupted = await loadReviewSets(PULL, { executor: reviewReads([admitted('g1', '2026-11-20T10:00:00Z', 'e1', ['e1', 'e2'])], [['e1', 'v1', 'pending', null, null]]).executor });
-  expect(interrupted.result.state === 'populated' && interrupted.result.data.selected).toMatchObject({
-    complete: false,
-    members: [{ execution_id: 'e1', retained: true, status: 'pending' }, { execution_id: 'e2', retained: false, status: null, verdict: null, verifier_card_uid: null }]
-  });
+test('review history and members page fifty at a time by their whole order, ties included', async () => {
+  // Fifty-one generations, the last two observed at the same instant; fifty-one members, two of the same Verifier name.
+  const history = Array.from({ length: 51 }, (_, n) => generationOf(`g${String(99 - n)}`, new Date(Date.UTC(2026, 9, 1) - Math.min(n, 49) * 60_000).toISOString()));
+  const review = history[0];
+  const members = Array.from({ length: 51 }, (_, n) => memberOf(review, `e${String(n).padStart(2, '0')}`, n === 50 ? 'v49' : `v${String(n).padStart(2, '0')}`));
+  const reads = reviewReads({ history, members });
 
-  // A refused member has a record and its own status, and no verdict.
-  const refused = await loadReviewSets(PULL, { executor: reviewReads([admitted('g1', '2026-11-20T10:00:00Z', 'e1', ['e1'])], [['e1', 'v1', 'errored', null, null]]).executor });
-  expect(refused.result.state === 'populated' && refused.result.data.selected).toMatchObject({ complete: true, members: [{ status: 'errored', verdict: null }] });
+  const first = await loadReviewHistory(PULL, { executor: reads.executor });
+  // Fifty are shown; the cursor is the last shown generation's observation and generation.
+  expect(first.state === 'populated' && [first.data.reviews.length, first.data.next]).toEqual([50, [history[49][1], history[49][0]]]);
+  const page = await loadReview(PULL, 'g99', { executor: reads.executor });
+  // Fifty members are shown; the cursor is the last one's Verifier name, version, UID and execution.
+  expect(page.state === 'populated' && [page.data.members.length, page.data.next]).toEqual([50, ['v49', '1.0.0', 'uid-v49', 'e49']]);
 
-  // More records than one history read holds: the sets shown are the newest and older ones are said to exist.
-  const many = Array.from({ length: REVIEW_SET_ROWS + 1 }, (_, n) => admitted(`g${n}`, new Date(Date.UTC(2026, 10, 20) - n * 60_000).toISOString(), `e${n}`, [`e${n}`]));
-  const bounded = await loadReviewSets(PULL, { executor: reviewReads(many, [['e0', 'v1', 'pending', null, null]]).executor });
-  expect(bounded.result.state === 'populated' && [bounded.result.data.sets.length, bounded.result.data.more]).toEqual([REVIEW_SET_ROWS, true]);
-  // A pinned set older than that page is still read by its own generation.
-  const old = await loadReviewSets({ ...PULL, generation: `g${REVIEW_SET_ROWS}` }, { executor: reviewReads(many, [[`e${REVIEW_SET_ROWS}`, 'v1', 'cancelled', null, null]]).executor });
-  expect(old.result.state === 'populated' && old.result.data.selected?.generation).toBe(`g${REVIEW_SET_ROWS}`);
-
-  // No retained record, a refused history read and a refused member read are each their own state; none is an empty set.
-  expect((await loadReviewSets(PULL, { executor: reviewReads([], []).executor })).result).toMatchObject({ state: 'empty' });
-  const none = recording(() => ({ ok: false, problem: denied }));
-  expect((await loadReviewSets(PULL, { executor: none.executor })).result).toMatchObject({ state: 'denied', problem: denied });
-  expect(none.calls).toHaveLength(1);
-  const unread = recording((request) => (request.op === 'bifrost.query' && request.sql.includes('execution_inputs WHERE') ? { ok: true, value: { columns: HISTORY_COLUMNS, rows: [admitted('g1', '2026-11-20T10:00:00Z', 'e1', ['e1'])], terminal: terminal(1) } } : { ok: false, problem: denied }));
-  expect((await loadReviewSets(PULL, { executor: unread.executor })).result).toMatchObject({ state: 'denied' });
+  // The cursors continue strictly after that row in the same order, so an equal observation or Verifier name is decided by the next key.
+  reads.statements.length = 0;
+  await loadReviewHistory({ ...PULL, history: first.state === 'populated' ? first.data.next?.slice() : undefined }, { executor: reads.executor });
+  expect(reads.statements[0].sql).toContain('AND (observed_at < $4::timestamptz OR (observed_at = $4::timestamptz AND (generation < $5))) GROUP BY');
+  expect(reads.statements[0].params).toEqual(['github.com', '1', 7, history[49][1], history[49][0]]);
+  await loadReview({ ...PULL, members: page.state === 'populated' ? page.data.next?.slice() : undefined }, 'g99', { executor: reads.executor });
+  expect(reads.statements[1].sql).toContain(
+    "AND (verifier_ref['name'] > $5 OR (verifier_ref['name'] = $5 AND (verifier_ref['version'] > $6 OR (verifier_ref['version'] = $6 AND (verifier_card_uid > $7 OR (verifier_card_uid = $7 AND (execution_id > $8))))))) ORDER BY verifier_ref['name'], verifier_ref['version'], verifier_card_uid, execution_id LIMIT 51"
+  );
 });
 
-test('a pull request shows its review sets, each member with its own status and verdict, and no combined verdict', async () => {
-  // Setup: three retained sets; the link is pinned to the first one, whose two members are superseded.
-  // GitHub opened the pull request (g1) and later delivered a new head (g2); then someone requested a review (g3).
-  const history = [admitted('g3', '2026-10-03T10:00:00Z', 'e5', ['e5'], 'b2'), admitted('g2', '2026-10-02T10:00:00Z', 'e3', ['e3'], 'b2', undefined, false), admitted('g1', '2026-10-01T10:00:00Z', 'e1', ['e1', 'e2'], 'a1', 'Refund window', false)];
+test('a review keeps each member admission, status, verdict and failed requirement apart, and reads an execution only for its own Verifier', async () => {
+  const review = generationOf('g1', '2026-10-01T10:00:00Z');
   const members = [
-    ['e1', 'v1', 'cancelled', null, null, null],
-    ['e2', 'v2', 'completed', 'failed', 'r2', JSON.stringify({ requirements: [{ id: 'approves', outcome: 'failed' }, { id: 'green', outcome: 'passed' }] })]
+    memberOf(review, 'e1', 'code-review'),
+    memberOf(review, 'e2', 'ci-gate', ['WYRD_VERIFICATION_429_ADMISSION_LIMITED', 'The tenant reached its admission limit.']),
+    memberOf(review, 'e3', 'lint'),
+    memberOf(review, 'e4', 'style')
   ];
-  const pinned = await loadReviewSets({ ...PULL, generation: 'g1' }, { executor: reviewReads(history, members).executor });
+  const table = {
+    history: [review],
+    members,
+    executions: [
+      ['e1', 'uid-code-review', 'completed', 'failed', 'r1'],
+      ['e2', 'uid-ci-gate', 'errored', null, null],
+      // e3 has no readable execution; e4's row belongs to another Verifier.
+      ['e4', 'uid-other', 'completed', 'passed', 'r4']
+    ],
+    outputs: [outputOf('r1', [{ id: 'approves', outcome: 'failed' }, { id: 'green', outcome: 'passed' }]), outputOf('r1', [{ id: 'approves', outcome: 'failed' }])]
+  };
+  const loaded = await loadReview(PULL, 'g1', { executor: reviewReads(table).executor });
+  expect(loaded).toMatchObject({
+    state: 'populated',
+    data: {
+      review: { generation: 'g1', title: 'Refund window', full_name: 'acme/api', admission_cause: 'opened' },
+      members: [
+        { execution_id: 'e1', verifier: { kind: 'Verifier', name: 'code-review', version: '1.0.0', uid: 'uid-code-review' }, admission_disposition: 'reserved', refusal_code: null },
+        { execution_id: 'e2', admission_disposition: 'refused', refusal_code: 'WYRD_VERIFICATION_429_ADMISSION_LIMITED', refusal_message: 'The tenant reached its admission limit.' },
+        { execution_id: 'e3', admission_disposition: 'reserved' },
+        { execution_id: 'e4', admission_disposition: 'reserved' }
+      ],
+      executions: { state: 'populated', data: { e1: { status: 'completed', verdict: 'failed', result_id: 'r1' }, e2: { status: 'errored', verdict: null, result_id: null } } },
+      failed: { state: 'populated', data: { r1: ['approves'] } }
+    }
+  });
+  expect(loaded.state === 'populated' && Object.keys(loaded.data.executions.state === 'populated' ? loaded.data.executions.data : {})).toEqual(['e1', 'e2']);
+  expect(loaded.state === 'populated' && Object.keys(loaded.data)).not.toContain('verdict');
+
+  // A refused requirement read keeps every status and verdict.
+  const unjudged = await loadReview(PULL, 'g1', { executor: reviewReads({ ...table, refuse: 'outputs' }).executor });
+  expect(unjudged.state === 'populated' && [unjudged.data.executions.state, unjudged.data.failed]).toEqual(['populated', { state: 'denied', problem: denied }]);
+  // A refused execution read keeps the recorded members and reads no requirement.
+  const unread = reviewReads({ ...table, refuse: 'executions' });
+  const kept = await loadReview(PULL, 'g1', { executor: unread.executor });
+  expect(kept.state === 'populated' && [kept.data.members.length, kept.data.executions.state, kept.data.failed]).toEqual([4, 'denied', undefined]);
+  expect(unread.reads().statements).toEqual(['members', 'executions']);
+  // No selected result: no requirement read.
+  const open = reviewReads({ ...table, executions: [['e1', 'uid-code-review', 'running', null, null]] });
+  await loadReview(PULL, 'g1', { executor: open.executor });
+  expect(open.reads().statements).toEqual(['members', 'executions']);
+});
+
+test('a pinned review stays exact, a missing pin stays missing, and each read keeps its own state', async () => {
+  const latest = generationOf('g2', '2026-10-02T10:00:00Z', 'b2');
+  const earlier = generationOf('g1', '2026-10-01T10:00:00Z');
+  const table = { history: [latest, earlier], members: [memberOf(latest, 'e2', 'code-review'), memberOf(earlier, 'e1', 'code-review')], executions: [['e1', 'uid-code-review', 'cancelled', null, null]] };
+
+  // No pin selects the newest generation; a pin selects exactly its own, even when older.
+  const plain = await loadReviewSets(PULL, { executor: reviewReads(table).executor });
+  expect(plain.result.state === 'populated' && plain.result.data.selected).toMatchObject({ state: 'populated', data: { review: { generation: 'g2' } } });
+  const pinned = await loadReviewSets({ ...PULL, generation: 'g1' }, { executor: reviewReads(table).executor });
+  expect(pinned.result.state === 'populated' && pinned.result.data.selected).toMatchObject({ state: 'populated', data: { review: { generation: 'g1' }, members: [{ execution_id: 'e1' }] } });
+  // A pin that is not retained is reported empty beside the history; the latest is never shown in its place.
+  const missing = await loadReviewSets({ ...PULL, generation: 'gone' }, { executor: reviewReads(table).executor });
+  expect(missing.result.state === 'populated' && [missing.result.data.history.state, missing.result.data.selected?.state]).toEqual(['populated', 'empty']);
+  // A continued history page selects nothing rather than guess.
+  const older = reviewReads(table);
+  const paged = await loadReviewSets({ ...PULL, history: ['2026-10-02T10:00:00Z', 'g2'] }, { executor: older.executor });
+  expect(paged.result.state === 'populated' && paged.result.data.selected).toBeUndefined();
+  expect(older.reads().statements).toEqual(['history']);
+
+  // With no pin, nothing retained is empty and a refused history is that refusal, after one statement.
+  expect((await loadReviewSets(PULL, { executor: reviewReads({}).executor })).result).toMatchObject({ state: 'empty' });
+  const refused = reviewReads({ ...table, refuse: 'history' });
+  expect((await loadReviewSets(PULL, { executor: refused.executor })).result).toMatchObject({ state: 'denied', problem: denied });
+  expect(refused.reads().statements).toEqual(['history']);
+  // With a pin, a refused history keeps the pinned review readable.
+  const beside = await loadReviewSets({ ...PULL, generation: 'g1' }, { executor: reviewReads({ ...table, refuse: 'history' }).executor });
+  expect(beside.result.state === 'populated' && [beside.result.data.history.state, beside.result.data.selected?.state]).toEqual(['denied', 'populated']);
+});
+
+test('a pull request shows its reviews, each member with its own admission, status and verdict, and no combined verdict', async () => {
+  // Setup: three retained generations; the link is pinned to the first, whose members are a failed review, a refused admission and one with no execution evidence.
+  const g3 = generationOf('g3', '2026-10-03T10:00:00Z', 'b2', 'fresh_review');
+  const g1 = generationOf('g1', '2026-10-01T10:00:00Z', 'a1', 'opened');
+  const table = {
+    history: [g3, generationOf('g2', '2026-10-02T10:00:00Z', 'b2', 'synchronize'), g1],
+    members: [memberOf(g1, 'e1', 'code-review'), memberOf(g1, 'e2', 'ci-gate', ['WYRD_VERIFICATION_429_ADMISSION_LIMITED', 'The tenant reached its admission limit.']), memberOf(g1, 'e3', 'lint')],
+    executions: [
+      ['e1', 'uid-code-review', 'completed', 'failed', 'r1'],
+      ['e2', 'uid-ci-gate', 'errored', null, null]
+    ],
+    outputs: [outputOf('r1', [{ id: 'approves', outcome: 'failed' }, { id: 'green', outcome: 'passed' }])]
+  };
+  const pinned = await loadReviewSets({ ...PULL, generation: 'g1' }, { executor: reviewReads(table).executor });
   const onaction = vi.fn();
 
-  // A set recorded before titles were retained is headed by its number.
-  const untitled = render(ReviewSets, await loadReviewSets(PULL, { executor: reviewReads(history, [['e5', 'v1', 'running', null, null, null]]).executor }));
-  expect(within(untitled.container).getByRole('heading', { level: 1 })).toHaveTextContent('#7');
-  // Nor does it link to GitHub: it recorded no full name.
-  expect(within(untitled.container).queryByRole('link', { name: /↗/ })).toBeNull();
-  untitled.unmount();
-
-  // Action: render it with the Verifier names the host read.
-  const view = render(ReviewSets, { ...pinned, labels: { v1: 'ci-gate@1.0.0', v2: 'code-review@2.1.0' }, onaction });
+  // Action: render it.
+  const view = render(ReviewSets, { ...pinned, onaction });
   const page = within(view.container);
 
-  // The pull request is headed by the title the shown set recorded, with its number beside the Repository.
+  // The pull request is headed by the title its review froze, and links to the provider by the full name it froze.
   expect(page.getByRole('heading', { level: 1 })).toHaveTextContent('Refund window');
-  expect(page.getByRole('heading', { level: 1 })).not.toHaveTextContent('#7');
-  expect(view.container).toHaveTextContent('#7');
-  expect(view.container).toHaveTextContent('Repository Card api');
-  // It links to the pull request on GitHub by the full name its set recorded, in a new tab.
   expect(page.getByRole('link', { name: 'acme/api#7 ↗' })).toHaveAttribute('href', 'https://github.com/acme/api/pull/7');
   expect(page.getByRole('link', { name: 'acme/api#7 ↗' })).toHaveAttribute('target', '_blank');
-  // Every retained set is listed newest first; the latest is marked and the pinned one is current.
-  const rows = within(page.getByRole('navigation', { name: 'Review sets of #7' })).getAllByRole('button');
+  // Every generation is listed newest first by its recorded cause; the latest is marked and the pinned one is current.
+  const rows = within(page.getByRole('navigation', { name: 'Reviews of #7' })).getAllByRole('button');
   expect(rows.map((row) => row.textContent?.replace(/\s+/g, ' ').trim())).toEqual([
-    'g3 rerequested head b2 2026-10-03 10:00 UTC api@1.0.0 1 execution · latest',
-    'g2 new head head b2 2026-10-02 10:00 UTC api@1.0.0 1 execution',
-    'g1 opened head a1 2026-10-01 10:00 UTC api@1.0.0 2 executions'
+    'g3 review requested head b200000 2026-10-03 10:00 UTC · latest',
+    'g2 synchronize head b200000 2026-10-02 10:00 UTC',
+    'g1 opened head a100000 2026-10-01 10:00 UTC'
   ]);
   expect(rows.map((row) => row.getAttribute('aria-current'))).toEqual([null, null, 'true']);
-  expect(page.getByRole('status')).toHaveTextContent('You are viewing earlier review set g1. This link stays on it. Latest set g3');
-  // Each member keeps its own status, verdict and failed requirements.
-  expect(page.getAllByRole('columnheader').map((cell) => cell.textContent)).toEqual(['Execution', 'Verifier', 'Status', 'Verdict', 'Failed requirements', 'Review report']);
+  expect(page.getByRole('status')).toHaveTextContent('You are viewing earlier review g1. This link stays on it. Latest review g3');
+  // Each member keeps its own admission, status, verdict and failed requirements.
+  expect(page.getAllByRole('columnheader').map((cell) => cell.textContent)).toEqual(['Execution', 'Verifier', 'Admission', 'Status', 'Verdict', 'Failed requirements', 'Review report']);
   const cells = page.getAllByRole('row').slice(1).map((row) => [...row.querySelectorAll('td')].map((cell) => cell.textContent?.trim()));
   expect(cells).toEqual([
-    ['e1', 'ci-gate@1.0.0', '⊘cancelled', 'none', '—', 'Open review report'],
-    ['e2', 'code-review@2.1.0', '■completed', '✕failed', 'approves', 'Open review report']
+    ['e1', 'code-review@1.0.0', 'reserved', '■completed', '✕failed', 'approves', 'Open review report'],
+    ['e2', 'ci-gate@1.0.0', '✕ refusedWYRD_VERIFICATION_429_ADMISSION_LIMITED', '✕errored', 'none', '—', 'Open review report'],
+    ['e3', 'lint@1.0.0', 'reserved', 'no execution evidence', 'none', '—', '—']
   ]);
-  expect(view.container).toHaveTextContent('Each Verifier records its own status and verdict. A review set has no combined verdict.');
+  expect(view.container).toHaveTextContent('Each Verifier records its own status and verdict. A review has no combined verdict.');
 
-  // Action: follow the latest set, open another set, open a member and open the policy version.
-  await fireEvent.click(page.getByRole('button', { name: 'Latest set g3' }));
+  // Action: follow the latest review, open another, open a member and its exact Verifier.
+  await fireEvent.click(page.getByRole('button', { name: 'Latest review g3' }));
   await fireEvent.click(rows[1]);
-  await fireEvent.click(page.getByRole('button', { name: 'e2' }));
-  await fireEvent.click(page.getAllByRole('button', { name: 'Open review report' })[1]);
-  await fireEvent.click(page.getByRole('button', { name: 'api' }));
+  await fireEvent.click(page.getByRole('button', { name: 'e1' }));
+  await fireEvent.click(page.getAllByRole('button', { name: 'Open review report' })[0]);
+  await fireEvent.click(page.getByRole('button', { name: 'code-review@1.0.0' }));
   const intents = onaction.mock.calls.map(([intent]) => intent);
   expect(intents).toEqual([
     { name: 'review_set.open', input: {} },
     { name: 'review_set.open', input: { generation: 'g2' } },
-    { name: 'record.open', input: { execution_id: 'e2' } },
-    { name: 'report.open', input: { execution_id: 'e2' } },
-    { name: 'card.open', input: { card_ref: { kind: 'Repository', name: 'api', version: '1.0.0' } } }
+    { name: 'record.open', input: { execution_id: 'e1' } },
+    { name: 'report.open', input: { execution_id: 'e1' } },
+    { name: 'card.open', input: { card_ref: { kind: 'Verifier', name: 'code-review', version: '1.0.0' } } }
   ]);
   for (const intent of intents) expect(validateIntent('ReviewSets', intent)).toEqual(intent);
   view.unmount();
 
-  // Action: render it in a host that can route each intent to a URL.
+  // In a host that routes each intent to a URL, every navigation is a real link.
   const href = (intent: ActionIntent) => `/to/${intent.name}?${new URLSearchParams(Object.entries(intent.input as Record<string, unknown>).map(([key, value]) => [key, typeof value === 'object' ? JSON.stringify(value) : String(value)]))}`;
-  const linked = within(render(ReviewSets, { ...pinned, labels: { v1: 'ci-gate@1.0.0', v2: 'code-review@2.1.0' }, onaction, link: href }).container);
-  // Every navigation is a real link, so it opens in a new tab and copies like any other.
-  const links = within(linked.getByRole('navigation', { name: 'Review sets of #7' })).getAllByRole('link');
+  const linked = within(render(ReviewSets, { ...pinned, onaction, link: href }).container);
+  const links = within(linked.getByRole('navigation', { name: 'Reviews of #7' })).getAllByRole('link');
   expect(links.map((link) => link.getAttribute('href'))).toEqual(['/to/review_set.open?', '/to/review_set.open?generation=g2', '/to/review_set.open?generation=g1']);
-  expect(links.map((link) => link.getAttribute('aria-current'))).toEqual([null, null, 'true']);
-  expect(linked.getByRole('link', { name: 'Latest set g3' })).toHaveAttribute('href', '/to/review_set.open?');
-  expect(linked.getByRole('link', { name: 'e2' })).toHaveAttribute('href', '/to/record.open?execution_id=e2');
-  // Each settled member opens its review report on its own execution page; the report is not read here.
-  expect(linked.getAllByRole('link', { name: 'Open review report' }).map((link) => link.getAttribute('href'))).toEqual(['/to/report.open?execution_id=e1', '/to/report.open?execution_id=e2']);
-  expect(linked.getByRole('link', { name: 'api' })).toHaveAttribute('href', `/to/card.open?card_ref=${encodeURIComponent(JSON.stringify({ kind: 'Repository', name: 'api', version: '1.0.0' }))}`);
-  // A named Verifier links to its exact definition.
-  expect(linked.getByRole('link', { name: 'code-review@2.1.0' })).toHaveAttribute('href', `/to/card.open?card_ref=${encodeURIComponent(JSON.stringify({ kind: 'Verifier', name: 'code-review', version: '2.1.0' }))}`);
+  expect(linked.getByRole('link', { name: 'e1' })).toHaveAttribute('href', '/to/record.open?execution_id=e1');
+  expect(linked.getByRole('link', { name: 'code-review@1.0.0' })).toHaveAttribute('href', `/to/card.open?card_ref=${encodeURIComponent(JSON.stringify({ kind: 'Verifier', name: 'code-review', version: '1.0.0' }))}`);
   expect(linked.queryAllByRole('button')).toEqual([]);
 
   // A host that gives no URL for an intent gets a button for it, never an anchor without a destination.
-  const unrouted = render(ReviewSets, { ...pinned, labels: { v1: 'ci-gate@1.0.0', v2: 'code-review@2.1.0' }, onaction, link: () => undefined });
+  const unrouted = render(ReviewSets, { ...pinned, onaction, link: () => undefined });
   expect(unrouted.container.querySelectorAll('a:not([href])')).toHaveLength(0);
-  expect(within(unrouted.container).getByRole('button', { name: 'e2' })).toBeEnabled();
 });
 
-test('a review set says when it is the latest pin, incomplete, cut short or not retained', async () => {
-  const history = [admitted('g2', '2026-10-02T10:00:00Z', 'e3', ['e3', 'e4']), admitted('g1', '2026-10-01T10:00:00Z', 'e1', ['e1'])];
+test('a review says when it is the latest pin, not retained, paged or unavailable', async () => {
+  const g2 = generationOf('g2', '2026-10-02T10:00:00Z', 'b2');
+  const table = { history: [g2, generationOf('g1', '2026-10-01T10:00:00Z')], members: [memberOf(g2, 'e3', 'code-review')], executions: [['e3', 'uid-code-review', 'running', null, null]] };
+  const href = (intent: ActionIntent) => `/to?${new URLSearchParams(Object.entries(intent.input as Record<string, unknown>).map(([key, value]) => [key, typeof value === 'object' ? JSON.stringify(value) : String(value)]))}`;
 
-  // A link pinned to the latest set says so; a member whose record is not retained is shown as missing, not dropped.
-  const latest = await loadReviewSets({ ...PULL, generation: 'g2' }, { executor: reviewReads(history, [['e3', 'v1', 'running', null, null, null]]).executor });
-  const partial = render(ReviewSets, latest);
-  expect(within(partial.container).getByRole('status')).toHaveTextContent('Pinned to g2, the latest set when this link was made. Follow the latest set');
-  expect(partial.container).toHaveTextContent('1 of 2 member records are retained. This set is incomplete.');
-  expect([...partial.container.querySelectorAll('tbody tr:last-child td')].map((cell) => cell.textContent?.trim())).toEqual(['e4', '—', 'record not retained', 'none', '—', '—']);
+  // A link pinned to the latest review says so; a running member's report waits for it to settle.
+  const latest = render(ReviewSets, await loadReviewSets({ ...PULL, generation: 'g2' }, { executor: reviewReads(table).executor }));
+  expect(within(latest.container).getByRole('status')).toHaveTextContent('Pinned to g2, the latest review when this link was made. Follow the latest review');
+  expect(latest.container).toHaveTextContent('after it settles');
 
-  // A pinned set that is not retained is reported; the latest is offered, never shown in its place.
-  const gone = render(ReviewSets, await loadReviewSets({ ...PULL, generation: 'gone' }, { executor: reviewReads(history, []).executor }));
-  expect(within(gone.container).getByRole('status')).toHaveTextContent('Review set gone is not retained for this pull request. Latest set g2');
+  // A pinned review that is not retained is reported; the latest is offered, never shown in its place.
+  const gone = render(ReviewSets, await loadReviewSets({ ...PULL, generation: 'gone' }, { executor: reviewReads(table).executor }));
+  expect(within(gone.container).getByRole('status')).toHaveTextContent('Review gone is not retained for this pull request. Latest review');
   expect(gone.container.querySelector('table')).toBeNull();
 
-  // More history than one read returns is said, not hidden.
-  const many = Array.from({ length: REVIEW_SET_ROWS + 1 }, (_, n) => admitted(`g${n}`, new Date(Date.UTC(2026, 9, 1) - n * 60_000).toISOString(), `m${n}`, [`m${n}`]));
-  const bounded = render(ReviewSets, await loadReviewSets(PULL, { executor: reviewReads(many, []).executor }));
-  expect(bounded.container).toHaveTextContent(`Review sets · ${REVIEW_SET_ROWS}+`);
-  expect(bounded.container).toHaveTextContent(`The newest ${REVIEW_SET_ROWS} member records are listed. Open an earlier set by its link.`);
+  // An unavailable execution read is said beside the recorded members.
+  const unread = render(ReviewSets, await loadReviewSets(PULL, { executor: reviewReads({ ...table, refuse: 'executions' }).executor }));
+  expect(unread.container).toHaveTextContent(`Execution status is unavailable: ${denied.title} (${denied.code})`);
+  expect([...unread.container.querySelectorAll('tbody td')].map((cell) => cell.textContent?.trim())).toContain('unavailable');
+
+  // More history and members than one page: each pager link keeps the selection; the earlier page offers the first.
+  const many = Array.from({ length: 51 }, (_, n) => generationOf(`h${String(99 - n)}`, new Date(Date.UTC(2026, 9, 1) - n * 60_000).toISOString()));
+  const crowd = Array.from({ length: 51 }, (_, n) => memberOf(many[0], `m${String(n).padStart(2, '0')}`, `v${String(n).padStart(2, '0')}`));
+  const paged = within(render(ReviewSets, { ...(await loadReviewSets(PULL, { executor: reviewReads({ history: many, members: crowd }).executor })), link: href }).container);
+  expect(paged.getByRole('heading', { name: 'Reviews · 50+' })).toBeInTheDocument();
+  expect(paged.getByRole('link', { name: 'Older reviews' })).toHaveAttribute('href', `/to?${new URLSearchParams({ generation: 'h99', history: JSON.stringify([many[49][1], 'h50']) })}`);
+  expect(paged.getByRole('link', { name: 'More members' })).toHaveAttribute('href', `/to?${new URLSearchParams({ generation: 'h99', members: JSON.stringify(['v49', '1.0.0', 'uid-v49', 'm49']) })}`);
+  const after = within(render(ReviewSets, { ...(await loadReviewSets({ ...PULL, generation: 'h99', members: ['v49', '1.0.0', 'uid-v49', 'm49'] }, { executor: reviewReads({ history: many, members: [] }).executor })), link: href }).container);
+  expect(after.getByRole('status')).toHaveTextContent('No more members of this review are retained. First members');
 
   // Empty, denied, error and loading are the panel's states, with no table.
-  const empty = render(ReviewSets, await loadReviewSets(PULL, { executor: reviewReads([], []).executor }));
-  expect(empty.container).toHaveTextContent('No review set is retained for this pull request.');
+  expect(render(ReviewSets, await loadReviewSets(PULL, { executor: reviewReads({}).executor })).container).toHaveTextContent('No review is retained for this pull request.');
   for (const state of ['denied', 'error'] as const) {
     const refused = await loadReviewSets(PULL, { executor: stateExecutors[state] });
     expect(refused.result.state).toBe(state);
     expect(render(ReviewSets, refused).container.querySelector('table, nav')).toBeNull();
   }
-  expect(render(ReviewSets, { input: PULL, result: { state: 'loading' } }).container).toHaveTextContent('Loading review sets of api#7');
+  expect(render(ReviewSets, { input: PULL, result: { state: 'loading' } }).container).toHaveTextContent('Loading reviews of #7');
 });
 
 test('an executions list names the pull request of each row and opens its review sets', async () => {
@@ -4616,11 +4731,15 @@ test('an executions list names the pull request of each row and opens its review
   expect(within(list.container).getAllByRole('button', { name: /#/ })).toHaveLength(1);
 });
 
-test('an execution of a pull request names it and opens the review set that admitted it', async () => {
-  // Setup: the settled execution, admitted for pull request 482 of Repository payments-api in one review set.
-  const admitted = { host: 'github.com', repository_id: '718204331', number: 482, base: { ref: 'main', sha: 'b1' }, head: { ref: 'refund-window', sha: '9f2c1ab0c4' }, generation: 'g1', members: [EXECUTIONS.settled] };
+test('an execution of a pull request names it and opens the review that admitted it', async () => {
+  // Setup: the settled execution, admitted for pull request 482 of github.com repository 718204331 in review g1 of policy payments-api.
+  const admitted = { host: 'github.com', repository_id: '718204331', number: 482, base: { ref: 'main', sha: 'b1' }, head: { ref: 'refund-window', sha: '9f2c1ab0c4' } };
   const reads = fixtureRecording((request) =>
-    request.op === 'verification.get_execution' ? { ok: true, value: { ...executionStatus[EXECUTIONS.settled], pull_request: admitted } } : undefined
+    request.op === 'verification.get_execution'
+      ? { ok: true, value: { ...executionStatus[EXECUTIONS.settled], pull_request: admitted } }
+      : request.op === 'bifrost.query' && request.sql.includes('FROM bifrost.github.pull_request_reviews')
+        ? { ok: true, value: { columns: ['repository', 'generation'].map((name) => ({ name, data_type: 'Utf8', nullable: true })), rows: [['payments-api', 'g1']], terminal: terminal(1) } }
+        : undefined
   );
   const onaction = vi.fn();
 
@@ -4629,21 +4748,23 @@ test('an execution of a pull request names it and opens the review set that admi
   const view = render(VerificationExecution, { ...loaded, onaction });
   await fireEvent.click(within(view.container).getByRole('button', { name: 'payments-api#482' }));
 
-  // The Repository Card is the one its retained input recorded, and the link is pinned to its own review set.
+  // Its one review row is read by provider identity and execution; the link carries that identity and is pinned to the admitting generation.
+  const review = reads.calls.map((call) => call.request).filter((request) => request.op === 'bifrost.query' && request.sql.includes('pull_request_reviews'));
+  expect(review.map((request) => request.op === 'bifrost.query' && request.params)).toEqual([['github.com', '718204331', 482, EXECUTIONS.settled]]);
   expect(view.container).toHaveTextContent('head 9f2c1ab');
-  expect(onaction).toHaveBeenLastCalledWith({ name: 'pull_request.open', input: { repository: 'payments-api', number: 482, generation: 'g1' } });
+  expect(onaction).toHaveBeenLastCalledWith({ name: 'pull_request.open', input: { repository: 'payments-api', number: 482, host: 'github.com', repository_id: '718204331', generation: 'g1' } });
   expect(validateIntent('VerificationExecution', onaction.mock.lastCall?.[0])).toEqual(onaction.mock.lastCall?.[0]);
 
-  // An execution that is not from a pull request reads no Repository and shows no pull request.
+  // An execution that is not from a pull request reads no review row and shows no pull request.
   const plain = fixtureRecording();
   const other = await loadExecution({ executionId: EXECUTIONS.settled, node: 'none' }, { executor: plain.executor });
-  expect(plain.calls.some((call) => call.request.op === 'bifrost.query' && call.request.sql.includes('subject_name'))).toBe(false);
+  expect(plain.calls.some((call) => call.request.op === 'bifrost.query' && call.request.sql.includes('pull_request_reviews'))).toBe(false);
   expect(render(VerificationExecution, other).container).not.toHaveTextContent('Pull request');
 });
 
 test("a pull request execution shows its recorded GitHub delivery apart from its verdict, and other work shows none", async () => {
   // Setup: one settled pull request execution whose recorded verdict stays the same across every delivery outcome.
-  const admitted = { host: 'github.com', repository_id: '718204331', number: 482, base: { ref: 'main', sha: 'b1' }, head: { ref: 'refund-window', sha: '9f2c1ab0c4' }, generation: 'g1', members: [EXECUTIONS.settled] };
+  const admitted = { host: 'github.com', repository_id: '718204331', number: 482, base: { ref: 'main', sha: 'b1' }, head: { ref: 'refund-window', sha: '9f2c1ab0c4' } };
   const settledStatus = executionStatus[EXECUTIONS.settled];
   const open = async (github_delivery?: CardTypes.GithubDelivery, refuse?: string, recorded: Partial<typeof settledStatus> = {}) => {
     const reads = fixtureRecording((request) =>

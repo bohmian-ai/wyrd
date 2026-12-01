@@ -59,7 +59,7 @@
     </div>
 
     <section class="section" aria-labelledby="review-sets-heading">
-      <div class="section-head"><h2 class="h" id="review-sets-heading">Reviews{#if history.state === 'populated'} · {history.data.reviews.length}{history.data.next ? '+' : ''}{/if}</h2></div>
+      <div class="section-head"><h2 class="h" id="review-sets-heading">Reviews{#if history.state === 'populated'}{` · ${history.data.reviews.length}${history.data.next ? '+' : ''}`}{/if}</h2></div>
       {#if history.state === 'populated'}
         <nav class="sets" aria-label="Reviews of #{input.number}">
           {#each history.data.reviews as each (each.generation)}

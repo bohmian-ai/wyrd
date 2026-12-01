@@ -5,7 +5,6 @@ use std::sync::Arc;
 use arrow::array::{Array, Int64Array};
 use arrow::datatypes::{DataType, Field, Schema};
 use arrow::record_batch::RecordBatch;
-use object_store::ObjectStoreExt as _;
 use url::Url;
 use vala_bifrost_redux::namespaces::BifrostNamespace;
 use wyrd_client::config::ClientConfig;
@@ -1957,28 +1956,14 @@ async fn published_shredded_members(
     tenant: wyrd_spec::DataTenantId,
     name: &str,
 ) -> Vec<std::collections::BTreeSet<String>> {
-    let storage = server
-        .state()
-        .bifrost_storage()
-        .expect("the server owns Bifrost storage");
     let mut objects = Vec::new();
     for file in server
         .published_hot_files_for_test(tenant, BifrostNamespace::Datasets.as_str(), name)
         .await
         .expect("published hot files are inspectable")
     {
-        let bytes = storage
-            .objects()
-            .get(&object_store::path::Path::from(file.object_key.as_str()))
-            .await
-            .expect("the published object reads")
-            .bytes()
-            .await
-            .expect("the published object body");
-        let object = tempfile::NamedTempFile::new().expect("the object copy opens");
-        std::fs::write(object.path(), &bytes).expect("the object copy writes");
-        let stored = vala_bifrost_redux::vortex::SealedRun::open(object.path(), tenant)
-            .expect("the published object is a sealed Vortex object")
+        let (run, _copy) = super::support::published_run(server, tenant, &file.object_key).await;
+        let stored = run
             .stored_schema()
             .expect("the published object's stored schema reads");
         let members = match stored.field_with_name("v").map(Field::data_type) {

@@ -4,7 +4,7 @@ use vala_bifrost_redux::namespaces::BifrostNamespace;
 use vala_bifrost_redux::scribe::geometry::ScribeGeometry;
 
 use super::support::{
-    append_values, published_rows, register_table, sorted_values,
+    append_values, published_rows, published_run, register_table, sorted_values,
     start_scribe_server_with_geometry, tenant_client, unique_table,
 };
 
@@ -27,14 +27,29 @@ const ROWS_PER_BATCH: i64 = 6_000;
 /// writer still rolling groups at that size would close a second group here.
 const BATCHES: i64 = 24;
 
+/// Rows one chunk of a published object's `value` column holds.
+///
+/// The default Vortex write strategy repartitions a column into 8,192-row
+/// blocks and coalesces them toward 1 MiB uncompressed before it closes a
+/// chunk; an `Int64` column reaches that at 131,072 rows, so the row count
+/// alone decides how few chunks a packed object needs.
+const CHUNK_ROWS: u64 = (1 << 20) / 8;
+
 /// One publication covers a table's generations exactly once, in packed
 /// objects.
 ///
 /// Every batch of the table routes to its key's one shard, where its rows are
 /// staged as many runs. A publication assembles those runs into hot objects.
 /// Three things have to hold at once: every run's rows reach exactly one
-/// published object, every object is a Vortex object with no row-group split
-/// offsets, and a second publication pass finds nothing left to do.
+/// published object, every object packs its runs into the fewest chunks its
+/// rows allow, and a second publication pass finds nothing left to do.
+///
+/// The chunk count is asserted exactly. A claim merges many staged runs, most
+/// of them far smaller than a chunk; writing one chunk per run would make the
+/// layout grow with the number of runs merged instead of with the object's
+/// size. The fewest-chunks-its-rows-allow form is the one that separates packed
+/// chunks from per-run chunks, and it reads the sealed object's layout rather
+/// than trusting the object count.
 ///
 /// The pod runs [`SHARD_COUNT`] shards and the case drives real appends
 /// through the production router, so the publication it proves is the one a
@@ -42,8 +57,8 @@ const BATCHES: i64 = 24;
 ///
 /// # Panics
 ///
-/// Panics when a public append or read fails, when a published object
-/// records split offsets, when the published
+/// Panics when a public append or read fails, when a published object closed
+/// with a non-ascending or unpacked set of chunks, when the published
 /// objects do not account for exactly the acknowledged rows, or when a second
 /// publication pass republishes them.
 #[tokio::test]
@@ -118,6 +133,23 @@ async fn scribe_multi_shard_generations_publish_packed_objects_once() {
         assert_eq!(
             file.promotion_record.data_file.split_offsets, None,
             "a Vortex object has no row groups to offset in {}",
+            file.object_key
+        );
+        let (run, _copy) = published_run(&server, tenant, &file.object_key).await;
+        let offsets = run
+            .chunk_offsets("value")
+            .expect("the value column's chunks");
+        assert!(
+            offsets.windows(2).all(|pair| pair[0] < pair[1]),
+            "chunk offsets must be strictly ascending in {}: {offsets:?}",
+            file.object_key
+        );
+        let rows = file.promotion_record.data_file.record_count;
+        assert_eq!(
+            offsets.len() as u64,
+            rows.div_ceil(CHUNK_ROWS),
+            "a published object must hold the fewest chunks its {rows} rows allow, \
+             not one per input run, in {}: {offsets:?}",
             file.object_key
         );
     }

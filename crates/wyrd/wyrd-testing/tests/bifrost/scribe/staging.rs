@@ -9,8 +9,8 @@ use vala_bifrost_redux::scribe::geometry::{
     DEFAULT_GENERATION_MAX_AGE, DEFAULT_MEMTABLE_BUDGET_BYTES, DEFAULT_SHARD_COUNT,
     DEFAULT_STAGING_TARGET_FILE_SIZE_BYTES, DEFAULT_WAL_SEGMENT_BYTES, ScribeGeometry,
 };
-use vala_bifrost_redux::scribe::hot_stage::KEY_STAGED_MEMBER;
 use vala_bifrost_redux::scribe::persistence::PersistenceFaults;
+use vala_bifrost_redux::vortex::{SealedRun, VORTEX_EXTENSION};
 use wyrd_testing::WyrdTestServer;
 
 use super::support::{
@@ -42,21 +42,21 @@ fn staged_files(data_root: &std::path::Path) -> Vec<std::path::PathBuf> {
     files
 }
 
-/// Small members stage as sorted Parquet runs only and publish once after a
+/// Small members stage as sorted Vortex runs only and publish once after a
 /// restart.
 ///
 /// Two below-target requests each freeze and stage on their own, while the
 /// production dwell holds publication. Both are acknowledged and staged with
-/// nothing published, and the staging tree holds only Parquet runs: a run's
+/// nothing published, and the staging tree holds only Vortex runs: a run's
 /// footer carries its member facts, so before a claim forms every staged file
-/// is a Parquet run.
+/// is a Vortex run.
 /// After a restart on the retained root, the unclaimed runs come back as Ready
 /// members, publish as one object, and read back every row exactly once.
 ///
 /// # Panics
 ///
 /// Panics when the server cannot start or restart, an append or read fails,
-/// anything publishes before the restart, a staged file is not a Parquet run
+/// anything publishes before the restart, a staged file is not a Vortex run
 /// before any claim forms, or the rows do not publish once as one object.
 #[tokio::test]
 #[ignore = "requires Postgres and object storage"]
@@ -444,35 +444,25 @@ const ONE_OBJECT_FIRST_ROWS: usize = 32_768;
 /// requests' (about 30 MB).
 const ONE_OBJECT_TARGET_BYTES: u64 = 16 * 1024 * 1024;
 
-/// Lists the staged runs whose footer facts name `table_name`.
+/// Lists the staged runs whose sealed member facts name `table_name`.
 ///
 /// # Panics
 ///
-/// Panics when a staged run's footer cannot be read.
+/// Panics when a staged run's seal cannot be read.
 fn runs_naming(data_root: &std::path::Path, table_name: &str) -> Vec<std::path::PathBuf> {
-    use parquet::file::reader::{FileReader as _, SerializedFileReader};
     staged_files(data_root)
         .into_iter()
         .filter(|path| {
             path.extension()
-                .is_some_and(|extension| extension == "parquet")
+                .is_some_and(|extension| extension == VORTEX_EXTENSION)
         })
         .filter(|path| {
-            let file = std::fs::File::open(path).expect("a staged run opens");
-            let reader = SerializedFileReader::new(file).expect("a staged run has a footer");
-            reader
-                .metadata()
-                .file_metadata()
-                .key_value_metadata()
-                .into_iter()
-                .flatten()
-                .filter(|entry| entry.key == KEY_STAGED_MEMBER)
-                .any(|entry| {
-                    entry
-                        .value
-                        .as_deref()
-                        .is_some_and(|facts| facts.contains(table_name))
-                })
+            let run = SealedRun::open_recovered(path).expect("a staged run has a seal");
+            run.seal()
+                .identity()
+                .staged_member
+                .as_deref()
+                .is_some_and(|facts| facts.contains(table_name))
         })
         .collect()
 }

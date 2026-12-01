@@ -5,6 +5,7 @@
 //! and the production Oracle read path. Nothing here builds a parallel topology
 //! or writes a durable row the production path did not produce.
 
+use object_store::ObjectStoreExt as _;
 use vala_bifrost_redux::catalog::{CreateTableRequest, TableRef};
 use vala_bifrost_redux::namespaces::BifrostNamespace;
 use vala_bifrost_redux::scribe::geometry::ScribeGeometry;
@@ -659,4 +660,39 @@ pub(super) fn journey_buckets(
         .iter()
         .filter(|bucket| bucket.seal_key.table.namespace != BifrostNamespace::Audit)
         .collect()
+}
+
+/// Opens a published object as its tenant's sealed Vortex run.
+///
+/// The object is copied out of the server's Bifrost storage to a temporary
+/// file, returned beside the run so it outlives every read of it.
+///
+/// # Panics
+///
+/// Panics when the object cannot be read or is not a sealed Vortex object of
+/// `tenant`.
+pub(super) async fn published_run(
+    server: &WyrdTestServer,
+    tenant: DataTenantId,
+    object_key: &str,
+) -> (
+    vala_bifrost_redux::vortex::SealedRun,
+    tempfile::NamedTempFile,
+) {
+    let bytes = server
+        .state()
+        .bifrost_storage()
+        .expect("the server owns Bifrost storage")
+        .objects()
+        .get(&object_store::path::Path::from(object_key))
+        .await
+        .expect("the published object reads")
+        .bytes()
+        .await
+        .expect("the published object body");
+    let copy = tempfile::NamedTempFile::new().expect("the object copy opens");
+    std::fs::write(copy.path(), &bytes).expect("the object copy writes");
+    let run = vala_bifrost_redux::vortex::SealedRun::open(copy.path(), tenant)
+        .expect("the published object is a sealed Vortex object");
+    (run, copy)
 }

@@ -123,11 +123,30 @@ async fn scribe_512_mib_physical_object_qualifies() {
         "the target-size member must publish as the largest object, above its residue; sizes were {sizes:?}"
     );
 
-    // Footer evidence: the qualifying object is a Vortex object, which has no
-    // row groups and so records no split offsets.
+    // Footer evidence: the qualifying object is a real multi-chunk object
+    // whose chunks start, ascending, inside the file it was sealed as.
     assert_eq!(
         qualifying.promotion_record.data_file.split_offsets, None,
         "a Vortex object records no split offsets"
+    );
+    let (run, _copy) = super::support::published_run(&server, tenant, &qualifying.object_key).await;
+    let offsets = run
+        .chunk_offsets("payload")
+        .expect("the payload column's chunks");
+    assert!(
+        offsets.len() > 1,
+        "a qualifying object must carry many chunks, not {}",
+        offsets.len()
+    );
+    assert!(
+        offsets.windows(2).all(|pair| pair[0] < pair[1]),
+        "chunk offsets must ascend: {offsets:?}"
+    );
+    assert!(
+        offsets
+            .last()
+            .is_some_and(|offset| *offset < qualifying.file_size),
+        "every chunk must start inside the sealed object"
     );
 
     // The committed row, the promotion record, and the sealed object are one

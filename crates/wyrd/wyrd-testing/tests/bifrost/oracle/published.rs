@@ -1252,7 +1252,7 @@ async fn prove_explanations() -> Result<(), JourneyError> {
         &["Plan with Metrics"],
     )?;
     for row in plans.iter().chain(&analyzed) {
-        if row[1].contains("tenants/") || row[1].contains(".parquet") {
+        if row[1].contains("tenants/") || row[1].contains(".vortex") {
             return Err(format!("{} exposes object locators: {}", row[0], row[1]).into());
         }
     }

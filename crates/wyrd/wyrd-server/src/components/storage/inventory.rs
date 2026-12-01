@@ -104,10 +104,10 @@ static SCHEMA: LazyLock<SchemaRef> = LazyLock::new(|| {
 /// The Scribe batch identity every submission of object intake `id`
 /// carries.
 ///
-/// Usage accounting counts an object's content once per intake. Every retry
+/// The inventory records each confirmed effect once per intake. Every retry
 /// of one intake carries the same identity and confirmed-effect instant, so
 /// its row is identical and travels under one batch fence, which absorbs
-/// the resubmission instead of counting it again.
+/// the resubmission instead of appending a duplicate fact.
 #[must_use]
 pub fn intake_batch_key(id: &str) -> uuid::Uuid {
     let digest: [u8; 32] = Sha256::new()

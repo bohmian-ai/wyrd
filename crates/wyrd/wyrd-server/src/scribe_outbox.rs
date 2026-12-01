@@ -1728,7 +1728,7 @@ impl ScribeSink {
                 ScribeWrite::Fenced { batch, .. } | ScribeWrite::Rum { batch, .. } => Some(*batch),
                 ScribeWrite::UsageDelivery { delivery, .. } => Some(*delivery),
                 // An object intake travels under its own stable fence, so a
-                // retried completion is absorbed rather than counted again.
+                // retried completion is absorbed rather than recorded again.
                 ScribeWrite::Object { row, .. } => row
                     .text(vala_bifrost_redux::tables::storage::INTAKE_ID)
                     .map(crate::components::storage::inventory::intake_batch_key),

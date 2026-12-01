@@ -255,14 +255,15 @@ async fn append(
 /// tenant A stores a two-day horizon over HTTP. With an append into A's table
 /// held at the Scribe seam, the leader's maintenance pass completes, a query
 /// is admitted and answers, and only A's three-day-old partition leaves the
-/// live snapshot. The held append then acknowledges and is read back, tenant B
+/// live snapshot. The held append then acknowledges and is read back, and
+/// A's accepted ingress only grew by it: expiry refunds none. Tenant B
 /// is unchanged, and a principal without tenant-admin authority is refused,
 /// audited and leaves the policy as stored.
 ///
 /// # Panics
 /// Panics when the pod cannot start, a public call fails or is not refused as
-/// expected, a live partition set or public read differs, or the denial is
-/// not retained in the audit log.
+/// expected, a live partition set, public read or accepted ingress differs,
+/// or the denial is not retained in the audit log.
 #[tokio::test]
 #[ignore = "requires Postgres and object storage"]
 async fn tenant_horizon_expires_old_partitions_while_ingest_and_query_continue() {
@@ -302,6 +303,12 @@ async fn tenant_horizon_expires_old_partitions_while_ingest_and_query_continue()
         read_managed_rows(&client_a, &table_a.qualified).await,
         canonical_order(all_a)
     );
+    server
+        .project_usage()
+        .await
+        .expect("A's accepted rows are recorded");
+    let (accepted, _) = usage_on(server, &admin_a, Utc::now()).await;
+    assert!(accepted > 0, "A's appends are accepted ingress");
 
     let policy_uri = format!("/v1/bifrost/tables/bifrost.datasets/{name}/expiration");
     let horizon = json!({ "amount": 2, "unit": "days" });
@@ -375,6 +382,15 @@ async fn tenant_horizon_expires_old_partitions_while_ingest_and_query_continue()
         read_managed_rows(&client_a, &table_a.qualified).await,
         canonical_order(expected_a),
         "the held append acknowledged and survives"
+    );
+    server
+        .project_usage()
+        .await
+        .expect("pending summaries are recorded");
+    assert_eq!(
+        usage_on(server, &admin_a, Utc::now()).await.0,
+        accepted / 5 * 7,
+        "expiry refunds none of A's five earlier rows and the two held rows add theirs"
     );
 
     let viewer = user(server, tenant_a, "expiry-viewer-a", &[]).await;

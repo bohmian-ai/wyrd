@@ -5074,8 +5074,9 @@ fn media_completed(bytes: &[u8]) -> AttemptResult {
 /// grants and audits every verdict, an absent, lifecycle-expired, or foreign
 /// object returns one stable not-found outcome while its Bifrost reference
 /// remains, replaced bytes and catalog or storage outages return the stable
-/// unavailable error without a locator, and a storage failure drops the
-/// capture without touching the call.
+/// unavailable error without a locator, deleting the object refunds none of
+/// the calls' provider spend, and a storage failure drops the capture
+/// without touching the call.
 ///
 /// # Panics
 ///
@@ -5087,7 +5088,11 @@ async fn gateway_payload_objects_are_authorized_convergent_and_stable_when_expir
     let tenant = fixture.data_tenant_id();
     let dispatch = Scripted::shared();
     let state = replica_with_fixture_catalog(&fixture, dispatch.clone()).await;
-    configure(&state, tenant, json!([]), json!([]), "allow_unpriced").await;
+    // A report-only budget keeps the tenant's provider spend without
+    // requiring a cost bound.
+    let budget = json!([{"subject": "tenant", "target": "all", "period": "calendar_day_utc",
+        "amount": "100", "currency": "USD", "on_exhaustion": "allow_and_report"}]);
+    configure(&state, tenant, json!([]), budget, "allow_unpriced").await;
     GatewayAdministration::new(&state)
         .put_capture(
             &admin(tenant),
@@ -5109,6 +5114,12 @@ async fn gateway_payload_objects_are_authorized_convergent_and_stable_when_expir
             .expect("the captured call completes");
     }
     drain_gateway(&state).await;
+    let spent = day_spend(&fixture, tenant).await;
+    assert_eq!(
+        spent,
+        GatewayCost::parse("0.0012").expect("cost"),
+        "both priced calls are spent"
+    );
 
     let digest = format!(
         "sha256:{}",
@@ -5352,6 +5363,11 @@ async fn gateway_payload_objects_are_authorized_convergent_and_stable_when_expir
         status(fetch(reader.clone(), digest.clone()).await),
         StatusCode::NOT_FOUND,
         "an expired object returns the same stable not-found outcome"
+    );
+    assert_eq!(
+        day_spend(&fixture, tenant).await,
+        spent,
+        "deleting the captured object refunds no provider spend"
     );
     assert!(
         published.contains(&digest),

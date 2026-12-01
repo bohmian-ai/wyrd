@@ -18,7 +18,7 @@ import { AGREES, assistantTest, judgeReply } from '../../../../../../sdks/wyrd-s
 import { declared, fixture, groupExecution, runtimeAccount, scheduledResult, serverTest } from '../../../../../../sdks/wyrd-sdk-ts/wyrd/tests/support/server';
 import { Analytics, Bifrost, Cards, GithubConnection, Principals, WyrdClient, WyrdState, verify, type CardTypes } from 'wyrd-ai';
 import { z } from 'zod';
-import { bucketFor, loadExecution, loadFacetRail, loadLogTimeline, loadRecordDetail, loadRecordTable, loadTraceOverview, loadTraceWaterfall, overviewBucket, overviewQueries, type Filter, type WireRequest } from 'wyrd-ai-ui/loaders';
+import { bucketFor, loadExecution, loadFacetRail, loadLogTimeline, loadMetric, loadRecordDetail, loadRecordTable, loadTraceOverview, loadTraceWaterfall, overviewBucket, overviewQueries, type Filter, type WireRequest } from 'wyrd-ai-ui/loaders';
 import { nodeExecutor } from 'wyrd-ai-ui/node';
 import { fmtClock, fmtMoney, fmtSeconds, fmtWhen, overviewRead, shapeOverview, windowOf } from '$lib/gateway';
 import { OVERVIEW_RANGE, declarePolicy, exportOtlp, nanos, seedOverview, seedSignals } from '$lib/ui-signals.integration';
@@ -5931,6 +5931,78 @@ test('the Overview, Traces, Spans and Logs reads prune span and log files by tim
   expect(await boards([{ column: 'service_name', value: 'beta' }], OVERVIEW_RANGE)).toEqual(each(1, 3));
   // Each exact inspector reads one file by its identity over the whole range: no discovery window, no Service.
   expect(inspectors).toEqual({ waterfall: [1], span: [1], log: [1] });
+});
+
+/**
+ * Each Metrics statement scans only the published point and series files its
+ * range and selection can match: with two Services' counters, gauges and
+ * delta histograms flushed to their own files hours apart, a range ending
+ * before the second batch and a selection of the second Service each open one
+ * file per scan, whichever calculation, view or grouping reads them.
+ */
+test('Metrics reads prune point and series files by time and by Service for every calculation and view', async ({ server }) => {
+  const key = server.bootstrapServiceInTenant(server.seedTenant('ui-metrics-pruning'), ['admin'], 'ui-metrics-pruning-admin');
+  /** A counter sampled every 15 seconds for two minutes, a gauge and a delta histogram of `service` from `at`, flushed to their own files. */
+  const batch = async (service: string, at: string) => {
+    const start = Date.parse(at);
+    const instant = (step: number) => nanos(new Date(start + step * 15_000).toISOString());
+    const steps = Array.from({ length: 9 }, (_, step) => step);
+    const metrics = [
+      { name: 'prune.requests', unit: '1', sum: { aggregationTemporality: 2, isMonotonic: true, dataPoints: steps.map((step) => ({ startTimeUnixNano: nanos(at), timeUnixNano: instant(step), asInt: String(step * 30) })) } },
+      { name: 'prune.queue', unit: '1', gauge: { dataPoints: steps.map((step) => ({ timeUnixNano: instant(step), asInt: String(step) })) } },
+      { name: 'prune.latency', unit: 's', histogram: { aggregationTemporality: 1, dataPoints: steps.map((step) => ({ startTimeUnixNano: instant(step - 1), timeUnixNano: instant(step), count: '3', sum: 3, bucketCounts: ['1', '1', '1'], explicitBounds: [1, 2] })) } }
+    ];
+    await exportOtlp(server, key, '/v1/metrics', { resourceMetrics: [{ resource: { attributes: [{ key: 'service.name', value: { stringValue: service } }] }, scopeMetrics: [{ scope: { name: 'wyrd-ui-pruning' }, metrics }] }] });
+    server.flushBifrost();
+  };
+  await batch('alpha', '2026-10-20T01:00:00Z');
+  await batch('beta', '2026-10-20T04:00:00Z');
+
+  const executor = nodeExecutor(WyrdClient.connect({ credential: key }));
+  type Context = Parameters<typeof loadRecordTable>[1];
+  /** The files each statement a load issues opens, in issue order. */
+  const opened = async (loads: Record<string, (context: Context) => Promise<unknown>>, range: { from: string; to: string }) => {
+    const files: Record<string, number[]> = {};
+    for (const [name, load] of Object.entries(loads)) {
+      const issued: WireRequest[] = [];
+      await load({ executor: { run: (requests, signal) => (issued.push(...requests), executor.run(requests, signal)) }, range });
+      files[name] = [];
+      for (const read of issued) {
+        if (read.op !== 'bifrost.query') continue;
+        const [plan] = await executor.run([{ ...read, sql: `EXPLAIN ANALYZE ${read.sql}` }]);
+        if (!plan.ok) throw new Error(`${name}: ${JSON.stringify(plan.problem)}`);
+        files[name].push(scanWork(plan.value.rows.map((row) => String(row[1])).join('\n')).files);
+      }
+    }
+    return files;
+  };
+  const COUNTER = { metric: 'prune.requests', type: 'sum', unit: '1', temporality: 2, monotonic: true } as const;
+  const HISTOGRAM = { metric: 'prune.latency', type: 'histogram', unit: 's', temporality: 1 } as const;
+  const reads = (where: Filter[], range: { from: string; to: string }) =>
+    opened(
+      {
+        counter: (context) => loadMetric({ ...COUNTER, where }, context),
+        grouped: (context) => loadMetric({ ...COUNTER, where, by: ['service_name'] }, context),
+        apart: (context) => loadMetric({ ...COUNTER, where, apart: true }, context),
+        gauge: (context) => loadMetric({ metric: 'prune.queue', type: 'gauge', unit: '1', where }, context),
+        percentiles: (context) => loadMetric({ ...HISTOGRAM, where }, context),
+        rate: (context) => loadMetric({ ...HISTOGRAM, where, view: 'rate' }, context),
+        distribution: (context) => loadMetric({ ...HISTOGRAM, where, view: 'distribution' }, context),
+        points: (context) => loadRecordTable({ signal: 'metrics', where }, context)
+      },
+      range
+    );
+  await vi.waitFor(async () => expect((await loadRecordTable({ signal: 'metrics' }, { executor, range: OVERVIEW_RANGE })).result).toMatchObject({ data: { rows: { rows: expect.arrayContaining([expect.anything()]) } } }), { timeout: 30_000 });
+  // Each statement's scans open both batches' files over the whole range, one batch's before the second, and one Service's under its selection.
+  const whole = await reads([], OVERVIEW_RANGE);
+  const early = await reads([], { from: OVERVIEW_RANGE.from, to: '2026-10-20T02:00:00.000Z' });
+  const beta = await reads([{ column: 'service_name', value: 'beta' }], OVERVIEW_RANGE);
+  if (process.env.WYRD_QUERY_DIAGNOSTICS) writeFileSync(process.env.WYRD_QUERY_DIAGNOSTICS, JSON.stringify({ whole, early, beta }, null, 2));
+  // Every statement of every load, whatever it reads, opens exactly the files its range and selection can match.
+  const opens = (scans: Record<string, number[]>) => [...new Set(Object.values(scans).flat())];
+  expect(opens(whole), JSON.stringify(whole)).toEqual([2]);
+  expect(opens(early), JSON.stringify(early)).toEqual([1]);
+  expect(opens(beta), JSON.stringify(beta)).toEqual([1]);
 });
 
 routed('an administrator reads Gateway calls, prices a model, saves limits and budgets, and follows its key to Secrets and back', async ({ server }) => {

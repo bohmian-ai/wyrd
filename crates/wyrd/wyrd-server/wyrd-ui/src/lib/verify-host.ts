@@ -6,42 +6,43 @@
  * same exact selection.
  */
 import type { ActionIntent } from 'wyrd-ai-ui';
-import { sortColumns, type ExecutionInput, type PullRequestRef } from 'wyrd-ai-ui/loaders';
+import { SIGNALS, sortColumns, type ExecutionInput, type PullRequestRef } from 'wyrd-ai-ui/loaders';
 import { step, type HostStep, type ObserveState } from './observe-host';
 import { pullHref } from './repositories-host';
 
-/** The columns the Verify rail counts. */
-export const VERIFY_FACETS = ['status', 'verdict', 'verifier_card_uid', 'service_name', 'subject_name', 'run_id', 'group_id', 'pull_request'] as const;
+/** The columns the Verify rail counts, in rail order. */
+export const VERIFY_FACETS = ['status', 'verdict', 'verifier_card_uid', 'repository', 'service_name', 'subject_name', 'run_id', 'group_id', 'pull_request'] as const;
+/** The facets the rail counts as the page loads; every other facet is counted only once the reader opens it. */
+export const VERIFY_OPEN = ['status', 'verdict'] as const;
 /** The shown columns the Verify list may group by. Grouping only arranges rows; it is never a combined judgment. */
 export const VERIFY_GROUPS = ['run_id', 'subject_name', 'service_name', 'group_id', 'pull_request'] as const;
 
-/** How many executions the Verify list shows first, and how many more each "Show more" adds. */
-export const VERIFY_PAGE = 50;
-/** The most executions one list read returns. */
-export const VERIFY_MOST = 500;
-/** The rows the `shown` search param asks for: a whole number of pages within the list's bounds. */
-export function readShown(params: URLSearchParams): number {
-  const asked = Number(params.get('shown'));
-  return Number.isInteger(asked) ? Math.min(VERIFY_MOST, Math.max(VERIFY_PAGE, asked)) : VERIFY_PAGE;
+/** The facets `names` asks for: Verify facets only, each once, in rail order. */
+export function verifyFacets(names: readonly string[]): (typeof VERIFY_FACETS)[number][] {
+  return VERIFY_FACETS.filter((facet) => names.includes(facet));
 }
 
 /**
  * The shared loader inputs of the Verify dashboard, read from the same URL
- * state Observe keeps: the facets and the list filter by the typed WHERE
- * clauses only, so rows, counts and charts describe one population.
+ * state Observe keeps: each facet and the list filter by the typed WHERE
+ * clauses only, so rows, counts and charts describe one population. `facets`
+ * names the facets to count, one read each, so a refused facet stays its own.
+ * The list reads one page of 50 after or before the URL's cursor.
  */
-export function verifyInputs(state: ObserveState, shown: number = VERIFY_PAGE) {
+export function verifyInputs(state: ObserveState, facets: readonly string[] = VERIFY_OPEN) {
   const group = VERIFY_GROUPS.find((each) => each === state.group);
   const sort = state.sort && sortColumns('executions').includes(state.sort.column) ? state.sort : undefined;
+  const columns = SIGNALS.executions.columns as readonly string[];
   return {
     where: state.where,
-    facets: { signal: 'executions', facets: [...VERIFY_FACETS], where: state.where },
+    facets: verifyFacets(facets).map((facet) => ({ signal: 'executions', facets: [facet], where: state.where })),
     list: {
       signal: 'executions',
       where: state.where,
-      limit: shown,
+      ...(group && !columns.includes(group) ? { columns: [...columns, group] } : {}),
       ...(group ? { groupBy: group } : {}),
       ...(sort ? { sort } : {}),
+      ...(sort || !state.sort ? (state.page ?? {}) : {}),
       ...(state.live ? { live: true } : {})
     }
   };
@@ -81,7 +82,8 @@ export function readExecution(executionId: string, params: URLSearchParams): Rec
       finding: params.get('finding') ?? undefined,
       invocations: params.get('invocations') ?? undefined,
       publications: params.get('publications') ?? undefined,
-      feedback: params.get('feedback') ?? undefined
+      feedback: params.get('feedback') ?? undefined,
+      members: params.get('members') === null ? undefined : Number(params.get('members'))
     }).filter(([, value]) => value !== undefined)
   );
 }
@@ -101,6 +103,7 @@ export function writeExecution(input: Omit<ExecutionInput, 'executionId'>): stri
   if (input.invocations) params.set('invocations', input.invocations);
   if (input.publications) params.set('publications', input.publications);
   if (input.feedback) params.set('feedback', input.feedback);
+  if (input.members) params.set('members', String(input.members));
   const search = params.toString();
   return search ? `?${search}` : '';
 }

@@ -504,7 +504,7 @@ import { fireEvent, render, waitFor, within } from '@testing-library/svelte';
 import { vi } from 'vitest';
 import { goto, invalidate, invalidateAll } from '$app/navigation';
 import { EXECUTIONS, executions, fixtureExecutor, PROMPT, SERVICE, stateExecutors, VERIFIER, VERIFIER_UIDS, verifiers } from '$lib/ui-fixtures';
-import { readExecution, verifyInputs, verifyStep, writeExecution } from '$lib/verify-host';
+import { VERIFY_FACETS, readExecution, verifyInputs, verifyStep, writeExecution } from '$lib/verify-host';
 import { load as loadExecutionPage } from '../routes/t/[tenantKey]/verify/executions/[executionId]/+page.server';
 import ExecutionPage from '../routes/t/[tenantKey]/verify/executions/[executionId]/+page.svelte';
 import { PUT as saveFeedback } from '../routes/t/[tenantKey]/verify/executions/[executionId]/feedback/+server';
@@ -944,9 +944,25 @@ test('executions list, facets and charts read one population in bounded shared q
   expect(list.calls).toHaveLength(1);
   expect(table.executed?.params).toEqual([RANGE.from, RANGE.to, 'completed']);
   expect(sql(list.calls[0])).toMatch(/ORDER BY recorded_at DESC, execution_id ASC LIMIT 51$/);
-  // Each row carries its exact identities and correlations, shown or not: the subject Card, the selected result, the binding, the Workload and its review set.
-  expect(sql(list.calls[0])).toMatch(/^SELECT .*, execution_id, subject_kind, subject_version, subject_card_uid, result_id, binding_id, workload_card_uid, review_set FROM /);
+  // Each row carries its exact identities and correlations, shown or not: the subject Card, the selected result, the binding and the Workload.
+  expect(sql(list.calls[0])).toMatch(/^SELECT .*, execution_id, subject_kind, subject_version, subject_card_uid, result_id, binding_id, workload_card_uid FROM /);
   expect(table.result).toMatchObject({ state: 'empty', reason: 'No execution matches these filters in this window.' });
+  // Pull request review metadata is read only by a read that names it: a shown column, a filter or a facet.
+  expect(sql(list.calls[0])).not.toContain('pull_request_reviews');
+  const pulled = context();
+  await loadRecordTable({ signal: 'executions', columns: ['recorded_at', 'pull_request', 'status'] }, pulled.context);
+  await loadRecordTable({ signal: 'executions', where: [{ column: 'pull_request', value: 'api#7' }] }, pulled.context);
+  await loadFacetRail({ signal: 'executions', facets: ['pull_request'] }, pulled.context);
+  expect(pulled.calls.map((call) => sql(call).includes('pull_request_reviews'))).toEqual([true, true, true]);
+  // A shown pull request carries the provider identity and generation its link opens.
+  expect(sql(pulled.calls[0])).toMatch(/^SELECT recorded_at, pull_request, status, .*review_set, pr_repository, pr_host, pr_repository_id, pr_number FROM /);
+  expect((pulled.calls[1] as { params?: unknown[] }).params).toEqual([RANGE.from, RANGE.to, 'api#7']);
+  // The Repository facet counts the recorded Repository subject before paging or counting, with no review or Card hydration.
+  const repository = context();
+  await loadFacetRail({ signal: 'executions', facets: ['repository'], where: [{ column: 'repository', value: 'payments-api' }] }, repository.context);
+  await loadRecordTable({ signal: 'executions', where: [{ column: 'repository', value: 'payments-api' }] }, repository.context);
+  expect(repository.calls.map((call) => [sql(call).includes('pull_request_reviews'), (call as { params?: unknown[] }).params?.at(-1)])).toEqual([[false, 'payments-api'], [false, 'payments-api']]);
+  expect(repository.calls.every((call) => sql(call).includes("CASE WHEN i.subject_kind = 'Repository' THEN i.subject_name END AS repository"))).toBe(true);
 
   // Each facet and chart has its own query, with the same source, range and filters as the list.
   const column = (name: string, data_type = 'Utf8') => ({ name, data_type, nullable: true });
@@ -975,6 +991,8 @@ test('executions list, facets and charts read one population in bounded shared q
   expect(drawn.charts.verdicts.input).toMatchObject({ type: 'timeseries', x: 'at', y: ['executions'], series: 'verdict', range: RANGE });
   expect(drawn.charts.verdicts.result).toMatchObject({ state: 'populated', data: { rows: [['T1', 'no verdict', 7]] } });
   expect(drawn.charts.verifiers.input).toMatchObject({ series: 'verifier' });
+  // Both charts bin from the range's start, so the first bucket is the window's first instant.
+  expect([drawn.charts.verdicts.input.sql, drawn.charts.verifiers.input.sql].every((text) => text.includes('date_bin(') && text.includes('recorded_at, $1::timestamptz)'))).toBe(true);
   expect(drawn.charts.verdicts.executed?.sql).toBe(drawn.charts.verdicts.input.sql);
   expect(drawn.charts.verifiers.executed?.sql).toBe(drawn.charts.verifiers.input.sql);
   expect(drawn.charts.verifiers.result).toMatchObject({ state: 'populated', data: { rows: [['T1', 'v1', 1, 5, 3], ['T1', 'v2', 2, 5, 1], ['T1', 'v3', 3, 5, 1], ['T1', null, null, 5, 2]] } });
@@ -1002,12 +1020,22 @@ test.each([1, 50])('Verify keeps the same statement budget with %i execution row
       })) as never;
     }
   };
-  const url = new URL('http://ui.test/t/acme/verify?from=2026-10-20T00:00:00Z&to=2026-10-21T00:00:00Z');
-  const data = await loadVerify({ locals: { browserSession: { client: () => ({}) } }, url, request: new Request(url), depends: () => {}, isDataRequest: false } as never) as unknown as { verify: { list: { result: { data: { rows: { rows: unknown[] } } } } } };
+  const window = 'from=2026-10-20T00:00:00Z&to=2026-10-21T00:00:00Z';
+  const event = (path: string, isDataRequest: boolean) => {
+    const url = new URL(`http://ui.test/t/acme/${path}`);
+    return { locals: { browserSession: { client: () => ({}) } }, url, request: new Request(url), depends: () => {}, isDataRequest } as never;
+  };
+  const counted = () => [calls.filter((request) => request.op === 'bifrost.query').length, calls.filter((request) => request.op === 'cards.lookup').length, calls.length];
+  // The first load: the list, the Status and Verdict facets and both charts, then one lookup of the Verifier names they show.
+  const data = await loadVerify(event(`verify?${window}`, false)) as unknown as { verify: { list: { result: { data: { rows: { rows: unknown[] } } } } } };
   expect(data.verify.list.result.data.rows.rows).toHaveLength(size);
-  expect(calls.filter((request) => request.op === 'bifrost.query')).toHaveLength(11);
-  expect(calls.filter((request) => request.op === 'cards.lookup')).toHaveLength(1);
-  expect(calls).toHaveLength(12);
+  expect(counted()).toEqual([5, 1, 6]);
+  // Every facet open: a navigation reads the list, and support counts all nine facets and both charts.
+  calls.length = 0;
+  await loadVerify(event(`verify?${window}`, true));
+  const support = await getVerifySupport(event(`verify/support?${window}&facets=${VERIFY_FACETS.join(',')}`, false));
+  expect(Object.keys((await support.json()).facets)).toEqual([...VERIFY_FACETS]);
+  expect(counted()).toEqual([12, 1, 13]);
 });
 
 test('the Verify dashboard reads one population and keeps its investigation in the URL', async () => {
@@ -1030,22 +1058,44 @@ test('the Verify dashboard reads one population and keeps its investigation in t
   expect(page.getByRole('region', { name: 'By Verifier' })).toHaveTextContent('By Verifier 14 ticket-policylatency-drift');
   const rail = within(page.getByRole('navigation', { name: 'Filter executions' }));
   expect(rail.getByRole('button', { name: /no recorded verdict/ })).toHaveTextContent('2');
-  expect(rail.getByRole('button', { name: /latency-drift@1.0.0/ })).toHaveTextContent('2');
-  // The rail counts the facets of the approved design, in its order.
-  expect(rail.getAllByRole('heading').map((heading) => heading.textContent?.trim())).toEqual(['Status', 'Verdict', 'Verifier', 'Service', 'Card', 'Run', 'Session', 'Pull request']);
-  // A Verifier value links to its exact definition.
-  expect(rail.getByRole('link', { name: 'Open Verifier latency-drift@1.0.0' })).toHaveAttribute('href', '/t/acme/cards/detail?kind=Verifier&name=latency-drift&version=1.0.0');
-  const table = within(page.getByRole('region', { name: 'executions rows' }));
-  expect(table.getAllByRole('row')).toHaveLength(8);
-  expect(table.getAllByText('ticket-policy')).toHaveLength(5);
-  expect(page.getByLabelText('WHERE: read-only projection of the active filters')).toHaveTextContent('select facet values to filter');
   // Bounded shared reads only: every query is one batch read of the executions population, and no row is hydrated.
   // Verifier names come from one lookup of the UIDs the facets and chart show, never a Verifier listing page.
   expect(new Set(requests.map((request) => request.op))).toEqual(new Set(['bifrost.query', 'cards.lookup']));
   expect(requests.filter((request) => request.op === 'cards.lookup')).toEqual([{ op: 'cards.lookup', uids: [VERIFIER_UIDS.policy, VERIFIER_UIDS.drift] }]);
-  expect(queries()).toHaveLength(11);
+  expect(queries()).toHaveLength(5);
   expect(queries().every((query) => query.sql.includes(') AS executions WHERE recorded_at >= $1::timestamptz AND recorded_at < $2::timestamptz'))).toBe(true);
   expect(new Set(queries().map((query) => JSON.stringify(query.params?.slice(0, 2)))).size).toBe(1);
+  // Status and Verdict are counted as the page loads; every other facet of the approved design is offered, in its order, and counted only once opened.
+  expect(rail.getAllByRole('heading').map((heading) => heading.textContent?.trim())).toEqual(['Status', 'Verdict']);
+  const more = within(page.getByRole('list', { name: 'More facets' }));
+  expect(more.getAllByRole('button').map((button) => [button.textContent?.trim(), button.getAttribute('aria-expanded')])).toEqual(
+    ['Verifier', 'Repository', 'Service', 'Card', 'Run', 'Session', 'Pull request'].map((name) => [`+ ${name}`, 'false'])
+  );
+  // Opening a facet reads that facet alone under the shown population; a refused facet says so in its own place and the others stay counted.
+  const forbidden = { code: 'WYRD_AUTH_403_FORBIDDEN', title: 'Forbidden', status: 403 };
+  const fetched = vi.spyOn(globalThis, 'fetch').mockImplementation(async (path) => {
+    const search = new URL(String(path), 'http://ui.test').searchParams;
+    if (search.get('facets') === 'run_id') return Response.json(forbidden, { status: 403 });
+    return getVerifySupport(asSession(`verify/support?${search}`));
+  });
+  requests.length = 0;
+  await fireEvent.click(more.getByRole('button', { name: '+ Verifier' }));
+  await fireEvent.click(more.getByRole('button', { name: '+ Run' }));
+  await waitFor(() => expect(rail.getAllByRole('heading').map((heading) => heading.textContent?.trim())).toEqual(['Status', 'Verdict', 'Verifier']));
+  await waitFor(() => expect(page.getByRole('list', { name: 'More facets' })).toHaveTextContent(`${forbidden.title} (${forbidden.code})`));
+  expect(fetched.mock.calls.map(([path]) => new URL(String(path), 'http://ui.test').searchParams.get('facets'))).toEqual(['verifier_card_uid', 'run_id']);
+  expect(queries().map((query) => query.sql.match(/^SELECT (\w+) AS value/)?.[1])).toEqual(['verifier_card_uid']);
+  expect(rail.getByRole('button', { name: /latency-drift@1.0.0/ })).toHaveTextContent('2');
+  // A Verifier value links to its exact definition.
+  expect(rail.getByRole('link', { name: 'Open Verifier latency-drift@1.0.0' })).toHaveAttribute('href', '/t/acme/cards/detail?kind=Verifier&name=latency-drift&version=1.0.0');
+  // Closing a facet drops its counts.
+  await fireEvent.click(more.getByRole('button', { name: '− Verifier' }));
+  expect(rail.getAllByRole('heading').map((heading) => heading.textContent?.trim())).toEqual(['Status', 'Verdict']);
+  fetched.mockRestore();
+  const table = within(page.getByRole('region', { name: 'executions rows' }));
+  expect(table.getAllByRole('row')).toHaveLength(8);
+  expect(table.getAllByText('ticket-policy')).toHaveLength(5);
+  expect(page.getByLabelText('WHERE: read-only projection of the active filters')).toHaveTextContent('select facet values to filter');
 
   // A facet value, a brush, grouping, Live and paging are navigations: the URL holds the investigation.
   await fireEvent.click(rail.getByRole('button', { name: /failed/ }));
@@ -1054,8 +1104,9 @@ test('the Verify dashboard reads one population and keeps its investigation in t
   const groups = within(page.getByRole('group', { name: 'Group by' }));
   expect(groups.getAllByRole('button').map((button) => [button.textContent?.trim(), button.getAttribute('aria-pressed')])).toEqual([['none', 'true'], ['run', 'false'], ['Card', 'false'], ['Service', 'false'], ['session', 'false'], ['pull request', 'false']]);
   expect(page.getByText('7 executions')).toBeInTheDocument();
-  // The list says how many of them it shows and has no more to ask for.
-  expect(page.getByText('Showing 7 of 7 · newest first')).toBeInTheDocument();
+  // The list says how many of them it shows and has no older page to ask for.
+  expect(page.getByText('Showing 7 executions')).toBeInTheDocument();
+  expect(page.getByRole('button', { name: 'Older ›' })).toBeDisabled();
   await fireEvent.click(groups.getByRole('button', { name: 'session' }));
   expect(goto).toHaveBeenLastCalledWith('/t/acme/verify?group=group_id', expect.anything());
   // Live is off until asked for, and says so.
@@ -1080,7 +1131,7 @@ test('the Verify dashboard reads one population and keeps its investigation in t
   const filtered = await open(search({ where, from: '2026-10-20T10:00:00.000Z', to: '2026-10-20T12:00:00.000Z', group: 'service_name' }));
   await waitFor(() => expect(filtered.getByRole('region', { name: 'executions rows' })).toBeInTheDocument());
   expect(filtered.getByLabelText('WHERE: read-only projection of the active filters')).toHaveTextContent(`status = 'completed' AND verdict = 'failed'`);
-  expect(queries()).toHaveLength(11);
+  expect(queries()).toHaveLength(5);
   expect(queries().every((query) => query.sql.includes('status = $') && query.sql.includes('verdict = $') && query.params?.includes('completed') && query.params?.includes('failed'))).toBe(true);
   expect(queries().every((query) => query.params?.[0] === '2026-10-20T10:00:00.000Z' && query.params?.[1] === '2026-10-20T12:00:00.000Z')).toBe(true);
   // Reset zoom returns to the preset; Clear drops the filters; both keep the grouping.
@@ -1088,19 +1139,35 @@ test('the Verify dashboard reads one population and keeps its investigation in t
   expect(goto).toHaveBeenLastCalledWith(`/t/acme/verify${search({ where, group: 'service_name' })}`, expect.anything());
   expect(filtered.getByRole('link', { name: 'Clear' })).toHaveAttribute('href', `/t/acme/verify${search({ from: '2026-10-20T10:00:00.000Z', to: '2026-10-20T12:00:00.000Z', group: 'service_name' })}`);
   filtered.unmount();
-  // The list reads as many rows as the URL asks for. Another value adds a clause and the changed list starts from its first rows; a pressed value removes its own clause.
-  const longer = await open(`${search({ where })}&shown=100`);
-  await waitFor(() => expect(longer.getByRole('region', { name: 'executions rows' })).toBeInTheDocument());
-  expect(queries().filter((query) => / LIMIT 10[01]$/.test(query.sql))).toHaveLength(1);
-  const pressed = within(longer.getByRole('navigation', { name: 'Filter executions' }));
+  // Real cursor pages: a full page offers Older, naming its last row's order keys; that page binds the cursor and reads at most 51 rows.
+  const full = {
+    run: (batch, signal) =>
+      Promise.all(batch.map(async (request) => {
+        if (request.op !== 'bifrost.query' || !request.sql.startsWith('SELECT recorded_at,')) return (await fixtureExecutor.run([request], signal))[0];
+        const rows = Array.from({ length: 51 }, (_, index) => executions.rows[0].map((value, column) => (executions.columns[column].name === 'execution_id' ? `e${index}` : value)));
+        return { ok: true, value: { ...executions, rows, terminal: { ...executions.terminal, row_count: 51 } } };
+      })) as never
+  } satisfies Executor;
+  const first = await open(search({ where }), full);
+  await waitFor(() => expect(first.getByText('Showing 50 executions')).toBeInTheDocument());
+  await fireEvent.click(first.getByRole('button', { name: 'Older ›' }));
+  const older = new URL(`http://ui.test${vi.mocked(goto).mock.lastCall?.[0]}`);
+  expect(JSON.parse(older.searchParams.get('after') ?? 'null')).toEqual([executions.rows[0][0], 'e49']);
+  first.unmount();
+  const second = await open(older.search);
+  await waitFor(() => expect(second.getByRole('region', { name: 'executions rows' })).toBeInTheDocument());
+  const paged = queries().filter((query) => query.sql.startsWith('SELECT recorded_at,'));
+  expect(paged.map((query) => [query.params?.slice(2), query.sql.endsWith(' LIMIT 51')])).toEqual([[['completed', 'failed', executions.rows[0][0], 'e49'], true]]);
+  // Another value adds a clause and the changed list starts from its first page; a pressed value removes its own clause.
+  const pressed = within(second.getByRole('navigation', { name: 'Filter executions' }));
   await fireEvent.click(pressed.getByRole('button', { name: /cancelled/ }));
   expect(goto).toHaveBeenLastCalledWith(`/t/acme/verify${search({ where: [...where, { column: 'status', value: 'cancelled' }] })}`, expect.anything());
   await fireEvent.click(pressed.getByRole('button', { name: /failed/ }));
   expect(goto).toHaveBeenLastCalledWith(`/t/acme/verify${search({ where: [where[0]] })}`, expect.anything());
-  longer.unmount();
-  // The footer names the order the reader chose, not a fixed one.
+  second.unmount();
+  // The chosen order is shown on its column.
   const sorted = await open('?sort=status:asc');
-  await waitFor(() => expect(sorted.getByText('Showing 7 of 7 · by Status ↑')).toBeInTheDocument());
+  await waitFor(() => expect(sorted.getByRole('columnheader', { name: /Status/ })).toHaveAttribute('aria-sort', 'ascending'));
   sorted.unmount();
 
   // An incompatible combination is an empty list, said plainly; a refusal is shown as the refusal, never as empty.
@@ -1111,7 +1178,7 @@ test('the Verify dashboard reads one population and keeps its investigation in t
   await waitFor(() => expect(denied.container).toHaveTextContent('WYRD_AUTH_403_FORBIDDEN'));
   expect(denied.container).not.toHaveTextContent('No execution matches');
   // The refusals end the load: the list and discovery reads, and no Verifier-name lookup after a refused discovery.
-  expect(requests).toHaveLength(11);
+  expect(requests).toHaveLength(5);
   denied.unmount();
   // A malformed range or an unknown filter column issues no read.
   for (const bad of ['?from=yesterday&to=today', search({ where: [{ column: 'secret', value: 1 }] })]) {
@@ -1162,7 +1229,7 @@ test('a client navigation reads only its list, and support reads the population 
   host.executor = { run: (batch, signal) => (requests.push(...batch), fixtureExecutor.run(batch, signal)) };
   // Paging, sorting, grouping and shown columns rerun the list and no supporting read.
   for (const [load, path, section] of [
-    [loadVerify, `verify?sort=status:asc&shown=100&group=run_id${WINDOW}`, 'verify'],
+    [loadVerify, `verify?sort=status:asc&after=${encodeURIComponent('["completed","2026-10-20T11:00:00Z","e1"]')}&group=run_id${WINDOW}`, 'verify'],
     [loadObserve, `observe?sort=name:asc&group=name${WINDOW}`, 'observe']
   ] as const) {
     requests.length = 0;
@@ -1179,13 +1246,13 @@ test('a client navigation reads only its list, and support reads the population 
     const response = await handler(asSession(path));
     return { status: response.status, body: await response.json(), requests: [...requests] };
   };
-  for (const [handler, path, list] of [
-    [getVerifySupport, 'verify/support?', `&sort=status:asc&shown=100&group=run_id&live=1`],
-    [getObserveSupport, 'observe/support?', `&sort=name:asc&columns=${encodeURIComponent('["name"]')}&group=name&live=1&trace=${'a'.repeat(32)}`]
+  for (const [handler, path, list, facet] of [
+    [getVerifySupport, 'verify/support?', `&sort=status:asc&after=${encodeURIComponent('["completed","2026-10-20T11:00:00Z","e1"]')}&group=run_id&live=1`, (body: { facets: Record<string, { result: { state: string } }> }) => body.facets.status],
+    [getObserveSupport, 'observe/support?', `&sort=name:asc&columns=${encodeURIComponent('["name"]')}&group=name&live=1&trace=${'a'.repeat(32)}`, (body: { facets: { result: { state: string } } }) => body.facets]
   ] as const) {
     const whole = await read(handler, `${path}${WINDOW.slice(1)}`);
     expect(whole.status).toBe(200);
-    expect(whole.body.facets.result.state).toBe('populated');
+    expect(facet(whole.body).result.state).toBe('populated');
     expect(whole.requests.some(supporting)).toBe(true);
     expect(whole.requests.some((request) => request.op === 'bifrost.query' && !supporting(request))).toBe(false);
     expect(await read(handler, `${path}${WINDOW.slice(1)}${list}`)).toEqual(whole);
@@ -1195,8 +1262,8 @@ test('a client navigation reads only its list, and support reads the population 
   }
 
   // The first HTML still carries every section.
-  const first = (await loadVerify(asSession('verify', { isDataRequest: false }))) as unknown as { verify: { support: { facets: { result: { state: string } } } } };
-  expect(first.verify.support.facets.result.state).toBe('populated');
+  const first = (await loadVerify(asSession('verify', { isDataRequest: false }))) as unknown as { verify: { support: { facets: Record<string, { result: { state: string } }> } } };
+  expect(Object.values(first.verify.support.facets).map((facet) => facet.result.state)).toEqual(['populated', 'populated']);
 
 });
 
@@ -1386,11 +1453,12 @@ test('the Repositories workspace keeps its index state, opens exact versions and
   const page = await detail('payments-api?version=1.3.0&back=%3Fq%3Dacme%26show%3Dready');
   expect(page.getByRole('link', { name: 'Repositories' })).toHaveAttribute('href', '/t/acme/repositories?q=acme&show=ready');
   expect(page.container).toHaveTextContent('not selected · viewing only');
-  const where = [{ column: 'subject_kind', value: 'Repository' }, { column: 'subject_name', value: 'payments-api' }];
+  // Activity filters on the Repository the execution recorded as its subject, every version, as Verify's Repository facet does.
+  const where = [{ column: 'repository', value: 'payments-api' }];
   const activity = requests.filter((request) => request.op === 'bifrost.query') as Extract<WireRequest, { op: 'bifrost.query' }>[];
   expect(activity).toHaveLength(1);
-  expect(activity[0].sql).toContain('subject_kind = $3 AND subject_name = $4');
-  expect(activity[0].params?.slice(2)).toEqual(['Repository', 'payments-api']);
+  expect(activity[0].sql).toContain('repository = $3');
+  expect(activity[0].params?.slice(2)).toEqual(['payments-api']);
   // Activity is one list read: no execution's status or detail is read per row.
   expect(requests.some((request) => request.op.startsWith('verification.'))).toBe(false);
   expect(page.getByRole('link', { name: 'View all in Verify' })).toHaveAttribute('href', `/t/acme/verify?${new URLSearchParams({ last: '30d', where: JSON.stringify(where) })}`);
@@ -1777,12 +1845,13 @@ test('Repository activity, Verify and an execution each lead to the pull request
   const pulled = activity.getAllByRole('row').find((row) => row.textContent?.includes('payments-api#482'));
   expect(pulled && within(pulled).getByTitle('9f2c1ab0c4')).toHaveTextContent(/^9f2c1ab$/);
   await fireEvent.click(activity.getAllByRole('button', { name: 'payments-api#482' })[0]);
-  expect(goto).toHaveBeenLastCalledWith(`/t/acme/repositories/payments-api/pulls/482?set=${REVIEW.latest}`);
+  // The link names the provider identity and exact generation the row's review record holds, so the pull request page reads no Repository Card.
+  expect(goto).toHaveBeenLastCalledWith(`/t/acme/repositories/payments-api/pulls/482?host=${REVIEW.host}&repository_id=${REVIEW.repository_id}&set=${REVIEW.latest}`);
   repository.unmount();
 
   // Verify counts and groups by pull request over the same population, and its rows open the same page.
   const state = readState(new URLSearchParams());
-  expect(verifyInputs(state).facets.facets).toContain('pull_request');
+  expect(verifyInputs(state, ['pull_request']).facets).toEqual([expect.objectContaining({ facets: ['pull_request'] })]);
   expect(verifyInputs({ ...state, group: 'pull_request' }).list).toMatchObject({ groupBy: 'pull_request' });
   expect(verifyStep(state, { name: 'pull_request.open', input: { repository: 'a b', number: 7 } }, '')).toEqual({ pull: '/repositories/a%20b/pulls/7' });
   expect(verifyStep(state, { name: 'pull_request.open', input: { repository: 'api', number: 7, generation: 'g1' } }, '')).toEqual({ pull: '/repositories/api/pulls/7?set=g1' });

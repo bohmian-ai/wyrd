@@ -6,7 +6,7 @@
  */
 import type { RequestEvent } from '@sveltejs/kit';
 import {
-  loadExecutionDiscovery,
+  loadExecutionCharts,
   loadFacetRail,
   loadLogTimeline,
   loadMetricNames,
@@ -15,6 +15,7 @@ import {
   type ChartProps,
   type ExecutionChartsProps,
   type FacetRailInput,
+  type Filter,
   type FacetRailProps,
   type LoadContext
 } from 'wyrd-ai-ui/loaders';
@@ -32,19 +33,39 @@ export async function observeSupport(state: ObserveState, rail: FacetRailInput, 
   return { overview, timeline, facets, metrics };
 }
 
-/** The Verifier UIDs the facet rail and the ranked chart show. */
-function shownVerifiers(facets: FacetRailProps, charts: ExecutionChartsProps): unknown[] {
-  const rail = facets.result.state === 'populated' || facets.result.state === 'empty' ? facets.result.data.facets : [];
-  const counted = rail.filter((facet) => facet.column === 'verifier_card_uid').flatMap((facet) => facet.values.rows.map((row) => row[0]));
-  return [...counted, ...charts.verifierSeries.top];
+/** The Verifier UIDs the counted facets and the ranked chart show. */
+function shownVerifiers(facets: readonly FacetRailProps[], charts?: ExecutionChartsProps): unknown[] {
+  const counted = facets.flatMap((facet) => (facet.result.state === 'populated' || facet.result.state === 'empty' ? facet.result.data.facets : []));
+  const verifiers = counted.filter((facet) => facet.column === 'verifier_card_uid').flatMap((facet) => facet.values.rows.map((row) => row[0]));
+  return [...verifiers, ...(charts?.verifierSeries.top ?? [])];
 }
 
-/** Verify's facets and charts over the rail's population, with the Verifiers they show named by one UID lookup. */
-export async function verifySupport(rail: FacetRailInput, context: LoadContext) {
-  const { facets, charts } = await loadExecutionDiscovery(rail, context);
-  const labels = await verifierLabels(shownVerifiers(facets, charts), context);
-  const verifierChart = ranked(charts, labels);
-  return { facets, charts: { verdicts: charts.verdicts, verifiers: verifierChart.chart, verifierSeries: verifierChart.order, bucket: charts.bucket }, labels };
+/** Verify's facets by column, each its own read under the same population, with the Verifiers they show named. */
+export type VerifyFacets = { readonly facets: Readonly<Record<string, FacetRailProps>>; readonly labels: Readonly<Record<string, string>> };
+
+/**
+ * Verify's charts over the population `where` selects and the facets `rails`
+ * count over the same population, every
+ * read independent, with the Verifiers they show named by one UID lookup
+ * after them. Without `charts`, only the facets: what opening one reads.
+ */
+export async function verifySupport(where: readonly Filter[], rails: readonly FacetRailInput[], context: LoadContext): Promise<VerifyFacets & { readonly charts: VerifyCharts }>;
+export async function verifySupport(where: readonly Filter[], rails: readonly FacetRailInput[], context: LoadContext, charts: false): Promise<VerifyFacets>;
+export async function verifySupport(where: readonly Filter[], rails: readonly FacetRailInput[], context: LoadContext, charts = true): Promise<VerifyFacets & { readonly charts?: VerifyCharts }> {
+  const [counted, drawn] = await Promise.all([Promise.all(rails.map((rail) => loadFacetRail(rail, context))), charts ? loadExecutionCharts({ where }, context) : undefined]);
+  const labels = await verifierLabels(shownVerifiers(counted, drawn), context);
+  const facets = Object.fromEntries(rails.map((rail, index) => [rail.facets[0], counted[index]]));
+  if (!drawn) return { facets, labels };
+  const verifierChart = ranked(drawn, labels);
+  return { facets, charts: { verdicts: drawn.verdicts, verifiers: verifierChart.chart, verifierSeries: verifierChart.order, bucket: drawn.bucket }, labels };
+}
+
+/** Verify's two charts as the page draws them: the Verifier series named, in the server's rank order. */
+export interface VerifyCharts {
+  readonly verdicts: ChartProps;
+  readonly verifiers: ChartProps;
+  readonly verifierSeries: readonly string[];
+  readonly bucket?: number;
 }
 
 /**

@@ -213,7 +213,9 @@ export const ExecutionInputSchema = z
     invocations: z.string().min(1).max(4096).optional(),
     publications: z.string().min(1).max(4096).optional(),
     /** Continue the open finding's other reviewers from this cursor. */
-    feedback: z.string().min(1).max(2048).optional()
+    feedback: z.string().min(1).max(2048).optional(),
+    /** The selected session source's page: the index of its first member in the recorded source, a multiple of 50. */
+    members: z.number().int().min(0).multipleOf(50).optional()
   })
   .strict();
 
@@ -276,17 +278,17 @@ const SINCE = "$1::timestamptz - INTERVAL '1 hour'";
 /**
  * The execution population over one source predicate: `events` selects the
  * status and checkpoint rows, `results` (empty or ending in AND) narrows the
- * selected result, and `inputs` (empty or a WHERE) the input records. Range
- * and identity reads share this one status and result selection.
+ * selected result, and `inputs` (empty or a WHERE) the input records. Range,
+ * identity and binding reads share this one status and result selection.
+ * `repository` is the subject's Card name when the subject is a Repository
+ * Card, so one family matches across its versions and never another kind
+ * sharing the name.
  */
 const executionSource = (events: string, results: string, inputs: string) =>
   '(SELECT i.execution_id, i.recorded_at, i.verifier_card_uid, i.binding_id, i.group_id, i.origin, i.run_id, ' +
-  'i.subject_kind, i.subject_name, i.subject_version, i.subject_card_uid, i.workload_card_uid, i.service_name, i.service_version, i.deployment_environment, ' +
-  // A pull request execution's Repository Card and number as one value, the review set that admitted it, the head it
-  // reviewed and the policy version that admitted it; text, so no other origin's input is ever cast.
-  "CASE WHEN i.origin = 'pull_request' THEN i.subject_name || '#' || (i.inputs ->> 'number') END AS pull_request, CASE WHEN i.origin = 'pull_request' THEN i.inputs ->> 'generation' END AS review_set, " +
-  "CASE WHEN i.origin = 'pull_request' THEN i.inputs -> 'head' ->> 'sha' END AS head, CASE WHEN i.origin = 'pull_request' THEN i.subject_name || '@' || i.subject_version END AS policy, " +
-  'r.result_id, r.verdict, r.ended_at, ' +
+  'i.subject_kind, i.subject_name, i.subject_version, i.subject_card_uid, i.workload_card_uid, ' +
+  "CASE WHEN i.subject_kind = 'Repository' THEN i.subject_name END AS repository, i.service_name, i.service_version, i.deployment_environment, " +
+  'r.result_id, r.verdict, r.started_at, r.ended_at, r.window_start, r.window_end, ' +
   "CASE WHEN i.origin = 'direct' THEN CASE WHEN r.result_id IS NOT NULL THEN 'completed' ELSE 'not recorded' END ELSE coalesce(s.status, 'pending') END AS status " +
   'FROM bifrost.verification.execution_inputs i ' +
   // Rows of one instant have no recorded order; the event id only makes the choice repeatable.
@@ -309,6 +311,26 @@ const EXECUTIONS = executionSource(`occurred_at >= ${SINCE}`, `r.ended_at >= ${S
  * age keeps its recorded status and selected result.
  */
 export const executionsById = (ids: string): string => executionSource(`execution_id IN (${ids})`, '', ` WHERE i.execution_id IN (${ids})`);
+
+/** The same population for every execution of one binding, `binding` its placeholder: the whole retained history, never a guessed window. */
+export const executionsOfBinding = (binding: string): string =>
+  executionSource(`execution_id IN (SELECT execution_id FROM bifrost.verification.execution_inputs WHERE binding_id = ${binding})`, '', ` WHERE i.binding_id = ${binding}`);
+
+/** Execution columns only the pull request review record holds: read through {@link withReviews}, and only by a read that names one. */
+export const REVIEW_COLUMNS = ['pull_request', 'review_set', 'head', 'policy', 'pr_repository', 'pr_host', 'pr_repository_id', 'pr_number'] as const;
+
+/**
+ * `source` (an `executions` population) with each execution's frozen pull
+ * request review record: its Repository policy name and number as one label,
+ * the generation that admitted it, the head it reviewed, the policy version,
+ * and the provider identity a link names. Another origin reads nulls.
+ */
+export const withReviews = (source: string): string =>
+  '(SELECT executions.*, ' +
+  "p.repository_policy_ref['name'] || '#' || CAST(p.pr_number AS VARCHAR) AS pull_request, p.generation AS review_set, p.head_sha AS head, " +
+  "p.repository_policy_ref['name'] || '@' || p.repository_policy_ref['version'] AS policy, " +
+  "p.repository_policy_ref['name'] AS pr_repository, p.host AS pr_host, p.repository_id AS pr_repository_id, p.pr_number " +
+  `FROM ${source} LEFT JOIN bifrost.github.pull_request_reviews p ON p.execution_id = executions.execution_id AND p.verifier_card_uid = executions.verifier_card_uid) AS executions`;
 
 /**
  * The Observe signals and their canonical tables, and Verify's `executions`:
@@ -357,7 +379,7 @@ export const SIGNALS = {
     time: 'recorded_at',
     columns: ['recorded_at', 'verifier_card_uid', 'subject_name', 'run_id', 'group_id', 'service_name', 'status', 'verdict'],
     filters: [
-      'status', 'verdict', 'verifier_card_uid', 'service_name', 'subject_name', 'run_id', 'group_id', 'origin', 'binding_id', 'subject_kind', 'subject_version',
+      'status', 'verdict', 'verifier_card_uid', 'service_name', 'subject_name', 'run_id', 'group_id', 'repository', 'origin', 'binding_id', 'subject_kind', 'subject_version',
       'subject_card_uid', 'workload_card_uid', 'service_version', 'deployment_environment', 'execution_id', 'result_id', 'pull_request', 'review_set'
     ],
     more: ['ended_at', 'pull_request', 'review_set', 'head', 'policy']
@@ -777,8 +799,13 @@ export const components = {
         completion: 'host-navigation'
       },
       'execution.page': {
-        description: "Read the page after the one shown, following the server's opaque cursor.",
-        input: z.union([z.object({ invocations: z.string().min(1) }).strict(), z.object({ publications: z.string().min(1) }).strict(), z.object({ feedback: z.string().min(1) }).strict()]),
+        description: "Read another page: the next one after the server's opaque cursor, or the selected session source's members from one recorded index.",
+        input: z.union([
+          z.object({ invocations: z.string().min(1) }).strict(),
+          z.object({ publications: z.string().min(1) }).strict(),
+          z.object({ feedback: z.string().min(1) }).strict(),
+          z.object({ members: z.number().int().min(0).multipleOf(50) }).strict()
+        ]),
         completion: 'host-navigation'
       },
       'execution.open': {

@@ -363,15 +363,15 @@ export const VERIFIER_UIDS = { policy: '01a1e602-c0e3-7880-ad65-f29c521418cb', d
 export const verifierLabels = { [VERIFIER_UIDS.policy]: 'ticket-policy@1.1.0', [VERIFIER_UIDS.drift]: 'latency-drift@1.0.0' };
 /** Executions, as the Verify list reads them: shown columns, then execution_id. Completed with each verdict, a recorded cancel, a direct execution with no result, completed before its result row is visible, and one waiting. */
 export const executions = result(
-  [col('recorded_at', 'Timestamp(µs, "+00:00")'), col('verifier_card_uid'), col('subject_name'), col('run_id'), col('group_id'), col('service_name'), col('status'), col('verdict'), col('execution_id'), col('pull_request'), col('review_set'), col('head'), col('policy')],
+  [col('recorded_at', 'Timestamp(µs, "+00:00")'), col('verifier_card_uid'), col('subject_name'), col('run_id'), col('group_id'), col('service_name'), col('status'), col('verdict'), col('execution_id'), col('pull_request'), col('review_set'), col('head'), col('policy'), col('pr_repository'), col('pr_host'), col('pr_repository_id'), col('pr_number', 'Int64')],
   [
-    ['2026-10-20T11:58:02.412000Z', VERIFIER_UIDS.policy, 'support-agent', '01a1e602-c9a9-7d0b-a028-5acc7427195f', null, 'support-api', 'completed', 'failed', 'exec_failed', 'payments-api#482', '01a1e7a0-5b1c-7d2e-9c41-0f6d2b7a9e11', '9f2c1ab0c4', 'payments-api@1.4.0'],
-    ['2026-10-20T11:57:41.000000Z', VERIFIER_UIDS.policy, 'support-agent', '01a1e602-c7e4-7396-97d9-a8f9dfc2cde9', 'conversation-7', 'support-api', 'completed', 'passed', 'exec_passed', 'payments-api#482', '01a1e7a0-5b1c-7d2e-9c41-0f6d2b7a9e11', '9f2c1ab0c4', 'payments-api@1.4.0'],
-    ['2026-10-20T11:40:00.000000Z', VERIFIER_UIDS.drift, 'latency-model', null, null, null, 'completed', 'inconclusive', 'exec_inconclusive', null, null, null, null],
-    ['2026-10-20T11:31:10.000000Z', VERIFIER_UIDS.drift, 'latency-model', null, null, null, 'cancelled', null, 'exec_cancelled', null, null, null, null],
-    ['2026-10-20T11:30:00.000000Z', VERIFIER_UIDS.policy, 'support-agent', null, null, 'support-api', 'not recorded', null, 'exec_open', null, null, null, null],
-    ['2026-10-20T11:29:00.000000Z', VERIFIER_UIDS.policy, 'support-agent', null, null, 'support-api', 'completed', null, 'exec_lagging', null, null, null, null],
-    ['2026-10-20T11:28:00.000000Z', VERIFIER_UIDS.policy, 'support-agent', null, null, 'support-api', 'waiting', null, 'exec_waiting', null, null, null, null]
+    ['2026-10-20T11:58:02.412000Z', VERIFIER_UIDS.policy, 'support-agent', '01a1e602-c9a9-7d0b-a028-5acc7427195f', null, 'support-api', 'completed', 'failed', 'exec_failed', 'payments-api#482', '01a1e7a0-5b1c-7d2e-9c41-0f6d2b7a9e11', '9f2c1ab0c4', 'payments-api@1.4.0', 'payments-api', 'github.com', '718204331', 482],
+    ['2026-10-20T11:57:41.000000Z', VERIFIER_UIDS.policy, 'support-agent', '01a1e602-c7e4-7396-97d9-a8f9dfc2cde9', 'conversation-7', 'support-api', 'completed', 'passed', 'exec_passed', 'payments-api#482', '01a1e7a0-5b1c-7d2e-9c41-0f6d2b7a9e11', '9f2c1ab0c4', 'payments-api@1.4.0', 'payments-api', 'github.com', '718204331', 482],
+    ['2026-10-20T11:40:00.000000Z', VERIFIER_UIDS.drift, 'latency-model', null, null, null, 'completed', 'inconclusive', 'exec_inconclusive', null, null, null, null, null, null, null, null],
+    ['2026-10-20T11:31:10.000000Z', VERIFIER_UIDS.drift, 'latency-model', null, null, null, 'cancelled', null, 'exec_cancelled', null, null, null, null, null, null, null, null],
+    ['2026-10-20T11:30:00.000000Z', VERIFIER_UIDS.policy, 'support-agent', null, null, 'support-api', 'not recorded', null, 'exec_open', null, null, null, null, null, null, null, null],
+    ['2026-10-20T11:29:00.000000Z', VERIFIER_UIDS.policy, 'support-agent', null, null, 'support-api', 'completed', null, 'exec_lagging', null, null, null, null, null, null, null, null],
+    ['2026-10-20T11:28:00.000000Z', VERIFIER_UIDS.policy, 'support-agent', null, null, 'support-api', 'waiting', null, 'exec_waiting', null, null, null, null, null, null, null, null]
   ]
 );
 /** Executions per bucket by verdict and by Verifier, as the two Verify charts read them. */
@@ -676,7 +676,7 @@ function reviewAnswer(sql: string, params: readonly unknown[]): QueryResult | un
     const rows = mine && facts ? (reviewMembers[String(params[3])] ?? []).map((member) => [...facts, ...member]) : [];
     return result([...FACTS, col('verifier_card_uid'), col('verifier_ref', 'Struct'), col('execution_id'), col('admission_disposition'), col('refusal_code'), col('refusal_message')], rows);
   }
-  if (sql.includes('WHERE i.execution_id IN')) {
+  if (sql.startsWith('SELECT execution_id, verifier_card_uid, status')) {
     const rows = [...new Set(params)].flatMap((id) => (reviewExecutions[String(id)] ? [reviewExecutions[String(id)]] : []));
     return result([col('execution_id'), col('verifier_card_uid'), col('status'), col('verdict'), col('result_id')], rows);
   }
@@ -688,22 +688,30 @@ function reviewAnswer(sql: string, params: readonly unknown[]): QueryResult | un
 const executionMissing = { code: 'WYRD_VERIFICATION_404_EXECUTION_NOT_FOUND', title: 'Execution not found', status: 404 };
 /** Retained metadata rows the execution loader reads, by the SQL's distinguishing text. */
 function executionAnswer(sql: string, params: readonly unknown[]): QueryResult | undefined {
-  if (sql.includes(') AS executions')) return undefined;
   const id = String(params[0]);
-  if (sql.startsWith('SELECT verifier_card_uid')) return result([col('verifier_card_uid')], executionStatus[id] ? [[verifiers['ticket-policy@1.1.0'].metadata.uid]] : []);
-  if (sql.startsWith('SELECT to_json(inputs)')) return result([col('inputs')], [[JSON.stringify({ ticket: { answer: 'Refund issued' }, photo: null })]]);
-  if (sql.startsWith('SELECT binding_id')) return result([col('binding_id'), col('window_start', NS), col('window_end', NS), col('ended_at', NS)], [['bind_01', '2026-10-20T10:00:00Z', '2026-10-20T11:00:00Z', '2026-10-20T11:00:05Z']]);
-  if (sql.startsWith('SELECT r.execution_id'))
+  if (sql.startsWith('SELECT binding_id'))
+    return result([col('binding_id'), col('result_id'), col('window_start', NS), col('window_end', NS), col('ended_at', NS)], [['bind_01', 'res_drift', '2026-10-20T10:00:00Z', '2026-10-20T11:00:00Z', '2026-10-20T11:00:05Z']]);
+  if (sql.startsWith('SELECT executions.execution_id'))
     return result(
-      [col('execution_id'), col('ended_at', NS), col('window_start', NS), col('window_end', NS), col('output')],
+      [col('execution_id'), col('ended_at', NS), col('window_start', NS), col('window_end', NS), col('requirements')],
       [0.31, 0.22, 0.12, 0.08].map((score, back) => [
         back === 0 ? 'exec_drift' : `exec_drift_${back}`,
         `2026-10-20T${11 - back}:00:05Z`,
         `2026-10-20T${10 - back}:00:00Z`,
         `2026-10-20T${11 - back}:00:00Z`,
-        JSON.stringify({ requirements: [{ id: 'latency-stable', detail: { drift: { features: { latency_ms: { score }, tokens: { score: 0.04 }, cost: { score: null } } } } }] })
+        JSON.stringify([{ id: 'latency-stable', detail: { drift: { features: { latency_ms: { score }, tokens: { score: 0.04 }, cost: { score: null } } } } }])
       ])
     );
+  if (sql.startsWith('SELECT execution_id, status, verdict FROM')) {
+    const rows = params.flatMap((member) => {
+      const recorded = (executionStatus as Record<string, { status: string; result?: { outcome: { verdict: string } } }>)[String(member)];
+      return recorded ? [[member, recorded.status, recorded.result?.outcome.verdict ?? null]] : [];
+    });
+    return result([col('execution_id'), col('status'), col('verdict')], rows);
+  }
+  if (sql.includes(') AS executions')) return undefined;
+  if (sql.startsWith('SELECT verifier_card_uid')) return result([col('verifier_card_uid')], executionStatus[id] ? [[verifiers['ticket-policy@1.1.0'].metadata.uid]] : []);
+  if (sql.startsWith('SELECT to_json(inputs)')) return result([col('inputs')], [[JSON.stringify({ ticket: { answer: 'Refund issued' }, photo: null })]]);
   return undefined;
 }
 

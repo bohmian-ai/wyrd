@@ -8,7 +8,7 @@
 <script lang="ts">
   import type { CardTypes } from 'wyrd-ai';
   import type { ActionProps } from '../contract.js';
-  import { attemptsOf, executionStates, inputWaits, missingInputs, requirementAttempts, requirementState, sameProducer, settled, type Part, type VerificationExecutionProps } from '../execution.js';
+  import { MEMBER_READS, attemptsOf, executionStates, inputWaits, missingInputs, requirementAttempts, requirementState, sameProducer, settled, type Part, type VerificationExecutionProps } from '../execution.js';
   import { fmtBytes, fmtCardRef, fmtDuration, fmtShortId, fmtYaml } from '../format.js';
   import type { ExecutionInput } from '../schemas.js';
   import Code from './Code.svelte';
@@ -617,21 +617,28 @@
             {/each}
           {/if}
         {:else if loaded?.members}
-          <ol class="members flush" aria-label="Members of {id}">
-            {#each loaded.members as member (member.execution_id)}
+          {@const members = loaded.members}
+          {#if members.problem}<p class="muted">Statuses unavailable: {members.problem.title} ({members.problem.code})</p>{/if}
+          <ol class="members flush" aria-label="Members of {id}" start={members.offset + 1}>
+            {#each members.page as member, index (index)}
               <li>
                 <button type="button" class="open" disabled={off('execution.open')} onclick={() => onaction?.({ name: 'execution.open', input: { execution_id: member.execution_id } })}>{member.execution_id}</button>
-                {#if member.status?.state === 'populated'}
-                  <StatusMark value={member.status.data.status} />
-                  {#if member.status.data.result}<StatusMark value={member.status.data.result.outcome.verdict} badge />{/if}
-                {:else if member.status && member.status.state !== 'empty'}
-                  <span class="muted">{member.status.problem.title} ({member.status.problem.code})</span>
-                {:else}
-                  <span class="muted">status not read</span>
+                {#if member.status !== undefined}
+                  <StatusMark value={member.status} />
+                  {#if member.verdict}<StatusMark value={member.verdict} badge />{/if}
+                {:else if !members.problem}
+                  <span class="muted">no retained execution</span>
                 {/if}
               </li>
             {/each}
           </ol>
+          {#if members.total > members.page.length}
+            <p class="pager">
+              <span class="muted">Members {members.offset + 1}–{members.offset + members.page.length} of {members.total}</span>
+              <button type="button" class="open" disabled={off('execution.page') || members.offset === 0} onclick={() => onaction?.({ name: 'execution.page', input: { members: Math.max(0, members.offset - MEMBER_READS) } })}>Previous members</button>
+              <button type="button" class="open" disabled={off('execution.page') || members.offset + members.page.length >= members.total} onclick={() => onaction?.({ name: 'execution.page', input: { members: members.offset + MEMBER_READS } })}>Next members</button>
+            </p>
+          {/if}
           <ActionNote state={act('execution.open')} />
         {:else if loaded?.inputs}
           {@render refused(loaded.inputs, 'Accepted input')}
@@ -804,6 +811,13 @@
     flex-wrap: wrap;
     gap: 8px;
     align-items: center;
+  }
+  .pager {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px 12px;
+    margin: 8px 0 0;
   }
   .muted {
     color: var(--muted);

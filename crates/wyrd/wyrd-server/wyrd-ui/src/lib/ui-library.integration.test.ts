@@ -1607,10 +1607,10 @@ judged('a judged execution shows its judgments, accepted inputs, completed detai
       // Session: the group execution names its owner and its members, each read as its own exact execution.
       const group = data(await loadExecution({ executionId: session.execution_id, node: 'input:turns' }, context), surface);
       expect(group.status, surface).toMatchObject({ group_id: 'ui-conversation', owner_card_uid: declared(support).uid, result: { outcome: { verdict: 'passed' } } });
-      expect(group.members?.map((member) => [member.execution_id, member.status?.state === 'populated' && member.status.data.status]), surface).toEqual(
+      expect(group.members?.page.map((member) => [member.execution_id, member.status]), surface).toEqual(
         (session.group?.sources.turns.execution_ids ?? []).map((id) => [id, 'completed'])
       );
-      expect(group.members, surface).toHaveLength(3);
+      expect([group.members?.offset, group.members?.total], surface).toEqual([0, 3]);
       expect(group.inputs, surface).toBeUndefined();
     }
   } finally {
@@ -1629,7 +1629,7 @@ judged('a judged execution shows its judgments, accepted inputs, completed detai
   await later.shutdown();
   server.flushBifrost();
   const pinned = data(await loadExecution({ executionId: session.execution_id, node: 'input:turns' }, { executor: nodeExecutor(client) }), 'later turn');
-  expect(pinned.members?.map((member) => member.execution_id)).toEqual(session.group?.sources.turns.execution_ids);
+  expect(pinned.members?.page.map((member) => member.execution_id)).toEqual(session.group?.sources.turns.execution_ids);
   expect(pinned.status.result?.outcome.verdict).toBe('passed');
 
   // A second drift window of the same binding: its history holds both windows, oldest first, ending at the viewed one; the first window's own history is unchanged.
@@ -2254,7 +2254,7 @@ traced('a session judgment cites an exact trace: the citation leads to its pinne
   const recorded = async (executor: Executor, surface: string) => {
     const judgment = data(await loadExecution({ executionId: session.execution_id, node: 'req:spans-reviewed' }, { executor }), surface);
     const sources = data(await loadExecution({ executionId: session.execution_id, node: 'input:traces' }, { executor }), surface);
-    return { verdict: judgment.status.result?.outcome.verdict, requirements: judgment.status.result?.outcome.requirements, members: sources.members?.map((member) => member.execution_id) };
+    return { verdict: judgment.status.result?.outcome.verdict, requirements: judgment.status.result?.outcome.requirements, members: sources.members?.page.map((member) => member.execution_id) };
   };
   try {
     const before = await recorded(nodeExecutor(client), 'node');
@@ -2267,7 +2267,7 @@ traced('a session judgment cites an exact trace: the citation leads to its pinne
       expect(read.members, surface).toEqual(members);
       // The other owner's session, read by the same host, lists only its own members under its own owner.
       const theirs = data(await loadExecution({ executionId: other.execution_id, node: 'input:turns' }, { executor }), surface);
-      expect([theirs.status.owner_card_uid, theirs.members?.map((member) => member.execution_id)], surface).toEqual([declared(support).uid, otherMembers]);
+      expect([theirs.status.owner_card_uid, theirs.members?.page.map((member) => member.execution_id)], surface).toEqual([declared(support).uid, otherMembers]);
       // The cited position is the first pinned member, whose accepted input names the exact trace.
       const cited = data(await loadExecution({ executionId: members[0], node: 'input:trace' }, { executor }), surface);
       expect(JSON.stringify(cited.inputs), surface).toContain(SESSION_TRACE);

@@ -10,10 +10,12 @@ import { bucketFor, bucketWidth, chartParams, inputProblem, resolveRange, shapeC
 import { MAX_SERIES, columnIndex, identityCaptions, numeric } from './plot.js';
 import {
   IDS,
+  REVIEW_COLUMNS,
   SIGNALS,
   TIES,
   cursorColumns,
   executionsById,
+  withReviews,
   listSort,
   logStats,
   type AbsoluteRange,
@@ -396,8 +398,23 @@ export const KEY_COLUMNS: Record<Signal, readonly string[]> = {
   spans: ['trace_id', 'span_id', 'parent_span_id'],
   logs: ['trace_id', 'span_id', 'observed_time_unix_nano', 'wyrd_request_id', 'severity_number'],
   metrics: [],
-  executions: ['execution_id', 'subject_kind', 'subject_version', 'subject_card_uid', 'result_id', 'binding_id', 'workload_card_uid', 'review_set']
+  executions: ['execution_id', 'subject_kind', 'subject_version', 'subject_card_uid', 'result_id', 'binding_id', 'workload_card_uid']
 };
+
+/** The review record columns a shown pull request reads beside it, so its link names the exact generation by provider identity. */
+const PULL_LINK = ['review_set', 'pr_repository', 'pr_host', 'pr_repository_id', 'pr_number'] as const;
+
+/**
+ * The table a read of `signal` names. An executions read that names a pull
+ * request review column, as a filter, facet, sort, group or shown column,
+ * reads the population with its review records; any other reads the
+ * population alone and never the review table.
+ */
+function sourceOf(signal: Signal, named: readonly (string | undefined)[]): string {
+  if (signal !== 'executions' || !named.some((column) => (REVIEW_COLUMNS as readonly string[]).includes(column ?? ''))) return SIGNALS[signal].table;
+  return withReviews(SIGNALS.executions.table);
+}
+const whereColumns = (where: readonly Filter[] = []) => where.map((filter) => filter.column);
 
 /** The columns a signal list shows. */
 export function shownColumns(input: Extract<RecordTableInput, { signal: Signal }>): readonly string[] {
@@ -465,7 +482,8 @@ export function listQuery(input: Extract<RecordTableInput, { signal: Signal }>, 
   const keys = orderKeys(input.signal, input);
   const cursor = input.after ?? input.before;
   if (paged && cursor) binds.clauses.push(beyond(binds, keys, cursor, input.before !== undefined));
-  const read = [...new Set([...KEY_COLUMNS[input.signal], ...(paged ? cursorColumns(input.signal, input.sort) : [])])]
+  const pulls = input.signal === 'executions' && shownColumns(input).includes('pull_request') ? PULL_LINK : [];
+  const read = [...new Set([...KEY_COLUMNS[input.signal], ...pulls, ...(paged ? cursorColumns(input.signal, input.sort) : [])])]
     .filter((key) => !shownColumns(input).includes(key))
     .map((key) => ((IDS as readonly string[]).includes(key) || key === 'parent_span_id' ? `encode(${key}, 'hex') AS ${key}` : key));
   const shown = shownColumns(input).map((column) => {
@@ -477,7 +495,8 @@ export function listQuery(input: Extract<RecordTableInput, { signal: Signal }>, 
     ? keys.map(({ column, desc, nullable }) => `${ordered(column)} ${desc ? 'DESC' : 'ASC'}${nullable ? ` NULLS ${input.before ? 'FIRST' : 'LAST'}` : ''}`).join(', ')
     : `${signal.time} DESC`;
   const limit = (input.limit ?? LIST_LIMIT) + (paged ? 1 : 0);
-  return { sql: `SELECT ${[...shown, ...read].join(', ')} FROM ${signal.table} WHERE ${binds.sql} ORDER BY ${order} LIMIT ${limit}`, params: binds.params };
+  const table = sourceOf(input.signal, [...shownColumns(input), ...read, ...whereColumns(input.where), input.sort?.column, input.groupBy]);
+  return { sql: `SELECT ${[...shown, ...read].join(', ')} FROM ${table} WHERE ${binds.sql} ORDER BY ${order} LIMIT ${limit}`, params: binds.params };
 }
 
 /**
@@ -1433,8 +1452,8 @@ export const NAMED_VERIFIERS = 3;
 
 /** One execution facet's bounded value counts, under the same range and WHERE as the rows and charts. */
 function executionFacetQuery(column: string, input: FacetRailInput, range: AbsoluteRange, predicate?: string): Executed {
-  const { table, time } = SIGNALS.executions;
-  const binds = Binds.over(time, range).where(input.where).predicate(predicate);
+  const binds = Binds.over(SIGNALS.executions.time, range).where(input.where).predicate(predicate);
+  const table = sourceOf('executions', [column, ...whereColumns(input.where)]);
   return {
     sql: `SELECT ${column} AS value, count(*) AS n FROM ${table} WHERE ${binds.sql} GROUP BY ${column} ORDER BY n DESC, value LIMIT ${FACET_VALUES + 1}`,
     params: binds.params
@@ -1460,10 +1479,12 @@ function executionBucket(range: AbsoluteRange): number {
 }
 
 /** Executions by verdict or Verifier, under the list's range and WHERE. Only the Verifier chart ranks series to keep its three named Verifiers and one other series. */
-function executionsBy(series: 'verdict' | 'verifier', input: FacetRailInput, range: AbsoluteRange): Executed {
-  const { table, time } = SIGNALS.executions;
+function executionsBy(series: 'verdict' | 'verifier', input: { readonly where?: readonly Filter[] }, range: AbsoluteRange): Executed {
+  const time = SIGNALS.executions.time;
+  const table = sourceOf('executions', whereColumns(input.where));
   const binds = Binds.over(time, range);
-  const bin = `date_bin(${binds.bind(`${executionBucket(range) / 1000} seconds`)}::interval, ${time})`;
+  // Bars start at the range start, so the range never draws an extra partial bar before it.
+  const bin = `date_bin(${binds.bind(`${executionBucket(range) / 1000} seconds`)}::interval, ${time}, $1::timestamptz)`;
   binds.where(input.where);
   if (series === 'verdict') return {
     sql: `SELECT ${bin} AS at, coalesce(verdict, '${NO_VERDICT}') AS verdict, count(*) AS executions FROM ${table} WHERE ${binds.sql} GROUP BY 1, 2 ORDER BY at, verdict`,
@@ -1489,8 +1510,8 @@ function executionsBy(series: 'verdict' | 'verifier', input: FacetRailInput, ran
   };
 }
 
-/** Load independent execution facets and charts over the list's population; a failed panel leaves the others readable. */
-export async function loadExecutionDiscovery(input: FacetRailInput, context: LoadContext): Promise<{ readonly facets: FacetRailProps; readonly charts: ExecutionChartsProps }> {
+/** Load the two execution charts over the list's population, each its own read; a failed chart leaves the other readable. */
+export async function loadExecutionCharts(input: { readonly where?: readonly Filter[]; readonly range?: Range }, context: LoadContext): Promise<ExecutionChartsProps> {
   const range = rangeOf(input.range, context);
   const chart = async (title: string, series: 'verdict' | 'verifier'): Promise<ChartProps> => {
     const plan = 'code' in range ? undefined : executionsBy(series, input, range);
@@ -1499,9 +1520,7 @@ export async function loadExecutionDiscovery(input: FacetRailInput, context: Loa
     const [read] = await context.executor.run([query(plan.sql, plan.params)], context.signal);
     return { input: chartInput, executed: plan, result: read.ok ? shapeChart(chartInput, read.value as QueryResult) : failed(read.problem) };
   };
-  const [facets, verdicts, verifiers] = await Promise.all([
-    loadFacetRail(input, context), chart('Executions', 'verdict'), chart('By Verifier', 'verifier')
-  ]);
+  const [verdicts, verifiers] = await Promise.all([chart('Executions', 'verdict'), chart('By Verifier', 'verifier')]);
   const read = verifiers.result;
   let verifierSeries: ExecutionChartsProps['verifierSeries'] = { top: [], more: 0 };
   if (read.state === 'populated') {
@@ -1511,7 +1530,13 @@ export async function loadExecutionDiscovery(input: FacetRailInput, context: Loa
     const top = [...new Map(named.map((row) => [Number(row[place]), String(row[verifier])])).entries()].sort(([a], [b]) => a - b).map(([, uid]) => uid);
     verifierSeries = { top, more: Math.max(0, Number(read.data.rows[0]?.[count] ?? 0) - NAMED_VERIFIERS) };
   }
-  return { facets, charts: { verdicts, verifiers, verifierSeries, ...('code' in range ? {} : { bucket: executionBucket(range) }) } };
+  return { verdicts, verifiers, verifierSeries, ...('code' in range ? {} : { bucket: executionBucket(range) }) };
+}
+
+/** Load independent execution facets and charts over the list's population; a failed panel leaves the others readable. */
+export async function loadExecutionDiscovery(input: FacetRailInput, context: LoadContext): Promise<{ readonly facets: FacetRailProps; readonly charts: ExecutionChartsProps }> {
+  const [facets, charts] = await Promise.all([loadFacetRail(input, context), loadExecutionCharts(input, context)]);
+  return { facets, charts };
 }
 
 /** One review generation of a pull request as admission froze it; every member row of the generation repeats these facts. */
@@ -1899,6 +1924,7 @@ const LABELS: Readonly<Record<string, string>> = {
   subject_name: 'Card',
   subject_kind: 'Card kind',
   subject_version: 'Card version',
+  repository: 'Repository',
   run_id: 'Run',
   group_id: 'Session',
   pull_request: 'Pull request',

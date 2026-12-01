@@ -17,12 +17,12 @@
   import { goto, invalidate } from '$app/navigation';
   import { page } from '$app/state';
   import { Chart, EmptyState, FacetRail, RecordTable, type ActionIntent, type ActionState } from 'wyrd-ai-ui';
-  import { NO_VERDICT, validateIntent, type ChartProps, type ComponentName } from 'wyrd-ai-ui/loaders';
+  import { NO_VERDICT, columnLabel, validateIntent, type ChartProps, type ComponentName, type FacetRailProps, type Problem, wyrdProblem } from 'wyrd-ai-ui/loaders';
   import TimePicker, { type PickedRange, type Zone } from '$lib/TimePicker.svelte';
   import { Streamed } from '$lib/streamed.svelte';
   import Updating from '$lib/Updating.svelte';
   import { PRESETS, appliedRange, moved, population, writeState, zoomed, type ObserveState } from '$lib/observe-host';
-  import { VERIFY_GROUPS, VERIFY_MOST, VERIFY_PAGE, verifyStep, whereText } from '$lib/verify-host';
+  import { VERIFY_FACETS, VERIFY_GROUPS, VERIFY_OPEN, verifyStep, whereText } from '$lib/verify-host';
   import type { PageProps } from './$types';
 
   let { data }: PageProps = $props();
@@ -48,29 +48,83 @@
   function remembering() {
     return `${base}/verify?${writeState(population(data.state))}`;
   }
-  /** Read support for the current population under the range the list was read in. */
+  /** The population's search under the range the list was read in. */
+  const supportSearch = () => writeState({ ...population(data.state), from: data.range!.from, to: data.range!.to });
+  /** Facets the reader opened beyond Status and Verdict; each is read only while open. */
+  let opened = $state.raw<readonly string[]>([]);
+  /** Each opened facet's own read, until the population's next support read counts it too. */
+  let extra = $state.raw<Readonly<Record<string, { facet?: FacetRailProps; labels?: Readonly<Record<string, string>>; problem?: Problem }>>>({});
+  /** The facets the shown support counted; a facet closed since then is not, so reopening it reads it again. */
+  let countedFacets = $state.raw<readonly string[]>(VERIFY_OPEN);
+  const reading = new Map<string, AbortController>();
+  const forget = () => (reading.forEach((each) => each.abort()), reading.clear(), (extra = {}));
+  /** Read support for the current population, counting every open facet. */
   const readSupport = () => {
     if (!data.range || 'problem' in data.verify) return Promise.resolve();
-    const search = writeState({ ...population(data.state), from: data.range.from, to: data.range.to });
+    forget();
+    countedFacets = [...VERIFY_OPEN, ...opened];
+    const search = supportSearch();
+    if (opened.length) search.set('facets', [...VERIFY_OPEN, ...opened].join(','));
     return streamed.read(`${base}/verify/support?${search}`, remembering());
   };
   $effect.pre(() => {
     void populationKey;
     untrack(() => {
+      forget();
+      countedFacets = VERIFY_OPEN;
       if ('problem' in verify) return streamed.follow(undefined, remembering());
       if (verify.support) return streamed.follow(verify.support, remembering());
       void readSupport();
     });
   });
+  onDestroy(forget);
+  /** Open `column` and count it, one read under the shown population; close it, and its counts are dropped. */
+  function toggleFacet(column: string) {
+    reading.get(column)?.abort();
+    reading.delete(column);
+    const { [column]: _, ...rest } = extra;
+    extra = rest;
+    countedFacets = countedFacets.filter((each) => each !== column);
+    if (opened.includes(column)) return void (opened = opened.filter((each) => each !== column));
+    opened = [...opened, column];
+    if (!data.range || 'problem' in data.verify) return;
+    const search = supportSearch();
+    search.set('facets', column);
+    search.set('charts', '0');
+    const controller = new AbortController();
+    reading.set(column, controller);
+    fetch(`${base}/verify/support?${search}`, { signal: controller.signal })
+      .then(async (response) => {
+        const body = await response.json();
+        if (!response.ok) throw body;
+        extra = { ...extra, [column]: { facet: body.facets[column], labels: body.labels } };
+      })
+      .catch((error: unknown) => {
+        if (controller.signal.aborted) return;
+        const problem = typeof error === 'object' && error !== null && 'code' in error ? (error as Problem) : wyrdProblem('upstream', 'The facet could not be read.');
+        extra = { ...extra, [column]: { problem } };
+      })
+      .finally(() => reading.get(column) === controller && reading.delete(column));
+  }
   const support = $derived(streamed.value);
-  const labels = $derived(support?.labels ?? {});
+  const labels = $derived(Object.assign({}, support?.labels, ...Object.values(extra).map((each) => each.labels)) as Record<string, string>);
+  /** Each open facet's counts: its own read once settled, else the population's support. */
+  const facetOf = (column: string): FacetRailProps | undefined => extra[column]?.facet ?? (countedFacets.includes(column) ? support?.facets[column] : undefined);
+  /** The open facets whose counts are read, as one rail in rail order. */
+  const rail = $derived.by((): FacetRailProps | undefined => {
+    const read = VERIFY_FACETS.filter((column) => (VERIFY_OPEN as readonly string[]).includes(column) || opened.includes(column))
+      .map(facetOf)
+      .filter((facet): facet is FacetRailProps => facet?.result.state === 'populated' || facet?.result.state === 'empty');
+    if (!read.length) return undefined;
+    const facets = read.flatMap((facet) => ('data' in facet.result ? facet.result.data.facets : []));
+    const input = { ...read[0].input, facets: facets.map((facet) => facet.column) };
+    return { input, result: read.every((facet) => facet.result.state === 'empty') ? read[0].result : { state: 'populated', data: { facets } } };
+  });
   const where = $derived(whereText(current));
 
   /** The URL of `next`, on its first page when it reads another list. */
-  const href = (next: ObserveState, shown = data.shown) => {
+  const href = (next: ObserveState) => {
     const search = writeState(moved(current, next));
-    // Another list starts from its first rows; the same list keeps the rows already asked for.
-    if (shown > VERIFY_PAGE && moved(current, next) === next) search.set('shown', String(shown));
     return `${base}/verify${search.size ? `?${search}` : ''}`;
   };
   const go = (next: ObserveState) => goto(href(next), { keepFocus: true, noScroll: true });
@@ -129,13 +183,10 @@
   const zoomedIn = $derived(current.from !== undefined);
   /** Executions under the applied filters and range: the status facet counts every one, in fewer values than a facet reads. */
   const total = $derived.by(() => {
-    if (!support || !('data' in support.facets.result)) return undefined;
-    const statuses = support.facets.result.data.facets.find((facet) => facet.column === 'status');
-    return statuses?.values.rows.reduce((sum, row) => sum + Number(row[1]), 0);
+    const statuses = support?.facets.status?.result;
+    if (!statuses || !('data' in statuses)) return undefined;
+    return statuses.data.facets[0]?.values.rows.reduce((sum, row) => sum + Number(row[1]), 0);
   });
-  /** The list's footer: how many of the counted executions it shows, and the next rows when one read can hold them. */
-  // The total is the population's support; while a newer population's is read, the list neither counts nor pages against the old one.
-  const more = $derived(total === undefined || streamed.pending ? undefined : { total, next: data.shown < Math.min(total, VERIFY_MOST) ? () => void goto(href(current, data.shown + VERIFY_PAGE), { keepFocus: true, noScroll: true }) : undefined });
   /** The Verifier chart's key: each series in its colour; a fourth series only ever counts the rest. */
   const key = (order: readonly string[]) => Object.fromEntries(order.map((name, index) => [name, SERIES[index]]));
   /** How many executions a chart counts, beside its title. */
@@ -205,9 +256,23 @@
     </div>
     <div class="split">
       <div data-panel="facets">
-        {#if support}<Updating pending={streamed.pending}><FacetRail {...support.facets} {labels} link={definition} {actions} onaction={onaction('FacetRail')} /></Updating>{:else}<EmptyState state={streamed.problem ? 'error' : 'loading'} problem={streamed.problem} title={streamed.problem ? undefined : 'Counting the facets'} />{/if}
+        {#if rail}<Updating pending={streamed.pending}><FacetRail {...rail} {labels} link={definition} {actions} onaction={onaction('FacetRail')} /></Updating>{:else if !support}<EmptyState state={streamed.problem ? 'error' : 'loading'} problem={streamed.problem} title={streamed.problem ? undefined : 'Counting the facets'} />{/if}
+        <ul class="facets" aria-label="More facets">
+          {#each VERIFY_FACETS as column (column)}
+            {@const fixed = (VERIFY_OPEN as readonly string[]).includes(column)}
+            {@const open = fixed || opened.includes(column)}
+            {@const facet = open ? facetOf(column) : undefined}
+            {@const problem = extra[column]?.problem ?? (facet && 'problem' in facet.result ? facet.result.problem : undefined)}
+            {#if !fixed || problem}
+              <li>
+                {#if !fixed}<button type="button" class="facet" aria-expanded={open} onclick={() => toggleFacet(column)}>{open ? '−' : '+'} {columnLabel(column)}</button>{:else}<span class="facet">{columnLabel(column)}</span>{/if}
+                {#if problem}<span class="refused">{problem.title} ({problem.code})</span>{:else if open && !facet && support}<span class="counting">Counting…</span>{/if}
+              </li>
+            {/if}
+          {/each}
+        </ul>
       </div>
-      <div data-panel="list"><RecordTable {...verify.list} {labels} {more} {actions} onaction={onaction('RecordTable')} /></div>
+      <div data-panel="list"><RecordTable {...verify.list} {labels} {actions} onaction={onaction('RecordTable')} /></div>
     </div>
   {/if}
 </div>
@@ -380,6 +445,38 @@
   }
   .where a {
     color: var(--muted);
+  }
+  .facets {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    margin: 14px 0 0;
+    padding: 0;
+    list-style: none;
+  }
+  .facet {
+    padding: 4px 0;
+    border: 0;
+    background: none;
+    color: var(--muted);
+    font: 11px var(--font-mono);
+    letter-spacing: 0.06em;
+    text-align: left;
+    text-transform: uppercase;
+    cursor: pointer;
+  }
+  .facet:focus-visible {
+    outline: 2px solid var(--declare);
+  }
+  .counting {
+    display: block;
+    color: var(--muted);
+    font: 12px var(--font-sans);
+  }
+  .refused {
+    display: block;
+    color: var(--danger);
+    font: 12px var(--font-sans);
   }
   .pair {
     display: grid;

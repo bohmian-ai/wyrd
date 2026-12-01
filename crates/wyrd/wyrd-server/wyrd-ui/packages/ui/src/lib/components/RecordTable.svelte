@@ -249,10 +249,19 @@
     onaction?.({ name: 'record.open', input: target });
   }
 
-  /** Open the review sets of `pull`, a pull request column value (`<Repository Card>#<number>`), at the row's own review set. */
-  function openPull(pull: string, generation: unknown) {
-    const at = pull.lastIndexOf('#');
-    onaction?.({ name: 'pull_request.open', input: { repository: pull.slice(0, at), number: Number(pull.slice(at + 1)), ...(typeof generation === 'string' ? { generation } : {}) } });
+  /** Open the reviews of the row's pull request by the provider identity its review record holds, pinned to the generation that admitted the execution. */
+  function openPull(data: QueryResult, row: readonly unknown[]) {
+    const at = (name: string) => row[columnIndex(data, name)];
+    const [host, repository_id, generation] = [at('pr_host'), at('pr_repository_id'), at('review_set')];
+    onaction?.({
+      name: 'pull_request.open',
+      input: {
+        repository: String(at('pr_repository')),
+        number: Number(at('pr_number')),
+        ...(typeof host === 'string' && typeof repository_id === 'string' ? { host, repository_id } : {}),
+        ...(typeof generation === 'string' ? { generation } : {})
+      }
+    });
   }
 
   function onscroll(event: Event) {
@@ -362,7 +371,7 @@
                       {:else if signal === 'executions' && column === 'status'}
                         <StatusMark value={String(value)} title={value === 'not recorded' ? UNSETTLED : undefined} />
                       {:else if signal === 'executions' && column === 'pull_request' && typeof value === 'string'}
-                        <button type="button" class="pull" title="Open the review sets of {value}" onclick={(event) => (event.stopPropagation(), openPull(value, row[columnIndex(rows, 'review_set')]))}>{value}</button>
+                        <button type="button" class="pull" title="Open the review sets of {value}" onclick={(event) => (event.stopPropagation(), openPull(rows, row))}>{value}</button>
                       {:else if signal === 'executions' && column === 'head' && typeof value === 'string'}
                         <span class="id" title={value}>{value.slice(0, 7)}</span>
                       {:else if signal === 'executions' && value === null}

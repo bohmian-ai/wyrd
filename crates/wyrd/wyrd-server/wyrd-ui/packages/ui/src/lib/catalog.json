@@ -2580,6 +2580,12 @@
             "type": "string",
             "minLength": 1,
             "maxLength": 2048
+          },
+          "members": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991,
+            "multipleOf": 50
           }
         },
         "required": [
@@ -2664,7 +2670,7 @@
         },
         {
           "name": "execution.page",
-          "description": "Read the page after the one shown, following the server's opaque cursor.",
+          "description": "Read another page: the next one after the server's opaque cursor, or the selected session source's members from one recorded index.",
           "input": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "anyOf": [
@@ -2704,6 +2710,21 @@
                 },
                 "required": [
                   "feedback"
+                ],
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "members": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": 9007199254740991,
+                    "multipleOf": 50
+                  }
+                },
+                "required": [
+                  "members"
                 ],
                 "additionalProperties": false
               }

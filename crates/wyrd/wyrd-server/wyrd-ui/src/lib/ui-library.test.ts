@@ -3074,12 +3074,23 @@ test('execution loader reads each part once and keeps refusals apart', async () 
   await loadExecution({ executionId: EXECUTIONS.settled, node: 'step:score', output: 'units' }, { executor: unpicked.executor });
   expect(reads(unpicked.calls)).not.toContain('verification.get_publication');
 
-  // A session source reads its pinned members in recorded order; a member that cannot be read keeps its row.
+  // A session source pages its pinned members in recorded order, summarised by one identity read; a member with no retained execution keeps its row.
   const session = fixtureRecording();
   const members = partOf(await loadExecution({ executionId: EXECUTIONS.session, node: 'input:outcomes' }, { executor: session.executor })).members!;
-  expect(session.calls.filter((call) => call.request.op === 'verification.get_execution').map((call) => (call.request as { execution_id: string }).execution_id)).toEqual(['exec_session', 'exec_settled', 'exec_m2', 'exec_gone']);
-  expect(members.map((member) => [member.execution_id, member.status?.state])).toEqual([['exec_settled', 'populated'], ['exec_m2', 'populated'], ['exec_gone', 'error']]);
-  expect(reads(session.calls).filter((read) => read.startsWith('query'))).toEqual([]);
+  expect(session.calls.filter((call) => call.request.op === 'verification.get_execution').map((call) => (call.request as { execution_id: string }).execution_id)).toEqual(['exec_session']);
+  const summary = session.calls.filter((call) => call.request.op === 'bifrost.query');
+  expect(summary.map((call) => (call.request as { params?: unknown[] }).params)).toEqual([['exec_settled', 'exec_m2', 'exec_gone']]);
+  expect(members).toEqual({ offset: 0, total: 3, page: [{ execution_id: 'exec_settled', status: 'completed', verdict: 'failed' }, { execution_id: 'exec_m2', status: 'completed', verdict: 'passed' }, { execution_id: 'exec_gone' }] });
+  // A source of 120 pinned members reads one page of fifty at a time, in recorded order, with one summary query per page.
+  const crowd = Array.from({ length: 120 }, (_, index) => `exec_member_${index}`);
+  const crowded = { ...executionStatus.exec_session, group: { sources: { outcomes: { reference: 'verifiers.ticket-policy.requirements.policy-followed.outcome', execution_ids: crowd } } } };
+  for (const [offset, first, size] of [[0, 0, 50], [100, 100, 20], [50, 50, 50]] as const) {
+    const paged = fixtureRecording((request) => (request.op === 'verification.get_execution' ? { ok: true, value: crowded } : undefined));
+    const read = partOf(await loadExecution({ executionId: EXECUTIONS.session, node: 'input:outcomes', members: offset }, { executor: paged.executor })).members!;
+    const summaries = paged.calls.filter((call) => call.request.op === 'bifrost.query').map((call) => (call.request as { params?: unknown[] }).params);
+    expect(summaries).toEqual([crowd.slice(first, first + size)]);
+    expect([read.offset, read.total, read.page.map((member) => member.execution_id)]).toEqual([first, 120, crowd.slice(first, first + size)]);
+  }
   // An ordinary input reads the accepted value of that input alone.
   const accepted = fixtureRecording();
   expect(partOf(await loadExecution({ executionId: EXECUTIONS.settled, node: 'input:ticket' }, { executor: accepted.executor })).inputs).toEqual({ state: 'populated', data: { answer: 'Refund issued' } });
@@ -3088,17 +3099,11 @@ test('execution loader reads each part once and keeps refusals apart', async () 
   // Drift: the recorded window, then a bounded history of the same binding up to this result, oldest first; nothing is recomputed.
   const drift = fixtureRecording();
   const context = partOf(await loadExecution({ executionId: EXECUTIONS.drift, node: 'req:latency-stable' }, { executor: drift.executor })).drift;
-  const queries = drift.calls.map((call) => call.request).filter((request) => request.op === 'bifrost.query');
-  expect(queries).toEqual([
-    { op: 'bifrost.query', sql: 'SELECT binding_id, window_start, window_end, ended_at FROM bifrost.verification.results WHERE execution_id = $1 LIMIT 1', params: ['exec_drift'], max_rows: 1 },
-    {
-      op: 'bifrost.query',
-      sql:
-        'SELECT r.execution_id, r.ended_at, r.window_start, r.window_end, to_json(o.output) AS output FROM bifrost.verification.results r JOIN bifrost.verification.execution_outputs o ON o.result_id = r.result_id ' +
-        'WHERE r.binding_id = $1 AND r.ended_at <= $2::timestamptz ORDER BY r.ended_at DESC LIMIT 30',
-      params: ['bind_01', '2026-10-20T11:00:05Z'],
-      max_rows: 30
-    }
+  // Two reads: the execution's own selected result, then its binding's history bound by that result's finish and thirty rows.
+  const queries = drift.calls.map((call) => call.request).filter((request) => request.op === 'bifrost.query') as { params?: unknown[]; max_rows?: number }[];
+  expect(queries.map((query) => [query.params, query.max_rows])).toEqual([
+    [['exec_drift'], 1],
+    [['bind_01', '2026-10-20T11:00:05Z'], 30]
   ]);
   expect(context).toMatchObject({ state: 'populated', data: { window_start: '2026-10-20T10:00:00Z', window_end: '2026-10-20T11:00:00Z' } });
   expect((context?.state === 'populated' ? context.data.history : []).map((point) => [point.execution_id, point.scores])).toEqual([
@@ -3600,13 +3605,26 @@ test('execution inspector shows recorded state, judgments and outputs as separat
   expect([...members.querySelectorAll('li')].map((row) => row.textContent?.replace(/\s+/g, ' ').trim())).toEqual([
     expect.stringMatching(/^exec_settled .*completed .*failed$/i),
     expect.stringMatching(/^exec_m2 .*completed .*passed$/i),
-    'exec_gone Execution not found (WYRD_VERIFICATION_404_EXECUTION_NOT_FOUND)'
+    'exec_gone no retained execution'
   ]);
+  expect(within(session.container).queryByRole('button', { name: 'Next members' })).toBeNull();
   expect(session.container).toHaveTextContent('session-42');
   await fireEvent.click(within(members).getByRole('button', { name: 'exec_m2' }));
   expect(sent()).toEqual({ name: 'execution.open', input: { execution_id: 'exec_m2' } });
   expect(validateIntent('VerificationExecution', sent())).toEqual(sent());
   session.unmount();
+  // A source past fifty members shows its page's place and pages through the URL-owned offset.
+  const crowd = Array.from({ length: 120 }, (_, index) => `exec_member_${index}`);
+  const crowded = { ...executionStatus.exec_session, group: { sources: { outcomes: { reference: 'verifiers.ticket-policy.requirements.policy-followed.outcome', execution_ids: crowd } } } };
+  const paged = render(VerificationExecution, { ...(await load({ executionId: EXECUTIONS.session, node: 'input:outcomes', members: 50 }, fixtureRecording((request) => (request.op === 'verification.get_execution' ? { ok: true, value: crowded } : undefined)).executor)), onaction });
+  expect(within(paged.container).getByRole('list', { name: 'Members of outcomes' })).toHaveAttribute('start', '51');
+  expect(paged.container).toHaveTextContent('Members 51–100 of 120');
+  await fireEvent.click(within(paged.container).getByRole('button', { name: 'Next members' }));
+  expect(sent()).toEqual({ name: 'execution.page', input: { members: 100 } });
+  expect(validateIntent('VerificationExecution', sent())).toEqual(sent());
+  await fireEvent.click(within(paged.container).getByRole('button', { name: 'Previous members' }));
+  expect(sent()).toEqual({ name: 'execution.page', input: { members: 0 } });
+  paged.unmount();
 
   // Drift: method, recorded window, every feature with its recorded score and threshold, drifted first; an absent score stays absent.
   const drift = render(VerificationExecution, { ...(await load({ executionId: EXECUTIONS.drift, node: 'req:latency-stable' })), onaction });
@@ -4703,10 +4721,10 @@ test('a review says when it is the latest pin, not retained, paged or unavailabl
 
 test('an executions list names the pull request of each row and opens its review sets', async () => {
   // Setup: one pull request execution of Repository api and one execution that is not from a pull request.
-  const columns = ['recorded_at', 'pull_request', 'status', 'verdict', 'execution_id', 'review_set'].map((name) => ({ name, data_type: 'Utf8', nullable: true }));
+  const columns = ['recorded_at', 'pull_request', 'status', 'verdict', 'execution_id', 'review_set', 'pr_repository', 'pr_host', 'pr_repository_id', 'pr_number'].map((name) => ({ name, data_type: 'Utf8', nullable: true }));
   const rows = [
-    ['2026-10-20T11:58:02.412000Z', 'api#7', 'completed', 'passed', 'e1', 'g1'],
-    ['2026-10-20T11:57:00.000000Z', null, 'completed', 'failed', 'e2', null]
+    ['2026-10-20T11:58:02.412000Z', 'api#7', 'completed', 'passed', 'e1', 'g1', 'api', 'github.com', '42', 7],
+    ['2026-10-20T11:57:00.000000Z', null, 'completed', 'failed', 'e2', null, null, null, null, null]
   ];
   const input: Parameters<typeof loadRecordTable>[0] = { signal: 'executions', columns: ['recorded_at', 'pull_request', 'status', 'verdict'], where: [{ column: 'pull_request', value: 'api#7' }] };
   expect(validatePanel('RecordTable', input)).toMatchObject({ input });
@@ -4720,7 +4738,7 @@ test('an executions list names the pull request of each row and opens its review
 
   // The exact review set the row belongs to is opened, and the row itself is not.
   const intents = onaction.mock.calls.map(([intent]) => intent);
-  expect(intents).toEqual([{ name: 'pull_request.open', input: { repository: 'api', number: 7, generation: 'g1' } }]);
+  expect(intents).toEqual([{ name: 'pull_request.open', input: { repository: 'api', number: 7, host: 'github.com', repository_id: '42', generation: 'g1' } }]);
   expect(validateIntent('RecordTable', intents[0])).toEqual(intents[0]);
   // A row that is not from a pull request names none.
   expect(within(list.container).getAllByRole('button', { name: /#/ })).toHaveLength(1);

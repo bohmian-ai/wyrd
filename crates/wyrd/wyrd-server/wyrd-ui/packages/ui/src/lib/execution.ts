@@ -7,7 +7,7 @@
 import type { CardTypes, VerificationExecutionState } from 'wyrd-ai';
 import { failed, wyrdProblem, type CardRef, type Executor, type Loaded, type Problem, type PublicationText, type QueryResult, type WireRequest, type WireResult } from './contract.js';
 import { fmtBytes } from './format.js';
-import type { ExecutionInput } from './schemas.js';
+import { executionsById, executionsOfBinding, type ExecutionInput } from './schemas.js';
 import { definitionGraph, type DefinitionGraph } from './verifier.js';
 
 interface Context {
@@ -25,11 +25,22 @@ export interface ExecutionDefinition {
   readonly graph: DefinitionGraph;
 }
 
-/** One pinned member of a session source slot, in the recorded order. */
+/** One pinned member of a session source slot: its recorded status and selected verdict, both absent when no execution evidence of it is readable. */
 export interface SessionMember {
   readonly execution_id: string;
-  /** The member's own recorded status; absent beyond the read bound. */
-  readonly status?: Part<VerificationExecutionState>;
+  readonly status?: string;
+  readonly verdict?: string | null;
+}
+
+/** One page of a session source slot's pinned members, in the recorded order. */
+export interface SessionMembers {
+  /** The index of the page's first member in the recorded source. */
+  readonly offset: number;
+  /** How many members the source pinned. */
+  readonly total: number;
+  readonly page: readonly SessionMember[];
+  /** Why the page's statuses could not be read; the recorded members stay listed. */
+  readonly problem?: Problem;
 }
 
 /** One recorded drift result of the same binding. */
@@ -65,8 +76,8 @@ export interface ExecutionData {
   readonly publication?: Part<CardTypes.Publication>;
   /** The selected file publication's text, when it is one file within the preview bound. */
   readonly text?: Part<PublicationText>;
-  /** The pinned members of the selected session source slot. */
-  readonly members?: readonly SessionMember[];
+  /** One page of the pinned members of the selected session source slot. */
+  readonly members?: SessionMembers;
   /** The accepted input declarations, read when an input is selected. */
   readonly inputs?: Part<unknown>;
   /** The drift context of the selected drift requirement. */
@@ -83,7 +94,7 @@ export interface VerificationExecutionProps {
 
 /** The most invocations or publications one page reads; the server's own maximum. */
 export const EXECUTION_PAGE = 200;
-/** The most session members whose own status one load reads. */
+/** The session members one page shows, each status read in one summary query. */
 export const MEMBER_READS = 50;
 /** The most earlier results a drift history reads. */
 export const DRIFT_HISTORY = 30;
@@ -106,11 +117,13 @@ const REVIEW =
   "SELECT repository_policy_ref['name'] AS repository, generation FROM bifrost.github.pull_request_reviews " +
   'WHERE host = $1 AND repository_id = $2 AND pr_number = $3 AND execution_id = $4 LIMIT 1';
 const INPUTS = 'SELECT to_json(inputs) AS inputs FROM bifrost.verification.execution_inputs WHERE execution_id = $1 LIMIT 1';
-const DRIFT_ROW = 'SELECT binding_id, window_start, window_end, ended_at FROM bifrost.verification.results WHERE execution_id = $1 LIMIT 1';
+/** The execution's binding and the window and finish of the result its checkpoint selected. */
+const DRIFT_ROW = `SELECT binding_id, result_id, window_start, window_end, ended_at FROM ${executionsById('$1')}`;
+/** The binding's executions that finished with a selected result by the cutoff, newest first, and the judgments each recorded. */
 const DRIFT_ROWS =
-  'SELECT r.execution_id, r.ended_at, r.window_start, r.window_end, to_json(o.output) AS output ' +
-  'FROM bifrost.verification.results r JOIN bifrost.verification.execution_outputs o ON o.result_id = r.result_id ' +
-  `WHERE r.binding_id = $1 AND r.ended_at <= $2::timestamptz ORDER BY r.ended_at DESC LIMIT ${DRIFT_HISTORY}`;
+  'SELECT executions.execution_id, executions.ended_at, executions.window_start, executions.window_end, to_json(o.output -> \'requirements\') AS requirements ' +
+  `FROM ${executionsOfBinding('$1')} LEFT JOIN bifrost.verification.execution_outputs o ON o.result_id = executions.result_id ` +
+  `WHERE executions.binding_id = $1 AND executions.result_id IS NOT NULL AND executions.ended_at <= $2::timestamptz ORDER BY executions.ended_at DESC, executions.execution_id LIMIT ${DRIFT_HISTORY}`;
 
 /** A Variant column arrives as JSON text or as the value itself. */
 function json(value: unknown): unknown {
@@ -144,19 +157,23 @@ async function readDefinition(state: VerificationExecutionState, one: (request: 
   return { state: 'populated', data: { ref, spec, graph: definitionGraph(spec) } };
 }
 
-/** The recorded window of this execution's result and the earlier results of its binding. */
+/**
+ * The recorded window of the result this execution's checkpoint selected, and
+ * the earlier executions of its binding that finished by that result's end,
+ * each by its own selected result: never whichever result was produced last.
+ */
 async function readDrift(id: string, requirement: string, one: (request: WireRequest) => Promise<WireResult>): Promise<Part<DriftContext>> {
   const own = await one({ op: 'bifrost.query', sql: DRIFT_ROW, params: [id], max_rows: 1 });
   if (!own.ok) return failed(own.problem);
   const row = (own.value as QueryResult).rows[0];
-  if (!row) return { state: 'empty', reason: 'The retained result of this execution is not yet visible. Refresh to read it again.' };
-  const [binding, window_start, window_end, ended] = [text(row[0]), text(row[1]), text(row[2]), text(row[3])];
+  if (!row || row[1] === null) return { state: 'empty', reason: 'The retained result of this execution is not yet visible. Refresh to read it again.' };
+  const [binding, window_start, window_end, ended] = [text(row[0]), text(row[2]), text(row[3]), text(row[4])];
   if (binding === null || ended === null) return { state: 'populated', data: { window_start, window_end, history: [] } };
   const rows = await one({ op: 'bifrost.query', sql: DRIFT_ROWS, params: [binding, ended], max_rows: DRIFT_HISTORY });
   if (!rows.ok) return failed(rows.problem);
   const history = (rows.value as QueryResult).rows.map((each): DriftPoint => {
-    const output = json(each[4]) as { requirements?: readonly CardTypes.RequirementResult[] } | null;
-    const features = output?.requirements?.find((judged) => judged.id === requirement)?.detail?.drift?.features ?? {};
+    const requirements = json(each[4]) as readonly CardTypes.RequirementResult[] | null;
+    const features = requirements?.find((judged) => judged.id === requirement)?.detail?.drift?.features ?? {};
     return {
       execution_id: String(each[0]),
       ended_at: String(each[1]),
@@ -191,7 +208,7 @@ async function readPublication(
  * is recorded yet, or the definition cannot name the recorded steps. The
  * selection adds only what it names: the publication page for
  * the outputs or a step, completed details when asked for or the report is selected and the
- * execution has a result, the open finding's feedback, one publication, one source slot's members, the
+ * execution has a result, the open finding's feedback, one publication, one page of one source slot's members, the
  * accepted inputs, one drift requirement's recorded context, or a pull
  * request execution's Repository Card name. The returned
  * input carries the selection actually shown.
@@ -235,11 +252,7 @@ export async function loadExecution(input: ExecutionInput, context: Context): Pr
     // The open finding's feedback waits only on the details that say whether the report holds it.
     finding ? detailed?.then((details) => readFeedback(id, details, finding, input.feedback, one)) : undefined,
     type === 'step' && input.producer && input.output ? readPublication({ execution_id: id, step_id: node, name: input.output, ...input.producer }, one) : undefined,
-    slot
-      ? context.executor
-          .run(slot.execution_ids.slice(0, MEMBER_READS).map((member) => ({ op: 'verification.get_execution', execution_id: member }) as const), context.signal)
-          .then((reads) => slot.execution_ids.map((member, index): SessionMember => ({ execution_id: member, ...(reads[index] ? { status: part<VerificationExecutionState>(reads[index]) } : {}) })))
-      : undefined,
+    slot ? readMembers(slot.execution_ids, input.members ?? 0, one) : undefined,
     type === 'input' && !slot
       ? one({ op: 'bifrost.query', sql: INPUTS, params: [id], max_rows: 1 }).then(
           (read): Part<unknown> =>
@@ -266,6 +279,26 @@ export async function loadExecution(input: ExecutionInput, context: Context): Pr
       data: { status: state, definition, ...(invocations && { invocations }), ...(publications && { publications }), ...(details && { details }), ...(feedback && { feedback }), ...selected, ...(members && { members }), ...(inputs && { inputs }), ...(drift && { drift }), ...(review && { review }) }
     }
   };
+}
+
+/**
+ * One page of a session source's pinned members from `offset`, in the recorded
+ * order, with their statuses and verdicts from one identity read of the
+ * shared execution source: at most {@link MEMBER_READS} bound IDs, never one
+ * read per member. A member the read does not return has no readable
+ * execution evidence and stays listed without a status.
+ */
+async function readMembers(ids: readonly string[], offset: number, one: (request: WireRequest) => Promise<WireResult>): Promise<SessionMembers> {
+  const start = offset < ids.length ? offset : 0;
+  const shown = ids.slice(start, start + MEMBER_READS);
+  const pinned = [...new Set(shown)];
+  const members = { offset: start, total: ids.length };
+  if (!pinned.length) return { ...members, page: [] };
+  const sql = `SELECT execution_id, status, verdict FROM ${executionsById(pinned.map((_, index) => `$${index + 1}`).join(', '))}`;
+  const read = await one({ op: 'bifrost.query', sql, params: pinned, max_rows: pinned.length });
+  if (!read.ok) return { ...members, page: shown.map((execution_id) => ({ execution_id })), problem: read.problem };
+  const summaries = new Map((read.value as QueryResult).rows.map((row) => [String(row[0]), { status: String(row[1]), verdict: text(row[2]) }]));
+  return { ...members, page: shown.map((execution_id) => ({ execution_id, ...summaries.get(execution_id) })) };
 }
 
 /**

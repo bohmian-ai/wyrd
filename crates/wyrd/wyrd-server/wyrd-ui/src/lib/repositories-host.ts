@@ -81,8 +81,8 @@ export function undeclaredHref(base: string, repositoryId: string, back?: string
 
 /** The range a Repository's activity reads, and Verify opens with. */
 export const ACTIVITY_LAST = '30d';
-/** The executions of one Repository Card, every version. */
-export const activityWhere = (name: string): HostFilter[] => [{ column: 'subject_kind', value: 'Repository' }, { column: 'subject_name', value: name }];
+/** The executions of one Repository Card, every version: the shared source's Repository-family identity. */
+export const activityWhere = (name: string): HostFilter[] => [{ column: 'repository', value: name }];
 
 /** Verify, filtered to one Repository's executions over the same range. */
 export function verifyHref(base: string, name: string): string {

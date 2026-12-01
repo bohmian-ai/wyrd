@@ -2871,7 +2871,7 @@ connected('a tenant connects GitHub from Settings, reads its Repository Cards ap
     await page.goto(detailUrl);
     await activity.getByRole('link', { name: 'View all in Verify' }).click();
     await page.waitForURL(/\/verify\?/);
-    expect(JSON.parse(new URL(page.url()).searchParams.get('where') ?? '[]')).toEqual([{ column: 'subject_kind', value: 'Repository' }, { column: 'subject_name', value: 'api' }]);
+    expect(JSON.parse(new URL(page.url()).searchParams.get('where') ?? '[]')).toEqual([{ column: 'repository', value: 'api' }]);
     await expect.poll(() => page.getByRole('region', { name: 'executions rows' }).locator('tbody tr').count()).toBe(2);
     await page.goto(detailUrl);
     await page.getByRole('button', { name: 'Verifier definition' }).click();

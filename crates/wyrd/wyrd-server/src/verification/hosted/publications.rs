@@ -6,7 +6,9 @@
 //! publication first decides and audits the accepted caller's File
 //! permission, as every verification File operation does; a JSON value
 //! creates no File. A call that already committed recovers its stored
-//! receipt before touching scratch or storage.
+//! receipt before touching scratch or storage; any other `/work`
+//! publication is new storage, admitted against the tenant's
+//! object-storage budget before any File work.
 //! Otherwise content is frozen under the workspace's writer lock, each file
 //! stored as a verification File by the storage owner's validated
 //! server-side put, its inventory fact recorded in the background, and only
@@ -118,7 +120,8 @@ impl<'a> Publications<'a> {
     /// Publish the `/work` file or directory at `path` under `call`'s name:
     /// decide the accepted caller's File permission, as every other
     /// verification File operation does, then return the stored receipt
-    /// when this call already committed it, otherwise freeze it, complete
+    /// when this call already committed it, otherwise admit the new Files
+    /// against the tenant's object-storage budget, freeze it, complete
     /// every file as a verification File, then commit its manifest. An
     /// interrupted or refused publication commits nothing. The freeze runs on
     /// `work`, the attempt's tracked host work.
@@ -126,6 +129,8 @@ impl<'a> Publications<'a> {
     /// # Errors
     /// Returns the [`WyrdError::PermissionDeniedRbac`] refusal before any
     /// File work when the caller holds no `verifier:run` grant,
+    /// `WYRD_USAGE_429_BUDGET_EXCEEDED` before any File work when an
+    /// exhausted explicit `reject` object-storage budget refuses new Files,
     /// [`Workspace::freeze`]'s refusals, a `publication_size` refusal for a
     /// file over the file limit, an invocation failure when a File cannot
     /// complete, and [`Self::accept`]'s refusals.
@@ -153,6 +158,15 @@ impl<'a> Publications<'a> {
         if let Some(receipt) = self.receipt(call, &arguments, probe)? {
             return receipt;
         }
+        // Each new File is a standalone object; a committed receipt above
+        // replays without new storage.
+        self.state
+            .admit(
+                self.caller.data_tenant_id,
+                &[wyrd_spec::tenant_policy::BudgetedResource::ObjectStorage],
+            )
+            .await
+            .map_err(|error| tool_error(&error))?;
         // The frozen copy stays charged until every file is retained.
         let (frozen, _charge) = workspace.freeze(path, work).await?;
         let (files, directories, directory) = match frozen {

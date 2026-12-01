@@ -569,7 +569,8 @@ async fn startup_refresh_measures_budget_tenants_and_the_cache_follows_changes()
 /// OTLP export at the Gate, naming only that source's violation, whatever
 /// the other source says: an operator `reject` is not lifted by the
 /// tenant's `allow_and_report`, nor a tenant `reject` by the operator's,
-/// and with neither rejecting the export is accepted.
+/// and with neither rejecting the export is accepted. While the export is
+/// refused, the tenant administrator still reads and writes its policy.
 ///
 /// # Panics
 /// Panics when a write fails or an export's admission differs.
@@ -653,6 +654,24 @@ async fn either_source_rejects_new_ingress_whatever_the_other_reports() {
 
     compose("reject", "allow_and_report").await;
     assert_eq!(refused_by(export().await), [json!("operator")]);
+    let (status, current) = tenant(&srv, &admin, Method::GET, "/v1/tenant/policy", None).await;
+    assert_eq!(status, StatusCode::OK, "reads stay available: {current}");
+    let (status, body) = tenant(
+        &srv,
+        &admin,
+        Method::PUT,
+        "/v1/tenant/policy/resources",
+        Some(json!({
+            "expected_revision": current["revision"],
+            "resources": ingress("allow_and_report"),
+        })),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "tenant policy administration stays available: {body}"
+    );
     compose("allow_and_report", "reject").await;
     assert_eq!(refused_by(export().await), [json!("tenant")]);
     compose("allow_and_report", "allow_and_report").await;

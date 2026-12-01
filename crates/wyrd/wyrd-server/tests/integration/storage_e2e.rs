@@ -19,6 +19,7 @@ use wyrd_client::storage::WyrdStorageClient;
 use wyrd_client::transport::HttpTransport;
 use wyrd_client::transport::config::HttpConfig;
 use wyrd_client::transport::credential::ResolvedCredential;
+use wyrd_server::components::storage::inventory::ObjectInventory;
 use wyrd_server::config::ServerTarget;
 use wyrd_spec::DataTenantId;
 use wyrd_spec::auth::Sha256Hex;
@@ -594,10 +595,11 @@ fn assert_capacity_refusal(error: &WyrdError) {
 }
 
 /// An exhausted object-capacity `reject` budget refuses new Card
-/// registration, upload authorization and File planning, while uploads
-/// authorized before exhaustion transfer and complete, a completed File is
-/// still reused, and reads stay available; an exhausted `allow_and_report`
-/// budget admits the same new work.
+/// registration, upload authorization, part-URL minting and File planning,
+/// while uploads authorized before exhaustion transfer and complete, their
+/// completion records the accepted bytes in the object inventory, a
+/// completed File is still reused, and reads stay available; an exhausted
+/// `allow_and_report` budget admits the same new work.
 ///
 /// # Panics
 /// Panics when new work is admitted under `reject`, refused with another
@@ -715,6 +717,18 @@ async fn exhausted_object_capacity_refuses_new_storage_and_finishes_accepted_upl
         .await
         .expect("a completed File needs no new storage");
     assert!(reused.uploads.is_empty(), "the completed File is reused");
+    let refused = client
+        .request_json::<(), serde_json::Value>(
+            reqwest::Method::POST,
+            &format!(
+                "/v1/cards/upload/{}/part-url?part_number=1",
+                accepted.upload_id
+            ),
+            None,
+        )
+        .await
+        .expect_err("a new part URL is new transfer authorization");
+    assert_capacity_refusal(&refused);
 
     for (upload_id, plan, key) in [
         (
@@ -732,6 +746,25 @@ async fn exhausted_object_capacity_refuses_new_storage_and_finishes_accepted_upl
             .upload_artifact(upload_id, plan, content.to_vec(), key)
             .await
             .expect("an upload authorized before exhaustion completes");
+    }
+    srv.flush_bifrost().await.expect("the inventory publishes");
+    let recorded = ObjectInventory::new(srv.state())
+        .card_objects(srv.data_tenant_id(), &card_uid)
+        .await
+        .expect("the inventory reads");
+    for path in ["accepted/declared.bin", "accepted/second.bin"] {
+        let file = recorded
+            .files
+            .get(path)
+            .unwrap_or_else(|| panic!("{path} is inventoried: {:?}", recorded.files));
+        assert_eq!(
+            (file.sha256.as_str(), file.size_bytes),
+            (
+                sha256_b64(content).as_str(),
+                i64::try_from(content.len()).expect("size fits")
+            ),
+            "completion records the accepted bytes of {path}"
+        );
     }
     let destination = NamedTempFile::new().expect("download destination");
     let download: DownloadInitResponse = client

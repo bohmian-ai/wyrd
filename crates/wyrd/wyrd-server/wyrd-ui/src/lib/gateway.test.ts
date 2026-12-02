@@ -1,21 +1,30 @@
 import { fireEvent, render } from '@testing-library/svelte';
 import { expect, test, vi } from 'vitest';
-import type { Executor, WireRequest } from 'wyrd-ai-ui/loaders';
-import { draftOf, shapeOverview, windowOf } from './gateway';
+import type { Executor, Problem, QueryResult, WireRequest } from 'wyrd-ai-ui/loaders';
+import { MODEL_PAGE, draftOf, windowOf } from './gateway';
 import { actions, load } from '../routes/t/[tenantKey]/settings/(admin)/gateway/+page.server';
+import { load as gatewayLoad } from '../routes/t/[tenantKey]/settings/(admin)/gateway/+layout.server';
 import { load as layoutLoad } from '../routes/t/[tenantKey]/settings/(admin)/+layout.server';
 import OverviewTab from '../routes/t/[tenantKey]/settings/(admin)/gateway/Overview.svelte';
 import ControlsTab from '../routes/t/[tenantKey]/settings/(admin)/gateway/Controls.svelte';
 import DeploymentsTab from '../routes/t/[tenantKey]/settings/(admin)/gateway/Deployments.svelte';
 
+type Query = Extract<WireRequest, { op: 'bifrost.query' }>;
 /** Every Bifrost read the Gateway pages issue, per executor batch. */
 const batches: WireRequest[][] = [];
 const empty = { columns: [], rows: [], terminal: { outcome: 'success', row_count: 0, warnings: [] } };
+/** A result with `columns` and `rows`. */
+const result = (columns: string[], rows: unknown[][]): QueryResult => ({ ...empty, columns: columns.map((name) => ({ name })), rows }) as never;
+/** What the stub answers each read; when it answers nothing, a count answers one zero row, as Bifrost does, and anything else no rows. */
+let answer: (read: Query) => QueryResult | Problem | undefined = () => undefined;
 const executor: Executor = {
   run: async (requests) => {
     batches.push([...requests]);
-    // A count answers one row, as Bifrost does; the grouped scan answers none.
-    return requests.map((request) => ({ ok: true, value: request.op === 'bifrost.query' && request.sql.startsWith('SELECT count(*)') ? { ...empty, columns: [{ name: 'unpriced' }], rows: [[0]] } : empty })) as never;
+    return requests.map((request) => {
+      const read = request as Query;
+      const answered = answer(read) ?? (read.sql.startsWith('SELECT count(*)') ? result(['unpriced'], [[0]]) : (empty as never));
+      return 'code' in answered ? { ok: false, problem: answered } : { ok: true, value: answered };
+    }) as never;
   }
 };
 vi.mock('wyrd-ai-ui/node', () => ({ nodeExecutor: () => executor }));
@@ -89,8 +98,9 @@ function session(calls: string[], overrides: Record<string, unknown> = {}) {
   };
 }
 /**
- * Load the Settings layout and then one Gateway tab as SvelteKit does on a full
- * render, counting every REST call and executor batch both make.
+ * Load the Settings and Gateway layouts and then one Gateway tab as SvelteKit
+ * does on a full render, counting every REST call and executor batch they
+ * make, streamed reads included.
  */
 async function visit(search: string, overrides: Record<string, unknown> = {}) {
   batches.length = 0;
@@ -100,36 +110,97 @@ async function visit(search: string, overrides: Record<string, unknown> = {}) {
   vi.useFakeTimers({ now: NOW, toFake: ['Date'] });
   const layout = await layoutLoad({ locals: { browserSession } } as never);
   const layoutCalls = calls.splice(0);
-  const data = await load({ locals: { browserSession }, url, request: new Request(url), parent: async () => layout } as never);
+  const gateway = (await gatewayLoad({ locals: { browserSession }, url, request: new Request(url), untrack: <T>(fn: () => T) => fn() } as never)) as Record<string, unknown>;
+  const data = await load({ locals: { browserSession }, url, request: new Request(url), parent: async () => ({ ...layout, ...gateway }) } as never);
   vi.useRealTimers();
-  return { data: data as Record<string, unknown>, calls, layoutCalls, reads: batches.flat() };
+  const merged = { ...layout, ...gateway, ...data } as Record<string, unknown>;
+  await settled(merged);
+  return { data: merged, calls, layoutCalls, reads: batches.flat() as Query[] };
 }
+/** Wait for every promise `data` streams, at its top level or in `overview`. */
+const settled = (data: Record<string, unknown>) => Promise.all([...Object.values(data), ...Object.values((data.overview as object | null) ?? {})].filter((value) => value instanceof Promise));
+/** Load only the Overview page's model table at `search`, as a table page link does: no layout reruns. */
+async function pageOnly(search: string) {
+  batches.length = 0;
+  const calls: string[] = [];
+  const url = new URL(`http://ui.test/t/acme/settings/gateway${search}`);
+  const browserSession = session(calls);
+  const data = (await load({ locals: { browserSession }, url, request: new Request(url), parent: () => Promise.reject(new Error('the page reran its parents')) } as never)) as Record<string, unknown>;
+  const models = await (data.models as Promise<{ value: { rows: { deployment: string; model: string }[]; next: unknown; previous: unknown; tokens: unknown } }>);
+  return { models: models.value, calls, reads: batches.flat() as Query[] };
+}
+/** Model-table summary rows for `deployment-000…` models, as the summary read answers them. */
+const summaryRows = (count: number, first = 0) =>
+  result(
+    ['deployment', 'model', 'requests', 'failed', 'refused', 'unpriced', 'p95_seconds'],
+    Array.from({ length: count }, (_, i) => [`d-${String(first + i).padStart(3, '0')}`, 'm', 3, 1, 1, 1, 0.25])
+  );
+const isSummary = (read: Query) => read.sql.includes('AS p95_seconds FROM');
+const isTokens = (read: Query) => read.sql.startsWith('WITH amounts');
+const isModelCosts = (read: Query) => read.sql.includes('GROUP BY 1, 2, 3');
 
-test('each Gateway tab reads one administration view, and Overview one scan of its calls', async () => {
+test('each Gateway tab reads one administration view; Overview reads seven flat statements and pages its table in three', async () => {
+  answer = (read) => (isSummary(read) ? summaryRows(MODEL_PAGE + 1) : undefined) as never;
   const overview = await visit('?range=24h&deployment=openai');
   expect(overview.calls).toEqual(['GET /admin/gateway/views/overview']);
-  // One executor batch of one query: the calls are scanned once, for every figure.
-  expect(batches).toHaveLength(1);
-  expect(overview.reads).toHaveLength(1);
-  const [read] = overview.reads;
-  if (read.op !== 'bifrost.query') throw new Error('not a query');
+  // Four range panels, the table page, then one token batch and one cost batch for its shown models: each its own read.
+  expect(batches.map((batch) => batch.length)).toEqual([1, 1, 1, 1, 1, 1, 1]);
   const window = windowOf('24h', NOW);
-  expect(read.sql.match(/FROM bifrost\.gateway\.calls/g)).toHaveLength(1);
-  expect(read.sql).toContain('FROM bifrost.gateway.calls WHERE started_at >= $1::timestamptz AND started_at < $2::timestamptz AND requested_deployment = $3');
-  // The deployment filter is bound, never interpolated.
-  expect(read.sql).not.toContain("'openai'");
-  expect(read.params).toEqual([new Date(window.from).toISOString(), new Date(window.to).toISOString(), 'openai', '1 hour']);
-  expect(read.max_rows).toBeLessThanOrEqual(5_000);
-  expect(read.sql).toContain('GROUP BY GROUPING SETS ((at), (deployment, model), (deployment, model, currency), (currency), ())');
-  // One marker row per call feeds counts, costs and exact percentiles; usage rows feed only token sums.
-  expect(read.sql).toContain('unnest(array_prepend(NULL, usage)) AS u');
-  expect(read.sql).toContain('count(*) FILTER (WHERE u IS NULL) AS requests');
-  expect(read.sql).toContain('percentile_cont(0.5) WITHIN GROUP (ORDER BY CASE WHEN u IS NULL THEN latency_s END) AS p50');
-  expect(read.sql).toContain("FILTER (WHERE u['unit'] = 'tokens' AND u['dimension'] = 'input_tokens') AS VARCHAR) AS input_tokens");
-  expect(read.sql).not.toMatch(/approx_/);
-  // Without a deployment the scan reads every deployment's calls.
+  const [from, to] = [new Date(window.from).toISOString(), new Date(window.to).toISOString()];
+  for (const read of overview.reads) {
+    expect(read.max_bytes).toBe(4 * 1024 * 1024);
+    expect(read.sql.match(/FROM bifrost\.gateway\.calls/g)).toHaveLength(1);
+    expect(read.sql).not.toMatch(/GROUPING|array_prepend|percentile_cont\(0/);
+    // The deployment filter is bound, never interpolated.
+    expect(read.sql).not.toContain("'openai'");
+    expect(read.params?.slice(0, 2)).toEqual([from, to]);
+  }
+  const [tiles, costs, outcomes, latency, summary, tokens, modelCosts] = overview.reads;
+  expect(tiles).toMatchObject({ params: [from, to, 'openai'], max_rows: 1 });
+  expect(tiles.sql).toContain('requested_deployment = $3');
+  expect(costs).toMatchObject({ params: [from, to, 'openai'], max_rows: 5_000 });
+  for (const chart of [outcomes, latency]) {
+    expect(chart).toMatchObject({ params: [from, to, '1 hour', 'openai'], max_rows: 24 });
+    expect(chart.sql).toContain('date_bin($3::interval, started_at, $1::timestamptz)');
+    expect(chart.sql).toContain('requested_deployment = $4');
+  }
+  expect(latency.sql).toContain('approx_percentile_cont(');
+  expect(summary).toMatchObject({ params: [from, to, 'openai'], max_rows: MODEL_PAGE + 1 });
+  expect(summary.sql).toContain(`ORDER BY deployment, model LIMIT ${MODEL_PAGE + 1}`);
+  // Only the token batch expands usage; both batches bind exactly the 50 shown models.
+  expect(overview.reads.filter((read) => read.sql.includes('unnest('))).toEqual([tokens]);
+  for (const batch of [tokens, modelCosts]) expect(batch.params).toHaveLength(2 + 2 * MODEL_PAGE);
+  expect(modelCosts.max_rows).toBe(5_000);
+  const page = await (overview.data.models as Promise<{ value: { rows: unknown[]; next: unknown; previous: unknown } }>);
+  expect(page.value).toMatchObject({ next: ['d-049', 'm'], previous: null });
+  expect(page.value.rows).toHaveLength(MODEL_PAGE);
+
+  // Without a deployment every read covers every deployment.
   const all = await visit('?range=24h');
-  expect(all.reads[0].op === 'bifrost.query' && all.reads[0].sql).not.toContain('requested_deployment = $3');
+  expect(all.reads.slice(0, 5).some((read) => read.sql.includes('requested_deployment = $'))).toBe(false);
+
+  // The next page reruns only the table: its summary over the cursor's frozen window, then the two batches.
+  const cursor = JSON.stringify([window.to, 'd-049', 'm']);
+  answer = (read) => (isSummary(read) ? summaryRows(2, 50) : undefined) as never;
+  const next = await pageOnly(`?range=24h&deployment=openai&after=${encodeURIComponent(cursor)}`);
+  expect(next.calls).toEqual([]);
+  expect(next.reads).toHaveLength(3);
+  expect(next.reads[0].params).toEqual([from, to, 'openai', 'd-049', 'm']);
+  expect(next.reads[0].sql).toContain("(requested_deployment > $4 OR (requested_deployment = $4 AND requested_model['model'] > $5))");
+  expect(next.models).toMatchObject({ next: null, previous: ['d-050', 'm'] });
+  // A page before a model reads backward and shows its rows in order; the first page has no previous page.
+  answer = (read) => (isSummary(read) ? result(['deployment', 'model'], summaryRows(MODEL_PAGE).rows.toReversed() as unknown[][]) : undefined) as never;
+  const back = await pageOnly(`?range=24h&before=${encodeURIComponent(JSON.stringify([window.to, 'd-050', 'm']))}`);
+  expect(back.reads[0].sql).toContain('ORDER BY deployment DESC, model DESC');
+  expect(back.models.rows.map((row) => row.deployment).slice(0, 2)).toEqual(['d-000', 'd-001']);
+  expect(back.models).toMatchObject({ previous: null, next: ['d-049', 'm'] });
+  // An empty page reads no batch, and a failed token batch leaves the page with tokens unknown, never zero.
+  answer = () => undefined;
+  expect((await pageOnly('?range=24h')).reads).toHaveLength(1);
+  answer = (read) => (isSummary(read) ? summaryRows(1) : isTokens(read) ? { code: 'WYRD_SERVER_503_SERVICE_UNAVAILABLE', title: 'Unavailable', status: 503 } : isModelCosts(read) ? result(['deployment', 'model', 'currency', 'amount'], [['d-000', 'm', 'USD', '0.25'], ['d-000', 'm', 'EUR', '0.10']]) : undefined) as never;
+  const partial = await pageOnly('?range=24h');
+  expect(partial.models).toMatchObject({ rows: [{ deployment: 'd-000', requests: 3, p95: 0.25, tokens: null, costs: [{ currency: 'USD', amount: '0.25' }, { currency: 'EUR', amount: '0.10' }] }], tokens: { status: 503 } });
+  answer = () => undefined;
 
   const deployments = await visit('?tab=deployments&after=gemini');
   expect(deployments.calls).toEqual(['GET /admin/gateway/views/deployments?after=gemini']);
@@ -163,47 +234,42 @@ test('a stored subject beyond the first page of choices is named in one batch', 
   expect(data.principals).toEqual([{ id: PRINCIPAL, label: 'Batch runner' }]);
 });
 
-test('Overview totals come from SQL rows, keep currencies apart, and leave empty buckets as gaps', () => {
+test('Overview keeps currencies apart, leaves empty buckets as gaps, and shows each failed read in its own panel', async () => {
   const window = windowOf('24h', NOW);
-  const columns = ['g_at', 'g_model', 'g_currency', 'at', 'deployment', 'model', 'currency', 'requests', 'failed', 'refused', 'unpriced', 'cost', 'input_tokens', 'output_tokens', 'cache_read_input_tokens', 'p50', 'p95'].map((name) => ({ name }));
   const at = new Date(window.from + 3_600_000).toISOString().replace('Z', '');
-  const calls = {
-    ...empty,
-    columns,
-    rows: [
-      [0, 1, 1, at, null, null, null, 5, 1, 1, 0, null, '400', null, null, 0.5, 2.5],
-      [1, 0, 1, null, 'openai', 'gpt-4o', null, 5, 1, 1, 2, null, '400', null, null, 0.5, 2.5],
-      [1, 0, 0, null, 'openai', 'gpt-4o', 'USD', 3, 0, 0, 0, '0.25', '300', null, null, 0.5, 2],
-      [1, 0, 0, null, 'openai', 'gpt-4o', 'EUR', 1, 0, 0, 0, '0.10', '100', null, null, 0.5, 2],
-      [1, 1, 0, null, null, null, 'USD', 3, 0, 0, 0, '0.25', '300', null, null, null, null],
-      [1, 1, 0, null, null, null, 'EUR', 1, 0, 0, 0, '0.10', '100', null, null, null, null],
-      [1, 1, 1, null, null, null, null, 5, 1, 1, 2, null, '400', null, null, 0.5, 2.5]
-    ]
-  };
-  const overview = shapeOverview('24h', window, calls as never);
-  expect(overview.totals).toEqual({ requests: 5, failed: 1, refused: 1, unpriced: 2 });
-  expect(overview.costs).toEqual([
-    { currency: 'USD', amount: '0.25' },
-    { currency: 'EUR', amount: '0.10' }
-  ]);
-  expect(overview.models).toMatchObject([{ deployment: 'openai', model: 'gpt-4o', requests: 5, p95: 2.5, tokens: { input_tokens: 400 }, costs: [{ currency: 'USD' }, { currency: 'EUR' }] }]);
-  expect(overview.timeline.x).toHaveLength(24);
-  expect(overview.timeline.succeeded.slice(0, 3)).toEqual([null, 3, null]);
-
-  const page = render(OverviewTab, { data: { tab: 'overview', now: NOW, range: '24h', deployment: null, deployments: [], problem: null, recording, overview, overviewProblem: null }, here: () => '?', to: () => '/' } as never);
-  expect(page.getByTestId('gateway-stats')).toHaveTextContent('Known cost, USD');
+  answer = (read) =>
+    (read.sql.startsWith('SELECT count(*) AS requests')
+      ? result(['requests', 'failed', 'refused', 'unpriced'], [[5, 1, 1, 2]])
+      : read.sql.startsWith('SELECT currency')
+        ? result(['currency', 'amount'], [['EUR', '0.10'], ['USD', '0.25']])
+        : read.sql.includes('AS succeeded')
+          ? result(['at', 'succeeded', 'failed', 'refused'], [[at, 3, 1, 1]])
+          : read.sql.includes('AS p50_seconds')
+            ? { code: 'WYRD_PERMISSION_403_DENIED_RBAC', title: 'Denied', status: 403 }
+            : isSummary(read)
+              ? summaryRows(1)
+              : isTokens(read)
+                ? result(['deployment', 'model', 'input_tokens', 'output_tokens', 'cache_read_input_tokens'], [['d-000', 'm', '400', null, '0']])
+                : undefined) as never;
+  const { data } = await visit('?range=24h');
+  answer = () => undefined;
+  const page = render(OverviewTab, { data, here: (change: Record<string, string | null>) => `?${new URLSearchParams(Object.entries(change).filter((entry): entry is [string, string] => entry[1] !== null))}`, to: () => '/' } as never);
+  const stats = await page.findByTestId('unpriced');
+  expect(stats).toHaveTextContent('2Unpriced calls · cost unknown');
   expect(page.getByTestId('gateway-stats')).toHaveTextContent('Known cost, EUR');
-  expect(page.getByTestId('unpriced')).toHaveTextContent('2Unpriced calls · cost unknown');
+  expect(page.getByTestId('gateway-stats')).toHaveTextContent('Known cost, USD');
+  // One refused chart is its own problem; the other chart, the tiles and the table still show.
+  expect(await page.findByTestId('latency-problem')).toHaveTextContent("You can't read Gateway calls");
+  expect(page.queryByTestId('outcomes-problem')).toBeNull();
+  expect(page.getByRole('region', { name: 'Latency' })).toHaveTextContent('call start to completion');
+  const row = (await page.findByRole('region', { name: 'Usage by deployment and model' })).querySelector('tr[data-model="m"]');
+  // Tokens: a missing dimension is unknown, a recorded zero is zero; no cost row means unknown, never zero.
+  expect(row).toHaveTextContent('400—0');
+  expect(row?.querySelector('[data-testid="cost"]')).toHaveTextContent('Unknown');
+  expect(page.queryByTestId('models-next')).toBeNull();
+  // The range links start the model table over.
+  for (const link of page.getByRole('navigation', { name: 'Range' }).querySelectorAll('a')) expect(link.getAttribute('href')).not.toMatch(/after|before/);
   page.unmount();
-
-  // A refused read is its problem, never zero.
-  const refused = render(OverviewTab, {
-    data: { tab: 'overview', now: NOW, range: '24h', deployment: null, deployments: [], problem: null, recording, overview: null, overviewProblem: { code: 'WYRD_PERMISSION_403_DENIED_RBAC', title: 'Denied', status: 403 } },
-    here: () => '?',
-    to: () => '/'
-  } as never);
-  expect(refused.getByTestId('overview-problem')).toHaveTextContent("You can't read Gateway calls");
-  expect(refused.queryByTestId('gateway-stats')).toBeNull();
 });
 
 test('Overview shows this server recording health from its view, and the view refusal instead of any figure', async () => {
@@ -215,14 +281,15 @@ test('Overview shows this server recording health from its view, and the view re
   expect(page.getByTestId('recording-dropped')).toHaveTextContent('2 · last 24 Nov 2026, 13:20 UTC · reason shed');
   page.unmount();
 
-  const quiet = render(OverviewTab, { data: { ...data, recording: { staged: 0, dropped: 0 } }, here: () => '?', to: () => '/' } as never);
+  const overview = data.overview as { view: object };
+  const quiet = render(OverviewTab, { data: { ...data, overview: { ...overview, view: { ...overview.view, recording: { staged: 0, dropped: 0 } } } }, here: () => '?', to: () => '/' } as never);
   expect(quiet.getByTestId('recording-staged')).toHaveTextContent('0 · last never on this server');
   expect(quiet.getByTestId('recording-dropped')).toHaveTextContent('0 · last never on this server');
   expect(quiet.getByTestId('recording-dropped')).not.toHaveTextContent('reason');
   quiet.unmount();
 
   const failed = render(OverviewTab, {
-    data: { ...data, deployments: null, recording: null, problem: { code: 'WYRD_SERVER_503_SERVICE_UNAVAILABLE', title: 'Unavailable', status: 503 } },
+    data: { ...data, overview: { ...(data.overview as object), view: { problem: { code: 'WYRD_SERVER_503_SERVICE_UNAVAILABLE', title: 'Unavailable', status: 503 } } } },
     here: () => '?',
     to: () => '/'
   } as never);
@@ -315,7 +382,7 @@ test('a select pages past its first 200 choices one bounded owner read per More,
   expect(loaded.data).toMatchObject({ next: 'openai', principalsNext: 'p-200' });
   const overview = await visit('', { '/admin/gateway/views/overview': { deployments: ['d-200'], next: 'd-200', recording } });
   expect(overview.calls).toEqual(['GET /admin/gateway/views/overview']);
-  expect(overview.data).toMatchObject({ deployments: ['d-200'], next: 'd-200' });
+  expect(overview.data).toMatchObject({ overview: { view: { deployments: ['d-200'], next: 'd-200' } } });
 
   const principals = await submit('more', { list: 'principals', after: 'p-200' });
   expect(principals.calls).toEqual(['GET /principals/choices?after=p-200']);

@@ -46,6 +46,10 @@ export const day: QueryResult = {
 };
 export const timeseries: ChartInput = { type: 'timeseries', title: 'Latency', sql: 'SELECT at, model, p95 FROM t WHERE at >= $1::timestamptz AND at < $2::timestamptz', unit: 'ms', x: 'at', y: ['p95'], series: 'model' };
 export const card = { kind: 'Model', name: 'ranker', version: '1.4.2' } as const satisfies CardRef;
+/** When the fixture executor's exact Card reads say each Card was registered. */
+export const REGISTERED = '2026-10-19T14:02:00Z';
+/** An exact Card read's answer: the Card and its server-recorded times. */
+export const exact = (card: RegisteredCard) => ({ card, created_at: REGISTERED, updated_at: REGISTERED });
 export const registered = {
   apiVersion: 'wyrd/v1',
   kind: 'Model',
@@ -476,6 +480,7 @@ function emptied(value: unknown): unknown {
   if ('rows' in object) return { ...(object as unknown as QueryResult), rows: [], terminal: terminal(0) };
   if ('items' in object) return { items: [], next_cursor: null };
   if ('artifacts' in object) return { artifacts: [] };
+  if ('card' in object && 'created_at' in object) return { ...object, card: emptied(object.card) };
   if ('metadata' in object) return { ...object, relationships: { outbound_refs: [] }, status: { phase: 'active', prompt: { variables: [], media_variables: [] } } };
   return value;
 }
@@ -854,7 +859,7 @@ export const fixtureExecutor: Executor = {
         switch (request.op) {
           case 'cards.get_by_ref': {
             const found = cardByRef(request.card_ref);
-            return found ? { ok: true, value: found } : { ok: false, problem: notFound };
+            return found ? { ok: true, value: exact(found) } : { ok: false, problem: notFound };
           }
           case 'cards.lookup':
             return { ok: true, value: lookup(request) };

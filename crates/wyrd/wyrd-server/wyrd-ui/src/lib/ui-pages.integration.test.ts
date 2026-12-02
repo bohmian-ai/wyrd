@@ -1847,6 +1847,10 @@ test('authenticated card browsing and prompt comparison', async ({ ui }) => {
   await expect.poll(() => definition.textContent()).toContain('Cite the policy section you rely on.');
   expect(await page.getByRole('region', { name: 'Variables', exact: true }).textContent()).toMatch(/ticket.*tone/);
   expect(await page.getByRole('region', { name: 'Used by', exact: true }).textContent()).toContain(`${agent.name}@1.0.0`);
+  // The closed header still says when the server registered this exact version, from the same exact Card read.
+  const registered = page.locator('.meta time');
+  expect(await registered.locator('xpath=..').textContent()).toMatch(/^registered /);
+  expect(Date.now() - Date.parse((await registered.getAttribute('datetime')) ?? '')).toBeLessThan(3_600_000);
   // The overview compares nothing; the Versions tab lists the family highest first, and a comparison starts only once a version is chosen.
   expect(await page.getByRole('region', { name: /^Changes from/ }).count()).toBe(0);
   const sections = page.getByRole('navigation', { name: `${prompt.name} sections` });

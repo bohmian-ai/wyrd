@@ -8,6 +8,7 @@ import type { CardRelationships, CardTypes, PromptSpec } from 'wyrd-ai';
 import {
   failed,
   wyrdProblem,
+  type CardRead,
   type CardRef,
   type CardSummary,
   type Executor,
@@ -147,14 +148,21 @@ export async function loadCardInventory(input: CardInventoryInput, context: Cont
 type Read<T> = Extract<Loaded<T>, { state: 'populated' | 'denied' | 'error' }>;
 
 /**
- * Read one exact Card, once per load context: the Card and its outbound
- * relationships. The Cards referencing it are paged through `cards.related`.
+ * Read one exact Card, once per load context: the Card with its outbound
+ * relationships, and when the server registered it. The Cards referencing it
+ * are paged through `cards.related`.
  */
-export function readCard(ref: CardRef, context: Context): Promise<Read<RegisteredCard>> {
+export function readExactCard(ref: CardRef, context: Context): Promise<Read<CardRead>> {
   return shared(context, `card\n${ref.kind}\n${ref.name}\n${ref.version}\n${ref.uid ?? ''}`, async () => {
     const [read] = await context.executor.run([{ op: 'cards.get_by_ref', card_ref: ref }], context.signal);
     return read.ok ? { state: 'populated' as const, data: read.value } : failed(read.problem);
   });
+}
+
+/** The exact Card alone, from the same once-per-context read as {@link readExactCard}. */
+export async function readCard(ref: CardRef, context: Context): Promise<Read<RegisteredCard>> {
+  const read = await readExactCard(ref, context);
+  return read.state === 'populated' ? { state: 'populated', data: read.data.card } : read;
 }
 
 /** The most refs and UIDs one `cards.lookup` names. */

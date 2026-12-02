@@ -5,7 +5,7 @@
  * and refused on its own; nothing is recomputed, awaited or resubmitted.
  */
 import type { CardTypes, VerificationExecutionState } from 'wyrd-ai';
-import { failed, wyrdProblem, type CardRef, type Executor, type Loaded, type Problem, type PublicationText, type QueryResult, type WireRequest, type WireResult } from './contract.js';
+import { failed, wyrdProblem, type CardRead, type CardRef, type Executor, type Loaded, type Problem, type PublicationText, type QueryResult, type WireRequest, type WireResult } from './contract.js';
 import { fmtBytes } from './format.js';
 import { executionsById, executionsOfBinding, type ExecutionInput } from './schemas.js';
 import { definitionGraph, type DefinitionGraph } from './verifier.js';
@@ -150,7 +150,8 @@ async function readDefinition(state: VerificationExecutionState, one: (request: 
     read = await one({ op: 'cards.get_by_uid', kind: 'Verifier', card_uid: uid });
   }
   if (!read.ok) return failed(read.problem);
-  const card = read.value as CardTypes.RegisteredCard;
+  // The exact read answers with the Card and its times; the UID read with the Card alone.
+  const card = state.result ? (read.value as CardRead).card : (read.value as CardTypes.RegisteredCard);
   if (card.kind !== 'Verifier') return { state: 'error', problem: wyrdProblem('validation', `${card.metadata.name}@${card.metadata.version} is a ${card.kind} Card, not a Verifier`) };
   const spec = card.spec as CardTypes.VerifierSpec;
   const ref = { kind: 'Verifier', name: card.metadata.name, version: card.metadata.version, uid: card.metadata.uid } as CardRef;

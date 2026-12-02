@@ -121,9 +121,20 @@ export interface TableListing {
 /** A table description as JSON carries it: the exact table version stays the server's decimal string. */
 export type TableDescriptionWire = Omit<TableDescription, 'table_version'> & { readonly table_version: string };
 
+/**
+ * One exact Card as the server's exact read returns it: the envelope and its
+ * server-recorded registration and update times, which the envelope itself
+ * does not carry.
+ */
+export interface CardRead {
+  readonly card: RegisteredCard;
+  readonly created_at: string;
+  readonly updated_at: string;
+}
+
 /** The response each read produces, keyed by its operation. */
 export interface WireResponses {
-  'cards.get_by_ref': RegisteredCard;
+  'cards.get_by_ref': CardRead;
   'cards.list': ListCardsResponse;
   'cards.list_artifacts': ArtifactInventoryResponse;
   'bifrost.query': QueryResult;

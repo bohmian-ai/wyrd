@@ -172,6 +172,7 @@ import {
   denied,
   DRIFT_VERIFIER,
   driftReport,
+  exact,
   executionDetails,
   executionStatus,
   findingFeedback,
@@ -492,17 +493,18 @@ test('TASK-003: Validated portable rendering', async () => {
   const headerLink = (intent: ActionIntent) => `#${intent.name}:${JSON.stringify(intent.input)}`;
   const closedHeader = render(CardHeader, {
     input: { cardRef: card, tabs: [{ id: 'overview', label: 'Overview' }, { id: 'runs', label: 'Runs' }], tab: 'runs' },
-    result: { state: 'populated', data: { card: registered } },
+    result: { state: 'populated', data: { registered: '2026-10-19T14:02:00Z', card: registered } },
     link: headerLink
   });
   expect(closedHeader.getByRole('link', { name: 'Choose another version of ranker' })).toHaveAttribute('href', '#card.versions:{}');
   expect(closedHeader.queryByRole('navigation', { name: 'Versions of ranker' })).toBeNull();
+  expect(closedHeader.container.querySelector('time')).toHaveAttribute('datetime', '2026-10-19T14:02:00Z');
   expect(closedHeader.getByRole('link', { name: 'Runs' })).toHaveAttribute('aria-current', 'page');
   expect(closedHeader.getByRole('link', { name: 'Overview' })).toHaveAttribute('href', '#card.tab:{"tab":"overview"}');
   closedHeader.unmount();
   const header = render(CardHeader, {
     input: { cardRef: card, tabs: [{ id: 'overview', label: 'Overview' }, { id: 'runs', label: 'Runs' }], tab: 'runs', chooser: {} },
-    result: { state: 'populated', data: { card: { ...registered, status: { phase: 'active' } } as never, versions: { state: 'populated', data: { items: [summary('2.0.0'), summary('1.4.1', 'deprecated')], next: 'cursor-2' } } } },
+    result: { state: 'populated', data: { registered: '2026-10-19T14:02:00Z', card: { ...registered, status: { phase: 'active' } } as never, versions: { state: 'populated', data: { items: [summary('2.0.0'), summary('1.4.1', 'deprecated')], next: 'cursor-2' } } } },
     link: headerLink
   });
   expect(header.getByRole('heading', { level: 2 })).toHaveTextContent('ranker');
@@ -514,7 +516,7 @@ test('TASK-003: Validated portable rendering', async () => {
   expect(header.getByRole('link', { name: 'v2.0.0' })).toHaveAttribute('href', `#card.version:${JSON.stringify({ card_ref: { ...card, version: '2.0.0' } })}`);
   expect(header.getByRole('link', { name: 'More versions' })).toHaveAttribute('href', '#card.versions:{"cursor":"cursor-2"}');
   expect(header.getByRole('link', { name: 'Close the versions of ranker' })).toHaveAttribute('href', '#card.tab:{"tab":"runs"}');
-  expect(header.container).not.toHaveTextContent('registered');
+  expect(header.container).toHaveTextContent(/registered \S/);
   await fireEvent.click(header.getByRole('button', { name: 'Copy uid' }));
   expect(writeText).toHaveBeenCalledWith('card_01HX');
   expect(await header.findByText('Copied')).toBeInTheDocument();
@@ -526,7 +528,7 @@ test('TASK-003: Validated portable rendering', async () => {
   expect(await header.findByText('Copy failed')).toBeInTheDocument();
   header.unmount();
   // A Data Card runs no workload, so its header offers no Open in Observe.
-  const dataHeader = render(CardHeader, { input: { cardRef: { ...card, kind: 'Data' } }, result: { state: 'populated', data: { card: { ...registered, kind: 'Data' } as never } }, onaction: vi.fn() });
+  const dataHeader = render(CardHeader, { input: { cardRef: { ...card, kind: 'Data' } }, result: { state: 'populated', data: { registered: '2026-10-19T14:02:00Z', card: { ...registered, kind: 'Data' } as never } }, onaction: vi.fn() });
   expect(dataHeader.queryByRole('button', { name: /Open in Observe/ })).toBeNull();
   await fireEvent.click(dataHeader.getByRole('button', { name: 'Copy ref' }));
   expect(writeText).toHaveBeenLastCalledWith('Data/ranker@1.4.2');
@@ -534,7 +536,7 @@ test('TASK-003: Validated portable rendering', async () => {
   expect(fmtCardRef({ ...card, uid: 'card_01HX' })).toBe('Model/ranker@1.4.2#card_01HX');
   expect(fmtCardRef({ ...card, uid: null })).toBe('Model/ranker@1.4.2');
   expect(fmtCardRef(card)).toBe('Model/ranker@1.4.2');
-  const noVersions = render(CardHeader, { input: { cardRef: card, chooser: {} }, result: { state: 'populated', data: { card: registered, versions: { state: 'denied', problem: denied } } } });
+  const noVersions = render(CardHeader, { input: { cardRef: card, chooser: {} }, result: { state: 'populated', data: { registered: '2026-10-19T14:02:00Z', card: registered, versions: { state: 'denied', problem: denied } } } });
   expect(noVersions.container).toHaveTextContent('versions unavailable: Forbidden (WYRD_AUTH_403_FORBIDDEN)');
   expect(noVersions.getByRole('heading', { level: 2 })).toHaveTextContent('ranker');
   noVersions.unmount();
@@ -644,7 +646,7 @@ test('TASK-003: Dependent loads and safe actions', async () => {
   expect(refusedCard.calls.map((call) => call.request.op)).toEqual(['cards.get_by_ref']);
 
   // A closed chooser reads only the Card; an open one reads one page of the family, highest precedence first.
-  const paged = recording((request) => (request.op === 'cards.get_by_ref' ? { ok: true, value: registered } : { ok: true, value: { items: [summary('2.0.0')], next_cursor: 'cursor-2' } as never }));
+  const paged = recording((request) => (request.op === 'cards.get_by_ref' ? { ok: true, value: exact(registered) } : { ok: true, value: { items: [summary('2.0.0')], next_cursor: 'cursor-2' } as never }));
   const closed = await loadCardHeader({ cardRef: card }, { executor: paged.executor });
   expect(paged.calls.map((call) => call.request.op)).toEqual(['cards.get_by_ref']);
   expect(closed.result).toMatchObject({ state: 'populated', data: { card: registered } });
@@ -655,7 +657,7 @@ test('TASK-003: Dependent loads and safe actions', async () => {
     { op: 'cards.list', kind: 'Model', name: 'ranker', include_prerelease: true, order: 'version_desc', limit: 50, cursor: 'cursor-1' }
   ]);
   expect(opened.result).toMatchObject({ state: 'populated', data: { versions: { state: 'populated', data: { items: [{ version: '2.0.0' }], next: 'cursor-2' } } } });
-  const unlisted = await loadCardHeader({ cardRef: card, chooser: {} }, { executor: recording((request) => (request.op === 'cards.list' ? { ok: false, problem: denied } : { ok: true, value: registered })).executor });
+  const unlisted = await loadCardHeader({ cardRef: card, chooser: {} }, { executor: recording((request) => (request.op === 'cards.list' ? { ok: false, problem: denied } : { ok: true, value: exact(registered) })).executor });
   expect(unlisted.result).toMatchObject({ state: 'populated', data: { versions: { state: 'denied' } } });
 
   // Authored SQL is never rewritten; only referenced range binds are sent.
@@ -753,7 +755,7 @@ test('TASK-003: Dependent loads and safe actions', async () => {
 
   // CardHeader version and tab controls show their host-reported state and never send during pending.
   const tabs = [{ id: 'overview', label: 'Overview' }, { id: 'runs', label: 'Runs' }];
-  const listed = { state: 'populated', data: { card: registered, versions: { state: 'populated', data: { items: [summary('1.4.2'), summary('1.4.1')] } } } } as const;
+  const listed = { state: 'populated', data: { card: registered, registered: '2026-10-19T14:02:00Z', versions: { state: 'populated', data: { items: [summary('1.4.2'), summary('1.4.1')] } } } } as const;
   const headerAction = vi.fn();
   // The host's reference carries this version's uid; a different version never inherits it.
   const pinned = { ...card, uid: 'card_01HX' };
@@ -806,7 +808,7 @@ test('TASK-003: Dependent loads and safe actions', async () => {
     abort.signal
   );
   expect(results).toEqual([
-    { ok: true, value: registered },
+    { ok: true, value: { card: registered, created_at: '', updated_at: '' } },
     { ok: false, problem: { code: 'WYRD_VALA_413_QUERY_RESULT_TOO_LARGE', title: 'Query result too large', status: 413, detail: undefined } },
     { ok: false, problem: { ...denied, detail: undefined } }
   ]);
@@ -915,6 +917,13 @@ test('execution reads run as the existing SDK, HTTP and MCP operations', async (
     const httpAuth = vi.fn(async () => Response.json({ card: registered }));
     expect((await nodeExecutor({ serverUrl: 'http://wyrd.test', httpAuth } as never).run([requests[0]]))[0]).toEqual({ ok: true, value: registered });
     expect(httpAuth).toHaveBeenCalledWith('http://wyrd.test/v1/cards/by-uid/Verifier/card_1');
+    // The exact read is the existing by-ref route and keeps the server's registration time; a UID the answer does not carry is refused.
+    const answer = { card: registered, created_at: '2026-10-19T14:02:00Z', updated_at: '2026-10-19T14:02:00Z' };
+    const byRef = vi.fn(async () => Response.json(answer));
+    const exactRef = { kind: 'Model', name: 'a b', version: '1.0.0' } as const;
+    expect((await nodeExecutor(client, byRef).run([{ op: 'cards.get_by_ref', card_ref: exactRef }]))[0]).toEqual({ ok: true, value: answer });
+    expect(byRef).toHaveBeenCalledWith('/cards/by-ref?kind=Model&name=a+b&version=1.0.0');
+    expect((await nodeExecutor(client, byRef).run([{ op: 'cards.get_by_ref', card_ref: { ...exactRef, uid: 'another' } }]))[0]).toMatchObject({ ok: false, problem: { code: 'WYRD_SPEC_404_NOT_FOUND' } });
   } finally {
     connect.mockRestore();
   }
@@ -2438,9 +2447,9 @@ test('exact card detail preserves relationships files and action outcomes', asyn
   await waitFor(() => expect(held.calls).toHaveLength(2));
   expect(held.calls[0].signal?.aborted).toBe(true);
   expect(held.calls[1].request).toEqual({ op: 'cards.get_by_ref', card_ref: { ...PROMPT, version: '1.1.0' } });
-  pending[1]({ ok: true, value: prompts['1.1.0'] });
+  pending[1]({ ok: true, value: exact(prompts['1.1.0']) });
   await waitFor(() => expect(view.container).toHaveTextContent('sha256:1.1.0'));
-  pending[0]({ ok: true, value: prompts['1.0.0'] });
+  pending[0]({ ok: true, value: exact(prompts['1.0.0']) });
   await tick();
   expect(view.container).not.toHaveTextContent('sha256:1.0.0');
 });
@@ -2474,19 +2483,19 @@ test('prompt definitions and comparisons preserve authored forms', async () => {
   // Multimodal and long content stay readable; an absent system message says so.
   const long = 'x'.repeat(5000);
   const media = { ...prompts['1.0.0'], spec: { provider: 'anthropic', model: 'claude', messages: [{ role: 'user', content: [{ type: 'text', text: long }, { type: 'image', source: '${media:photo}' }] }] } };
-  const multimodal = render(PromptMessages, await loadPromptMessages({ cardRef: PROMPT }, { executor: recording(() => ({ ok: true, value: media as never })).executor }));
+  const multimodal = render(PromptMessages, await loadPromptMessages({ cardRef: PROMPT }, { executor: recording(() => ({ ok: true, value: exact(media as never) })).executor }));
   expect(multimodal.container).toHaveTextContent('No system message.');
   expect(within(multimodal.container).getByRole('region', { name: 'Message 1' })).toHaveTextContent('[image] ${media:photo}');
   expect(within(multimodal.container).getByRole('region', { name: 'Message 1' }).textContent).toContain(long);
   // Only Prompt references validate; a non-Prompt answer is an error, not a reinterpreted spec.
   expect(validatePanel('PromptMessages', { cardRef: card })).toMatchObject({ code: 'WYRD_SPEC_400_VALIDATION' });
-  expect((await loadPromptMessages({ cardRef: PROMPT }, { executor: recording(() => ({ ok: true, value: agent })).executor })).result.state).toBe('error');
+  expect((await loadPromptMessages({ cardRef: PROMPT }, { executor: recording(() => ({ ok: true, value: exact(agent) })).executor })).result.state).toBe('error');
 
   // Variables are the server's status.prompt derivation, in its order.
   const variables = await loadPromptVariables({ cardRef: PROMPT }, { executor: reads.executor });
   expect(variables.result).toEqual({ state: 'populated', data: [{ name: 'ticket', kind: 'text' }, { name: 'tone', kind: 'text' }] });
   const withMedia = { ...prompts['1.0.0'], status: { phase: 'active', prompt: { variables: [], media_variables: ['photo'] } } };
-  expect((await loadPromptVariables({ cardRef: PROMPT }, { executor: recording(() => ({ ok: true, value: withMedia as never })).executor })).result).toEqual({ state: 'populated', data: [{ name: 'photo', kind: 'media' }] });
+  expect((await loadPromptVariables({ cardRef: PROMPT }, { executor: recording(() => ({ ok: true, value: exact(withMedia as never) })).executor })).result).toEqual({ state: 'populated', data: [{ name: 'photo', kind: 'media' }] });
   expect((await loadPromptVariables({ cardRef: PROMPT }, { executor: stateExecutors.empty })).result).toMatchObject({ state: 'empty', reason: 'This Prompt renders with no variables.' });
   expect(within(render(PromptVariables, variables).container).getAllByRole('row')).toHaveLength(3);
 
@@ -2605,7 +2614,7 @@ test('prompt definitions and comparisons preserve authored forms', async () => {
   expect(validateIntent('VersionDiff', { name: 'prompt.compare', input: { other_version: '1.0.0', other_uid: olderUid } })).toEqual({ name: 'prompt.compare', input: { other_version: '1.0.0', other_uid: olderUid } });
 
   // A Prompt records no telemetry, so its header offers no Open in Observe.
-  const promptHeader = render(CardHeader, { input: { cardRef: PROMPT }, result: { state: 'populated', data: { card: prompts['1.1.0'] } }, onaction });
+  const promptHeader = render(CardHeader, { input: { cardRef: PROMPT }, result: { state: 'populated', data: { registered: '2026-10-19T14:02:00Z', card: prompts['1.1.0'] } }, onaction });
   expect(within(promptHeader.container).queryByRole('button', { name: /Open in Observe/ })).toBeNull();
 
   // No Prompt component reads telemetry.
@@ -2910,7 +2919,7 @@ test('verifier definition and bindings stay truthful across hosts and states', a
   }
   expect((await loadVerifierDefinition({ cardRef: { ...VERIFIER, version: '9.9.9' } }, { executor: fixtureExecutor })).result).toEqual({ state: 'error', problem: notFound });
   expect(render(VerifierDefinition, { input: { cardRef: VERIFIER }, result: { state: 'loading' } }).container).toHaveTextContent('Loading the definition of ticket-policy@1.1.0');
-  const wrongKind = await loadVerifierDefinition({ cardRef: VERIFIER }, { executor: recording(() => ({ ok: true, value: agent })).executor });
+  const wrongKind = await loadVerifierDefinition({ cardRef: VERIFIER }, { executor: recording(() => ({ ok: true, value: exact(agent) })).executor });
   expect(wrongKind.result).toMatchObject({ state: 'error', problem: { code: 'WYRD_SPEC_400_VALIDATION', detail: 'ticket-policy@1.1.0 is a Agent Card, not a Verifier' } });
   for (const name of ['VerifierDefinition', 'RunsOn'] as const) {
     expect(validatePanel(name, { cardRef: PROMPT })).toMatchObject({ code: 'WYRD_SPEC_400_VALIDATION' });
@@ -2999,9 +3008,9 @@ test('verifier definition and bindings stay truthful across hosts and states', a
   await view.rerender({ doc: one('1.1.0'), executor: held.executor });
   await waitFor(() => expect(held.calls).toHaveLength(2));
   expect(held.calls[0].signal?.aborted).toBe(true);
-  pending[1]({ ok: true, value: verifiers['ticket-policy@1.1.0'] });
+  pending[1]({ ok: true, value: exact(verifiers['ticket-policy@1.1.0']) });
   await waitFor(() => expect(view.container).toHaveTextContent('A support ticket follows the refund policy.'));
-  pending[0]({ ok: true, value: verifiers['ticket-policy@1.0.0'] });
+  pending[0]({ ok: true, value: exact(verifiers['ticket-policy@1.0.0']) });
   await tick();
   expect(view.container).not.toHaveTextContent('A support ticket carries an answer.');
   expect(view.container.querySelector('[data-node="step:summarise"]')).toBeInTheDocument();
@@ -3072,7 +3081,7 @@ test('execution loader reads each part once and keeps refusals apart', async () 
   // A refused Card or output read is its own part; recorded progress is still read, because it is the only list of steps left to select.
   const noCard = partOf(await loadExecution({ executionId: EXECUTIONS.settled, node: 'outputs' }, { executor: fixtureRecording((request) => (request.op === 'cards.get_by_ref' || request.op === 'verification.list_publications' ? { ok: false, problem: denied } : undefined)).executor }));
   expect([noCard.definition.state, noCard.invocations?.state, noCard.publications?.state]).toEqual(['denied', 'populated', 'denied']);
-  const wrongKind = partOf(await loadExecution({ executionId: EXECUTIONS.settled }, { executor: fixtureRecording((request) => (request.op === 'cards.get_by_ref' ? { ok: true, value: agent } : undefined)).executor }));
+  const wrongKind = partOf(await loadExecution({ executionId: EXECUTIONS.settled }, { executor: fixtureRecording((request) => (request.op === 'cards.get_by_ref' ? { ok: true, value: exact(agent) } : undefined)).executor }));
   expect(wrongKind.definition).toMatchObject({ state: 'error', problem: { code: 'WYRD_SPEC_400_VALIDATION' } });
 
   // One publication is read by its exact producer; without a producer nothing is read. Cursors pass through opaque.
@@ -4304,7 +4313,7 @@ test('a Repository Card shows the viewed version apart from the selected policy,
   expect(render(RepositoryPolicy, empty).container).toHaveTextContent('Version 0.3.0 declares verifier = []. Pull requests start no automatic verification; GitHub access is unaffected.');
   // A version the server has no Repository status for shows its policy and says its readiness is unavailable.
   const unstated = { ...repositories['payments-api@1.4.0'], status: { phase: 'active' } };
-  const noStatus = await loadRepositoryPolicy({ cardRef: selected }, { executor: fixtureRecording((request) => (request.op === 'cards.get_by_ref' ? { ok: true, value: unstated as never } : undefined)).executor });
+  const noStatus = await loadRepositoryPolicy({ cardRef: selected }, { executor: fixtureRecording((request) => (request.op === 'cards.get_by_ref' ? { ok: true, value: exact(unstated as never) } : undefined)).executor });
   expect(noStatus.result).toMatchObject({ state: 'populated', data: { access: 'unavailable', bindings: [{ name: 'pr-review' }, { name: 'dependency-audit' }] } });
   expect((noStatus.result as { data: object }).data).not.toHaveProperty('readiness');
   expect(render(RepositoryPolicy, noStatus).container).toHaveTextContent('This version carries no Repository status.');

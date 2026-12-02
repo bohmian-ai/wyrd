@@ -2685,7 +2685,7 @@ test('Query failure states: a denied run, a missing recording and an unprofiled 
   failed.unmount();
 });
 
-import { notFound, summary } from '$lib/ui-fixtures';
+import { exact, notFound, summary } from '$lib/ui-fixtures';
 
 test('Home reads Bifrost a fixed number of times, each read pruned by its time column', async () => {
   const { load: loadHome } = await import('../routes/t/[tenantKey]/+page.server');
@@ -2738,7 +2738,7 @@ test('a Service, Model, Data or Prompt overview reads only its Card, its manifes
     run: (batch, signal) => {
       requests.push(...batch);
       const [first] = batch;
-      if (first.op === 'cards.get_by_ref' && first.card_ref.kind === 'Data') return Promise.resolve([{ ok: true, value: data }]) as never;
+      if (first.op === 'cards.get_by_ref' && first.card_ref.kind === 'Data') return Promise.resolve([{ ok: true, value: exact(data as never) }]) as never;
       return fixtureExecutor.run(batch, signal);
     }
   };

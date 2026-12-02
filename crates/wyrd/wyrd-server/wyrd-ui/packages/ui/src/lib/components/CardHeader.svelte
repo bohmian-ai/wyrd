@@ -9,7 +9,7 @@
   import type { Snippet } from 'svelte';
   import { navigation, type ActionIntent, type ActionProps, type ActionState, type CardRef, type IntentLink } from '../contract.js';
   import type { CardHeaderProps } from '../loaders.js';
-  import { fmtCardRef, fmtShortId } from '../format.js';
+  import { fmtAgo, fmtCardRef, fmtInstant, fmtShortId, parseInstant } from '../format.js';
   import ActionButton from './ActionButton.svelte';
   import ActionNote from './ActionNote.svelte';
   import EmptyState from './EmptyState.svelte';
@@ -32,6 +32,7 @@
     return typeof declared === 'string' && declared.trim() ? declared : undefined;
   });
   const versions = $derived(result.state === 'populated' ? result.data.versions : undefined);
+  const registered = $derived(result.state === 'populated' ? result.data.registered : undefined);
   const ref = $derived<CardRef | undefined>(card && { kind: card.kind, name: card.metadata.name, version: input.cardRef.version });
   const phase = $derived(card?.status?.phase);
   const tab = $derived(input.tab ?? input.tabs?.[0]?.id);
@@ -106,6 +107,9 @@
               uid {fmtShortId(card.metadata.uid)}
               <button type="button" class="icon" aria-label="Copy uid" onclick={() => copy(card.metadata.uid ?? '')}>⧉</button>
             </span>
+          {/if}
+          {#if registered}
+            <span>registered <time datetime={registered} title={fmtInstant(parseInstant(registered))}>{fmtAgo(parseInstant(registered))}</time></span>
           {/if}
           {#if copied}<span role="status">{copied}</span>{/if}
         </p>

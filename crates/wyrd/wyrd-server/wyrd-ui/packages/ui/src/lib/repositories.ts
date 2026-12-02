@@ -239,7 +239,7 @@ function projectToml(card: RegisteredCard): string {
 export async function loadRepositoryPolicy(input: RepositoryPolicyInput, context: Context): Promise<RepositoryPolicyProps> {
   const [read] = await context.executor.run([{ op: 'cards.get_by_ref', card_ref: input.cardRef }], context.signal);
   if (!read.ok) return { input, result: failed(read.problem) };
-  const card = read.value;
+  const { card } = read.value;
   if (card.kind !== 'Repository')
     return { input, result: { state: 'error', problem: wyrdProblem('validation', `${input.cardRef.name}@${input.cardRef.version} is a ${card.kind} Card, not a Repository`) } };
   const status = repositoryOf(card);
@@ -350,6 +350,6 @@ export async function resolveRepository(name: string, context: Context): Promise
   if (!version) return wyrdProblem('notFound', `No readable Repository Card is named ${name}.`);
   const [read] = await context.executor.run([{ op: 'cards.get_by_ref', card_ref: { kind: 'Repository', name, version: version.version } }], context.signal);
   if (!read.ok) return read.problem;
-  const { host, repository_id } = specOf(read.value);
+  const { host, repository_id } = specOf(read.value.card);
   return host && repository_id ? { host, repository_id } : wyrdProblem('notFound', `Repository ${name}@${version.version} names no provider repository.`);
 }

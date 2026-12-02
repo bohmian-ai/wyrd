@@ -31,7 +31,7 @@ import {
   type TraceWaterfallProps
 } from './observe.js';
 import {
-  readCard,
+  readExactCard,
   readVersions,
   loadArtifactTable,
   loadCardFacts,
@@ -100,8 +100,12 @@ export interface ChartProps {
 /** Props of `CardHeader`. */
 export interface CardHeaderProps {
   readonly input: CardHeaderInput;
-  /** The Card, and once the chooser is open its page of the family's versions, which has its own state. */
-  readonly result: Loaded<{ readonly card: RegisteredCard; readonly versions?: Loaded<VersionPage> }>;
+  /**
+   * The Card, when the server registered it (from the same exact read), and
+   * once the chooser is open its page of the family's versions, which has its
+   * own state.
+   */
+  readonly result: Loaded<{ readonly card: RegisteredCard; readonly registered: string; readonly versions?: Loaded<VersionPage> }>;
 }
 
 /** Props of each catalog component. */
@@ -246,12 +250,12 @@ export async function loadChart(input: ChartInput, context: LoadContext): Promis
  * own versions state.
  */
 export async function loadCardHeader(input: CardHeaderInput, context: LoadContext): Promise<CardHeaderProps> {
-  const read = await readCard(input.cardRef, context);
+  const read = await readExactCard(input.cardRef, context);
   if (read.state !== 'populated') return { input, result: read };
-  const card = read.data;
-  if (!input.chooser) return { input, result: { state: 'populated', data: { card } } };
+  const { card, created_at: registered } = read.data;
+  if (!input.chooser) return { input, result: { state: 'populated', data: { card, registered } } };
   const versions = await readVersions({ kind: card.kind, name: card.metadata.name }, input.chooser.cursor, context);
-  return { input, result: { state: 'populated', data: { card, versions } } };
+  return { input, result: { state: 'populated', data: { card, registered, versions } } };
 }
 
 /** Validation failure of a panel input, naming the component and the failing field. */

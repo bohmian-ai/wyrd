@@ -11,8 +11,9 @@ use std::process::ExitCode;
 
 use clap::{Args, Subcommand};
 use wyrd_client::analytics::{
-    Analytics, AnalyticsAssetId, AnalyticsAssetKind, AssetPageQuery, CardName, CardUid, ExecuteDashboardRequest,
-    ExecutionSelections, ListAnalyticsAssetsQuery, ListAssetAccessQuery, RoleBindingId,
+    Analytics, AnalyticsAssetId, AnalyticsAssetKind, AssetPageQuery, CardName, CardUid,
+    ExecuteDashboardRequest, ExecutionSelections, ListAnalyticsAssetsQuery, ListAssetAccessQuery,
+    RoleBindingId,
 };
 
 use crate::card::print_json;

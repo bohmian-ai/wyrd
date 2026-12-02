@@ -191,7 +191,10 @@ mod pg_tests {
             "references",
             &analytics(&["references", "--id", &id], &base, &editor).await,
         );
-        assert_eq!(references["references"][0]["from"]["id"], chart["summary"]["id"]);
+        assert_eq!(
+            references["references"][0]["from"]["id"],
+            chart["summary"]["id"]
+        );
         assert_eq!(references["hidden"], 0);
         assert!(references.get("next_cursor").is_none(), "{references}");
         for verb in ["revisions", "references"] {

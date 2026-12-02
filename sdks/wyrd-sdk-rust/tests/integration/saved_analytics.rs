@@ -8,8 +8,7 @@ use secrecy::ExposeSecret as _;
 use wyrd_ai::WyrdError;
 use wyrd_ai::analytics::{
     AccessLevel, Analytics, AnalyticsDefinition, AssetPageQuery, AssetRevisionRef, BindingSubject,
-    ChartDefinition,
-    ChartQuery, CreateAnalyticsAssetRequest, DashboardDefinition, DashboardPanel,
+    ChartDefinition, ChartQuery, CreateAnalyticsAssetRequest, DashboardDefinition, DashboardPanel,
     ExecuteAnalyticsRequest, ExecuteDashboardDefinitionRequest, ExecuteDashboardRequest,
     ExecutionOutcome, ExecutionSelections, ExecutionTarget, GrantAssetAccessRequest,
     ListAnalyticsAssetsQuery, PanelChart, PanelLayout, ParameterBinding, PrincipalKindTag,
@@ -342,11 +341,20 @@ async fn engineer_pages_an_assets_revisions_and_references() {
     assert_eq!(first.revisions[0].revision, 52);
     let after = first.next_cursor.clone().expect("a second page");
     let second = author
-        .revisions(&id, &AssetPageQuery { after: Some(after.clone()) })
+        .revisions(
+            &id,
+            &AssetPageQuery {
+                after: Some(after.clone()),
+            },
+        )
         .await
         .expect("second revision page");
     assert_eq!(
-        second.revisions.iter().map(|r| r.revision).collect::<Vec<_>>(),
+        second
+            .revisions
+            .iter()
+            .map(|r| r.revision)
+            .collect::<Vec<_>>(),
         [2, 1]
     );
     assert_eq!(second.next_cursor, None);
@@ -363,17 +371,25 @@ async fn engineer_pages_an_assets_revisions_and_references() {
                 .id,
         );
     }
-    charts.sort_by_key(|chart| chart.as_uuid());
+    charts.sort_by_key(wyrd_ai::analytics::AnalyticsAssetId::as_uuid);
     let page = author
         .references(&id, &AssetPageQuery::default())
         .await
         .expect("first reference page");
     assert_eq!((page.references.len(), page.hidden), (50, 0));
     let rest = author
-        .references(&id, &AssetPageQuery { after: page.next_cursor.clone() })
+        .references(
+            &id,
+            &AssetPageQuery {
+                after: page.next_cursor.clone(),
+            },
+        )
         .await
         .expect("second reference page");
-    assert_eq!((rest.references.len(), rest.next_cursor.as_deref()), (1, None));
+    assert_eq!(
+        (rest.references.len(), rest.next_cursor.as_deref()),
+        (1, None)
+    );
     assert_eq!(
         page.references
             .iter()
@@ -392,7 +408,10 @@ async fn engineer_pages_an_assets_revisions_and_references() {
         level: AccessLevel::Read,
         include_dependencies: true,
     };
-    author.grant(&charts[7], &grant).await.expect("shares one chart");
+    author
+        .grant(&charts[7], &grant)
+        .await
+        .expect("shares one chart");
     let seen = teammate
         .references(&id, &AssetPageQuery::default())
         .await

@@ -994,9 +994,16 @@ mod pg_tests {
             .await
             .expect("revisions explain");
         let found = scans(&plan);
-        assert!(found.iter().all(|(kind, ..)| kind != "Sort" && kind != "Seq Scan"), "{plan}");
         assert!(
-            found.iter().any(|(_, _, index)| index == "analytics_asset_revisions_pkey"),
+            found
+                .iter()
+                .all(|(kind, ..)| kind != "Sort" && kind != "Seq Scan"),
+            "{plan}"
+        );
+        assert!(
+            found
+                .iter()
+                .any(|(_, _, index)| index == "analytics_asset_revisions_pkey"),
             "{plan}"
         );
 
@@ -1012,10 +1019,7 @@ mod pg_tests {
                 .bind(false)
                 .bind(&families[..]);
             if page {
-                query = query
-                    .bind(Some(Uuid::nil()))
-                    .bind(Some(1_i32))
-                    .bind(51_i64);
+                query = query.bind(Some(Uuid::nil())).bind(Some(1_i32)).bind(51_i64);
             }
             let (Json(plan),) = query
                 .fetch_one(&mut **conn.transaction())
@@ -1028,7 +1032,10 @@ mod pg_tests {
                 indexes.contains(&&Value::from("analytics_asset_references_by_target")),
                 "{plan}"
             );
-            assert!(indexes.contains(&&Value::from("analytics_assets_pkey")), "{plan}");
+            assert!(
+                indexes.contains(&&Value::from("analytics_assets_pkey")),
+                "{plan}"
+            );
         }
     }
 }

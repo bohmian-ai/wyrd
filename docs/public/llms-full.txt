@@ -8532,8 +8532,8 @@ uses the caller's own data authority; a refused or failed run is its
 | --- | --- | --- | --- |
 | `analytics.list` | read on each asset | ListAnalyticsAssetsQuery → AnalyticsAssetList | List readable queries, charts and dashboards; `service_uid` lists a Service family's assets as viewed in that exact version |
 | `analytics.get` | read | `{id, revision?}` → AnalyticsAsset | Read the current or an exact revision |
-| `analytics.revisions` | read | `{id}` → AssetRevisionList | List immutable revisions, newest first |
-| `analytics.references` | read | `{id}` → AssetReferenceList | List readable assets pinning this one and count hidden ones |
+| `analytics.revisions` | read | `{id, after?}` → AssetRevisionList | List one page of at most 50 immutable revisions, newest first; pass `next_cursor` as `after` |
+| `analytics.references` | read | `{id, after?}` → AssetReferenceList | List one page of at most 50 readable references by referencing asset and pinned revision; `hidden` counts every reference in an unreadable asset, whatever the page; pass `next_cursor` as `after` |
 | `analytics.access` | manage | `{id, after?}` → AssetAccessList | Show maintainer, association and one page of at most 100 grants; pass `next_cursor` as `after` |
 | `analytics.execute` | read; the caller's data rights | `{request: ExecuteAnalyticsRequest}` → AnalyticsExecution | Run a saved or draft query or chart |
 | `analytics.execute_dashboard` | read; the caller's data rights | `{id, request: ExecuteDashboardRequest}` → DashboardExecution | Run a dashboard's panels, each with its own outcome |

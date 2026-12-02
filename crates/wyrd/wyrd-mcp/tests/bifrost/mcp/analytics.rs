@@ -1,7 +1,8 @@
 //! Tier-1 journey: an agent saves, revises and runs analytics over `/mcp`.
 //!
 //! An editor saves a query and a chart pinning it, revises the query, is
-//! refused a stale save with the current revision, and runs the chart and a
+//! refused a stale save with the current revision, pages the query's
+//! revisions and references, and runs the chart and a
 //! dashboard placing it with its own data authority. A caller holding no
 //! query access is not offered the write tools and is refused when it names
 //! one.
@@ -150,6 +151,62 @@ mod pg_tests {
                 .await?,
         )?;
         assert_eq!(first["title"], "requests");
+        for base in 2..52 {
+            agent
+                .call_tool(call(
+                    "analytics.update",
+                    json!({ "id": query_id, "request": { "base_revision": base, "title": "v2",
+                            "definition": query(SQL) } }),
+                )?)
+                .await?;
+        }
+        let newest = structured(
+            agent
+                .call_tool(call("analytics.revisions", json!({ "id": query_id }))?)
+                .await?,
+        )?;
+        let numbers = |page: &JsonValue| -> Vec<i64> {
+            page["revisions"]
+                .as_array()
+                .map(|entries| {
+                    entries
+                        .iter()
+                        .filter_map(|e| e["revision"].as_i64())
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        assert_eq!(numbers(&newest), (3..=52).rev().collect::<Vec<_>>());
+        let oldest = structured(
+            agent
+                .call_tool(call(
+                    "analytics.revisions",
+                    json!({ "id": query_id, "after": newest["next_cursor"] }),
+                )?)
+                .await?,
+        )?;
+        assert_eq!(numbers(&oldest), [2, 1]);
+        assert!(oldest.get("next_cursor").is_none(), "{oldest}");
+        let referrers = structured(
+            agent
+                .call_tool(call("analytics.references", json!({ "id": query_id }))?)
+                .await?,
+        )?;
+        assert_eq!(
+            referrers["references"][0]["from"]["id"], chart_id,
+            "{referrers}"
+        );
+        assert_eq!(referrers["hidden"], 0, "{referrers}");
+        assert!(referrers.get("next_cursor").is_none(), "{referrers}");
+        let foreign = refusal(
+            agent
+                .call_tool(call(
+                    "analytics.references",
+                    json!({ "id": query_id, "after": newest["next_cursor"] }),
+                )?)
+                .await,
+        )?;
+        assert!(foreign.contains("WYRD_SPEC_400_VALIDATION"), "{foreign}");
         let listed = structured(agent.call_tool(call("analytics.list", json!({}))?).await?)?;
         assert_eq!(listed["assets"].as_array().map(Vec::len), Some(3));
 

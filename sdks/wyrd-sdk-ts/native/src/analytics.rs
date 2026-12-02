@@ -12,10 +12,10 @@ use napi::bindgen_prelude::PromiseRaw;
 use napi_derive::napi;
 use serde::Serialize;
 use wyrd_client::analytics::{
-    Analytics, AnalyticsAssetId, AssetPageQuery, CopyAnalyticsAssetRequest, CreateAnalyticsAssetRequest,
-    ExecuteAnalyticsRequest, ExecuteDashboardDefinitionRequest, ExecuteDashboardRequest,
-    GrantAssetAccessRequest, ListAnalyticsAssetsQuery, ListAssetAccessQuery, RoleBindingId,
-    SetMaintainerRequest, UpdateAnalyticsAssetRequest,
+    Analytics, AnalyticsAssetId, AssetPageQuery, CopyAnalyticsAssetRequest,
+    CreateAnalyticsAssetRequest, ExecuteAnalyticsRequest, ExecuteDashboardDefinitionRequest,
+    ExecuteDashboardRequest, GrantAssetAccessRequest, ListAnalyticsAssetsQuery,
+    ListAssetAccessQuery, RoleBindingId, SetMaintainerRequest, UpdateAnalyticsAssetRequest,
 };
 use wyrd_spec::error::WyrdError;
 

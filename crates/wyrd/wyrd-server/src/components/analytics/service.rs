@@ -25,13 +25,13 @@ use wyrd_runtime::{
 use wyrd_spec::analytics::{
     AccessLevel, AnalyticsAsset, AnalyticsAssetKind, AnalyticsAssetList, AnalyticsAssetQuery,
     AnalyticsAssetSummary, AnalyticsAssociation, AnalyticsDefinition, AnalyticsExecution,
-    AssetAccess, AssetAccessGrant, AssetAccessList, COLLECTION_PAGE_SIZE, AssetProvenance, AssetReference,
+    AssetAccess, AssetAccessGrant, AssetAccessList, AssetProvenance, AssetReference,
     AssetReferenceList, AssetRevisionList, AssetRevisionRef, AssetRevisionSummary, BindingContext,
-    ChartDefinition, ChartQuery, CopyAnalyticsAssetRequest, CreateAnalyticsAssetRequest,
-    DashboardDefinition, DashboardExecution, DashboardPanel, DefinitionError,
-    ExecuteAnalyticsRequest, ExecuteDashboardDefinitionRequest, ExecuteDashboardRequest,
-    ExecutedQuery, ExecutionOutcome, ExecutionSelections, ExecutionTarget, GrantAssetAccessRequest,
-    LIST_PAGE_SIZE, ListAnalyticsAssetsQuery, MAX_CONCURRENT_PANEL_READS,
+    COLLECTION_PAGE_SIZE, ChartDefinition, ChartQuery, CopyAnalyticsAssetRequest,
+    CreateAnalyticsAssetRequest, DashboardDefinition, DashboardExecution, DashboardPanel,
+    DefinitionError, ExecuteAnalyticsRequest, ExecuteDashboardDefinitionRequest,
+    ExecuteDashboardRequest, ExecutedQuery, ExecutionOutcome, ExecutionSelections, ExecutionTarget,
+    GrantAssetAccessRequest, LIST_PAGE_SIZE, ListAnalyticsAssetsQuery, MAX_CONCURRENT_PANEL_READS,
     MAX_EXECUTION_DEFINITIONS, MAX_RESULT_ROWS, PanelChart, PanelExecution, PanelLayout,
     QueryDefinition, RangeSpec, ResolvedPopulation, ResolvedRange, SetMaintainerRequest,
     UpdateAnalyticsAssetRequest, validate_text,
@@ -48,8 +48,8 @@ use wyrd_sql::queries::analytics::{
     AnalyticsAssetRow, AnalyticsPinRow, AnalyticsRevisionRow, AssetListFilter, NewAsset,
     NewRevision, ReadableReferrers, Visible, analytics_asset_at, analytics_asset_query,
     analytics_hidden_references, analytics_pins, analytics_references, analytics_revisions,
-    append_revision, archive_analytics_asset,
-    insert_asset, latest_family_dashboard, list_analytics_assets, set_analytics_maintainer,
+    append_revision, archive_analytics_asset, insert_asset, latest_family_dashboard,
+    list_analytics_assets, set_analytics_maintainer,
 };
 use wyrd_sql::queries::auth::{
     ScopeBindingRow, SubjectColumns, advance_authorization_revision, delete_scope_binding,
@@ -866,7 +866,7 @@ impl<'a> Analytics<'a> {
         };
         let assets: BTreeSet<AnalyticsAssetId> = named()
             .filter_map(|granted| match &granted.scope {
-                PermissionScope::Analytics(id) => Some(id.clone()),
+                PermissionScope::Analytics(id) => Some(*id),
                 _ => None,
             })
             .collect();
@@ -892,7 +892,7 @@ impl<'a> Analytics<'a> {
                         self.holds(&Permission {
                             resource: Resource::Analytics,
                             action: action.clone(),
-                            scope: PermissionScope::Analytics(id.clone()),
+                            scope: PermissionScope::Analytics(*id),
                         })
                     })
                 })
@@ -977,8 +977,12 @@ impl<'a> Analytics<'a> {
         let mut assets = Vec::new();
         for row in rows {
             let association = association_of(&row)?;
-            let access =
-                self.access(row.id, row.maintainer, association.as_ref(), viewed.as_ref())?;
+            let access = self.access(
+                row.id,
+                row.maintainer,
+                association.as_ref(),
+                viewed.as_ref(),
+            )?;
             if access.read {
                 assets.push(self.summary(&Loaded {
                     row,

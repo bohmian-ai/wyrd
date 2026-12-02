@@ -1446,7 +1446,14 @@ async fn saved(
     if let Some(name) = family {
         body["association"] = json!({"service_family": {"name": name}});
     }
-    let (status, body) = send(server, jwt, Method::POST, "/v1/analytics/assets", Some(body)).await;
+    let (status, body) = send(
+        server,
+        jwt,
+        Method::POST,
+        "/v1/analytics/assets",
+        Some(body),
+    )
+    .await;
     assert_eq!(status, StatusCode::OK, "{body}");
     body["summary"]["id"].as_str().expect("id").to_owned()
 }
@@ -1559,7 +1566,10 @@ async fn revision_and_reference_pages_hold_exactly_what_the_viewer_reads() {
         .bootstrap_user_key("rp-erin", &["viewer"], &["cards:read"])
         .await
         .expect("erin's key");
-    let erin_jwt = server.exchange_api_key(&erin_key).await.expect("key exchanges");
+    let erin_jwt = server
+        .exchange_api_key(&erin_key)
+        .await
+        .expect("key exchanges");
 
     let q = saved(&server, &alice, "requests", query(SPANS), Some("checkout")).await;
     let pin = |revision: u64| chart(json!({"saved": {"id": q, "revision": revision}}), "n");
@@ -1583,7 +1593,16 @@ async fn revision_and_reference_pages_hold_exactly_what_the_viewer_reads() {
     }
     let mut family = Vec::new();
     for index in 0..30 {
-        family.push(saved(&server, &alice, &format!("family {index}"), one(1), Some("checkout")).await);
+        family.push(
+            saved(
+                &server,
+                &alice,
+                &format!("family {index}"),
+                one(1),
+                Some("checkout"),
+            )
+            .await,
+        );
     }
     let mut granted = Vec::new();
     for index in 0..20 {
@@ -1592,7 +1611,14 @@ async fn revision_and_reference_pages_hold_exactly_what_the_viewer_reads() {
         share(&server, &alice, &id, erin).await;
         granted.push(id);
     }
-    let both = saved(&server, &alice, "both", dashboard(&[(&target, 1), (&target, 2)]), None).await;
+    let both = saved(
+        &server,
+        &alice,
+        "both",
+        dashboard(&[(&target, 1), (&target, 2)]),
+        None,
+    )
+    .await;
     share(&server, &alice, &both, carol).await;
     let archived = saved(&server, &alice, "archived", one(2), None).await;
     share(&server, &alice, &archived, carol).await;
@@ -1629,10 +1655,16 @@ async fn revision_and_reference_pages_hold_exactly_what_the_viewer_reads() {
     assert_eq!(numbers, (1..=52).rev().collect::<Vec<_>>());
     assert_eq!(walked[0]["revisions"].as_array().map(Vec::len), Some(50));
     assert_eq!(
-        walked[0]["revisions"][0]
-            .as_object()
-            .map(|fields| fields.keys().cloned().collect::<std::collections::BTreeSet<_>>()),
-        Some(["created_at", "created_by", "revision", "title"].map(String::from).into()),
+        walked[0]["revisions"][0].as_object().map(|fields| fields
+            .keys()
+            .cloned()
+            .collect::<std::collections::BTreeSet<_>>(
+        )),
+        Some(
+            ["created_at", "created_by", "revision", "title"]
+                .map(String::from)
+                .into()
+        ),
         "summaries carry no definition"
     );
 
@@ -1642,7 +1674,11 @@ async fn revision_and_reference_pages_hold_exactly_what_the_viewer_reads() {
         let mut all: Vec<(String, u64)> = ids
             .iter()
             .flat_map(|ids| ids.iter().map(|id| (id.clone(), 1)))
-            .chain(extra.iter().map(|(id, revision)| ((*id).clone(), *revision)))
+            .chain(
+                extra
+                    .iter()
+                    .map(|(id, revision)| ((*id).clone(), *revision)),
+            )
             .collect();
         all.sort();
         all
@@ -1656,10 +1692,16 @@ async fn revision_and_reference_pages_hold_exactly_what_the_viewer_reads() {
     );
     assert_eq!(
         entries(&carol_pages),
-        expect(&[&family, &granted], &[(&both, 1), (&both, 2), (&archived, 2), (&mine, 1)])
+        expect(
+            &[&family, &granted],
+            &[(&both, 1), (&both, 2), (&archived, 2), (&mine, 1)]
+        )
     );
     for page in &carol_pages {
-        assert_eq!(page["hidden"], 60, "every page counts all 60 hidden entries");
+        assert_eq!(
+            page["hidden"], 60,
+            "every page counts all 60 hidden entries"
+        );
     }
     assert_eq!(carol_pages[0]["references"][0]["kind"], "dashboard");
     assert_eq!(carol_pages[0]["references"][0]["from"]["revision"], 1);
@@ -1705,10 +1747,17 @@ async fn revision_and_reference_pages_hold_exactly_what_the_viewer_reads() {
     let full_revisions = cost(alice.clone(), revisions.clone()).await;
     assert_eq!(single_revision, full_revisions);
     assert_eq!(full_revisions.1, 2, "the target read and one revision page");
-    let single_reference = cost(alice.clone(), format!("/v1/analytics/assets/{q}/references")).await;
+    let single_reference = cost(
+        alice.clone(),
+        format!("/v1/analytics/assets/{q}/references"),
+    )
+    .await;
     let full_references = cost(carol_jwt.clone(), references.clone()).await;
     assert_eq!(single_reference, full_references);
-    assert_eq!(full_references.1, 3, "the target read, one page and the hidden count");
+    assert_eq!(
+        full_references.1, 3,
+        "the target read, one page and the hidden count"
+    );
 
     // A cursor continues only its own collection and asset, and grants
     // nothing; an unreadable, absent or foreign target reads as absent.
@@ -1726,7 +1775,10 @@ async fn revision_and_reference_pages_hold_exactly_what_the_viewer_reads() {
         assert_eq!(refused["code"], "WYRD_SPEC_400_VALIDATION", "{uri}");
     }
     let (_, frank) = user(&server, "rp-frank", &["auditor"]).await;
-    let elsewhere = server.seed_tenant("rp-elsewhere").await.expect("tenant seeds");
+    let elsewhere = server
+        .seed_tenant("rp-elsewhere")
+        .await
+        .expect("tenant seeds");
     let Bootstrap::User { jwt: stranger, .. } = server
         .bootstrap_user_in_tenant(elsewhere, "rp-stranger", &["admin"])
         .await
@@ -1747,7 +1799,10 @@ async fn revision_and_reference_pages_hold_exactly_what_the_viewer_reads() {
     ] {
         let (status, refused) = send(&server, jwt, Method::GET, &uri, None).await;
         assert_eq!(status, StatusCode::NOT_FOUND, "{uri}: {refused}");
-        assert_eq!(refused["code"], "WYRD_ANALYTICS_404_ASSET_NOT_FOUND", "{uri}");
+        assert_eq!(
+            refused["code"], "WYRD_ANALYTICS_404_ASSET_NOT_FOUND",
+            "{uri}"
+        );
         assert!(refused.get("references").is_none() && refused.get("hidden").is_none());
     }
 }

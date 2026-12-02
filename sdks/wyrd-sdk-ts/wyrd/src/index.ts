@@ -2500,9 +2500,7 @@ export class Analytics {
    * @throws {@link WyrdError} when the asset is not readable or `after` is not a returned cursor.
    */
   async revisions(id: string, query: AssetPageQuery = {}): Promise<AssetRevisionList> {
-    return lifecycleValue<AssetRevisionList>(
-      await this.#native.revisions(id, JSON.stringify(query)),
-    );
+    return lifecycleValue<AssetRevisionList>(await this.#native.revisions(id, JSON.stringify(query)));
   }
 
   /**
@@ -2551,9 +2549,7 @@ export class Analytics {
    * @throws {@link WyrdError} when the asset is not readable or `after` is not a returned cursor.
    */
   async references(id: string, query: AssetPageQuery = {}): Promise<AssetReferenceList> {
-    return lifecycleValue<AssetReferenceList>(
-      await this.#native.references(id, JSON.stringify(query)),
-    );
+    return lifecycleValue<AssetReferenceList>(await this.#native.references(id, JSON.stringify(query)));
   }
 
   /**

@@ -11,6 +11,7 @@
  * real recovery page.
  */
 import { chromium, type BrowserContext, type Page } from 'playwright';
+import { join } from 'node:path';
 import { expect, test } from 'vitest';
 
 type Fixture = {
@@ -46,6 +47,20 @@ async function signedIn(key: string): Promise<{ context: BrowserContext; page: P
   await page.waitForURL(`${fixture.origin}/t/${fixture.tenant}`);
   loads.length = 0;
   return { context, page, loads, close: () => chrome.close() };
+}
+
+/** Full-page screenshots of `page` at desktop and phone width in light and dark, as `usage-<name>-<mode>-<width>.png`, when `WYRD_UI_CAPTURE_DIR` is set; switching the mode in place reads nothing. */
+async function capture(page: Page, name: string) {
+  const shots = process.env.WYRD_UI_CAPTURE_DIR;
+  if (!shots) return;
+  for (const width of [1440, 390]) {
+    await page.setViewportSize({ width, height: 900 });
+    for (const mode of ['light', 'dark'] as const) {
+      await page.evaluate((next) => ((document.querySelector('.app-root') as HTMLElement).dataset.mode = next), mode);
+      await page.screenshot({ path: join(shots, `usage-${name}-${mode}-${width}.png`), fullPage: true });
+    }
+  }
+  await page.setViewportSize({ width: 1280, height: 720 });
 }
 
 /** The `By source` row of `label`. */
@@ -90,6 +105,7 @@ test('available: a usage-only member reads, switches and exports exact usage for
     await current.click();
     await expect.poll(() => loads.length).toBe(3);
     await expect.poll(() => sourceRow(page, 'Custom data').textContent()).toContain('6 bytes');
+    await capture(page, 'chart');
 
     // The session is this tenant's alone: another tenant's Usage asks for its own sign-in.
     const elsewhere = await page.goto(`${fixture.origin}/t/${fixture.otherTenant}/settings/usage`);
@@ -107,6 +123,7 @@ test('available: a viewer without usage:read sees a refusal, never zero', async 
     const problem = page.getByTestId('usage-problem');
     await expect.poll(() => problem.getAttribute('data-state')).toBe('unauthorized');
     expect(await problem.textContent()).toContain("You can't read usage in this workspace");
+    await capture(page, 'denied');
     expect(await page.getByTestId('usage-total').count()).toBe(0);
     expect(await page.getByTestId('usage-csv').count()).toBe(0);
   } finally {

@@ -1334,6 +1334,13 @@ boundaries, with pure logic tested once at its owner.
         handoff (`ServiceCharts.svelte:95` always passes the exact
         `service_uid`) is scenario 5's "Open in Query reports actual scope"
         obligation and was not touched here.
+      - Corrected on the integrated candidate (scenario 16): the Service
+        Charts handoff now carries `service_name` with `family: true`, not
+        `service_uid`, and the `:7261` journey cited above is replaced by
+        scenario 5's "a Service Charts tab reads its Service name across
+        versions…" journey (family population, Open in Query, cancel). Home's
+        Services and starter-chart handoffs are asserted in the Home journey
+        (scenario 16).
       - Open wording question: "Preserve actual SQL, population, chart and
         resolved range". Under REQ-006 (SQL, typed binds, range, population),
         every case is proven above. No handoff carries the source chart's
@@ -1468,6 +1475,87 @@ boundaries, with pure logic tested once at its owner.
     checks below; record actual results/limitations here, not another ledger or
     verification task. (REQ-001/030; approved three-closeout integrated scope.)
 
+    Integrated evidence (branch `close003/integrated`, from `e156328b9`):
+    - Predecessors: CLOSE-001 PASSED at candidate `e3563a285`; CLOSE-002 output
+      is `e1c339f74` by maintainer ruling. The CLOSE-003 home, cards, admin,
+      gateway, analytics and query-platform streams are merged at `e156328b9`.
+    - Authority documents reconciled in `feadabec7`: RUM read bounds and the
+      HTTP/UI-only exploration surface, exact/family populations (`family` with
+      `scope` refused), the Home pointer, Card listing order, family scans adding
+      `service_name`, Oracle `YieldingJoins`, the `operator_access` InitPlan row
+      policy and its readiness rule, and the bounded access-administration reads.
+    - Open in Query: the Home journey now follows the Services summary and a
+      starter chart into Query. It asserts the SQL, the binds over Home's window,
+      one Run, and Back (`a981d71b5`). Service Charts' family handoff is asserted
+      by scenario 5's journey.
+    - Contract checks: `mise run codegen:check` and `mise run ts:napi:check` both
+      pass, and the auto-merged `card-types.ts` and napi `index.d.ts`/`.d.cts`
+      show no drift. Also passing: `mise run fmt` (no changes); `mise run ui:check`
+      (svelte-check 0/0; 15 files, 204 tests); `mise run check:docs`;
+      `mise run docs:check`; `mise run ts:format:check`; and
+      `mise run ts:pack:check`, rerun after the fixes below.
+    - Browser journeys, all run on this candidate with
+      `mise exec -- scripts/postgres/with-test-postgres.sh -- env WYRD_UI_INTEGRATION=1 WYRD_UI_CAPTURE_DIR=<dir> pnpm --dir crates/wyrd/wyrd-server/wyrd-ui test src/lib/<file>`:
+      - `ui-pages.integration.test.ts`: 54/54.
+      - `ui-library.integration.test.ts`: 36/36.
+      - `ui-rum.integration.test.ts`: 7/7.
+      - Usage UI via `cargo nextest run --locked -p wyrd-server --test identity_ui_e2e -E 'test(=identity_ui_e2e::usage_ui_journey)'`: 1/1.
+    - Where each interaction is exercised (existing owners, all passing):
+      - Filters, Back/reload and paging: the Verify dashboard, Observe Overview,
+        card browsing, the Used by 51/1001 pages, Gateway paging and RUM errors.
+      - Empty, denied and source failure: the Home Cards-only reader, the Observe
+        support error, People's outage-versus-refusal check, and RUM, Usage and
+        Performance denied/outage.
+      - Keyboard: People and Service accounts, and the Query board.
+      - Overflow: `checkLayout` from 320 to 1440, and `captureGateway`.
+      - Hover preload reused on click: the PR journey.
+      - Obsolete reads cancelled: Observe when superseded, Query cancel, the
+        Service Charts family, and the Performance hidden refresh.
+    - Statement counts, waves and EXPLAIN: each stream's StatementCapture and
+      EXPLAIN owners were rerun inside `mise run gate`. This run added no new
+      measurement.
+    - Visual walkthrough:
+      - Method: the mock was built with `node build.mjs; node selfcheck.mjs --shots`,
+        which passed. Production was captured by the journeys above. They were
+        compared side by side in light and dark, at 1440/1280 and 390.
+      - Where the screenshots are: under `~/.cache/wyrd-close003-integrated/shots/`,
+        in `pairs/`, `prod/`, `prod-admin/` and the mock directory.
+      - Remaining differences are returned to the maintainer for ruling. They are
+        not resolved here.
+    - `mise run -c gate` (one run, `a981d71b5`, 5716 s) failed 11 tasks.
+      Fixed on this branch:
+      - `test:wyrd` `pg_analytics::service_charts_and_their_family_dashboard_run_in_one_request`:
+        the fixture sent `family` together with an exact `scope`, which
+        `e9d85f489` now refuses. It now sends the Card page's
+        `selections.service` and reads no Card (`35c2e95fd`).
+      - `test:wyrd` `github_journey::pg_tests::tenant_connects_github_through_the_cli`:
+        it asserted `pull_request.delivery_id`, which the flat review history
+        (`17b5ddf60`) moved to `bifrost.github.pull_request_reviews`. The
+        assertion is removed, and the MCP guide, docs page, spec rustdoc and
+        Python stubs are corrected (`838fd3482`).
+      - `check:docs`: outer `pub mod` docs hid the inner links of `expiration`
+        and `query_profile` (`812986f05`).
+      - `ts:format:check` and `ts:pack:check`, which also failed
+        `test:local-dev:journey`: `index.ts` formatting, and the pack inventory
+        lacked the approved `./browser` entry (`5f58b18df`).
+      - `docs:check` and `codegen:check`: the stale llms index was regenerated
+        (`8be160164`).
+      - Oracle fixture without `wyrd_row_id` (`af2bcfe8a`).
+    - Gate failures still open, with their diagnosis:
+      - `public_controls_are_the_six_sanctioned_operations`: Python and
+        TypeScript expose `project_usage`, `remove_settled_execution_row`,
+        `backdate_usage_pricing` and other hooks outside TESTING.md's six
+        controls. Resolving this needs a maintainer ruling.
+      - The Bifrost lane: 24 tests, rooted in `4b63b835a`'s inventory rows on
+        `storage.objects` and `3b345ab92`'s eighth managed column.
+      - `verification_staging_refuses_and_recovers` in Rust and TypeScript: the
+        object inventory competes for a capacity-8 outbox.
+      - The Python MCP reader journeys: viewers are offered the `analytics.*`
+        write tools.
+      - `test_usage`: the shared-session default tenant is not empty.
+      - Postgres connection exhaustion: the nextest group budget versus 32 CPUs,
+        and connection resets in the Python lane.
+
 ## Focused verification and handoff
 
 Inspect/adapt existing owner tests before adding coverage. Existing UI journeys
@@ -1482,9 +1570,12 @@ mise run ts:build:testing
 mise run build:server
 mise exec -- scripts/postgres/with-test-postgres.sh -- env WYRD_UI_INTEGRATION=1 \
   pnpm --dir crates/wyrd/wyrd-server/wyrd-ui test src/lib/ui-pages.integration.test.ts \
-  -t '^(Home counts what the server lists, names failed verification and Service activity, and each action opens its evidence|a Service page binds one exact release and its own components, and each component shows only its own evidence|a Service Charts tab reads only its exact release, saves new charts to the family and registers a new version for a declared edit|Model and Data pages show their declaration, then only the drift and telemetry recorded for that exact version|an administrator manages direct and custom-role grants in People and Roles, sees group grants, and a refused grant saves nothing|an administrator reads Gateway calls, prices a model, saves limits and budgets, and follows its key to Secrets and back|the Query workbench browses the schema, runs one profiled query per Run, and reopens its profile|a platform administrator reads Performance and opens a platform trace)$'
+  -t '^(Home lists failed executions and observed Services over its range, runs two starter charts, and each viewer saves, empties and resets their own Home|a Service page binds one exact release and its own components, and each component shows only its own evidence|a Service Charts tab reads its Service name across versions, runs its starters until the family saves a layout, and registers a new version for a declared edit|Model and Data pages show their declaration and link to the records naming that exact version, reading no telemetry or results|an administrator manages direct and custom-role grants in People and Roles, sees group grants, and a refused grant saves nothing|an administrator reads Gateway calls, prices a model, saves limits and budgets, and follows its key to Secrets and back|the Query workbench browses the schema, runs one profiled query per Run, and reopens its profile|a platform administrator reads Performance and opens a platform trace)$'
 ```
 
+The selection above carries the journey titles as renamed by this task's
+streams (Home, Service Charts, Model and Data); the integrated run under
+scenario 16 ran every journey in the file rather than this selection.
 For added/renamed tests record actual focused commands in the relevant scenario;
 do not reuse this selection after renaming or claim a zero-selection run as proof.
 Use existing SQL integration owners for Cards, analytics, principal directories,

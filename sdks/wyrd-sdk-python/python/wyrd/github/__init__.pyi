@@ -47,8 +47,8 @@ class GithubPullRequestReviewResponse(TypedDict):
     """An accepted pull request review: its generation and every member.
 
     ``executions`` lists every member execution ID in binding order,
-    refused members included, as the generation's ``frozen_members`` in
-    ``bifrost.github.pull_request_reviews`` records it.
+    refused members included, each recorded on its own row of
+    ``bifrost.github.pull_request_reviews``.
     """
 
     generation: str

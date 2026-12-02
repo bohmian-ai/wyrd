@@ -612,8 +612,8 @@ class PullRequestActivation(TypedDict):
     ``pull_request_superseded``; close, draft conversion and lost repository
     access cancel it with ``pull_request_closed``, ``pull_request_draft`` and
     ``repository_access_lost``. Settled history keeps these pins. The review
-    generation, its complete membership and what admitted it are recorded once
-    per generation in ``bifrost.github.pull_request_reviews``.
+    generation and what admitted it are recorded on each execution's row of
+    ``bifrost.github.pull_request_reviews``.
     """
 
     host: str

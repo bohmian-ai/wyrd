@@ -2383,11 +2383,11 @@ Open a pull request on the repository. When GitHub delivers the event, Wyrd queu
 wyrd execution status --execution-id <execution_id>
 ```
 
-Reading a pull request's execution, its results, and its evidence needs `executions:read` on the Repository, which a `viewer` binding on the Repository gives; no grant on the Verifier is needed. Its `pull_request` field shows what the execution was pinned to when GitHub's delivery was accepted: the pull request `number`, the `base` and `head` branch and exact commit, the head repository (it differs for a fork), the `generation` shared by every execution admitted together, its complete `members`, and the `delivery_id` or review `request_key` that admitted it. The policy is always the repository's selected version at that moment, never `wyrd.toml` from the pull request's own branch.
+Reading a pull request's execution, its results, and its evidence needs `executions:read` on the Repository, which a `viewer` binding on the Repository gives; no grant on the Verifier is needed. Its `pull_request` field shows what the execution was pinned to when GitHub's delivery was accepted: the pull request `number`, the `base` and `head` branch and exact commit, and the head repository (it differs for a fork). The `generation` shared by every execution admitted together and the `delivery_id` or review `request_key` that admitted it are recorded on each execution's row of `bifrost.github.pull_request_reviews`. The policy is always the repository's selected version at that moment, never `wyrd.toml` from the pull request's own branch.
 
 To review a pull request again without a new commit, send `POST /v1/integrations/github/pull-requests/reviews` with its `host`, `repository_id` and `number` and an `Idempotency-Key`, or call `review_pull_request` on `GithubConnection` in an SDK or `github_connection.review_pull_request` over MCP. Wyrd admits a new generation under the selected policy, supersedes the older one, and returns the `generation` and every member execution, refused ones included. A retry with the same key returns the same generation, even after the head moves. It needs `cards:read`, and `verifier:run` on every selected Verifier. A pull request that is closed, a draft, missing, or bound to no Verifier answers `WYRD_GITHUB_409_PULL_REQUEST_NOT_REVIEWABLE` with `details.reason`, and nothing is admitted.
 
-Every member, refused ones included, keeps its pins in `bifrost.verification.execution_inputs` with origin `pull_request`, and its `recorded_at` is the time its generation observed the pull request. The current set is the generation with the latest `recorded_at`. A set is complete only when every execution in its `members` has a record; fewer visible records mean its handoff has not finished.
+Every member, refused ones included, keeps its pins in `bifrost.verification.execution_inputs` with origin `pull_request`, and its `recorded_at` is the time its generation observed the pull request. The current set is the generation with the latest `recorded_at`. A set is complete only when every execution its generation admitted has a record; fewer visible records mean its handoff has not finished.
 
 Opening, reopening, marking ready for review, pushing commits and changing the base branch queue a new run. Draft pull requests and title or description edits queue nothing. An unfinished run that no longer applies ends `cancelled` with one of these error codes and keeps its pins:
 
@@ -6591,7 +6591,7 @@ wyrd principal list --kind service
 wyrd principal access show --principal <principal-id>
 ```
 
-`show` prints one `grant` line per binding, with its binding ID, `role:scope`, and source (`direct`, `provider`, or `group:<name>`), then the combined permissions. A Service account holds the grants it was created with; [Deploy a Service from CI](/wyrd/operate/deploy-a-service-from-ci/) creates one with `editor:all` and one with `workload:all`. A tenant administrator holds `admin:all`.
+`show` prints one `grant` line per binding, with its binding ID, `role:scope`, and source (`direct`, `provider`, or `group:<name>`), then the combined permissions. It shows 50 grants at a time; when more remain it ends with a `next_cursor:` line, and `--after <cursor>` shows the next 50. The combined permissions are always complete. A Service account holds the grants it was created with; [Deploy a Service from CI](/wyrd/operate/deploy-a-service-from-ci/) creates one with `editor:all` and one with `workload:all`. A tenant administrator holds `admin:all`.
 
 ## 2. Bind or remove a role
 
@@ -8495,8 +8495,8 @@ A token already minted from a revoked credential lapses within five minutes.
 
 | Tool | Permission | Input → output | Purpose |
 | --- | --- | --- | --- |
-| `principals.access` | `service_accounts:write` | `{principal_id}` → AccessSummary | Read an account's grants, their sources, and combined permissions |
-| `principals.list_roles` | `service_accounts:write` | `{}` → RoleList | List built-in and custom roles |
+| `principals.access` | `service_accounts:write` | `{principal_id, after?}` → AccessSummary | Read one page of an account's grants and their sources with its complete combined permissions; pass `next_cursor` as `after` for the next page |
+| `principals.list_roles` | `service_accounts:write` | `{q?, name?, after?}` → RoleList | List one page of built-in and custom roles by name prefix `q`, or the one role named exactly `name`; pass `next_cursor` as `after` for the next page |
 | `principals.list_bindings` | `service_accounts:write` | `{principal_id?, group_id?, role?}` → RoleBindingList | List role bindings, optionally for one account, group, or role |
 | `principals.list_groups` | `service_accounts:write` | `{}` → GroupList | List local groups and their members |
 | `principals.put_role` | `*` | `{role, operations}` → RoleView | Create or replace a custom role |

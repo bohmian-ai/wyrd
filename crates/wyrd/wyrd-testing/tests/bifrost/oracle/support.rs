@@ -5,7 +5,9 @@
 //! reading a journey does not mean reading this file first. Contains no
 //! tests.
 
-use arrow::array::{ArrayRef, Int64Array, StringArray, TimestampMicrosecondArray};
+use arrow::array::{
+    ArrayRef, FixedSizeBinaryArray, Int64Array, StringArray, TimestampMicrosecondArray,
+};
 use arrow::datatypes::{DataType, Field, Schema};
 use arrow::record_batch::RecordBatch;
 use chrono::Utc;
@@ -447,6 +449,9 @@ pub(crate) async fn seed_foreign_hot_row(
                         .clone(),
                 ),
             ),
+            Arc::new(FixedSizeBinaryArray::try_from_iter(
+                [uuid::Uuid::now_v7().into_bytes()].into_iter(),
+            )?),
         ],
     )?;
     let mut parquet = Vec::new();

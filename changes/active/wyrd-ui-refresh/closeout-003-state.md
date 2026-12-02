@@ -38,7 +38,7 @@ tracks execution mechanics, progress and orchestrator decisions.
 | admin | 9, 10, 11 | 1 | `close003/admin` | MERGED at a048c262e (head 23e373c4c) |
 | rum | 13 | 1 | `close003/rum` | MERGED at e22e93392 (head f6f09a583; release proof added after one send-back) |
 | home | 4, 5 | 2 | `close003/home` | returned BLOCKED at d88f22899 (family-scope cancel/deadline); sent back to diagnose |
-| gateway | 6, 7, 8 (S8 Controls consumes admin Role pages) | 2 | `close003/gateway` | IMPLEMENTED at 8502bdf19; sent back: single resolved window, refresh scope, native multi-currency |
+| gateway | 6, 7, 8 (S8 Controls consumes admin Role pages) | 2 | `close003/gateway` | MERGED (head 244aa8a21) |
 | analytics | 12 | 2 (started early: independent of cards/admin) | `close003/analytics` | MERGED (head 40c876ef0) |
 | query-platform | 14, 15 | 3 (started early) | `close003/query-platform` | MERGED (head b9edc4bf4, evidence only; no drift found) |
 | integrated | 16 + authority docs + final checks | 4 | change branch | pending |
@@ -91,3 +91,4 @@ tracks execution mechanics, progress and orchestrator decisions.
 - 2026-12-01: admin fixes: dd62738f3 (operator_access policy on platform.tenants/principals rewritten to `USING ((SELECT wyrd.operator_session()))`, same predicate evaluated once; schema_check accepts it only on tables without a tenant policy; plans now indexed under operator_pool), e26612354 (stored_secrets test barrier counted all decrypts; now per-owner). Merged at a048c262e. Integrated stream: reflect the policy form in wyrd-security-posture.md if it documents operator_access; flag the readiness-check change to the maintainer. Gateway launched.
 - 2026-12-02: home returned BLOCKED: everything passes except the Service Charts browser cancel (family scope: aborted query keeps running; 30 s deadline unenforced in both modes). Rejected as blocker: cause undiagnosed and the fix site is in scope (S14 "Correct integrated drift at existing owners"; REQ-006 cancel). Sent back with the diagnose procedure; redesign of Oracle execution, if needed, comes to the maintainer. Integrated stream owes: update the Focused verification `-t` selection (old journey names).
 - 2026-12-02: gateway returned IMPLEMENTED (4 commits). Sent back per decision 7, plus native separate-currency proof (S7 "separate currencies").
+- 2026-12-02: gateway fixes a11f1985a/244aa8a21: layout resolves `at` once and redirects; page never reads the clock; refresh drops `at`+cursor; native EUR/USD via retired-then-new price (server allows one active currency). Merged. Note for maintainer: initial Overview load costs one redirect round trip.

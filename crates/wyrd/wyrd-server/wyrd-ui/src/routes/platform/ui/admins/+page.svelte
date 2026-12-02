@@ -31,3 +31,4 @@
     </tbody>
   </table>
 </div>
+{#if data.next}<p style="margin-top:12px"><a href="?after={encodeURIComponent(data.next)}">More admins</a></p>{/if}

@@ -4872,7 +4872,7 @@ test('an administrator manages each owner\'s secrets in Settings, and cancels, r
     claim_mapping: { subject: 'sub', email: 'email' }, group_role_map: {}
   });
   expect(staged.status, JSON.stringify(staged.body)).toBeLessThan(300);
-  const connections = async () => (await api('GET', '/operator-connections')).body as { connection_id: string; name: string; updated_at: string }[];
+  const connections = async () => (await api('GET', '/operator-connections')).body.connections as { connection_id: string; name: string; updated_at: string }[];
   const updated = async (name: string) => (await connections()).find((view) => view.name === name)?.updated_at;
   const credentials = async () => (await api('GET', '/admin/gateway/provider-credentials')).body as { name: string; state: string; rotated_at: string | null }[];
 

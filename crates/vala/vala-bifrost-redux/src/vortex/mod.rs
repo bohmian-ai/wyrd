@@ -40,6 +40,7 @@ use vortex::array::aggregate_fn::fns::null_count::NullCount;
 use vortex::array::aggregate_fn::fns::uncompressed_size_in_bytes::UncompressedSizeInBytes;
 use vortex::array::aggregate_fn::{AggregateFnRef, AggregateFnVTableExt, EmptyOptions};
 use vortex::arrow::ArrowSessionExt;
+use vortex::compressor::BtrBlocksCompressorBuilder;
 use vortex::dtype::{DType, FieldPath};
 use vortex::editions::{CORE_2026_08_3, EditionId, EditionSessionExt, EnabledEditions};
 use vortex::error::{VortexError, VortexResult};
@@ -386,7 +387,12 @@ impl<W: Write + Send + 'static> BifrostVortexWriter<W> {
             .collect::<Result<Vec<_>, VortexFormatError>>()?;
         let runtime = CurrentThreadRuntime::new();
         let session = bifrost_session(runtime.handle());
+        // The compact preset keeps Zstd for strings and binary, the counterpart
+        // of the ZSTD codec Bifrost's Parquet writer applies to every column.
         let mut strategy = WriteStrategyBuilder::from_session(&session)
+            .with_btrblocks_builder(
+                BtrBlocksCompressorBuilder::from_session(&session).with_compact(),
+            )
             .with_table_customizer(move |table| wyrd_table_strategy(table, &columns));
         if let Some(row_block_size) = row_block_size {
             strategy = strategy.with_row_block_size(row_block_size);

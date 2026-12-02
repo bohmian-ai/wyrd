@@ -7033,24 +7033,33 @@ mod tests {
         "/../../../sdks/wyrd-sdk-ts/testing/native.d.cts"
     ));
 
-    /// The six Python controls REQ-195 sanctions.
-    const PYTHON_CONTROLS: [&str; 6] = [
+    /// The Python controls TESTING.md sanctions: the six every SDK shares,
+    /// in the Rust order, then the Python-only hooks.
+    const PYTHON_CONTROLS: [&str; 8] = [
         "flush_bifrost",
         "wait_for_baseline",
         "make_binding_due",
         "hold_publications",
         "occupy_hosted_memory",
         "wait_for_hosted_waiters",
+        "project_usage",
+        "remove_settled_execution_row",
     ];
 
-    /// The same six controls in TypeScript's camelCase projection.
-    const TYPESCRIPT_CONTROLS: [&str; 6] = [
+    /// The shared controls in TypeScript's camelCase projection, then the
+    /// TypeScript-only hooks TESTING.md sanctions.
+    const TYPESCRIPT_CONTROLS: [&str; 11] = [
         "flushBifrost",
         "waitForBaseline",
         "makeBindingDue",
         "holdPublications",
         "occupyHostedMemory",
         "waitForHostedWaiters",
+        "projectUsage",
+        "backdateUsagePricing",
+        "withdrawPlatformPermission",
+        "removeSettledExecutionRow",
+        "bifrostReadDecisionCount",
     ];
 
     /// Python members that start, address, or credential the server and so
@@ -7166,22 +7175,23 @@ mod tests {
             .collect();
         assert!(
             hooks.is_empty(),
-            "{language} WyrdTestServer exposes test hooks outside the six sanctioned controls: {hooks:?}"
+            "{language} WyrdTestServer exposes test hooks outside the sanctioned controls: {hooks:?}"
         );
     }
 
     /// Rust, Python, and TypeScript test servers expose `flush_bifrost`,
     /// `wait_for_baseline`, `make_binding_due`, `hold_publications`,
-    /// `occupy_hosted_memory`, and `wait_for_hosted_waiters`, and the Python
-    /// and TypeScript projections expose no other hook that steers or
-    /// inspects server state.
+    /// `occupy_hosted_memory`, and `wait_for_hosted_waiters`; the Python and
+    /// TypeScript projections add only the language hooks TESTING.md
+    /// sanctions and expose no other hook that steers or inspects server
+    /// state.
     ///
     /// # Panics
     /// Panics when a Rust control is not the named `WyrdTestServer` method, or
-    /// a Python or TypeScript projection misses one of the six controls or
-    /// exposes any member beyond them and its setup surface.
+    /// a Python or TypeScript projection misses one of its sanctioned controls
+    /// or exposes any member beyond them and its setup surface.
     #[test]
-    fn public_controls_are_the_six_sanctioned_operations() {
+    fn public_controls_are_the_sanctioned_operations() {
         let rust_controls = [
             std::any::type_name_of_val(&WyrdTestServer::flush_bifrost),
             std::any::type_name_of_val(&WyrdTestServer::wait_for_baseline),

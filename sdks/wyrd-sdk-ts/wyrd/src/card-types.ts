@@ -15,6 +15,24 @@ export type JsonValue =
 export type AbsoluteUrl = string;
 
 /**
+ * How many accounts are in each status, for the Settings shell.
+ */
+export interface AccessCounts {
+  /**
+   * Users by status.
+   */
+  readonly people: PrincipalStatusCounts;
+  /**
+   * Every role, built-in and custom.
+   */
+  readonly roles: number;
+  /**
+   * Service accounts by status.
+   */
+  readonly services: PrincipalStatusCounts;
+}
+
+/**
  * One binding contributing to an account's access.
  */
 export interface AccessGrant {
@@ -49,6 +67,18 @@ export type AccessGroupId = string;
  * Definition access one grant confers.
  */
 export type AccessLevel = "read" | "edit" | "manage";
+
+/**
+ * Which page of an account's grants `GET /v1/principals/{id}/access`
+ * returns.
+ */
+export interface AccessQuery {
+  /**
+   * The previous page's `next_cursor` for the same account; the first
+   * page when absent.
+   */
+  readonly after?: string | null;
+}
 
 /**
  * One account's current access, as the server enforces it.
@@ -10215,6 +10245,27 @@ export interface RoleList {
  * RBAC role identifier.
  */
 export type RoleName = string;
+
+/**
+ * Which roles `GET /v1/access/roles` returns: a name-ordered page, a page
+ * of names starting with `q`, or exactly the role `name`.
+ */
+export interface RoleQuery {
+  /**
+   * The previous page's `next_cursor`, issued for the same `q`; the first
+   * page when absent.
+   */
+  readonly after?: string | null;
+  /**
+   * Exactly the role with this name, or none; excludes `q` and `after`.
+   */
+  readonly name?: string | null;
+  /**
+   * Only roles whose name starts with this text, compared literally and
+   * case-insensitively.
+   */
+  readonly q?: string | null;
+}
 
 /**
  * Where one of a principal's Role assignments came from.

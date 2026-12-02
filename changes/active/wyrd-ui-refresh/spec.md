@@ -518,8 +518,8 @@ Support navigation/SPA views, fetch/XHR resources, JS/unhandled errors, explicit
 actions, long tasks and LCP/INP/CLS with browser coverage/units and final/latest per-view
 vital semantics. Unsupported APIs are unknown. Instrumentation and bounded asynchronous
 batching/retries never await the endpoint in application rendering/network completion;
-expose queue/drop/collection diagnostics. Stable event and batch identities survive
-retries, including deduplication across batches.
+expose queue/drop/collection diagnostics. Stable event and batch identities survive retries, with batch-retry deduplication
+enforced by Scribe's deterministic batch-id fence.
 
 Implementing teams configure enabled signals, sampling, session/identity policy,
 route/resource normalization, filters/redaction and allowed trace origins. Document
@@ -538,9 +538,10 @@ allowed exact Service/release/environment context and stamps attribution/ingesti
 Typed events retain session/view/event identity, kind/sequence, client time and measured
 fields. Reuse Scribe admission/group commit and shared background usage accounting;
 batch retries are deduplicated by Scribe's deterministic batch-id fence
-(`Uuid::new_v5(application_id, batch_id)`) and intra-batch duplicate `event_id`s
-collapse in memory on ingest, with zero per-event PostgreSQL receipt writes
-(`wyrd.rum_event_receipts` removed); sampled-away events create no stored ingress.
+(`Uuid::new_v5(application_id, batch_id)`) and duplicate `event_id`s within a
+single batch are rejected by request validation, with zero per-event PostgreSQL
+receipt writes (`wyrd.rum_event_receipts` removed); sampled-away events create
+no stored ingress.
 
 Provide application setup/collection diagnostics, viewer-authorized session timelines,
 error and performance exploration and shared charts. Tenant event/artifact retention
@@ -599,8 +600,8 @@ history has the explicit REQ-016 13-calendar-month default/minimum and permits
 longer accounting retention. Deployment-owned tables use deployment configuration.
 
 Forge owns generic background expiration, initially serving `bifrost.rum.events`,
-`bifrost.system.usage_hourly`, private platform traces and
-`bifrost.system.query_profiles`. It removes whole files for complete UTC time
+`bifrost.system.usage_hourly`, `bifrost.system.storage_hourly`, private platform
+traces and `bifrost.system.query_profiles`. It removes whole files for complete UTC time
 partitions whose upper time bounds are older than the configured cutoff through
 metadata-only Iceberg commits; expiry granularity is a partition, not a row.
 Existing snapshot expiry and expired-object/orphan cleanup reclaim objects only
@@ -899,5 +900,6 @@ and `UsageProjector`; hourly storage reconciliation into `bifrost.system.storage
 with `bifrost.storage.objects` scoped to standalone lookups/audit only; watermark-driven
 finality and uniform `null` pricing on incomplete ingress or storage). REQ-028 removes
 `wyrd.rum_event_receipts` per-event Postgres writes on RUM ingest in favor of Scribe's
-existing deterministic batch-id fence and intra-batch deduplication. Authorizes
-`CLOSE-003-R1` and `CLOSE-003-R2`; no implementation, commits, or runtime proof yet.
+existing deterministic batch-id fence (with intra-batch duplicate `event_id`s rejected
+by `RumBatch` validation). Authorizes `CLOSE-003-R1` and `CLOSE-003-R2`; no
+implementation, commits, or runtime proof yet.

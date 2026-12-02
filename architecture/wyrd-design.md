@@ -3037,11 +3037,11 @@ browser (wyrd-ai/browser) -> application's same-origin relay
   text, form values, bodies, headers or cookies. Delivery is bounded and never
   blocks the page; diagnostics report queue, retries and drops.
 - **Ingest.** Event and batch ids are UUIDv7 and stable across retries.
-  Intra-batch duplicate event ids collapse in memory on ingest, and each batch
-  stages directly to Scribe under a deterministic batch-id fence derived from
-  `(application_id, batch_id)` with zero per-event PostgreSQL receipt writes,
-  so a retried batch stores nothing twice and `wyrd_ingested_at` records the
-  server-stamped ingestion time.
+  Duplicate event ids within a single batch are rejected by request validation,
+  and each valid batch stages directly to Scribe under a deterministic batch-id
+  fence derived from `(application_id, batch_id)` with zero per-event PostgreSQL
+  receipt writes, so a retried batch stores nothing twice and `wyrd_ingested_at`
+  records the server-stamped ingestion time.
 - **Source maps.** CI injects content-derived debug ids
   (`wyrd rum sourcemaps inject`) and uploads maps
   (`wyrd rum sourcemaps upload`) as private storage objects indexed in

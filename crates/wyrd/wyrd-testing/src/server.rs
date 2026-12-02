@@ -5449,8 +5449,18 @@ impl WyrdTestServerBuilder {
 
     /// Lowers `scribe.outbox_capacity` so a journey can fill the production
     /// Scribe outbox bound with a handful of calls.
+    ///
+    /// # Panics
+    ///
+    /// Panics when `capacity` is below
+    /// [`ScribeRuntimeConfig::MIN_OUTBOX_CAPACITY`](wyrd_server::config::ScribeRuntimeConfig::MIN_OUTBOX_CAPACITY),
+    /// which configuration validation refuses because boot could not finish.
     #[must_use]
     pub const fn with_scribe_outbox_capacity_for_test(mut self, capacity: usize) -> Self {
+        assert!(
+            capacity >= wyrd_server::config::ScribeRuntimeConfig::MIN_OUTBOX_CAPACITY,
+            "scribe.outbox_capacity is below the minimum a server boots with"
+        );
         self.scribe_outbox_capacity = Some(capacity);
         self
     }

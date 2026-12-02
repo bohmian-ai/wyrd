@@ -22,6 +22,7 @@ use serde_json::{Value, json};
 use sha2::Digest as _;
 use uuid::Uuid;
 use wyrd_runtime::Permission;
+use wyrd_server::config::ScribeRuntimeConfig;
 use wyrd_spec::auth::{Attribution, PermissionScope, PrincipalId, Sha256Hex, TokenAudience};
 use wyrd_spec::ids::{BindingId, CardUid, DataTenantId, ExecutionId};
 use wyrd_spec::reference::CardRef;
@@ -565,9 +566,10 @@ async fn input_rows(server: &WyrdTestServer, execution: ExecutionId) -> (usize, 
 /// execution, and the tenant holds one execution and one inputs row per
 /// accepted request, none for the refused attempt.
 ///
-/// Scribe ingest is stalled so the two unkeyed enqueues ahead of it stay
-/// unwritten, and so unacknowledged, and hold the whole reserved share (two
-/// of three slots) deterministically. The keyed request waits until a probe
+/// The server runs the smallest outbox it boots with, and the test holds all
+/// of its reserved share but two slots. Scribe ingest is stalled so the two
+/// unkeyed enqueues ahead of it stay unwritten, and so unacknowledged, and
+/// hold those two slots deterministically. The keyed request waits until a probe
 /// reservation is refused, which is when both fills hold their slots;
 /// `pending()` cannot say so, because it also counts each fill's unreserved
 /// permission audit. A probe is taken and returned with no await between, so
@@ -583,7 +585,7 @@ async fn input_rows(server: &WyrdTestServer, execution: ExecutionId) -> (usize, 
 #[tokio::test(flavor = "current_thread")]
 async fn staging_refusal_recovers_the_same_enqueue_identity() {
     let server = WyrdTestServer::builder()
-        .with_scribe_outbox_capacity_for_test(3)
+        .with_scribe_outbox_capacity_for_test(ScribeRuntimeConfig::MIN_OUTBOX_CAPACITY)
         .start_in_process()
         .await
         .expect("test server starts");
@@ -594,6 +596,10 @@ async fn staging_refusal_recovers_the_same_enqueue_identity() {
     let stall = server.stall_next_bifrost_write().expect("Scribe stalls");
     let body = fixture.request(&fixture.assertion, json!(1));
     let outbox = std::sync::Arc::clone(server.state().bifrost.scribe_outbox());
+    let (taken, of) = wyrd_runtime::outbox::RESERVED_SHARE;
+    let held = outbox
+        .reserve(ScribeRuntimeConfig::MIN_OUTBOX_CAPACITY * taken / of - 2)
+        .expect("the settled outbox admits all but two reserved slots");
     let fills = async {
         tokio::join!(
             enqueue(&server, &jwt, &body, None),
@@ -606,6 +612,7 @@ async fn staging_refusal_recovers_the_same_enqueue_identity() {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         let refused = enqueue(&server, &jwt, &body, Some("vr-pressure-0001")).await;
+        drop(held);
         stall.release();
         refused
     };

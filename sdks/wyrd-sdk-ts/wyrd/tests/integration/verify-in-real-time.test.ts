@@ -1046,8 +1046,11 @@ test("grouped conversations coexist with drift", async ({ server, state: drift }
   }
 });
 
-/** Scribe outbox capacity of the staging-pressure story: its reserved three quarters, six writes, is what three direct judgments reserve, an inputs and a result write each. */
-const STAGING_CAPACITY = 8;
+/** Scribe outbox capacity of the staging-pressure story: the smallest a server boots with. Its reserved three quarters, 20 writes, is what `BURST` direct judgments reserve, an inputs and a result write each. */
+const STAGING_CAPACITY = 27;
+
+/** Direct judgments the staging-pressure story holds in flight to fill the reserved share. */
+const BURST = Math.floor((STAGING_CAPACITY * 3) / 4 / 2);
 
 /** How long the staging-pressure story's judge holds each call. */
 const JUDGE_DELAY_MS = 15_000;
@@ -1085,7 +1088,7 @@ stagingTest("verification_staging_refuses_and_recovers", async ({ server, state 
   const burst: Promise<VerificationResult>[] = [];
   const finished: boolean[] = [];
   let offered = 0;
-  for (const inFlight of [1, 2, 3]) {
+  for (let inFlight = 1; inFlight <= BURST; inFlight += 1) {
     const judging = state.run("agent").observe.verify("answer-judged", { answer: "yes" });
     void judging.then(
       () => (finished[inFlight - 1] = true),
@@ -1158,5 +1161,5 @@ stagingTest("verification_staging_refuses_and_recovers", async ({ server, state 
     [],
     z.object({ n: z.coerce.number() }),
   );
-  expect(rows).toEqual([{ n: 6 + offered }]);
+  expect(rows).toEqual([{ n: BURST + 3 + offered }]);
 });

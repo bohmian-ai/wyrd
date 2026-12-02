@@ -3214,14 +3214,14 @@ async fn grouped_executions_include_late_evidence() {
     assistant.deployment.shutdown().await;
 }
 
-/// Scribe outbox capacity of the staging-pressure story: three quarters of
-/// it, six writes, is what three direct judgments reserve, an inputs and a
-/// result write each.
-const STAGING_CAPACITY: usize = 8;
+/// Scribe outbox capacity of the staging-pressure story: the smallest a
+/// server boots with. Three quarters of it, 20 writes, is what [`BURST`]
+/// direct judgments reserve, an inputs and a result write each.
+const STAGING_CAPACITY: usize = 27;
 
 /// Direct judgments the staging-pressure story holds in flight to fill the
 /// reserved share.
-const BURST: usize = 3;
+const BURST: usize = STAGING_CAPACITY * 3 / 4 / 2;
 
 /// How long the slow judge of the staging-pressure story holds each call.
 const JUDGE_DELAY: Duration = Duration::from_secs(15);
@@ -3422,7 +3422,7 @@ async fn verification_staging_refuses_and_recovers() {
         .expect("the inputs rows count");
     assert_eq!(
         recorded.iter().map(|count| count.rows).collect::<Vec<_>>(),
-        [6 + offered],
+        [BURST as i64 + 3 + offered],
         "the burst judgments, the normal calls, the recovered and grouped calls, and the group's selector; nothing of the refused calls"
     );
     assistant.deployment.shutdown().await;

@@ -83,6 +83,14 @@ tracks execution mechanics, progress and orchestrator decisions.
    (production saturation refusal unchanged, CLOSE-001 F4); gate-only
    table-definition cache miss diagnosed against the hot-path read-through rule.
 
+9. Supersedes part of 8 after the read-only Codex review
+   (review/CLOSE-003-diag/codex-fix-review.md): the small-outbox test-builder
+   restart is dropped because outbox capacity is a production setting
+   (config.rs:444/:1704) and the workaround would hide a boot failure; the
+   production fix goes to the maintainer. Recorder unbind only after producers
+   settle (or refuse further recording). File-count fix must cover the
+   distributed aggregation path. Usage lookup keeps zero-read expectation.
+
 ## Log
 
 - 2026-12-01: state file created; planning inputs committed at 9f1424463.
@@ -106,3 +114,4 @@ tracks execution mechanics, progress and orchestrator decisions.
 - 2026-12-02: integrated first pass BLOCKED on gate (11 tasks). Fixed: stale tests/docs, rustdoc links, TS pack/format, llms index, Oracle fixture row id; all UI journeys green (ui-pages 54/54, ui-library 36/36, ui-rum 7/7); codegen/napi clean; authority docs reconciled. Merged at af254b915. Sent back: Bifrost harness vs storage.objects inventory (24), staging capacity test, Python usage tenant, nextest Postgres slots.
 - Awaiting maintainer: (1) test-server hooks beyond TESTING.md's six sanctioned controls; (4) viewer offered analytics.* MCP write tools (save needs only bifrost_query:read) vs AGENTS.md "write tools need explicit scopes"; visual differences list (screenshots ~/.cache/wyrd-close003-integrated/shots/).
 - 2026-12-02: gate pass 2: ~40 -> 15 failures (bifrost 5/364, test:wyrd 2, python 4 incl. 3 awaiting maintainer item 4). Fixes merged at b2d05a197. Sent back with decision 8.
+- 2026-12-02: Codex read-only review: all merged test updates CORRECT (incl. e9d85f489, 8a41d2675, dd62738f3, e26612354); small-outbox workaround MASKS DEFECT; WIP unbind and pruning fixes incomplete; usage lookup undiagnosed. Corrections sent (decision 9).

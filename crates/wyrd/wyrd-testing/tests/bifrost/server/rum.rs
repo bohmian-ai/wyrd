@@ -60,7 +60,10 @@ impl RumHttpReader {
             .expect("RUM HTTP request succeeds");
         let status = response.status();
         let body: serde_json::Value = response.json().await.expect("RUM JSON body");
-        assert!(status.is_success(), "RUM GET {path} failed ({status}): {body}");
+        assert!(
+            status.is_success(),
+            "RUM GET {path} failed ({status}): {body}"
+        );
         serde_json::from_value(body).expect("RUM response decodes")
     }
 }
@@ -77,13 +80,15 @@ struct RumScanEvidence {
 }
 
 impl RumScanEvidence {
-    async fn of<T>(cluster: &WyrdTestCluster, label: &str, fut: impl Future<Output = T>) -> (T, Self) {
+    async fn of<T>(
+        cluster: &WyrdTestCluster,
+        label: &str,
+        fut: impl Future<Output = T>,
+    ) -> (T, Self) {
         let telemetry = cluster.telemetry();
         let checkpoint = telemetry.checkpoint().expect("telemetry checkpoint");
         let value = fut.await;
-        let delta = telemetry
-            .delta_since(&checkpoint)
-            .expect("telemetry delta");
+        let delta = telemetry.delta_since(&checkpoint).expect("telemetry delta");
         let sum = |family: &str| -> f64 {
             delta
                 .metrics
@@ -369,7 +374,7 @@ async fn published_rum_reads_prune_partitions_and_identities_with_bloom_filters(
     server.flush_bifrost().await.expect("h0 flushes");
 
     // Hour +2h (target partition): 3 separate published files (target session, sibling session, other app).
-    let target_offset = Duration::from_secs(2 * 3600);
+    let target_offset = Duration::from_hours(2);
     scribe.shift_receipt_clock_for_test(target_offset);
     let target_time = base_now + TimeDelta::hours(2);
     let target_session = Uuid::now_v7();
@@ -411,19 +416,17 @@ async fn published_rum_reads_prune_partitions_and_identities_with_bloom_filters(
     rum.ingest(&other_app, &rum_batch("1.0.0", other_h2_events))
         .await
         .expect("h2 other app ingests");
-    server
-        .flush_bifrost()
-        .await
-        .expect("h2 other app flushes");
+    server.flush_bifrost().await.expect("h2 other app flushes");
 
     // Hour +4h (unrelated later partition): both applications, flushed to published files.
-    scribe.shift_receipt_clock_for_test(Duration::from_secs(4 * 3600));
+    scribe.shift_receipt_clock_for_test(Duration::from_hours(4));
     let late_time = base_now + TimeDelta::hours(4);
     let (_e4_s, ev4_s) = full_session_events(Uuid::now_v7(), late_time, "/late-home", "late err");
     rum.ingest(&storefront, &rum_batch("1.0.0", ev4_s))
         .await
         .expect("h4 storefront ingests");
-    let (_e4_o, ev4_o) = full_session_events(Uuid::now_v7(), late_time, "/other-late", "other late");
+    let (_e4_o, ev4_o) =
+        full_session_events(Uuid::now_v7(), late_time, "/other-late", "other late");
     rum.ingest(&other_app, &rum_batch("1.0.0", ev4_o))
         .await
         .expect("h4 other ingests");
@@ -474,7 +477,10 @@ async fn published_rum_reads_prune_partitions_and_identities_with_bloom_filters(
                     .iter()
                     .find(|c| c.column_descr().name() == bloom_col.as_str())
                     .unwrap_or_else(|| {
-                        panic!("RUM parquet {} missing Bloom column {bloom_col}", path.display())
+                        panic!(
+                            "RUM parquet {} missing Bloom column {bloom_col}",
+                            path.display()
+                        )
                     });
                 assert!(
                     chunk.bloom_filter_offset().is_some(),

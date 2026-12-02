@@ -120,7 +120,7 @@ impl IngressBudgetTracker {
             return Ok(());
         };
         let mut writes = Vec::new();
-        for shard in self.shards.iter() {
+        for shard in &self.shards {
             let mut has_expired = false;
             {
                 let guard = shard

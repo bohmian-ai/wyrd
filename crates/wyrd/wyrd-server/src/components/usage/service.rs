@@ -160,9 +160,12 @@ impl<'s> UsageReports<'s> {
         let storage_reconciled_through = storage_summary.as_ref().map(|s| s.reconciled_through);
         let storage = summary_to_usage_storage(storage_summary.as_ref(), now);
         let (standalone_time, reconciled_hours) = fold_storage_hourly(&storage_batches)?;
-        let expected_storage_hours =
-            u64::try_from((measured_through - query.from.max(retained_from)).num_hours().max(0))
-                .unwrap_or(u64::MAX);
+        let expected_storage_hours = u64::try_from(
+            (measured_through - query.from.max(retained_from))
+                .num_hours()
+                .max(0),
+        )
+        .unwrap_or(u64::MAX);
         let storage_provisional = measured_through < query.to
             || storage_reconciled_through.is_none_or(|t| t < query.to)
             || (expected_storage_hours > 0 && reconciled_hours < expected_storage_hours);

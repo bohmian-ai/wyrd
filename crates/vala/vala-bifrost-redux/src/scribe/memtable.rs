@@ -1478,7 +1478,8 @@ fn min_usage_ingested_at_micros(seal_key: &SealKey, batches: &[RecordBatch]) -> 
     crate::usage::usage_source(seal_key.tenant, &seal_key.table)?;
     let mut oldest: Option<i64> = None;
     for batch in batches {
-        let Some(column) = batch.column_by_name(wyrd_spec::vala::managed_columns::WYRD_INGESTED_AT) else {
+        let Some(column) = batch.column_by_name(wyrd_spec::vala::managed_columns::WYRD_INGESTED_AT)
+        else {
             continue;
         };
         let Some(timestamps) = column

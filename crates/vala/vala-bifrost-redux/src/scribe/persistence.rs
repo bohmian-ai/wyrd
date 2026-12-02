@@ -946,10 +946,7 @@ impl PersistenceRuntime {
                 context.faults.clone(),
             ),
         );
-        publisher.set_usage_emitter_slot(
-            Arc::clone(&context.usage_emitter),
-            require_usage_emitter,
-        );
+        publisher.set_usage_emitter_slot(Arc::clone(&context.usage_emitter), require_usage_emitter);
         Some(Arc::new(
             ScribeStagingRuntime::new(stage, publisher, config)
                 .with_hot_sources(Arc::clone(&context.hot_sources))

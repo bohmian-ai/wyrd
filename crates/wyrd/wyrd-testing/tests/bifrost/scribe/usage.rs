@@ -1128,15 +1128,14 @@ async fn ingress_budget_updates_before_memtable_seal() {
         .sync_once(&server.operator_pool(), None, None)
         .await
         .expect("initial ingress budget sync succeeds");
-    let before_totals =
-        wyrd_sql::queries::tenant_policies::read_tenant_ingress_budget_totals(
-            &server.operator_pool(),
-            tenant,
-            day_start,
-            month_start,
-        )
-        .await
-        .expect("initial ingress budget totals read");
+    let before_totals = wyrd_sql::queries::tenant_policies::read_tenant_ingress_budget_totals(
+        &server.operator_pool(),
+        tenant,
+        day_start,
+        month_start,
+    )
+    .await
+    .expect("initial ingress budget totals read");
     let (day_before, month_before) = (before_totals.day_bytes, before_totals.month_bytes);
 
     let batch_id = Uuid::now_v7();
@@ -1164,15 +1163,14 @@ async fn ingress_budget_updates_before_memtable_seal() {
         .sync_once(&server.operator_pool(), None, None)
         .await
         .expect("ingress budget sync succeeds");
-    let after_totals =
-        wyrd_sql::queries::tenant_policies::read_tenant_ingress_budget_totals(
-            &server.operator_pool(),
-            tenant,
-            day_start,
-            month_start,
-        )
-        .await
-        .expect("ingress budget totals read");
+    let after_totals = wyrd_sql::queries::tenant_policies::read_tenant_ingress_budget_totals(
+        &server.operator_pool(),
+        tenant,
+        day_start,
+        month_start,
+    )
+    .await
+    .expect("ingress budget totals read");
     let (day_bytes, month_bytes) = (after_totals.day_bytes, after_totals.month_bytes);
     assert!(
         after_totals.day_measured_at.is_some() && after_totals.month_measured_at.is_some(),
@@ -1287,13 +1285,12 @@ async fn ingress_budget_normal_sync_rejects_across_replicas_and_expires_on_sync_
         .registry_tenant_conn(tenant_a)
         .await
         .expect("tenant conn opens");
-    let current_rev: Uuid = sqlx::query_scalar(
-        "SELECT revision FROM wyrd.tenant_policies WHERE data_tenant_id = $1",
-    )
-    .bind(tenant_a.as_uuid())
-    .fetch_one(&mut **conn.transaction())
-    .await
-    .expect("policy revision reads");
+    let current_rev: Uuid =
+        sqlx::query_scalar("SELECT revision FROM wyrd.tenant_policies WHERE data_tenant_id = $1")
+            .bind(tenant_a.as_uuid())
+            .fetch_one(&mut **conn.transaction())
+            .await
+            .expect("policy revision reads");
     let rules = wyrd_spec::tenant_policy::TenantResourcePolicyV1 {
         bifrost_ingress: Some(wyrd_spec::tenant_policy::IngressBudget {
             period: AccountingPeriod::CalendarDayUtc,
@@ -1326,23 +1323,19 @@ async fn ingress_budget_normal_sync_rejects_across_replicas_and_expires_on_sync_
     // refuses a new batch for tenant A while tenant B remains unaffected.
     let deadline = tokio::time::Instant::now() + Duration::from_secs(75);
     loop {
-        match append_batch(&client_a_pod1, &table_a, Uuid::now_v7(), &rows()).await {
-            Err(error) => {
-                let text = error.to_string();
-                assert!(
-                    text.contains("budget") || text.contains("429") || text.contains("BUDGET"),
-                    "unexpected refusal error on pod 1: {text}"
-                );
-                break;
-            }
-            Ok(()) => {
-                assert!(
-                    tokio::time::Instant::now() < deadline,
-                    "pod 1 did not enforce tenant A Reject budget within normal sync interval"
-                );
-                tokio::time::sleep(Duration::from_millis(500)).await;
-            }
+        if let Err(error) = append_batch(&client_a_pod1, &table_a, Uuid::now_v7(), &rows()).await {
+            let text = error.to_string();
+            assert!(
+                text.contains("budget") || text.contains("429") || text.contains("BUDGET"),
+                "unexpected refusal error on pod 1: {text}"
+            );
+            break;
         }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "pod 1 did not enforce tenant A Reject budget within normal sync interval"
+        );
+        tokio::time::sleep(Duration::from_millis(500)).await;
     }
     append_batch(&client_b_pod1, &table_b, Uuid::now_v7(), &rows())
         .await
@@ -1525,9 +1518,8 @@ impl vala_bifrost_redux::usage::UsageEmitter for TenantFaultingUsageEmitter {
 #[ignore = "requires Postgres and object storage"]
 async fn pending_usage_keeps_boundary_period_provisional_and_recovers_from_usage_outage() {
     let data_root = tempfile::tempdir().expect("durable Bifrost data root");
-    let builder = || {
-        WyrdTestServer::builder().with_durable_bifrost_data_root(data_root.path().to_path_buf())
-    };
+    let builder =
+        || WyrdTestServer::builder().with_durable_bifrost_data_root(data_root.path().to_path_buf());
     let server = builder().start_bound().await.expect("pod starts");
     let tenant_a = server.data_tenant_id();
     let tenant_b = server
@@ -1720,6 +1712,8 @@ async fn pending_usage_keeps_boundary_period_provisional_and_recovers_from_usage
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires Postgres and object storage"]
 async fn storage_reconciler_replaces_disappeared_origins_and_only_finalizes_completed_hours() {
+    const HOUR_MICROS: u128 = 3_600_000_000;
+
     let server = WyrdTestServer::start_bound().await.expect("pod starts");
     let tenant = server.data_tenant_id();
     let client = endpoint_client(&server, &tenant_key(&server, tenant).await);
@@ -1734,9 +1728,10 @@ async fn storage_reconciler_replaces_disappeared_origins_and_only_finalizes_comp
         server.operator_pool(),
     );
 
-    const HOUR_MICROS: u128 = 3_600_000_000;
     let now = Utc::now();
-    let current_hour = now.duration_trunc(chrono::TimeDelta::hours(1)).unwrap_or(now);
+    let current_hour = now
+        .duration_trunc(chrono::TimeDelta::hours(1))
+        .unwrap_or(now);
     let completed_hour = current_hour - chrono::TimeDelta::hours(1);
 
     // Part A: same-hour create/pass/delete/pass must clear disappeared `rum_source`

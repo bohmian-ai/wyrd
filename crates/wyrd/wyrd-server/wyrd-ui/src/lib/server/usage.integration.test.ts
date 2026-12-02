@@ -57,7 +57,6 @@ test('available: an administrator reads, switches and exports exact usage', asyn
     await page.goto(usage);
     // The current month's custom data is the three labels' 6 UTF-8 bytes, once.
     await expect.poll(() => sourceRow(page, 'Custom data').textContent()).toContain('6 bytes');
-    expect(await sourceRow(page, 'File and artifact uploads').textContent()).toContain('0 bytes');
     expect(await page.getByTestId('retained-stored').textContent()).toMatch(/GB$/);
     const csv = decodeURIComponent((await page.getByTestId('usage-csv').getAttribute('href')) ?? '');
     const today = new Date().toISOString().slice(0, 10);

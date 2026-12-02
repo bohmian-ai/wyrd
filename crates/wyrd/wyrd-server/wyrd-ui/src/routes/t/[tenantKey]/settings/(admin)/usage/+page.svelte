@@ -21,7 +21,6 @@
     verification: ['Verification evidence', 'Evidence that verification runs retain'],
     gateway: ['Gateway capture', 'Prompts and responses LLM Gateway captures'],
     custom_data: ['Custom data', 'Rows appended to your own Bifrost tables'],
-    object_content: ['File and artifact uploads', 'Each file at its uploaded length; archives are not unpacked'],
     other_managed: ['Other managed data', 'Other rows Wyrd stores for this workspace']
   };
   const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];

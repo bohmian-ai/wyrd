@@ -1,10 +1,11 @@
 import { isHttpError } from '@sveltejs/kit';
+import type { CardTypes } from 'wyrd-ai';
 import { read } from '$lib/server/admin';
 import { problem, safeProblem, type WyrdProblem } from '$lib/server/problem';
 import type { PageServerLoad } from './$types';
 
 /** The closed source vocabulary of `GET /v1/usage`. */
-export type UsageSource = 'traces' | 'logs' | 'metrics' | 'verification' | 'gateway' | 'custom_data' | 'object_content' | 'other_managed';
+export type UsageSource = CardTypes.UsageSource;
 type Counts = { bytes: number; rows: number; objects: number };
 /** `GET /v1/usage` answer. */
 export type UsageReport = {

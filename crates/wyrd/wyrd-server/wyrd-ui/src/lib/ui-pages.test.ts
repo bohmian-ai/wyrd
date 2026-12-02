@@ -1607,11 +1607,11 @@ test('Usage reads its month once and shows a refusal or outage as a problem, nev
     to: '2026-11-01T00:00:00Z',
     buckets: [
       { start: '2026-11-04T00:00:00Z', source: 'traces', bytes: 3_000_000_000, rows: 10, objects: 0 },
-      { start: '2026-11-04T00:00:00Z', source: 'object_content', bytes: 1_000_000_000, rows: 0, objects: 2 }
+      { start: '2026-11-04T00:00:00Z', source: 'custom_data', bytes: 1_000_000_000, rows: 5, objects: 0 }
     ],
-    totals: ['traces', 'logs', 'metrics', 'verification', 'gateway', 'custom_data', 'object_content', 'other_managed'].map((source) => ({
+    totals: ['traces', 'logs', 'metrics', 'verification', 'gateway', 'custom_data', 'other_managed'].map((source) => ({
       source,
-      bytes: source === 'traces' ? 3_000_000_000 : source === 'object_content' ? 1_000_000_000 : 0,
+      bytes: source === 'traces' ? 3_000_000_000 : source === 'custom_data' ? 1_000_000_000 : 0,
       rows: 0,
       objects: 0
     })),
@@ -1653,12 +1653,11 @@ test('Usage reads its month once and shows a refusal or outage as a problem, nev
     'Verification evidence',
     'Gateway capture',
     'Custom data',
-    'File and artifact uploads',
     'Other managed data'
   ]);
-  expect(shown.getByRole('region', { name: 'Accepted ingress by source' }).querySelectorAll('tbody tr')).toHaveLength(8);
+  expect(shown.getByRole('region', { name: 'Accepted ingress by source' }).querySelectorAll('tbody tr')).toHaveLength(7);
   expect(decodeURIComponent(shown.getByTestId('usage-csv').getAttribute('href') ?? '')).toContain(
-    'date_utc,source,accepted_bytes\n2026-11-04,traces,3000000000\n2026-11-04,object_content,1000000000\n'
+    'date_utc,source,accepted_bytes\n2026-11-04,traces,3000000000\n2026-11-04,custom_data,1000000000\n'
   );
   expect(shown.getByTestId('retained-stored')).toHaveTextContent('0.31 GB');
   expect(shown.getByTestId('retained')).toHaveTextContent('312,500,000 bytes');

@@ -8,9 +8,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use wyrd_testing::bifrost::{
-    CommitUncertaintyCatalog, ForgeFixture, ForgeObjectStoreControl, seed_forge_group,
-};
+use wyrd_testing::bifrost::{ForgeFixture, ForgeObjectStoreControl, seed_forge_group};
 
 use crate::support::{
     SupervisedForge, live_data_paths, reclaim_stopped_claim, start_engine_fixture_server,
@@ -44,7 +42,7 @@ struct FileRow {
     forge_publication_operation_id: Option<uuid::Uuid>,
 }
 
-/// Reads every durable Forge task for one tenant in creation order.
+/// Reads every durable Forge task for the fixture table in creation order.
 ///
 /// # Panics
 ///
@@ -52,9 +50,12 @@ struct FileRow {
 async fn task_rows(fixture: &ForgeFixture) -> Vec<TaskRow> {
     sqlx::query_as::<_, (String, String, serde_json::Value, i64)>(
         "SELECT strategy, state, plan, base_snapshot_id FROM vala.forge_tasks \
-         WHERE data_tenant_id = $1 ORDER BY created_at, task_id",
+         WHERE data_tenant_id = $1 AND namespace_name = $2 AND table_name = $3 \
+         ORDER BY created_at, task_id",
     )
     .bind(fixture.tenant.as_uuid())
+    .bind(&fixture.binding.logical_namespace)
+    .bind(&fixture.binding.table_name)
     .fetch_all(fixture.operator_pool.pool())
     .await
     .expect("Forge task inspection")
@@ -450,7 +451,7 @@ async fn scribe_promotion_catalog_sql_window_preserves_exact_visibility() {
 
     assert_exact_cut(&catalog_owner, &table_ref, tenant, &sealed, "before").await;
 
-    let catalog = CommitUncertaintyCatalog::new(Arc::clone(&fixture.catalog));
+    let catalog = fixture.commit_uncertainty_catalog();
     catalog.pause_after_commit();
     let mut forge = SupervisedForge::start_with_seams(
         &fixture,
@@ -490,18 +491,23 @@ async fn scribe_promotion_catalog_sql_window_preserves_exact_visibility() {
     );
 }
 
-/// Reads the durable Forge operation phases for one tenant's promotions.
+/// Reads the durable Forge operation phases of the fixture table's promotions.
 ///
 /// # Panics
 ///
 /// Panics when the read-only diagnostic query fails.
 async fn promotion_phases(fixture: &ForgeFixture) -> Vec<String> {
+    let table = &fixture.binding.table_ref;
     sqlx::query_scalar::<_, String>(
         "SELECT phase FROM vala.forge_operation_state \
-         WHERE data_tenant_id = $1 AND family = 'scribe_promotion' \
+         WHERE data_tenant_id = $1 AND resource = $2 AND family = 'scribe_promotion' \
          ORDER BY prepared_at, operation_id",
     )
     .bind(fixture.tenant.as_uuid())
+    .bind(format!(
+        "bifrost://{}/{}/{}",
+        fixture.tenant, table.namespace, table.name
+    ))
     .fetch_all(fixture.operator_pool.pool())
     .await
     .expect("Forge operation-state inspection")
@@ -519,7 +525,7 @@ async fn promotion_phases(fixture: &ForgeFixture) -> Vec<String> {
 async fn scribe_promotion_conflict_revalidates_once_and_second_conflict_resets() {
     let server = start_engine_fixture_server().await;
     let fixture = seed_forge_group(&server, "promotion_conflict_once").await;
-    let catalog = CommitUncertaintyCatalog::new(Arc::clone(&fixture.catalog));
+    let catalog = fixture.commit_uncertainty_catalog();
     catalog.reject_next_commits(1);
 
     let mut forge = SupervisedForge::start_with_seams(
@@ -552,7 +558,7 @@ async fn scribe_promotion_conflict_revalidates_once_and_second_conflict_resets()
     // A conflict that survives the single retry must not settle anything.
     let server = start_engine_fixture_server().await;
     let fixture = seed_forge_group(&server, "promotion_conflict_twice").await;
-    let catalog = CommitUncertaintyCatalog::new(Arc::clone(&fixture.catalog));
+    let catalog = fixture.commit_uncertainty_catalog();
     catalog.reject_next_commits(2);
 
     let forge = SupervisedForge::start_with_seams(
@@ -601,7 +607,7 @@ async fn scribe_promotion_ambiguity_reconciles_without_recommit() {
         .into_iter()
         .map(|row| row.file_path)
         .collect::<BTreeSet<_>>();
-    let catalog = CommitUncertaintyCatalog::new(Arc::clone(&fixture.catalog));
+    let catalog = fixture.commit_uncertainty_catalog();
     catalog.fail_after_next_commit();
 
     let forge = SupervisedForge::start_with_seams(
@@ -675,7 +681,7 @@ async fn scribe_promotion_deadline_expires_before_conflict_retry() {
     let server = start_engine_fixture_server().await;
     let clock = server.forge_clock();
     let fixture = seed_forge_group(&server, "promotion_deadline").await;
-    let catalog = CommitUncertaintyCatalog::new(Arc::clone(&fixture.catalog));
+    let catalog = fixture.commit_uncertainty_catalog();
     catalog.pause_before_commit();
 
     let forge = SupervisedForge::start_with_seams(
@@ -733,7 +739,7 @@ async fn scribe_promotion_deadline_expires_before_conflict_retry() {
 async fn scribe_promotion_cancellation_drains_without_settlement() {
     let server = start_engine_fixture_server().await;
     let fixture = seed_forge_group(&server, "promotion_cancellation").await;
-    let catalog = CommitUncertaintyCatalog::new(Arc::clone(&fixture.catalog));
+    let catalog = fixture.commit_uncertainty_catalog();
     catalog.pause_before_commit();
 
     let forge = SupervisedForge::start_with_seams(
@@ -837,7 +843,7 @@ async fn scribe_promotion_claim_loss_and_takeover_settle_once() {
         .into_iter()
         .map(|row| row.file_path)
         .collect::<BTreeSet<_>>();
-    let catalog = CommitUncertaintyCatalog::new(Arc::clone(&fixture.catalog));
+    let catalog = fixture.commit_uncertainty_catalog();
     catalog.pause_after_commit();
 
     let forge = SupervisedForge::start_with_seams(

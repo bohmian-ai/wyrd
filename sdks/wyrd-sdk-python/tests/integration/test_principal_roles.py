@@ -212,6 +212,59 @@ def test_a_built_in_role_refuses_a_new_description(server: WyrdTestServer) -> No
     assert refused.value.code == "WYRD_SPEC_400_VALIDATION"
 
 
+def test_roles_page_by_name_prefix_and_resolve_beyond_the_first_page(
+    server: WyrdTestServer,
+) -> None:
+    principals = Principals(client_of(server))
+    names = [f"ledger_page_{index:02}" for index in range(55)]
+    for name in names:
+        principals.put_role(name, {"operations": READS})
+
+    first = principals.roles(q="LEDGER_PAGE_")
+    assert len(first["roles"]) == 50
+    assert first["next_cursor"] is not None
+    rest = principals.roles(q="ledger_page_", after=first["next_cursor"])
+    assert [role["name"] for role in first["roles"] + rest["roles"]] == names
+    assert rest["next_cursor"] is None
+
+    with pytest.raises(WyrdError) as elsewhere:
+        principals.roles(q="ledger_", after=first["next_cursor"])
+    assert elsewhere.value.code == "WYRD_SPEC_400_VALIDATION"
+
+    (late,) = principals.roles(name="ledger_page_54")["roles"]
+    assert late["name"] == "ledger_page_54"
+    edited = principals.put_role(
+        "ledger_page_54", {"operations": READS, "description": "Edited beyond the first page"}
+    )
+    assert edited["description"] == "Edited beyond the first page"
+
+
+def test_every_grant_page_carries_the_complete_permissions(server: WyrdTestServer) -> None:
+    principal, _key = issue(server)
+    principals = Principals(client_of(server))
+    principals.put_role("ledger_reader", {"operations": READS})
+    for family in range(50):
+        principals.bind(
+            {
+                "subject": {"principal": {"id": principal, "kind": "service"}},
+                "role": "ledger_reader",
+                "scope": {"card": {"family": {"kind": "Prompt", "name": f"ledger-{family:02}"}}},
+            }
+        )
+    principals.bind(bind_all(principal, "service", "editor"))
+
+    page = principals.access(principal)
+    assert len(page["grants"]) == 50
+    assert "editor" not in {grant["role"] for grant in page["grants"]}
+    later = principals.access(principal, after=page["next_cursor"])
+    assert later["next_cursor"] is None
+    assert later["grants"][-1]["role"] == "editor"
+    assert later["permissions"] == page["permissions"]
+    assert all(
+        permission in page["permissions"] for permission in later["grants"][-1]["permissions"]
+    )
+
+
 def test_users_manage_personal_keys(server: WyrdTestServer) -> None:
     ceiling = ["personal_credentials:write", "cards:read", "personal_credentials:read"]
     user, key = server.bootstrap_user_key(["editor"], "keeper", ceiling)

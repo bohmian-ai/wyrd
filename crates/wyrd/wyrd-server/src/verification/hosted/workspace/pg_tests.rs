@@ -103,30 +103,53 @@ fn workspace_cleans_up_on_drop() {
     });
 }
 
-/// Dropping `open` while its blocking materialization runs leaks no
-/// charge: once the started task returns, its workspace drops and every
-/// byte comes back.
+/// Dropping `open` while its blocking materialization waits or runs leaks no
+/// charge: once the task finishes, its workspace drops and every byte comes
+/// back.
 ///
 /// # Panics
-/// Panics when the first poll completes or a charge never returns.
+/// Panics when the runtime cannot build, the first poll completes, or a
+/// charge never returns.
 #[test]
 fn cancelled_open_returns_its_charges() {
-    wyrd_runtime::runtime().block_on(async {
-        let limits = HostedLimits::default();
-        let process = process(1 << 30, 1 << 30);
-        let root = tempfile::tempdir().expect("scratch root");
-        let evidence = TenantEvidence::new(
-            test_state().await,
-            test_caller([]),
-            limits,
-            process.memory().clone(),
-        );
-        let workspaces = Workspaces::new(limits, &process, root.path().to_owned());
+    let limits = HostedLimits::default();
+    let process = process(1 << 30, 1 << 30);
+    let root = tempfile::tempdir().expect("scratch root");
+    let state = wyrd_runtime::runtime().block_on(test_state());
+    let evidence = TenantEvidence::new(state, test_caller([]), limits, process.memory().clone());
+    let workspaces = Workspaces::new(limits, &process, root.path().to_owned());
+    let files = large_input();
 
-        let files = large_input();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .max_blocking_threads(1)
+        .build()
+        .expect("runtime");
+    runtime.block_on(async {
+        let (started, on_start) = tokio::sync::oneshot::channel();
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let blocker = tokio::task::spawn_blocking(move || {
+            let _ = started.send(());
+            held.recv()
+        });
+        on_start.await.expect("blocker starts");
+
         let mut open = Box::pin(workspaces.open(&files, &evidence));
-        assert!((&mut open).now_or_never().is_none());
+        if let Some(ready) = (&mut open).now_or_never() {
+            panic!(
+                "open completed on its first poll while blocking pool was held: {:?}",
+                ready.map(drop)
+            );
+        }
+        assert!(
+            process.memory().used() > 0 && process.scratch().used() > 0,
+            "open holds memory and scratch charges while materializing"
+        );
         drop(open);
+
+        release.send(()).expect("release");
+        blocker.await.expect("blocker").expect("released");
+
         tokio::time::timeout(std::time::Duration::from_secs(10), async {
             loop {
                 let changed = process.scratch().changed();

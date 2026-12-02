@@ -283,6 +283,55 @@ boundaries, with pure logic tested once at its owner.
    existing SDK/CLI/MCP Role callers together, preserving built-in safeguards.
    (REQ-035; administration contracts.)
 
+   **Evidence (admin stream, `close003/admin`; commits 351691b8a, ffc37a2a0,
+   4210b31c1, 15df25e04, d6a057f70, 86a803567, 276f32d6d, 12ef44766, c7625c79b).**
+   - Statement budgets (StatementCapture, two sizes each):
+     - Directory: `wyrd-server/src/components/principals/routes.rs:1426`
+       `directory_pages_cost_four_reads_at_any_size` covers 1 vs 50 accounts and
+       four data SELECTs with batched Roles/first issuer.
+     - Roles and picker pages: `components/principals/access.rs:1301`
+       `role_pages_cost_two_reads_and_continue_only_their_own_search` covers two
+       reads per page, page 50/read 51, exact-name lookup and the cursor scoped
+       to its search.
+     - Shell counts: `access.rs:1497` `settings_counts_cost_two_reads` covers
+       `/v1/access/counts` in two scalar reads.
+   - Plans (native EXPLAIN on seeded large tables; no seq scan or sort on the
+     owning table):
+     - `wyrd-sql/src/queries/auth/principal_directory.rs:422`
+       `enrichment_reads_only_the_displayed_accounts`
+     - `queries/auth/roles.rs:376`
+       `role_pages_and_counts_read_only_the_displayed_roles`; holder counts are
+       distinct, include suspended and exclude deleted/system holders.
+   - SQL integration: `wyrd-sql --test integration pg_admin_principals::` (17).
+   - Machine callers:
+     - Rust SDK: `sdks/wyrd-sdk-rust/tests/integration/principal_roles.rs:449`
+       `administrators_read_people_roles_and_counts` covers prefix search,
+       exact lookup and edits beyond the first page.
+     - Python: `test_principal_roles.py:215`.
+     - TypeScript: `principal-roles.test.ts:207`.
+     - CLI: `principal_journey`, `card_lifecycle`.
+     - MCP: the principals/roles/access tools.
+   - Browser: `wyrd-ui/src/lib/ui-pages.integration.test.ts:4406` "Roles and
+     every Role picker reach Roles beyond the first page…", plus the People
+     journeys at :4337 and :4711. The layout `roleNames` array is removed;
+     `roles.svelte.ts`, `RolePicker.svelte` and `roles.json` are the shared
+     Role page/picker owner that the gateway stream consumes.
+   - Commands, all re-run on c7625c79b, all passing:
+     - `nextest -p wyrd-sql --lib` on the three plan tests: 3/3.
+     - `-p wyrd-sql --test integration 'pg_admin_principals::'`: 17/17.
+     - `-p wyrd-server --lib` on the four budget tests plus
+       `components::principals::`: 5/5.
+     - `-p wyrd-server --test integration 'pg_principal_roles::'`: 12/12.
+     - `-p wyrd-ai -P journey --run-ignored=all 'principal_roles::'`: 14/14.
+     - `-p wyrd-mcp --test mcp` principals/roles/access: 5/5.
+     - `-p wyrd-cli --test cli` `principal_journey::|card_lifecycle::`: 30/30.
+     - Python `pytest tests/integration/test_principal_roles.py`: 18 passed.
+     - TS `vitest run tests/integration/principal-roles.test.ts`: 17 passed.
+     - UI browser `-t` People/Roles/Service-account titles: passing within the
+       11/11 run recorded under S11.
+     - Every Postgres run wraps in `scripts/postgres/with-test-postgres.sh -- bash -lc "mise run db:migrate:all:inner && …"`.
+   - Limitation: no pre-fix failure was re-observed in this pass.
+
 10. **Inspect complete account access beside paged provenance.** Select an eligible
     account with more than 50 direct/provider/Group grants, including permissions
     contributed only on later pages. Its existing access endpoint reads exact
@@ -295,6 +344,29 @@ boundaries, with pure logic tested once at its owner.
     malformed/mismatched continuation, current authorization and tenant isolation.
     Counts/permissions cannot be inferred from the visible page or failure.
     (REQ-035; administration contracts.)
+
+    **Evidence (admin stream).**
+    - Three targeted SELECTs:
+      `wyrd-server/src/components/principals/access.rs:1547`
+      `access_pages_grants_with_complete_permissions_in_three_reads`. It reads
+      account metadata, distinct contribution bundles and one grant page; the
+      complete permission summary is identical on every page, including
+      permissions contributed only on later pages; a malformed or mismatched
+      continuation is refused.
+    - Plan: `wyrd-sql/src/queries/auth/role_bindings.rs:929`
+      `account_access_reads_only_the_accounts_bindings`, with no tenant-wide
+      binding or Group load.
+    - SDKs:
+      - Python: `test_principal_roles.py:242`
+        `test_every_grant_page_carries_the_complete_permissions`.
+      - TypeScript: `principal-roles.test.ts:233`.
+      - The Rust SDK, CLI (`wyrd principal access`) and MCP callers page
+        through the same endpoint.
+    - Drawer: AccountDrawer pages grants beside its first page and reloads the
+      summary and first page after a change, in the browser journey at
+      `ui-pages.integration.test.ts:4406`.
+    - Commands and results: as listed under S9; every run passes.
+    - Limitation: no pre-fix failure was re-observed in this pass.
 
 11. **Use bounded redacted Settings and policy consumers.** Apply only the assigned
     redacted issuer/Secrets, Operator and platform directory salvage to actual
@@ -309,6 +381,122 @@ boundaries, with pure logic tested once at its owner.
     denial/redaction, bounded list reads and unchanged explicit File/Card deletion
     and tenant-default-retain semantics. Frozen branch state remains untouched.
     (REQ-018/030/031/035; predecessor policy contract and assigned salvage.)
+
+    **Evidence (admin stream; commits 12a2753cd, 317268909, 29cfa42f3, c7625c79b).**
+    - Reading recorded (coordinator decision 3). Basis: delete-list.md row
+      afdca2754 (salvage is bounded/redacted directories at HTTP/UI
+      consumers; "Client-surface expansion" excluded) and
+      administration.md:78-81.
+      - `GET /v1/operator-connections`, `/v1/admin/trusted-issuers`
+        (plus `secret_only`), `/platform/tenants` and `/platform/admins`
+        (plus `include_deleted`) gain optional `limit` (1–200) and `after`,
+        and answer a page object with optional `next`.
+      - Without `limit` each still answers its complete list. The shared
+        client, CLI and MCP unwrap the page and keep complete-list semantics.
+      - Every UI consumer always sends `limit`. New page/query types stay out
+        of the TS wire roots, so there is no SDK/MCP surface.
+      - New `GET /platform/overview` (HTTP/UI-only) replaces the console's
+        full tenant crawl.
+    - Redaction:
+      - The Operator connection list selects `view_columns!()` only; sealed
+        secrets are no longer read for a list.
+      - Issuer pages decode `TrustedIssuerListRow`, which has no secret or
+        timestamps; `secret_only` filters on the server.
+      - The Secrets unit test (`ui-pages.test.ts:1545`) and the server issuer
+        test assert no secret in any page body.
+    - Bounded reads (StatementCapture at two sizes, plus refusals with zero
+      reads):
+      - `components/operators/service.rs:445`
+        `connection_pages_are_one_read_at_any_size`: 1 vs 50 connections, one
+        read per page; continuation equals provider/name order; no limit gives
+        all 50; limit 0/201 → Validation; missing `operators:read` → 403.
+      - `components/admin/routes.rs:2380`
+        `issuer_pages_are_one_redacted_read_at_any_size`: 1 vs 60 issuers;
+        secret-only pages of 20; default answers the complete list.
+      - `components/platform/routes.rs:524`
+        `tenant_pages_are_one_read_at_any_size`: pages of 1 and 50, one read
+        each; `count_active` is one read before and after +60 tenants;
+        complete list without limit; refusals read nothing.
+      - `components/platform/identity.rs:1165`
+        `administrator_pages_are_one_read_at_any_size`: pages of 1 and 50;
+        live-only pages exclude deleted; the complete list includes deleted.
+      - `http/mod.rs:66` `a_directory_limit_pages_only_when_named`: the shared
+        `DirectoryLimit` page/next logic, tested once at its owner.
+    - Plans (native EXPLAIN; no seq scan; bounded pages unsorted):
+      - `wyrd-sql/src/queries/operator_connections.rs:379`: 20k neighbor rows,
+        300 own.
+      - `queries/auth/trusted_issuers.rs:395`
+      - `queries/platform/tenants.rs:159`: uses the new partial index
+        `tenants_live_newest_first` (migration
+        `20261201100000_tenant_directory_order.sql`).
+      - `queries/platform/principals.rs:399`
+      - Pre-fix failures were observed: tenants and principals showed
+        `Limit → Sort → Seq Scan` before the index and median-cursor
+        correction; the unbounded issuer read sorts 300 rows, which is
+        expected for the complete list and is now asserted only for bounded
+        pages.
+    - HTTP routes: `tests/integration/pg_operator_connection_routes.rs:414`
+      `admin_manages_redacted_encrypted_connections` pages with `?limit=2` and
+      `after`; `limit=0`, `limit=201` and a malformed `after` → 400
+      `WYRD_SPEC_400_VALIDATION`. Foreign-tenant isolation reads an empty page.
+    - Complete lists for client, CLI and MCP:
+      - Rust SDK `operator_connections::` journeys: 4/4.
+      - Python `test_operator_connections.py`: 4/4.
+      - TS `operator-connections` and `operator-connection-refusals`: 7/7.
+      - CLI `operator_journey::` (trusted issuer and connection list) and
+        `secret_sources::`: 7/7.
+      - MCP `operators::` and `discovery::`: 3/3.
+    - UI consumers:
+      - Secrets reads `/operator-connections?limit=100` and
+        `/admin/trusted-issuers?secret_only=true&limit=100`. Each resumes
+        from its own key (`operators`, `issuers`; provider keys keep `after`).
+        Counts read "· this page" when more exist.
+      - The console Overview reads `/overview`. Workspaces reads
+        `/tenants?limit=100`. Admins reads
+        `/admins?limit=100&include_deleted=false`. Each has a More link.
+      - Usage reads `CardTypes.UsageSource`, so `object_content` is gone from
+        the UI (`ui-pages.test.ts:1611`, `usage.integration.test.ts`).
+    - Policy/retention consumers (CLOSE-001 owners; unchanged here):
+      - Expiration browser journey `ui-pages.integration.test.ts:8024`.
+      - CLI `expiration_journey::`: 1/1.
+      - `platform_admin_e2e::tenant_policy::`: 7/7. Operator and tenant
+        sources compose, retention changes and missing vs zero.
+    - Commands, run on c7625c79b unless noted, every run passing:
+      - `nextest -p wyrd-sql --lib` on the four plan tests: 4/4.
+      - `-p wyrd-sql --test integration`
+        `pg_operator_connections::|pg_platform_identity::|pg_migration::`:
+        35/35.
+      - `-p wyrd-server --lib`, the three new capture tests: 3/3.
+      - `-p wyrd-server --lib` admin/operators/platform modules: 35/35.
+      - `-p wyrd-server --test integration`
+        `pg_operator_connection_routes::|pg_operator_delivery::|platform_admin_e2e::|pg_openapi_contract::|pg_router_smoke::`:
+        196/197 first run (route assertion fixed), then the two failures 20/20.
+      - `-p wyrd-cli --test cli` as above.
+      - `-p wyrd-mcp --test mcp` as above.
+      - UI browser `vitest run src/lib/ui-pages.integration.test.ts -t …`
+        (Secrets, four console tests, expiration, five People/Roles): 11/11.
+      - `mise run test:identity:ui` (onboarding, usage, production BFF): 3/3.
+      - `mise run ui:check` (199 unit), `lints`, `codegen:check`, `py:lints`
+        and `ts:lints`: green.
+    - Limitations:
+      - The tenant and principal plans are explained as the superuser,
+        following `tenant_policies.rs`. Under the operator session the row
+        policy is a constant filter the planner estimates at 0.5% selectivity,
+        so it chooses `Seq Scan + Sort` there. The directory cost is still
+        bounded by `LIMIT`, but the index use is proven without RLS.
+      - The overview's provider/mail/login reads are fixed-size settings rows.
+        Its only directory read is `count_active`, which is pinned at two
+        sizes. The handler itself is not captured, because the lib test state
+        has no social/mail owners. The console browser tests cover it.
+      - `platform_admin_e2e::stored_secrets::a_pass_never_overwrites_or_reenables_a_concurrently_changed_owner`
+        failed once in the full selector run and passed in isolation (20/20).
+        It is a timing-sensitive concurrency test.
+    - Removed machinery:
+      - The full-row Operator connection listing with sealed secrets.
+      - The client-side Secret issuer filter.
+      - The console Overview's four reads and full tenant crawl.
+      - The Admins client-side deleted filter.
+      - The UI `object_content` usage source.
 
 12. **Page existing analytics history and references.** Through existing HTTP,
     shared client, Rust/Python/TypeScript, CLI and MCP, read a target with multiple

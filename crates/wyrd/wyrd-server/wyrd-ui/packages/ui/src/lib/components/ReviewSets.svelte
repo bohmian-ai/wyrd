@@ -8,7 +8,7 @@
   reruns one.
 -->
 <script lang="ts">
-  import type { ActionIntent, ActionProps, QueryParam } from '../contract.js';
+  import { navigation, type ActionIntent, type ActionProps, type IntentLink, type QueryParam } from '../contract.js';
   import { fmtInstant, fmtShortId, parseInstant } from '../format.js';
   import type { PullRequestReview, ReviewMember, ReviewSetsProps } from '../observe.js';
   import ActionNote from './ActionNote.svelte';
@@ -17,19 +17,15 @@
   import RepositorySheet from './RepositorySheet.svelte';
 
   /** `link` is the URL a routing host gives an intent: each navigation is then a real link. Without one, it is a button. */
-  let { input, result, actions = {}, onaction, link }: ReviewSetsProps & ActionProps & { link?: (intent: ActionIntent) => string | undefined } = $props();
+  let { input, result, actions = {}, onaction, link }: ReviewSetsProps & ActionProps & { link?: IntentLink } = $props();
 
-  const disabled = $derived(!onaction);
   /** Open `generation` (none follows the latest), keeping the shown history page unless `history` says otherwise. */
   const openReview = (generation?: string, more: { history?: readonly QueryParam[] | null; members?: readonly QueryParam[] } = {}): ActionIntent => {
     const history = more.history === undefined ? input.history : (more.history ?? undefined);
     return { name: 'review_set.open', input: { ...(generation ? { generation } : {}), ...(history ? { history } : {}), ...(more.members ? { members: more.members } : {}) } };
   };
   /** A link to `intent` where the host routes it, else a button that emits it: the element and its attributes. */
-  const go = (intent: ActionIntent) => {
-    const href = link?.(intent);
-    return href ? { tag: 'a', attrs: { href } } : { tag: 'button', attrs: { type: 'button', disabled, onclick: () => onaction?.(intent) } };
-  };
+  const go = (intent: ActionIntent) => navigation(intent, link, onaction);
   const CAUSES: Readonly<Record<string, string>> = { fresh_review: 'review requested', ready_for_review: 'ready for review', converted_to_draft: 'converted to draft' };
   const cause = (review: PullRequestReview) => CAUSES[review.admission_cause] ?? review.admission_cause;
   const head = (review: PullRequestReview) => `head ${review.head_sha.slice(0, 7)}`;

@@ -199,3 +199,16 @@ export interface ActionProps {
   /** Receives each typed intent; absent, the component's actions are unavailable. */
   readonly onaction?: (intent: ActionIntent) => void;
 }
+
+/** The URL a routing host gives a navigation intent, or undefined where it routes none. */
+export type IntentLink = (intent: ActionIntent) => string | undefined;
+
+/**
+ * How a component renders one navigation: a real link where the host's
+ * `link` routes the intent, so the browser preloads it on hover, else a
+ * button that emits it to `onaction`.
+ */
+export function navigation(intent: ActionIntent, link: IntentLink | undefined, onaction: ActionProps['onaction'], disabled = false) {
+  const href = link?.(intent);
+  return href ? { tag: 'a', attrs: { href } } : { tag: 'button', attrs: { type: 'button', disabled: disabled || !onaction, onclick: () => onaction?.(intent) } };
+}

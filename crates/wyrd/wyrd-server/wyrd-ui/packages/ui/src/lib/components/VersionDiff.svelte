@@ -1,28 +1,32 @@
 <!--
-  The authored differences between two registered versions of one Prompt,
-  from the other version to the selected one, as a unified diff: each
-  changed field is a section counting its added and removed lines, removed
-  lines above added ones. A large change starts closed. Choosing the other
-  version is a host action.
+  One page of a Prompt family's versions, highest SemVer precedence first,
+  each one a choice to compare with; once the reader chose one exact
+  counterpart, the authored differences from it to the shown version as a
+  unified diff: each changed field is a section counting its added and
+  removed lines, removed lines above added ones. A large change starts
+  closed. Nothing is compared, and no other version is read, until the
+  reader chooses. Choosing and paging are host navigations.
 -->
 <script lang="ts">
-  import type { ActionProps } from '../contract.js';
+  import { navigation, type ActionIntent, type ActionProps, type IntentLink } from '../contract.js';
   import type { VersionDiffProps } from '../cards.js';
-  import { diffLines, fmtYaml } from '../format.js';
+  import { diffLines, fmtInstant, fmtYaml, parseInstant } from '../format.js';
   import ActionNote from './ActionNote.svelte';
   import EmptyState from './EmptyState.svelte';
   import Panel from './Panel.svelte';
 
-  let { input, result, actions = {}, onaction }: VersionDiffProps & ActionProps = $props();
+  /** `link` is the URL a routing host gives an intent: each navigation is then a real link. Without one, it is a button. */
+  let { input, result, actions = {}, onaction, link }: VersionDiffProps & ActionProps & { link?: IntentLink } = $props();
 
-  const state = $derived(actions['prompt.compare']);
-  const data = $derived(result.state === 'populated' || result.state === 'empty' ? result.data : undefined);
-  const others = $derived(data?.versions.filter((version) => version !== input.cardRef.version) ?? []);
+  const state = $derived(actions['prompt.compare'] ?? actions['card.versions']);
+  const disabled = $derived(state?.state === 'pending' || state?.state === 'unavailable');
+  const data = $derived(result.state === 'populated' ? result.data : undefined);
+  const comparison = $derived(data?.comparison?.state === 'populated' ? data.comparison.data : undefined);
   const show = (value: unknown) => (value === undefined ? undefined : typeof value === 'string' ? value : fmtYaml(value));
   /** Changed lines above which a field starts closed. */
   const OPEN_LINES = 12;
   const fields = $derived(
-    (result.state === 'populated' ? result.data.changes : []).map((change) => {
+    (comparison?.changes ?? []).map((change) => {
       const lines = diffLines(show(change.from), show(change.to));
       const count = (kind: string) => lines.filter((line) => line.kind === kind).length;
       return { field: change.field, lines, added: count('added'), removed: count('removed') };
@@ -31,53 +35,72 @@
   const MARK = { same: ' ', gap: ' ', removed: '−', added: '+' } as const;
 </script>
 
-<Panel
-  title={data?.other ? `Changes from v${data.other}` : 'Changes between versions'}
-  note={data?.other ? `v${data.other} → v${input.cardRef.version}` : 'compares any two versions'}
->
-  {#snippet tools()}
-    {#if others.length > 0 && data}
-      <label>
-        <span class="visually-hidden">Compare with</span>
-        <select
-          value={data.other ?? ''}
-          disabled={!onaction || state?.state === 'pending' || state?.state === 'unavailable'}
-          onchange={(event) => {
-            onaction?.({ name: 'prompt.compare', input: { other_version: event.currentTarget.value } });
-            event.currentTarget.value = data.other ?? '';
-          }}
-        >
-          {#if !data.other}<option value="" disabled>compare with…</option>{/if}
-          {#each others as version (version)}<option value={version}>compare with v{version}</option>{/each}
-        </select>
-      </label>
-      <ActionNote {state} />
+{#snippet nav(intent: ActionIntent, text: string, label?: string)}{@const to = navigation(intent, link, onaction, disabled)}<svelte:element
+    this={to.tag}
+    class="open"
+    aria-label={label}
+    {...to.attrs}>{text}</svelte:element
+  >{/snippet}
+
+{#if data}
+  <Panel title="Versions" note="highest version first; choose one to compare with v{input.cardRef.version}">
+    {#if data.versions.state === 'populated'}
+      {@const page = data.versions.data}
+      <table>
+        <thead><tr><th>Version</th><th>Status</th><th>Registered</th><th><span class="muted">Compare</span></th></tr></thead>
+        <tbody>
+          {#each page.items as item (item.card_uid)}
+            <tr aria-current={item.version === input.cardRef.version ? 'page' : undefined}>
+              <td>v{item.version}</td>
+              <td>{item.status}</td>
+              <td>{fmtInstant(parseInstant(item.created_at))}</td>
+              <td>
+                {#if item.version === input.cardRef.version}<span class="muted">shown</span>
+                {:else if item.version === comparison?.other.version}<span class="muted">compared</span>
+                {:else}{@render nav({ name: 'prompt.compare', input: { other_version: item.version, other_uid: item.card_uid } }, 'compare', `compare with v${item.version}`)}{/if}
+              </td>
+            </tr>
+          {/each}
+        </tbody>
+      </table>
+      {#if page.items.length < 2 && !input.cursor && !page.next}
+        <EmptyState state="empty" title="Only version {input.cardRef.version} is registered." detail="Registering a new version lists it here to compare with." />
+      {/if}
+      <div class="pages">
+        {#if input.cursor}{@render nav({ name: 'card.versions', input: {} }, 'Highest versions')}{/if}
+        {#if page.next}{@render nav({ name: 'card.versions', input: { cursor: page.next } }, 'More versions')}{/if}
+      </div>
+    {:else}
+      <EmptyState state={data.versions.state} problem={data.versions.problem} />
     {/if}
-  {/snippet}
-  {#if result.state === 'populated'}
-    {#each fields as each (each.field)}
-      <details aria-label={each.field} open={each.added + each.removed <= OPEN_LINES}>
-        <summary>
-          <span class="field">{each.field}</span>
-          {#if each.added}<span data-count="added">+{each.added}</span>{/if}
-          {#if each.removed}<span data-count="removed">−{each.removed}</span>{/if}
-        </summary>
-        <pre>{#each each.lines as line, index (index)}<span data-line={line.kind}>{MARK[line.kind]} {line.text}
+    <ActionNote {state} />
+  </Panel>
+  {#if data.comparison}
+    <Panel title="Changes from v{input.otherVersion}" note="v{input.otherVersion} → v{input.cardRef.version}">
+      {#if data.comparison.state !== 'populated'}
+        <EmptyState state={data.comparison.state} problem={data.comparison.problem} />
+      {:else if fields.length === 0}
+        <EmptyState state="empty" title="Versions {input.otherVersion} and {input.cardRef.version} are authored identically." />
+      {:else}
+        {#each fields as each (each.field)}
+          <details aria-label={each.field} open={each.added + each.removed <= OPEN_LINES}>
+            <summary>
+              <span class="field">{each.field}</span>
+              {#if each.added}<span data-count="added">+{each.added}</span>{/if}
+              {#if each.removed}<span data-count="removed">−{each.removed}</span>{/if}
+            </summary>
+            <pre>{#each each.lines as line, index (index)}<span data-line={line.kind}>{MARK[line.kind]} {line.text}
 </span>{/each}</pre>
-      </details>
-    {/each}
-  {:else if result.state === 'empty'}
-    <EmptyState
-      state="empty"
-      title={result.reason}
-      detail={others.length === 0 ? "Registering a new version shows its message, variable and response-format diff here." : undefined}
-    />
-  {:else if result.state === 'loading'}
-    <EmptyState state="loading" title="Comparing {input.cardRef.name} versions" />
-  {:else}
-    <EmptyState state={result.state} problem={result.problem} />
+          </details>
+        {/each}
+      {/if}
+    </Panel>
   {/if}
-</Panel>
+{:else if result.state === 'loading'}
+  <EmptyState state="loading" title="Loading {input.cardRef.name} versions" />
+{:else if result.state === 'denied' || result.state === 'error'}
+  <EmptyState state={result.state} problem={result.problem} />
+{/if}
 
 <style>
   summary {
@@ -130,25 +153,26 @@
   [data-line='added'] {
     border-left-color: var(--ok);
   }
-  select {
-    height: 28px;
-    border: 1px solid var(--border);
-    border-radius: var(--r);
-    padding: 0 8px;
-    background: var(--surface-2);
-    color: var(--text);
+  table {
+    width: 100%;
+    border-collapse: collapse;
     font: 12px var(--font-mono);
   }
-  select:focus-visible {
-    outline: 2px solid var(--declare);
-    outline-offset: 2px;
+  th,
+  td {
+    padding: 6px 8px;
+    border-bottom: 1px solid var(--border);
+    text-align: left;
   }
-  .visually-hidden {
-    position: absolute;
-    width: 1px;
-    height: 1px;
-    overflow: hidden;
-    clip-path: inset(50%);
-    white-space: nowrap;
+  th {
+    color: var(--muted);
+    font-weight: 500;
+  }
+  tr[aria-current] td {
+    background: var(--surface-hover);
+  }
+  .pages {
+    display: flex;
+    gap: 16px;
   }
 </style>

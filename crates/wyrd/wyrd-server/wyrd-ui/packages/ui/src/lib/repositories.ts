@@ -16,7 +16,7 @@ import {
   type Problem,
   type RegisteredCard
 } from './contract.js';
-import { listVersions, type CardVersions } from './cards.js';
+import { readVersions, type VersionPage } from './cards.js';
 import { fmtYaml } from './format.js';
 import type { GithubIntegrationInput, RepositoryDeclareInput, RepositoryIndexInput, RepositoryPolicyInput } from './schemas.js';
 import { runsWhen } from './verifier.js';
@@ -28,7 +28,7 @@ interface Context {
 type Read<T> = Extract<Loaded<T>, { state: 'populated' | 'denied' | 'error' }>;
 
 /** Whether the tenant's connection reaches a repository, and when not, why; `unreachable` when the reason cannot be read. */
-export type RepositoryAccess = 'granted' | 'removed' | 'lost' | 'none' | 'unreachable';
+export type RepositoryAccess = 'granted' | 'removed' | 'lost' | 'none' | 'unreachable' | 'unavailable';
 /** Whether pull requests start verification: no Card, no selected version, no access, no binding, or ready. */
 export type RepositoryReadiness = 'ready' | 'inactive' | 'none' | 'unselected' | 'undeclared';
 
@@ -43,7 +43,8 @@ export const ACCESS_WORDS: Readonly<Record<RepositoryAccess, FactWord>> = {
   removed: { glyph: '✕', tone: 'danger', word: 'Removed' },
   lost: { glyph: '✕', tone: 'danger', word: 'Lost' },
   none: { glyph: '○', tone: 'muted', word: 'No connection' },
-  unreachable: { glyph: '✕', tone: 'danger', word: 'No access' }
+  unreachable: { glyph: '✕', tone: 'danger', word: 'No access' },
+  unavailable: { glyph: '○', tone: 'muted', word: 'Unavailable' }
 };
 export const READINESS_WORDS: Readonly<Record<RepositoryReadiness, FactWord>> = {
   ready: { glyph: '●', tone: 'ok', word: 'Ready' },
@@ -54,14 +55,15 @@ export const READINESS_WORDS: Readonly<Record<RepositoryReadiness, FactWord>> = 
 };
 
 /** One sentence saying why access reads as it does. */
-export function accessWhy(access: RepositoryAccess, fullName: string | undefined, installation?: number | null): string {
+export function accessWhy(access: RepositoryAccess, fullName: string | undefined): string {
   const name = fullName ?? 'This repository';
   return {
-    granted: `${installation ? `Installation ${installation}` : 'The GitHub installation'} can read ${fullName ?? 'this repository'}.`,
+    granted: `The GitHub installation can read ${fullName ?? 'this repository'}.`,
     removed: `${name} is no longer selected for the installation on GitHub.`,
     lost: 'The GitHub installation is suspended or removed.',
     none: 'GitHub is not connected for this tenant.',
-    unreachable: "This tenant's GitHub connection does not reach the repository."
+    unreachable: "This tenant's GitHub connection does not reach the repository.",
+    unavailable: 'Repository access is unavailable.'
   }[access];
 }
 
@@ -189,17 +191,18 @@ export interface RepositoryPolicyProps {
   readonly input: RepositoryPolicyInput;
   readonly result: Loaded<{
     readonly card: RegisteredCard;
-    readonly versions: Read<CardVersions>;
+    /** Once the version chooser is open, its page of the family's versions, highest first. */
+    readonly versions?: Read<VersionPage>;
     /** Whether the viewed version is the family's selected policy, and which version is. */
     readonly selected: boolean;
     readonly selectedVersion?: string;
     readonly fullName?: string;
-    readonly installation?: number | null;
+    /** Granted when the Card's status names the repository, else unavailable: this page does not say why. */
     readonly access: RepositoryAccess;
-    /** Readiness of the selected policy. */
-    readonly readiness: RepositoryReadiness;
-    /** Bindings of the selected policy. */
-    readonly selectedBindings: number;
+    /** Readiness of the selected policy; absent when the Card carries no Repository status. */
+    readonly readiness?: RepositoryReadiness;
+    /** Bindings of the selected policy; absent when the Card carries no Repository status. */
+    readonly selectedBindings?: number;
     readonly bindings: readonly RepositoryBinding[];
     /** The shown declaration text: the returned Card as YAML, or its `wyrd.toml` projection. */
     readonly declaration: string;
@@ -228,9 +231,10 @@ function projectToml(card: RegisteredCard): string {
 
 /**
  * Load one exact Repository Card version: its bindings, whether it is the
- * selected policy, and access. A refused Card issues no further read;
- * readiness reads the selected version's binding count from the Card's
- * status, so no version reads another.
+ * selected policy, and access, all from the one exact Card read and its
+ * server-derived `status.repository`; no connection is read. A refused Card
+ * issues no further read; only an open version chooser reads one page of the
+ * family's versions.
  */
 export async function loadRepositoryPolicy(input: RepositoryPolicyInput, context: Context): Promise<RepositoryPolicyProps> {
   const [read] = await context.executor.run([{ op: 'cards.get_by_ref', card_ref: input.cardRef }], context.signal);
@@ -241,10 +245,10 @@ export async function loadRepositoryPolicy(input: RepositoryPolicyInput, context
   const status = repositoryOf(card);
   const selectedVersion = status?.selected_version ?? undefined;
   const selected = status?.selected === true;
-  const [versions, connection] = await Promise.all([listVersions(card, context), readConnection(context)]);
-  const access = accessOf(status?.full_name, connection);
-  const selectedBindings = status?.selected_bindings ?? 0;
-  const readiness = readinessOf(access, selectedVersion, selectedBindings);
+  const versions = input.chooser ? await readVersions({ kind: 'Repository', name: card.metadata.name }, input.chooser.cursor, context) : undefined;
+  const access = status?.full_name ? 'granted' : 'unavailable';
+  const selectedBindings = status?.selected_bindings ?? undefined;
+  const readiness = status ? readinessOf(access, selectedVersion, selectedBindings ?? 0) : undefined;
   const state = !selected ? 'not selected' : access === 'granted' ? 'active' : 'inactive · no access';
   const bindings = (specOf(card).verified_by ?? []).map((binding): RepositoryBinding => {
     const ref = exact(binding.verifier);
@@ -256,14 +260,13 @@ export async function loadRepositoryPolicy(input: RepositoryPolicyInput, context
       state: 'populated',
       data: {
         card,
-        versions,
+        ...(versions ? { versions } : {}),
         selected,
         ...(selectedVersion ? { selectedVersion } : {}),
         ...(status?.full_name ? { fullName: status.full_name } : {}),
-        ...(connection.state === 'populated' ? { installation: connection.data.installation_id } : {}),
         access,
-        readiness,
-        selectedBindings,
+        ...(readiness ? { readiness } : {}),
+        ...(selectedBindings === undefined ? {} : { selectedBindings }),
         bindings,
         declaration: input.declaration === 'toml' ? projectToml(card) : fmtYaml(card)
       }

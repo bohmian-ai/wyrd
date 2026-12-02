@@ -2,16 +2,18 @@
   Every registered Card version, one row each in registration order, with the
   filters cards.list takes. Filters and paging are host actions, so the host
   owns the applied state (its URL) and a reload or Back restores it. A whole
-  row opens its exact version.
+  row opens its exact version; where the host routes them, rows and the next
+  page are real links, so hovering one preloads it.
 -->
 <script lang="ts">
-  import type { ActionProps, ActionState, CardSummary } from '../contract.js';
+  import { navigation, type ActionIntent, type ActionProps, type ActionState, type CardSummary, type IntentLink } from '../contract.js';
   import { inventoryFilter, type CardInventoryProps } from '../cards.js';
   import { CARD_KINDS, CARD_STATUSES, type CardInventoryInput } from '../schemas.js';
   import { fmtAgo, fmtCardRef, fmtInstant, fmtShortId, parseInstant } from '../format.js';
   import ActionNote from './ActionNote.svelte';
 
-  let { input, result, actions = {}, onaction }: CardInventoryProps & ActionProps = $props();
+  /** `link` is the URL a routing host gives an intent: each navigation is then a real link. Without one, it is a button. */
+  let { input, result, actions = {}, onaction, link }: CardInventoryProps & ActionProps & { link?: IntentLink } = $props();
 
   const filterState = $derived(actions['cards.filter']);
   const moreState = $derived(actions['cards.more']);
@@ -37,9 +39,9 @@
     onaction?.({ name: 'cards.filter', input: next });
   }
 
-  function open(item: CardSummary) {
-    onaction?.({ name: 'card.open', input: { card_ref: { kind: item.kind, name: item.name, version: item.version, uid: item.card_uid } } });
-  }
+  const open = (item: CardSummary): ActionIntent => ({ name: 'card.open', input: { card_ref: { kind: item.kind, name: item.name, version: item.version, uid: item.card_uid } } });
+  /** A navigation's element: a link where the host routes it, else a button. */
+  const go = (intent: ActionIntent, state: ActionState | undefined) => navigation(intent, link, onaction, state?.state === 'pending' || state?.state === 'unavailable');
 
   let copied = $state<string | undefined>();
   async function copy(uid: string) {
@@ -130,14 +132,9 @@
               </div>
               {#each data.items as item (item.card_uid)}
                 {@const at = parseInstant(item.updated_at)}
+                {@const to = go(open(item), openState)}
                 <div class="cr row" role="row">
-                  <button
-                    type="button"
-                    class="hit"
-                    aria-label="Open {fmtCardRef(item)}"
-                    disabled={blocked(openState)}
-                    onclick={() => open(item)}
-                  ></button>
+                  <svelte:element this={to.tag} class="hit" aria-label="Open {fmtCardRef(item)}" {...to.attrs}></svelte:element>
                   <span role="cell"><span class="kind">{item.kind}</span></span>
                   <span role="cell" class="name">{item.name}</span>
                   <span role="cell">{item.version}</span>
@@ -156,15 +153,9 @@
             {#if copied}<span role="status">{copied}</span>{/if}
             <ActionNote state={openState} />
             {#if data.next}
-              {@const next = data.next}
+              {@const to = go({ name: 'cards.more', input: { cursor: data.next } }, moreState)}
               <ActionNote state={moreState} />
-              <button
-                type="button"
-                class="btn more"
-                disabled={blocked(moreState)}
-                aria-busy={moreState?.state === 'pending' ? 'true' : undefined}
-                onclick={() => onaction?.({ name: 'cards.more', input: { cursor: next } })}>Next page</button
-              >
+              <svelte:element this={to.tag} class="btn more" aria-busy={moreState?.state === 'pending' ? 'true' : undefined} {...to.attrs}>Next page</svelte:element>
             {/if}
           </footer>
         </div>
@@ -480,6 +471,7 @@
   }
   .more {
     margin-left: auto;
+    text-decoration: none;
     height: 28px;
     font-size: 12px;
   }

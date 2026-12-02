@@ -22,7 +22,9 @@ export const load: PageServerLoad = async ({ locals, params, url, request }) => 
   const executor = nodeExecutor(session.client());
   const input = {
     cardRef: { kind: 'Repository', name: params.name, version: url.searchParams.get('version') ?? '' },
-    ...(url.searchParams.has('declaration') ? { declaration: url.searchParams.get('declaration') } : {})
+    ...(url.searchParams.has('declaration') ? { declaration: url.searchParams.get('declaration') } : {}),
+    // An open version chooser: empty for its first page, else the page cursor.
+    ...(url.searchParams.has('chooser') ? { chooser: { ...(url.searchParams.get('chooser') ? { cursor: url.searchParams.get('chooser') } : {}) } } : {})
   };
   const policy = (await loadPanel('RepositoryPolicy', input, { executor, signal: request.signal })) as RepositoryPolicyProps | Problem;
   if ('code' in policy || policy.result.state !== 'populated') return { back, policy };

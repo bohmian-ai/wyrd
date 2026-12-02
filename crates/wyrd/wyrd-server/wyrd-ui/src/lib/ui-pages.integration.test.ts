@@ -89,6 +89,7 @@ async function supportGate(target: string) {
   const held: HeldAnswer[] = [];
   const supporting: string[] = [];
   const cardReads: { method: string; url: string; body: string }[] = [];
+  const queries: string[] = [];
   let holding: false | 'head' | 'body' = false;
   let only: RegExp | undefined;
   const server = createHttpServer((req, res) => {
@@ -98,6 +99,7 @@ async function supportGate(target: string) {
       const body = Buffer.concat(chunks);
       if (/^\/v1\/cards(\/lookup|\/related|\/by-ref)?(\?|$)/.test(req.url ?? '')) cardReads.push({ method: req.method ?? '', url: req.url ?? '', body: body.toString() });
       const sql = req.method === 'POST' && req.url === '/v1/query' ? String((JSON.parse(body.toString()) as { sql?: string }).sql ?? '') : '';
+      if (sql) queries.push(sql);
       const grouped = only ? only.test(sql) : /GROUPING SETS|grouping\(at\)|^SELECT \w+ AS value, (count|approx_distinct)|^SELECT date_bin|^WITH counts AS|^SELECT count\(\*\) AS spans, approx_distinct|^SELECT approx_percentile_cont/.test(sql);
       if (grouped) supporting.push(sql);
       const kind = grouped ? 'sql' : req.method === 'POST' && req.url === '/v1/cards/lookup' ? 'cards' : undefined;
@@ -144,6 +146,8 @@ async function supportGate(target: string) {
     supporting: () => supporting.length,
     /** Every Card list, lookup and related request that reached the gate, in order. */
     cardReads,
+    /** The SQL of every query that reached the gate, in order. */
+    queries,
     /** Hold supporting answers after their head (`true`), before it (`'head'`), or not at all; with `pattern`, only the queries it matches. */
     hold: (on: boolean | 'head', pattern?: RegExp) => {
       holding = on === true ? 'body' : on;
@@ -1836,42 +1840,47 @@ test('authenticated card browsing and prompt comparison', async ({ ui }) => {
 
   // A row opens its exact version; Back returns to the filtered rows.
   // The whole row is the target; it opens that exact version.
-  await page.getByRole('button', { name: `Open Prompt/${prompt.name}@1.1.0` }).click();
+  await page.getByRole('link', { name: `Open Prompt/${prompt.name}@1.1.0` }).click();
   await page.waitForURL((url) => url.pathname.endsWith('/cards/detail') && url.searchParams.get('version') === '1.1.0');
   expect(new URL(page.url()).searchParams.get('uid')).toBe(prompt.uid);
   const definition = page.getByRole('region', { name: 'Prompt', exact: true });
   await expect.poll(() => definition.textContent()).toContain('Cite the policy section you rely on.');
   expect(await page.getByRole('region', { name: 'Variables', exact: true }).textContent()).toMatch(/ticket.*tone/);
   expect(await page.getByRole('region', { name: 'Used by', exact: true }).textContent()).toContain(`${agent.name}@1.0.0`);
-  // The overview names what changed in one line; the comparison itself is the Versions tab, a unified diff.
-  expect(await page.getByRole('note', { name: 'Changes', exact: true }).textContent()).toMatch(/Changed from v1\.0\.0: .*response_format/);
+  // The overview compares nothing; the Versions tab lists the family highest first, and a comparison starts only once a version is chosen.
   expect(await page.getByRole('region', { name: /^Changes from/ }).count()).toBe(0);
-  await page.getByRole('link', { name: 'Compare versions' }).click();
+  const sections = page.getByRole('navigation', { name: `${prompt.name} sections` });
+  await sections.getByRole('link', { name: /^Versions/ }).click();
   await expect.poll(() => new URL(page.url()).searchParams.get('tab')).toBe('versions');
+  const versions = page.getByRole('region', { name: 'Versions', exact: true });
+  await expect.poll(() => versions.locator('tbody tr td:first-child').allTextContents()).toEqual(['v1.1.0', 'v1.0.0']);
+  expect(await page.getByRole('region', { name: /^Changes from/ }).count()).toBe(0);
+  await versions.getByRole('link', { name: 'compare with v1.0.0' }).click();
+  await expect.poll(() => new URL(page.url()).searchParams.get('compare')).toBe('1.0.0');
   const changes = page.getByRole('region', { name: /^Changes from/ });
   await expect.poll(() => changes.textContent()).toContain('v1.0.0 → v1.1.0');
   expect(await changes.getByRole('group', { name: 'response_format', exact: true }).locator('[data-line="added"]').textContent()).toContain('+ verdict');
-  await page.getByRole('navigation', { name: `${prompt.name} sections` }).getByRole('button', { name: 'Overview' }).click();
+  await sections.getByRole('link', { name: 'Overview' }).click();
   await expect.poll(() => new URL(page.url()).searchParams.get('tab')).toBeNull();
   // A Prompt records no telemetry: its primary action opens the Agent using it.
   expect(await page.getByRole('button', { name: /Open in Observe/ }).count()).toBe(0);
-  expect(await page.getByRole('button', { name: `Open ${agent.name}`, exact: true }).isEnabled()).toBe(true);
+  expect(await page.getByRole('link', { name: `Open ${agent.name}`, exact: true }).getAttribute('href')).toContain(`name=${agent.name}`);
 
-  // Choosing another version replaces the whole reference; that version has no Agent and, being the first, nothing to compare from.
-  await page.getByLabel('Version').selectOption('1.0.0');
+  // The version chooser opens on demand; choosing another version replaces the whole reference, and that version has no Agent.
+  await page.getByRole('link', { name: `Choose another version of ${prompt.name}` }).click();
+  const chooser = page.getByRole('navigation', { name: `Versions of ${prompt.name}` });
+  await expect.poll(() => chooser.getByRole('link').allTextContents()).toEqual(['v1.1.0', 'v1.0.0']);
+  await chooser.getByRole('link', { name: 'v1.0.0' }).click();
   await expect.poll(() => new URL(page.url()).searchParams.get('version')).toBe('1.0.0');
   expect(new URL(page.url()).searchParams.get('uid')).toBeNull();
   await expect.poll(() => page.getByRole('region', { name: 'Used by', exact: true }).textContent()).toContain('No registered Agent uses this Prompt version.');
-  expect(await page.getByRole('note', { name: 'Changes', exact: true }).count()).toBe(0);
   expect(await definition.textContent()).not.toContain('Cite the policy section');
 
-  // Tabs keep the exact reference: Versions, YAML, then Files. The first version has nothing to compare from.
-  await page.getByRole('navigation', { name: `${prompt.name} sections` }).getByRole('button', { name: /^Versions/ }).click();
-  await expect.poll(() => page.getByRole('region', { name: 'Changes between versions', exact: true }).textContent()).toContain('Version 1.0.0 is the first registered version.');
-  await page.getByRole('navigation', { name: `${prompt.name} sections` }).getByRole('button', { name: 'YAML' }).click();
+  // Tabs keep the exact reference: YAML, then Files.
+  await sections.getByRole('link', { name: 'YAML' }).click();
   await expect.poll(() => new URL(page.url()).searchParams.get('tab')).toBe('yaml');
   await expect.poll(() => page.getByRole('region', { name: 'YAML', exact: true }).textContent()).toContain('version: "1.0.0"');
-  await page.getByRole('navigation', { name: `${prompt.name} sections` }).getByRole('button', { name: 'Files' }).click();
+  await sections.getByRole('link', { name: 'Files' }).click();
   await expect.poll(() => page.getByRole('region', { name: 'Files', exact: true }).textContent()).toContain('Registration recorded no files for this version.');
   expect(new URL(page.url()).searchParams.get('version')).toBe('1.0.0');
 
@@ -1880,7 +1889,7 @@ test('authenticated card browsing and prompt comparison', async ({ ui }) => {
   // The Agent's own page shows the exact Prompt it runs, so reading it needs no second page.
   await expect.poll(() => page.getByRole('region', { name: `Prompt ${prompt.name}@1.1.0`, exact: true }).textContent()).toContain('Cite the policy section you rely on.');
   const related = page.getByRole('region', { name: 'Relationships', exact: true });
-  await related.getByRole('button', { name: `references Prompt/${prompt.name}@1.1.0#${prompt.uid}` }).click();
+  await related.getByRole('link', { name: `references Prompt/${prompt.name}@1.1.0#${prompt.uid}` }).click();
   await expect.poll(() => new URL(page.url()).searchParams.get('uid')).toBe(prompt.uid);
   // A file-carrying Model's overview lists what registration recorded.
   await page.goto(`${ui.base}/t/${TENANT}/cards/detail?kind=Model&name=${model.name}&version=${model.version}`);
@@ -1935,11 +1944,11 @@ test('Used by pages a Prompt with 51 Agents: one bounded related read per page a
     expect(gate.cardReads.filter((read) => read.url === '/v1/cards/lookup')).toEqual([]);
     // The next page continues from the server's cursor: one more related read, holding only the 51st Agent.
     gate.cardReads.length = 0;
-    await usedBy.getByRole('button', { name: 'Next page' }).click();
+    await usedBy.getByRole('link', { name: 'Next page' }).click();
     await expect.poll(() => new URL(page.url()).searchParams.get('related')).toBeTruthy();
     await expect.poll(() => usedBy.locator('tbody tr').count()).toBe(1);
     expect(await usedBy.locator('tbody tr').first().textContent()).toContain('paged-agent-50@1.0.0');
-    expect(await usedBy.getByRole('button', { name: 'Next page' }).count()).toBe(0);
+    expect(await usedBy.getByRole('link', { name: 'Next page' }).count()).toBe(0);
     expect(related()).toEqual([expect.objectContaining({ cursor: new URL(page.url()).searchParams.get('related') })]);
     // Back returns to the first page.
     await page.goBack();
@@ -1950,7 +1959,7 @@ test('Used by pages a Prompt with 51 Agents: one bounded related read per page a
   }
 });
 
-test('Relationships pages a Prompt with 1001 referring Agents: a bounded root, one related read per page and every Agent reached once', async ({ ui }) => {
+test('a Prompt with 1001 referring Agents pages them in Used by: a bounded root, one related read per page, every Agent reached once and none in Relationships', async ({ ui }) => {
   const client = WyrdClient.connect({ serverUrl: ui.serverUrl, credential: ui.adminKey });
   const cards = await Cards.connect({ client });
   const dir = mkdtempSync(join(tmpdir(), 'wyrd-ui-relationships-'));
@@ -1978,36 +1987,41 @@ test('Relationships pages a Prompt with 1001 referring Agents: a bounded root, o
   const bff = await startBff(gate.url);
   try {
     const page = await signIn(ui.browser, bff.url, TENANT, ui.adminKey);
-    const list = page.getByRole('region', { name: 'Relationships', exact: true });
-    const shown = () => list.locator('li button').evaluateAll((rows) => rows.map((row) => (row.getAttribute('aria-label') ?? '').replace(/#.*$/, '')));
-    const inboundPages = () => gate.cardReads.filter((read) => read.url === '/v1/cards/related' && (JSON.parse(read.body) as { kinds: unknown[] }).kinds.length === 0).map((read) => (JSON.parse(read.body) as { cursor: string | null }).cursor);
+    const list = page.getByRole('region', { name: 'Used by', exact: true });
+    const others = page.getByRole('region', { name: 'Relationships', exact: true });
+    const shown = () => list.locator('tbody a').allTextContents();
+    const related = () => gate.cardReads.filter((read) => read.url === '/v1/cards/related').map((read) => JSON.parse(read.body) as { kinds: string[]; cursor: string | null });
+    const inboundPages = () => related().filter((read) => read.kinds.includes('Agent')).map((read) => read.cursor);
     const reached: string[] = [];
     const budgets: number[] = [];
     gate.cardReads.length = 0;
     await page.goto(`${bff.url}/t/${TENANT}/cards/detail?kind=Prompt&name=wide-prompt&version=1.0.0`);
     for (;;) {
-      await expect.poll(() => list.locator('li button').count()).toBeGreaterThan(0);
-      const cursor = new URL(page.url()).searchParams.get('inbound');
+      await expect.poll(() => list.locator('tbody a').count()).toBeGreaterThan(0);
+      const cursor = new URL(page.url()).searchParams.get('related');
       const rows = await shown();
       // Each page reads the root once, by its exact identity alone, and exactly one inbound related page from the URL's cursor.
       const roots = gate.cardReads.filter((read) => read.url.startsWith('/v1/cards/by-ref?') && new URLSearchParams(read.url.split('?')[1]).get('name') === 'wide-prompt');
       expect(roots.map((read) => read.url)).toEqual(['/v1/cards/by-ref?kind=Prompt&name=wide-prompt&version=1.0.0']);
       expect(inboundPages()).toEqual([cursor]);
+      // Relationships reads every other inbound kind, so no Agent is listed twice.
+      expect(related().filter((read) => !read.kinds.includes('Agent')).map((read) => read.kinds)).toEqual([expect.not.arrayContaining(['Agent'])]);
+      expect(await others.textContent()).not.toContain('wide-agent-');
       budgets.push(gate.cardReads.length);
       reached.push(...rows);
-      const next = list.getByRole('button', { name: 'Next page' });
+      const next = list.getByRole('link', { name: 'Next page' });
       if ((await next.count()) === 0) break;
       expect(rows).toHaveLength(50);
       gate.cardReads.length = 0;
       await next.click();
-      await expect.poll(() => new URL(page.url()).searchParams.get('inbound')).not.toBe(cursor);
+      await expect.poll(() => new URL(page.url()).searchParams.get('related')).not.toBe(cursor);
       await expect.poll(async () => (await shown())[0]).not.toBe(rows[0]);
     }
     // 21 pages: 20 full pages and one holding the last Agent; every Agent once, with no row replayed across pages.
     expect(budgets).toHaveLength(21);
-    expect(new Set(budgets)).toEqual(new Set([4]));
+    expect(new Set(budgets)).toEqual(new Set([3]));
     expect(reached).toHaveLength(1001);
-    expect(new Set(reached)).toEqual(new Set(agents.map((name) => `used by Agent/${name}@1.0.0`)));
+    expect(new Set(reached)).toEqual(new Set(agents.map((name) => `${name}@1.0.0`)));
     expect(await list.textContent()).not.toContain('WYRD_');
   } finally {
     bff.stop();
@@ -2092,20 +2106,23 @@ test('an exact Verifier Card page draws its declared graph and where it runs', a
   // Where it runs: the Service's own binding, which opens that exact Service.
   const runs = page.getByRole('region', { name: 'Runs on', exact: true });
   await expect.poll(() => runs.textContent()).toContain('the whole Card · explicit invocation only');
-  await page.getByRole('navigation', { name: `${review.name} sections` }).getByRole('button', { name: 'YAML' }).click();
+  await page.getByRole('navigation', { name: `${review.name} sections` }).getByRole('link', { name: 'YAML' }).click();
   await expect.poll(() => page.getByRole('region', { name: 'YAML', exact: true }).textContent()).toContain('kind: Verifier');
-  await page.getByRole('navigation', { name: `${review.name} sections` }).getByRole('button', { name: 'Graph' }).click();
+  await page.getByRole('navigation', { name: `${review.name} sections` }).getByRole('link', { name: 'Graph' }).click();
   await runs.getByRole('button', { name: 'policy-desk@1.0.0' }).click();
   await page.waitForURL((url) => url.searchParams.get('kind') === 'Service' && url.searchParams.get('name') === 'policy-desk');
 
-  // An older version says so and changes nothing; choosing the newest is exact and drops the note.
+  // An older version draws its own graph and changes nothing; the chooser lists the family highest first, and choosing the newest is exact.
   await page.goto(`${detail}?kind=Verifier&name=${older.name}&version=1.0.0`);
-  await expect.poll(() => page.getByText(/You are viewing/).textContent()).toContain('the newest registered version is 1.1.0');
   await expect.poll(() => graph.locator('[data-node]').count()).toBe(2);
   expect(await runs.textContent()).toContain('No binding runs this exact version.');
-  await page.getByLabel('Version').selectOption('1.1.0');
+  expect(await page.getByText(/You are viewing/).count()).toBe(0);
+  await page.getByRole('link', { name: `Choose another version of ${older.name}` }).click();
+  const chooser = page.getByRole('navigation', { name: `Versions of ${older.name}` });
+  await expect.poll(() => chooser.getByRole('link').allTextContents()).toEqual(['v1.1.0', 'v1.0.0']);
+  await chooser.getByRole('link', { name: 'v1.1.0' }).click();
   await expect.poll(() => new URL(page.url()).searchParams.get('version')).toBe('1.1.0');
-  await expect.poll(() => page.getByText(/You are viewing/).count()).toBe(0);
+  expect(new URL(page.url()).searchParams.get('chooser')).toBeNull();
 
   // A missing version is not found and never another version; a principal holding no role is denied.
   expect(await serverHtml(page, `${detail}?kind=Verifier&name=${review.name}&version=9.9.9`)).toContain('WYRD_REGISTRY_404_CARD_NOT_FOUND');
@@ -3030,10 +3047,12 @@ base('development environment lifecycle', { timeout: 2_400_000 }, async () => {
     const cards = page.getByRole('region', { name: 'Cards', exact: true });
     await expect.poll(() => cards.locator('.row', { hasText: 'support-reply' }).count()).toBe(2);
     expect(await cards.locator('.row', { hasText: 'reply-agent' }).count()).toBe(1);
-    await cards.getByRole('button', { name: 'Open Prompt/support-reply@1.1.0' }).click();
+    await cards.getByRole('link', { name: 'Open Prompt/support-reply@1.1.0' }).click();
     await page.waitForURL((url) => url.pathname === '/t/dev/cards/detail' && url.searchParams.get('version') === '1.1.0');
     await expect.poll(() => page.getByRole('region', { name: 'Used by', exact: true }).textContent()).toContain('reply-agent@1.0.0');
-    expect(await page.getByRole('note', { name: 'Changes', exact: true }).textContent()).toContain('Changed from v1.0.0');
+    await page.getByRole('navigation', { name: 'support-reply sections' }).getByRole('link', { name: /^Versions/ }).click();
+    await page.getByRole('region', { name: 'Versions', exact: true }).getByRole('link', { name: 'compare with v1.0.0' }).click();
+    await expect.poll(() => page.getByRole('region', { name: /^Changes from/ }).textContent()).toContain('v1.0.0 → v1.1.0');
     await page.goto('http://127.0.0.1:3000/t/dev/cards/detail?kind=Model&name=support-model&version=1.0.0');
     await expect.poll(() => page.getByRole('region', { name: /^Artifacts/ }).textContent()).toContain('support-model.bin');
 
@@ -3180,8 +3199,13 @@ connected('a tenant connects GitHub from Settings, reads its Repository Cards ap
     await captureRepositories(page, 'detail');
 
     // Viewing the older version changes the URL only; the selected policy is still the server's.
-    await page.getByRole('combobox', { name: 'Card version' }).selectOption(first.version);
+    await page.getByRole('link', { name: `${second.version} ▾` }).click();
+    await expect.poll(() => new URL(page.url()).searchParams.get('chooser')).toBe('');
+    const choices = page.locator('nav.choices');
+    await expect.poll(() => choices.getByRole('link').allTextContents()).toEqual([`${second.version} · selected`, first.version]);
+    await choices.getByRole('link', { name: first.version, exact: true }).click();
     await page.waitForURL(new RegExp(`/repositories/api\\?version=${first.version.replaceAll('.', '\\.')}&`));
+    expect(new URL(page.url()).searchParams.get('chooser')).toBeNull();
     await expect.poll(() => main.textContent()).toContain('not selected · viewing only');
     expect((await cards.get({ kind: 'Repository', name: 'api', version: second.version })).status?.repository?.selected).toBe(true);
     await page.getByRole('tab', { name: 'wyrd.toml' }).click();
@@ -3212,7 +3236,7 @@ connected('a tenant connects GitHub from Settings, reads its Repository Cards ap
     expect(JSON.parse(new URL(page.url()).searchParams.get('where') ?? '[]')).toEqual([{ column: 'repository', value: 'api' }]);
     await expect.poll(() => page.getByRole('region', { name: 'executions rows' }).locator('tbody tr').count()).toBe(2);
     await page.goto(detailUrl);
-    await page.getByRole('button', { name: 'Verifier definition' }).click();
+    await page.getByRole('link', { name: 'Verifier definition' }).click();
     await page.waitForURL(/\/cards\/detail\?kind=Verifier&name=code-review&/);
     await page.goto(detailUrl);
 
@@ -3253,7 +3277,7 @@ connected('a tenant connects GitHub from Settings, reads its Repository Cards ap
 
     // Manage connection leads from the Repository to Settings. Disconnect asks first in a modal dialog; cancelling sends nothing.
     await page.goto(detailUrl);
-    await page.getByRole('button', { name: 'Manage connection' }).click();
+    await page.getByRole('link', { name: 'Manage connection' }).click();
     await page.waitForURL(`${base}/settings/integrations/github`);
     const sent: string[] = [];
     let release = () => {};
@@ -7125,7 +7149,7 @@ judged('a Service page binds one exact release and its own components, and each 
   const second = await cards.declareFromPath(release);
   const secondUid = declared(second).uid;
   const model = await cards.get({ kind: 'Model', name: 'latency-model', version: '1.0.0' });
-  // A twin Service reusing the exact agent, with answer-check bound on both its agent and its model: the agent passes, the model fails.
+  // A twin Service reusing the exact agent, with answer-check bound on both its agent and its model.
   const twinFile = join(dir, 'assistant-twin.yaml');
   writeFileSync(
     twinFile,
@@ -7147,103 +7171,62 @@ judged('a Service page binds one exact release and its own components, and each 
       ''
     ].join('\n')
   );
-  const twin = await cards.declareFromPath(twinFile);
-  const twinUid = declared(twin).uid;
-  const twinBundle = mkdtempSync(join(tmpdir(), 'wyrd-service-twin-'));
-  await cards.pull(twin.root, twinBundle);
-  const twinState = WyrdState.fromPath(twinBundle, { client: WyrdClient.connect({ credential: (await runtimeAccount({ kind: 'Service', name: 'assistant-twin' })).key }) });
-  for (const [alias, answer] of [['agent', 'yes'], ['model', 'no']] as const) {
-    const submitted = await twinState.run(alias).observe.submit('answer-check', { answer });
-    if (submitted.kind !== 'queued') throw new Error('answer-check queues an execution');
-    await submitted.execution.wait({ timeoutMs: 60_000 });
-  }
-  await twinState.shutdown();
+  await cards.declareFromPath(twinFile);
   server.flushBifrost();
-  const modelUid = model.metadata.uid as string;
-  // The oracle per binding occurrence: one Verifier, one subject, one owner Service.
-  const occurrence = (subject: string, workload: string) => recordedVerdicts({ verifier_card_uid: assistant.answerCheck.uid, subject_card_uid: subject, workload_card_uid: workload });
-  const byVerifier = await occurrence(agentUid, assistant.service.uid);
-  const twinAgent = await occurrence(agentUid, twinUid);
-  const twinModel = await occurrence(modelUid, twinUid);
-  expect([byVerifier.rate, twinAgent.rate, twinModel.rate]).toEqual(['0%', '100%', '0%']);
+  // The oracle: the results recorded under this Service.
+  const recorded = await recordedVerdicts({ workload_card_uid: assistant.service.uid });
+  expect(recorded.results).toBeGreaterThan(0);
 
   const tenant = 'test-tenant-1';
   buildUi();
-  const bff = await startBff(server.baseUrl);
+  const gate = await supportGate(server.baseUrl);
+  const bff = await startBff(gate.url);
   const browser = await chromium.launch();
   try {
     const page = await signIn(browser, bff.url, tenant, server.apiKey);
     const detail = (version: string) => `${bff.url}/t/${tenant}/cards/detail?${new URLSearchParams({ kind: 'Service', name: 'assistant', version })}`;
 
-    // S02a: release 1.0.0 declares the agent and the model, each linked to its exact version.
+    // S02a: release 1.0.0 declares the agent and the model, each linked to its exact version. The Overview is its Card and one inbound page: no telemetry or result read.
+    gate.cardReads.length = 0;
+    gate.queries.length = 0;
     await page.goto(detail('1.0.0'));
     const graph = page.getByRole('region', { name: 'Component graph' });
     await expect.poll(() => graph.locator('[data-component]').count()).toBe(2);
+    expect(gate.cardReads.map((read) => read.url.split('?')[0]).sort()).toEqual(['/v1/cards/by-ref', '/v1/cards/related']);
+    expect(gate.queries).toEqual([]);
     expect(new URL((await graph.locator('[data-component="agent"]').getAttribute('href')) ?? '', bff.url).searchParams.toString()).toBe(
       new URLSearchParams({ kind: 'Agent', name: assistant.agent.name, version: assistant.agent.version, uid: agentUid }).toString()
     );
     expect(await graph.locator('[data-component="model"]').getAttribute('href')).toContain('version=1.0.0');
-
-    // S02b: the agent's own result and record; the model shows none of the agent's.
-    expect(await graph.locator('[data-component="agent"]').textContent()).toMatch(/✕\s*0%/);
-    expect(await graph.locator('[data-component="model"]').textContent()).toContain('no results');
-    const signals = page.getByRole('region', { name: /^Signals/ });
-    expect((await signals.locator('[aria-label="Signals"]').innerText()).replace(/\s+/g, ' ')).toMatch(/REQUESTS 1 root spans .* ERRORS 50\.0% 1 · status_code ERROR/);
-    const query = new URL((await signals.getByRole('link', { name: 'Open in Query ↗' }).getAttribute('href')) ?? '', bff.url);
-    expect(query.searchParams.get('sql')).toContain('workload_card_uid = $3');
-    expect(JSON.parse(query.searchParams.get('params') ?? '[]')).toContain(assistant.service.uid);
-    const rows = page.getByRole('region', { name: 'Records by component' });
-    expect((await rows.locator('tr[data-component="agent"]').innerText()).replace(/\s+/g, ' ')).toMatch(/assistant-agent 1 100\.0%/);
-    expect(await rows.locator('tr[data-component="model"]').textContent()).toContain('no records carry this card_uid');
-    expect((await rows.locator('tr').filter({ hasText: 'no component' }).innerText()).replace(/\s+/g, ' ')).toMatch(/no component 1 0\.0%/);
+    // The entry point is a declaration, not a verified subject; nothing on the page is a health verdict.
+    expect(await graph.textContent()).not.toMatch(/%|no results/);
+    for (const section of [/^Signals/, /^By component/, /^Needs attention/]) expect(await page.getByRole('region', { name: section }).count()).toBe(0);
     const check = page.getByRole('region', { name: 'Verification bindings' }).locator('tr[data-verifier="answer-check"]');
-    expect(await check.textContent()).toContain(byVerifier.rate);
     expect(await check.textContent()).toContain('Agent component · agent');
-    // Its rate opens Verify on exactly that occurrence: this Verifier, this subject, under this Service.
-    const filters = async (row: Locator) => JSON.parse(new URL((await row.locator('a[title]').getAttribute('href')) ?? '', bff.url).searchParams.get('where') ?? '[]');
-    expect(await filters(check)).toEqual([
-      { column: 'verifier_card_uid', value: assistant.answerCheck.uid },
-      { column: 'subject_card_uid', value: agentUid },
-      { column: 'workload_card_uid', value: assistant.service.uid }
-    ]);
-    // The entry point is a declaration, not a verified subject: it carries no result pill.
-    expect(await graph.locator('.node.self .pill').count()).toBe(0);
-    expect(await page.getByRole('region', { name: 'Telemetry correlation' }).textContent()).toContain('receiving');
+    expect(await check.textContent()).not.toContain('%');
     expect(await page.getByLabel('Subject attribute').textContent()).toContain(`wyrd.card_uid=${agentUid}`);
 
-    // The failed group opens Verify on the agent's exact result.
-    await page.goto(detail('1.0.0'));
-    await page.getByRole('region', { name: /^Needs attention/ }).getByRole('link').first().click();
+    // View verification opens Verify on every execution recorded under this Service's name, over the range the page resolved.
+    await page.getByRole('link', { name: 'View verification' }).click();
     await page.waitForURL((url) => url.pathname.endsWith('/verify'));
-    expect(JSON.parse(new URL(page.url()).searchParams.get('where') ?? '[]')).toEqual(
-      expect.arrayContaining([
-        { column: 'subject_card_uid', value: agentUid },
-        { column: 'workload_card_uid', value: assistant.service.uid }
-      ])
-    );
+    const verify = new URL(page.url());
+    expect(JSON.parse(verify.searchParams.get('where') ?? '[]')).toEqual([{ column: 'service_name', value: 'assistant' }]);
+    expect(Date.parse(verify.searchParams.get('to') ?? '') - Date.parse(verify.searchParams.get('from') ?? '')).toBe(6 * 3_600_000);
+    await expect.poll(() => page.getByRole('region', { name: 'executions rows' }).locator('tbody tr').count()).toBeGreaterThan(0);
 
-    // Versions and YAML stay on this exact Service.
+    // Versions and YAML stay on this exact Service; the Versions tab is the family, highest version first.
     await page.goto(detail('1.0.0'));
-    await page.getByRole('navigation', { name: 'assistant sections' }).getByRole('button', { name: /^Versions/ }).click();
-    await expect.poll(() => page.locator('main').textContent()).toContain('2.0.0');
+    await page.getByRole('navigation', { name: 'assistant sections' }).getByRole('link', { name: /^Versions/ }).click();
+    await expect.poll(() => page.getByRole('region', { name: 'Versions', exact: true }).locator('tbody tr td:first-child').allTextContents()).toEqual(['v2.0.0', 'v1.0.0']);
     await page.goto(detail('1.0.0'));
-    await page.getByRole('navigation', { name: 'assistant sections' }).getByRole('button', { name: 'YAML', exact: true }).click();
+    await page.getByRole('navigation', { name: 'assistant sections' }).getByRole('link', { name: 'YAML', exact: true }).click();
     await expect.poll(() => page.locator('main').textContent()).toContain('version: "1.0.0"');
 
-    // The twin reuses the exact agent: each of its occurrences shows only its own results, and neither shows the assistant's.
+    // The twin reuses the exact agent: one Verifier bound on two components is two declared rows, each naming where it is bound.
     await page.goto(`${bff.url}/t/${tenant}/cards/detail?${new URLSearchParams({ kind: 'Service', name: 'assistant-twin', version: '1.0.0' })}`);
     const bindings = page.getByRole('region', { name: 'Verification bindings' });
     await expect.poll(() => bindings.locator('tr[data-verifier="answer-check"]').count()).toBe(2);
-    for (const [alias, subject, recorded] of [['agent', agentUid, twinAgent], ['model', modelUid, twinModel]] as const) {
-      const row = bindings.locator(`tr[data-verifier="answer-check"][data-alias="${alias}"]`);
-      expect(await row.locator('a[title]').getAttribute('title')).toBe(`${recorded.passed} passed · ${recorded.failed} failed · 0 inconclusive of ${recorded.results} results`);
-      expect(await row.locator('a[title]').textContent()).toContain(recorded.rate);
-      expect(await filters(row)).toEqual([
-        { column: 'verifier_card_uid', value: assistant.answerCheck.uid },
-        { column: 'subject_card_uid', value: subject },
-        { column: 'workload_card_uid', value: twinUid }
-      ]);
-    }
+    expect(await bindings.locator('tr[data-verifier="answer-check"]').evaluateAll((rows) => rows.map((row) => row.getAttribute('data-alias')))).toEqual(['agent', 'model']);
 
     // S02a: release 2.0.0 binds its own UID and declares only the model, so nothing of 1.0.0 shows.
     await page.goto(detail('2.0.0'));
@@ -7251,29 +7234,22 @@ judged('a Service page binds one exact release and its own components, and each 
     expect(await graph.locator('[data-component="model"]').count()).toBe(1);
     expect(await page.locator('header, section').filter({ hasText: 'Answers with the latency model only.' }).count()).toBeGreaterThan(0);
     expect(await graph.textContent()).toContain('POST /answer');
-    expect((await signals.locator('[aria-label="Signals"]').innerText()).replace(/\s+/g, ' ')).toMatch(/REQUESTS — root spans/);
     expect(await page.getByLabel('Subject attribute').textContent()).toContain(`wyrd.card_uid=${secondUid}`);
     expect(await page.getByLabel('Subject attribute').textContent()).toContain(`wyrd.card_uid=${model.metadata.uid}`);
-    expect(await page.getByRole('region', { name: 'Telemetry correlation' }).textContent()).toContain('nothing in 6h');
 
-    // S02b permissions: a reader of Cards keeps the declaration and the results of Cards it reads; the
-    // telemetry it may not read is refused in place, beside the sections that stand.
+    // A reader of Cards alone sees the whole declaration: the Overview needs no telemetry or results permission.
     const reader = await signIn(browser, bff.url, tenant, server.scopedApiKey('ui_service_cards_only', ['cards:read']));
     await reader.goto(detail('1.0.0'));
     await expect.poll(() => reader.getByRole('region', { name: 'Component graph' }).locator('[data-component]').count()).toBe(2);
-    for (const section of [/^Signals/, /^By component/]) {
-      const refused = reader.getByRole('region', { name: section });
-      expect(await refused.textContent()).toMatch(/denied|forbidden|not allowed|permission/i);
-      expect(await refused.textContent()).not.toMatch(/\b0\.0%|REQUESTS 0\b/);
-    }
-    expect(await reader.getByRole('region', { name: /^Needs attention/ }).textContent()).toContain('answer-check');
-    expect(await reader.getByRole('region', { name: 'Verification bindings' }).locator('tr[data-verifier="answer-check"]').textContent()).toContain(byVerifier.rate);
+    expect(await reader.getByRole('region', { name: 'Verification bindings' }).locator('tr[data-verifier="answer-check"]').textContent()).toContain('Agent component · agent');
+    expect(await reader.locator('main').textContent()).not.toMatch(/denied|forbidden|WYRD_/i);
     await reader.close();
 
     await checkLayout(page, detail('1.0.0'), 'service');
   } finally {
     await browser.close();
     bff.stop();
+    gate.stop();
   }
 });
 
@@ -7497,12 +7473,11 @@ judged('a Service Charts tab reads only its exact release, saves new charts to t
   }
 });
 
-judged('Model and Data pages show their declaration, then only the drift and telemetry recorded for that exact version', async ({ server, assistant, state }) => {
+judged('Model and Data pages show their declaration and link to the records naming that exact version, reading no telemetry or results', async ({ server }) => {
   const cards = await Cards.connect();
   const model = await cards.get({ kind: 'Model', name: 'latency-model', version: '1.0.0' });
   const data = await cards.get({ kind: 'Data', name: 'latency-baseline', version: '1.0.0' });
   const modelUid = model.metadata.uid as string;
-  const latency = (await cards.get({ kind: 'Verifier', name: 'latency-drift', version: '1.0.0' })).metadata.uid as string;
 
   const tenant = 'test-tenant-1';
   buildUi();
@@ -7510,110 +7485,28 @@ judged('Model and Data pages show their declaration, then only the drift and tel
   const browser = await chromium.launch();
   try {
     const page = await signIn(browser, bff.url, tenant, server.apiKey);
+    const queries: string[] = [];
+    page.on('request', (request) => {
+      if (new URL(request.url()).pathname === '/v1/query') queries.push(request.url());
+    });
     const detail = (kind: 'Model' | 'Data', name: string) => `${bff.url}/t/${tenant}/cards/detail?${new URLSearchParams({ kind, name, version: '1.0.0' })}`;
     const text = async (name: string | RegExp) => (await page.getByRole('region', { name }).innerText()).replace(/\s+/g, ' ');
+    const range = (href: string | null) => {
+      const url = new URL(href ?? '', bff.url);
+      return { path: url.pathname, where: JSON.parse(url.searchParams.get('where') ?? '[]'), span: Date.parse(url.searchParams.get('to') ?? '') - Date.parse(url.searchParams.get('from') ?? '') };
+    };
 
-    // S03b absence: before any observation, neither page draws a score or a zero; each says nothing was recorded.
+    // The Model's declared interface and artifacts, and links to the records naming this exact version.
     await page.goto(detail('Model', 'latency-model'));
-    await expect.poll(() => page.getByRole('region', { name: /^Drift/ }).textContent()).toContain('No drift reported');
-    const quiet = page.getByRole('region', { name: /^Telemetry attributed to this Card/ });
-    expect(await quiet.textContent()).toContain('Nothing recorded for this Model');
-    expect(await quiet.textContent()).toContain(`state.run(card_uid="${modelUid}")`);
-    await page.goto(detail('Data', 'latency-baseline'));
-    await expect.poll(() => page.getByRole('region', { name: /^Schema/ }).textContent()).toContain('No drift reported');
-    expect(await page.locator('tr[data-column="latency"]').textContent()).toContain('no drift report names this column');
-    expect(await page.locator('.chart[data-feature]').count()).toBe(0);
-
-    // A scheduled drift window far from the fitted baseline.
-    server.waitForBaseline(latency, 90_000);
-    await state.startBifrost();
-    for (let sample = 0; sample < 100; sample += 1) await state.run('model').observe.submit('latency-drift', { latency: 99 });
-    await state.shutdown();
-    server.flushBifrost();
-    const token = await WyrdClient.connect().accessToken();
-    let schedule: string | undefined;
-    for (const id of (await cards.get(assistant.service)).status?.verification?.binding_ids ?? []) {
-      const response = await fetch(`${server.baseUrl}/v1/verification/bindings/${id}`, { headers: { 'x-wyrd-access-token': `Bearer ${token}` } });
-      if (((await response.json()) as Record<string, unknown>).next_run_at) schedule = id;
-    }
-    if (!schedule) throw new Error('assistant has no scheduled binding');
-    server.makeBindingDue(schedule);
-    const drifted = (await scheduledResult(server, schedule, 90_000)).execution_id;
-    server.flushBifrost();
-    // The source: the score the Drift engine recorded for that execution.
-    const [output] = await nodeExecutor(WyrdClient.connect()).run([
-      { op: 'bifrost.query', sql: 'SELECT to_json(output) FROM bifrost.verification.execution_outputs WHERE execution_id = $1', params: [drifted], max_rows: 1 }
-    ]);
-    if (!output.ok) throw new Error(`the output read was refused: ${output.problem.code}`);
-    const raw = output.value.rows[0][0];
-    const recorded = (typeof raw === 'string' ? JSON.parse(raw) : raw) as { requirements: { detail: { drift: { verdict: string; features: Record<string, { score: number; threshold: number; verdict: string }> } } }[] };
-    const feature = recorded.requirements[0].detail.drift.features.latency;
-    // One exported trace whose child span names the Model, so its telemetry is the spans carrying its UID.
-    await exportServiceTrace(server, assistant.key, assistant.service.uid, modelUid);
-    server.flushBifrost();
-    const [spans] = await nodeExecutor(WyrdClient.connect()).run([
-      {
-        op: 'bifrost.query',
-        sql: "SELECT count(*) AS spans, count(*) FILTER (WHERE status_code = 2) AS errors FROM bifrost.traces.spans WHERE subject_card_uid = $1",
-        params: [modelUid],
-        max_rows: 1
-      }
-    ]);
-    if (!spans.ok) throw new Error(`the spans read was refused: ${spans.problem.code}`);
-    const [spanCount, errorCount] = (spans.value.rows[0] as [number, number]).map(Number);
-    expect(spanCount).toBeGreaterThan(0);
-
-    // More than one read's worth of newer, ordinary results judging the Model must not crowd its drift out.
-    const checkedDir = mkdtempSync(join(tmpdir(), 'wyrd-model-checked-'));
-    writeFileSync(
-      join(checkedDir, 'model-checked.yaml'),
-      [
-        'apiVersion: wyrd/v1',
-        'kind: Service',
-        'metadata: {name: model-checked, version: 1.0.0}',
-        'spec:',
-        '  service_type: agent',
-        '  components:',
-        '    - alias: model',
-        '      ref: {kind: Model, name: latency-model, version: 1.0.0}',
-        '      verified_by:',
-        `        - verifier: {kind: Verifier, name: answer-check, version: ${assistant.answerCheck.version}}`,
-        ''
-      ].join('\n')
-    );
-    const checked = await cards.declareFromPath(join(checkedDir, 'model-checked.yaml'));
-    const checkedBundle = mkdtempSync(join(tmpdir(), 'wyrd-model-checked-bundle-'));
-    await cards.pull(checked.root, checkedBundle);
-    const checker = WyrdState.fromPath(checkedBundle, { client: WyrdClient.connect({ credential: (await runtimeAccount({ kind: 'Service', name: 'model-checked' })).key }) });
-    const ordinary = [];
-    for (let run = 0; run < 31; run += 1) {
-      const submitted = await checker.run('model').observe.submit('answer-check', { answer: 'yes' });
-      if (submitted.kind !== 'queued') throw new Error('answer-check queues an execution');
-      ordinary.push(submitted.execution);
-    }
-    await Promise.all(ordinary.map((execution) => execution.wait({ timeoutMs: 120_000 })));
-    await checker.shutdown();
-    server.flushBifrost();
-    expect((await recordedVerdicts({ subject_card_uid: modelUid, workload_card_uid: declared(checked).uid })).results).toBe(31);
-
-    // S03a: the Model's declared interface, artifacts, recorded drift and its source.
-    await page.goto(detail('Model', 'latency-model'));
-    await expect.poll(() => page.locator('[data-feature="latency"]').count()).toBe(1);
-    const drift = (await page.locator('[data-feature="latency"]').innerText()).replace(/\s+/g, ' ');
-    expect(drift).toContain(feature.score.toFixed(3));
-    expect(drift).toContain(`threshold ${feature.threshold.toFixed(3)}`);
-    expect(drift).toContain(feature.verdict);
-    expect(drift).toContain('latency-drift');
-    // The Drift note states the read horizon; the Verifier is named by the series itself.
-    expect(await text(/^Drift/)).toContain('reported by the Verifiers judging this Model · last 30d');
-    // The Model plot draws the recorded scores only: no threshold line.
-    expect(await page.locator('[data-feature="latency"] svg .threshold').count()).toBe(0);
-    const source = new URL((await page.getByRole('region', { name: /^Drift/ }).getByRole('link', { name: 'Open in Query ↗' }).getAttribute('href')) ?? '', bff.url);
-    expect(source.searchParams.get('sql')).toContain('r.subject_card_uid IN ($3)');
-    expect(JSON.parse(source.searchParams.get('params') ?? '[]')).toContain(modelUid);
+    await expect.poll(() => page.getByRole('region', { name: 'Signature' }).count()).toBe(1);
     const signature = (await page.getByRole('region', { name: 'Signature' }).innerText()).replace(/\s+/g, ' ');
     expect(signature).toMatch(/INPUTS · 1 latency float64 assistant\.LatencyModel loader_module · loader_class OUTPUTS · 1 score float64/i);
     expect(await text(/^Interface/)).toContain('Custom 0.1.0 · task Other');
+    expect(await page.getByRole('region', { name: /^Drift|^Telemetry/ }).count()).toBe(0);
+    const verify = range(await page.getByRole('region', { name: /^Verification/ }).getByRole('link', { name: 'Results in Verify' }).getAttribute('href'));
+    expect(verify).toEqual({ path: `/t/${tenant}/verify`, where: [{ column: 'subject_card_uid', value: modelUid }], span: 30 * 86_400_000 });
+    const observe = range(await page.getByRole('link', { name: 'Open in Observe ↗' }).getAttribute('href'));
+    expect(observe).toEqual({ path: `/t/${tenant}/observe`, where: [{ column: 'subject_card_uid', value: modelUid }], span: 6 * 3_600_000 });
     const artifacts = page.getByRole('region', { name: /^Artifacts/ });
     expect((await artifacts.locator('tbody tr').innerText()).replace(/\s+/g, ' ')).toMatch(/^latency-model\.bin application\/octet-stream sha256 \S+ ⧉ /);
     expect(await artifacts.getByRole('button', { name: 'Copy sha256 of latency-model.bin' }).count()).toBe(1);
@@ -7632,62 +7525,40 @@ judged('Model and Data pages show their declaration, then only the drift and tel
     // Metadata shows the Model's declared facts and only the server rows its design names.
     const terms = async (where: Page) => (await where.getByRole('region', { name: 'Metadata' }).locator('dt').allTextContents()).map((term) => term.trim());
     expect(await terms(page)).toEqual(['interface', 'task', 'spec hash', 'updated']);
-    expect(await text(/^Telemetry attributed/)).toMatch(new RegExp(`SPANS ${spanCount} ${errorCount} status_code ERROR P95 \\S+ span duration_nano LOGS — logs\\.records METRIC POINTS — metrics\\.points`));
     const aside = page.locator('aside').last();
     expect(await aside.getByRole('button', { name: /^component of Service\/assistant@1\.0\.0/ }).count()).toBe(1);
     expect((await aside.innerText()).replace(/\s+/g, ' ')).toContain('interface Custom 0.1.0 task Other');
 
-    // S03b: the Data page shows the same report against its column, as the baseline its Verifier reads.
+    // The Data page shows its schema and declaration; its Verifiers are in Relationships.
     await page.goto(detail('Data', 'latency-baseline'));
-    await expect.poll(() => page.locator('tr[data-column="latency"]').textContent()).toContain(feature.score.toFixed(3));
-    expect((await page.locator('tr[data-column="latency"]').innerText()).replace(/\s+/g, ' ')).toMatch(new RegExp(`^latency float64 latency-drift · Psi · threshold ${feature.threshold.toFixed(3)} .*Psi ${feature.score.toFixed(3)} · ${feature.verdict}`));
-    expect(await page.locator('tr[data-column="tier"]').textContent()).toContain('no drift report names this column');
-    expect(await page.locator('.chart[data-feature="latency"]').count()).toBe(1);
+    await expect.poll(async () => (await page.locator('tr[data-column="latency"]').innerText()).replace(/\s+/g, ' ')).toBe('latency float64');
+    expect(await page.locator('[data-feature], .chart').count()).toBe(0);
     expect(await text('Declared')).toContain('none declared · file-backed Parquet');
     expect(await page.locator('aside').last().getByRole('button', { name: /^baseline for Verifier\/latency-drift@1\.0\.0/ }).count()).toBe(1);
     expect((await page.locator('aside').last().innerText()).replace(/\s+/g, ' ')).toMatch(/interface Parquet · Snappy rows 100 · spec\.stats columns 2 · spec\.stats bytes 1,213 · spec\.stats sha256 \S+…\S+ ⧉ artifact data\/data\.parquet$/);
     expect(await page.locator('aside').last().locator(`[title="${(data.spec as { stats: { sha256: string } }).stats.sha256}"]`).count()).toBe(1);
-    // Data's Metadata is its declared facts only.
+    // Data's Metadata is its declared facts only, and it has no Observe or Query action.
     expect((await terms(page)).filter((term) => ['labels', 'spec hash', 'artifact hash', 'updated', 'message', 'origin'].includes(term))).toEqual([]);
-    // Its primary action opens Query on the drift results of the Verifiers reading this exact version as their baseline.
-    const primary = page.locator('.actions').getByRole('link', { name: 'Open in Query ↗' });
-    expect(await page.locator('.actions').getByRole('button', { name: /Open in Observe/ }).count()).toBe(0);
-    const handoff = new URL((await primary.getAttribute('href')) ?? '', bff.url);
-    expect(handoff.pathname).toBe(`/t/${tenant}/query`);
-    expect(handoff.searchParams.get('sql')).toContain('r.verifier_card_uid IN ($3)');
-    expect(JSON.parse(handoff.searchParams.get('params') ?? '[]')).toContain(latency);
-    // A second version no Verifier reads: switching to it keeps the action on that version, so Query opens empty.
-    const copy = mkdtempSync(join(tmpdir(), 'wyrd-data-version-'));
-    execFileSync('cp', ['-R', join(fixture('cards/latency_baseline/latency-baseline.yaml'), '..', 'data'), copy]);
-    writeFileSync(join(copy, 'latency-baseline.yaml'), readFileSync(fixture('cards/latency_baseline/latency-baseline.yaml'), 'utf8').replace('version: 1.0.0', 'version: 1.1.0'));
-    await cards.declareFromPath(join(copy, 'latency-baseline.yaml'));
-    await page.goto(detail('Data', 'latency-baseline'));
-    await expect.poll(() => page.locator('.actions').getByRole('link', { name: 'Open in Query ↗' }).count()).toBe(1);
-    await page.getByLabel('Version').selectOption('1.1.0');
-    await page.waitForURL((url) => url.searchParams.get('version') === '1.1.0');
-    await expect.poll(async () => new URL((await page.locator('.actions').getByRole('link', { name: 'Open in Query ↗' }).getAttribute('href')) ?? '', bff.url).toString()).toBe(`${bff.url}/t/${tenant}/query`);
-    await page.goto(detail('Data', 'latency-baseline'));
+    expect(await page.getByRole('link', { name: /Open in (Observe|Query)/ }).count()).toBe(0);
+    // Neither Overview read telemetry or results.
+    expect(queries).toEqual([]);
 
     // Versions and YAML stay on this exact Data version.
-    await page.getByRole('navigation', { name: 'latency-baseline sections' }).getByRole('button', { name: /^Versions/ }).click();
+    await page.getByRole('navigation', { name: 'latency-baseline sections' }).getByRole('link', { name: /^Versions/ }).click();
     await expect.poll(() => page.locator('main').textContent()).toContain('1.0.0');
     await page.goto(detail('Data', 'latency-baseline'));
-    await page.getByRole('navigation', { name: 'latency-baseline sections' }).getByRole('button', { name: 'YAML', exact: true }).click();
+    await page.getByRole('navigation', { name: 'latency-baseline sections' }).getByRole('link', { name: 'YAML', exact: true }).click();
     await expect.poll(() => page.locator('main').textContent()).toContain('name: latency-baseline');
 
     await checkLayout(page, detail('Model', 'latency-model'), 'model');
     await checkLayout(page, detail('Data', 'latency-baseline'), 'data');
 
-    // S04a: a reader of Cards only, and a reader of Bifrost only.
+    // A reader of Cards only sees the whole Overview; a reader of Bifrost only sees the refusal.
     const cardsOnly = await signIn(browser, bff.url, tenant, server.scopedApiKey('ui_model_cards_only', ['cards:read']));
     await cardsOnly.goto(detail('Model', 'latency-model'));
     await expect.poll(() => cardsOnly.getByRole('region', { name: /^Artifacts/ }).textContent()).toContain('latency-model.bin');
-    // Telemetry is refused in place; the declaration, artifacts and the results of Cards it reads stand.
-    const refused = (await cardsOnly.getByRole('region', { name: /^Telemetry attributed/ }).innerText()).replace(/\s+/g, ' ');
-    expect(refused).toContain('WYRD_VALA_403_QUERY_FORBIDDEN');
-    expect(refused).not.toMatch(/SPANS|Nothing recorded/);
     expect(await cardsOnly.getByRole('region', { name: 'Signature' }).textContent()).toContain('assistant.LatencyModel');
-    expect(await cardsOnly.locator('[data-feature="latency"]').textContent()).toContain(feature.score.toFixed(3));
+    expect(await cardsOnly.locator('main').textContent()).not.toMatch(/WYRD_\w+_403/);
     await cardsOnly.close();
     const queryOnly = await signIn(browser, bff.url, tenant, server.scopedApiKey('ui_model_query_only', ['bifrost_query:read']));
     await queryOnly.goto(detail('Model', 'latency-model'));
@@ -7697,7 +7568,6 @@ judged('Model and Data pages show their declaration, then only the drift and tel
     const denied = await queryOnly.request.get(href.toString());
     expect(denied.status()).toBe(403);
     expect(((await denied.json()) as { code: string }).code).toBe('WYRD_PERMISSION_403_DENIED_RBAC');
-    expect(await queryOnly.locator('[data-feature], tr[data-column]').count()).toBe(0);
     expect(await queryOnly.getByRole('region', { name: /^Artifacts/ }).count()).toBe(0);
     await queryOnly.close();
   } finally {

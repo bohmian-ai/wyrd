@@ -32,7 +32,7 @@ import {
 } from './observe.js';
 import {
   readCard,
-  listVersions,
+  readVersions,
   loadArtifactTable,
   loadCardFacts,
   loadCardInventory,
@@ -44,7 +44,7 @@ import {
   type ArtifactTableProps,
   type CardFactsProps,
   type CardInventoryProps,
-  type CardVersions,
+  type VersionPage,
   type PromptMessagesProps,
   type PromptVariablesProps,
   type RelationshipListProps,
@@ -100,7 +100,8 @@ export interface ChartProps {
 /** Props of `CardHeader`. */
 export interface CardHeaderProps {
   readonly input: CardHeaderInput;
-  readonly result: Loaded<{ readonly card: RegisteredCard; readonly versions: Loaded<CardVersions> }>;
+  /** The Card, and once the chooser is open its page of the family's versions, which has its own state. */
+  readonly result: Loaded<{ readonly card: RegisteredCard; readonly versions?: Loaded<VersionPage> }>;
 }
 
 /** Props of each catalog component. */
@@ -237,17 +238,19 @@ export async function loadChart(input: ChartInput, context: LoadContext): Promis
 }
 
 /**
- * Load one exact Card, then the exact versions sharing its resolved identity.
+ * Load one exact Card and, only while `input.chooser` is open, its page of
+ * the versions sharing the Card's resolved kind and name.
  *
- * The version listing depends on the Card read's resolved name, so a denied or
- * failed Card read issues no listing. A failed listing keeps the Card visible
- * with its own versions state.
+ * The page depends on the Card read's resolved name, so a denied or failed
+ * Card read issues no listing. A failed page keeps the Card visible with its
+ * own versions state.
  */
 export async function loadCardHeader(input: CardHeaderInput, context: LoadContext): Promise<CardHeaderProps> {
   const read = await readCard(input.cardRef, context);
   if (read.state !== 'populated') return { input, result: read };
   const card = read.data;
-  const versions = await listVersions(card, context);
+  if (!input.chooser) return { input, result: { state: 'populated', data: { card } } };
+  const versions = await readVersions({ kind: card.kind, name: card.metadata.name }, input.chooser.cursor, context);
   return { input, result: { state: 'populated', data: { card, versions } } };
 }
 

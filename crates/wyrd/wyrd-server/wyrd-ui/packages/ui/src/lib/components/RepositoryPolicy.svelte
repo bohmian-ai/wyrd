@@ -5,8 +5,7 @@
   here edits, activates, pauses or rolls back policy.
 -->
 <script lang="ts">
-  import type { ActionProps, CardRef } from '../contract.js';
-  import { fmtAgo, fmtInstant, parseInstant } from '../format.js';
+  import { navigation, type ActionIntent, type ActionProps, type CardRef, type IntentLink } from '../contract.js';
   import { ACCESS_WORDS, READINESS_WORDS, accessWhy, readinessWhy, type RepositoryPolicyProps } from '../repositories.js';
   import ActionNote from './ActionNote.svelte';
   import Code from './Code.svelte';
@@ -14,49 +13,56 @@
   import EmptyState from './EmptyState.svelte';
   import RepositorySheet from './RepositorySheet.svelte';
 
-  let { input, result, actions = {}, onaction }: RepositoryPolicyProps & ActionProps = $props();
+  /** `link` is the URL a routing host gives an intent: each navigation is then a real link. Without one, it is a button. */
+  let { input, result, actions = {}, onaction, link }: RepositoryPolicyProps & ActionProps & { link?: IntentLink } = $props();
 
   const viewed = $derived(input.cardRef.version);
   const identity = $derived(`Repository/${input.cardRef.name}@${viewed}`);
   const declaration = $derived(input.declaration ?? 'yaml');
   const disabled = $derived(!onaction);
   const BINDING = { active: ['●', 'ok'], 'inactive · no access': ['⊘', 'warn'], 'not selected': ['○', 'muted'] } as const;
-  const view = (version: string) => onaction?.({ name: 'card.version', input: { card_ref: { ...input.cardRef, version } } });
-  const open = (ref: CardRef) => onaction?.({ name: 'card.open', input: { card_ref: ref } });
+  const view = (version: string): ActionIntent => ({ name: 'card.version', input: { card_ref: { ...input.cardRef, version } } });
 </script>
+
+{#snippet nav(intent: ActionIntent, text: string, extra = 'link')}{@const to = navigation(intent, link, onaction, actions[intent.name]?.state === 'pending')}<svelte:element
+    this={to.tag}
+    class={extra}
+    {...to.attrs}>{text}</svelte:element
+  >{/snippet}
 
 <RepositorySheet>
   {#if result.state === 'populated'}
     {@const data = result.data}
-    {@const listed = data.versions.state === 'populated' ? data.versions.data.items : []}
-    {@const current = listed.find((item) => item.version === viewed)}
     {@const host = (data.card.spec as { host: string }).host}
     <div class="xhead">
       <div class="xtitle">
         <div class="xname">
           <span class="kt">Repository</span>
           <h1 class="mono">{data.card.metadata.name}</h1>
-          <select
-            class="vsel"
-            aria-label="Card version"
-            disabled={disabled || data.versions.state !== 'populated' || actions['card.version']?.state === 'pending'}
-            value={viewed}
-            onchange={(event) => {
-              view(event.currentTarget.value);
-              event.currentTarget.value = viewed;
-            }}
-          >
-            {#each listed as item (item.version)}<option value={item.version}>{item.version === data.selectedVersion ? `${item.version} · selected` : item.version}</option>{/each}
-            {#if !current}<option value={viewed}>{viewed}</option>{/if}
-          </select>
+          {#if data.versions}
+            {@render nav({ name: 'card.version', input: { card_ref: input.cardRef } }, `${viewed} ▴`, 'vsel')}
+          {:else}
+            {@render nav({ name: 'card.versions', input: {} }, `${viewed} ▾`, 'vsel')}
+          {/if}
           {#if data.selected}<span class="badge c-ok">✓ selected</span>{:else}<span class="tag">not selected · viewing only</span>{/if}
         </div>
         <div class="xmeta">
           <span>{identity}</span>
           {#if data.card.metadata.uid}<span class="sep">·</span>uid {data.card.metadata.uid}{/if}
-          {#if current}<span class="sep">·</span>registered <time datetime={current.created_at} title={fmtInstant(parseInstant(current.created_at))}>{fmtAgo(parseInstant(current.created_at))}</time>{/if}
-          {#if data.versions.state !== 'populated'}<span class="sep">·</span>versions unavailable: {data.versions.problem.title} ({data.versions.problem.code}){/if}
         </div>
+        {#if data.versions}
+          <nav class="choices" aria-label="Versions of {data.card.metadata.name}">
+            {#if data.versions.state === 'populated'}
+              {#if !data.versions.data.items.some((item) => item.version === viewed)}<span aria-current="page" class="mono">{viewed} · viewing</span>{/if}
+              {#each data.versions.data.items as item (item.card_uid)}
+                <span aria-current={item.version === viewed ? 'page' : undefined}>{@render nav(view(item.version), item.version === data.selectedVersion ? `${item.version} · selected` : item.version, 'link mono')}</span>
+              {/each}
+              {#if data.versions.data.next}{@render nav({ name: 'card.versions', input: { cursor: data.versions.data.next } }, 'More versions')}{/if}
+            {:else}
+              <span>versions unavailable: {data.versions.problem.title} ({data.versions.problem.code})</span>
+            {/if}
+          </nav>
+        {/if}
       </div>
       <div class="xactions">
         <CopyButton label="Copy identity" text={identity} />
@@ -73,7 +79,7 @@
       {@const selected = data.selectedVersion}
       <div class="banner" role="status">
         You are viewing {viewed}. Automatic verification uses the selected version {selected}; viewing does not change it. To select {viewed} again, declare it with wyrd declare.
-        <button type="button" class="link" {disabled} onclick={() => view(selected)}>View {selected}</button>
+        {@render nav(view(selected), `View ${selected}`)}
       </div>
     {/if}
     <dl class="facts">
@@ -81,22 +87,27 @@
         <dt>Card</dt>
         <dd>
           <span class="st c-text"><span aria-hidden="true">●</span>Registered</span>
-          <span class="why">{data.versions.state === 'populated' ? `${listed.length}${data.versions.data.truncated ? '+' : ''} version${listed.length === 1 ? '' : 's'} · ` : ''}{data.selectedVersion ? `selected ${data.selectedVersion}` : 'none selected'}</span>
+          <span class="why">{data.readiness === undefined ? 'selection unavailable' : data.selectedVersion ? `selected ${data.selectedVersion}` : 'none selected'}</span>
         </dd>
       </div>
       <div>
         <dt>GitHub access</dt>
         <dd>
           <span class="st c-{ACCESS_WORDS[data.access].tone}"><span aria-hidden="true">{ACCESS_WORDS[data.access].glyph}</span>{ACCESS_WORDS[data.access].word}</span>
-          <span class="why">{accessWhy(data.access, data.fullName, data.installation)}</span>
-          <button type="button" class="link small" {disabled} onclick={() => onaction?.({ name: 'connection.open', input: {} })}>Manage connection</button>
+          <span class="why">{accessWhy(data.access, data.fullName)}</span>
+          {@render nav({ name: 'connection.open', input: {} }, 'Manage connection', 'link small')}
         </dd>
       </div>
       <div>
         <dt>Automatic verification</dt>
         <dd>
-          <span class="st c-{READINESS_WORDS[data.readiness].tone}"><span aria-hidden="true">{READINESS_WORDS[data.readiness].glyph}</span>{READINESS_WORDS[data.readiness].word}</span>
-          <span class="why">{readinessWhy(data.readiness, data.selectedBindings, data.selectedVersion)}</span>
+          {#if data.readiness}
+            <span class="st c-{READINESS_WORDS[data.readiness].tone}"><span aria-hidden="true">{READINESS_WORDS[data.readiness].glyph}</span>{READINESS_WORDS[data.readiness].word}</span>
+            <span class="why">{readinessWhy(data.readiness, data.selectedBindings ?? 0, data.selectedVersion)}</span>
+          {:else}
+            <span class="st c-muted"><span aria-hidden="true">○</span>Unavailable</span>
+            <span class="why">This version carries no Repository status.</span>
+          {/if}
         </dd>
       </div>
     </dl>
@@ -119,7 +130,7 @@
                     <td><div class="cellbox"><span class="st c-{BINDING[binding.state][1]}"><span aria-hidden="true">{BINDING[binding.state][0]}</span>{binding.state}</span></div></td>
                     <td>
                       <div class="cellbox">
-                        {#if ref}<button type="button" class="link" {disabled} title="Verifier/{ref.name}@{ref.version}" onclick={() => open(ref)}>Verifier definition</button>{:else}<span class="muted">not an exact Card</span>{/if}
+                        {#if ref}{@const to = navigation({ name: 'card.open', input: { card_ref: ref } }, link, onaction)}<svelte:element this={to.tag} class="link" title="Verifier/{ref.name}@{ref.version}" {...to.attrs}>Verifier definition</svelte:element>{:else}<span class="muted">not an exact Card</span>{/if}
                       </div>
                     </td>
                   </tr>

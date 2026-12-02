@@ -377,6 +377,19 @@
     background: var(--surface);
     color: var(--text);
     font: 12px var(--font-mono);
+    display: inline-flex;
+    align-items: center;
+    text-decoration: none;
+  }
+  .repo :global(.choices) {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px 12px;
+    margin-top: 6px;
+    font-size: 12px;
+  }
+  .repo :global(.choices [aria-current='page']) {
+    font-weight: 600;
   }
   .repo :global(.split) {
     display: grid;

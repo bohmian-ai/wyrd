@@ -1,18 +1,17 @@
 <!--
   One exact Card version: breadcrumb, header, then the selected tab. Every Card has
   Overview (facts and relationships), Files and YAML; an Agent shows each
-  exact Prompt it references; a Prompt adds its
-  authored definition, variables, using Agents and one line naming what
-  changed from the version before, with the comparison on its own tab; a
-  Verifier's overview is its declared graph and where that version runs. The
-  URL holds the exact reference, tab and comparison, so every navigation
-  keeps the selected version until the reader picks another.
+  exact Prompt it references; a Prompt adds its authored definition,
+  variables and using Agents, with an explicit version comparison on its own
+  tab; a Verifier's overview is its declared graph and where that version
+  runs. The URL holds the exact reference, tab, open version chooser, pages
+  and comparison, so every navigation keeps the selected version until the
+  reader picks another. Navigations are real links, preloaded on hover.
 -->
 <script lang="ts">
   import { goto } from '$app/navigation';
   import { navigating, page } from '$app/state';
   import {
-    ActionButton,
     ArtifactTable,
     CardFacts,
     CardHeader,
@@ -30,7 +29,6 @@
   } from 'wyrd-ai-ui';
   import { validateIntent, type ComponentName } from 'wyrd-ai-ui/loaders';
   import { writeDetail } from '$lib/cards-host';
-  import { queryHref } from '$lib/overview';
   import ServiceCharts from './ServiceCharts.svelte';
   import ServiceDeclared from './ServiceDeclared.svelte';
   import ServiceOverview from './ServiceOverview.svelte';
@@ -43,34 +41,20 @@
   const base = $derived(`/t/${encodeURIComponent(data.tenant.key)}`);
   let actions = $state<Record<string, ActionState>>({});
   /** A Prompt records no telemetry; its primary action opens the first Agent that uses it. */
-  const agent = $derived(data.prompt?.usedBy.result.state === 'populated' ? data.prompt.usedBy.result.data.users[0]?.ref : undefined);
-
-  /** What this Prompt version changed from the one before it; the comparison itself is the Versions tab. */
-  const changed = $derived.by(() => {
-    const diff = data.prompt?.diff.result;
-    return diff?.state === 'populated' && diff.data.other ? { other: diff.data.other, fields: diff.data.changes.map((change) => change.field) } : undefined;
-  });
-
-  /** The newest listed version of a Verifier, when the reader is viewing an older one. */
-  const newer = $derived.by(() => {
-    const versions = data.verifier && data.header?.result.state === 'populated' ? data.header.result.data.versions : undefined;
-    const newest = versions?.state === 'populated' ? versions.data.items[0]?.version : undefined;
-    return newest !== undefined && newest !== data.cardRef?.version ? newest : undefined;
-  });
-
-  /** The exact Verifier version shown, by the Card UID its executions record. */
-  const verifierUid = $derived(data.verifier && data.header?.result.state === 'populated' ? data.header.result.data.card.metadata.uid : undefined);
+  const agent = $derived(data.prompt?.usedBy.result.state === 'populated' ? data.prompt.usedBy.result.data.users[0] : undefined);
+  /** The exact Card shown, by the UID its records and executions carry. */
+  const uid = $derived(data.header?.result.state === 'populated' ? data.header.result.data.card.metadata.uid : undefined);
 
   /**
    * The edge names a Service, Model or Data page gives its relationships:
    * declared components, the Service a component belongs to, and the
-   * Verifiers judging it or reading a Data Card as their baseline. Every other
-   * page keeps the alias or the direction.
+   * Verifiers a Service or Model declares. A Verifier referencing a Data
+   * Card keeps the direction: the reference alone does not say its role.
    */
   function relationshipLabel(direction: 'references' | 'used by', relationship: { readonly ref: { readonly kind: string }; readonly alias?: string | null }) {
     const kind = data.cardRef?.kind;
     if (kind !== 'Service' && kind !== 'Model' && kind !== 'Data') return undefined;
-    if (relationship.ref.kind === 'Verifier') return kind === 'Data' && direction === 'used by' ? 'baseline for' : 'verified by';
+    if (relationship.ref.kind === 'Verifier') return kind === 'Data' && direction === 'used by' ? undefined : 'verified by';
     if (direction === 'references' && relationship.alias) return 'component';
     if (direction === 'used by' && relationship.ref.kind === 'Service') return 'component of';
     return undefined;
@@ -111,36 +95,53 @@
     return ['kind', 'name', 'version'].some((key) => to.searchParams.get(key) !== (data.cardRef as Record<string, unknown>)[key]);
   });
 
+  /**
+   * The URL of each navigation `component` offers: another exact version or
+   * Card, a tab, a version or related-Card page, or a Prompt comparison. A
+   * version resets the pages; a page or comparison keeps the others.
+   */
+  function link(component: ComponentName) {
+    return (intent: ActionIntent): string | undefined => {
+      if (!data.cardRef || !data.state) return undefined;
+      const state = data.state;
+      const input = intent.input as { card_ref?: CardRef; tab?: string; cursor?: string; other_version?: string; other_uid?: string };
+      const detail = (ref: CardRef, extra: Parameters<typeof writeDetail>[1]) => `${base}/cards/detail${writeDetail(ref, extra)}`;
+      switch (intent.name) {
+        case 'card.version':
+          return detail({ ...input.card_ref!, uid: undefined }, { tab: data.tab });
+        case 'card.open':
+          return detail(input.card_ref!, {});
+        case 'card.tab':
+          return detail(data.cardRef, { ...state, tab: input.tab, chooser: undefined });
+        case 'card.versions':
+          return component === 'CardHeader'
+            ? detail(data.cardRef, { ...state, tab: data.tab, chooser: { cursor: input.cursor } })
+            : detail(data.cardRef, { ...state, tab: 'versions', chooser: undefined, versions: input.cursor });
+        case 'related.more':
+          return detail(data.cardRef, { ...state, tab: data.tab, chooser: undefined, ...(component === 'RelationshipList' ? { inbound: input.cursor } : { related: input.cursor }) });
+        case 'prompt.compare':
+          return detail(data.cardRef, { ...state, tab: 'versions', chooser: undefined, compare: input.other_version, compareUid: input.other_uid });
+      }
+      return undefined;
+    };
+  }
+
   async function navigate(name: string, href: string) {
     actions[name] = { state: 'pending' };
     await goto(href, { keepFocus: true, noScroll: name !== 'card.open' });
     delete actions[name];
   }
 
+  /** A component's intents: each navigation goes to its link; Open in Observe to this Card's workload records. */
   function onaction(component: ComponentName) {
     return (intent: ActionIntent) => {
       const valid = validateIntent(component, intent);
       if ('code' in valid) return void (actions[intent.name] = { state: 'error', problem: valid });
-      if (!data.cardRef) return;
-      const input = valid.input as { card_ref?: CardRef; tab?: string; other_version?: string; cursor?: string };
-      const detail = `${base}/cards/detail`;
-      switch (valid.name) {
-        case 'card.version':
-          return void navigate(valid.name, `${detail}${writeDetail({ ...input.card_ref!, uid: undefined }, { tab: data.tab })}`);
-        case 'card.tab':
-          return void navigate(valid.name, `${detail}${writeDetail(data.cardRef, { tab: input.tab, compare: data.compare })}`);
-        case 'card.open':
-          return void navigate(valid.name, `${detail}${writeDetail(input.card_ref!)}`);
-        case 'related.more':
-          return void navigate(valid.name, `${detail}${writeDetail(data.cardRef, component === 'RelationshipList' ? { inbound: input.cursor } : { related: input.cursor })}`);
-        case 'prompt.compare':
-          return void navigate(valid.name, `${detail}${writeDetail(data.cardRef, { tab: 'versions', compare: input.other_version })}`);
-        case 'card.open_in_observe': {
-          const uid = data.header?.result.state === 'populated' ? data.header.result.data.card.metadata.uid : undefined;
-          if (data.cardRef.kind === 'Prompt' || !uid) return;
-          return void navigate(valid.name, `${base}/observe?${new URLSearchParams({ where: JSON.stringify([{ column: 'workload_card_uid', value: uid }]) })}`);
-        }
-      }
+      const href =
+        valid.name === 'card.open_in_observe'
+          ? uid && `${base}/observe?${new URLSearchParams({ where: JSON.stringify([{ column: 'workload_card_uid', value: uid }]) })}`
+          : link(component)(valid);
+      if (href) void navigate(valid.name, href);
     };
   }
 </script>
@@ -158,7 +159,13 @@
   </div>
 {:else if data.header}
   <section class="hero">
-    <CardHeader {...data.header} {actions} onaction={onaction('CardHeader')} primary={agent ? openAgent : verifierUid ? resultsInVerify : data.cardRef?.kind === 'Data' ? openInQuery : undefined} />
+    <CardHeader
+      {...data.header}
+      {actions}
+      onaction={onaction('CardHeader')}
+      link={link('CardHeader')}
+      primary={agent ? openAgent : data.verifier && uid ? resultsInVerify : data.ranges && uid ? observeSubject : undefined}
+    />
   </section>
   {#if data.charts}
     <div class="content"><ServiceCharts {base} back="{page.url.pathname}{page.url.search}" {...data.charts} {form} /></div>
@@ -168,38 +175,29 @@
     <div class="content"><CardFacts {...data.yaml} /></div>
   {:else if data.diff}
     <div class="content">
-      {#if 'code' in data.diff}<EmptyState state="error" problem={data.diff} />{:else}<VersionDiff {...data.diff} {actions} onaction={onaction('VersionDiff')} />{/if}
+      {#if 'code' in data.diff}<EmptyState state="error" problem={data.diff} />{:else}<VersionDiff {...data.diff} {actions} onaction={onaction('VersionDiff')} link={link('VersionDiff')} />{/if}
     </div>
-  {:else if data.tab === 'versions' && data.header.result.state === 'populated'}
-    <div class="content"><VersionList {base} current={data.cardRef!} versions={data.header.result.data.versions} /></div>
+  {:else if data.versions && data.cardRef}
+    <div class="content"><VersionList {base} current={data.cardRef} cursor={data.state?.versions} versions={data.versions} /></div>
   {:else if data.facts && data.relationships}
     <div class="content columns">
       <div class="main">
         {#if data.verifier}
-          {#if newer}
-            <p class="note" role="note">You are viewing {data.cardRef?.version}; the newest registered version is {newer}. Viewing a version changes nothing: each binding pins the exact version it runs.</p>
-          {/if}
           <VerifierDefinition {...data.verifier.definition} />
-        {:else if data.service}
+        {:else if data.service && data.header.result.state === 'populated'}
           <ServiceOverview
             {base}
-            back="{page.url.pathname}{page.url.search}"
-            spec={data.header.result.state === 'populated' ? (data.header.result.data.card.spec as CardTypes.ServiceSpec) : {}}
+            spec={data.header.result.data.card.spec as CardTypes.ServiceSpec}
             selection={data.service.selection}
-            sections={data.service.sections}
+            bindings={data.service.bindings}
+            range={data.service.range}
           />
         {:else if data.artifacts && data.header.result.state === 'populated'}
-          <SubjectOverview {base} back="{page.url.pathname}{page.url.search}" card={data.header.result.data.card} sections={data.subject} artifacts={data.artifacts} />
+          <SubjectOverview {base} card={data.header.result.data.card} artifacts={data.artifacts} verification={data.ranges?.verify} />
         {:else if data.prompt}
           <PromptMessages {...data.prompt.messages} />
           <PromptVariables {...data.prompt.variables} />
-          <UsedBy {...data.prompt.usedBy} {actions} onaction={onaction('UsedBy')} />
-          {#if changed}
-            <p class="note" role="note" aria-label="Changes">
-              Changed from v{changed.other}: {changed.fields.join(', ')}.
-              <a href="{base}/cards/detail{writeDetail(data.cardRef!, { tab: 'versions' })}">Compare versions</a>
-            </p>
-          {/if}
+          <UsedBy {...data.prompt.usedBy} {actions} onaction={onaction('UsedBy')} link={link('UsedBy')} />
         {:else}
           {#if data.prompts?.result.state === 'populated'}
             {@const prompts = data.prompts.result.data}
@@ -209,7 +207,7 @@
                 <PromptMessages {...prompt} />
               </section>
             {/each}
-            {#if prompts.next}<a class="next" href="{base}/cards/detail{writeDetail(data.cardRef!, { related: prompts.next })}">Next page of Prompts</a>{/if}
+            {#if prompts.next}<a class="next" href="{base}/cards/detail{writeDetail(data.cardRef!, { ...data.state, chooser: undefined, related: prompts.next })}">Next page of Prompts</a>{/if}
           {:else if data.prompts}
             <EmptyState state={data.prompts.result.state} problem={data.prompts.result.problem} />
           {/if}
@@ -218,8 +216,8 @@
       </div>
       <aside>
         {#if data.verifier}<RunsOn {...data.verifier.runsOn} {actions} onaction={onaction('RunsOn')} />{/if}
-        {#if data.service && data.header.result.state === 'populated'}<ServiceDeclared spec={data.header.result.data.card.spec as CardTypes.ServiceSpec} selection={data.service.selection} spans={data.service.sections.telemetry.spans} />{/if}
-        <RelationshipList {...data.relationships} {actions} onaction={onaction('RelationshipList')} label={relationshipLabel} />
+        {#if data.service && data.header.result.state === 'populated'}<ServiceDeclared spec={data.header.result.data.card.spec as CardTypes.ServiceSpec} selection={data.service.selection} />{/if}
+        <RelationshipList {...data.relationships} {actions} onaction={onaction('RelationshipList')} link={link('RelationshipList')} label={relationshipLabel} />
         {#if data.prompt || data.verifier || data.service || data.artifacts}<CardFacts {...data.facts} extra={declaredFacts} only={metadataRows} />{/if}
       </aside>
     </div>
@@ -227,24 +225,18 @@
 {/if}
 
 {#snippet resultsInVerify()}
-  <a class="results" href="{base}/verify?{new URLSearchParams({ where: JSON.stringify([{ column: 'verifier_card_uid', value: verifierUid }]) })}">Results in Verify</a>
+  <a class="results" href="{base}/verify?{new URLSearchParams({ where: JSON.stringify([{ column: 'verifier_card_uid', value: uid }]) })}">Results in Verify</a>
 {/snippet}
 
-{#snippet openInQuery()}
-  <!-- Query opens on this exact Data version's drift source: the results of the Verifiers reading it as their baseline. A version no Verifier reads opens Query empty. -->
-  {@const drift = data.subject?.drift}
-  <a class="results" href={drift && drift.query.params.length > 2 ? queryHref(base, drift.query, `${page.url.pathname}${page.url.search}`) : `${base}/query`}>Open in Query ↗</a>
+{#snippet observeSubject()}
+  <!-- The records naming this exact Model as their subject, over the range the page resolved. -->
+  {#if data.ranges && uid}
+    <a class="results" href="{base}/observe?{new URLSearchParams({ from: data.ranges.observe.from, to: data.ranges.observe.to, where: JSON.stringify([{ column: 'subject_card_uid', value: uid }]) })}">Open in Observe ↗</a>
+  {/if}
 {/snippet}
 
 {#snippet openAgent()}
-  {#if agent}
-    <ActionButton
-      variant="primary"
-      label="Open {agent.name}"
-      state={actions['card.open']}
-      onclick={() => onaction('UsedBy')({ name: 'card.open', input: { card_ref: agent } })}
-    />
-  {/if}
+  {#if agent}<a class="results" href="{base}/cards/detail{writeDetail(agent)}">Open {agent.name}</a>{/if}
 {/snippet}
 
 <style>
@@ -315,19 +307,6 @@
   .referenced a {
     color: var(--declare);
     font: 12px var(--font-mono);
-  }
-  .note a {
-    color: var(--declare);
-  }
-  .note {
-    margin: 0;
-    border: 1px solid var(--border);
-    border-left: 2px solid var(--declare);
-    border-radius: var(--r);
-    padding: 8px 12px;
-    background: var(--surface);
-    color: var(--text);
-    font: 13px/1.5 var(--font-sans);
   }
   @media (max-width: 1023px) {
     .columns {

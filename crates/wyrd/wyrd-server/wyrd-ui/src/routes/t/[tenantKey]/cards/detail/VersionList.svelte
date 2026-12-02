@@ -1,28 +1,33 @@
 <!--
-  Every registered version of one Card, newest first, as the server listed them
-  for the header. Each row opens that exact version; the shown one is marked.
+  One page of one Card family's registered versions, highest SemVer
+  precedence first, as the server ordered them. Each row opens that exact
+  version; the shown one is marked. Further pages continue from the server's
+  cursor, so Back returns to the page before.
 -->
 <script lang="ts">
-  import { EmptyState, Panel, fmtInstant, parseInstant, type CardRef, type CardVersions, type Loaded } from 'wyrd-ai-ui';
+  import { EmptyState, Panel, fmtInstant, parseInstant, type CardRef, type Loaded, type VersionPage } from 'wyrd-ai-ui';
   import { writeDetail } from '$lib/cards-host';
 
   interface Props {
     base: string;
     current: CardRef;
-    versions: Loaded<CardVersions>;
+    /** The page shown; absent is the first. */
+    cursor?: string;
+    versions: Loaded<VersionPage>;
   }
 
-  let { base, current, versions }: Props = $props();
+  let { base, current, cursor, versions }: Props = $props();
+  const page = (versions?: string) => `${base}/cards/detail${writeDetail(current, { tab: 'versions', versions })}`;
 </script>
 
-<Panel title="Versions" note="registered versions, newest first">
+<Panel title="Versions" note="registered versions, highest first">
   {#if versions.state === 'populated'}
     <!-- svelte-ignore a11y_no_noninteractive_tabindex -- a scrolling region must be reachable by keyboard -->
     <div class="scroll" role="region" aria-label="Versions" tabindex="0">
       <table>
         <thead><tr><th>Version</th><th>Status</th><th>Registered</th></tr></thead>
         <tbody>
-          {#each versions.data.items as item (item.version)}
+          {#each versions.data.items as item (item.card_uid)}
             <tr aria-current={item.version === current.version ? 'page' : undefined}>
               <td><a href="{base}/cards/detail{writeDetail({ kind: item.kind, name: item.name, version: item.version })}">{item.version}</a></td>
               <td>{item.status}</td>
@@ -31,7 +36,10 @@
           {/each}
         </tbody>
       </table>
-      {#if versions.data.truncated}<p class="sub">More versions are registered than this list shows.</p>{/if}
+      <div class="pages">
+        {#if cursor}<a href={page()}>Highest versions</a>{/if}
+        {#if versions.data.next}<a href={page(versions.data.next)}>More versions</a>{/if}
+      </div>
     </div>
   {:else if versions.state === 'empty'}
     <EmptyState state="empty" detail={versions.reason} />
@@ -65,8 +73,10 @@
   a {
     color: var(--declare);
   }
-  .sub {
-    color: var(--muted);
+  .pages {
+    display: flex;
+    gap: 16px;
+    margin-top: 8px;
     font-size: 12px;
   }
 </style>

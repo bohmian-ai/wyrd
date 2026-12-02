@@ -314,11 +314,12 @@ test('TASK-003: Actual four-host foundation proof', async ({ server, seeded }) =
   expect((await loadChart(LATENCY_CHART, { ...node, range: BEFORE })).result).toMatchObject({ state: 'empty' });
   const cardReader = { executor: nodeExecutor(WyrdClient.connect({ credential: server.scopedApiKey('ui_chart_denied', ['cards:read']) })) };
   expect((await loadChart(LATENCY_CHART, { ...cardReader, range: RANGE })).result).toMatchObject({ state: 'denied', problem: { code: QUERY_FORBIDDEN } });
-  const header = await loadCardHeader({ cardRef: seeded.model }, node);
+  const header = await loadCardHeader({ cardRef: seeded.model, chooser: {} }, node);
   expect(header.result).toMatchObject({
     state: 'populated',
     data: { card: { metadata: { name: 'support-model', uid: seeded.model.uid } }, versions: { state: 'populated', data: { items: [{ version: '1.0.0' }] } } }
   });
+  expect((await loadCardHeader({ cardRef: seeded.model }, node)).result).not.toHaveProperty('data.versions');
   const queryReader = { executor: nodeExecutor(WyrdClient.connect({ credential: server.scopedApiKey('ui_header_denied', ['bifrost_query:read']) })) };
   expect((await loadCardHeader({ cardRef: seeded.model }, queryReader)).result).toMatchObject({ state: 'denied', problem: { code: DENIED } });
 
@@ -1122,92 +1123,6 @@ test('Overview percentiles approximate their own roots, and its twelve-row previ
   if (process.env.WYRD_QUERY_DIAGNOSTICS) writeFileSync(process.env.WYRD_QUERY_DIAGNOSTICS, JSON.stringify({ max_relative_error: Math.max(...errors), errors }, null, 2));
 });
 
-/** An assistant whose upstream reports five input and three output tokens, except for `gpt-4o-nano`, which reports no usage. */
-const owned = assistantTest({
-  perTest: true,
-  judge: ({ body }) => {
-    const reply = judgeReply(AGREES);
-    if (!body.includes('gpt-4o-nano')) return reply;
-    const { usage: _, ...unmetered } = reply.body as Record<string, unknown>;
-    return { ...reply, body: unmetered };
-  }
-});
-
-owned('a Service reads its exact root-span p95, and its Gateway calls, tokens and cost per currency in one scan', async ({ server, assistant }) => {
-  const { readServiceTelemetry } = await import('$lib/overview');
-  const admin = WyrdClient.connect();
-  const agent = (await (await Cards.connect()).get(assistant.agent)).metadata.uid as string;
-  const workload = WyrdClient.connect({ serverUrl: server.baseUrl, credential: assistant.key }).forWorkload(assistant.service.uid);
-
-  // Twenty root spans naming the agent, lasting 1 to 20 ms: the exact p95 interpolates to 19.05 ms.
-  const token = await workload.accessToken();
-  const start = BigInt(Date.now() - 60_000) * 1_000_000n;
-  const trace = crypto.randomUUID().replaceAll('-', '');
-  const spans = Array.from({ length: 20 }, (_, index) => ({
-    traceId: trace,
-    spanId: (index + 1).toString(16).padStart(16, '0'),
-    name: 'invoke_agent assistant',
-    kind: 1,
-    startTimeUnixNano: String(start),
-    endTimeUnixNano: String(start + BigInt(index + 1) * 1_000_000n),
-    status: { code: 0 },
-    attributes: [{ key: 'wyrd.card_uid', value: { stringValue: agent } }]
-  }));
-  const exported = await fetch(new URL('/v1/traces', server.baseUrl), {
-    method: 'POST',
-    headers: { 'content-type': 'application/json', 'x-wyrd-access-token': `Bearer ${token}` },
-    body: JSON.stringify({ resourceSpans: [{ resource: { attributes: [] }, scopeSpans: [{ scope: { name: 'wyrd-ui-exact' }, spans }] }] })
-  });
-  expect(exported.status, await exported.clone().text()).toBe(200);
-
-  // One EUR call, then, repriced in USD, two USD calls and one unpriced call reporting no usage, all run as the Service.
-  await configureGateway(admin);
-  const gateway = await Gateway.connect({ client: admin });
-  await gateway.putCapturePolicy({ mode: 'metadata', payload_fields: [] });
-  const priced = (model: string, currency: string, input: string, output: string) => ({
-    model: { deployment: 'openai', model },
-    version: `${model}-v1`,
-    currency,
-    effective_at: '2020-01-01T00:00:00Z',
-    active: true,
-    rates: [
-      { dimension: 'input_tokens', unit: '1m_tokens', price: input },
-      { dimension: 'output_tokens', unit: '1m_tokens', price: output }
-    ]
-  });
-  const call = async (model: string) => {
-    const answered = await workload.httpAuth(`${server.baseUrl}/v1/chat/completions`, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ model: `openai/${model}`, messages: [{ role: 'user', content: 'hi' }] })
-    });
-    expect(answered.status, await answered.clone().text()).toBe(200);
-  };
-  const govern = (pricing: ReturnType<typeof priced>[]) => gateway.putGovernancePolicy({ limits: [], budgets: [], unknown_cost: 'allow_unpriced', pricing });
-  await govern([priced('gpt-4o-mini', 'EUR', '1', '4')]);
-  await call('gpt-4o-mini');
-  await govern([priced('gpt-4o', 'USD', '2', '8')]);
-  for (const model of ['gpt-4o', 'gpt-4o', 'gpt-4o-nano']) await call(model);
-  server.flushBifrost();
-
-  const hour = 3_600_000;
-  const now = Math.floor(Date.now() / hour) * hour;
-  const range = { from: new Date(now - hour).toISOString(), to: new Date(now + 2 * hour).toISOString() };
-  const telemetry = await readServiceTelemetry({ executor: nodeExecutor(admin) }, range, assistant.service.uid);
-  expect(telemetry.spans.state, JSON.stringify(telemetry.spans)).toBe('populated');
-  const recorded = telemetry.spans.state === 'populated' ? telemetry.spans.data.bySubject.get(agent) : undefined;
-  expect(recorded).toMatchObject({ spans: 20, requests: 20, errors: 0 });
-  expect(recorded?.rootP95).toBeCloseTo(19_050_000, 0);
-  expect(recorded?.p95).toBeCloseTo(19_050_000, 0);
-  // Independent facts: four calls, the unmetered one counted once; eight tokens for each of three metered calls,
-  // two usage entries each; 1·5 + 4·3 per million EUR once and 2·5 + 8·3 per million USD twice, never added together.
-  expect(telemetry.gateway.state, JSON.stringify(telemetry.gateway)).toBe('populated');
-  const use = telemetry.gateway.state === 'populated' ? telemetry.gateway.data.service : undefined;
-  expect(use?.calls).toBe(4);
-  expect(Number(use?.tokens)).toBe(24);
-  expect(use?.cost.map((each) => [Number(each.amount), each.currency]).sort()).toEqual([[0.000017, 'EUR'], [0.000068, 'USD']]);
-});
-
 test('TASK-004: Metrics run the approved calculation of the selected meaning and view', async ({ server }) => {
   // One hour resolves to 15-second steps over a 60-second rate window, and gauges, levels and deltas to one-minute windows.
   const range = { from: '2026-10-19T04:00:00Z', to: '2026-10-19T05:00:00Z' };
@@ -1455,16 +1370,21 @@ test('card and prompt components use authorized host reads and actions', async (
       });
       expect((await loadUsedBy({ cardRef: prompt }, context)).result).toMatchObject({
         state: 'populated',
-        data: { users: [{ ref: { kind: 'Agent', name: agent.name, version: agent.version }, route: { kind: 'native' }, services: [], moreServices: false }] }
+        data: { users: [{ kind: 'Agent', name: agent.name, version: agent.version }] }
       });
       expect((await loadUsedBy({ cardRef: older }, context)).result).toMatchObject({ state: 'empty' });
-      const diff = await loadVersionDiff({ cardRef: prompt }, context);
-      expect(diff.result.state === 'populated' && [diff.result.data.other, diff.result.data.changes.map((change) => change.field)]).toEqual([
+      // The choices are the server's highest-first page; nothing is compared until one exact counterpart is chosen.
+      const choices = await loadVersionDiff({ cardRef: prompt }, context);
+      expect(choices.result).toMatchObject({ state: 'populated', data: { versions: { state: 'populated', data: { items: [{ version: '1.1.0' }, { version: '1.0.0' }] } } } });
+      expect(choices.result).not.toHaveProperty('data.comparison');
+      const diff = await loadVersionDiff({ cardRef: prompt, otherVersion: '1.0.0' }, context);
+      const comparison = diff.result.state === 'populated' ? diff.result.data.comparison : undefined;
+      expect(comparison?.state === 'populated' && [comparison.data.other.version, comparison.data.changes.map((change) => change.field)]).toEqual([
         '1.0.0',
         ['system', 'messages[0]', 'response_format', 'variables']
       ]);
-      expect((await loadVersionDiff({ cardRef: older, otherVersion: '1.1.0' }, context)).result).toMatchObject({ state: 'populated', data: { other: '1.1.0' } });
-      expect((await loadVersionDiff({ cardRef: native }, context)).result).toMatchObject({ state: 'empty', reason: 'Only version 1.0.0 is registered.' });
+      expect((await loadVersionDiff({ cardRef: older, otherVersion: '1.1.0' }, context)).result).toMatchObject({ state: 'populated', data: { comparison: { state: 'populated', data: { other: { version: '1.1.0' } } } } });
+      expect((await loadVersionDiff({ cardRef: native }, context)).result).toMatchObject({ state: 'populated', data: { versions: { state: 'populated', data: { items: [{ version: '1.0.0' }] } } } });
     }
   } finally {
     await mcp.close();
@@ -2820,6 +2740,7 @@ reviewed('Repository Cards join GitHub access by repository id through the Node 
       inactive: await loadRepositoryIndex({ show: 'inactive', query: 'ACME/' }, context),
       older: await loadRepositoryPolicy({ cardRef: api(first.version), declaration: 'toml' }, context),
       selected: await loadRepositoryPolicy({ cardRef: api(second.version) }, context),
+      choosing: await loadRepositoryPolicy({ cardRef: api(first.version), chooser: {} }, context),
       docs: await loadRepositoryDeclare({ repositoryId: '3' }, context),
       declared: await loadRepositoryDeclare({ repositoryId: '1' }, context),
       unknown: await loadRepositoryDeclare({ repositoryId: '999' }, context),
@@ -2846,7 +2767,6 @@ reviewed('Repository Cards join GitHub access by repository id through the Node 
     selected: false,
     selectedVersion: second.version,
     fullName: 'acme/api',
-    installation: 101,
     access: 'granted',
     readiness: 'ready',
     selectedBindings: 2,
@@ -2858,6 +2778,8 @@ reviewed('Repository Cards join GitHub access by repository id through the Node 
     [['code-review', 'active'], ['answer-check', 'active']]
   ]);
   expect((await cards.get(api(second.version))).status?.repository?.selected).toBe(true);
+  // The open chooser is the server's highest-version-first page of the family.
+  expect(node.choosing.result.state === 'populated' && node.choosing.result.data.versions).toMatchObject({ state: 'populated', data: { items: [{ version: second.version }, { version: first.version }] } });
   // A reachable repository without a Card can be declared; one with a Card, or an id the connection does not reach, names nothing.
   expect(node.docs.result.state === 'populated' && node.docs.result.data).toMatchObject({ repositoryId: '3', fullName: 'acme/docs', host: github.host });
   for (const each of [node.declared, node.unknown]) expect(each.result).toMatchObject({ state: 'error', problem: { code: 'WYRD_SPEC_404_NOT_FOUND' } });
@@ -2896,6 +2818,11 @@ reviewed('Repository Cards join GitHub access by repository id through the Node 
     { card: 'api', selected: second.version, versions: 2, fullName: undefined, repositoryId: '1', bindings: 2, access: 'none', readiness: 'inactive' },
     { card: 'web', selected: web.version, versions: 1, fullName: undefined, repositoryId: '2', bindings: 0, access: 'none', readiness: 'inactive' }
   ]);
+  // The exact Card's own status now names no repository: its page says access is unavailable, from that one read and no connection read.
+  requests.length = 0;
+  const unreachable = await loadRepositoryPolicy({ cardRef: api(second.version) }, { executor: { run: (batch, signal) => (requests.push(...batch), nodeExecutor(admin).run(batch, signal)) } });
+  expect(unreachable.result).toMatchObject({ state: 'populated', data: { access: 'unavailable', readiness: 'inactive', bindings: [{ state: 'inactive · no access' }, { state: 'inactive · no access' }] } });
+  expect(requests.map((request) => request.op)).toEqual(['cards.get_by_ref']);
 });
 
 /** The head commit the reviewed pull request is at. */

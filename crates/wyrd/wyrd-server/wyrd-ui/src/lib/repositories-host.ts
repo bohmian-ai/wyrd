@@ -33,9 +33,10 @@ const withBack = (params: URLSearchParams, back?: string) => {
 };
 
 /** The page of one exact Repository Card version. */
-export function repositoryHref(base: string, ref: CardRef, extra: { declaration?: string; back?: string } = {}): string {
+export function repositoryHref(base: string, ref: CardRef, extra: { declaration?: string; chooser?: string; back?: string } = {}): string {
   const params = new URLSearchParams({ version: ref.version });
   if (extra.declaration && extra.declaration !== 'yaml') params.set('declaration', extra.declaration);
+  if (extra.chooser !== undefined) params.set('chooser', extra.chooser);
   return `${base}/repositories/${encodeURIComponent(ref.name)}${withBack(params, extra.back)}`;
 }
 

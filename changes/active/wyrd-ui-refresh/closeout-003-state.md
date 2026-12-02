@@ -40,7 +40,7 @@ tracks execution mechanics, progress and orchestrator decisions.
 | home | 4, 5 | 2 | `close003/home` | running (from 8a9356892) |
 | gateway | 6, 7, 8 (S8 Controls consumes admin Role pages) | 2 | `close003/gateway` | pending |
 | analytics | 12 | 2 (started early: independent of cards/admin) | `close003/analytics` | MERGED (head 40c876ef0) |
-| query-platform | 14, 15 | 3 (started early) | `close003/query-platform` | running (from 1482bd5b3) |
+| query-platform | 14, 15 | 3 (started early) | `close003/query-platform` | MERGED (head b9edc4bf4, evidence only; no drift found) |
 | integrated | 16 + authority docs + final checks | 4 | change branch | pending |
 
 ## Orchestrator decisions
@@ -65,6 +65,11 @@ tracks execution mechanics, progress and orchestrator decisions.
    Source: UI `cards.get_by_ref` returns the server's whole GetCardResponse
    (card + created_at/updated_at); hosts pass it through; no SDK change, no extra read.
 
+6. S14 "Preserve actual SQL, population, chart and resolved range": "chart" is
+   the source chart's query/population/range, not its visualization settings.
+   Basis: spec REQ-006 "Open in Query ... preserves SQL, typed bindings, range and
+   structured population context". No chart-config handoff is implemented.
+
 ## Log
 
 - 2026-12-01: state file created; planning inputs committed at 9f1424463.
@@ -77,3 +82,4 @@ tracks execution mechanics, progress and orchestrator decisions.
 - 2026-12-01: analytics returned IMPLEMENTED (5 commits; pg_analytics 16/16, SDK/CLI/MCP journeys, native plans). Accepted: failure-not-zero shown by source (`?` propagation), stated as such in S12 evidence. Merged.
 - 2026-12-01: query-platform launched early in analytics' slot. Home/Service Charts Open-in-Query handoff is re-verified by the integrated stream after home merges.
 - 2026-12-01: admin returned IMPLEMENTED (12 commits). Accepted: `GET /platform/overview` (salvage afdca2754 platform/ui +page.server.ts). Sent back: (a) tenant/admin directory plan under the operator session picks full scan + sort (production defect; S16 native-plan requirement); (b) undiagnosed `stored_secrets` concurrency failure in a file this stream edited.
+- 2026-12-01: query-platform returned IMPLEMENTED (no code change; existing proof rerun on 1482bd5b3). Merged. Integrated stream owes: Home/Service Charts Open-in-Query handoff after home merges; Verification/Gateway subsystem trace match only unit-proven (same check as Bifrost).

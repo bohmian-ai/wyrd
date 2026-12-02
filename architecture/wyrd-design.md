@@ -1272,8 +1272,15 @@ refresh time; replica-local deployment cooldown; and recording counts.
 Unknown values stay null. Status is not a strict cluster-wide total.
 
 The administration screens read bounded views instead of status, each needing
-`gateway:read` and costing one SQL statement plus facts this replica holds in
-memory; none loads the runtime snapshot or opens a credential through KMS.
+`gateway:read` and costing a fixed number of flat SQL statements on one tenant
+transaction plus facts this replica holds in memory; none loads the runtime
+snapshot or opens a credential through KMS. Overview and credentials read one
+statement; Deployments two (the deployment page with credential state, then the
+policy row for fallback); Controls three (the policy row, the active pricing
+currency, the page of deployment models); Pricing four (the policy row, the
+active currency, the page of model identities, then one price batch for the
+shown models and an opened model beyond them, skipped when empty) and a fifth
+for the opened model's history. No view packs a page into SQL-built JSON.
 `GET /admin/gateway/views/{overview,deployments,controls,pricing,credentials}`
 page by name with `after` and `limit` (1–200, default 200) and answer `next`;
 `pricing` also takes `model` for one model's version history, newest first,

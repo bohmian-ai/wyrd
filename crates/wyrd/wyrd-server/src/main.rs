@@ -411,7 +411,7 @@ async fn setup(args: SetupArgs) -> Result<(), BootExit> {
         .parse()
         .map_err(|e| BootExit::Config(Box::new(e)))?;
     let pool = operator_pool().await?;
-    let existing = list_tenants(&pool)
+    let existing = list_tenants(&pool, None, None)
         .await
         .map_err(|e| BootExit::Other(Box::new(e)))?
         .into_iter()

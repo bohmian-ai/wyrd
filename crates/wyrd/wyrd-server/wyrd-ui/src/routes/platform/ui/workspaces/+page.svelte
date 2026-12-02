@@ -42,6 +42,7 @@
     </tbody>
   </table>
 </div>
+{#if data.next}<p style="margin-top:12px"><a href="?after={encodeURIComponent(data.next)}">More workspaces</a></p>{/if}
 <p class="foot">Suspending keeps every row, grant and credential; resuming restores them. The platform's own <span class="mono">wyrd-system</span> workspace never suspends.</p>
 
 <style>

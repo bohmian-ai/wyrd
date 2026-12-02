@@ -1,26 +1,11 @@
 import { isHttpError } from '@sveltejs/kit';
+import type { CardTypes } from 'wyrd-ai';
 import { read } from '$lib/server/admin';
 import { problem, safeProblem, type WyrdProblem } from '$lib/server/problem';
 import type { PageServerLoad } from './$types';
 
 /** The closed source vocabulary of `GET /v1/usage`. */
-export type UsageSource = 'traces' | 'logs' | 'metrics' | 'verification' | 'gateway' | 'custom_data' | 'object_content' | 'other_managed';
-type Counts = { bytes: number; rows: number; objects: number };
-/** `GET /v1/usage` answer. */
-export type UsageReport = {
-  meter_version: number;
-  accounting_start: string;
-  retained_from: string;
-  granularity: 'hour' | 'day';
-  from: string;
-  to: string;
-  buckets: ({ start: string; source: UsageSource } & Counts)[];
-  totals: ({ source: UsageSource } & Counts)[];
-  total_bytes: number;
-  provisional: boolean;
-  freshness: { last_projected_at: string | null; pending_summaries: number; oldest_pending_at: string | null };
-  storage: { stored_bytes: number; measured_at: string };
-};
+export type UsageSource = CardTypes.UsageSource;
 /** One UTC calendar month a person can pick. */
 export type Period = { key: string; start: number; end: number };
 
@@ -47,7 +32,7 @@ export const load: PageServerLoad = async ({ locals, url }) => {
   if (!session) return { now, periods: choices, period, report: null, problem: problem('upstream') as WyrdProblem };
   const range = new URLSearchParams({ from: new Date(period.start).toISOString(), to: new Date(period.end).toISOString(), granularity: 'day' });
   try {
-    return { now, periods: choices, period, report: await read<UsageReport>(session, `/usage?${range}`), problem: null };
+    return { now, periods: choices, period, report: await read<CardTypes.UsageReport>(session, `/usage?${range}`), problem: null };
   } catch (cause) {
     if (!isHttpError(cause)) throw cause;
     return { now, periods: choices, period, report: null, problem: safeProblem(cause) };

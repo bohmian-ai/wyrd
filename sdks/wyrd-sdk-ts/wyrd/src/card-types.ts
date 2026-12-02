@@ -15,6 +15,24 @@ export type JsonValue =
 export type AbsoluteUrl = string;
 
 /**
+ * How many accounts are in each status, for the Settings shell.
+ */
+export interface AccessCounts {
+  /**
+   * Users by status.
+   */
+  readonly people: PrincipalStatusCounts;
+  /**
+   * Every role, built-in and custom.
+   */
+  readonly roles: number;
+  /**
+   * Service accounts by status.
+   */
+  readonly services: PrincipalStatusCounts;
+}
+
+/**
  * One binding contributing to an account's access.
  */
 export interface AccessGrant {
@@ -51,6 +69,18 @@ export type AccessGroupId = string;
 export type AccessLevel = "read" | "edit" | "manage";
 
 /**
+ * Which page of an account's grants `GET /v1/principals/{id}/access`
+ * returns.
+ */
+export interface AccessQuery {
+  /**
+   * The previous page's `next_cursor` for the same account; the first
+   * page when absent.
+   */
+  readonly after?: string | null;
+}
+
+/**
  * One account's current access, as the server enforces it.
  *
  * Grants are additive: removing one binding does not remove authority that
@@ -58,7 +88,8 @@ export type AccessLevel = "read" | "edit" | "manage";
  */
 export interface AccessSummary {
   /**
-   * Every contributing binding with its source.
+   * One page of at most [`ACCESS_GRANT_PAGE_SIZE`] contributing
+   * bindings with their sources, in binding order.
    */
   readonly grants: readonly AccessGrant[];
   /**
@@ -66,7 +97,12 @@ export interface AccessSummary {
    */
   readonly kind: PrincipalKindTag;
   /**
-   * The combined scoped permissions.
+   * Pass as `after` for the next page of grants; `null` on the last page.
+   */
+  readonly next_cursor: string | null;
+  /**
+   * The combined scoped permissions of every contributing binding, on
+   * every page.
    */
   readonly permissions: readonly Permission[];
   /**
@@ -839,6 +875,19 @@ export interface AssetAccessList {
 }
 
 /**
+ * Which page of one asset's revisions or references to read.
+ *
+ * A cursor continues only the collection and asset that returned it, and
+ * grants nothing: every page is authorized again.
+ */
+export interface AssetPageQuery {
+  /**
+   * The previous page's `next_cursor`; the first page when absent.
+   */
+  readonly after?: string | null;
+}
+
+/**
  * Where an asset's definition came from.
  */
 export type AssetProvenance = AssetProvenanceCopy | AssetProvenanceDeclaration;
@@ -891,23 +940,38 @@ export interface AssetReference {
 }
 
 /**
- * Readable assets whose current revision references the requested asset.
+ * One page of at most [`COLLECTION_PAGE_SIZE`] readable references to the
+ * requested asset from current revisions, by referencing asset id and
+ * pinned revision.
+ *
+ * Only readable references fill a page, so unreadable ones never shorten
+ * it.
  */
 export interface AssetReferenceList {
   /**
-   * References in assets the caller cannot read.
+   * References, over the whole collection and whatever the page, in
+   * assets the caller cannot read; one per pinned revision.
    */
   readonly hidden: number;
   /**
-   * Visible references.
+   * Pass as `after` for the next page; absent on the last page.
+   */
+  readonly next_cursor?: string | null;
+  /**
+   * Visible references on this page.
    */
   readonly references: readonly AssetReference[];
 }
 
 /**
- * An asset's revisions, newest first.
+ * One page of at most [`COLLECTION_PAGE_SIZE`] of an asset's revisions,
+ * newest first.
  */
 export interface AssetRevisionList {
+  /**
+   * Pass as `after` for the next page; absent on the last page.
+   */
+  readonly next_cursor?: string | null;
   /**
    * Revisions.
    */
@@ -10240,11 +10304,15 @@ export interface RoleBindingView {
 }
 
 /**
- * Every role of the tenant.
+ * One page of the tenant's roles, ordered by name.
  */
 export interface RoleList {
   /**
-   * Roles, ordered by name.
+   * Pass as `after` for the next page; `null` on the last page.
+   */
+  readonly next_cursor: string | null;
+  /**
+   * At most [`ROLE_PAGE_SIZE`] roles, ordered by name.
    */
   readonly roles: readonly RoleView[];
 }
@@ -10253,6 +10321,27 @@ export interface RoleList {
  * RBAC role identifier.
  */
 export type RoleName = string;
+
+/**
+ * Which roles `GET /v1/access/roles` returns: a name-ordered page, a page
+ * of names starting with `q`, or exactly the role `name`.
+ */
+export interface RoleQuery {
+  /**
+   * The previous page's `next_cursor`, issued for the same `q`; the first
+   * page when absent.
+   */
+  readonly after?: string | null;
+  /**
+   * Exactly the role with this name, or none; excludes `q` and `after`.
+   */
+  readonly name?: string | null;
+  /**
+   * Only roles whose name starts with this text, compared literally and
+   * case-insensitively.
+   */
+  readonly q?: string | null;
+}
 
 /**
  * Where one of a principal's Role assignments came from.

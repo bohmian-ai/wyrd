@@ -20,6 +20,8 @@ const HANDLERS: &[&str] = &[
     "update_asset",
     "copy_asset",
     "archive_asset",
+    "list_revisions",
+    "list_references",
     "list_access",
     "grant_access",
     "revoke_access",
@@ -1432,6 +1434,383 @@ async fn the_access_list_costs_the_same_however_many_accounts_it_names() {
         1,
         "one joined grant read after the delete"
     );
+}
+
+/// Save one asset as `jwt`, associated with Service family `family` when
+/// given, and return its id.
+///
+/// # Panics
+/// Panics when the server refuses it.
+async fn saved(
+    server: &WyrdTestServer,
+    jwt: &str,
+    title: &str,
+    definition: Value,
+    family: Option<&str>,
+) -> String {
+    let mut body = json!({"title": title, "definition": definition});
+    if let Some(name) = family {
+        body["association"] = json!({"service_family": {"name": name}});
+    }
+    let (status, body) = send(
+        server,
+        jwt,
+        Method::POST,
+        "/v1/analytics/assets",
+        Some(body),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    body["summary"]["id"].as_str().expect("id").to_owned()
+}
+
+/// Grant `user` read on asset `id` as `jwt`.
+///
+/// # Panics
+/// Panics when the grant is refused.
+async fn share(server: &WyrdTestServer, jwt: &str, id: &str, user: impl std::fmt::Display) {
+    let (status, body) = send(
+        server,
+        jwt,
+        Method::POST,
+        &format!("/v1/analytics/assets/{id}/access"),
+        Some(json!({"subject": {"principal": {"id": user.to_string(), "kind": "user"}}, "level": "read"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+}
+
+/// Every page of `uri` as `jwt`, following `next_cursor`.
+///
+/// # Panics
+/// Panics when a page is refused.
+async fn pages(server: &WyrdTestServer, jwt: &str, uri: &str) -> Vec<Value> {
+    let mut pages = Vec::new();
+    let mut next = uri.to_owned();
+    loop {
+        let (status, page) = send(server, jwt, Method::GET, &next, None).await;
+        assert_eq!(status, StatusCode::OK, "{page}");
+        let cursor = page["next_cursor"].as_str().map(str::to_owned);
+        pages.push(page);
+        let Some(cursor) = cursor else {
+            return pages;
+        };
+        next = format!("{uri}?after={cursor}");
+    }
+}
+
+/// `(referencing id, pinned revision)` of every reference on `pages`.
+fn entries(pages: &[Value]) -> Vec<(String, u64)> {
+    pages
+        .iter()
+        .flat_map(|page| page["references"].as_array().expect("references"))
+        .map(|entry| {
+            (
+                entry["from"]["id"].as_str().expect("id").to_owned(),
+                entry["pinned"]["revision"].as_u64().expect("revision"),
+            )
+        })
+        .collect()
+}
+
+/// Revisions and references page through the existing collections. A
+/// target's 52 revisions read newest first in pages of 50 and 2. Its
+/// references are read by referencing asset id and pinned revision with each
+/// viewer's exact visibility applied before the limit, so a family reader
+/// gets a full page past 60 unreadable referrers, while an exact-version
+/// grant reads no family asset without a viewed version. One current
+/// referrer pinning two
+/// target revisions is two entries, an archived referrer stays, a referrer
+/// whose current revision dropped the pin is gone, and the hidden count is
+/// the same on every page and counts entries, not assets. A personal key's
+/// ceiling withholds asset grants. Each page costs the same statements at
+/// one and 50 rows; a cursor continues only its own collection and asset,
+/// grants nothing, and an unreadable or foreign target reads as absent.
+///
+/// # Panics
+/// Panics when a route answers unexpectedly, a page differs, or a count
+/// differs.
+#[tokio::test(flavor = "current_thread")]
+async fn revision_and_reference_pages_hold_exactly_what_the_viewer_reads() {
+    StatementLog::install();
+    let server = start().await;
+    let (_, alice) = user(&server, "rp-alice", &["editor"]).await;
+    let checkout_version = wyrd_spec::ids::CardUid::from_uuid(Uuid::now_v7()).expect("uid");
+    let checkout = |scope| {
+        wyrd_runtime::PermissionScope::Card(match scope {
+            Some(uid) => wyrd_runtime::CardPermissionScope::version(
+                wyrd_spec::envelope::CardKind::Service,
+                wyrd_spec::ids::CardName::new("checkout").expect("name"),
+                uid,
+            ),
+            None => wyrd_runtime::CardPermissionScope::family(
+                wyrd_spec::envelope::CardKind::Service,
+                wyrd_spec::ids::CardName::new("checkout").expect("name"),
+            ),
+        })
+    };
+    server
+        .seed_role(
+            "references_family_reader",
+            &[
+                wyrd_runtime::Permission::card_read().at(checkout(None)),
+                wyrd_runtime::Permission::bifrost_query_read(),
+            ],
+        )
+        .await
+        .expect("role seeds");
+    server
+        .seed_role(
+            "references_version_reader",
+            &[wyrd_runtime::Permission::card_read().at(checkout(Some(checkout_version)))],
+        )
+        .await
+        .expect("role seeds");
+    let (carol, carol_jwt) = user(&server, "rp-carol", &["references_family_reader"]).await;
+    let (_, dave) = user(&server, "rp-dave", &["references_version_reader"]).await;
+    let (erin, erin_key) = server
+        .bootstrap_user_key("rp-erin", &["viewer"], &["cards:read"])
+        .await
+        .expect("erin's key");
+    let erin_jwt = server
+        .exchange_api_key(&erin_key)
+        .await
+        .expect("key exchanges");
+
+    let q = saved(&server, &alice, "requests", query(SPANS), Some("checkout")).await;
+    let pin = |revision: u64| chart(json!({"saved": {"id": q, "revision": revision}}), "n");
+    let target = saved(&server, &alice, "target", pin(1), Some("checkout")).await;
+    for base in 1..52_u64 {
+        let (status, body) = send(
+            &server,
+            &alice,
+            Method::PUT,
+            &format!("/v1/analytics/assets/{target}"),
+            Some(json!({"base_revision": base, "title": format!("target {}", base + 1), "definition": pin(1)})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
+
+    let one = |revision: u64| dashboard(&[(&target, revision)]);
+    let mut private = Vec::new();
+    for index in 0..60 {
+        private.push(saved(&server, &alice, &format!("private {index}"), one(1), None).await);
+    }
+    let mut family = Vec::new();
+    for index in 0..30 {
+        family.push(
+            saved(
+                &server,
+                &alice,
+                &format!("family {index}"),
+                one(1),
+                Some("checkout"),
+            )
+            .await,
+        );
+    }
+    let mut granted = Vec::new();
+    for index in 0..20 {
+        let id = saved(&server, &alice, &format!("granted {index}"), one(1), None).await;
+        share(&server, &alice, &id, carol).await;
+        share(&server, &alice, &id, erin).await;
+        granted.push(id);
+    }
+    let both = saved(
+        &server,
+        &alice,
+        "both",
+        dashboard(&[(&target, 1), (&target, 2)]),
+        None,
+    )
+    .await;
+    share(&server, &alice, &both, carol).await;
+    let archived = saved(&server, &alice, "archived", one(2), None).await;
+    share(&server, &alice, &archived, carol).await;
+    let (status, body) = send(
+        &server,
+        &alice,
+        Method::POST,
+        &format!("/v1/analytics/assets/{archived}/archive"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let dropped = saved(&server, &alice, "dropped", one(1), None).await;
+    let (status, body) = send(
+        &server,
+        &alice,
+        Method::PUT,
+        &format!("/v1/analytics/assets/{dropped}"),
+        Some(json!({"base_revision": 1, "title": "dropped", "definition": dashboard(&[])})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let mine = saved(&server, &carol_jwt, "carol's", one(1), None).await;
+
+    // Revisions: newest first, 50 then 2, summaries only.
+    let revisions = format!("/v1/analytics/assets/{target}/revisions");
+    let walked = pages(&server, &alice, &revisions).await;
+    let numbers: Vec<u64> = walked
+        .iter()
+        .flat_map(|page| page["revisions"].as_array().expect("revisions"))
+        .map(|revision| revision["revision"].as_u64().expect("revision"))
+        .collect();
+    assert_eq!(walked.len(), 2);
+    assert_eq!(numbers, (1..=52).rev().collect::<Vec<_>>());
+    assert_eq!(walked[0]["revisions"].as_array().map(Vec::len), Some(50));
+    assert_eq!(
+        walked[0]["revisions"][0].as_object().map(|fields| fields
+            .keys()
+            .cloned()
+            .collect::<std::collections::BTreeSet<_>>(
+        )),
+        Some(
+            ["created_at", "created_by", "revision", "title"]
+                .map(String::from)
+                .into()
+        ),
+        "summaries carry no definition"
+    );
+
+    // References: each viewer's exact visibility, by id then revision.
+    let references = format!("/v1/analytics/assets/{target}/references");
+    let expect = |ids: &[&Vec<String>], extra: &[(&String, u64)]| {
+        let mut all: Vec<(String, u64)> = ids
+            .iter()
+            .flat_map(|ids| ids.iter().map(|id| (id.clone(), 1)))
+            .chain(
+                extra
+                    .iter()
+                    .map(|(id, revision)| ((*id).clone(), *revision)),
+            )
+            .collect();
+        all.sort();
+        all
+    };
+    let carol_pages = pages(&server, &carol_jwt, &references).await;
+    assert_eq!(carol_pages.len(), 2);
+    assert_eq!(
+        carol_pages[0]["references"].as_array().map(Vec::len),
+        Some(50),
+        "a full page past every unreadable referrer"
+    );
+    assert_eq!(
+        entries(&carol_pages),
+        expect(
+            &[&family, &granted],
+            &[(&both, 1), (&both, 2), (&archived, 2), (&mine, 1)]
+        )
+    );
+    for page in &carol_pages {
+        assert_eq!(
+            page["hidden"], 60,
+            "every page counts all 60 hidden entries"
+        );
+    }
+    assert_eq!(carol_pages[0]["references"][0]["kind"], "dashboard");
+    assert_eq!(carol_pages[0]["references"][0]["from"]["revision"], 1);
+
+    let erin_pages = pages(&server, &erin_jwt, &references).await;
+    assert_eq!(erin_pages.len(), 1);
+    assert_eq!(entries(&erin_pages), expect(&[&family], &[]));
+    assert_eq!(
+        erin_pages[0]["hidden"], 84,
+        "the key's ceiling withholds every asset grant; two pins of one referrer count twice"
+    );
+
+    let alice_pages = pages(&server, &alice, &references).await;
+    assert_eq!(
+        alice_pages
+            .iter()
+            .map(|page| page["references"].as_array().map(Vec::len))
+            .collect::<Vec<_>>(),
+        [Some(50), Some(50), Some(13)]
+    );
+    assert_eq!(
+        entries(&alice_pages),
+        expect(
+            &[&private, &family, &granted],
+            &[(&both, 1), (&both, 2), (&archived, 2)]
+        )
+    );
+    assert_eq!(alice_pages[2]["hidden"], 1, "carol's dashboard");
+    assert!(!entries(&alice_pages).iter().any(|(id, _)| *id == dropped));
+
+    // Fixed statements at 1 and 50 rows: the target read, the page, and
+    // for references the hidden count.
+    let cost = |jwt: String, uri: String| {
+        let server = &server;
+        async move {
+            let ((status, page), log) =
+                StatementLog::capture(send(server, &jwt, Method::GET, &uri, None)).await;
+            assert_eq!(status, StatusCode::OK, "{page}");
+            (log.count(""), log.count("analytics_"))
+        }
+    };
+    let single_revision = cost(alice.clone(), format!("/v1/analytics/assets/{q}/revisions")).await;
+    let full_revisions = cost(alice.clone(), revisions.clone()).await;
+    assert_eq!(single_revision, full_revisions);
+    assert_eq!(full_revisions.1, 2, "the target read and one revision page");
+    let single_reference = cost(
+        alice.clone(),
+        format!("/v1/analytics/assets/{q}/references"),
+    )
+    .await;
+    let full_references = cost(carol_jwt.clone(), references.clone()).await;
+    assert_eq!(single_reference, full_references);
+    assert_eq!(
+        full_references.1, 3,
+        "the target read, one page and the hidden count"
+    );
+
+    // A cursor continues only its own collection and asset, and grants
+    // nothing; an unreadable, absent or foreign target reads as absent.
+    let cursor = carol_pages[0]["next_cursor"].as_str().expect("cursor");
+    let revision_cursor = walked[0]["next_cursor"].as_str().expect("cursor");
+    for uri in [
+        format!("{revisions}?after={cursor}"),
+        format!("{references}?after={revision_cursor}"),
+        format!("/v1/analytics/assets/{q}/references?after={cursor}"),
+        format!("{references}?after=nope"),
+        format!("{references}?limit=5"),
+    ] {
+        let (status, refused) = send(&server, &carol_jwt, Method::GET, &uri, None).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{uri}: {refused}");
+        assert_eq!(refused["code"], "WYRD_SPEC_400_VALIDATION", "{uri}");
+    }
+    let (_, frank) = user(&server, "rp-frank", &["auditor"]).await;
+    let elsewhere = server
+        .seed_tenant("rp-elsewhere")
+        .await
+        .expect("tenant seeds");
+    let Bootstrap::User { jwt: stranger, .. } = server
+        .bootstrap_user_in_tenant(elsewhere, "rp-stranger", &["admin"])
+        .await
+        .expect("stranger bootstraps")
+    else {
+        panic!("user bootstrap returned a machine principal");
+    };
+    let absent = Uuid::now_v7();
+    for (jwt, uri) in [
+        (&dave, references.clone()),
+        (&dave, revisions.clone()),
+        (&frank, format!("{references}?after={cursor}")),
+        (&frank, format!("{revisions}?after={revision_cursor}")),
+        (&stranger, references.clone()),
+        (&stranger, revisions.clone()),
+        (&alice, format!("/v1/analytics/assets/{absent}/references")),
+        (&alice, format!("/v1/analytics/assets/{absent}/revisions")),
+    ] {
+        let (status, refused) = send(&server, jwt, Method::GET, &uri, None).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{uri}: {refused}");
+        assert_eq!(
+            refused["code"], "WYRD_ANALYTICS_404_ASSET_NOT_FOUND",
+            "{uri}"
+        );
+        assert!(refused.get("references").is_none() && refused.get("hidden").is_none());
+    }
 }
 
 /// A Service chart saved with `place_on_family_dashboard` lands on its

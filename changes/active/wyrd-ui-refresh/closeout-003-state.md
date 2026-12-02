@@ -35,12 +35,12 @@ tracks execution mechanics, progress and orchestrator decisions.
 | Stream | Scenarios | Wave | Branch | Status |
 |---|---|---|---|---|
 | cards | 1, 2, 3 | 1 | `close003/cards` | MERGED at 8a9356892 (head 481553a38; header time restored per decision 5) |
-| admin | 9, 10, 11 | 1 | `close003/admin` | running (worktree `../wyrd-ui-refresh-CLOSE-003-admin`) |
+| admin | 9, 10, 11 | 1 | `close003/admin` | MERGED at a048c262e (head 23e373c4c) |
 | rum | 13 | 1 | `close003/rum` | MERGED at e22e93392 (head f6f09a583; release proof added after one send-back) |
-| home | 4, 5 | 2 | `close003/home` | running (from 8a9356892) |
-| gateway | 6, 7, 8 (S8 Controls consumes admin Role pages) | 2 | `close003/gateway` | pending |
-| analytics | 12 | 2 (started early: independent of cards/admin) | `close003/analytics` | running (from 4c-merge base after rum) |
-| query-platform | 14, 15 | 3 | `close003/query-platform` | pending |
+| home | 4, 5 | 2 | `close003/home` | returned BLOCKED at d88f22899 (family-scope cancel/deadline); sent back to diagnose |
+| gateway | 6, 7, 8 (S8 Controls consumes admin Role pages) | 2 | `close003/gateway` | MERGED (head 244aa8a21) |
+| analytics | 12 | 2 (started early: independent of cards/admin) | `close003/analytics` | MERGED (head 40c876ef0) |
+| query-platform | 14, 15 | 3 (started early) | `close003/query-platform` | MERGED (head b9edc4bf4, evidence only; no drift found) |
 | integrated | 16 + authority docs + final checks | 4 | change branch | pending |
 
 ## Orchestrator decisions
@@ -65,6 +65,16 @@ tracks execution mechanics, progress and orchestrator decisions.
    Source: UI `cards.get_by_ref` returns the server's whole GetCardResponse
    (card + created_at/updated_at); hosts pass it through; no SDK change, no extra read.
 
+6. S14 "Preserve actual SQL, population, chart and resolved range": "chart" is
+   the source chart's query/population/range, not its visualization settings.
+   Basis: spec REQ-006 "Open in Query ... preserves SQL, typed bindings, range and
+   structured population context". No chart-config handoff is implemented.
+
+7. Gateway Overview page may take its window from the URL instead of parent()
+   only if it is the layout's single frozen resolved window (no second clock
+   read); explicit refresh re-resolves and refreshes every section. Basis:
+   gateway/overview.md:341 and :404-406.
+
 ## Log
 
 - 2026-12-01: state file created; planning inputs committed at 9f1424463.
@@ -74,3 +84,11 @@ tracks execution mechanics, progress and orchestrator decisions.
 - 2026-12-01: analytics stream launched early in rum's slot (no dependency on cards/admin).
 - 2026-12-01: cards returned IMPLEMENTED (6 commits). Accepted: no CLI --order (task S1 names Postgres/SDK journeys only; TS SDK takes the typed request); Data drops Observe/Query actions (S2 "Data follows a referencing Verifier to Verify"); Repository index keeps its connection read (S3 removes it from detail only). Sent back: header "registered <time>" removal has no design basis.
 - 2026-12-01: cards merged at 8a9356892. Generated `card-types.ts` auto-merged with rum's changes; integrated stream must run codegen:check. Home launched.
+- 2026-12-01: analytics returned IMPLEMENTED (5 commits; pg_analytics 16/16, SDK/CLI/MCP journeys, native plans). Accepted: failure-not-zero shown by source (`?` propagation), stated as such in S12 evidence. Merged.
+- 2026-12-01: query-platform launched early in analytics' slot. Home/Service Charts Open-in-Query handoff is re-verified by the integrated stream after home merges.
+- 2026-12-01: admin returned IMPLEMENTED (12 commits). Accepted: `GET /platform/overview` (salvage afdca2754 platform/ui +page.server.ts). Sent back: (a) tenant/admin directory plan under the operator session picks full scan + sort (production defect; S16 native-plan requirement); (b) undiagnosed `stored_secrets` concurrency failure in a file this stream edited.
+- 2026-12-01: query-platform returned IMPLEMENTED (no code change; existing proof rerun on 1482bd5b3). Merged. Integrated stream owes: Home/Service Charts Open-in-Query handoff after home merges; Verification/Gateway subsystem trace match only unit-proven (same check as Bifrost).
+- 2026-12-01: admin fixes: dd62738f3 (operator_access policy on platform.tenants/principals rewritten to `USING ((SELECT wyrd.operator_session()))`, same predicate evaluated once; schema_check accepts it only on tables without a tenant policy; plans now indexed under operator_pool), e26612354 (stored_secrets test barrier counted all decrypts; now per-owner). Merged at a048c262e. Integrated stream: reflect the policy form in wyrd-security-posture.md if it documents operator_access; flag the readiness-check change to the maintainer. Gateway launched.
+- 2026-12-02: home returned BLOCKED: everything passes except the Service Charts browser cancel (family scope: aborted query keeps running; 30 s deadline unenforced in both modes). Rejected as blocker: cause undiagnosed and the fix site is in scope (S14 "Correct integrated drift at existing owners"; REQ-006 cancel). Sent back with the diagnose procedure; redesign of Oracle execution, if needed, comes to the maintainer. Integrated stream owes: update the Focused verification `-t` selection (old journey names).
+- 2026-12-02: gateway returned IMPLEMENTED (4 commits). Sent back per decision 7, plus native separate-currency proof (S7 "separate currencies").
+- 2026-12-02: gateway fixes a11f1985a/244aa8a21: layout resolves `at` once and redirects; page never reads the clock; refresh drops `at`+cursor; native EUR/USD via retired-then-new price (server allows one active currency). Merged. Note for maintainer: initial Overview load costs one redirect round trip.

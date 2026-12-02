@@ -21,15 +21,17 @@ mod token;
 mod workload;
 
 pub use access::{
-    AccessGrant, AccessSummary, BindingSubject, CreateGroupRequest, CreateRoleBindingRequest,
-    DeleteGroupArgs, DeleteRoleArgs, GrantSource, GroupList, GroupMember, GroupMemberArgs,
-    GroupView, ListAccessArgs, NoApplicableOperation, Operation, PrincipalAccessArgs, PutRoleArgs,
-    PutRoleRequest, RoleBindingList, RoleBindingQuery, RoleBindingView, RoleList, RoleView,
-    ScopedRoleAssignment, UnbindArgs, compile_binding,
+    ACCESS_GRANT_PAGE_SIZE, AccessCounts, AccessGrant, AccessQuery, AccessSummary, BindingSubject,
+    CreateGroupRequest, CreateRoleBindingRequest, DeleteGroupArgs, DeleteRoleArgs, GrantSource,
+    GroupList, GroupMember, GroupMemberArgs, GroupView, ListAccessArgs, NoApplicableOperation,
+    Operation, PrincipalAccessArgs, PutRoleArgs, PutRoleRequest, ROLE_PAGE_SIZE, RoleBindingList,
+    RoleBindingQuery, RoleBindingView, RoleList, RoleQuery, RoleView, ScopedRoleAssignment,
+    UnbindArgs, compile_binding,
 };
 pub use admin::{
     ClaimMappingPayload, ClientAuthKind, CreateTrustedIssuerRequest, CreateWorkloadBindingRequest,
-    IssuerTokenPolicy, ReplaceTrustedIssuerSecretRequest, TrustedIssuerView, WorkloadBindingView,
+    IssuerTokenPolicy, ReplaceTrustedIssuerSecretRequest, TrustedIssuerPage, TrustedIssuerQuery,
+    TrustedIssuerView, WorkloadBindingView,
 };
 pub use attribution::Attribution;
 pub use browser::{
@@ -63,9 +65,9 @@ pub use platform_identity::{
     ConfigurePlatformOidcRequest, IssuePlatformCredentialRequest, PlatformBrowserMethod,
     PlatformBrowserSessionView, PlatformCallbackRequest, PlatformClientAuth, PlatformLoginRequest,
     PlatformOidcConnectionView, PlatformPasswordLoginRequest, PlatformPasswordReauthRequest,
-    PlatformPrincipalListResponse, PlatformPrincipalSummary, PlatformSignInMethods,
-    RegisterPlatformAdminRequest, RegisterPlatformAdminResponse, SetPlatformPasswordRequest,
-    SetPlatformPrincipalStatusRequest,
+    PlatformPrincipalListResponse, PlatformPrincipalQuery, PlatformPrincipalSummary,
+    PlatformSignInMethods, RegisterPlatformAdminRequest, RegisterPlatformAdminResponse,
+    SetPlatformPasswordRequest, SetPlatformPrincipalStatusRequest,
 };
 pub use principal_id::{PLATFORM_AUDIT_PRINCIPAL, PrincipalId};
 pub use principal_kind::PrincipalKindTag;
@@ -79,9 +81,9 @@ pub use social::{
     SocialProviderTestResponse, SocialProviderView, SocialProvidersResponse,
 };
 pub use tenant_admin::{
-    CreateTenantRequest, CreateTenantResponse, ProvisionedHumanAdmin, ProvisionedTenant,
-    ProvisionedTenantAdmin, RecoverTenantAdminRequest, SetTenantStatusRequest, TenantHumanAdmin,
-    TenantListResponse,
+    CreateTenantRequest, CreateTenantResponse, PlatformOverview, ProvisionedHumanAdmin,
+    ProvisionedTenant, ProvisionedTenantAdmin, RecoverTenantAdminRequest, SetTenantStatusRequest,
+    TenantHumanAdmin, TenantListQuery, TenantListResponse,
 };
 pub use tenant_principals::{
     AccountAuthentication, CREDENTIAL_CURSOR_MAX_BYTES, CREDENTIAL_PAGE_DEFAULT,

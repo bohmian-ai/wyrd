@@ -3,7 +3,8 @@
  * Settings → Usage in a real Chromium, through a production BFF (`node build`)
  * in front of a real Wyrd server. `identity_ui_e2e.rs::usage_ui_journey`
  * seeds a tenant whose administrator wrote three labels of 6 logical bytes
- * through the SDK, records their usage, and runs this file with the
+ * through the SDK and a member holding only `usage:read`, records their
+ * usage, and runs this file with the
  * `WYRD_UI_USAGE` fixture: the `available` phase first, then, after it makes
  * the deployment's accounting unreadable, the `unavailable` phase. Nothing
  * here mocks the BFF or the server; each test signs in with an API key on the
@@ -19,6 +20,7 @@ type Fixture = {
   otherTenant: string;
   adminKey: string;
   viewerKey: string;
+  readerKey: string;
 };
 
 const fixture = JSON.parse(process.env.WYRD_UI_USAGE ?? 'null') as Fixture;
@@ -50,14 +52,13 @@ async function signedIn(key: string): Promise<{ context: BrowserContext; page: P
 const sourceRow = (page: Page, label: string) =>
   page.getByRole('region', { name: 'Accepted ingress by source' }).locator('tbody tr', { hasText: label });
 
-test('available: an administrator reads, switches and exports exact usage', async () => {
-  const { page, loads, close } = await signedIn(fixture.adminKey);
+test('available: a usage-only member reads, switches and exports exact usage for each month', async () => {
+  const { page, loads, close } = await signedIn(fixture.readerKey);
   try {
     const usage = `${fixture.origin}/t/${fixture.tenant}/settings/usage`;
     await page.goto(usage);
     // The current month's custom data is the three labels' 6 UTF-8 bytes, once.
     await expect.poll(() => sourceRow(page, 'Custom data').textContent()).toContain('6 bytes');
-    expect(await sourceRow(page, 'File and artifact uploads').textContent()).toContain('0 bytes');
     expect(await page.getByTestId('retained-stored').textContent()).toMatch(/GB$/);
     const csv = decodeURIComponent((await page.getByTestId('usage-csv').getAttribute('href')) ?? '');
     const today = new Date().toISOString().slice(0, 10);
@@ -76,13 +77,19 @@ test('available: an administrator reads, switches and exports exact usage', asyn
     expect(await legend('Custom data').getAttribute('aria-pressed')).toBe('true');
     expect(loads).toEqual([]);
 
-    // Another month is one page-data load, and reads that month alone.
-    const [, previous] = await page.getByRole('navigation', { name: 'Billing period' }).getByRole('link').all();
-    await previous.click();
-    await expect.poll(() => loads.length).toBe(1);
-    await expect.poll(() => previous.getAttribute('aria-current')).toBe('true');
-    expect(await sourceRow(page, 'Custom data').textContent()).toContain('0 bytes');
-    expect(loads[0]).toContain('period=');
+    // Each earlier month is one page-data load, and reads that month alone.
+    const [current, ...earlier] = await page.getByRole('navigation', { name: 'Billing period' }).getByRole('link').all();
+    expect(earlier).toHaveLength(2);
+    for (const [index, month] of earlier.entries()) {
+      await month.click();
+      await expect.poll(() => loads.length).toBe(index + 1);
+      await expect.poll(() => month.getAttribute('aria-current')).toBe('true');
+      expect(await sourceRow(page, 'Custom data').textContent()).toContain('0 bytes');
+      expect(loads[index]).toContain('period=');
+    }
+    await current.click();
+    await expect.poll(() => loads.length).toBe(3);
+    await expect.poll(() => sourceRow(page, 'Custom data').textContent()).toContain('6 bytes');
 
     // The session is this tenant's alone: another tenant's Usage asks for its own sign-in.
     const elsewhere = await page.goto(`${fixture.origin}/t/${fixture.otherTenant}/settings/usage`);

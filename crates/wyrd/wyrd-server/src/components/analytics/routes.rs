@@ -11,8 +11,8 @@ use utoipa_axum::router::OpenApiRouter;
 use utoipa_axum::routes;
 use wyrd_spec::analytics::{
     AnalyticsAsset, AnalyticsAssetList, AnalyticsAssetQuery, AnalyticsAssetSummary,
-    AnalyticsExecution, AnalyticsHome, AssetAccessList, AssetReferenceList, AssetRevisionList,
-    CopyAnalyticsAssetRequest, CreateAnalyticsAssetRequest, DashboardExecution,
+    AnalyticsExecution, AnalyticsHome, AssetAccessList, AssetPageQuery, AssetReferenceList,
+    AssetRevisionList, CopyAnalyticsAssetRequest, CreateAnalyticsAssetRequest, DashboardExecution,
     ExecuteAnalyticsRequest, ExecuteDashboardDefinitionRequest, ExecuteDashboardRequest,
     GrantAssetAccessRequest, ListAnalyticsAssetsQuery, ListAssetAccessQuery,
     SelectAnalyticsHomeRequest, SetMaintainerRequest, UpdateAnalyticsAssetRequest,
@@ -169,9 +169,10 @@ pub(crate) async fn update_asset(
 #[utoipa::path(
     get,
     path = "/analytics/assets/{id}/revisions",
-    params(("id" = Uuid, Path, description = "Analytics asset id")),
+    params(("id" = Uuid, Path, description = "Analytics asset id"), AssetPageQuery),
     responses(
-        (status = 200, description = "Revisions, newest first", body = AssetRevisionList),
+        (status = 200, description = "One page of revisions, newest first", body = AssetRevisionList),
+        (status = 400, description = "`after` is not a cursor this collection of this asset returned (WYRD_SPEC_400_VALIDATION)", body = WyrdProblem),
         (status = 404, description = "No such asset, or one the caller cannot read (WYRD_ANALYTICS_404_ASSET_NOT_FOUND)", body = WyrdProblem),
         (status = 500, description = "A tenant store operation failed (WYRD_SPEC_500_INTERNAL)", body = WyrdProblem)
     ),
@@ -182,11 +183,13 @@ pub(crate) async fn list_revisions(
     State(state): State<AppState>,
     caller: Caller,
     id: Result<Path<AnalyticsAssetId>, PathRejection>,
+    query: Result<Query<AssetPageQuery>, QueryRejection>,
 ) -> Result<Json<AssetRevisionList>, WyrdErrorResponse> {
     let Path(id) = id.map_err(|rejection| path_rejection(&rejection))?;
+    let Query(query) = query.map_err(|rejection| query_rejection(&rejection))?;
     Ok(Json(
         Analytics::new(&state, &caller)
-            .revisions(id.as_uuid())
+            .revisions(id.as_uuid(), query.after.as_deref())
             .await?,
     ))
 }
@@ -326,9 +329,10 @@ pub(crate) async fn archive_asset(
 #[utoipa::path(
     get,
     path = "/analytics/assets/{id}/references",
-    params(("id" = Uuid, Path, description = "Analytics asset id")),
+    params(("id" = Uuid, Path, description = "Analytics asset id"), AssetPageQuery),
     responses(
-        (status = 200, description = "Readable assets pinning this one, and how many others are hidden", body = AssetReferenceList),
+        (status = 200, description = "One page of readable references to this asset, and how many references in unreadable assets are hidden", body = AssetReferenceList),
+        (status = 400, description = "`after` is not a cursor this collection of this asset returned (WYRD_SPEC_400_VALIDATION)", body = WyrdProblem),
         (status = 404, description = "No such asset, or one the caller cannot read (WYRD_ANALYTICS_404_ASSET_NOT_FOUND)", body = WyrdProblem),
         (status = 500, description = "A tenant store operation failed (WYRD_SPEC_500_INTERNAL)", body = WyrdProblem)
     ),
@@ -339,11 +343,13 @@ pub(crate) async fn list_references(
     State(state): State<AppState>,
     caller: Caller,
     id: Result<Path<AnalyticsAssetId>, PathRejection>,
+    query: Result<Query<AssetPageQuery>, QueryRejection>,
 ) -> Result<Json<AssetReferenceList>, WyrdErrorResponse> {
     let Path(id) = id.map_err(|rejection| path_rejection(&rejection))?;
+    let Query(query) = query.map_err(|rejection| query_rejection(&rejection))?;
     Ok(Json(
         Analytics::new(&state, &caller)
-            .references(id.as_uuid())
+            .references(id.as_uuid(), query.after.as_deref())
             .await?,
     ))
 }

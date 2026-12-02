@@ -8,7 +8,7 @@ use secrecy::{ExposeSecret, SecretString};
 use url::Url;
 use wyrd_spec::auth::{
     ClaimMappingPayload, ClientAuthKind, CreateTrustedIssuerRequest, IssuerTokenPolicy, IssuerUrl,
-    ReplaceTrustedIssuerSecretRequest, SecretBearer, TrustedIssuerView,
+    ReplaceTrustedIssuerSecretRequest, SecretBearer, TrustedIssuerPage, TrustedIssuerView,
 };
 
 use crate::error::WyrdCliError;
@@ -223,12 +223,12 @@ async fn add(args: AddArgs) -> Result<ExitCode, WyrdCliError> {
 /// Returns a client-construction error for a rejected endpoint and the server's
 /// stable Wyrd error when the caller is unauthorized or the read fails.
 async fn list(args: ListArgs) -> Result<ExitCode, WyrdCliError> {
-    let views: Vec<TrustedIssuerView> = crate::client::from_global(Some(args.server.as_str()))?
+    let page: TrustedIssuerPage = crate::client::from_global(Some(args.server.as_str()))?
         .request_json::<(), _>(Method::GET, TRUSTED_ISSUERS_PATH, None)
         .await
         .map_err(|source| WyrdCliError::Server { source })?;
 
-    for view in &views {
+    for view in &page.issuers {
         println!("{} ({})", view.issuer, view.principal_kind);
     }
 

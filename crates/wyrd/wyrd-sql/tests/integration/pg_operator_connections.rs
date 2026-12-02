@@ -116,8 +116,21 @@ async fn connections_store_redacted_authority_and_isolate_tenants() {
     .expect("conflicting insert answers");
     assert!(duplicate.is_none(), "(tenant, provider, name) is unique");
 
-    let listed = list_connections(&mut conn).await.expect("list reads");
+    let listed = list_connections(&mut conn, None, None)
+        .await
+        .expect("list reads");
     assert_eq!(listed.len(), 3);
+    let first = list_connections(&mut conn, None, Some(2))
+        .await
+        .expect("first page reads");
+    let rest = list_connections(&mut conn, Some(first[1].connection_id), Some(2))
+        .await
+        .expect("next page reads");
+    assert_eq!(
+        [first, rest].concat(),
+        listed,
+        "pages continue after the named connection in (provider, name) order"
+    );
     let found = find_connection(&mut conn, OperatorProvider::Http, &name("ops"))
         .await
         .expect("find reads")
@@ -141,7 +154,7 @@ async fn connections_store_redacted_authority_and_isolate_tenants() {
         .await
         .expect("other tenant connection");
     assert!(
-        list_connections(&mut foreign)
+        list_connections(&mut foreign, None, None)
             .await
             .expect("list")
             .is_empty()

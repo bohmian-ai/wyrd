@@ -557,6 +557,27 @@ boundaries, with pure logic tested once at its owner.
    journeys plus the actual Settings page, consuming CLOSE-001 output rather than
    seeding disconnected report-only rows. (REQ-016/030; Usage page contract.)
 
+   **Evidence (gateway stream).**
+   - The Settings Usage loader types its report from the generated
+     `CardTypes.UsageReport`; the hand-written copy, which lacked
+     `storage_period`, `estimate` and `storage.{standalone_bytes,provisional}`,
+     is removed. Provisional retained storage shows a "May still change" pill.
+     Unit `crates/wyrd/wyrd-server/wyrd-ui/src/lib/ui-pages.test.ts:1705` (fixture `satisfies CardTypes.UsageReport`).
+   - Browser journey `crates/wyrd/wyrd-server/wyrd-ui/src/lib/server/usage.integration.test.ts:55` signs in as a
+     member whose only grant is `usage:read` (role and binding created by the
+     administrator over `/v1/access`,
+     `crates/wyrd/wyrd-server/tests/integration/identity_ui_e2e.rs:698`), opens
+     each earlier month (one report load each, `period=` in the URL) and the
+     current month, switches chart/table and legend and exports CSV. Pre-fix:
+     the journey ran as the administrator, so a usage-only member was never
+     exercised.
+   - Command (rc=0, 1 passed): `mise exec -- scripts/postgres/with-test-postgres.sh -- bash -lc 'mise run db:migrate:inner >/dev/null && pnpm --dir crates/wyrd/wyrd-server/wyrd-ui build >/dev/null && cargo nextest run --locked -p wyrd-server --test integration --run-ignored=all --no-capture -E "test(=identity_ui_e2e::usage_ui_journey)"'`. Owner proof under the same wrapper
+     (rc=0, 8 passed): `cargo nextest run --locked -p wyrd-testing --test scribe --run-ignored=all -E "test(usage::)"`
+     (delivery dedup, takeover, late summaries, restart, budget month,
+     three-query read budget, principal/start resolved once).
+   - No report-owner change was needed, so no contract or generated artifact
+     changed. Unaffected by the Overview window change (a11f1985a).
+
 7. **Investigate Gateway calls.** Populate through the existing Gateway execution
    and delivered accounting recorder, including refusal, no/multiple token
    dimensions, unknown prices and separate currencies. Opening Overview or
@@ -572,6 +593,54 @@ boundaries, with pure logic tested once at its owner.
    overflow is explicit. Adapt existing Gateway browser and native query journeys;
    retain metadata-independent-of-payload recording proof at its shared owner.
    (REQ-017/018/019; Gateway Overview contract.)
+
+   **Evidence (gateway stream).**
+   - One resolved window (commit a11f1985a): the Gateway layout loader resolves
+     the window once from the clock and redirects to its instant in the URL
+     (`at`), dropping any model cursor; a form post renders that window without
+     redirecting, keeping the action's status. Tiles, per-currency costs,
+     outcomes and approximate p50/p95 latency (captioned "call start to
+     completion") stream independently from it, with the deployment choices (one
+     metadata SELECT). The page loader never reads the clock: it derives the same
+     window from `at` and reads a 51-row keyset model page plus one token and one
+     cost batch for the shown pairs, skipped when empty. Paging links keep `at`
+     and send an invalidation mask matching `^0+1$`, so only the page node reruns
+     (three reads). Range and deployment changes, and choosing the shown range
+     again, drop `at` and the cursor, so a new window is resolved for every
+     panel and the table. Every read sets `max_bytes` 4 MiB.
+     `overviewRead`/`shapeOverview`/`loadOverview` and the packed read are removed.
+   - Unit `crates/wyrd/wyrd-server/wyrd-ui/src/lib/gateway.test.ts:157` (redirect to `at`; seven reads in separate
+     batches all binding the layout's window; paging forward/back reruns three
+     over the frozen window under a different clock; empty page one; failed
+     token batch isolated; the page never calls `parent()` and reads nothing
+     before the window resolves), `:254` (currencies apart, 403 latency panel in
+     place, caption, unknown cost, range links carry no `at` or cursor), `:292`
+     (from a later table page the shown range link drops `at` and the cursor;
+     two hours later it resolves a new window bound by all four panels and the
+     first table page), `:320` (recording health from the view, metadata
+     independent of payload).
+   - Native/browser `crates/wyrd/wyrd-server/wyrd-ui/src/lib/ui-pages.integration.test.ts:6007` (real recorder: one
+     openai call priced in EUR, price retired, one backup call priced in USD;
+     tiles 10/1/1/6, costs EUR 0.2 and USD 0.2 kept apart, each model's cost in
+     its own currency; seven statements, approx p95 bounds, equal scan counts,
+     deployment filter prunes to at most one file), `:6385` (browser Overview
+     caption, p95 within 0.05 s of observed min/max, denied post 4xx), `:6585`
+     (52 models: 50 rows, Next 2, mask `^0+1$`, Previous 50; from a later page a
+     call made since plus choosing "24 hours" again gives 54 requests in the
+     tiles and table page one; deployment change drops the cursor).
+   - Command (rc=0, 3 passed): `mise exec -- scripts/postgres/with-test-postgres.sh -- env WYRD_UI_INTEGRATION=1 pnpm --dir crates/wyrd/wyrd-server/wyrd-ui test src/lib/ui-pages.integration.test.ts -t '^(the Gateway Overview reads its calls in seven flat statements, and a deployment filter prunes the other deployments|an administrator reads Gateway calls, prices a model, saves limits and budgets, and follows its key to Secrets and back|an administrator picks a deployment and a principal beyond the first page of choices)$'`.
+     `mise run ui:check` rc=0 (203 tests). Unit: `pnpm exec vitest run src/lib/gateway.test.ts` (10 passed).
+   - Pre-fix failures observed: deployment-filtered cost reads opened 0 files
+     (`cost IS NOT NULL` prunes), so the assertion is at most one file, exactly
+     one for tiles; a denied form post returned 200 because Kit streams promises
+     (fixed by settling data on non-GET requests), and again 200 once the layout
+     redirected posts (fixed by not redirecting non-GET); freezing a
+     bucket-aligned `to` left the refresh URL identical within the hour, so Kit
+     kept the layout and the tiles stayed at 53 requests (fixed by stamping the
+     resolution instant `at`).
+   - Limitation: a hand-made form post to an Overview URL without `at` renders
+     the panels over a fresh window and no model table (no browser flow does
+     this; every form posts from a URL that carries `at`).
 
 8. **Configure Gateway and inspect prices.** With configured deployments, revoked
    credentials, saved policies, future/retired overrides, catalog fallback and an
@@ -590,6 +659,24 @@ boundaries, with pure logic tested once at its owner.
    Role-array sentence. Use Gateway/Secrets journeys, StatementCapture and native
    metadata/history plans; denied writes save nothing. (REQ-018/019/030.)
 
+   **Evidence (gateway stream).**
+   - Commit 62442ad05: Deployments reads its page with credential state and the
+     policy row (two SELECTs); Controls the policy row, active currency and
+     deployment models (three) plus the monthly unpriced Bifrost aggregate;
+     Pricing the policy row, active currency, model identities, one price batch
+     for the shown and off-page opened model (skipped when empty) and the opened
+     model's history (four/five). SQL-built JSON pages are removed;
+     `architecture/wyrd-design.md` records the counts.
+   - Statement counts
+     `crates/wyrd/wyrd-server/src/components/gateway/pg_administration_tests.rs:2113`
+     (`gateway_views_and_section_writes_cost_fixed_statements`); history plan
+     `crates/wyrd/wyrd-sql/src/queries/gateway.rs`
+     `pricing_listing_seeks_each_model_once_however_long_its_history`. Controls
+     pages Roles on demand from `roles.json` (unit `crates/wyrd/wyrd-server/wyrd-ui/src/lib/gateway.test.ts:237`).
+     Browser journey `crates/wyrd/wyrd-server/wyrd-ui/src/lib/ui-pages.integration.test.ts:6385` (prices a model,
+     saves limits and budgets, Secrets link and back; denied post is 4xx).
+   - Command (rc=0; 17 passed, 1 passed): `mise exec -- scripts/postgres/with-test-postgres.sh -- bash -lc 'mise run db:migrate:inner >/dev/null && cargo nextest run --locked -p wyrd-server --lib --run-ignored=all -E "test(/components::gateway::pg_administration_tests::/)" && cargo nextest run --locked -p wyrd-sql --lib --run-ignored=all -E "test(/queries::gateway::/)"'`.
+
 9. **Browse administration and select any Role.** Create enough eligible accounts,
    Roles and direct/Group holders to exceed a page. People/Service accounts retain
    existing filters, restriction/issuer labels, 100-row paging and full filtered
@@ -606,6 +693,56 @@ boundaries, with pure logic tested once at its owner.
    existing SDK/CLI/MCP Role callers together, preserving built-in safeguards.
    (REQ-035; administration contracts.)
 
+   **Evidence (admin stream, `close003/admin`; commits 351691b8a, ffc37a2a0,
+   4210b31c1, 15df25e04, d6a057f70, 86a803567, 276f32d6d, 12ef44766, c7625c79b).**
+   - Statement budgets (StatementCapture, two sizes each):
+     - Directory: `wyrd-server/src/components/principals/routes.rs:1426`
+       `directory_pages_cost_four_reads_at_any_size` covers 1 vs 50 accounts and
+       four data SELECTs with batched Roles/first issuer.
+     - Roles and picker pages: `components/principals/access.rs:1301`
+       `role_pages_cost_two_reads_and_continue_only_their_own_search` covers two
+       reads per page, page 50/read 51, exact-name lookup and the cursor scoped
+       to its search.
+     - Shell counts: `access.rs:1497` `settings_counts_cost_two_reads` covers
+       `/v1/access/counts` in two scalar reads.
+   - Plans (native EXPLAIN on seeded large tables, on `fixture.tenant_conn()`,
+     the role and session production reads them under; no seq scan or sort on
+     the owning table):
+     - `wyrd-sql/src/queries/auth/principal_directory.rs:422`
+       `enrichment_reads_only_the_displayed_accounts`
+     - `queries/auth/roles.rs:376`
+       `role_pages_and_counts_read_only_the_displayed_roles`; holder counts are
+       distinct, include suspended and exclude deleted/system holders.
+   - SQL integration: `wyrd-sql --test integration pg_admin_principals::` (17).
+   - Machine callers:
+     - Rust SDK: `sdks/wyrd-sdk-rust/tests/integration/principal_roles.rs:449`
+       `administrators_read_people_roles_and_counts` covers prefix search,
+       exact lookup and edits beyond the first page.
+     - Python: `test_principal_roles.py:215`.
+     - TypeScript: `principal-roles.test.ts:207`.
+     - CLI: `principal_journey`, `card_lifecycle`.
+     - MCP: the principals/roles/access tools.
+   - Browser: `wyrd-ui/src/lib/ui-pages.integration.test.ts:4406` "Roles and
+     every Role picker reach Roles beyond the first page…", plus the People
+     journeys at :4337 and :4711. The layout `roleNames` array is removed;
+     `roles.svelte.ts`, `RolePicker.svelte` and `roles.json` are the shared
+     Role page/picker owner that the gateway stream consumes.
+   - Commands, all re-run on c7625c79b, all passing:
+     - `nextest -p wyrd-sql --lib` on the three plan tests: 3/3.
+     - `-p wyrd-sql --test integration 'pg_admin_principals::'`: 17/17.
+     - `-p wyrd-server --lib` on the four budget tests plus
+       `components::principals::`: 5/5.
+     - `-p wyrd-server --test integration 'pg_principal_roles::'`: 12/12.
+     - `-p wyrd-ai -P journey --run-ignored=all 'principal_roles::'`: 14/14.
+     - `-p wyrd-mcp --test mcp` principals/roles/access: 5/5.
+     - `-p wyrd-cli --test cli` `principal_journey::|card_lifecycle::`: 30/30.
+     - Python `pytest tests/integration/test_principal_roles.py`: 18 passed.
+     - TS `vitest run tests/integration/principal-roles.test.ts`: 17 passed.
+     - UI browser `-t` People/Roles/Service-account titles: passing within the
+       11/11 run recorded under S11.
+     - Every Postgres run wraps in `scripts/postgres/with-test-postgres.sh -- bash -lc "mise run db:migrate:all:inner && …"`.
+   - Limitation: no pre-fix failure was re-observed in this pass.
+
 10. **Inspect complete account access beside paged provenance.** Select an eligible
     account with more than 50 direct/provider/Group grants, including permissions
     contributed only on later pages. Its existing access endpoint reads exact
@@ -618,6 +755,29 @@ boundaries, with pure logic tested once at its owner.
     malformed/mismatched continuation, current authorization and tenant isolation.
     Counts/permissions cannot be inferred from the visible page or failure.
     (REQ-035; administration contracts.)
+
+    **Evidence (admin stream).**
+    - Three targeted SELECTs:
+      `wyrd-server/src/components/principals/access.rs:1547`
+      `access_pages_grants_with_complete_permissions_in_three_reads`. It reads
+      account metadata, distinct contribution bundles and one grant page; the
+      complete permission summary is identical on every page, including
+      permissions contributed only on later pages; a malformed or mismatched
+      continuation is refused.
+    - Plan: `wyrd-sql/src/queries/auth/role_bindings.rs:929`
+      `account_access_reads_only_the_accounts_bindings`, with no tenant-wide
+      binding or Group load.
+    - SDKs:
+      - Python: `test_principal_roles.py:242`
+        `test_every_grant_page_carries_the_complete_permissions`.
+      - TypeScript: `principal-roles.test.ts:233`.
+      - The Rust SDK, CLI (`wyrd principal access`) and MCP callers page
+        through the same endpoint.
+    - Drawer: AccountDrawer pages grants beside its first page and reloads the
+      summary and first page after a change, in the browser journey at
+      `ui-pages.integration.test.ts:4406`.
+    - Commands and results: as listed under S9; every run passes.
+    - Limitation: no pre-fix failure was re-observed in this pass.
 
 11. **Use bounded redacted Settings and policy consumers.** Apply only the assigned
     redacted issuer/Secrets, Operator and platform directory salvage to actual
@@ -633,6 +793,178 @@ boundaries, with pure logic tested once at its owner.
     and tenant-default-retain semantics. Frozen branch state remains untouched.
     (REQ-018/030/031/035; predecessor policy contract and assigned salvage.)
 
+    **Evidence (admin stream; commits 12a2753cd, 317268909, 29cfa42f3, c7625c79b).**
+    - Reading recorded (coordinator decision 3). Basis: delete-list.md row
+      afdca2754 (salvage is bounded/redacted directories at HTTP/UI
+      consumers; "Client-surface expansion" excluded) and
+      administration.md:78-81.
+      - `GET /v1/operator-connections`, `/v1/admin/trusted-issuers`
+        (plus `secret_only`), `/platform/tenants` and `/platform/admins`
+        (plus `include_deleted`) gain optional `limit` (1–200) and `after`,
+        and answer a page object with optional `next`.
+      - Without `limit` each still answers its complete list. The shared
+        client, CLI and MCP unwrap the page and keep complete-list semantics.
+      - Every UI consumer always sends `limit`. New page/query types stay out
+        of the TS wire roots, so there is no SDK/MCP surface.
+      - New `GET /platform/overview` (HTTP/UI-only) replaces the console's
+        full tenant crawl.
+    - Redaction:
+      - The Operator connection list selects `view_columns!()` only; sealed
+        secrets are no longer read for a list.
+      - Issuer pages decode `TrustedIssuerListRow`, which has no secret or
+        timestamps; `secret_only` filters on the server.
+      - The Secrets unit test (`ui-pages.test.ts:1545`) and the server issuer
+        test assert no secret in any page body.
+    - Bounded reads (StatementCapture at two sizes, plus refusals with zero
+      reads):
+      - `components/operators/service.rs:445`
+        `connection_pages_are_one_read_at_any_size`: 1 vs 50 connections, one
+        read per page; continuation equals provider/name order; no limit gives
+        all 50; limit 0/201 → Validation; missing `operators:read` → 403.
+      - `components/admin/routes.rs:2380`
+        `issuer_pages_are_one_redacted_read_at_any_size`: 1 vs 60 issuers;
+        secret-only pages of 20; default answers the complete list.
+      - `components/platform/routes.rs:524`
+        `tenant_pages_are_one_read_at_any_size`: pages of 1 and 50, one read
+        each; `count_active` is one read before and after +60 tenants;
+        complete list without limit; refusals read nothing.
+      - `components/platform/identity.rs:1165`
+        `administrator_pages_are_one_read_at_any_size`: pages of 1 and 50;
+        live-only pages exclude deleted; the complete list includes deleted.
+      - `http/mod.rs:66` `a_directory_limit_pages_only_when_named`: the shared
+        `DirectoryLimit` page/next logic, tested once at its owner.
+    - Plans (native EXPLAIN on the role and session production uses; no seq
+      scan; bounded pages unsorted):
+      - `wyrd-sql/src/queries/operator_connections.rs:379` and
+        `queries/auth/trusted_issuers.rs:395`, on `fixture.tenant_conn()`:
+        20k neighbor rows, 300 own.
+      - `queries/platform/tenants.rs` `tenant_pages_read_the_live_directory_in_index_order`
+        and `queries/platform/principals.rs`
+        `administrator_pages_read_principals_in_key_order`, on
+        `fixture.operator_pool()` (`wyrd_platform`, `app.operator=on`): 20k
+        tenants; 20k principals, each with an identity.
+      - Root cause of the operator-session plans: the inlined `operator_access`
+        policy `wyrd.operator_session()` is an opaque equality the planner
+        estimates at 0.5% of rows, so it expected a page of 101 to need the
+        whole table and sorted it. Fix in migration
+        `20261201100000_platform_directory_pages.sql`: the
+        `tenants_live_newest_first` partial index, and `operator_access` on
+        `platform.tenants` and `platform.principals` as
+        `USING ((SELECT wyrd.operator_session()))`, an InitPlan evaluated once
+        per statement. `WITH CHECK` is unchanged. Readiness
+        (`schema_check.rs` `verify_row_security`) accepts that form only on
+        tables without the tenant policy. The shared function is unchanged:
+        tenant reads OR it with `tenant_isolation`, so a global change would
+        move tenant estimates.
+      - Before (migration's policy change reverted, both tests failing):
+        - tenants: `Limit → Sort (created_at DESC, data_tenant_id DESC) →
+          Seq Scan on tenants`, Filter `(deleted_at IS NULL) AND
+          (COALESCE(current_setting('app.operator', true), '') = 'on')`, est.
+          rows 100.
+        - principals: `Limit → Merge Join → Sort (p.id DESC) → Seq Scan on
+          principals`, Filter `COALESCE(...) = 'on'`, est. rows 100.
+      - After (both passing):
+        - tenants, first page: `Limit (cost 13.17) → InitPlan Result →
+          Index Scan using tenants_live_newest_first`, Filter `$0`.
+          Continued page: the cursor row by `tenants_pkey`, then
+          `tenants_live_newest_first` with Index Cond
+          `ROW(created_at, data_tenant_id) < ROW($1, $2)`.
+        - principals, all and live-only continued: `Limit → InitPlan Result →
+          Nested Loop → Index Scan Backward using principals_pkey` (Filter
+          `$0`, live-only adds `status <> 'deleted'`, Index Cond `id < $1`)
+          `→ Index Scan using principal_identities_pkey` (Index Cond
+          `principal_id = p.id`).
+      - The unbounded issuer read sorts 300 rows, which is expected for the
+        complete list and is asserted only for bounded pages.
+    - HTTP routes: `tests/integration/pg_operator_connection_routes.rs:414`
+      `admin_manages_redacted_encrypted_connections` pages with `?limit=2` and
+      `after`; `limit=0`, `limit=201` and a malformed `after` → 400
+      `WYRD_SPEC_400_VALIDATION`. Foreign-tenant isolation reads an empty page.
+    - Complete lists for client, CLI and MCP:
+      - Rust SDK `operator_connections::` journeys: 4/4.
+      - Python `test_operator_connections.py`: 4/4.
+      - TS `operator-connections` and `operator-connection-refusals`: 7/7.
+      - CLI `operator_journey::` (trusted issuer and connection list) and
+        `secret_sources::`: 7/7.
+      - MCP `operators::` and `discovery::`: 3/3.
+    - UI consumers:
+      - Secrets reads `/operator-connections?limit=100` and
+        `/admin/trusted-issuers?secret_only=true&limit=100`. Each resumes
+        from its own key (`operators`, `issuers`; provider keys keep `after`).
+        Counts read "· this page" when more exist.
+      - The console Overview reads `/overview`. Workspaces reads
+        `/tenants?limit=100`. Admins reads
+        `/admins?limit=100&include_deleted=false`. Each has a More link.
+      - Usage reads `CardTypes.UsageSource`, so `object_content` is gone from
+        the UI (`ui-pages.test.ts:1611`, `usage.integration.test.ts`).
+    - Policy/retention consumers (CLOSE-001 owners; unchanged here):
+      - Expiration browser journey `ui-pages.integration.test.ts:8024`.
+      - CLI `expiration_journey::`: 1/1.
+      - `platform_admin_e2e::tenant_policy::`: 7/7. Operator and tenant
+        sources compose, retention changes and missing vs zero.
+    - Re-run after dd62738f3 and e26612354:
+      - `-p wyrd-sql -p wyrd-dev-fixtures` (all, including `pg_migration::`
+        and readiness refusals): 290/290.
+      - `-p wyrd-server` `platform_admin_e2e|pg_operator_connection_routes`
+        plus the three capture tests: 123/124 before the stored-secrets fix
+        (the flake above). Without the capture tests after it: 121/121.
+        `mise run fmt` and `lints` green.
+    - Commands, run on c7625c79b unless noted, every run passing:
+      - `nextest -p wyrd-sql --lib` on the four plan tests: 4/4.
+      - `-p wyrd-sql --test integration`
+        `pg_operator_connections::|pg_platform_identity::|pg_migration::`:
+        35/35.
+      - `-p wyrd-server --lib`, the three new capture tests: 3/3.
+      - `-p wyrd-server --lib` admin/operators/platform modules: 35/35.
+      - `-p wyrd-server --test integration`
+        `pg_operator_connection_routes::|pg_operator_delivery::|platform_admin_e2e::|pg_openapi_contract::|pg_router_smoke::`:
+        196/197 first run (route assertion fixed), then the two failures 20/20.
+      - `-p wyrd-cli --test cli` as above.
+      - `-p wyrd-mcp --test mcp` as above.
+      - UI browser `vitest run src/lib/ui-pages.integration.test.ts -t …`
+        (Secrets, four console tests, expiration, five People/Roles): 11/11.
+      - `mise run test:identity:ui` (onboarding, usage, production BFF): 3/3.
+      - `mise run ui:check` (199 unit), `lints`, `codegen:check`, `py:lints`
+        and `ts:lints`: green.
+    - Limitation:
+      - The overview's provider/mail/login reads are fixed-size settings rows.
+        Its only directory read is `count_active`, which is pinned at two
+        sizes. The handler itself is not captured, because the lib test state
+        has no social/mail owners. The console browser tests cover it.
+    - Diagnosis of
+      `platform_admin_e2e::stored_secrets::a_pass_never_overwrites_or_reenables_a_concurrently_changed_owner`
+      (failed in the full selector run on this branch):
+      - Symptom: reproduced 1 in 4 isolated runs with
+        `WYRD_LOG=info,wyrd_server=debug,wyrd_sql=debug`; the report was
+        `changed 8, remaining 1` with only the Gateway `concurrent_change`.
+      - Evidence (read-only diagnosis of the traces): in the failing run the
+        Gateway replacement's post-commit `warm` took three delayed snapshot
+        decrypts, so the revoke committed 1.2s after the replacement (0.4s in
+        passing runs). The Operator rotation was queued behind it. It started
+        after the pass had read, opened and swapped the second tenant's
+        Operator row and committed after the pass finished. The fence never had
+        a concurrent change to catch. The Gateway fence in the same run caught
+        its change. No stale write won.
+      - Cause: test synchronization. The Operator barrier counted all Transit
+        decrypts. Gateway `warm` decrypts inflate that count, and the count
+        gives no upper bound on when the racer acts.
+      - Independence: the branch changes neither the pass
+        (`components/platform/stored_secrets.rs`), the swap
+        (`human_connections.rs`), Gateway, `wyrd-kms` nor the fixture before
+        this fix. Its only edit to the test is the `connections` list key,
+        read during setup.
+      - Fix (e26612354): `TransitFixture::decrypts_naming` counts decrypts by
+        the owner in their associated data. The Operator writes start when
+        the pass opens the first tenant's connection envelope and race
+        independently of the Gateway writes. Result: 10/10 isolated runs with
+        tracing, each `changed 7, remaining 2`, then `current 9`.
+    - Removed machinery:
+      - The full-row Operator connection listing with sealed secrets.
+      - The client-side Secret issuer filter.
+      - The console Overview's four reads and full tenant crawl.
+      - The Admins client-side deleted filter.
+      - The UI `object_content` usage source.
+
 12. **Page existing analytics history and references.** Through existing HTTP,
     shared client, Rust/Python/TypeScript, CLI and MCP, read a target with multiple
     revision/reference pages, mixed asset/family grants and ceilings, archived
@@ -647,6 +979,112 @@ boundaries, with pure logic tested once at its owner.
     load. Cursors bind collection/parent/filters and reauthorize. Extend existing
     Analytics SQL and real-server machine journeys; no new UI rendering is needed.
     (REQ-007/008/009/035.)
+
+    **Evidence (analytics stream, branch `close003/analytics`, base `2da1c8d90`).**
+    The contract lives in `crates/wyrd-spec/src/analytics.rs`:
+    - `COLLECTION_PAGE_SIZE = 50`.
+    - `AssetPageQuery { after }`, with unknown query parameters refused.
+    - `next_cursor` on `AssetRevisionList` and `AssetReferenceList`.
+
+    The SQL lives in `crates/wyrd/wyrd-sql/src/queries/analytics.rs`:
+    - `REVISIONS_SQL` returns revision summaries with no definition, newest
+      first, with a seek on `revision < $2`.
+    - `REFERENCES_SQL` seeks on `(a.id, x.target_revision)` and applies
+      `readable_referrer!()` before `LIMIT`. It reads only referrers whose
+      current revision pins the target.
+    - `HIDDEN_REFERENCES_SQL` uses the negated predicate. It takes no cursor
+      and no limit, and returns only `count(*)` of entries.
+
+    The predicate's inputs come from `AnalyticsService::readable_referrers`
+    in `crates/wyrd/wyrd-server/src/components/analytics/service.rs`:
+    - It covers the maintainer, analytics All, and each granted or ceiling
+      asset scope that `holds` admits.
+    - It covers Service Cards Read/Write at All or at a family scope that
+      `holds` admits.
+    - The existing `access()` check still runs on every returned row as an
+      internal-error assertion, never as a filter.
+
+    Cursors are `{collection}.{tenant}.{asset}.{position}`. Every page
+    reloads and reauthorizes the target before any read.
+
+    Removed:
+    - `REFERENCING_SQL` / `analytics_referencing`, which loaded every
+      referrer and counted hidden ones in Rust.
+    - The all-history definition load in `REVISIONS_SQL`.
+
+    - Server HTTP: `crates/wyrd/wyrd-server/tests/integration/pg_analytics.rs`
+      `revision_and_reference_pages_hold_exactly_what_the_viewer_reads` (l.1528):
+      - The target has 52 revisions, paged 50+2, ordered 52..1, summary keys only.
+      - carol holds a family grant plus asset grants. She reads 50+4 entries,
+        with `hidden` 60 on every page. The exact set includes `both` (pins
+        rev 1 and rev 2, two entries), `archived` (archived, still listed) and
+        her own asset. `dropped`, whose current revision no longer pins the
+        target, is absent.
+      - erin holds asset grants withheld by a `cards:read` ceiling. She reads
+        30 family entries with `hidden` 84. That count includes both of
+        `both`'s entries, so it counts entries, not assets.
+      - alice reads 50/50/13 entries with `hidden` 1.
+      - Statement counts at 1 and 50 rows are equal: 2 `analytics_`
+        statements for revisions and 3 for references.
+      - A cross-collection, cross-asset or forged cursor, or `limit=5`,
+        returns 400 `WYRD_SPEC_400_VALIDATION`.
+      - These all return 404 `WYRD_ANALYTICS_404_ASSET_NOT_FOUND` with no
+        `references` or `hidden`: an exact-version-only reader, an auditor
+        holding a valid cursor, another tenant, and an absent id.
+    - Native plans: `queries::analytics::pg_tests::collections_reach_only_their_target_through_its_indexes`
+      (l.950), seeded with 60k assets and references:
+      - Revisions use a Limit over an Index Scan on
+        `analytics_asset_revisions_pkey`, with no Sort.
+      - References use `analytics_asset_references_by_target`,
+        `analytics_assets_pkey` and the revisions pkey.
+      - The hidden count uses an Aggregate over a `by_target` bitmap and
+        `assets_pkey`.
+      - No plan has a Seq Scan.
+    - Rust SDK: `sdks/wyrd-sdk-rust/tests/integration/saved_analytics.rs`
+      `engineer_pages_an_assets_revisions_and_references` (l.294):
+      - 52 revisions paged 50+2.
+      - 51 referencing charts paged 50+1, ordered by asset id.
+      - A grantee of one chart sees 1 entry with `hidden` 50 and no cursor.
+      - A revisions cursor on references returns 400.
+    - Python (`test_saved_analytics.py` l.90), TypeScript
+      (`saved-analytics.test.ts` l.71) and MCP
+      (`crates/wyrd/wyrd-mcp/tests/bifrost/mcp/analytics.rs` l.154) each
+      check:
+      - 52 revisions paged 50+[2,1] with `after`.
+      - References returning the chart, `hidden` 0 and no cursor.
+      - A revisions cursor on references refused with `WYRD_SPEC_400_VALIDATION`.
+    - CLI: `crates/wyrd/wyrd-cli/tests/analytics_journey.rs` (l.189–203):
+      - No cursor on single pages.
+      - References return the one chart with `hidden` 0.
+      - `--after nope` fails on both verbs.
+
+    Commands (all PASS):
+    - `mise exec -- scripts/postgres/with-test-postgres.sh -- cargo nextest run --locked -p wyrd-server --test integration -E 'test(/^pg_analytics::/)'`: 16/16.
+    - `mise exec -- scripts/postgres/with-test-postgres.sh -- cargo nextest run --locked -p wyrd-sql --lib -E 'test(=queries::analytics::pg_tests::collections_reach_only_their_target_through_its_indexes)'`.
+    - `mise run build:server`, then `mise exec -- scripts/postgres/with-test-postgres.sh -- bash -lc "mise run db:migrate:all:inner && cargo nextest run --locked -p wyrd-ai -P journey --run-ignored=all -E 'test(/^saved_analytics::/)'"`: 2/2.
+    - `mise exec -- scripts/postgres/with-test-postgres.sh -- cargo nextest run --locked -p wyrd-cli --test cli -E 'test(=analytics_journey::pg_tests::engineer_saves_and_runs_analytics_through_the_cli)'`.
+    - `mise run py:setup`, then `mise exec -- scripts/postgres/with-test-postgres.sh -- bash -lc 'mise run db:migrate:inner && cd sdks/wyrd-sdk-python && uv run python -m pytest -q -m integration tests/integration/test_saved_analytics.py'`: 2 passed.
+    - `mise run ts:build && mise run ts:build:testing`, then `mise exec -- scripts/postgres/with-test-postgres.sh -- bash -lc 'mise run db:migrate:inner && cd sdks/wyrd-sdk-ts/wyrd && pnpm exec vitest run tests/integration/saved-analytics.test.ts'`: 1 passed.
+    - `mise exec -- scripts/postgres/with-test-postgres.sh -- bash -lc "mise run db:migrate:all:inner && cargo nextest run --locked -p wyrd-mcp --test mcp --run-ignored=all -E 'test(/analytics::pg_tests::an_agent_saves_revises_and_runs_analytics|discovery|connectivity/)'"`: 7/7.
+    - `mise run fmt`, `lints`, `codegen:check`, `ts:napi:check`, `py:format`,
+      `py:lints`, `py:typecheck`, `docs:check` and `git diff --check` all pass.
+
+    Deviations and limitations:
+    - No pre-fix failure was observed, because the tests were written after
+      the implementation.
+    - The page projection adds `maintainer` and `service_family`, so the
+      retained row check can run.
+    - `LIMIT` is bound as a parameter (51) rather than a literal.
+    - There are no filters for a cursor to bind. Cursors bind tenant,
+      collection and parent asset.
+    - Count failure propagates as an internal error through `?` and is never
+      zero. This is proven by source only; no runtime fault is injected.
+    - Under the same-family save rule, a hidden *associated* referrer cannot
+      be seen by any target reader, so connected tests cannot reach one. The
+      family branch is proven positively (carol, erin), and exact-version
+      readers are proven through a target 404.
+    - Copy, save, execution and pin behavior are retained by the unchanged
+      `pg_analytics` suite (16/16) and the existing SDK journeys.
 
 13. **Explore collected browser evidence.** Feed the real browser SDK/relay/ingest
     path, then use HTTP/BFF Browser Performance, Sessions and Errors. Performance
@@ -799,6 +1237,111 @@ boundaries, with pure logic tested once at its owner.
     retain focused workbench, Oracle profile and shipped-surface journeys.
     (REQ-006/025/026.)
 
+    **Evidence (query-platform stream, branch `close003/query-platform`, base
+    `1482bd5b3`, which contains CLOSE-001, accepted CLOSE-002 `e1c339f74` and
+    CLOSE-003 scenarios 1–3, 12 and 13).** No integrated drift was found, so no
+    production or test code changed. Every assertion below is existing proof,
+    rerun on this base.
+
+    - Handoffs keep the actual SQL, binds, population and resolved range:
+      - Every handoff builds `query?sql=…&params=…&back=…` from the chart's
+        executed SQL and binds. Builders: `src/lib/overview.ts::queryHref`
+        (Home), Observe `overview/+page@[tenantKey].svelte:129`,
+        `observe/+layout.svelte:192`, `observe/+page.svelte:53`,
+        `observe/dashboards/[id]/+page.svelte:148`, `verify/+page.svelte:144`,
+        and Service Charts `cards/detail/ServiceCharts.svelte:95`, which also
+        passes `service_uid`.
+      - `query-host.ts::readQuery` takes the shown range from ISO `$1`/`$2`
+        binds. It does not apply a default, and it does not re-resolve a
+        relative range.
+    - Authored SQL is not rewritten. `runRequest` sends the SQL and binds
+      exactly as written, with `row_limit`/`max_rows` and `profile: true`, and
+      adds no predicate (source inspection). The only population restriction
+      is the explicit Service-scoped path, `/analytics/execute` with
+      `selections.scope.service_uid`, applied at the Oracle planning owner.
+    - Browser journeys in `crates/wyrd/wyrd-server/wyrd-ui/src/lib/ui-pages.integration.test.ts`:
+      - Observe handoffs:
+        - `:929` Observe Overview: the Requests chart opens Query. The test
+          asserts the SQL has `parent_span_id IS NULL`, `Bind $1` equals the
+          Overview range start, one Run succeeds with 2 rows, and `← Back`
+          restores the exact Overview URL.
+        - `:260` traces and spans: the test asserts the list's SQL has
+          `(status_code = 2)`, `Bind $1` equals the range start, a rerun
+          succeeds with 1 row, and Back works.
+      - Service handoff, `:7261` Service Charts:
+        - The handoff carries `service_uid` and 3 binds, and Population shows
+          the exact release.
+        - The scoped Run reports `chart-desk@2.0.0 · 1 declared component`.
+        - Saving and reopening keeps the SQL and binds.
+        - A scoped cancel leaves no late rows.
+      - Workbench journeys:
+        - `:6550` one Run sends exactly one `?/run`. It shows typed headers and
+          the CSV export, and only this tenant's rows. Chart, Details and
+          Profile add no run. The Profile summary carries this run's request
+          id. Graph nodes can be selected, and zoom, fit and pan work. A reload
+          reopens the recorded profile with the run count still 1. An unknown
+          request says "No profile is retained". A cancelled run keeps no rows.
+          A role-less reader gets `WYRD_PERMISSION_403_DENIED_RBAC`.
+        - `:6711` authored SQL and typed binds round-trip through the URL with
+          zero runs.
+        - `:6766` saves and reopens a query and a chart, and a stale save
+          keeps the draft.
+        - `:6879` cancel: the server drops the request from its running list,
+          no late result lands, and the next Run answers.
+        - `:6912` approved board at every width, in light and dark.
+    - Component tests in `crates/wyrd/wyrd-server/wyrd-ui/src/lib/ui-pages.test.ts`:
+      - `:2366` URL state, including the range from handed-off binds.
+      - `:2494` reads: load never runs SQL, a Run is one profiled bounded
+        query, and views read nothing.
+      - `:2634` a partial profile is labelled "Metrics are partial", an
+        operator with no metrics is unknown, and wall time and summed compute
+        are shown separately.
+      - `:2668` failure states for a denied run, a missing recording and an
+        unprofiled failure.
+    - Oracle profile owner, `crates/wyrd/wyrd-testing/tests/bifrost/oracle/profile.rs`:
+      - `profiled_query_reports_and_records_its_own_execution`: one admitted
+        attempt with no rerun; distinct `AggregateExec` nodes and stages;
+        Actual and Estimated basis; a 3 s timeout gives partial coverage with
+        a `NotCompleted` gap; a reopen runs nothing.
+      - `profile_history_requires_reader_authority_and_current_source_rights`:
+        creator, history authority, and source revocation each give
+        `WYRD_VALA_403_QUERY_PROFILE_FORBIDDEN`.
+      - `profile_history_never_retains_an_incomplete_source_set`.
+      - `profile_history_hides_profiles_past_retention`.
+      - `mcp.rs` `agent_profiles_a_query_and_reopens_it_through_mcp`: binds
+        are redacted.
+      - Units `vala-bifrost-redux oracle::profile::tests::*`: distinct nodes,
+        no document when not requested, partial gaps, and complete source
+        permissions only.
+    - Commands, all run on this base after `mise run ts:install`, `ts:build`,
+      `ts:build:testing` and `build:server`:
+      - `mise exec -- scripts/postgres/with-test-postgres.sh -- env WYRD_UI_INTEGRATION=1 pnpm --dir crates/wyrd/wyrd-server/wyrd-ui test src/lib/ui-pages.integration.test.ts -t '^(the Query workbench browses the schema, runs one profiled query per Run, and reopens its profile|the Query workbench keeps authored SQL, typed binds and chart settings across reload and views, reading nothing for them|the Query workbench saves its work as shared queries and charts, reopens them exactly, and keeps a stale draft|the Query workbench cancels an executing query: the server settles it, no late result lands, and the next Run answers|Query matches the approved board at every width in light and dark|authenticated traces and spans|Observe Overview investigates one population and opens each signal with its context|a platform administrator reads Performance and opens a platform trace)$'`
+        → 8 passed, 45 skipped. This run also covers scenario 15's browser
+        journey.
+      - the same runner with `-t '^a Service Charts tab reads only its exact release, saves new charts to the family and registers a new version for a declared edit$'`
+        → 1 passed.
+      - `mise exec -- pnpm --dir crates/wyrd/wyrd-server/wyrd-ui exec vitest run src/lib/ui-pages.test.ts -t 'Query|Performance|platform trace'`
+        → 14 passed. This also covers scenario 15's component tests.
+      - `mise exec -- scripts/postgres/with-test-postgres.sh -- bash -lc "mise run db:migrate:inner && cargo nextest run --locked -p wyrd-testing --test oracle -P journey --run-ignored=all -E 'test(/^profile::|agent_profiles_a_query/)'"`
+        → 5 passed.
+      - `mise exec -- cargo nextest run --locked -p wyrd-server -p vala-bifrost-redux --lib -E 'test(/components::platform::telemetry::/) | test(/oracle::profile::tests::/)'`
+        → 20 passed (5 profile units, plus scenario 15's 15 telemetry units).
+    - Limitations:
+      - The Home "Open in Query" entry points and the rewritten Service Charts
+        tab (scenarios 4–5) belong to the `home` stream and are not in this
+        base. The integrated stream re-verifies the Home and Service Charts
+        handoffs after home merges. The current family-mode Service Charts
+        handoff (`ServiceCharts.svelte:95` always passes the exact
+        `service_uid`) is scenario 5's "Open in Query reports actual scope"
+        obligation and was not touched here.
+      - Open wording question: "Preserve actual SQL, population, chart and
+        resolved range". Under REQ-006 (SQL, typed binds, range, population),
+        every case is proven above. No handoff carries the source chart's
+        visualization (type, axes, unit) into Query's Chart view, and no
+        approved design asks for that. If "chart" means the visualization, it
+        is unimplemented and needs a ruling.
+      - No pre-fix failure applies, because no code changed.
+
 15. **Investigate platform performance without tenant access.** Generate trusted
     server work and read Performance as PlatformCaller. Keep the metrics batch,
     at most one bounded diagnostic trace request and registered TRACE_SUBSYSTEM
@@ -811,6 +1354,92 @@ boundaries, with pure logic tested once at its owner.
     with no tenant joins, payloads, arbitrary SQL/PromQL or projection feedback.
     Reuse existing platform telemetry/producer/privacy journeys and browser owner;
     do not recreate an already-correct sampler/queue/cache. (REQ-020–024.)
+
+    **Evidence (query-platform stream, same base as scenario 14).** No drift
+    was found, and the sampler, outbox, cache and adapter are unchanged.
+    Every assertion below is existing proof, rerun on this base.
+
+    - Trace subsystem selection. The Performance layout
+      (`src/routes/platform/ui/performance/+layout.server.ts`) reads
+      `/telemetry/status`, then at most one streamed `/telemetry/traces/search`
+      (`order: 'slowest', limit: 5`). `src/lib/performance.ts::TRACE_SUBSYSTEM`
+      sets:
+      - `overview: undefined`, so no search runs;
+      - `memory: null`, so the search is unfiltered;
+      - `verification`, `bifrost` and `gateway` to their registered subsystem.
+    - The server search matches a trace when any span in the window belongs
+      to a registered operation of that subsystem
+      (`components/platform/telemetry/traces.rs`, around l.590).
+    - Component tests in `crates/wyrd/wyrd-server/wyrd-ui/src/lib/ui-pages.test.ts`:
+      - `:2949` for every section, with and without a replica: status first,
+        then exactly one metrics batch, and a search everywhere except
+        Overview. The search has no subsystem on Overview and Memory and the
+        section's subsystem elsewhere. The concurrency peak is 1 on Overview
+        and 2 elsewhere.
+      - `:2977` a refusal, an unconfigured backend and a failed panel each
+        show in their own place.
+      - `:3006` stale samples are flagged ("missing data, not zero"). The
+        15 s refresh runs only while the page is visible and stops when it
+        closes.
+      - `:3056` a refresh rereads metrics only, and an explicit action
+        searches once.
+      - `:3077` and `:3099` metrics are not blocked by a pending search, and
+        a rejected search is shown safely.
+      - `:3156` a platform trace reads one bounded page.
+    - Browser journey `ui-pages.integration.test.ts:7664`. The server
+      self-collects and reads a fake Prometheus. The journey covers:
+      - replicas and managed memory against the plan;
+      - replica scoping;
+      - range steps;
+      - the Memory pools and "Process metrics not collected";
+      - a hidden page reading nothing for 20 s;
+      - at most 5 slowest traces, which open as "platform spans only", with a
+        404 for an unknown trace;
+      - a Prometheus failure showing `WYRD_SERVER_503_PLATFORM_TELEMETRY_UNAVAILABLE`
+        in its panels while the traces still render;
+      - a withdrawn `platform_telemetry` permission showing
+        `WYRD_PERMISSION_403_DENIED_RBAC` with zero backend queries.
+    - Server journeys in `crates/wyrd/wyrd-testing/tests/bifrost/server/platform_telemetry.rs`:
+      - `tenant_work_reads_back_as_a_safe_platform_trace`:
+        - injected tenant secrets, traceparent, tracestate, baggage and a fake
+          `x-service-name` are absent;
+        - a missing parent is reported, not filled in;
+        - the HTTP-rooted SQL request is found by a `Bifrost` subsystem search
+          through its registered `bifrost.gate.query` child, and a `Gateway`
+          search leaves it out;
+        - a trace with two remote entries answers once.
+      - `fleet_metrics_are_safe_and_reauthorized_on_every_read`: a withdrawn
+        grant refuses even the cached answer, along with closed labels and
+        bounds.
+      - `a_server_that_does_not_self_collect_stores_no_diagnostics`.
+      - `every_replica_delivers_its_own_diagnostics_through_the_scribe_peer`.
+    - Metric meaning, units `wyrd-server components::platform::telemetry::*`
+      (15):
+      - counters are read through `rate`/`increase`, which absorb resets;
+      - histogram quantiles are taken per replica and `le`;
+      - `an_in_range_total_counts_the_whole_window_once`;
+      - `the_overview_reads_each_source_family_once`, which keeps one fleet
+        population;
+      - `an_old_recent_sample_is_stale`;
+      - `identical_queries_share_one_backend_call` (the cache);
+      - `series_are_bounded`;
+      - `backend_failures_are_unavailable_without_detail`;
+      - `a_search_reads_the_span_window_once`, which checks the subsystem SQL
+        shape for each subsystem.
+    - Commands:
+      - the browser selection and component command recorded under
+        scenario 14 (8 passed; 14 passed);
+      - `mise exec -- scripts/postgres/with-test-postgres.sh -- bash -lc "mise run db:migrate:inner && cargo nextest run --locked -p wyrd-testing --test server -P journey --run-ignored=all -E 'test(/platform_telemetry::/)'"`
+        → 4 passed;
+      - the lib command under scenario 14 → 20 passed.
+    - Limitations:
+      - A positive HTTP-rooted subsystem match is proven at journey level for
+        Bifrost only. Verification and Gateway use the same predicate with a
+        different registered-subsystem constant, covered by
+        `a_search_reads_the_span_window_once`. No verification or Gateway
+        work is generated in the self-collection journey.
+      - Hidden-view cancellation is proven by the paused refresh. No
+        in-flight abort timing is measured.
 
 16. **Prove the connected candidate and visual/navigation behavior.** Record actual
     integrated predecessor revisions and retained/adapted/removed original-task

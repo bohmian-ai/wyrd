@@ -281,6 +281,50 @@ pub(crate) async fn test_state_owners() -> AppStateInner {
     test_owners(test_server_postgres(), test_storage(), test_catalog().await)
 }
 
+/// Server state over `fixture`'s own Postgres, with the shared catalog and a
+/// private local storage root, for a test that seeds rows other tests must not
+/// see.
+///
+/// # Panics
+/// Panics when the storage root cannot be created.
+pub(crate) async fn fixture_state(fixture: &PgFixture) -> AppState {
+    let root = tempfile::tempdir()
+        .expect("storage tempdir")
+        .keep()
+        .join("fixture-storage");
+    std::fs::create_dir_all(&root).expect("storage root creates");
+    test_app_state(
+        Arc::new(ServerPostgres::from_parts(
+            fixture.wyrd_postgres().clone(),
+            fixture.vala_postgres().clone(),
+        )),
+        Arc::new(StorageHandle::new(
+            wyrd_storage::LocalSigner::new(root).expect("local signer creates"),
+        )),
+        test_catalog().await,
+    )
+}
+
+/// A platform administrator's caller holding exactly `permissions`, as the
+/// platform session extractor would hand it to a handler.
+///
+/// # Panics
+/// Panics when a generated UUIDv7 is not a valid request id.
+pub(crate) fn platform_caller(
+    permissions: impl IntoIterator<Item = wyrd_runtime::Permission>,
+) -> crate::components::auth::PlatformCaller {
+    crate::components::auth::PlatformCaller {
+        context: wyrd_runtime::AuthContext::from(wyrd_runtime::PlatformPrincipal::new(
+            wyrd_spec::auth::PrincipalId::new(uuid::Uuid::now_v7()),
+            wyrd_spec::auth::PrincipalKindTag::GlobalAdmin,
+            wyrd_runtime::permission::PermissionSet::from_iter(permissions),
+        )),
+        credential_id: None,
+        browser: None,
+        request_id: wyrd_spec::request_id::RequestId::now_v7(),
+    }
+}
+
 /// A fresh user in the fixture tenant holding exactly `permissions`.
 ///
 /// # Panics

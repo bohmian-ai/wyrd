@@ -438,9 +438,10 @@ class AssetRevisionSummary(TypedDict):
     created_at: str
 
 class AssetRevisionList(TypedDict):
-    """An asset's revisions, newest first."""
+    """One page of at most 50 of an asset's revisions, newest first."""
 
     revisions: list[AssetRevisionSummary]
+    next_cursor: NotRequired[str]
 
 AssetReference = TypedDict(
     "AssetReference",
@@ -454,10 +455,11 @@ AssetReference = TypedDict(
 """One readable asset's current revision (``from``) and the revision of the requested asset it pins."""
 
 class AssetReferenceList(TypedDict):
-    """Visible references, and how many sit in assets the caller cannot read."""
+    """One page of at most 50 readable references, and how many references in assets the caller cannot read are hidden across every page."""
 
     references: list[AssetReference]
     hidden: int
+    next_cursor: NotRequired[str]
 
 class AssetAccessGrant(TypedDict):
     """One explicit grant: a role binding at the asset's scope."""
@@ -555,15 +557,17 @@ class Analytics:
         """
         ...
 
-    def revisions(self, id: str) -> AssetRevisionList:
-        """List one asset's revisions, newest first.
+    def revisions(self, id: str, *, after: str | None = None) -> AssetRevisionList:
+        """List one page of an asset's revisions, newest first.
 
         Args:
             id: the asset id.
+            after: the previous page's ``next_cursor``; the first page when absent.
 
         Raises:
             WyrdError: ``WYRD_ANALYTICS_404_ASSET_NOT_FOUND`` for an asset the
-                caller cannot read; the server's stable code otherwise.
+                caller cannot read, ``WYRD_SPEC_400_VALIDATION`` for an ``after``
+                no page of these revisions returned; the server's stable code otherwise.
 
         """
         ...
@@ -611,15 +615,17 @@ class Analytics:
         """
         ...
 
-    def references(self, id: str) -> AssetReferenceList:
-        """List the readable assets pinning one asset and how many are hidden.
+    def references(self, id: str, *, after: str | None = None) -> AssetReferenceList:
+        """List one page of readable references to an asset and how many are hidden.
 
         Args:
             id: the asset id.
+            after: the previous page's ``next_cursor``; the first page when absent.
 
         Raises:
             WyrdError: ``WYRD_ANALYTICS_404_ASSET_NOT_FOUND`` for an asset the
-                caller cannot read; the server's stable code otherwise.
+                caller cannot read, ``WYRD_SPEC_400_VALIDATION`` for an ``after``
+                no page of these references returned; the server's stable code otherwise.
 
         """
         ...

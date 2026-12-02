@@ -11,6 +11,7 @@
   import { SECTIONS, fmtClock, fmtInt, fmtMoney, fmtWhen, modelPaths, type Draft, type Section } from '$lib/gateway';
   import type { WyrdProblem } from '$lib/server/problem';
   import Refusal from '../Refusal.svelte';
+  import { RolePages } from '../roles.svelte';
   import More from './More.svelte';
   import type { PageData } from './$types';
 
@@ -39,6 +40,11 @@
   let principalsNext = $state(data.principalsNext);
   // svelte-ignore state_referenced_locally -- enforcement's quotas as loaded, then as a budget save answers them
   let quotas = $state(data.quotas);
+  /** The Roles budgets offer: server pages read through the Settings Role picker route, searched by name. */
+  // svelte-ignore state_referenced_locally -- the Settings route is fixed for this tab
+  const roles = new RolePages(to('roles.json'));
+  $effect(() => void roles.search(''));
+  const roleNames = $derived(roles.roles.map((role) => role.name));
   const MODEL_REFS = $derived(modelPaths(deployments));
   const CURRENCY = $derived(data.currency);
 
@@ -187,6 +193,11 @@
     <span class="g" aria-hidden="true">●</span>
     <div class="grow">Each card saves on its own. Enforcement across servers is approximate and can briefly overshoot.</div>
   </div>
+  <div class="pages" data-testid="role-pages">
+    <input class="app-input" type="search" aria-label="Find roles by name" placeholder="Find roles by name" autocomplete="off" oninput={(event) => roles.find(event.currentTarget.value)} />
+    {#if roles.next}<button class="app-control" type="button" onclick={() => roles.more()}>More roles</button>{/if}
+    {#if roles.loading}<span role="status" class="muted small">Loading roles…</span>{:else if roles.problem}<span role="status" class="small"><span class="bad-g">⊘</span> Roles: {roles.problem}</span>{/if}
+  </div>
   {#if principalsNext || deploymentsNext}
     <div class="pages">
       {#if principalsNext}<More list="principals" after={principalsNext} label="More people and services" onpage={(items: typeof principals, cursor) => ((principals = [...principals, ...items.filter((p) => !principals.some((q) => q.id === p.id))]), (principalsNext = cursor))} />{/if}
@@ -250,9 +261,9 @@
               <td>
                 <select class="app-input" bind:value={r.subject} aria-label="Who" aria-invalid={!!errors.budgets[`${r.id}.subject`]}>
                   <option value="tenant">Whole workspace</option>
-                  {#each data.roles as p (p)}<option value="role:{p}">Role: {p}</option>{/each}
+                  {#each roleNames as p (p)}<option value="role:{p}">Role: {p}</option>{/each}
                   {#each principals as p (p.id)}<option value="principal:{p.id}">{p.label}</option>{/each}
-                  {#each extra([r.subject], ['tenant', ...data.roles.map((p) => `role:${p}`), ...principals.map((p) => `principal:${p.id}`)]) as v (v)}<option value={v}>{v.startsWith('role:') ? `Role: ${v.slice(5)}` : principalLabel(v)}</option>{/each}
+                  {#each extra([r.subject], ['tenant', ...roleNames.map((p) => `role:${p}`), ...principals.map((p) => `principal:${p.id}`)]) as v (v)}<option value={v}>{v.startsWith('role:') ? `Role: ${v.slice(5)}` : principalLabel(v)}</option>{/each}
                 </select>
                 {@render err('budgets', `${r.id}.subject`)}
               </td>

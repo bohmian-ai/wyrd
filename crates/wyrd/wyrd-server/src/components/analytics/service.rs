@@ -19,17 +19,19 @@ use futures_util::{StreamExt as _, stream};
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
-use wyrd_runtime::{Action, CardPermissionScope, Permission, PermissionScope, Resource};
+use wyrd_runtime::{
+    Action, CardPermissionScope, Permission, PermissionScope, PermissionSet, Resource,
+};
 use wyrd_spec::analytics::{
     AccessLevel, AnalyticsAsset, AnalyticsAssetKind, AnalyticsAssetList, AnalyticsAssetQuery,
     AnalyticsAssetSummary, AnalyticsAssociation, AnalyticsDefinition, AnalyticsExecution,
     AnalyticsHome, AssetAccess, AssetAccessGrant, AssetAccessList, AssetProvenance, AssetReference,
     AssetReferenceList, AssetRevisionList, AssetRevisionRef, AssetRevisionSummary, BindingContext,
-    ChartDefinition, ChartQuery, CopyAnalyticsAssetRequest, CreateAnalyticsAssetRequest,
-    DashboardDefinition, DashboardExecution, DashboardPanel, DefinitionError,
-    ExecuteAnalyticsRequest, ExecuteDashboardDefinitionRequest, ExecuteDashboardRequest,
-    ExecutedQuery, ExecutionOutcome, ExecutionSelections, ExecutionTarget, GrantAssetAccessRequest,
-    LIST_PAGE_SIZE, ListAnalyticsAssetsQuery, MAX_CONCURRENT_PANEL_READS,
+    COLLECTION_PAGE_SIZE, ChartDefinition, ChartQuery, CopyAnalyticsAssetRequest,
+    CreateAnalyticsAssetRequest, DashboardDefinition, DashboardExecution, DashboardPanel,
+    DefinitionError, ExecuteAnalyticsRequest, ExecuteDashboardDefinitionRequest,
+    ExecuteDashboardRequest, ExecutedQuery, ExecutionOutcome, ExecutionSelections, ExecutionTarget,
+    GrantAssetAccessRequest, LIST_PAGE_SIZE, ListAnalyticsAssetsQuery, MAX_CONCURRENT_PANEL_READS,
     MAX_EXECUTION_DEFINITIONS, MAX_RESULT_ROWS, PanelChart, PanelExecution, PanelLayout,
     QueryDefinition, RangeSpec, ResolvedPopulation, ResolvedRange, SelectAnalyticsHomeRequest,
     SetMaintainerRequest, UpdateAnalyticsAssetRequest, validate_text,
@@ -44,10 +46,11 @@ use wyrd_spec::vala::api::{AuditOutcome, QueryParam};
 use wyrd_sql::TenantConn;
 use wyrd_sql::queries::analytics::{
     AnalyticsAssetRow, AnalyticsPinRow, AnalyticsRevisionRow, AssetListFilter, NewAsset,
-    NewRevision, Visible, analytics_asset_at, analytics_asset_query, analytics_pins,
-    analytics_referencing, analytics_revisions, append_revision, archive_analytics_asset,
-    home_selection, insert_asset, latest_family_dashboard, list_analytics_assets, reset_home,
-    select_home, set_analytics_maintainer,
+    NewRevision, ReadableReferrers, Visible, analytics_asset_at, analytics_asset_query,
+    analytics_hidden_references, analytics_pins, analytics_references, analytics_revisions,
+    append_revision, archive_analytics_asset, home_selection, insert_asset,
+    latest_family_dashboard, list_analytics_assets, reset_home, select_home,
+    set_analytics_maintainer,
 };
 use wyrd_sql::queries::auth::{
     ScopeBindingRow, SubjectColumns, advance_authorization_revision, delete_scope_binding,
@@ -72,6 +75,21 @@ const DEFAULT_RANGE: &str = "1h";
 /// Default range of a family dashboard created to place its first chart,
 /// the range a Service Charts tab reads.
 const FAMILY_DASHBOARD_RANGE: &str = "24h";
+
+/// The collection a revision cursor continues.
+const REVISIONS_CURSOR: &str = "revisions";
+
+/// The collection a reference cursor continues.
+const REFERENCES_CURSOR: &str = "references";
+
+/// Rows one collection page reads: one past the page, to know whether
+/// another follows.
+///
+/// # Errors
+/// Never in practice: the page size fits `i64`.
+fn page_read() -> Result<i64, WyrdErrorResponse> {
+    i64::try_from(COLLECTION_PAGE_SIZE + 1).map_err(internal)
+}
 
 /// The built-in roles whose bindings at an asset's scope are its grants.
 const ANALYTICS_ROLES: [&str; 3] = [
@@ -152,6 +170,33 @@ fn on_card(action: Action, scope: CardPermissionScope) -> Permission {
 fn family(association: &AnalyticsAssociation) -> CardPermissionScope {
     let AnalyticsAssociation::ServiceFamily { name } = association;
     CardPermissionScope::family(CardKind::Service, name.clone())
+}
+
+/// The owned bindings of [`ReadableReferrers`] for one caller.
+struct Referrers {
+    /// The caller, as maintainer.
+    maintainer: Uuid,
+    /// Tenant-wide analytics authority.
+    every_asset: bool,
+    /// Assets an asset grant admits.
+    assets: Vec<Uuid>,
+    /// Tenant-wide Card authority over every Service family.
+    every_family: bool,
+    /// Service families a full-family Card grant admits.
+    families: Vec<String>,
+}
+
+impl Referrers {
+    /// Borrow as the reference reads' bindings.
+    fn bind(&self) -> ReadableReferrers<'_> {
+        ReadableReferrers {
+            maintainer: self.maintainer,
+            every_asset: self.every_asset,
+            assets: &self.assets,
+            every_family: self.every_family,
+            families: &self.families,
+        }
+    }
 }
 
 /// One loaded asset with the caller's decided access.
@@ -351,12 +396,13 @@ impl<'a> Analytics<'a> {
     /// The Service version refusal and an internal error.
     fn access(
         &self,
-        row: &AnalyticsAssetRow,
+        id: Uuid,
+        maintainer: Uuid,
         association: Option<&AnalyticsAssociation>,
         version: Option<&CardPermissionScope>,
     ) -> Result<AssetAccess, WyrdErrorResponse> {
-        let grant = |action| on_asset(action, row.id).map(|required| self.holds(&required));
-        let maintainer = row.maintainer == self.me();
+        let grant = |action| on_asset(action, id).map(|required| self.holds(&required));
+        let maintainer = maintainer == self.me();
         let (family_read, family_write) =
             association.map(family).map_or((false, false), |family| {
                 let viewing = version.filter(|version| family.covers(version));
@@ -401,7 +447,7 @@ impl<'a> Analytics<'a> {
             return Err(not_found(id));
         };
         let association = association_of(&row)?;
-        let access = self.access(&row, association.as_ref(), version)?;
+        let access = self.access(row.id, row.maintainer, association.as_ref(), version)?;
         self.record(operation, &resource, &required, access.read);
         if !access.read {
             return Err(not_found(id));
@@ -789,6 +835,78 @@ impl<'a> Analytics<'a> {
         Some((granted, Some(families)))
     }
 
+    /// The referencing assets the caller may read: exactly the assets
+    /// [`Self::access`] admits with no viewed version, as the bindings of
+    /// the reference reads.
+    ///
+    /// Candidate asset ids and Service families are those any grant or
+    /// ceiling names; each is kept only when [`Self::holds`] admits it, so
+    /// every ceiling applies. An exact-version Card grant covers no family,
+    /// so it admits nothing here.
+    fn readable_referrers(&self) -> Referrers {
+        let all = |resource: Resource, action: &Action| Permission {
+            resource,
+            action: action.clone(),
+            scope: PermissionScope::All,
+        };
+        let asset_actions = [Action::Read, Action::Write, Action::ManageAccess];
+        let card_actions = [Action::Read, Action::Write];
+        let authority = &self.caller.principal.effective_permissions;
+        let named = || {
+            std::iter::once(authority.grants())
+                .chain(authority.ceilings().iter().map(|ceiling| &**ceiling))
+                .flat_map(PermissionSet::iter)
+        };
+        let assets: BTreeSet<AnalyticsAssetId> = named()
+            .filter_map(|granted| match &granted.scope {
+                PermissionScope::Analytics(id) => Some(*id),
+                _ => None,
+            })
+            .collect();
+        let families: BTreeSet<CardName> = named()
+            .filter_map(|granted| match &granted.scope {
+                PermissionScope::Card(scope @ CardPermissionScope::Family { .. })
+                    if *scope.kind() == CardKind::Service =>
+                {
+                    Some(scope.name().clone())
+                }
+                _ => None,
+            })
+            .collect();
+        Referrers {
+            maintainer: self.me(),
+            every_asset: asset_actions
+                .iter()
+                .any(|action| self.holds(&all(Resource::Analytics, action))),
+            assets: assets
+                .into_iter()
+                .filter(|id| {
+                    asset_actions.iter().any(|action| {
+                        self.holds(&Permission {
+                            resource: Resource::Analytics,
+                            action: action.clone(),
+                            scope: PermissionScope::Analytics(*id),
+                        })
+                    })
+                })
+                .map(|id| id.as_uuid())
+                .collect(),
+            every_family: card_actions
+                .iter()
+                .any(|action| self.holds(&all(Resource::Cards, action))),
+            families: families
+                .into_iter()
+                .filter(|name| {
+                    let family = CardPermissionScope::family(CardKind::Service, name.clone());
+                    card_actions
+                        .iter()
+                        .any(|action| self.holds(&on_card(action.clone(), family.clone())))
+                })
+                .map(|name| name.as_str().to_owned())
+                .collect(),
+        }
+    }
+
     /// List one page of assets the caller may read.
     ///
     /// The caller's possible reads are predicates of the one listing
@@ -852,7 +970,12 @@ impl<'a> Analytics<'a> {
         let mut assets = Vec::new();
         for row in rows {
             let association = association_of(&row)?;
-            let access = self.access(&row, association.as_ref(), viewed.as_ref())?;
+            let access = self.access(
+                row.id,
+                row.maintainer,
+                association.as_ref(),
+                viewed.as_ref(),
+            )?;
             if access.read {
                 assets.push(self.summary(&Loaded {
                     row,
@@ -1588,16 +1711,71 @@ impl<'a> Analytics<'a> {
         conn.commit().await.map_err(internal)
     }
 
-    /// List one readable asset's revisions.
+    /// The cursor continuing `collection` of asset `id` after `position`,
+    /// bound to the caller's tenant.
+    fn page_cursor(&self, collection: &str, id: Uuid, position: &str) -> String {
+        format!(
+            "{collection}.{}.{id}.{position}",
+            self.caller.data_tenant_id
+        )
+    }
+
+    /// The position a cursor of `collection` of asset `id` names.
     ///
     /// # Errors
-    /// The read refusal and an internal error.
-    pub(crate) async fn revisions(&self, id: Uuid) -> Result<AssetRevisionList, WyrdErrorResponse> {
+    /// `WYRD_SPEC_400_VALIDATION` for a cursor no page of that collection of
+    /// that asset in this tenant returned.
+    fn page_position<T>(
+        &self,
+        cursor: &str,
+        collection: &str,
+        id: Uuid,
+        parse: impl FnOnce(&str) -> Option<T>,
+    ) -> Result<T, WyrdErrorResponse> {
+        cursor
+            .strip_prefix(&self.page_cursor(collection, id, ""))
+            .and_then(parse)
+            .ok_or_else(|| {
+                WyrdErrorResponse::from(WyrdError::Validation {
+                    message: "after is not a next_cursor this list returned".to_owned(),
+                    details: json!({ "field": "after" }),
+                })
+            })
+    }
+
+    /// One page of at most [`COLLECTION_PAGE_SIZE`] of the asset's
+    /// revisions, newest first, before the revision `after` names.
+    ///
+    /// # Errors
+    /// `WYRD_SPEC_400_VALIDATION` for an `after` no page returned, the read
+    /// refusal and an internal error.
+    pub(crate) async fn revisions(
+        &self,
+        id: Uuid,
+        after: Option<&str>,
+    ) -> Result<AssetRevisionList, WyrdErrorResponse> {
+        let before = after
+            .map(|cursor| {
+                self.page_position(cursor, REVISIONS_CURSOR, id, |position| {
+                    position.parse::<u32>().ok()
+                })
+            })
+            .transpose()?
+            .map(stored)
+            .transpose()?;
         let mut conn = tenant_conn(self.state, self.caller).await?;
         self.load(&mut conn, id, "analytics.asset.revisions", None)
             .await?;
-        let rows = analytics_revisions(&mut conn, id).await.map_err(internal)?;
+        let mut rows = analytics_revisions(&mut conn, id, before, page_read()?)
+            .await
+            .map_err(internal)?;
         conn.commit().await.map_err(internal)?;
+        let more = rows.len() > COLLECTION_PAGE_SIZE;
+        rows.truncate(COLLECTION_PAGE_SIZE);
+        let next_cursor = more
+            .then(|| rows.last())
+            .flatten()
+            .map(|row| self.page_cursor(REVISIONS_CURSOR, id, &row.revision.to_string()));
         let revisions = rows
             .into_iter()
             .map(|row| {
@@ -1609,51 +1787,97 @@ impl<'a> Analytics<'a> {
                 })
             })
             .collect::<Result<_, WyrdErrorResponse>>()?;
-        Ok(AssetRevisionList { revisions })
+        Ok(AssetRevisionList {
+            revisions,
+            next_cursor,
+        })
     }
 
-    /// Readable assets whose current revision pins the asset.
+    /// One page of at most [`COLLECTION_PAGE_SIZE`] readable references to
+    /// the asset from current revisions, by referencing asset id and pinned
+    /// revision after the pair `after` names, with the count of every
+    /// reference from assets the caller cannot read.
+    ///
+    /// Readability is decided before the page is read, so unreadable
+    /// references never shorten it; each returned row is still checked
+    /// against [`Self::access`].
     ///
     /// # Errors
-    /// The read refusal and an internal error.
+    /// `WYRD_SPEC_400_VALIDATION` for an `after` no page returned, the read
+    /// refusal, and an internal error, including a returned row the caller
+    /// cannot read.
     pub(crate) async fn references(
         &self,
         id: Uuid,
+        after: Option<&str>,
     ) -> Result<AssetReferenceList, WyrdErrorResponse> {
+        let after = after
+            .map(|cursor| {
+                self.page_position(cursor, REFERENCES_CURSOR, id, |position| {
+                    let (from, revision) = position.split_once('.')?;
+                    Some((
+                        Uuid::parse_str(from).ok()?,
+                        i32::try_from(revision.parse::<u32>().ok()?).ok()?,
+                    ))
+                })
+            })
+            .transpose()?;
         let mut conn = tenant_conn(self.state, self.caller).await?;
         self.load(&mut conn, id, "analytics.asset.references", None)
             .await?;
-        let rows = analytics_referencing(&mut conn, id)
+        let readable = self.readable_referrers();
+        let mut rows = analytics_references(&mut conn, id, readable.bind(), after, page_read()?)
+            .await
+            .map_err(internal)?;
+        let hidden = analytics_hidden_references(&mut conn, id, readable.bind())
             .await
             .map_err(internal)?;
         conn.commit().await.map_err(internal)?;
-        let mut references = Vec::new();
-        let mut hidden = 0;
-        for row in rows {
-            let association = row
-                .asset
-                .service_family
-                .as_deref()
-                .and_then(|name| CardName::new(name).ok())
-                .map(|name| AnalyticsAssociation::ServiceFamily { name });
-            if !self.access(&row.asset, association.as_ref(), None)?.read {
-                hidden += 1;
-                continue;
-            }
-            references.push(AssetReference {
-                from: AssetRevisionRef {
-                    id: AnalyticsAssetId::new(row.asset.id).map_err(internal)?,
-                    revision: wire(row.asset.current_revision)?,
-                },
-                kind: kind_of(&row.asset.kind)?,
-                title: row.asset.title,
-                pinned: AssetRevisionRef {
-                    id: AnalyticsAssetId::new(id).map_err(internal)?,
-                    revision: wire(row.target_revision)?,
-                },
-            });
-        }
-        Ok(AssetReferenceList { references, hidden })
+        let more = rows.len() > COLLECTION_PAGE_SIZE;
+        rows.truncate(COLLECTION_PAGE_SIZE);
+        let next_cursor = more.then(|| rows.last()).flatten().map(|row| {
+            self.page_cursor(
+                REFERENCES_CURSOR,
+                id,
+                &format!("{}.{}", row.id, row.target_revision),
+            )
+        });
+        let references = rows
+            .into_iter()
+            .map(|row| {
+                let association = row
+                    .service_family
+                    .as_deref()
+                    .map(|name| {
+                        CardName::new(name).map(|name| AnalyticsAssociation::ServiceFamily { name })
+                    })
+                    .transpose()
+                    .map_err(internal)?;
+                if !self
+                    .access(row.id, row.maintainer, association.as_ref(), None)?
+                    .read
+                {
+                    return Err(internal("a reference page returned an unreadable asset"));
+                }
+                Ok(AssetReference {
+                    from: AssetRevisionRef {
+                        id: AnalyticsAssetId::new(row.id).map_err(internal)?,
+                        revision: wire(row.current_revision)?,
+                    },
+                    kind: kind_of(&row.kind)?,
+                    title: row.title,
+                    pinned: AssetRevisionRef {
+                        id: AnalyticsAssetId::new(id).map_err(internal)?,
+                        revision: wire(row.target_revision)?,
+                    },
+                })
+            })
+            .collect::<Result<_, WyrdErrorResponse>>()?;
+        Ok(AssetReferenceList {
+            references,
+            hidden: u32::try_from(hidden).map_err(internal)?,
+            next_cursor,
+        })
     }
 
     /// The access list of one loaded asset with one page of its grants, at

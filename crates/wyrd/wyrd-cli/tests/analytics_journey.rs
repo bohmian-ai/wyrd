@@ -83,9 +83,9 @@ mod pg_tests {
         );
     }
 
-    /// An engineer saves, revises, reads, runs and archives analytics through
-    /// the shipped binary; a stale save and a caller without query access are
-    /// refused with their stable codes.
+    /// An engineer saves, revises, reads, pages, runs and archives analytics
+    /// through the shipped binary; a stale save, a foreign cursor and a
+    /// caller without query access are refused with their stable codes.
     ///
     /// # Panics
     /// Panics when a command fails, prints an unexpected view, or is not
@@ -186,6 +186,24 @@ mod pg_tests {
             &analytics(&["revisions", "--id", &id], &base, &editor).await,
         );
         assert_eq!(revisions["revisions"].as_array().map(Vec::len), Some(2));
+        assert!(revisions.get("next_cursor").is_none(), "{revisions}");
+        let references = json(
+            "references",
+            &analytics(&["references", "--id", &id], &base, &editor).await,
+        );
+        assert_eq!(
+            references["references"][0]["from"]["id"],
+            chart["summary"]["id"]
+        );
+        assert_eq!(references["hidden"], 0);
+        assert!(references.get("next_cursor").is_none(), "{references}");
+        for verb in ["revisions", "references"] {
+            failed_with(
+                "a cursor no page returned",
+                &analytics(&[verb, "--id", &id, "--after", "nope"], &base, &editor).await,
+                "WYRD_SPEC_400_VALIDATION",
+            );
+        }
 
         let run = body(
             dir.path(),

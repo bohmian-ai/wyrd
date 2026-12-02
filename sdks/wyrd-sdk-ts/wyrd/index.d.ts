@@ -46,12 +46,13 @@ export declare class NativeAnalytics {
    */
   revision(id: string, revision: number): Promise<NativeLifecycleResult>
   /**
-   * Lists one asset's revisions.
+   * Lists the page of one asset's revisions a serialized
+   * `AssetPageQuery` names, newest first.
    *
    * # Errors
    * See the impl note.
    */
-  revisions(id: string): Promise<NativeLifecycleResult>
+  revisions(id: string, queryJson: string): Promise<NativeLifecycleResult>
   /**
    * Saves a new revision from a serialized `UpdateAnalyticsAssetRequest`.
    *
@@ -74,12 +75,13 @@ export declare class NativeAnalytics {
    */
   archive(id: string): Promise<NativeLifecycleResult>
   /**
-   * Lists the readable assets pinning one asset.
+   * Lists the page of readable references to one asset a serialized
+   * `AssetPageQuery` names, with the hidden count.
    *
    * # Errors
    * See the impl note.
    */
-  references(id: string): Promise<NativeLifecycleResult>
+  references(id: string, queryJson: string): Promise<NativeLifecycleResult>
   /**
    * Shows one asset's maintainer, association and the page of explicit
    * grants a serialized `ListAssetAccessQuery` names.
@@ -1387,24 +1389,26 @@ export declare class NativePrincipals {
    */
   list(queryJson: string): Promise<NativeLifecycleResult>
   /**
-   * Reads one account's current access: its bindings, their sources, and
-   * the permissions they compile to.
+   * Reads one account's current access: the page of bindings a
+   * serialized `AccessQuery` names, their sources, and the permissions
+   * every binding compiles to.
    *
    * # Errors
    *
    * Returns a napi error only when the response cannot be serialized; a
    * malformed argument or server refusal is returned in the result.
    */
-  access(principalId: string): Promise<NativeLifecycleResult>
+  access(principalId: string, queryJson: string): Promise<NativeLifecycleResult>
   /**
-   * Lists every role and its operations.
+   * Lists the page of roles and their operations a serialized
+   * `RoleQuery` names.
    *
    * # Errors
    *
    * Returns a napi error only when the response cannot be serialized; a
    * malformed argument or server refusal is returned in the result.
    */
-  roles(): Promise<NativeLifecycleResult>
+  roles(queryJson: string): Promise<NativeLifecycleResult>
   /**
    * Creates or replaces a custom role from a serialized `PutRoleRequest`.
    *

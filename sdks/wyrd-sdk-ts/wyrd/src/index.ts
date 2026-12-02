@@ -32,6 +32,7 @@ import type {
   AnalyticsExecution,
   AnalyticsHome,
   AssetAccessList,
+  AssetPageQuery,
   AssetReferenceList,
   AssetRevisionList,
   CopyAnalyticsAssetRequest,
@@ -172,6 +173,7 @@ import type {
   RegisteredVerifierCard,
   DeclarationReceipt,
   AccessGrant,
+  AccessQuery,
   AccessSummary,
   BindingSubject,
   CreateGroupRequest,
@@ -187,6 +189,7 @@ import type {
   RoleBindingQuery,
   RoleBindingView,
   RoleList,
+  RoleQuery,
   RoleView,
   ScopedRoleAssignment,
   RevokePrincipalRequest,
@@ -298,6 +301,7 @@ export type {
   AnalyticsExecution,
   AnalyticsHome,
   AssetAccessList,
+  AssetPageQuery,
   AssetReferenceList,
   AssetRevisionList,
   CopyAnalyticsAssetRequest,
@@ -424,6 +428,7 @@ export type {
   QueryTerminal,
   DeclarationReceipt,
   AccessGrant,
+  AccessQuery,
   AccessSummary,
   BindingSubject,
   CreateGroupRequest,
@@ -439,6 +444,7 @@ export type {
   RoleBindingQuery,
   RoleBindingView,
   RoleList,
+  RoleQuery,
   RoleView,
   ScopedRoleAssignment,
   RevokePrincipalRequest,
@@ -2486,14 +2492,17 @@ export class Analytics {
   }
 
   /**
-   * List one asset's revisions, newest first.
+   * List one page of an asset's revisions, newest first.
    *
    * @param id - The asset id.
-   * @returns The revision summaries.
-   * @throws {@link WyrdError} when the asset is not readable.
+   * @param query - `after`, the previous page's `next_cursor`; the first page when absent.
+   * @returns At most 50 revision summaries and `next_cursor` when more remain.
+   * @throws {@link WyrdError} when the asset is not readable or `after` is not a returned cursor.
    */
-  async revisions(id: string): Promise<AssetRevisionList> {
-    return lifecycleValue<AssetRevisionList>(await this.#native.revisions(id));
+  async revisions(id: string, query: AssetPageQuery = {}): Promise<AssetRevisionList> {
+    return lifecycleValue<AssetRevisionList>(
+      await this.#native.revisions(id, JSON.stringify(query)),
+    );
   }
 
   /**
@@ -2533,14 +2542,18 @@ export class Analytics {
   }
 
   /**
-   * List the readable assets pinning one asset and how many are hidden.
+   * List one page of readable references to an asset and how many
+   * references in unreadable assets are hidden across every page.
    *
    * @param id - The asset id.
-   * @returns The references.
-   * @throws {@link WyrdError} when the asset is not readable.
+   * @param query - `after`, the previous page's `next_cursor`; the first page when absent.
+   * @returns At most 50 references, the hidden count and `next_cursor` when more remain.
+   * @throws {@link WyrdError} when the asset is not readable or `after` is not a returned cursor.
    */
-  async references(id: string): Promise<AssetReferenceList> {
-    return lifecycleValue<AssetReferenceList>(await this.#native.references(id));
+  async references(id: string, query: AssetPageQuery = {}): Promise<AssetReferenceList> {
+    return lifecycleValue<AssetReferenceList>(
+      await this.#native.references(id, JSON.stringify(query)),
+    );
   }
 
   /**
@@ -3050,25 +3063,29 @@ export class Principals {
   }
 
   /**
-   * One account's current access: each binding, its source, and the scoped
-   * permissions it compiles to; requires `service_accounts:write`.
+   * One account's current access: one page of at most 50 bindings with their
+   * sources, and the scoped permissions every binding compiles to; requires
+   * `service_accounts:write`.
    *
    * @param principalId - The account to read.
-   * @returns Its grants and their combined permissions.
-   * @throws {@link WyrdError} for an account that is not assignable, or a transport or authorization failure.
+   * @param query - `after`, the previous page's `next_cursor` for this account.
+   * @returns The grant page, its `next_cursor`, and the combined permissions.
+   * @throws {@link WyrdError} for an account that is not assignable, a cursor of another account, or a transport or authorization failure.
    */
-  async access(principalId: string): Promise<AccessSummary> {
-    return lifecycleValue(await this.#native.access(principalId));
+  async access(principalId: string, query: AccessQuery = {}): Promise<AccessSummary> {
+    return lifecycleValue(await this.#native.access(principalId, JSON.stringify(query)));
   }
 
   /**
-   * Every role and the operations it bundles; requires `service_accounts:write`.
+   * One page of at most 50 roles and the operations they bundle, in name
+   * order; requires `service_accounts:write`.
    *
-   * @returns The roles ordered by name.
-   * @throws {@link WyrdError} for a transport or authorization failure.
+   * @param query - Optional name prefix `q`, exact `name`, or `after` cursor.
+   * @returns The roles and the `next_cursor` of the following page.
+   * @throws {@link WyrdError} for `name` beside `q` or `after`, a cursor of another search, or a transport or authorization failure.
    */
-  async roles(): Promise<RoleList> {
-    return lifecycleValue(await this.#native.roles());
+  async roles(query: RoleQuery = {}): Promise<RoleList> {
+    return lifecycleValue(await this.#native.roles(JSON.stringify(query)));
   }
 
   /**

@@ -114,13 +114,14 @@ struct AssetBodyArgs<T> {
     request: T,
 }
 
-/// Arguments of `analytics.access`.
+/// Arguments of `analytics.revisions`, `analytics.references` and
+/// `analytics.access`: one asset and the page of its collection to read.
 #[derive(Debug, serde::Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-struct AccessArgs {
+struct PageArgs {
     /// Asset id from `analytics.list`.
     id: AnalyticsAssetId,
-    /// The previous page's `next_cursor`; the first page of grants when absent.
+    /// The previous page's `next_cursor`; the first page when absent.
     #[serde(default)]
     after: Option<String>,
 }
@@ -153,20 +154,23 @@ pub(super) fn descriptors_unscoped() -> Vec<Tool> {
              asset the caller cannot read is reported as not found.",
             true,
         ),
-        tool::<IdArgs, AssetRevisionList>(
+        tool::<PageArgs, AssetRevisionList>(
             REVISIONS,
             "List an asset's revisions",
-            "List one asset's immutable revisions, newest first.",
+            "List one page of at most 50 of one asset's immutable revisions, newest first; pass \
+             `next_cursor` as `after` for the next page.",
             true,
         ),
-        tool::<IdArgs, AssetReferenceList>(
+        tool::<PageArgs, AssetReferenceList>(
             REFERENCES,
             "List an asset's references",
-            "List the readable charts and dashboards pinning one asset, and how many unreadable \
-             ones also pin it.",
+            "List one page of at most 50 readable references to one asset from the current \
+             revisions of charts and dashboards, by referencing asset id and pinned revision, \
+             and how many references in unreadable assets are hidden across all pages; pass \
+             `next_cursor` as `after` for the next page.",
             true,
         ),
-        tool::<AccessArgs, AssetAccessList>(
+        tool::<PageArgs, AssetAccessList>(
             ACCESS,
             "Show an asset's access",
             "Show one asset's maintainer, Service association and one page of explicit grants, \
@@ -294,15 +298,15 @@ impl WyrdMcpHandler {
                 structured(&analytics.get(id.as_uuid(), revision).await?)
             }
             REVISIONS => {
-                let IdArgs { id } = args(arguments, name)?;
-                structured(&analytics.revisions(id.as_uuid()).await?)
+                let PageArgs { id, after } = args(arguments, name)?;
+                structured(&analytics.revisions(id.as_uuid(), after.as_deref()).await?)
             }
             REFERENCES => {
-                let IdArgs { id } = args(arguments, name)?;
-                structured(&analytics.references(id.as_uuid()).await?)
+                let PageArgs { id, after } = args(arguments, name)?;
+                structured(&analytics.references(id.as_uuid(), after.as_deref()).await?)
             }
             ACCESS => {
-                let AccessArgs { id, after } = args(arguments, name)?;
+                let PageArgs { id, after } = args(arguments, name)?;
                 structured(
                     &analytics
                         .access_list(id.as_uuid(), after.as_deref())

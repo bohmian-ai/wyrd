@@ -94,8 +94,8 @@ A token already minted from a revoked credential lapses within five minutes.
 
 | Tool | Permission | Input → output | Purpose |
 | --- | --- | --- | --- |
-| `principals.access` | `service_accounts:write` | `{principal_id}` → AccessSummary | Read an account's grants, their sources, and combined permissions |
-| `principals.list_roles` | `service_accounts:write` | `{}` → RoleList | List built-in and custom roles |
+| `principals.access` | `service_accounts:write` | `{principal_id, after?}` → AccessSummary | Read one page of an account's grants and their sources with its complete combined permissions; pass `next_cursor` as `after` for the next page |
+| `principals.list_roles` | `service_accounts:write` | `{q?, name?, after?}` → RoleList | List one page of built-in and custom roles by name prefix `q`, or the one role named exactly `name`; pass `next_cursor` as `after` for the next page |
 | `principals.list_bindings` | `service_accounts:write` | `{principal_id?, group_id?, role?}` → RoleBindingList | List role bindings, optionally for one account, group, or role |
 | `principals.list_groups` | `service_accounts:write` | `{}` → GroupList | List local groups and their members |
 | `principals.put_role` | `*` | `{role, operations}` → RoleView | Create or replace a custom role |
@@ -131,8 +131,8 @@ uses the caller's own data authority; a refused or failed run is its
 | --- | --- | --- | --- |
 | `analytics.list` | read on each asset | ListAnalyticsAssetsQuery → AnalyticsAssetList | List readable queries, charts and dashboards; `service_uid` lists a Service family's assets as viewed in that exact version |
 | `analytics.get` | read | `{id, revision?}` → AnalyticsAsset | Read the current or an exact revision |
-| `analytics.revisions` | read | `{id}` → AssetRevisionList | List immutable revisions, newest first |
-| `analytics.references` | read | `{id}` → AssetReferenceList | List readable assets pinning this one and count hidden ones |
+| `analytics.revisions` | read | `{id, after?}` → AssetRevisionList | List one page of at most 50 immutable revisions, newest first; pass `next_cursor` as `after` |
+| `analytics.references` | read | `{id, after?}` → AssetReferenceList | List one page of at most 50 readable references by referencing asset and pinned revision; `hidden` counts every reference in an unreadable asset, whatever the page; pass `next_cursor` as `after` |
 | `analytics.access` | manage | `{id, after?}` → AssetAccessList | Show maintainer, association and one page of at most 100 grants; pass `next_cursor` as `after` |
 | `analytics.execute` | read; the caller's data rights | `{request: ExecuteAnalyticsRequest}` → AnalyticsExecution | Run a saved or draft query or chart |
 | `analytics.execute_dashboard` | read; the caller's data rights | `{id, request: ExecuteDashboardRequest}` → DashboardExecution | Run a dashboard's panels, each with its own outcome |

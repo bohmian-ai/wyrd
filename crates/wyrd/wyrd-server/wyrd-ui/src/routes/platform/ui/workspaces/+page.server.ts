@@ -5,9 +5,14 @@ import type { Actions, PageServerLoad } from './$types';
 /** One workspace as `GET /platform/tenants` lists it. */
 type Tenant = { id: string; slug: string; display_name: string; status: string };
 
-export const load: PageServerLoad = async ({ locals }) => {
-  const { tenants } = await locals.platformSession!.json<{ tenants: Tenant[] }>('GET', '/tenants');
-  return { tenants };
+/** One bounded page of workspaces, newest first, resumed from `?after=`. */
+export const load: PageServerLoad = async ({ locals, url }) => {
+  const after = url.searchParams.get('after');
+  const { tenants, next } = await locals.platformSession!.json<{ tenants: Tenant[]; next?: string | null }>(
+    'GET',
+    `/tenants?limit=100${after ? `&after=${encodeURIComponent(after)}` : ''}`
+  );
+  return { tenants, next: next ?? null };
 };
 
 export const actions: Actions = {

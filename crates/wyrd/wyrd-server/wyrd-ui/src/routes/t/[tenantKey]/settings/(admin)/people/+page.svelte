@@ -35,7 +35,7 @@
   /** This page with `changes` applied to its query; `null` removes a key. Drawers and paging never carry over. */
   function href(changes: Record<string, string | null>) {
     const next = new URLSearchParams(params);
-    for (const key of ['drawer', 'person', 'after']) next.delete(key);
+    for (const key of ['drawer', 'person', 'after', 'grants']) next.delete(key);
     for (const [key, value] of Object.entries(changes)) {
       if (value === null) next.delete(key);
       else next.set(key, value);
@@ -43,9 +43,9 @@
     const query = next.toString();
     return `${page.url.pathname}${query ? `?${query}` : ''}`;
   }
-  /** A form action that keeps the page's query when the form posts without JavaScript. */
+  /** A form action that keeps the page's query, but for the grant page, when the form posts without JavaScript. */
   const action = (name: string) => {
-    const kept = [...params].filter(([key]) => !key.startsWith('/'));
+    const kept = [...params].filter(([key]) => !key.startsWith('/') && key !== 'grants');
     return `?/${name}${kept.length ? `&${new URLSearchParams(kept)}` : ''}`;
   };
   const scoped = (assignment: { role: string; scope: CardTypes.PermissionScope }) => assignment.role + (assignment.scope === 'all' ? '' : ' · scoped');
@@ -153,7 +153,7 @@
           <textarea id="emails" class="app-input" name="recipients" rows="4" required autocomplete="off" placeholder="dana@example.test, omar@example.test"></textarea>
           <span class="hint">Separate with commas or new lines. Each person gets their own link, valid for 24 hours.</span>
         </div>
-        <GrantFields roles={people.roles.filter((one) => one.name !== 'workload')} pick="choices" />
+        <GrantFields pick="choices" exclude={['workload']} initial="viewer" />
         <p class="muted" style="font-size:12px">They choose how to sign in when they accept. Add more roles from their profile later.</p>
       </form>
       {#snippet footer()}
@@ -162,7 +162,7 @@
       {/snippet}
     </Overlay>
   {:else if people.selected}
-    <AccountDrawer {summary} selected={people.selected} roles={people.roles} close={href({})} {action} />
+    <AccountDrawer {summary} selected={people.selected} close={href({})} {action} />
   {/if}
 {/if}
 

@@ -11,11 +11,11 @@ use secrecy::ExposeSecret as _;
 use serde::Deserialize;
 use serde_json::json;
 use wyrd_ai::auth::{
-    AccessSummary, AccountAuthentication, BindingSubject, CreateRoleBindingRequest,
+    AccessQuery, AccessSummary, AccountAuthentication, BindingSubject, CreateRoleBindingRequest,
     CreateServicePrincipalRequest, CreateUserInvitationRequest, CreateUserRequest,
     CredentialListQuery, GrantSource, PermissionScope, PrincipalId, PrincipalKindTag,
-    PrincipalQuery, Principals, RevokePrincipalRequest, ScopedRoleAssignment, SecretBearer,
-    WorkloadFamily, WorkloadKind, WorkloadRestriction,
+    PrincipalQuery, Principals, RevokePrincipalRequest, RoleQuery, ScopedRoleAssignment,
+    SecretBearer, WorkloadFamily, WorkloadKind, WorkloadRestriction,
 };
 use wyrd_ai::bifrost::{BifrostOptions, QueryParam};
 use wyrd_ai::cards::Cards;
@@ -110,7 +110,10 @@ async fn bound_editor_reaches_the_next_request_until_unbound() {
         .await
         .expect("handle connects");
 
-    let held = principals.access(&principal).await.expect("access reads");
+    let held = principals
+        .access(&principal, &AccessQuery::default())
+        .await
+        .expect("access reads");
     assert_eq!(held.kind, PrincipalKindTag::Service);
     assert_eq!(grants(&held), [("workload", &GrantSource::Direct)]);
     let counted: Vec<Count> =
@@ -138,7 +141,10 @@ async fn bound_editor_reaches_the_next_request_until_unbound() {
         .await
         .expect("a repeat bind succeeds");
     assert_eq!(again.id, granted.id);
-    let held = principals.access(&principal).await.expect("access reads");
+    let held = principals
+        .access(&principal, &AccessQuery::default())
+        .await
+        .expect("access reads");
     assert_eq!(
         grants(&held),
         [
@@ -154,7 +160,10 @@ async fn bound_editor_reaches_the_next_request_until_unbound() {
         .unbind(&granted.id)
         .await
         .expect("the administrator unbinds editor");
-    let held = principals.access(&principal).await.expect("access reads");
+    let held = principals
+        .access(&principal, &AccessQuery::default())
+        .await
+        .expect("access reads");
     assert_eq!(grants(&held), [("workload", &GrantSource::Direct)]);
     let refused = author(&deployment, &key)
         .await
@@ -200,7 +209,10 @@ async fn an_open_stream_stops_once_its_grant_is_removed() {
         .expect("the stream has a first batch")
         .num_rows();
 
-    let held = principals.access(&principal).await.expect("access reads");
+    let held = principals
+        .access(&principal, &AccessQuery::default())
+        .await
+        .expect("access reads");
     principals
         .unbind(&held.grants[0].binding_id)
         .await
@@ -246,8 +258,12 @@ async fn only_a_tenant_admin_assigns_roles() {
     let admin = Principals::connect_with(&deployment.admin())
         .await
         .expect("handle connects");
-    let workload_binding =
-        admin.access(&principal).await.expect("access reads").grants[0].binding_id;
+    let workload_binding = admin
+        .access(&principal, &AccessQuery::default())
+        .await
+        .expect("access reads")
+        .grants[0]
+        .binding_id;
     let principals = Principals::connect_with(&deployment.client(&key))
         .await
         .expect("handle connects");
@@ -291,7 +307,7 @@ async fn administrators_create_and_invite_users() {
         .expect("an administrator creates a User");
     assert_eq!(created.username, "development");
     let access = admin
-        .access(&created.principal_id)
+        .access(&created.principal_id, &AccessQuery::default())
         .await
         .expect("access reads");
     assert_eq!(grants(&access), [("admin", &GrantSource::Direct)]);
@@ -393,7 +409,10 @@ async fn direct_and_idp_user_assignments_coexist() {
         .bind(&bind_all(id, PrincipalKindTag::User, "viewer"))
         .await
         .expect("the administrator binds viewer directly");
-    let access = principals.access(&id).await.expect("access reads");
+    let access = principals
+        .access(&id, &AccessQuery::default())
+        .await
+        .expect("access reads");
     assert_eq!(
         grants(&access),
         [
@@ -405,7 +424,10 @@ async fn direct_and_idp_user_assignments_coexist() {
         .unbind(&granted.id)
         .await
         .expect("the administrator unbinds viewer");
-    let access = principals.access(&id).await.expect("access reads");
+    let access = principals
+        .access(&id, &AccessQuery::default())
+        .await
+        .expect("access reads");
     assert_eq!(grants(&access), [("viewer", &GrantSource::Provider)]);
     deployment.shutdown().await;
 }
@@ -414,7 +436,11 @@ async fn direct_and_idp_user_assignments_coexist() {
 /// pages Role holders with status counts over the whole filter set, and
 /// reads each Role's description and member count; a custom Role's
 /// description is set and cleared through its PUT and a built-in's is
-/// read-only. Another tenant's Role holders appear in neither.
+/// read-only. Another tenant's Role holders appear in neither. Roles page
+/// 50 at a time by literal, case-insensitive name prefix, a cursor continues
+/// only its own search, and an exact name beyond the first page resolves and
+/// is edited. An account's grants page 50 at a time while every page carries
+/// the complete permissions, including those of a later page's grant.
 ///
 /// # Panics
 /// Panics when a step fails or an outcome differs.
@@ -573,7 +599,11 @@ async fn administrators_read_people_roles_and_counts() {
     assert!(none.principals.is_empty());
     assert_eq!(none.counts, PrincipalStatusCounts::default());
 
-    let roles = admin.roles().await.expect("roles list").roles;
+    let roles = admin
+        .roles(&RoleQuery::default())
+        .await
+        .expect("roles list")
+        .roles;
     let reader = roles
         .iter()
         .find(|role| role.name == "ledger_reader")
@@ -589,6 +619,139 @@ async fn administrators_read_people_roles_and_counts() {
         viewer.description.as_deref(),
         Some("Read Cards, executions, artifacts and tables")
     );
+    for index in 0..55 {
+        admin
+            .put_role(
+                &format!("ledger_page_{index:02}"),
+                &PutRoleRequest {
+                    operations: operations.clone(),
+                    description: None,
+                },
+            )
+            .await
+            .expect("a paged role is stored");
+    }
+    let first = admin
+        .roles(&RoleQuery {
+            q: Some("LEDGER_PAGE_".to_owned()),
+            ..RoleQuery::default()
+        })
+        .await
+        .expect("the first matching page lists");
+    assert_eq!(first.roles.len(), 50, "a page holds 50 roles");
+    let after = first.next_cursor.expect("more matching roles remain");
+    let rest = admin
+        .roles(&RoleQuery {
+            q: Some("ledger_page_".to_owned()),
+            after: Some(after.clone()),
+            ..RoleQuery::default()
+        })
+        .await
+        .expect("the next matching page lists");
+    assert_eq!(
+        first
+            .roles
+            .iter()
+            .chain(&rest.roles)
+            .map(|role| role.name.as_str())
+            .collect::<Vec<_>>(),
+        (0..55)
+            .map(|index| format!("ledger_page_{index:02}"))
+            .collect::<Vec<_>>(),
+        "the pages hold every match once, in name order"
+    );
+    assert_eq!(rest.next_cursor, None);
+    let elsewhere = admin
+        .roles(&RoleQuery {
+            q: Some("ledger_".to_owned()),
+            after: Some(after),
+            ..RoleQuery::default()
+        })
+        .await
+        .expect_err("a cursor continues only its own search");
+    assert_eq!(elsewhere.code(), "WYRD_SPEC_400_VALIDATION");
+    let exact = admin
+        .roles(&RoleQuery {
+            name: Some("ledger_page_54".to_owned()),
+            ..RoleQuery::default()
+        })
+        .await
+        .expect("an exact name beyond the first page resolves");
+    assert_eq!(exact.roles.len(), 1);
+    assert_eq!(exact.roles[0].name, "ledger_page_54");
+    let late = admin
+        .put_role(
+            "ledger_page_54",
+            &PutRoleRequest {
+                operations: operations.clone(),
+                description: Some("Edited beyond the first page".to_owned()),
+            },
+        )
+        .await
+        .expect("a role beyond the first page is edited");
+    assert_eq!(
+        late.description.as_deref(),
+        Some("Edited beyond the first page")
+    );
+
+    for family in 0..49 {
+        let scope: PermissionScope = serde_json::from_value(json!({
+            "card": { "family": { "kind": "Prompt", "name": format!("ledger-{family:02}") } }
+        }))
+        .expect("scope parses");
+        admin
+            .bind(&CreateRoleBindingRequest {
+                subject: BindingSubject::Principal {
+                    id: created.principal_id,
+                    kind: PrincipalKindTag::Service,
+                },
+                role: "ledger_reader".to_owned(),
+                scope,
+            })
+            .await
+            .expect("a family grant is bound");
+    }
+    admin
+        .bind(&bind_all(
+            created.principal_id,
+            PrincipalKindTag::Service,
+            "editor",
+        ))
+        .await
+        .expect("a final grant is bound");
+    let page = admin
+        .access(&created.principal_id, &AccessQuery::default())
+        .await
+        .expect("the first grant page reads");
+    assert_eq!(page.grants.len(), 50);
+    let next = admin
+        .access(
+            &created.principal_id,
+            &AccessQuery {
+                after: page.next_cursor.clone(),
+            },
+        )
+        .await
+        .expect("the next grant page reads");
+    assert_eq!(next.next_cursor, None);
+    assert_eq!(
+        grants(&next).last().map(|grant| grant.0),
+        Some("editor"),
+        "the last binding is on the later page"
+    );
+    assert!(grants(&page).iter().all(|grant| grant.0 != "editor"));
+    assert_eq!(
+        page.permissions, next.permissions,
+        "every page carries the complete permissions"
+    );
+    let editor_permissions = &next.grants.last().expect("editor grant").permissions;
+    assert!(
+        editor_permissions
+            .iter()
+            .all(|permission| page.permissions.contains(permission)),
+        "the first page's permissions include a later page's grant"
+    );
+
     let cleared = admin
         .put_role(
             "ledger_reader",
@@ -1352,7 +1515,10 @@ async fn group_custom_and_exact_version_bindings_scope_reads() {
         .await
         .expect("the group is bound");
     assert_eq!(verifiers(&carol).await, ["code-review"]);
-    let held = admin.access(&carol_id).await.expect("access reads");
+    let held = admin
+        .access(&carol_id, &AccessQuery::default())
+        .await
+        .expect("access reads");
     assert!(
         held.grants
             .iter()

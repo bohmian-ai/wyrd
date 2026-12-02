@@ -30,14 +30,32 @@ const links = (issued: IssuedInvitation[]) =>
     expiresAt: invitation.expires_at
   }));
 
+/** Which Roles a Role page holds: a name-ordered page, the page of names starting with `q`, or exactly the Role `name`. */
+export type RoleSelection = { q?: string | null; after?: string | null; name?: string | null };
+
 /**
- * The account drawer's server state for `principalId`: its access summary and,
- * where the server lets this session read them, its key metadata. A key
- * listing the server refuses shows no keys rather than failing the drawer.
+ * One server page of the tenant's Roles, at most 50, with its continuation.
+ * Every Roles view and Role picker reads Roles only through this; none holds
+ * every Role, and the server refuses a cursor from another search.
  */
-export async function account(session: BrowserSession, principalId: string) {
+export function rolePage(session: BrowserSession, { q, after, name }: RoleSelection) {
+  const query = new URLSearchParams();
+  if (q) query.set('q', q);
+  if (after) query.set('after', after);
+  if (name) query.set('name', name);
+  return read<CardTypes.RoleList>(session, `/access/roles${query.size ? `?${query}` : ''}`);
+}
+
+/**
+ * The account drawer's server state for `principalId`: its access summary
+ * with the grant page after `grants` (the first when absent) and, where the
+ * server lets this session read them, its key metadata. The summary's
+ * permissions are complete on every grant page. A key listing the server
+ * refuses shows no keys rather than failing the drawer.
+ */
+export async function account(session: BrowserSession, principalId: string, grants: string | null = null) {
   const [access, keys] = await Promise.all([
-    read<CardTypes.AccessSummary>(session, `/principals/${id(principalId)}/access`),
+    read<CardTypes.AccessSummary>(session, `/principals/${id(principalId)}/access${grants ? `?${new URLSearchParams({ after: grants })}` : ''}`),
     read<CredentialList>(session, `/principals/${id(principalId)}/credentials?limit=50`).catch(() => null)
   ]);
   return { access, keys };

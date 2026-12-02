@@ -3610,7 +3610,10 @@ mod pg_tests {
         let roles = Principals::connect_with(&WyrdClient::from_parts(auth, transport, config.grpc))
             .await
             .expect("principals connect")
-            .roles()
+            .roles(&wyrd_spec::auth::RoleQuery {
+                name: Some("cli_reader".to_owned()),
+                ..wyrd_spec::auth::RoleQuery::default()
+            })
             .await
             .expect("roles read")
             .roles;

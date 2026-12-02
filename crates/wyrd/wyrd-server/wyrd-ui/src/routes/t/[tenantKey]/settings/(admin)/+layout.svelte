@@ -10,13 +10,15 @@
   import type { LayoutProps } from './$types';
   let { data, children }: LayoutProps = $props();
   const base = $derived(`/t/${encodeURIComponent(data.tenant.key)}/settings`);
+  /** A section's count; `unavailable` when the count read failed, never zero. */
+  const count = (key: 'people' | 'services' | 'roles') => (data.counts === 'unavailable' ? 'unavailable' : (data.counts?.[key] ?? null));
   const groups = $derived([
     [
       'Access',
       [
-        ['people', 'People', ICONS.people, data.counts.people],
-        ['service-accounts', 'Service accounts', ICONS.service, data.counts.services],
-        ['roles', 'Roles', ICONS.roles, data.counts.roles]
+        ['people', 'People', ICONS.people, count('people')],
+        ['service-accounts', 'Service accounts', ICONS.service, count('services')],
+        ['roles', 'Roles', ICONS.roles, count('roles')]
       ]
     ],
     [
@@ -48,7 +50,8 @@
           {#each items as [key, label, icon, count] (key)}
             <a href={`${base}/${key}`} aria-current={here(key) ? 'page' : undefined}>
               <Icon d={icon} />{label}
-              {#if count !== null}<span class="count">{count}</span>{/if}
+              {#if count === 'unavailable'}<span class="count" title="Count unavailable" aria-label="count unavailable">–</span>
+              {:else if count !== null}<span class="count">{count}</span>{/if}
             </a>
           {/each}
         </div>

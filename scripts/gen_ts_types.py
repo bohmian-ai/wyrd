@@ -85,6 +85,8 @@ WIRE_ROOTS = [
     "PrincipalQuery",
     "RevokePrincipalRequest",
     # Scoped access administration.
+    "AccessCounts",
+    "AccessQuery",
     "AccessSummary",
     "CreateGroupRequest",
     "CreateRoleBindingRequest",
@@ -93,6 +95,7 @@ WIRE_ROOTS = [
     "RoleBindingList",
     "RoleBindingQuery",
     "RoleList",
+    "RoleQuery",
     "TokenAudience",
     # Gateway.
     "GatewayCapturePolicy",
@@ -171,6 +174,7 @@ WIRE_ROOTS = [
     "AnalyticsExecution",
     "AnalyticsHome",
     "AssetAccessList",
+    "AssetPageQuery",
     "AssetReferenceList",
     "AssetRevisionList",
     "CopyAnalyticsAssetRequest",
@@ -200,6 +204,7 @@ WIRE_ROOTS = [
 # from the Card envelope keeps input optionality; every other definition is
 # only read from a response, so a field the server always serializes is required.
 REQUEST_ROOTS = {
+    "AccessQuery",
     "BifrostQueryRequest",
     "CardLookupRequest",
     "CreateOperatorConnectionRequest",
@@ -217,6 +222,7 @@ REQUEST_ROOTS = {
     "ProviderDeployment",
     "PublicationSelector",
     "RevokePrincipalRequest",
+    "RoleQuery",
     "SaveFindingFeedbackRequest",
     "UpdateOperatorConnectionRequest",
     "UsageQuery",
@@ -230,6 +236,7 @@ REQUEST_ROOTS = {
 # field stays optional without loosening the response.
 SPLIT_REQUEST_ROOTS = {
     "AlterTableRequest",
+    "AssetPageQuery",
     "CopyAnalyticsAssetRequest",
     "CreateAnalyticsAssetRequest",
     "ExecuteAnalyticsRequest",

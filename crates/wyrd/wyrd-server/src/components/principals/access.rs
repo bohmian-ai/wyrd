@@ -9,27 +9,34 @@
 use axum::Json;
 use axum::extract::rejection::{JsonRejection, PathRejection, QueryRejection};
 use axum::extract::{Path, Query, State};
+use base64::Engine as _;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use uuid::Uuid;
 use wyrd_runtime::builtin_roles::BUILTIN_ROLES;
 use wyrd_runtime::{Permission, RoleRef};
 use wyrd_spec::auth::{
-    AccessGrant, AccessSummary, BindingSubject, CreateGroupRequest, CreateRoleBindingRequest,
-    GrantSource, GroupList, GroupMember, GroupView, Operation, PermissionScope, PrincipalId,
-    PrincipalKindTag, PutRoleRequest, RoleBindingList, RoleBindingQuery, RoleBindingView, RoleList,
-    RoleSource, RoleView, ScopedRoleAssignment, compile_binding,
+    ACCESS_GRANT_PAGE_SIZE, AccessCounts, AccessGrant, AccessQuery, AccessSummary, BindingSubject,
+    CreateGroupRequest, CreateRoleBindingRequest, GrantSource, GroupList, GroupMember, GroupView,
+    Operation, PermissionScope, PrincipalId, PrincipalKindTag, PrincipalStatusCounts,
+    PutRoleRequest, ROLE_PAGE_SIZE, RoleBindingList, RoleBindingQuery, RoleBindingView, RoleList,
+    RoleQuery, RoleSource, RoleView, ScopedRoleAssignment, compile_binding,
 };
 use wyrd_spec::error::{WyrdError, WyrdProblem};
 use wyrd_spec::ids::{AccessGroupId, RoleBindingId};
 use wyrd_sql::TenantConn;
 use wyrd_sql::queries::auth::{
-    MembershipRow, RoleBindingRow, RoleListRow, SubjectColumns, advance_authorization_revision,
-    delete_group, delete_group_membership, delete_role, delete_role_binding, insert_group,
+    MembershipRow, RoleBindingRow, RoleRow, RoleSelection, SubjectColumns, access_counts,
+    account_contributions, account_grant_page, advance_authorization_revision, delete_group,
+    delete_group_membership, delete_role, delete_role_binding, insert_group,
     insert_group_membership, insert_role, insert_role_binding, list_group_memberships, list_groups,
-    list_role_bindings, list_roles, role_by_name, set_role_description,
+    list_role_bindings, role_by_id, role_by_name, role_holder_counts, role_page, role_total,
+    set_role_description,
 };
 
-use super::routes::{authorize, internal, invalid, require_assignable, summary, tenant_conn};
+use super::routes::{
+    authorize, internal, invalid, principal_status, require_assignable, tenant_conn,
+};
 use crate::audit;
 use crate::components::auth::Caller;
 use crate::http::error::{WyrdErrorResponse, body_rejection, path_rejection};
@@ -73,16 +80,23 @@ async fn commit_change(
     Ok(())
 }
 
-/// List every role with its operations.
+/// List one page of roles with their operations and holder counts: in name
+/// order, optionally only names starting with `q`, or exactly the role
+/// `name`.
 ///
 /// # Errors
-/// Returns the RBAC denial without principal administration and an internal
-/// error when the read fails or a stored bundle is corrupt.
+/// Returns `WYRD_SPEC_400_VALIDATION` for a malformed query, `name` beside
+/// `q` or `after`, or a cursor this listing did not issue; the RBAC denial
+/// without principal administration; and an internal error when a read fails
+/// or a stored bundle is corrupt.
 #[utoipa::path(
     get,
     path = "/access/roles",
+    params(RoleQuery),
     responses(
-        (status = 200, description = "Roles ordered by name", body = RoleList),
+        (status = 200, description = "One page of roles ordered by name", body = RoleList),
+        (status = 400, description = "Malformed query, name beside q or after, or a foreign \
+          cursor (WYRD_SPEC_400_VALIDATION)", body = WyrdProblem),
         (status = 401, description = "The request carried no usable access token \
           (WYRD_AUTH_401_UNAUTHENTICATED, WYRD_AUTH_401_INVALID_TOKEN, \
           WYRD_AUTH_401_TOKEN_EXPIRED)", body = WyrdProblem),
@@ -97,32 +111,187 @@ async fn commit_change(
 pub(crate) async fn list_access_roles(
     State(state): State<AppState>,
     caller: Caller,
+    query: Result<Query<RoleQuery>, QueryRejection>,
 ) -> Result<Json<RoleList>, WyrdErrorResponse> {
+    let Query(query) = query.map_err(|rejection| {
+        invalid(&rejection.body_text(), json!({ "reason": "query_invalid" }))
+    })?;
+    if query.name.is_some() && (query.q.is_some() || query.after.is_some()) {
+        return Err(invalid(
+            "name selects one role and excludes q and after",
+            json!({ "field": "name" }),
+        ));
+    }
+    let prefix = query.q.as_deref().map(str::to_lowercase);
+    let listing = format!("roles:{}", prefix.as_deref().unwrap_or_default());
     let mut conn = authorize(&state, &caller, "list roles", "auth.role.list", "roles").await?;
-    let rows = list_roles(&mut conn).await.map_err(internal)?;
+    let tenant = conn.data_tenant_id().as_uuid();
+    let after = query
+        .after
+        .as_deref()
+        .map(|raw| ListingCursor::decode(raw, tenant, &listing))
+        .transpose()?;
+    let selection = RoleSelection {
+        prefix: prefix.as_deref(),
+        name: query.name.as_deref(),
+        after: after.as_deref(),
+    };
+    let mut rows = role_page(
+        &mut conn,
+        selection,
+        i64::try_from(ROLE_PAGE_SIZE + 1).expect("the Role page size fits a SQL limit"),
+    )
+    .await
+    .map_err(internal)?;
+    let more = rows.len() > ROLE_PAGE_SIZE;
+    rows.truncate(ROLE_PAGE_SIZE);
+    let ids: Vec<Uuid> = rows.iter().map(|row| row.id).collect();
+    let counts = if ids.is_empty() {
+        Vec::new()
+    } else {
+        role_holder_counts(&mut conn, &ids)
+            .await
+            .map_err(internal)?
+    };
     conn.commit().await.map_err(internal)?;
+    let next_cursor = rows
+        .last()
+        .filter(|_| more)
+        .map(|last| ListingCursor::encode(tenant, &listing, &last.name));
     let roles = rows
         .into_iter()
-        .map(role_view)
+        .map(|row| {
+            let held = counts
+                .iter()
+                .find(|(id, _)| *id == row.id)
+                .map_or(0, |(_, count)| *count);
+            role_view(row, held)
+        })
         .collect::<Result<_, WyrdErrorResponse>>()?;
-    Ok(Json(RoleList { roles }))
+    Ok(Json(RoleList { roles, next_cursor }))
+}
+
+/// Count the tenant's Users and Service accounts by status, and its roles,
+/// for the Settings shell.
+///
+/// # Errors
+/// Returns the RBAC denial without principal administration and an internal
+/// error when a read fails.
+#[utoipa::path(
+    get,
+    path = "/access/counts",
+    responses(
+        (status = 200, description = "Account counts by status and the role total",
+         body = AccessCounts),
+        (status = 401, description = "The request carried no usable access token \
+          (WYRD_AUTH_401_UNAUTHENTICATED, WYRD_AUTH_401_INVALID_TOKEN, \
+          WYRD_AUTH_401_TOKEN_EXPIRED)", body = WyrdProblem),
+        (status = 403, description = "Tenant principal administration required \
+          (WYRD_PERMISSION_403_DENIED_RBAC)", body = WyrdProblem),
+        (status = 500, description = "A tenant store read failed (WYRD_SPEC_500_INTERNAL)",
+         body = WyrdProblem)
+    ),
+    tag = "Access"
+)]
+#[tracing::instrument(level = "info", skip(state, caller))]
+pub(crate) async fn read_access_counts(
+    State(state): State<AppState>,
+    caller: Caller,
+) -> Result<Json<AccessCounts>, WyrdErrorResponse> {
+    let mut conn = authorize(
+        &state,
+        &caller,
+        "read access counts",
+        "auth.access.counts",
+        "principals",
+    )
+    .await?;
+    let accounts = access_counts(&mut conn).await.map_err(internal)?;
+    let roles = role_total(&mut conn).await.map_err(internal)?;
+    conn.commit().await.map_err(internal)?;
+    let count = |n: i64| u64::try_from(n).map_err(internal);
+    Ok(Json(AccessCounts {
+        people: PrincipalStatusCounts {
+            active: count(accounts.users_active)?,
+            suspended: count(accounts.users_suspended)?,
+        },
+        services: PrincipalStatusCounts {
+            active: count(accounts.services_active)?,
+            suspended: count(accounts.services_suspended)?,
+        },
+        roles: count(roles)?,
+    }))
+}
+
+/// Longest accepted listing cursor, in bytes.
+const CURSOR_MAX_BYTES: usize = 512;
+
+/// Where a page of a role or grant listing resumes, bound to the tenant and
+/// to the listing it continues: the role search, or the account whose grants
+/// are listed.
+#[derive(Serialize, Deserialize)]
+struct ListingCursor {
+    /// Tenant the page was read in.
+    t: Uuid,
+    /// Listing the page belongs to.
+    l: String,
+    /// Sort key of the last returned row.
+    k: String,
+}
+
+impl ListingCursor {
+    /// The opaque cursor resuming `listing` after `key`.
+    fn encode(tenant: Uuid, listing: &str, key: &str) -> String {
+        let cursor = Self {
+            t: tenant,
+            l: listing.to_owned(),
+            k: key.to_owned(),
+        };
+        base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .encode(serde_json::to_vec(&cursor).unwrap_or_default())
+    }
+
+    /// The sort key `raw` resumes after, when it continues `listing` in
+    /// `tenant`.
+    ///
+    /// # Errors
+    /// Returns `WYRD_SPEC_400_VALIDATION` for an empty, oversized or
+    /// malformed cursor, or one issued for another tenant or listing.
+    fn decode(raw: &str, tenant: Uuid, listing: &str) -> Result<String, WyrdErrorResponse> {
+        (!raw.is_empty() && raw.len() <= CURSOR_MAX_BYTES)
+            .then(|| {
+                base64::engine::general_purpose::URL_SAFE_NO_PAD
+                    .decode(raw)
+                    .ok()
+            })
+            .flatten()
+            .and_then(|bytes| serde_json::from_slice::<Self>(&bytes).ok())
+            .filter(|cursor| cursor.t == tenant && cursor.l == listing)
+            .map(|cursor| cursor.k)
+            .ok_or_else(|| {
+                invalid(
+                    "cursor is not a continuation of this listing",
+                    json!({ "field": "after" }),
+                )
+            })
+    }
 }
 
 /// Longest custom role description, in characters.
 const ROLE_DESCRIPTION_MAX_CHARS: usize = 200;
 
-/// Project one listed role row onto its wire view.
+/// Project one stored role and its holder count onto its wire view.
 ///
 /// # Errors
 /// Returns an internal error when the stored bundle or count is corrupt.
-fn role_view(row: RoleListRow) -> Result<RoleView, WyrdErrorResponse> {
+fn role_view(row: RoleRow, member_count: i64) -> Result<RoleView, WyrdErrorResponse> {
     Ok(RoleView {
         builtin: is_builtin(&row.name),
         operations: serde_json::from_value(row.permissions).map_err(internal)?,
         id: row.id,
         name: row.name,
         description: row.description,
-        member_count: u64::try_from(row.member_count).map_err(internal)?,
+        member_count: u64::try_from(member_count).map_err(internal)?,
     })
 }
 
@@ -194,14 +363,17 @@ pub(crate) async fn put_access_role(
     set_role_description(&mut conn, id, description)
         .await
         .map_err(internal)?;
-    let stored = list_roles(&mut conn)
+    let stored = role_by_id(&mut conn, id)
         .await
         .map_err(internal)?
-        .into_iter()
-        .find(|row| row.id == id)
-        .ok_or_else(|| internal("the stored role was not listed"))?;
+        .ok_or_else(|| internal("the stored role was not found"))?;
+    let held = role_holder_counts(&mut conn, &[id])
+        .await
+        .map_err(internal)?
+        .first()
+        .map_or(0, |(_, count)| *count);
     commit_change(&state, &caller, conn).await?;
-    role_view(stored).map(Json)
+    role_view(stored, held).map(Json)
 }
 
 /// Delete one custom role that no binding references.
@@ -697,20 +869,26 @@ async fn change_membership(
     Ok(Json(group))
 }
 
-/// One account's current access: every contributing direct, group, and
-/// provider binding with its source, and the combined scoped permissions.
+/// One account's current access: one page of the direct, group and
+/// provider bindings that reach it, with their sources, and the combined
+/// scoped permissions of every such binding.
 ///
 /// # Errors
-/// Returns `WYRD_SPEC_400_VALIDATION` for a malformed id, the RBAC denial
-/// without principal administration, the non-enumerating not-found error, and
-/// an internal error.
+/// Returns `WYRD_SPEC_400_VALIDATION` for a malformed id, query or a cursor
+/// not issued for this account, the RBAC denial without principal
+/// administration, the non-enumerating not-found error, and an internal
+/// error.
 #[utoipa::path(
     get,
     path = "/principals/{principal_id}/access",
-    params(("principal_id" = Uuid, Path, description = "Account whose access to summarize")),
+    params(
+        ("principal_id" = Uuid, Path, description = "Account whose access to summarize"),
+        AccessQuery
+    ),
     responses(
         (status = 200, description = "The account's current access", body = AccessSummary),
-        (status = 400, description = "A path identifier is not a valid UUID \
+        (status = 400, description = "A path identifier is not a valid UUID, the query is \
+          malformed, or after is not a cursor of this account's grants \
           (WYRD_SPEC_400_VALIDATION)", body = WyrdProblem),
         (status = 403, description = "Tenant principal administration required \
           (WYRD_PERMISSION_403_DENIED_RBAC)", body = WyrdProblem),
@@ -726,8 +904,12 @@ pub(crate) async fn principal_access(
     State(state): State<AppState>,
     caller: Caller,
     principal_id: Result<Path<Uuid>, PathRejection>,
+    query: Result<Query<AccessQuery>, QueryRejection>,
 ) -> Result<Json<AccessSummary>, WyrdErrorResponse> {
     let Path(principal_id) = principal_id.map_err(|rejection| path_rejection(&rejection))?;
+    let Query(query) = query.map_err(|rejection| {
+        invalid(&rejection.body_text(), json!({ "reason": "query_invalid" }))
+    })?;
     let mut conn = authorize(
         &state,
         &caller,
@@ -736,61 +918,83 @@ pub(crate) async fn principal_access(
         &format!("principal:{principal_id}"),
     )
     .await?;
-    let (row, kind) = require_assignable(&mut conn, principal_id).await?;
-    let bindings = list_role_bindings(&mut conn).await.map_err(internal)?;
-    let memberships = list_group_memberships(&mut conn).await.map_err(internal)?;
-    let names = list_groups(&mut conn).await.map_err(internal)?;
-    conn.commit().await.map_err(internal)?;
-    let account = account_columns(principal_id, kind);
-    let groups: Vec<Uuid> = memberships
-        .iter()
-        .filter(|membership| {
-            membership.user_id == account.user_id
-                && membership.service_account_id == account.service_account_id
+    let tenant = conn.data_tenant_id().as_uuid();
+    let listing = principal_id.to_string();
+    let after = query
+        .after
+        .as_deref()
+        .map(|raw| {
+            ListingCursor::decode(raw, tenant, &listing)?
+                .parse::<Uuid>()
+                .map_err(|_| {
+                    invalid(
+                        "cursor is not a continuation of this listing",
+                        json!({ "field": "after" }),
+                    )
+                })
         })
-        .map(|membership| membership.group_id)
-        .collect();
-    let mut grants = Vec::new();
+        .transpose()?;
+    let (row, kind) = require_assignable(&mut conn, principal_id).await?;
+    let account = account_columns(principal_id, kind);
+    let contributions = account_contributions(&mut conn, account)
+        .await
+        .map_err(internal)?;
+    let mut rows = account_grant_page(
+        &mut conn,
+        account,
+        after,
+        i64::try_from(ACCESS_GRANT_PAGE_SIZE + 1).expect("the grant page size fits a SQL limit"),
+    )
+    .await
+    .map_err(internal)?;
+    conn.commit().await.map_err(internal)?;
+    let more = rows.len() > ACCESS_GRANT_PAGE_SIZE;
+    rows.truncate(ACCESS_GRANT_PAGE_SIZE);
+    let next_cursor = rows
+        .last()
+        .filter(|_| more)
+        .map(|last| ListingCursor::encode(tenant, &listing, &last.id.to_string()));
     let mut permissions: Vec<Permission> = Vec::new();
-    for binding in bindings {
-        let source = if binding.subject == account {
-            match binding.source {
-                RoleSource::Direct => GrantSource::Direct,
-                RoleSource::Idp => GrantSource::Provider,
-            }
-        } else if let Some(group) = binding.subject.group_id.filter(|id| groups.contains(id)) {
-            GrantSource::Group {
-                id: AccessGroupId::new(group).map_err(internal)?,
-                name: names
-                    .iter()
-                    .find(|(id, _)| *id == group)
-                    .map(|(_, name)| name.clone())
-                    .unwrap_or_default(),
-            }
-        } else {
-            continue;
-        };
-        let (scope, compiled) = compiled(&binding)?;
-        for permission in &compiled {
-            if !permissions.contains(permission) {
-                permissions.push(permission.clone());
+    for (scope, operations) in contributions {
+        for permission in compiled(scope, operations)?.1 {
+            if !permissions.contains(&permission) {
+                permissions.push(permission);
             }
         }
-        grants.push(AccessGrant {
-            binding_id: RoleBindingId::new(binding.id).map_err(internal)?,
-            role: binding.role_name,
-            scope,
-            source,
-            permissions: compiled,
-        });
     }
-    let summary = summary(&state, row)?;
+    let grants = rows
+        .into_iter()
+        .map(|grant| {
+            let source = match (grant.group, grant.source) {
+                (Some((id, name)), _) => GrantSource::Group {
+                    id: AccessGroupId::new(id).map_err(internal)?,
+                    name,
+                },
+                (None, RoleSource::Direct) => GrantSource::Direct,
+                (None, RoleSource::Idp) => GrantSource::Provider,
+            };
+            let (scope, permissions) = compiled(grant.scope, grant.role_operations)?;
+            Ok(AccessGrant {
+                binding_id: RoleBindingId::new(grant.id).map_err(internal)?,
+                role: grant.role,
+                scope,
+                source,
+                permissions,
+            })
+        })
+        .collect::<Result<_, WyrdErrorResponse>>()?;
+    let status = principal_status(&row.status)?;
+    let workload_restriction = match kind {
+        PrincipalKindTag::Service => Some(row.workload_family().map_err(internal)?.into()),
+        _ => None,
+    };
     Ok(Json(AccessSummary {
         principal_id: PrincipalId::new(principal_id),
         kind,
-        status: summary.status,
-        workload_restriction: summary.workload_restriction,
+        status,
+        workload_restriction,
         grants,
+        next_cursor,
         permissions,
     }))
 }
@@ -845,14 +1049,17 @@ pub(crate) async fn subject_columns(
     }
 }
 
-/// The scope and compiled permissions of one stored binding.
+/// The scope and compiled permissions of one stored binding's scope and
+/// role operations.
 ///
 /// # Errors
 /// Returns an internal error for a corrupt stored scope or bundle.
-fn compiled(row: &RoleBindingRow) -> Result<(PermissionScope, Vec<Permission>), WyrdErrorResponse> {
-    let scope: PermissionScope = serde_json::from_value(row.scope.clone()).map_err(internal)?;
-    let operations: Vec<Operation> =
-        serde_json::from_value(row.role_operations.clone()).map_err(internal)?;
+fn compiled(
+    scope: serde_json::Value,
+    operations: serde_json::Value,
+) -> Result<(PermissionScope, Vec<Permission>), WyrdErrorResponse> {
+    let scope: PermissionScope = serde_json::from_value(scope).map_err(internal)?;
+    let operations: Vec<Operation> = serde_json::from_value(operations).map_err(internal)?;
     let permissions = compile_binding(&operations, &scope).unwrap_or_default();
     Ok((scope, permissions))
 }
@@ -896,7 +1103,7 @@ pub(crate) fn binding_view(
     row: RoleBindingRow,
     kinds: &[(Uuid, PrincipalKindTag)],
 ) -> Result<RoleBindingView, WyrdErrorResponse> {
-    let (scope, permissions) = compiled(&row)?;
+    let (scope, permissions) = compiled(row.scope, row.role_operations)?;
     let subject = if let Some(group) = row.subject.group_id {
         BindingSubject::Group {
             id: AccessGroupId::new(group).map_err(internal)?,
@@ -984,4 +1191,480 @@ fn members(memberships: &[MembershipRow], id: Uuid) -> Vec<GroupMember> {
             },
         )
         .collect()
+}
+
+/// Postgres-backed paging, cursor and statement-budget checks of the role
+/// list, the Settings counts and one account's access.
+#[cfg(test)]
+mod pg_tests {
+    use axum::Json;
+    use axum::extract::{Path, Query, State};
+    use serde_json::json;
+    use uuid::Uuid;
+    use wyrd_dev_fixtures::pg::PgFixture;
+    use wyrd_runtime::RoleRef;
+    use wyrd_spec::auth::{
+        AccessQuery, AccessSummary, Attribution, PermissionScope, PrincipalId, RoleList, RoleQuery,
+        RoleSource,
+    };
+    use wyrd_sql::TenantConn;
+    use wyrd_sql::queries::auth::{
+        SubjectColumns, insert_group, insert_group_membership, insert_role, insert_role_binding,
+        insert_service_account, insert_user,
+    };
+
+    use super::{list_access_roles, principal_access, read_access_counts};
+    use crate::components::auth::Caller;
+    use crate::components::principals::routes::pg_tests::{administrator, state};
+    use crate::state::AppState;
+    use crate::test_support::StatementLog;
+
+    /// The data reads in `log`: statements reading an auth table.
+    fn reads(log: &StatementLog) -> Vec<&str> {
+        log.naming(&["wyrd.auth_"])
+            .into_iter()
+            .filter(|text| {
+                let text = text.trim_start().to_ascii_uppercase();
+                text.starts_with("SELECT") || text.starts_with("WITH")
+            })
+            .collect()
+    }
+
+    /// Insert custom role `name` granting Card reads.
+    async fn role(conn: &mut TenantConn<'_>, name: &str) -> Uuid {
+        let id = Uuid::now_v7();
+        insert_role(
+            conn,
+            id,
+            &RoleRef::new(name).expect("role name is valid"),
+            &json!([{ "resource": "cards", "action": "read" }]),
+            false,
+        )
+        .await
+        .expect("role inserts");
+        id
+    }
+
+    /// The Prompt family `name` as a binding scope.
+    fn family(name: &str) -> PermissionScope {
+        serde_json::from_value(json!({ "card": { "family": { "kind": "Prompt", "name": name } } }))
+            .expect("scope parses")
+    }
+
+    /// Read one role page as `caller`, with the statements it ran.
+    async fn roles(
+        state: &AppState,
+        caller: &Caller,
+        query: RoleQuery,
+    ) -> (Result<RoleList, String>, StatementLog) {
+        let (result, log) = StatementLog::capture(list_access_roles(
+            State(state.clone()),
+            caller.clone(),
+            Ok(Query(query)),
+        ))
+        .await;
+        (
+            result
+                .map(|Json(list)| list)
+                .map_err(|error| error.0.code().to_owned()),
+            log,
+        )
+    }
+
+    /// Read one access page as `caller`, with the statements it ran.
+    async fn access(
+        state: &AppState,
+        caller: &Caller,
+        principal: Uuid,
+        after: Option<String>,
+    ) -> (Result<AccessSummary, String>, StatementLog) {
+        let (result, log) = StatementLog::capture(principal_access(
+            State(state.clone()),
+            caller.clone(),
+            Ok(Path(principal)),
+            Ok(Query(AccessQuery { after })),
+        ))
+        .await;
+        (
+            result
+                .map(|Json(summary)| summary)
+                .map_err(|error| error.0.code().to_owned()),
+            log,
+        )
+    }
+
+    /// A role page costs two data reads whether one or sixty custom roles
+    /// exist: 50 shown in name order, continuation through the rest, prefix
+    /// search, exact selection beyond the first page with its holder count,
+    /// and refusal of a cursor from another search or tenant.
+    #[tokio::test]
+    async fn role_pages_cost_two_reads_and_continue_only_their_own_search() {
+        let fixture = PgFixture::start().await.expect("fixture starts");
+        let tenant = fixture.data_tenant_id();
+        let neighbor = fixture
+            .seed_additional_tenant("role-page-neighbor")
+            .await
+            .expect("neighbor tenant");
+        let state = state(&fixture).await;
+        let caller = administrator(tenant);
+
+        let mut conn = fixture.tenant_conn().await.expect("tenant conn");
+        role(&mut conn, "zz_only").await;
+        conn.commit().await.expect("commits");
+        let (small, log) = roles(&state, &caller, RoleQuery::default()).await;
+        let small = small.expect("small page");
+        assert_eq!(reads(&log).len(), 2, "{:?}", log.0);
+        assert!(small.next_cursor.is_none());
+
+        let mut conn = fixture.tenant_conn().await.expect("tenant conn");
+        for index in 0..60 {
+            role(&mut conn, &format!("zz_{index:02}")).await;
+        }
+        let user = Uuid::now_v7();
+        insert_user(&mut conn, user, Some("holder@roles.test"), "oidc", None)
+            .await
+            .expect("user inserts");
+        let last = role(&mut conn, "zzz_last").await;
+        insert_role_binding(
+            &mut conn,
+            Uuid::now_v7(),
+            last,
+            SubjectColumns {
+                user_id: Some(user),
+                ..SubjectColumns::default()
+            },
+            &PermissionScope::All,
+            RoleSource::Direct,
+        )
+        .await
+        .expect("binding inserts");
+        conn.commit().await.expect("commits");
+        let mut conn = fixture.tenant_conn_for(neighbor).await.expect("neighbor");
+        role(&mut conn, "zz_neighbor").await;
+        conn.commit().await.expect("commits");
+
+        let (first, log) = roles(&state, &caller, RoleQuery::default()).await;
+        let first = first.expect("first page");
+        assert_eq!(reads(&log).len(), 2, "{:?}", log.0);
+        assert_eq!(first.roles.len(), 50);
+        let names: Vec<&str> = first.roles.iter().map(|role| role.name.as_str()).collect();
+        let mut sorted = names.clone();
+        sorted.sort_unstable();
+        assert_eq!(names, sorted, "roles are in name order");
+        let mut seen: Vec<String> = names.iter().map(|name| (*name).to_owned()).collect();
+        let mut after = first.next_cursor;
+        while let Some(cursor) = after {
+            let (page, log) = roles(
+                &state,
+                &caller,
+                RoleQuery {
+                    after: Some(cursor),
+                    ..RoleQuery::default()
+                },
+            )
+            .await;
+            let page = page.expect("next page");
+            assert_eq!(reads(&log).len(), 2, "{:?}", log.0);
+            seen.extend(page.roles.into_iter().map(|role| role.name));
+            after = page.next_cursor;
+        }
+        assert!(seen.contains(&"zzz_last".to_owned()), "every page reached");
+        assert!(
+            !seen.contains(&"zz_neighbor".to_owned()),
+            "no neighbor role"
+        );
+        let unique: std::collections::BTreeSet<&String> = seen.iter().collect();
+        assert_eq!(unique.len(), seen.len(), "each role once");
+
+        let (search, _) = roles(
+            &state,
+            &caller,
+            RoleQuery {
+                q: Some("ZZ_".to_owned()),
+                ..RoleQuery::default()
+            },
+        )
+        .await;
+        let search = search.expect("search page");
+        assert_eq!(search.roles.len(), 50);
+        assert!(search.roles.iter().all(|role| role.name.starts_with("zz_")));
+        let (literal, _) = roles(
+            &state,
+            &caller,
+            RoleQuery {
+                q: Some("zz%".to_owned()),
+                ..RoleQuery::default()
+            },
+        )
+        .await;
+        assert!(
+            literal.expect("literal search").roles.is_empty(),
+            "% matches itself, not any text"
+        );
+        let (cross, _) = roles(
+            &state,
+            &caller,
+            RoleQuery {
+                q: Some("zzz".to_owned()),
+                after: search.next_cursor.clone(),
+                ..RoleQuery::default()
+            },
+        )
+        .await;
+        assert!(
+            cross
+                .expect_err("cursor of another search")
+                .contains("WYRD_SPEC_400"),
+            "a changed search refuses the old cursor"
+        );
+
+        let (exact, log) = roles(
+            &state,
+            &caller,
+            RoleQuery {
+                name: Some("zzz_last".to_owned()),
+                ..RoleQuery::default()
+            },
+        )
+        .await;
+        let exact = exact.expect("exact role");
+        assert_eq!(reads(&log).len(), 2, "{:?}", log.0);
+        assert_eq!(exact.roles.len(), 1);
+        assert_eq!(
+            exact.roles[0].member_count, 1,
+            "holder counted beyond page one"
+        );
+        assert!(exact.next_cursor.is_none());
+        let (missing, log) = roles(
+            &state,
+            &caller,
+            RoleQuery {
+                name: Some("no-such-role".to_owned()),
+                ..RoleQuery::default()
+            },
+        )
+        .await;
+        assert!(missing.expect("missing role").roles.is_empty());
+        assert_eq!(reads(&log).len(), 1, "no count read for no role");
+        let (both, _) = roles(
+            &state,
+            &caller,
+            RoleQuery {
+                name: Some("zzz_last".to_owned()),
+                q: Some("zz".to_owned()),
+                ..RoleQuery::default()
+            },
+        )
+        .await;
+        assert!(both.expect_err("name with q").contains("WYRD_SPEC_400"));
+
+        let neighbor_caller = administrator(neighbor);
+        let (foreign, _) = roles(
+            &state,
+            &neighbor_caller,
+            RoleQuery {
+                after: search.next_cursor.clone(),
+                q: Some("zz_".to_owned()),
+                ..RoleQuery::default()
+            },
+        )
+        .await;
+        assert!(
+            foreign
+                .expect_err("cursor of another tenant")
+                .contains("WYRD_SPEC_400"),
+            "a cursor never crosses tenants"
+        );
+        let (malformed, _) = roles(
+            &state,
+            &caller,
+            RoleQuery {
+                after: Some("not-a-cursor".to_owned()),
+                ..RoleQuery::default()
+            },
+        )
+        .await;
+        assert!(
+            malformed
+                .expect_err("malformed cursor")
+                .contains("WYRD_SPEC_400")
+        );
+    }
+
+    /// The Settings shell counts cost two data reads with one or many
+    /// accounts and count Users and Service accounts by status.
+    #[tokio::test]
+    async fn settings_counts_cost_two_reads() {
+        let fixture = PgFixture::start().await.expect("fixture starts");
+        let tenant = fixture.data_tenant_id();
+        let state = state(&fixture).await;
+        let caller = administrator(tenant);
+        let count = || async {
+            let (result, log) =
+                StatementLog::capture(read_access_counts(State(state.clone()), caller.clone()))
+                    .await;
+            let Json(counts) = result.expect("counts read");
+            assert_eq!(reads(&log).len(), 2, "{:?}", log.0);
+            counts
+        };
+        let before = count().await;
+        let mut conn = fixture.tenant_conn().await.expect("tenant conn");
+        for index in 0..30 {
+            insert_user(
+                &mut conn,
+                Uuid::now_v7(),
+                Some(&format!("u{index}@counts.test")),
+                "oidc",
+                None,
+            )
+            .await
+            .expect("user inserts");
+            insert_service_account(
+                &mut conn,
+                Uuid::now_v7(),
+                "service",
+                None,
+                &format!("counts-{index}"),
+                None,
+                Attribution::direct(PrincipalId::new(Uuid::nil())),
+            )
+            .await
+            .expect("service inserts");
+        }
+        role(&mut conn, "counted").await;
+        conn.commit().await.expect("commits");
+        let after = count().await;
+        assert_eq!(after.people.active, before.people.active + 30);
+        assert_eq!(after.services.active, before.services.active + 30);
+        assert_eq!(after.roles, before.roles + 1);
+    }
+
+    /// One account's access costs three data reads with one grant or with
+    /// sixty-one: grants page 50 at a time in binding order with direct and
+    /// Group sources, every page carries the complete permissions, and the
+    /// cursor refuses another account.
+    #[tokio::test]
+    async fn access_pages_grants_with_complete_permissions_in_three_reads() {
+        let fixture = PgFixture::start().await.expect("fixture starts");
+        let tenant = fixture.data_tenant_id();
+        let state = state(&fixture).await;
+        let caller = administrator(tenant);
+        let (user, other) = (Uuid::now_v7(), Uuid::now_v7());
+        let account = SubjectColumns {
+            user_id: Some(user),
+            ..SubjectColumns::default()
+        };
+        let mut conn = fixture.tenant_conn().await.expect("tenant conn");
+        for (id, email) in [(user, "paged@access.test"), (other, "other@access.test")] {
+            insert_user(&mut conn, id, Some(email), "oidc", None)
+                .await
+                .expect("user inserts");
+        }
+        let reader = role(&mut conn, "family_reader").await;
+        insert_role_binding(
+            &mut conn,
+            Uuid::now_v7(),
+            reader,
+            account,
+            &family("first"),
+            RoleSource::Direct,
+        )
+        .await
+        .expect("binding inserts");
+        conn.commit().await.expect("commits");
+
+        let (single, log) = access(&state, &caller, user, None).await;
+        let single = single.expect("single grant");
+        assert_eq!(reads(&log).len(), 3, "{:?}", log.0);
+        assert_eq!(single.grants.len(), 1);
+        assert!(single.next_cursor.is_none());
+
+        let mut conn = fixture.tenant_conn().await.expect("tenant conn");
+        for index in 0..59 {
+            insert_role_binding(
+                &mut conn,
+                Uuid::now_v7(),
+                reader,
+                account,
+                &family(&format!("f{index:02}")),
+                RoleSource::Direct,
+            )
+            .await
+            .expect("binding inserts");
+        }
+        let group = Uuid::now_v7();
+        insert_group(&mut conn, group, "readers")
+            .await
+            .expect("group inserts");
+        insert_group_membership(&mut conn, group, account)
+            .await
+            .expect("member joins");
+        insert_role_binding(
+            &mut conn,
+            Uuid::now_v7(),
+            reader,
+            SubjectColumns {
+                group_id: Some(group),
+                ..SubjectColumns::default()
+            },
+            &family("grouped"),
+            RoleSource::Direct,
+        )
+        .await
+        .expect("group binding inserts");
+        conn.commit().await.expect("commits");
+
+        let (first, log) = access(&state, &caller, user, None).await;
+        let first = first.expect("first page");
+        assert_eq!(reads(&log).len(), 3, "{:?}", log.0);
+        assert_eq!(first.grants.len(), 50);
+        let (second, log) = access(&state, &caller, user, first.next_cursor.clone()).await;
+        let second = second.expect("second page");
+        assert_eq!(reads(&log).len(), 3, "{:?}", log.0);
+        assert_eq!(second.grants.len(), 11);
+        assert!(second.next_cursor.is_none());
+        let ids: Vec<_> = first
+            .grants
+            .iter()
+            .chain(&second.grants)
+            .map(|grant| grant.binding_id)
+            .collect();
+        let mut sorted = ids.clone();
+        sorted.sort_unstable();
+        sorted.dedup();
+        assert_eq!(ids, sorted, "binding order, each grant once");
+        assert!(
+            second
+                .grants
+                .iter()
+                .any(|grant| matches!(&grant.source, wyrd_spec::auth::GrantSource::Group { name, .. } if name == "readers")),
+            "the Group grant names its Group"
+        );
+        assert_eq!(
+            first.permissions, second.permissions,
+            "permissions are not paged"
+        );
+        let grouped = family("grouped");
+        assert!(
+            first
+                .permissions
+                .iter()
+                .any(|permission| permission.scope == grouped),
+            "page one carries a permission only a later grant contributes"
+        );
+
+        let (foreign, _) = access(&state, &caller, other, first.next_cursor.clone()).await;
+        assert!(
+            foreign
+                .expect_err("cursor of another account")
+                .contains("WYRD_SPEC_400"),
+            "a cursor continues only its own account"
+        );
+        let (malformed, _) = access(&state, &caller, user, Some("%%".to_owned())).await;
+        assert!(
+            malformed
+                .expect_err("malformed cursor")
+                .contains("WYRD_SPEC_400")
+        );
+    }
 }

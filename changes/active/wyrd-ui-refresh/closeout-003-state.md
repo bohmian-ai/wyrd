@@ -35,7 +35,7 @@ tracks execution mechanics, progress and orchestrator decisions.
 | Stream | Scenarios | Wave | Branch | Status |
 |---|---|---|---|---|
 | cards | 1, 2, 3 | 1 | `close003/cards` | MERGED at 8a9356892 (head 481553a38; header time restored per decision 5) |
-| admin | 9, 10, 11 | 1 | `close003/admin` | running (worktree `../wyrd-ui-refresh-CLOSE-003-admin`) |
+| admin | 9, 10, 11 | 1 | `close003/admin` | IMPLEMENTED at 47059962b; sent back: operator-session plan + flaky stored_secrets test |
 | rum | 13 | 1 | `close003/rum` | MERGED at e22e93392 (head f6f09a583; release proof added after one send-back) |
 | home | 4, 5 | 2 | `close003/home` | running (from 8a9356892) |
 | gateway | 6, 7, 8 (S8 Controls consumes admin Role pages) | 2 | `close003/gateway` | pending |
@@ -76,3 +76,4 @@ tracks execution mechanics, progress and orchestrator decisions.
 - 2026-12-01: cards merged at 8a9356892. Generated `card-types.ts` auto-merged with rum's changes; integrated stream must run codegen:check. Home launched.
 - 2026-12-01: analytics returned IMPLEMENTED (5 commits; pg_analytics 16/16, SDK/CLI/MCP journeys, native plans). Accepted: failure-not-zero shown by source (`?` propagation), stated as such in S12 evidence. Merged.
 - 2026-12-01: query-platform launched early in analytics' slot. Home/Service Charts Open-in-Query handoff is re-verified by the integrated stream after home merges.
+- 2026-12-01: admin returned IMPLEMENTED (12 commits). Accepted: `GET /platform/overview` (salvage afdca2754 platform/ui +page.server.ts). Sent back: (a) tenant/admin directory plan under the operator session picks full scan + sort (production defect; S16 native-plan requirement); (b) undiagnosed `stored_secrets` concurrency failure in a file this stream edited.

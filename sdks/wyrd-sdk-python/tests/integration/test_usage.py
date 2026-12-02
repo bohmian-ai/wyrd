@@ -118,4 +118,9 @@ def test_written_rows_read_back_as_exact_daily_usage_of_their_tenant(
     assert custom[0]["start"] in {day_start(before), day_start(datetime.now(UTC))}
     assert report["freshness"]["pending_summaries"] == 0
     assert report["freshness"]["last_projected_at"] is not None
-    assert custom_data(Usage().read(query)) == (0, 0), "another tenant reads none of it"
+    other = WyrdClient(
+        credential=wyrd_server.bootstrap_service_in_tenant(
+            wyrd_server.seed_tenant("usage-reader"), ["admin"], name="usage-reader"
+        )
+    )
+    assert custom_data(Usage(other).read(query)) == (0, 0), "another tenant reads none of it"

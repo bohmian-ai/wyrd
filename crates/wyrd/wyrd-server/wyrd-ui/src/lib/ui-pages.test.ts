@@ -464,7 +464,7 @@ test('histograms fold on the server into the chart windows and shape into plots 
   // Delta points count as recorded; the twenty groups that counted most are read, each row naming how many there were.
   expect(sql).toContain('FROM pts WHERE aggregation_temporality <> 2');
   expect(sql).toContain('GROUP BY w, metric_type, unit, aggregation_temporality, is_monotonic, g1, g2, bounds)');
-  expect(sql).toContain('dense_rank() OVER (ORDER BY measure DESC, metric_type, unit, aggregation_temporality, is_monotonic, g1, g2, bounds) AS rank');
+  expect(sql).toContain('dense_rank() OVER (ORDER BY measure DESC, metric_type, unit, aggregation_temporality, is_monotonic, g1, g2, bounds ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS rank');
   expect(sql).toMatch(/max\(rank\) OVER \(\) AS groups FROM ranked\) WHERE rank <= 20 ORDER BY at$/);
   // Every series apart keys by series id instead of group keys.
   const apart = histogramQuery({ metric: 'm', apart: true, by: ['service_name'] }, range);

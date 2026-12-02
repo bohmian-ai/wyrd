@@ -1,100 +1,116 @@
-import { compareVersions, failed, resolveRange, bucketFor, type CardSummary, type Loaded } from 'wyrd-ai-ui/loaders';
+import { bucketFor, bucketWidth, failed, loadPanel, resolveRange, verifierLabels, type Loaded, type RecordTableProps } from 'wyrd-ai-ui/loaders';
 import { nodeExecutor } from 'wyrd-ai-ui/node';
-import { nameVerifiers, readActivity, readObserved, readVerification, type Activity, type Attention, type Query, type Verdicts } from '$lib/overview';
-import type { CardTypes } from 'wyrd-ai';
-import type { PageServerLoad } from './$types';
+import type { AnalyticsAsset, AnalyticsHome, CardTypes, DashboardExecution } from 'wyrd-ai';
+import { fail } from '@sveltejs/kit';
+import { HOME_FAILURES, HOME_RANGE, HOME_STARTERS, readServices, readTrends } from '$lib/overview';
+import { RANGES, dashboardOf } from '$lib/dashboards-host';
+import { act, call, id, settle } from '$lib/server/admin';
+import type { BrowserSession } from '$lib/server/auth/browser-sessions';
+import { reject } from '$lib/server/auth/session';
+import { safeProblem, upstreamProblem } from '$lib/server/problem';
+import type { Actions, PageServerLoad } from './$types';
 
-/** How far back Home's action list, Service activity and verification read. */
-const HOME_WINDOW = '6h';
-/** The most Service rows Home lists; the rest are one link away in Cards. */
-const HOME_SERVICES = 12;
-/** How far back Home's Observe summary reads. */
-const OBSERVE_WINDOW = '1h';
+/** The columns Home's failed-execution list shows. */
+const FAILURE_COLUMNS = ['recorded_at', 'execution_id', 'verifier_card_uid', 'subject_kind', 'subject_name', 'subject_version', 'service_name', 'status', 'verdict'];
 
-/** One Service family as Home lists it: its newest readable version and what was recorded under that exact version. */
-export interface ServiceRow {
-  readonly card: CardSummary;
-  readonly activity: Activity | undefined;
-  readonly verdicts: Verdicts | undefined;
-}
-
-/** One failed-verification group, with the exact Verifier it names when the viewer may read it. */
-export interface ActionItem extends Attention {
-  readonly verifier: { readonly name: string; readonly version: string } | undefined;
-  /** The owner Service's name when Home lists it. */
-  readonly service: string | undefined;
-}
+/** One `/v1` call answered as JSON, or its refusal as the safe problem. */
+const api = <T>(session: BrowserSession, method: string, path: string, body: unknown, signal: AbortSignal) =>
+  settle(
+    session.api(method, path, body, signal).then(async (response) => {
+      if (!response.ok) reject(await upstreamProblem(response));
+      return (await response.json()) as T;
+    })
+  );
 
 /**
- * Home for this tenant's viewer. The Card inventory, the Service families and
- * the last hour of spans are requested at once. As soon as the Service
- * listing arrives, one verification read for the listed Services gives both
- * the failed groups and each Service's verdicts, beside one read of their
- * root-span activity; the failed groups' Verifiers are named as soon as that
- * read arrives. Neither waits for the inventory or Observe. One refused or
- * failed read is its sections' state only. A session without a server client
+ * Home for this tenant's viewer over one range, `last` from the URL or the
+ * last six hours. Four reads start at once and each starts its own
+ * dependent read as soon as it answers, never waiting for the others: the
+ * viewer's Home selection, then its dashboard's execution (the two starter
+ * charts when nothing is selected, none for a saved empty layout); the ten
+ * newest failed executions, then one lookup naming their Verifiers; the
+ * twelve observed Services, then one trend read of exactly those names; and
+ * the Card inventory. An empty list skips its dependent read. A refused or
+ * failed read is its own section's state. A session without a server client
  * (local development sign-in) reads nothing.
  */
-export const load: PageServerLoad = async ({ locals, request }) => {
+export const load: PageServerLoad = async ({ locals, request, url }) => {
   const session = locals.browserSession;
   if (!session) return { home: undefined };
-  const context = { executor: nodeExecutor(session.client(), (path) => session.api('GET', path)), signal: request.signal };
+  const signal = request.signal;
+  const context = { executor: nodeExecutor(session.client(), (path) => session.api('GET', path)), signal };
   const now = Date.now();
-  const window = resolveRange({ last: HOME_WINDOW }, now);
-  const observeWindow = resolveRange({ last: OBSERVE_WINDOW }, now);
+  const picked = url.searchParams.get('last');
+  const last = picked && (RANGES as readonly string[]).includes(picked) ? picked : HOME_RANGE;
+  const range = resolveRange({ last }, now);
+  const selections = { range };
 
-  const inventoryRead = context.executor.run([{ op: 'cards.inventory' }], request.signal).then(([read]) => read);
-  const observed = readObserved(context, observeWindow, bucketFor(observeWindow));
-  const [servicesRead] = await context.executor.run([{ op: 'cards.list', kind: 'Service', limit: 200 }], request.signal);
+  const charts = api<AnalyticsHome>(session, 'GET', '/analytics/home', undefined, signal).then(async (home) => {
+    if ('problem' in home) return { selected: home };
+    if (!home.dashboard) return { selected: home, execution: await api<DashboardExecution>(session, 'POST', '/analytics/dashboards/execute', { definition: HOME_STARTERS, selections }, signal) };
+    // A saved empty layout stays empty: there is nothing to run, and the starters never stand in for it.
+    if (!dashboardOf(home.dashboard)?.panels.length) return { selected: home };
+    return { selected: home, execution: await api<DashboardExecution>(session, 'POST', `/analytics/dashboards/${id(home.dashboard.summary.id)}/execute`, { selections }, signal) };
+  });
+  const failures = (
+    loadPanel('RecordTable', { signal: 'executions', where: [{ column: 'verdict', value: 'failed' }], columns: FAILURE_COLUMNS, limit: HOME_FAILURES }, { ...context, range }) as Promise<RecordTableProps>
+  ).then(async (table) => {
+    if (table.result.state !== 'populated') return { table, labels: {} };
+    const { columns, rows } = table.result.data.rows;
+    const at = columns.findIndex((column) => column.name === 'verifier_card_uid');
+    return { table, labels: await verifierLabels(rows.slice(0, HOME_FAILURES).map((row) => row[at]), context) };
+  });
+  const services = readServices(context, range).then(async (summary) => ({
+    summary,
+    trends: summary.state === 'populated' ? await readTrends(context, range, { interval: bucketFor(range), width: bucketWidth(range) }, summary.data.map((each) => each.service_name)) : undefined
+  }));
+  const inventory = context.executor.run([{ op: 'cards.inventory' }], signal).then(([read]): Loaded<CardTypes.CardInventoryResponse> => (read.ok ? { state: 'populated', data: read.value } : failed(read.problem)));
 
-  // The newest readable version of each family, newest family first; a refused listing lists none.
-  const newest = new Map<string, CardSummary>();
-  for (const card of servicesRead.ok ? servicesRead.value.items : []) {
-    const held = newest.get(card.name);
-    if (!held || compareVersions(card.version, held.version) < 0) newest.set(card.name, card);
-  }
-  const families = [...newest.values()].sort((a, b) => Date.parse(b.created_at) - Date.parse(a.created_at));
-  const shown = families.slice(0, HOME_SERVICES);
-  const uids = shown.map((card) => card.card_uid);
-  const verificationRead = readVerification(context, window, uids);
-  const attentionRead = verificationRead.then((read) => (read.state === 'populated' ? actions(context, read.data.attention, shown) : read.state === 'empty' ? { ...read, data: [] } : read));
-  const [{ query: verificationQuery, ...verification }, { query: activityQuery, ...activity }, attention, inventoryResult, observe] = await Promise.all([
-    verificationRead,
-    readActivity(context, window, bucketFor(window), uids),
-    attentionRead,
-    inventoryRead,
-    observed
-  ]);
-
-  const inventory: Loaded<CardTypes.CardInventoryResponse> = inventoryResult.ok ? { state: 'populated', data: inventoryResult.value } : failed(inventoryResult.problem);
-  let services: Loaded<{ readonly rows: readonly ServiceRow[]; readonly families: number; readonly truncated: boolean }>;
-  // A refused activity or verdict read is said beside the rows, never drawn as no activity.
-  const signals = [activity, verification].find((read) => read.state === 'denied' || read.state === 'error') as Extract<Loaded<never>, { state: 'denied' | 'error' }> | undefined;
-  if (!servicesRead.ok) services = failed(servicesRead.problem);
-  else {
-    const rows = shown.map((card) => ({
-      card,
-      activity: activity.state === 'populated' ? activity.data.get(card.card_uid) : undefined,
-      verdicts: verification.state === 'populated' ? verification.data.verdicts.workload.get(card.card_uid) : undefined
-    }));
-    const data = { rows, families: families.length, truncated: servicesRead.value.next_cursor != null };
-    services = rows.length ? { state: 'populated', data } : { state: 'empty', data, reason: 'No Service Card is registered that you may read.' };
-  }
-  const queries: Readonly<Record<'attention' | 'services', Query>> = { attention: verificationQuery, services: activityQuery };
-  return { home: { window, checked: new Date(now).toISOString(), inventory, services, signals, attention, observe, queries } };
+  const [shown, failed_, observed, cards] = await Promise.all([charts, failures, services, inventory]);
+  return { home: { range, last, checked: new Date(now).toISOString(), charts: shown, failures: failed_, services: observed, inventory: cards } };
 };
 
-/** The failed-verification groups, each naming its exact Verifier and listed owner Service where readable. */
-async function actions(context: Parameters<typeof nameVerifiers>[0], groups: readonly Attention[], listed: readonly CardSummary[]): Promise<Loaded<readonly ActionItem[]>> {
-  if (groups.length === 0) return { state: 'empty', data: [], reason: 'No verification result failed in this range.' };
-  const names = await nameVerifiers(context, groups.map((item) => item.verifier_card_uid));
-  const owners = new Map(listed.map((card) => [card.card_uid, card.name]));
-  return {
-    state: 'populated',
-    data: groups.map((item) => ({
-      ...item,
-      verifier: names.get(item.verifier_card_uid),
-      service: item.workload_card_uid ? owners.get(item.workload_card_uid) : undefined
-    }))
-  };
+export const actions: Actions = {
+  /**
+   * Save Home's chart layout with one chart removed, as the page computed it.
+   * With no Home selected, the first change creates a private dashboard from
+   * the starters shown and then selects it; if that selection fails, the
+   * created dashboard is kept and named so the page offers to select it
+   * again, never creating a second or deleting the first. With a dashboard
+   * selected, the change revises it on top of the revision the page showed;
+   * a revision saved meanwhile refuses it and nothing changes.
+   */
+  layout: (event) =>
+    act(event, async (form, session) => {
+      let spec: unknown;
+      try {
+        spec = JSON.parse(String(form.get('definition') ?? ''));
+      } catch {
+        return fail(400, { problem: safeProblem({ code: 'WYRD_ANALYTICS_400_INVALID_DEFINITION' }) });
+      }
+      const definition = { kind: 'dashboard', spec };
+      const dashboard = String(form.get('dashboard') ?? '');
+      if (dashboard) {
+        await call(session, 'PUT', `/analytics/assets/${id(dashboard)}`, { base_revision: Number(form.get('base_revision')), title: String(form.get('title') ?? ''), definition });
+        return { done: 'Saved your Home charts as a new revision.' };
+      }
+      const created = (await (await call(session, 'POST', '/analytics/assets', { title: 'Home', definition })).json()) as AnalyticsAsset;
+      return selectHome(session, created.summary.id);
+    }),
+  /** Select one saved dashboard as this viewer's Home, such as one created before its selection failed. */
+  select: (event) => act(event, async (form, session) => selectHome(session, String(form.get('dashboard_id') ?? ''))),
+  /** Clear this viewer's Home selection; the dashboard itself is kept, and Home shows its starters again. */
+  reset: (event) =>
+    act(event, async (_form, session) => {
+      await call(session, 'DELETE', '/analytics/home');
+      return { done: 'Home shows its starter charts again. Your dashboard is kept.' };
+    })
+};
+
+/** Select `dashboard` as Home; a refusal keeps its ID so the page can retry the selection alone. */
+async function selectHome(session: BrowserSession, dashboard: string) {
+  const response = await session.api('PUT', '/analytics/home', { dashboard_id: dashboard });
+  if (response.ok) return { done: 'Saved your Home charts.' };
+  const problem = await upstreamProblem(response);
+  return fail(problem.status, { problem, unselected: dashboard });
 }

@@ -2687,48 +2687,107 @@ test('Query failure states: a denied run, a missing recording and an unprofiled 
 
 import { exact, notFound, summary } from '$lib/ui-fixtures';
 
-test('Home reads Bifrost a fixed number of times, each read pruned by its time column', async () => {
+test('Home starts each source at once and each dependent read as soon as its own source answers, within seven requests', async () => {
   const { load: loadHome } = await import('../routes/t/[tenantKey]/+page.server');
   const column = (name: string, data_type = 'Utf8') => ({ name, data_type, nullable: true });
-  // Three failed groups of three distinct Verifiers: naming them must stay one listing, never one read each.
-  const failedGroups = {
-    columns: ['detail', 'g_workload', 'verifier_card_uid', 'verifier_version', 'subject_kind', 'subject_name', 'subject_version', 'subject_card_uid', 'workload_card_uid', 'passed', 'failed', 'inconclusive', 'results', 'latest', 'latest_failed'].map((name) => column(name)),
-    rows: ['V1', 'V2', 'V3'].map((uid) => [0, 0, uid, '1.0.0', 'Agent', 'a', '1.0.0', 'A1', 'card_Service_support-api_1.0.0', 0, 1, 0, 1, RANGE.to, RANGE.to]),
-    terminal: { outcome: 'success', row_count: 3, warnings: [] }
+  const result = (names: string[], rows: unknown[][]) => ({ columns: names.map((name) => column(name)), rows, terminal: { outcome: 'success', row_count: rows.length, warnings: [] } });
+  const failedRows = result(
+    ['recorded_at', 'execution_id', 'verifier_card_uid', 'subject_kind', 'subject_name', 'subject_version', 'service_name', 'status', 'verdict'],
+    ['V1', 'V2', 'V1'].map((uid, at) => [RANGE.to, `exec_${at}`, uid, 'Agent', 'a', '1.0.0', 'support-api', 'completed', 'failed'])
+  );
+  const servicesRows = result(['service_name', 'operations', 'errors', 'error_percent', 'p95_ms'], [['support-api', 4, 1, 25, 12.5], ['search', 9, 0, 0, 3]]);
+  const isSummary = (request: WireRequest) => request.op === 'bifrost.query' && request.sql.includes('GROUP BY service_name ORDER BY errors DESC');
+  const isTrends = (request: WireRequest) => request.op === 'bifrost.query' && request.sql.includes('service_name IN (');
+  const isFailures = (request: WireRequest) => request.op === 'bifrost.query' && request.sql.includes('bifrost.verification.execution_inputs');
+
+  const open = async (options: { saved?: 'none' | 'empty'; failures?: unknown; services?: unknown; holdSummary?: boolean }) => {
+    const requests: string[] = [];
+    const reads: WireRequest[] = [];
+    // The Service summary answers only once the other chains' dependents started: no section waits for another.
+    let release!: () => void;
+    const released = new Promise<void>((resolve) => (release = resolve));
+    const started = () => requests.includes('cards.lookup') && requests.includes('POST /analytics/dashboards/execute') && release();
+    host.executor = {
+      run: (batch) =>
+        Promise.all(
+          batch.map(async (request) => {
+            reads.push(request);
+            requests.push(request.op === 'bifrost.query' ? (isSummary(request) ? 'summary' : isTrends(request) ? 'trends' : isFailures(request) ? 'failures' : 'other') : request.op);
+            started();
+            if (isSummary(request) && options.holdSummary) await released;
+            if (isFailures(request)) return { ok: true, value: options.failures ?? failedRows };
+            if (isSummary(request)) return options.services ?? { ok: true, value: servicesRows };
+            if (request.op === 'bifrost.query') return { ok: true, value: EMPTY };
+            if (request.op === 'cards.inventory') return { ok: true, value: { counts: [], recent: [] } };
+            if (request.op === 'cards.lookup') return { ok: true, value: { items: [] } };
+            return { ok: false, problem: notFound };
+          })
+        ) as never
+    };
+    const board = { ...BOARD, definition: { kind: 'dashboard', spec: { default_range: { last: '6h' }, panels: [] } } };
+    const api = async (method: string, path: string) => {
+      requests.push(`${method} ${path}`);
+      started();
+      if (path === '/analytics/home') return Response.json({ dashboard: options.saved === 'empty' ? board : null });
+      return Response.json({ range: RANGE, bucket: '5 minutes', panels: [] });
+    };
+    const url = new URL('http://ui.test/t/acme');
+    const loaded = (await loadHome({ locals: { browserSession: { client: () => ({}), api } }, request: new Request(url), url } as never)) as { home: Record<string, unknown> };
+    return { requests: requests.sort(), reads, loaded };
   };
-  const isVerification = (request: WireRequest) => request.op === 'bifrost.query' && request.sql.includes('grouping(verifier_version)');
-  const isActivity = (request: WireRequest) => request.op === 'bifrost.query' && request.sql.includes('GROUPING SETS ((workload_card_uid, at)');
-  // Home's inventory and Observe reads answer only once its verification and activity reads were issued: neither may wait on them.
-  let release!: () => void;
-  const released = new Promise<void>((resolve) => (release = resolve));
-  const requests: WireRequest[] = [];
-  const answer = (request: WireRequest) => {
-    if (request.op === 'bifrost.query') return { ok: true, value: isVerification(request) ? failedGroups : EMPTY };
-    if (request.op === 'cards.inventory') return { ok: true, value: { counts: [], recent: [] } };
-    if (request.op === 'cards.list') return { ok: true, value: { items: request.kind === 'Service' ? [summary('1.0.0', 'active', 'Service', 'support-api')] : [], next_cursor: null } };
-    return { ok: false, problem: notFound };
+
+  // Defaults: configuration then the two starters, failures then one lookup, summary then one trend read, and the inventory.
+  const full = await open({ holdSummary: true });
+  expect(full.requests).toEqual(['GET /analytics/home', 'POST /analytics/dashboards/execute', 'cards.inventory', 'cards.lookup', 'failures', 'summary', 'trends']);
+  // The lookup names the distinct Verifiers of the listed failures once; the trend read binds exactly the ranked names.
+  expect(full.reads.find((request) => request.op === 'cards.lookup')).toMatchObject({ uids: ['V1', 'V2'] });
+  expect(full.reads.find(isTrends)).toMatchObject({ params: [expect.any(String), expect.any(String), expect.any(String), 'support-api', 'search'] });
+
+  // No failures and no Services skip their lookup and trend read; a saved empty layout runs no chart.
+  const quiet = await open({ saved: 'empty', failures: EMPTY, services: { ok: true, value: EMPTY } });
+  expect(quiet.requests).toEqual(['GET /analytics/home', 'cards.inventory', 'failures', 'summary']);
+  // A refused summary is its own section's problem: no trend read, every other section still loads.
+  const denied = await open({ services: { ok: false, problem: { code: 'WYRD_VALA_403_QUERY_FORBIDDEN', title: 'Forbidden', status: 403 } } });
+  expect(denied.requests).toEqual(['GET /analytics/home', 'POST /analytics/dashboards/execute', 'cards.inventory', 'cards.lookup', 'failures', 'summary']);
+  expect(denied.loaded.home.services).toMatchObject({ summary: { state: 'denied' }, trends: undefined });
+  expect(denied.loaded.home.inventory).toMatchObject({ state: 'populated' });
+});
+
+test('saving Home without a starter creates one private dashboard and selects it; a failed selection keeps it for one retry', async () => {
+  const { actions } = await import('../routes/t/[tenantKey]/+page.server');
+  const created = { ...BOARD, summary: { ...BOARD.summary, id: 'home-1' } };
+  let selectable = false;
+  const { calls, session } = bffSession((method, path) =>
+    path === '/analytics/home'
+      ? selectable
+        ? new Response(null, { status: 204 })
+        : Response.json({ code: 'WYRD_ANALYTICS_404_ASSET_NOT_FOUND', title: 'Not found', status: 404 }, { status: 404 })
+      : Response.json(created)
+  );
+  const submit = (action: 'layout' | 'select' | 'reset', form: Record<string, string>) => {
+    const body = new FormData();
+    for (const [name, value] of Object.entries(form)) body.set(name, value);
+    const url = new URL(`http://ui.test/t/acme?/${action}`);
+    return actions[action]({ locals: { browserSession: session }, url, request: new Request(url, { method: 'POST', body }) } as never);
   };
-  host.executor = {
-    run: (batch) =>
-      Promise.all(
-        batch.map(async (request) => {
-          requests.push(request);
-          if (requests.some(isVerification) && requests.some(isActivity)) release();
-          const held = request.op === 'cards.inventory' || (request.op === 'bifrost.query' && request.sql.includes('GROUPING SETS ((at), ())'));
-          if (held) await released;
-          return answer(request);
-        })
-      ) as never
-  };
-  const url = new URL('http://ui.test/t/acme');
-  await loadHome({ locals: { browserSession: { client: () => ({}) } }, request: new Request(url) } as never);
-  const queries = requests.flatMap((request) => (request.op === 'bifrost.query' ? [request] : []));
-  for (const query of queries) expect(query.sql, query.sql).toMatch(/(ended_at|started_at|start_time_unix_nano|time_unix_nano) >= \$1::timestamptz AND \S+ < \$2::timestamptz/);
-  // Observe 1h spans, then one verification read for actions and Service verdicts, and one Service activity read.
-  expect(queries).toHaveLength(3);
-  expect(requests.filter((request) => request.op !== 'bifrost.query').map((request) => request.op).sort()).toEqual(['cards.inventory', 'cards.list', 'cards.list']);
-  // The three failed groups' Verifiers are named by one listing filtered to exactly their UIDs.
-  expect(requests.find((request) => request.op === 'cards.list' && request.kind === 'Verifier')).toMatchObject({ filter: 'card_uid in ["V1", "V2", "V3"]', limit: 3 });
+  const definition = JSON.stringify({ default_range: { last: '6h' }, panels: [] });
+  // The create commits, the selection fails: the page is told the kept dashboard, and nothing is deleted.
+  expect(await submit('layout', { definition })).toMatchObject({ status: 404, data: { unselected: 'home-1', problem: { code: 'WYRD_ANALYTICS_404_ASSET_NOT_FOUND' } } });
+  expect(calls.map(([method, path]) => `${method} ${path}`)).toEqual(['POST /analytics/assets', 'PUT /analytics/home']);
+  expect(calls[0][2]).toEqual({ title: 'Home', definition: { kind: 'dashboard', spec: JSON.parse(definition) } });
+  // The retry selects that same dashboard alone; no second dashboard is created.
+  calls.length = 0;
+  selectable = true;
+  expect(await submit('select', { dashboard_id: 'home-1' })).toMatchObject({ done: 'Saved your Home charts.' });
+  expect(calls).toEqual([['PUT', '/analytics/home', { dashboard_id: 'home-1' }]]);
+  // Editing a selected dashboard revises it on the revision shown; Reset only clears the selection.
+  calls.length = 0;
+  await submit('layout', { definition, dashboard: 'home-1', base_revision: '2', title: 'Home' });
+  await submit('reset', {});
+  expect(calls).toEqual([
+    ['PUT', '/analytics/assets/home-1', { base_revision: 2, title: 'Home', definition: { kind: 'dashboard', spec: JSON.parse(definition) } }],
+    ['DELETE', '/analytics/home', undefined]
+  ]);
 });
 
 test('a Service, Model, Data or Prompt overview reads only its Card, its manifest and one inbound page, never telemetry or results', async () => {
@@ -2758,19 +2817,6 @@ test('a Service, Model, Data or Prompt overview reads only its Card, its manifes
   expect(related.find((kinds) => !kinds.includes('Agent'))).toHaveLength(12);
 });
 
-test('naming Verifiers is one filtered listing: a truncated or refused listing leaves the rest unnamed and reads nothing more', async () => {
-  const { nameVerifiers } = await import('$lib/overview');
-  const requests: WireRequest[] = [];
-  const answering = (value: unknown): Executor => ({ run: (batch) => Promise.resolve(batch.map((request) => (requests.push(request), value))) as never });
-  const truncated = answering({ ok: true, value: { items: [summary('1.0.0', 'active', 'Verifier', 'check')], next_cursor: 'more' } });
-  const named = await nameVerifiers({ executor: truncated }, ['card_Verifier_check_1.0.0', 'V2', 'V2']);
-  expect([...named.keys()]).toEqual(['card_Verifier_check_1.0.0']);
-  expect(requests.map((request) => request.op)).toEqual(['cards.list']);
-  requests.length = 0;
-  expect((await nameVerifiers({ executor: answering({ ok: false, problem: notFound }) }, ['V1', 'V2'])).size).toBe(0);
-  expect(requests.map((request) => request.op)).toEqual(['cards.list']);
-});
-
 import HomePage from '../routes/t/[tenantKey]/+page.svelte';
 import ServiceOverview from '../routes/t/[tenantKey]/cards/detail/ServiceOverview.svelte';
 import SubjectOverview from '../routes/t/[tenantKey]/cards/detail/SubjectOverview.svelte';
@@ -2780,22 +2826,25 @@ import { serviceBindings, serviceSelection } from '$lib/service-host';
 const forbidden = { code: 'WYRD_PERMISSION_403_DENIED_RBAC', title: 'Forbidden', status: 403 };
 const noQuery = { sql: 'SELECT 1', params: [RANGE.from, RANGE.to] };
 
+/** Home's page data around `parts`, every section otherwise empty. */
+const homeData = (parts: Record<string, unknown> = {}) => ({
+  tenant: { key: 'acme', name: 'Acme' },
+  session: { subject: { id: 'user', name: 'Jordan Reyes' } },
+  me: null,
+  home: {
+    range: RANGE,
+    last: '6h',
+    checked: RANGE.to,
+    charts: { selected: { dashboard: null }, execution: { range: RANGE, bucket: '5 minutes', panels: [] } },
+    failures: { table: { input: {}, result: { state: 'empty', data: { rows: EMPTY }, reason: 'none' } }, labels: {} },
+    services: { summary: { ...failedRead(forbidden), query: noQuery }, trends: undefined },
+    inventory: { state: 'populated', data: { counts: [], recent: [] } },
+    ...parts
+  }
+});
+
 test('Home draws the inventory in the order the server lists it, whatever the totals', async () => {
-  const home = (counts: readonly { kind: string; count: number }[]) => ({
-    tenant: { key: 'acme', name: 'Acme' },
-    session: { subject: { id: 'user', name: 'Jordan Reyes' } },
-    me: null,
-    home: {
-      window: RANGE,
-      checked: RANGE.to,
-      inventory: { state: 'populated', data: { counts, recent: [] } },
-      services: { state: 'empty', data: { rows: [], families: 0, truncated: false }, reason: 'none' },
-      signals: undefined,
-      attention: { state: 'empty', data: [], reason: 'none' },
-      observe: { ...failedRead(forbidden), query: noQuery },
-      queries: { attention: noQuery, services: noQuery }
-    }
-  });
+  const home = (counts: readonly { kind: string; count: number }[]) => homeData({ inventory: { state: 'populated', data: { counts, recent: [] } } });
   const order = (page: { container: HTMLElement }) => [...page.container.querySelectorAll('ul[aria-label="Registered versions by kind"] > li')].map((item) => item.textContent?.replace(/\s+/g, ' ').trim());
   const server = ['Verifier', 'Service', 'Agent', 'Prompt', 'Model', 'Data'];
   const page = render(HomePage, { data: home(server.map((kind) => ({ kind, count: 2 }))) } as never);
@@ -2807,29 +2856,17 @@ test('Home draws the inventory in the order the server lists it, whatever the to
   expect(order(page).map((text) => text?.split(' ')[0])).toEqual(server);
 });
 
-test('Home counts Services as a lower bound when the Service listing is cut off', () => {
-  const home = (truncated: boolean) => ({
-    tenant: { key: 'acme', name: 'Acme' },
-    session: { subject: { id: 'user', name: 'Jordan Reyes' } },
-    me: null,
-    home: {
-      window: RANGE,
-      checked: RANGE.to,
-      inventory: { state: 'populated', data: { counts: [], recent: [] } },
-      services: { state: 'populated', data: { rows: [], families: 200, truncated } },
-      signals: undefined,
-      attention: { state: 'empty', data: [], reason: 'none' },
-      observe: { ...failedRead(forbidden), query: noQuery },
-      queries: { attention: noQuery, services: noQuery }
-    }
-  });
-  const cut = render(HomePage, { data: home(true) } as never);
-  expect(cut.container.textContent).toContain('acme · 200+ Services');
-  expect(cut.container.textContent).toContain('All 200+ ↗');
-  cut.unmount();
-  const whole = render(HomePage, { data: home(false) } as never);
-  expect(whole.container.textContent).toContain('acme · 200 Services');
-  expect(whole.container.textContent).not.toContain('200+');
+test('Home keeps a saved empty layout empty, and an unreadable selection explicit instead of the starters', () => {
+  const empty = { ...BOARD, title: 'Mine', definition: { kind: 'dashboard', spec: { default_range: { last: '6h' }, panels: [] } } };
+  const saved = render(HomePage, { data: homeData({ charts: { selected: { dashboard: empty } } }) } as never);
+  expect(saved.container.textContent).toContain('Your Home layout is empty.');
+  expect(saved.container.querySelectorAll('[aria-label="Home charts"]')).toHaveLength(0);
+  saved.unmount();
+  const denied = render(HomePage, { data: homeData({ charts: { selected: { problem: { code: 'WYRD_ANALYTICS_404_ASSET_NOT_FOUND', title: 'Not found', status: 404 } } } }) } as never);
+  expect(denied.container.textContent).toContain('Your Home dashboard is unavailable');
+  expect(denied.container.textContent).toContain('WYRD_ANALYTICS_404_ASSET_NOT_FOUND');
+  expect(denied.getByRole('button', { name: 'Reset to starters' })).toBeTruthy();
+  denied.unmount();
 });
 
 test('a Service lists its declared bindings and links once to its verification over the resolved range', () => {
@@ -3272,6 +3309,50 @@ test('saving a Service chart is one create that places it on the family dashboar
   expect(await cardDetailActions.chart(event as never)).toMatchObject({ done: 'Saved “Errors” to the checkout family.' });
   expect(calls).toHaveLength(1);
   expect(calls[0]).toMatchObject(['POST', '/analytics/assets', { association: { service_family: { name: 'checkout' } }, place_on_family_dashboard: true }]);
+});
+
+test('a Service Charts tab runs its starters only while the family has no saved layout, and a removal saves the layout without it', async () => {
+  const charts = new URL(`http://ui.test/t/acme/cards/detail?${new URLSearchParams({ ...SERVICE, tab: 'charts' })}`);
+  const open = async (family: unknown) => {
+    host.executor = fixtureExecutor;
+    const { calls, session } = bffSession(() => Response.json({ range: RANGE, bucket: '5 minutes', panels: [], family }));
+    const loaded = (await loadCardDetail({ locals: { browserSession: { ...session, client: () => ({}) } }, url: charts, request: new Request(charts) } as never)) as { charts: Record<string, unknown> };
+    return { calls, loaded: loaded.charts };
+  };
+  // No saved layout: the family lookup with the declared charts, then the four starters, both in the family of the recorded name.
+  const unsaved = await open(null);
+  expect(unsaved.calls.map(([method, path]) => `${method} ${path}`)).toEqual(['POST /analytics/dashboards/execute', 'POST /analytics/dashboards/execute']);
+  for (const [, , body] of unsaved.calls) expect(body).toMatchObject({ family: true, selections: { range: { last: '24h' }, service: SERVICE.name } });
+  for (const [, , body] of unsaved.calls) expect(body).not.toHaveProperty('selections.scope');
+  expect((unsaved.calls[1][2] as { definition: { panels: { id: string }[] } }).definition.panels.map((panel) => panel.id)).toEqual(['operations', 'errors', 'duration', 'verification']);
+  // A saved layout, empty included, replaces the starters: one execution and they never run.
+  const saved = await open({ asset: { ...BOARD, definition: { kind: 'dashboard', spec: { default_range: { last: '24h' }, panels: [] } } }, panels: [] });
+  expect(saved.calls).toHaveLength(1);
+  expect(saved.loaded).toHaveProperty('family');
+  expect(saved.loaded).not.toHaveProperty('starters');
+
+  const submit = async (action: 'layout' | 'chart', form: Record<string, string>) => {
+    const { calls, session } = bffSession(() => Response.json({ summary: { id: 'asset-1' }, revision: 1, title: 'Errors' }));
+    const body = new FormData();
+    for (const [name, value] of Object.entries(form)) body.set(name, value);
+    const url = new URL(`http://ui.test/t/acme/cards/detail?/${action}`);
+    await cardDetailActions[action]({ locals: { browserSession: session }, url, request: new Request(url, { method: 'POST', body }) } as never);
+    return calls;
+  };
+  const definition = JSON.stringify({ default_range: { last: '24h' }, panels: [] });
+  // The family's first removal creates its associated dashboard; a later one revises it on the revision shown.
+  expect(await submit('layout', { service: 'checkout', removed: 'Errors', definition })).toEqual([
+    ['POST', '/analytics/assets', { title: 'checkout charts', definition: { kind: 'dashboard', spec: JSON.parse(definition) }, association: { service_family: { name: 'checkout' } } }]
+  ]);
+  expect(await submit('layout', { service: 'checkout', removed: 'Errors', definition, dashboard: 'board-1', base_revision: '3', title: 'checkout charts' })).toEqual([
+    ['PUT', '/analytics/assets/board-1', { base_revision: 3, title: 'checkout charts', definition: { kind: 'dashboard', spec: JSON.parse(definition) } }]
+  ]);
+  // A new chart while the starters show saves them first, so it joins them rather than replacing them.
+  const added = await submit('chart', { service: 'checkout', title: 'Errors', sql: 'SELECT 1 AS n', type: 'stat', y: 'n', starters: definition });
+  expect(added.map(([method, path, body]) => [method, path, (body as { association?: unknown }).association])).toEqual([
+    ['POST', '/analytics/assets', { service_family: { name: 'checkout' } }],
+    ['POST', '/analytics/assets', { service_family: { name: 'checkout' } }]
+  ]);
 });
 
 test('editing a declared chart reads the Card once, declares once and stages its file without blocking', async () => {

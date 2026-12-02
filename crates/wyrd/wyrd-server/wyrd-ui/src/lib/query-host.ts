@@ -122,7 +122,7 @@ export interface QueryState {
   readonly request?: string;
   /** A same-origin page the handoff returns to. */
   readonly back?: string;
-  /** The exact Service version whose population every scan of a Run keeps, when one handed the query off. */
+  /** The recorded Service name whose population, across every version, every scan of a Run keeps, when its Charts tab handed the query off. */
   readonly service?: string;
   /** The saved query or chart this work was reopened from or saved as. */
   readonly asset?: string;
@@ -185,7 +185,7 @@ export function readQuery(url: URL, now = Date.now()): QueryState {
   const view = VIEWS.find((each) => each === search.get('view')) ?? 'table';
   const request = search.get('request') ?? undefined;
   const back = search.get('back') ?? undefined;
-  const service = search.get('service_uid') ?? undefined;
+  const service = search.get('service_name')?.trim() || undefined;
   const asset = search.get('asset') ?? undefined;
   return {
     sql,
@@ -197,7 +197,7 @@ export function readQuery(url: URL, now = Date.now()): QueryState {
     view,
     request: request && UUID.test(request) ? request : undefined,
     back: back?.startsWith('/t/') && !back.startsWith('//') ? back : undefined,
-    service: service && UUID.test(service) ? service : undefined,
+    service,
     asset: asset && UUID.test(asset) ? asset : undefined
   };
 }
@@ -220,7 +220,7 @@ export function writeQuery(state: QueryState): URLSearchParams {
   if (state.view !== 'table') search.set('view', state.view);
   if (state.request) search.set('request', state.request);
   if (state.back) search.set('back', state.back);
-  if (state.service) search.set('service_uid', state.service);
+  if (state.service) search.set('service_name', state.service);
   if (state.asset) search.set('asset', state.asset);
   return search;
 }

@@ -33,20 +33,28 @@
     type Workbench
   } from '$lib/query-host';
   import type { TableListing } from 'wyrd-ai-ui/loaders';
+  import type { AnalyticsExecution } from 'wyrd-ai';
   import ChartBuilder from './ChartBuilder.svelte';
   import ProfileView from './ProfileView.svelte';
   import SchemaBrowser from './SchemaBrowser.svelte';
   import SqlEditor from './SqlEditor.svelte';
 
   type BindType = 'string' | 'number' | 'boolean' | 'null';
+  /** The Service population the server resolved for a scoped Run. */
+  type Population = NonNullable<NonNullable<AnalyticsExecution['executed']>['population']>;
+  /** What a scoped Run kept, as the server reports it: a Service family by name, or one exact version and its components. */
+  const populated = (population: Population) =>
+    population.mode === 'family'
+      ? `service_name = ${population.service_name} · every version`
+      : `${population.service.name}@${population.service.version} · ${population.component_uids.length} declared component${population.component_uids.length === 1 ? '' : 's'}`;
 
   /** What the last Run answered: its request and result, or its refusal. */
   type Ran = {
     run?: { sql: string; params: readonly QueryParam[]; limit: number };
     result?: QueryResult;
     problem?: Problem;
-    /** The exact Service population a scoped Run kept. */
-    population?: { service: { kind: string; name: string; version: string }; component_uids: readonly string[] } | null;
+    /** The Service population a scoped Run kept, as the server resolved it. */
+    population?: Population | null;
   } | null | undefined;
 
   /** What a Save answered: the saved asset at its new revision, or its refusal. */
@@ -362,7 +370,7 @@
       <input type="hidden" name="sql" value={sql} />
       <input type="hidden" name="params" value={runParams} />
       <input type="hidden" name="limit" value={limit} />
-      {#if data.state.service}<input type="hidden" name="service_uid" value={data.state.service} />{/if}
+      {#if data.state.service}<input type="hidden" name="service_name" value={data.state.service} />{/if}
     </form>
 
     <div class="body">
@@ -402,8 +410,8 @@
         {/if}
         {#if data.state.service}
           <p class="vs population" aria-label="Population">
-            Every scan keeps only the Service version <span class="mono">{data.state.service}</span>: rows whose workload_card_uid is that version or whose subject_card_uid is a component it declares. Your own access to each table still applies.
-            {#if form?.population}<span role="status">{form.population.service.name}@{form.population.service.version} · {form.population.component_uids.length} declared component{form.population.component_uids.length === 1 ? '' : 's'}</span>{/if}
+            Every scan keeps only rows recorded under the Service <span class="mono">{data.state.service}</span>, in every version: rows whose service_name is that name. Your own access to each table still applies.
+            {#if form?.population}<span role="status">{populated(form.population)}</span>{/if}
           </p>
         {/if}
       </section>

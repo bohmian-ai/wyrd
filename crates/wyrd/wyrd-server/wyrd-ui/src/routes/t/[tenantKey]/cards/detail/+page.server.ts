@@ -25,11 +25,11 @@ import { nodeExecutor } from 'wyrd-ai-ui/node';
 import { reject } from '$lib/server/auth/session';
 import { CARD_TABS, PROMPT_TABS, SERVICE_TABS, SUBJECT_TABS, VERIFIER_TABS, readDetail } from '$lib/cards-host';
 import { SERVICE_WINDOW, serviceBindings, serviceSelection, type ServiceSelection } from '$lib/service-host';
-import { act, call, settle } from '$lib/server/admin';
+import { act, call, id, settle } from '$lib/server/admin';
 import type { BrowserSession } from '$lib/server/auth/browser-sessions';
 import { safeProblem, upstreamProblem } from '$lib/server/problem';
 import { RANGES, type ChartDefinition } from '$lib/dashboards-host';
-import { CHARTS_RANGE, chartsDefinitions, editedBindings, editedChart, nextMinor, scopedSelections, type Binding } from '$lib/service-charts';
+import { CHARTS_RANGE, declaredDefinitions, editedBindings, editedChart, familySelections, nextMinor, startersDefinition, type Binding } from '$lib/service-charts';
 import { Cards, type AnalyticsAsset, type CardTypes, type DashboardExecution } from 'wyrd-ai';
 import { fail, redirect } from '@sveltejs/kit';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
@@ -141,22 +141,30 @@ const post = <T>(session: BrowserSession, path: string, body: unknown, signal: A
   );
 
 /**
- * The Charts tab of one exact Service in one execution: the built-in and
- * declared charts, as unsaved definitions of at most 24 panels each, and the
- * family's most recently saved dashboard as viewed in this version. The
- * server resolves the Service and the range once, keeps only its population
- * at every scan, as this viewer, and runs each distinct read once under one
- * concurrency bound. The range is `last` when the toolbar offers it, else
- * the last 24 hours.
+ * The Charts tab of one Service: every chart runs in the family of its
+ * recorded name, so the server keeps only rows recorded under that name, in
+ * every version, at every scan, as this viewer. One execution runs the
+ * charts this exact version declares, as unsaved definitions of at most 24
+ * panels each, and the family's saved dashboard. Only when the family has
+ * saved none does a second execution run the four starters in its place; a
+ * saved layout, empty included, replaces them and they never run. A refused
+ * execution is the tab's problem, never proof that no layout is saved. The
+ * range is `last` when the toolbar offers it, else the last 24 hours.
  */
 async function loadCharts(session: BrowserSession, card: RegisteredCard, selection: ServiceSelection, last: string | null, signal: AbortSignal) {
   const range = last && (RANGES as readonly string[]).includes(last) ? last : CHARTS_RANGE;
-  const selections = scopedSelections(range, selection.service.uid);
+  const selections = familySelections(range, selection.service.ref.name);
   const spec = card.spec as CardTypes.ServiceSpec;
-  const [definition, ...batches] = chartsDefinitions(spec);
-  const defined = await post<DashboardExecution>(session, '/analytics/dashboards/execute', { definition, batches, selections, family: true }, signal);
-  const family = 'problem' in defined ? undefined : defined.family;
-  return { range, selection, spec, defined, family: family?.asset ? { summary: family.asset.summary, execution: family } : undefined };
+  const [definition, ...batches] = declaredDefinitions(spec);
+  const execute = (body: object) => post<DashboardExecution>(session, '/analytics/dashboards/execute', { ...body, selections, family: true }, signal);
+  const defined = await execute({ definition, batches });
+  const shown = { range, selection, spec, defined };
+  if ('problem' in defined) return shown;
+  if (defined.family?.asset) return { ...shown, family: defined.family };
+  const starters = await execute({ definition: startersDefinition() });
+  // A layout saved between the two reads replaces the starters it now customizes.
+  if (!('problem' in starters) && starters.family?.asset) return { ...shown, family: starters.family };
+  return { ...shown, starters };
 }
 
 /**
@@ -173,21 +181,60 @@ function declarable(value: unknown): unknown {
 /** One form field, trimmed. */
 const field = (form: FormData, name: string) => String(form.get(name) ?? '').trim();
 
+/** One form field parsed as JSON; undefined when it is not JSON. */
+function json(form: FormData, name: string): unknown {
+  try {
+    return JSON.parse(String(form.get(name) ?? ''));
+  } catch {
+    return undefined;
+  }
+}
+
+/** The refusal of a layout field that is not a definition. */
+const invalidDefinition = () => fail(400, { problem: safeProblem({ code: 'WYRD_ANALYTICS_400_INVALID_DEFINITION' }) });
+
 /** The chart the editor's fields describe, with `parameters` or the page binds its SQL uses. */
 const chartOf = (form: FormData, parameters?: readonly Binding[]) =>
   editedChart({ sql: String(form.get('sql') ?? ''), type: field(form, 'type'), x: field(form, 'x'), y: field(form, 'y'), series: field(form, 'series'), mark: field(form, 'mark'), unit: field(form, 'unit') }, parameters);
 
 export const actions: Actions = {
   /**
+   * Save this Service family's chart layout with one chart removed, as the
+   * page computed it. The family's first change creates its dashboard from
+   * the starters it showed; a later one revises the saved dashboard on top
+   * of the revision the page showed, so a layout saved meanwhile refuses it
+   * and nothing is saved. Removing every chart saves an empty layout, which
+   * stays empty. Either save requires family Card write.
+   */
+  layout: (event) =>
+    act(event, async (form, session) => {
+      const spec = json(form, 'definition');
+      if (spec === undefined) return invalidDefinition();
+      const service = field(form, 'service');
+      const definition = { kind: 'dashboard', spec };
+      const dashboard = field(form, 'dashboard');
+      if (dashboard) await call(session, 'PUT', `/analytics/assets/${id(dashboard)}`, { base_revision: Number(field(form, 'base_revision')), title: field(form, 'title'), definition });
+      else await call(session, 'POST', '/analytics/assets', { title: `${service} charts`, definition, association: { service_family: { name: service } } });
+      return { done: `Removed “${field(form, 'removed')}” from the ${service} family's charts.` };
+    }),
+  /**
    * Save one new chart to this Service's family and place it on the family
    * dashboard in one request; the server creates that dashboard on the
-   * family's first chart. Both are associated with the family, so the
-   * server requires family Card write; a version-only principal is refused
-   * and nothing is saved.
+   * family's first chart. While the family shows its starters, they are
+   * saved as its layout first, so the new chart joins them rather than
+   * replacing them; if placing the chart then fails, the saved starters
+   * look as they did. Both are associated with the family, so the server
+   * requires family Card write; a version-only principal is refused and
+   * nothing is saved.
    */
   chart: (event) =>
     act(event, async (form, session) => {
       const family = { service_family: { name: field(form, 'service') } };
+      if (form.has('starters')) {
+        const starters = json(form, 'starters');
+        if (starters === undefined) return invalidDefinition();
+        await call(session, 'POST', '/analytics/assets', { title: `${field(form, 'service')} charts`, definition: { kind: 'dashboard', spec: starters }, association: family });
+      }
       const created = (await (
         await call(session, 'POST', '/analytics/assets', { title: field(form, 'title'), definition: { kind: 'chart', spec: chartOf(form) }, association: family, place_on_family_dashboard: true })
       ).json()) as AnalyticsAsset;

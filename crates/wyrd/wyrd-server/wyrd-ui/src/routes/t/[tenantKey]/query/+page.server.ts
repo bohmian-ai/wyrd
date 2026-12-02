@@ -49,10 +49,11 @@ export const actions: Actions = {
    * chosen row limit under the server's deadline, and profiled so the
    * Profile view shows this same execution. The server authorizes every
    * table it names; cancelling the submission aborts the stream. A query
-   * opened from one Service version keeps that version's population: it
-   * runs as a draft saved query scoped to `service_uid`, so the server
-   * restricts every scan to that population on top of this session's own
-   * authority, under the analytics execution's own bounds.
+   * opened from a Service's Charts tab keeps that Service's population: it
+   * runs as a draft saved query in the family of `service_name`, so the
+   * server restricts every scan to rows recorded under that name, across
+   * every version, on top of this session's own authority, under the
+   * analytics execution's own bounds.
    */
   run: async ({ locals, request, platform }) => {
     const session = locals.browserSession ?? reject('unauthenticated');
@@ -67,9 +68,9 @@ export const actions: Actions = {
     socket?.once('close', abort);
     const signal = AbortSignal.any([request.signal, closed.signal]);
     try {
-      const serviceUid = String(form.get('service_uid') ?? '').trim();
-      if (serviceUid) {
-        const body = { target: { definition: { kind: 'query', spec: { sql: run.sql, parameters: run.params.map(variable) } } }, selections: { scope: { service_uid: serviceUid } } };
+      const service = String(form.get('service_name') ?? '').trim();
+      if (service) {
+        const body = { target: { definition: { kind: 'query', spec: { sql: run.sql, parameters: run.params.map(variable) } } }, selections: { service }, family: true };
         const response = await session.api('POST', '/analytics/execute', body, signal);
         if (!response.ok) {
           const problem = await upstreamProblem(response);

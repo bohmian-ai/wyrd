@@ -339,6 +339,20 @@ const EXECUTIONS = executionSource(`occurred_at >= ${SINCE}`, `r.ended_at >= ${S
  */
 export const executionsById = (ids: string): string => executionSource(`execution_id IN (${ids})`, '', ` WHERE i.execution_id IN (${ids})`);
 
+/**
+ * The same population for the executions whose selected result completed in
+ * the range, `$1` inclusive to `$2` exclusive, whenever they were admitted:
+ * each result's finish time bounds the scan, and the input, status and
+ * checkpoint reads are limited to those executions. `inputs`, empty or
+ * starting with AND, narrows the input records further. A row whose
+ * `result_id` is null has no selected result in range; a queued execution's
+ * unselected retry never counts as its outcome.
+ */
+export const executionsCompleted = (inputs = ''): string => {
+  const ids = 'SELECT execution_id FROM bifrost.verification.results WHERE ended_at >= $1::timestamptz AND ended_at < $2::timestamptz';
+  return executionSource(`execution_id IN (${ids})`, 'r.ended_at >= $1::timestamptz AND r.ended_at < $2::timestamptz AND ', ` WHERE i.execution_id IN (${ids})${inputs}`);
+};
+
 /** The same population for every execution of one binding, `binding` its placeholder: the whole retained history, never a guessed window. */
 export const executionsOfBinding = (binding: string): string =>
   executionSource(`execution_id IN (SELECT execution_id FROM bifrost.verification.execution_inputs WHERE binding_id = ${binding})`, '', ` WHERE i.binding_id = ${binding}`);

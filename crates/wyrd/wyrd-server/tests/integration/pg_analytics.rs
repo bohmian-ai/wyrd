@@ -2887,6 +2887,31 @@ async fn family_mode_aggregates_one_service_name_across_versions() {
         (StatusCode::BAD_REQUEST, Some("WYRD_SPEC_400_VALIDATION")),
         "{unnamed}"
     );
+    let (status, both) = send(
+        &server,
+        &alice,
+        Method::POST,
+        "/v1/analytics/dashboards/execute",
+        Some(family_run(json!({
+            "range": {"last": "1h"},
+            "service": "checkout",
+            "scope": {"service_uid": uid}
+        }))),
+    )
+    .await;
+    assert_eq!(
+        (
+            status,
+            both["code"].as_str(),
+            both["details"]["field"].as_str()
+        ),
+        (
+            StatusCode::BAD_REQUEST,
+            Some("WYRD_SPEC_400_VALIDATION"),
+            Some("family")
+        ),
+        "family and an exact scope together are refused: {both}"
+    );
 
     let reference: wyrd_spec::reference::CardRef = serde_json::from_value(
         json!({"kind": "Service", "name": "checkout", "version": "1.0.0", "uid": uid}),

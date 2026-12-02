@@ -2293,8 +2293,9 @@ impl<'a> Analytics<'a> {
     /// family; an exact-version grant does not widen to it.
     ///
     /// # Errors
-    /// `WYRD_SPEC_400_VALIDATION` for `family` without a scope or a valid
-    /// `selections.service`, `WYRD_REGISTRY_404_CARD_NOT_FOUND` for a Service
+    /// `WYRD_SPEC_400_VALIDATION` for `family` together with
+    /// `selections.scope` or without a valid `selections.service`,
+    /// `WYRD_REGISTRY_404_CARD_NOT_FOUND` for a Service
     /// version or family the caller cannot read, and an internal error.
     async fn population(
         &self,
@@ -2302,6 +2303,12 @@ impl<'a> Analytics<'a> {
         selections: &ExecutionSelections,
         family: bool,
     ) -> Result<Option<(ResolvedPopulation, CardPermissionScope)>, WyrdErrorResponse> {
+        if family && selections.scope.is_some() {
+            return Err(WyrdErrorResponse::from(WyrdError::Validation {
+                message: "family reads a Service name across versions and cannot be combined with selections.scope".to_owned(),
+                details: json!({ "field": "family" }),
+            }));
+        }
         let Some(scope) = &selections.scope else {
             return if family {
                 self.family_population(selections).map(Some)

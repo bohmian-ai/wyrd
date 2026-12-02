@@ -21,7 +21,7 @@ export const GET: RequestHandler = async (event) => {
   const rail = validatePanel('FacetRail', listInputs(state).facets);
   if ('code' in rail) return refuse(rail);
   const range = resolveRange(applied.data);
-  return json(await untilDeparted(event, (signal) => observeSupport(state, rail.input as FacetRailInput, { executor: nodeExecutor(session.client()), range, signal })));
+  return json(await untilDeparted(event, (signal) => observeSupport(state, rail.input as FacetRailInput, { executor: nodeExecutor(session.client(), (path) => session.api('GET', path)), range, signal })));
 };
 
 /** Answer a refused population with its stable problem. */

@@ -17,7 +17,7 @@ export const load: PageServerLoad = async ({ locals, url, request, isDataRequest
   const [trace, span, log] = DETAIL_PARAMS.map((name) => url.searchParams.get(name));
   if (!trace && !log) return {};
   const session = locals.browserSession ?? reject('unauthenticated');
-  const context = { executor: nodeExecutor(session.client()), signal: request.signal };
+  const context = { executor: nodeExecutor(session.client(), (path) => session.api('GET', path)), signal: request.signal };
   if (log) {
     let key: unknown = log;
     try {
@@ -50,7 +50,7 @@ export const actions: Actions = {
     if (!draft.trim()) redirect(303, `${url.pathname}?${writeState(moved(state, { ...state, where_sql: '' }))}`);
     const table = SIGNALS[listSignal(state)].table;
     const at = table.lastIndexOf('.');
-    const [result] = await nodeExecutor(session.client()).run(
+    const [result] = await nodeExecutor(session.client(), (path) => session.api('GET', path)).run(
       [{ op: 'bifrost.validate_predicate', namespace: table.slice(0, at), name: table.slice(at + 1), expression: draft }],
       request.signal
     );

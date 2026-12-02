@@ -10,6 +10,6 @@ import type { PageServerLoad } from './$types';
  */
 export const load: PageServerLoad = async ({ locals, request }) => {
   const session = locals.browserSession ?? reject('unauthenticated');
-  const context = { executor: nodeExecutor(session.client()), signal: request.signal };
+  const context = { executor: nodeExecutor(session.client(), (path) => session.api('GET', path)), signal: request.signal };
   return { github: (await loadPanel('GithubIntegration', {}, context)) as GithubIntegrationProps | Problem };
 };

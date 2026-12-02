@@ -23,7 +23,7 @@ export const GET: RequestHandler = async (event) => {
   const applied = RangeSchema.safeParse(state.from !== undefined && state.to !== undefined ? { from: state.from, to: state.to } : { last: state.last });
   if (!applied.success) return refuse(inputProblem('Overview', applied.error.issues[0]));
   const range = resolveRange(applied.data);
-  return json(await untilDeparted(event, (signal) => loadOverviewSection(section, { service: state.service, environment: state.environment }, { executor: nodeExecutor(session.client()), range, signal })));
+  return json(await untilDeparted(event, (signal) => loadOverviewSection(section, { service: state.service, environment: state.environment }, { executor: nodeExecutor(session.client(), (path) => session.api('GET', path)), range, signal })));
 };
 
 /** Answer a refused section with its stable problem. */

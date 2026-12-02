@@ -39,7 +39,7 @@ export const load: PageServerLoad = async ({ locals, url, request }) => {
           'problem' in saved ? state : { ...state, sql: saved.sql, example: undefined, params: saved.ranged ? rangeBinds(saved.sql, saved.params, state.range) : saved.params, ranged: saved.ranged }
         )
       : undefined;
-  const [saved, opened, workbench] = await Promise.all([saving, opening ?? state, loadWorkbench(nodeExecutor(session.client()), state, request.signal, opening)]);
+  const [saved, opened, workbench] = await Promise.all([saving, opening ?? state, loadWorkbench(nodeExecutor(session.client(), (path) => session.api('GET', path)), state, request.signal, opening)]);
   return { state: opened, saved, ...workbench };
 };
 
@@ -83,7 +83,7 @@ export const actions: Actions = {
         }
         return { run, result: ran.outcome.result as unknown as QueryResult, population };
       }
-      const [result] = await nodeExecutor(session.client()).run([runRequest(run)], signal);
+      const [result] = await nodeExecutor(session.client(), (path) => session.api('GET', path)).run([runRequest(run)], signal);
       return result.ok ? { run, result: result.value } : fail(result.problem.status ?? 400, { run, problem: result.problem });
     } finally {
       socket?.off('close', abort);
@@ -125,7 +125,7 @@ export const actions: Actions = {
   tables: async ({ locals, request }) => {
     const session = locals.browserSession ?? reject('unauthenticated');
     const form = await request.formData();
-    const [result] = await nodeExecutor(session.client()).run([tablePage(String(form.get('prefix') ?? ''), String(form.get('after') ?? ''))], request.signal);
+    const [result] = await nodeExecutor(session.client(), (path) => session.api('GET', path)).run([tablePage(String(form.get('prefix') ?? ''), String(form.get('after') ?? ''))], request.signal);
     return result.ok ? { tables: result.value } : fail(result.problem.status ?? 400, { problem: result.problem });
   },
   /** Describe one table the reader opened in the schema browser. */
@@ -134,7 +134,7 @@ export const actions: Actions = {
     const form = await request.formData();
     const [namespace, name] = [String(form.get('namespace') ?? ''), String(form.get('name') ?? '')];
     if (!namespace || !name) return fail(400, { problem: wyrdProblem('validation', 'namespace and name are required') });
-    const [result] = await nodeExecutor(session.client()).run([{ op: 'bifrost.describe_table', namespace, name }], request.signal);
+    const [result] = await nodeExecutor(session.client(), (path) => session.api('GET', path)).run([{ op: 'bifrost.describe_table', namespace, name }], request.signal);
     return result.ok ? { described: result.value } : fail(result.problem.status ?? 400, { problem: result.problem });
   }
 };

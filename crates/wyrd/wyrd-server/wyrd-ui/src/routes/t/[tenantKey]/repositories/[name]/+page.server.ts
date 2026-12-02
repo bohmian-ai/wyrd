@@ -19,7 +19,7 @@ const ACTIVITY_ROWS = 25;
 export const load: PageServerLoad = async ({ locals, params, url, request }) => {
   const session = locals.browserSession ?? reject('unauthenticated');
   const back = readBack(url.searchParams);
-  const executor = nodeExecutor(session.client());
+  const executor = nodeExecutor(session.client(), (path) => session.api('GET', path));
   const input = {
     cardRef: { kind: 'Repository', name: params.name, version: url.searchParams.get('version') ?? '' },
     ...(url.searchParams.has('declaration') ? { declaration: url.searchParams.get('declaration') } : {}),

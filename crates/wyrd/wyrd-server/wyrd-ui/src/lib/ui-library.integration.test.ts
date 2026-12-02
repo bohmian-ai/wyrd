@@ -1575,7 +1575,7 @@ test('an exact Verifier definition and where it runs load through every authoriz
         { id: 'runs', component: 'RunsOn', input: { cardRef: review } }
       ]
     },
-    (name) => (name === 'cards.get' ? { card: verifier.value } : name === 'cards.related' ? owners.value : notFound)
+    (name) => (name === 'cards.get' ? verifier.value : name === 'cards.related' ? owners.value : notFound)
   );
   await vi.waitFor(() => expect(app.document.querySelector('[data-panel="runs"]')?.textContent).toContain('policy-desk'));
   const drawn = app.document.querySelector('[data-panel="definition"]') as Element;

@@ -15,7 +15,7 @@ import type { LayoutServerLoad } from './$types';
  */
 export const load: LayoutServerLoad = async ({ locals, params, url, request }) => {
   const session = locals.browserSession ?? reject('unauthenticated');
-  const executor = nodeExecutor(session.client());
+  const executor = nodeExecutor(session.client(), (path) => session.api('GET', path));
   const pull = { name: params.name, number: Number(params.number) };
   const host = url.searchParams.get('host');
   const repository_id = url.searchParams.get('repository_id');

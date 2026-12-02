@@ -178,8 +178,32 @@ boundaries, with pure logic tested once at its owner.
    - Host journey: `crates/wyrd/wyrd-server/wyrd-ui/src/lib/ui-library.integration.test.ts` "TASK-003: Actual
      four-host foundation proof" now asserts the closed chooser reads no list
      (pre-fix failure observed: it expected `cards.list`).
-   - Limitations: no CLI `--order` flag (not in the read set); the header no
-     longer shows registration time.
+   - Header registration time (restored; basis: the approved mock shows
+     "registered <time> ago" in the Card header,
+     `design/mock/src/pages/{Service,Model,Data,ServiceCharts}.svelte:28-29`, and no
+     design passage removes it). The UI wire op `cards.get_by_ref` now answers the
+     server's exact read `CardRead` (`card`, `created_at`, `updated_at`): the Node
+     executor reads `GET /v1/cards/by-ref` through the host session's own GET
+     (the SDK `Cards.get` drops `created_at`; no SDK change) and refuses a UID
+     mismatch as `WYRD_SPEC_404_NOT_FOUND`; MCP keeps the full `cards.get`
+     content. `readExactCard` is the one memoized read; `readCard` and the header
+     project from it, so the header adds no read. Every host builds its executor
+     as `nodeExecutor(session.client(), (path) => session.api('GET', path))`.
+     Assertions: `ui-library.test.ts` header tests (closed header `time[datetime]`,
+     open header "registered" text) and the Node by-ref path/UID-mismatch check in
+     "execution reads run as the existing SDK, HTTP and MCP operations";
+     browser journey `ui-pages.integration.test.ts:1803` asserts "registered" and a
+     server `datetime` within the hour. Pre-fix failures observed: the GitHub
+     Settings browser journey refused with `WYRD_CLIENT_400_CONFIG_INVALID` (hosts
+     built the executor without the session GET, and a browser session has no
+     bearer); the host journey "an exact Verifier definition and where it runs
+     load through every authorized host" read its fixture as a bare Card. Both
+     fixed. Rerun: `mise run ui:check` → 0 errors, 199 passed;
+     `ui-library.integration.test.ts` → 36 passed; the nine affected browser
+     journeys (`-t` over card browsing, Used by 51, 1001 Agents, exact Verifier,
+     GitHub Settings, Service release, Model/Data, completed execution,
+     session/drift/cited judgments) → 9 passed.
+   - Limitations: no CLI `--order` flag (not in the read set).
 
 2. **Inspect Service, Model and Data declarations.** Open exact versions with
    components, bindings, artifacts, inbound references and differing observation

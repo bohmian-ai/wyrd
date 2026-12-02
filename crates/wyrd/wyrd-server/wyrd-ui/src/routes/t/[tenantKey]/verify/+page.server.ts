@@ -35,7 +35,7 @@ export const load: PageServerLoad = async ({ locals, url, request, depends, isDa
   const applied = RangeSchema.safeParse(appliedRange(state));
   if (!applied.success) return { state, range: undefined, verify: { problem: inputProblem('Verify', applied.error.issues[0]) } };
   const range = resolveRange(applied.data);
-  const context: LoadContext = { executor: nodeExecutor(session.client()), range, signal: request.signal };
+  const context: LoadContext = { executor: nodeExecutor(session.client(), (path) => session.api('GET', path)), range, signal: request.signal };
   const inputs = verifyInputs(state);
   const rails: FacetRailInput[] = [];
   for (const facet of inputs.facets) {

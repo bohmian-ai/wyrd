@@ -1335,14 +1335,17 @@ scan/filter/projection, grouped aggregation, join, sort/limit, exchange, and
 spill behavior without claiming exhaustive operator coverage.
 
 A Service-scoped read (saved analytics executed against one exact Service
-version) carries a resolved population. Before optimization Oracle places a
-filter directly on every scan, including scans inside views, joins, CTEs and
-subqueries: a row belongs when its `workload_card_uid` is the exact Service
-UID or its `subject_card_uid` is one of the Service's directly declared exact
-component UIDs, applied as one predicate over whichever of the two columns
-the table carries. A scan of a table with neither column
-refuses the whole read with `WYRD_VALA_400_QUERY_POPULATION_UNSUPPORTED`
-rather than returning unscoped rows. The filter only narrows what table
+version or one Service family) carries a resolved population. Before
+optimization Oracle places a filter directly on every scan, including scans
+inside views, joins, CTEs and subqueries. For an exact version, a row belongs
+when its `workload_card_uid` is the exact Service UID or its
+`subject_card_uid` is one of the Service's directly declared exact component
+UIDs, applied as one predicate over whichever of the two columns the table
+carries. For a family, a row belongs when its `service_name` is the recorded
+Service name, whatever its version. A scan of a table without the
+population's column refuses the whole read with
+`WYRD_VALA_400_QUERY_POPULATION_UNSUPPORTED` rather than returning unscoped
+rows. The filter only narrows what table
 authority and verification row visibility already admit; caller SQL cannot
 widen it, and a read without a population is unchanged.
 
@@ -1778,6 +1781,16 @@ framing is `QueryQueueFull`; any other admission refusal before framing is
 exchange exhaustion after framing is `QueryResourcesExhausted`. Cancellation,
 deadline, peer loss, and execution failure have typed terminal outcomes. A
 stream never represents partial rows as success.
+
+The deadline and cancellation race the execution's polls, so execution must
+yield. DataFusion makes only leaf scans cooperative; a join emitting from
+memory above drained scans would otherwise stay ready and let an aggregate
+consume it inside one poll. The Oracle session template's `YieldingJoins`
+physical rule therefore wraps every cross, nested-loop, hash, sort-merge and
+symmetric-hash join in DataFusion's `CooperativeExec`, so each join returns
+`Pending` once the task's budget is spent, the deadline and cancellation are
+observed, and a dropped stream stops it. Every Oracle session and every
+shipped fragment carries the wrapper; results are unchanged.
 
 A query failure carries the same complete derive-backed catalog problem, code
 and details, whether it occurs before the first frame or after rows were sent,

@@ -3020,7 +3020,7 @@ browser ingestion.
 browser (wyrd-ai/browser) -> application's same-origin relay
   -> POST /v1/rum/applications/{name}/batches as the application's Service
   -> Postgres event claims + Scribe outbox -> bifrost.rum.events
-  -> sessions, errors, performance reads -> SDKs and the Observe Browser view
+  -> sessions, errors, performance reads -> HTTP and the Observe Browser view
 ```
 
 - **Application.** A tenant RUM application (`wyrd.rum_applications`) names a
@@ -3045,14 +3045,25 @@ browser (wyrd-ai/browser) -> application's same-origin relay
   debug id or by release and minified path, never by fetching frame URLs; a
   late upload resolves earlier errors, and a deleted or expired map reports
   `unavailable`. Original frames need `rum_source:read`.
-- **Reads.** Sessions, a session's timeline, error groups and an error with
-  its mapping, and performance (p75 of each view's final vital sample with
-  browser coverage, and request percentiles) are each one to three bounded,
-  `ingested_at`-pruned Bifrost statements. Sampling rates are reported, since
+- **Reads.** Every read filters one application over a resolved absolute
+  ingestion-time (`ingested_at`) range. Sessions, a session's timeline, error
+  groups and an error's occurrences are pages of 50, reading 51, continued by
+  opaque cursors bound to the application, range and selection. A session
+  reports its latest event's release and environment and the first and last
+  client time of its events in range, not the session's lifetime. Errors
+  group exact stored type and message pairs with an approximate
+  affected-session estimate; a selected error is exact, with its mapping.
+  Performance runs seven statements, at most four at once, and answers once
+  after all settle: approximate p75 over each measured view's latest vital
+  sample, vital trends, and ten-row slow-page and slow-request previews, with
+  a failed section named in `problems` beside the others. Only requested
+  sections read events, and a failed application or permission check reads
+  none. The lowest and highest session sampling rates are reported, since
   sampled data is not total traffic.
-- **Surfaces.** HTTP under `/v1/rum`, the `Rum` handle in `wyrd-client` with
-  Rust, Python and TypeScript projections, the CLI source-map commands, and the
-  Observe Browser view. RUM has no MCP tools.
+- **Surfaces.** HTTP under `/v1/rum` and the Observe Browser view own
+  exploration reads; the `Rum` handle in `wyrd-client`, with Rust, Python and
+  TypeScript projections, covers applications, ingest and source maps only.
+  The CLI has the source-map commands. RUM has no MCP tools.
 - **Retention.** No RUM-specific default: events follow tenant table
   expiration, and source artifacts follow the deployment's bucket lifecycle
   rule on the tenant's `rum/` prefix; an expired object reads as an
@@ -3096,8 +3107,13 @@ projections.
   recipient's own grants on the dependencies, never a displayed page.
 - **Execution.** Every run reads through the ordinary Bifrost query service
   as the viewer, never the author. A Service-scoped run restricts every scan
-  to the selected exact version's population
-  ([Oracle](./bifrost-design.md#immutable-planning-and-source-authority)).
+  to its `ResolvedPopulation`
+  ([Oracle](./bifrost-design.md#immutable-planning-and-source-authority)):
+  `exact` for `selections.scope` (one Service version's UID and its directly
+  declared component UIDs), or `family` for `family: true` with
+  `selections.service` (that recorded `service_name` across versions).
+  `family` beside `selections.scope` is `WYRD_SPEC_400_VALIDATION`. Each
+  outcome's executed query names the population that ran.
   Result-schema drift is reported in the outcome and never edits the
   definition. The executor resolves the selected range once per execution
   and reaches SQL only through the query's typed `range_start`, `range_end`
@@ -3117,6 +3133,22 @@ projections.
   with the query it runs, a saved reference resolved to its pinned revision in
   the same read; the pinned target is authorized and audited like a direct
   get, and a dashboard is `WYRD_ANALYTICS_400_INVALID_DEFINITION`.
+- **History and references.** `GET /v1/analytics/assets/{id}/revisions` and
+  `/references` answer pages of `COLLECTION_PAGE_SIZE = 50`, reading 51;
+  `next_cursor` passed as `after` continues only that collection of that
+  asset, and every page reauthorizes. Revisions are summaries, newest first,
+  without definitions. References are the current revisions pinning the
+  target, ordered by referencing asset id and pinned revision, with visibility
+  applied before `LIMIT`; `hidden` counts the unreadable entries of the whole
+  collection, whatever the page.
+- **Home.** `GET|PUT|DELETE /v1/analytics/home`, projected by the Rust,
+  Python and TypeScript `Analytics` clients only, read, set and clear one
+  pointer per tenant and principal (`wyrd.analytics_home_selections`) to an
+  ordinary dashboard. GET never writes and answers `dashboard: null` when
+  nothing is selected; a selected dashboard that became unreadable is
+  refused, never replaced by defaults, and an archived one still reads. PUT
+  accepts only a readable, unassociated, unarchived dashboard. DELETE clears
+  only the pointer. A saved empty dashboard stays empty.
 
 Access rules live in
 [the security posture](./wyrd-security-posture.md#saved-analytics-access).
@@ -3567,6 +3599,19 @@ Reconcile sweep: pending rows past 24h since `blob_failed_at` are
 retried up to 3 times with exponential backoff, then dead-lettered.
 The dead letter is reconciliation lineage on the Card row, not a canonical
 audit event: reconciliation evaluates no principal permission.
+
+### Card listing
+
+`ListCardsRequest.order` selects a listing's page order. `registration_asc`,
+the default, pages the tenant's readable versions oldest registration first.
+`version_desc` pages one family, named by `kind` and `name`
+(`WYRD_SPEC_400_VALIDATION` otherwise), highest SemVer precedence first,
+prerelease identifiers compared by SemVer rules and equal-precedence versions
+by UID, from a stored precedence key, so a family's page reads its index
+range whatever the family's size. Filters and readable scopes apply before
+`LIMIT`; a page reads one row past `limit` for its cursor, and a cursor
+continues only the order that issued it
+(`WYRD_REGISTRY_400_INVALID_CARD_SPEC` otherwise).
 
 ### Card inventory
 

@@ -1125,6 +1125,23 @@ admin responds with an ordinary binding; current sessions benefit after normal
 propagation. Help reveals no hidden target, owner, admin roster or installation
 inventory. There is no persisted request queue, notification or message sending.
 
+Administration reads are bounded. `GET /v1/access/roles` answers 50 Roles by
+name (reading 51) with `next_cursor`, optionally only names starting with the
+literal, case-insensitive `q`, or exactly the Role `name` (exclusive of `q`
+and `after`); holder counts are read for the shown Roles only, and Role
+pickers load pages on demand, never assuming one page is every Role.
+`GET /v1/principals/{id}/access` answers the account's complete combined
+`permissions` beside one 50-grant provenance page (`after`, `next_cursor`) in
+three targeted reads. HTTP/UI-only `GET /v1/access/counts` answers People and
+Service-account counts by status and the Role total.
+`/v1/operator-connections`, `/v1/admin/trusted-issuers`, `/platform/tenants`
+and `/platform/admins` take optional `limit` (1–200) and `after` and answer a
+page object with `next`; without `limit` they answer the complete list, which
+the client, CLI and MCP keep. Issuer and connection lists carry no secret
+material. HTTP/UI-only `GET /platform/overview` answers deployment totals and
+login settings, each figure under its own permission decision, with no
+directory rows.
+
 ### Saved analytics access
 
 Definition access and data access are separate. Definition access to a saved
@@ -1144,10 +1161,16 @@ include an unassociated one the recipient neither maintains nor holds a grant
 on is refused with `WYRD_ANALYTICS_409_PRIVATE_DEPENDENCY` and grants nothing,
 unless the request sets `include_dependencies`; then the sharer must manage
 each such dependency, and the recipient gets read on it. An unreadable asset is `WYRD_ANALYTICS_404_ASSET_NOT_FOUND`,
-indistinguishable from a missing one; reference listings count unreadable
-referrers without naming them. Execution never borrows definition authority:
+indistinguishable from a missing one; reference listings apply that
+visibility before paging and count unreadable reference entries without naming
+them. Execution never borrows definition authority:
 it reads as the viewer under their own table grants, verification row
-visibility and, when Service-scoped, the Oracle population restriction. Every
+visibility and, when Service-scoped, the Oracle population restriction. A
+family-mode run needs Card read on the whole Service family; an exact-version
+grant does not widen to it, and without it the run is
+`WYRD_REGISTRY_404_CARD_NOT_FOUND`. A personal Home selection is the caller's
+own pointer: selecting grants nothing on the dashboard, every read of it
+reauthorizes, and losing access refuses it rather than showing defaults. Every
 decision is audited with resource `analytics/<id>`; SQL text and parameter
 values never enter audit.
 
@@ -1330,10 +1353,16 @@ CREATE POLICY tenant_isolation ON wyrd.example
 ```
 
 Every table also carries an `operator_access` policy that targets only the
-login that ran the migrations and admits sessions with `app.operator=on`.
+login that ran the migrations and admits sessions with `app.operator=on`
+through `wyrd.operator_session()` in both `USING` and `WITH CHECK`.
 Platform and catalog pools set that flag; tenant pools never do, and a separate
 tenant login gains nothing by setting it because the policy does not apply to
-it.
+it. `platform.tenants` and `platform.principals`, read page by page on the
+operator session, write `USING` as `((SELECT wyrd.operator_session()))`: the
+same check evaluated once per statement, so a directory page walks its
+ordering index instead of sorting the table. Readiness accepts that form only
+on a table without the `tenant_isolation` policy; every other expression,
+and any additional permissive policy, fails it.
 
 `TenantConn` binds the verified tenant and opens the transaction in one round
 trip, and is the only code that builds this statement or issues raw

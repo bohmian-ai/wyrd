@@ -436,7 +436,11 @@ async fn direct_and_idp_user_assignments_coexist() {
 /// pages Role holders with status counts over the whole filter set, and
 /// reads each Role's description and member count; a custom Role's
 /// description is set and cleared through its PUT and a built-in's is
-/// read-only. Another tenant's Role holders appear in neither.
+/// read-only. Another tenant's Role holders appear in neither. Roles page
+/// 50 at a time by literal, case-insensitive name prefix, a cursor continues
+/// only its own search, and an exact name beyond the first page resolves and
+/// is edited. An account's grants page 50 at a time while every page carries
+/// the complete permissions, including those of a later page's grant.
 ///
 /// # Panics
 /// Panics when a step fails or an outcome differs.
@@ -615,6 +619,139 @@ async fn administrators_read_people_roles_and_counts() {
         viewer.description.as_deref(),
         Some("Read Cards, executions, artifacts and tables")
     );
+    for index in 0..55 {
+        admin
+            .put_role(
+                &format!("ledger_page_{index:02}"),
+                &PutRoleRequest {
+                    operations: operations.clone(),
+                    description: None,
+                },
+            )
+            .await
+            .expect("a paged role is stored");
+    }
+    let first = admin
+        .roles(&RoleQuery {
+            q: Some("LEDGER_PAGE_".to_owned()),
+            ..RoleQuery::default()
+        })
+        .await
+        .expect("the first matching page lists");
+    assert_eq!(first.roles.len(), 50, "a page holds 50 roles");
+    let after = first.next_cursor.expect("more matching roles remain");
+    let rest = admin
+        .roles(&RoleQuery {
+            q: Some("ledger_page_".to_owned()),
+            after: Some(after.clone()),
+            ..RoleQuery::default()
+        })
+        .await
+        .expect("the next matching page lists");
+    assert_eq!(
+        first
+            .roles
+            .iter()
+            .chain(&rest.roles)
+            .map(|role| role.name.as_str())
+            .collect::<Vec<_>>(),
+        (0..55)
+            .map(|index| format!("ledger_page_{index:02}"))
+            .collect::<Vec<_>>(),
+        "the pages hold every match once, in name order"
+    );
+    assert_eq!(rest.next_cursor, None);
+    let elsewhere = admin
+        .roles(&RoleQuery {
+            q: Some("ledger_".to_owned()),
+            after: Some(after),
+            ..RoleQuery::default()
+        })
+        .await
+        .expect_err("a cursor continues only its own search");
+    assert_eq!(elsewhere.code(), "WYRD_SPEC_400_VALIDATION");
+    let exact = admin
+        .roles(&RoleQuery {
+            name: Some("ledger_page_54".to_owned()),
+            ..RoleQuery::default()
+        })
+        .await
+        .expect("an exact name beyond the first page resolves");
+    assert_eq!(exact.roles.len(), 1);
+    assert_eq!(exact.roles[0].name, "ledger_page_54");
+    let late = admin
+        .put_role(
+            "ledger_page_54",
+            &PutRoleRequest {
+                operations: operations.clone(),
+                description: Some("Edited beyond the first page".to_owned()),
+            },
+        )
+        .await
+        .expect("a role beyond the first page is edited");
+    assert_eq!(
+        late.description.as_deref(),
+        Some("Edited beyond the first page")
+    );
+
+    for family in 0..49 {
+        let scope: PermissionScope = serde_json::from_value(json!({
+            "card": { "family": { "kind": "Prompt", "name": format!("ledger-{family:02}") } }
+        }))
+        .expect("scope parses");
+        admin
+            .bind(&CreateRoleBindingRequest {
+                subject: BindingSubject::Principal {
+                    id: created.principal_id,
+                    kind: PrincipalKindTag::Service,
+                },
+                role: "ledger_reader".to_owned(),
+                scope,
+            })
+            .await
+            .expect("a family grant is bound");
+    }
+    admin
+        .bind(&bind_all(
+            created.principal_id,
+            PrincipalKindTag::Service,
+            "editor",
+        ))
+        .await
+        .expect("a final grant is bound");
+    let page = admin
+        .access(&created.principal_id, &AccessQuery::default())
+        .await
+        .expect("the first grant page reads");
+    assert_eq!(page.grants.len(), 50);
+    let next = admin
+        .access(
+            &created.principal_id,
+            &AccessQuery {
+                after: page.next_cursor.clone(),
+            },
+        )
+        .await
+        .expect("the next grant page reads");
+    assert_eq!(next.next_cursor, None);
+    assert_eq!(
+        grants(&next).last().map(|grant| grant.0),
+        Some("editor"),
+        "the last binding is on the later page"
+    );
+    assert!(grants(&page).iter().all(|grant| grant.0 != "editor"));
+    assert_eq!(
+        page.permissions, next.permissions,
+        "every page carries the complete permissions"
+    );
+    let editor_permissions = &next.grants.last().expect("editor grant").permissions;
+    assert!(
+        editor_permissions
+            .iter()
+            .all(|permission| page.permissions.contains(permission)),
+        "the first page's permissions include a later page's grant"
+    );
+
     let cleared = admin
         .put_role(
             "ledger_reader",

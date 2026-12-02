@@ -34,9 +34,9 @@ tracks execution mechanics, progress and orchestrator decisions.
 
 | Stream | Scenarios | Wave | Branch | Status |
 |---|---|---|---|---|
-| cards | 1, 2, 3 | 1 | `close003/cards` | pending |
-| admin | 9, 10, 11 | 1 | `close003/admin` | pending |
-| rum | 13 | 1 | `close003/rum` | pending |
+| cards | 1, 2, 3 | 1 | `close003/cards` | running (worktree `../wyrd-ui-refresh-CLOSE-003-cards`) |
+| admin | 9, 10, 11 | 1 | `close003/admin` | running (worktree `../wyrd-ui-refresh-CLOSE-003-admin`) |
+| rum | 13 | 1 | `close003/rum` | running (worktree `../wyrd-ui-refresh-CLOSE-003-rum`) |
 | home | 4, 5 | 2 | `close003/home` | pending |
 | gateway | 6, 7, 8 (S8 Controls consumes admin Role pages) | 2 | `close003/gateway` | pending |
 | analytics | 12 | 2 | `close003/analytics` | pending |
@@ -52,3 +52,4 @@ tracks execution mechanics, progress and orchestrator decisions.
 ## Log
 
 - 2026-12-01: state file created; planning inputs committed at 9f1424463.
+- 2026-12-01: wave 1 launched (cards, admin, rum) with task/design-only briefs.

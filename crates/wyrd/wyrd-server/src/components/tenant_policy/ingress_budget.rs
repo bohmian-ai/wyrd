@@ -8,7 +8,8 @@
 //! `wyrd.tenant_ingress_budget_usage` while deleting expired periods.
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
@@ -26,16 +27,60 @@ use wyrd_sql::queries::tenant_policies::{IngressBudgetWrite, sync_tenant_ingress
 /// `wyrd.tenant_ingress_budget_usage`.
 const SYNC_INTERVAL: Duration = Duration::from_secs(5);
 
+/// Number of tenant-partitioned counter shards so unrelated tenants never
+/// contend on a process-wide lock during append or sync.
+const SHARD_COUNT: usize = 64;
+
 /// Key identifying one tenant's active ingress budget period on this pod.
 type IngressBucketKey = (DataTenantId, &'static str, DateTime<Utc>);
+
+/// One tenant-partitioned shard of atomic period byte counters.
+struct TrackerShard {
+    totals: RwLock<HashMap<IngressBucketKey, AtomicU64>>,
+}
+
+impl TrackerShard {
+    fn new() -> Self {
+        Self {
+            totals: RwLock::new(HashMap::new()),
+        }
+    }
+
+    /// Adds `bytes` to `key` using a shared read lock + atomic increment on
+    /// the common path, acquiring a shard write lock only on the first write
+    /// for `(tenant, period)` on this pod.
+    fn add(&self, key: IngressBucketKey, bytes: u64) {
+        {
+            let guard = self
+                .totals
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(counter) = guard.get(&key) {
+                counter.fetch_add(bytes, Ordering::Relaxed);
+                return;
+            }
+        }
+        let mut guard = self
+            .totals
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let counter = guard.entry(key).or_insert_with(|| AtomicU64::new(0));
+        counter.fetch_add(bytes, Ordering::Relaxed);
+    }
+}
+
+/// Maps `tenant` to one fixed shard index.
+fn shard_index(tenant: DataTenantId) -> usize {
+    (tenant.as_uuid().as_u128() as usize) % SHARD_COUNT
+}
 
 /// Per-pod in-memory ingress byte totals keyed by `(tenant, period_kind, period_start)`.
 pub struct IngressBudgetTracker {
     /// Random identity of this server process; survives no restart so prior
     /// pods' rows stay until their period ends.
     server_id: Uuid,
-    /// Absolute bytes accepted by this pod in each active period.
-    totals: Mutex<HashMap<IngressBucketKey, u64>>,
+    /// Sharded atomic counters so appends never take a process-wide mutex.
+    shards: Box<[TrackerShard; SHARD_COUNT]>,
 }
 
 impl Default for IngressBudgetTracker {
@@ -50,7 +95,7 @@ impl IngressBudgetTracker {
     pub fn new() -> Self {
         Self {
             server_id: Uuid::now_v7(),
-            totals: Mutex::new(HashMap::new()),
+            shards: Box::new(std::array::from_fn(|_| TrackerShard::new())),
         }
     }
 
@@ -74,26 +119,45 @@ impl IngressBudgetTracker {
         let Some((month_start, _)) = AccountingPeriod::CalendarMonthUtc.bounds(now) else {
             return Ok(());
         };
-        let writes: Vec<IngressBudgetWrite> = {
-            let mut guard = self
-                .totals
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            guard.retain(|(_, kind, start), _| match *kind {
-                "calendar_day_utc" => *start >= day_start,
-                "calendar_month_utc" => *start >= month_start,
-                _ => false,
-            });
-            guard
-                .iter()
-                .map(|(&(tenant, kind, start), &bytes)| IngressBudgetWrite {
-                    data_tenant_id: tenant.as_uuid(),
-                    period_kind: kind,
-                    period_start: start,
-                    bytes: i64::try_from(bytes).unwrap_or(i64::MAX),
-                })
-                .collect()
-        };
+        let mut writes = Vec::new();
+        for shard in self.shards.iter() {
+            let mut has_expired = false;
+            {
+                let guard = shard
+                    .totals
+                    .read()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                for (&(tenant, kind, start), counter) in guard.iter() {
+                    let active = match kind {
+                        "calendar_day_utc" => start >= day_start,
+                        "calendar_month_utc" => start >= month_start,
+                        _ => false,
+                    };
+                    if active {
+                        let bytes = counter.load(Ordering::Relaxed);
+                        writes.push(IngressBudgetWrite {
+                            data_tenant_id: tenant.as_uuid(),
+                            period_kind: kind,
+                            period_start: start,
+                            bytes: i64::try_from(bytes).unwrap_or(i64::MAX),
+                        });
+                    } else {
+                        has_expired = true;
+                    }
+                }
+            }
+            if has_expired {
+                let mut guard = shard
+                    .totals
+                    .write()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                guard.retain(|(_, kind, start), _| match *kind {
+                    "calendar_day_utc" => *start >= day_start,
+                    "calendar_month_utc" => *start >= month_start,
+                    _ => false,
+                });
+            }
+        }
         sync_tenant_ingress_budget_usage(
             wyrd_operator,
             self.server_id,
@@ -158,21 +222,12 @@ impl IngressBudgetObserver for IngressBudgetTracker {
         let Some(at) = DateTime::from_timestamp_micros(receipt_micros) else {
             return;
         };
-        let mut guard = self
-            .totals
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let shard = &self.shards[shard_index(tenant)];
         if let Some((day_start, _)) = AccountingPeriod::CalendarDayUtc.bounds(at) {
-            let entry = guard
-                .entry((tenant, "calendar_day_utc", day_start))
-                .or_insert(0);
-            *entry = entry.saturating_add(bytes);
+            shard.add((tenant, "calendar_day_utc", day_start), bytes);
         }
         if let Some((month_start, _)) = AccountingPeriod::CalendarMonthUtc.bounds(at) {
-            let entry = guard
-                .entry((tenant, "calendar_month_utc", month_start))
-                .or_insert(0);
-            *entry = entry.saturating_add(bytes);
+            shard.add((tenant, "calendar_month_utc", month_start), bytes);
         }
     }
 }

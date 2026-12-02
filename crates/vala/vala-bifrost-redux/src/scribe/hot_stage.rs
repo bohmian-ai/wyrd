@@ -468,6 +468,14 @@ impl StagedHotSourceRecordV1 {
     /// Returns [`HotStageError::Invalid`] when the member carries no raw
     /// bytes, no encoded bytes, or no rows, which cannot describe a frozen nonempty bucket.
     pub fn ready_member(&self, name: &str) -> Result<ReadyMember, HotStageError> {
+        let oldest_usage_at = self.usage.as_ref().and_then(|summary| {
+            summary
+                .entries
+                .iter()
+                .map(|entry| entry.hour_start_micros)
+                .min()
+                .and_then(DateTime::from_timestamp_micros)
+        });
         ReadyMember::new(
             self.member(),
             self.raw_bytes,
@@ -475,6 +483,7 @@ impl StagedHotSourceRecordV1 {
             self.rows(),
             self.ready_at,
         )
+        .map(|member| member.with_oldest_usage_at(oldest_usage_at))
         .map_err(|error| HotStageError::Invalid {
             name: name.to_owned(),
             detail: error.to_string(),

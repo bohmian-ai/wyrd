@@ -160,8 +160,12 @@ impl<'s> UsageReports<'s> {
         let storage_reconciled_through = storage_summary.as_ref().map(|s| s.reconciled_through);
         let storage = summary_to_usage_storage(storage_summary.as_ref(), now);
         let (standalone_time, reconciled_hours) = fold_storage_hourly(&storage_batches)?;
-        let storage_provisional =
-            measured_through < query.to || storage_reconciled_through.is_none_or(|t| t < query.to);
+        let expected_storage_hours =
+            u64::try_from((measured_through - query.from.max(retained_from)).num_hours().max(0))
+                .unwrap_or(u64::MAX);
+        let storage_provisional = measured_through < query.to
+            || storage_reconciled_through.is_none_or(|t| t < query.to)
+            || (expected_storage_hours > 0 && reconciled_hours < expected_storage_hours);
         let storage_period = UsageStoragePeriod {
             from: query.from,
             to: query.to,
@@ -251,7 +255,7 @@ impl<'s> UsageReports<'s> {
     /// # Errors
     /// Returns `WYRD_VALA_503_QUERY_VISIBILITY_UNAVAILABLE` when Postgres
     /// metadata cannot be read.
-    pub(crate) async fn measure(
+    pub async fn measure(
         &self,
         tenant: DataTenantId,
         policy_revision: TenantPolicyRevisionId,
@@ -284,19 +288,22 @@ impl<'s> UsageReports<'s> {
             period(AccountingPeriod::CalendarMonthUtc)?,
         );
         if ingress {
-            let (day_bytes, month_bytes) =
-                read_tenant_ingress_budget_totals(&operator, tenant, day.0, month.0)
-                    .await
-                    .map_err(|error| unavailable(&error))?;
-            let slot = |(from, to): (DateTime<Utc>, DateTime<Utc>), bytes| IngressUsage {
-                from,
-                to,
-                bytes,
-                measured_at: now,
-                provisional: true,
+            let totals = read_tenant_ingress_budget_totals(&operator, tenant, day.0, month.0)
+                .await
+                .map_err(|error| unavailable(&error))?;
+            let slot = |(from, to): (DateTime<Utc>, DateTime<Utc>),
+                        bytes,
+                        measured_at: Option<DateTime<Utc>>| {
+                measured_at.map(|measured_at| IngressUsage {
+                    from,
+                    to,
+                    bytes,
+                    measured_at,
+                    provisional: true,
+                })
             };
-            snapshot.ingress_day = Some(slot(day, day_bytes));
-            snapshot.ingress_month = Some(slot(month, month_bytes));
+            snapshot.ingress_day = slot(day, totals.day_bytes, totals.day_measured_at);
+            snapshot.ingress_month = slot(month, totals.month_bytes, totals.month_measured_at);
         }
         if storage {
             let summary = read_tenant_storage_summary_operator(&operator, tenant)

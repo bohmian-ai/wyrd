@@ -128,6 +128,9 @@ pub struct MemtableStats {
     pub writable_buckets: usize,
     /// Seal-key buckets with immutable generations currently present.
     pub immutable_buckets: usize,
+    /// Earliest accepted usage instant among metered writable or immutable
+    /// memtable generations, or `None` when none carry metered usage.
+    pub oldest_unemitted_usage_at: Option<chrono::DateTime<chrono::Utc>>,
 }
 
 /// Memory owned by one exact seal-key bucket, used by test-tier inspection.
@@ -346,6 +349,23 @@ impl Memtable {
         batch: RecordBatch,
         layout: Option<Arc<crate::scribe::layout_cache::LearnedLayout>>,
     ) -> Result<(), ScribeError> {
+        self.insert_with_layout_and_usage(seal_key, meta, batch, layout, None)
+    }
+
+    /// Inserts `batch` with its pinned Variant `layout` and optional
+    /// preparation-computed canonical `usage` summary.
+    ///
+    /// # Errors
+    /// Returns [`ScribeError::Internal`] if the bucket lock is poisoned or the
+    /// append's layout is not the generation's pinned layout.
+    pub(crate) fn insert_with_layout_and_usage(
+        &self,
+        seal_key: &SealKey,
+        meta: ScribeAppendMeta,
+        batch: RecordBatch,
+        layout: Option<Arc<crate::scribe::layout_cache::LearnedLayout>>,
+        usage: Option<crate::usage::UsageSummary>,
+    ) -> Result<(), ScribeError> {
         let mut buckets = self.writable.write().map_err(|e| ScribeError::Internal {
             detail: format!("memtable bucket lock poisoned: {e}"),
         })?;
@@ -367,7 +387,7 @@ impl Memtable {
             });
         }
 
-        bucket.append(meta, batch);
+        bucket.append_with_usage(meta, batch, usage);
         Ok(())
     }
 
@@ -578,6 +598,7 @@ impl Memtable {
             .iter()
             .map(crate::scribe::memory::retained_arrow_bytes)
             .sum();
+        let oldest_usage_at_micros = min_usage_ingested_at_micros(&replayed.seal_key, &batches);
         Ok(FrozenMemtable {
             seal_id: 0,
             // Both identities are stamped by the memtable that adopts this
@@ -592,6 +613,8 @@ impl Memtable {
             closed_at: Instant::now(),
             arrow_bytes,
             charge: Arc::default(),
+            usage: None,
+            oldest_usage_at_micros,
         })
     }
 
@@ -1349,6 +1372,10 @@ impl Memtable {
             .map(|bucket| bucket.bytes_accumulated)
             .sum();
         let writable_buckets = writable.len();
+        let writable_oldest_usage = writable
+            .values()
+            .filter_map(|bucket| bucket.oldest_usage_at_micros)
+            .min();
         drop(writable);
 
         let immutable = self.immutable.read().map_err(|e| ScribeError::Internal {
@@ -1370,6 +1397,17 @@ impl Memtable {
             .flatten()
             .filter(|entry| entry.is_pending())
             .count();
+        let immutable_oldest_usage = immutable
+            .values()
+            .flatten()
+            .filter_map(|entry| entry.frozen.oldest_usage_at_micros)
+            .min();
+        let oldest_unemitted_usage_at = match (writable_oldest_usage, immutable_oldest_usage) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) | (None, Some(a)) => Some(a),
+            (None, None) => None,
+        }
+        .and_then(chrono::DateTime::from_timestamp_micros);
 
         Ok(MemtableStats {
             writable_rows,
@@ -1380,6 +1418,7 @@ impl Memtable {
             pending_generations,
             writable_buckets,
             immutable_buckets: immutable.len(),
+            oldest_unemitted_usage_at,
         })
     }
 
@@ -1433,6 +1472,28 @@ impl Default for Memtable {
     }
 }
 
+/// Earliest `wyrd_ingested_at` timestamp (microseconds) across `batches` when
+/// `seal_key` belongs to a metered usage table, or `None` for excluded tables.
+fn min_usage_ingested_at_micros(seal_key: &SealKey, batches: &[RecordBatch]) -> Option<i64> {
+    crate::usage::usage_source(seal_key.tenant, &seal_key.table)?;
+    let mut oldest: Option<i64> = None;
+    for batch in batches {
+        let Some(column) = batch.column_by_name(wyrd_spec::vala::managed_columns::WYRD_INGESTED_AT) else {
+            continue;
+        };
+        let Some(timestamps) = column
+            .as_any()
+            .downcast_ref::<arrow::array::TimestampMicrosecondArray>()
+        else {
+            continue;
+        };
+        if let Some(min_ts) = arrow::compute::min(timestamps) {
+            oldest = Some(oldest.map_or(min_ts, |current| current.min(min_ts)));
+        }
+    }
+    oldest
+}
+
 /// Per-seal-key bucket holding Arrow buffers + metadata.
 #[derive(Debug)]
 pub(crate) struct MemtableBucket {
@@ -1457,6 +1518,13 @@ pub(crate) struct MemtableBucket {
     /// Accounting owner shared by every holder of this bucket's batches,
     /// carried into its frozen generation.
     charge: Arc<crate::scribe::memory::RetainedArrowCharge>,
+    /// Combined canonical usage summary across this bucket's batches when
+    /// every batch arrived pre-metered from the preparation CPU lane.
+    usage: Option<crate::usage::UsageSummary>,
+    /// True while every batch appended to this bucket carried pre-computed usage.
+    all_batches_metered: bool,
+    /// Earliest accepted usage instant among metered rows in this bucket.
+    oldest_usage_at_micros: Option<i64>,
 }
 
 impl MemtableBucket {
@@ -1474,6 +1542,9 @@ impl MemtableBucket {
             first_insert_at: now,
             last_insert_at: now,
             charge: Arc::default(),
+            usage: None,
+            all_batches_metered: true,
+            oldest_usage_at_micros: None,
         }
     }
 
@@ -1491,7 +1562,47 @@ impl MemtableBucket {
     /// The bounds are computed here, once per batch, so a live read prunes
     /// the batch without scanning its rows. The tail seals into a shared run
     /// once it holds [`APPEND_RUN_LEN`] appends.
-    fn append(&mut self, meta: ScribeAppendMeta, batch: RecordBatch) {
+    fn append_with_usage(
+        &mut self,
+        meta: ScribeAppendMeta,
+        batch: RecordBatch,
+        usage: Option<crate::usage::UsageSummary>,
+    ) {
+        if let Some(summary) = usage {
+            if let Some(min_hour) = summary
+                .entries
+                .iter()
+                .map(|entry| entry.hour_start_micros)
+                .min()
+            {
+                self.oldest_usage_at_micros = Some(
+                    self.oldest_usage_at_micros
+                        .map_or(min_hour, |current| current.min(min_hour)),
+                );
+            }
+            if self.all_batches_metered {
+                self.usage = match self.usage.take() {
+                    None => Some(summary),
+                    Some(existing) => crate::usage::UsageSummary::combine([&existing, &summary])
+                        .ok()
+                        .or_else(|| {
+                            self.all_batches_metered = false;
+                            None
+                        }),
+                };
+            }
+        } else {
+            self.all_batches_metered = false;
+            self.usage = None;
+            if let Some(min_ts) =
+                min_usage_ingested_at_micros(&self.seal_key, std::slice::from_ref(&batch))
+            {
+                self.oldest_usage_at_micros = Some(
+                    self.oldest_usage_at_micros
+                        .map_or(min_ts, |current| current.min(min_ts)),
+                );
+            }
+        }
         self.row_count += batch.num_rows();
         self.bytes_accumulated += estimate_batch_bytes(&batch);
         self.tail.statistics.push(batch_statistics(&batch));
@@ -1572,6 +1683,8 @@ impl MemtableBucket {
             closed_at,
             arrow_bytes,
             charge: self.charge,
+            usage: self.usage,
+            oldest_usage_at_micros: self.oldest_usage_at_micros,
         }
     }
 
@@ -1835,6 +1948,11 @@ pub struct FrozenMemtable {
     /// the generation's charged bytes into it (see
     /// [`crate::scribe::memory::RetainedArrowCharge`]).
     pub(crate) charge: Arc<crate::scribe::memory::RetainedArrowCharge>,
+    /// Pre-computed canonical usage summary from the preparation CPU lane,
+    /// when every batch in this generation was metered there.
+    pub usage: Option<crate::usage::UsageSummary>,
+    /// Earliest accepted usage instant among metered rows in this generation.
+    pub oldest_usage_at_micros: Option<i64>,
 }
 
 impl FrozenMemtable {

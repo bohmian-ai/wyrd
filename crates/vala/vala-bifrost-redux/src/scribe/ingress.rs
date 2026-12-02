@@ -812,20 +812,7 @@ impl ScribeImpl {
         if let Some(series) = series {
             self.admit_series_first(series, &prepared).await?;
         }
-        let metered_bytes =
-            if crate::usage::usage_source(prepared.tenant, &prepared.table).is_some() {
-                let super::preprocess::PreparedSliceSet::Materialized(slices) = &prepared.slices;
-                let batches: Vec<arrow::array::RecordBatch> =
-                    slices.iter().map(|slice| slice.rows.clone()).collect();
-                crate::usage::meter_rows(prepared.tenant, &prepared.table, &batches)
-                    .ok()
-                    .flatten()
-                    .map_or(0, |summary| {
-                        summary.entries.iter().map(|entry| entry.bytes).sum()
-                    })
-            } else {
-                0
-            };
+        let metered_bytes = prepared.metered_bytes;
         self.shards
             .try_send(prepared)
             .inspect_err(|_| super::record_scribe_rejection("queue"))?;
@@ -837,11 +824,7 @@ impl ScribeImpl {
         }
         if completion.first_commit
             && metered_bytes > 0
-            && let Some(observer) = self
-                .ingress_observer
-                .read()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .as_ref()
+            && let Some(observer) = self.ingress_observer.get()
         {
             observer.record(tenant, receipt_micros, metered_bytes);
         }
@@ -978,6 +961,19 @@ impl ScribeImpl {
         let micros = i64::try_from(ahead.as_micros()).expect("receipt shift fits i64 micros");
         self.receipt_offset_micros_for_test
             .store(micros, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Shifts Scribe's stamped `wyrd_ingested_at` clock backward by `behind`
+    /// for boundary-crossing watermark tests.
+    ///
+    /// # Panics
+    ///
+    /// Panics when `behind` does not fit in signed microseconds.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn shift_receipt_clock_back_for_test(&self, behind: std::time::Duration) {
+        let micros = i64::try_from(behind.as_micros()).expect("receipt shift fits i64 micros");
+        self.receipt_offset_micros_for_test
+            .store(-micros, std::sync::atomic::Ordering::Release);
     }
 
     /// Overrides the decoded-request ceiling for one bounded test owner.

@@ -85,6 +85,10 @@ pub struct ClaimPublisher {
     /// Late-bound emitter that writes published `UsageSummary` rows directly
     /// to `bifrost.system.usage_hourly` before retiring staged records.
     usage_emitter: Arc<RwLock<Option<Arc<dyn crate::usage::UsageEmitter>>>>,
+    /// When true, retiring a metered claim fails closed if `usage_emitter` is
+    /// still unbound (prevents startup recovery from dropping usage before the
+    /// process outbox emitter is attached).
+    require_usage_emitter: bool,
 }
 
 impl ClaimPublisher {
@@ -101,6 +105,7 @@ impl ClaimPublisher {
             reconciler,
             hot_sources: None,
             usage_emitter: Arc::new(RwLock::new(None)),
+            require_usage_emitter: false,
         }
     }
 
@@ -110,8 +115,10 @@ impl ClaimPublisher {
     pub fn set_usage_emitter_slot(
         &mut self,
         emitter: Arc<RwLock<Option<Arc<dyn crate::usage::UsageEmitter>>>>,
+        require: bool,
     ) {
         self.usage_emitter = emitter;
+        self.require_usage_emitter = require;
     }
 
     /// Binds the authority registry whose staged leases cleanup must respect.
@@ -583,31 +590,57 @@ impl ClaimPublisher {
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
-        if let Some(emitter) = emitter {
-            let combined = crate::usage::UsageSummary::combine(
-                records.iter().filter_map(StagedHotSourceRecordV1::usage),
-            )
-            .map_err(|error| ScribeError::Internal {
-                detail: format!("combine claim {claim_id} usage summaries: {error}"),
-            })?;
-            if !combined.is_empty() {
-                let delivery_id = crate::usage::usage_delivery_id(
-                    key.tenant(),
-                    commit_key.node_id,
-                    commit_key.writer_epoch,
-                    commit_key.wal_lsn_min,
-                    commit_key.wal_lsn_max,
-                );
-                emitter
-                    .emit(key.tenant(), delivery_id, &combined)
-                    .await
-                    .map_err(|error| ScribeError::Internal {
+        let combined = crate::usage::UsageSummary::combine(
+            records.iter().filter_map(StagedHotSourceRecordV1::usage),
+        )
+        .map_err(|error| ScribeError::Internal {
+            detail: format!("combine claim {claim_id} usage summaries: {error}"),
+        })?;
+        if !combined.is_empty() {
+            let Some(emitter) = emitter else {
+                if self.require_usage_emitter {
+                    return Err(ScribeError::Internal {
                         detail: format!(
-                            "emit usage delivery {delivery_id} for claim {claim_id}: {error}"
+                            "usage emitter is not bound yet; deferring retirement of claim {claim_id}"
                         ),
-                    })?;
-            }
+                    });
+                }
+                // Standalone unit tests without an outbox emitter retire without emitting.
+                return self
+                    .finish_retire_members(request, commit_key, object_identities, records)
+                    .await;
+            };
+            let delivery_id = crate::usage::usage_delivery_id(
+                key.tenant(),
+                commit_key.node_id,
+                commit_key.writer_epoch,
+                commit_key.wal_lsn_min,
+                commit_key.wal_lsn_max,
+            );
+            emitter
+                .emit(key.tenant(), delivery_id, &combined)
+                .await
+                .map_err(|error| ScribeError::Internal {
+                    detail: format!(
+                        "emit usage delivery {delivery_id} for claim {claim_id}: {error}"
+                    ),
+                })?;
         }
+        self.finish_retire_members(request, commit_key, object_identities, records)
+            .await
+    }
+
+    /// Transitions `records` to `CleanupPending`, drains readers, removes
+    /// staged directories, and releases authority.
+    async fn finish_retire_members(
+        &self,
+        request: &PublishClaimRequest<'_>,
+        commit_key: &FileListCommitKey,
+        object_identities: &[String],
+        records: &[StagedHotSourceRecordV1],
+    ) -> Result<(), ScribeError> {
+        let key = request.claim.key();
+        let claim_id = request.claim.id().to_string();
         let file_list_commit_key = format!(
             "{}:{}:{}",
             commit_key.node_id, commit_key.wal_lsn_min, commit_key.wal_lsn_max

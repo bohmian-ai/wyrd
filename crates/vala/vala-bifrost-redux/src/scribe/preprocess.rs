@@ -150,6 +150,9 @@ pub(crate) struct PreparedAppend {
     pub tenant: DataTenantId,
     pub table: TableRef,
     pub prepared_bytes: usize,
+    /// Canonical logical bytes metered on the preparation CPU lane for this
+    /// append's slices (`0` for excluded system/storage tables).
+    pub metered_bytes: u64,
     pub slices: PreparedSliceSet,
     pub reservation: InflightFrameReservation,
     pub memory: Option<ScribeMemoryLease>,
@@ -442,6 +445,9 @@ pub(crate) struct PreparedSlice {
     pub rows: RecordBatch,
     pub wal_append: PreparedWalAppend,
     pub memtable_bytes: usize,
+    /// Canonical logical usage metered once on the preparation CPU lane, or
+    /// `None` for tables excluded from ingress metering.
+    pub usage: Option<crate::usage::UsageSummary>,
 }
 
 /// Folds one Arrow array's logical bytes into `digest` and its length.
@@ -720,12 +726,38 @@ pub(crate) fn prepare_append(
         },
         encoders,
     );
-    let (slices, prepared_bytes) = match slices_result {
+    let (mut slices, prepared_bytes) = match slices_result {
         Ok(result) => result,
         Err(error) => {
             notify_completion(&mut durable_ack, &error);
             return Err(error);
         }
+    };
+    let metered_bytes = if crate::usage::usage_source(tenant, &table).is_some() {
+        let PreparedSliceSet::Materialized(materialized) = &mut slices;
+        let mut total_bytes = 0_u64;
+        for slice in materialized.iter_mut() {
+            match crate::usage::meter_rows(tenant, &table, std::slice::from_ref(&slice.rows)) {
+                Ok(summary) => {
+                    if let Some(ref s) = summary {
+                        for entry in &s.entries {
+                            total_bytes = total_bytes.saturating_add(entry.bytes);
+                        }
+                    }
+                    slice.usage = summary;
+                }
+                Err(error) => {
+                    let err = ScribeError::Internal {
+                        detail: format!("meter prepared append rows: {error}"),
+                    };
+                    notify_completion(&mut durable_ack, &err);
+                    return Err(err);
+                }
+            }
+        }
+        total_bytes
+    } else {
+        0
     };
     if let Err(error) = memory.transfer_category(MemoryCategory::Prepared) {
         notify_completion(&mut durable_ack, &error);
@@ -738,6 +770,7 @@ pub(crate) fn prepare_append(
         tenant,
         table,
         prepared_bytes,
+        metered_bytes,
         slices,
         reservation,
         memory: Some(memory),
@@ -852,6 +885,7 @@ fn prepare_slice(
         rows,
         wal_append,
         memtable_bytes,
+        usage: None,
     })
 }
 thread_local! {

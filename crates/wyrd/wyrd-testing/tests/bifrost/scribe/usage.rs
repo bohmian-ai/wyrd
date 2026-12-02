@@ -1128,7 +1128,7 @@ async fn ingress_budget_updates_before_memtable_seal() {
         .sync_once(&server.operator_pool(), None, None)
         .await
         .expect("initial ingress budget sync succeeds");
-    let (day_before, month_before) =
+    let before_totals =
         wyrd_sql::queries::tenant_policies::read_tenant_ingress_budget_totals(
             &server.operator_pool(),
             tenant,
@@ -1137,6 +1137,7 @@ async fn ingress_budget_updates_before_memtable_seal() {
         )
         .await
         .expect("initial ingress budget totals read");
+    let (day_before, month_before) = (before_totals.day_bytes, before_totals.month_bytes);
 
     let batch_id = Uuid::now_v7();
     append_batch(&client, &table, batch_id, &rows())
@@ -1163,7 +1164,7 @@ async fn ingress_budget_updates_before_memtable_seal() {
         .sync_once(&server.operator_pool(), None, None)
         .await
         .expect("ingress budget sync succeeds");
-    let (day_bytes, month_bytes) =
+    let after_totals =
         wyrd_sql::queries::tenant_policies::read_tenant_ingress_budget_totals(
             &server.operator_pool(),
             tenant,
@@ -1172,6 +1173,11 @@ async fn ingress_budget_updates_before_memtable_seal() {
         )
         .await
         .expect("ingress budget totals read");
+    let (day_bytes, month_bytes) = (after_totals.day_bytes, after_totals.month_bytes);
+    assert!(
+        after_totals.day_measured_at.is_some() && after_totals.month_measured_at.is_some(),
+        "synced ingress budget rows must report real measurement timestamps"
+    );
     assert!(
         day_bytes >= day_before + BYTES,
         "day ingress budget reflects accepted rows before seal: before={day_before}, after={day_bytes}"
@@ -1240,4 +1246,608 @@ async fn storage_reconciler_heals_unrecorded_standalone_creates_and_deletes() {
     );
 
     server.shutdown().await.expect("the pod stops");
+}
+
+/// Unsealed accepted ingress on replica 0 triggers an explicit Reject budget
+/// refusal on replica 1 within the normal background sync + policy refresh
+/// window (without manual sync, injected snapshot, or forced seal), while
+/// another tenant remains unaffected; stopping source sync beyond 5 minutes
+/// expires admission to `NotMeasured` with staleness accounting, and a fresh
+/// sync restores enforcement while retaining stopped-process usage.
+///
+/// # Panics
+/// Panics when cluster setup, normal sync enforcement, tenant isolation, or
+/// staleness expiry/restoration fails.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires Postgres and object storage"]
+async fn ingress_budget_normal_sync_rejects_across_replicas_and_expires_on_sync_outage() {
+    let cluster = WyrdTestCluster::start_spec(BifrostClusterSpec::two_mixed())
+        .await
+        .expect("two-replica cluster starts");
+    let pod_a = cluster.server(0).expect("pod 0");
+    let pod_b = cluster.server(1).expect("pod 1");
+    let tenant_a = pod_a.data_tenant_id();
+    let tenant_b = pod_a
+        .seed_tenant("budget-other")
+        .await
+        .expect("second tenant creates");
+
+    let table_a = register(pod_a, tenant_a).await;
+    let table_b = register(pod_a, tenant_b).await;
+    let key_a = tenant_key(pod_a, tenant_a).await;
+    let key_b = tenant_key(pod_a, tenant_b).await;
+    let client_a_pod0 = endpoint_client(pod_a, &key_a);
+    let client_a_pod1 = endpoint_client(pod_b, &key_a);
+    let client_b_pod1 = endpoint_client(pod_b, &key_b);
+
+    // Configure an explicit Reject daily ingress budget smaller than `BYTES` for tenant A.
+    let operator = pod_a.operator_pool();
+    let mut conn = pod_a
+        .state()
+        .registry_tenant_conn(tenant_a)
+        .await
+        .expect("tenant conn opens");
+    let current_rev: Uuid = sqlx::query_scalar(
+        "SELECT revision FROM wyrd.tenant_policies WHERE data_tenant_id = $1",
+    )
+    .bind(tenant_a.as_uuid())
+    .fetch_one(&mut **conn.transaction())
+    .await
+    .expect("policy revision reads");
+    let rules = wyrd_spec::tenant_policy::TenantResourcePolicyV1 {
+        bifrost_ingress: Some(wyrd_spec::tenant_policy::IngressBudget {
+            period: AccountingPeriod::CalendarDayUtc,
+            bytes: std::num::NonZeroU64::new(BYTES - 1).expect("non-zero limit"),
+            on_exhaustion: wyrd_spec::accounting::BudgetExhaustionAction::Reject,
+        }),
+        ..wyrd_spec::tenant_policy::TenantResourcePolicyV1::default()
+    };
+    tenant_policies::write_resources(
+        &mut conn,
+        tenant_a,
+        current_rev,
+        tenant_policies::ResourceWrite::Tenant(&rules),
+    )
+    .await
+    .expect("reject budget writes");
+    conn.commit().await.expect("policy write commits");
+
+    // Accept one unsealed batch on pod 0 plus an exact retry (must count once).
+    // Do NOT flush Bifrost, call sync_once, or inject snapshots.
+    let batch_id = Uuid::now_v7();
+    append_batch(&client_a_pod0, &table_a, batch_id, &rows())
+        .await
+        .expect("initial batch accepted on pod 0");
+    append_batch(&client_a_pod0, &table_a, batch_id, &rows())
+        .await
+        .expect("exact retry absorbed on pod 0");
+
+    // Within the normal background sync (5s) + policy refresh (60s) window, pod 1
+    // refuses a new batch for tenant A while tenant B remains unaffected.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(75);
+    loop {
+        match append_batch(&client_a_pod1, &table_a, Uuid::now_v7(), &rows()).await {
+            Err(error) => {
+                let text = error.to_string();
+                assert!(
+                    text.contains("budget") || text.contains("429") || text.contains("BUDGET"),
+                    "unexpected refusal error on pod 1: {text}"
+                );
+                break;
+            }
+            Ok(()) => {
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "pod 1 did not enforce tenant A Reject budget within normal sync interval"
+                );
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+        }
+    }
+    append_batch(&client_b_pod1, &table_b, Uuid::now_v7(), &rows())
+        .await
+        .expect("tenant B remains unaffected on pod 1");
+
+    // Verify real freshness & staleness expiry when source sync stops beyond 5 minutes
+    // while SQL and policy snapshot refresh continue, and stopped-process rows remain retained.
+    let stopped_server_id = Uuid::now_v7();
+    let now = Utc::now();
+    let day_start = AccountingPeriod::CalendarDayUtc
+        .bounds(now)
+        .expect("day bounds")
+        .0;
+    let month_start = AccountingPeriod::CalendarMonthUtc
+        .bounds(now)
+        .expect("month bounds")
+        .0;
+    // Simulate a stopped process's retained row and backdate all rows for tenant_a > 5 minutes.
+    tenant_policies::sync_tenant_ingress_budget_usage(
+        &operator,
+        stopped_server_id,
+        &[
+            tenant_policies::IngressBudgetWrite {
+                data_tenant_id: tenant_a.as_uuid(),
+                period_kind: "calendar_day_utc",
+                period_start: day_start,
+                bytes: i64::try_from(BYTES).unwrap_or(i64::MAX),
+            },
+            tenant_policies::IngressBudgetWrite {
+                data_tenant_id: tenant_a.as_uuid(),
+                period_kind: "calendar_month_utc",
+                period_start: month_start,
+                bytes: i64::try_from(BYTES).unwrap_or(i64::MAX),
+            },
+        ],
+        day_start,
+        month_start,
+    )
+    .await
+    .expect("stopped pod row writes");
+    sqlx::query(
+        "UPDATE wyrd.tenant_ingress_budget_usage
+            SET updated_at = statement_timestamp() - interval '6 minutes'
+          WHERE data_tenant_id = $1",
+    )
+    .bind(tenant_a.as_uuid())
+    .execute(operator.pool())
+    .await
+    .expect("backdates ingress sync rows");
+
+    let reports = UsageReports::new(pod_b.state());
+    let stale_snapshot = reports
+        .measure(
+            tenant_a,
+            wyrd_spec::ids::TenantPolicyRevisionId::new(Uuid::now_v7()).expect("rev"),
+            true,
+            false,
+        )
+        .await
+        .expect("stale snapshot reads");
+    let stale_day = stale_snapshot
+        .ingress_day
+        .as_ref()
+        .expect("day slot present");
+    assert!(
+        stale_day.bytes >= 2 * BYTES,
+        "stopped-process usage stays retained: {}",
+        stale_day.bytes
+    );
+    assert!(
+        Utc::now().signed_duration_since(stale_day.measured_at) > chrono::TimeDelta::minutes(5),
+        "policy refresh must preserve real updated_at instead of Utc::now(): {:?}",
+        stale_day.measured_at
+    );
+
+    // Admission sees NotMeasured and increments staleness accounting on the stale snapshot.
+    let stale_budgets = wyrd_server::components::tenant_policy::TenantBudgets {
+        revision: wyrd_spec::ids::TenantPolicyRevisionId::new(Uuid::now_v7()).expect("rev"),
+        tenant: rules.clone(),
+        operator: wyrd_spec::tenant_policy::TenantResourcePolicyV1::default(),
+        snapshot: Some(stale_snapshot),
+        loaded_at: std::time::Instant::now(),
+    };
+    assert_eq!(
+        stale_budgets.decide(
+            wyrd_spec::tenant_policy::BudgetedResource::BifrostIngress,
+            Utc::now()
+        ),
+        wyrd_server::components::tenant_policy::BudgetDecision::NotMeasured,
+        "stale ingress snapshot (>5 min) must expire to NotMeasured"
+    );
+
+    // Fresh sync from a live pod restores freshness and enforcement while retaining the stopped pod's bytes.
+    pod_a
+        .state()
+        .tenant_policies
+        .ingress_budget()
+        .sync_once(&operator, None, None)
+        .await
+        .expect("fresh sync succeeds");
+    let fresh_snapshot = reports
+        .measure(
+            tenant_a,
+            wyrd_spec::ids::TenantPolicyRevisionId::new(Uuid::now_v7()).expect("rev"),
+            true,
+            false,
+        )
+        .await
+        .expect("fresh snapshot reads");
+    let fresh_day = fresh_snapshot
+        .ingress_day
+        .as_ref()
+        .expect("fresh day slot present");
+    assert!(
+        fresh_day.bytes >= 2 * BYTES,
+        "stopped-process bytes remain summed after live sync: {}",
+        fresh_day.bytes
+    );
+    assert!(
+        Utc::now().signed_duration_since(fresh_day.measured_at) < chrono::TimeDelta::minutes(1),
+        "fresh sync restores recent measured_at: {:?}",
+        fresh_day.measured_at
+    );
+    let fresh_budgets = wyrd_server::components::tenant_policy::TenantBudgets {
+        revision: wyrd_spec::ids::TenantPolicyRevisionId::new(Uuid::now_v7()).expect("rev"),
+        tenant: rules,
+        operator: wyrd_spec::tenant_policy::TenantResourcePolicyV1::default(),
+        snapshot: Some(fresh_snapshot),
+        loaded_at: std::time::Instant::now(),
+    };
+    assert_eq!(
+        fresh_budgets.decide(
+            wyrd_spec::tenant_policy::BudgetedResource::BifrostIngress,
+            Utc::now()
+        ),
+        wyrd_server::components::tenant_policy::BudgetDecision::Rejected,
+        "fresh sync restores Reject enforcement"
+    );
+
+    cluster.shutdown().await.expect("cluster stops");
+}
+
+/// Emitter wrapper that makes `usage_hourly` unavailable before ACK for one
+/// tenant while letting another tenant's usage deliveries succeed normally.
+struct TenantFaultingUsageEmitter {
+    blocked: DataTenantId,
+    delivered_other: Arc<std::sync::atomic::AtomicUsize>,
+    inner: Arc<ScribeUsageEmitter>,
+}
+
+#[async_trait::async_trait]
+impl vala_bifrost_redux::usage::UsageEmitter for TenantFaultingUsageEmitter {
+    async fn emit(
+        &self,
+        tenant: DataTenantId,
+        delivery_id: Uuid,
+        summary: &UsageSummary,
+    ) -> Result<(), String> {
+        if tenant == self.blocked {
+            return Err("simulated usage_hourly outage before ACK".to_owned());
+        }
+        let res = self.inner.emit(tenant, delivery_id, summary).await;
+        if res.is_ok() {
+            self.delivered_other
+                .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        }
+        res
+    }
+}
+
+/// Pending accepted usage from before a UTC day boundary keeps that closed
+/// period provisional even when staged after midnight; making `usage_hourly`
+/// unavailable before ACK leaves staging unretired while another tenant
+/// continues, and restarting restores exact once-only totals and finality.
+///
+/// # Panics
+/// Panics when boundary watermark, outage retention, tenant isolation, or
+/// post-restart once-only finality fails.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires Postgres and object storage"]
+async fn pending_usage_keeps_boundary_period_provisional_and_recovers_from_usage_outage() {
+    let data_root = tempfile::tempdir().expect("durable Bifrost data root");
+    let builder = || {
+        WyrdTestServer::builder().with_durable_bifrost_data_root(data_root.path().to_path_buf())
+    };
+    let server = builder().start_bound().await.expect("pod starts");
+    let tenant_a = server.data_tenant_id();
+    let tenant_b = server
+        .seed_tenant("usage-outage-other")
+        .await
+        .expect("tenant B creates");
+    let table_a = register_named(&server, tenant_a, &unique_table("boundary_a")).await;
+    let table_b = register_named(&server, tenant_b, &unique_table("boundary_b")).await;
+    let key_a = tenant_key(&server, tenant_a).await;
+    let key_b = tenant_key(&server, tenant_b).await;
+    let client_a = endpoint_client(&server, &key_a);
+    let client_b = endpoint_client(&server, &key_b);
+    let usage_a = Usage::connect_with(&client_a)
+        .await
+        .expect("usage A connects");
+    let usage_b = Usage::connect_with(&client_b)
+        .await
+        .expect("usage B connects");
+
+    // Compute yesterday's UTC day bounds and shift Scribe's clock to 23:59 yesterday.
+    let today_start = AccountingPeriod::CalendarDayUtc
+        .bounds(Utc::now())
+        .expect("today bounds")
+        .0;
+    let yesterday_start = today_start - chrono::TimeDelta::days(1);
+    let yesterday_last_hour = today_start - chrono::TimeDelta::hours(1);
+    let shift_back = Utc::now()
+        .signed_duration_since(today_start - chrono::TimeDelta::minutes(1))
+        .to_std()
+        .expect("positive shift back");
+
+    let scribe = server.bifrost_scribe().expect("pod owns Scribe");
+    // Accept rows at 23:59 yesterday, then restore clock to today (after midnight) BEFORE staging.
+    scribe.shift_receipt_clock_back_for_test(shift_back);
+    append_batch(&client_a, &table_a, Uuid::now_v7(), &rows())
+        .await
+        .expect("boundary rows accepted");
+    scribe.shift_receipt_clock_for_test(Duration::ZERO);
+
+    // While unsealed in memtable, watermark must reflect yesterday's 23:00 hour (not now - seal_max_age).
+    let wm_memtable = scribe
+        .oldest_unemitted_usage_at()
+        .expect("memtable watermark present");
+    assert!(
+        wm_memtable < today_start,
+        "memtable watermark must be before midnight: {wm_memtable:?} vs {today_start:?}"
+    );
+
+    // Stage AFTER midnight so `ready_at > today_start`, yet pending usage is from 23:00 yesterday.
+    scribe
+        .flush_writable_for_test()
+        .await
+        .expect("writable freezes");
+    await_persistence_drained(&scribe).await;
+    let wm_staged = scribe
+        .oldest_unemitted_usage_at()
+        .expect("staged watermark present");
+    assert_eq!(
+        wm_staged, yesterday_last_hour,
+        "staged watermark must reflect accepted usage hour, not post-midnight ready_at"
+    );
+
+    // Sync watermark to vala.cluster_nodes and verify yesterday's closed report stays provisional.
+    let node_id = scribe.node_id_uuid();
+    let operator = server.operator_pool();
+    server
+        .state()
+        .tenant_policies
+        .ingress_budget()
+        .sync_once(&operator, Some(&operator), Some((node_id, &scribe)))
+        .await
+        .expect("watermark syncs");
+    let before_report = usage_a
+        .read(&UsageQuery {
+            from: yesterday_start,
+            to: today_start,
+            granularity: UsageGranularity::Day,
+        })
+        .await
+        .expect("yesterday report reads");
+    assert!(
+        before_report.provisional,
+        "closed yesterday period must remain provisional while 23:59 usage is pending"
+    );
+
+    // Make `usage_hourly` unavailable before ACK for tenant A while tenant B succeeds normally.
+    let delivered_other = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let faulting_emitter = Arc::new(TenantFaultingUsageEmitter {
+        blocked: tenant_a,
+        delivered_other: Arc::clone(&delivered_other),
+        inner: Arc::new(ScribeUsageEmitter::new(
+            server.state().bifrost.scribe_outbox().clone(),
+        )),
+    });
+    scribe.set_usage_emitter(faulting_emitter);
+
+    append_batch(&client_b, &table_b, Uuid::now_v7(), &rows())
+        .await
+        .expect("tenant B batch accepted during tenant A usage outage");
+    scribe
+        .flush_writable_for_test()
+        .await
+        .expect("tenant B writable freezes");
+    await_persistence_drained(&scribe).await;
+    // Flushing drives both claims concurrently: tenant A hits the usage_hourly
+    // outage before ACK and stays unretired while tenant B's usage succeeds.
+    let flush_result = server.flush_bifrost().await;
+    assert!(
+        flush_result.is_err(),
+        "flush must surface tenant A usage_hourly outage before ACK"
+    );
+    assert!(
+        delivered_other.load(std::sync::atomic::Ordering::Acquire) >= 1,
+        "tenant B's usage_hourly delivery must succeed during tenant A's outage"
+    );
+    assert!(
+        scribe
+            .oldest_unemitted_usage_at()
+            .is_some_and(|wm| wm <= yesterday_last_hour),
+        "tenant A's unretired staged member keeps watermark pinned before midnight"
+    );
+    let report_b = read(&usage_b).await;
+    assert_eq!(
+        custom(&report_b),
+        (BYTES, 3),
+        "tenant B usage succeeded during tenant A's usage_hourly outage"
+    );
+    drop(scribe);
+
+    // Restart on the retained data root (normal ScribeUsageEmitter restored):
+    // unretired staged member replays exact once-only usage and clears the watermark.
+    let server = Box::pin(server.restart_bound(builder()))
+        .await
+        .expect("pod restarts on retained data root");
+    let usage_a = Usage::connect_with(&endpoint_client(&server, &key_a))
+        .await
+        .expect("usage A reconnects");
+    server
+        .flush_bifrost()
+        .await
+        .expect("restored pod publishes and emits usage cleanly");
+    server
+        .flush_bifrost()
+        .await
+        .expect("emitted usage_hourly rows flush to Oracle");
+    let scribe = server.bifrost_scribe().expect("restarted pod owns Scribe");
+    assert_eq!(
+        scribe.oldest_unemitted_usage_at(),
+        None,
+        "watermark clears once all staged usage is ACKed and retired"
+    );
+    let node_id = scribe.node_id_uuid();
+    let operator = server.operator_pool();
+    server
+        .state()
+        .tenant_policies
+        .ingress_budget()
+        .sync_once(&operator, Some(&operator), Some((node_id, &scribe)))
+        .await
+        .expect("cleared watermark syncs");
+
+    let after_report = usage_a
+        .read(&UsageQuery {
+            from: yesterday_start,
+            to: today_start,
+            granularity: UsageGranularity::Day,
+        })
+        .await
+        .expect("yesterday report reads after recovery");
+    assert_eq!(
+        custom(&after_report),
+        (BYTES, 3),
+        "restored boundary usage counted exactly once in yesterday's period"
+    );
+    assert_eq!(
+        after_report.freshness.pending_summaries, 0,
+        "no pending usage summaries remain after recovery"
+    );
+
+    server.shutdown().await.expect("pod stops");
+}
+
+/// Same-hour storage reconciliation completely replaces disappeared origins
+/// (with another origin remaining and with a wholly empty tenant), and a
+/// non-aligned partial-hour pass keeps a closed interval provisional until the
+/// completing pass observes post-mutation state.
+///
+/// # Panics
+/// Panics when storage history, replacement, or finality assertions fail.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires Postgres and object storage"]
+async fn storage_reconciler_replaces_disappeared_origins_and_only_finalizes_completed_hours() {
+    let server = WyrdTestServer::start_bound().await.expect("pod starts");
+    let tenant = server.data_tenant_id();
+    let client = endpoint_client(&server, &tenant_key(&server, tenant).await);
+    let usage = Usage::connect_with(&client).await.expect("usage connects");
+    let wyrd_storage::settings::BackendConfig::Local { root } =
+        server.state().storage.backend_config()
+    else {
+        panic!("test server must use local storage backend");
+    };
+    let reconciler = wyrd_server::components::storage::reconciler::StorageReconciler::new(
+        server.state().clone(),
+        server.operator_pool(),
+    );
+
+    const HOUR_MICROS: u128 = 3_600_000_000;
+    let now = Utc::now();
+    let current_hour = now.duration_trunc(chrono::TimeDelta::hours(1)).unwrap_or(now);
+    let completed_hour = current_hour - chrono::TimeDelta::hours(1);
+
+    // Part A: same-hour create/pass/delete/pass must clear disappeared `rum_source`
+    // historical charge both with another origin remaining and when wholly empty.
+    let rum_path = root.join(format!("{tenant}/rum/app/disappearing.map"));
+    let file_path = root.join(format!("{tenant}/evidence/sha256/ab/retained.bin"));
+    std::fs::create_dir_all(rum_path.parent().expect("rum parent")).expect("creates rum dir");
+    std::fs::create_dir_all(file_path.parent().expect("file parent")).expect("creates file dir");
+    std::fs::write(&rum_path, vec![b'r'; 10]).expect("writes rum file");
+    std::fs::write(&file_path, vec![b'f'; 20]).expect("writes file upload");
+
+    reconciler
+        .reconcile_tenant(tenant, completed_hour, current_hour)
+        .await
+        .expect("pass 1 reconciles");
+    server.flush_bifrost().await.expect("pass 1 flushes");
+    let q = UsageQuery {
+        from: completed_hour,
+        to: current_hour,
+        granularity: UsageGranularity::Hour,
+    };
+    let pass1 = usage.read(&q).await.expect("pass 1 report");
+    assert_eq!(
+        pass1.storage_period.standalone_byte_microseconds.as_str(),
+        (30 * HOUR_MICROS).to_string(),
+        "pass 1 charges both rum_source (10) and file_upload (20)"
+    );
+    assert!(
+        !pass1.storage_period.provisional,
+        "completed 1-hour interval is final after completing reconciliation"
+    );
+
+    // Delete `rum_source` while `file_upload` (20 bytes) remains and reconcile the SAME hour.
+    std::fs::remove_file(&rum_path).expect("deletes rum file");
+    reconciler
+        .reconcile_tenant(tenant, completed_hour, current_hour)
+        .await
+        .expect("pass 2 reconciles");
+    server.flush_bifrost().await.expect("pass 2 flushes");
+    let pass2 = usage.read(&q).await.expect("pass 2 report");
+    assert_eq!(
+        pass2.storage_period.standalone_byte_microseconds.as_str(),
+        (20 * HOUR_MICROS).to_string(),
+        "disappeared rum_source origin must be replaced with 0 in storage history"
+    );
+
+    // Delete the remaining `file_upload` (wholly empty tenant) and reconcile the SAME hour.
+    std::fs::remove_file(&file_path).expect("deletes file upload");
+    reconciler
+        .reconcile_tenant(tenant, completed_hour, current_hour)
+        .await
+        .expect("pass 3 reconciles");
+    server.flush_bifrost().await.expect("pass 3 flushes");
+    let pass3 = usage.read(&q).await.expect("pass 3 report");
+    assert_eq!(
+        pass3.storage.standalone_bytes, 0,
+        "empty tenant current storage is 0"
+    );
+    assert_eq!(
+        pass3.storage_period.standalone_byte_microseconds.as_str(),
+        "0",
+        "empty tenant historical storage charge is 0"
+    );
+
+    // Part B: non-aligned pass during an in-progress hour must NOT claim future
+    // completeness; mutating before hour end and reading before completion stays provisional.
+    let partial_now = current_hour - chrono::TimeDelta::minutes(30);
+    std::fs::write(&file_path, vec![b'a'; 15]).expect("writes pre-mutation file");
+    reconciler
+        .reconcile_tenant(tenant, completed_hour, partial_now)
+        .await
+        .expect("partial pass runs");
+    server.flush_bifrost().await.expect("partial pass flushes");
+    // Mutate before hour end (e.g. at :45) to 50 bytes.
+    std::fs::write(&file_path, vec![b'b'; 50]).expect("mutates file before hour end");
+    let before_complete = usage.read(&q).await.expect("report before completing pass");
+    assert!(
+        before_complete.storage_period.provisional,
+        "closed interval must stay provisional before its completing reconciliation pass"
+    );
+
+    // Run completing pass after hour end: history, sample, and watermark now agree and finalize.
+    reconciler
+        .reconcile_tenant(
+            tenant,
+            completed_hour,
+            current_hour + chrono::TimeDelta::minutes(30),
+        )
+        .await
+        .expect("completing pass runs");
+    server
+        .flush_bifrost()
+        .await
+        .expect("completing pass flushes");
+    let after_complete = usage.read(&q).await.expect("report after completing pass");
+    assert!(
+        !after_complete.storage_period.provisional,
+        "closed interval becomes final after completing reconciliation pass"
+    );
+    assert_eq!(
+        after_complete.storage.standalone_bytes, 50,
+        "current summary reflects post-mutation 50 bytes"
+    );
+    assert_eq!(
+        after_complete
+            .storage_period
+            .standalone_byte_microseconds
+            .as_str(),
+        (50 * HOUR_MICROS).to_string(),
+        "historical storage_period reflects post-mutation 50 bytes"
+    );
+
+    server.shutdown().await.expect("pod stops");
 }

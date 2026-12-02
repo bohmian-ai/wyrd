@@ -3341,6 +3341,8 @@ struct DurableSlice {
     slice_count: u32,
     /// Whether this slice belongs to a batch whose COMMIT was already fsynced.
     commit_already_synced: bool,
+    /// Canonical usage computed once on the preparation CPU lane for this slice.
+    usage: Option<crate::usage::UsageSummary>,
 }
 
 /// A WAL-synced slice whose Arrow rows have not yet reached the active
@@ -6009,6 +6011,7 @@ impl ShardOwner {
             rows,
             wal_append,
             memtable_bytes,
+            usage,
             ..
         } = slice;
         Self::reserve_slice_active(ownership, append, memtable_bytes)?;
@@ -6030,6 +6033,7 @@ impl ShardOwner {
                 slice_index: wal_append.slice_index,
                 slice_count: wal_append.slice_count,
                 commit_already_synced: false,
+                usage,
             },
             wal_append,
         ))
@@ -6056,6 +6060,7 @@ impl ShardOwner {
             rows,
             wal_append,
             memtable_bytes,
+            usage,
             ..
         } = slice;
         if retain_rows {
@@ -6079,6 +6084,7 @@ impl ShardOwner {
                 slice_index: previous.slice_index,
                 slice_count: previous.slice_count,
                 commit_already_synced: true,
+                usage,
             },
             crate::scribe::wal::WalAppendResult {
                 lsn: previous.lsn,
@@ -6210,7 +6216,7 @@ impl ShardOwner {
                 detail: "WAL payload length does not fit shard accounting".to_owned(),
             })?;
         self.memtable
-            .insert_with_layout(
+            .insert_with_layout_and_usage(
                 &slice.seal_key,
                 crate::scribe::wal::ScribeAppendMeta {
                     batch_id: slice.batch_id,
@@ -6228,6 +6234,7 @@ impl ShardOwner {
                 },
                 rows,
                 slice.layout.take(),
+                slice.usage.take(),
             )
             .map_err(|error| {
                 Self::preserve_primary_after_active_cleanup(
@@ -8901,6 +8908,7 @@ mod tests {
                     slice_index: 0,
                     slice_count: 1,
                     commit_already_synced: false,
+                    usage: None,
                 }],
                 &mut HashMap::new(),
             )
@@ -9390,6 +9398,8 @@ mod tests {
             opened_at: frozen.opened_at,
             closed_at: frozen.closed_at,
             shard_id: frozen.shard_id,
+            usage: frozen.usage.clone(),
+            oldest_usage_at_micros: frozen.oldest_usage_at_micros,
         })
     }
 

@@ -549,8 +549,23 @@ pub async fn sync_tenant_ingress_budget_usage(
     tx.commit().await
 }
 
-/// Reads the cluster-wide summed ingress bytes for `tenant` for `day_start`
-/// and `month_start` from `wyrd.tenant_ingress_budget_usage` in one statement.
+/// Summed active-period ingress bytes and newest real sync timestamps for a
+/// tenant from `wyrd.tenant_ingress_budget_usage`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TenantIngressBudgetTotals {
+    /// Summed bytes for the current UTC day across all server rows.
+    pub day_bytes: u64,
+    /// Latest `updated_at` among current UTC day rows, or `None` when none exist.
+    pub day_measured_at: Option<DateTime<Utc>>,
+    /// Summed bytes for the current UTC month across all server rows.
+    pub month_bytes: u64,
+    /// Latest `updated_at` among current UTC month rows, or `None` when none exist.
+    pub month_measured_at: Option<DateTime<Utc>>,
+}
+
+/// Reads the cluster-wide summed ingress bytes and newest sync timestamps for
+/// `tenant` for `day_start` and `month_start` from
+/// `wyrd.tenant_ingress_budget_usage` in one statement.
 ///
 /// # Errors
 /// Returns a SQLx error when Postgres rejects the read.
@@ -559,14 +574,25 @@ pub async fn read_tenant_ingress_budget_totals(
     tenant: DataTenantId,
     day_start: DateTime<Utc>,
     month_start: DateTime<Utc>,
-) -> Result<(u64, u64), Error> {
-    let (day, month): (i64, i64) = sqlx::query_as(
+) -> Result<TenantIngressBudgetTotals, Error> {
+    let (day, day_measured_at, month, month_measured_at): (
+        i64,
+        Option<DateTime<Utc>>,
+        i64,
+        Option<DateTime<Utc>>,
+    ) = sqlx::query_as(
         "SELECT COALESCE(SUM(bytes) FILTER (
                     WHERE period_kind = 'calendar_day_utc' AND period_start = $2
                 ), 0)::bigint,
+                MAX(updated_at) FILTER (
+                    WHERE period_kind = 'calendar_day_utc' AND period_start = $2
+                ),
                 COALESCE(SUM(bytes) FILTER (
                     WHERE period_kind = 'calendar_month_utc' AND period_start = $3
-                ), 0)::bigint
+                ), 0)::bigint,
+                MAX(updated_at) FILTER (
+                    WHERE period_kind = 'calendar_month_utc' AND period_start = $3
+                )
            FROM wyrd.tenant_ingress_budget_usage
           WHERE data_tenant_id = $1",
     )
@@ -575,10 +601,12 @@ pub async fn read_tenant_ingress_budget_totals(
     .bind(month_start)
     .fetch_one(operator.pool())
     .await?;
-    Ok((
-        u64::try_from(day).unwrap_or(0),
-        u64::try_from(month).unwrap_or(0),
-    ))
+    Ok(TenantIngressBudgetTotals {
+        day_bytes: u64::try_from(day).unwrap_or(0),
+        day_measured_at,
+        month_bytes: u64::try_from(month).unwrap_or(0),
+        month_measured_at,
+    })
 }
 
 /// Upserts `summary` into `wyrd.tenant_storage_summary` as the hourly storage

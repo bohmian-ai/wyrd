@@ -383,6 +383,8 @@ mod tests {
             closed_at: std::time::Instant::now(),
             arrow_bytes,
             charge: Arc::default(),
+            usage: None,
+            oldest_usage_at_micros: None,
         }
     }
 

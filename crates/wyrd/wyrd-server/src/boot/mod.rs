@@ -720,6 +720,7 @@ pub async fn compose_bifrost(
             64,
             scribe_workers.persistence_cpu_threads,
         )
+        .with_usage_emitter_required(true)
         .with_operator_pool(postgres.operator_pool().ok_or_else(|| {
             ServerBootError::Scribe(
                 "Scribe publication requires the platform operator pool".to_owned(),

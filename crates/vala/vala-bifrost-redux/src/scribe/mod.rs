@@ -320,7 +320,7 @@ pub struct ScribeImpl {
     usage_emitter: Arc<std::sync::RwLock<Option<Arc<dyn crate::usage::UsageEmitter>>>>,
     /// Late-bound in-memory observer updated on first durable commit of
     /// metered tenant batches for real-time `bifrost_ingress` budgets.
-    ingress_observer: Arc<std::sync::RwLock<Option<Arc<dyn crate::usage::IngressBudgetObserver>>>>,
+    ingress_observer: Arc<std::sync::OnceLock<Arc<dyn crate::usage::IngressBudgetObserver>>>,
     /// Wakes test-tier observers after the owner enters draining.
     #[cfg(any(test, feature = "test-support"))]
     shutdown_draining_notify: tokio::sync::Notify,
@@ -1203,7 +1203,7 @@ impl ScribeImpl {
             .and_then(|config| config.operator_pool.clone());
         let hot_sources = Arc::new(hot_source::ScribeHotSourceRegistry::new());
         let usage_emitter = Arc::new(std::sync::RwLock::new(None));
-        let ingress_observer = Arc::new(std::sync::RwLock::new(None));
+        let ingress_observer = Arc::new(std::sync::OnceLock::new());
         let persistence = persistence_config.map(|config| {
             Self::start_persistence(
                 config,
@@ -1315,27 +1315,24 @@ impl ScribeImpl {
     /// Binds the in-memory observer invoked on Scribe's first durable commit
     /// of a metered tenant batch for real-time `bifrost_ingress` budgets.
     pub fn set_ingress_observer(&self, observer: Arc<dyn crate::usage::IngressBudgetObserver>) {
-        *self
-            .ingress_observer
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(observer);
+        let _ = self.ingress_observer.set(observer);
     }
 
     /// Oldest unemitted usage instant on this pod, or `None` when no active
     /// memtable or unretired staged record holds unemitted usage.
     ///
-    /// Published on the pod's `vala.cluster_nodes` heartbeat so usage reads
-    /// derive ingress finality from real watermarks rather than wall-clock.
+    /// Derived from pending accepted usage in active/immutable memtables and
+    /// unretired staged records, never wall-clock staging time or `seal_max_age`.
     #[must_use]
     pub fn oldest_unemitted_usage_at(&self) -> Option<chrono::DateTime<chrono::Utc>> {
-        let now = chrono::Utc::now();
-        let memtable_oldest = self.aggregate_memtable_stats().ok().and_then(|stats| {
-            (stats.writable_bytes > 0 || stats.immutable_bytes > 0).then(|| {
-                now - chrono::TimeDelta::from_std(self.pressure_config.seal_max_age)
-                    .unwrap_or(chrono::TimeDelta::minutes(10))
-            })
-        });
-        let staging_oldest = self.persistence.as_ref().and_then(|p| p.oldest_staged_at());
+        let memtable_oldest = self
+            .aggregate_memtable_stats()
+            .ok()
+            .and_then(|stats| stats.oldest_unemitted_usage_at);
+        let staging_oldest = self
+            .persistence
+            .as_ref()
+            .and_then(|p| p.oldest_unemitted_usage_at());
         match (memtable_oldest, staging_oldest) {
             (Some(a), Some(b)) => Some(a.min(b)),
             (Some(a), None) | (None, Some(a)) => Some(a),
@@ -2464,6 +2461,13 @@ impl ScribeImpl {
             stats.pending_generations += owner.stats.pending_generations;
             stats.writable_buckets += owner.stats.writable_buckets;
             stats.immutable_buckets += owner.stats.immutable_buckets;
+            if let Some(oldest) = owner.stats.oldest_unemitted_usage_at {
+                stats.oldest_unemitted_usage_at = Some(
+                    stats
+                        .oldest_unemitted_usage_at
+                        .map_or(oldest, |current| current.min(oldest)),
+                );
+            }
         }
         Ok(stats)
     }
@@ -2729,12 +2733,19 @@ impl ScribeImpl {
                 "Scribe staged publications reconciled before WAL replay"
             );
             persistence.restore_publication_revisions().await?;
-            let resumed = persistence.resume_staging_claims().await?;
-            tracing::debug!(
-                resumed,
-                stream = %self.stream,
-                "Scribe durable claims resumed before WAL replay"
-            );
+            let emitter_ready = self
+                .usage_emitter
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .is_some();
+            if emitter_ready || !persistence.requires_usage_emitter() {
+                let resumed = persistence.resume_staging_claims().await?;
+                tracing::debug!(
+                    resumed,
+                    stream = %self.stream,
+                    "Scribe durable claims resumed before WAL replay"
+                );
+            }
         }
         let result = self
             .wal_io

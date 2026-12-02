@@ -1413,6 +1413,8 @@ mod tests {
             closed_at: std::time::Instant::now(),
             arrow_bytes: 0,
             charge: Arc::default(),
+            usage: None,
+            oldest_usage_at_micros: None,
         }
     }
 
@@ -1487,6 +1489,8 @@ mod tests {
             closed_at: std::time::Instant::now(),
             arrow_bytes: 0,
             charge: Arc::default(),
+            usage: None,
+            oldest_usage_at_micros: None,
         };
         let binding = TenantTableBinding::resolve((tenant, frozen.seal_key.table.clone()))
             .expect("tenant binding");
@@ -1556,6 +1560,8 @@ mod tests {
             closed_at: std::time::Instant::now(),
             arrow_bytes: 0,
             charge: Arc::default(),
+            usage: None,
+            oldest_usage_at_micros: None,
         }
     }
 
@@ -2066,6 +2072,8 @@ mod tests {
             closed_at: std::time::Instant::now(),
             arrow_bytes: 0,
             charge: Arc::default(),
+            usage: None,
+            oldest_usage_at_micros: None,
         };
         let binding = TenantTableBinding::resolve((tenant, frozen.seal_key.table.clone()))
             .expect("tenant binding");
@@ -2172,6 +2180,8 @@ mod tests {
             closed_at: std::time::Instant::now(),
             arrow_bytes: 0,
             charge: Arc::default(),
+            usage: None,
+            oldest_usage_at_micros: None,
         };
         let binding = TenantTableBinding::resolve((tenant, frozen.seal_key.table.clone()))
             .expect("tenant binding");
@@ -3163,6 +3173,8 @@ mod tests {
             closed_at: std::time::Instant::now(),
             arrow_bytes: 0,
             charge: Arc::default(),
+            usage: None,
+            oldest_usage_at_micros: None,
         };
         let (scratch, encoded) = encode_for_test(&frozen, &binding, tenant);
         let paths = encoded

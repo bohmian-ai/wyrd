@@ -544,6 +544,11 @@ pub struct ImmutableGeneration {
     pub opened_at: std::time::Instant,
     /// Monotonic detach time.
     pub closed_at: std::time::Instant,
+    /// Pre-computed canonical usage summary from the preparation CPU lane,
+    /// when every batch in this generation was metered there.
+    pub usage: Option<crate::usage::UsageSummary>,
+    /// Earliest accepted usage instant among metered rows in this generation.
+    pub oldest_usage_at_micros: Option<i64>,
 }
 
 impl ImmutableGeneration {
@@ -591,6 +596,8 @@ impl ImmutableGeneration {
             replay_identity: Mutex::new(None),
             opened_at: frozen.opened_at,
             closed_at: frozen.closed_at,
+            usage: frozen.usage.clone(),
+            oldest_usage_at_micros: frozen.oldest_usage_at_micros,
         }
     }
 
@@ -613,6 +620,8 @@ impl ImmutableGeneration {
             closed_at: self.closed_at,
             arrow_bytes: self.arrow_bytes,
             charge: Arc::clone(&self.charge),
+            usage: self.usage.clone(),
+            oldest_usage_at_micros: self.oldest_usage_at_micros,
         }
     }
 }
@@ -693,6 +702,9 @@ pub struct ScribePersistenceConfig {
     pub workers: usize,
     /// Generation-scoped output scratch capability required before encoding.
     pub output_scratch: Option<Arc<ScratchVolume>>,
+    /// When true, staged claims carrying metered usage will not retire until
+    /// `set_usage_emitter` has been bound.
+    pub require_usage_emitter: bool,
     /// Concrete test-tier fault points; production uses the default no-fault value.
     #[cfg(any(test, feature = "test-support"))]
     pub faults: PersistenceFaults,
@@ -718,6 +730,7 @@ impl ScribePersistenceConfig {
             queue_items: queue_items.max(1),
             workers: workers.max(1),
             output_scratch: None,
+            require_usage_emitter: false,
             #[cfg(any(test, feature = "test-support"))]
             faults: PersistenceFaults::default(),
         }
@@ -734,6 +747,13 @@ impl ScribePersistenceConfig {
     #[must_use]
     pub fn with_output_scratch(mut self, output_scratch: ScratchVolume) -> Self {
         self.output_scratch = Some(Arc::new(output_scratch));
+        self
+    }
+
+    /// Require a bound usage emitter before retiring metered staged claims.
+    #[must_use]
+    pub const fn with_usage_emitter_required(mut self, required: bool) -> Self {
+        self.require_usage_emitter = required;
         self
     }
 
@@ -803,6 +823,9 @@ pub struct PersistenceRuntime {
     /// `None` only for the workerless test constructors, which have no staged
     /// members to settle.
     worker: Option<Arc<PersistenceWorker>>,
+    /// Whether this runtime defers retiring metered claims until a usage
+    /// emitter is attached.
+    require_usage_emitter: bool,
 }
 
 /// Reason a non-blocking persistence submission retained ownership of its job.
@@ -850,6 +873,7 @@ impl PersistenceRuntime {
             recovery_operator: None,
             recovery_memory: None,
             worker: None,
+            require_usage_emitter: false,
         }
     }
 
@@ -870,6 +894,7 @@ impl PersistenceRuntime {
             recovery_operator: None,
             recovery_memory: None,
             worker: None,
+            require_usage_emitter: false,
         };
         (runtime, receiver)
     }
@@ -897,6 +922,7 @@ impl PersistenceRuntime {
         context: &PersistenceRuntimeContext,
         operator_pool: Option<&OperatorPool>,
         workers: usize,
+        require_usage_emitter: bool,
     ) -> Option<Arc<ScribeStagingRuntime>> {
         let stage_root = context.memory.stage_root()?.to_path_buf();
         let operator_pool = operator_pool?.clone();
@@ -920,7 +946,10 @@ impl PersistenceRuntime {
                 context.faults.clone(),
             ),
         );
-        publisher.set_usage_emitter_slot(Arc::clone(&context.usage_emitter));
+        publisher.set_usage_emitter_slot(
+            Arc::clone(&context.usage_emitter),
+            require_usage_emitter,
+        );
         Some(Arc::new(
             ScribeStagingRuntime::new(stage, publisher, config)
                 .with_hot_sources(Arc::clone(&context.hot_sources))
@@ -978,7 +1007,13 @@ impl PersistenceRuntime {
         let recovery_memory = context.memory.clone();
         let failures = Arc::new(Mutex::new(Vec::new()));
         let receiver = Arc::new(tokio::sync::Mutex::new(receiver));
-        let staging = Self::build_staging(&context, config.operator_pool.as_ref(), config.workers);
+        let require_usage_emitter = config.require_usage_emitter;
+        let staging = Self::build_staging(
+            &context,
+            config.operator_pool.as_ref(),
+            config.workers,
+            require_usage_emitter,
+        );
         let worker = Arc::new(PersistenceWorker::new(
             config.operator_pool,
             Arc::clone(&failures),
@@ -998,6 +1033,7 @@ impl PersistenceRuntime {
             recovery_operator: Some(recovery_operator),
             recovery_memory: Some(recovery_memory),
             worker: Some(Arc::clone(&worker)),
+            require_usage_emitter,
         });
         let mut tasks = Vec::with_capacity(config.workers);
         for _ in 0..config.workers {
@@ -1027,13 +1063,18 @@ impl PersistenceRuntime {
         runtime_state
     }
 
-    /// Earliest persisted ready time among unretired staged members, if any.
-    pub(crate) fn oldest_staged_at(&self) -> Option<chrono::DateTime<chrono::Utc>> {
+    /// Whether retiring metered staged claims requires a bound usage emitter.
+    pub(crate) const fn requires_usage_emitter(&self) -> bool {
+        self.require_usage_emitter
+    }
+
+    /// Earliest accepted usage hour among unretired staged members, if any.
+    pub(crate) fn oldest_unemitted_usage_at(&self) -> Option<chrono::DateTime<chrono::Utc>> {
         self.worker
             .as_ref()
             .and_then(|worker| worker.staging.as_ref())
             .and_then(|staging| staging.backlog(None).ok())
-            .and_then(|backlog| backlog.oldest_ready_at)
+            .and_then(|backlog| backlog.oldest_unemitted_usage_at)
     }
 
     /// Try to enqueue a job without waiting in the shard owner.
@@ -2451,25 +2492,34 @@ impl PersistenceWorker {
         let mut in_flight = futures_util::stream::FuturesUnordered::new();
         let mut published = 0_usize;
         let mut failure = None;
+        let mut retried_once = false;
+        let mut take_failed = false;
         loop {
             // Registered before any claim is asked for, so a drive that ends
             // while this pass runs still wakes a waiting publisher.
             let mut released = std::pin::pin!(staging.claim_released());
             let mut exhausted = None;
-            if failure.is_none() {
+            if !retried_once {
+                retried_once = true;
                 match staging.retryable_claims() {
                     Ok(claims) => {
                         in_flight.extend(claims.into_iter().map(|claim| drive(claim, true)));
                     }
-                    Err(error) => failure = Some(error),
+                    Err(error) => {
+                        failure.get_or_insert(error);
+                        take_failed = true;
+                    }
                 }
             }
-            while failure.is_none() && exhausted.is_none() && in_flight.len() < self.claim_budget {
+            while !take_failed && exhausted.is_none() && in_flight.len() < self.claim_budget {
                 match next() {
                     Ok(Some(claim)) => in_flight.push(drive(claim, false)),
                     Ok(None) => break,
                     Err(ClaimTakeError::BudgetExhausted { budget }) => exhausted = Some(budget),
-                    Err(ClaimTakeError::Failed(error)) => failure = Some(error),
+                    Err(ClaimTakeError::Failed(error)) => {
+                        failure.get_or_insert(error);
+                        take_failed = true;
+                    }
                 }
             }
             if in_flight.is_empty() {
@@ -2880,6 +2930,7 @@ mod tests {
             recovery_operator: None,
             recovery_memory: None,
             worker: None,
+            require_usage_emitter: false,
         }
     }
 
@@ -3227,6 +3278,8 @@ mod tests {
                 opened_at: std::time::Instant::now(),
                 closed_at: std::time::Instant::now(),
                 shard_id: 0,
+                usage: None,
+                oldest_usage_at_micros: None,
             })
         }
 

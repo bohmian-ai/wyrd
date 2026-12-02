@@ -87,8 +87,9 @@ impl StorageReconciler {
         }
     }
 
-    /// Reconciles every active non-system tenant for the current UTC hour,
-    /// returning how many tenants succeeded.
+    /// Reconciles every active non-system tenant for the most recently
+    /// completed UTC hour (`[current_hour - 1h, current_hour)`), returning how
+    /// many tenants succeeded.
     pub async fn tick(&self) -> usize {
         let tenants = match list_reconcilable_tenants(&self.operator).await {
             Ok(tenants) => tenants,
@@ -98,10 +99,11 @@ impl StorageReconciler {
             }
         };
         let now = Utc::now();
-        let hour_start = now.duration_trunc(TimeDelta::hours(1)).unwrap_or(now);
+        let current_hour = now.duration_trunc(TimeDelta::hours(1)).unwrap_or(now);
+        let completed_hour = current_hour - TimeDelta::hours(1);
         let mut succeeded = 0;
         for tenant in tenants {
-            match self.reconcile_tenant(tenant, hour_start, now).await {
+            match self.reconcile_tenant(tenant, completed_hour, now).await {
                 Ok(()) => succeeded += 1,
                 Err(error) => {
                     tracing::warn!(%tenant, %error, "storage reconciliation failed for tenant");
@@ -141,14 +143,19 @@ impl StorageReconciler {
         }
 
         let stored_bytes = standalone_bytes.saturating_add(bifrost_bytes);
-        let reconciled_through = hour_start + TimeDelta::hours(1);
+        let hour_end = hour_start + TimeDelta::hours(1);
+        let completed = hour_end <= now;
+        let reconciled_through = if completed { hour_end } else { hour_start };
 
-        // Emit reconciled hourly rows into bifrost.system.storage_hourly.
-        // Each reconciliation pass uses a fresh UUIDv7 batch id so multiple
-        // passes within the same UTC hour (e.g. after a pod restart or storage
-        // mutation) never hit Scribe's BatchConflict; reads deduplicate by the
-        // latest `wyrd_ingested_at` per `(hour_start, origin)`.
-        let rows = encode_storage_hourly(hour_start, &by_origin)?;
+        // Emit a complete replacement snapshot across all origins for
+        // `hour_start` into `bifrost.system.storage_hourly`. Each pass uses a
+        // fresh UUIDv7 batch id so multiple passes within the same hour (e.g.
+        // after a pod restart or storage mutation) never hit Scribe's
+        // BatchConflict; emitting every origin ensures disappeared origins
+        // overwrite their prior charge with zero. Only completed intervals
+        // (`hour_end <= now`) are marked `reconciled = true` and advance
+        // `reconciled_through` to `hour_end`.
+        let rows = encode_storage_hourly(hour_start, &by_origin, completed)?;
         let delivery_id = Uuid::now_v7();
         self.emit_storage_hourly(tenant, delivery_id, rows).await?;
 
@@ -225,20 +232,22 @@ impl StorageReconciler {
 
 /// Encodes one reconciled hour into `bifrost.system.storage_hourly` rows.
 ///
-/// Always emits at least one marker row (using `file_upload` with 0 bytes when
-/// a tenant stores nothing) so completeness checks can count reconciled hours
-/// accurately even for empty tenants.
+/// Emits a complete replacement across every [`ObjectOrigin::ALL`] variant
+/// (zero for any absent origin) so a subsequent pass after deletions replaces
+/// disappeared origins' prior charges and empty tenants still record
+/// reconciled-hour coverage.
 fn encode_storage_hourly(
     hour_start: DateTime<Utc>,
     by_origin: &BTreeMap<ObjectOrigin, (u64, u64)>,
+    reconciled: bool,
 ) -> Result<RecordBatch, String> {
-    let mut entries: Vec<(ObjectOrigin, u64, u64)> = by_origin
-        .iter()
-        .map(|(&origin, &(bytes, count))| (origin, bytes, count))
+    let entries: Vec<(ObjectOrigin, u64, u64)> = ObjectOrigin::ALL
+        .into_iter()
+        .map(|origin| {
+            let (bytes, count) = by_origin.get(&origin).copied().unwrap_or((0, 0));
+            (origin, bytes, count)
+        })
         .collect();
-    if entries.is_empty() {
-        entries.push((ObjectOrigin::FileUpload, 0, 0));
-    }
     let hour_micros = hour_start.timestamp_micros();
     let byte_micros: Vec<i128> = entries
         .iter()
@@ -267,7 +276,9 @@ fn encode_storage_hourly(
                 .iter()
                 .map(|(_, _, count)| i64::try_from(*count).unwrap_or(i64::MAX)),
         )),
-        Arc::new(BooleanArray::from_iter(entries.iter().map(|_| Some(true)))),
+        Arc::new(BooleanArray::from_iter(
+            entries.iter().map(|_| Some(reconciled)),
+        )),
     ];
     RecordBatch::try_new(
         Arc::new(Schema::new(StorageHourlyTable::arrow_fields())),

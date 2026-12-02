@@ -191,18 +191,21 @@ impl ScribeMemberStager {
             StreamIdentity::new(request.origin.node_id, request.origin.writer_epoch),
         );
         let member = StagedMemberId::new(request.origin.shard, request.origin.generation);
-        // Metering reads the accepted batches on this CPU lane, never on the
-        // append path. Declared table types are gated to the meter's supported
-        // set, so a refusal is an invariant breach that fails the stage rather
-        // than recording an approximate or missing count.
-        let usage = crate::usage::meter_rows(
-            request.frozen.seal_key.tenant,
-            &request.frozen.seal_key.table,
-            &request.frozen.batches,
-        )
-        .map_err(|error| ScribeError::Internal {
-            detail: format!("meter the staged member's accepted rows: {error}"),
-        })?;
+        // Reuse the canonical usage already computed on the preparation CPU
+        // lane when every batch in this generation was metered there; fall
+        // back to metering on this persistence CPU lane for WAL-recovered or
+        // directly constructed generations.
+        let usage = match &request.frozen.usage {
+            Some(usage) => Some(usage.clone()),
+            None => crate::usage::meter_rows(
+                request.frozen.seal_key.tenant,
+                &request.frozen.seal_key.table,
+                &request.frozen.batches,
+            )
+            .map_err(|error| ScribeError::Internal {
+                detail: format!("meter the staged member's accepted rows: {error}"),
+            })?,
+        };
         let directory = self.stage.member_directory(&key, member);
         // Directory preparation and the final syncs wait on the disk, so they
         // run off the CPU lane the persistence job holds; only encoding
@@ -503,6 +506,8 @@ mod tests {
             closed_at: std::time::Instant::now(),
             arrow_bytes,
             charge: Arc::default(),
+            usage: None,
+            oldest_usage_at_micros: None,
         }
     }
 

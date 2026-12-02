@@ -35,9 +35,9 @@ use wyrd_spec::vala::WYRD_INGESTED_AT;
 use crate::catalog::TableRef;
 use crate::namespaces::BifrostNamespace;
 use crate::tables::DomainTable as _;
-use crate::tables::{StorageHourlyTable, UsageHourlyTable};
 use crate::tables::managed_columns::MANAGED_COLUMNS;
 use crate::tables::storage::ObjectsTable;
+use crate::tables::{StorageHourlyTable, UsageHourlyTable};
 
 /// Namespace UUID for deterministic `bifrost.system.usage_hourly` delivery ids
 /// derived from `(tenant, node_id, writer_epoch, wal_lsn_min, wal_lsn_max)`.

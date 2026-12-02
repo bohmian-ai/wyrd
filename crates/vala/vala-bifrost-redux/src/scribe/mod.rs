@@ -320,8 +320,7 @@ pub struct ScribeImpl {
     usage_emitter: Arc<std::sync::RwLock<Option<Arc<dyn crate::usage::UsageEmitter>>>>,
     /// Late-bound in-memory observer updated on first durable commit of
     /// metered tenant batches for real-time `bifrost_ingress` budgets.
-    ingress_observer:
-        Arc<std::sync::RwLock<Option<Arc<dyn crate::usage::IngressBudgetObserver>>>>,
+    ingress_observer: Arc<std::sync::RwLock<Option<Arc<dyn crate::usage::IngressBudgetObserver>>>>,
     /// Wakes test-tier observers after the owner enters draining.
     #[cfg(any(test, feature = "test-support"))]
     shutdown_draining_notify: tokio::sync::Notify,
@@ -2023,30 +2022,26 @@ impl Scribe for ScribeImpl {
             record_scribe_rejection("closed");
             return Err(ScribeError::IngressClosed);
         }
-        self.prepare_and_dispatch(frame)
-            .await
-            .inspect_err(|error| {
-                let reason = match error {
-                    ScribeError::UnsupportedWalVersion { .. } | ScribeError::WalDiskFull => {
-                        Some("wal")
-                    }
-                    ScribeError::PayloadTooLarge { .. }
-                    | ScribeError::DecodedPayloadTooLarge { .. }
-                    | ScribeError::InvalidFrame
-                    | ScribeError::ContractViolation(_)
-                    | ScribeError::FingerprintMismatch { .. }
-                    | ScribeError::TableNotFound { .. }
-                    | ScribeError::CardScopeDenied
-                    | ScribeError::StreamMismatch { .. }
-                    | ScribeError::BatchConflict => Some("invalid"),
-                    ScribeError::IngressClosed
-                    | ScribeError::IngestBusy { .. }
-                    | ScribeError::Internal { .. } => None,
-                };
-                if let Some(reason) = reason {
-                    record_scribe_rejection(reason);
-                }
-            })
+        self.prepare_and_dispatch(frame).await.inspect_err(|error| {
+            let reason = match error {
+                ScribeError::UnsupportedWalVersion { .. } | ScribeError::WalDiskFull => Some("wal"),
+                ScribeError::PayloadTooLarge { .. }
+                | ScribeError::DecodedPayloadTooLarge { .. }
+                | ScribeError::InvalidFrame
+                | ScribeError::ContractViolation(_)
+                | ScribeError::FingerprintMismatch { .. }
+                | ScribeError::TableNotFound { .. }
+                | ScribeError::CardScopeDenied
+                | ScribeError::StreamMismatch { .. }
+                | ScribeError::BatchConflict => Some("invalid"),
+                ScribeError::IngressClosed
+                | ScribeError::IngestBusy { .. }
+                | ScribeError::Internal { .. } => None,
+            };
+            if let Some(reason) = reason {
+                record_scribe_rejection(reason);
+            }
+        })
     }
 }
 

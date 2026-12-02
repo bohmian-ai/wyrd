@@ -45,8 +45,7 @@ const HOUR_MICROS: i128 = 3_600_000_000;
 const SEND_BUDGET: Duration = Duration::from_secs(30);
 
 /// Namespace UUID for deterministic `bifrost.system.storage_hourly` batch ids.
-const STORAGE_HOURLY_NAMESPACE: Uuid =
-    Uuid::from_u128(0x019a_7c2e_4f81_7b00_9c3d_6e2a_1f84_0b52);
+const STORAGE_HOURLY_NAMESPACE: Uuid = Uuid::from_u128(0x019a_7c2e_4f81_7b00_9c3d_6e2a_1f84_0b52);
 
 /// Deterministic batch id for `(tenant, hour_start)`.
 #[must_use]

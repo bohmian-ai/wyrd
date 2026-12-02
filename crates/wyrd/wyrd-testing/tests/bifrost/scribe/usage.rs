@@ -1216,7 +1216,10 @@ async fn storage_reconciler_heals_unrecorded_standalone_creates_and_deletes() {
     )
     .tick()
     .await;
-    server.flush_bifrost().await.expect("storage_hourly flushes");
+    server
+        .flush_bifrost()
+        .await
+        .expect("storage_hourly flushes");
     let after_create = read(&usage).await;
     assert_eq!(
         after_create.storage.standalone_bytes, 10,

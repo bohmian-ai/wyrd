@@ -26,13 +26,16 @@ use wyrd_sql::queries::tenant_policies::{IngressBudgetWrite, sync_tenant_ingress
 /// `wyrd.tenant_ingress_budget_usage`.
 const SYNC_INTERVAL: Duration = Duration::from_secs(5);
 
+/// Key identifying one tenant's active ingress budget period on this pod.
+type IngressBucketKey = (DataTenantId, &'static str, DateTime<Utc>);
+
 /// Per-pod in-memory ingress byte totals keyed by `(tenant, period_kind, period_start)`.
 pub struct IngressBudgetTracker {
     /// Random identity of this server process; survives no restart so prior
     /// pods' rows stay until their period ends.
     server_id: Uuid,
     /// Absolute bytes accepted by this pod in each active period.
-    totals: Mutex<HashMap<(DataTenantId, &'static str, DateTime<Utc>), u64>>,
+    totals: Mutex<HashMap<IngressBucketKey, u64>>,
 }
 
 impl Default for IngressBudgetTracker {

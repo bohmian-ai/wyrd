@@ -42,6 +42,7 @@ use wyrd_spec::usage::{
 };
 use wyrd_spec::vala::BifrostError;
 use wyrd_spec::vala::api::{BifrostQueryRequest, QueryParam};
+#[cfg(any(test, feature = "test-support"))]
 use wyrd_sql::queries::auth::service_accounts::system_principal_id;
 use wyrd_sql::queries::tenant_policies::{
     TenantStorageSummaryRow, read_tenant_ingress_budget_totals, read_tenant_storage_summary,
@@ -112,45 +113,48 @@ impl<'s> UsageReports<'s> {
         );
         let now = Utc::now();
         let measured_through = query.to.min(now);
-        let (
-            accounting_state,
-            (retained_from, pricing, storage_summary, batches, storage_batches),
-        ) = tokio::try_join!(
-            async {
-                accounting
-                    .state()
-                    .await
-                    .map_err(|error| unavailable(&error))
-            },
-            async {
-                let (retained_from, (system, pricing, storage_summary)) = tokio::try_join!(
-                    self.retained_from(tenant),
-                    self.report_reader_and_storage(tenant, query.from)
-                )?;
-                let tables = [
-                    TableRef::new(BifrostNamespace::Audit, UsageHourlyTable::NAME),
-                    TableRef::new(BifrostNamespace::Audit, StorageHourlyTable::NAME),
-                ];
-                let read = SystemReadAuthority::resolve(self.state, tenant, system, &tables)
-                    .await
-                    .map_err(|error| unavailable(&error))?;
-                let bounded_from = query.from.max(retained_from);
-                let (batches, storage_batches) = Box::pin(async {
-                    tokio::try_join!(
-                        self.rows(read.for_statement(), query.granularity, bounded_from, query.to),
-                        self.storage_hourly_rows(read, bounded_from, measured_through),
-                    )
-                })
-                .await?;
-                Ok((
-                    retained_from,
-                    pricing,
-                    storage_summary,
-                    batches,
-                    storage_batches,
-                ))
-            },
-        )?;
+        let (accounting_state, (retained_from, pricing, storage_summary, batches, storage_batches)) =
+            tokio::try_join!(
+                async {
+                    accounting
+                        .state()
+                        .await
+                        .map_err(|error| unavailable(&error))
+                },
+                async {
+                    let (retained_from, (system, pricing, storage_summary)) = tokio::try_join!(
+                        self.retained_from(tenant),
+                        self.report_reader_and_storage(tenant, query.from)
+                    )?;
+                    let tables = [
+                        TableRef::new(BifrostNamespace::Audit, UsageHourlyTable::NAME),
+                        TableRef::new(BifrostNamespace::Audit, StorageHourlyTable::NAME),
+                    ];
+                    let read = SystemReadAuthority::resolve(self.state, tenant, system, &tables)
+                        .await
+                        .map_err(|error| unavailable(&error))?;
+                    let bounded_from = query.from.max(retained_from);
+                    let (batches, storage_batches) = Box::pin(async {
+                        tokio::try_join!(
+                            self.rows(
+                                read.for_statement(),
+                                query.granularity,
+                                bounded_from,
+                                query.to
+                            ),
+                            self.storage_hourly_rows(read, bounded_from, measured_through),
+                        )
+                    })
+                    .await?;
+                    Ok((
+                        retained_from,
+                        pricing,
+                        storage_summary,
+                        batches,
+                        storage_batches,
+                    ))
+                },
+            )?;
         let accounting_start = accounting_state.accounting_start;
         let ingress_watermark = accounting_state.oldest_unemitted_usage_at;
         let storage_reconciled_through = storage_summary.as_ref().map(|s| s.reconciled_through);
@@ -204,8 +208,8 @@ impl<'s> UsageReports<'s> {
             .filter(|month| *month == (query.from, query.to));
         let estimate = month.zip(pricing).map(|(month, pricing)| {
             let ingress_complete = accounting_start <= month.0 && retained_from <= month.0;
-            let expected_hours = u64::try_from((measured_through - month.0).num_hours().max(0))
-                .unwrap_or(u64::MAX);
+            let expected_hours =
+                u64::try_from((measured_through - month.0).num_hours().max(0)).unwrap_or(u64::MAX);
             let storage_complete = accounting_start <= month.0
                 && retained_from <= month.0
                 && (expected_hours == 0 || reconciled_hours >= expected_hours);
@@ -314,6 +318,7 @@ impl<'s> UsageReports<'s> {
     /// # Errors
     /// Returns `WYRD_VALA_503_QUERY_VISIBILITY_UNAVAILABLE` when it cannot be
     /// read, and the registry connection's error.
+    #[cfg(any(test, feature = "test-support"))]
     async fn system_principal(
         &self,
         tenant: DataTenantId,
@@ -594,8 +599,8 @@ fn fold_storage_hourly(batches: &[RecordBatch]) -> Result<(u128, u64), WyrdError
             if origins.is_null(row) {
                 return Err(invalid("null origin"));
             }
-            let origin = ObjectOrigin::parse(origins.value(row))
-                .ok_or_else(|| invalid("unknown origin"))?;
+            let origin =
+                ObjectOrigin::parse(origins.value(row)).ok_or_else(|| invalid("unknown origin"))?;
             let h = if hours.is_null(row) {
                 0
             } else {
@@ -646,7 +651,11 @@ fn estimate(
         .and_then(|micros| u128::try_from(micros).ok())
         .and_then(|micros| GIB.checked_mul(micros))
         .and_then(NonZeroU128::new);
-    let storage = match (&terms.object_storage, standalone_byte_microseconds, gib_month) {
+    let storage = match (
+        &terms.object_storage,
+        standalone_byte_microseconds,
+        gib_month,
+    ) {
         (None, _, _) => Some(GatewayCost::zero()),
         (Some(_), None, _) | (Some(_), _, None) => None,
         (Some(price), Some(byte_micros), Some(gib_month)) => {

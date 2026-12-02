@@ -773,8 +773,7 @@ pub(crate) struct PersistenceRuntimeContext {
     pub(crate) catalog: Option<Arc<crate::catalog::BifrostCatalog>>,
     /// Late-bound emitter that writes published `UsageSummary` rows directly
     /// to `bifrost.system.usage_hourly` before retiring staged records.
-    pub(crate) usage_emitter:
-        Arc<std::sync::RwLock<Option<Arc<dyn crate::usage::UsageEmitter>>>>,
+    pub(crate) usage_emitter: Arc<std::sync::RwLock<Option<Arc<dyn crate::usage::UsageEmitter>>>>,
     /// Deterministic fault points used only by test-tier persistence paths.
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) faults: PersistenceFaults,

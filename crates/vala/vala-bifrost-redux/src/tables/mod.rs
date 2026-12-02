@@ -1738,18 +1738,19 @@ mod tests {
                 ]
             };
             assert_eq!(declared.sort_keys, sort, "{fqn} sort keys");
-            let blooms: Vec<&str> = if usage || storage_hourly || definition.name == "query_profiles" {
-                lookup.to_vec()
-            } else if audit {
-                vec![
-                    "sub_principal_id",
-                    "act_principal_id",
-                    "wyrd_request_id",
-                    "resource",
-                ]
-            } else {
-                ATTRIBUTION.iter().chain(lookup).copied().collect()
-            };
+            let blooms: Vec<&str> =
+                if usage || storage_hourly || definition.name == "query_profiles" {
+                    lookup.to_vec()
+                } else if audit {
+                    vec![
+                        "sub_principal_id",
+                        "act_principal_id",
+                        "wyrd_request_id",
+                        "resource",
+                    ]
+                } else {
+                    ATTRIBUTION.iter().chain(lookup).copied().collect()
+                };
             assert_eq!(declared.bloom_columns, blooms, "{fqn} Bloom defaults");
             let schema = (definition.schema)();
             for dimension in SHARED_DIMENSIONS {

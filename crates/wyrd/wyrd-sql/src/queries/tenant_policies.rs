@@ -656,7 +656,9 @@ pub async fn read_tenant_storage_summary_operator(
 ///
 /// # Errors
 /// Returns a SQLx error when Postgres rejects the query.
-pub async fn list_reconcilable_tenants(operator: &OperatorPool) -> Result<Vec<DataTenantId>, Error> {
+pub async fn list_reconcilable_tenants(
+    operator: &OperatorPool,
+) -> Result<Vec<DataTenantId>, Error> {
     let ids: Vec<Uuid> = sqlx::query_scalar(
         "SELECT data_tenant_id FROM platform.tenants
           WHERE data_tenant_id <> $1
@@ -902,12 +904,10 @@ mod pg_tests {
         .await
         .expect("storage summary rows seed");
         seed.commit().await.expect("seed commits");
-        sqlx::query(
-            "ANALYZE wyrd.tenant_ingress_budget_usage, wyrd.tenant_storage_summary",
-        )
-        .execute(&superuser)
-        .await
-        .expect("analyzes");
+        sqlx::query("ANALYZE wyrd.tenant_ingress_budget_usage, wyrd.tenant_storage_summary")
+            .execute(&superuser)
+            .await
+            .expect("analyzes");
 
         let target = tenants[17];
         let (Json(ingress_plan),): (Json<Value>,) = sqlx::query_as(AssertSqlSafe(

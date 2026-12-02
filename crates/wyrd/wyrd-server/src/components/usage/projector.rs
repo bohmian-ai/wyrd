@@ -9,8 +9,8 @@
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use arrow::array::{ArrayRef, Int32Array, Int64Array, RecordBatch, StringArray};
 use arrow::array::TimestampMicrosecondArray;
+use arrow::array::{ArrayRef, Int32Array, Int64Array, RecordBatch, StringArray};
 use arrow::datatypes::Schema;
 use tokio::sync::oneshot;
 use tokio::time::Instant;
@@ -82,7 +82,10 @@ impl UsageEmitter for ScribeUsageEmitter {
 ///
 /// # Errors
 /// Returns the Arrow error when a count exceeds `i64` or fails schema build.
-fn rows(delivery_id: Uuid, summary: &UsageSummary) -> Result<RecordBatch, arrow::error::ArrowError> {
+fn rows(
+    delivery_id: Uuid,
+    summary: &UsageSummary,
+) -> Result<RecordBatch, arrow::error::ArrowError> {
     let overflow = || arrow::error::ArrowError::ComputeError("usage sum exceeds i64".to_owned());
     let count = |pick: fn(&vala_bifrost_redux::usage::UsageEntry) -> u64| {
         summary
@@ -146,10 +149,7 @@ mod tests {
         };
         let mut summary = UsageSummary {
             meter_version: USAGE_METER_VERSION,
-            entries: vec![
-                entry(UsageSource::Traces, 40),
-                entry(UsageSource::Logs, 9),
-            ],
+            entries: vec![entry(UsageSource::Traces, 40), entry(UsageSource::Logs, 9)],
         };
         let delivery_id = Uuid::now_v7();
         let batch = rows(delivery_id, &summary).expect("summary encodes");
@@ -161,7 +161,10 @@ mod tests {
                 .iter()
                 .all(|id| id == Some(delivery_id.to_string().as_str()))
         );
-        assert_eq!(batch.column(4).as_primitive::<Int64Type>().values(), &[40, 9]);
+        assert_eq!(
+            batch.column(4).as_primitive::<Int64Type>().values(),
+            &[40, 9]
+        );
 
         summary.entries[0].bytes = u64::MAX;
         assert!(rows(delivery_id, &summary).is_err());

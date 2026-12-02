@@ -6576,7 +6576,10 @@ async fn recorded_usage(server: &WyrdTestServer, jwt: &str) -> Value {
         (now + chrono::TimeDelta::hours(1)).format("%Y-%m-%dT%H:%M:%SZ"),
     );
     for _ in 0..40 {
-        server.project_usage().await.expect("usage records and reconciles");
+        server
+            .project_usage()
+            .await
+            .expect("usage records and reconciles");
         let request = Request::builder()
             .method(Method::GET)
             .uri(&uri)

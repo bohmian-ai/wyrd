@@ -255,7 +255,10 @@ async fn rum_ingest_writes_no_postgres_rows_and_deduplicates_within_batch() {
         writes.is_empty(),
         "RUM ingest must execute zero Postgres writes, saw: {writes:?}"
     );
-    let retried = rum.ingest(&storefront, &payload).await.expect("retry ingests");
+    let retried = rum
+        .ingest(&storefront, &payload)
+        .await
+        .expect("retry ingests");
     assert_eq!((retried.accepted, retried.duplicates), (1, 0));
     server.shutdown().await.expect("server stops");
 }

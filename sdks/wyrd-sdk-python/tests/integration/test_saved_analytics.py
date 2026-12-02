@@ -117,10 +117,22 @@ def test_engineer_saves_shares_and_runs_a_dashboard(wyrd_server: WyrdTestServer)
     one = author.execute({"target": {"asset": {"id": chart["summary"]["id"], "revision": 1}}})
     assert one["outcome"]["state"] == "populated", one
 
+    assert teammate.home() == {"dashboard": None}
+    teammate.select_home(board_id)
+    selected = teammate.home()["dashboard"]
+    assert selected is not None
+    assert selected["summary"]["id"] == board_id
+    assert author.home() == {"dashboard": None}
+
     author.revoke(board_id, access["grants"][0]["binding_id"])
     with pytest.raises(WyrdError) as gone:
         teammate.get(board_id)
     assert gone.value.code == "WYRD_ANALYTICS_404_ASSET_NOT_FOUND"
+    with pytest.raises(WyrdError) as denied:
+        teammate.home()
+    assert denied.value.code == "WYRD_ANALYTICS_404_ASSET_NOT_FOUND"
+    teammate.reset_home()
+    assert teammate.home() == {"dashboard": None}
 
 
 def test_a_release_reader_lists_its_family_assets(wyrd_server: WyrdTestServer) -> None:

@@ -258,6 +258,27 @@ async fn engineer_saves_shares_and_runs_a_dashboard() {
         rows(&ran.panels[0].outcome)
     );
 
+    // The teammate puts the shared dashboard on their own Home; the
+    // author's Home is untouched.
+    assert!(
+        teammate
+            .home()
+            .await
+            .expect("home reads")
+            .dashboard
+            .is_none()
+    );
+    teammate
+        .select_home(&board.summary.id)
+        .await
+        .expect("teammate selects the shared dashboard");
+    let home = teammate.home().await.expect("home reads");
+    assert_eq!(
+        home.dashboard.map(|asset| asset.summary.id),
+        Some(board.summary.id)
+    );
+    assert!(author.home().await.expect("home reads").dashboard.is_none());
+
     author
         .revoke(&board.summary.id, &access.grants[0].binding_id)
         .await
@@ -267,4 +288,21 @@ async fn engineer_saves_shares_and_runs_a_dashboard() {
         .await
         .expect_err("revocation applies at once");
     assert_eq!(gone.problem().code, "WYRD_ANALYTICS_404_ASSET_NOT_FOUND");
+    let denied = teammate
+        .home()
+        .await
+        .expect_err("an unreadable selection is refused, not replaced by defaults");
+    assert_eq!(denied.problem().code, "WYRD_ANALYTICS_404_ASSET_NOT_FOUND");
+    teammate
+        .reset_home()
+        .await
+        .expect("reset clears the pointer");
+    assert!(
+        teammate
+            .home()
+            .await
+            .expect("home reads")
+            .dashboard
+            .is_none()
+    );
 }

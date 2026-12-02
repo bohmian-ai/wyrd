@@ -90,6 +90,14 @@ test("engineer saves, shares and runs a dashboard", async ({ server }) => {
   const one = await author.execute({ target: { asset: { id: chart.summary.id, revision: 1 } } });
   expect(one.outcome.state).toBe("populated");
 
+  expect(await teammate.home()).toEqual({ dashboard: null });
+  await teammate.selectHome(boardId);
+  expect((await teammate.home()).dashboard?.summary.id).toBe(boardId);
+  expect(await author.home()).toEqual({ dashboard: null });
+
   await author.revoke(boardId, access.grants[0]?.binding_id ?? "");
   await expect(teammate.get(boardId)).rejects.toMatchObject({ code: "WYRD_ANALYTICS_404_ASSET_NOT_FOUND" });
+  await expect(teammate.home()).rejects.toMatchObject({ code: "WYRD_ANALYTICS_404_ASSET_NOT_FOUND" });
+  await teammate.resetHome();
+  expect(await teammate.home()).toEqual({ dashboard: null });
 });

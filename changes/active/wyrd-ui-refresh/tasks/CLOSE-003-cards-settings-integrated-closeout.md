@@ -711,6 +711,111 @@ boundaries, with pure logic tested once at its owner.
     retain focused workbench, Oracle profile and shipped-surface journeys.
     (REQ-006/025/026.)
 
+    **Evidence (query-platform stream, branch `close003/query-platform`, base
+    `1482bd5b3`, which contains CLOSE-001, accepted CLOSE-002 `e1c339f74` and
+    CLOSE-003 scenarios 1–3, 12 and 13).** No integrated drift was found, so no
+    production or test code changed. Every assertion below is existing proof,
+    rerun on this base.
+
+    - Handoffs keep the actual SQL, binds, population and resolved range:
+      - Every handoff builds `query?sql=…&params=…&back=…` from the chart's
+        executed SQL and binds. Builders: `src/lib/overview.ts::queryHref`
+        (Home), Observe `overview/+page@[tenantKey].svelte:129`,
+        `observe/+layout.svelte:192`, `observe/+page.svelte:53`,
+        `observe/dashboards/[id]/+page.svelte:148`, `verify/+page.svelte:144`,
+        and Service Charts `cards/detail/ServiceCharts.svelte:95`, which also
+        passes `service_uid`.
+      - `query-host.ts::readQuery` takes the shown range from ISO `$1`/`$2`
+        binds. It does not apply a default, and it does not re-resolve a
+        relative range.
+    - Authored SQL is not rewritten. `runRequest` sends the SQL and binds
+      exactly as written, with `row_limit`/`max_rows` and `profile: true`, and
+      adds no predicate (source inspection). The only population restriction
+      is the explicit Service-scoped path, `/analytics/execute` with
+      `selections.scope.service_uid`, applied at the Oracle planning owner.
+    - Browser journeys in `crates/wyrd/wyrd-server/wyrd-ui/src/lib/ui-pages.integration.test.ts`:
+      - Observe handoffs:
+        - `:929` Observe Overview: the Requests chart opens Query. The test
+          asserts the SQL has `parent_span_id IS NULL`, `Bind $1` equals the
+          Overview range start, one Run succeeds with 2 rows, and `← Back`
+          restores the exact Overview URL.
+        - `:260` traces and spans: the test asserts the list's SQL has
+          `(status_code = 2)`, `Bind $1` equals the range start, a rerun
+          succeeds with 1 row, and Back works.
+      - Service handoff, `:7261` Service Charts:
+        - The handoff carries `service_uid` and 3 binds, and Population shows
+          the exact release.
+        - The scoped Run reports `chart-desk@2.0.0 · 1 declared component`.
+        - Saving and reopening keeps the SQL and binds.
+        - A scoped cancel leaves no late rows.
+      - Workbench journeys:
+        - `:6550` one Run sends exactly one `?/run`. It shows typed headers and
+          the CSV export, and only this tenant's rows. Chart, Details and
+          Profile add no run. The Profile summary carries this run's request
+          id. Graph nodes can be selected, and zoom, fit and pan work. A reload
+          reopens the recorded profile with the run count still 1. An unknown
+          request says "No profile is retained". A cancelled run keeps no rows.
+          A role-less reader gets `WYRD_PERMISSION_403_DENIED_RBAC`.
+        - `:6711` authored SQL and typed binds round-trip through the URL with
+          zero runs.
+        - `:6766` saves and reopens a query and a chart, and a stale save
+          keeps the draft.
+        - `:6879` cancel: the server drops the request from its running list,
+          no late result lands, and the next Run answers.
+        - `:6912` approved board at every width, in light and dark.
+    - Component tests in `crates/wyrd/wyrd-server/wyrd-ui/src/lib/ui-pages.test.ts`:
+      - `:2366` URL state, including the range from handed-off binds.
+      - `:2494` reads: load never runs SQL, a Run is one profiled bounded
+        query, and views read nothing.
+      - `:2634` a partial profile is labelled "Metrics are partial", an
+        operator with no metrics is unknown, and wall time and summed compute
+        are shown separately.
+      - `:2668` failure states for a denied run, a missing recording and an
+        unprofiled failure.
+    - Oracle profile owner, `crates/wyrd/wyrd-testing/tests/bifrost/oracle/profile.rs`:
+      - `profiled_query_reports_and_records_its_own_execution`: one admitted
+        attempt with no rerun; distinct `AggregateExec` nodes and stages;
+        Actual and Estimated basis; a 3 s timeout gives partial coverage with
+        a `NotCompleted` gap; a reopen runs nothing.
+      - `profile_history_requires_reader_authority_and_current_source_rights`:
+        creator, history authority, and source revocation each give
+        `WYRD_VALA_403_QUERY_PROFILE_FORBIDDEN`.
+      - `profile_history_never_retains_an_incomplete_source_set`.
+      - `profile_history_hides_profiles_past_retention`.
+      - `mcp.rs` `agent_profiles_a_query_and_reopens_it_through_mcp`: binds
+        are redacted.
+      - Units `vala-bifrost-redux oracle::profile::tests::*`: distinct nodes,
+        no document when not requested, partial gaps, and complete source
+        permissions only.
+    - Commands, all run on this base after `mise run ts:install`, `ts:build`,
+      `ts:build:testing` and `build:server`:
+      - `mise exec -- scripts/postgres/with-test-postgres.sh -- env WYRD_UI_INTEGRATION=1 pnpm --dir crates/wyrd/wyrd-server/wyrd-ui test src/lib/ui-pages.integration.test.ts -t '^(the Query workbench browses the schema, runs one profiled query per Run, and reopens its profile|the Query workbench keeps authored SQL, typed binds and chart settings across reload and views, reading nothing for them|the Query workbench saves its work as shared queries and charts, reopens them exactly, and keeps a stale draft|the Query workbench cancels an executing query: the server settles it, no late result lands, and the next Run answers|Query matches the approved board at every width in light and dark|authenticated traces and spans|Observe Overview investigates one population and opens each signal with its context|a platform administrator reads Performance and opens a platform trace)$'`
+        → 8 passed, 45 skipped. This run also covers scenario 15's browser
+        journey.
+      - the same runner with `-t '^a Service Charts tab reads only its exact release, saves new charts to the family and registers a new version for a declared edit$'`
+        → 1 passed.
+      - `mise exec -- pnpm --dir crates/wyrd/wyrd-server/wyrd-ui exec vitest run src/lib/ui-pages.test.ts -t 'Query|Performance|platform trace'`
+        → 14 passed. This also covers scenario 15's component tests.
+      - `mise exec -- scripts/postgres/with-test-postgres.sh -- bash -lc "mise run db:migrate:inner && cargo nextest run --locked -p wyrd-testing --test oracle -P journey --run-ignored=all -E 'test(/^profile::|agent_profiles_a_query/)'"`
+        → 5 passed.
+      - `mise exec -- cargo nextest run --locked -p wyrd-server -p vala-bifrost-redux --lib -E 'test(/components::platform::telemetry::/) | test(/oracle::profile::tests::/)'`
+        → 20 passed (5 profile units, plus scenario 15's 15 telemetry units).
+    - Limitations:
+      - The Home "Open in Query" entry points and the rewritten Service Charts
+        tab (scenarios 4–5) belong to the `home` stream and are not in this
+        base. The integrated stream re-verifies the Home and Service Charts
+        handoffs after home merges. The current family-mode Service Charts
+        handoff (`ServiceCharts.svelte:95` always passes the exact
+        `service_uid`) is scenario 5's "Open in Query reports actual scope"
+        obligation and was not touched here.
+      - Open wording question: "Preserve actual SQL, population, chart and
+        resolved range". Under REQ-006 (SQL, typed binds, range, population),
+        every case is proven above. No handoff carries the source chart's
+        visualization (type, axes, unit) into Query's Chart view, and no
+        approved design asks for that. If "chart" means the visualization, it
+        is unimplemented and needs a ruling.
+      - No pre-fix failure applies, because no code changed.
+
 15. **Investigate platform performance without tenant access.** Generate trusted
     server work and read Performance as PlatformCaller. Keep the metrics batch,
     at most one bounded diagnostic trace request and registered TRACE_SUBSYSTEM
@@ -723,6 +828,92 @@ boundaries, with pure logic tested once at its owner.
     with no tenant joins, payloads, arbitrary SQL/PromQL or projection feedback.
     Reuse existing platform telemetry/producer/privacy journeys and browser owner;
     do not recreate an already-correct sampler/queue/cache. (REQ-020–024.)
+
+    **Evidence (query-platform stream, same base as scenario 14).** No drift
+    was found, and the sampler, outbox, cache and adapter are unchanged.
+    Every assertion below is existing proof, rerun on this base.
+
+    - Trace subsystem selection. The Performance layout
+      (`src/routes/platform/ui/performance/+layout.server.ts`) reads
+      `/telemetry/status`, then at most one streamed `/telemetry/traces/search`
+      (`order: 'slowest', limit: 5`). `src/lib/performance.ts::TRACE_SUBSYSTEM`
+      sets:
+      - `overview: undefined`, so no search runs;
+      - `memory: null`, so the search is unfiltered;
+      - `verification`, `bifrost` and `gateway` to their registered subsystem.
+    - The server search matches a trace when any span in the window belongs
+      to a registered operation of that subsystem
+      (`components/platform/telemetry/traces.rs`, around l.590).
+    - Component tests in `crates/wyrd/wyrd-server/wyrd-ui/src/lib/ui-pages.test.ts`:
+      - `:2949` for every section, with and without a replica: status first,
+        then exactly one metrics batch, and a search everywhere except
+        Overview. The search has no subsystem on Overview and Memory and the
+        section's subsystem elsewhere. The concurrency peak is 1 on Overview
+        and 2 elsewhere.
+      - `:2977` a refusal, an unconfigured backend and a failed panel each
+        show in their own place.
+      - `:3006` stale samples are flagged ("missing data, not zero"). The
+        15 s refresh runs only while the page is visible and stops when it
+        closes.
+      - `:3056` a refresh rereads metrics only, and an explicit action
+        searches once.
+      - `:3077` and `:3099` metrics are not blocked by a pending search, and
+        a rejected search is shown safely.
+      - `:3156` a platform trace reads one bounded page.
+    - Browser journey `ui-pages.integration.test.ts:7664`. The server
+      self-collects and reads a fake Prometheus. The journey covers:
+      - replicas and managed memory against the plan;
+      - replica scoping;
+      - range steps;
+      - the Memory pools and "Process metrics not collected";
+      - a hidden page reading nothing for 20 s;
+      - at most 5 slowest traces, which open as "platform spans only", with a
+        404 for an unknown trace;
+      - a Prometheus failure showing `WYRD_SERVER_503_PLATFORM_TELEMETRY_UNAVAILABLE`
+        in its panels while the traces still render;
+      - a withdrawn `platform_telemetry` permission showing
+        `WYRD_PERMISSION_403_DENIED_RBAC` with zero backend queries.
+    - Server journeys in `crates/wyrd/wyrd-testing/tests/bifrost/server/platform_telemetry.rs`:
+      - `tenant_work_reads_back_as_a_safe_platform_trace`:
+        - injected tenant secrets, traceparent, tracestate, baggage and a fake
+          `x-service-name` are absent;
+        - a missing parent is reported, not filled in;
+        - the HTTP-rooted SQL request is found by a `Bifrost` subsystem search
+          through its registered `bifrost.gate.query` child, and a `Gateway`
+          search leaves it out;
+        - a trace with two remote entries answers once.
+      - `fleet_metrics_are_safe_and_reauthorized_on_every_read`: a withdrawn
+        grant refuses even the cached answer, along with closed labels and
+        bounds.
+      - `a_server_that_does_not_self_collect_stores_no_diagnostics`.
+      - `every_replica_delivers_its_own_diagnostics_through_the_scribe_peer`.
+    - Metric meaning, units `wyrd-server components::platform::telemetry::*`
+      (15):
+      - counters are read through `rate`/`increase`, which absorb resets;
+      - histogram quantiles are taken per replica and `le`;
+      - `an_in_range_total_counts_the_whole_window_once`;
+      - `the_overview_reads_each_source_family_once`, which keeps one fleet
+        population;
+      - `an_old_recent_sample_is_stale`;
+      - `identical_queries_share_one_backend_call` (the cache);
+      - `series_are_bounded`;
+      - `backend_failures_are_unavailable_without_detail`;
+      - `a_search_reads_the_span_window_once`, which checks the subsystem SQL
+        shape for each subsystem.
+    - Commands:
+      - the browser selection and component command recorded under
+        scenario 14 (8 passed; 14 passed);
+      - `mise exec -- scripts/postgres/with-test-postgres.sh -- bash -lc "mise run db:migrate:inner && cargo nextest run --locked -p wyrd-testing --test server -P journey --run-ignored=all -E 'test(/platform_telemetry::/)'"`
+        → 4 passed;
+      - the lib command under scenario 14 → 20 passed.
+    - Limitations:
+      - A positive HTTP-rooted subsystem match is proven at journey level for
+        Bifrost only. Verification and Gateway use the same predicate with a
+        different registered-subsystem constant, covered by
+        `a_search_reads_the_span_window_once`. No verification or Gateway
+        work is generated in the self-collection journey.
+      - Hidden-view cancellation is proven by the paused refresh. No
+        in-flight abort timing is measured.
 
 16. **Prove the connected candidate and visual/navigation behavior.** Record actual
     integrated predecessor revisions and retained/adapted/removed original-task

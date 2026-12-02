@@ -122,6 +122,65 @@ boundaries, with pure logic tested once at its owner.
    kinds' existing Files/YAML/version behavior remains intact. (REQ-001/030;
    Cards owners.)
 
+   **Evidence (cards stream, `close003/cards`).**
+   - Server: migration `crates/wyrd/wyrd-sql/migrations/20261201100100_card_list_order.sql`
+     adds `wyrd.semver_precedence`, the generated `version_precedence` column and the
+     `cards_family_version_page`, `cards_registration_page` and
+     `cards_kind_registration_page` indexes. `ListCardsRequest.order` is
+     `registration_asc` (default, unchanged) or `version_desc` (needs kind and
+     name; pages read 51 and show 50; a version cursor is refused by the other
+     order). List pages select the summary projection only.
+   - SQL owner `crates/wyrd/wyrd-sql/src/queries/cards/list.rs` `pg_tests`:
+     `version_pages_follow_semver_precedence_past_five_hundred_versions` (more than
+     500 versions, numeric/alphanumeric prerelease ids, `+build` ties broken by
+     UID, order checked against the existing `VersionBlock` SemVer owner),
+     `version_pages_skip_denied_neighbouring_versions`,
+     `orders_refuse_foreign_cursors_and_unnamed_families`,
+     `pages_project_the_service_description_only`,
+     `list_pages_read_their_order_indexes` (EXPLAIN on the family and registration
+     indexes, no sort). `lookup.rs` `pg_tests` keep the related-page owner proofs
+     (`related_cards_page_every_relation_in_one_statement_each`,
+     `related_cards_bound_pages_of_zero_one_fifty_and_fifty_one`).
+     `mise exec -- scripts/postgres/with-test-postgres.sh -- bash -lc 'mise run db:migrate:all:inner; cargo nextest run --locked -p wyrd-sql --lib -E "test(/queries::cards::(list|lookup)::pg_tests::/)"'`
+     → 13 passed.
+   - Public client journey: `crates/wyrd/wyrd-server/tests/integration/pg_card_declaration_route.rs:606`
+     `family_versions_list_by_semver_precedence_through_the_public_client`; the
+     wyrd-server integration lane ran 100/100. Python:
+     `sdks/wyrd-sdk-python/tests/integration/cards/test_cards_crud.py::test_prompt_versions_page_highest_precedence_first`
+     (`mise run py:test:cards:integration` → 11 passed). TypeScript wire types carry
+     `CardListOrder` (`codegen:check` clean).
+   - UI: the header chooser is a link whose `chooser` URL param (empty, or a
+     cursor) opens one `cards.list` `version_desc` page of 50; closed it reads only
+     `cards.get_by_ref`. The selected exact version is always shown, outside the
+     page. Versions shows choices only; choosing a counterpart (`compare`,
+     `compare_uid`) loads that one Card for `diffPrompts`; a missing counterpart is
+     a comparison error, never an inferred predecessor. All tabs, chooser rows,
+     compare choices, Used by and Relationships pages are real links, so Back and
+     reload keep the state. Unit: `crates/wyrd/wyrd-server/wyrd-ui/src/lib/ui-pages.test.ts:448` and `:470`
+     (zero version reads without a chooser, exactly one with chooser or Versions);
+     `crates/wyrd/wyrd-server/wyrd-ui/src/lib/ui-library.test.ts` "TASK-003: Validated portable rendering"
+     and "TASK-003: Dependent loads and safe actions" (closed/open chooser, More,
+     loader reads), "prompt definitions and comparisons preserve authored forms"
+     (VersionDiff choices/comparison, Used by CardRefs). `mise run ui:check` →
+     0 svelte-check errors, 199 vitest tests passed.
+   - Browser journeys (`crates/wyrd/wyrd-server/wyrd-ui/src/lib/ui-pages.integration.test.ts`): `:1803`
+     card browsing and prompt comparison, `:1912` Used by 51 Agents, `:1962` 1001
+     Agents (constant 3-read budget, none in Relationships), `:2959` development
+     lifecycle Prompt compare. Run with
+     `mise exec -- scripts/postgres/with-test-postgres.sh -- env WYRD_UI_INTEGRATION=1 pnpm --dir crates/wyrd/wyrd-server/wyrd-ui test src/lib/ui-pages.integration.test.ts -t '<name>'`
+     over the eight touched journeys (`:1803`, `:1912`, `:1962`, `:2032`, `:2959`,
+     `:3107`, `:7125`, `:7477`): all eight pass (first run 4 passed/4 failed; the
+     failures were stale assertions, fixed and rerun green). The development
+     lifecycle failure was the `traceTotal` helper not accepting the "≈" estimate
+     mark another commit added to Observe; the helper now accepts it.
+   - Host journeys: `mise exec -- scripts/postgres/with-test-postgres.sh -- env WYRD_UI_INTEGRATION=1 pnpm --dir crates/wyrd/wyrd-server/wyrd-ui test src/lib/ui-library.integration.test.ts`
+     → 34 passed, 2 failed; both fixed (below and scenario 3) and rerun → 2 passed.
+   - Host journey: `crates/wyrd/wyrd-server/wyrd-ui/src/lib/ui-library.integration.test.ts` "TASK-003: Actual
+     four-host foundation proof" now asserts the closed chooser reads no list
+     (pre-fix failure observed: it expected `cards.list`).
+   - Limitations: no CLI `--order` flag (not in the read set); the header no
+     longer shows registration time.
+
 2. **Inspect Service, Model and Data declarations.** Open exact versions with
    components, bindings, artifacts, inbound references and differing observation
    permissions. Service Overview renders declaration/configuration, graph and
@@ -135,6 +194,26 @@ boundaries, with pure logic tested once at its owner.
    Adapt existing real-server Card UI journeys to assert rendered content,
    navigation and absence of removed reads, retaining owner permission tests.
    (REQ-003/004.)
+
+   **Evidence (cards stream).**
+   - Removed machinery: `src/lib/overview.ts` service/subject telemetry, drift
+     windows, per-subject and per-binding verdict groupings and their readers;
+     `readVerification` now serves only Home's workload counts.
+   - Service Overview reads `[cards.get_by_ref, cards.related]`; Model and Data
+     `[cards.get_by_ref, cards.list_artifacts, cards.related]`; no `bifrost.query`.
+     Unit: `crates/wyrd/wyrd-server/wyrd-ui/src/lib/ui-pages.test.ts:2734`, `:2835` (bindings and one "View
+     verification" link over the resolved range), `:2867` (Model "Results in
+     Verify" with `subject_card_uid`; Data schema with no drift).
+   - Browser journeys: `:7125` Service (overview makes no `/v1/query` requests,
+     View verification uses `service_name` over 6h, Versions highest first, a
+     cards-only reader sees no errors); `:7477` Model and Data (rendered
+     interface/artifacts/download with exact uid, 404 for a missing file, 403 for a
+     Bifrost-only reader; Model Verify link `subject_card_uid` over 30d and Observe
+     link over 6h; Data shows schema and Declared with its Verifier in
+     Relationships as "used by Verifier/latency-drift", no "baseline" inference,
+     no Observe/Query action; zero `/v1/query` requests).
+     Pre-fix failures observed on the first run: the journey still asserted drift
+     and telemetry panels.
 
 3. **Read other Card kinds and Repository readiness.** Follow the distinct
    [Agent](../design/closeout-001-sql/cards/agent.md),
@@ -174,6 +253,32 @@ boundaries, with pure logic tested once at its owner.
    the delivered CLOSE-002 view. Use existing registry/Repository/GitHub journeys and
    UI consumers, not new dedicated runtime UX for the generic kinds.
    (REQ-001/030; per-kind Cards contracts.)
+
+   **Evidence (cards stream).**
+   - Agent/Prompt/Verifier: one exact Card then two bounded related pages with
+     disjoint `kinds`; Prompt Used by is Agents only, Relationships excludes
+     Agents; Verifier Runs on is Agent/Service, Relationships excludes them; the
+     "You are viewing" newer-version banner is gone. Unit `crates/wyrd/wyrd-server/wyrd-ui/src/lib/ui-pages.test.ts:504`;
+     journey `:2032`.
+   - Repository detail reads only its Card (`status.repository`); access is
+     `granted` when the status names a repository, else `unavailable` with no
+     reason guessed; `github.get_connection` is removed; Manage connection,
+     Verifier definition and View selected are links. The workspace reads
+     `[cards.get_by_ref, bifrost.query, cards.lookup]` (three operations), plus one
+     `cards.list` only with the chooser open. Unit `crates/wyrd/wyrd-server/wyrd-ui/src/lib/ui-pages.test.ts:1425`,
+     `crates/wyrd/wyrd-server/wyrd-ui/src/lib/ui-library.test.ts:4214`; host journey
+     `crates/wyrd/wyrd-server/wyrd-ui/src/lib/ui-library.integration.test.ts:2723` (Node and MCP agree; after
+     disconnect the policy is `unavailable` from one `cards.get_by_ref`); browser
+     journey `:3107` (after disconnect the detail says "Repository access is
+     unavailable." while the index, which still reads the connection, says "No
+     connection").
+   - Repository index counts: one page statement and one count statement over
+     the same filtered rows (`lookup.rs` `repository_listing_pages_and_counts_the_filtered_rows`,
+     `five_hundred_families_page_with_their_selected_older_versions`). Pre-fix
+     failure observed: the host journey expected `total` 3 for a filter matching
+     one row; it is now 1.
+   - Audit/Operator/Trigger stay in `CARD_KINDS` filters (compile-time exhaustive
+     in `packages/ui/src/lib/schemas.ts`); no generic-kind runtime UX added.
 
 4. **Investigate from Home.** Populate the delivered execution writer/checkpoint
    path, observed Service entries across versions and readable registry versions.

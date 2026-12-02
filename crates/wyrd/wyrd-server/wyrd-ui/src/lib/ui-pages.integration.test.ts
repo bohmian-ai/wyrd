@@ -2295,9 +2295,9 @@ async function answers(port: number): Promise<boolean> {
 
 /** The `Traces` total the overview shows, or NaN while it loads. */
 async function traceTotal(page: Page): Promise<number> {
-  // The count is a headline's own detail; the panel's whole text runs the headline value into it.
+  // The count is a headline's own detail, marked "≈" as an estimate; the panel's whole text runs the headline value into it.
   const details = await page.locator('[data-panel="overview"] .detail').allTextContents();
-  const count = details.map((text) => /^(\d[\d,]*) traces?$/.exec(text)?.[1]).find(Boolean);
+  const count = details.map((text) => /^≈?(\d[\d,]*) traces?$/.exec(text)?.[1]).find(Boolean);
   return Number(count?.replaceAll(',', '') ?? NaN);
 }
 
@@ -3324,8 +3324,9 @@ connected('a tenant connects GitHub from Settings, reads its Repository Cards ap
     await captureRepositories(page, 'index-disconnected');
     await page.goto(`${base}/verify/executions/${encodeURIComponent(executionId)}`);
     await expect.poll(() => page.locator('[data-execution-status]').getAttribute('data-execution-status'), { timeout: 30_000 }).toBe('cancelled');
+    // The Card's status no longer carries access; the page says so without guessing why.
     await page.goto(detailUrl);
-    await expect.poll(() => main.textContent()).toContain('No connection');
+    await expect.poll(() => main.textContent()).toContain('Repository access is unavailable.');
     await expect
       .poll(
         async () => {
@@ -7217,7 +7218,7 @@ judged('a Service page binds one exact release and its own components, and each 
     // Versions and YAML stay on this exact Service; the Versions tab is the family, highest version first.
     await page.goto(detail('1.0.0'));
     await page.getByRole('navigation', { name: 'assistant sections' }).getByRole('link', { name: /^Versions/ }).click();
-    await expect.poll(() => page.getByRole('region', { name: 'Versions', exact: true }).locator('tbody tr td:first-child').allTextContents()).toEqual(['v2.0.0', 'v1.0.0']);
+    await expect.poll(() => page.getByRole('region', { name: 'Versions', exact: true }).locator('tbody tr td:first-child').allTextContents()).toEqual(['2.0.0', '1.0.0']);
     await page.goto(detail('1.0.0'));
     await page.getByRole('navigation', { name: 'assistant sections' }).getByRole('link', { name: 'YAML', exact: true }).click();
     await expect.poll(() => page.locator('main').textContent()).toContain('version: "1.0.0"');
@@ -7473,7 +7474,8 @@ judged('a Service Charts tab reads only its exact release, saves new charts to t
   }
 });
 
-judged('Model and Data pages show their declaration and link to the records naming that exact version, reading no telemetry or results', async ({ server }) => {
+judged('Model and Data pages show their declaration and link to the records naming that exact version, reading no telemetry or results', async ({ server, assistant }) => {
+  // Naming `assistant` declares the Service whose Model and Data these pages read.
   const cards = await Cards.connect();
   const model = await cards.get({ kind: 'Model', name: 'latency-model', version: '1.0.0' });
   const data = await cards.get({ kind: 'Data', name: 'latency-baseline', version: '1.0.0' });
@@ -7526,7 +7528,7 @@ judged('Model and Data pages show their declaration and link to the records nami
     const terms = async (where: Page) => (await where.getByRole('region', { name: 'Metadata' }).locator('dt').allTextContents()).map((term) => term.trim());
     expect(await terms(page)).toEqual(['interface', 'task', 'spec hash', 'updated']);
     const aside = page.locator('aside').last();
-    expect(await aside.getByRole('button', { name: /^component of Service\/assistant@1\.0\.0/ }).count()).toBe(1);
+    expect(await aside.getByRole('link', { name: /^component of Service\/assistant@1\.0\.0/ }).count()).toBe(1);
     expect((await aside.innerText()).replace(/\s+/g, ' ')).toContain('interface Custom 0.1.0 task Other');
 
     // The Data page shows its schema and declaration; its Verifiers are in Relationships.
@@ -7534,7 +7536,7 @@ judged('Model and Data pages show their declaration and link to the records nami
     await expect.poll(async () => (await page.locator('tr[data-column="latency"]').innerText()).replace(/\s+/g, ' ')).toBe('latency float64');
     expect(await page.locator('[data-feature], .chart').count()).toBe(0);
     expect(await text('Declared')).toContain('none declared · file-backed Parquet');
-    expect(await page.locator('aside').last().getByRole('button', { name: /^baseline for Verifier\/latency-drift@1\.0\.0/ }).count()).toBe(1);
+    expect(await page.locator('aside').last().getByRole('link', { name: /^used by Verifier\/latency-drift@1\.0\.0/ }).count()).toBe(1);
     expect((await page.locator('aside').last().innerText()).replace(/\s+/g, ' ')).toMatch(/interface Parquet · Snappy rows 100 · spec\.stats columns 2 · spec\.stats bytes 1,213 · spec\.stats sha256 \S+…\S+ ⧉ artifact data\/data\.parquet$/);
     expect(await page.locator('aside').last().locator(`[title="${(data.spec as { stats: { sha256: string } }).stats.sha256}"]`).count()).toBe(1);
     // Data's Metadata is its declared facts only, and it has no Observe or Query action.

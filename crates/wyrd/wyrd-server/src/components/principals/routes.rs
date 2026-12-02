@@ -1272,9 +1272,10 @@ pub(super) fn internal(error: impl Display) -> WyrdErrorResponse {
     ))
 }
 
-/// Postgres-backed statement budget of the principal choice list.
+/// Postgres-backed statement budgets of the principal directory and choice
+/// list.
 #[cfg(test)]
-mod pg_tests {
+pub(super) mod pg_tests {
     use std::sync::Arc;
 
     use axum::Json;
@@ -1283,18 +1284,25 @@ mod pg_tests {
     use wyrd_dev_fixtures::pg::PgFixture;
     use wyrd_runtime::{Permission, PermissionSet, Principal, PrincipalId, PrincipalKind};
     use wyrd_spec::DataTenantId;
-    use wyrd_spec::auth::{Attribution, PrincipalChoiceQuery};
+    use wyrd_spec::auth::{
+        Attribution, PermissionScope, PrincipalChoiceQuery, PrincipalKindTag, PrincipalQuery,
+        RoleSource,
+    };
     use wyrd_spec::request_id::RequestId;
-    use wyrd_sql::queries::auth::{insert_service_account, suspend_service_account_principal};
+    use wyrd_sql::queries::auth::{
+        SubjectColumns, insert_group, insert_group_membership, insert_role, insert_role_binding,
+        insert_service_account, insert_user, insert_user_identity,
+        suspend_service_account_principal,
+    };
     use wyrd_storage::{LocalSigner, StorageHandle};
 
-    use super::list_principal_choices_route;
+    use super::{list_principal_choices_route, list_principals};
     use crate::components::auth::Caller;
     use crate::state::AppState;
     use crate::test_support::StatementLog;
 
     /// Server state over `fixture`'s Postgres.
-    async fn state(fixture: &PgFixture) -> AppState {
+    pub(in crate::components::principals) async fn state(fixture: &PgFixture) -> AppState {
         let root = tempfile::tempdir()
             .expect("storage tempdir")
             .keep()
@@ -1313,7 +1321,7 @@ mod pg_tests {
     }
 
     /// A caller in `tenant` that administers principals.
-    fn administrator(tenant: DataTenantId) -> Caller {
+    pub(in crate::components::principals) fn administrator(tenant: DataTenantId) -> Caller {
         Caller {
             data_tenant_id: tenant,
             principal: Principal::new(
@@ -1411,5 +1419,135 @@ mod pg_tests {
         assert_eq!(log.naming(&directory).len(), 1, "{:?}", log.0);
         let labels: Vec<&str> = batch.choices.iter().map(|c| c.label.as_str()).collect();
         assert_eq!(labels, ["choice-000", "choice-204"]);
+    }
+
+    /// A directory page costs four data reads, scalar rows, status counts,
+    /// Roles of the displayed accounts and issuers of the displayed Users,
+    /// whether it shows one account or fifty, and still reports direct and
+    /// Group-derived Roles, a linked issuer and the filtered counts.
+    #[tokio::test]
+    async fn directory_pages_cost_four_reads_at_any_size() {
+        let fixture = PgFixture::start().await.expect("fixture starts");
+        let tenant = fixture.data_tenant_id();
+        let state = state(&fixture).await;
+        let caller = administrator(tenant);
+        let directory = |query: PrincipalQuery| {
+            StatementLog::capture(list_principals(
+                State(state.clone()),
+                caller.clone(),
+                Ok(Query(query)),
+            ))
+        };
+        let reads = |log: &StatementLog| {
+            log.naming(&["wyrd.auth_"])
+                .into_iter()
+                .filter(|text| {
+                    let text = text.trim_start().to_ascii_uppercase();
+                    text.starts_with("SELECT") || text.starts_with("WITH")
+                })
+                .count()
+        };
+        let users = |count: usize| PrincipalQuery {
+            kind: Some(PrincipalKindTag::User),
+            limit: Some(u32::try_from(count).expect("small page")),
+            ..PrincipalQuery::default()
+        };
+
+        let first = Uuid::now_v7();
+        let mut conn = fixture.tenant_conn().await.expect("tenant conn");
+        insert_user(&mut conn, first, Some("first@directory.test"), "oidc", None)
+            .await
+            .expect("user inserts");
+        insert_user_identity(&mut conn, "https://idp.directory.test", "first", first)
+            .await
+            .expect("identity links");
+        let viewer = Uuid::now_v7();
+        insert_role(
+            &mut conn,
+            viewer,
+            &wyrd_runtime::RoleRef::new("directory_viewer").expect("role name is valid"),
+            &serde_json::json!([{ "resource": "cards", "action": "read" }]),
+            false,
+        )
+        .await
+        .expect("role inserts");
+        let group = Uuid::now_v7();
+        insert_group(&mut conn, group, "directory-readers")
+            .await
+            .expect("group inserts");
+        let member = SubjectColumns {
+            user_id: Some(first),
+            ..SubjectColumns::default()
+        };
+        insert_group_membership(&mut conn, group, member)
+            .await
+            .expect("member joins");
+        insert_role_binding(
+            &mut conn,
+            Uuid::now_v7(),
+            viewer,
+            SubjectColumns {
+                group_id: Some(group),
+                ..SubjectColumns::default()
+            },
+            &PermissionScope::All,
+            RoleSource::Direct,
+        )
+        .await
+        .expect("group binding inserts");
+        conn.commit().await.expect("commits");
+
+        let (one, log) = directory(users(1)).await;
+        let Json(one) = one.expect("one-row page");
+        assert_eq!(reads(&log), 4, "{:?}", log.0);
+        assert_eq!(one.principals.len(), 1);
+        assert_eq!(
+            one.principals[0].roles.len(),
+            1,
+            "Group-derived Role listed"
+        );
+        assert_eq!(one.counts.active, 1);
+
+        let mut conn = fixture.tenant_conn().await.expect("tenant conn");
+        for index in 0..60 {
+            let id = Uuid::now_v7();
+            insert_user(
+                &mut conn,
+                id,
+                Some(&format!("u{index}@directory.test")),
+                "oidc",
+                None,
+            )
+            .await
+            .expect("user inserts");
+            insert_role_binding(
+                &mut conn,
+                Uuid::now_v7(),
+                viewer,
+                SubjectColumns {
+                    user_id: Some(id),
+                    ..SubjectColumns::default()
+                },
+                &PermissionScope::All,
+                RoleSource::Direct,
+            )
+            .await
+            .expect("binding inserts");
+        }
+        conn.commit().await.expect("commits");
+
+        let (fifty, log) = directory(users(50)).await;
+        let Json(fifty) = fifty.expect("fifty-row page");
+        assert_eq!(reads(&log), 4, "{:?}", log.0);
+        assert_eq!(fifty.principals.len(), 50);
+        assert!(fifty.next.is_some());
+        assert_eq!(fifty.counts.active, 61, "counts span every page");
+        assert!(
+            fifty
+                .principals
+                .iter()
+                .all(|principal| principal.roles.len() == 1),
+            "each displayed account carries its Role"
+        );
     }
 }

@@ -1183,3 +1183,479 @@ fn members(memberships: &[MembershipRow], id: Uuid) -> Vec<GroupMember> {
         )
         .collect()
 }
+
+/// Postgres-backed paging, cursor and statement-budget checks of the role
+/// list, the Settings counts and one account's access.
+#[cfg(test)]
+mod pg_tests {
+    use axum::Json;
+    use axum::extract::{Path, Query, State};
+    use serde_json::json;
+    use uuid::Uuid;
+    use wyrd_dev_fixtures::pg::PgFixture;
+    use wyrd_runtime::RoleRef;
+    use wyrd_spec::auth::{
+        AccessQuery, AccessSummary, Attribution, PermissionScope, PrincipalId, RoleList, RoleQuery,
+        RoleSource,
+    };
+    use wyrd_sql::TenantConn;
+    use wyrd_sql::queries::auth::{
+        SubjectColumns, insert_group, insert_group_membership, insert_role, insert_role_binding,
+        insert_service_account, insert_user,
+    };
+
+    use super::{list_access_roles, principal_access, read_access_counts};
+    use crate::components::auth::Caller;
+    use crate::components::principals::routes::pg_tests::{administrator, state};
+    use crate::state::AppState;
+    use crate::test_support::StatementLog;
+
+    /// The data reads in `log`: statements reading an auth table.
+    fn reads(log: &StatementLog) -> Vec<&str> {
+        log.naming(&["wyrd.auth_"])
+            .into_iter()
+            .filter(|text| {
+                let text = text.trim_start().to_ascii_uppercase();
+                text.starts_with("SELECT") || text.starts_with("WITH")
+            })
+            .collect()
+    }
+
+    /// Insert custom role `name` granting Card reads.
+    async fn role(conn: &mut TenantConn<'_>, name: &str) -> Uuid {
+        let id = Uuid::now_v7();
+        insert_role(
+            conn,
+            id,
+            &RoleRef::new(name).expect("role name is valid"),
+            &json!([{ "resource": "cards", "action": "read" }]),
+            false,
+        )
+        .await
+        .expect("role inserts");
+        id
+    }
+
+    /// The Prompt family `name` as a binding scope.
+    fn family(name: &str) -> PermissionScope {
+        serde_json::from_value(json!({ "card": { "family": { "kind": "Prompt", "name": name } } }))
+            .expect("scope parses")
+    }
+
+    /// Read one role page as `caller`, with the statements it ran.
+    async fn roles(
+        state: &AppState,
+        caller: &Caller,
+        query: RoleQuery,
+    ) -> (Result<RoleList, String>, StatementLog) {
+        let (result, log) = StatementLog::capture(list_access_roles(
+            State(state.clone()),
+            caller.clone(),
+            Ok(Query(query)),
+        ))
+        .await;
+        (
+            result
+                .map(|Json(list)| list)
+                .map_err(|error| error.0.code().to_owned()),
+            log,
+        )
+    }
+
+    /// Read one access page as `caller`, with the statements it ran.
+    async fn access(
+        state: &AppState,
+        caller: &Caller,
+        principal: Uuid,
+        after: Option<String>,
+    ) -> (Result<AccessSummary, String>, StatementLog) {
+        let (result, log) = StatementLog::capture(principal_access(
+            State(state.clone()),
+            caller.clone(),
+            Ok(Path(principal)),
+            Ok(Query(AccessQuery { after })),
+        ))
+        .await;
+        (
+            result
+                .map(|Json(summary)| summary)
+                .map_err(|error| error.0.code().to_owned()),
+            log,
+        )
+    }
+
+    /// A role page costs two data reads whether one or sixty custom roles
+    /// exist: 50 shown in name order, continuation through the rest, prefix
+    /// search, exact selection beyond the first page with its holder count,
+    /// and refusal of a cursor from another search or tenant.
+    #[tokio::test]
+    async fn role_pages_cost_two_reads_and_continue_only_their_own_search() {
+        let fixture = PgFixture::start().await.expect("fixture starts");
+        let tenant = fixture.data_tenant_id();
+        let neighbor = fixture
+            .seed_additional_tenant("role-page-neighbor")
+            .await
+            .expect("neighbor tenant");
+        let state = state(&fixture).await;
+        let caller = administrator(tenant);
+
+        let mut conn = fixture.tenant_conn().await.expect("tenant conn");
+        role(&mut conn, "zz_only").await;
+        conn.commit().await.expect("commits");
+        let (small, log) = roles(&state, &caller, RoleQuery::default()).await;
+        let small = small.expect("small page");
+        assert_eq!(reads(&log).len(), 2, "{:?}", log.0);
+        assert!(small.next_cursor.is_none());
+
+        let mut conn = fixture.tenant_conn().await.expect("tenant conn");
+        for index in 0..60 {
+            role(&mut conn, &format!("zz_{index:02}")).await;
+        }
+        let user = Uuid::now_v7();
+        insert_user(&mut conn, user, Some("holder@roles.test"), "oidc", None)
+            .await
+            .expect("user inserts");
+        let last = role(&mut conn, "zzz_last").await;
+        insert_role_binding(
+            &mut conn,
+            Uuid::now_v7(),
+            last,
+            SubjectColumns {
+                user_id: Some(user),
+                ..SubjectColumns::default()
+            },
+            &PermissionScope::All,
+            RoleSource::Direct,
+        )
+        .await
+        .expect("binding inserts");
+        conn.commit().await.expect("commits");
+        let mut conn = fixture.tenant_conn_for(neighbor).await.expect("neighbor");
+        role(&mut conn, "zz_neighbor").await;
+        conn.commit().await.expect("commits");
+
+        let (first, log) = roles(&state, &caller, RoleQuery::default()).await;
+        let first = first.expect("first page");
+        assert_eq!(reads(&log).len(), 2, "{:?}", log.0);
+        assert_eq!(first.roles.len(), 50);
+        let names: Vec<&str> = first.roles.iter().map(|role| role.name.as_str()).collect();
+        let mut sorted = names.clone();
+        sorted.sort_unstable();
+        assert_eq!(names, sorted, "roles are in name order");
+        let mut seen: Vec<String> = names.iter().map(|name| (*name).to_owned()).collect();
+        let mut after = first.next_cursor;
+        while let Some(cursor) = after {
+            let (page, log) = roles(
+                &state,
+                &caller,
+                RoleQuery {
+                    after: Some(cursor),
+                    ..RoleQuery::default()
+                },
+            )
+            .await;
+            let page = page.expect("next page");
+            assert_eq!(reads(&log).len(), 2, "{:?}", log.0);
+            seen.extend(page.roles.into_iter().map(|role| role.name));
+            after = page.next_cursor;
+        }
+        assert!(seen.contains(&"zzz_last".to_owned()), "every page reached");
+        assert!(
+            !seen.contains(&"zz_neighbor".to_owned()),
+            "no neighbor role"
+        );
+        let unique: std::collections::BTreeSet<&String> = seen.iter().collect();
+        assert_eq!(unique.len(), seen.len(), "each role once");
+
+        let (search, _) = roles(
+            &state,
+            &caller,
+            RoleQuery {
+                q: Some("ZZ_".to_owned()),
+                ..RoleQuery::default()
+            },
+        )
+        .await;
+        let search = search.expect("search page");
+        assert_eq!(search.roles.len(), 50);
+        assert!(search.roles.iter().all(|role| role.name.starts_with("zz_")));
+        let (literal, _) = roles(
+            &state,
+            &caller,
+            RoleQuery {
+                q: Some("zz%".to_owned()),
+                ..RoleQuery::default()
+            },
+        )
+        .await;
+        assert!(
+            literal.expect("literal search").roles.is_empty(),
+            "% matches itself, not any text"
+        );
+        let (cross, _) = roles(
+            &state,
+            &caller,
+            RoleQuery {
+                q: Some("zzz".to_owned()),
+                after: search.next_cursor.clone(),
+                ..RoleQuery::default()
+            },
+        )
+        .await;
+        assert!(
+            cross
+                .expect_err("cursor of another search")
+                .contains("WYRD_SPEC_400"),
+            "a changed search refuses the old cursor"
+        );
+
+        let (exact, log) = roles(
+            &state,
+            &caller,
+            RoleQuery {
+                name: Some("zzz_last".to_owned()),
+                ..RoleQuery::default()
+            },
+        )
+        .await;
+        let exact = exact.expect("exact role");
+        assert_eq!(reads(&log).len(), 2, "{:?}", log.0);
+        assert_eq!(exact.roles.len(), 1);
+        assert_eq!(
+            exact.roles[0].member_count, 1,
+            "holder counted beyond page one"
+        );
+        assert!(exact.next_cursor.is_none());
+        let (missing, log) = roles(
+            &state,
+            &caller,
+            RoleQuery {
+                name: Some("no-such-role".to_owned()),
+                ..RoleQuery::default()
+            },
+        )
+        .await;
+        assert!(missing.expect("missing role").roles.is_empty());
+        assert_eq!(reads(&log).len(), 1, "no count read for no role");
+        let (both, _) = roles(
+            &state,
+            &caller,
+            RoleQuery {
+                name: Some("zzz_last".to_owned()),
+                q: Some("zz".to_owned()),
+                ..RoleQuery::default()
+            },
+        )
+        .await;
+        assert!(both.expect_err("name with q").contains("WYRD_SPEC_400"));
+
+        let neighbor_caller = administrator(neighbor);
+        let (foreign, _) = roles(
+            &state,
+            &neighbor_caller,
+            RoleQuery {
+                after: search.next_cursor.clone(),
+                q: Some("zz_".to_owned()),
+                ..RoleQuery::default()
+            },
+        )
+        .await;
+        assert!(
+            foreign
+                .expect_err("cursor of another tenant")
+                .contains("WYRD_SPEC_400"),
+            "a cursor never crosses tenants"
+        );
+        let (malformed, _) = roles(
+            &state,
+            &caller,
+            RoleQuery {
+                after: Some("not-a-cursor".to_owned()),
+                ..RoleQuery::default()
+            },
+        )
+        .await;
+        assert!(
+            malformed
+                .expect_err("malformed cursor")
+                .contains("WYRD_SPEC_400")
+        );
+    }
+
+    /// The Settings shell counts cost two data reads with one or many
+    /// accounts and count Users and Service accounts by status.
+    #[tokio::test]
+    async fn settings_counts_cost_two_reads() {
+        let fixture = PgFixture::start().await.expect("fixture starts");
+        let tenant = fixture.data_tenant_id();
+        let state = state(&fixture).await;
+        let caller = administrator(tenant);
+        let count = || async {
+            let (result, log) =
+                StatementLog::capture(read_access_counts(State(state.clone()), caller.clone()))
+                    .await;
+            let Json(counts) = result.expect("counts read");
+            assert_eq!(reads(&log).len(), 2, "{:?}", log.0);
+            counts
+        };
+        let before = count().await;
+        let mut conn = fixture.tenant_conn().await.expect("tenant conn");
+        for index in 0..30 {
+            insert_user(
+                &mut conn,
+                Uuid::now_v7(),
+                Some(&format!("u{index}@counts.test")),
+                "oidc",
+                None,
+            )
+            .await
+            .expect("user inserts");
+            insert_service_account(
+                &mut conn,
+                Uuid::now_v7(),
+                "service",
+                None,
+                &format!("counts-{index}"),
+                None,
+                Attribution::direct(PrincipalId::new(Uuid::nil())),
+            )
+            .await
+            .expect("service inserts");
+        }
+        role(&mut conn, "counted").await;
+        conn.commit().await.expect("commits");
+        let after = count().await;
+        assert_eq!(after.people.active, before.people.active + 30);
+        assert_eq!(after.services.active, before.services.active + 30);
+        assert_eq!(after.roles, before.roles + 1);
+    }
+
+    /// One account's access costs three data reads with one grant or with
+    /// sixty-one: grants page 50 at a time in binding order with direct and
+    /// Group sources, every page carries the complete permissions, and the
+    /// cursor refuses another account.
+    #[tokio::test]
+    async fn access_pages_grants_with_complete_permissions_in_three_reads() {
+        let fixture = PgFixture::start().await.expect("fixture starts");
+        let tenant = fixture.data_tenant_id();
+        let state = state(&fixture).await;
+        let caller = administrator(tenant);
+        let (user, other) = (Uuid::now_v7(), Uuid::now_v7());
+        let account = SubjectColumns {
+            user_id: Some(user),
+            ..SubjectColumns::default()
+        };
+        let mut conn = fixture.tenant_conn().await.expect("tenant conn");
+        for (id, email) in [(user, "paged@access.test"), (other, "other@access.test")] {
+            insert_user(&mut conn, id, Some(email), "oidc", None)
+                .await
+                .expect("user inserts");
+        }
+        let reader = role(&mut conn, "family_reader").await;
+        insert_role_binding(
+            &mut conn,
+            Uuid::now_v7(),
+            reader,
+            account,
+            &family("first"),
+            RoleSource::Direct,
+        )
+        .await
+        .expect("binding inserts");
+        conn.commit().await.expect("commits");
+
+        let (single, log) = access(&state, &caller, user, None).await;
+        let single = single.expect("single grant");
+        assert_eq!(reads(&log).len(), 3, "{:?}", log.0);
+        assert_eq!(single.grants.len(), 1);
+        assert!(single.next_cursor.is_none());
+
+        let mut conn = fixture.tenant_conn().await.expect("tenant conn");
+        for index in 0..59 {
+            insert_role_binding(
+                &mut conn,
+                Uuid::now_v7(),
+                reader,
+                account,
+                &family(&format!("f{index:02}")),
+                RoleSource::Direct,
+            )
+            .await
+            .expect("binding inserts");
+        }
+        let group = Uuid::now_v7();
+        insert_group(&mut conn, group, "readers")
+            .await
+            .expect("group inserts");
+        insert_group_membership(&mut conn, group, account)
+            .await
+            .expect("member joins");
+        insert_role_binding(
+            &mut conn,
+            Uuid::now_v7(),
+            reader,
+            SubjectColumns {
+                group_id: Some(group),
+                ..SubjectColumns::default()
+            },
+            &family("grouped"),
+            RoleSource::Direct,
+        )
+        .await
+        .expect("group binding inserts");
+        conn.commit().await.expect("commits");
+
+        let (first, log) = access(&state, &caller, user, None).await;
+        let first = first.expect("first page");
+        assert_eq!(reads(&log).len(), 3, "{:?}", log.0);
+        assert_eq!(first.grants.len(), 50);
+        let (second, log) = access(&state, &caller, user, first.next_cursor.clone()).await;
+        let second = second.expect("second page");
+        assert_eq!(reads(&log).len(), 3, "{:?}", log.0);
+        assert_eq!(second.grants.len(), 11);
+        assert!(second.next_cursor.is_none());
+        let ids: Vec<_> = first
+            .grants
+            .iter()
+            .chain(&second.grants)
+            .map(|grant| grant.binding_id)
+            .collect();
+        let mut sorted = ids.clone();
+        sorted.sort_unstable();
+        sorted.dedup();
+        assert_eq!(ids, sorted, "binding order, each grant once");
+        assert!(
+            second
+                .grants
+                .iter()
+                .any(|grant| matches!(&grant.source, wyrd_spec::auth::GrantSource::Group { name, .. } if name == "readers")),
+            "the Group grant names its Group"
+        );
+        assert_eq!(
+            first.permissions, second.permissions,
+            "permissions are not paged"
+        );
+        let grouped = family("grouped");
+        assert!(
+            first
+                .permissions
+                .iter()
+                .any(|permission| permission.scope == grouped),
+            "page one carries a permission only a later grant contributes"
+        );
+
+        let (foreign, _) = access(&state, &caller, other, first.next_cursor.clone()).await;
+        assert!(
+            foreign
+                .expect_err("cursor of another account")
+                .contains("WYRD_SPEC_400"),
+            "a cursor continues only its own account"
+        );
+        let (malformed, _) = access(&state, &caller, user, Some("%%".to_owned())).await;
+        assert!(
+            malformed
+                .expect_err("malformed cursor")
+                .contains("WYRD_SPEC_400")
+        );
+    }
+}

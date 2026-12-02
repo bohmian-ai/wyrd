@@ -58,7 +58,8 @@ export type AccessLevel = "read" | "edit" | "manage";
  */
 export interface AccessSummary {
   /**
-   * Every contributing binding with its source.
+   * One page of at most [`ACCESS_GRANT_PAGE_SIZE`] contributing
+   * bindings with their sources, in binding order.
    */
   readonly grants: readonly AccessGrant[];
   /**
@@ -66,7 +67,12 @@ export interface AccessSummary {
    */
   readonly kind: PrincipalKindTag;
   /**
-   * The combined scoped permissions.
+   * Pass as `after` for the next page of grants; `null` on the last page.
+   */
+  readonly next_cursor: string | null;
+  /**
+   * The combined scoped permissions of every contributing binding, on
+   * every page.
    */
   readonly permissions: readonly Permission[];
   /**
@@ -10192,11 +10198,15 @@ export interface RoleBindingView {
 }
 
 /**
- * Every role of the tenant.
+ * One page of the tenant's roles, ordered by name.
  */
 export interface RoleList {
   /**
-   * Roles, ordered by name.
+   * Pass as `after` for the next page; `null` on the last page.
+   */
+  readonly next_cursor: string | null;
+  /**
+   * At most [`ROLE_PAGE_SIZE`] roles, ordered by name.
    */
   readonly roles: readonly RoleView[];
 }

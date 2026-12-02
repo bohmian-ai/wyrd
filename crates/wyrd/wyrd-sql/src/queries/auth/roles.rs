@@ -9,7 +9,6 @@ use sqlx::types::Uuid;
 use wyrd_runtime::principal::RoleRef;
 
 use crate::TenantConn;
-use crate::queries::auth::principal_directory::assignable_principals_union;
 
 /// Ids of accounts holding a Role at any scope, directly or through a Group,
 /// for the Role rows `r` the predicate selects. Group bindings contribute
@@ -52,24 +51,46 @@ SELECT id, name, permissions, description
    AND name = $1
 ";
 
-/// Every Role with its description and member count: the distinct
-/// assignable principals holding it at any scope, directly or through a
-/// Group, each counted once.
-const LIST_ROLES_SQL: &str = concat!(
-    r"
-SELECT r0.id, r0.name, r0.permissions, r0.description,
-       (SELECT count(*)
-          FROM (",
-    assignable_principals_union!(),
-    r") principals
-         WHERE principals.id IN (",
-    role_holders!("r.id = r0.id"),
-    r")) AS member_count
-  FROM wyrd.auth_roles r0
- WHERE r0.data_tenant_id = wyrd.current_tenant()
- ORDER BY r0.name
-"
-);
+/// One page of Roles in name order: `$1` a LIKE-escaped lowercase name
+/// prefix with one trailing `%`, `$2` an exact name, `$3` the last name of
+/// the previous page; each `NULL` leaves its dimension open.
+const ROLE_PAGE_SQL: &str = r"
+SELECT id, name, permissions, description
+  FROM wyrd.auth_roles
+ WHERE ($1::text IS NULL OR name LIKE $1 ESCAPE '\')
+   AND ($2::text IS NULL OR name = $2)
+   AND ($3::text IS NULL OR name > $3)
+ ORDER BY name
+ LIMIT $4
+";
+
+/// Distinct eligible holders of each listed Role at any scope, directly or
+/// through a Group: Users and Service accounts that are not deleted, each
+/// counted once. Roles without holders return no row.
+const ROLE_HOLDER_COUNTS_SQL: &str = r"
+WITH holders AS (
+  SELECT b.role_id,
+         coalesce(b.user_id, b.service_account_id,
+                  m.user_id, m.service_account_id) AS principal_id
+    FROM wyrd.auth_role_bindings b
+    LEFT JOIN wyrd.auth_group_memberships m
+      ON m.data_tenant_id = b.data_tenant_id AND m.group_id = b.group_id
+   WHERE b.role_id = ANY($1::uuid[])
+), eligible AS (
+  SELECT id FROM wyrd.auth_users WHERE status <> 'deleted'
+  UNION ALL
+  SELECT id FROM wyrd.auth_service_accounts
+   WHERE principal_kind = 'service' AND status <> 'deleted'
+)
+SELECT h.role_id, count(DISTINCT h.principal_id) AS member_count
+  FROM holders h
+  JOIN eligible p ON p.id = h.principal_id
+ GROUP BY h.role_id
+ ORDER BY h.role_id
+";
+
+/// The tenant's Role total.
+const ROLE_TOTAL_SQL: &str = "SELECT count(*) FROM wyrd.auth_roles";
 
 const SET_ROLE_DESCRIPTION_SQL: &str = r"
 UPDATE wyrd.auth_roles
@@ -199,30 +220,75 @@ pub async fn role_by_name(
         .transpose()
 }
 
-/// One Role as the Role list shows it.
-#[derive(Debug, Clone, PartialEq, sqlx::FromRow)]
-pub struct RoleListRow {
-    /// Role id.
-    pub id: Uuid,
-    /// Role name.
-    pub name: String,
-    /// Raw JSONB permissions payload.
-    pub permissions: Value,
-    /// One-line summary, when the Role has one.
-    pub description: Option<String>,
-    /// Distinct assignable Users and Service accounts holding the Role at
-    /// any scope, directly or through a Group.
-    pub member_count: i64,
+/// Which Roles [`role_page`] reads. `None` leaves a dimension open.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct RoleSelection<'a> {
+    /// Literal, case-insensitive name prefix.
+    pub prefix: Option<&'a str>,
+    /// Exactly this name.
+    pub name: Option<&'a str>,
+    /// Only names sorting after this one.
+    pub after: Option<&'a str>,
 }
 
-/// List every role in the current tenant with its description and member
-/// count, ordered by name.
+/// Read up to `limit` Roles matching `selection`, in name order.
+///
+/// The prefix is lowercased and escaped, so `%`, `_` and `\` match
+/// themselves.
 ///
 /// # Errors
 /// Returns a SQLx error when Postgres rejects the query or row decoding fails.
-pub async fn list_roles(conn: &mut TenantConn<'_>) -> Result<Vec<RoleListRow>, sqlx::Error> {
-    sqlx::query_as::<_, RoleListRow>(LIST_ROLES_SQL)
+pub async fn role_page(
+    conn: &mut TenantConn<'_>,
+    selection: RoleSelection<'_>,
+    limit: i64,
+) -> Result<Vec<RoleRow>, sqlx::Error> {
+    let pattern = selection.prefix.map(|prefix| {
+        let mut pattern = String::with_capacity(prefix.len() + 1);
+        for character in prefix.to_lowercase().chars() {
+            if matches!(character, '\\' | '%' | '_') {
+                pattern.push('\\');
+            }
+            pattern.push(character);
+        }
+        pattern.push('%');
+        pattern
+    });
+    sqlx::query(ROLE_PAGE_SQL)
+        .bind(pattern)
+        .bind(selection.name)
+        .bind(selection.after)
+        .bind(limit)
         .fetch_all(&mut **conn.transaction())
+        .await?
+        .into_iter()
+        .map(role_row_from_sqlx_row)
+        .collect()
+}
+
+/// Distinct eligible holders of each of `role_ids`, as `(role id, count)`;
+/// a Role without holders is absent, which a caller reads as zero only
+/// because this read succeeded.
+///
+/// # Errors
+/// Returns a SQLx error when Postgres rejects the query.
+pub async fn role_holder_counts(
+    conn: &mut TenantConn<'_>,
+    role_ids: &[Uuid],
+) -> Result<Vec<(Uuid, i64)>, sqlx::Error> {
+    sqlx::query_as::<_, (Uuid, i64)>(ROLE_HOLDER_COUNTS_SQL)
+        .bind(role_ids)
+        .fetch_all(&mut **conn.transaction())
+        .await
+}
+
+/// Count the tenant's Roles.
+///
+/// # Errors
+/// Returns a SQLx error when Postgres rejects the query.
+pub async fn role_total(conn: &mut TenantConn<'_>) -> Result<i64, sqlx::Error> {
+    sqlx::query_scalar(ROLE_TOTAL_SQL)
+        .fetch_one(&mut **conn.transaction())
         .await
 }
 
@@ -272,8 +338,7 @@ fn role_row_from_sqlx_row(row: sqlx::postgres::PgRow) -> Result<RoleRow, sqlx::E
 #[cfg(test)]
 mod tests {
     use super::{
-        DELETE_ROLE_SQL, INSERT_ROLE_SQL, LIST_ROLES_SQL, ROLE_BY_ID_SQL, ROLE_BY_NAME_SQL,
-        ROLES_BY_NAME_SQL,
+        DELETE_ROLE_SQL, INSERT_ROLE_SQL, ROLE_BY_ID_SQL, ROLE_BY_NAME_SQL, ROLES_BY_NAME_SQL,
     };
 
     #[test]
@@ -308,7 +373,5 @@ mod tests {
         }
         assert!(ROLE_BY_ID_SQL.contains("AND id = $1"));
         assert!(ROLE_BY_NAME_SQL.contains("AND name = $1"));
-        assert!(LIST_ROLES_SQL.contains("r0.data_tenant_id = wyrd.current_tenant()"));
-        assert!(LIST_ROLES_SQL.contains("ORDER BY r0.name"));
     }
 }

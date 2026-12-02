@@ -11,11 +11,11 @@ use secrecy::ExposeSecret as _;
 use serde::Deserialize;
 use serde_json::json;
 use wyrd_ai::auth::{
-    AccessSummary, AccountAuthentication, BindingSubject, CreateRoleBindingRequest,
+    AccessQuery, AccessSummary, AccountAuthentication, BindingSubject, CreateRoleBindingRequest,
     CreateServicePrincipalRequest, CreateUserInvitationRequest, CreateUserRequest,
     CredentialListQuery, GrantSource, PermissionScope, PrincipalId, PrincipalKindTag,
-    PrincipalQuery, Principals, RevokePrincipalRequest, ScopedRoleAssignment, SecretBearer,
-    WorkloadFamily, WorkloadKind, WorkloadRestriction,
+    PrincipalQuery, Principals, RevokePrincipalRequest, RoleQuery, ScopedRoleAssignment,
+    SecretBearer, WorkloadFamily, WorkloadKind, WorkloadRestriction,
 };
 use wyrd_ai::bifrost::{BifrostOptions, QueryParam};
 use wyrd_ai::cards::Cards;
@@ -110,7 +110,10 @@ async fn bound_editor_reaches_the_next_request_until_unbound() {
         .await
         .expect("handle connects");
 
-    let held = principals.access(&principal).await.expect("access reads");
+    let held = principals
+        .access(&principal, &AccessQuery::default())
+        .await
+        .expect("access reads");
     assert_eq!(held.kind, PrincipalKindTag::Service);
     assert_eq!(grants(&held), [("workload", &GrantSource::Direct)]);
     let counted: Vec<Count> =
@@ -138,7 +141,10 @@ async fn bound_editor_reaches_the_next_request_until_unbound() {
         .await
         .expect("a repeat bind succeeds");
     assert_eq!(again.id, granted.id);
-    let held = principals.access(&principal).await.expect("access reads");
+    let held = principals
+        .access(&principal, &AccessQuery::default())
+        .await
+        .expect("access reads");
     assert_eq!(
         grants(&held),
         [
@@ -154,7 +160,10 @@ async fn bound_editor_reaches_the_next_request_until_unbound() {
         .unbind(&granted.id)
         .await
         .expect("the administrator unbinds editor");
-    let held = principals.access(&principal).await.expect("access reads");
+    let held = principals
+        .access(&principal, &AccessQuery::default())
+        .await
+        .expect("access reads");
     assert_eq!(grants(&held), [("workload", &GrantSource::Direct)]);
     let refused = author(&deployment, &key)
         .await
@@ -200,7 +209,10 @@ async fn an_open_stream_stops_once_its_grant_is_removed() {
         .expect("the stream has a first batch")
         .num_rows();
 
-    let held = principals.access(&principal).await.expect("access reads");
+    let held = principals
+        .access(&principal, &AccessQuery::default())
+        .await
+        .expect("access reads");
     principals
         .unbind(&held.grants[0].binding_id)
         .await
@@ -246,8 +258,12 @@ async fn only_a_tenant_admin_assigns_roles() {
     let admin = Principals::connect_with(&deployment.admin())
         .await
         .expect("handle connects");
-    let workload_binding =
-        admin.access(&principal).await.expect("access reads").grants[0].binding_id;
+    let workload_binding = admin
+        .access(&principal, &AccessQuery::default())
+        .await
+        .expect("access reads")
+        .grants[0]
+        .binding_id;
     let principals = Principals::connect_with(&deployment.client(&key))
         .await
         .expect("handle connects");
@@ -291,7 +307,7 @@ async fn administrators_create_and_invite_users() {
         .expect("an administrator creates a User");
     assert_eq!(created.username, "development");
     let access = admin
-        .access(&created.principal_id)
+        .access(&created.principal_id, &AccessQuery::default())
         .await
         .expect("access reads");
     assert_eq!(grants(&access), [("admin", &GrantSource::Direct)]);
@@ -393,7 +409,10 @@ async fn direct_and_idp_user_assignments_coexist() {
         .bind(&bind_all(id, PrincipalKindTag::User, "viewer"))
         .await
         .expect("the administrator binds viewer directly");
-    let access = principals.access(&id).await.expect("access reads");
+    let access = principals
+        .access(&id, &AccessQuery::default())
+        .await
+        .expect("access reads");
     assert_eq!(
         grants(&access),
         [
@@ -405,7 +424,10 @@ async fn direct_and_idp_user_assignments_coexist() {
         .unbind(&granted.id)
         .await
         .expect("the administrator unbinds viewer");
-    let access = principals.access(&id).await.expect("access reads");
+    let access = principals
+        .access(&id, &AccessQuery::default())
+        .await
+        .expect("access reads");
     assert_eq!(grants(&access), [("viewer", &GrantSource::Provider)]);
     deployment.shutdown().await;
 }
@@ -573,7 +595,11 @@ async fn administrators_read_people_roles_and_counts() {
     assert!(none.principals.is_empty());
     assert_eq!(none.counts, PrincipalStatusCounts::default());
 
-    let roles = admin.roles().await.expect("roles list").roles;
+    let roles = admin
+        .roles(&RoleQuery::default())
+        .await
+        .expect("roles list")
+        .roles;
     let reader = roles
         .iter()
         .find(|role| role.name == "ledger_reader")
@@ -1350,7 +1376,10 @@ async fn group_custom_and_exact_version_bindings_scope_reads() {
         .await
         .expect("the group is bound");
     assert_eq!(verifiers(&carol).await, ["code-review"]);
-    let held = admin.access(&carol_id).await.expect("access reads");
+    let held = admin
+        .access(&carol_id, &AccessQuery::default())
+        .await
+        .expect("access reads");
     assert!(
         held.grants
             .iter()

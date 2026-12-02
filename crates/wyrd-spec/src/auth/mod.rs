@@ -21,11 +21,12 @@ mod token;
 mod workload;
 
 pub use access::{
-    AccessGrant, AccessSummary, BindingSubject, CreateGroupRequest, CreateRoleBindingRequest,
-    DeleteGroupArgs, DeleteRoleArgs, GrantSource, GroupList, GroupMember, GroupMemberArgs,
-    GroupView, ListAccessArgs, NoApplicableOperation, Operation, PrincipalAccessArgs, PutRoleArgs,
-    PutRoleRequest, RoleBindingList, RoleBindingQuery, RoleBindingView, RoleList, RoleView,
-    ScopedRoleAssignment, UnbindArgs, compile_binding,
+    ACCESS_GRANT_PAGE_SIZE, AccessCounts, AccessGrant, AccessQuery, AccessSummary, BindingSubject,
+    CreateGroupRequest, CreateRoleBindingRequest, DeleteGroupArgs, DeleteRoleArgs, GrantSource,
+    GroupList, GroupMember, GroupMemberArgs, GroupView, ListAccessArgs, NoApplicableOperation,
+    Operation, PrincipalAccessArgs, PutRoleArgs, PutRoleRequest, ROLE_PAGE_SIZE, RoleBindingList,
+    RoleBindingQuery, RoleBindingView, RoleList, RoleQuery, RoleView, ScopedRoleAssignment,
+    UnbindArgs, compile_binding,
 };
 pub use admin::{
     ClaimMappingPayload, ClientAuthKind, CreateTrustedIssuerRequest, CreateWorkloadBindingRequest,

@@ -43,6 +43,48 @@ SELECT b.id, b.role_id, r.name AS role_name, r.permissions AS role_operations,
  ORDER BY b.id
 ";
 
+/// Bindings that reach one account: `$1` its User id or `NULL`, `$2` its
+/// Service-account id or `NULL`; direct and provider bindings of the account
+/// plus bindings of every Group it belongs to.
+macro_rules! account_bindings_predicate {
+    () => {
+        r"
+ (b.user_id = $1::uuid OR b.service_account_id = $2::uuid
+  OR b.group_id IN (
+      SELECT m.group_id FROM wyrd.auth_group_memberships m
+       WHERE m.user_id = $1::uuid OR m.service_account_id = $2::uuid))"
+    };
+}
+
+/// The distinct `(scope, role operations)` bundles of every binding that
+/// reaches one account; unpaged, since the account's permissions are their
+/// complete union.
+const ACCOUNT_CONTRIBUTIONS_SQL: &str = concat!(
+    r"
+SELECT DISTINCT b.scope, r.permissions AS role_operations
+  FROM wyrd.auth_role_bindings b
+  JOIN wyrd.auth_roles r ON r.data_tenant_id = b.data_tenant_id AND r.id = b.role_id
+ WHERE",
+    account_bindings_predicate!()
+);
+
+/// One page of the bindings that reach one account, in id order after `$3`,
+/// with each role's name and operations and each Group's name; `LIMIT $4`.
+const ACCOUNT_GRANT_PAGE_SQL: &str = concat!(
+    r"
+SELECT b.id, b.role_id, b.scope, b.source, b.group_id,
+       r.name AS role, r.permissions AS role_operations, g.name AS group_name
+  FROM wyrd.auth_role_bindings b
+  JOIN wyrd.auth_roles r ON r.data_tenant_id = b.data_tenant_id AND r.id = b.role_id
+  LEFT JOIN wyrd.auth_groups g ON g.data_tenant_id = b.data_tenant_id AND g.id = b.group_id
+ WHERE",
+    account_bindings_predicate!(),
+    r"
+   AND ($3::uuid IS NULL OR b.id > $3)
+ ORDER BY b.id
+ LIMIT $4"
+);
+
 /// Lists one page of the bindings of the named roles at one exact scope,
 /// in id order after the cursor, with each Service account's kind. The
 /// scope matches on its canonical text `scope_key`, whose leakproof `text`
@@ -233,6 +275,25 @@ pub struct RoleBindingRow {
     pub source: RoleSource,
 }
 
+/// One binding that reaches an account, with its role and, for a Group
+/// binding, the Group's name.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AccountGrantRow {
+    /// Binding id.
+    pub id: Uuid,
+    /// Role name.
+    pub role: String,
+    /// The role's stored operation bundle.
+    pub role_operations: Value,
+    /// Stored typed scope.
+    pub scope: Value,
+    /// Assignment provenance of the binding itself.
+    pub source: RoleSource,
+    /// The Group the binding names, with its name, when the account holds
+    /// it through membership.
+    pub group: Option<(Uuid, String)>,
+}
+
 /// One group membership.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MembershipRow {
@@ -310,6 +371,58 @@ pub async fn list_role_bindings(
                 },
                 scope: row.try_get("scope")?,
                 source: decode_source(row.try_get("source")?)?,
+            })
+        })
+        .collect()
+}
+
+/// The distinct `(scope, role operations)` bundles of every binding that
+/// reaches the account `subject` names, directly or through a Group.
+///
+/// # Errors
+///
+/// Returns the database error.
+pub async fn account_contributions(
+    conn: &mut TenantConn<'_>,
+    subject: SubjectColumns,
+) -> Result<Vec<(Value, Value)>, sqlx::Error> {
+    sqlx::query_as::<_, (Value, Value)>(ACCOUNT_CONTRIBUTIONS_SQL)
+        .bind(subject.user_id)
+        .bind(subject.service_account_id)
+        .fetch_all(&mut **conn.transaction())
+        .await
+}
+
+/// Up to `limit` bindings that reach the account `subject` names, in id
+/// order after `after`.
+///
+/// # Errors
+///
+/// Returns the database error, or a decode error for an unknown source.
+pub async fn account_grant_page(
+    conn: &mut TenantConn<'_>,
+    subject: SubjectColumns,
+    after: Option<Uuid>,
+    limit: i64,
+) -> Result<Vec<AccountGrantRow>, sqlx::Error> {
+    let rows = sqlx::query(ACCOUNT_GRANT_PAGE_SQL)
+        .bind(subject.user_id)
+        .bind(subject.service_account_id)
+        .bind(after)
+        .bind(limit)
+        .fetch_all(&mut **conn.transaction())
+        .await?;
+    rows.into_iter()
+        .map(|row| {
+            let group_id: Option<Uuid> = row.try_get("group_id")?;
+            let group_name: Option<String> = row.try_get("group_name")?;
+            Ok(AccountGrantRow {
+                id: row.try_get("id")?,
+                role: row.try_get("role")?,
+                role_operations: row.try_get("role_operations")?,
+                scope: row.try_get("scope")?,
+                source: decode_source(row.try_get("source")?)?,
+                group: group_id.zip(group_name),
             })
         })
         .collect()

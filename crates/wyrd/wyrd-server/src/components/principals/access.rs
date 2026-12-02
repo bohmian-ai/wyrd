@@ -9,27 +9,34 @@
 use axum::Json;
 use axum::extract::rejection::{JsonRejection, PathRejection, QueryRejection};
 use axum::extract::{Path, Query, State};
+use base64::Engine as _;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use uuid::Uuid;
 use wyrd_runtime::builtin_roles::BUILTIN_ROLES;
 use wyrd_runtime::{Permission, RoleRef};
 use wyrd_spec::auth::{
-    AccessGrant, AccessSummary, BindingSubject, CreateGroupRequest, CreateRoleBindingRequest,
-    GrantSource, GroupList, GroupMember, GroupView, Operation, PermissionScope, PrincipalId,
-    PrincipalKindTag, PutRoleRequest, RoleBindingList, RoleBindingQuery, RoleBindingView, RoleList,
-    RoleSource, RoleView, ScopedRoleAssignment, compile_binding,
+    ACCESS_GRANT_PAGE_SIZE, AccessCounts, AccessGrant, AccessQuery, AccessSummary, BindingSubject,
+    CreateGroupRequest, CreateRoleBindingRequest, GrantSource, GroupList, GroupMember, GroupView,
+    Operation, PermissionScope, PrincipalId, PrincipalKindTag, PrincipalStatusCounts,
+    PutRoleRequest, ROLE_PAGE_SIZE, RoleBindingList, RoleBindingQuery, RoleBindingView, RoleList,
+    RoleQuery, RoleSource, RoleView, ScopedRoleAssignment, compile_binding,
 };
 use wyrd_spec::error::{WyrdError, WyrdProblem};
 use wyrd_spec::ids::{AccessGroupId, RoleBindingId};
 use wyrd_sql::TenantConn;
 use wyrd_sql::queries::auth::{
-    MembershipRow, RoleBindingRow, RoleListRow, SubjectColumns, advance_authorization_revision,
-    delete_group, delete_group_membership, delete_role, delete_role_binding, insert_group,
+    MembershipRow, RoleBindingRow, RoleRow, RoleSelection, SubjectColumns, access_counts,
+    account_contributions, account_grant_page, advance_authorization_revision, delete_group,
+    delete_group_membership, delete_role, delete_role_binding, insert_group,
     insert_group_membership, insert_role, insert_role_binding, list_group_memberships, list_groups,
-    list_role_bindings, list_roles, role_by_name, set_role_description,
+    list_role_bindings, role_by_id, role_by_name, role_holder_counts, role_page, role_total,
+    set_role_description,
 };
 
-use super::routes::{authorize, internal, invalid, require_assignable, summary, tenant_conn};
+use super::routes::{
+    authorize, internal, invalid, principal_status, require_assignable, tenant_conn,
+};
 use crate::audit;
 use crate::components::auth::Caller;
 use crate::http::error::{WyrdErrorResponse, body_rejection, path_rejection};
@@ -73,16 +80,23 @@ async fn commit_change(
     Ok(())
 }
 
-/// List every role with its operations.
+/// List one page of roles with their operations and holder counts: in name
+/// order, optionally only names starting with `q`, or exactly the role
+/// `name`.
 ///
 /// # Errors
-/// Returns the RBAC denial without principal administration and an internal
-/// error when the read fails or a stored bundle is corrupt.
+/// Returns `WYRD_SPEC_400_VALIDATION` for a malformed query, `name` beside
+/// `q` or `after`, or a cursor this listing did not issue; the RBAC denial
+/// without principal administration; and an internal error when a read fails
+/// or a stored bundle is corrupt.
 #[utoipa::path(
     get,
     path = "/access/roles",
+    params(RoleQuery),
     responses(
-        (status = 200, description = "Roles ordered by name", body = RoleList),
+        (status = 200, description = "One page of roles ordered by name", body = RoleList),
+        (status = 400, description = "Malformed query, name beside q or after, or a foreign \
+          cursor (WYRD_SPEC_400_VALIDATION)", body = WyrdProblem),
         (status = 401, description = "The request carried no usable access token \
           (WYRD_AUTH_401_UNAUTHENTICATED, WYRD_AUTH_401_INVALID_TOKEN, \
           WYRD_AUTH_401_TOKEN_EXPIRED)", body = WyrdProblem),
@@ -97,32 +111,183 @@ async fn commit_change(
 pub(crate) async fn list_access_roles(
     State(state): State<AppState>,
     caller: Caller,
+    query: Result<Query<RoleQuery>, QueryRejection>,
 ) -> Result<Json<RoleList>, WyrdErrorResponse> {
+    let Query(query) = query.map_err(|rejection| {
+        invalid(&rejection.body_text(), json!({ "reason": "query_invalid" }))
+    })?;
+    if query.name.is_some() && (query.q.is_some() || query.after.is_some()) {
+        return Err(invalid(
+            "name selects one role and excludes q and after",
+            json!({ "field": "name" }),
+        ));
+    }
+    let prefix = query.q.as_deref().map(str::to_lowercase);
+    let listing = format!("roles:{}", prefix.as_deref().unwrap_or_default());
     let mut conn = authorize(&state, &caller, "list roles", "auth.role.list", "roles").await?;
-    let rows = list_roles(&mut conn).await.map_err(internal)?;
+    let tenant = conn.data_tenant_id().as_uuid();
+    let after = query
+        .after
+        .as_deref()
+        .map(|raw| ListingCursor::decode(raw, tenant, &listing))
+        .transpose()?;
+    let selection = RoleSelection {
+        prefix: prefix.as_deref(),
+        name: query.name.as_deref(),
+        after: after.as_deref(),
+    };
+    let mut rows = role_page(&mut conn, selection, ROLE_PAGE_SIZE as i64 + 1)
+        .await
+        .map_err(internal)?;
+    let more = rows.len() > ROLE_PAGE_SIZE;
+    rows.truncate(ROLE_PAGE_SIZE);
+    let ids: Vec<Uuid> = rows.iter().map(|row| row.id).collect();
+    let counts = if ids.is_empty() {
+        Vec::new()
+    } else {
+        role_holder_counts(&mut conn, &ids)
+            .await
+            .map_err(internal)?
+    };
     conn.commit().await.map_err(internal)?;
+    let next_cursor = rows
+        .last()
+        .filter(|_| more)
+        .map(|last| ListingCursor::encode(tenant, &listing, &last.name));
     let roles = rows
         .into_iter()
-        .map(role_view)
+        .map(|row| {
+            let held = counts
+                .iter()
+                .find(|(id, _)| *id == row.id)
+                .map_or(0, |(_, count)| *count);
+            role_view(row, held)
+        })
         .collect::<Result<_, WyrdErrorResponse>>()?;
-    Ok(Json(RoleList { roles }))
+    Ok(Json(RoleList { roles, next_cursor }))
+}
+
+/// Count the tenant's Users and Service accounts by status, and its roles,
+/// for the Settings shell.
+///
+/// # Errors
+/// Returns the RBAC denial without principal administration and an internal
+/// error when a read fails.
+#[utoipa::path(
+    get,
+    path = "/access/counts",
+    responses(
+        (status = 200, description = "Account counts by status and the role total",
+         body = AccessCounts),
+        (status = 401, description = "The request carried no usable access token \
+          (WYRD_AUTH_401_UNAUTHENTICATED, WYRD_AUTH_401_INVALID_TOKEN, \
+          WYRD_AUTH_401_TOKEN_EXPIRED)", body = WyrdProblem),
+        (status = 403, description = "Tenant principal administration required \
+          (WYRD_PERMISSION_403_DENIED_RBAC)", body = WyrdProblem),
+        (status = 500, description = "A tenant store read failed (WYRD_SPEC_500_INTERNAL)",
+         body = WyrdProblem)
+    ),
+    tag = "Access"
+)]
+#[tracing::instrument(level = "info", skip(state, caller))]
+pub(crate) async fn read_access_counts(
+    State(state): State<AppState>,
+    caller: Caller,
+) -> Result<Json<AccessCounts>, WyrdErrorResponse> {
+    let mut conn = authorize(
+        &state,
+        &caller,
+        "read access counts",
+        "auth.access.counts",
+        "principals",
+    )
+    .await?;
+    let accounts = access_counts(&mut conn).await.map_err(internal)?;
+    let roles = role_total(&mut conn).await.map_err(internal)?;
+    conn.commit().await.map_err(internal)?;
+    let count = |n: i64| u64::try_from(n).map_err(internal);
+    Ok(Json(AccessCounts {
+        people: PrincipalStatusCounts {
+            active: count(accounts.users_active)?,
+            suspended: count(accounts.users_suspended)?,
+        },
+        services: PrincipalStatusCounts {
+            active: count(accounts.services_active)?,
+            suspended: count(accounts.services_suspended)?,
+        },
+        roles: count(roles)?,
+    }))
+}
+
+/// Longest accepted listing cursor, in bytes.
+const CURSOR_MAX_BYTES: usize = 512;
+
+/// Where a page of a role or grant listing resumes, bound to the tenant and
+/// to the listing it continues: the role search, or the account whose grants
+/// are listed.
+#[derive(Serialize, Deserialize)]
+struct ListingCursor {
+    /// Tenant the page was read in.
+    t: Uuid,
+    /// Listing the page belongs to.
+    l: String,
+    /// Sort key of the last returned row.
+    k: String,
+}
+
+impl ListingCursor {
+    /// The opaque cursor resuming `listing` after `key`.
+    fn encode(tenant: Uuid, listing: &str, key: &str) -> String {
+        let cursor = Self {
+            t: tenant,
+            l: listing.to_owned(),
+            k: key.to_owned(),
+        };
+        base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .encode(serde_json::to_vec(&cursor).unwrap_or_default())
+    }
+
+    /// The sort key `raw` resumes after, when it continues `listing` in
+    /// `tenant`.
+    ///
+    /// # Errors
+    /// Returns `WYRD_SPEC_400_VALIDATION` for an empty, oversized or
+    /// malformed cursor, or one issued for another tenant or listing.
+    fn decode(raw: &str, tenant: Uuid, listing: &str) -> Result<String, WyrdErrorResponse> {
+        (!raw.is_empty() && raw.len() <= CURSOR_MAX_BYTES)
+            .then(|| {
+                base64::engine::general_purpose::URL_SAFE_NO_PAD
+                    .decode(raw)
+                    .ok()
+            })
+            .flatten()
+            .and_then(|bytes| serde_json::from_slice::<Self>(&bytes).ok())
+            .filter(|cursor| cursor.t == tenant && cursor.l == listing)
+            .map(|cursor| cursor.k)
+            .ok_or_else(|| {
+                invalid(
+                    "cursor is not a continuation of this listing",
+                    json!({ "field": "after" }),
+                )
+            })
+    }
 }
 
 /// Longest custom role description, in characters.
 const ROLE_DESCRIPTION_MAX_CHARS: usize = 200;
 
-/// Project one listed role row onto its wire view.
+/// Project one stored role and its holder count onto its wire view.
 ///
 /// # Errors
 /// Returns an internal error when the stored bundle or count is corrupt.
-fn role_view(row: RoleListRow) -> Result<RoleView, WyrdErrorResponse> {
+fn role_view(row: RoleRow, member_count: i64) -> Result<RoleView, WyrdErrorResponse> {
     Ok(RoleView {
         builtin: is_builtin(&row.name),
         operations: serde_json::from_value(row.permissions).map_err(internal)?,
         id: row.id,
         name: row.name,
         description: row.description,
-        member_count: u64::try_from(row.member_count).map_err(internal)?,
+        member_count: u64::try_from(member_count).map_err(internal)?,
     })
 }
 
@@ -194,14 +359,17 @@ pub(crate) async fn put_access_role(
     set_role_description(&mut conn, id, description)
         .await
         .map_err(internal)?;
-    let stored = list_roles(&mut conn)
+    let stored = role_by_id(&mut conn, id)
         .await
         .map_err(internal)?
-        .into_iter()
-        .find(|row| row.id == id)
-        .ok_or_else(|| internal("the stored role was not listed"))?;
+        .ok_or_else(|| internal("the stored role was not found"))?;
+    let held = role_holder_counts(&mut conn, &[id])
+        .await
+        .map_err(internal)?
+        .first()
+        .map_or(0, |(_, count)| *count);
     commit_change(&state, &caller, conn).await?;
-    role_view(stored).map(Json)
+    role_view(stored, held).map(Json)
 }
 
 /// Delete one custom role that no binding references.
@@ -697,20 +865,26 @@ async fn change_membership(
     Ok(Json(group))
 }
 
-/// One account's current access: every contributing direct, group, and
-/// provider binding with its source, and the combined scoped permissions.
+/// One account's current access: one page of the direct, group and
+/// provider bindings that reach it, with their sources, and the combined
+/// scoped permissions of every such binding.
 ///
 /// # Errors
-/// Returns `WYRD_SPEC_400_VALIDATION` for a malformed id, the RBAC denial
-/// without principal administration, the non-enumerating not-found error, and
-/// an internal error.
+/// Returns `WYRD_SPEC_400_VALIDATION` for a malformed id, query or a cursor
+/// not issued for this account, the RBAC denial without principal
+/// administration, the non-enumerating not-found error, and an internal
+/// error.
 #[utoipa::path(
     get,
     path = "/principals/{principal_id}/access",
-    params(("principal_id" = Uuid, Path, description = "Account whose access to summarize")),
+    params(
+        ("principal_id" = Uuid, Path, description = "Account whose access to summarize"),
+        AccessQuery
+    ),
     responses(
         (status = 200, description = "The account's current access", body = AccessSummary),
-        (status = 400, description = "A path identifier is not a valid UUID \
+        (status = 400, description = "A path identifier is not a valid UUID, the query is \
+          malformed, or after is not a cursor of this account's grants \
           (WYRD_SPEC_400_VALIDATION)", body = WyrdProblem),
         (status = 403, description = "Tenant principal administration required \
           (WYRD_PERMISSION_403_DENIED_RBAC)", body = WyrdProblem),
@@ -726,8 +900,12 @@ pub(crate) async fn principal_access(
     State(state): State<AppState>,
     caller: Caller,
     principal_id: Result<Path<Uuid>, PathRejection>,
+    query: Result<Query<AccessQuery>, QueryRejection>,
 ) -> Result<Json<AccessSummary>, WyrdErrorResponse> {
     let Path(principal_id) = principal_id.map_err(|rejection| path_rejection(&rejection))?;
+    let Query(query) = query.map_err(|rejection| {
+        invalid(&rejection.body_text(), json!({ "reason": "query_invalid" }))
+    })?;
     let mut conn = authorize(
         &state,
         &caller,
@@ -736,61 +914,78 @@ pub(crate) async fn principal_access(
         &format!("principal:{principal_id}"),
     )
     .await?;
-    let (row, kind) = require_assignable(&mut conn, principal_id).await?;
-    let bindings = list_role_bindings(&mut conn).await.map_err(internal)?;
-    let memberships = list_group_memberships(&mut conn).await.map_err(internal)?;
-    let names = list_groups(&mut conn).await.map_err(internal)?;
-    conn.commit().await.map_err(internal)?;
-    let account = account_columns(principal_id, kind);
-    let groups: Vec<Uuid> = memberships
-        .iter()
-        .filter(|membership| {
-            membership.user_id == account.user_id
-                && membership.service_account_id == account.service_account_id
+    let tenant = conn.data_tenant_id().as_uuid();
+    let listing = principal_id.to_string();
+    let after = query
+        .after
+        .as_deref()
+        .map(|raw| {
+            ListingCursor::decode(raw, tenant, &listing)?
+                .parse::<Uuid>()
+                .map_err(|_| {
+                    invalid(
+                        "cursor is not a continuation of this listing",
+                        json!({ "field": "after" }),
+                    )
+                })
         })
-        .map(|membership| membership.group_id)
-        .collect();
-    let mut grants = Vec::new();
+        .transpose()?;
+    let (row, kind) = require_assignable(&mut conn, principal_id).await?;
+    let account = account_columns(principal_id, kind);
+    let contributions = account_contributions(&mut conn, account)
+        .await
+        .map_err(internal)?;
+    let mut rows = account_grant_page(&mut conn, account, after, ACCESS_GRANT_PAGE_SIZE as i64 + 1)
+        .await
+        .map_err(internal)?;
+    conn.commit().await.map_err(internal)?;
+    let more = rows.len() > ACCESS_GRANT_PAGE_SIZE;
+    rows.truncate(ACCESS_GRANT_PAGE_SIZE);
+    let next_cursor = rows
+        .last()
+        .filter(|_| more)
+        .map(|last| ListingCursor::encode(tenant, &listing, &last.id.to_string()));
     let mut permissions: Vec<Permission> = Vec::new();
-    for binding in bindings {
-        let source = if binding.subject == account {
-            match binding.source {
-                RoleSource::Direct => GrantSource::Direct,
-                RoleSource::Idp => GrantSource::Provider,
-            }
-        } else if let Some(group) = binding.subject.group_id.filter(|id| groups.contains(id)) {
-            GrantSource::Group {
-                id: AccessGroupId::new(group).map_err(internal)?,
-                name: names
-                    .iter()
-                    .find(|(id, _)| *id == group)
-                    .map(|(_, name)| name.clone())
-                    .unwrap_or_default(),
-            }
-        } else {
-            continue;
-        };
-        let (scope, compiled) = compiled(&binding)?;
-        for permission in &compiled {
-            if !permissions.contains(permission) {
-                permissions.push(permission.clone());
+    for (scope, operations) in contributions {
+        for permission in compiled(scope, operations)?.1 {
+            if !permissions.contains(&permission) {
+                permissions.push(permission);
             }
         }
-        grants.push(AccessGrant {
-            binding_id: RoleBindingId::new(binding.id).map_err(internal)?,
-            role: binding.role_name,
-            scope,
-            source,
-            permissions: compiled,
-        });
     }
-    let summary = summary(&state, row)?;
+    let grants = rows
+        .into_iter()
+        .map(|grant| {
+            let source = match (grant.group, grant.source) {
+                (Some((id, name)), _) => GrantSource::Group {
+                    id: AccessGroupId::new(id).map_err(internal)?,
+                    name,
+                },
+                (None, RoleSource::Direct) => GrantSource::Direct,
+                (None, RoleSource::Idp) => GrantSource::Provider,
+            };
+            let (scope, permissions) = compiled(grant.scope, grant.role_operations)?;
+            Ok(AccessGrant {
+                binding_id: RoleBindingId::new(grant.id).map_err(internal)?,
+                role: grant.role,
+                scope,
+                source,
+                permissions,
+            })
+        })
+        .collect::<Result<_, WyrdErrorResponse>>()?;
+    let status = principal_status(&row.status)?;
+    let workload_restriction = match kind {
+        PrincipalKindTag::Service => Some(row.workload_family().map_err(internal)?.into()),
+        _ => None,
+    };
     Ok(Json(AccessSummary {
         principal_id: PrincipalId::new(principal_id),
         kind,
-        status: summary.status,
-        workload_restriction: summary.workload_restriction,
+        status,
+        workload_restriction,
         grants,
+        next_cursor,
         permissions,
     }))
 }
@@ -845,14 +1040,17 @@ pub(crate) async fn subject_columns(
     }
 }
 
-/// The scope and compiled permissions of one stored binding.
+/// The scope and compiled permissions of one stored binding's scope and
+/// role operations.
 ///
 /// # Errors
 /// Returns an internal error for a corrupt stored scope or bundle.
-fn compiled(row: &RoleBindingRow) -> Result<(PermissionScope, Vec<Permission>), WyrdErrorResponse> {
-    let scope: PermissionScope = serde_json::from_value(row.scope.clone()).map_err(internal)?;
-    let operations: Vec<Operation> =
-        serde_json::from_value(row.role_operations.clone()).map_err(internal)?;
+fn compiled(
+    scope: serde_json::Value,
+    operations: serde_json::Value,
+) -> Result<(PermissionScope, Vec<Permission>), WyrdErrorResponse> {
+    let scope: PermissionScope = serde_json::from_value(scope).map_err(internal)?;
+    let operations: Vec<Operation> = serde_json::from_value(operations).map_err(internal)?;
     let permissions = compile_binding(&operations, &scope).unwrap_or_default();
     Ok((scope, permissions))
 }
@@ -896,7 +1094,7 @@ pub(crate) fn binding_view(
     row: RoleBindingRow,
     kinds: &[(Uuid, PrincipalKindTag)],
 ) -> Result<RoleBindingView, WyrdErrorResponse> {
-    let (scope, permissions) = compiled(&row)?;
+    let (scope, permissions) = compiled(row.scope, row.role_operations)?;
     let subject = if let Some(group) = row.subject.group_id {
         BindingSubject::Group {
             id: AccessGroupId::new(group).map_err(internal)?,

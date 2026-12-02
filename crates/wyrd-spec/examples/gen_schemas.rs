@@ -642,6 +642,13 @@ fn write_problem_examples(out: &Path) -> Result<(), Box<dyn StdError>> {
             },
         ),
         (
+            "rumInvalid",
+            WyrdError::RumInvalidRequest {
+                message: String::new(),
+                details: json!({}),
+            },
+        ),
+        (
             "expirationNotSupported",
             BifrostError::ExpirationNotSupported {
                 table: String::new(),

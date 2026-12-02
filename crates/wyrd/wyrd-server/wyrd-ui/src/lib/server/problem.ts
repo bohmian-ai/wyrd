@@ -21,20 +21,21 @@ export function problem(kind: keyof typeof examples): WyrdProblem {
 const throttles: ReadonlySet<string> = new Set(['passwordAttempts', 'signInAttempts']);
 
 /**
- * The structural details an analytics refusal's remediation names: the
- * current revision to merge onto, the definition field to fix and the
- * dependency ids to share. None carries SQL, values or another tenant's data.
+ * The structural details an analytics or RUM refusal's remediation names:
+ * the current revision to merge onto, the definition or request field to fix
+ * and the dependency ids to share. None carries SQL, values or another tenant's data.
  */
 const kept: Partial<Record<keyof typeof examples, readonly string[]>> = {
   analyticsConflict: ['current_revision'],
   analyticsInvalid: ['field'],
-  analyticsPrivateDependency: ['dependencies']
+  analyticsPrivateDependency: ['dependencies'],
+  rumInvalid: ['field']
 };
 
 /**
  * Preserve known canonical metadata, never arbitrary upstream diagnostics.
  * The details kept are a throttle's positive whole `retry_after_seconds` and
- * the structural details an analytics refusal names.
+ * the structural details an analytics or RUM refusal names.
  */
 export function safeProblem(cause: unknown): WyrdProblem {
   const body: unknown = isHttpError(cause) ? cause.body : cause;

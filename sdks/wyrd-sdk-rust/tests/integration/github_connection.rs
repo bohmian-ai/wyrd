@@ -153,6 +153,7 @@ mod pg_tests {
                 include_prerelease: false,
                 limit: None,
                 cursor: None,
+                order: None,
             })
             .await
             .expect("cards list")

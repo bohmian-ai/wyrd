@@ -20,9 +20,9 @@ pub use lookup::{
     RepositoryReadiness, RepositoryShow,
 };
 pub use reads::{
-    ArtifactInventoryResponse, CardInventoryResponse, CardKindCount, CardLocator, CardSummary,
-    DeleteCardResponse, GetCardResponse, ListCardsRequest, ListCardsResponse, ListVersionsResponse,
-    StoredArtifactEntry,
+    ArtifactInventoryResponse, CardInventoryResponse, CardKindCount, CardListOrder, CardLocator,
+    CardSummary, DeleteCardResponse, GetCardResponse, ListCardsRequest, ListCardsResponse,
+    ListVersionsResponse, StoredArtifactEntry,
 };
 pub use submission::{
     ArtifactManifestEntry, CardDeclarationOutcome, CardSubmission, CardUploadPlan,

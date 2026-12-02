@@ -543,6 +543,7 @@ async fn client_declaration_saga_returns_active_receipt() {
             include_prerelease: false,
             limit: None,
             cursor: None,
+            order: None,
         })
         .await
         .expect("public Cards list reads the registered card");

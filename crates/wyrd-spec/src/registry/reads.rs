@@ -65,6 +65,22 @@ pub struct CardSummary {
     pub updated_at: DateTime<Utc>,
 }
 
+/// Order of a [`ListCardsRequest`] page.
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema,
+)]
+#[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum CardListOrder {
+    /// Registration order, oldest first. The default, and the inventory's order.
+    #[default]
+    RegistrationAsc,
+    /// One Card family's versions, highest SemVer precedence first. Versions
+    /// of equal precedence (differing only in build metadata) keep a stable
+    /// order. Requires `kind` and `name`.
+    VersionDesc,
+}
+
 /// Query parameters for card listing.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
@@ -91,8 +107,12 @@ pub struct ListCardsRequest {
     pub include_prerelease: bool,
     /// Maximum result count.
     pub limit: Option<i32>,
-    /// Opaque continuation cursor.
+    /// Opaque continuation cursor. A cursor continues only the order that
+    /// issued it.
     pub cursor: Option<String>,
+    /// Page order; absent means [`CardListOrder::RegistrationAsc`].
+    #[serde(default)]
+    pub order: Option<CardListOrder>,
 }
 
 mod metadata_query_option {
@@ -214,7 +234,10 @@ pub struct StoredArtifactEntry {
 
 #[cfg(test)]
 mod tests {
-    use super::{ArtifactInventoryResponse, CardLocator, ListCardsRequest, StoredArtifactEntry};
+    use super::{
+        ArtifactInventoryResponse, CardListOrder, CardLocator, ListCardsRequest,
+        StoredArtifactEntry,
+    };
     use crate::envelope::CardKind;
     use crate::ids::CardUid;
     use crate::query::{FieldRef, MetadataQuery, Operator, Predicate, Value};
@@ -319,9 +342,11 @@ mod tests {
             include_prerelease: false,
             limit: Some(20),
             cursor: None,
+            order: Some(CardListOrder::VersionDesc),
         };
         let encoded = serde_urlencoded::to_string(&request).unwrap();
         assert!(encoded.contains("filter=labels.stage+%3D+%22prod%22"));
+        assert!(encoded.contains("order=version_desc"));
         assert_eq!(
             serde_urlencoded::from_str::<ListCardsRequest>(&encoded).unwrap(),
             request

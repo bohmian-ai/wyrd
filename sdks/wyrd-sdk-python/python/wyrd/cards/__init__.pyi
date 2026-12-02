@@ -638,6 +638,7 @@ class Cards:
         include_prerelease: bool = ...,
         limit: int | None = ...,
         cursor: str | None = ...,
+        order: Literal["registration_asc", "version_desc"] | None = ...,
     ) -> CardList:
         """List metadata-only summaries of declared Cards of any kind.
 
@@ -652,7 +653,12 @@ class Cards:
             include_prerelease: Include pre-release versions. Default
                 ``False``.
             limit: Page size from 1 to 200. Omitted, 50.
-            cursor: The `next_cursor` of the previous page.
+            cursor: The `next_cursor` of the previous page, from a list in
+                the same order.
+            order: ``"registration_asc"`` (default) lists oldest
+                registration first. ``"version_desc"`` lists one family's
+                versions, highest SemVer precedence first, and needs `name`
+                (and `kind` when listing every kind).
 
         Returns:
             One cursor-paginated `CardList`.
@@ -974,6 +980,7 @@ class DataCardRegistry:
         include_prerelease: bool = ...,
         limit: int | None = ...,
         cursor: str | None = ...,
+        order: Literal["registration_asc", "version_desc"] | None = ...,
     ) -> CardList:
         """List metadata-only DataCard summaries.
 
@@ -994,7 +1001,12 @@ class DataCardRegistry:
             include_prerelease: Include pre-release versions. Default
                 ``False``.
             limit: Page size from 1 to 200. Omitted, 50.
-            cursor: The `next_cursor` of the previous page.
+            cursor: The `next_cursor` of the previous page, from a list in
+                the same order.
+            order: ``"registration_asc"`` (default) lists oldest
+                registration first. ``"version_desc"`` lists one family's
+                versions, highest SemVer precedence first, and needs `name`
+                (and `kind` when listing every kind).
 
         Returns:
             One cursor-paginated `CardList`.
@@ -1142,6 +1154,7 @@ class ModelCardRegistry:
         include_prerelease: bool = ...,
         limit: int | None = ...,
         cursor: str | None = ...,
+        order: Literal["registration_asc", "version_desc"] | None = ...,
     ) -> CardList:
         """List metadata-only ModelCard summaries.
 
@@ -1157,7 +1170,12 @@ class ModelCardRegistry:
             include_prerelease: Include pre-release versions. Default
                 ``False``.
             limit: Page size from 1 to 200. Omitted, 50.
-            cursor: The `next_cursor` of the previous page.
+            cursor: The `next_cursor` of the previous page, from a list in
+                the same order.
+            order: ``"registration_asc"`` (default) lists oldest
+                registration first. ``"version_desc"`` lists one family's
+                versions, highest SemVer precedence first, and needs `name`
+                (and `kind` when listing every kind).
 
         Returns:
             One cursor-paginated `CardList`.
@@ -1279,6 +1297,7 @@ class PromptCardRegistry:
         include_prerelease: bool = ...,
         limit: int | None = ...,
         cursor: str | None = ...,
+        order: Literal["registration_asc", "version_desc"] | None = ...,
     ) -> CardList:
         """List metadata-only PromptCard summaries.
 
@@ -1294,7 +1313,12 @@ class PromptCardRegistry:
             include_prerelease: Include pre-release versions. Default
                 ``False``.
             limit: Page size from 1 to 200. Omitted, 50.
-            cursor: The `next_cursor` of the previous page.
+            cursor: The `next_cursor` of the previous page, from a list in
+                the same order.
+            order: ``"registration_asc"`` (default) lists oldest
+                registration first. ``"version_desc"`` lists one family's
+                versions, highest SemVer precedence first, and needs `name`
+                (and `kind` when listing every kind).
 
         Returns:
             One cursor-paginated `CardList`.

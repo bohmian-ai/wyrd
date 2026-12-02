@@ -227,8 +227,8 @@ pub struct ListRepositoriesResponse {
     /// Opaque continuation cursor.
     #[serde(default)]
     pub next_cursor: Option<String>,
-    /// Every row before the `query`, `show`, `repository_id` and `reachable`
-    /// filters.
+    /// Every row the `query`, `show`, `repository_id` and `reachable`
+    /// filters keep, across all pages; the cursor does not change it.
     pub total: i64,
     /// Whether undeclared repositories are listed: only for a caller who may
     /// read the GitHub connection. When false, a repository without a row

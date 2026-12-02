@@ -1,5 +1,6 @@
-//! Batch Card reads by exact identity, paged related Cards and the
-//! Repository family listing, each one statement.
+//! Batch Card reads by exact identity and paged related Cards, each one
+//! statement, and the Repository family listing as one page statement and
+//! one count statement.
 #![deny(missing_docs)]
 // raw-query grep allowlist: every read appends the caller's Card visibility
 // predicate through QueryBuilder. Every statement runs on a TenantConn (RLS).
@@ -277,18 +278,18 @@ fn related_statement(prefix: &str, query: &RelatedQuery<'_>) -> QueryBuilder<Pos
     qb
 }
 
-/// One [`list_repositories`] page and the count it was drawn from.
+/// One [`list_repositories`] page and the count of the rows it pages.
 #[derive(Debug, Clone)]
 pub struct RepositoryListPage {
     /// At most `limit + 1` rows after the cursor, in listing order.
     pub rows: Vec<RepositoryListRow>,
-    /// Every row before the filters and the cursor, so a page past the last
-    /// row still reports it.
+    /// Every row the filters keep, across pages: the cursor does not change
+    /// it, so a page past the last row still reports it.
     pub total: i64,
 }
 
 /// One row of a [`list_repositories`] page.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, FromRow)]
 pub struct RepositoryListRow {
     /// Whether the row is a reachable repository no Card names.
     pub undeclared: bool,
@@ -304,29 +305,12 @@ pub struct RepositoryListRow {
     pub versions: i64,
     /// The family's selected version.
     pub selected_version: Option<String>,
-    /// The selected version, else the semantically newest.
+    /// The selected version, else the highest SemVer precedence.
     pub opens: Option<String>,
     /// Bindings the selected version's spec declares.
     pub bindings: i64,
     /// `ready`, `inactive`, `none`, `unselected` or `undeclared`.
     pub readiness: String,
-}
-
-/// The statement's row: the count joined to an optional page row, absent
-/// when the page is empty.
-#[derive(FromRow)]
-struct CountedRow {
-    undeclared: Option<bool>,
-    sort_key: Option<String>,
-    name: Option<String>,
-    repository_id: Option<String>,
-    full_name: Option<String>,
-    versions: Option<i64>,
-    selected_version: Option<String>,
-    opens: Option<String>,
-    bindings: Option<i64>,
-    readiness: Option<String>,
-    total: i64,
 }
 
 /// Filters and page position of a [`list_repositories`] read.
@@ -350,66 +334,104 @@ pub struct RepositoryListQuery {
     pub visible: Option<Vec<CardPermissionScope>>,
 }
 
-/// List Repository families, then reachable undeclared repositories, in one
-/// statement.
+/// List Repository families, then reachable undeclared repositories: one
+/// page statement and one count statement over the same filtered rows.
 ///
 /// The tenant's installation repository array is expanded once and joined to
-/// each family by provider id. A family's versions, selected version, newest
-/// version, selected bindings and readiness are aggregated in SQL, the
-/// filters apply before the `LIMIT`, and `total` counts every row before
-/// the filters and the cursor. The count is joined to the page, so an empty
-/// page still returns it. Families come first by name, then undeclared
-/// repositories by `owner/name`. Returns at most `limit + 1` rows.
+/// each family by provider id. A family's readable versions, selected
+/// version, highest-precedence version, selected bindings and readiness are
+/// computed in SQL, and the filters apply before the `LIMIT`. The count
+/// covers every row the filters keep, ignoring the cursor. Families come
+/// first by name, then undeclared repositories by `owner/name`. Returns at
+/// most `limit + 1` rows.
 ///
 /// # Errors
-/// Returns `WYRD_REGISTRY_503_REGISTRY_UNAVAILABLE` when the read fails.
+/// Returns `WYRD_REGISTRY_503_REGISTRY_UNAVAILABLE` when a read fails.
 #[tracing::instrument(skip(conn, query), fields(tenant_id = %conn.data_tenant_id(), limit = query.limit))]
 pub async fn list_repositories(
     conn: &mut TenantConn<'_>,
     query: &RepositoryListQuery,
 ) -> Result<RepositoryListPage, WyrdError> {
+    let mut page = repository_rows(query);
+    page.push(
+        " SELECT undeclared, sort_key, name, repository_id, full_name, versions, \
+                selected_version, opens, bindings, readiness FROM filtered",
+    );
+    if let Some((undeclared, key)) = &query.after {
+        page.push(" WHERE (undeclared, sort_key) > (")
+            .push_bind(*undeclared)
+            .push(", ")
+            .push_bind(key.clone())
+            .push(")");
+    }
+    page.push(" ORDER BY undeclared, sort_key LIMIT ")
+        .push_bind(i64::from(query.limit) + 1);
+    let rows = page
+        .build_query_as::<RepositoryListRow>()
+        .fetch_all(&mut **conn.transaction())
+        .await
+        .map_err(registry_db_error)?;
+    let mut counted = repository_rows(query);
+    counted.push(" SELECT count(*) FROM filtered");
+    let (total,): (i64,) = counted
+        .build_query_as()
+        .fetch_one(&mut **conn.transaction())
+        .await
+        .map_err(registry_db_error)?;
+    Ok(RepositoryListPage { rows, total })
+}
+
+/// The `WITH` clause naming `filtered`: every Repository row `query`'s
+/// visibility and filters keep, before its cursor.
+fn repository_rows(query: &RepositoryListQuery) -> QueryBuilder<Postgres> {
     let mut qb: QueryBuilder<Postgres> = QueryBuilder::new(
         "WITH reach AS (\
            SELECT r->>'repository_id' AS repository_id, min(r->>'full_name') AS full_name \
              FROM wyrd.github_installations g, jsonb_array_elements(g.repositories) r \
             GROUP BY 1), \
-         family AS (\
-           SELECT name, count(*) AS versions, \
-                  (array_agg(version ORDER BY version_major DESC, version_minor DESC, \
-                     version_patch DESC, version_is_prerelease, version DESC))[1] AS newest, \
-                  min(version) FILTER (WHERE selected_at IS NOT NULL) AS selected_version, \
-                  (array_agg(spec->>'repository_id' ORDER BY created_at))[1] AS repository_id, \
-                  coalesce(max(jsonb_array_length(coalesce(spec->'verified_by', '[]'::jsonb))) \
-                     FILTER (WHERE selected_at IS NOT NULL), 0)::bigint AS bindings \
+         version AS (\
+           SELECT name, version, version_precedence, card_uid, created_at, selected_at, \
+                  spec->>'repository_id' AS repository_id, \
+                  jsonb_array_length(coalesce(spec->'verified_by', '[]'::jsonb)) AS bindings \
              FROM wyrd.cards WHERE kind = 'Repository' AND status <> 'deleted'",
     );
     if let Some(visible) = &query.visible {
         push_visible(&mut qb, visible);
     }
     qb.push(
-        " GROUP BY name), \
+        "), \
+         family AS (\
+           SELECT name, count(*) AS versions, \
+                  min(version) FILTER (WHERE selected_at IS NOT NULL) AS selected_version, \
+                  coalesce(max(bindings) FILTER (WHERE selected_at IS NOT NULL), 0)::bigint \
+                    AS bindings \
+             FROM version GROUP BY name), \
+         highest AS (\
+           SELECT DISTINCT ON (name) name, version \
+             FROM version ORDER BY name, version_precedence DESC, card_uid DESC), \
+         identity AS (\
+           SELECT DISTINCT ON (name) name, repository_id \
+             FROM version ORDER BY name, created_at, card_uid), \
          entry AS (\
-           SELECT false AS undeclared, f.name AS sort_key, f.name, f.repository_id, r.full_name, \
-                  f.versions, f.selected_version, coalesce(f.selected_version, f.newest) AS opens, \
+           SELECT false AS undeclared, f.name AS sort_key, f.name, i.repository_id, r.full_name, \
+                  f.versions, f.selected_version, coalesce(f.selected_version, h.version) AS opens, \
                   f.bindings \
-             FROM family f LEFT JOIN reach r ON r.repository_id = f.repository_id \
+             FROM family f JOIN highest h USING (name) JOIN identity i USING (name) \
+             LEFT JOIN reach r ON r.repository_id = i.repository_id \
            UNION ALL \
            SELECT true, coalesce(r.full_name, r.repository_id), NULL, r.repository_id, \
                   r.full_name, 0, NULL, NULL, 0 \
              FROM reach r WHERE ",
     );
     qb.push_bind(query.undeclared).push(
-        " AND NOT EXISTS (SELECT 1 FROM family f WHERE f.repository_id = r.repository_id)), \
+        " AND NOT EXISTS (SELECT 1 FROM version v WHERE v.repository_id = r.repository_id)), \
          graded AS (\
            SELECT *, CASE WHEN undeclared THEN 'undeclared' \
                           WHEN selected_version IS NULL THEN 'unselected' \
                           WHEN full_name IS NULL THEN 'inactive' \
                           WHEN bindings = 0 THEN 'none' ELSE 'ready' END AS readiness \
              FROM entry), \
-         page AS (\
-           SELECT undeclared, sort_key, name, repository_id, full_name, versions, \
-                  selected_version, opens, bindings, readiness \
-             FROM graded WHERE TRUE",
+         filtered AS (SELECT * FROM graded WHERE TRUE",
     );
     if let Some(text) = query.query.as_deref().filter(|text| !text.is_empty()) {
         qb.push(" AND strpos(lower(coalesce(name, '') || ' ' || coalesce(full_name, '')), lower(")
@@ -427,48 +449,12 @@ pub async fn list_repositories(
     if query.reachable {
         qb.push(" AND full_name IS NOT NULL");
     }
-    if let Some((undeclared, key)) = &query.after {
-        qb.push(" AND (undeclared, sort_key) > (")
-            .push_bind(*undeclared)
-            .push(", ")
-            .push_bind(key.clone())
-            .push(")");
-    }
-    qb.push(" ORDER BY undeclared, sort_key LIMIT ")
-        .push_bind(i64::from(query.limit) + 1)
-        .push(
-            ") SELECT page.*, counted.total \
-               FROM (SELECT count(*) AS total FROM graded) counted \
-               LEFT JOIN page ON TRUE ORDER BY page.undeclared, page.sort_key",
-        );
-    let counted = qb
-        .build_query_as::<CountedRow>()
-        .fetch_all(&mut **conn.transaction())
-        .await
-        .map_err(registry_db_error)?;
-    let total = counted.first().map_or(0, |row| row.total);
-    let rows = counted
-        .into_iter()
-        .filter_map(|row| {
-            Some(RepositoryListRow {
-                undeclared: row.undeclared?,
-                sort_key: row.sort_key?,
-                name: row.name,
-                repository_id: row.repository_id,
-                full_name: row.full_name,
-                versions: row.versions?,
-                selected_version: row.selected_version,
-                opens: row.opens,
-                bindings: row.bindings?,
-                readiness: row.readiness?,
-            })
-        })
-        .collect();
-    Ok(RepositoryListPage { rows, total })
+    qb.push(")");
+    qb
 }
 
 #[cfg(test)]
-mod pg_tests {
+pub(super) mod pg_tests {
     use std::sync::{Mutex, OnceLock};
     use std::thread::ThreadId;
 
@@ -535,7 +521,7 @@ mod pg_tests {
     ///
     /// # Panics
     /// Panics when another global subscriber is already installed.
-    async fn capture<T>(work: impl Future<Output = T>) -> (T, Vec<String>) {
+    pub(crate) async fn capture<T>(work: impl Future<Output = T>) -> (T, Vec<String>) {
         let capture = STATEMENTS.get_or_init(|| {
             let capture: &'static StatementCapture = Box::leak(Box::default());
             tracing::subscriber::set_global_default(tracing_subscriber::registry().with(capture))
@@ -558,7 +544,7 @@ mod pg_tests {
     ///
     /// # Panics
     /// Panics when the insert fails.
-    async fn seed(
+    pub(crate) async fn seed(
         fixture: &PgFixture,
         kind: &str,
         name: &str,
@@ -596,7 +582,7 @@ mod pg_tests {
     ///
     /// # Panics
     /// Panics when the statement fails.
-    async fn superuser(fixture: &PgFixture, sql: &str) {
+    pub(crate) async fn superuser(fixture: &PgFixture, sql: &str) {
         let superuser = fixture.superuser_pool().expect("superuser pool");
         let mut seed = superuser.begin().await.expect("seed transaction");
         sqlx::query("SET LOCAL session_replication_role = replica")
@@ -1064,7 +1050,7 @@ mod pg_tests {
     }
 
     /// Every plan node of `plan`, depth first.
-    fn nodes(plan: &Value) -> Vec<&Value> {
+    pub(crate) fn nodes(plan: &Value) -> Vec<&Value> {
         let mut all = Vec::new();
         let mut stack = vec![&plan[0]["Plan"]];
         while let Some(node) = stack.pop() {
@@ -1327,14 +1313,15 @@ mod pg_tests {
     }
 
     /// Repository families, their selected policy, full name and bindings,
-    /// and the reachable repositories no Card names arrive in one statement,
-    /// filtered and paged in SQL.
+    /// and the reachable repositories no Card names arrive in one page
+    /// statement and one count statement, filtered and paged in SQL; the
+    /// count covers every row the filters keep, whatever the cursor.
     ///
     /// # Panics
     /// Panics when the fixture cannot start or a page returns other rows or
     /// statements.
     #[tokio::test]
-    async fn repository_listing_joins_selection_access_and_bindings_in_one_statement() {
+    async fn repository_listing_pages_and_counts_the_filtered_rows() {
         let fixture = PgFixture::start().await.expect("fixture starts");
         let bound = serde_json::json!({ "repository_id": "1", "verified_by": [{}, {}] });
         seed(
@@ -1365,15 +1352,17 @@ mod pg_tests {
             serde_json::json!({ "repository_id": "2", "verified_by": [] }),
         )
         .await;
-        seed(
-            &fixture,
-            "Repository",
-            "lost",
-            "1.0.0",
-            "active",
-            serde_json::json!({ "repository_id": "9" }),
-        )
-        .await;
+        for version in ["1.9.0", "1.10.0"] {
+            seed(
+                &fixture,
+                "Repository",
+                "lost",
+                version,
+                "active",
+                serde_json::json!({ "repository_id": "9" }),
+            )
+            .await;
+        }
         superuser(
             &fixture,
             &format!("UPDATE wyrd.cards SET selected_at = now(), selection_occurrence = card_uid WHERE card_uid = '{selected}'"),
@@ -1400,7 +1389,11 @@ mod pg_tests {
         let (listing, statements) = capture(list_repositories(&mut conn, &all)).await;
         let listing = listing.expect("listing reads");
         let rows = &listing.rows;
-        assert_eq!(statements.len(), 1, "{statements:?}");
+        assert_eq!(
+            statements.len(),
+            2,
+            "one page and one count: {statements:?}"
+        );
         let shape: Vec<_> = rows
             .iter()
             .map(|row| {
@@ -1419,7 +1412,7 @@ mod pg_tests {
             shape,
             vec![
                 (Some("api"), None, 1, None, Some("1.0.0"), 0, "unselected"),
-                (Some("lost"), None, 1, None, Some("1.0.0"), 0, "unselected"),
+                (Some("lost"), None, 2, None, Some("1.10.0"), 0, "unselected"),
                 (
                     Some("web"),
                     Some("acme/web"),
@@ -1461,7 +1454,7 @@ mod pg_tests {
         };
         let (beyond, statements) = capture(list_repositories(&mut conn, &past)).await;
         let beyond = beyond.expect("a page past the last row");
-        assert_eq!(statements.len(), 1, "{statements:?}");
+        assert_eq!(statements.len(), 2, "{statements:?}");
         assert!(beyond.rows.is_empty());
         assert_eq!(
             beyond.total, 5,
@@ -1485,10 +1478,11 @@ mod pg_tests {
         };
         let named = list_repositories(&mut conn, &searched)
             .await
-            .expect("search")
-            .rows;
+            .expect("search");
+        assert_eq!(named.total, 1, "the count covers only matching rows");
         assert_eq!(
             named
+                .rows
                 .iter()
                 .map(|row| row.name.as_deref())
                 .collect::<Vec<_>>(),
@@ -1499,27 +1493,17 @@ mod pg_tests {
             readiness: Some(vec!["inactive", "none", "unselected"]),
             ..all.clone()
         };
-        assert_eq!(
-            list_repositories(&mut conn, &inactive)
-                .await
-                .expect("show")
-                .rows
-                .len(),
-            2
-        );
+        let shown = list_repositories(&mut conn, &inactive).await.expect("show");
+        assert_eq!((shown.rows.len(), shown.total), (2, 2));
 
         let reachable = RepositoryListQuery {
             reachable: true,
             ..all.clone()
         };
-        assert_eq!(
-            list_repositories(&mut conn, &reachable)
-                .await
-                .expect("reachable")
-                .rows
-                .len(),
-            3
-        );
+        let reached = list_repositories(&mut conn, &reachable)
+            .await
+            .expect("reachable");
+        assert_eq!((reached.rows.len(), reached.total), (3, 3));
 
         let cards_only = RepositoryListQuery {
             undeclared: false,
@@ -1556,8 +1540,9 @@ mod pg_tests {
 
     /// 500 Repository families, each with its older version selected beside
     /// a newer one, page through in 50-row pages past the old 50-family and
-    /// 500-version caps: each page is one statement, and every family keeps
-    /// its selected version, full name and selected binding count.
+    /// 500-version caps: each page is one page and one count statement, and
+    /// every family keeps its selected version, full name and selected
+    /// binding count.
     ///
     /// # Panics
     /// Panics when seeding fails or a page returns other rows or statements.
@@ -1604,7 +1589,7 @@ mod pg_tests {
         loop {
             let (page, statements) = capture(list_repositories(&mut conn, &query)).await;
             let page = page.expect("page reads");
-            assert_eq!(statements.len(), 1, "{statements:?}");
+            assert_eq!(statements.len(), 2, "{statements:?}");
             assert_eq!(page.total, 500);
             let mut page = page.rows;
             let more = page.len() > 50;

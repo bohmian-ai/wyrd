@@ -5,6 +5,7 @@ use std::sync::Arc;
 use std::time::Duration as StdDuration;
 
 use base64::Engine;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use tokio::sync::Semaphore;
@@ -36,8 +37,8 @@ use wyrd_spec::metadata::{Annotations, Labels};
 use wyrd_spec::reference::{CardRef, CardRefIdentity, InlineableRef, scope_child_card_refs};
 use wyrd_spec::registry::{
     ArtifactInventoryResponse, ArtifactManifestEntry, CardDeclarationOutcome,
-    CardInventoryResponse, CardKindCount, CardLifecycleStatus, CardSubmission, CardSummary,
-    CardUploadEntry, CardUploadPlan, DeclarationOperationId, DeclarationOutcomeKind,
+    CardInventoryResponse, CardKindCount, CardLifecycleStatus, CardListOrder, CardSubmission,
+    CardSummary, CardUploadEntry, CardUploadPlan, DeclarationOperationId, DeclarationOutcomeKind,
     DeclarationReplaySeed, DeclareCardRequest, DeclareCardResponse, DeleteCardResponse,
     GetCardResponse, ListCardsRequest, ListCardsResponse, ListVersionsResponse,
     RelativeArtifactPath, StoredArtifactEntry, canonical_artifact_manifest_hash,
@@ -51,8 +52,8 @@ use wyrd_sql::CardStatus;
 use wyrd_sql::TenantConn;
 use wyrd_sql::queries::cards::{
     CardArtifactManifestRow, CardDeclarationOperationRow, CardDeleteState,
-    CardManifestCompletionRow, CardQuery, CardReconcileClaim, ListCursor, NewCardRow,
-    NewDeclarationOperation, RECONCILE_KIND_BLOB, RECONCILE_KIND_CLEANUP,
+    CardManifestCompletionRow, CardQuery, CardReconcileClaim, ListCursor, ListOrder, ListPosition,
+    NewCardRow, NewDeclarationOperation, RECONCILE_KIND_BLOB, RECONCILE_KIND_CLEANUP,
     RECONCILE_KIND_FINALIZATION, RepositorySelection, Resolution, SubmittedCardIdentity,
     activate_card, card_inventory, commit_declaration_operation, declaration_request_hash,
     fail_card, find_card_by_ref, get_card_by_uid as sql_get_card_by_uid,
@@ -74,7 +75,7 @@ use wyrd_sql::queries::storage::multipart_uploads;
 use wyrd_sql::queries::verification::{
     BindingActivation, FrozenTarget, NewBinding, owner_binding_ids, project_bindings,
 };
-use wyrd_sql::row_types::cards::{CardRow, ParsedCardRow};
+use wyrd_sql::row_types::cards::{CardSummaryRow, ParsedCardRow};
 use wyrd_storage::service::{reconcile_upload, upload_abort, upload_init};
 use wyrd_storage::tenant_path;
 use wyrd_storage::{ObjectAcks, StorageError};
@@ -97,10 +98,27 @@ use crate::state::{AppState, registry_db_error};
 
 const DEFAULT_LIST_LIMIT: u32 = 50;
 
+/// The decoded `ListCardsRequest.cursor`: the last row a page showed, in the
+/// key of the order that listed it. A registration cursor keeps its original
+/// `{created_at, card_uid}` shape; a version cursor carries the private
+/// precedence bytes instead.
 #[derive(Debug, Deserialize, Serialize)]
-struct CardListCursor {
-    created_at: DateTime<Utc>,
-    card_uid: CardUid,
+#[serde(untagged)]
+enum CardListCursor {
+    /// A `version_desc` position.
+    Version {
+        /// URL-safe base64 of the row's `version_precedence`.
+        precedence: String,
+        /// The row's Card UID.
+        card_uid: CardUid,
+    },
+    /// A `registration_asc` position.
+    Registration {
+        /// The row's registration time.
+        created_at: DateTime<Utc>,
+        /// The row's Card UID.
+        card_uid: CardUid,
+    },
 }
 
 /// Load a fully hydrated Card by its tenant-scoped UID.
@@ -251,7 +269,9 @@ pub async fn list_card_versions(
 /// # Errors
 /// Returns `WYRD_REGISTRY_400_LIST_LIMIT_OUT_OF_RANGE` for a negative or
 /// oversized limit, `WYRD_REGISTRY_400_INVALID_CARD_SPEC` for an undecodable
-/// cursor, `WYRD_REGISTRY_400_INVALID_VERSION_BLOCK` for an invalid version
+/// cursor or one another order issued, `WYRD_SPEC_400_VALIDATION` for
+/// `version_desc` without a kind and name,
+/// `WYRD_REGISTRY_400_INVALID_VERSION_BLOCK` for an invalid version
 /// range, the query errors of an invalid metadata filter or cursor mismatch,
 /// registry unavailability when the connection, read, or commit fails, and
 /// the decode errors of [`summary_from_row`].
@@ -285,6 +305,10 @@ pub async fn list_cards(
         filter: request.filter,
         include_prerelease: request.include_prerelease,
         visible,
+        order: match request.order.unwrap_or_default() {
+            CardListOrder::RegistrationAsc => ListOrder::Registration,
+            CardListOrder::VersionDesc => ListOrder::VersionDesc,
+        },
     };
     let mut conn = state.registry_tenant_conn(caller.data_tenant_id).await?;
     let page = query_cards(&mut conn, &query, cursor).await?;
@@ -664,19 +688,11 @@ fn verify_card_hashes(
 /// or name no longer decodes, `WYRD_REGISTRY_400_INVALID_VERSION_BLOCK` for a
 /// stored version that no longer parses, and the Card UID error for an invalid
 /// stored UID.
-pub(crate) fn summary_from_row(row: &CardRow) -> Result<CardSummary, WyrdError> {
+pub(crate) fn summary_from_row(row: &CardSummaryRow) -> Result<CardSummary, WyrdError> {
     let status = CardStatus::from_db_str(&row.status)
         .map_err(|error| WyrdError::registry_invalid_card_spec(error.to_string()))?;
     let kind = CardKind::from_wire_name(&row.kind)
         .ok_or_else(|| WyrdError::registry_invalid_card_spec("stored Card kind is invalid"))?;
-    let description = (kind == CardKind::Service)
-        .then(|| {
-            row.spec
-                .get("description")
-                .and_then(serde_json::Value::as_str)
-        })
-        .flatten()
-        .map(str::to_owned);
     Ok(CardSummary {
         card_uid: CardUid::from_uuid(row.card_uid).map_err(WyrdError::from_card_uid_error)?,
         kind,
@@ -688,7 +704,7 @@ pub(crate) fn summary_from_row(row: &CardRow) -> Result<CardSummary, WyrdError> 
             .map_err(|error| WyrdError::registry_invalid_version_block(error.to_string()))?,
         spec_hash: row.spec_hash.clone(),
         artifact_hash: row.artifact_hash.clone(),
-        description,
+        description: row.description.clone(),
         status: lifecycle_status(status),
         created_at: row.created_at,
         updated_at: row.updated_at,
@@ -706,37 +722,65 @@ fn sql_status(status: CardLifecycleStatus) -> CardStatus {
     }
 }
 
+/// Decode a `ListCardsRequest.cursor` into the position it continues after.
+///
+/// # Errors
+/// Returns `WYRD_REGISTRY_400_INVALID_CARD_SPEC` when the cursor is not
+/// base64, not a cursor payload, or carries undecodable precedence bytes.
 fn decode_list_cursor(value: Option<&str>, limit: u32) -> Result<ListCursor, WyrdError> {
     let Some(value) = value else {
-        return Ok(ListCursor {
-            after_created_at: None,
-            after_uid: None,
-            limit,
-        });
+        return Ok(ListCursor { after: None, limit });
     };
-    let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+    let bytes = URL_SAFE_NO_PAD
         .decode(value)
         .map_err(|_| WyrdError::registry_invalid_card_spec("cursor is not valid base64"))?;
     let token: CardListCursor = serde_json::from_slice(&bytes)
         .map_err(|_| WyrdError::registry_invalid_card_spec("cursor payload is invalid"))?;
+    let after = match token {
+        CardListCursor::Registration {
+            created_at,
+            card_uid,
+        } => ListPosition::Registration {
+            created_at,
+            uid: card_uid,
+        },
+        CardListCursor::Version {
+            precedence,
+            card_uid,
+        } => ListPosition::Version {
+            precedence: URL_SAFE_NO_PAD
+                .decode(precedence)
+                .map_err(|_| WyrdError::registry_invalid_card_spec("cursor payload is invalid"))?,
+            uid: card_uid,
+        },
+    };
     Ok(ListCursor {
-        after_created_at: Some(token.created_at),
-        after_uid: Some(token.card_uid),
+        after: Some(after),
         limit,
     })
 }
 
+/// Encode the next-page position of a list page as its opaque cursor.
+///
+/// # Errors
+/// Returns an internal error when the page carries no position or the
+/// cursor cannot serialize.
 fn encode_list_cursor(cursor: &ListCursor) -> Result<String, WyrdError> {
-    let (Some(created_at), Some(card_uid)) = (cursor.after_created_at, cursor.after_uid.clone())
-    else {
-        return Err(WyrdError::internal("next card cursor is incomplete"));
+    let token = match cursor.after.clone() {
+        Some(ListPosition::Registration { created_at, uid }) => CardListCursor::Registration {
+            created_at,
+            card_uid: uid,
+        },
+        Some(ListPosition::Version { precedence, uid }) => CardListCursor::Version {
+            precedence: URL_SAFE_NO_PAD.encode(precedence),
+            card_uid: uid,
+        },
+        None => return Err(WyrdError::internal("next card cursor is incomplete")),
     };
-    let bytes = serde_json::to_vec(&CardListCursor {
-        created_at,
-        card_uid,
-    })
-    .map_err(|error| WyrdError::internal(format!("card cursor serialization failed: {error}")))?;
-    Ok(base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes))
+    let bytes = serde_json::to_vec(&token).map_err(|error| {
+        WyrdError::internal(format!("card cursor serialization failed: {error}"))
+    })?;
+    Ok(URL_SAFE_NO_PAD.encode(bytes))
 }
 
 /// Deterministic request plan produced before the write transaction opens.

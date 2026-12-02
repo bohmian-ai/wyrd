@@ -1027,6 +1027,7 @@ async fn a_family_bound_viewer_reads_only_that_family() {
             include_prerelease: false,
             limit: None,
             cursor: None,
+            order: None,
         })
         .await
         .expect("Alice lists Verifiers");
@@ -1317,6 +1318,7 @@ async fn group_custom_and_exact_version_bindings_scope_reads() {
                 include_prerelease: false,
                 limit: None,
                 cursor: None,
+                order: None,
             })
             .await
             .expect("Verifiers list")
@@ -1548,6 +1550,7 @@ async fn the_card_inventory_counts_only_readable_versions() {
             include_prerelease: true,
             limit: Some(200),
             cursor: None,
+            order: None,
         })
         .await
         .expect("the administrator lists Verifiers");
@@ -1945,6 +1948,7 @@ async fn scoped_editors_change_only_the_cards_they_cover() {
             include_prerelease: false,
             limit: None,
             cursor: None,
+            order: None,
         })
         .await
         .expect("Cards list");

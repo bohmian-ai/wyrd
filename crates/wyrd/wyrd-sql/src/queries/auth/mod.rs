@@ -68,9 +68,10 @@ pub use login_state::{
     insert_github_login_state, insert_login_state, insert_social_login_state,
 };
 pub use principal_directory::{
-    AssignablePrincipalRow, PrincipalChoiceRow, PrincipalFilter, PrincipalStatusCountsRow,
-    assignable_principal, count_assignable_principals, list_assignable_principals,
-    list_principal_choices,
+    AccessCountsRow, AssignablePrincipalRow, PrincipalAssignmentRow, PrincipalChoiceRow,
+    PrincipalFilter, PrincipalStatusCountsRow, access_counts, assignable_principal,
+    count_assignable_principals, first_identity_issuers, list_assignable_principals,
+    list_principal_choices, principal_assignments,
 };
 pub use refresh_tokens::{
     consume_active_refresh, insert_human_refresh_token, lock_refresh_family, refresh_by_hash,
@@ -78,16 +79,16 @@ pub use refresh_tokens::{
 };
 pub use revocation::{suspend_service_account_principal, suspend_user_principal};
 pub use role_bindings::{
-    AUTHORIZATION_CHANNEL, MembershipRow, RoleBindingRow, ScopeBindingRow, SubjectColumns,
-    advance_authorization_revision, current_authorization_revision, delete_group,
-    delete_group_membership, delete_role_binding, delete_scope_binding, insert_group,
-    insert_group_membership, insert_role_binding, insert_role_bindings, list_group_memberships,
-    list_groups, list_role_bindings, list_scope_bindings, replace_idp_user_bindings,
-    subject_scopes,
+    AUTHORIZATION_CHANNEL, AccountGrantRow, MembershipRow, RoleBindingRow, ScopeBindingRow,
+    SubjectColumns, account_contributions, account_grant_page, advance_authorization_revision,
+    current_authorization_revision, delete_group, delete_group_membership, delete_role_binding,
+    delete_scope_binding, insert_group, insert_group_membership, insert_role_binding,
+    insert_role_bindings, list_group_memberships, list_groups, list_role_bindings,
+    list_scope_bindings, replace_idp_user_bindings, subject_scopes,
 };
 pub use roles::{
-    RoleListRow, RoleRow, delete_role, insert_role, list_roles, role_by_id, role_by_name,
-    roles_by_name, set_role_description,
+    RoleRow, RoleSelection, delete_role, insert_role, role_by_id, role_by_name, role_holder_counts,
+    role_page, role_total, roles_by_name, set_role_description,
 };
 pub use service_accounts::{
     ApiKeyLookupRow, ApiKeyOwner, ApiKeyStatus, ServiceAccountPrincipalRow, api_key_by_prefix,
@@ -98,7 +99,7 @@ pub use service_accounts::{
 };
 pub use trusted_issuers::{
     TrustedIssuerWrite, delete_trusted_issuer, insert_trusted_issuer, swap_trusted_issuer_secret,
-    trusted_issuer_by_url, trusted_issuer_exists, trusted_issuers_for_tenant,
+    trusted_issuer_by_url, trusted_issuer_exists, trusted_issuer_page, trusted_issuers_for_tenant,
     upsert_trusted_issuer,
 };
 pub use user_identities::{

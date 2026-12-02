@@ -204,6 +204,56 @@ test("a built in role refuses a new description", async () => {
   ).rejects.toMatchObject({ code: "WYRD_SPEC_400_VALIDATION" });
 });
 
+test("roles page by name prefix and resolve beyond the first page", async () => {
+  const principals = await Principals.connect();
+  const names = Array.from({ length: 55 }, (_, index) => `zz_page_${String(index).padStart(2, "0")}`);
+  for (const name of names) {
+    await principals.putRole(name, { operations: READS });
+  }
+
+  const first = await principals.roles({ q: "ZZ_PAGE_" });
+  expect(first.roles).toHaveLength(50);
+  const after = first.next_cursor ?? undefined;
+  expect(after).toBeDefined();
+  const rest = await principals.roles({ q: "zz_page_", after });
+  expect([...first.roles, ...rest.roles].map((role) => role.name)).toEqual(names);
+  expect(rest.next_cursor).toBeNull();
+
+  await expect(principals.roles({ q: "zz_", after })).rejects.toMatchObject({ code: "WYRD_SPEC_400_VALIDATION" });
+
+  const exact = await principals.roles({ name: "zz_page_54" });
+  expect(exact.roles.map((role) => role.name)).toEqual(["zz_page_54"]);
+  const edited = await principals.putRole("zz_page_54", {
+    operations: READS,
+    description: "Edited beyond the first page",
+  });
+  expect(edited.description).toBe("Edited beyond the first page");
+});
+
+test("every grant page carries the complete permissions", async () => {
+  const { principal } = await issue("paged-grants");
+  const principals = await Principals.connect();
+  await principals.putRole("paged_reader", { operations: READS });
+  for (let family = 0; family < 50; family += 1) {
+    await principals.bind({
+      subject: { principal: { id: principal, kind: "service" } },
+      role: "paged_reader",
+      scope: { card: { family: { kind: "Prompt", name: `ledger-${String(family).padStart(2, "0")}` } } },
+    });
+  }
+  await principals.bind(bindAll(principal, "service", "editor"));
+
+  const page = await principals.access(principal);
+  expect(page.grants).toHaveLength(50);
+  expect(page.grants.map((grant) => grant.role)).not.toContain("editor");
+  const later = await principals.access(principal, { after: page.next_cursor ?? undefined });
+  expect(later.next_cursor).toBeNull();
+  const editor = later.grants.at(-1);
+  expect(editor?.role).toBe("editor");
+  expect(later.permissions).toEqual(page.permissions);
+  expect(page.permissions).toEqual(expect.arrayContaining([...(editor?.permissions ?? [])]));
+});
+
 test("users manage personal keys", async ({ server }) => {
   const ceiling = ["personal_credentials:write", "cards:read", "personal_credentials:read"];
   const [user, key] = server.bootstrapUserKey(["editor"], "keeper", ceiling) as [string, string];

@@ -14,9 +14,9 @@ use std::process::ExitCode;
 
 use clap::{Args, Subcommand};
 use wyrd_spec::auth::{
-    AccessSummary, BindingSubject, CardPermissionScope, CreateGroupRequest,
+    AccessQuery, AccessSummary, BindingSubject, CardPermissionScope, CreateGroupRequest,
     CreateRoleBindingRequest, GroupView, Operation, Permission, PermissionScope, PutRoleRequest,
-    RoleBindingQuery, RoleBindingView, ScopedRoleAssignment,
+    RoleBindingQuery, RoleBindingView, RoleQuery, ScopedRoleAssignment,
 };
 use wyrd_spec::envelope::CardKind;
 use wyrd_spec::ids::{AccessGroupId, CardName, CardUid, RoleBindingId};
@@ -39,8 +39,8 @@ pub enum AccessCommand {
     Revoke(BindingArgs),
     /// List bindings, optionally for one account, group, or role.
     Bindings(BindingsArgs),
-    /// List every role and its operations.
-    Roles(EndpointArgs),
+    /// List one page of roles and their operations, in name order.
+    Roles(RolesArgs),
     /// Create or replace a custom role; requires tenant administration.
     PutRole(PutRoleArgs),
     /// Delete an unbound custom role; requires tenant administration.
@@ -65,12 +65,34 @@ pub struct EndpointArgs {
     pub endpoint: TenantEndpoint,
 }
 
+/// One page of roles.
+#[derive(Debug, Args)]
+pub struct RolesArgs {
+    /// Only roles whose name starts with this text, case-insensitively.
+    #[arg(long, value_name = "TEXT", conflicts_with = "name")]
+    pub q: Option<String>,
+    /// Exactly the role with this name.
+    #[arg(long, value_name = "ROLE", conflicts_with = "after")]
+    pub name: Option<String>,
+    /// The previous page's `next_cursor`, from the same `--q`; the first
+    /// page when absent.
+    #[arg(long, value_name = "CURSOR")]
+    pub after: Option<String>,
+    /// Deployment; the credential comes from the ambient chain.
+    #[command(flatten)]
+    pub endpoint: TenantEndpoint,
+}
+
 /// One account.
 #[derive(Debug, Args)]
 pub struct ShowArgs {
     /// Account to summarize.
     #[arg(long, value_name = "UUID")]
     pub principal: String,
+    /// The previous page's `next_cursor` for this account; the first page of
+    /// grants when absent.
+    #[arg(long, value_name = "CURSOR")]
+    pub after: Option<String>,
     /// Deployment; the credential comes from the ambient chain.
     #[command(flatten)]
     pub endpoint: TenantEndpoint,
@@ -252,7 +274,8 @@ pub async fn dispatch(command: AccessCommand) -> Result<ExitCode, WyrdCliError> 
         AccessCommand::Grant(args) => &args.endpoint,
         AccessCommand::Revoke(args) => &args.endpoint,
         AccessCommand::Bindings(args) => &args.endpoint,
-        AccessCommand::Roles(args) | AccessCommand::Groups(args) => &args.endpoint,
+        AccessCommand::Roles(args) => &args.endpoint,
+        AccessCommand::Groups(args) => &args.endpoint,
         AccessCommand::PutRole(args) => &args.endpoint,
         AccessCommand::DeleteRole(args) => &args.endpoint,
         AccessCommand::CreateGroup(args) => &args.endpoint,
@@ -263,7 +286,10 @@ pub async fn dispatch(command: AccessCommand) -> Result<ExitCode, WyrdCliError> 
     match command {
         AccessCommand::Show(args) => {
             let summary = principals
-                .access(&principal_id(&args.principal)?)
+                .access(
+                    &principal_id(&args.principal)?,
+                    &AccessQuery { after: args.after },
+                )
                 .await
                 .map_err(server)?;
             print_summary(&summary);
@@ -309,8 +335,16 @@ pub async fn dispatch(command: AccessCommand) -> Result<ExitCode, WyrdCliError> 
                 print_binding(&binding);
             }
         }
-        AccessCommand::Roles(_) => {
-            for role in principals.roles().await.map_err(server)?.roles {
+        AccessCommand::Roles(args) => {
+            let page = principals
+                .roles(&RoleQuery {
+                    q: args.q,
+                    name: args.name,
+                    after: args.after,
+                })
+                .await
+                .map_err(server)?;
+            for role in page.roles {
                 let operations: Vec<String> = role
                     .operations
                     .iter()
@@ -325,6 +359,9 @@ pub async fn dispatch(command: AccessCommand) -> Result<ExitCode, WyrdCliError> 
                     .collect();
                 let builtin = if role.builtin { "  builtin" } else { "" };
                 println!("{}  {}{builtin}", role.name, operations.join(","));
+            }
+            if let Some(cursor) = page.next_cursor {
+                println!("next_cursor: {cursor}");
             }
         }
         AccessCommand::PutRole(args) => {
@@ -447,6 +484,9 @@ fn print_summary(summary: &AccessSummary) {
             grant.role,
             scope_label(&grant.scope)
         );
+    }
+    if let Some(cursor) = &summary.next_cursor {
+        println!("next_cursor: {cursor}");
     }
     for permission in &summary.permissions {
         println!(

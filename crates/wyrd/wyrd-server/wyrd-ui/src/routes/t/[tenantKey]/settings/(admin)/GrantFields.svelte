@@ -1,48 +1,27 @@
 <!--
   The role and explicit scope of one grant, shared by the invitation and grant
-  forms. Roles show as a choice list with each Role's server description, or
-  as a select where space is short. The scope starts at the whole workspace;
-  any other scope asks for its references, and the server decides which of the
-  role's operations apply there.
+  forms. Roles come from the Role picker's server pages. The scope starts at
+  the whole workspace; any other scope asks for its references, and the server
+  decides which of the role's operations apply there.
 -->
 <script lang="ts">
-  import { untrack } from 'svelte';
-  import type { CardTypes } from 'wyrd-ai';
-  import { CARD_KINDS, SCOPE_TYPES, operationName } from '$lib/access';
+  import { CARD_KINDS, SCOPE_TYPES } from '$lib/access';
+  import RolePicker from './RolePicker.svelte';
   interface Props {
-    roles: readonly CardTypes.RoleView[];
     /** `choices` lists each Role with its description; `select` is one compact control. */
     pick?: 'choices' | 'select';
+    /** Roles this form may not grant. */
+    exclude?: readonly string[];
+    /** The Role chosen on opening, by exact name. */
+    initial?: string;
   }
-  let { roles, pick = 'select' }: Props = $props();
+  let { pick = 'select', exclude, initial }: Props = $props();
   const uid = $props.id();
-  // The first choice only: once the administrator picks, their pick stands.
-  let role = $state(untrack(() => (pick === 'choices' && roles.some((candidate) => candidate.name === 'viewer') ? 'viewer' : '')));
   let type = $state('all');
-  const chosen = $derived(roles.find((candidate) => candidate.name === role));
   const SCOPES = SCOPE_TYPES.map(([value, label]) => [value, value === 'all' ? 'The whole workspace' : label] as const);
 </script>
 
-{#if pick === 'choices'}
-  <fieldset class="field">
-    <legend>Role</legend>
-    {#each roles as candidate (candidate.name)}
-      <label class="check choice" class:on={role === candidate.name}>
-        <input type="radio" name="role" value={candidate.name} required bind:group={role} />
-        <span><b>{candidate.name}</b>{#if candidate.description}<br /><span class="muted">{candidate.description}</span>{/if}</span>
-      </label>
-    {/each}
-  </fieldset>
-{:else}
-  <div class="field">
-    <label for="{uid}-role">Role</label>
-    <select id="{uid}-role" class="app-input" name="role" required bind:value={role}>
-      <option value="" disabled>Choose a role</option>
-      {#each roles as candidate (candidate.name)}<option value={candidate.name}>{candidate.name}</option>{/each}
-    </select>
-    {#if chosen}<span class="hint" data-role-operations>{chosen.description ?? chosen.operations.map(operationName).join(', ')}</span>{/if}
-  </div>
-{/if}
+<RolePicker {pick} {exclude} {initial} />
 <div class="field">
   <label for="{uid}-scope">Applies to</label>
   <select id="{uid}-scope" class="app-input" name="scopeType" required bind:value={type}>
@@ -78,28 +57,3 @@
 {:else if type === 'tool'}
   <div class="field"><label for="{uid}-tool">Tool</label><input id="{uid}-tool" class="app-input mono" name="tool" required autocomplete="off" /></div>
 {/if}
-
-<style>
-  fieldset {
-    margin: 0;
-    padding: 0;
-    border: 0;
-  }
-  legend {
-    padding: 0 0 6px;
-    font-size: 13px;
-    font-weight: var(--weight-strong);
-  }
-  .choice {
-    padding: 10px 12px;
-    border: 1px solid var(--border);
-    border-radius: var(--r);
-  }
-  .choice.on {
-    border-color: var(--declare);
-  }
-  /* The browser's own radio margin, which the reset removes, aligns it with the role name. */
-  .choice input {
-    margin: 3px 3px 0 5px;
-  }
-</style>

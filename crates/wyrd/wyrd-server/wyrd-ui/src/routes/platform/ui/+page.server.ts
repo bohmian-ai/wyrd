@@ -1,6 +1,5 @@
 import { consoleChange } from '$lib/server/auth/platform-sessions';
 import { field } from '$lib/server/form';
-import type { ProviderView } from './providers/+page.server';
 import type { Actions, PageServerLoad } from './$types';
 
 /** Rust's deployment login settings; the challenge secret is write-only and never read. */
@@ -11,24 +10,27 @@ type LoginSettings = {
   signup_challenge: { site_key: string } | null;
 };
 
+/** `GET /platform/overview`: the deployment at a glance, counted by the server. */
+type Overview = {
+  active_workspaces: number;
+  providers_enabled: number;
+  providers_total: number;
+  mail_relay_configured: boolean;
+  login_settings: LoginSettings;
+};
+
 /**
- * The deployment at a glance, each figure from the platform endpoint that owns
- * it: workspaces, the shared sign-in providers and the mail relay, plus the
- * login and signup settings this page edits.
+ * The deployment at a glance in one read: active workspaces, the shared
+ * sign-in providers and the mail relay, plus the login and signup settings
+ * this page edits.
  */
 export const load: PageServerLoad = async ({ locals }) => {
-  const session = locals.platformSession!;
-  const [{ tenants }, { providers }, { relay }, settings] = await Promise.all([
-    session.json<{ tenants: { status: string }[] }>('GET', '/tenants'),
-    session.json<{ providers: ProviderView[] }>('GET', '/social/providers'),
-    session.json<{ relay: unknown }>('GET', '/mail'),
-    session.json<LoginSettings>('GET', '/login-settings')
-  ]);
+  const overview = await locals.platformSession!.json<Overview>('GET', '/overview');
   return {
-    workspaces: tenants.filter((tenant) => tenant.status === 'active').length,
-    providers: { enabled: providers.filter((p) => p.state === 'enabled').length, total: providers.length },
-    relay: relay !== null,
-    settings
+    workspaces: overview.active_workspaces,
+    providers: { enabled: overview.providers_enabled, total: overview.providers_total },
+    relay: overview.mail_relay_configured,
+    settings: overview.login_settings
   };
 };
 

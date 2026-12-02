@@ -33,6 +33,12 @@ export type Secret = {
 };
 /** `GET /v1/admin/trusted-issuers` item; the client secret is never returned. */
 type TrustedIssuerView = { issuer: string; client_id: string; client_auth: string };
+/** One page of an owner's redacted directory, with `after` for the next page. */
+type Page<K extends string, T> = Record<K, T[]> & { next?: string | null };
+/** Rows per Operator connection or trusted issuer page; the server caps a page at 200. */
+const PAGE = 100;
+/** Where each paged owner resumes, by the query key that carries it: provider keys, Operator connections, trusted issuers. */
+export type Resume = { after: string | null; operators: string | null; issuers: string | null };
 
 const OWNERS = { provider: 'Gateway provider keys', operator: 'Operator connections', oidc: 'Company SSO', issuer: 'Trusted issuers' } as const;
 const OPERATOR = { slack: ['Slack', 'Bot token'], pager_duty: ['PagerDuty', 'Integration key'], http: ['HTTP', 'Bearer token'] } as const;
@@ -125,8 +131,12 @@ function issuerRow(view: TrustedIssuerView): Secret {
  */
 export const load: PageServerLoad = async ({ locals, url }) => {
   const session = locals.browserSession;
-  if (!session) return { secrets: [], next: null, problems: [{ owner: 'provider' as Owner, label: OWNERS.provider, problem: problem('upstream') }] };
-  const paging: { next: string | null } = { next: null };
+  const paging: Resume = { after: null, operators: null, issuers: null };
+  if (!session) return { secrets: [], next: paging, problems: [{ owner: 'provider' as Owner, label: OWNERS.provider, problem: problem('upstream') }] };
+  const resume = (key: keyof Resume) => {
+    const after = url.searchParams.get(key);
+    return after ? `&after=${encodeURIComponent(after)}` : '';
+  };
   const owned = async (owner: Owner, rows: () => Promise<Secret[]>) => {
     try {
       return { owner, rows: await rows(), problem: null };
@@ -141,22 +151,29 @@ export const load: PageServerLoad = async ({ locals, url }) => {
     owned('provider', async () => {
       const after = url.searchParams.get('after');
       const page = await read<CardTypes.ProviderCredentialInventory>(session, `/admin/gateway/views/credentials${after ? `?after=${encodeURIComponent(after)}` : ''}`);
-      paging.next = page.next ?? null;
+      paging.after = page.next ?? null;
       const key = url.searchParams.get('key');
       const uses = [...page.credentials];
       if (key && !uses.some((use) => use.credential.name === key))
         uses.push(...(await read<CardTypes.ProviderCredentialInventory>(session, `/admin/gateway/views/credentials?name=${encodeURIComponent(key)}`)).credentials);
       return uses.map((use) => providerRow(use.credential, [...use.deployments]));
     }),
-    owned('operator', async () => (await read<CardTypes.OperatorConnectionView[]>(session, '/operator-connections')).map(operatorRow)),
+    // Operator connections and secret-holding trusted issuers: one bounded page each, resumed from its own key.
+    owned('operator', async () => {
+      const page = await read<Page<'connections', CardTypes.OperatorConnectionView>>(session, `/operator-connections?limit=${PAGE}${resume('operators')}`);
+      paging.operators = page.next ?? null;
+      return page.connections.map(operatorRow);
+    }),
     owned('oidc', async () => oidcRows(await read<Connections>(session, '/identity/oidc/connections'))),
-    owned('issuer', async () =>
-      (await read<TrustedIssuerView[]>(session, '/admin/trusted-issuers')).filter((view) => /^Secret(Basic|Post)$/.test(view.client_auth)).map(issuerRow)
-    )
+    owned('issuer', async () => {
+      const page = await read<Page<'issuers', TrustedIssuerView>>(session, `/admin/trusted-issuers?secret_only=true&limit=${PAGE}${resume('issuers')}`);
+      paging.issuers = page.next ?? null;
+      return page.issuers.map(issuerRow);
+    })
   ]);
   return {
     secrets: results.flatMap((result) => result.rows),
-    next: paging.next,
+    next: paging,
     problems: results.flatMap(({ owner, problem }) => (problem ? [{ owner, label: OWNERS[owner], problem: problem as WyrdProblem }] : []))
   };
 };

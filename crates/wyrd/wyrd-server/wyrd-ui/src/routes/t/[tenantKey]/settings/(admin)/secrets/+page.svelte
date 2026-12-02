@@ -12,7 +12,7 @@
   import Icon from '$lib/Icon.svelte';
   import Overlay from '$lib/Overlay.svelte';
   import Pill from '$lib/Pill.svelte';
-  import type { Secret } from './+page.server';
+  import type { Resume, Secret } from './+page.server';
   import type { PageProps } from './$types';
 
   let { data, form }: PageProps = $props();
@@ -24,6 +24,14 @@
   const revoking = $derived(find('confirm'));
   const adding = $derived(page.url.searchParams.get('drawer') === 'add');
   const denied = $derived(data.problems.length === 4 && data.problems.every(({ problem }) => problem.status === 403));
+  const MORE: Record<keyof Resume, string> = { after: 'More provider keys', operators: 'More Operator connections', issuers: 'More trusted issuers' };
+  /** This page's address with one owner resumed from `after`, every other owner's page kept. */
+  const more = (key: keyof Resume, after: string) => {
+    const query = new URLSearchParams(page.url.searchParams);
+    query.set(key, after);
+    return `${base}?${query}`;
+  };
+  const partial = $derived(Object.values(data.next).some(Boolean) ? ' · this page' : '');
   const STATE = { active: ['ok', 'Active'], revoked: ['off', 'Revoked'], disabled: ['off', 'Disabled'], candidate: ['info', 'Not on yet'] } as const;
   const PROVIDERS = [
     ['openai', 'OpenAI'],
@@ -65,8 +73,8 @@
   {/each}
 
   <div class="stats">
-    <div class="stat"><span class="v">{data.secrets.filter((secret) => secret.state === 'active').length}</span><span class="k">Active</span></div>
-    <div class="stat"><span class="v">{data.secrets.filter((secret) => secret.state === 'revoked').length}</span><span class="k">Revoked</span></div>
+    <div class="stat"><span class="v">{data.secrets.filter((secret) => secret.state === 'active').length}</span><span class="k">Active{partial}</span></div>
+    <div class="stat"><span class="v">{data.secrets.filter((secret) => secret.state === 'revoked').length}</span><span class="k">Revoked{partial}</span></div>
   </div>
 
   <!-- svelte-ignore a11y_no_noninteractive_tabindex -- a scrolling table must be reachable by keyboard -->
@@ -114,7 +122,10 @@
       </tbody>
     </table>
   </div>
-  {#if data.next}<p style="margin-top:12px"><a href="{base}?after={encodeURIComponent(data.next)}">More provider keys</a></p>{/if}
+  {#each Object.entries(MORE) as [key, label] (key)}
+    {@const after = data.next[key as keyof Resume]}
+    {#if after}<p style="margin-top:12px"><a href={more(key as keyof Resume, after)}>{label}</a></p>{/if}
+  {/each}
 {/if}
 
 {#if adding}

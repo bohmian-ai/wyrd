@@ -21,12 +21,13 @@ use wyrd_spec::analytics::{
     UpdateAnalyticsAssetRequest,
 };
 use wyrd_spec::auth::{
-    AbsoluteUrl, AccessSummary, CallbackQuery, CreateGroupRequest, CreateRoleBindingRequest,
-    CreateServicePrincipalRequest, CreateServicePrincipalResponse, CredentialListQuery,
-    CredentialListResponse, CurrentUserProfile, GatewayAccess, GroupList, IssuedCredential,
-    IssuerUrl, LoginInitResponse, PrincipalChoicePage, PrincipalChoiceQuery, PrincipalKindTag,
-    PrincipalPage, PrincipalQuery, PutRoleRequest, RevokePrincipalRequest, RoleBindingList,
-    RoleBindingQuery, RoleList, TokenAudience, TokenRequest, TokenResponse,
+    AbsoluteUrl, AccessCounts, AccessQuery, AccessSummary, CallbackQuery, CreateGroupRequest,
+    CreateRoleBindingRequest, CreateServicePrincipalRequest, CreateServicePrincipalResponse,
+    CredentialListQuery, CredentialListResponse, CurrentUserProfile, GatewayAccess, GroupList,
+    IssuedCredential, IssuerUrl, LoginInitResponse, PrincipalChoicePage, PrincipalChoiceQuery,
+    PrincipalKindTag, PrincipalPage, PrincipalQuery, PutRoleRequest, RevokePrincipalRequest,
+    RoleBindingList, RoleBindingQuery, RoleList, RoleQuery, TokenAudience, TokenRequest,
+    TokenResponse,
 };
 use wyrd_spec::card::agent::AgentSpec;
 use wyrd_spec::card::artifact::{ArtifactSpec, FrameworkAdapterRef};
@@ -312,10 +313,13 @@ fn contracts() -> Value {
         CredentialListQuery,
         CurrentUserProfile,
         AccessSummary,
+        AccessQuery,
+        AccessCounts,
         CreateRoleBindingRequest,
         RoleBindingList,
         RoleBindingQuery,
         RoleList,
+        RoleQuery,
         PutRoleRequest,
         GroupList,
         CreateGroupRequest,

@@ -3722,8 +3722,8 @@ async function connectGithub(page: Page, base: string) {
 /** Choose `role` at the `kind`/`name` Card family in the grant fields inside `form`. */
 async function chooseFamilyGrant(form: ReturnType<Page['locator']>, role: string, kind: string, name: string) {
   // The invitation lists Roles as choices; the account drawer offers one select.
-  if (await form.getByRole('radio').count()) await form.getByRole('radio', { name: new RegExp(`^${role}\\b`) }).check();
-  else await form.getByLabel('Role').selectOption(role);
+  if (await form.getByRole('group', { name: 'Role', exact: true }).count()) await form.getByRole('radio', { name: new RegExp(`^${role}\\b`) }).check();
+  else await form.getByLabel('Role', { exact: true }).selectOption(role);
   await form.getByLabel('Applies to').selectOption('card_family');
   await form.getByLabel('Card kind').selectOption(kind);
   await form.getByLabel('Card name').fill(name);
@@ -4366,13 +4366,13 @@ test('an administrator manages direct and custom-role grants in People and Roles
     const grant = page.getByRole('form', { name: 'Grant access to bob' });
     const rows = drawer.locator('[data-binding]');
     const refuse = async (role: string, scopeType: string, fill: () => Promise<void>) => {
-      await grant.getByLabel('Role').selectOption(role);
+      await grant.getByLabel('Role', { exact: true }).selectOption(role);
       await grant.getByLabel('Applies to').selectOption(scopeType);
       await fill();
       await grant.getByRole('button', { name: 'Save role' }).click();
       await expect.poll(() => page.getByRole('alert').textContent()).toContain('Nothing was changed');
     };
-    await grant.getByLabel('Role').selectOption('viewer');
+    await grant.getByLabel('Role', { exact: true }).selectOption('viewer');
     await grant.getByLabel('Applies to').selectOption('card_version');
     await grant.getByLabel('Card kind').selectOption('Prompt');
     await grant.getByLabel('Card name').fill('ask-prompt');
@@ -4428,6 +4428,84 @@ test('an administrator manages direct and custom-role grants in People and Roles
     expect((await principals.access(bob)).grants.map((held) => `${held.role} ${held.source.kind}`).sort()).toEqual(['prompt_reader group', 'viewer direct']);
   } finally {
     await context.close();
+    await page.context().close();
+  }
+});
+
+test('Roles and every Role picker reach Roles beyond the first page, and an account drawer pages its grants beside its first page after a change', async ({ server, ui }) => {
+  const tenantKey = 'ui-role-pages';
+  const tenant = server.seedTenant(tenantKey);
+  const adminKey = server.bootstrapServiceInTenant(tenant, ['admin'], 'ui-role-pages-admin');
+  const principals = await Principals.connect({ client: WyrdClient.connect({ serverUrl: ui.serverUrl, credential: adminKey }) });
+  const READS = [{ resource: 'cards', action: 'read' }] as CardTypes.Operation[];
+  // Fifty-five custom Roles sort before every built-in, so `viewer` and the last of them are beyond the first page.
+  const names = Array.from({ length: 55 }, (_, index) => `aa_page_${String(index).padStart(2, '0')}`);
+  for (const name of names) await principals.putRole(name, { operations: READS });
+  let total = 0;
+  for (let after: string | undefined, more = true; more; ) {
+    const listed = await principals.roles({ after });
+    total += listed.roles.length;
+    after = listed.next_cursor ?? undefined;
+    more = after !== undefined;
+  }
+  const runner = await principals.createServicePrincipal({ name: 'paged-runner', assignments: [{ role: 'workload', scope: 'all' }] });
+  for (let family = 0; family < 50; family += 1) {
+    await principals.bind({ subject: { principal: { id: runner.principal_id, kind: 'service' } }, role: 'aa_page_00', scope: { card: { family: { kind: 'Prompt', name: `paged-${String(family).padStart(2, '0')}` } } } as CardTypes.PermissionScope });
+  }
+  const base = `${ui.base}/t/${tenantKey}`;
+  const page = await signIn(ui.browser, ui.base, tenantKey, adminKey);
+  try {
+    // The section list counts every Role from one compact read, not from a loaded page.
+    await page.goto(`${base}/settings/roles`);
+    const nav = page.getByRole('navigation', { name: 'Settings' });
+    await expect.poll(() => nav.getByRole('link', { name: /^Roles\b/ }).textContent()).toContain(String(total));
+
+    // Roles shows 50 at a time; the next page and a case-insensitive name-prefix search reach the rest.
+    const rows = page.getByRole('region', { name: 'Roles' }).locator('tbody tr[data-role]');
+    await expect.poll(() => rows.count()).toBe(50);
+    await page.getByRole('link', { name: 'Next 50 roles' }).click();
+    await expect.poll(() => page.locator('[data-role="aa_page_54"]').count()).toBe(1);
+    await page.getByRole('search').getByLabel('Find roles by name').fill('AA_PAGE_5');
+    await page.getByRole('search').getByLabel('Find roles by name').press('Enter');
+    await page.waitForURL(/[?&]q=AA_PAGE_5/);
+    expect(await rows.evaluateAll((found) => found.map((row) => row.getAttribute('data-role')))).toEqual(names.slice(50));
+
+    // An edit link opens a Role the first page does not list, and its save is the server's.
+    await page.goto(`${base}/settings/roles?edit=aa_page_54`);
+    const edit = page.getByRole('form', { name: 'Edit role aa_page_54' });
+    await edit.getByLabel('Description').fill('Beyond the first page');
+    await page.getByRole('button', { name: 'Save aa_page_54' }).click();
+    await expect.poll(async () => (await principals.roles({ name: 'aa_page_54' })).roles[0]?.description).toBe('Beyond the first page');
+
+    // The invitation still starts at viewer, loaded by its exact name.
+    await page.goto(`${base}/settings/people`);
+    const invite = await openInvite(page);
+    await expect.poll(() => invite.getByRole('radio', { name: /^viewer\b/ }).isChecked()).toBe(true);
+    expect(await invite.getByRole('radio', { name: /^workload\b/ }).count()).toBe(0);
+
+    // The runner's drawer pages its 51 grants; a Role found by search is granted, and the drawer shows its first page again.
+    await page.goto(`${base}/settings/service-accounts?person=${runner.principal_id}`);
+    const drawer = page.getByRole('dialog', { name: 'paged-runner' });
+    const grants = drawer.locator('[data-binding]');
+    await expect.poll(() => grants.count()).toBe(50);
+    await drawer.getByRole('link', { name: 'Next 50 roles' }).click();
+    await page.waitForURL(/[?&]grants=/);
+    await expect.poll(() => grants.count()).toBe(1);
+    await drawer.getByRole('button', { name: 'Add role' }).click();
+    const grant = page.getByRole('form', { name: 'Grant access to paged-runner' });
+    await grant.getByLabel('Find roles by name').fill('aa_page_54');
+    await grant.getByLabel('Role', { exact: true }).selectOption('aa_page_54');
+    await grant.getByRole('button', { name: 'Save role' }).click();
+    await page.waitForURL((url) => !url.searchParams.has('grants'));
+    await expect.poll(() => grants.count()).toBe(50);
+    expect((await principals.bindings({ principal_id: runner.principal_id, role: 'aa_page_54' })).bindings).toHaveLength(1);
+
+    // A Gateway budget may name a Role found by search beyond the first page.
+    await page.goto(`${base}/settings/gateway?tab=controls`);
+    await page.getByRole('button', { name: 'Add budget' }).click();
+    await page.getByTestId('role-pages').getByLabel('Find roles by name').fill('aa_page_54');
+    await expect.poll(() => page.getByTestId('budgets').getByLabel('Who').first().locator('option[value="role:aa_page_54"]').count()).toBe(1);
+  } finally {
     await page.context().close();
   }
 });
@@ -4589,12 +4667,12 @@ test('an administrator creates a runtime Service account in Settings, and its on
     await chooseFamilyGrant(grant, 'workload', 'Service', 'observed-service');
     await grant.getByRole('button', { name: 'Save role' }).click();
     await expect.poll(() => held.count()).toBe(1);
-    await grant.getByLabel('Role').selectOption('workload');
+    await grant.getByLabel('Role', { exact: true }).selectOption('workload');
     await grant.getByLabel('Applies to').selectOption('bifrost_schema');
     await grant.getByLabel('Schema').fill('drift');
     await grant.getByRole('button', { name: 'Save role' }).click();
     await expect.poll(() => held.count()).toBe(2);
-    await grant.getByLabel('Role').selectOption('runtime_tables');
+    await grant.getByLabel('Role', { exact: true }).selectOption('runtime_tables');
     await grant.getByLabel('Applies to').selectOption('all');
     await grant.getByRole('button', { name: 'Save role' }).click();
     await expect.poll(() => held.count()).toBe(3);
@@ -4662,10 +4740,10 @@ test('an administrator creates a runtime Service account in Settings, and its on
 });
 
 test('People tells an unavailable server apart from a refusal', async ({ ui }) => {
-  // A loopback hop to the server whose access reads fail while `down`, as an unreachable dependency does.
+  // A loopback hop to the server whose access and directory reads fail while `down`, as an unreachable dependency does.
   let down = false;
   const hop = createHttpServer((req, res) => {
-    if (down && req.url?.startsWith('/v1/access/')) return void res.writeHead(503).end();
+    if (down && (req.url?.startsWith('/v1/access/') || req.url?.startsWith('/v1/principals'))) return void res.writeHead(503).end();
     const upstream = httpRequest(new URL(req.url ?? '/', ui.serverUrl), { method: req.method, headers: req.headers }, (answer) => {
       res.writeHead(answer.statusCode ?? 502, answer.headers);
       answer.pipe(res);
@@ -4698,6 +4776,11 @@ test('People tells an unavailable server apart from a refusal', async ({ ui }) =
     expect(unavailable).not.toContain("You can't administer people");
     expect(await admin.getByRole('button', { name: 'Copy access request' }).count()).toBe(0);
     expect(await admin.getByRole('form').count()).toBe(0);
+    // The section counts read as unavailable, never as zero.
+    const sections = admin.getByRole('navigation', { name: 'Settings' });
+    for (const name of ['People', 'Service accounts', 'Roles']) {
+      expect(await sections.getByRole('link', { name: new RegExp(`^${name}\\b`) }).locator('.count').getAttribute('title')).toBe('Count unavailable');
+    }
 
     // Once it answers again the same session administers access.
     down = false;
@@ -4818,7 +4901,7 @@ test('an administrator manages each owner\'s secrets in Settings, and cancels, r
     claim_mapping: { subject: 'sub', email: 'email' }, group_role_map: {}
   });
   expect(staged.status, JSON.stringify(staged.body)).toBeLessThan(300);
-  const connections = async () => (await api('GET', '/operator-connections')).body as { connection_id: string; name: string; updated_at: string }[];
+  const connections = async () => ((await api('GET', '/operator-connections')).body as { connections: { connection_id: string; name: string; updated_at: string }[] }).connections;
   const updated = async (name: string) => (await connections()).find((view) => view.name === name)?.updated_at;
   const credentials = async () => (await api('GET', '/admin/gateway/provider-credentials')).body as { name: string; state: string; rotated_at: string | null }[];
 

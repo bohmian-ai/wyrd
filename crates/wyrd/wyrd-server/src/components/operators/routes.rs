@@ -7,8 +7,8 @@
 
 use axum::Json;
 use axum::body::Bytes;
-use axum::extract::rejection::PathRejection;
-use axum::extract::{Path, State};
+use axum::extract::rejection::{PathRejection, QueryRejection};
+use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use serde::de::DeserializeOwned;
 use utoipa_axum::router::OpenApiRouter;
@@ -16,12 +16,13 @@ use utoipa_axum::routes;
 use wyrd_spec::error::{WyrdError, WyrdProblem};
 use wyrd_spec::ids::OperatorConnectionId;
 use wyrd_spec::operator_connection::{
-    CreateOperatorConnectionRequest, OperatorConnectionView, UpdateOperatorConnectionRequest,
+    CreateOperatorConnectionRequest, OperatorConnectionPage, OperatorConnectionQuery,
+    OperatorConnectionView, UpdateOperatorConnectionRequest,
 };
 
 use super::service::OperatorConnectionControl;
 use crate::components::auth::Caller;
-use crate::http::error::{WyrdErrorResponse, path_rejection};
+use crate::http::error::{WyrdErrorResponse, path_rejection, query_rejection};
 use crate::state::AppState;
 
 /// Build the Operator connection routes for the `/v1` group.
@@ -95,16 +96,20 @@ async fn create_connection(
     Ok((StatusCode::CREATED, Json(view)))
 }
 
-/// List the tenant's Operator connections, redacted.
+/// List the tenant's Operator connections, redacted, in provider then name
+/// order: every connection, or one page when `limit` is given.
 ///
 /// # Errors
-/// Returns a stable Wyrd error when the caller lacks `operators:read` or the
-/// read fails.
+/// Returns a stable Wyrd error when the query is malformed or its limit is
+/// outside 1–200, the caller lacks `operators:read`, or the read fails.
 #[utoipa::path(
     get,
     path = "/operator-connections",
+    params(OperatorConnectionQuery),
     responses(
-        (status = 200, description = "Redacted connections", body = Vec<OperatorConnectionView>),
+        (status = 200, description = "Redacted connections, or one page of them", body = OperatorConnectionPage),
+        (status = 400, description = "The query is malformed or its limit is outside 1-200 \
+          (WYRD_SPEC_400_VALIDATION)", body = WyrdProblem),
         (status = 401, description = "The request carried no usable access token \
           (WYRD_AUTH_401_UNAUTHENTICATED, WYRD_AUTH_401_INVALID_TOKEN, \
           WYRD_AUTH_401_TOKEN_EXPIRED)", body = WyrdProblem),
@@ -115,13 +120,21 @@ async fn create_connection(
     ),
     tag = "Operator connections"
 )]
-#[tracing::instrument(skip(state, caller), fields(operation = "operator_connection.list"))]
+#[tracing::instrument(
+    name = "operator.connection.list",
+    skip(state, caller, query),
+    fields(operation = "operator_connection.list")
+)]
 async fn list_connections(
     State(state): State<AppState>,
     caller: Caller,
-) -> Result<Json<Vec<OperatorConnectionView>>, WyrdErrorResponse> {
+    query: Result<Query<OperatorConnectionQuery>, QueryRejection>,
+) -> Result<Json<OperatorConnectionPage>, WyrdErrorResponse> {
+    let Query(query) = query.map_err(|rejection| query_rejection(&rejection))?;
     Ok(Json(
-        OperatorConnectionControl::new(&state).list(&caller).await?,
+        OperatorConnectionControl::new(&state)
+            .list(&caller, &query)
+            .await?,
     ))
 }
 

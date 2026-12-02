@@ -14,24 +14,19 @@ use crate::queries::auth::service_accounts::workload_family;
 
 /// Users and Service accounts a tenant administrator can assign Roles to, in
 /// one shape. The tenant administrator and the internal `system` writer are
-/// absent: their authority is fixed and never re-assigned. Shared by the
-/// principal directory and Role member counts so both describe the same
-/// people.
+/// absent: their authority is fixed and never re-assigned.
 macro_rules! assignable_principals_union {
     () => {
         r"
                 SELECT u.id, 'user'::text AS kind, u.status, u.email,
                        u.username AS name, u.display_name,
-                       (SELECT i.issuer FROM wyrd.auth_user_identities i
-                         WHERE i.data_tenant_id = u.data_tenant_id AND i.user_id = u.id
-                         ORDER BY i.created_at, i.issuer LIMIT 1) AS identity_issuer,
                        NULL::text AS restriction_kind, NULL::text AS restriction_name
                   FROM wyrd.auth_users u
                  WHERE u.data_tenant_id = wyrd.current_tenant()
                    AND u.status <> 'deleted'
                 UNION ALL
                 SELECT s.id, s.principal_kind AS kind, s.status, NULL::text AS email,
-                       s.name, NULL::text AS display_name, NULL::text AS identity_issuer,
+                       s.name, NULL::text AS display_name,
                        s.restriction_kind, s.restriction_name
                   FROM wyrd.auth_service_accounts s
                  WHERE s.data_tenant_id = wyrd.current_tenant()
@@ -40,34 +35,15 @@ macro_rules! assignable_principals_union {
         "
     };
 }
-pub(crate) use assignable_principals_union;
 
-/// Each assignable principal with the Roles it holds; each statement below
-/// appends its own predicate.
-///
-/// `roles` is the distinct `{role, scope}` pairs the account holds directly
-/// or through a Group, ordered by role then scope.
+/// Each assignable principal's scalar columns; each statement below appends
+/// its own predicate.
 macro_rules! assignable_principals_sql {
     () => {
         concat!(
             r"
-        SELECT id, kind, status, email, name, display_name, identity_issuer,
-               restriction_kind, restriction_name,
-               COALESCE((
-                   SELECT jsonb_agg(a.assignment ORDER BY a.assignment->>'role', a.assignment->'scope')
-                     FROM (SELECT DISTINCT jsonb_build_object('role', r.name, 'scope', b.scope) AS assignment
-                             FROM wyrd.auth_role_bindings b
-                             JOIN wyrd.auth_roles r
-                               ON r.data_tenant_id = b.data_tenant_id AND r.id = b.role_id
-                            WHERE b.data_tenant_id = wyrd.current_tenant()
-                              AND (b.user_id = principals.id
-                                   OR b.service_account_id = principals.id
-                                   OR b.group_id IN (
-                                       SELECT m.group_id FROM wyrd.auth_group_memberships m
-                                        WHERE m.data_tenant_id = b.data_tenant_id
-                                          AND (m.user_id = principals.id
-                                               OR m.service_account_id = principals.id)))) a
-               ), '[]'::jsonb) AS roles
+        SELECT id, kind, status, email, name, display_name,
+               restriction_kind, restriction_name
           FROM (",
             assignable_principals_union!(),
             r") principals
@@ -75,6 +51,38 @@ macro_rules! assignable_principals_sql {
         )
     };
 }
+
+/// The distinct `(role, scope)` pairs each listed account holds directly or
+/// through a Group, ordered by account, role and scope. Direct bindings and
+/// Group memberships are each matched on their own account columns, so both
+/// arms read through the account indexes rather than every binding.
+const PRINCIPAL_ASSIGNMENTS_SQL: &str = r"
+        SELECT principal_id, role, scope
+          FROM (
+                SELECT coalesce(b.user_id, b.service_account_id) AS principal_id,
+                       r.name AS role, b.scope
+                  FROM wyrd.auth_role_bindings b
+                  JOIN wyrd.auth_roles r
+                    ON r.data_tenant_id = b.data_tenant_id AND r.id = b.role_id
+                 WHERE b.user_id = ANY($1::uuid[]) OR b.service_account_id = ANY($1::uuid[])
+                UNION
+                SELECT coalesce(m.user_id, m.service_account_id), r.name, b.scope
+                  FROM wyrd.auth_group_memberships m
+                  JOIN wyrd.auth_role_bindings b
+                    ON b.data_tenant_id = m.data_tenant_id AND b.group_id = m.group_id
+                  JOIN wyrd.auth_roles r
+                    ON r.data_tenant_id = b.data_tenant_id AND r.id = b.role_id
+                 WHERE m.user_id = ANY($1::uuid[]) OR m.service_account_id = ANY($1::uuid[])
+               ) assignments
+         ORDER BY principal_id, role, scope";
+
+/// The first linked identity issuer of each listed User, by
+/// `(created_at, issuer)`.
+const FIRST_ISSUERS_SQL: &str = r"
+        SELECT DISTINCT ON (user_id) user_id, issuer
+          FROM wyrd.auth_user_identities
+         WHERE user_id = ANY($1::uuid[])
+         ORDER BY user_id, created_at, issuer";
 
 /// The directory filters shared by a page and its status counts: kind, exact
 /// email, exact name and Role held at any scope.
@@ -117,6 +125,26 @@ const COUNT_ASSIGNABLE_PRINCIPALS_SQL: &str = concat!(
     principal_filter_sql!()
 );
 
+/// Every assignable User and Service account, counted by kind and status.
+const ACCESS_COUNTS_SQL: &str = r"
+        SELECT count(*) FILTER (WHERE kind = 'user' AND status = 'active') AS users_active,
+               count(*) FILTER (WHERE kind = 'user' AND status = 'suspended') AS users_suspended,
+               count(*) FILTER (WHERE kind = 'service' AND status = 'active') AS services_active,
+               count(*) FILTER (WHERE kind = 'service' AND status = 'suspended')
+                   AS services_suspended
+          FROM (
+                SELECT 'user'::text AS kind, status
+                  FROM wyrd.auth_users
+                 WHERE data_tenant_id = wyrd.current_tenant()
+                   AND status <> 'deleted'
+                UNION ALL
+                SELECT 'service'::text AS kind, status
+                  FROM wyrd.auth_service_accounts
+                 WHERE data_tenant_id = wyrd.current_tenant()
+                   AND principal_kind = 'service'
+                   AND status <> 'deleted'
+               ) principals";
+
 /// A keyset page of assignable principals' ids and labels, or exactly the
 /// listed ids; no Roles, identities or counts.
 const PRINCIPAL_CHOICES_SQL: &str = r"
@@ -138,7 +166,9 @@ const PRINCIPAL_CHOICES_SQL: &str = r"
          ORDER BY id
          LIMIT $3";
 
-/// One assignable principal.
+/// One assignable principal's scalar columns, without its Roles or sign-in
+/// issuer, which [`principal_assignments`] and [`first_identity_issuers`]
+/// read for displayed ids only.
 #[derive(Debug, Clone, sqlx::FromRow)]
 pub struct AssignablePrincipalRow {
     /// Principal id.
@@ -153,14 +183,21 @@ pub struct AssignablePrincipalRow {
     pub name: Option<String>,
     /// A User's provider-sourced display name.
     pub display_name: Option<String>,
-    /// Issuer of a User's linked external identity, when it has one.
-    pub identity_issuer: Option<String>,
     /// Restricting family kind, for a family-restricted Service account.
     pub restriction_kind: Option<String>,
     /// Restricting family name, for a family-restricted Service account.
     pub restriction_name: Option<String>,
-    /// JSON array of the distinct `{role, scope}` pairs the account holds.
-    pub roles: serde_json::Value,
+}
+
+/// One distinct `(role, scope)` pair an account holds.
+#[derive(Debug, Clone, PartialEq, sqlx::FromRow)]
+pub struct PrincipalAssignmentRow {
+    /// Holding account.
+    pub principal_id: Uuid,
+    /// Role name.
+    pub role: String,
+    /// Stored typed scope.
+    pub scope: serde_json::Value,
 }
 
 /// How many principals matching a directory filter are in each status.
@@ -170,6 +207,19 @@ pub struct PrincipalStatusCountsRow {
     pub active: i64,
     /// Suspended principals.
     pub suspended: i64,
+}
+
+/// How many assignable Users and Service accounts are in each status.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, sqlx::FromRow)]
+pub struct AccessCountsRow {
+    /// Active Users.
+    pub users_active: i64,
+    /// Suspended Users.
+    pub users_suspended: i64,
+    /// Active Service accounts.
+    pub services_active: i64,
+    /// Suspended Service accounts.
+    pub services_suspended: i64,
 }
 
 impl AssignablePrincipalRow {
@@ -277,6 +327,36 @@ pub async fn list_principal_choices(
         .await
 }
 
+/// The distinct `(role, scope)` pairs each of `ids` holds, directly or
+/// through a Group, in one statement.
+///
+/// # Errors
+/// Returns a SQLx error when Postgres rejects the query.
+pub async fn principal_assignments(
+    conn: &mut TenantConn<'_>,
+    ids: &[Uuid],
+) -> Result<Vec<PrincipalAssignmentRow>, sqlx::Error> {
+    sqlx::query_as::<_, PrincipalAssignmentRow>(PRINCIPAL_ASSIGNMENTS_SQL)
+        .bind(ids)
+        .fetch_all(&mut **conn.transaction())
+        .await
+}
+
+/// The first linked identity issuer of each of `user_ids` that has one, as
+/// `(user id, issuer)`, in one statement.
+///
+/// # Errors
+/// Returns a SQLx error when Postgres rejects the query.
+pub async fn first_identity_issuers(
+    conn: &mut TenantConn<'_>,
+    user_ids: &[Uuid],
+) -> Result<Vec<(Uuid, String)>, sqlx::Error> {
+    sqlx::query_as::<_, (Uuid, String)>(FIRST_ISSUERS_SQL)
+        .bind(user_ids)
+        .fetch_all(&mut **conn.transaction())
+        .await
+}
+
 /// Count the principals in each status that `filter` matches, across every
 /// page; `filter.after` is ignored.
 ///
@@ -295,11 +375,126 @@ pub async fn count_assignable_principals(
         .await
 }
 
+/// Count every assignable User and Service account by status, in one
+/// statement.
+///
+/// # Errors
+/// Returns a SQLx error when Postgres rejects the query.
+pub async fn access_counts(conn: &mut TenantConn<'_>) -> Result<AccessCountsRow, sqlx::Error> {
+    sqlx::query_as::<_, AccessCountsRow>(ACCESS_COUNTS_SQL)
+        .fetch_one(&mut **conn.transaction())
+        .await
+}
+
+/// Native plans of the directory enrichment over a large tenant.
+#[cfg(test)]
+mod pg_tests {
+    use serde_json::Value;
+    use sqlx::AssertSqlSafe;
+    use sqlx::types::{Json, Uuid};
+    use wyrd_dev_fixtures::pg::PgFixture;
+
+    use super::{FIRST_ISSUERS_SQL, PRINCIPAL_ASSIGNMENTS_SQL};
+
+    /// Every relation `plan` scans sequentially.
+    fn seq_scans(plan: &Value) -> Vec<Value> {
+        let mut scans = Vec::new();
+        let mut nodes = vec![&plan[0]["Plan"]];
+        while let Some(node) = nodes.pop() {
+            if node["Node Type"] == "Seq Scan" {
+                scans.push(node["Relation Name"].clone());
+            }
+            nodes.extend(node["Plans"].as_array().into_iter().flatten());
+        }
+        scans
+    }
+
+    /// Under the tenant policy, with 60,000 analyzed bindings, 20,000 Group
+    /// memberships and 20,000 linked identities of other accounts, the Roles
+    /// and issuers of 100 displayed accounts read bindings, memberships and
+    /// identities through their account and Group indexes, never by a
+    /// sequential scan.
+    ///
+    /// # Panics
+    /// Panics when the fixture cannot start, seeding or `EXPLAIN` fails, or
+    /// a plan scans one of those tables sequentially.
+    #[tokio::test]
+    async fn enrichment_reads_only_the_displayed_accounts() {
+        let fixture = PgFixture::start().await.expect("fixture starts");
+        let superuser = fixture.superuser_pool().expect("superuser pool");
+        let tenant = fixture.data_tenant_id().as_uuid();
+        let role = Uuid::now_v7();
+        let mut seed = superuser.acquire().await.expect("seed connection");
+        sqlx::query("SET session_replication_role = replica")
+            .execute(&mut *seed)
+            .await
+            .expect("seeding skips foreign keys");
+        for statement in [
+            "INSERT INTO wyrd.auth_roles (id, data_tenant_id, name, permissions)
+             VALUES ($2, $1, 'plan_reader', '[]')",
+            "INSERT INTO wyrd.auth_role_bindings
+                 (data_tenant_id, id, role_id, user_id, scope, source)
+             SELECT $1, gen_random_uuid(), $2, gen_random_uuid(),
+                    jsonb_build_object('analytics', gen_random_uuid()), 'direct'
+               FROM generate_series(1, 40000)",
+            "INSERT INTO wyrd.auth_role_bindings
+                 (data_tenant_id, id, role_id, group_id, scope, source)
+             SELECT $1, gen_random_uuid(), $2, gen_random_uuid(),
+                    jsonb_build_object('analytics', gen_random_uuid()), 'direct'
+               FROM generate_series(1, 20000)",
+            "INSERT INTO wyrd.auth_group_memberships (data_tenant_id, group_id, user_id)
+             SELECT $1, gen_random_uuid(), gen_random_uuid() FROM generate_series(1, 20000)",
+            "INSERT INTO wyrd.auth_user_identities
+                 (data_tenant_id, issuer, subject, user_id)
+             SELECT $1, 'https://idp.plan.test', g::text, gen_random_uuid()
+               FROM generate_series(1, 20000) g",
+        ] {
+            sqlx::query(AssertSqlSafe(statement))
+                .bind(tenant)
+                .bind(role)
+                .execute(&mut *seed)
+                .await
+                .expect("seed statement");
+        }
+        sqlx::query("RESET session_replication_role")
+            .execute(&mut *seed)
+            .await
+            .expect("seeding restores foreign keys");
+        drop(seed);
+        sqlx::query(
+            "ANALYZE wyrd.auth_role_bindings, wyrd.auth_group_memberships, \
+             wyrd.auth_user_identities, wyrd.auth_roles",
+        )
+        .execute(&superuser)
+        .await
+        .expect("analyze");
+
+        let displayed: Vec<Uuid> = (0..100).map(|_| Uuid::now_v7()).collect();
+        let mut conn = fixture.tenant_conn().await.expect("tenant connection");
+        for statement in [PRINCIPAL_ASSIGNMENTS_SQL, FIRST_ISSUERS_SQL] {
+            let (Json(plan),): (Json<Value>,) =
+                sqlx::query_as(AssertSqlSafe(format!("EXPLAIN (FORMAT JSON) {statement}")))
+                    .bind(&displayed)
+                    .fetch_one(&mut **conn.transaction())
+                    .await
+                    .expect("enrichment explains");
+            let scans = seq_scans(&plan);
+            for table in [
+                "auth_role_bindings",
+                "auth_group_memberships",
+                "auth_user_identities",
+            ] {
+                assert!(!scans.contains(&Value::from(table)), "{plan}");
+            }
+        }
+    }
+}
+
 /// SQL-shape checks of the assignable-principal directory statements.
 #[cfg(test)]
 mod tests {
     use super::{
-        ASSIGNABLE_PRINCIPAL_BY_ID_SQL, COUNT_ASSIGNABLE_PRINCIPALS_SQL,
+        ACCESS_COUNTS_SQL, ASSIGNABLE_PRINCIPAL_BY_ID_SQL, COUNT_ASSIGNABLE_PRINCIPALS_SQL,
         LIST_ASSIGNABLE_PRINCIPALS_SQL, PRINCIPAL_CHOICES_SQL,
     };
 
@@ -317,6 +512,7 @@ mod tests {
             LIST_ASSIGNABLE_PRINCIPALS_SQL,
             COUNT_ASSIGNABLE_PRINCIPALS_SQL,
             PRINCIPAL_CHOICES_SQL,
+            ACCESS_COUNTS_SQL,
         ] {
             assert_eq!(sql.matches("status <> 'deleted'").count(), 2);
             assert!(sql.contains("principal_kind = 'service'"));

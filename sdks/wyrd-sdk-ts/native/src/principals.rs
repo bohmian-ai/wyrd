@@ -10,9 +10,10 @@ use napi::Env;
 use napi::bindgen_prelude::PromiseRaw;
 use napi_derive::napi;
 use wyrd_client::principals::{
-    AccessGroupId, CreateGroupRequest, CreateRoleBindingRequest, CreateServicePrincipalRequest,
-    CredentialListQuery, PrincipalId, PrincipalQuery, Principals, PutRoleRequest,
-    RevokePrincipalRequest, RoleBindingId, RoleBindingQuery, WorkloadRestriction,
+    AccessGroupId, AccessQuery, CreateGroupRequest, CreateRoleBindingRequest,
+    CreateServicePrincipalRequest, CredentialListQuery, PrincipalId, PrincipalQuery, Principals,
+    PutRoleRequest, RevokePrincipalRequest, RoleBindingId, RoleBindingQuery, RoleQuery,
+    WorkloadRestriction,
 };
 use wyrd_spec::error::WyrdError;
 
@@ -296,8 +297,9 @@ impl NativePrincipals {
         })
     }
 
-    /// Reads one account's current access: its bindings, their sources, and
-    /// the permissions they compile to.
+    /// Reads one account's current access: the page of bindings a
+    /// serialized `AccessQuery` names, their sources, and the permissions
+    /// every binding compiles to.
     ///
     /// # Errors
     ///
@@ -308,19 +310,22 @@ impl NativePrincipals {
         &self,
         env: &'env Env,
         principal_id: String,
+        query_json: String,
     ) -> napi::Result<PromiseRaw<'env, NativeLifecycleResult>> {
         let principals = self.principals.clone();
         crate::trace::spawn(env, async move {
             let result = async {
                 let principal = self::principal_id(principal_id)?;
-                principals.access(&principal).await
+                let query = decode::<AccessQuery>("query", &query_json)?;
+                principals.access(&principal, &query).await
             }
             .await;
             NativeLifecycleResult::outcome(result)
         })
     }
 
-    /// Lists every role and its operations.
+    /// Lists the page of roles and their operations a serialized
+    /// `RoleQuery` names.
     ///
     /// # Errors
     ///
@@ -330,10 +335,16 @@ impl NativePrincipals {
     pub fn roles<'env>(
         &self,
         env: &'env Env,
+        query_json: String,
     ) -> napi::Result<PromiseRaw<'env, NativeLifecycleResult>> {
         let principals = self.principals.clone();
         crate::trace::spawn(env, async move {
-            NativeLifecycleResult::outcome(principals.roles().await)
+            let result = async {
+                let query = decode::<RoleQuery>("query", &query_json)?;
+                principals.roles(&query).await
+            }
+            .await;
+            NativeLifecycleResult::outcome(result)
         })
     }
 

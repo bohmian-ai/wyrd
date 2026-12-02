@@ -21,8 +21,9 @@
   const base = $derived(page.url.pathname);
   const selectedId = $derived(params.get('person'));
   const summary = $derived(services?.principals.find((one) => one.principal_id === selectedId));
+  /** A form action that keeps the page's query, but for the grant page, when the form posts without JavaScript. */
   const action = (name: string) => {
-    const kept = [...params].filter(([key]) => !key.startsWith('/'));
+    const kept = [...params].filter(([key]) => !key.startsWith('/') && key !== 'grants');
     return `?/${name}${kept.length ? `&${new URLSearchParams(kept)}` : ''}`;
   };
 </script>
@@ -85,7 +86,7 @@
       {/snippet}
     </Overlay>
   {:else if services.selected}
-    <AccountDrawer {summary} selected={services.selected} roles={services.roles} close={base} {action} />
+    <AccountDrawer {summary} selected={services.selected} close={base} {action} />
   {/if}
 {/if}
 

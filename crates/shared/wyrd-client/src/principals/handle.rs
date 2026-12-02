@@ -5,12 +5,13 @@ use std::sync::Arc;
 use reqwest::Method;
 use uuid::Uuid;
 use wyrd_spec::auth::{
-    AccessSummary, CreateGroupRequest, CreateRoleBindingRequest, CreateServicePrincipalRequest,
-    CreateServicePrincipalResponse, CreateUserInvitationRequest, CreateUserRequest, CreatedUser,
-    CredentialListQuery, CredentialListResponse, CurrentUserProfile, GroupList, GroupView,
-    IssuedCredential, IssuedUserInvitations, PrincipalId, PrincipalPage, PrincipalQuery,
-    PrincipalSummary, PutRoleRequest, RevokePrincipalRequest, RoleBindingList, RoleBindingQuery,
-    RoleBindingView, RoleList, RoleView, WorkloadRestriction,
+    AccessQuery, AccessSummary, CreateGroupRequest, CreateRoleBindingRequest,
+    CreateServicePrincipalRequest, CreateServicePrincipalResponse, CreateUserInvitationRequest,
+    CreateUserRequest, CreatedUser, CredentialListQuery, CredentialListResponse,
+    CurrentUserProfile, GroupList, GroupView, IssuedCredential, IssuedUserInvitations, PrincipalId,
+    PrincipalPage, PrincipalQuery, PrincipalSummary, PutRoleRequest, RevokePrincipalRequest,
+    RoleBindingList, RoleBindingQuery, RoleBindingView, RoleList, RoleQuery, RoleView,
+    WorkloadRestriction,
 };
 use wyrd_spec::error::WyrdError;
 use wyrd_spec::ids::{AccessGroupId, RoleBindingId};
@@ -363,27 +364,50 @@ impl Principals {
             .await
     }
 
-    /// One account's current access: every contributing direct, group and
-    /// provider binding with its source, and the combined scoped permissions
-    /// the server enforces.
+    /// One account's current access: the page of contributing direct, group
+    /// and provider bindings `query` names, with their sources, and the
+    /// combined scoped permissions of every binding; follow `next_cursor` as
+    /// `after` for the next page.
     ///
     /// # Arguments
     /// * `principal_id` - The account whose access is summarized.
+    /// * `query` - The grant page cursor, or the first page.
     ///
     /// # Errors
-    /// Returns a Wyrd error when the caller lacks principal administration or
-    /// no assignable principal has this id in the caller's tenant.
-    pub async fn access(&self, principal_id: &PrincipalId) -> Result<AccessSummary, WyrdError> {
-        self.get(&format!("/v1/principals/{principal_id}/access"))
+    /// Returns a Wyrd error when the caller lacks principal administration,
+    /// no assignable principal has this id in the caller's tenant, or
+    /// `after` is not a cursor of this account's grants.
+    ///
+    /// # Panics
+    /// Never in practice: a query of one optional string always URL-encodes.
+    pub async fn access(
+        &self,
+        principal_id: &PrincipalId,
+        query: &AccessQuery,
+    ) -> Result<AccessSummary, WyrdError> {
+        let query = serde_urlencoded::to_string(query)
+            .expect("an access page query of one optional string always URL-encodes");
+        self.get(&format!("/v1/principals/{principal_id}/access?{query}"))
             .await
     }
 
-    /// Every tenant role with its operations.
+    /// One page of tenant roles with their operations and holder counts, in
+    /// name order; follow `next_cursor` as `after` for the next page.
+    ///
+    /// # Arguments
+    /// * `query` - Optional name prefix `q`, exact `name`, and cursor.
     ///
     /// # Errors
-    /// Returns a Wyrd error when the caller lacks principal administration.
-    pub async fn roles(&self) -> Result<RoleList, WyrdError> {
-        self.get("/v1/access/roles").await
+    /// Returns a Wyrd error when the caller lacks principal administration,
+    /// `name` is combined with `q` or `after`, or `after` is not a cursor of
+    /// this search.
+    ///
+    /// # Panics
+    /// Never in practice: a query of optional strings always URL-encodes.
+    pub async fn roles(&self, query: &RoleQuery) -> Result<RoleList, WyrdError> {
+        let query = serde_urlencoded::to_string(query)
+            .expect("a role query of optional strings always URL-encodes");
+        self.get(&format!("/v1/access/roles?{query}")).await
     }
 
     /// Create or replace a custom role's operations; built-ins are read-only.

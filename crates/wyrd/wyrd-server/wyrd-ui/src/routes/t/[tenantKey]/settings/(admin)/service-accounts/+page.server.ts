@@ -7,8 +7,8 @@ import type { PageServerLoad } from './$types';
 
 /**
  * Service accounts as the server answers them to this session: one page with
- * status counts across every page, the Roles a grant may carry and, for
- * `?person=`, that account's access and keys.
+ * status counts across every page and, for `?person=`, that account's access
+ * at the `?grants=` page and its keys. Role pickers read their own Role pages.
  */
 export const load: PageServerLoad = async ({ locals, url }) => {
   const session = locals.browserSession;
@@ -16,12 +16,11 @@ export const load: PageServerLoad = async ({ locals, url }) => {
   const after = url.searchParams.get('after');
   const person = url.searchParams.get('person');
   try {
-    const [page, roles, selected] = await Promise.all([
+    const [page, selected] = await Promise.all([
       read<CardTypes.PrincipalPage>(session, `/principals?kind=service&limit=100${after ? `&after=${encodeURIComponent(after)}` : ''}`),
-      read<{ roles: CardTypes.RoleView[] }>(session, '/access/roles'),
-      person ? account(session, person) : null
+      person ? account(session, person, url.searchParams.get('grants')) : null
     ]);
-    return { services: { ...page, roles: roles.roles, selected }, problem: null };
+    return { services: { ...page, selected }, problem: null };
   } catch (cause) {
     if (!isHttpError(cause)) throw cause;
     return { services: null, problem: safeProblem(cause) };

@@ -1585,7 +1585,7 @@ test('Secrets lists each owner on its own: a refused owner is its problem, never
       next: null
     },
     '/identity/oidc/connections': { active: { id: 'c-1', state: 'Active', issuer: 'https://idp.example.test/realm', client_id: 'wyrd', client_auth: 'SecretBasic' }, candidate: null, callback_url: null },
-    '/admin/trusted-issuers': [{ issuer: 'https://ci.example.test', client_id: 'ci', client_auth: 'Public' }]
+    '/admin/trusted-issuers?secret_only=true&limit=100': { issuers: [{ issuer: 'https://ci.example.test', client_id: 'ci', client_auth: 'SecretPost' }], next: 'https://ci.example.test' }
   };
   const requested: string[] = [];
   const browserSession = {
@@ -1596,29 +1596,41 @@ test('Secrets lists each owner on its own: a refused owner is its problem, never
   };
   const data = (await loadSecrets({ locals: { browserSession }, url: new URL('http://ui.test/t/acme/settings/secrets') } as never)) as {
     secrets: { name: string; state: string; revoke: boolean; deployments?: string[] }[];
-    next: string | null;
+    next: { after: string | null; operators: string | null; issuers: string | null };
     problems: { owner: string; problem: { status: number } }[];
   };
 
   expect(data.secrets.map(({ name, state, revoke, deployments }) => [name, state, revoke, deployments])).toEqual([
     ['openai-prod', 'active', true, ['openai']],
     ['openai-old', 'revoked', false, []],
-    ['idp.example.test', 'active', false, []]
+    ['idp.example.test', 'active', false, []],
+    ['ci.example.test', 'active', false, []]
   ]);
   // Provider keys and the deployments naming each come from one Gateway read, joined by the server.
   expect(requested.filter((path) => path.startsWith('/admin/gateway'))).toEqual(['/admin/gateway/views/credentials']);
-  // Operator connections refused: named, not shown as none. A public issuer holds no secret.
+  // Operator connections refused: named, not shown as none. Issuers are one bounded page the server keeps to secret holders.
   expect(data.problems).toMatchObject([{ owner: 'operator', problem: { status: 403 } }]);
-  expect(data.next).toBeNull();
+  expect(requested).toContain('/operator-connections?limit=100');
+  expect(data.next).toEqual({ after: null, operators: null, issuers: 'https://ci.example.test' });
 
   // Past one page, More follows the cursor; a key a deployment links to beyond that page is read by name, once.
   const far = (name: string) => ({ credential: { name, provider: 'openai', source: 'managed_secret', state: 'active', rotated_at: null, revoked_at: null, created_at: '2026-10-01T00:00:00Z', updated_at: '2026-10-01T00:00:00Z' }, deployments: [] });
   answers['/admin/gateway/views/credentials?after=openai-old'] = { credentials: [far('openai-p')], next: 'openai-p' };
   answers['/admin/gateway/views/credentials?name=zz-key'] = { credentials: [far('zz-key')], next: null };
+  // Operator connections and issuers each resume from their own key, still one bounded page.
+  answers['/operator-connections?limit=100&after=oc-1'] = {
+    connections: [{ connection_id: 'oc-2', name: 'ops-slack', provider: 'slack', workspace_id: 'T1', status: 'active', created_at: '2026-10-01T00:00:00Z', updated_at: '2026-10-01T00:00:00Z' }],
+    next: null
+  };
+  answers['/admin/trusted-issuers?secret_only=true&limit=100&after=https%3A%2F%2Fci.example.test'] = { issuers: [], next: null };
   requested.length = 0;
-  const paged = (await loadSecrets({ locals: { browserSession }, url: new URL('http://ui.test/t/acme/settings/secrets?after=openai-old&key=zz-key') } as never)) as typeof data;
-  expect(paged.secrets.filter((secret) => secret.state === 'active' && secret.name !== 'idp.example.test').map(({ name }) => name)).toEqual(['openai-p', 'zz-key']);
-  expect(paged.next).toBe('openai-p');
+  const paged = (await loadSecrets({
+    locals: { browserSession },
+    url: new URL('http://ui.test/t/acme/settings/secrets?after=openai-old&key=zz-key&operators=oc-1&issuers=https%3A%2F%2Fci.example.test')
+  } as never)) as typeof data;
+  expect(paged.secrets.filter((secret) => secret.state === 'active' && secret.name !== 'idp.example.test').map(({ name }) => name)).toEqual(['openai-p', 'zz-key', 'ops-slack']);
+  expect(paged.problems).toEqual([]);
+  expect(paged.next).toEqual({ after: 'openai-p', operators: null, issuers: null });
   expect(requested.filter((path) => path.startsWith('/admin/gateway'))).toEqual(['/admin/gateway/views/credentials?after=openai-old', '/admin/gateway/views/credentials?name=zz-key']);
 });
 
@@ -1633,11 +1645,11 @@ test('Usage reads its month once and shows a refusal or outage as a problem, nev
     to: '2026-11-01T00:00:00Z',
     buckets: [
       { start: '2026-11-04T00:00:00Z', source: 'traces', bytes: 3_000_000_000, rows: 10, objects: 0 },
-      { start: '2026-11-04T00:00:00Z', source: 'object_content', bytes: 1_000_000_000, rows: 0, objects: 2 }
+      { start: '2026-11-04T00:00:00Z', source: 'custom_data', bytes: 1_000_000_000, rows: 5, objects: 0 }
     ],
-    totals: ['traces', 'logs', 'metrics', 'verification', 'gateway', 'custom_data', 'object_content', 'other_managed'].map((source) => ({
+    totals: ['traces', 'logs', 'metrics', 'verification', 'gateway', 'custom_data', 'other_managed'].map((source) => ({
       source,
-      bytes: source === 'traces' ? 3_000_000_000 : source === 'object_content' ? 1_000_000_000 : 0,
+      bytes: source === 'traces' ? 3_000_000_000 : source === 'custom_data' ? 1_000_000_000 : 0,
       rows: 0,
       objects: 0
     })),
@@ -1679,12 +1691,11 @@ test('Usage reads its month once and shows a refusal or outage as a problem, nev
     'Verification evidence',
     'Gateway capture',
     'Custom data',
-    'File and artifact uploads',
     'Other managed data'
   ]);
-  expect(shown.getByRole('region', { name: 'Accepted ingress by source' }).querySelectorAll('tbody tr')).toHaveLength(8);
+  expect(shown.getByRole('region', { name: 'Accepted ingress by source' }).querySelectorAll('tbody tr')).toHaveLength(7);
   expect(decodeURIComponent(shown.getByTestId('usage-csv').getAttribute('href') ?? '')).toContain(
-    'date_utc,source,accepted_bytes\n2026-11-04,traces,3000000000\n2026-11-04,object_content,1000000000\n'
+    'date_utc,source,accepted_bytes\n2026-11-04,traces,3000000000\n2026-11-04,custom_data,1000000000\n'
   );
   expect(shown.getByTestId('retained-stored')).toHaveTextContent('0.31 GB');
   expect(shown.getByTestId('retained')).toHaveTextContent('312,500,000 bytes');

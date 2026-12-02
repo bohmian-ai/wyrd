@@ -47,3 +47,50 @@ pub struct TrustedIssuerRow {
     /// Row update timestamp.
     pub updated_at: DateTime<Utc>,
 }
+
+/// The redacted columns of one trusted issuer, as the issuer list reads them:
+/// no sealed client secret and no row bookkeeping.
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct TrustedIssuerListRow {
+    /// OIDC issuer URL.
+    pub issuer_url: String,
+    /// Resolved JWKS endpoint URI.
+    pub jwks_uri: String,
+    /// Expected `aud` claim value for tokens from this issuer.
+    pub expected_audience: String,
+    /// Wyrd's OAuth 2.0 client identifier at this IdP.
+    pub client_id: String,
+    /// `ClientAuth` discriminant.
+    pub client_auth: String,
+    /// Lossless `ClaimMapping`.
+    #[sqlx(json)]
+    pub claim_mapping: Value,
+    /// Per-issuer IdP group → Wyrd role mapping.
+    #[sqlx(json)]
+    pub group_role_map: Value,
+    /// Baseline roles granted to every federated principal from this issuer.
+    #[sqlx(json)]
+    pub default_roles: Value,
+    /// Principal kind discriminant: `Human` or `Workload`.
+    pub principal_kind: String,
+    /// JWKS key cache TTL in seconds.
+    pub jwks_ttl_secs: i64,
+}
+
+impl From<TrustedIssuerRow> for TrustedIssuerListRow {
+    /// The redacted columns of a full row; the sealed secret is dropped.
+    fn from(row: TrustedIssuerRow) -> Self {
+        Self {
+            issuer_url: row.issuer_url,
+            jwks_uri: row.jwks_uri,
+            expected_audience: row.expected_audience,
+            client_id: row.client_id,
+            client_auth: row.client_auth,
+            claim_mapping: row.claim_mapping,
+            group_role_map: row.group_role_map,
+            default_roles: row.default_roles,
+            principal_kind: row.principal_kind,
+            jwks_ttl_secs: row.jwks_ttl_secs,
+        }
+    }
+}

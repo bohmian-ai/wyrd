@@ -8,8 +8,9 @@ import type { PageServerLoad } from './$types';
 /**
  * People as the server answers them to this session: one page of Users for
  * the URL's exact filters with their status counts across every page, the
- * Roles an invitation may carry, the pending invitations and, for `?person=`,
- * that account's access and keys. A refusal is the page's whole content.
+ * pending invitations and, for `?person=`, that account's access at the
+ * `?grants=` page and its keys. Role pickers read their own Role pages. A
+ * refusal is the page's whole content.
  */
 export const load: PageServerLoad = async ({ locals, url }) => {
   const session = locals.browserSession;
@@ -23,13 +24,12 @@ export const load: PageServerLoad = async ({ locals, url }) => {
   if (role) query.set('role', role);
   if (after) query.set('after', after);
   try {
-    const [page, roles, invitations, selected] = await Promise.all([
+    const [page, invitations, selected] = await Promise.all([
       read<CardTypes.PrincipalPage>(session, `/principals?${query}`),
-      read<{ roles: CardTypes.RoleView[] }>(session, '/access/roles'),
       read<{ invitations: Invitation[] }>(session, '/principals/users/invitations'),
-      person ? account(session, person) : null
+      person ? account(session, person, url.searchParams.get('grants')) : null
     ]);
-    return { people: { ...page, roles: roles.roles, invitations: invitations.invitations, selected }, problem: null };
+    return { people: { ...page, invitations: invitations.invitations, selected }, problem: null };
   } catch (cause) {
     if (!isHttpError(cause)) throw cause;
     return { people: null, problem: safeProblem(cause) };

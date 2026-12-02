@@ -85,6 +85,8 @@ WIRE_ROOTS = [
     "PrincipalQuery",
     "RevokePrincipalRequest",
     # Scoped access administration.
+    "AccessCounts",
+    "AccessQuery",
     "AccessSummary",
     "CreateGroupRequest",
     "CreateRoleBindingRequest",
@@ -93,6 +95,7 @@ WIRE_ROOTS = [
     "RoleBindingList",
     "RoleBindingQuery",
     "RoleList",
+    "RoleQuery",
     "TokenAudience",
     # Gateway.
     "GatewayCapturePolicy",
@@ -199,6 +202,7 @@ WIRE_ROOTS = [
 # from the Card envelope keeps input optionality; every other definition is
 # only read from a response, so a field the server always serializes is required.
 REQUEST_ROOTS = {
+    "AccessQuery",
     "BifrostQueryRequest",
     "CardLookupRequest",
     "CreateOperatorConnectionRequest",
@@ -216,6 +220,7 @@ REQUEST_ROOTS = {
     "ProviderDeployment",
     "PublicationSelector",
     "RevokePrincipalRequest",
+    "RoleQuery",
     "SaveFindingFeedbackRequest",
     "UpdateOperatorConnectionRequest",
     "UsageQuery",

@@ -996,7 +996,7 @@ export const STACKED = {
   series: [
     { key: 'traces', label: 'Traces', values: [4e9, 5e9, 3e9, 6e9, 2e9, null] },
     { key: 'logs', label: 'Logs', values: [1e9, 1e9, 2e9, 1e9, 1e9, null] },
-    { key: 'object_content', label: 'Object content', values: [0, 3e9, 0, 0, 0, null] }
+    { key: 'custom_data', label: 'Custom data', values: [0, 3e9, 0, 0, 0, null] }
   ] satisfies StackedSeries[],
   partial: 4
 };

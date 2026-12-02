@@ -72,9 +72,7 @@ const answers: Record<string, unknown> = {
   '/principals/choices?after=p-200': { choices: [{ principal_id: 'p-201', label: 'Last runner' }], next: null },
   '/admin/gateway/views/overview?after=d-200': { deployments: ['d-201'], next: null, recording },
   [`/principals/choices?ids=${PRINCIPAL}`]: { choices: [{ principal_id: PRINCIPAL, label: 'Batch runner' }], next: null },
-  '/principals?kind=user&limit=1': { principals: [], next: null, counts: { active: 3, suspended: 0 } },
-  '/principals?kind=service&limit=1': { principals: [], next: null, counts: { active: 1, suspended: 1 } },
-  '/access/roles': { roles: [{ name: 'admin' }, { name: 'analyst' }] }
+  '/access/counts': { people: { active: 3, suspended: 0 }, services: { active: 1, suspended: 1 }, roles: 2 }
 };
 /** A browser session answering `answers`, or `overrides` first; it records each REST call. */
 function session(calls: string[], overrides: Record<string, unknown> = {}) {
@@ -148,10 +146,11 @@ test('each Gateway tab reads one administration view, and Overview one scan of i
   expect(controls.reads[0]).toMatchObject({ op: 'bifrost.query', params: ['2026-11-01T00:00:00.000Z', new Date(NOW).toISOString()], max_rows: 1 });
 });
 
-test('Controls takes Role names from the Settings layout, so one render lists Roles once', async () => {
+test('a Settings render reads its shell counts once and lists no Roles; Controls pages its Roles itself', async () => {
   const { data, calls, layoutCalls } = await visit('?tab=controls');
-  expect([...layoutCalls, ...calls].filter((call) => call === 'GET /access/roles')).toHaveLength(1);
-  expect(data.roles).toEqual(['admin', 'analyst']);
+  expect(layoutCalls).toEqual(['GET /access/counts']);
+  expect(calls.filter((call) => call.startsWith('GET /access/'))).toEqual([]);
+  expect(data).not.toHaveProperty('roles');
 });
 
 test('a stored subject beyond the first page of choices is named in one batch', async () => {

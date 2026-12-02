@@ -1,7 +1,8 @@
 <!--
-  Settings → Roles: what each role allows, with the server's description and
-  member count. Built-in roles are read-only; custom roles are created, edited
-  and deleted through the existing role actions.
+  Settings → Roles: one server page of Roles, 50 at a time, searched by name
+  prefix, with what each allows, its description and member count. Built-in
+  roles are read-only; custom roles are created, edited and deleted through the
+  existing role actions, from any page.
 -->
 <script lang="ts">
   import { enhance } from '$app/forms';
@@ -21,15 +22,28 @@
   const base = $derived(page.url.pathname);
   const params = $derived(page.url.searchParams);
   const open = $derived(params.get('open'));
-  const editing = $derived(data.roles?.find((role) => !role.builtin && role.name === params.get('edit')));
-  const deleting = $derived(data.roles?.find((role) => !role.builtin && role.name === params.get('delete')));
+  const q = $derived(params.get('q') ?? '');
+  const editing = $derived(data.target && !data.target.builtin && data.target.name === params.get('edit') ? data.target : undefined);
+  const deleting = $derived(data.target && !data.target.builtin && data.target.name === params.get('delete') ? data.target : undefined);
+  /** This page's search and continuation with `changes` applied; overlays never carry over. */
+  function href(changes: Record<string, string | null>) {
+    const next = new URLSearchParams();
+    if (q) next.set('q', q);
+    const after = params.get('after');
+    if (after) next.set('after', after);
+    for (const [key, value] of Object.entries(changes)) {
+      if (value === null) next.delete(key);
+      else next.set(key, value);
+    }
+    return `${base}${next.size ? `?${next}` : ''}`;
+  }
   const people = $derived(`/t/${encodeURIComponent(data.tenant.key)}/settings/people`);
   const held = (role: CardTypes.RoleView) => role.operations.map(operationName);
   const count = (role: CardTypes.RoleView) => (held(role).includes('*') ? 'All operations' : `${role.operations.length} operation${role.operations.length === 1 ? '' : 's'}`);
   /** Close the overlay without navigating once the server accepted its form. */
   const closing: SubmitFunction = () => async ({ result, update }) => {
     await update();
-    if (result.type === 'success') replaceState(base, {});
+    if (result.type === 'success') replaceState(href({}), {});
   };
 </script>
 
@@ -70,7 +84,7 @@
 <svelte:head><title>Roles · {data.tenant.name} · Wyrd</title></svelte:head>
 <header class="pagehead">
   <div><h1>Roles</h1><p>What each role allows. A role applies wherever it is granted: the whole workspace, or one Card or repository.</p></div>
-  {#if data.roles}<div class="actions"><a class="app-control primary lg" href="{base}?drawer=new" data-sveltekit-noscroll><Icon d={ICONS.plus} />New role</a></div>{/if}
+  {#if data.roles}<div class="actions"><a class="app-control primary lg" href={href({ drawer: "new" })} data-sveltekit-noscroll><Icon d={ICONS.plus} />New role</a></div>{/if}
 </header>
 
 <Outcome {form} />
@@ -78,6 +92,11 @@
 {#if !data.roles}
   <Refusal problem={data.problem} action="Administer roles" />
 {:else}
+  <div class="toolbar">
+    <form class="find" method="GET" role="search">
+      <input class="app-input" type="search" name="q" value={q} placeholder="Name starts with" aria-label="Find roles by name" autocomplete="off" />
+    </form>
+  </div>
   <!-- svelte-ignore a11y_no_noninteractive_tabindex -- a scrolling table must be reachable by keyboard -->
   <div class="tablewrap" role="region" aria-label="Roles" tabindex="0">
     <table>
@@ -94,43 +113,51 @@
             </td>
             <td class="right">{#if role.member_count}<a href="{people}?role={encodeURIComponent(role.name)}" aria-label="{role.member_count} members with {role.name}">{role.member_count}</a>{:else}<span class="muted">0</span>{/if}</td>
             <td class="right" style="white-space:nowrap">
-              <a class="app-control" href={open === role.name ? base : `${base}?open=${encodeURIComponent(role.name)}`} aria-expanded={open === role.name} data-sveltekit-noscroll>{open === role.name ? 'Hide' : count(role)}</a>
+              <a class="app-control" href={href({ open: open === role.name ? null : role.name })} aria-expanded={open === role.name} data-sveltekit-noscroll>{open === role.name ? 'Hide' : count(role)}</a>
               {#if !role.builtin}
-                <a class="app-control" href="{base}?edit={encodeURIComponent(role.name)}" aria-label="Edit {role.name}" data-sveltekit-noscroll>Edit</a>
-                <a class="app-control" href="{base}?delete={encodeURIComponent(role.name)}" aria-label="Delete {role.name}" data-sveltekit-noscroll>Delete</a>
+                <a class="app-control" href={href({ edit: role.name })} aria-label="Edit {role.name}" data-sveltekit-noscroll>Edit</a>
+                <a class="app-control" href={href({ delete: role.name })} aria-label="Delete {role.name}" data-sveltekit-noscroll>Delete</a>
               {/if}
             </td>
           </tr>
+        {:else}
+          <tr><td colspan="4" class="muted">{q ? `No role name starts with ${q}.` : 'No roles.'}</td></tr>
         {/each}
       </tbody>
     </table>
   </div>
+  {#if data.next || params.get('after')}
+    <p style="margin-top:12px">
+      {#if params.get('after')}<a href={href({ after: null })}>First roles</a>{/if}
+      {#if data.next}<a href={href({ after: data.next })} style="margin-left:12px">Next 50 roles</a>{/if}
+    </p>
+  {/if}
 
   {#if params.get('drawer') === 'new'}
-    <Overlay kind="drawer" title="New role" close={base}>
+    <Overlay kind="drawer" title="New role" close={href({})}>
       {@render roleForm('new-role', undefined)}
       {#snippet footer()}
-        <a class="app-control" href={base} data-sveltekit-noscroll>Cancel</a>
+        <a class="app-control" href={href({})} data-sveltekit-noscroll>Cancel</a>
         <button class="app-control primary" type="submit" form="new-role">Create role</button>
       {/snippet}
     </Overlay>
   {:else if editing}
-    <Overlay kind="drawer" title="Edit {editing.name}" close={base}>
+    <Overlay kind="drawer" title="Edit {editing.name}" close={href({})}>
       {@render roleForm('edit-role', editing)}
       {#snippet footer()}
-        <a class="app-control" href={base} data-sveltekit-noscroll>Cancel</a>
+        <a class="app-control" href={href({})} data-sveltekit-noscroll>Cancel</a>
         <button class="app-control primary" type="submit" form="edit-role">Save {editing.name}</button>
       {/snippet}
     </Overlay>
   {:else if deleting}
-    <Overlay kind="dialog" title="Delete {deleting.name}?" close={base}>
+    <Overlay kind="dialog" title="Delete {deleting.name}?" close={href({})}>
       {#if deleting.member_count}
         <p>{deleting.member_count} {deleting.member_count === 1 ? 'account holds' : 'accounts hold'} this role. Remove it from them first, then delete it.</p>
       {:else}
         <p>No one holds this role. Deleting it cannot be undone.</p>
       {/if}
       {#snippet footer()}
-        <a class="app-control" href={base} data-sveltekit-noscroll>Cancel</a>
+        <a class="app-control" href={href({})} data-sveltekit-noscroll>Cancel</a>
         <form method="POST" action="?/deleteRole" use:enhance={closing}>
           <input type="hidden" name="role" value={deleting.name} />
           <button class="app-control danger fill" type="submit" disabled={deleting.member_count > 0}>Delete role</button>
@@ -141,6 +168,12 @@
 {/if}
 
 <style>
+  .find {
+    margin-left: auto;
+  }
+  .find .app-input {
+    width: 240px;
+  }
   .stack {
     display: grid;
     gap: 18px;

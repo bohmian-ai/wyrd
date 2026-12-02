@@ -1,8 +1,9 @@
 <!--
   One account's drawer, for People and Service accounts: its status and sign-in
-  method or restriction, its Roles with scope and source, its keys, and
-  Suspend in a Danger zone. Every value is the server's; every control posts an
-  existing access action.
+  method or restriction, one server page of its Roles with scope and source and
+  the next page in the URL's `grants`, its keys, and Suspend in a Danger zone.
+  Every value is the server's; every control posts an existing access action,
+  and a successful grant or removal shows the first page again.
 -->
 <script lang="ts" module>
   import type { CardTypes } from 'wyrd-ai';
@@ -20,7 +21,10 @@
 </script>
 
 <script lang="ts">
-  import { enhance } from '$app/forms';
+  import { applyAction, enhance } from '$app/forms';
+  import { goto } from '$app/navigation';
+  import { page } from '$app/state';
+  import type { SubmitFunction } from '@sveltejs/kit';
   import type { CredentialList } from 'wyrd-ai';
   import { fmtAgo } from 'wyrd-ai-ui';
   import { scopeLabel } from '$lib/access';
@@ -35,17 +39,29 @@
     /** The account's directory entry, when it is on the loaded page. */
     summary: CardTypes.PrincipalSummary | undefined;
     selected: { access: CardTypes.AccessSummary; keys: CredentialList | null };
-    roles: readonly CardTypes.RoleView[];
     /** The page without this drawer. */
     close: string;
     /** A form action that keeps the page's query. */
     action: (name: string) => string;
   }
-  let { summary, selected, roles, close, action }: Props = $props();
+  let { summary, selected, close, action }: Props = $props();
   let adding = $state(false);
   const access = $derived(selected.access);
   const name = $derived(summary ? labelOf(summary) : 'Account');
   const service = $derived(access.kind === 'service');
+  /** This page at the grant page after `cursor`, or the first grant page. */
+  const grantsAt = (cursor: string | null) => {
+    const url = new URL(page.url);
+    if (cursor) url.searchParams.set('grants', cursor);
+    else url.searchParams.delete('grants');
+    return `${url.pathname}${url.search}`;
+  };
+  /** After a later grant page, a saved change shows the summary and its first grant page. */
+  const changed: SubmitFunction = () => async ({ result, update }) => {
+    if (result.type !== 'success' || !page.url.searchParams.has('grants')) return update();
+    await goto(grantsAt(null), { invalidateAll: true, noScroll: true, keepFocus: true });
+    await applyAction(result);
+  };
   const keyState = (key: { revoked_at: string | null; expires_at: string | null }) =>
     key.revoked_at ? 'revoked' : key.expires_at && Date.parse(key.expires_at) <= Date.now() ? 'expired' : 'active';
 </script>
@@ -79,7 +95,7 @@
         </div>
         <div class="ctl">
           {#if source.kind === 'direct'}
-            <form method="POST" action={action('unbind')} use:enhance>
+            <form method="POST" action={action('unbind')} use:enhance={changed}>
               <input type="hidden" name="bindingId" value={grant.binding_id} />
               <button class="app-control" type="submit" aria-label="Remove {grant.role} at {where} from {name}">Remove</button>
             </form>
@@ -91,11 +107,20 @@
     {:else}
       <div class="row"><div class="label"><span>No roles. This account can sign in but can do nothing.</span></div></div>
     {/each}
+    {#if access.next_cursor || page.url.searchParams.has('grants')}
+      <div class="row" data-grant-pages>
+        <div class="label"><span>Showing 50 roles at a time.</span></div>
+        <div class="ctl">
+          {#if page.url.searchParams.has('grants')}<a class="app-control" href={grantsAt(null)} data-sveltekit-noscroll>First 50 roles</a>{/if}
+          {#if access.next_cursor}<a class="app-control" href={grantsAt(access.next_cursor)} data-sveltekit-noscroll>Next 50 roles</a>{/if}
+        </div>
+      </div>
+    {/if}
     {#if adding}
-      <form class="row grant" method="POST" action={action('grant')} aria-label="Grant access to {name}" use:enhance>
+      <form class="row grant" method="POST" action={action('grant')} aria-label="Grant access to {name}" use:enhance={changed}>
         <input type="hidden" name="principalId" value={access.principal_id} />
         <input type="hidden" name="principalKind" value={access.kind} />
-        <GrantFields {roles} />
+        <GrantFields />
         <div><button class="app-control primary" type="submit">Save role</button></div>
       </form>
     {/if}

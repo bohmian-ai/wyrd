@@ -65,10 +65,10 @@ type List = (typeof LISTS)[number];
  * One tab's reads as this session, issued together. Each tab reads one
  * bounded administration view; Overview adds its one grouped
  * `bifrost.gateway.calls` read, and Controls the names its selects offer and
- * one count of this month's unpriced calls, taking Role names from the
- * Settings layout.
+ * one count of this month's unpriced calls. Controls reads Role pages itself,
+ * through the Settings Role picker route.
  */
-export const load: PageServerLoad = async ({ locals, url, request, parent }) => {
+export const load: PageServerLoad = async ({ locals, url, request }) => {
   const session = locals.browserSession ?? reject('unauthenticated');
   const param = url.searchParams.get('tab');
   const tab: Tab = TABS.includes(param as Tab) ? (param as Tab) : 'overview';
@@ -96,7 +96,7 @@ export const load: PageServerLoad = async ({ locals, url, request, parent }) => 
   if (tab === 'deployments') return { tab: 'deployments' as const, now, view: await view<CardTypes.GatewayDeploymentsView>(session, tab, url, ['after']) };
   if (tab === 'controls') {
     const controls = view<CardTypes.GatewayControlsView>(session, tab, url);
-    const [policy, names, unpricedMonth, { roleNames }] = await Promise.all([controls, owned(() => principals(session, controls)), loadUnpricedMonth(executor(), now, request.signal), parent()]);
+    const [policy, names, unpricedMonth] = await Promise.all([controls, owned(() => principals(session, controls)), loadUnpricedMonth(executor(), now, request.signal)]);
     return {
       tab: 'controls' as const,
       now,
@@ -107,7 +107,6 @@ export const load: PageServerLoad = async ({ locals, url, request, parent }) => 
       currency: policy.value?.currency ?? 'USD',
       principals: names.value ? [...names.value.choices, ...names.value.named] : [],
       principalsNext: names.value?.next ?? null,
-      roles: roleNames ?? [],
       quotas: policy.value?.quotas ?? null,
       unpricedMonth
     };

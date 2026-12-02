@@ -1,23 +1,23 @@
+import { isHttpError } from '@sveltejs/kit';
 import type { CardTypes } from 'wyrd-ai';
 import { read } from '$lib/server/admin';
 import type { LayoutServerLoad } from './$types';
 
 /**
- * The section list's counts, as the server answers them to this session: Users
- * and Service accounts from the directory's status counts, and the Roles the
- * server lists. A section this session may not read shows no count; its page
- * explains the refusal. The Role names are kept for pages that offer them, so
- * a page under this layout never lists Roles again.
+ * The section list's counts, from one compact server read of this tenant's
+ * Users, Service accounts and Roles. A session the server refuses shows no
+ * counts, and its pages explain the refusal; any other failure is marked
+ * unavailable, never shown as zero. Each page reads its own Roles.
  */
 export const load: LayoutServerLoad = async ({ locals }) => {
   const session = locals.browserSession;
-  if (!session) return { counts: { people: null, services: null, roles: null }, roleNames: null };
-  const total = (page: CardTypes.PrincipalPage) => page.counts.active + page.counts.suspended;
-  const quietly = <T>(value: Promise<T>) => value.catch(() => null);
-  const [people, services, roles] = await Promise.all([
-    quietly(read<CardTypes.PrincipalPage>(session, '/principals?kind=user&limit=1').then(total)),
-    quietly(read<CardTypes.PrincipalPage>(session, '/principals?kind=service&limit=1').then(total)),
-    quietly(read<{ roles: CardTypes.RoleView[] }>(session, '/access/roles').then(({ roles }) => roles.map((role) => role.name)))
-  ]);
-  return { counts: { people, services, roles: roles?.length ?? null }, roleNames: roles };
+  if (!session) return { counts: null };
+  try {
+    const counts = await read<CardTypes.AccessCounts>(session, '/access/counts');
+    const total = ({ active, suspended }: CardTypes.PrincipalStatusCounts) => active + suspended;
+    return { counts: { people: total(counts.people), services: total(counts.services), roles: counts.roles } };
+  } catch (cause) {
+    if (!isHttpError(cause)) throw cause;
+    return { counts: cause.status === 403 ? null : ('unavailable' as const) };
+  }
 };

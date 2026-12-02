@@ -2,7 +2,8 @@
 
 Status: Performance, Sessions, Errors, shared inputs and surface scope agreed.
 Implementation, architecture/contract updates and runtime verification pending.
-These files are the reconciled per-view source of truth for CLOSE-001:
+These files are the reconciled per-view source of truth for CLOSE-003 RUM work;
+the containing folder's name does not change implementation ownership:
 
 - [Performance](performance.md): useful vital/page/resource visuals, seven
   statements, section-local outcomes.

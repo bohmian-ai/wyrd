@@ -1,11 +1,11 @@
 # Wyrd UI refresh
 
-Status: CLOSE-001 design decisions settled; implementation is under
-remediation/review, as tracked in [execution state](../closeout-001-state.md).
-CLOSE-002 design is [finalized](closeout-002/README.md) by maintainer approval
-on 2026-12-01: distinct-Service counting and the main Verify Repository facet
-are agreed; individual-requirement discovery is excluded. No predecessor PASS
-or runtime proof is implied.
+Status: CLOSE-001's [execution state](../closeout-001-state.md) owns its actual
+acceptance/progress. CLOSE-002's [finalized design](closeout-002/README.md) and
+existing task/review records own its reconciliation and remediation. CLOSE-003
+is [finalized for planning](closeout-003/README.md) on 2026-12-01: agreed SQL
+completions and specification revision 8 are reconciled. No implementation,
+native-proof or CLOSE-002 PASS is implied by this documentation work.
 
 ## Problem and outcome
 
@@ -40,6 +40,7 @@ Experiment page work is deferred to verdict-response-mapping.
 | Owner | Approved responsibility |
 |---|---|
 | [CLOSE-002 design](closeout-002/README.md) | Finalized Observe/Verify reconciliation, consumer map, dependencies and observable proof |
+| [CLOSE-003 design](closeout-003/README.md) | Finalized remaining-page contracts, administration/analytics SQL and integrated-proof scope |
 | [Closeout](closeout.md) | Three-task boundary and simplicity/read-budget/test/review standards |
 | [Tenant policy](closeout-001-tenant-policy.md) | Versioned contracts, activation, operator/tenant authority and resolved audit decisions |
 | [Policy flow](closeout-001-tenant-policy-flow.md) | Shared admission integration, lifecycle, caches, background batches, claims and snapshot schema |
@@ -88,11 +89,15 @@ hand to a planner. Per-page/contract details remain in their existing owners.
 
 ## Handoff
 
-CLOSE-001 execution/remediation and acceptance remain tracked by its existing
+CLOSE-001 acceptance and delivered inputs remain tracked by its existing
 task/state; do not reopen its design or alter its worktrees. CLOSE-002's finalized
 amendments are recorded in [spec revision 7](../spec.md), and
 [its single proposed task](../tasks/CLOSE-002-observe-verify-reconciliation.md)
 implements Observe/Verify queries and page reconciliation after the predecessor
 supplies its reviewed output. Native SQL/read-budget/journey proof remains
-execution work. CLOSE-003 retains RUM and the other assigned pages plus final
-cross-task proof. Planning initiates no implementation or review.
+execution work. CLOSE-003's finalized design and [specification revision 8](../spec.md) retain
+RUM and all other assigned pages plus final cross-task proof. Its administration
+and analytics SQL owners adopt the existing sketches with the agreed contract
+completions. [The proposed CLOSE-003 task](../tasks/CLOSE-003-cards-settings-integrated-closeout.md)
+carries these outcomes and their connected acceptance scenarios. Execution waits
+for accepted CLOSE-002 output; planning initiates no implementation or review.

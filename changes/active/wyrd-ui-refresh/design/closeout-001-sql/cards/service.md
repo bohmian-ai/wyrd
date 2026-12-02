@@ -799,8 +799,8 @@ Selected tab loads and hover preload reuse follow the common contract.
 
 The earlier Q3 ruling retained declared-component/no-component runtime rows.
 The maintainer has now explicitly superseded it: remove fixed Signals and the
-By component runtime table. Retain the declared component graph/list and its
-verification evidence; no new telemetry aggregate is required for those labels. See [closeout handoff](../../closeout-handoff.md#sql-and-pages).
+By component runtime table. Retain the declared component graph/list and declared
+verification bindings/navigation; do not retain execution-result badges or reads. See [closeout handoff](../../closeout-handoff.md#sql-and-pages).
 
 Reuse the approved verification lifecycle/result-selection owner when result
 acceptance matters; do not derive an independent UI verdict engine or preserve

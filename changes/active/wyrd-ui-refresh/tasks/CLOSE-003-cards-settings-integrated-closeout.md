@@ -1,0 +1,460 @@
+---
+id: CLOSE-003
+kind: implementation
+status: proposed
+spec: SPEC-wyrd-ui-refresh
+spec_revision: 8
+obligations: [REQ-001, REQ-002, REQ-003, REQ-004, REQ-006, REQ-007, REQ-008, REQ-009, REQ-010, REQ-011, REQ-016, REQ-017, REQ-018, REQ-019, REQ-020, REQ-021, REQ-022, REQ-023, REQ-024, REQ-025, REQ-026, REQ-027, REQ-028, REQ-029, REQ-030, REQ-031, REQ-035]
+start_after: [CLOSE-002]
+review_after: [CLOSE-001, CLOSE-002]
+---
+
+# Reconcile Cards, Home and Settings, and verify the integrated UI refresh
+
+## Outcome and scope
+
+An engineer starts with failed executions and observed Services on Home, opens
+an exact declaration, investigates through Observe/Verify or configurable charts,
+and opens the actual chart query in Query. Administrators use bounded Settings
+pages backed by the delivered accounting/policy sources. Browser teams can move
+from collected events to sessions, performance and readable errors. These flows
+must work together on the integrated candidate, under current permissions.
+
+This final task reconciles original TASK-001–010 and their assigned remediations:
+retain correct implementations/tests, implement the remaining approved queries
+and consumer behavior, simplify or remove replaced machinery, and verify the
+combined three-closeout result. It is not a fresh implementation of those tasks.
+Own all non-deferred Card pages, Home, Usage, all four Gateway tabs, administration,
+RUM, supporting analytics collections, Query/profile and platform final
+reconciliation, required authority/contract updates and integrated proof.
+
+Use the [finalized design](../design/closeout-003/README.md) and its linked
+per-page SQL owners as implementation inputs. Later approved page contracts
+supersede historical CLOSE-3 query shapes, budgets and deletion prescriptions.
+Do not copy the historical draft into production or use a mock as evidence of
+current behavior. The SQL folder's CLOSE-001 name does not assign these pages
+to the predecessor. Requirements remain defined in [spec revision 8](../spec.md).
+
+Observe/Verify/PR page reconciliation stays CLOSE-002; shared accounting/storage/
+policy and adapted PR/Oracle foundations stay CLOSE-001. Experiment remains
+deferred to verdict-response-mapping. No failed-requirement facet/column, new
+lifecycle reducer, PromQL/custom metric function, generic API/preferences/query
+framework, automatic all-pages loop, StatStrip redesign, benchmark campaign or
+fourth closeout task. Do not merge or clean up frozen worktrees, adopt the
+discarded TASK-001 branch, or add exploration SDK/MCP surfaces for RUM.
+
+## Inputs, existing owners and delivered consumers
+
+Execution starts after accepted CLOSE-002 output is available. Read actual
+predecessor task/state/review records at that point; this plan grants no PASS.
+[CLOSE-001 state](../closeout-001-state.md) currently records maintainer acceptance
+of e3563a285. Consume its reviewed tenant policy/accounting/pricing/storage
+projections, retained Oracle fixes and flat PR source. Its remaining Settings
+`object_content` consumers and Gateway Settings UI are explicitly assigned here.
+CLOSE-002 supplies the common execution-source/accepted-result calculation,
+Metrics and SQL-owned chart-time behavior, and reconciled Observe/Verify/PR/UI
+adapters. Use these delivered owners, not partial worktree files or a copied
+private execution calculation. Do not reopen either predecessor's design.
+
+UI paths below are relative to `crates/wyrd/wyrd-server/wyrd-ui/`. Server paths
+are relative to `crates/wyrd/wyrd-server/src/`; SQL paths to
+`crates/wyrd/wyrd-sql/src/queries/`. Paths guide discovery, not permitted-write lists.
+
+| Area and existing owner | Input → change → consumer; approved implementation source |
+|---|---|
+| Card registry/lookup; `cards/{list,lookup,version_query}.rs`; UI `packages/ui/src/lib/cards.ts`, Card detail load/components | Exact readable Cards, manifests and related edges → shared narrow projections, ordered version pages and selected-only content → registry, headers, detail/Versions/YAML/Relationships. [All per-kind owners](../design/closeout-001-sql/cards/README.md), including Repository. |
+| Home route and `src/lib/overview.ts`; existing Analytics server/SQL/executor/client owners | Registry inventory, shared selected executions and recorded Service entries → independent Home sections plus personal dashboard selection → real Home and existing Analytics clients. [Home owner](../design/closeout-001-sql/home/overview.md). |
+| `src/lib/service-host.ts`, `service-charts.ts`, `subject-host.ts`, detail components; common Analytics/Oracle population planner | Exact declarations → declaration-only Overview/investigation links; family-name population → four removable starters and saved/declared charts. [Service](../design/closeout-001-sql/cards/service.md), [Model](../design/closeout-001-sql/cards/model.md), [Data](../design/closeout-001-sql/cards/data.md). |
+| Settings Usage/Gateway routes, `src/lib/gateway.ts`; `components/usage/service.rs`, Gateway administration/views/PriceBook and SQL Gateway owners | Accepted accounting/policy sources and call facts → approved flat report/panel/metadata queries → existing report and four Settings tabs. [Usage](../design/closeout-001-sql/usage/overview.md), [Overview](../design/closeout-001-sql/gateway/overview.md), [Deployments](../design/closeout-001-sql/gateway/deployments.md), [Controls](../design/closeout-001-sql/gateway/controls.md), [Pricing](../design/closeout-001-sql/gateway/pricing.md). |
+| Auth/principal SQL and existing compiled account views; Settings layout, Roles, People/Service accounts, AccountDrawer/GrantFields | Accounts/bindings/Groups/roles → bounded pages, batched enrichment and complete permission union → existing admin APIs, pickers and machine callers. [Administration contract](../design/closeout-003/administration.md) and [exact SQL](../design/closeout-001-sql/settings/administration.md). |
+| `components/analytics/service.rs`, SQL `analytics.rs` and existing projections | Existing exact assets, current references and viewer authority → paged revisions/references with exact visibility → existing HTTP/client/SDK/CLI/MCP collections; no UI screen. [Contract](../design/closeout-003/analytics.md) and [exact SQL](../design/closeout-001-sql/analytics/collections.md). |
+| `components/rum/{service,sql,routes,source_map}.rs`, SQL `rum.rs`, UI server `rum-explorer.ts` and Browser routes | Existing relay/ingest and source artifacts → approved independent event queries and cursor contracts → authenticated HTTP/BFF and TypeScript UI. [RUM owners](../design/closeout-001-sql/rum/README.md). |
+| Query route/shared renderer, Oracle profile/protocol/history; platform telemetry adapter/trace reader and `src/lib/performance.ts` | Actual query terminal/profile and safe registered fleet sources → retain/reconcile workbench, history and protected platform views. Existing [Query design](../design/gateway-performance-query.md), [platform design](../design/platform-performance.md) and original TASK-006/007 evidence identify the owners. |
+
+Keep every changed wire contract in wyrd-spec and update its existing consumers
+together. This includes Card list ordering, Home Analytics projections, Role and
+account access, analytics revision/reference continuation, RUM HTTP/UI types and
+Usage/Gateway response changes. Regenerate consumed artifacts from owners;
+author Python stubs where needed. HTTP/UI-only count/redacted-list optimizations
+stay HTTP/UI-only. Preserve public library exports except the explicitly removed
+unused RUM exploration-read exposures. Retain browser/relay/setup/map producers.
+
+Select only the approved compact-count and redacted issuer/Operator/platform
+directory behavior from PRINCIPALS afdca2754/bf52bb058/c842f26c9, using the
+[disposition](../design/closeout-001-disposition.md) and historical
+[salvage references](../design/closeout-proposal-r2/delete-list.md#branch-salvage-by-behavior).
+They are read-only behavioral references, not commits/files to import wholesale.
+Remove obsolete packed rows/decoders, full-family/all-reader crawls and their
+structure assertions only as replaced by the current owning page agreement.
+Preserve valid permission predicates, temporal price probes, retained map lookup,
+typed report decoding and unrelated exported behavior.
+
+## Acceptance scenarios and execution evidence
+
+This ordered list is the evidence record. Add actual assertion locations,
+focused commands/results, candidate/input identity, observed pre-fix failures
+when available, and material limitations beneath the applicable entry. Scenarios
+describe coverage, not separate implementation cycles. Retain existing correct
+proof; do not manufacture tests for unchanged guarantees. Existing real-server
+UI owners are `src/lib/ui-pages.integration.test.ts` and
+`ui-library.integration.test.ts`; SQL/HTTP/SDK journey owners are named below.
+Use WyrdTestServer/repository Postgres and native Bifrost fixtures at connected
+boundaries, with pure logic tested once at its owner.
+
+1. **Browse exact declarations and semantic versions.** With readable families
+   exceeding the old 500-version cap, prereleases/build ties and neighboring
+   denied versions, open registry rows, a header chooser, Versions, a diff and
+   Relationships. The shared list owner returns the approved summary projection,
+   server SemVer-descending pages; default
+   registration ordering remains unchanged. Selected exact versions remain shown
+   outside the loaded page; a missing/unreadable root never becomes latest or
+   starts dependent reads. Related pages apply visibility before LIMIT, reuse
+   outbound refs and never hydrate each row. Exercise the generated precedence
+   migration/function/index and typed list option through existing registry
+   Postgres/SDK journeys and production UI. Compare ordering against the existing
+   SemVer owner, capture fixed page reads and native family/edge plans, including
+   numerical prerelease identifiers and equal-precedence UID ties. For
+   [Prompt comparison](../design/closeout-001-sql/cards/prompt.md#explicit-version-comparison),
+   remove automatic Changed from/diff reads: Versions initially shows choices;
+   only selecting an exact counterpart loads it for existing pure `diffPrompts`.
+   Preserve counterpart identity and URL comparison/cursor state through Back/
+   reload; no inferred predecessor or read of every comparison target. Other
+   kinds' existing Files/YAML/version behavior remains intact. (REQ-001/030;
+   Cards owners.)
+
+2. **Inspect Service, Model and Data declarations.** Open exact versions with
+   components, bindings, artifacts, inbound references and differing observation
+   permissions. Service Overview renders declaration/configuration, graph and
+   bindings using exact Card plus one inbound page, without telemetry/result or
+   Verifier-label reads; removed Signals, By-component, attention/pass-rate and
+   observed-correlation badges stay absent. Model/Data use exact Card, existing
+   manifest and inbound page; no automatic telemetry/drift/all-Verifier crawl.
+   Model investigation links preserve exact subject/range; Data follows a
+   referencing Verifier to Verify rather than inventing a baseline Data-subject
+   query. Selected file reads retain content permission and exact identity.
+   Adapt existing real-server Card UI journeys to assert rendered content,
+   navigation and absence of removed reads, retaining owner permission tests.
+   (REQ-003/004.)
+
+3. **Read other Card kinds and Repository readiness.** Follow the distinct
+   [Agent](../design/closeout-001-sql/cards/agent.md),
+   [Prompt](../design/closeout-001-sql/cards/prompt.md) and
+   [Verifier](../design/closeout-001-sql/cards/verifier.md) read sets: each shares
+   one exact Card then two bounded related pages. Agent's outbound Prompt page
+   intentionally includes specs for displayed definitions; its inbound page
+   does not. Prompt Used by shows Agents only, without Route/Service columns or
+   nested expansion; Other relationships excludes Agents and has its own cursor.
+   Verifier Runs on includes Agent/Service owner specs for declared bindings/
+   triggers; Other relationships excludes those kinds. Preserve exact Results
+   in Verify navigation and remove the eager newer-version banner. No runtime
+   charts, result fan-out or new Versions tabs are added. Mcp, Artifact and
+   generic Trigger/Operator/Audit Overview reuse exact Card plus one inbound
+   page; Files manifests/content load only on selection and YAML reuses the Card.
+   Keep [Audit](../design/closeout-001-sql/cards/audit.md),
+   [Operator](../design/closeout-001-sql/cards/operator.md) and
+   [Trigger](../design/closeout-001-sql/cards/trigger.md) visible in inventory/kind
+   filters. Their dedicated runtime/navigation/dashboard UX remains deferred;
+   Audit Card inspection is separate from the existing audit log. Trigger and
+   Operator are peer Cards reached through declared references, not Service
+   components; do not add them to the Service component list.
+   Repository browsing includes readable declared families and authorized
+   reachable undeclared repositories, selected policy, version counts and honest
+   readiness, through separate bounded page/count reads. Search/readiness changes
+   reset the cursor and counts cover the full matching population; removing
+   packing/full-version arrays must not erase reach or expose another viewer's
+   connection. [Repository detail](../design/closeout-001-sql/cards/repository.md)
+   uses the exact Card's `status.repository` for selected policy/access, removes
+   `github.get_connection` and keeps Manage connection as an authorized link.
+   Missing access/status remains unavailable without guessing why. Keep its
+   latest-25 execution preview across Repository versions over the resolved 30d
+   range, using shared Verify subject kind/name and optional flat PR metadata,
+   then at most one displayed-Verifier label batch (skip when empty): three UI
+   operations/three waves, zero connection requests. View all preserves filters/
+   range in Verify; activity failure leaves policy readable. PR detail remains
+   the delivered CLOSE-002 view. Use existing registry/Repository/GitHub journeys and
+   UI consumers, not new dedicated runtime UX for the generic kinds.
+   (REQ-001/030; per-kind Cards contracts.)
+
+4. **Investigate from Home.** Populate the delivered execution writer/checkpoint
+   path, observed Service entries across versions and readable registry versions.
+   Opening Home shows ten matching failed executions, twelve Service names
+   ranked by errors then traffic with one batched trend read, Card counts/five
+   recent registrations and two starter charts. Links open exact evidence or the
+   agreed Service-name/range investigation. The recent-failure list uses Verify's
+   input-recorded cohort and latest accepted failed verdict; the separate outcome
+   chart uses result completion time, including earlier admission/in-range
+   completion. Unselected queued results do not become failures in either view.
+   No grouped action-needed panels, capped-population counts, browser analytical
+   folding or Service pass-rate judgments return. Delay/deny one source: working
+   sections render and start their own dependents immediately, without a global
+   first-wave barrier or fabricated zeros. Assert seven API/five Bifrost maximum,
+   two data dependency waves and empty failures/Services skipping their batch
+   requests. Extend the existing Home browser journey; shared selected-result
+   semantics are tested once at the delivered owner. (REQ-002.)
+
+5. **Customize personal Home and Service Charts.** As two users in two tenants,
+   remove starters, save/reopen an empty layout, reset Home and edit/copy existing
+   dashboards. Home GET does not write; its tenant/principal pointer selects the
+   ordinary authorized dashboard. Reset clears only the pointer; unavailable or
+   denied selected assets stay explicit, not defaults. A committed create followed
+   by failed selection retains that asset ID for retry; no duplicate save or
+   compensating deletion. Existing base-revision conflicts preserve drafts.
+   Service Charts uses the approved four removable RED/verification starters
+   (four logical Bifrost statements), persists removals through dashboard revisions
+   and does not run on Overview. Feed roots, server/consumer and other child spans
+   across versions: the three RED charts use only server/consumer spans or roots,
+   count operations per bucket-second, calculate recorded ERROR share as a SQL
+   percentage, and return approximate p50/p95/p99 duration in milliseconds. Assert
+   shared filters, range-start bins, at most 200 points per series and honest
+   sparse/no-data states; the verification chart counts checkpoint-selected/direct
+   outcomes by completion time through the shared source. Family mode aggregates the selected recorded
+   Service name across versions; explicit exact mode elsewhere retains UID/direct
+   component restrictions. Edited/saved SQL cannot escape the common planner's
+   selected population or viewer authority; Open in Query reports actual scope.
+   Family edits require family authority; exact-version readers gain no broader
+   edit/data grant. Reuse Analytics/Oracle/SDK and browser journeys for pointer
+   isolation, pin/archive/conflict/denial, population and saved-empty behavior.
+   Assert Home saved-empty skips execution (six API/three Bifrost maximum),
+   custom bounds 24 panels/four concurrent reads and request-local deduplication;
+   no hidden defaults or extra batches multiply the cap. (REQ-002/003/007–011.)
+
+6. **Read accepted ingress and retained storage.** As a usage-only member, select
+   each supported month and switch chart/table, legend and CSV. The existing fixed
+   report authorizes `usage:read`, then uses its narrow internal tenant-bound
+   accounting reader; it does not demand raw telemetry grants or elevate custom
+   SQL. Delivered accounting/inventory events produce delivery-deduplicated
+   ingress, current completed-object storage and exact monthly standalone
+   storage-time/optional estimates, including replay, replacement/deletion and
+   month boundaries. Preserve unknown/provisional/backlog/cutoff/pricing semantics;
+   missing accounting is not zero and current storage is not month-attributed.
+   One report request uses at most three Bifrost and three report metadata SELECTs,
+   with the approved warm/cold dependency stages. Presentation toggles reuse it;
+   month changes replace it. Denied/cross-tenant calls disclose no raw paths or
+   data and denied calls start no report reads. Reuse Usage HTTP/SDK/native owner
+   journeys plus the actual Settings page, consuming CLOSE-001 output rather than
+   seeding disconnected report-only rows. (REQ-016/030; Usage page contract.)
+
+7. **Investigate Gateway calls.** Populate through the existing Gateway execution
+   and delivered accounting recorder, including refusal, no/multiple token
+   dimensions, unknown prices and separate currencies. Opening Overview or
+   changing range/deployment updates every applicable tile/chart and resets the
+   model cursor. Count logical calls once, preserve exact cost/currency and
+   approximate p50/p95 duration in seconds over all terminal calls, including
+   failures/refusals. Label duration “call start to completion”; no browser totals
+   or packed GROUPING SETS/tagged rows.
+   Seven Bifrost reads plus one deployment-choice metadata SELECT cover the view;
+   table paging runs at most three Bifrost reads without reloading other sections.
+   Enrichment is one batch per displayed identity set, never per row. Independent
+   failure/loading and complete-result/encoded bounds follow the Overview owner;
+   overflow is explicit. Adapt existing Gateway browser and native query journeys;
+   retain metadata-independent-of-payload recording proof at its shared owner.
+   (REQ-017/018/019; Gateway Overview contract.)
+
+8. **Configure Gateway and inspect prices.** With configured deployments, revoked
+   credentials, saved policies, future/retired overrides, catalog fallback and an
+   off-page selected model, use Deployments, Controls and Pricing plus their
+   existing save actions. Read flat typed metadata: Deployments two SELECTs;
+   Controls three plus independent monthly unpriced Bifrost aggregate; Pricing
+   four normally/five with selected history, skipping an empty price batch.
+   Choices/history retain approved paging and off-page selections. Counts do not
+   determine enforcement spend: quota/budget state comes from the delivered owner,
+   with unknowns, reset/refusal/freshness and replica-local cooldown labelled.
+   Stored unsaved edits do not alter these facts. Preserve exact analytics versus
+   enforcement price pins, currency and last-good catalog; no runtime snapshot,
+   KMS secret read or provider network lookup to render the forms. Secrets links
+   retain owner-specific actions with no value read-back. Controls uses the later
+   administration contract's on-demand Role pages, superseding its old layout
+   Role-array sentence. Use Gateway/Secrets journeys, StatementCapture and native
+   metadata/history plans; denied writes save nothing. (REQ-018/019/030.)
+
+9. **Browse administration and select any Role.** Create enough eligible accounts,
+   Roles and direct/Group holders to exceed a page. People/Service accounts retain
+   existing filters, restriction/issuer labels, 100-row paging and full filtered
+   status counts. Batch displayed IDs' assignments/first issuer; at most four data
+   SELECTs, without per-row enrichment. Roles/pickers search literal name prefixes
+   and page 50/read 51 with exact-name lookup independent of page. Distinct eligible
+   direct/Group holder counts cover all scopes, include suspended and exclude
+   deleted/system holders; duplicate memberships do not inflate them. Existing
+   Role edit/delete links, invitation `viewer` defaults and Gateway saved choices
+   work beyond the first page, without exhaustive layout arrays/all-pages loops.
+   Shell counts use HTTP/UI-only `/v1/access/counts` and two scalar reads; Roles/
+   picker pages two. Search/filter changes reset cursors and local failures are
+   visible, never count zero. Adapt People/Roles browser journeys plus SQL and
+   existing SDK/CLI/MCP Role callers together, preserving built-in safeguards.
+   (REQ-035; administration contracts.)
+
+10. **Inspect complete account access beside paged provenance.** Select an eligible
+    account with more than 50 direct/provider/Group grants, including permissions
+    contributed only on later pages. Its existing access endpoint reads exact
+    account metadata, full distinct contribution bundles and one grant page:
+    three targeted SELECTs. The complete permission summary stays unchanged while
+    provenance pages advance; decode source/scope/operations/Group labels without
+    tenant-wide binding/group loads. Credentials remain a separately authorized
+    request. Successful grant/revoke reloads the summary and first page; refusal
+    mutates nothing. Exercise account drawer and existing HTTP/SDK/CLI/MCP callers,
+    malformed/mismatched continuation, current authorization and tenant isolation.
+    Counts/permissions cannot be inferred from the visible page or failure.
+    (REQ-035; administration contracts.)
+
+11. **Use bounded redacted Settings and policy consumers.** Apply only the assigned
+    redacted issuer/Secrets, Operator and platform directory salvage to actual
+    HTTP/UI consumers. A page exposes permitted summaries/labels and continuation,
+    never sealed secrets/full private configuration; selected mutation workflows
+    keep their existing authorization. Replace stale `object_content` bindings
+    with CLOSE-001's delivered policy/source projections. Existing tenant policy/
+    budget/retention Settings displays and actions consume that owner, including
+    missing versus zero and operator-protected rules; HTTP/CLI retention behavior
+    remains connected to the same policy/Forge path, with no new SDK/MCP surfaces.
+    Reuse existing owner and real-server Settings/expiration journeys; assert
+    denial/redaction, bounded list reads and unchanged explicit File/Card deletion
+    and tenant-default-retain semantics. Frozen branch state remains untouched.
+    (REQ-018/030/031/035; predecessor policy contract and assigned salvage.)
+
+12. **Page existing analytics history and references.** Through existing HTTP,
+    shared client, Rust/Python/TypeScript, CLI and MCP, read a target with multiple
+    revision/reference pages, mixed asset/family grants and ceilings, archived
+    referrers and several target pins from one current referrer. Revisions return
+    summaries newest first; references seek asset ID plus target revision and
+    apply exact existing-checker visibility before LIMIT. The separate global
+    hidden-entry count ignores the cursor, counts entries rather than assets and
+    exposes no hidden identities; failures do not become zero. Retain target
+    missing/unreadable equivalence, exact pins/archive/copy/save/execution, and
+    current-referrer membership. Two/three data SELECTs include target auth load
+    for revisions/references; no post-filter/fetch-more or all-history definition
+    load. Cursors bind collection/parent/filters and reauthorize. Extend existing
+    Analytics SQL and real-server machine journeys; no new UI rendering is needed.
+    (REQ-007/008/009/035.)
+
+13. **Explore collected browser evidence.** Feed the real browser SDK/relay/ingest
+    path, then use HTTP/BFF Browser Performance, Sessions and Errors. Performance
+    runs seven approved section queries with concurrency four and one aggregate
+    HTTP response after they settle, not per-panel streaming. Latest per-view
+    vital p75s, measured-view counts, units, nullable Unknown values and fixed
+    ten-row previews match the page SQL. Remove old measured-of-total/unsupported
+    coverage and distinct sampling-rate list fields; retain valid CLS zero and
+    the min/max sampling notice. Tiles and slow-page summaries keep their
+    different approved cohorts; do not force their totals to match.
+    A slow-page filter selects matching session groups while summaries/timelines
+    retain all their in-range event kinds. Assert latest-event release/environment
+    instead of lexical maxima, and first/last seen plus observed duration rather
+    than whole-session lifetime. Errors group exact stored type/message pairs,
+    label approximate affected-session counts as estimates, and open paged
+    occurrences rather than guessing a representative `latest_event_id`.
+    Lists, occurrences and selected timelines use read-51/show-50 cursors; selected
+    error is exact. Persist application and resolved absolute ingestion-time range
+    through tabs, pages and drill-downs; changed app/range/filter or refresh clears
+    obsolete cursors/drawers/responses. Only requested sections read events, local
+    failure preserves siblings, root permission failure gates dependent reads and
+    closing a drawer reuses parent data. Source maps load only for selected error,
+    batch retained metadata once, preserve minified/original/missing/late/deleted
+    semantics and require source permission. No frame-URL fetching, per-row stack
+    read, polling or ignored generic limit. Existing browser collection, consent/
+    sampling/diagnostics/setup/CI map tooling stays functional while unused public
+    SDK exploration wrappers are removed coherently. Reuse producer journeys,
+    real HTTP/UI, mapper and native fixtures; isolated prior SQL proof does not
+    establish connected HTTP/page budgets or published-file pruning.
+    (REQ-027/028/029/030; three RUM page owners.)
+
+14. **Run and reopen the actual Query execution.** Enter authored SQL/typed binds
+    or open a Home/Service/Observe chart in Query. Preserve actual SQL, population,
+    chart and resolved range; do not impose built-in restrictions on authored SQL
+    or blanket time predicates on every scan. Run once, inspect typed results and
+    the same terminal operator graph/Details, export, cancel and reopen history.
+    Assert no second execution populates/reopens profiles, no late result replaces
+    a cancelled run and available partial metrics remain honestly labelled.
+    Retain distinct operators/stages, actual/estimated/unknown values, compute
+    versus wall time, bounded redacted retention and current source permissions
+    after revocation. Correct integrated drift at existing owners; otherwise
+    retain focused workbench, Oracle profile and shipped-surface journeys.
+    (REQ-006/025/026.)
+
+15. **Investigate platform performance without tenant access.** Generate trusted
+    server work and read Performance as PlatformCaller. Keep the metrics batch,
+    at most one bounded diagnostic trace request and registered TRACE_SUBSYSTEM
+    membership: Overview has no trace panel, Memory is unfiltered and verification/
+    Bifrost/Gateway can match an HTTP-rooted trace through a registered child.
+    Test same safe fleet population, counter/histogram meaning, metric outage with
+    usable trace sections, stale/unknown/unconfigured distinctions and configured
+    refresh/hidden-view cancellation. Cached reads reauthorize; permission removal
+    reaches no backend. Trace links remain private, bounded and honestly partial,
+    with no tenant joins, payloads, arbitrary SQL/PromQL or projection feedback.
+    Reuse existing platform telemetry/producer/privacy journeys and browser owner;
+    do not recreate an already-correct sampler/queue/cache. (REQ-020–024.)
+
+16. **Prove the connected candidate and visual/navigation behavior.** Record actual
+    integrated predecessor revisions and retained/adapted/removed original-task
+    outcomes in the relevant entries above. Reuse their existing end-to-end
+    journeys on this candidate; old PASS records alone are not combined proof.
+    Capture whole HTTP, PostgreSQL data/control/auth/transaction, Bifrost statement
+    counts and sequential waves separately at two source/display sizes (normally
+    1/50; use owners' 1/200 bounds where applicable). Read ceilings stay fixed with
+    rows; no per-row detail/read/count. Show native PostgreSQL intended index plans
+    on large fixtures and Bifrost live/published multi-day range/identity/dimension
+    pruning. Current-object/hidden-reference aggregates retain their legitimate
+    history/population work; LIMIT alone is not pruning proof. Test shared machinery
+    once and each consumer's scope and batching rather than SQL spelling/packing.
+
+    Walk every mock-backed owned page and integrated Observe/Verify/execution/PR
+    and Repository flow in light/dark and narrow/wide layouts; compare the approved
+    mock source/captures, accounting for later approved simplifications and already
+    ruled predecessor differences. Record each remaining difference and obtain the
+    maintainer's ruling. Use approved contracts/conventions where no mock exists
+    (including RUM/Query/retention), preserving existing approved Query board proof.
+    Exercise filters, Back/reload, paging, empty/denied/source failure, keyboard and
+    local table/code/graph overflow. Verify a representative exact hover load starts
+    before navigation, is reused on click and does not preload every rendered row.
+    Changed selections cancel/discard obsolete reads and update applicable panels.
+    Finish required architecture/contract/generated updates and the integrated
+    checks below; record actual results/limitations here, not another ledger or
+    verification task. (REQ-001/030; approved three-closeout integrated scope.)
+
+## Focused verification and handoff
+
+Inspect/adapt existing owner tests before adding coverage. Existing UI journeys
+below are starting points, including tests whose names/expectations encode the
+old behavior; change their assertions to the approved scenarios rather than
+retaining obsolete telemetry or exact-only Service Charts semantics. Their
+current exact selections are:
+
+```bash
+mise run ts:build
+mise run ts:build:testing
+mise run build:server
+mise exec -- scripts/postgres/with-test-postgres.sh -- env WYRD_UI_INTEGRATION=1 \
+  pnpm --dir crates/wyrd/wyrd-server/wyrd-ui test src/lib/ui-pages.integration.test.ts \
+  -t '^(Home counts what the server lists, names failed verification and Service activity, and each action opens its evidence|a Service page binds one exact release and its own components, and each component shows only its own evidence|a Service Charts tab reads only its exact release, saves new charts to the family and registers a new version for a declared edit|Model and Data pages show their declaration, then only the drift and telemetry recorded for that exact version|an administrator manages direct and custom-role grants in People and Roles, sees group grants, and a refused grant saves nothing|an administrator reads Gateway calls, prices a model, saves limits and budgets, and follows its key to Secrets and back|the Query workbench browses the schema, runs one profiled query per Run, and reopens its profile|a platform administrator reads Performance and opens a platform trace)$'
+```
+
+For added/renamed tests record actual focused commands in the relevant scenario;
+do not reuse this selection after renaming or claim a zero-selection run as proof.
+Use existing SQL integration owners for Cards, analytics, principal directories,
+roles, source maps and Gateway views; server integration owners for Analytics,
+principals, RUM and Usage; `wyrd-testing/tests/bifrost` for real query/profile/
+platform boundaries. Shared-client/Rust/Python/TypeScript/CLI/MCP changes use
+their existing capability journeys, including the approved Home projections and
+changed collection continuations. Discover their exact existing test names and
+environment-owning mise runners; added coverage needs real consumer assertions,
+not builds or disconnected fixtures. RUM read proof is HTTP/server/UI; producer
+capability proof retains its existing SDK/CLI/browser owners.
+
+After focused proof, complete `mise run fmt`, `mise run lints`, `mise run ui:check`,
+`mise run codegen:check` and the approved `mise run gate` once on the integrated
+candidate. Read mise's current composition first: do not separately repeat lanes
+already covered by the aggregate, and include any required shipped-surface proof
+outside it. Run applicable tenant/dependency/authority-doc and language checks
+through their existing owners where not covered. Cargo-backed commands sharing
+a checkout/target run sequentially. No benchmark or synthetic host load.
+
+Reconcile `architecture/wyrd-design.md`, `bifrost-design.md` and
+`wyrd-security-posture.md` at their owning sections: Home selection, exact/family
+Service populations and chart-time authority, RUM read surfaces/bounds, flat
+Gateway view budgets and the delivered policy/accounting/profile/platform
+boundaries. Carry forward approved authority amendments; do not create a parallel
+contract or relax permissions to fit a query. Historical findings/read tables
+remain evidence, not additional requirements.
+
+Return the candidate, scenario evidence, actual integrated results and material
+limitations to the maintainer. Do not launch task/change review, merge, commit,
+push or claim completion from documentation alone. The maintainer initiates
+reviews and Git actions; final change review consumes the three task verdicts
+and this integrated evidence.

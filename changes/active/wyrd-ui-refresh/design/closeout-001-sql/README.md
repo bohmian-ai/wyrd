@@ -29,6 +29,8 @@ this organization.
 | [Gateway Deployments](gateway/deployments.md) | Configuration/status list | Two flat queries/budget approved; authority update and implementation/proof pending |
 | [Gateway Controls](gateway/controls.md) | Policy forms, target choices, monthly unpriced count | Three flat metadata queries/budget and monthly unpriced aggregate approved; implementation/proof pending |
 | [Gateway Pricing](gateway/pricing.md) | Current prices and selected version history | Four reads plus optional history and budget amendment approved; index-backed seeks retained; implementation/proof pending |
+| [Administration](settings/administration.md) | Roles/pickers, account access, compact Settings counts and retained directory reads | CLOSE-003 contract/SQL completion agreed; implementation/native proof pending |
+| [Analytics collections](analytics/collections.md) | Existing revision/reference APIs, no new UI | CLOSE-003 exact visibility/count/pagination completion agreed; implementation/native proof pending |
 
 ## What each page must define
 
@@ -59,6 +61,12 @@ The folder name does not move every page implementation into CLOSE-001:
 | CLOSE-001 | Shared server/storage/contracts, usage/policy foundation, adapted PR source and selected Oracle/Bifrost fixes |
 | CLOSE-002 | Observe and Verify page wiring, complete approved-query composition and native/integrated evidence |
 | CLOSE-003 | Cards, Home and settings page wiring, then integrated verification |
+
+[CLOSE-003's finalized design](../closeout-003/README.md) also retains RUM,
+supporting analytics collection and Query/platform reconciliation. The two
+new owner files above adopt the supplied historical SQL with the later agreed
+contract completions; historical CLOSE-13/14/CLOSE-3 sketches are not competing
+contracts for those reads.
 
 See [CLOSE-002 completeness](../closeout-002/README.md) for actual consumers,
 predecessor dependencies and the finalized Verify implementation extension. The

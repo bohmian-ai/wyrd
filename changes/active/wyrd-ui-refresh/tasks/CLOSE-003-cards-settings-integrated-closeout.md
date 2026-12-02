@@ -1541,20 +1541,61 @@ boundaries, with pure logic tested once at its owner.
       - `docs:check` and `codegen:check`: the stale llms index was regenerated
         (`8be160164`).
       - Oracle fixture without `wyrd_row_id` (`af2bcfe8a`).
+    - Second pass, from `af254b915`:
+      - Fixed:
+        - Scribe journeys treat `storage.objects` as engine-owned at the shared
+          harness (`5eda80aee`).
+        - The Forge promotion journeys are scoped to their fixture table
+          (`8cce1d02c`).
+        - Three verification-runtime journeys are brought up to current tables
+          (`0a1623652`).
+        - The Rust and TypeScript staging stories fill the three-judgment share
+          and seed the neighbor before the small outbox (`1651f9b69`).
+        - `test_usage` reads the other tenant through a fresh tenant
+          (`7799fcf70`).
+        - `pg-servers` is sized to its measured 28-connection peak
+          (`8879c0f7e`).
+      - Holding the recorder's outbox weakly (`92a438f4a`) was reverted
+        (`f59015eca`). It released a permanent recorder → outbox → Scribe →
+        catalog → storage cycle. Without it, storage stays alive 500 ms after
+        shutdown; with it, nothing is. But the unit tier shares one
+        `StorageHandle` across `AppState`s, and every `AppState::assembled`
+        rebinds that handle. A dropped state left the binding dead, so
+        `file_publications_decide_their_file_permission` got `InventoryFull`
+        (503).
+      - `mise run -c gate`, one run on `92a438f4a`, 5368 s: 15 failures.
+        - Bifrost lane: 5 of 364 failed, down from 24.
+        - `test:wyrd`: 2 failed.
+        - Python: 4 failed.
+        - TypeScript: all passed.
     - Gate failures still open, with their diagnosis:
+      - `router_only_shutdown_settles_bifrost_before_fixture_release`: two
+        causes. The permanent cycle above. And at `shutdown()` return the
+        strong counts are storage 3, outbox 1 and catalog 3: exactly one live
+        `Bifrost` owner. A detached task holding an `AppState` clone outlives
+        `settle_lifecycle` and drops within 500 ms.
+      - Oracle `hot_`/`iceberg_filtering_mechanisms_cover_all_table_kinds` and
+        `capacity::lowest_rung_analytical_contention_preserves_two_interactive_tenants`
+        show "files expected 1, saw 0". This is suspected to be per-range
+        pruning subtraction in `OracleQueryScanStats::finalize` once
+        `wyrd_row_id` widens files into several byte ranges. It is
+        unconfirmed, and the fix would be in `oracle/exec.rs`
+        `hot_parquet_scan`.
+      - `usage::a_read_resolves_its_principal_state_and_accounting_start_once`:
+        under the gate the read issues an extra `vala.bifrost_tables WHERE fqn`
+        lookup (a table-definition cache miss). It passes alone.
+      - Python `test_verification_staging_refuses_and_recovers`, and
+        TypeScript in the first pass: the server with an 8-item outbox fails
+        to start because built-in table ensuring meets `InventoryFull`. This
+        is intermittent; it still fails after `f59015eca`.
       - `public_controls_are_the_six_sanctioned_operations`: Python and
         TypeScript expose `project_usage`, `remove_settled_execution_row`,
         `backdate_usage_pricing` and other hooks outside TESTING.md's six
         controls. Resolving this needs a maintainer ruling.
-      - The Bifrost lane: 24 tests, rooted in `4b63b835a`'s inventory rows on
-        `storage.objects` and `3b345ab92`'s eighth managed column.
-      - `verification_staging_refuses_and_recovers` in Rust and TypeScript: the
-        object inventory competes for a capacity-8 outbox.
       - The Python MCP reader journeys: viewers are offered the `analytics.*`
-        write tools.
-      - `test_usage`: the shared-session default tenant is not empty.
-      - Postgres connection exhaustion: the nextest group budget versus 32 CPUs,
-        and connection resets in the Python lane.
+        write tools. Returned to the maintainer.
+      - The Python connection resets from the first pass did not recur. No
+        cause was established.
 
 ## Focused verification and handoff
 

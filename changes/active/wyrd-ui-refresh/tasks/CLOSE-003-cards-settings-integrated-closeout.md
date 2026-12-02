@@ -1568,34 +1568,100 @@ boundaries, with pure logic tested once at its owner.
         - `test:wyrd`: 2 failed.
         - Python: 4 failed.
         - TypeScript: all passed.
-    - Gate failures still open, with their diagnosis:
-      - `router_only_shutdown_settles_bifrost_before_fixture_release`: two
-        causes. The permanent cycle above. And at `shutdown()` return the
-        strong counts are storage 3, outbox 1 and catalog 3: exactly one live
-        `Bifrost` owner. A detached task holding an `AppState` clone outlives
-        `settle_lifecycle` and drops within 500 ms.
-      - Oracle `hot_`/`iceberg_filtering_mechanisms_cover_all_table_kinds` and
-        `capacity::lowest_rung_analytical_contention_preserves_two_interactive_tenants`
-        show "files expected 1, saw 0". This is suspected to be per-range
-        pruning subtraction in `OracleQueryScanStats::finalize` once
-        `wyrd_row_id` widens files into several byte ranges. It is
-        unconfirmed, and the fix would be in `oracle/exec.rs`
-        `hot_parquet_scan`.
-      - `usage::a_read_resolves_its_principal_state_and_accounting_start_once`:
-        under the gate the read issues an extra `vala.bifrost_tables WHERE fqn`
-        lookup (a table-definition cache miss). It passes alone.
-      - Python `test_verification_staging_refuses_and_recovers`, and
-        TypeScript in the first pass: the server with an 8-item outbox fails
-        to start because built-in table ensuring meets `InventoryFull`. This
-        is intermittent; it still fails after `f59015eca`.
-      - `public_controls_are_the_six_sanctioned_operations`: Python and
-        TypeScript expose `project_usage`, `remove_settled_execution_row`,
-        `backdate_usage_pricing` and other hooks outside TESTING.md's six
-        controls. Resolving this needs a maintainer ruling.
-      - The Python MCP reader journeys: viewers are offered the `analytics.*`
-        write tools. Returned to the maintainer.
-      - The Python connection resets from the first pass did not recur. No
-        cause was established.
+    - Third pass, from `b2d05a197`. Each fix was diagnosed first
+      (symptom, evidence, cause, fix site):
+      - Recorder lifetime: the owner releases the Bifrost object recorder at
+        shutdown (`ca82c0594`), and the test server joins the verification
+        submission writer when it settles (`9362b2a87`).
+      - Startup leak: when `compose_bifrost` fails after binding the
+        recorder, it releases it as shutdown does (`d49e75bdb`).
+      - Small outboxes (maintainer ruling): config validation refuses
+        `scribe.outbox_capacity` below 27 (`1877c81a8`). Boot stages 20
+        object inventory facts (2 system-owner built-ins plus 18 built-in
+        tables), and only the reserved three quarters may hold them, so the
+        minimum is ceil(20 × 4 / 3) = 27. This replaces the intermittent
+        8-item-outbox boot failure.
+      - Oracle file counting: pruned files are counted per file on local and
+        distributed scans (`b16f99ce4`).
+      - Forge and Oracle hangs:
+        - Symptom: six Forge journeys and several distributed Oracle journeys
+          ran into the 910 s timeout. The log ends at "Bifrost did not drain
+          within the teardown budget; awaiting abort".
+        - Cause: cluster pods and `restart_bound` were composed on the
+          test's current-thread runtime. `WyrdTestServer::drop` blocks that
+          runtime while joining the submission writer, which lived there.
+        - Fix: every start path composes through `on_shared_runtime`
+          (`87d5f17b9`). The earlier `iceberg_filtering` "timeout" was this
+          hang.
+      - Staging journeys:
+        - Symptom: Python's ninth judgment was refused at 19/20 admitted.
+        - Cause: drift scheduling (`verification/scheduler.rs`), usage
+          projection (`usage/projector.rs`) and the group poller reserve
+          from the same share. `flush_bifrost` does not settle them.
+        - Fix: the Rust, Python and TypeScript journeys fill until the first
+          refusal and assert against the accepted count. Recovery proves a
+          new submission is admitted once the held judgments release
+          (`dadbf48ed`).
+      - Fixture drift, each found by a read-only diagnosis:
+        - `iceberg_filtering`: the 16-byte `wyrd_row_id` closed 768 KiB
+          rewrite groups near 16,800 rows, one key page each. The target is
+          now 1 MiB (`ae57b03c0`).
+        - `capacity::lowest_rung`: 200,000 Interactive rows sealed two Scribe
+          file candidates, so the query ran Analytical and the gauge stayed
+          0. The tables are now 100,000 rows, one object (`c95cc40e9`).
+        - `restart_recovers_hot_promotion_with_empty_schedule`: the new
+          term also sweeps sealed `storage.objects` debt, and the check now
+          counts it beside `audit_log` (`b08c1adb0`).
+      - Maintainer rulings applied:
+        - The seven language hooks are sanctioned in TESTING.md and in
+          `public_controls_are_the_sanctioned_operations` (`ab742a104`).
+        - The seven analytics MCP write tools are removed, and saving and
+          sharing stay on HTTP, the SDKs, the CLI and the UI
+          (`d8b371245`). The MCP journey saves through the Rust SDK.
+      - Focused results:
+        - `wyrd-testing` `--test forge --test scribe --test oracle`, with
+          the hang fixed: 161/164. The three failures are fixed above and
+          pass on rerun (3/3).
+        - Rust SDK `verify_in_real_time`: 26/26.
+        - Python staging and the three MCP reader journeys: 4/4.
+        - TypeScript `verify-in-real-time.test.ts`: 25/25.
+        - `wyrd-mcp` analytics, discovery and connectivity: 7/7.
+        - `wyrd-server` MCP unit tests: 3/3.
+        - `public_controls_are_the_sanctioned_operations`: passes.
+        - `mise run fmt` and `mise run lints` pass.
+      - Not reproduced:
+        - The Python connection resets.
+        - The `usage` extra lookup, which passed under the forge, scribe and
+          oracle load. Its diagnosis is with the maintainer's diagnostician.
+    - `mise run -c gate`, one run on `9a0c17436`, 5666 s: 2 failures.
+      - Bifrost lane: 363 of 364 passed. The failure is
+        `verification_runtime::exploration_filters_keep_exact_populations`:
+        under the empty Bloom declaration, one writer-table file still
+        carries a Bloom (`empty.filtered` is 1, expected 0). It also failed
+        in the second pass and in a `--test scribe --test server` rerun.
+        Not yet diagnosed.
+      - Python `test_verification_staging_refuses_and_recovers`: after the
+        fill was refused, the first refusal check (`verify`, line 1125) was
+        admitted. A background holder released its transient slots between
+        the fill's refusal and the check. This is the race the
+        fill-until-refusal design leaves open.
+      - All other lanes passed, including TypeScript, the Rust SDK and
+        `test:wyrd`.
+    - `usage` extra lookup, after the maintainer's diagnosis:
+      - Hypothesis: the measured read lands before the catalog listener
+        subscribes.
+      - Test: the harness readiness waited for the listener. A probe showed
+        `listening=true` both before the warm read and before the measured
+        read.
+      - Result: the test still failed under `--test scribe --test server`
+        load. The measured Hour read issued 9 statements, not 3: two
+        `vala.bifrost_tables WHERE fqn` lookups and two Iceberg
+        `metadata_location` loads.
+      - Conclusion: the hypothesis is not the cause in that run. The warm
+        entries were dropped between the reads while the node was listening.
+        That points to an invalidation or a listener reset and reconnect
+        between the two samples.
+      - The readiness change is not committed.
 
 ## Focused verification and handoff
 

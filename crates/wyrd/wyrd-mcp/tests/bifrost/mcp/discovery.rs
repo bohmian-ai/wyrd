@@ -29,7 +29,7 @@ mod pg_tests {
     /// caller that also holds tenant administration (`*`), `verifier:run`,
     /// `operators:write`, `gateway:write`, and `gateway:delete`: every read
     /// tool, then that caller's write tools.
-    const ADVERTISED_TOOLS: [&str; 84] = [
+    const ADVERTISED_TOOLS: [&str; 77] = [
         "bifrost.list_tables",
         "bifrost.describe_table",
         "bifrost.query",
@@ -107,13 +107,6 @@ mod pg_tests {
         "gateway.delete_provider_deployment",
         "gateway.delete_fallback_policy",
         "gateway.delete_governance_policy",
-        "analytics.create",
-        "analytics.update",
-        "analytics.copy",
-        "analytics.archive",
-        "analytics.grant",
-        "analytics.revoke",
-        "analytics.set_maintainer",
     ];
 
     /// A bound MCP reader and the custom table used to execute guide examples.

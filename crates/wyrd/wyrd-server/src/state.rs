@@ -2109,11 +2109,27 @@ impl Bifrost {
     ) -> Result<BifrostShutdownReport, wyrd_spec::vala::error::BifrostError> {
         self.begin_shutdown();
         match self.drain_selected_owners(deadline).await {
-            Ok(report) => Ok(report),
+            Ok(report) => {
+                self.release_inventory();
+                Ok(report)
+            }
             Err(error) => {
                 self.abort_selected_owners();
                 Err(error)
             }
+        }
+    }
+
+    /// Releases the storage owner's object recorder from the Scribe outbox.
+    ///
+    /// The outbox's local sink reaches this storage owner through the Scribe
+    /// catalog, so a still-bound recorder would keep the owner alive after
+    /// its last role. A released recorder refuses every later object
+    /// mutation, so an abort that has not yet stopped a role loses no
+    /// inventory fact silently: that role's mutation fails instead.
+    fn release_inventory(&self) {
+        if let Some(storage) = &self.storage {
+            storage.recorder().release();
         }
     }
 
@@ -2197,6 +2213,7 @@ impl Bifrost {
         if let Some(poller) = &self.membership_poller {
             poller.abort();
         }
+        self.release_inventory();
     }
 }
 

@@ -173,10 +173,12 @@ async fn disabled_capture_records_metadata_and_status_reports_quota() {
 /// its row still answers at once, and status reports the shed row to the
 /// calling tenant, with its reason and time, and to no other tenant.
 ///
-/// The neighbor tenant is seeded first and the server then restarts with an
-/// outbox of four writes, so one write fills the share unreserved rows such
-/// as call metadata may use; a barrier holds the next audit write, the
-/// administrator's status read, in that share until the call has answered.
+/// The neighbor tenant is seeded first and the server then restarts with the
+/// smallest outbox a server boots with, [`SHED_CAPACITY`], whose unreserved
+/// share, the room rows such as call metadata and audit decisions may use, is
+/// [`UNRESERVED`] writes. A barrier holds the next audit write, the
+/// administrator's status read, and that many more status reads queue behind
+/// it, so the share stays full until the call has answered.
 ///
 /// # Panics
 /// Panics when the call does not answer, or the recorded loss differs.
@@ -189,7 +191,7 @@ async fn shed_call_row_answers_and_status_reports_the_loss_to_its_tenant() {
         .other_tenant_admin("recording-neighbor")
         .await;
     let inference = inference
-        .restart_with(WyrdTestServer::builder().with_scribe_outbox_capacity_for_test(4))
+        .restart_with(WyrdTestServer::builder().with_scribe_outbox_capacity_for_test(SHED_CAPACITY))
         .await;
     let admin = inference.deployment.admin();
     let gateway = Gateway::connect_with(&admin)
@@ -214,6 +216,9 @@ async fn shed_call_row_answers_and_status_reports_the_loss_to_its_tenant() {
         .expect("Scribe stalls");
     gateway.status().await.expect("status reads");
     barrier.wait_entered().await;
+    for _ in 0..UNRESERVED {
+        gateway.status().await.expect("status reads");
+    }
     let (status, reply) = inference.ask_openai(&admin).await;
     assert_eq!(
         status, 200,
@@ -245,6 +250,14 @@ async fn shed_call_row_answers_and_status_reports_the_loss_to_its_tenant() {
     barrier.release();
     server.flush_bifrost().await.expect("held writes settle");
 }
+
+/// Scribe outbox capacity of the shed story: the smallest a server boots
+/// with, three quarters of it, 20 writes, holding boot's object inventory.
+const SHED_CAPACITY: usize = 27;
+
+/// Writes of [`SHED_CAPACITY`] left to unreserved rows: the quarter
+/// reservations may not take.
+const UNRESERVED: usize = SHED_CAPACITY - SHED_CAPACITY * 3 / 4;
 
 /// Ask `openai/gpt-4o` `hi` on `deployment` with `bearer`, an access token
 /// or a Wyrd API key presented as a stock OpenAI client presents its key,

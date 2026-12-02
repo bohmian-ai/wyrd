@@ -12,7 +12,7 @@ from __future__ import annotations
 import json
 import secrets
 import time
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
 
 import httpx
@@ -1028,9 +1028,11 @@ def test_grouped_conversations_coexist_with_drift(
         time.sleep(0.5)
 
 
-STAGING_CAPACITY = 6
-"""Scribe outbox capacity of the staging-pressure story: its reserved three
-quarters, four writes, is what two direct judgments reserve."""
+STAGING_CAPACITY = 27
+"""Scribe outbox capacity of the staging-pressure story: the smallest a server
+boots with. Its reserved three quarters, 20 writes, is shared with the
+server's own background work, so the story fills what is left with direct
+judgments, an inputs and a result write each, until one is refused."""
 
 JUDGE_DELAY_SECONDS = 15.0
 """How long the staging-pressure story's judge holds each call."""
@@ -1038,10 +1040,19 @@ JUDGE_DELAY_SECONDS = 15.0
 STAGING_FULL = "WYRD_VERIFICATION_429_STAGING_FULL"
 
 
-def await_judge_calls(judge: Receiver, calls: int) -> None:
-    """Block until ``judge`` has received ``calls`` judge calls."""
+def reaches_judge(judge: Receiver, calls: int, judging: Future[verify.VerificationResult]) -> bool:
+    """Block until ``judge`` has received ``calls`` judge calls or ``judging`` ends; whether the judge was reached."""
+
+    def wake(_: Future[verify.VerificationResult]) -> None:
+        with judge.delivered:
+            judge.delivered.notify_all()
+
+    judging.add_done_callback(wake)
     with judge.delivered:
-        assert judge.delivered.wait_for(lambda: len(judge.to(CALLS)) >= calls, WAIT_SECONDS)
+        assert judge.delivered.wait_for(
+            lambda: len(judge.to(CALLS)) >= calls or judging.done(), WAIT_SECONDS
+        )
+        return len(judge.to(CALLS)) >= calls
 
 
 def test_verification_staging_refuses_and_recovers(tmp_path: Path) -> None:
@@ -1076,14 +1087,19 @@ def test_verification_staging_refuses_and_recovers(tmp_path: Path) -> None:
         server.flush_bifrost()
 
         offered = 0
-        with ThreadPoolExecutor(max_workers=3) as pool:
+        with ThreadPoolExecutor(max_workers=STAGING_CAPACITY) as pool:
             burst = []
-            for in_flight in (1, 2):
-                burst.append(
-                    pool.submit(lambda: state.run("agent").observe.verify("answer-judged", "yes"))
+            while True:
+                judging = pool.submit(
+                    lambda: state.run("agent").observe.verify("answer-judged", "yes")
                 )
-                await_judge_calls(judge, in_flight)
-                if in_flight == 1:
+                if not reaches_judge(judge, len(burst) + 1, judging):
+                    with pytest.raises(WyrdError) as filled:
+                        judging.result()
+                    assert filled.value.code == STAGING_FULL
+                    break
+                burst.append(judging)
+                if len(burst) == 1:
                     accepted = neighbor.run("agent").observe.submit("answer-check", "yes")
                     assert isinstance(accepted, verify.Execution)
                     neighbor_waits = pool.submit(accepted.wait, WAIT_SECONDS)
@@ -1112,7 +1128,8 @@ def test_verification_staging_refuses_and_recovers(tmp_path: Path) -> None:
                 assert refused.value.status == 429
                 assert refused.value.details["retry_after_seconds"] == 1
             assert not any(judging.done() for judging in burst)
-            assert [judging.result().verdict for judging in burst] == ["passed", "passed"]
+            assert burst, "the share admits at least one judgment before it is full"
+            assert [judging.result().verdict for judging in burst] == ["passed"] * len(burst)
 
         server.flush_bifrost()
         recovered = refused_run.observe.submit("answer-check", "yes")
@@ -1134,4 +1151,4 @@ def test_verification_staging_refuses_and_recovers(tmp_path: Path) -> None:
         rows = Bifrost(client=client_of(server)).sql(
             "SELECT count(*) AS n FROM bifrost.verification.execution_inputs", model=Count
         )
-        assert [row.n for row in rows] == [5 + offered]
+        assert [row.n for row in rows] == [len(burst) + 3 + offered]

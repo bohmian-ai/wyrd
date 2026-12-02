@@ -2866,17 +2866,24 @@ async fn restart_recovers_hot_promotion_with_empty_schedule() {
         Some(1),
         "the recovered promotion is the only counted commit"
     );
-    // The stopping leader's drain sealed the tenant's audit_log rows, so the
-    // new term's sweep may promote that debt too; it uses no rewrite setting.
-    let audit = usize::from(
+    // The stopping leader's drain sealed the tenant's audit_log and
+    // storage.objects rows, so the new term's sweep may promote that debt
+    // too; neither uses a rewrite setting.
+    let debt = [
+        (BifrostNamespace::Audit, "audit_log"),
+        (BifrostNamespace::Storage, "objects"),
+    ]
+    .into_iter()
+    .filter(|&(namespace, name)| {
         term.schedule()
-            .track_for_test(&journey.key_in(BifrostNamespace::Audit, "audit_log"))
-            .is_some(),
-    );
+            .track_for_test(&journey.key_in(namespace, name))
+            .is_some()
+    })
+    .count();
     assert_eq!(
         term.schedule().sizes_for_test(),
-        (1 + audit, 1 + audit, 1),
-        "membership holds only the recovered table and the audit debt it swept"
+        (1 + debt, 1 + debt, 1),
+        "membership holds only the recovered table and the engine debt it swept"
     );
     journey.cluster.shutdown().await.expect("cluster drains");
 }

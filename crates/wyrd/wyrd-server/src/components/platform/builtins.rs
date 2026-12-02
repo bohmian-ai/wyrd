@@ -19,6 +19,23 @@ use wyrd_sql::queries::platform::tenants::list_active_tenant_ids;
 use wyrd_sql::{OperatorPool, SqlError};
 
 /// Failure to ensure the built-in inventory.
+/// The built-ins [`DataTenantId::SYSTEM_OWNER`] owns: the audit log and the
+/// spans table.
+const SYSTEM_OWNER_BUILTINS: [(&str, &str); 2] = [
+    (AuditLogTable::NAMESPACE, AuditLogTable::NAME),
+    (SpansTable::NAMESPACE, SpansTable::NAME),
+];
+
+/// Object inventory facts a first boot stages before any can be written.
+///
+/// Creating a built-in writes one Iceberg metadata file, and each write
+/// reserves one Scribe outbox slot until its `bifrost.storage.objects` fact
+/// is written. A first boot creates [`DataTenantId::SYSTEM_OWNER`]'s
+/// built-ins and one tenant's whole canonical inventory, and none of those
+/// facts is guaranteed to be written before the last create, so the outbox's
+/// reservable share must hold them all at once.
+pub const BOOT_INVENTORY_FACTS: usize = SYSTEM_OWNER_BUILTINS.len() + builtin_tables().len();
+
 #[derive(Debug, thiserror::Error)]
 pub enum BuiltinTablesError {
     /// The tenant directory could not be listed.
@@ -94,11 +111,7 @@ impl BuiltinTables {
         );
         for definition in ordered.filter(|definition| {
             !system_owner
-                || [
-                    (AuditLogTable::NAMESPACE, AuditLogTable::NAME),
-                    (SpansTable::NAMESPACE, SpansTable::NAME),
-                ]
-                .contains(&(definition.namespace, definition.name))
+                || SYSTEM_OWNER_BUILTINS.contains(&(definition.namespace, definition.name))
         }) {
             self.catalog
                 .ensure_builtin(tenant, definition, attribution)

@@ -1046,8 +1046,8 @@ test("grouped conversations coexist with drift", async ({ server, state: drift }
   }
 });
 
-/** Scribe outbox capacity of the staging-pressure story: its reserved three quarters, six writes, is what three direct judgments reserve, an inputs and a result write each. */
-const STAGING_CAPACITY = 8;
+/** Scribe outbox capacity of the staging-pressure story: the smallest a server boots with. Its reserved three quarters, 20 writes, is shared with the server's own background work, so the story fills what is left with direct judgments, an inputs and a result write each, until one is refused. */
+const STAGING_CAPACITY = 27;
 
 /** How long the staging-pressure story's judge holds each call. */
 const JUDGE_DELAY_MS = 15_000;
@@ -1065,9 +1065,13 @@ const stagingTest = assistantTest({
   },
 });
 
-/** Resolve once the judge has received `calls` calls. */
-async function awaitJudgeCalls(calls: number): Promise<void> {
-  await vi.waitFor(() => expect(judgeArrivals).toBeGreaterThanOrEqual(calls), { timeout: WAIT_MS, interval: 20 });
+/** Resolve once the judge has received `calls` calls or `judging` has settled; whether the judge was reached. */
+async function reachesJudge(calls: number, judging: { settled: boolean }): Promise<boolean> {
+  await vi.waitFor(() => expect(judgeArrivals >= calls || judging.settled).toBe(true), {
+    timeout: WAIT_MS,
+    interval: 20,
+  });
+  return judgeArrivals >= calls;
 }
 
 stagingTest("verification_staging_refuses_and_recovers", async ({ server, state }) => {
@@ -1085,14 +1089,23 @@ stagingTest("verification_staging_refuses_and_recovers", async ({ server, state 
   const burst: Promise<VerificationResult>[] = [];
   const finished: boolean[] = [];
   let offered = 0;
-  for (const inFlight of [1, 2, 3]) {
+  for (;;) {
+    const inFlight = burst.length + 1;
     const judging = state.run("agent").observe.verify("answer-judged", { answer: "yes" });
+    const settled = { settled: false };
+    void judging.then(
+      () => (settled.settled = true),
+      () => (settled.settled = true),
+    );
+    if (!(await reachesJudge(inFlight, settled))) {
+      await expect(judging).rejects.toMatchObject({ code: "WYRD_VERIFICATION_429_STAGING_FULL" });
+      break;
+    }
     void judging.then(
       () => (finished[inFlight - 1] = true),
       () => (finished[inFlight - 1] = true),
     );
     burst.push(judging);
-    await awaitJudgeCalls(inFlight);
     if (inFlight === 1) {
       const accepted = await neighbor.run("agent").observe.submit("answer-check", { answer: "yes" });
       if (accepted.kind !== "queued") {
@@ -1115,6 +1128,7 @@ stagingTest("verification_staging_refuses_and_recovers", async ({ server, state 
     }
   }
 
+  expect(burst.length, "the share admits at least one judgment before it is full").toBeGreaterThan(0);
   const refusedRun = state.run("agent");
   const refusal = {
     code: "WYRD_VERIFICATION_429_STAGING_FULL",
@@ -1158,5 +1172,5 @@ stagingTest("verification_staging_refuses_and_recovers", async ({ server, state 
     [],
     z.object({ n: z.coerce.number() }),
   );
-  expect(rows).toEqual([{ n: 6 + offered }]);
+  expect(rows).toEqual([{ n: burst.length + 3 + offered }]);
 });

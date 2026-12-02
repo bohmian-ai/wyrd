@@ -345,7 +345,8 @@ against this checklist:
   functions, exactly the six sanctioned test controls (`flush_bifrost`,
   `wait_for_baseline`, `make_binding_due`, `hold_publications`, and for
   contended process memory `occupy_hosted_memory` with
-  `wait_for_hosted_waiters`), and the server's credential
+  `wait_for_hosted_waiters`), the language hooks below, which back approved
+  journeys that no public API can drive, and the server's credential
   fixtures for principals that are not Service accounts. A Service or Agent
   runtime key comes from its family's Service account, created through the
   public `Principals` surface holding `workload`, and its client selects the
@@ -353,6 +354,25 @@ against this checklist:
   effect for a client built from the key after the assignment. No private or extension import,
   subprocess, raw HTTP, SQL against server tables, digest computation, YAML or
   JSON parsing of results, sleep, or polling loop.
+
+  Python and TypeScript (camelCase there: `projectUsage`,
+  `removeSettledExecutionRow`):
+  - `project_usage`: runs the usage projector, which otherwise runs every
+    minute, until every published summary is recorded, so a usage read
+    reports the rows just accepted.
+  - `remove_settled_execution_row`: deletes a settled execution's
+    scheduling row, standing in for terminal-state cleanup no production
+    owner performs yet, so inspection reads the execution from its retained
+    records alone.
+
+  TypeScript only:
+  - `backdateUsagePricing`: moves a tenant's pricing revision months
+    earlier, standing in for the months a revision waits before it applies.
+  - `withdrawPlatformPermission`: withdraws one platform resource from every
+    platform administrator's grant, so a live console session is refused
+    that capability on its next read.
+  - `bifrostReadDecisionCount`: counts a tenant's retained Bifrost read
+    decisions; a before/after pair measures the reads a page caused.
 - [ ] **Readable without repository archaeology.** The test body shows the
   user action and typed assertion directly. Support code uses domain names,
   stays close to the story, and does not force a reader through generic

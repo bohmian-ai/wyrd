@@ -446,6 +446,11 @@ pub struct ScribeRuntimeConfig {
     /// past three quarters of it are refused with retryable pressure; past
     /// all of it, unreserved writes such as audit decisions are counted lost.
     /// Default 1,048,576, so `outbox_bytes` is the bound that normally binds.
+    ///
+    /// At least [`Self::MIN_OUTBOX_CAPACITY`] (27): three quarters of it must
+    /// hold the 20 object inventory facts a first boot stages before any is
+    /// written, one per built-in table it creates (two for the system owner
+    /// and 18 for one tenant). A smaller value is refused at validation.
     #[serde(default = "default_outbox_capacity")]
     pub outbox_capacity: usize,
     /// Most accounted bytes this process's Scribe outbox admits at once,
@@ -1632,6 +1637,15 @@ impl Default for ScribeRuntimeConfig {
 }
 
 impl ScribeRuntimeConfig {
+    /// The smallest `outbox_capacity` whose reserved share,
+    /// [`wyrd_runtime::outbox::RESERVED_SHARE`] of it rounded down, holds
+    /// every object inventory fact boot stages while creating the built-in
+    /// tables; see [`crate::components::platform::builtins::BOOT_INVENTORY_FACTS`].
+    pub const MIN_OUTBOX_CAPACITY: usize = {
+        let (taken, of) = wyrd_runtime::outbox::RESERVED_SHARE;
+        (crate::components::platform::builtins::BOOT_INVENTORY_FACTS * of).div_ceil(taken)
+    };
+
     /// WAL IO workers boot starts: `wal_io_threads`, raised to one per shard.
     ///
     /// Each shard's group commit holds a worker for its blocking append and
@@ -1701,8 +1715,13 @@ impl ScribeRuntimeConfig {
         if self.ingest_request_bytes == 0 {
             return Err("scribe.ingest_request_bytes must be at least 1".to_owned());
         }
-        if self.outbox_capacity == 0 {
-            return Err("scribe.outbox_capacity must be at least 1".to_owned());
+        if self.outbox_capacity < Self::MIN_OUTBOX_CAPACITY {
+            return Err(format!(
+                "scribe.outbox_capacity must be at least {}: three quarters of it must hold \
+                 the {} object inventory facts boot stages while creating the built-in tables",
+                Self::MIN_OUTBOX_CAPACITY,
+                crate::components::platform::builtins::BOOT_INVENTORY_FACTS,
+            ));
         }
         if self.outbox_bytes == 0 {
             return Err("scribe.outbox_bytes must be at least 1".to_owned());
@@ -5895,6 +5914,35 @@ minimum_slots = 2
         assert_rejected!(ingest_request_bytes, usize::MAX);
         #[cfg(target_pointer_width = "64")]
         assert_rejected!(ingest_request_bytes, u32::MAX as usize + 1);
+    }
+
+    /// Refuses an outbox too small to finish boot and names the minimum, and
+    /// accepts the minimum itself.
+    ///
+    /// # Panics
+    ///
+    /// Panics when validation accepts one slot below the minimum, omits the
+    /// minimum from its message, or refuses the minimum.
+    #[test]
+    fn scribe_runtime_refuses_an_outbox_too_small_to_boot() {
+        let minimum = ScribeRuntimeConfig::MIN_OUTBOX_CAPACITY;
+        let too_small = ScribeRuntimeConfig {
+            outbox_capacity: minimum - 1,
+            ..ScribeRuntimeConfig::default()
+        };
+        let error = too_small
+            .validate()
+            .expect_err("an outbox below the boot minimum is refused");
+        assert!(
+            error.contains(&format!("outbox_capacity must be at least {minimum}")),
+            "{error}"
+        );
+        ScribeRuntimeConfig {
+            outbox_capacity: minimum,
+            ..ScribeRuntimeConfig::default()
+        }
+        .validate()
+        .expect("the boot minimum validates");
     }
 
     /// Proves the request value is a default rather than a hard cap, and that

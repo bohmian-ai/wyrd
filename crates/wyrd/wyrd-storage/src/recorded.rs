@@ -48,19 +48,32 @@ const OBJECTS: &str = "bifrost.storage.objects";
 ///
 /// Storage owners are built before the server's Scribe outbox exists, so
 /// composition binds the stage afterwards, and rebinds it whenever it
-/// reassembles its owners around another outbox. An unbound recorder records
-/// nothing, which is how fixtures and tools without an outbox run. Clones
-/// share one binding.
+/// reassembles its owners around another outbox. A never-bound recorder
+/// records nothing, which is how fixtures and tools without an outbox run; a
+/// released one refuses every mutation. Clones share one binding.
 #[derive(Clone, Default)]
 pub struct ObjectRecorder {
-    /// The stage composition bound last.
-    stage: Arc<RwLock<Option<Arc<dyn ObjectStage>>>>,
+    /// The binding composition set last.
+    stage: Arc<RwLock<Binding>>,
+}
+
+/// Where an [`ObjectRecorder`] stages its facts.
+#[derive(Clone, Default)]
+enum Binding {
+    /// Never bound: mutations proceed unrecorded.
+    #[default]
+    Unbound,
+    /// Bound to the process inventory stage.
+    Bound(Arc<dyn ObjectStage>),
+    /// Released by its owner's shutdown: mutations are refused, never left
+    /// unrecorded.
+    Released,
 }
 
 impl std::fmt::Debug for ObjectRecorder {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ObjectRecorder")
-            .field("bound", &self.stage().is_some())
+            .field("bound", &matches!(self.binding(), Binding::Bound(_)))
             .finish()
     }
 }
@@ -71,27 +84,46 @@ impl ObjectRecorder {
         *self
             .stage
             .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(stage);
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Binding::Bound(stage);
     }
 
-    /// The bound stage, if any; the lock guards a plain swap, so a poisoned
-    /// one still holds a whole value.
-    fn stage(&self) -> Option<Arc<dyn ObjectStage>> {
+    /// Drops the bound stage and refuses every later mutation.
+    ///
+    /// The stage's outbox reaches, through its sink, the storage that owns
+    /// this recorder, so an owner shutting down releases it to break that
+    /// cycle. A mutation after release fails with
+    /// [`StorageError::InventoryFull`] rather than going unrecorded; a later
+    /// [`Self::bind`] records again.
+    pub fn release(&self) {
+        *self
+            .stage
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Binding::Released;
+    }
+
+    /// The current binding; the lock guards a plain swap, so a poisoned one
+    /// still holds a whole value.
+    fn binding(&self) -> Binding {
         self.stage
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
     }
 
-    /// Reserves `slots` facts without waiting; an unbound recorder reserves
-    /// nothing and stages nothing.
+    /// Reserves `slots` facts without waiting; a never-bound recorder
+    /// reserves nothing and stages nothing.
     ///
     /// # Errors
     /// Returns [`StorageError::InventoryFull`] when the reserved share is
-    /// full.
+    /// full or the recorder was released.
     fn reserve(&self, slots: usize) -> Result<Slots, StorageError> {
-        let Some(stage) = self.stage() else {
-            return Ok(Slots(None));
+        let stage = match self.binding() {
+            Binding::Unbound => return Ok(Slots(None)),
+            Binding::Released => {
+                tracing::warn!("an object mutation arrived after its recorder was released");
+                return Err(StorageError::InventoryFull);
+            }
+            Binding::Bound(stage) => stage,
         };
         stage
             .reserve(slots)
@@ -836,6 +868,39 @@ pub(crate) mod tests {
             .map(|fact| fact.storage_path)
             .collect();
         assert_eq!(deleted, [a.to_string()]);
+    }
+
+    /// A released recorder refuses a put before it writes rather than
+    /// letting it through unrecorded, and records again once rebound.
+    ///
+    /// # Panics
+    /// Panics when a put after release runs or one after rebinding fails.
+    #[tokio::test]
+    async fn a_released_recorder_refuses_until_rebound() {
+        let captured = Captured::new(4);
+        let recorder = ObjectRecorder::default();
+        recorder.bind(Arc::new(captured.clone()));
+        let store = RecordedObjectStore::new(
+            Arc::new(InMemory::new()),
+            recorder.clone(),
+            ObjectScope::Standalone,
+            StorageBackendKind::Local,
+        );
+        let path = file_path(DataTenantId::new_v7(), "a");
+        recorder.release();
+        let refused = store
+            .put(&path, PutPayload::from_static(b"x"))
+            .await
+            .expect_err("a released recorder refuses");
+        assert!(RecordedObjectStore::is_inventory_full(&refused));
+        assert!(store.head(&path).await.is_err(), "nothing was written");
+
+        recorder.bind(Arc::new(captured.clone()));
+        store
+            .put(&path, PutPayload::from_static(b"x"))
+            .await
+            .expect("a rebound recorder records");
+        assert_eq!(captured.facts().len(), 1);
     }
 
     /// A rename records its destination written, at its size, and its

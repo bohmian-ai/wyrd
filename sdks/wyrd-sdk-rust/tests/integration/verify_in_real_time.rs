@@ -3214,14 +3214,12 @@ async fn grouped_executions_include_late_evidence() {
     assistant.deployment.shutdown().await;
 }
 
-/// Scribe outbox capacity of the staging-pressure story: three quarters of
-/// it, six writes, is what three direct judgments reserve, an inputs and a
-/// result write each.
-const STAGING_CAPACITY: usize = 8;
-
-/// Direct judgments the staging-pressure story holds in flight to fill the
-/// reserved share.
-const BURST: usize = 3;
+/// Scribe outbox capacity of the staging-pressure story: the smallest a
+/// server boots with. Its reserved three quarters, 20 writes, is shared with
+/// the server's own background work, so the story fills what is left with
+/// direct judgments, an inputs and a result write each, until one is
+/// refused.
+const STAGING_CAPACITY: usize = 27;
 
 /// How long the slow judge of the staging-pressure story holds each call.
 const JUDGE_DELAY: Duration = Duration::from_secs(15);
@@ -3236,7 +3234,8 @@ struct InputRows {
     rows: i64,
 }
 
-/// A tenant's slow judgments fill the server's reserved staging share while
+/// A tenant's slow judgments, started until one is refused, fill the server's
+/// reserved staging share while
 /// another tenant's submission is accepted and judged beside the first of
 /// them, the bursting tenant offering normal calls one at a time until the
 /// neighbor's execution completes; once the share is full, further verify and
@@ -3244,7 +3243,8 @@ struct InputRows {
 /// pressure before staging anything. Once the burst drains, the identical
 /// refused call is accepted and judged once, the refused grouped turn is
 /// accepted and its group judged over exactly that one turn, and the
-/// bursting tenant holds exactly one inputs row per accepted call.
+/// bursting tenant holds exactly one inputs row per accepted call. The
+/// recovery proves the burst's slots come back once its judgments settle.
 ///
 /// The normal calls hold at most one reserved slot at a time, so beside the
 /// first judgment's two the neighbor's execution always has its slot.
@@ -3281,17 +3281,27 @@ async fn verification_staging_refuses_and_recovers() {
 
     let mut burst = Vec::new();
     let mut offered = 0;
-    for in_flight in 1..=BURST {
+    loop {
         let judging = state.clone();
-        burst.push(tokio::spawn(async move {
+        let mut call = tokio::spawn(async move {
             judging
                 .run_for_card("agent")
                 .expect("agent run opens")
                 .observe()
                 .verify("answer-judged", json!("yes"))
                 .await
-        }));
-        assistant.await_judge_calls(in_flight).await;
+        });
+        let in_flight = burst.len() + 1;
+        tokio::select! {
+            () = assistant.await_judge_calls(in_flight) => burst.push(call),
+            refused = &mut call => {
+                let refused = refused
+                    .expect("the judgment joins")
+                    .expect_err("a judgment that never reached the judge was refused");
+                assert_eq!(refused.code(), STAGING_FULL, "{refused}");
+                break;
+            }
+        }
         if in_flight == 1 {
             let Submission::Queued(accepted) = neighbor
                 .run_for_card("agent")
@@ -3335,6 +3345,10 @@ async fn verification_staging_refuses_and_recovers() {
         }
     }
 
+    assert!(
+        !burst.is_empty(),
+        "the share admits at least one judgment before it is full"
+    );
     let refused_run = state.run_for_card("agent").expect("agent run opens");
     let refused_verify = refused_run
         .observe()
@@ -3370,6 +3384,7 @@ async fn verification_staging_refuses_and_recovers() {
         "the bursting tenant's judgments are still in flight"
     );
 
+    let burst_len = burst.len();
     for judging in burst {
         let judged = judging
             .await
@@ -3422,7 +3437,7 @@ async fn verification_staging_refuses_and_recovers() {
         .expect("the inputs rows count");
     assert_eq!(
         recorded.iter().map(|count| count.rows).collect::<Vec<_>>(),
-        [6 + offered],
+        [i64::try_from(burst_len).expect("a small burst") + 3 + offered],
         "the burst judgments, the normal calls, the recovered and grouped calls, and the group's selector; nothing of the refused calls"
     );
     assistant.deployment.shutdown().await;

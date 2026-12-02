@@ -135,13 +135,11 @@ const ACCESS_COUNTS_SQL: &str = r"
           FROM (
                 SELECT 'user'::text AS kind, status
                   FROM wyrd.auth_users
-                 WHERE data_tenant_id = wyrd.current_tenant()
-                   AND status <> 'deleted'
+                 WHERE status <> 'deleted'
                 UNION ALL
                 SELECT 'service'::text AS kind, status
                   FROM wyrd.auth_service_accounts
-                 WHERE data_tenant_id = wyrd.current_tenant()
-                   AND principal_kind = 'service'
+                 WHERE principal_kind = 'service'
                    AND status <> 'deleted'
                ) principals";
 

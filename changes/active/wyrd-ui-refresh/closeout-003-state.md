@@ -91,6 +91,11 @@ tracks execution mechanics, progress and orchestrator decisions.
    settle (or refuse further recording). File-count fix must cover the
    distributed aggregation path. Usage lookup keeps zero-read expectation.
 
+10. Maintainer decision (2026-12-02): an `outbox_capacity` too small for the
+   server to finish boot is rejected at config validation with a clear error
+   naming the minimum; no boot retry. Small-capacity saturation tests use the
+   smallest capacity that boots.
+
 ## Log
 
 - 2026-12-01: state file created; planning inputs committed at 9f1424463.
@@ -115,3 +120,4 @@ tracks execution mechanics, progress and orchestrator decisions.
 - Awaiting maintainer: (1) test-server hooks beyond TESTING.md's six sanctioned controls; (4) viewer offered analytics.* MCP write tools (save needs only bifrost_query:read) vs AGENTS.md "write tools need explicit scopes"; visual differences list (screenshots ~/.cache/wyrd-close003-integrated/shots/).
 - 2026-12-02: gate pass 2: ~40 -> 15 failures (bifrost 5/364, test:wyrd 2, python 4 incl. 3 awaiting maintainer item 4). Fixes merged at b2d05a197. Sent back with decision 8.
 - 2026-12-02: Codex read-only review: all merged test updates CORRECT (incl. e9d85f489, 8a41d2675, dd62738f3, e26612354); small-outbox workaround MASKS DEFECT; WIP unbind and pruning fixes incomplete; usage lookup undiagnosed. Corrections sent (decision 9).
+- 2026-12-02: maintainer chose config-validation rejection for too-small outbox capacity (decision 10); sent to the integrated stream.

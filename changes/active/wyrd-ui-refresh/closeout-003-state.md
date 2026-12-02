@@ -40,7 +40,7 @@ tracks execution mechanics, progress and orchestrator decisions.
 | home | 4, 5 | 2 | `close003/home` | running (from 8a9356892) |
 | gateway | 6, 7, 8 (S8 Controls consumes admin Role pages) | 2 | `close003/gateway` | pending |
 | analytics | 12 | 2 (started early: independent of cards/admin) | `close003/analytics` | MERGED (head 40c876ef0) |
-| query-platform | 14, 15 | 3 | `close003/query-platform` | pending |
+| query-platform | 14, 15 | 3 (started early) | `close003/query-platform` | running (from 1482bd5b3) |
 | integrated | 16 + authority docs + final checks | 4 | change branch | pending |
 
 ## Orchestrator decisions
@@ -75,3 +75,4 @@ tracks execution mechanics, progress and orchestrator decisions.
 - 2026-12-01: cards returned IMPLEMENTED (6 commits). Accepted: no CLI --order (task S1 names Postgres/SDK journeys only; TS SDK takes the typed request); Data drops Observe/Query actions (S2 "Data follows a referencing Verifier to Verify"); Repository index keeps its connection read (S3 removes it from detail only). Sent back: header "registered <time>" removal has no design basis.
 - 2026-12-01: cards merged at 8a9356892. Generated `card-types.ts` auto-merged with rum's changes; integrated stream must run codegen:check. Home launched.
 - 2026-12-01: analytics returned IMPLEMENTED (5 commits; pg_analytics 16/16, SDK/CLI/MCP journeys, native plans). Accepted: failure-not-zero shown by source (`?` propagation), stated as such in S12 evidence. Merged.
+- 2026-12-01: query-platform launched early in analytics' slot. Home/Service Charts Open-in-Query handoff is re-verified by the integrated stream after home merges.

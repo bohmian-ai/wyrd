@@ -1633,6 +1633,35 @@ boundaries, with pure logic tested once at its owner.
         - The Python connection resets.
         - The `usage` extra lookup, which passed under the forge, scribe and
           oracle load. Its diagnosis is with the maintainer's diagnostician.
+    - `mise run -c gate`, one run on `9a0c17436`, 5666 s: 2 failures.
+      - Bifrost lane: 363 of 364 passed. The failure is
+        `verification_runtime::exploration_filters_keep_exact_populations`:
+        under the empty Bloom declaration, one writer-table file still
+        carries a Bloom (`empty.filtered` is 1, expected 0). It also failed
+        in the second pass and in a `--test scribe --test server` rerun.
+        Not yet diagnosed.
+      - Python `test_verification_staging_refuses_and_recovers`: after the
+        fill was refused, the first refusal check (`verify`, line 1125) was
+        admitted. A background holder released its transient slots between
+        the fill's refusal and the check. This is the race the
+        fill-until-refusal design leaves open.
+      - All other lanes passed, including TypeScript, the Rust SDK and
+        `test:wyrd`.
+    - `usage` extra lookup, after the maintainer's diagnosis:
+      - Hypothesis: the measured read lands before the catalog listener
+        subscribes.
+      - Test: the harness readiness waited for the listener. A probe showed
+        `listening=true` both before the warm read and before the measured
+        read.
+      - Result: the test still failed under `--test scribe --test server`
+        load. The measured Hour read issued 9 statements, not 3: two
+        `vala.bifrost_tables WHERE fqn` lookups and two Iceberg
+        `metadata_location` loads.
+      - Conclusion: the hypothesis is not the cause in that run. The warm
+        entries were dropped between the reads while the node was listening.
+        That points to an invalidation or a listener reset and reconnect
+        between the two samples.
+      - The readiness change is not committed.
 
 ## Focused verification and handoff
 

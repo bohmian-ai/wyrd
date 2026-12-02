@@ -1,3 +1,4 @@
+import { isRedirect } from '@sveltejs/kit';
 import { fireEvent, render } from '@testing-library/svelte';
 import { expect, test, vi } from 'vitest';
 import type { Executor, Problem, QueryResult, WireRequest } from 'wyrd-ai-ui/loaders';
@@ -99,19 +100,33 @@ function session(calls: string[], overrides: Record<string, unknown> = {}) {
 }
 /**
  * Load the Settings and Gateway layouts and then one Gateway tab as SvelteKit
- * does on a full render, counting every REST call and executor batch they
- * make, streamed reads included.
+ * does on a full render at `now`, counting every REST call and executor batch
+ * they make, streamed reads included. An Overview URL without its window
+ * redirects to the one the layout resolves, which this follows, as the browser
+ * does, after checking that the page read nothing for the unresolved URL.
  */
-async function visit(search: string, overrides: Record<string, unknown> = {}) {
+async function visit(search: string, overrides: Record<string, unknown> = {}, now = NOW): Promise<{ data: Record<string, unknown>; calls: string[]; layoutCalls: string[]; reads: Query[]; redirected?: string }> {
   batches.length = 0;
   const calls: string[] = [];
   const url = new URL(`http://ui.test/t/acme/settings/gateway${search}`);
   const browserSession = session(calls, overrides);
-  vi.useFakeTimers({ now: NOW, toFake: ['Date'] });
+  // The page never asks for its parents; Kit would rerun them on the server.
+  const parent = () => Promise.reject(new Error('the page reran its parents'));
+  vi.useFakeTimers({ now, toFake: ['Date'] });
   const layout = await layoutLoad({ locals: { browserSession } } as never);
   const layoutCalls = calls.splice(0);
-  const gateway = (await gatewayLoad({ locals: { browserSession }, url, request: new Request(url), untrack: <T>(fn: () => T) => fn() } as never)) as Record<string, unknown>;
-  const data = await load({ locals: { browserSession }, url, request: new Request(url), parent: async () => ({ ...layout, ...gateway }) } as never);
+  let gateway: Record<string, unknown>;
+  try {
+    gateway = (await gatewayLoad({ locals: { browserSession }, url, request: new Request(url) } as never)) as Record<string, unknown>;
+  } catch (cause) {
+    vi.useRealTimers();
+    if (!isRedirect(cause)) throw cause;
+    expect(await load({ locals: { browserSession }, url, request: new Request(url), parent } as never)).toMatchObject({ models: null });
+    expect([calls, batches]).toEqual([[], []]);
+    const target = new URL(cause.location, url);
+    return { ...(await visit(target.search, overrides, now)), redirected: target.search };
+  }
+  const data = await load({ locals: { browserSession }, url, request: new Request(url), parent } as never);
   vi.useRealTimers();
   const merged = { ...layout, ...gateway, ...data } as Record<string, unknown>;
   await settled(merged);
@@ -142,10 +157,12 @@ const isModelCosts = (read: Query) => read.sql.includes('GROUP BY 1, 2, 3');
 test('each Gateway tab reads one administration view; Overview reads seven flat statements and pages its table in three', async () => {
   answer = (read) => (isSummary(read) ? summaryRows(MODEL_PAGE + 1) : undefined) as never;
   const overview = await visit('?range=24h&deployment=openai');
+  const window = windowOf('24h', NOW);
+  // The layout resolves one window and freezes it in the URL; every read, the page's included, binds that window.
+  expect(overview.redirected).toBe(`?range=24h&deployment=openai&at=${NOW}`);
   expect(overview.calls).toEqual(['GET /admin/gateway/views/overview']);
   // Four range panels, the table page, then one token batch and one cost batch for its shown models: each its own read.
   expect(batches.map((batch) => batch.length)).toEqual([1, 1, 1, 1, 1, 1, 1]);
-  const window = windowOf('24h', NOW);
   const [from, to] = [new Date(window.from).toISOString(), new Date(window.to).toISOString()];
   for (const read of overview.reads) {
     expect(read.max_bytes).toBe(4 * 1024 * 1024);
@@ -179,10 +196,10 @@ test('each Gateway tab reads one administration view; Overview reads seven flat 
   const all = await visit('?range=24h');
   expect(all.reads.slice(0, 5).some((read) => read.sql.includes('requested_deployment = $'))).toBe(false);
 
-  // The next page reruns only the table: its summary over the cursor's frozen window, then the two batches.
-  const cursor = JSON.stringify([window.to, 'd-049', 'm']);
+  // The next page reruns only the table, over the frozen window whatever this clock says, then the two batches.
+  const frozen = `?range=24h&at=${NOW}`;
   answer = (read) => (isSummary(read) ? summaryRows(2, 50) : undefined) as never;
-  const next = await pageOnly(`?range=24h&deployment=openai&after=${encodeURIComponent(cursor)}`);
+  const next = await pageOnly(`${frozen}&deployment=openai&after=${encodeURIComponent(JSON.stringify(['d-049', 'm']))}`);
   expect(next.calls).toEqual([]);
   expect(next.reads).toHaveLength(3);
   expect(next.reads[0].params).toEqual([from, to, 'openai', 'd-049', 'm']);
@@ -190,15 +207,15 @@ test('each Gateway tab reads one administration view; Overview reads seven flat 
   expect(next.models).toMatchObject({ next: null, previous: ['d-050', 'm'] });
   // A page before a model reads backward and shows its rows in order; the first page has no previous page.
   answer = (read) => (isSummary(read) ? result(['deployment', 'model'], summaryRows(MODEL_PAGE).rows.toReversed() as unknown[][]) : undefined) as never;
-  const back = await pageOnly(`?range=24h&before=${encodeURIComponent(JSON.stringify([window.to, 'd-050', 'm']))}`);
+  const back = await pageOnly(`${frozen}&before=${encodeURIComponent(JSON.stringify(['d-050', 'm']))}`);
   expect(back.reads[0].sql).toContain('ORDER BY deployment DESC, model DESC');
   expect(back.models.rows.map((row) => row.deployment).slice(0, 2)).toEqual(['d-000', 'd-001']);
   expect(back.models).toMatchObject({ previous: null, next: ['d-049', 'm'] });
   // An empty page reads no batch, and a failed token batch leaves the page with tokens unknown, never zero.
   answer = () => undefined;
-  expect((await pageOnly('?range=24h')).reads).toHaveLength(1);
+  expect((await pageOnly(frozen)).reads).toHaveLength(1);
   answer = (read) => (isSummary(read) ? summaryRows(1) : isTokens(read) ? { code: 'WYRD_SERVER_503_SERVICE_UNAVAILABLE', title: 'Unavailable', status: 503 } : isModelCosts(read) ? result(['deployment', 'model', 'currency', 'amount'], [['d-000', 'm', 'USD', '0.25'], ['d-000', 'm', 'EUR', '0.10']]) : undefined) as never;
-  const partial = await pageOnly('?range=24h');
+  const partial = await pageOnly(frozen);
   expect(partial.models).toMatchObject({ rows: [{ deployment: 'd-000', requests: 3, p95: 0.25, tokens: null, costs: [{ currency: 'USD', amount: '0.25' }, { currency: 'EUR', amount: '0.10' }] }], tokens: { status: 503 } });
   answer = () => undefined;
 
@@ -268,8 +285,36 @@ test('Overview keeps currencies apart, leaves empty buckets as gaps, and shows e
   expect(row?.querySelector('[data-testid="cost"]')).toHaveTextContent('Unknown');
   expect(page.queryByTestId('models-next')).toBeNull();
   // The range links start the model table over.
-  for (const link of page.getByRole('navigation', { name: 'Range' }).querySelectorAll('a')) expect(link.getAttribute('href')).not.toMatch(/after|before/);
+  for (const link of page.getByRole('navigation', { name: 'Range' }).querySelectorAll('a')) expect(link.getAttribute('href')).not.toMatch(/after|before|at=/);
   page.unmount();
+});
+
+test('choosing the shown range again from a later table page resolves one new window for every panel and the table', async () => {
+  answer = (read) => (isSummary(read) ? summaryRows(2, 50) : undefined) as never;
+  const paged = await visit(`?range=24h&at=${NOW}&after=${encodeURIComponent(JSON.stringify(['d-049', 'm']))}`);
+  expect(paged.redirected).toBeUndefined();
+  // The page's own URL, as the Gateway page builds its links.
+  const current = new URLSearchParams(`range=24h&at=${NOW}&after=${encodeURIComponent(JSON.stringify(['d-049', 'm']))}`);
+  const here = (change: Record<string, string | null>) => {
+    const query = new URLSearchParams(current);
+    for (const [key, value] of Object.entries(change)) value === null ? query.delete(key) : query.set(key, value);
+    return `?${query}`;
+  };
+  const page = render(OverviewTab, { data: paged.data, here, to: () => '/' } as never);
+  const shown = page.getByRole('navigation', { name: 'Range' }).querySelector('a[aria-current="true"]')!.getAttribute('href')!;
+  page.unmount();
+  expect(shown).toBe('?range=24h');
+
+  // Two hours later the same link resolves a new window, read by the four panels and the first table page alike.
+  const later = NOW + 2 * 3_600_000;
+  const now = windowOf('24h', later);
+  const refreshed = await visit(shown, {}, later);
+  answer = () => undefined;
+  expect(refreshed.redirected).toBe(`?range=24h&at=${later}`);
+  expect(refreshed.reads).toHaveLength(7);
+  for (const read of refreshed.reads) expect(read.params?.slice(0, 2)).toEqual([new Date(now.from).toISOString(), new Date(now.to).toISOString()]);
+  // The table starts over: no seek past the old page's last model.
+  expect(refreshed.reads.find(isSummary)?.sql).not.toContain('requested_deployment > $');
 });
 
 test('Overview shows this server recording health from its view, and the view refusal instead of any figure', async () => {

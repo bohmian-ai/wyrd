@@ -66,24 +66,26 @@ export function windowOf(range: RangeKey, now: number): Window {
   return { from: to - span, to };
 }
 
-/** One deployment model the table lists, as `[deployment, model]`. */
+/** One deployment model the table lists, as `[deployment, model]`; a model-table page cursor in the URL. */
 export type ModelKey = [deployment: string, model: string];
-/**
- * A model-table page cursor in the URL: the frozen window's end, then the
- * deployment model the page starts after or ends before.
- */
-export type ModelCursor = [to: number, deployment: string, model: string];
 
 /** `value` as a model-table cursor, or null when it is not one. */
-export function modelCursor(value: readonly unknown[] | undefined): ModelCursor | null {
-  if (value?.length !== 3) return null;
-  const [to, deployment, model] = value;
-  return Number.isSafeInteger(to) && typeof deployment === 'string' && typeof model === 'string' ? [to as number, deployment, model] : null;
+export function modelCursor(value: readonly unknown[] | undefined): ModelKey | null {
+  if (value?.length !== 2) return null;
+  const [deployment, model] = value;
+  return typeof deployment === 'string' && typeof model === 'string' ? [deployment, model] : null;
 }
 
-/** The window a cursor froze, or the one `range` ends at `now`. */
-export const pageWindow = (range: RangeKey, cursor: ModelCursor | null, now: number): Window =>
-  cursor ? { from: cursor[0] - RANGES[range].span, to: cursor[0] } : windowOf(range, now);
+/**
+ * The window `range` ends at the instant the URL's `at` froze: the one
+ * resolved window every Overview read shares, kept while the model table
+ * pages. Each resolution stamps its own instant, so a refresh is a new URL
+ * even within one bucket. Null when `at` is absent or not an instant.
+ */
+export function frozenWindow(range: RangeKey, at: string | null): Window | null {
+  const instant = Number(at);
+  return at && Number.isSafeInteger(instant) && instant > 0 ? windowOf(range, instant) : null;
+}
 
 type Query = Extract<WireRequest, { op: 'bifrost.query' }>;
 const query = (sql: string, params: string[], max_rows: number): Query => ({ op: 'bifrost.query', sql, params, max_rows, max_bytes: MAX_BYTES });

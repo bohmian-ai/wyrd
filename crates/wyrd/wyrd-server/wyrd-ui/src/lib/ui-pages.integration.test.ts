@@ -6025,7 +6025,22 @@ routed('the Gateway Overview reads its calls in seven flat statements, and a dep
     });
     expect(answer.status, await answer.clone().text()).toBe(status);
   };
-  // Each deployment's calls land in their own flushed file within the same hour.
+  /** A negotiated price for `deployment`'s model in `currency`, in force from today. */
+  const price = (deployment: string, currency: string) =>
+    must('POST', '/admin/gateway/model-prices', {
+      model: { deployment, model: 'gpt-4o' },
+      currency,
+      effective_at: `${new Date().toISOString().slice(0, 10)}T00:00:00Z`,
+      rates: [
+        { dimension: 'input_tokens', unit: '1m_tokens', price: '1' },
+        { dimension: 'output_tokens', unit: '1m_tokens', price: '2' }
+      ]
+    });
+  // Each deployment's calls land in their own flushed file within the same hour. One openai call is priced in EUR;
+  // retiring that price lets a later price use USD, and every call keeps the currency it was recorded in.
+  await price('openai', 'EUR');
+  await ask('openai', 200);
+  await must('POST', '/admin/gateway/model-prices/retire', { model: { deployment: 'openai', model: 'gpt-4o' } });
   for (let n = 0; n < 3; n++) await ask('openai', 200);
   providerDown = true;
   try {
@@ -6033,17 +6048,16 @@ routed('the Gateway Overview reads its calls in seven flat statements, and a dep
   } finally {
     providerDown = false;
   }
-  await must('PUT', '/admin/gateway/governance-policy', {
-    limits: [{ subject: 'tenant', target: { deployment: { deployment: 'openai' } }, requests_per_minute: 1, tokens_per_minute: null, concurrent_calls: null }],
-    budgets: [],
-    pricing: [],
-    unknown_cost: 'allow_unpriced'
+  await must('PATCH', '/admin/gateway/governance-policy', {
+    limits: [{ subject: 'tenant', target: { deployment: { deployment: 'openai' } }, requests_per_minute: 1, tokens_per_minute: null, concurrent_calls: null }]
   });
   // The limit admits one more call in this minute and refuses the next.
   await ask('openai', 200);
   await ask('openai', 429);
   server.flushBifrost();
   for (let n = 0; n < 2; n++) await ask('backup', 200);
+  await price('backup', 'USD');
+  await ask('backup', 200);
   server.flushBifrost();
 
   const run = nodeExecutor(WyrdClient.connect({ serverUrl: server.baseUrl, credential: adminKey }));
@@ -6064,7 +6078,7 @@ routed('the Gateway Overview reads its calls in seven flat statements, and a dep
   );
   const facts = raw.rows.map(([deployment, outcome, refused, usage, latency]) => ({ deployment, outcome, refused, usage, latency: Number(latency) }));
   expect(facts.filter((row) => row.deployment === 'openai').map((row) => [row.outcome === 'succeeded', row.refused, row.usage]).sort()).toEqual(
-    [[false, false, false], [false, true, false], [true, false, true], [true, false, true], [true, false, true], [true, false, true]].sort()
+    [[false, false, false], [false, true, false], [true, false, true], [true, false, true], [true, false, true], [true, false, true], [true, false, true]].sort()
   );
   const percentile = (values: number[], at: number) => {
     const sorted = [...values].sort((a, b) => a - b);
@@ -6083,13 +6097,15 @@ routed('the Gateway Overview reads its calls in seven flat statements, and a dep
   };
   const all = await overviewOf(null);
   expect(all.reads).toHaveLength(7);
-  expect(all.tiles).toEqual({ requests: 8, failed: 1, refused: 1, unpriced: 6 });
-  // No call was priced, so no currency has a known cost; the unpriced count says so instead.
-  expect(all.costs).toEqual([]);
+  expect(all.tiles).toEqual({ requests: 10, failed: 1, refused: 1, unpriced: 6 });
+  // Each priced call costs 100k input and 50k output tokens at 1 and 2 per million: 0.2 in its own currency, never summed across them.
+  const amounts = (costs: { currency: string; amount: string }[] = []) => costs.map(({ currency, amount }) => [currency, Number(amount)]);
+  expect(amounts(all.costs ?? [])).toEqual([['EUR', 0.2], ['USD', 0.2]]);
   const total = (values: (number | null)[] = []) => values.reduce<number>((sum, n) => sum + (n ?? 0), 0);
-  expect([total(all.outcomes?.succeeded), total(all.outcomes?.failed), total(all.outcomes?.refused)]).toEqual([6, 1, 1]);
+  expect([total(all.outcomes?.succeeded), total(all.outcomes?.failed), total(all.outcomes?.refused)]).toEqual([8, 1, 1]);
   const openai = all.models?.rows.find((row) => row.deployment === 'openai');
-  expect(openai).toMatchObject({ requests: 6, failed: 1, refused: 1, tokens: { input_tokens: '400000', output_tokens: '200000' }, costs: [] });
+  expect(openai).toMatchObject({ requests: 7, failed: 1, refused: 1, tokens: { input_tokens: '500000', output_tokens: '250000' } });
+  expect(amounts(openai?.costs ?? [])).toEqual([['EUR', 0.2]]);
   const latencies = facts.filter((row) => row.deployment === 'openai').map((row) => row.latency);
   expect(openai?.p95).toBeGreaterThanOrEqual(percentile(latencies, 0.5));
   expect(openai?.p95).toBeLessThanOrEqual(Math.max(...latencies));
@@ -6097,7 +6113,9 @@ routed('the Gateway Overview reads its calls in seven flat statements, and a dep
   expect(p50).toBeGreaterThanOrEqual(Math.min(...facts.map((row) => row.latency)));
   expect(p95).toBeGreaterThanOrEqual(p50);
   expect(p95).toBeLessThanOrEqual(Math.max(...facts.map((row) => row.latency)));
-  expect(all.models?.rows.find((row) => row.deployment === 'backup')).toMatchObject({ requests: 2, tokens: { input_tokens: '200000', output_tokens: '100000' } });
+  const backupRow = all.models?.rows.find((row) => row.deployment === 'backup');
+  expect(backupRow).toMatchObject({ requests: 3, tokens: { input_tokens: '300000', output_tokens: '150000' } });
+  expect(amounts(backupRow?.costs ?? [])).toEqual([['USD', 0.2]]);
 
   // Each statement scans the table as a plain read of the range does.
   const plain = { sql: 'SELECT count(*) FROM bifrost.gateway.calls WHERE started_at >= $1::timestamptz AND started_at < $2::timestamptz', params: (all.reads[0].params ?? []).slice(0, 2) };
@@ -6105,15 +6123,15 @@ routed('the Gateway Overview reads its calls in seven flat statements, and a dep
   const whole = await Promise.all(all.reads.map(explained));
   for (const plan of whole) expect(plan.scans, plan.lines.join('\n')).toBe(reference.scans);
   expect(whole[0].files, whole[0].lines.join('\n')).toBe(2);
-  expect(whole[0].rows).toBe(8);
+  expect(whole[0].rows).toBe(10);
 
   // One deployment's Overview reads only its own file in every statement; the other is pruned.
   const filtered = await overviewOf('backup');
   expect(filtered.reads).toHaveLength(7);
-  expect(filtered.tiles?.requests).toBe(2);
+  expect(filtered.tiles?.requests).toBe(3);
   const backup = await Promise.all(filtered.reads.map(explained));
   expect(backup[0].files, backup[0].lines.join('\n')).toBe(1);
-  // A read that also needs a recorded cost may skip the file too: these calls have none.
+  // A read that also needs a recorded cost opens at most that file.
   for (const plan of backup) expect(plan.files, plan.lines.join('\n')).toBeLessThanOrEqual(1);
   // The same filter on the nested model field has no file statistics or Bloom filter to prune by.
   const nested = await explained({ sql: `${reference.sql} AND requested_model['deployment'] = $3`, params: [...(reference.params ?? []), 'backup'] });
@@ -6581,15 +6599,16 @@ routed('an administrator picks a deployment and a principal beyond the first pag
   for (let i = 0; i < 201; i++) server.bootstrapService([], `gw-choice-${String(i).padStart(3, '0')}`);
   await must('PUT', '/admin/gateway/capture-policy', { mode: 'metadata', payload_fields: [] });
   const token = await WyrdClient.connect({ serverUrl: server.baseUrl, credential: adminKey }).accessToken();
-  // 52 called deployment models: one more than a table page of 50 plus one.
-  for (const deployment of [...names.slice(0, 51), 'd-200', 'd-200']) {
+  const ask = async (deployment: string) => {
     const answer = await fetch(`${server.baseUrl}/v1/chat/completions`, {
       method: 'POST',
       headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
       body: JSON.stringify({ model: `${deployment}/m`, messages: [{ role: 'user', content: 'hi' }] })
     });
     expect(answer.status, await answer.clone().text()).toBe(200);
-  }
+  };
+  // 52 called deployment models: one more than a table page of 50 plus one.
+  for (const deployment of [...names.slice(0, 51), 'd-200', 'd-200']) await ask(deployment);
   server.flushBifrost();
 
   buildUi();
@@ -6629,6 +6648,20 @@ routed('an administrator picks a deployment and a principal beyond the first pag
     await page.waitForURL(/before=/);
     await expect.poll(() => models.count()).toBe(50);
     expect(await models.first().textContent()).toContain('d-000');
+    expect(await page.getByTestId('models-previous').count()).toBe(0);
+    await page.getByTestId('models-next').click();
+    await page.waitForURL(/after=/);
+    // Every page of the table keeps the window the panels read, frozen in the URL.
+    const frozen = Number(new URL(page.url()).searchParams.get('at'));
+    expect(frozen).toBeGreaterThan(0);
+    // Choosing the shown range again from a later page resolves the window anew: the panels count a call made since,
+    // and the table starts over on its first page.
+    await ask('d-000');
+    server.flushBifrost();
+    await page.getByRole('navigation', { name: 'Range' }).getByRole('link', { name: '24 hours' }).click();
+    await page.waitForURL((url) => Number(url.searchParams.get('at')) > frozen && !url.searchParams.has('after'));
+    await expect.poll(() => stats.textContent()).toContain('54Requests');
+    await expect.poll(() => models.count()).toBe(50);
     expect(await page.getByTestId('models-previous').count()).toBe(0);
     await page.getByTestId('models-next').click();
     await page.waitForURL(/after=/);

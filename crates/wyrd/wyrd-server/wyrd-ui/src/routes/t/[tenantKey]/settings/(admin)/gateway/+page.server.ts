@@ -1,7 +1,7 @@
 import { isHttpError } from '@sveltejs/kit';
 import type { CardTypes } from 'wyrd-ai';
 import { nodeExecutor } from 'wyrd-ai-ui/node';
-import { SECTIONS, budgetsOf, captureOf, draftOf, fallbackOf, limitsOf, loadModels, loadUnpricedMonth, modelCursor, modelRef, pageWindow, rangeOf, tabOf, type Draft, type Section, type Tab } from '$lib/gateway';
+import { SECTIONS, budgetsOf, captureOf, draftOf, fallbackOf, limitsOf, frozenWindow, loadModels, loadUnpricedMonth, modelCursor, modelRef, rangeOf, tabOf, type Draft, type Section, type Tab } from '$lib/gateway';
 import { readCursor } from '$lib/repositories-host';
 import { act, call, read } from '$lib/server/admin';
 import type { BrowserSession } from '$lib/server/auth/browser-sessions';
@@ -61,8 +61,8 @@ type List = (typeof LISTS)[number];
 /**
  * One tab's reads as this session, issued together. Each tab reads one
  * bounded administration view; the Gateway layout owns Overview's view and
- * range panels, so Overview here reads one page of its model table, which
- * alone reruns when that table pages. Controls adds the names its selects
+ * range panels, so Overview here reads one page of its model table over the
+ * layout's window from the URL, which alone reruns when that table pages. Controls adds the names its selects
  * offer and one count of this month's unpriced calls, and reads Role pages
  * itself, through the Settings Role picker route.
  */
@@ -70,20 +70,20 @@ export const load: PageServerLoad = async ({ locals, url, request }) => {
   const session = locals.browserSession ?? reject('unauthenticated');
   const tab = tabOf(url.searchParams.get('tab'));
   const executor = () => nodeExecutor(session.client(), (path) => session.api('GET', path));
-  const now = Date.now();
 
   if (tab === 'overview') {
-    const range = rangeOf(url.searchParams.get('range'));
+    // The window is the layout's, frozen in the URL; without one the layout redirects to it, so nothing is read here.
+    const window = frozenWindow(rangeOf(url.searchParams.get('range')), url.searchParams.get('at'));
+    if (!window) return { tab: 'overview' as const, models: null };
     const deployment = url.searchParams.get('deployment') || null;
     const after = modelCursor(readCursor(url.searchParams, 'after'));
     const before = after ? null : modelCursor(readCursor(url.searchParams, 'before'));
-    // A page follows the window its cursor froze; the first page resolves the layout's window from the same clock.
-    const window = pageWindow(range, after ?? before, now);
-    const cursor = after ? { after: [after[1], after[2]] as [string, string] } : before ? { before: [before[1], before[2]] as [string, string] } : null;
+    const cursor = after ? { after } : before ? { before } : null;
     const models = loadModels(executor(), window, deployment, cursor, request.signal);
     // A form post's page renders settled, keeping the action's status; see `settled`.
-    return { tab: 'overview' as const, now, models: request.method === 'GET' ? models : await models };
+    return { tab: 'overview' as const, models: request.method === 'GET' ? models : await models };
   }
+  const now = Date.now();
   if (tab === 'deployments') return { tab: 'deployments' as const, now, view: await view<CardTypes.GatewayDeploymentsView>(session, tab, url, ['after']) };
   if (tab === 'controls') {
     const controls = view<CardTypes.GatewayControlsView>(session, tab, url);

@@ -30,14 +30,17 @@
   /** The deployment names the select offers: the view's first page, then each page More appends, until the data changes. */
   let names = $derived(listed?.deployments ?? []);
   let next = $derived(listed?.next ?? null);
-  /** A range or deployment change reads a new population, so it starts the model table over. */
-  const fresh = (change: Record<string, string | null>) => here({ ...change, after: null, before: null });
+  /**
+   * A range or deployment change, or choosing the shown range again, reads a new population: it drops the frozen
+   * window and the model cursor, so the server resolves one new window for every panel and the table.
+   */
+  const fresh = (change: Record<string, string | null>) => here({ ...change, at: null, after: null, before: null });
   const pick = (event: Event) => {
     const value = (event.currentTarget as HTMLSelectElement).value;
     void goto(fresh({ deployment: value === 'all' ? null : value }), { keepFocus: true, noScroll: true });
   };
-  /** The model-table page after or before `model`, over the window this page shows. */
-  const page = (side: 'after' | 'before', model: ModelKey) => here({ after: null, before: null, [side]: JSON.stringify([o.window.to, ...model]) });
+  /** The model-table page after or before `model`, over the window this page shows, which stays in the URL. */
+  const page = (side: 'after' | 'before', model: ModelKey) => here({ after: null, before: null, [side]: JSON.stringify(model) });
   const unknown = (cell: unknown) => (cell === null ? 'Unavailable' : '');
   /** Range totals the table footer repeats: both tile reads, or null while either loads or when either failed. */
   const footer = $derived(Promise.all([o.tiles, o.costs]).then(([t, c]) => (t.value && c.value ? { unpriced: t.value.unpriced, costs: c.value } : null)));
@@ -143,7 +146,7 @@
 
   <section class="card" aria-labelledby="gw-by">
     <header><h2 id="gw-by">By deployment and model</h2><span class="muted small">{RANGES[o.range].label}</span></header>
-    {#await data.models}
+    {#if data.models}{#await data.models}
       <div class="cardbody">{@render loading('models')}</div>
     {:then models}
       {#if models.value}
@@ -202,7 +205,7 @@
           {/if}
         </div>
       {:else}<div class="cardbody">{@render failed(models.problem, 'Models are', 'models-problem')}</div>{/if}
-    {:catch}<div class="cardbody">{@render failed(null, 'Models are', 'models-problem')}</div>{/await}
+    {:catch}<div class="cardbody">{@render failed(null, 'Models are', 'models-problem')}</div>{/await}{/if}
   </section>
 
   <section class="card" aria-labelledby="gw-rec" data-testid="recording">

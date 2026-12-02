@@ -495,9 +495,10 @@ boundaries, with pure logic tested once at its owner.
     - Re-run after dd62738f3 and e26612354:
       - `-p wyrd-sql -p wyrd-dev-fixtures` (all, including `pg_migration::`
         and readiness refusals): 290/290.
-      - `-p wyrd-server` `platform_admin_e2e|pg_operator_connection_routes` and
-        the three capture tests: 123/124 before the stored-secrets fix (the
-        flake above), 121/121 after; `mise run fmt` and `lints` green.
+      - `-p wyrd-server` `platform_admin_e2e|pg_operator_connection_routes`
+        plus the three capture tests: 123/124 before the stored-secrets fix
+        (the flake above). Without the capture tests after it: 121/121.
+        `mise run fmt` and `lints` green.
     - Commands, run on c7625c79b unless noted, every run passing:
       - `nextest -p wyrd-sql --lib` on the four plan tests: 4/4.
       - `-p wyrd-sql --test integration`

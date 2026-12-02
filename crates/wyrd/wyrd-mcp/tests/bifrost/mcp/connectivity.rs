@@ -345,13 +345,6 @@ mod pg_tests {
                 "gateway.delete_provider_deployment",
                 "gateway.delete_fallback_policy",
                 "gateway.delete_governance_policy",
-                "analytics.create",
-                "analytics.update",
-                "analytics.copy",
-                "analytics.archive",
-                "analytics.grant",
-                "analytics.revoke",
-                "analytics.set_maintainer",
                 probe::TOOL_NAME,
             ],
             "an opted-in fixture advertises the context probe after the ordinary catalog"

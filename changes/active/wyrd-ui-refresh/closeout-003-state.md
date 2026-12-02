@@ -36,7 +36,7 @@ tracks execution mechanics, progress and orchestrator decisions.
 |---|---|---|---|---|
 | cards | 1, 2, 3 | 1 | `close003/cards` | running (worktree `../wyrd-ui-refresh-CLOSE-003-cards`) |
 | admin | 9, 10, 11 | 1 | `close003/admin` | running (worktree `../wyrd-ui-refresh-CLOSE-003-admin`) |
-| rum | 13 | 1 | `close003/rum` | running (worktree `../wyrd-ui-refresh-CLOSE-003-rum`) |
+| rum | 13 | 1 | `close003/rum` | IMPLEMENTED at d15edf8d6; sent back once: latest-event release proof (fixture had one version) |
 | home | 4, 5 | 2 | `close003/home` | pending |
 | gateway | 6, 7, 8 (S8 Controls consumes admin Role pages) | 2 | `close003/gateway` | pending |
 | analytics | 12 | 2 | `close003/analytics` | pending |
@@ -65,3 +65,4 @@ tracks execution mechanics, progress and orchestrator decisions.
 
 - 2026-12-01: state file created; planning inputs committed at 9f1424463.
 - 2026-12-01: wave 1 launched (cards, admin, rum) with task/design-only briefs.
+- 2026-12-01: rum returned IMPLEMENTED (8 commits, all focused lanes green). Sent back: S13 "latest-event release ... instead of lexical maxima" unproven for release.

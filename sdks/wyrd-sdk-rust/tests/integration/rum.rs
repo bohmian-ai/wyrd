@@ -999,6 +999,7 @@ async fn shared_charts_run_as_each_viewer_and_platform_diagnostics_hold_no_brows
             }),
             ..ExecutionSelections::default()
         },
+        family: false,
     };
     let counts = json!([["error", 1], ["view", 1]]);
     let authored = author.execute(&run).await.expect("the author runs it");

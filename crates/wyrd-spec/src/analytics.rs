@@ -1345,6 +1345,11 @@ pub struct ExecuteAnalyticsRequest {
     /// Common selections.
     #[serde(default)]
     pub selections: ExecutionSelections,
+    /// With `selections.service` and no `selections.scope`: restrict every
+    /// scan to rows recorded under that Service name, across its versions,
+    /// as a Service family chart reads. Never set with `scope`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub family: bool,
 }
 
 /// Execute one dashboard revision's panels.
@@ -1388,24 +1393,36 @@ pub struct ExecuteDashboardDefinitionRequest {
     /// Common selections.
     #[serde(default)]
     pub selections: ExecutionSelections,
-    /// With `selections.scope`: also run the Service family's most recently
-    /// saved dashboard, returned as `family`. Every read of both shares one
-    /// deduplication and concurrency bound.
+    /// Run as the Service family `selections.service` names, with no
+    /// `selections.scope`: restrict every scan of every definition to rows
+    /// recorded under that Service name, across its versions, and also run
+    /// the family's most recently saved dashboard, returned as `family`.
+    /// Every read shares one deduplication and concurrency bound.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub family: bool,
 }
 
-/// The exact population a scoped execution read.
+/// The Service population a scoped execution read: one exact version, or
+/// a Service family by its recorded name across versions.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
-#[serde(deny_unknown_fields)]
-pub struct ResolvedPopulation {
-    /// Selected exact Service.
-    pub service: CardRef,
-    /// Exact selected Service UID, matched against `workload_card_uid`.
-    pub service_uid: CardUid,
-    /// Directly declared exact component UIDs, matched against `subject_card_uid`.
-    pub component_uids: Vec<CardUid>,
+#[serde(tag = "mode", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ResolvedPopulation {
+    /// One exact Service version and its directly declared components.
+    Exact {
+        /// Selected exact Service.
+        service: CardRef,
+        /// Exact selected Service UID, matched against `workload_card_uid`.
+        service_uid: CardUid,
+        /// Directly declared exact component UIDs, matched against `subject_card_uid`.
+        component_uids: Vec<CardUid>,
+    },
+    /// Every row recorded under one Service name, whatever its version,
+    /// matched against `service_name`.
+    Family {
+        /// Recorded Service name.
+        service_name: String,
+    },
 }
 
 /// The exact statement and binds one execution ran.
@@ -1513,6 +1530,25 @@ pub struct DashboardExecution {
     pub bucket: String,
     /// Executed panels, in dashboard order.
     pub panels: Vec<PanelExecution>,
+}
+
+/// The dashboard the caller selected for Home in this tenant.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
+#[serde(deny_unknown_fields)]
+pub struct AnalyticsHome {
+    /// The selected dashboard at its current revision with its definition;
+    /// `null` when Home shows its built-in starters.
+    pub dashboard: Option<Box<AnalyticsAsset>>,
+}
+
+/// Select one readable, unassociated, active dashboard for the caller's Home.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
+#[serde(deny_unknown_fields)]
+pub struct SelectAnalyticsHomeRequest {
+    /// Dashboard to show on Home.
+    pub dashboard_id: AnalyticsAssetId,
 }
 
 /// One chart declared in a Service Card, versioned with that Card.

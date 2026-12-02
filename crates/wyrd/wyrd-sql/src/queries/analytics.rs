@@ -662,6 +662,74 @@ pub async fn analytics_asset_query(
         .await?)
 }
 
+/// The dashboard one principal selected for Home in the current tenant, by
+/// the selection's primary key.
+const HOME_SELECTION_SQL: &str = r"
+SELECT dashboard_id FROM wyrd.analytics_home_selections WHERE principal_id = $1
+";
+
+/// Point one principal's Home at one dashboard; a later selection replaces
+/// the earlier one.
+const SELECT_HOME_SQL: &str = r"
+INSERT INTO wyrd.analytics_home_selections (data_tenant_id, principal_id, dashboard_id)
+VALUES (wyrd.current_tenant(), $1, $2)
+ON CONFLICT (data_tenant_id, principal_id)
+DO UPDATE SET dashboard_id = EXCLUDED.dashboard_id
+";
+
+/// Clear one principal's Home selection.
+const RESET_HOME_SQL: &str = r"
+DELETE FROM wyrd.analytics_home_selections WHERE principal_id = $1
+";
+
+/// The dashboard `principal` selected for Home in this tenant, `None` when
+/// Home shows its built-in starters. One primary-key point read; RLS binds
+/// the tenant.
+///
+/// # Errors
+/// Returns [`SqlError`] when Postgres rejects the read.
+pub async fn home_selection(
+    conn: &mut TenantConn<'_>,
+    principal: Uuid,
+) -> Result<Option<Uuid>, SqlError> {
+    Ok(sqlx::query_scalar(HOME_SELECTION_SQL)
+        .bind(principal)
+        .fetch_optional(&mut **conn.transaction())
+        .await?)
+}
+
+/// Select `dashboard` for `principal`'s Home in this tenant, replacing any
+/// earlier selection. The caller has already decided the dashboard may be
+/// selected; the composite foreign key refuses an asset of another tenant.
+///
+/// # Errors
+/// Returns [`SqlError`] when Postgres rejects the write.
+pub async fn select_home(
+    conn: &mut TenantConn<'_>,
+    principal: Uuid,
+    dashboard: Uuid,
+) -> Result<(), SqlError> {
+    sqlx::query(SELECT_HOME_SQL)
+        .bind(principal)
+        .bind(dashboard)
+        .execute(&mut **conn.transaction())
+        .await?;
+    Ok(())
+}
+
+/// Clear `principal`'s Home selection in this tenant; nothing else changes,
+/// and a principal with no selection is already reset.
+///
+/// # Errors
+/// Returns [`SqlError`] when Postgres rejects the write.
+pub async fn reset_home(conn: &mut TenantConn<'_>, principal: Uuid) -> Result<(), SqlError> {
+    sqlx::query(RESET_HOME_SQL)
+        .bind(principal)
+        .execute(&mut **conn.transaction())
+        .await?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod pg_tests {
     use serde_json::Value;
@@ -670,7 +738,10 @@ mod pg_tests {
     use uuid::Uuid;
     use wyrd_dev_fixtures::pg::PgFixture;
 
-    use super::{AssetListFilter, LATEST_FAMILY_DASHBOARD_SQL, Visible, list_query};
+    use super::{
+        AssetListFilter, HOME_SELECTION_SQL, LATEST_FAMILY_DASHBOARD_SQL, RESET_HOME_SQL,
+        SELECT_HOME_SQL, Visible, list_query,
+    };
 
     /// Seed 60,000 assets of every kind across 50 Service families and
     /// none, each with its current revision, after analyzing the tables
@@ -797,6 +868,117 @@ mod pg_tests {
             indexes,
             [Value::from("analytics_assets_family_listing")],
             "{plan}"
+        );
+    }
+
+    /// Point each principal's Home selection through the stored statements:
+    /// an upsert replaces only that principal's row and is idempotent, the
+    /// read is a primary-key point lookup, another tenant can neither see
+    /// the row nor point at this tenant's dashboard, and hard deletion of
+    /// the dashboard clears the pointer.
+    ///
+    /// # Panics
+    /// Panics when the fixture cannot start, a statement fails, or a
+    /// selection leaks across principals or tenants.
+    #[tokio::test]
+    async fn home_selections_are_per_principal_and_tenant() {
+        let fixture = PgFixture::start().await.expect("fixture starts");
+        let other_tenant = fixture
+            .seed_additional_tenant("home-other")
+            .await
+            .expect("second tenant");
+        let (alice, bob, dashboard) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
+        let superuser = fixture.superuser_pool().expect("superuser pool");
+        sqlx::query(
+            "INSERT INTO wyrd.analytics_assets (data_tenant_id, id, kind, current_revision,
+                 created_by, maintainer)
+             VALUES ($1, $2, 'dashboard', 1, $3, $3)",
+        )
+        .bind(fixture.data_tenant_id().as_uuid())
+        .bind(dashboard)
+        .bind(alice)
+        .execute(&superuser)
+        .await
+        .expect("dashboard seeds");
+
+        let mut conn = fixture.tenant_conn().await.expect("tenant connection");
+        for principal in [alice, alice, bob] {
+            sqlx::query(SELECT_HOME_SQL)
+                .bind(principal)
+                .bind(dashboard)
+                .execute(&mut **conn.transaction())
+                .await
+                .expect("select is idempotent");
+        }
+        sqlx::query(RESET_HOME_SQL)
+            .bind(alice)
+            .execute(&mut **conn.transaction())
+            .await
+            .expect("reset");
+        let selected =
+            |principal| sqlx::query_scalar::<_, Uuid>(HOME_SELECTION_SQL).bind(principal);
+        assert_eq!(
+            selected(alice)
+                .fetch_optional(&mut **conn.transaction())
+                .await
+                .expect("read"),
+            None
+        );
+        assert_eq!(
+            selected(bob)
+                .fetch_optional(&mut **conn.transaction())
+                .await
+                .expect("read"),
+            Some(dashboard),
+            "reset clears only the caller's row"
+        );
+        let (Json(plan),): (Json<Value>,) = sqlx::query_as(AssertSqlSafe(format!(
+            "EXPLAIN (FORMAT JSON) {HOME_SELECTION_SQL}"
+        )))
+        .bind(bob)
+        .fetch_one(&mut **conn.transaction())
+        .await
+        .expect("selection explains");
+        assert_eq!(
+            plan[0]["Plan"]["Index Name"],
+            Value::from("analytics_home_selections_pkey"),
+            "{plan}"
+        );
+        conn.commit().await.expect("commit");
+
+        let mut other = fixture
+            .tenant_conn_for(other_tenant)
+            .await
+            .expect("other tenant connection");
+        assert_eq!(
+            selected(bob)
+                .fetch_optional(&mut **other.transaction())
+                .await
+                .expect("read"),
+            None,
+            "another tenant sees no selection of the same principal"
+        );
+        sqlx::query(SELECT_HOME_SQL)
+            .bind(bob)
+            .bind(dashboard)
+            .execute(&mut **other.transaction())
+            .await
+            .expect_err("another tenant cannot point at this tenant's dashboard");
+        drop(other);
+
+        sqlx::query("DELETE FROM wyrd.analytics_assets WHERE id = $1")
+            .bind(dashboard)
+            .execute(&superuser)
+            .await
+            .expect("hard delete");
+        let mut conn = fixture.tenant_conn().await.expect("tenant connection");
+        assert_eq!(
+            selected(bob)
+                .fetch_optional(&mut **conn.transaction())
+                .await
+                .expect("read"),
+            None,
+            "hard deletion clears the pointer"
         );
     }
 }

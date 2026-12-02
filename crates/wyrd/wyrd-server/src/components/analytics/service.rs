@@ -23,7 +23,7 @@ use wyrd_runtime::{Action, CardPermissionScope, Permission, PermissionScope, Res
 use wyrd_spec::analytics::{
     AccessLevel, AnalyticsAsset, AnalyticsAssetKind, AnalyticsAssetList, AnalyticsAssetQuery,
     AnalyticsAssetSummary, AnalyticsAssociation, AnalyticsDefinition, AnalyticsExecution,
-    AssetAccess, AssetAccessGrant, AssetAccessList, AssetProvenance, AssetReference,
+    AnalyticsHome, AssetAccess, AssetAccessGrant, AssetAccessList, AssetProvenance, AssetReference,
     AssetReferenceList, AssetRevisionList, AssetRevisionRef, AssetRevisionSummary, BindingContext,
     ChartDefinition, ChartQuery, CopyAnalyticsAssetRequest, CreateAnalyticsAssetRequest,
     DashboardDefinition, DashboardExecution, DashboardPanel, DefinitionError,
@@ -31,8 +31,8 @@ use wyrd_spec::analytics::{
     ExecutedQuery, ExecutionOutcome, ExecutionSelections, ExecutionTarget, GrantAssetAccessRequest,
     LIST_PAGE_SIZE, ListAnalyticsAssetsQuery, MAX_CONCURRENT_PANEL_READS,
     MAX_EXECUTION_DEFINITIONS, MAX_RESULT_ROWS, PanelChart, PanelExecution, PanelLayout,
-    QueryDefinition, RangeSpec, ResolvedPopulation, ResolvedRange, SetMaintainerRequest,
-    UpdateAnalyticsAssetRequest, validate_text,
+    QueryDefinition, RangeSpec, ResolvedPopulation, ResolvedRange, SelectAnalyticsHomeRequest,
+    SetMaintainerRequest, UpdateAnalyticsAssetRequest, validate_text,
 };
 use wyrd_spec::auth::{BindingSubject, PrincipalId, PrincipalKindTag};
 use wyrd_spec::envelope::CardKind;
@@ -46,7 +46,8 @@ use wyrd_sql::queries::analytics::{
     AnalyticsAssetRow, AnalyticsPinRow, AnalyticsRevisionRow, AssetListFilter, NewAsset,
     NewRevision, Visible, analytics_asset_at, analytics_asset_query, analytics_pins,
     analytics_referencing, analytics_revisions, append_revision, archive_analytics_asset,
-    insert_asset, latest_family_dashboard, list_analytics_assets, set_analytics_maintainer,
+    home_selection, insert_asset, latest_family_dashboard, list_analytics_assets, reset_home,
+    select_home, set_analytics_maintainer,
 };
 use wyrd_sql::queries::auth::{
     ScopeBindingRow, SubjectColumns, advance_authorization_revision, delete_scope_binding,
@@ -694,17 +695,9 @@ impl<'a> Analytics<'a> {
                 })
                 .collect(),
         };
-        // The planner only tests each scan for a population column, so any
-        // exact UID stands in for the family's versions.
-        let population = ResolvedPopulation {
-            service: CardRef {
-                kind: CardKind::Service,
-                name: name.clone(),
-                version: wyrd_semver::VersionBlock::parse("0.0.0").map_err(internal)?,
-                uid: None,
-            },
-            service_uid: CardUid::from_uuid(Uuid::now_v7()).map_err(internal)?,
-            component_uids: Vec::new(),
+        // A family asset runs under its family's name population.
+        let population = ResolvedPopulation::Family {
+            service_name: name.as_str().to_owned(),
         };
         let range = RangeSpec::Relative {
             last: DEFAULT_RANGE.to_owned(),
@@ -1511,6 +1504,90 @@ impl<'a> Analytics<'a> {
         })
     }
 
+    /// Read the caller's personal Home: the dashboard their selection points
+    /// at, at its current revision, or `None` when nothing is selected.
+    /// Never writes; a selected asset that is missing or unreadable is
+    /// refused, never replaced by Home's defaults.
+    ///
+    /// # Errors
+    /// `WYRD_ANALYTICS_404_ASSET_NOT_FOUND` for an unreadable selected asset
+    /// and an internal error.
+    pub(crate) async fn home(&self) -> Result<AnalyticsHome, WyrdErrorResponse> {
+        let mut conn = tenant_conn(self.state, self.caller).await?;
+        let Some(id) = home_selection(&mut conn, self.me())
+            .await
+            .map_err(internal)?
+        else {
+            conn.commit().await.map_err(internal)?;
+            return Ok(AnalyticsHome { dashboard: None });
+        };
+        let (loaded, row) = self
+            .load_at(&mut conn, id, None, "analytics.home.get", None)
+            .await?;
+        conn.commit().await.map_err(internal)?;
+        Ok(AnalyticsHome {
+            dashboard: Some(Box::new(self.asset(&loaded, row)?)),
+        })
+    }
+
+    /// Point the caller's personal Home at one readable, unassociated,
+    /// unarchived dashboard. Selecting grants nothing on the dashboard;
+    /// selecting the current one again changes nothing.
+    ///
+    /// # Errors
+    /// `WYRD_ANALYTICS_404_ASSET_NOT_FOUND` for an unreadable asset,
+    /// `WYRD_ANALYTICS_400_INVALID_DEFINITION` for an asset that is not a
+    /// dashboard, `WYRD_SPEC_400_VALIDATION` for a Service-associated
+    /// dashboard, `WYRD_ANALYTICS_409_ASSET_ARCHIVED` for an archived one,
+    /// and an internal error.
+    pub(crate) async fn select_home(
+        &self,
+        request: SelectAnalyticsHomeRequest,
+    ) -> Result<(), WyrdErrorResponse> {
+        let id = request.dashboard_id.as_uuid();
+        let mut conn = tenant_conn(self.state, self.caller).await?;
+        let loaded = self
+            .load(&mut conn, id, "analytics.home.select", None)
+            .await?;
+        if kind_of(&loaded.row.kind)? != AnalyticsAssetKind::Dashboard {
+            return Err(WyrdErrorResponse::from(
+                WyrdError::AnalyticsInvalidDefinition {
+                    message: format!("analytics asset {id} is not a dashboard"),
+                    details: json!({ "field": "dashboard_id" }),
+                },
+            ));
+        }
+        if loaded.association.is_some() {
+            return Err(WyrdErrorResponse::from(WyrdError::Validation {
+                message: "a Service family dashboard is not a personal Home; copy it first"
+                    .to_owned(),
+                details: json!({ "field": "dashboard_id" }),
+            }));
+        }
+        if loaded.row.archived_at.is_some() {
+            return Err(WyrdErrorResponse::from(WyrdError::AnalyticsAssetArchived {
+                message: format!("analytics asset {id} is archived"),
+                details: json!({ "id": id }),
+            }));
+        }
+        select_home(&mut conn, self.me(), id)
+            .await
+            .map_err(internal)?;
+        conn.commit().await.map_err(internal)
+    }
+
+    /// Clear the caller's personal Home selection so Home shows its
+    /// defaults. Deletes no dashboard, revision or grant, needs no access to
+    /// the dashboard and succeeds when nothing is selected.
+    ///
+    /// # Errors
+    /// An internal error.
+    pub(crate) async fn reset_home(&self) -> Result<(), WyrdErrorResponse> {
+        let mut conn = tenant_conn(self.state, self.caller).await?;
+        reset_home(&mut conn, self.me()).await.map_err(internal)?;
+        conn.commit().await.map_err(internal)
+    }
+
     /// List one readable asset's revisions.
     ///
     /// # Errors
@@ -1985,17 +2062,28 @@ impl<'a> Analytics<'a> {
         Ok(variables)
     }
 
-    /// Resolve the Service population of a scoped execution.
+    /// Resolve the Service population of a scoped execution: the exact
+    /// version and its direct components for `selections.scope`, or, with
+    /// `family` and no scope, every version recorded under
+    /// `selections.service`. A family read needs Card read on the whole
+    /// family; an exact-version grant does not widen to it.
     ///
     /// # Errors
-    /// The Service version refusal and an internal error.
+    /// `WYRD_SPEC_400_VALIDATION` for `family` without a scope or a valid
+    /// `selections.service`, `WYRD_REGISTRY_404_CARD_NOT_FOUND` for a Service
+    /// version or family the caller cannot read, and an internal error.
     async fn population(
         &self,
         conn: &mut TenantConn<'_>,
         selections: &ExecutionSelections,
+        family: bool,
     ) -> Result<Option<(ResolvedPopulation, CardPermissionScope)>, WyrdErrorResponse> {
         let Some(scope) = &selections.scope else {
-            return Ok(None);
+            return if family {
+                self.family_population(selections).map(Some)
+            } else {
+                Ok(None)
+            };
         };
         let (spec, service) = self
             .service(conn, &scope.service_uid, "analytics.execute")
@@ -2010,13 +2098,58 @@ impl<'a> Analytics<'a> {
             .collect();
         let version = CardPermissionScope::exact(&service, scope.service_uid.clone());
         Ok(Some((
-            ResolvedPopulation {
+            ResolvedPopulation::Exact {
                 service,
                 service_uid: scope.service_uid.clone(),
                 component_uids,
             },
             version,
         )))
+    }
+
+    /// Resolve the name population of a family execution with no exact
+    /// scope, recording the caller's Card read of the family.
+    ///
+    /// # Errors
+    /// `WYRD_SPEC_400_VALIDATION` without a valid `selections.service` and
+    /// `WYRD_REGISTRY_404_CARD_NOT_FOUND` when the caller cannot read the
+    /// family.
+    fn family_population(
+        &self,
+        selections: &ExecutionSelections,
+    ) -> Result<(ResolvedPopulation, CardPermissionScope), WyrdErrorResponse> {
+        let name = selections
+            .service
+            .as_deref()
+            .and_then(|name| CardName::new(name).ok())
+            .ok_or_else(|| {
+                WyrdErrorResponse::from(WyrdError::Validation {
+                    message:
+                        "family without selections.scope names its Service in selections.service"
+                            .to_owned(),
+                    details: json!({ "field": "selections.service" }),
+                })
+            })?;
+        let scope = CardPermissionScope::family(CardKind::Service, name.clone());
+        audit::authorize(
+            self.state,
+            self.caller,
+            &on_card(Action::Read, scope.clone()),
+            "analytics.execute",
+            &format!("card:Service/{name}"),
+        )
+        .map_err(|_| {
+            WyrdErrorResponse::from(WyrdError::RegistryCardNotFound {
+                message: format!("no readable Service family {name}"),
+                details: json!({ "name": name.as_str() }),
+            })
+        })?;
+        Ok((
+            ResolvedPopulation::Family {
+                service_name: name.as_str().to_owned(),
+            },
+            scope,
+        ))
     }
 
     /// Resolve one chart's query to a definition from the saved query pins
@@ -2111,7 +2244,9 @@ impl<'a> Analytics<'a> {
         request: ExecuteAnalyticsRequest,
     ) -> Result<AnalyticsExecution, WyrdErrorResponse> {
         let mut conn = tenant_conn(self.state, self.caller).await?;
-        let population = self.population(&mut conn, &request.selections).await?;
+        let population = self
+            .population(&mut conn, &request.selections, request.family)
+            .await?;
         let version = population.as_ref().map(|(_, version)| version);
         let definition = match &request.target {
             ExecutionTarget::Definition(definition) => {
@@ -2218,7 +2353,9 @@ impl<'a> Analytics<'a> {
     ) -> Result<DashboardExecution, WyrdErrorResponse> {
         let now = chrono::Utc::now();
         let mut conn = tenant_conn(self.state, self.caller).await?;
-        let population = self.population(&mut conn, &request.selections).await?;
+        let population = self
+            .population(&mut conn, &request.selections, false)
+            .await?;
         let version = population.as_ref().map(|(_, version)| version);
         let (loaded, revision) = self
             .load_at(
@@ -2276,16 +2413,20 @@ impl<'a> Analytics<'a> {
     /// Each definition is validated structurally and never stored; their
     /// panels run exactly as a saved dashboard's do, as the caller, with
     /// every saved chart they pin read-checked for the caller, under
-    /// `definition`'s range. The family dashboard runs under its own default
-    /// range unless the selections name one; it is absent when the family
-    /// has none or the caller cannot read it. Every read of the request
-    /// shares one deduplication and concurrency bound.
+    /// `definition`'s range. With `family` and no scope, every read is
+    /// restricted to the `selections.service` name across versions. The
+    /// family dashboard runs under its own default range unless the
+    /// selections name one; it is absent when the family has none and
+    /// refused, never omitted, when the caller cannot read it. Every read of
+    /// the request shares one deduplication and concurrency bound.
     ///
     /// # Errors
     /// `WYRD_ANALYTICS_400_INVALID_DEFINITION` for an invalid definition,
     /// `WYRD_SPEC_400_VALIDATION` for too many definitions, a panel id used
-    /// twice or `family` without a scope, the Service read refusal of a
-    /// scoped run, an undeclared or mistyped variable, and an internal error.
+    /// twice or `family` without a scope or Service name, the Service read
+    /// refusal of a scoped or family run, `WYRD_ANALYTICS_404_ASSET_NOT_FOUND`
+    /// for an unreadable family dashboard, an undeclared or mistyped
+    /// variable, and an internal error.
     pub(crate) async fn execute_dashboard_definition(
         &self,
         request: ExecuteDashboardDefinitionRequest,
@@ -2319,39 +2460,35 @@ impl<'a> Analytics<'a> {
                 ));
             }
         }
-        if request.family && request.selections.scope.is_none() {
-            return Err(refused(
-                "family runs the scoped Service's family dashboard; name selections.scope",
-                "family",
-            ));
-        }
         let now = chrono::Utc::now();
         let mut conn = tenant_conn(self.state, self.caller).await?;
-        let population = self.population(&mut conn, &request.selections).await?;
+        let population = self
+            .population(&mut conn, &request.selections, request.family)
+            .await?;
         let version = population.as_ref().map(|(_, version)| version);
         let family = match population.as_ref().filter(|_| request.family) {
             Some((population, version)) => {
-                let row = latest_family_dashboard(&mut conn, population.service.name.as_str())
+                let name = match population {
+                    ResolvedPopulation::Exact { service, .. } => service.name.as_str(),
+                    ResolvedPopulation::Family { service_name } => service_name.as_str(),
+                };
+                match latest_family_dashboard(&mut conn, name)
                     .await
-                    .map_err(internal)?;
-                match row {
+                    .map_err(internal)?
+                {
+                    // An unreadable family dashboard is refused, never
+                    // replaced by the starters it customizes.
                     Some(row) => {
-                        let revision = row.pinned();
-                        let id = row.asset.id;
-                        match self.admit(
-                            id,
+                        let revision = row
+                            .pinned()
+                            .ok_or_else(|| internal("a dashboard has no current revision"))?;
+                        let loaded = self.admit(
+                            row.asset.id,
                             Some(row.asset),
                             "analytics.dashboard.execute",
                             Some(version),
-                        ) {
-                            Ok(loaded) => Some(self.asset(
-                                &loaded,
-                                revision.ok_or_else(|| {
-                                    internal("a dashboard has no current revision")
-                                })?,
-                            )?),
-                            Err(_) => None,
-                        }
+                        )?;
+                        Some(self.asset(&loaded, revision)?)
                     }
                     None => None,
                 }

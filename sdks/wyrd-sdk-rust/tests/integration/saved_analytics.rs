@@ -174,6 +174,7 @@ async fn engineer_saves_shares_and_runs_a_dashboard() {
                 revision: 1,
             }),
             selections: ExecutionSelections::default(),
+            family: false,
         })
         .await
         .expect("chart runs");

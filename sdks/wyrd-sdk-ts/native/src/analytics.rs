@@ -378,4 +378,46 @@ impl NativeAnalytics {
             analytics.execute_dashboard_definition(&request).await
         })
     }
+
+    /// Reads the caller's personal Home selection; never writes.
+    ///
+    /// # Errors
+    /// See the impl note.
+    #[napi]
+    pub fn home<'env>(
+        &self,
+        env: &'env Env,
+    ) -> napi::Result<PromiseRaw<'env, NativeLifecycleResult>> {
+        let analytics = self.analytics.clone();
+        run(env, async move { analytics.home().await })
+    }
+
+    /// Selects one readable, unassociated, unarchived dashboard as Home.
+    ///
+    /// # Errors
+    /// See the impl note.
+    #[napi]
+    pub fn select_home<'env>(
+        &self,
+        env: &'env Env,
+        dashboard_id: String,
+    ) -> napi::Result<PromiseRaw<'env, NativeLifecycleResult>> {
+        let analytics = self.analytics.clone();
+        run(env, async move {
+            analytics.select_home(&asset(&dashboard_id)?).await
+        })
+    }
+
+    /// Clears the caller's Home selection; no dashboard is deleted.
+    ///
+    /// # Errors
+    /// See the impl note.
+    #[napi]
+    pub fn reset_home<'env>(
+        &self,
+        env: &'env Env,
+    ) -> napi::Result<PromiseRaw<'env, NativeLifecycleResult>> {
+        let analytics = self.analytics.clone();
+        run(env, async move { analytics.reset_home().await })
+    }
 }

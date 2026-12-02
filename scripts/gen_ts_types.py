@@ -169,6 +169,7 @@ WIRE_ROOTS = [
     "AnalyticsAssetQuery",
     "AnalyticsAssetSummary",
     "AnalyticsExecution",
+    "AnalyticsHome",
     "AssetAccessList",
     "AssetReferenceList",
     "AssetRevisionList",
@@ -181,6 +182,7 @@ WIRE_ROOTS = [
     "GrantAssetAccessRequest",
     "ListAnalyticsAssetsQuery",
     "ListAssetAccessQuery",
+    "SelectAnalyticsHomeRequest",
     "SetMaintainerRequest",
     "UpdateAnalyticsAssetRequest",
     # Code review findings.

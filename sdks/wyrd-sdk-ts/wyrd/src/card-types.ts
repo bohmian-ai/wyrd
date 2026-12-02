@@ -488,6 +488,17 @@ export interface AnalyticsExecution {
 }
 
 /**
+ * The dashboard the caller selected for Home in this tenant.
+ */
+export interface AnalyticsHome {
+  /**
+   * The selected dashboard at its current revision with its definition;
+   * `null` when Home shows its built-in starters.
+   */
+  readonly dashboard?: AnalyticsAsset | null;
+}
+
+/**
  * One finding anchor and the retained source that holds it.
  */
 export interface AnchorInspection {
@@ -3505,6 +3516,12 @@ export interface EvidenceTags {
  */
 export interface ExecuteAnalyticsRequest {
   /**
+   * With `selections.service` and no `selections.scope`: restrict every
+   * scan to rows recorded under that Service name, across its versions,
+   * as a Service family chart reads. Never set with `scope`.
+   */
+  readonly family?: boolean;
+  /**
    * Common selections.
    */
   readonly selections?: ExecutionSelections;
@@ -3533,9 +3550,11 @@ export interface ExecuteDashboardDefinitionRequest {
    */
   readonly definition: DashboardDefinition;
   /**
-   * With `selections.scope`: also run the Service family's most recently
-   * saved dashboard, returned as `family`. Every read of both shares one
-   * deduplication and concurrency bound.
+   * Run as the Service family `selections.service` names, with no
+   * `selections.scope`: restrict every scan of every definition to rows
+   * recorded under that Service name, across its versions, and also run
+   * the family's most recently saved dashboard, returned as `family`.
+   * Every read shares one deduplication and concurrency bound.
    */
   readonly family?: boolean;
   /**
@@ -9950,13 +9969,20 @@ export interface RequirementResult {
 }
 
 /**
- * The exact population a scoped execution read.
+ * The Service population a scoped execution read: one exact version, or
+ * a Service family by its recorded name across versions.
  */
-export interface ResolvedPopulation {
+export type ResolvedPopulation = ResolvedPopulationExact | ResolvedPopulationFamily;
+
+/**
+ * One exact Service version and its directly declared components.
+ */
+export interface ResolvedPopulationExact {
   /**
    * Directly declared exact component UIDs, matched against `subject_card_uid`.
    */
   readonly component_uids: readonly CardUid[];
+  readonly mode: "exact";
   /**
    * Selected exact Service.
    */
@@ -9965,6 +9991,18 @@ export interface ResolvedPopulation {
    * Exact selected Service UID, matched against `workload_card_uid`.
    */
   readonly service_uid: CardUid;
+}
+
+/**
+ * Every row recorded under one Service name, whatever its version,
+ * matched against `service_name`.
+ */
+export interface ResolvedPopulationFamily {
+  readonly mode: "family";
+  /**
+   * Recorded Service name.
+   */
+  readonly service_name: string;
 }
 
 /**
@@ -11698,6 +11736,16 @@ export type SecretBackendName = string;
  * Opaque secret. Redacted in logs and audit payloads.
  */
 export type SecretBearer = string;
+
+/**
+ * Select one readable, unassociated, active dashboard for the caller's Home.
+ */
+export interface SelectAnalyticsHomeRequest {
+  /**
+   * Dashboard to show on Home.
+   */
+  readonly dashboard_id: AnalyticsAssetId;
+}
 
 /**
  * Alias-bound service component.

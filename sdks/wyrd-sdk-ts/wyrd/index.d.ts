@@ -131,6 +131,27 @@ export declare class NativeAnalytics {
    * See the impl note.
    */
   executeDashboardDefinition(requestJson: string): Promise<NativeLifecycleResult>
+  /**
+   * Reads the caller's personal Home selection; never writes.
+   *
+   * # Errors
+   * See the impl note.
+   */
+  home(): Promise<NativeLifecycleResult>
+  /**
+   * Selects one readable, unassociated, unarchived dashboard as Home.
+   *
+   * # Errors
+   * See the impl note.
+   */
+  selectHome(dashboardId: string): Promise<NativeLifecycleResult>
+  /**
+   * Clears the caller's Home selection; no dashboard is deleted.
+   *
+   * # Errors
+   * See the impl note.
+   */
+  resetHome(): Promise<NativeLifecycleResult>
 }
 
 /** One shared Rust authoring value, edited in place by its YAML field names. */

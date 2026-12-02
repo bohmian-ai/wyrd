@@ -30,6 +30,7 @@ import type {
   AnalyticsAssetSummary,
   AnalyticsDefinition,
   AnalyticsExecution,
+  AnalyticsHome,
   AssetAccessList,
   AssetReferenceList,
   AssetRevisionList,
@@ -42,6 +43,7 @@ import type {
   GrantAssetAccessRequest,
   ListAnalyticsAssetsQuery,
   ListAssetAccessQuery,
+  SelectAnalyticsHomeRequest,
   SetMaintainerRequest,
   UpdateAnalyticsAssetRequest,
   ArtifactSpec,
@@ -294,6 +296,7 @@ export type {
   AnalyticsAssetSummary,
   AnalyticsDefinition,
   AnalyticsExecution,
+  AnalyticsHome,
   AssetAccessList,
   AssetReferenceList,
   AssetRevisionList,
@@ -306,6 +309,7 @@ export type {
   GrantAssetAccessRequest,
   ListAnalyticsAssetsQuery,
   ListAssetAccessQuery,
+  SelectAnalyticsHomeRequest,
   SetMaintainerRequest,
   UpdateAnalyticsAssetRequest,
   ArtifactInventoryResponse,
@@ -2621,6 +2625,34 @@ export class Analytics {
    */
   async executeDashboardDefinition(request: ExecuteDashboardDefinitionRequest): Promise<DashboardExecution> {
     return lifecycleValue<DashboardExecution>(await this.#native.executeDashboardDefinition(JSON.stringify(request)));
+  }
+
+  /**
+   * Read the caller's personal Home selection; never writes.
+   *
+   * @returns The selected dashboard at its current revision, or `dashboard: null` for Home's defaults.
+   * @throws {@link WyrdError} `WYRD_ANALYTICS_404_ASSET_NOT_FOUND` when the selected dashboard is missing or unreadable.
+   */
+  async home(): Promise<AnalyticsHome> {
+    return lifecycleValue<AnalyticsHome>(await this.#native.home());
+  }
+
+  /**
+   * Select one readable, unassociated, unarchived dashboard as the caller's Home.
+   * Selecting the current dashboard again changes nothing.
+   *
+   * @param dashboardId - The dashboard asset id.
+   * @throws {@link WyrdError} when the dashboard is unreadable, Service-associated or archived.
+   */
+  async selectHome(dashboardId: string): Promise<void> {
+    lifecycleValue<null>(await this.#native.selectHome(dashboardId));
+  }
+
+  /**
+   * Clear the caller's Home selection; no dashboard is deleted.
+   */
+  async resetHome(): Promise<void> {
+    lifecycleValue<null>(await this.#native.resetHome());
   }
 }
 

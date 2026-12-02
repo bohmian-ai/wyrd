@@ -192,7 +192,7 @@ pub struct AuthorizedQueryContext {
     /// when absent, so forwarded peers record the same actor.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub executed_by: Option<wyrd_spec::auth::PrincipalId>,
-    /// The exact Service population every scan is restricted to, when the
+    /// The Service population every scan is restricted to, when the
     /// read is Service-scoped.
     ///
     /// Restriction only: it narrows rows the principal may already read and
@@ -4202,19 +4202,21 @@ pub(super) fn restrict_verification_rows(
     .map_err(|error| map_datafusion_error(&error))
 }
 
-/// Limits every scan of a Service-scoped read to the selected exact
-/// Service's population, before joins and aggregation.
+/// Limits every scan of a Service-scoped read to the selected Service's
+/// population, before joins and aggregation.
 ///
-/// A row belongs when its `workload_card_uid` is the exact Service UID or its
-/// `subject_card_uid` is one of the Service's directly declared exact
-/// component UIDs; a scan applies whichever of the two its table carries, as
-/// one predicate. A row of another release whose subject is a component this
-/// release declares therefore belongs too. A scan of a table with neither
-/// column cannot be scoped, so the whole read is refused
-/// rather than returning unscoped rows. The filter sits directly on each
-/// scan, including scans inside views, joins and subqueries, and only
-/// narrows what table authority and [`restrict_verification_rows`] already
-/// admit. A read without a population is unchanged.
+/// For one exact version, a row belongs when its `workload_card_uid` is the
+/// exact Service UID or its `subject_card_uid` is one of the Service's
+/// directly declared exact component UIDs; a scan applies whichever of the
+/// two its table carries, as one predicate. A row of another release whose
+/// subject is a component this release declares therefore belongs too. For a
+/// Service family, a row belongs when its `service_name` is the recorded
+/// name, whatever its version. A scan of a table without the population's
+/// column cannot be scoped, so the whole read is refused rather than
+/// returning unscoped rows. The filter sits directly on each scan, including
+/// scans inside views, joins and subqueries, and only narrows what table
+/// authority and [`restrict_verification_rows`] already admit. A read
+/// without a population is unchanged.
 ///
 /// # Errors
 ///
@@ -4228,9 +4230,10 @@ pub(super) fn restrict_service_population(
     use datafusion::common::tree_node::Transformed;
     use datafusion::common::{Column, DataFusionError};
     use datafusion::logical_expr::{Expr, LogicalPlanBuilder, lit};
-    use wyrd_spec::vala::managed_columns::{SUBJECT_CARD_UID, WORKLOAD_CARD_UID};
+    use wyrd_spec::analytics::ResolvedPopulation;
+    use wyrd_spec::vala::managed_columns::{SERVICE_NAME, SUBJECT_CARD_UID, WORKLOAD_CARD_UID};
 
-    let Some(population) = &context.population else {
+    let Some(population) = context.population.as_deref() else {
         return Ok(plan);
     };
     let mut unsupported = false;
@@ -4241,28 +4244,41 @@ pub(super) fn restrict_service_population(
         let schema = scan.source.schema();
         let column = |name: &str| Expr::Column(Column::new(Some(scan.table_name.clone()), name));
         let has = |name: &str| schema.field_with_name(name).is_ok();
-        if !has(WORKLOAD_CARD_UID) && !has(SUBJECT_CARD_UID) {
-            unsupported = true;
-            return Err(DataFusionError::Plan(
-                "scan has no Service population column".to_owned(),
-            ));
-        }
-        let workload = has(WORKLOAD_CARD_UID)
-            .then(|| column(WORKLOAD_CARD_UID).eq(lit(population.service_uid.as_str())));
-        let subject = (has(SUBJECT_CARD_UID) && !population.component_uids.is_empty()).then(|| {
-            column(SUBJECT_CARD_UID).in_list(
-                population
-                    .component_uids
-                    .iter()
-                    .map(|uid| lit(uid.as_str()))
-                    .collect(),
-                false,
-            )
-        });
-        let filter = match (workload, subject) {
-            (Some(workload), Some(subject)) => workload.or(subject),
-            (Some(only), None) | (None, Some(only)) => only,
-            (None, None) => lit(false),
+        let filter = match population {
+            ResolvedPopulation::Exact {
+                service_uid,
+                component_uids,
+                ..
+            } => {
+                if !has(WORKLOAD_CARD_UID) && !has(SUBJECT_CARD_UID) {
+                    unsupported = true;
+                    return Err(DataFusionError::Plan(
+                        "scan has no Service population column".to_owned(),
+                    ));
+                }
+                let workload = has(WORKLOAD_CARD_UID)
+                    .then(|| column(WORKLOAD_CARD_UID).eq(lit(service_uid.as_str())));
+                let subject = (has(SUBJECT_CARD_UID) && !component_uids.is_empty()).then(|| {
+                    column(SUBJECT_CARD_UID).in_list(
+                        component_uids.iter().map(|uid| lit(uid.as_str())).collect(),
+                        false,
+                    )
+                });
+                match (workload, subject) {
+                    (Some(workload), Some(subject)) => workload.or(subject),
+                    (Some(only), None) | (None, Some(only)) => only,
+                    (None, None) => lit(false),
+                }
+            }
+            ResolvedPopulation::Family { service_name } => {
+                if !has(SERVICE_NAME) {
+                    unsupported = true;
+                    return Err(DataFusionError::Plan(
+                        "scan has no Service name column".to_owned(),
+                    ));
+                }
+                column(SERVICE_NAME).eq(lit(service_name.as_str()))
+            }
         };
         LogicalPlanBuilder::from(node)
             .filter(filter)?
@@ -5868,12 +5884,14 @@ mod tests {
     }
 
     /// Proves a Service-scoped read sees only the selected population in every
-    /// scan: `workload_card_uid` tables keep the selected Service's rows,
+    /// scan. Exact: `workload_card_uid` tables keep the selected Service's rows,
     /// `subject_card_uid` tables keep its declared components' rows, a table
     /// with both keeps either (another release's row whose subject is a
     /// declared component included), through
     /// CTEs, joins, subqueries and aggregation; an unscoped read sees every
     /// row; and a scan with neither column is refused rather than unscoped.
+    /// Family: `service_name` tables keep every row of the recorded name,
+    /// and a scan without that column is refused.
     ///
     /// # Panics
     ///
@@ -5889,7 +5907,7 @@ mod tests {
         };
         use wyrd_spec::analytics::ResolvedPopulation;
         use wyrd_spec::ids::CardUid;
-        use wyrd_spec::vala::managed_columns::{SUBJECT_CARD_UID, WORKLOAD_CARD_UID};
+        use wyrd_spec::vala::managed_columns::{SERVICE_NAME, SUBJECT_CARD_UID, WORKLOAD_CARD_UID};
 
         const SERVICE: &str = "01927b4c-0000-7000-8000-0000000000a1";
         const OTHER_SERVICE: &str = "01927b4c-0000-7000-8000-0000000000a2";
@@ -5906,6 +5924,11 @@ mod tests {
                 "events",
                 SUBJECT_CARD_UID,
                 vec![COMPONENT, OTHER_COMPONENT, COMPONENT],
+            ),
+            (
+                "named",
+                SERVICE_NAME,
+                vec!["checkout", "search", "checkout"],
             ),
             ("plain", "id_copy", vec!["x", "y", "z"]),
         ] {
@@ -5968,7 +5991,7 @@ mod tests {
         let session = SessionContext::new();
         session.register_catalog("bifrost", Arc::new(catalog));
 
-        let population = ResolvedPopulation {
+        let population = ResolvedPopulation::Exact {
             service: serde_json::from_value(serde_json::json!({
                 "kind": "Service", "name": "checkout", "version": "1.0.0"
             }))
@@ -6050,6 +6073,45 @@ mod tests {
             assert!(
                 matches!(
                     Oracle::plan_logical(&session, &scoped(), &statement(sql), &[], None).await,
+                    Err(OracleExecutionError::Public(
+                        BifrostError::QueryPopulationUnsupported
+                    ))
+                ),
+                "{sql} must be refused, not unscoped"
+            );
+        }
+
+        // A Service family keeps every row recorded under its name, whatever
+        // the version, in every scan; edited SQL naming another Service
+        // still sees none of it, and a scan without the name is refused.
+        let family = || {
+            payload_context(&[Permission::bifrost_query_read()]).scoped_to(Some(
+                ResolvedPopulation::Family {
+                    service_name: "checkout".to_owned(),
+                },
+            ))
+        };
+        for (sql, expected) in [
+            ("SELECT id FROM bifrost.bifrost.named", vec!["1", "3"]),
+            (
+                "SELECT id FROM bifrost.bifrost.named WHERE service_name = 'search'",
+                vec![],
+            ),
+            (
+                "WITH n AS (SELECT id FROM bifrost.bifrost.named) SELECT id FROM n WHERE id IN (SELECT id FROM bifrost.bifrost.named)",
+                vec!["1", "3"],
+            ),
+            ("SELECT count(*) FROM bifrost.bifrost.named", vec!["2"]),
+        ] {
+            assert_eq!(rows(family(), sql).await, expected, "{sql}");
+        }
+        for sql in [
+            "SELECT id FROM bifrost.bifrost.spans",
+            "SELECT n.id FROM bifrost.bifrost.named n JOIN bifrost.bifrost.plain p ON n.id = p.id",
+        ] {
+            assert!(
+                matches!(
+                    Oracle::plan_logical(&session, &family(), &statement(sql), &[], None).await,
                     Err(OracleExecutionError::Public(
                         BifrostError::QueryPopulationUnsupported
                     ))

@@ -324,6 +324,39 @@ impl Analytics {
             crate::trace::block_on(py, self.handle(py)?.execute_dashboard_definition(&request))?;
         to_python(py, &value)
     }
+
+    /// Read the caller's personal Home selection; never writes.
+    ///
+    /// # Errors
+    /// Raises `WyrdError` with the server's stable error when the selected
+    /// dashboard is missing or unreadable, or the request fails.
+    fn home(&self, py: Python<'_>) -> WyrdPyResult<Py<PyAny>> {
+        let value = crate::trace::block_on(py, self.handle(py)?.home())?;
+        to_python(py, &value)
+    }
+
+    /// Select one readable, unassociated, unarchived dashboard as Home.
+    ///
+    /// # Errors
+    /// Raises `WyrdError` with the server's stable error when `dashboard_id`
+    /// is not an asset id, the dashboard cannot be selected, or the request
+    /// fails.
+    fn select_home(&self, py: Python<'_>, dashboard_id: &str) -> WyrdPyResult<()> {
+        let id = asset(dashboard_id)?;
+        Ok(crate::trace::block_on(
+            py,
+            self.handle(py)?.select_home(&id),
+        )?)
+    }
+
+    /// Clear the caller's Home selection; no dashboard is deleted.
+    ///
+    /// # Errors
+    /// Raises `WyrdError` with the server's stable error when the request
+    /// fails.
+    fn reset_home(&self, py: Python<'_>) -> WyrdPyResult<()> {
+        Ok(crate::trace::block_on(py, self.handle(py)?.reset_home())?)
+    }
 }
 
 /// Register the native `analytics` submodule's classes.

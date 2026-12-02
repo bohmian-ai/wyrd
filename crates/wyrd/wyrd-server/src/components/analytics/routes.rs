@@ -6,15 +6,16 @@
 use axum::Json;
 use axum::extract::rejection::{JsonRejection, PathRejection, QueryRejection};
 use axum::extract::{Path, Query, State};
+use axum::http::StatusCode;
 use utoipa_axum::router::OpenApiRouter;
 use utoipa_axum::routes;
 use wyrd_spec::analytics::{
     AnalyticsAsset, AnalyticsAssetList, AnalyticsAssetQuery, AnalyticsAssetSummary,
-    AnalyticsExecution, AssetAccessList, AssetReferenceList, AssetRevisionList,
+    AnalyticsExecution, AnalyticsHome, AssetAccessList, AssetReferenceList, AssetRevisionList,
     CopyAnalyticsAssetRequest, CreateAnalyticsAssetRequest, DashboardExecution,
     ExecuteAnalyticsRequest, ExecuteDashboardDefinitionRequest, ExecuteDashboardRequest,
-    GrantAssetAccessRequest, ListAnalyticsAssetsQuery, ListAssetAccessQuery, SetMaintainerRequest,
-    UpdateAnalyticsAssetRequest,
+    GrantAssetAccessRequest, ListAnalyticsAssetsQuery, ListAssetAccessQuery,
+    SelectAnalyticsHomeRequest, SetMaintainerRequest, UpdateAnalyticsAssetRequest,
 };
 use wyrd_spec::error::WyrdProblem;
 use wyrd_spec::ids::{AnalyticsAssetId, RoleBindingId};
@@ -41,6 +42,7 @@ pub fn analytics_router() -> OpenApiRouter<AppState> {
         .routes(routes!(execute))
         .routes(routes!(execute_dashboard))
         .routes(routes!(execute_dashboard_definition))
+        .routes(routes!(get_home, select_home, reset_home))
 }
 
 /// List the saved queries, charts and dashboards the caller may read.
@@ -572,4 +574,80 @@ pub(crate) async fn execute_dashboard_definition(
             .execute_dashboard_definition(request)
             .await?,
     ))
+}
+
+/// Read the caller's personal Home dashboard selection with the selected
+/// dashboard at its current revision. Never writes.
+///
+/// # Errors
+/// `WYRD_ANALYTICS_404_ASSET_NOT_FOUND` for an unreadable selected
+/// dashboard and an internal error.
+#[utoipa::path(
+    get,
+    path = "/analytics/home",
+    responses(
+        (status = 200, description = "The selected dashboard, or null when Home shows its defaults", body = AnalyticsHome),
+        (status = 404, description = "The selected dashboard no longer exists or the caller cannot read it (WYRD_ANALYTICS_404_ASSET_NOT_FOUND)", body = WyrdProblem),
+        (status = 500, description = "A tenant store operation failed (WYRD_SPEC_500_INTERNAL)", body = WyrdProblem)
+    ),
+    tag = "Analytics"
+)]
+#[tracing::instrument(level = "info", skip(state, caller))]
+pub(crate) async fn get_home(
+    State(state): State<AppState>,
+    caller: Caller,
+) -> Result<Json<AnalyticsHome>, WyrdErrorResponse> {
+    Ok(Json(Analytics::new(&state, &caller).home().await?))
+}
+
+/// Select one readable, unassociated, unarchived dashboard as the caller's
+/// personal Home.
+///
+/// # Errors
+/// The read, kind, association and archive refusals, and an internal error.
+#[utoipa::path(
+    put,
+    path = "/analytics/home",
+    request_body = SelectAnalyticsHomeRequest,
+    responses(
+        (status = 204, description = "The dashboard is the caller's Home"),
+        (status = 400, description = "Not a dashboard, or a Service family dashboard (WYRD_SPEC_400_VALIDATION, WYRD_ANALYTICS_400_INVALID_DEFINITION)", body = WyrdProblem),
+        (status = 404, description = "No such asset, or one the caller cannot read (WYRD_ANALYTICS_404_ASSET_NOT_FOUND)", body = WyrdProblem),
+        (status = 409, description = "The dashboard is archived (WYRD_ANALYTICS_409_ASSET_ARCHIVED)", body = WyrdProblem),
+        (status = 500, description = "A tenant store operation failed (WYRD_SPEC_500_INTERNAL)", body = WyrdProblem)
+    ),
+    tag = "Analytics"
+)]
+#[tracing::instrument(level = "info", skip(state, caller, request))]
+pub(crate) async fn select_home(
+    State(state): State<AppState>,
+    caller: Caller,
+    request: Result<Json<SelectAnalyticsHomeRequest>, JsonRejection>,
+) -> Result<StatusCode, WyrdErrorResponse> {
+    let Json(request) = request.map_err(|rejection| body_rejection(&rejection))?;
+    Analytics::new(&state, &caller).select_home(request).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Clear the caller's personal Home selection so Home shows its defaults.
+/// Deletes no dashboard.
+///
+/// # Errors
+/// An internal error.
+#[utoipa::path(
+    delete,
+    path = "/analytics/home",
+    responses(
+        (status = 204, description = "Home shows its defaults"),
+        (status = 500, description = "A tenant store operation failed (WYRD_SPEC_500_INTERNAL)", body = WyrdProblem)
+    ),
+    tag = "Analytics"
+)]
+#[tracing::instrument(level = "info", skip(state, caller))]
+pub(crate) async fn reset_home(
+    State(state): State<AppState>,
+    caller: Caller,
+) -> Result<StatusCode, WyrdErrorResponse> {
+    Analytics::new(&state, &caller).reset_home().await?;
+    Ok(StatusCode::NO_CONTENT)
 }

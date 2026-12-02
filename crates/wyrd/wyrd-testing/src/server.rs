@@ -951,7 +951,8 @@ impl WyrdTestServer {
     /// supervised Forge task exists, as the bound serve task would) against a
     /// `budget` deadline, whose failure path aborts every selected role, and
     /// falls back to [`Bifrost::abort`] when that shutdown does not finish in
-    /// time. A zero `budget` skips the graceful Bifrost drain and aborts
+    /// time, then shuts the verification submission outbox down and joins its
+    /// writer, as the serve task does. A zero `budget` skips the graceful Bifrost drain and aborts
     /// directly. The abort is awaited to completion without a deadline: it is
     /// the fence that guarantees no governed storage request or retained
     /// loader is still live, so the owner is marked settled only after a clean
@@ -1020,6 +1021,14 @@ impl WyrdTestServer {
                 tracing::warn!("Bifrost did not drain within the teardown budget; awaiting abort");
                 bifrost.abort();
             }
+            // As the serve task does: queue what the submission outbox holds,
+            // then join its writer, whose sink holds the Scribe outbox.
+            self.inner
+                .state
+                .verification
+                .submissions()
+                .shutdown(deadline.into_std())
+                .await;
             self.bifrost_settled = true;
         }
         outcome

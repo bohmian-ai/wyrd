@@ -1922,10 +1922,11 @@ async fn declare_service(server: &WyrdTestServer, jwt: &str, name: &str, version
     body["outcomes"][0]["card_ref"]["uid"].clone()
 }
 
-/// The Service Charts execution of `uid`: 4 built-in and 21 declared charts
-/// over two definitions, as the Card page chunks them, with the family
-/// dashboard. Built-in 0 reads [`SPANS`]; every other chart reads its own.
-fn service_charts(uid: &Value) -> Value {
+/// The Service Charts execution of the `checkout` family: 4 built-in and 21
+/// declared charts over two definitions, as the Card page chunks them, with
+/// the family dashboard. Built-in 0 reads [`SPANS`]; every other chart reads
+/// its own.
+fn service_charts() -> Value {
     let panel = |id: String, sql: &str| {
         json!({
             "id": id,
@@ -1944,7 +1945,7 @@ fn service_charts(uid: &Value) -> Value {
     json!({
         "definition": {"default_range": {"last": "6h"}, "panels": panels[..24]},
         "batches": [{"default_range": {"last": "6h"}, "panels": panels[24..]}],
-        "selections": {"range": {"last": "1h"}, "scope": {"service_uid": uid}},
+        "selections": {"range": {"last": "1h"}, "service": "checkout"},
         "family": true
     })
 }
@@ -1972,10 +1973,10 @@ async fn place_family_chart(server: &WyrdTestServer, jwt: &str, title: &str) {
 }
 
 /// A Service's 4 built-in and 21 declared charts, spanning two definitions,
-/// and its family dashboard run in one request whose scope, family selection
-/// and pins cost a constant number of statements however many family charts
-/// there are, and family charts repeating a built-in read share its single
-/// Bifrost read.
+/// and its family dashboard run in one request whose family population reads
+/// no Card, and whose dashboard and pins cost a constant number of statements
+/// however many family charts there are; family charts repeating a built-in
+/// read share its single Bifrost read.
 ///
 /// # Panics
 /// Panics when a route answers unexpectedly or a count differs.
@@ -1984,7 +1985,8 @@ async fn service_charts_and_their_family_dashboard_run_in_one_request() {
     StatementLog::install();
     let server = start().await;
     let (_, alice) = user(&server, "sc-alice", &["editor"]).await;
-    let body = service_charts(&declare_checkout(&server, &alice).await);
+    declare_checkout(&server, &alice).await;
+    let body = service_charts();
 
     let mut costs = Vec::new();
     for (title, placed) in [("first", 1), ("second", 2), ("third", 3)] {
@@ -2019,8 +2021,8 @@ async fn service_charts_and_their_family_dashboard_run_in_one_request() {
             executed.count("analytics_"),
         ]);
     }
-    // The Service once; the family dashboard and its chart pins once each.
-    assert_eq!(costs, [[1, 2], [1, 2], [1, 2]]);
+    // No Card; the family dashboard and its chart pins once each.
+    assert_eq!(costs, [[0, 2], [0, 2], [0, 2]]);
 }
 
 /// The dashboard's range reaches a saved chart only through the query's

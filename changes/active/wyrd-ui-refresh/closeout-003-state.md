@@ -96,6 +96,19 @@ tracks execution mechanics, progress and orchestrator decisions.
    naming the minimum; no boot retry. Small-capacity saturation tests use the
    smallest capacity that boots.
 
+11. Maintainer decisions (2026-12-02):
+   - The five extra test-server hooks (project_usage, backdateUsagePricing,
+     withdrawPlatformPermission, removeSettledExecutionRow,
+     bifrostReadDecisionCount) are sanctioned in TESTING.md; the strict
+     control test stays.
+   - The analytics.* MCP write tools (create, update, copy, archive, grant,
+     revoke, set_maintainer) are removed; read/execute tools stay. Saving and
+     sharing remain on UI/HTTP/SDK/CLI.
+   - UI is accepted where it matches the approved closeout design; the
+     maintainer reviews each mock difference personally.
+   - Staging journeys (Py/Rust/TS) fill until the first refusal and prove
+     recovery (Codex diagnosis: test defect, shared reserved share).
+
 ## Log
 
 - 2026-12-01: state file created; planning inputs committed at 9f1424463.
@@ -121,3 +134,4 @@ tracks execution mechanics, progress and orchestrator decisions.
 - 2026-12-02: gate pass 2: ~40 -> 15 failures (bifrost 5/364, test:wyrd 2, python 4 incl. 3 awaiting maintainer item 4). Fixes merged at b2d05a197. Sent back with decision 8.
 - 2026-12-02: Codex read-only review: all merged test updates CORRECT (incl. e9d85f489, 8a41d2675, dd62738f3, e26612354); small-outbox workaround MASKS DEFECT; WIP unbind and pruning fixes incomplete; usage lookup undiagnosed. Corrections sent (decision 9).
 - 2026-12-02: maintainer chose config-validation rejection for too-small outbox capacity (decision 10); sent to the integrated stream.
+- 2026-12-02: outbox minimum 27 committed on integrated (1877c81a8). Decision 11 sent to the integrated stream with a final gate run.

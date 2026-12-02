@@ -41,7 +41,7 @@ tracks execution mechanics, progress and orchestrator decisions.
 | gateway | 6, 7, 8 (S8 Controls consumes admin Role pages) | 2 | `close003/gateway` | MERGED (head 244aa8a21) |
 | analytics | 12 | 2 (started early: independent of cards/admin) | `close003/analytics` | MERGED (head 40c876ef0) |
 | query-platform | 14, 15 | 3 (started early) | `close003/query-platform` | MERGED (head b9edc4bf4, evidence only; no drift found) |
-| integrated | 16 + authority docs + final checks | 4 | `close003/integrated` | running |
+| integrated | 16 + authority docs + final checks | 4 | `close003/integrated` | first pass merged at af254b915; fixing gate items 2,3,5,6; items 1,4 + visual diffs await maintainer |
 
 ## Orchestrator decisions
 
@@ -95,3 +95,5 @@ tracks execution mechanics, progress and orchestrator decisions.
 - 2026-12-02: home diagnosed with a read-only diagnostician: Oracle only checked deadline/cancel when the stream returned Pending; in-memory joins (CrossJoinStream) never yield. Fix 8a41d2675: `YieldingJoins` rule wraps joins in DataFusion `CooperativeExec` in the Oracle session template (affects every Oracle read). Regression tests at Oracle and server owners. Open for maintainer: overdue analytics run ends as edge 504 (edge 30 s timeout precedes the 30 s read deadline; route not staged).
 - 2026-12-02: merging home conflicted with analytics (S12) in analytics routes/service/SQL and gen_schemas. An orchestrator `commit -a` recorded the conflicted merge (1bef0a5f3); it was removed by resetting the change branch to 0e3a551cc before any use. Home stream resolves by merging the change branch into close003/home.
 - 2026-12-02: home merged at 32fba4bf4 (all seven implementation streams merged). Pre-commit review found the population resolver silently preferring `selections.scope` when `family` was also set, against the wyrd-spec field doc "Never set with `scope`"; orchestrator fix refuses the combination as WYRD_SPEC_400_VALIDATION (field `family`), asserted in pg_analytics::family_mode_aggregates_one_service_name_across_versions (1/1). Integrated stream launched.
+- 2026-12-02: integrated first pass BLOCKED on gate (11 tasks). Fixed: stale tests/docs, rustdoc links, TS pack/format, llms index, Oracle fixture row id; all UI journeys green (ui-pages 54/54, ui-library 36/36, ui-rum 7/7); codegen/napi clean; authority docs reconciled. Merged at af254b915. Sent back: Bifrost harness vs storage.objects inventory (24), staging capacity test, Python usage tenant, nextest Postgres slots.
+- Awaiting maintainer: (1) test-server hooks beyond TESTING.md's six sanctioned controls; (4) viewer offered analytics.* MCP write tools (save needs only bifrost_query:read) vs AGENTS.md "write tools need explicit scopes"; visual differences list (screenshots ~/.cache/wyrd-close003-integrated/shots/).

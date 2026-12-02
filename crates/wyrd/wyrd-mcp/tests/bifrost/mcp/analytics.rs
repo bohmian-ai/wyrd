@@ -9,9 +9,7 @@
 
 /// The Postgres-backed half of the analytics journey.
 mod pg_tests {
-    use crate::connectivity::{
-        McpJourneyError, client, discover, refusal, structured, transport,
-    };
+    use crate::connectivity::{McpJourneyError, client, discover, refusal, structured, transport};
 
     use rmcp::ClientServiceExt as _;
     use rmcp::model::CallToolRequestParams;
@@ -112,20 +110,24 @@ mod pg_tests {
             .await?;
         let query_id = json!(saved.summary.id);
         let chart = analytics
-            .create(&serde_json::from_value(json!({ "title": "requests chart", "definition": {
+            .create(&serde_json::from_value(
+                json!({ "title": "requests chart", "definition": {
                 "kind": "chart", "spec": {
                     "visualization": { "type": "timeseries", "x": "t", "y": ["n"] },
-                    "query": { "saved": { "id": query_id, "revision": 1 } } } } }))?)
+                    "query": { "saved": { "id": query_id, "revision": 1 } } } } }),
+            )?)
             .await?;
         let chart_id = json!(chart.summary.id);
         let board = serde_json::to_value(
             analytics
-                .create(&serde_json::from_value(json!({ "title": "overview", "definition": {
+                .create(&serde_json::from_value(
+                    json!({ "title": "overview", "definition": {
                     "kind": "dashboard", "spec": {
                         "default_range": { "last": "6h" },
                         "panels": [{ "id": "requests",
                             "layout": { "x": 0, "y": 0, "w": 6, "h": 4 },
-                            "chart": { "saved": { "id": chart_id, "revision": 1 } } }] } } }))?)
+                            "chart": { "saved": { "id": chart_id, "revision": 1 } } }] } } }),
+                )?)
                 .await?,
         )?;
         for base in 1..52 {

@@ -6186,7 +6186,9 @@ impl WyrdTestServerBuilder {
 /// # Errors
 /// Returns the start failure, or [`WyrdTestServerError::Join`] when the
 /// starting thread panics.
-pub(crate) async fn on_shared_runtime<F, Fut>(start: F) -> Result<WyrdTestServer, WyrdTestServerError>
+pub(crate) async fn on_shared_runtime<F, Fut>(
+    start: F,
+) -> Result<WyrdTestServer, WyrdTestServerError>
 where
     F: FnOnce() -> Fut + Send + 'static,
     Fut: std::future::Future<Output = Result<WyrdTestServer, WyrdTestServerError>>,

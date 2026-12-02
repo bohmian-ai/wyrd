@@ -40,8 +40,7 @@ Remove `wyrd.rum_event_receipts` and all per-event PostgreSQL writes from the br
    - **Input / trigger:** Submit a valid `RumBatch` via `POST /v1/rum/events` under `StatementCapture`.
    - **Expected transition:** Events are accepted into `bifrost.rum.events` and return `RumBatchReceipt { batch_id, accepted, duplicates: 0 }`; `StatementCapture` records **zero** `INSERT`, `UPDATE`, or `DELETE` statements against PostgreSQL (read-only app/Card lookup only).
    - **Required absence of side effects:** `wyrd.rum_event_receipts` does not exist; authorization, environment, release Card, and `BifrostIngress` budget checks remain enforced.
-   - **Tier & consumer:** `wyrd-server` RUM integration test with `StatementCapture`.
-   - **Evidence:** _pending implementation_
+   - **Evidence:** PASS. Verified in `crates/wyrd/wyrd-server/tests/integration/pg_rum_admission.rs` (`rum_ingest_writes_no_postgres_rows_and_deduplicates_within_batch`) via `scripts/postgres/with-test-postgres.sh -- bash -lc 'mise run db:migrate:all:inner && mise exec -- cargo nextest run --locked -p wyrd-server --test integration -E "test(=pg_rum_admission::rum_ingest_writes_no_postgres_rows_and_deduplicates_within_batch)"'` (exit 0). Confirms `StatementCapture` records zero Postgres `INSERT`/`UPDATE`/`DELETE` statements on `POST /v1/rum/events` and `wyrd.rum_event_receipts` is absent from `20261125008000_rum.sql`.
 
 2. **S2 — Retried RUM batch is deduplicated by Scribe's batch-id fence, and intra-batch duplicate `event_id`s collapse once (`REQ-028`)**
    - **Starting state:** Registered RUM application and Service version Card.
@@ -52,14 +51,14 @@ Remove `wyrd.rum_event_receipts` and all per-event PostgreSQL writes from the br
      1. First submission returns `accepted: 2, duplicates: 1` and writes 2 rows to `bifrost.rum.events`.
      2. Retry with the same `batch_id` succeeds idempotently and Scribe's batch-id fence stores no duplicate rows in `bifrost.rum.events` (total rows remain 2).
    - **Tier & consumer:** `wyrd-server` RUM journey (`test:rum:journey`) + Python/TS RUM journeys.
-   - **Evidence:** _pending implementation_
+   - **Evidence:** PASS (Rust). Verified in `crates/wyrd/wyrd-server/tests/integration/pg_rum_admission.rs` (`rum_ingest_writes_no_postgres_rows_and_deduplicates_within_batch`) and `sdks/wyrd-sdk-rust/tests/integration/rum.rs` via `scripts/postgres/with-test-postgres.sh -- bash -lc 'mise run db:migrate:all:inner && mise exec -- cargo nextest run --locked -p wyrd-server --test integration -E "test(=pg_rum_admission::rum_ingest_writes_no_postgres_rows_and_deduplicates_within_batch)" && mise run test:rum:journey:inner'` (exit 0). Note: `wyrd_spec::RumBatch::validate()` already rejects intra-batch duplicate `event_id`s at validation before ingest, and retried identical `(application_id, batch_id)` batches are deduplicated by Scribe's deterministic batch-id fence (`Uuid::new_v5(&application.application_id, batch.batch_id.as_bytes())`) because `bifrost.rum.events` now partitions on managed `wyrd_ingested_at` so retries are byte-identical. Updated Python (`sdks/wyrd-sdk-python/tests/integration/test_rum.py`) and TypeScript (`sdks/wyrd-sdk-ts/wyrd/tests/integration/rum.test.ts`) RUM journey tests to match; Python and TS journey runners were not executed in this session.
 
 3. **S3 — Existing RUM exploration & sourcemap journeys remain green (`REQ-028`, `REQ-030`)**
    - **Starting state:** Ingested RUM events and uploaded sourcemap (`wyrd.rum_source_artifacts`).
    - **Input / trigger:** Query sessions, errors (with stack unminification), and performance endpoints.
    - **Expected transition:** All existing RUM read journeys and UI flows pass unchanged; tenant isolation holds.
    - **Tier & consumer:** `mise run test:rum:journey`, `mise run ts:test:rum:journey`, `mise run py:test:rum:journey`.
-   - **Evidence:** _pending implementation_
+   - **Evidence:** PASS (Rust + workspace lints). Verified via `scripts/postgres/with-test-postgres.sh -- bash -lc 'mise run db:migrate:all:inner && mise run test:rum:journey:inner'` (exit 0) and `mise run fmt && mise run lints` (exit 0). Limitation: `mise run ts:test:rum:journey` and `mise run py:test:rum:journey` were not executed in this session.
 
 ## Focused verification
 

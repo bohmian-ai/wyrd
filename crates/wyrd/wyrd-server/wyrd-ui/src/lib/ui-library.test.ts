@@ -172,6 +172,7 @@ import {
   denied,
   DRIFT_VERIFIER,
   driftReport,
+  exact,
   executionDetails,
   executionStatus,
   findingFeedback,
@@ -486,19 +487,36 @@ test('TASK-003: Validated portable rendering', async () => {
   expect(shapeChart(lineOf, { columns: [{ ...at, data_type: 'Utf8' }, at, model('Utf8'), v('Float64')], rows: [], terminal: terminal(0) })).toMatchObject({ state: 'error', problem: { detail: 'x column "at" is Utf8' } });
   expect(shapeChart({ type: 'bar', sql: 'SELECT 1', x: 'v', y: ['n'] }, { columns: [v('Int64'), v('Utf8'), { name: 'n', data_type: 'Int64', nullable: false }], rows: [[1, 'a', 2]], terminal: terminal(1) })).toMatchObject({ state: 'error', problem: { detail: 'x column "v" is Int64' } });
 
-  // CardHeader: exact identity, newest-first versions, lifecycle status, copy feedback and tabs.
+  // CardHeader: exact identity, lifecycle status, copy feedback, tabs, and a version chooser that reads nothing until it opens.
   const writeText = vi.fn(async () => {});
   Object.defineProperty(navigator, 'clipboard', { value: { writeText }, configurable: true });
-  const header = render(CardHeader, {
+  const headerLink = (intent: ActionIntent) => `#${intent.name}:${JSON.stringify(intent.input)}`;
+  const closedHeader = render(CardHeader, {
     input: { cardRef: card, tabs: [{ id: 'overview', label: 'Overview' }, { id: 'runs', label: 'Runs' }], tab: 'runs' },
-    result: { state: 'populated', data: { card: registered, versions: { state: 'populated', data: { items: [summary('1.4.2'), summary('1.4.1', 'deprecated')], truncated: true } } } }
+    result: { state: 'populated', data: { registered: '2026-10-19T14:02:00Z', card: registered } },
+    link: headerLink
+  });
+  expect(closedHeader.getByRole('link', { name: 'Choose another version of ranker' })).toHaveAttribute('href', '#card.versions:{}');
+  expect(closedHeader.queryByRole('navigation', { name: 'Versions of ranker' })).toBeNull();
+  expect(closedHeader.container.querySelector('time')).toHaveAttribute('datetime', '2026-10-19T14:02:00Z');
+  expect(closedHeader.getByRole('link', { name: 'Runs' })).toHaveAttribute('aria-current', 'page');
+  expect(closedHeader.getByRole('link', { name: 'Overview' })).toHaveAttribute('href', '#card.tab:{"tab":"overview"}');
+  closedHeader.unmount();
+  const header = render(CardHeader, {
+    input: { cardRef: card, tabs: [{ id: 'overview', label: 'Overview' }, { id: 'runs', label: 'Runs' }], tab: 'runs', chooser: {} },
+    result: { state: 'populated', data: { registered: '2026-10-19T14:02:00Z', card: { ...registered, status: { phase: 'active' } } as never, versions: { state: 'populated', data: { items: [summary('2.0.0'), summary('1.4.1', 'deprecated')], next: 'cursor-2' } } } },
+    link: headerLink
   });
   expect(header.getByRole('heading', { level: 2 })).toHaveTextContent('ranker');
   expect(header.container).toHaveTextContent('Model / ranker@1.4.2');
   expect(header.container).toHaveTextContent('✓active');
-  expect([...header.container.querySelectorAll('option')].map((option) => option.value)).toEqual(['1.4.2', '1.4.1']);
-  expect(header.container).toHaveTextContent('showing the newest 2 versions');
-  expect(header.getByRole('button', { name: 'Runs' })).toHaveAttribute('aria-current', 'page');
+  // The chooser keeps the server's precedence order, and the shown version stays shown off the page.
+  const chooser = header.getByRole('navigation', { name: 'Versions of ranker' });
+  expect([...chooser.querySelectorAll('li')].map((item) => item.textContent?.replace(/\s+/g, ' ').trim())).toEqual(['v1.4.2shown', 'v2.0.0 active', 'v1.4.1 deprecated']);
+  expect(header.getByRole('link', { name: 'v2.0.0' })).toHaveAttribute('href', `#card.version:${JSON.stringify({ card_ref: { ...card, version: '2.0.0' } })}`);
+  expect(header.getByRole('link', { name: 'More versions' })).toHaveAttribute('href', '#card.versions:{"cursor":"cursor-2"}');
+  expect(header.getByRole('link', { name: 'Close the versions of ranker' })).toHaveAttribute('href', '#card.tab:{"tab":"runs"}');
+  expect(header.container).toHaveTextContent(/registered \S/);
   await fireEvent.click(header.getByRole('button', { name: 'Copy uid' }));
   expect(writeText).toHaveBeenCalledWith('card_01HX');
   expect(await header.findByText('Copied')).toBeInTheDocument();
@@ -509,14 +527,16 @@ test('TASK-003: Validated portable rendering', async () => {
   await fireEvent.click(header.getByRole('button', { name: 'Copy ref' }));
   expect(await header.findByText('Copy failed')).toBeInTheDocument();
   header.unmount();
-  const dataHeader = render(CardHeader, { input: { cardRef: { ...card, kind: 'Data' } }, result: { state: 'populated', data: { card: { ...registered, kind: 'Data' } as never, versions: { state: 'populated', data: { items: [summary('1.4.2')], truncated: false } } } } });
+  // A Data Card runs no workload, so its header offers no Open in Observe.
+  const dataHeader = render(CardHeader, { input: { cardRef: { ...card, kind: 'Data' } }, result: { state: 'populated', data: { registered: '2026-10-19T14:02:00Z', card: { ...registered, kind: 'Data' } as never } }, onaction: vi.fn() });
+  expect(dataHeader.queryByRole('button', { name: /Open in Observe/ })).toBeNull();
   await fireEvent.click(dataHeader.getByRole('button', { name: 'Copy ref' }));
   expect(writeText).toHaveBeenLastCalledWith('Data/ranker@1.4.2');
   dataHeader.unmount();
   expect(fmtCardRef({ ...card, uid: 'card_01HX' })).toBe('Model/ranker@1.4.2#card_01HX');
   expect(fmtCardRef({ ...card, uid: null })).toBe('Model/ranker@1.4.2');
   expect(fmtCardRef(card)).toBe('Model/ranker@1.4.2');
-  const noVersions = render(CardHeader, { input: { cardRef: card }, result: { state: 'populated', data: { card: registered, versions: { state: 'denied', problem: denied } } } });
+  const noVersions = render(CardHeader, { input: { cardRef: card, chooser: {} }, result: { state: 'populated', data: { registered: '2026-10-19T14:02:00Z', card: registered, versions: { state: 'denied', problem: denied } } } });
   expect(noVersions.container).toHaveTextContent('versions unavailable: Forbidden (WYRD_AUTH_403_FORBIDDEN)');
   expect(noVersions.getByRole('heading', { level: 2 })).toHaveTextContent('ranker');
   noVersions.unmount();
@@ -625,17 +645,19 @@ test('TASK-003: Dependent loads and safe actions', async () => {
   expect((await loadCardHeader({ cardRef: card }, { executor: refusedCard.executor })).result.state).toBe('denied');
   expect(refusedCard.calls.map((call) => call.request.op)).toEqual(['cards.get_by_ref']);
 
-  // The listing uses the resolved identity, pages, and reports truncation; a failed listing keeps the Card.
-  const paged = recording((request) =>
-    request.op === 'cards.get_by_ref'
-      ? { ok: true, value: registered }
-      : { ok: true, value: { items: [summary(`1.0.${(request as { cursor: string | null }).cursor ?? 0}`)], next_cursor: String(Number((request as { cursor: string | null }).cursor ?? 0) + 1) } as never }
-  );
-  const header = await loadCardHeader({ cardRef: card }, { executor: paged.executor });
-  expect(paged.calls).toHaveLength(6);
-  expect(paged.calls[1].request).toMatchObject({ op: 'cards.list', kind: 'Model', name: 'ranker', include_prerelease: true, cursor: null });
-  expect(header.result).toMatchObject({ state: 'populated', data: { versions: { state: 'populated', data: { truncated: true } } } });
-  const unlisted = await loadCardHeader({ cardRef: card }, { executor: recording((request) => (request.op === 'cards.list' ? { ok: false, problem: denied } : { ok: true, value: registered })).executor });
+  // A closed chooser reads only the Card; an open one reads one page of the family, highest precedence first.
+  const paged = recording((request) => (request.op === 'cards.get_by_ref' ? { ok: true, value: exact(registered) } : { ok: true, value: { items: [summary('2.0.0')], next_cursor: 'cursor-2' } as never }));
+  const closed = await loadCardHeader({ cardRef: card }, { executor: paged.executor });
+  expect(paged.calls.map((call) => call.request.op)).toEqual(['cards.get_by_ref']);
+  expect(closed.result).toMatchObject({ state: 'populated', data: { card: registered } });
+  expect((closed.result as { data: object }).data).not.toHaveProperty('versions');
+  const opened = await loadCardHeader({ cardRef: card, chooser: { cursor: 'cursor-1' } }, { executor: paged.executor });
+  expect(paged.calls.slice(1).map((call) => call.request)).toMatchObject([
+    { op: 'cards.get_by_ref' },
+    { op: 'cards.list', kind: 'Model', name: 'ranker', include_prerelease: true, order: 'version_desc', limit: 50, cursor: 'cursor-1' }
+  ]);
+  expect(opened.result).toMatchObject({ state: 'populated', data: { versions: { state: 'populated', data: { items: [{ version: '2.0.0' }], next: 'cursor-2' } } } });
+  const unlisted = await loadCardHeader({ cardRef: card, chooser: {} }, { executor: recording((request) => (request.op === 'cards.list' ? { ok: false, problem: denied } : { ok: true, value: exact(registered) })).executor });
   expect(unlisted.result).toMatchObject({ state: 'populated', data: { versions: { state: 'denied' } } });
 
   // Authored SQL is never rewritten; only referenced range binds are sent.
@@ -733,13 +755,12 @@ test('TASK-003: Dependent loads and safe actions', async () => {
 
   // CardHeader version and tab controls show their host-reported state and never send during pending.
   const tabs = [{ id: 'overview', label: 'Overview' }, { id: 'runs', label: 'Runs' }];
-  const listed = { state: 'populated', data: { card: registered, versions: { state: 'populated', data: { items: [summary('1.4.2'), summary('1.4.1')], truncated: false } } } } as const;
+  const listed = { state: 'populated', data: { card: registered, registered: '2026-10-19T14:02:00Z', versions: { state: 'populated', data: { items: [summary('1.4.2'), summary('1.4.1')] } } } } as const;
   const headerAction = vi.fn();
   // The host's reference carries this version's uid; a different version never inherits it.
   const pinned = { ...card, uid: 'card_01HX' };
-  const controls = render(CardHeader, { input: { cardRef: pinned, tabs }, result: listed, onaction: headerAction, actions: { 'card.version': { state: 'pending' }, 'card.tab': { state: 'pending' } } });
-  const select = controls.getByRole('combobox', { name: 'Version' }) as HTMLSelectElement;
-  expect(select).toBeDisabled();
+  const controls = render(CardHeader, { input: { cardRef: pinned, tabs, chooser: {} }, result: listed, onaction: headerAction, actions: { 'card.version': { state: 'pending' }, 'card.tab': { state: 'pending' } } });
+  expect(controls.getByRole('button', { name: 'v1.4.1' })).toBeDisabled();
   expect(controls.getByRole('button', { name: 'Runs' })).toBeDisabled();
   for (const [state, text] of [
     [{ state: 'denied', problem: denied }, 'Forbidden (WYRD_AUTH_403_FORBIDDEN)'],
@@ -747,31 +768,27 @@ test('TASK-003: Dependent loads and safe actions', async () => {
     [{ state: 'unavailable', reason: 'No navigation here' }, 'No navigation here'],
     [{ state: 'success', message: 'Opened 1.4.1' }, 'Opened 1.4.1']
   ] as const) {
-    await controls.rerender({ input: { cardRef: pinned, tabs }, result: listed, onaction: headerAction, actions: { 'card.version': state, 'card.tab': state } });
+    await controls.rerender({ input: { cardRef: pinned, tabs, chooser: {} }, result: listed, onaction: headerAction, actions: { 'card.version': state, 'card.tab': state } });
     expect(controls.getAllByText(text)).toHaveLength(2);
-    expect(select.disabled).toBe(state.state === 'unavailable');
+    expect((controls.getByRole('button', { name: 'v1.4.1' }) as HTMLButtonElement).disabled).toBe(state.state === 'unavailable');
   }
-  // A refused or pending change leaves the selection on the version the host passed.
-  await fireEvent.change(select, { target: { value: '1.4.1' } });
+  await fireEvent.click(controls.getByRole('button', { name: 'v1.4.1' }));
   expect(headerAction).toHaveBeenCalledExactlyOnceWith({ name: 'card.version', input: { card_ref: { ...card, version: '1.4.1' } } });
   expect(headerAction.mock.calls[0][0].input.card_ref).not.toHaveProperty('uid');
-  expect(select.value).toBe('1.4.2');
   await fireEvent.click(controls.getByRole('button', { name: 'Runs' }));
   expect(headerAction).toHaveBeenLastCalledWith({ name: 'card.tab', input: { tab: 'runs' } });
   expect(controls.getByRole('button', { name: 'Overview' })).toHaveAttribute('aria-current', 'page');
   controls.unmount();
-  // Through a view, a version change reaches the host once and its refusal shows.
+  // Through a view, opening the chooser reaches the host once and its refusal shows.
   let refuse: (state: { state: 'denied'; problem: typeof denied }) => void = () => {};
   const viewAction = vi.fn(() => new Promise<{ state: 'denied'; problem: typeof denied }>((resolve) => (refuse = resolve)));
   const headed = render(WyrdView, { doc: { version: 'wyrd.view/v1', catalogId: 'wyrd.ui/v1', range: RANGE, panels: [{ id: 'h', component: 'CardHeader', input: { cardRef: card } }] }, executor: fixtureExecutor, onaction: viewAction });
-  await waitFor(() => expect(headed.getByRole('combobox', { name: 'Version' })).toBeEnabled());
-  const viewSelect = headed.getByRole('combobox', { name: 'Version' });
-  await fireEvent.change(viewSelect, { target: { value: '1.4.1' } });
-  await fireEvent.change(viewSelect, { target: { value: '1.4.1' } });
-  expect(viewAction).toHaveBeenCalledOnce();
+  const chooserButton = await headed.findByRole('button', { name: 'Choose another version of ranker' });
+  await fireEvent.click(chooserButton);
+  await fireEvent.click(chooserButton);
+  expect(viewAction).toHaveBeenCalledExactlyOnceWith({ name: 'card.versions', input: {} }, 'h');
   refuse({ state: 'denied', problem: denied });
   expect(await headed.findByText('Forbidden (WYRD_AUTH_403_FORBIDDEN)')).toBeInTheDocument();
-  expect((viewSelect as HTMLSelectElement).value).toBe('1.4.2');
   headed.unmount();
 
   // Hosts validate intents against the catalog's action schemas.
@@ -791,7 +808,7 @@ test('TASK-003: Dependent loads and safe actions', async () => {
     abort.signal
   );
   expect(results).toEqual([
-    { ok: true, value: registered },
+    { ok: true, value: { card: registered, created_at: '', updated_at: '' } },
     { ok: false, problem: { code: 'WYRD_VALA_413_QUERY_RESULT_TOO_LARGE', title: 'Query result too large', status: 413, detail: undefined } },
     { ok: false, problem: { ...denied, detail: undefined } }
   ]);
@@ -900,6 +917,13 @@ test('execution reads run as the existing SDK, HTTP and MCP operations', async (
     const httpAuth = vi.fn(async () => Response.json({ card: registered }));
     expect((await nodeExecutor({ serverUrl: 'http://wyrd.test', httpAuth } as never).run([requests[0]]))[0]).toEqual({ ok: true, value: registered });
     expect(httpAuth).toHaveBeenCalledWith('http://wyrd.test/v1/cards/by-uid/Verifier/card_1');
+    // The exact read is the existing by-ref route and keeps the server's registration time; a UID the answer does not carry is refused.
+    const answer = { card: registered, created_at: '2026-10-19T14:02:00Z', updated_at: '2026-10-19T14:02:00Z' };
+    const byRef = vi.fn(async () => Response.json(answer));
+    const exactRef = { kind: 'Model', name: 'a b', version: '1.0.0' } as const;
+    expect((await nodeExecutor(client, byRef).run([{ op: 'cards.get_by_ref', card_ref: exactRef }]))[0]).toEqual({ ok: true, value: answer });
+    expect(byRef).toHaveBeenCalledWith('/cards/by-ref?kind=Model&name=a+b&version=1.0.0');
+    expect((await nodeExecutor(client, byRef).run([{ op: 'cards.get_by_ref', card_ref: { ...exactRef, uid: 'another' } }]))[0]).toMatchObject({ ok: false, problem: { code: 'WYRD_SPEC_404_NOT_FOUND' } });
   } finally {
     connect.mockRestore();
   }
@@ -2423,9 +2447,9 @@ test('exact card detail preserves relationships files and action outcomes', asyn
   await waitFor(() => expect(held.calls).toHaveLength(2));
   expect(held.calls[0].signal?.aborted).toBe(true);
   expect(held.calls[1].request).toEqual({ op: 'cards.get_by_ref', card_ref: { ...PROMPT, version: '1.1.0' } });
-  pending[1]({ ok: true, value: prompts['1.1.0'] });
+  pending[1]({ ok: true, value: exact(prompts['1.1.0']) });
   await waitFor(() => expect(view.container).toHaveTextContent('sha256:1.1.0'));
-  pending[0]({ ok: true, value: prompts['1.0.0'] });
+  pending[0]({ ok: true, value: exact(prompts['1.0.0']) });
   await tick();
   expect(view.container).not.toHaveTextContent('sha256:1.0.0');
 });
@@ -2459,35 +2483,35 @@ test('prompt definitions and comparisons preserve authored forms', async () => {
   // Multimodal and long content stay readable; an absent system message says so.
   const long = 'x'.repeat(5000);
   const media = { ...prompts['1.0.0'], spec: { provider: 'anthropic', model: 'claude', messages: [{ role: 'user', content: [{ type: 'text', text: long }, { type: 'image', source: '${media:photo}' }] }] } };
-  const multimodal = render(PromptMessages, await loadPromptMessages({ cardRef: PROMPT }, { executor: recording(() => ({ ok: true, value: media as never })).executor }));
+  const multimodal = render(PromptMessages, await loadPromptMessages({ cardRef: PROMPT }, { executor: recording(() => ({ ok: true, value: exact(media as never) })).executor }));
   expect(multimodal.container).toHaveTextContent('No system message.');
   expect(within(multimodal.container).getByRole('region', { name: 'Message 1' })).toHaveTextContent('[image] ${media:photo}');
   expect(within(multimodal.container).getByRole('region', { name: 'Message 1' }).textContent).toContain(long);
   // Only Prompt references validate; a non-Prompt answer is an error, not a reinterpreted spec.
   expect(validatePanel('PromptMessages', { cardRef: card })).toMatchObject({ code: 'WYRD_SPEC_400_VALIDATION' });
-  expect((await loadPromptMessages({ cardRef: PROMPT }, { executor: recording(() => ({ ok: true, value: agent })).executor })).result.state).toBe('error');
+  expect((await loadPromptMessages({ cardRef: PROMPT }, { executor: recording(() => ({ ok: true, value: exact(agent) })).executor })).result.state).toBe('error');
 
   // Variables are the server's status.prompt derivation, in its order.
   const variables = await loadPromptVariables({ cardRef: PROMPT }, { executor: reads.executor });
   expect(variables.result).toEqual({ state: 'populated', data: [{ name: 'ticket', kind: 'text' }, { name: 'tone', kind: 'text' }] });
   const withMedia = { ...prompts['1.0.0'], status: { phase: 'active', prompt: { variables: [], media_variables: ['photo'] } } };
-  expect((await loadPromptVariables({ cardRef: PROMPT }, { executor: recording(() => ({ ok: true, value: withMedia as never })).executor })).result).toEqual({ state: 'populated', data: [{ name: 'photo', kind: 'media' }] });
+  expect((await loadPromptVariables({ cardRef: PROMPT }, { executor: recording(() => ({ ok: true, value: exact(withMedia as never) })).executor })).result).toEqual({ state: 'populated', data: [{ name: 'photo', kind: 'media' }] });
   expect((await loadPromptVariables({ cardRef: PROMPT }, { executor: stateExecutors.empty })).result).toMatchObject({ state: 'empty', reason: 'This Prompt renders with no variables.' });
   expect(within(render(PromptVariables, variables).container).getAllByRole('row')).toHaveLength(3);
 
-  // Used by: one related read of the Prompt's readable Agents, each with its route and referring Services.
+  // Used by: one related read of the Prompt's readable Agents, and nothing about them beyond their exact references.
   const users = fixtureRecording();
   const usedBy = await loadUsedBy({ cardRef: PROMPT }, { executor: users.executor });
   expect(users.calls.map((call) => call.request)).toEqual([
     { op: 'cards.get_by_ref', card_ref: PROMPT },
-    { op: 'cards.related', card_ref: PROMPT, direction: 'inbound', kinds: ['Agent'], include_spec: true, include_inbound: true, cursor: null }
+    { op: 'cards.related', card_ref: PROMPT, direction: 'inbound', kinds: ['Agent'], cursor: null }
   ]);
-  expect(usedBy.result).toEqual({ state: 'populated', data: { users: [{ ref: AGENT, route: { kind: 'wyrd_gateway', deployment: 'primary' }, services: [SERVICE], moreServices: false }] } });
+  expect(usedBy.result).toEqual({ state: 'populated', data: { users: [AGENT] } });
   const refusedRelated = await loadUsedBy({ cardRef: PROMPT }, { executor: fixtureRecording((request) => (request.op === 'cards.related' ? { ok: false, problem: denied } : undefined)).executor });
   expect(refusedRelated.result).toEqual({ state: 'denied', problem: denied });
   // 0, 1, 50 and 51 Agents: one related read per page, every row the server returned, and a next page only when the server has one.
   const agentPage = (count: number, next: string | null) => ({
-    items: Array.from({ length: count }, (_, index) => ({ card: summary('1.0.0', 'active', 'Agent', `agent-${index}`), spec: { execution_route: { kind: 'native' } }, inbound_refs: [SERVICE], more_inbound: index === 0 })),
+    items: Array.from({ length: count }, (_, index) => ({ card: summary('1.0.0', 'active', 'Agent', `agent-${index}`) })),
     next_cursor: next
   });
   for (const [count, next] of [[0, null], [1, null], [50, null], [50, 'page-2']] as const) {
@@ -2507,33 +2531,45 @@ test('prompt definitions and comparisons preserve authored forms', async () => {
   expect(ops(refusedPrompt.calls)).toEqual(['cards.get_by_ref']);
   const onaction = vi.fn();
   const table = render(UsedBy, { ...usedBy, onaction });
-  expect(table.container).toHaveTextContent('wyrd_gateway · primary');
+  expect([...table.container.querySelectorAll('th')].map((cell) => cell.textContent)).toEqual(['Agent']);
   await fireEvent.click(within(table.container).getByRole('button', { name: `${AGENT.name}@${AGENT.version}` }));
   expect(onaction).toHaveBeenLastCalledWith({ name: 'card.open', input: { card_ref: AGENT } });
-  // An Agent with more referrers than were read says so; the next page is the server's cursor, a valid catalog intent.
-  const continued = render(UsedBy, { input: { cardRef: PROMPT }, result: { state: 'populated', data: { users: [{ ...(usedBy.result as Extract<typeof usedBy.result, { state: 'populated' }>).data.users[0], moreServices: true }], next: 'page-2' } }, onaction });
-  expect(continued.container).toHaveTextContent('and more');
-  await fireEvent.click(within(continued.container).getByRole('button', { name: 'Next page' }));
-  expect(onaction).toHaveBeenLastCalledWith({ name: 'related.more', input: { cursor: 'page-2' } });
-  expect(validateIntent('UsedBy', onaction.mock.lastCall?.[0])).toEqual({ name: 'related.more', input: { cursor: 'page-2' } });
+  // A routing host makes each Agent and the next page real links; the next page is the server's cursor, a valid catalog intent.
+  const intentHref = (intent: ActionIntent) => `#${intent.name}:${JSON.stringify(intent.input)}`;
+  const continued = render(UsedBy, { input: { cardRef: PROMPT }, result: { state: 'populated', data: { users: [AGENT], next: 'page-2' } }, link: intentHref });
+  expect(within(continued.container).getByRole('link', { name: `${AGENT.name}@${AGENT.version}` })).toHaveAttribute('href', `#card.open:${JSON.stringify({ card_ref: AGENT })}`);
+  expect(within(continued.container).getByRole('link', { name: 'Next page' })).toHaveAttribute('href', '#related.more:{"cursor":"page-2"}');
+  expect(validateIntent('UsedBy', { name: 'related.more', input: { cursor: 'page-2' } })).toEqual({ name: 'related.more', input: { cursor: 'page-2' } });
 
-  // A comparison pins both versions and shows only the authored differences.
+  // Versions: one page of the family, highest precedence first; nothing is compared, and no other version read, until the reader chooses.
   const compared = fixtureRecording();
-  const diff = await loadVersionDiff({ cardRef: PROMPT }, { executor: compared.executor });
+  const choices = await loadVersionDiff({ cardRef: PROMPT }, { executor: compared.executor });
   expect(compared.calls.map((call) => call.request)).toEqual([
     { op: 'cards.get_by_ref', card_ref: PROMPT },
-    { op: 'cards.list', kind: 'Prompt', name: 'support-reply', include_prerelease: true, limit: 100, cursor: null },
-    { op: 'cards.get_by_ref', card_ref: { kind: 'Prompt', name: 'support-reply', version: '1.0.0' } }
+    { op: 'cards.list', kind: 'Prompt', name: 'support-reply', order: 'version_desc', include_prerelease: true, limit: 50, cursor: null }
   ]);
-  expect(diff.result).toMatchObject({ state: 'populated', data: { versions: ['1.1.0', '1.0.0'], other: '1.0.0' } });
-  const changes = (diff.result as { data: VersionDiffData }).data.changes;
+  expect(choices.result).toMatchObject({ state: 'populated', data: { versions: { state: 'populated', data: { items: [{ version: '1.1.0' }, { version: '1.0.0' }] } } } });
+  expect((choices.result as { data: object }).data).not.toHaveProperty('comparison');
+  const listedUid = (choices.result as { data: VersionDiffData }).data.versions;
+  const olderUid = listedUid.state === 'populated' ? listedUid.data.items[1].card_uid : '';
+  const choosing = render(VersionDiff, { ...choices, link: intentHref }).container;
+  expect(within(choosing).getByRole('link', { name: 'compare with v1.0.0' })).toHaveAttribute('href', `#prompt.compare:${JSON.stringify({ other_version: '1.0.0', other_uid: olderUid })}`);
+  expect(within(choosing).queryByRole('link', { name: 'compare with v1.1.0' })).toBeNull();
+  expect(choosing.querySelectorAll('details')).toHaveLength(0);
+  // A chosen exact counterpart is read once, beside the page, and only the authored differences show.
+  const chosen = fixtureRecording();
+  const diff = await loadVersionDiff({ cardRef: PROMPT, otherVersion: '1.0.0', otherUid: olderUid }, { executor: chosen.executor });
+  expect(chosen.calls.map((call) => call.request)).toEqual([
+    { op: 'cards.get_by_ref', card_ref: PROMPT },
+    { op: 'cards.list', kind: 'Prompt', name: 'support-reply', order: 'version_desc', include_prerelease: true, limit: 50, cursor: null },
+    { op: 'cards.get_by_ref', card_ref: { kind: 'Prompt', name: 'support-reply', version: '1.0.0', uid: olderUid } }
+  ]);
+  const comparison = (diff.result as { data: VersionDiffData }).data.comparison;
+  expect(comparison).toMatchObject({ state: 'populated', data: { other: { version: '1.0.0', uid: olderUid } } });
+  const changes = comparison?.state === 'populated' ? comparison.data.changes : [];
   expect(changes.map((change) => change.field)).toEqual(['system', 'messages[0]', 'response_format', 'variables']);
   expect(changes.find((change) => change.field === 'response_format')).toEqual({ field: 'response_format', to: 'verdict' });
   expect(changes.find((change) => change.field === 'variables')).toEqual({ field: 'variables', from: ['ticket'], to: ['ticket', 'tone'] });
-  // The first version has nothing before it: no backwards comparison, only the choice of another version.
-  const first = await loadVersionDiff({ cardRef: { ...PROMPT, version: '1.0.0' } }, { executor: fixtureExecutor });
-  expect(first.result).toMatchObject({ state: 'empty', data: { versions: ['1.1.0', '1.0.0'], changes: [] }, reason: 'Version 1.0.0 is the first registered version. Choose a version to compare it with.' });
-  expect(within(render(VersionDiff, first).container).getByLabelText('Compare with')).toHaveTextContent('compare with v1.1.0');
   // One unified list: removed lines above added ones; a long unchanged run is counted, not drawn.
   const kept = ['a', 'b', 'c', 'd', 'e'].join('\n');
   expect(diffLines(`${kept}\nold\nz`, `${kept}\nnew\nz`)).toEqual([
@@ -2559,28 +2595,30 @@ test('prompt definitions and comparisons preserve authored forms', async () => {
   expect(format.open).toBe(true);
   expect(format.querySelector('summary')).toHaveTextContent('response_format +1');
   expect(format.querySelector('[data-line="added"]')).toHaveTextContent('+ verdict');
-  const large = { ...diff, result: { state: 'populated' as const, data: { versions: ['1.1.0', '1.0.0'], other: '1.0.0', changes: [{ field: 'response_format', to: oversized('new') }] } } };
+  expect(within(drawn).getByRole('group', { name: 'system' }).querySelectorAll('pre')).toHaveLength(1);
+  const pageOf = (diff.result as { data: VersionDiffData }).data.versions;
+  const large = { ...diff, result: { state: 'populated' as const, data: { versions: pageOf, comparison: { state: 'populated' as const, data: { other: { ...PROMPT, version: '1.0.0' }, changes: [{ field: 'response_format', to: oversized('new') }] } } } } };
   expect((render(VersionDiff, large).container.querySelector('details') as HTMLDetailsElement).open).toBe(false);
-  // Any two versions: the older one compared against the newer, in either direction.
-  expect((await loadVersionDiff({ cardRef: { ...PROMPT, version: '1.0.0' }, otherVersion: '1.1.0' }, { executor: fixtureExecutor })).result).toMatchObject({ data: { other: '1.1.0' } });
+  // Any two versions, in either direction; a missing counterpart fails only the comparison, never the page.
+  expect((await loadVersionDiff({ cardRef: { ...PROMPT, version: '1.0.0' }, otherVersion: '1.1.0' }, { executor: fixtureExecutor })).result).toMatchObject({ data: { comparison: { state: 'populated', data: { other: { version: '1.1.0' } } } } });
   expect(validatePanel('VersionDiff', { cardRef: PROMPT, otherVersion: PROMPT.version })).toMatchObject({ code: 'WYRD_SPEC_400_VALIDATION' });
   expect(validatePanel('VersionDiff', { cardRef: PROMPT, otherVersion: 'latest' })).toMatchObject({ code: 'WYRD_SPEC_400_VALIDATION' });
-  expect((await loadVersionDiff({ cardRef: PROMPT, otherVersion: '9.9.9' }, { executor: fixtureExecutor })).result).toEqual({ state: 'error', problem: notFound });
+  expect(validatePanel('VersionDiff', { cardRef: PROMPT, otherUid: 'card_01HX' })).toMatchObject({ code: 'WYRD_SPEC_400_VALIDATION' });
+  expect((await loadVersionDiff({ cardRef: PROMPT, otherVersion: '9.9.9' }, { executor: fixtureExecutor })).result).toMatchObject({ state: 'populated', data: { versions: { state: 'populated' }, comparison: { state: 'error', problem: notFound } } });
   const single = await loadVersionDiff({ cardRef: NATIVE }, { executor: fixtureExecutor });
-  expect(single.result).toMatchObject({ state: 'empty', reason: 'Only version 1.0.0 is registered.' });
-  expect(render(VersionDiff, single).container).toHaveTextContent('Only version 1.0.0 is registered. Registering a new version shows its message, variable and response-format diff here.');
-  const picker = render(VersionDiff, { ...diff, onaction });
-  expect(within(picker.container).getByRole('group', { name: 'system' }).querySelectorAll('pre')).toHaveLength(1);
-  await fireEvent.change(within(picker.container).getByRole('combobox'), { target: { value: '1.0.0' } });
-  expect(onaction).toHaveBeenLastCalledWith({ name: 'prompt.compare', input: { other_version: '1.0.0' } });
-  expect(validateIntent('VersionDiff', onaction.mock.lastCall?.[0])).toEqual({ name: 'prompt.compare', input: { other_version: '1.0.0' } });
+  expect(render(VersionDiff, single).container).toHaveTextContent('Only version 1.0.0 is registered.');
+  // A later page links back to the highest versions and on to the next.
+  const later = render(VersionDiff, { input: { cardRef: PROMPT, cursor: 'page-2' }, result: { state: 'populated', data: { versions: { state: 'populated', data: { items: [summary('0.9.0', 'active', 'Prompt', 'support-reply')], next: 'page-3' } } } }, link: intentHref }).container;
+  expect(within(later).getByRole('link', { name: 'Highest versions' })).toHaveAttribute('href', '#card.versions:{}');
+  expect(within(later).getByRole('link', { name: 'More versions' })).toHaveAttribute('href', '#card.versions:{"cursor":"page-3"}');
+  expect(validateIntent('VersionDiff', { name: 'prompt.compare', input: { other_version: '1.0.0', other_uid: olderUid } })).toEqual({ name: 'prompt.compare', input: { other_version: '1.0.0', other_uid: olderUid } });
 
   // A Prompt records no telemetry, so its header offers no Open in Observe.
-  const promptHeader = render(CardHeader, { input: { cardRef: PROMPT }, result: { state: 'populated', data: { card: prompts['1.1.0'], versions: { state: 'populated', data: { items: [], truncated: false } } } }, onaction });
+  const promptHeader = render(CardHeader, { input: { cardRef: PROMPT }, result: { state: 'populated', data: { registered: '2026-10-19T14:02:00Z', card: prompts['1.1.0'] } }, onaction });
   expect(within(promptHeader.container).queryByRole('button', { name: /Open in Observe/ })).toBeNull();
 
   // No Prompt component reads telemetry.
-  expect([...reads.calls, ...users.calls, ...compared.calls].map((call) => call.request.op)).not.toContain('bifrost.query');
+  expect([...reads.calls, ...users.calls, ...compared.calls, ...chosen.calls].map((call) => call.request.op)).not.toContain('bifrost.query');
   for (const name of ['PromptMessages', 'PromptVariables', 'UsedBy', 'VersionDiff'] as const)
     expect(validateView({ version: 'wyrd.view/v1', catalogId: 'wyrd.ui/v1', range: RANGE, panels: [{ id: 'p', component: name, input: { cardRef: PROMPT } }] })).toMatchObject({ panels: [{ component: name }] });
 });
@@ -2881,7 +2919,7 @@ test('verifier definition and bindings stay truthful across hosts and states', a
   }
   expect((await loadVerifierDefinition({ cardRef: { ...VERIFIER, version: '9.9.9' } }, { executor: fixtureExecutor })).result).toEqual({ state: 'error', problem: notFound });
   expect(render(VerifierDefinition, { input: { cardRef: VERIFIER }, result: { state: 'loading' } }).container).toHaveTextContent('Loading the definition of ticket-policy@1.1.0');
-  const wrongKind = await loadVerifierDefinition({ cardRef: VERIFIER }, { executor: recording(() => ({ ok: true, value: agent })).executor });
+  const wrongKind = await loadVerifierDefinition({ cardRef: VERIFIER }, { executor: recording(() => ({ ok: true, value: exact(agent) })).executor });
   expect(wrongKind.result).toMatchObject({ state: 'error', problem: { code: 'WYRD_SPEC_400_VALIDATION', detail: 'ticket-policy@1.1.0 is a Agent Card, not a Verifier' } });
   for (const name of ['VerifierDefinition', 'RunsOn'] as const) {
     expect(validatePanel(name, { cardRef: PROMPT })).toMatchObject({ code: 'WYRD_SPEC_400_VALIDATION' });
@@ -2970,9 +3008,9 @@ test('verifier definition and bindings stay truthful across hosts and states', a
   await view.rerender({ doc: one('1.1.0'), executor: held.executor });
   await waitFor(() => expect(held.calls).toHaveLength(2));
   expect(held.calls[0].signal?.aborted).toBe(true);
-  pending[1]({ ok: true, value: verifiers['ticket-policy@1.1.0'] });
+  pending[1]({ ok: true, value: exact(verifiers['ticket-policy@1.1.0']) });
   await waitFor(() => expect(view.container).toHaveTextContent('A support ticket follows the refund policy.'));
-  pending[0]({ ok: true, value: verifiers['ticket-policy@1.0.0'] });
+  pending[0]({ ok: true, value: exact(verifiers['ticket-policy@1.0.0']) });
   await tick();
   expect(view.container).not.toHaveTextContent('A support ticket carries an answer.');
   expect(view.container.querySelector('[data-node="step:summarise"]')).toBeInTheDocument();
@@ -3043,7 +3081,7 @@ test('execution loader reads each part once and keeps refusals apart', async () 
   // A refused Card or output read is its own part; recorded progress is still read, because it is the only list of steps left to select.
   const noCard = partOf(await loadExecution({ executionId: EXECUTIONS.settled, node: 'outputs' }, { executor: fixtureRecording((request) => (request.op === 'cards.get_by_ref' || request.op === 'verification.list_publications' ? { ok: false, problem: denied } : undefined)).executor }));
   expect([noCard.definition.state, noCard.invocations?.state, noCard.publications?.state]).toEqual(['denied', 'populated', 'denied']);
-  const wrongKind = partOf(await loadExecution({ executionId: EXECUTIONS.settled }, { executor: fixtureRecording((request) => (request.op === 'cards.get_by_ref' ? { ok: true, value: agent } : undefined)).executor }));
+  const wrongKind = partOf(await loadExecution({ executionId: EXECUTIONS.settled }, { executor: fixtureRecording((request) => (request.op === 'cards.get_by_ref' ? { ok: true, value: exact(agent) } : undefined)).executor }));
   expect(wrongKind.definition).toMatchObject({ state: 'error', problem: { code: 'WYRD_SPEC_400_VALIDATION' } });
 
   // One publication is read by its exact producer; without a producer nothing is read. Cursors pass through opaque.
@@ -4186,8 +4224,9 @@ test('a Repository Card shows the viewed version apart from the selected policy,
   const selected = { kind: 'Repository', name: 'payments-api', version: '1.4.0' } as const;
   const older = { ...selected, version: '1.3.0' } as const;
   const reads = fixtureRecording();
+  // The exact Card is the page's one read: access comes from its server-derived status, never from the tenant's connection.
   const policy = await loadRepositoryPolicy({ cardRef: selected }, { executor: reads.executor });
-  expect(ops(reads.calls)).toEqual(['cards.get_by_ref', 'cards.list', 'github.get_connection']);
+  expect(ops(reads.calls)).toEqual(['cards.get_by_ref']);
   expect(policy.result).toMatchObject({
     state: 'populated',
     data: {
@@ -4202,13 +4241,24 @@ test('a Repository Card shows the viewed version apart from the selected policy,
   });
   const onaction = vi.fn();
   const view = render(RepositoryPolicy, { ...policy, onaction });
+  expect(view.container.querySelector('nav.choices')).toBeNull();
   expect(within(view.container).getByRole('heading', { level: 1 })).toHaveTextContent('payments-api');
   expect(view.container).toHaveTextContent('✓ selected');
   expect(view.container).toHaveTextContent('Repository/payments-api@1.4.0');
-  expect(view.container).toHaveTextContent('2 versions · selected 1.4.0');
-  expect(view.container).toHaveTextContent('Installation 41822907 can read acme/payments-api.');
+  expect(view.container).toHaveTextContent('selected 1.4.0');
+  expect(view.container).not.toHaveTextContent('versions ·');
+  expect(view.container).toHaveTextContent('The GitHub installation can read acme/payments-api.');
   expect(view.container.querySelector('[role="status"]')).toBeNull();
-  expect([...within(view.container).getByRole('combobox', { name: 'Card version' }).querySelectorAll('option')].map((option) => option.textContent)).toEqual(['1.4.0 · selected', '1.3.0']);
+  // Opening the chooser reads one page of the family, highest version first.
+  const chooserReads = fixtureRecording();
+  const choosing = await loadRepositoryPolicy({ cardRef: selected, chooser: {} }, { executor: chooserReads.executor });
+  expect(chooserReads.calls.map((call) => call.request)).toMatchObject([{ op: 'cards.get_by_ref' }, { op: 'cards.list', kind: 'Repository', name: 'payments-api', order: 'version_desc', limit: 50, cursor: null }]);
+  const chooser = render(RepositoryPolicy, { ...choosing, onaction });
+  expect([...(chooser.container.querySelector('nav.choices')?.querySelectorAll('button') ?? [])].map((choice) => choice.textContent)).toEqual(['1.4.0 · selected', '1.3.0']);
+  await fireEvent.click(within(chooser.container).getByRole('button', { name: '1.3.0' }));
+  expect(onaction).toHaveBeenLastCalledWith({ name: 'card.version', input: { card_ref: older } });
+  chooser.unmount();
+  onaction.mockClear();
   expect(within(view.container).getByRole('link', { name: 'acme/payments-api ↗' })).toHaveAttribute('href', 'https://github.com/acme/payments-api');
   expect(within(view.container).getAllByRole('columnheader').map((cell) => cell.textContent)).toEqual(['Verifier', 'Exact version', 'Starts on', 'Binding', 'Definition']);
   // The declaration is the Card as returned, read-only.
@@ -4217,13 +4267,13 @@ test('a Repository Card shows the viewed version apart from the selected policy,
   expect(view.container.querySelector('input, textarea, [contenteditable]')).toBeNull();
   expect(view.container.textContent).not.toMatch(/Activate|Pause|Roll back/);
 
-  await fireEvent.change(within(view.container).getByRole('combobox', { name: 'Card version' }), { target: { value: '1.3.0' } });
+  await fireEvent.click(within(view.container).getByRole('button', { name: '1.4.0 ▾' }));
   await fireEvent.click(within(view.container).getAllByRole('button', { name: 'Verifier definition' })[1]);
   await fireEvent.click(within(view.container).getByRole('tab', { name: 'wyrd.toml' }));
   await fireEvent.click(within(view.container).getByRole('button', { name: 'Manage connection' }));
   const intents = onaction.mock.calls.map(([intent]) => intent);
   expect(intents).toEqual([
-    { name: 'card.version', input: { card_ref: older } },
+    { name: 'card.versions', input: {} },
     { name: 'card.open', input: { card_ref: { kind: 'Verifier', name: 'dependency-audit', version: '0.4.0' } } },
     { name: 'repository.declaration', input: { declaration: 'toml' } },
     { name: 'connection.open', input: {} }
@@ -4248,11 +4298,12 @@ test('a Repository Card shows the viewed version apart from the selected policy,
   expect(toml).toContain('[repository.verified_by]\nverifier = [\n  { kind = "Verifier", name = "pr-review", version = "1.3.0" },\n]\nruns_on = { kind = "pull_request" }');
   expect(old.container).toHaveTextContent('Reconstructed from the Card');
 
-  // Access removed on GitHub: the bindings stay declared and inactive.
+  // A Card whose status names no repository: access is unavailable, and the bindings stay declared and inactive.
   const removed = await loadRepositoryPolicy({ cardRef: { kind: 'Repository', name: 'ledger', version: '1.1.0' } }, { executor: fixtureExecutor });
-  expect(removed.result).toMatchObject({ state: 'populated', data: { access: 'removed', readiness: 'inactive', bindings: [{ state: 'inactive · no access' }] } });
+  expect(removed.result).toMatchObject({ state: 'populated', data: { access: 'unavailable', readiness: 'inactive', bindings: [{ state: 'inactive · no access' }] } });
   const lostView = render(RepositoryPolicy, removed);
-  expect(lostView.container).toHaveTextContent('Removed');
+  expect(lostView.container).toHaveTextContent('Unavailable');
+  expect(lostView.container).toHaveTextContent('Repository access is unavailable.');
   expect(lostView.container).toHaveTextContent('Inactive');
   expect(lostView.container).toHaveTextContent('repository_id 702551908');
   expect(within(lostView.container).queryByRole('link')).toBeNull();
@@ -4260,10 +4311,12 @@ test('a Repository Card shows the viewed version apart from the selected policy,
   const empty = await loadRepositoryPolicy({ cardRef: { kind: 'Repository', name: 'docs-site', version: '0.3.0' } }, { executor: fixtureExecutor });
   expect(empty.result).toMatchObject({ state: 'populated', data: { selected: true, access: 'granted', readiness: 'none', bindings: [] } });
   expect(render(RepositoryPolicy, empty).container).toHaveTextContent('Version 0.3.0 declares verifier = []. Pull requests start no automatic verification; GitHub access is unaffected.');
-  // A refused connection read leaves policy readable and guesses no reason.
-  const noIntegration = await loadRepositoryPolicy({ cardRef: { kind: 'Repository', name: 'ledger', version: '1.1.0' } }, { executor: fixtureRecording((request) => (request.op === 'github.get_connection' ? { ok: false, problem: denied } : undefined)).executor });
-  expect(noIntegration.result).toMatchObject({ state: 'populated', data: { access: 'unreachable', bindings: [{ name: 'pr-review' }] } });
-  expect(render(RepositoryPolicy, noIntegration).container).toHaveTextContent('No access');
+  // A version the server has no Repository status for shows its policy and says its readiness is unavailable.
+  const unstated = { ...repositories['payments-api@1.4.0'], status: { phase: 'active' } };
+  const noStatus = await loadRepositoryPolicy({ cardRef: selected }, { executor: fixtureRecording((request) => (request.op === 'cards.get_by_ref' ? { ok: true, value: exact(unstated as never) } : undefined)).executor });
+  expect(noStatus.result).toMatchObject({ state: 'populated', data: { access: 'unavailable', bindings: [{ name: 'pr-review' }, { name: 'dependency-audit' }] } });
+  expect((noStatus.result as { data: object }).data).not.toHaveProperty('readiness');
+  expect(render(RepositoryPolicy, noStatus).container).toHaveTextContent('This version carries no Repository status.');
 
   // A refused, missing or foreign Card is the panel's state, with no connection read after it.
   for (const state of ['denied', 'error'] as const) {

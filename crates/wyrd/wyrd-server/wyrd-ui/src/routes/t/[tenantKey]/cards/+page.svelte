@@ -1,6 +1,7 @@
 <!--
   The registry inventory. Filters and pages live in the URL, so Back from a
-  Card returns to the same rows; opening a row navigates to its exact version.
+  Card returns to the same rows. Rows and the next page are real links, so
+  hovering one preloads its exact version or page.
 -->
 <script lang="ts">
   import { goto } from '$app/navigation';
@@ -16,16 +17,18 @@
   async function onaction(intent: ActionIntent) {
     const valid = validateIntent('CardInventory', intent);
     if ('code' in valid) return void (actions[intent.name] = { state: 'error', problem: valid });
-    const props = 'code' in data.inventory ? undefined : data.inventory;
+    // Opening a row and the next page are links; the filters are the only actions.
     actions[valid.name] = { state: 'pending' };
-    if (valid.name === 'card.open') {
-      await goto(`${base}/cards/detail${writeDetail((valid.input as { card_ref: CardRef }).card_ref)}`);
-    } else if (valid.name === 'cards.more') {
-      await goto(`${base}/cards${writeInventory({ ...props?.input, ...(valid.input as { cursor: string }) })}`, { keepFocus: true });
-    } else {
-      await goto(`${base}/cards${writeInventory(valid.input as CardInventoryInput)}`, { keepFocus: true, noScroll: true });
-    }
+    await goto(`${base}/cards${writeInventory(valid.input as CardInventoryInput)}`, { keepFocus: true, noScroll: true });
     delete actions[valid.name];
+  }
+
+  /** The URL of each navigation the inventory offers as a link. */
+  function link(intent: ActionIntent): string | undefined {
+    const props = 'code' in data.inventory ? undefined : data.inventory;
+    if (intent.name === 'card.open') return `${base}/cards/detail${writeDetail((intent.input as { card_ref: CardRef }).card_ref)}`;
+    if (intent.name === 'cards.more') return `${base}/cards${writeInventory({ ...props?.input, ...(intent.input as { cursor: string }) })}`;
+    return undefined;
   }
 </script>
 
@@ -37,7 +40,7 @@
   {#if 'code' in data.inventory}
     <EmptyState state="error" problem={data.inventory} />
   {:else}
-    <CardInventory {...data.inventory} {actions} {onaction} />
+    <CardInventory {...data.inventory} {actions} {onaction} {link} />
   {/if}
 </div>
 

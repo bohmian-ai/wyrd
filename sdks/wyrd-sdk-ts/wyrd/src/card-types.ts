@@ -1480,6 +1480,11 @@ export interface CardKindCount {
 export type CardLifecycleStatus = "pending" | "active" | "deprecated" | "failed" | "expired" | "deleted";
 
 /**
+ * Order of a [`ListCardsRequest`] page.
+ */
+export type CardListOrder = "registration_asc" | "version_desc";
+
+/**
  * One Card a [`CardLookupRequest`] matched.
  */
 export interface CardLookupItem {
@@ -6160,7 +6165,8 @@ export interface ListAssetAccessQuery {
  */
 export interface ListCardsRequest {
   /**
-   * Opaque continuation cursor.
+   * Opaque continuation cursor. A cursor continues only the order that
+   * issued it.
    */
   readonly cursor?: string | null;
   /**
@@ -6183,6 +6189,10 @@ export interface ListCardsRequest {
    * Optional name filter.
    */
   readonly name?: CardName | null;
+  /**
+   * Page order; absent means [`CardListOrder::RegistrationAsc`].
+   */
+  readonly order?: CardListOrder | null;
   /**
    * Optional lifecycle filter.
    */
@@ -6253,8 +6263,8 @@ export interface ListRepositoriesResponse {
    */
   readonly next_cursor: string | null;
   /**
-   * Every row before the `query`, `show`, `repository_id` and `reachable`
-   * filters.
+   * Every row the `query`, `show`, `repository_id` and `reachable`
+   * filters keep, across all pages; the cursor does not change it.
    */
   readonly total: number;
   /**

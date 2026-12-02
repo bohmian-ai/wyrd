@@ -4,7 +4,7 @@
   open, and the next page.
 -->
 <script lang="ts">
-  import type { ActionProps, CardRef } from '../contract.js';
+  import { navigation, type ActionProps, type IntentLink } from '../contract.js';
   import type { CardRelationship, RelationshipListProps } from '../cards.js';
   import { fmtCardRef } from '../format.js';
   import ActionNote from './ActionNote.svelte';
@@ -17,13 +17,15 @@
      * the alias or the direction. Only words: the edge itself is the server's.
      */
     label?: (direction: 'references' | 'used by', relationship: CardRelationship) => string | undefined;
+    /** The URL a routing host gives an intent: each navigation is then a real link. Without one, it is a button. */
+    link?: IntentLink;
   }
 
-  let { input, result, actions = {}, onaction, label }: RelationshipListProps & ActionProps & Props = $props();
+  let { input, result, actions = {}, onaction, label, link }: RelationshipListProps & ActionProps & Props = $props();
 
   const state = $derived(actions['card.open']);
   const more = $derived(actions['related.more']);
-  const disabled = $derived(!onaction || state?.state === 'pending' || state?.state === 'unavailable');
+  const disabled = $derived(state?.state === 'pending' || state?.state === 'unavailable');
   const groups = $derived(
     result.state === 'populated'
       ? ([
@@ -32,7 +34,6 @@
         ] as const)
       : []
   );
-  const open = (ref: CardRef) => onaction?.({ name: 'card.open', input: { card_ref: ref } });
 </script>
 
 <Panel title="Relationships" note="server-derived">
@@ -41,21 +42,22 @@
       {#each groups as [edge, refs] (edge)}
         {#each refs as relationship (fmtCardRef(relationship.ref))}
           {@const named = label?.(edge, relationship) ?? relationship.alias ?? edge}
+          {@const to = navigation({ name: 'card.open', input: { card_ref: relationship.ref } }, link, onaction, disabled)}
           <li>
-            <button type="button" {disabled} aria-label="{named} {fmtCardRef(relationship.ref)}" onclick={() => open(relationship.ref)}>
+            <svelte:element this={to.tag} class="row" aria-label="{named} {fmtCardRef(relationship.ref)}" {...to.attrs}>
               <span class="edge">{named}</span>
               <span class="kind">{relationship.ref.kind}</span>
               <span class="ref">{relationship.ref.name}@{relationship.ref.version}</span>
-            </button>
+            </svelte:element>
           </li>
         {/each}
       {/each}
     </ul>
     <ActionNote {state} />
     {#if result.data.next}
-      {@const cursor = result.data.next}
+      {@const to = navigation({ name: 'related.more', input: { cursor: result.data.next } }, link, onaction, more?.state === 'pending')}
       <ActionNote state={more} />
-      <button type="button" class="open next" disabled={!onaction || more?.state === 'pending'} onclick={() => onaction?.({ name: 'related.more', input: { cursor } })}>Next page</button>
+      <svelte:element this={to.tag} class="open next" {...to.attrs}>Next page</svelte:element>
     {/if}
   {:else if result.state === 'empty'}
     <EmptyState state="empty" title={result.reason} />
@@ -75,7 +77,7 @@
   li + li {
     border-top: 1px solid var(--border-soft);
   }
-  li button {
+  .row {
     display: flex;
     align-items: center;
     gap: 10px;
@@ -86,14 +88,13 @@
     color: var(--text);
     font: 12px var(--font-mono);
     text-align: left;
-  }
-  li button:enabled {
+    text-decoration: none;
     cursor: pointer;
   }
-  li button:enabled:hover {
+  .row:hover {
     background: var(--surface-2);
   }
-  li button:focus-visible {
+  .row:focus-visible {
     outline: 2px solid var(--declare);
     outline-offset: -2px;
   }

@@ -25,10 +25,10 @@ use wyrd_spec::ids::{CardName, CardUid};
 use wyrd_spec::query::MetadataQuery;
 use wyrd_spec::reference::CardRef;
 use wyrd_spec::registry::{
-    CardDeclarationOutcome, CardInventoryResponse, CardLifecycleStatus, CardLookupItem,
-    CardLookupRequest, CardSummary, DeclarationOutcomeKind, DeclarationReceipt, ListCardsRequest,
-    ListCardsResponse, ListRepositoriesRequest, RelatedCardsRequest, RelatedDirection,
-    RepositoryEntry, RepositoryShow,
+    CardDeclarationOutcome, CardInventoryResponse, CardLifecycleStatus, CardListOrder,
+    CardLookupItem, CardLookupRequest, CardSummary, DeclarationOutcomeKind, DeclarationReceipt,
+    ListCardsRequest, ListCardsResponse, ListRepositoriesRequest, RelatedCardsRequest,
+    RelatedDirection, RepositoryEntry, RepositoryShow,
 };
 
 use wyrd_client::state::{ConfigureOptions, DeclareOptions, TelemetryFlushFailure, WyrdState};
@@ -2673,6 +2673,8 @@ struct RegistryListQuery {
     limit: Option<i32>,
     /// Optional opaque continuation cursor.
     cursor: Option<String>,
+    /// Optional page order: `registration_asc` or `version_desc`.
+    order: Option<String>,
 }
 
 /// Normalizes the public Python list boundary before registry access.
@@ -2696,6 +2698,7 @@ impl RegistryListQuery {
                         | "include_prerelease"
                         | "limit"
                         | "cursor"
+                        | "order"
                 ) {
                     return Err(pyo3::exceptions::PyTypeError::new_err(format!(
                         "list() got an unexpected keyword argument '{key}'"
@@ -2712,6 +2715,7 @@ impl RegistryListQuery {
                 .unwrap_or(false),
             limit: Self::optional_i32(kwargs, "limit")?,
             cursor: RegistryGetQuery::optional_string(kwargs, "cursor")?,
+            order: RegistryGetQuery::optional_string(kwargs, "order")?,
         })
     }
 
@@ -2875,6 +2879,7 @@ fn list_registry(
         include_prerelease: query.include_prerelease,
         limit: query.limit,
         cursor: query.cursor,
+        order: query.order.as_deref().map(parse_list_order).transpose()?,
     };
     crate::trace::block_on(py, registry.list(request))
         .map(PyCardList::from)
@@ -3920,6 +3925,19 @@ fn parse_version(value: &str) -> CardPyResult<VersionBlock> {
 fn parse_lifecycle_status(value: &str) -> CardPyResult<CardLifecycleStatus> {
     serde_json::from_value(serde_json::Value::String(value.to_ascii_lowercase()))
         .map_err(|_| WyrdPyError::validation(format!("unknown Card lifecycle status: {value}")))
+}
+
+/// Parses a Python `list(order=...)` value into the wire list order.
+///
+/// # Errors
+///
+/// Returns a validation error for an order the server does not define.
+fn parse_list_order(value: &str) -> CardPyResult<CardListOrder> {
+    serde_json::from_value(serde_json::Value::String(value.to_owned())).map_err(|_| {
+        WyrdPyError::validation(format!(
+            "unknown Card list order: {value}; expected registration_asc or version_desc"
+        ))
+    })
 }
 
 /// Builds the exact Card reference, including UID, for a list summary.

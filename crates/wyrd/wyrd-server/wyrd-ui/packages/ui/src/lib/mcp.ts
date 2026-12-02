@@ -11,6 +11,7 @@ function tool(request: WireRequest): { name: string; arguments: Record<string, u
   const { op, ...rest } = request;
   switch (op) {
     case 'cards.get_by_ref':
+      return { name: 'cards.get', arguments: rest, value: ({ card, created_at, updated_at }) => ({ card, created_at, updated_at }) };
     case 'cards.get_by_uid':
       return { name: 'cards.get', arguments: rest, value: (content) => content.card };
     case 'github.get_connection':

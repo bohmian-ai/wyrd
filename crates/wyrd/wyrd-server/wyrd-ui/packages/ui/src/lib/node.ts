@@ -3,7 +3,7 @@
  * principal or forwarded browser session. Server-only; the client holds the credential.
  */
 import { Bifrost, Cards, GithubConnection, WyrdError, verify, type WyrdClient } from 'wyrd-ai';
-import { wyrdProblem, type Executor, type Problem, type WireRequest, type WireResult } from './contract.js';
+import { wyrdProblem, type CardRead, type Executor, type Problem, type WireRequest, type WireResult } from './contract.js';
 
 /** A `/v1` response that refused the read, carrying its problem. */
 class Refused extends Error {
@@ -51,8 +51,15 @@ export function nodeExecutor(client: WyrdClient, get: (path: string) => Promise<
 
   async function read(request: WireRequest, signal?: AbortSignal): Promise<unknown> {
     switch (request.op) {
-      case 'cards.get_by_ref':
-        return (await cards()).get(request.card_ref);
+      case 'cards.get_by_ref': {
+        // The exact read's response, whose registration time the SDK's Card envelope drops.
+        const { kind, name, version, uid } = request.card_ref;
+        const response = await get(`/cards/by-ref?${new URLSearchParams({ kind, name, version })}`);
+        if (!response.ok) throw new Refused(await refusal(response));
+        const read = (await response.json()) as CardRead;
+        if (uid && read.card.metadata.uid !== uid) throw new Refused(wyrdProblem('notFound', `${kind}/${name}@${version} is not the Card ${uid}`));
+        return read;
+      }
       case 'cards.list': {
         const { op: _, ...query } = request;
         return (await cards()).list(query, { signal });

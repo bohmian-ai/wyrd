@@ -121,9 +121,20 @@ export interface TableListing {
 /** A table description as JSON carries it: the exact table version stays the server's decimal string. */
 export type TableDescriptionWire = Omit<TableDescription, 'table_version'> & { readonly table_version: string };
 
+/**
+ * One exact Card as the server's exact read returns it: the envelope and its
+ * server-recorded registration and update times, which the envelope itself
+ * does not carry.
+ */
+export interface CardRead {
+  readonly card: RegisteredCard;
+  readonly created_at: string;
+  readonly updated_at: string;
+}
+
 /** The response each read produces, keyed by its operation. */
 export interface WireResponses {
-  'cards.get_by_ref': RegisteredCard;
+  'cards.get_by_ref': CardRead;
   'cards.list': ListCardsResponse;
   'cards.list_artifacts': ArtifactInventoryResponse;
   'bifrost.query': QueryResult;
@@ -198,4 +209,17 @@ export interface ActionProps {
   readonly actions?: Readonly<Record<string, ActionState>>;
   /** Receives each typed intent; absent, the component's actions are unavailable. */
   readonly onaction?: (intent: ActionIntent) => void;
+}
+
+/** The URL a routing host gives a navigation intent, or undefined where it routes none. */
+export type IntentLink = (intent: ActionIntent) => string | undefined;
+
+/**
+ * How a component renders one navigation: a real link where the host's
+ * `link` routes the intent, so the browser preloads it on hover, else a
+ * button that emits it to `onaction`.
+ */
+export function navigation(intent: ActionIntent, link: IntentLink | undefined, onaction: ActionProps['onaction'], disabled = false) {
+  const href = link?.(intent);
+  return href ? { tag: 'a', attrs: { href } } : { tag: 'button', attrs: { type: 'button', disabled: disabled || !onaction, onclick: () => onaction?.(intent) } };
 }

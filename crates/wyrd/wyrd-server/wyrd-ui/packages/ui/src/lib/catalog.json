@@ -499,7 +499,7 @@
       ]
     },
     "CardHeader": {
-      "description": "An exact Card version: name, kind, version select, status, uid copy, tabs, and the primary action.",
+      "description": "An exact Card version: name, kind, lifecycle status, uid copy, tabs, the primary action and, once opened, a chooser of one page of its family's versions, highest SemVer precedence first.",
       "input": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "type": "object",
@@ -577,6 +577,17 @@
           "tab": {
             "type": "string",
             "minLength": 1
+          },
+          "chooser": {
+            "type": "object",
+            "properties": {
+              "cursor": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 1000
+              }
+            },
+            "additionalProperties": false
           }
         },
         "required": [
@@ -650,6 +661,23 @@
             "required": [
               "card_ref"
             ],
+            "additionalProperties": false
+          },
+          "completion": "host-navigation"
+        },
+        {
+          "name": "card.versions",
+          "description": "Show this page of the Card family's versions, continuing from a server cursor; absent, the first page. Back returns to the page before.",
+          "input": {
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "type": "object",
+            "properties": {
+              "cursor": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 1000
+              }
+            },
             "additionalProperties": false
           },
           "completion": "host-navigation"
@@ -999,7 +1027,7 @@
       "emits": []
     },
     "RelationshipList": {
-      "description": "An exact Card's server-derived relationships: each exact outbound Card reference, then one page of the readable Cards referencing it, paged by server cursor.",
+      "description": "An exact Card's server-derived relationships: each exact outbound Card reference, then one page of the readable Cards referencing it, of the given kinds when named, paged by server cursor.",
       "input": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "type": "object",
@@ -1056,6 +1084,29 @@
             "type": "string",
             "minLength": 1,
             "maxLength": 1000
+          },
+          "kinds": {
+            "minItems": 1,
+            "maxItems": 13,
+            "type": "array",
+            "items": {
+              "type": "string",
+              "enum": [
+                "Data",
+                "Model",
+                "Artifact",
+                "Experiment",
+                "Prompt",
+                "Agent",
+                "Mcp",
+                "Service",
+                "Audit",
+                "Verifier",
+                "Trigger",
+                "Operator",
+                "Repository"
+              ]
+            }
           }
         },
         "required": [
@@ -1335,7 +1386,7 @@
       "emits": []
     },
     "UsedBy": {
-      "description": "One page of the readable Agents whose spec references an exact Prompt, from its server-derived inbound relationships, with each Agent's execution route and referencing Services, paged by server cursor.",
+      "description": "One page of the exact readable Agents whose spec references an exact Prompt, from its server-derived inbound relationships, paged by server cursor.",
       "input": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "type": "object",
@@ -1479,7 +1530,7 @@
       ]
     },
     "VersionDiff": {
-      "description": "The authored differences between two registered versions of one Prompt: provider, model, system text, messages, settings, response format and derived variables.",
+      "description": "One page of a Prompt family's versions, highest SemVer precedence first, and, once the reader chooses one, the authored differences from that exact version: provider, model, system text, messages, settings, response format and derived variables.",
       "input": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "type": "object",
@@ -1518,9 +1569,18 @@
             ],
             "additionalProperties": false
           },
+          "cursor": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 1000
+          },
           "otherVersion": {
             "type": "string",
             "pattern": "^\\d+\\.\\d+\\.\\d+(?:-[0-9A-Za-z.-]+)?(?:\\+[0-9A-Za-z.-]+)?$"
+          },
+          "otherUid": {
+            "type": "string",
+            "minLength": 1
           }
         },
         "required": [
@@ -1530,7 +1590,6 @@
       },
       "states": [
         "populated",
-        "empty",
         "denied",
         "error",
         "loading"
@@ -1538,7 +1597,7 @@
       "emits": [
         {
           "name": "prompt.compare",
-          "description": "Compare the Prompt with this other registered version.",
+          "description": "Compare the Prompt with this other exact registered version, by its UID when given.",
           "input": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
@@ -1546,11 +1605,32 @@
               "other_version": {
                 "type": "string",
                 "pattern": "^\\d+\\.\\d+\\.\\d+(?:-[0-9A-Za-z.-]+)?(?:\\+[0-9A-Za-z.-]+)?$"
+              },
+              "other_uid": {
+                "type": "string",
+                "minLength": 1
               }
             },
             "required": [
               "other_version"
             ],
+            "additionalProperties": false
+          },
+          "completion": "host-navigation"
+        },
+        {
+          "name": "card.versions",
+          "description": "Show this page of the Card family's versions, continuing from a server cursor; absent, the first page. Back returns to the page before.",
+          "input": {
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "type": "object",
+            "properties": {
+              "cursor": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 1000
+              }
+            },
             "additionalProperties": false
           },
           "completion": "host-navigation"
@@ -1916,7 +1996,7 @@
       ]
     },
     "RepositoryPolicy": {
-      "description": "One exact Repository Card version: whether it is the selected policy, GitHub access, automatic verification, its exact Verifier bindings and its read-only declaration as Card YAML or a wyrd.toml projection.",
+      "description": "One exact Repository Card version: whether it is the selected policy, GitHub access and automatic verification from its server-derived status, its exact Verifier bindings, its read-only declaration as Card YAML or a wyrd.toml projection and, once opened, a chooser of one page of its versions, highest SemVer precedence first.",
       "input": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "type": "object",
@@ -1961,6 +2041,17 @@
               "yaml",
               "toml"
             ]
+          },
+          "chooser": {
+            "type": "object",
+            "properties": {
+              "cursor": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 1000
+              }
+            },
+            "additionalProperties": false
           }
         },
         "required": [
@@ -2034,6 +2125,23 @@
             "required": [
               "card_ref"
             ],
+            "additionalProperties": false
+          },
+          "completion": "host-navigation"
+        },
+        {
+          "name": "card.versions",
+          "description": "Show this page of the Card family's versions, continuing from a server cursor; absent, the first page. Back returns to the page before.",
+          "input": {
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "type": "object",
+            "properties": {
+              "cursor": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 1000
+              }
+            },
             "additionalProperties": false
           },
           "completion": "host-navigation"

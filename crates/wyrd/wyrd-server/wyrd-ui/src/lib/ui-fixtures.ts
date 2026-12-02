@@ -46,6 +46,10 @@ export const day: QueryResult = {
 };
 export const timeseries: ChartInput = { type: 'timeseries', title: 'Latency', sql: 'SELECT at, model, p95 FROM t WHERE at >= $1::timestamptz AND at < $2::timestamptz', unit: 'ms', x: 'at', y: ['p95'], series: 'model' };
 export const card = { kind: 'Model', name: 'ranker', version: '1.4.2' } as const satisfies CardRef;
+/** When the fixture executor's exact Card reads say each Card was registered. */
+export const REGISTERED = '2026-10-19T14:02:00Z';
+/** An exact Card read's answer: the Card and its server-recorded times. */
+export const exact = (card: RegisteredCard) => ({ card, created_at: REGISTERED, updated_at: REGISTERED });
 export const registered = {
   apiVersion: 'wyrd/v1',
   kind: 'Model',
@@ -476,6 +480,7 @@ function emptied(value: unknown): unknown {
   if ('rows' in object) return { ...(object as unknown as QueryResult), rows: [], terminal: terminal(0) };
   if ('items' in object) return { items: [], next_cursor: null };
   if ('artifacts' in object) return { artifacts: [] };
+  if ('card' in object && 'created_at' in object) return { ...object, card: emptied(object.card) };
   if ('metadata' in object) return { ...object, relationships: { outbound_refs: [] }, status: { phase: 'active', prompt: { variables: [], media_variables: [] } } };
   return value;
 }
@@ -840,6 +845,12 @@ export function repositoryListing(
   return { items: kept.slice(0, request.limit ?? 50), next_cursor: null, total: rows.length, undeclared_included: undeclaredIncluded };
 }
 
+/** One family's summaries in the order a `cards.list` request asks for: registration order, or highest version first. */
+function inOrder(request: { order?: string | null }, items: { version: string }[]): never[] {
+  const ordered = request.order === 'version_desc' ? items.toSorted((a, b) => b.version.localeCompare(a.version, undefined, { numeric: true })) : items;
+  return ordered as never[];
+}
+
 /** An executor serving the fixtures above, for views rendered without a server. */
 export const fixtureExecutor: Executor = {
   run: (requests) =>
@@ -848,7 +859,7 @@ export const fixtureExecutor: Executor = {
         switch (request.op) {
           case 'cards.get_by_ref': {
             const found = cardByRef(request.card_ref);
-            return found ? { ok: true, value: found } : { ok: false, problem: notFound };
+            return found ? { ok: true, value: exact(found) } : { ok: false, problem: notFound };
           }
           case 'cards.lookup':
             return { ok: true, value: lookup(request) };
@@ -861,16 +872,19 @@ export const fixtureExecutor: Executor = {
               return {
                 ok: true,
                 value: {
-                  items: Object.values(repositories)
-                    .filter((each) => request.name == null || each.metadata.name === request.name)
-                    .map((each) => summary(each.metadata.version ?? '', 'active', 'Repository', each.metadata.name)),
+                  items: inOrder(
+                    request,
+                    Object.values(repositories)
+                      .filter((each) => request.name == null || each.metadata.name === request.name)
+                      .map((each) => summary(each.metadata.version ?? '', 'active', 'Repository', each.metadata.name))
+                  ),
                   next_cursor: null
                 }
               };
             if (request.kind === 'Prompt' && request.name === PROMPT.name)
-              return { ok: true, value: { items: [summary('1.0.0', 'active', 'Prompt', PROMPT.name), summary('1.1.0', 'active', 'Prompt', PROMPT.name)], next_cursor: null } };
+              return { ok: true, value: { items: inOrder(request, [summary('1.0.0', 'active', 'Prompt', PROMPT.name), summary('1.1.0', 'active', 'Prompt', PROMPT.name)]), next_cursor: null } };
             if (request.kind === 'Verifier' && request.name === VERIFIER.name)
-              return { ok: true, value: { items: [summary('1.0.0', 'active', 'Verifier', VERIFIER.name), summary('1.1.0', 'active', 'Verifier', VERIFIER.name)], next_cursor: null } };
+              return { ok: true, value: { items: inOrder(request, [summary('1.0.0', 'active', 'Verifier', VERIFIER.name), summary('1.1.0', 'active', 'Verifier', VERIFIER.name)]), next_cursor: null } };
             if (request.kind === 'Verifier' && request.name == null)
               return {
                 ok: true,

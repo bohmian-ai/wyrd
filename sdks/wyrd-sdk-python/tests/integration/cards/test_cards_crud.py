@@ -141,6 +141,27 @@ def test_prompt_cards_declare_get_list_resolve_latest_and_delete(cards: Cards) -
     assert deleted.value.code == "WYRD_REGISTRY_404_CARD_NOT_FOUND"
 
 
+def test_prompt_versions_page_highest_precedence_first(cards: Cards) -> None:
+    name = "ordered-prompt"
+    for version in ("1.0.0", "1.10.0", "1.2.0-beta.1", "1.2.0"):
+        cards.declare(
+            PromptCard(Prompt.openai_chat("gpt-4o", messages="Hi"), name=name, version=version)
+        )
+
+    first = cards.prompt.list(name=name, order="version_desc", include_prerelease=True, limit=3)
+    assert [item.version for item in first.items] == ["1.10.0", "1.2.0", "1.2.0-beta.1"]
+    assert first.next_cursor is not None
+    rest = cards.prompt.list(
+        name=name, order="version_desc", include_prerelease=True, limit=3, cursor=first.next_cursor
+    )
+    assert [item.version for item in rest.items] == ["1.0.0"]
+    assert rest.next_cursor is None
+
+    with pytest.raises(WyrdError) as unnamed:
+        cards.prompt.list(order="version_desc")
+    assert unnamed.value.code == "WYRD_SPEC_400_VALIDATION"
+
+
 def test_data_card_custom_interface_get_requires_interface_and_downloads_no_artifacts(
     cards: Cards,
 ) -> None:

@@ -34,7 +34,7 @@ export const GET: RequestHandler = async (event) => {
   if ('code' in rail) return refuse(rail);
   const { where, where_sql } = rail.input as FacetRailInput;
   return untilDeparted(event, async (signal) => {
-    const context = { executor: nodeExecutor(session.client()), range: range.data, signal };
+    const context = { executor: nodeExecutor(session.client(), (path) => session.api('GET', path)), range: range.data, signal };
     const mode = ['keys', 'cadence', 'chart'].find((each) => url.searchParams.has(each));
     if (mode) {
       const series = listInputs(readState(url.searchParams)).series;

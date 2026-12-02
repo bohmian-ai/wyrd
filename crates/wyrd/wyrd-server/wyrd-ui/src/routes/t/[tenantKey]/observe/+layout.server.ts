@@ -37,7 +37,7 @@ export const load: LayoutServerLoad = async ({ locals, url, request, depends, is
   const applied = RangeSchema.safeParse(appliedRange(state));
   if (!applied.success) return { range: undefined, observe: { problem: inputProblem('Observe', applied.error.issues[0]) } };
   const range = resolveRange(applied.data);
-  const context: LoadContext = { executor: nodeExecutor(session.client()), range, signal: request.signal };
+  const context: LoadContext = { executor: nodeExecutor(session.client(), (path) => session.api('GET', path)), range, signal: request.signal };
   const inputs = listInputs(state);
   const rail = validatePanel('FacetRail', inputs.facets);
   if ('code' in rail) return { range, observe: { problem: rail } };

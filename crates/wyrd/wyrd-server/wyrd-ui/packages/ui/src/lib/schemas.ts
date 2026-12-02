@@ -91,7 +91,10 @@ export const ChartInputSchema = z.discriminatedUnion('type', [
   z.object({ type: z.literal('table'), ...chartFields }).strict()
 ]);
 
-/** The input of `CardHeader`: one exact Card plus the host's tabs. */
+/** A `cards.list` version-page continuation: the opaque `next_cursor` of the page before. */
+const versionCursor = z.string().min(1).max(1000);
+
+/** The input of `CardHeader`: one exact Card plus the host's tabs; `chooser` opens the version chooser on its page, absent `cursor` the first. */
 export const CardHeaderInputSchema = z
   .object({
     cardRef: CardRefSchema,
@@ -99,7 +102,8 @@ export const CardHeaderInputSchema = z
       .array(z.object({ id: z.string().min(1), label: z.string().min(1) }).strict())
       .max(12)
       .optional(),
-    tab: z.string().min(1).optional()
+    tab: z.string().min(1).optional(),
+    chooser: z.object({ cursor: versionCursor.optional() }).strict().optional()
   })
   .strict();
 
@@ -142,6 +146,12 @@ const relatedCursor = z.string().min(1).max(1000);
 /** The input of a related-Card panel: its exact Card and the page; absent `cursor` is the first page. */
 const relatedPage = <T extends z.ZodRawShape>(schema: z.ZodObject<T>) => schema.extend({ cursor: relatedCursor.optional() }).strict();
 
+/** The input of `RelationshipList`: its exact Card, the page and, when given, the only kinds of referencing Cards it lists. */
+export const RelationshipListInputSchema = CardDetailInputSchema.extend({
+  cursor: relatedCursor.optional(),
+  kinds: z.array(z.enum(CARD_KINDS)).min(1).max(CARD_KINDS.length).optional()
+}).strict();
+
 /** Show the next page of a related-Card panel. */
 const moreRelated = {
   description: "Show the next page of related Cards, continuing from this page's server cursor; Back returns to this one.",
@@ -161,9 +171,13 @@ const repositoryFilters = {
 /** The input of `RepositoryIndex`: the search text, the Show choice and the page. */
 export const RepositoryIndexInputSchema = z.object(repositoryFilters).strict();
 
-/** The input of `RepositoryPolicy`: one exact Repository Card and which declaration text to show. */
+/** The input of `RepositoryPolicy`: one exact Repository Card, which declaration text to show and, when open, the version chooser's page. */
 export const RepositoryPolicyInputSchema = z
-  .object({ cardRef: CardRefSchema.extend({ kind: z.literal('Repository') }), declaration: z.enum(['yaml', 'toml']).optional() })
+  .object({
+    cardRef: CardRefSchema.extend({ kind: z.literal('Repository') }),
+    declaration: z.enum(['yaml', 'toml']).optional(),
+    chooser: z.object({ cursor: versionCursor.optional() }).strict().optional()
+  })
   .strict();
 
 /** A pull request's provider identity: the provider web host and the stable base repository id. */
@@ -219,11 +233,24 @@ export const ExecutionInputSchema = z
   })
   .strict();
 
-/** The input of `VersionDiff`: one exact Prompt and another registered version; absent, the version before it. */
+/**
+ * The input of `VersionDiff`: one exact Prompt, the page of its versions
+ * (absent `cursor` is the first) and, once the reader chose one, the exact
+ * counterpart to compare with, by its own UID when known. Absent, nothing
+ * is compared.
+ */
 export const VersionDiffInputSchema = z
-  .object({ cardRef: promptRef, otherVersion: exactVersion.optional() })
+  .object({ cardRef: promptRef, cursor: versionCursor.optional(), otherVersion: exactVersion.optional(), otherUid: z.string().min(1).optional() })
   .strict()
+  .refine((input) => input.otherUid === undefined || input.otherVersion !== undefined, { message: 'names the counterpart chosen by otherVersion', path: ['otherUid'] })
   .refine((input) => input.otherVersion !== input.cardRef.version, { message: 'must differ from cardRef.version', path: ['otherVersion'] });
+
+/** Show one page of a Card family's versions. */
+const moreVersions = {
+  description: "Show this page of the Card family's versions, continuing from a server cursor; absent, the first page. Back returns to the page before.",
+  input: z.object({ cursor: versionCursor.optional() }).strict(),
+  completion: 'host-navigation'
+} as const;
 
 /** Open one exact Card version. */
 const openCard = {
@@ -621,7 +648,7 @@ export const components = {
   },
   CardHeader: {
     description:
-      'An exact Card version: name, kind, version select, status, uid copy, tabs, and the primary action.',
+      'An exact Card version: name, kind, lifecycle status, uid copy, tabs, the primary action and, once opened, a chooser of one page of its family\'s versions, highest SemVer precedence first.',
     input: CardHeaderInputSchema,
     states: ['populated', 'denied', 'error', 'loading'],
     emits: {
@@ -630,6 +657,7 @@ export const components = {
         input: z.object({ card_ref: CardRefSchema }).strict(),
         completion: 'host-navigation'
       },
+      'card.versions': moreVersions,
       'card.tab': {
         description: 'Show one of the host-supplied tabs.',
         input: z.object({ tab: z.string().min(1) }).strict(),
@@ -669,8 +697,9 @@ export const components = {
     emits: {}
   },
   RelationshipList: {
-    description: "An exact Card's server-derived relationships: each exact outbound Card reference, then one page of the readable Cards referencing it, paged by server cursor.",
-    input: relatedPage(CardDetailInputSchema),
+    description:
+      "An exact Card's server-derived relationships: each exact outbound Card reference, then one page of the readable Cards referencing it, of the given kinds when named, paged by server cursor.",
+    input: RelationshipListInputSchema,
     states: ['populated', 'empty', 'denied', 'error', 'loading'],
     emits: { 'card.open': openCard, 'related.more': moreRelated }
   },
@@ -695,22 +724,23 @@ export const components = {
   },
   UsedBy: {
     description:
-      "One page of the readable Agents whose spec references an exact Prompt, from its server-derived inbound relationships, with each Agent's execution route and referencing Services, paged by server cursor.",
+      'One page of the exact readable Agents whose spec references an exact Prompt, from its server-derived inbound relationships, paged by server cursor.',
     input: relatedPage(PromptInputSchema),
     states: ['populated', 'empty', 'denied', 'error', 'loading'],
     emits: { 'card.open': openCard, 'related.more': moreRelated }
   },
   VersionDiff: {
     description:
-      'The authored differences between two registered versions of one Prompt: provider, model, system text, messages, settings, response format and derived variables.',
+      "One page of a Prompt family's versions, highest SemVer precedence first, and, once the reader chooses one, the authored differences from that exact version: provider, model, system text, messages, settings, response format and derived variables.",
     input: VersionDiffInputSchema,
-    states: ['populated', 'empty', 'denied', 'error', 'loading'],
+    states: ['populated', 'denied', 'error', 'loading'],
     emits: {
       'prompt.compare': {
-        description: 'Compare the Prompt with this other registered version.',
-        input: z.object({ other_version: exactVersion }).strict(),
+        description: 'Compare the Prompt with this other exact registered version, by its UID when given.',
+        input: z.object({ other_version: exactVersion, other_uid: z.string().min(1).optional() }).strict(),
         completion: 'host-navigation'
-      }
+      },
+      'card.versions': moreVersions
     }
   },
   VerifierDefinition: {
@@ -741,11 +771,12 @@ export const components = {
   },
   RepositoryPolicy: {
     description:
-      "One exact Repository Card version: whether it is the selected policy, GitHub access, automatic verification, its exact Verifier bindings and its read-only declaration as Card YAML or a wyrd.toml projection.",
+      "One exact Repository Card version: whether it is the selected policy, GitHub access and automatic verification from its server-derived status, its exact Verifier bindings, its read-only declaration as Card YAML or a wyrd.toml projection and, once opened, a chooser of one page of its versions, highest SemVer precedence first.",
     input: RepositoryPolicyInputSchema,
     states: ['populated', 'denied', 'error', 'loading'],
     emits: {
       'card.version': { description: 'View another exact version of this Repository; selection does not change.', input: z.object({ card_ref: CardRefSchema }).strict(), completion: 'host-navigation' },
+      'card.versions': moreVersions,
       'card.open': openCard,
       'repository.declaration': { description: 'Show the declaration as Card YAML or as a wyrd.toml projection.', input: z.object({ declaration: z.enum(['yaml', 'toml']) }).strict(), completion: 'host-navigation' },
       'connection.open': openConnection
@@ -933,7 +964,7 @@ export type CardHeaderInput = z.infer<typeof CardHeaderInputSchema>;
 export type CardInventoryInput = z.infer<typeof CardInventoryInputSchema>;
 /** A validated exact-Card detail input. */
 export type CardDetailInput = z.infer<typeof CardDetailInputSchema>;
-export type RelationshipListInput = z.infer<ReturnType<typeof relatedPage<typeof CardDetailInputSchema.shape>>>;
+export type RelationshipListInput = z.infer<typeof RelationshipListInputSchema>;
 /** A validated `CardFacts` input. */
 export type CardFactsInput = z.infer<typeof CardFactsInputSchema>;
 /** A validated `RepositoryIndex` input. */

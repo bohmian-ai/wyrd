@@ -28,6 +28,7 @@ use wyrd_sql::queries::cards::{
     CardLookupRow, InboundSource, RelatedQuery, RepositoryListQuery, list_repositories,
     lookup_cards, related_cards,
 };
+use wyrd_sql::row_types::cards::CardSummaryRow;
 
 use crate::audit;
 use crate::components::auth::Caller;
@@ -153,7 +154,7 @@ fn lookup_item(row: CardLookupRow, include_spec: bool) -> Result<CardLookupItem,
         })
         .transpose()?;
     Ok(CardLookupItem {
-        card: summary_from_row(&row.card)?,
+        card: summary_from_row(&CardSummaryRow::from(&row.card))?,
         spec: include_spec.then_some(row.card.spec),
         inbound_refs,
         more_inbound,

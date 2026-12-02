@@ -337,6 +337,7 @@ async fn a_listed_service_names_its_description() {
         include_prerelease: false,
         limit: None,
         cursor: None,
+        order: None,
     };
 
     let desk = cards
@@ -972,6 +973,7 @@ async fn flat_card_identity_round_trip() {
             include_prerelease: false,
             limit: None,
             cursor: None,
+            order: None,
         })
         .await
         .expect("the desk lists");

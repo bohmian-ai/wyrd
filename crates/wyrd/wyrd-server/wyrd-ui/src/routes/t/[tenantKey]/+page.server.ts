@@ -56,7 +56,7 @@ export const load: PageServerLoad = async ({ locals, request }) => {
   const families = [...newest.values()].sort((a, b) => Date.parse(b.created_at) - Date.parse(a.created_at));
   const shown = families.slice(0, HOME_SERVICES);
   const uids = shown.map((card) => card.card_uid);
-  const verificationRead = readVerification(context, window, { by: { workload: uids } });
+  const verificationRead = readVerification(context, window, uids);
   const attentionRead = verificationRead.then((read) => (read.state === 'populated' ? actions(context, read.data.attention, shown) : read.state === 'empty' ? { ...read, data: [] } : read));
   const [{ query: verificationQuery, ...verification }, { query: activityQuery, ...activity }, attention, inventoryResult, observe] = await Promise.all([
     verificationRead,

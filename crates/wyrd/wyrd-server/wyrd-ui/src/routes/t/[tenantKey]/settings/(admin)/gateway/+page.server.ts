@@ -72,7 +72,7 @@ export const load: PageServerLoad = async ({ locals, url, request, parent }) => 
   const session = locals.browserSession ?? reject('unauthenticated');
   const param = url.searchParams.get('tab');
   const tab: Tab = TABS.includes(param as Tab) ? (param as Tab) : 'overview';
-  const executor = () => nodeExecutor(session.client());
+  const executor = () => nodeExecutor(session.client(), (path) => session.api('GET', path));
   const now = Date.now();
 
   if (tab === 'overview') {

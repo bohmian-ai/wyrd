@@ -352,11 +352,11 @@
       <h2>CardHeader</h2>
       <CardHeader
         input={{ cardRef: card, tabs: [{ id: 'overview', label: 'Overview' }, { id: 'runs', label: 'Runs' }] }}
-        result={{ state: 'populated', data: { card: registered, versions } }}
+        result={{ state: 'populated', data: { card: registered, registered: '2026-10-19T14:02:00Z', versions } }}
         {actions}
         {onaction}
       />
-      <CardHeader input={{ cardRef: card }} result={{ state: 'populated', data: { card: registered, versions: { state: 'denied', problem: denied } } }} />
+      <CardHeader input={{ cardRef: card }} result={{ state: 'populated', data: { card: registered, registered: '2026-10-19T14:02:00Z', versions: { state: 'denied', problem: denied } } }} />
       <CardHeader input={{ cardRef: card }} result={{ state: 'loading' }} />
       <CardHeader input={{ cardRef: card }} result={{ state: 'denied', problem: denied }} />
 

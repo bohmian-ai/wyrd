@@ -30,7 +30,7 @@ export const GET: RequestHandler = async (event) => {
     rails.push(rail.input as FacetRailInput);
   }
   const range = resolveRange(applied.data);
-  const context = { executor: nodeExecutor(session.client()), range };
+  const context = { executor: nodeExecutor(session.client(), (path) => session.api('GET', path)), range };
   if (params.get('charts') === '0') return json(await untilDeparted(event, (signal) => verifySupport(state.where, rails, { ...context, signal }, false)));
   return json(await untilDeparted(event, (signal) => verifySupport(state.where, rails, { ...context, signal })));
 };

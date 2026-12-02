@@ -1,10 +1,12 @@
 import {
+  CARD_KINDS,
   CardRefSchema,
   loadAgentPrompts,
   loadPanel,
   readCard,
+  readVersions,
+  resolveRange,
   wyrdProblem,
-  type AgentPromptsProps,
   type ArtifactTableProps,
   type CardFactsProps,
   type CardHeaderProps,
@@ -21,8 +23,8 @@ import {
 } from 'wyrd-ai-ui/loaders';
 import { nodeExecutor } from 'wyrd-ai-ui/node';
 import { reject } from '$lib/server/auth/session';
-import { CARD_TABS, PROMPT_TABS, SERVICE_TABS, SUBJECT_TABS, VERIFIER_TABS } from '$lib/cards-host';
-import { loadServiceSections, serviceSelection, type ServiceSelection } from '$lib/service-host';
+import { CARD_TABS, PROMPT_TABS, SERVICE_TABS, SUBJECT_TABS, VERIFIER_TABS, readDetail } from '$lib/cards-host';
+import { SERVICE_WINDOW, serviceBindings, serviceSelection, type ServiceSelection } from '$lib/service-host';
 import { act, call, settle } from '$lib/server/admin';
 import type { BrowserSession } from '$lib/server/auth/browser-sessions';
 import { safeProblem, upstreamProblem } from '$lib/server/problem';
@@ -33,16 +35,26 @@ import { fail, redirect } from '@sveltejs/kit';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { loadSubjectSections } from '$lib/subject-host';
+import { subjectRanges } from '$lib/subject-host';
 import type { Actions, PageServerLoad } from './$types';
+
+/** The kinds of referencing Cards a page's Relationships lists, when another panel already lists the rest. */
+const OTHER_INBOUND: Partial<Record<RegisteredCard['kind'], readonly RegisteredCard['kind'][]>> = {
+  // A Prompt's Used by lists its Agents.
+  Prompt: CARD_KINDS.filter((kind) => kind !== 'Agent'),
+  // A Verifier's Runs on lists the Agents and Services binding it.
+  Verifier: CARD_KINDS.filter((kind) => kind !== 'Agent' && kind !== 'Service')
+};
 
 /**
  * One exact Card version as this tenant's browser session. The URL must name
  * the exact kind, name and version; a missing or invalid one is a validation
  * problem with no read, never a latest-version lookup. The header's Card
  * read gates every other panel, so a denied or missing Card issues no
- * dependent read; only the selected tab's panels load. An Agent's overview
- * also reads each exact Prompt it references.
+ * dependent read; only the selected tab's panels load. Versions are read one
+ * server-ordered page at a time, only for an open chooser or the Versions
+ * tab; a Prompt's counterpart only once the reader chose one. Overview reads
+ * no telemetry or results: those are links to Observe and Verify.
  */
 export const load: PageServerLoad = async ({ locals, url, request }) => {
   const query = Object.fromEntries(['kind', 'name', 'version', 'uid'].flatMap((key) => (url.searchParams.has(key) ? [[key, url.searchParams.get(key)]] : [])));
@@ -55,47 +67,47 @@ export const load: PageServerLoad = async ({ locals, url, request }) => {
   const kind = cardRef.kind;
   const tabs =
     kind === 'Prompt' ? PROMPT_TABS : kind === 'Verifier' ? VERIFIER_TABS : kind === 'Service' ? SERVICE_TABS : kind === 'Model' || kind === 'Data' ? SUBJECT_TABS : CARD_TABS;
-  const tab = tabs.find((each) => each.id === url.searchParams.get('tab'))?.id ?? 'overview';
-  const compare = url.searchParams.get('compare') ?? undefined;
-  // The page of the overview's related-Card panel (UsedBy, RunsOn or an Agent's Prompts); absent is the first.
-  const related = url.searchParams.get('related') ?? undefined;
-  // The page of the Cards referencing this one in its Relationships; absent is the first.
-  const inbound = url.searchParams.get('inbound') ?? undefined;
+  const state = readDetail(url.searchParams);
+  const tab = tabs.find((each) => each.id === state.tab)?.id ?? 'overview';
   const session = locals.browserSession ?? reject('unauthenticated');
   // Reads the SDK has no method for, such as a Card by UID, go through this session's own `/v1` GET.
   const context = { executor: nodeExecutor(session.client(), (path) => session.api('GET', path)), signal: request.signal };
   const panel = (component: ComponentName, input: object) => loadPanel(component, input, context);
 
-  // The header lists versions after its Card read; every other panel needs only that read, so it starts once the Card is readable.
-  const heading = panel('CardHeader', { cardRef, tabs, tab }) as Promise<CardHeaderProps>;
+  // The header shares the Card read; every other panel needs only that read, so it starts once the Card is readable.
+  const heading = panel('CardHeader', { cardRef, tabs, tab, ...(state.chooser ? { chooser: state.chooser } : {}) }) as Promise<CardHeaderProps>;
   const root = await readCard(cardRef, context);
-  if (root.state !== 'populated') return { cardRef, tab, compare, header: await heading };
+  if (root.state !== 'populated') return { cardRef, tab, state, header: await heading };
   const card = root.data;
   const one = { cardRef };
-  const page = { cardRef, ...(related ? { cursor: related } : {}) };
+  const page = { cardRef, ...(state.related ? { cursor: state.related } : {}) };
   const selection = serviceSelection(card, cardRef.version);
   if (tab === 'charts' && selection) {
     const [header, charts] = await Promise.all([heading, loadCharts(session, card, selection, url.searchParams.get('last'), request.signal)]);
-    return { cardRef, tab, compare, header, charts };
+    return { cardRef, tab, state, header, charts };
   }
   if (tab === 'files') {
     const [header, files] = await Promise.all([heading, panel('ArtifactTable', one) as Promise<ArtifactTableProps>]);
-    return { cardRef, tab, compare, header, files };
+    return { cardRef, tab, state, header, files };
   }
   if (tab === 'yaml') {
     const [header, yaml] = await Promise.all([heading, panel('CardFacts', { cardRef, yaml: true }) as Promise<CardFactsProps>]);
-    return { cardRef, tab, compare, header, yaml };
+    return { cardRef, tab, state, header, yaml };
   }
-  // Only a Prompt compares versions field by field; every other kind's Versions tab lists the header's versions.
-  if (tab === 'versions' && cardRef.kind !== 'Prompt') return { cardRef, tab, compare, header: await heading };
+  // Only a Prompt compares versions field by field; every other kind's Versions tab is one page of the family's versions.
+  if (tab === 'versions' && cardRef.kind !== 'Prompt') {
+    const [header, versions] = await Promise.all([heading, readVersions({ kind: card.kind, name: card.metadata.name }, state.versions, context)]);
+    return { cardRef, tab, state, header, versions };
+  }
   if (tab === 'versions') {
-    const [header, diff] = await Promise.all([heading, panel('VersionDiff', compare ? { cardRef, otherVersion: compare } : one) as Promise<VersionDiffProps | Problem>]);
-    return { cardRef, tab, compare, header, diff };
+    const compared = state.compare ? { otherVersion: state.compare, ...(state.compareUid ? { otherUid: state.compareUid } : {}) } : {};
+    const [header, diff] = await Promise.all([heading, panel('VersionDiff', { cardRef, ...(state.versions ? { cursor: state.versions } : {}), ...compared }) as Promise<VersionDiffProps | Problem>]);
+    return { cardRef, tab, state, header, diff };
   }
-  // The overview's panels run beside the header's version listing; an Agent's behaviour is its Prompts, so one page of them is shown with it.
-  const relationships = panel('RelationshipList', { cardRef, ...(inbound ? { cursor: inbound } : {}) }) as Promise<RelationshipListProps>;
+  const kinds = OTHER_INBOUND[cardRef.kind];
+  const relationships = panel('RelationshipList', { cardRef, ...(state.inbound ? { cursor: state.inbound } : {}), ...(kinds ? { kinds } : {}) }) as Promise<RelationshipListProps>;
   const facts = panel('CardFacts', one) as Promise<CardFactsProps>;
-  const base = async () => ({ cardRef, tab, compare, header: await heading, facts: await facts, relationships: await relationships });
+  const base = async () => ({ cardRef, tab, state, header: await heading, facts: await facts, relationships: await relationships });
   if (cardRef.kind === 'Agent') {
     const [shown, prompts] = await Promise.all([base(), loadAgentPrompts(page, context)]);
     return { ...shown, prompts };
@@ -104,23 +116,19 @@ export const load: PageServerLoad = async ({ locals, url, request }) => {
     const [shown, definition, runsOn] = await Promise.all([base(), panel('VerifierDefinition', one) as Promise<VerifierDefinitionProps>, panel('RunsOn', page) as Promise<RunsOnProps>]);
     return { ...shown, verifier: { definition, runsOn } };
   }
-  if (selection) {
-    const [shown, sections] = await Promise.all([base(), loadServiceSections(context, card, selection)]);
-    return { ...shown, service: { selection, sections } };
-  }
+  if (selection) return { ...(await base()), service: { selection, bindings: serviceBindings(card), range: resolveRange({ last: SERVICE_WINDOW }) } };
   if (cardRef.kind === 'Model' || cardRef.kind === 'Data') {
-    const [shown, subject, artifacts] = await Promise.all([base(), loadSubjectSections(context, card), panel('ArtifactTable', one) as Promise<ArtifactTableProps>]);
-    return { ...shown, subject, artifacts };
+    const [shown, artifacts] = await Promise.all([base(), panel('ArtifactTable', one) as Promise<ArtifactTableProps>]);
+    return { ...shown, artifacts, ...(cardRef.kind === 'Model' ? { ranges: subjectRanges() } : {}) };
   }
   if (cardRef.kind !== 'Prompt') return base();
-  const [shown, messages, variables, usedBy, diff] = (await Promise.all([
-    base(),
-    panel('PromptMessages', one),
-    panel('PromptVariables', one),
-    panel('UsedBy', page),
-    panel('VersionDiff', one)
-  ])) as [Awaited<ReturnType<typeof base>>, PromptMessagesProps, PromptVariablesProps, UsedByProps, VersionDiffProps];
-  return { ...shown, prompt: { messages, variables, usedBy, diff } };
+  const [shown, messages, variables, usedBy] = (await Promise.all([base(), panel('PromptMessages', one), panel('PromptVariables', one), panel('UsedBy', page)])) as [
+    Awaited<ReturnType<typeof base>>,
+    PromptMessagesProps,
+    PromptVariablesProps,
+    UsedByProps
+  ];
+  return { ...shown, prompt: { messages, variables, usedBy } };
 };
 
 /** One `/v1` POST answered as JSON, or its refusal as the safe problem. */

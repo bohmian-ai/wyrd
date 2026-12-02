@@ -1,47 +1,44 @@
 <!--
-  One page of the Agents whose spec references an exact Prompt, each with its
-  execution route and the Services that reference it, and the next page.
+  One page of the exact Agents whose spec references an exact Prompt, and the
+  next page. Each Agent is a real link where the host routes it.
 -->
 <script lang="ts">
-  import type { ActionProps, CardRef } from '../contract.js';
+  import { navigation, type ActionIntent, type ActionProps, type IntentLink } from '../contract.js';
   import type { UsedByProps } from '../cards.js';
   import { fmtCardRef } from '../format.js';
   import ActionNote from './ActionNote.svelte';
   import EmptyState from './EmptyState.svelte';
   import Panel from './Panel.svelte';
 
-  let { input, result, actions = {}, onaction }: UsedByProps & ActionProps = $props();
+  /** `link` is the URL a routing host gives an intent: each navigation is then a real link. Without one, it is a button. */
+  let { input, result, actions = {}, onaction, link }: UsedByProps & ActionProps & { link?: IntentLink } = $props();
 
   const state = $derived(actions['card.open']);
   const more = $derived(actions['related.more']);
-  const disabled = $derived(!onaction || state?.state === 'pending' || state?.state === 'unavailable');
-  const open = (ref: CardRef) => onaction?.({ name: 'card.open', input: { card_ref: ref } });
+  const busy = (each: typeof state) => each?.state === 'pending' || each?.state === 'unavailable';
 </script>
+
+{#snippet nav(intent: ActionIntent, text: string, disabled: boolean, title?: string, extra = '')}{@const to = navigation(intent, link, onaction, disabled)}<svelte:element
+    this={to.tag}
+    class="open {extra}"
+    {title}
+    {...to.attrs}>{text}</svelte:element
+  >{/snippet}
 
 <Panel title="Used by" note="Agents whose spec.prompt references this Card">
   {#if result.state === 'populated'}
     <table>
-      <thead><tr><th>Agent</th><th>Route</th><th>Service</th></tr></thead>
+      <thead><tr><th>Agent</th></tr></thead>
       <tbody>
-        {#each result.data.users as user (fmtCardRef(user.ref))}
-          <tr>
-            <td><button type="button" class="open" {disabled} title={fmtCardRef(user.ref)} onclick={() => open(user.ref)}>{user.ref.name}@{user.ref.version}</button></td>
-            <td class="muted">{user.route.kind === 'wyrd_gateway' ? `wyrd_gateway · ${user.route.deployment}` : 'native'}</td>
-            <td>
-              {#each user.services as service (fmtCardRef(service))}
-                <button type="button" class="open" {disabled} title={fmtCardRef(service)} onclick={() => open(service)}>{service.name}</button>
-              {:else}<span class="muted">—</span>{/each}
-              {#if user.moreServices}<span class="muted">and more</span>{/if}
-            </td>
-          </tr>
+        {#each result.data.users as user (fmtCardRef(user))}
+          <tr><td>{@render nav({ name: 'card.open', input: { card_ref: user } }, `${user.name}@${user.version}`, busy(state), fmtCardRef(user))}</td></tr>
         {/each}
       </tbody>
     </table>
     <ActionNote {state} />
     {#if result.data.next}
-      {@const cursor = result.data.next}
       <ActionNote state={more} />
-      <button type="button" class="open next" disabled={!onaction || more?.state === 'pending'} onclick={() => onaction?.({ name: 'related.more', input: { cursor } })}>Next page</button>
+      {@render nav({ name: 'related.more', input: { cursor: result.data.next } }, 'Next page', more?.state === 'pending', undefined, 'next')}
     {/if}
   {:else if result.state === 'empty'}
     <EmptyState state="empty" title={result.reason} />

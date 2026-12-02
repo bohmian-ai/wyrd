@@ -1,33 +1,28 @@
 <!--
   The main column of one exact Model or Data version's Overview: what the
-  version declares, then what was observed about it. Drift is only what the
-  bound Verifiers reported; telemetry only the records naming this version.
-  An absent report or record is said, never drawn as a zero.
+  version declares, from the Card and its file manifest the page already
+  read. Nothing here reads telemetry or results. A Model links to Verify
+  over its own exact subject and range; a Data Card's Verifiers are in its
+  Relationships, whose definitions link to their results.
 -->
 <script lang="ts">
-  import { EmptyState, Panel, StatusPill, fmtDuration, fmtNumber, fmtShortId, fmtYaml, type ArtifactTableProps } from 'wyrd-ai-ui';
-  import type { RegisteredCard } from 'wyrd-ai-ui/loaders';
+  import { EmptyState, Panel, fmtShortId, fmtYaml, type ArtifactTableProps } from 'wyrd-ai-ui';
+  import type { AbsoluteRange, RegisteredCard } from 'wyrd-ai-ui/loaders';
   import type { CardTypes } from 'wyrd-ai';
-  import { writeDetail } from '$lib/cards-host';
-  import { queryHref, type DriftWindow, type Query } from '$lib/overview';
-  import { DRIFT_WINDOW, TELEMETRY_WINDOW, type SubjectSections } from '$lib/subject-host';
-  import Vitals from '$lib/Vitals.svelte';
+  import { VERIFY_WINDOW } from '$lib/subject-host';
 
   interface Props {
     base: string;
-    /** Where Query returns to: this page. */
-    back: string;
     card: RegisteredCard;
-    sections: SubjectSections | undefined;
     artifacts: ArtifactTableProps;
+    /** The resolved range a Model's Verify link keeps. */
+    verification?: AbsoluteRange;
   }
 
-  let { base, back, card, sections, artifacts }: Props = $props();
+  let { base, card, artifacts, verification }: Props = $props();
 
   const model = $derived(card.kind === 'Model' ? (card.spec as CardTypes.ModelSpec) : undefined);
   const data = $derived(card.kind === 'Data' ? (card.spec as CardTypes.DataSpec) : undefined);
-  const drift = $derived(sections?.drift);
-  const telemetry = $derived(sections?.telemetry);
 
   /** The Model's loader as its interface declares it: the custom loader class, or the framework and its version. */
   const loader = $derived.by(() => {
@@ -38,56 +33,11 @@
       : { name: model.interface.kind, sub: 'framework', version: meta.framework_version };
   });
 
-  /** Each reported feature with its windows oldest first: the reports as the Drift engine recorded them. */
-  const features = $derived.by(() => {
-    if (drift?.state !== 'populated') return [];
-    const byFeature = new Map<string, { feature: string; verifier: string; requirement: string; windows: { at: DriftWindow; score: number | null; threshold: number | null; verdict: string }[] }>();
-    for (const at of [...drift.data].reverse())
-      for (const [feature, report] of Object.entries(at.features)) {
-        const key = `${at.verifier_card_uid}:${at.requirement}:${feature}`;
-        const entry = byFeature.get(key) ?? { feature, verifier: at.verifier_card_uid, requirement: at.requirement, windows: [] };
-        entry.windows.push({ at, ...report });
-        byFeature.set(key, entry);
-      }
-    return [...byFeature.values()];
-  });
-  /** The newest recorded report of every Verifier and requirement that judged `column`, in first-reported order; never one overall verdict. */
-  const latest = (column: string) => features.filter((each) => each.feature === column).map((each) => each.windows.at(-1)!);
-  const verifier = (uid: string) => sections?.verifiers[uid];
-
-  const tone = (verdict: string) => (verdict === 'Drift' || verdict === 'Failed' ? ('danger' as const) : verdict === 'NoDrift' || verdict === 'Passed' ? ('ok' as const) : ('neutral' as const));
-  const score = (value: number | null) => (value === null ? '—' : value.toFixed(3));
-  const method = (window: DriftWindow) => window.method ?? 'drift';
-  const day = (instant: string | null) => (instant ? instant.slice(5, 10) : '—');
-
-  /**
-   * A polyline over the recorded scores in a 160-wide box, nulls skipped, as
-   * the approved plots draw it: the threshold is said beside the plot, never
-   * drawn. A single recorded window is a point at the newest edge, never a
-   * drawn trend.
-   */
-  function plot(windows: readonly { score: number | null }[], height: number) {
-    const scores = windows.flatMap((each) => (each.score === null ? [] : [each.score]));
-    const top = Math.max(...scores, 0) || 1;
-    const y = (value: number) => (height - 4 - (value / top) * (height - 8)).toFixed(1);
-    const step = scores.length > 1 ? 160 / (scores.length - 1) : 0;
-    return {
-      single: scores.length === 1,
-      path: scores.length === 1 ? `M158 ${y(scores[0])} h0.01` : scores.map((value, index) => `${index ? 'L' : 'M'}${(index * step).toFixed(1)} ${y(value)}`).join(' ')
-    };
-  }
-
-  /** A record count, or "—" when that source recorded nothing: an absent source is not a zero. */
-  const recorded = (count: number) => (count ? fmtNumber(count) : '—');
-  const telemetryVitals = $derived(
-    telemetry?.state === 'populated'
-      ? [
-          { label: 'Spans', value: recorded(telemetry.data.spans), sub: telemetry.data.spans ? `${fmtNumber(telemetry.data.errors)} status_code ERROR` : 'traces.spans' },
-          { label: 'p95', value: telemetry.data.p95 === null ? '—' : fmtDuration(Math.round(telemetry.data.p95 / 1e6)), sub: 'span duration_nano' },
-          { label: 'Logs', value: recorded(telemetry.data.logs), sub: 'logs.records' },
-          { label: 'Metric points', value: recorded(telemetry.data.metrics), sub: 'metrics.points' }
-        ]
-      : []
+  /** Verify over the executions judging this exact Model within the range. */
+  const verify = $derived(
+    verification && card.metadata.uid
+      ? `${base}/verify?${new URLSearchParams({ from: verification.from, to: verification.to, where: JSON.stringify([{ column: 'subject_card_uid', value: card.metadata.uid }]) })}`
+      : undefined
   );
 </script>
 
@@ -103,89 +53,25 @@
     </div>
   </Panel>
   {@render files()}
-  <Panel title="Telemetry attributed to this Card" note="spans, logs and metrics with subject_card_uid = this Model · last {TELEMETRY_WINDOW}">
-    {#if telemetry?.state === 'populated'}
-      <Vitals label="Telemetry" items={telemetryVitals} />
-    {:else if telemetry?.state === 'empty'}
-      <div class="empty">
-        <b>Nothing recorded for this Model in the last {TELEMETRY_WINDOW}.</b>
-        Records are attributed to a Card only when they carry the wyrd.card_uid attribute. Spans get it automatically inside an SDK Run scope; logs and metrics need it set on each record.
-        <pre>{`with state.run(card_uid="${card.metadata.uid}"):\n    ...`}</pre>
-      </div>
-    {:else if telemetry?.state === 'denied' || telemetry?.state === 'error'}
-      <EmptyState state={telemetry.state} problem={telemetry.problem} />
-    {/if}
-    {#if telemetry}{@render source('traces.spans, logs.records, metrics.points WHERE subject_card_uid = this Model', telemetry.query)}{/if}
-  </Panel>
-  <Panel title="Drift" note="reported by the Verifiers judging this Model · last {DRIFT_WINDOW}">
-    {#if drift?.state === 'populated'}
-      {#each features as feature (`${feature.verifier}:${feature.requirement}:${feature.feature}`)}
-        {@const newest = feature.windows.at(-1)!}
-        {@const line = plot(feature.windows, 60)}
-        <div class="drift flush" data-feature={feature.feature}>
-          <div class="vital">
-            <span class="h">{feature.feature} · {method(newest.at)}</span>
-            <span class="vv">{score(newest.score)}</span>
-            <span class="vs">threshold {score(newest.threshold)} · <StatusPill tone={tone(newest.verdict)} label={newest.verdict} /></span>
-            <span class="vs">{@render verifierLink(feature.verifier)} · {feature.requirement}</span>
-          </div>
-          <div class="chart">
-            <svg width="100%" height="60" viewBox="0 0 160 60" preserveAspectRatio="none" role="img" aria-label="{feature.feature} {method(newest.at)} score per window">
-              <path d={line.path} class="score" class:point={line.single} vector-effect="non-scaling-stroke" />
-            </svg>
-            <div class="axis"><span>{day(feature.windows[0].at.window_end)}</span><span>window_end</span><span>{day(newest.at.window_end)}</span></div>
-          </div>
-        </div>
-      {/each}
-    {:else}
-      {@render driftAbsent()}
-    {/if}
-    {#if drift}{@render source(`verification.results JOIN execution_outputs WHERE subject_card_uid = this Model · last ${DRIFT_WINDOW}`, drift.query)}{/if}
+  <Panel title="Verification" note="executions judging this exact Model · last {VERIFY_WINDOW}">
+    {#if verify}<a href={verify}>Results in Verify</a>{:else}<p class="sub">This version has no Card UID to filter by.</p>{/if}
   </Panel>
 {:else if data}
-  <Panel title="Schema" note="spec.schema · drift from the latest window of each Verifier that uses this Data as baseline">
+  <Panel title="Schema" note="spec.schema">
     <!-- svelte-ignore a11y_no_noninteractive_tabindex -- a scrolling region must be reachable by keyboard -->
-    <div class="scroll" role="region" aria-label="Column drift" tabindex="0">
+    <div class="scroll" role="region" aria-label="Schema columns" tabindex="0">
     <table>
-      <thead><tr><th>Column</th><th>dtype</th><th>Drift check</th><th>Latest</th></tr></thead>
+      <thead><tr><th>Column</th><th>dtype</th></tr></thead>
       <tbody>
         {#each data.schema.columns ?? [] as column (column.name)}
-          {@const reports = latest(column.name)}
-          <tr data-column={column.name}>
-            <td>{column.name}</td>
-            <td class="sub">{column.dtype}</td>
-            {#if reports.length}
-              <td class="sub">
-                {#each reports as report, index (index)}<div data-check={report.at.requirement}>{@render verifierLink(report.at.verifier_card_uid)} · {method(report.at)}{report.threshold === null ? '' : ` · threshold ${score(report.threshold)}`}</div>{/each}
-              </td>
-              <td>
-                {#each reports as report, index (index)}<div><StatusPill tone={tone(report.verdict)} label="{method(report.at)} {score(report.score)} · {report.verdict}" /></div>{/each}
-              </td>
-            {:else}
-              <td colspan="2" class="sub">{drift?.state === 'populated' || drift?.state === 'empty' ? 'no drift report names this column' : 'unavailable'}</td>
-            {/if}
-          </tr>
+          <tr data-column={column.name}><td>{column.name}</td><td class="sub">{column.dtype}</td></tr>
         {:else}
-          <tr><td colspan="4" class="sub">The schema declares no columns.</td></tr>
+          <tr><td colspan="2" class="sub">The schema declares no columns.</td></tr>
         {/each}
       </tbody>
     </table>
     </div>
-    {#if drift?.state !== 'populated'}{@render driftAbsent()}{/if}
-    {#if drift}{@render source('verification.results JOIN execution_outputs WHERE verifier_card_uid IN this Data\'s baseline Verifiers', drift.query)}{/if}
   </Panel>
-  {#each features as feature (`${feature.verifier}:${feature.requirement}:${feature.feature}`)}
-    {@const newest = feature.windows.at(-1)!}
-    {@const line = plot(feature.windows, 80)}
-    <Panel title="{feature.feature} · {method(newest.at)} per window" note="{verifier(feature.verifier)?.name ?? feature.verifier} · requirement {feature.requirement}">
-      <div class="chart" data-feature={feature.feature}>
-        <svg width="100%" height="80" viewBox="0 0 160 80" preserveAspectRatio="none" role="img" aria-label="{feature.feature} {method(newest.at)} score per window">
-          <path d={line.path} class="score" class:point={line.single} vector-effect="non-scaling-stroke" />
-        </svg>
-        <div class="axis"><span>{day(feature.windows[0].at.window_end)}</span><span>{newest.threshold === null ? 'window_end' : `threshold ${score(newest.threshold)} ─ ─`}</span><span>{day(newest.at.window_end)}</span></div>
-      </div>
-    </Panel>
-  {/each}
   <Panel title="Declared" note="everything else in spec">
     <dl class="kv">
       <dt>splits</dt><dd>{#if data.splits && Object.keys(data.splits).length}{fmtYaml(data.splits).trim()}{:else}<span class="sub">none declared</span>{/if}</dd>
@@ -234,27 +120,6 @@
   </Panel>
 {/snippet}
 
-{#snippet verifierLink(uid: string)}
-  {@const named = verifier(uid)}
-  {#if named}<a href="{base}/cards/detail{writeDetail(named)}">{named.name}</a>{:else}<span>{uid}</span>{/if}
-{/snippet}
-
-{#snippet driftAbsent()}
-  {#if drift?.state === 'empty'}
-    <EmptyState state="empty" title="No drift reported" detail={drift.reason} />
-  {:else if drift?.state === 'denied' || drift?.state === 'error'}
-    <EmptyState state={drift.state} problem={drift.problem} />
-  {/if}
-{/snippet}
-
-{#snippet source(text: string, query: Query)}
-  <div class="src flush">
-    <span>source</span>
-    <code>{text}</code>
-    <a href={queryHref(base, query, back)}>Open in Query ↗</a>
-  </div>
-{/snippet}
-
 <style>
   .scroll {
     overflow-x: auto;
@@ -298,100 +163,6 @@
     border: 2px solid var(--declare);
     background: var(--declare-soft);
     text-align: center;
-  }
-  .drift {
-    display: grid;
-    grid-template-columns: 200px minmax(0, 1fr);
-  }
-  .drift + .drift {
-    border-top: 1px solid var(--border-soft);
-  }
-  @media (max-width: 767px) {
-    .drift {
-      grid-template-columns: minmax(0, 1fr);
-    }
-    .drift .vital {
-      border-right: 0;
-      border-bottom: 1px solid var(--border-soft);
-    }
-  }
-  .vital {
-    display: flex;
-    flex-direction: column;
-    gap: 4px;
-    min-width: 0;
-    padding: 14px 16px;
-    border-right: 1px solid var(--border);
-  }
-  .vv {
-    color: var(--text);
-    font: var(--weight-strong) 22px var(--font-sans);
-  }
-  .vs,
-  .axis {
-    color: var(--muted);
-    font: 11px var(--font-mono);
-  }
-  .chart {
-    min-width: 0;
-    padding: 14px 16px;
-  }
-  .axis {
-    display: flex;
-    justify-content: space-between;
-    font-size: 10.5px;
-  }
-  path {
-    fill: none;
-    stroke-width: 1.5;
-  }
-  .score {
-    stroke: var(--declare);
-  }
-  .point {
-    stroke-linecap: round;
-    stroke-width: 6;
-  }
-  .empty {
-    display: flex;
-    flex-direction: column;
-    gap: 8px;
-    border: 1px dashed var(--border);
-    padding: 22px 16px;
-    color: var(--muted);
-    font: 12px var(--font-mono);
-  }
-  .empty b {
-    color: var(--text);
-    font: var(--weight-strong) 13px var(--font-sans);
-  }
-  .empty pre {
-    border: 0;
-    padding: 0;
-    background: none;
-    color: var(--text);
-    font: inherit;
-  }
-  .src {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    gap: 10px;
-    padding: 8px 16px;
-    border-top: 1px solid var(--border-soft);
-    color: var(--muted);
-    font: 11px var(--font-mono);
-  }
-  .src code {
-    min-width: 0;
-    overflow: hidden;
-    font: inherit;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
-  .src a {
-    margin-left: auto;
-    white-space: nowrap;
   }
   a {
     color: var(--declare);

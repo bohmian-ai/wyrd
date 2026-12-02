@@ -28,6 +28,6 @@ export const load: PageServerLoad = async ({ locals, params, url, request, paren
     if (layout.historyCursor || !layout.history || layout.history.state !== 'populated') return { generation: input.generation, membersCursor: members };
     generation = layout.history.data.reviews[0].generation;
   }
-  const selected = await loadReview(input, generation, { executor: nodeExecutor(session.client()), signal: request.signal });
+  const selected = await loadReview(input, generation, { executor: nodeExecutor(session.client(), (path) => session.api('GET', path)), signal: request.signal });
   return { ...(input.generation ? { generation: input.generation } : {}), ...(members ? { membersCursor: members } : {}), selected };
 };

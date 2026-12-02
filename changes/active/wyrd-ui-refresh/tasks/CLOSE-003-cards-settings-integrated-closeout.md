@@ -382,7 +382,7 @@ boundaries, with pure logic tested once at its owner.
      (delivery dedup, takeover, late summaries, restart, budget month,
      three-query read budget, principal/start resolved once).
    - No report-owner change was needed, so no contract or generated artifact
-     changed.
+     changed. Unaffected by the Overview window change (a11f1985a).
 
 7. **Investigate Gateway calls.** Populate through the existing Gateway execution
    and delivered accounting recorder, including refusal, no/multiple token
@@ -401,35 +401,52 @@ boundaries, with pure logic tested once at its owner.
    (REQ-017/018/019; Gateway Overview contract.)
 
    **Evidence (gateway stream).**
-   - A Gateway layout loader owns the deployment choices (one metadata SELECT)
-     and four independently streamed range panels (tiles, per-currency costs,
-     outcomes, approximate p50/p95 latency captioned "call start to
-     completion"); the page loader owns a 51-row keyset model page plus one token
-     and one cost batch for the shown pairs, skipped when empty. Every read sets
-     `max_bytes` 4 MiB. `overviewRead`/`shapeOverview`/`loadOverview` and the
-     packed single read are removed. Paging sends an invalidation mask matching
-     `^0+1$`, so only the page node reruns (three reads); range/deployment links
-     drop `after`/`before`.
-   - Unit `crates/wyrd/wyrd-server/wyrd-ui/src/lib/gateway.test.ts:142` (seven reads in separate batches with bounds
-     and binds; paging forward/back reruns three; empty page one; failed token
-     batch isolated), `:237` (currencies apart, 403 latency panel in place,
-     caption, unknown cost, range links without cursor), `:275` (recording
-     health from the view, metadata independent of payload).
-   - Native/browser `crates/wyrd/wyrd-server/wyrd-ui/src/lib/ui-pages.integration.test.ts:6007` (seven statements,
-     totals, approx p95 bounds, equal scan counts, deployment filter prunes to at
-     most one file), `:6367` (browser Overview caption, p95 within 0.05 s of the
-     observed min/max), `:6567` (52 models: 50 rows, Next 2, mask `^0+1$`,
-     Previous 50, deployment change drops the cursor).
-   - Command (rc=0, 3 passed): `mise exec -- scripts/postgres/with-test-postgres.sh -- env WYRD_UI_INTEGRATION=1 pnpm --dir crates/wyrd/wyrd-server/wyrd-ui test src/lib/ui-pages.integration.test.ts -t '^(the Gateway Overview reads its calls in seven flat statements, and a deployment filter prunes the other deployments|an administrator reads Gateway calls, prices a model, saves limits and budgets, and follows its key to Secrets and back|an administrator picks a deployment and a principal beyond the first page of choices)$'`. `mise run ui:check` rc=0 (202 tests).
+   - One resolved window (commit a11f1985a): the Gateway layout loader resolves
+     the window once from the clock and redirects to its instant in the URL
+     (`at`), dropping any model cursor; a form post renders that window without
+     redirecting, keeping the action's status. Tiles, per-currency costs,
+     outcomes and approximate p50/p95 latency (captioned "call start to
+     completion") stream independently from it, with the deployment choices (one
+     metadata SELECT). The page loader never reads the clock: it derives the same
+     window from `at` and reads a 51-row keyset model page plus one token and one
+     cost batch for the shown pairs, skipped when empty. Paging links keep `at`
+     and send an invalidation mask matching `^0+1$`, so only the page node reruns
+     (three reads). Range and deployment changes, and choosing the shown range
+     again, drop `at` and the cursor, so a new window is resolved for every
+     panel and the table. Every read sets `max_bytes` 4 MiB.
+     `overviewRead`/`shapeOverview`/`loadOverview` and the packed read are removed.
+   - Unit `crates/wyrd/wyrd-server/wyrd-ui/src/lib/gateway.test.ts:157` (redirect to `at`; seven reads in separate
+     batches all binding the layout's window; paging forward/back reruns three
+     over the frozen window under a different clock; empty page one; failed
+     token batch isolated; the page never calls `parent()` and reads nothing
+     before the window resolves), `:254` (currencies apart, 403 latency panel in
+     place, caption, unknown cost, range links carry no `at` or cursor), `:292`
+     (from a later table page the shown range link drops `at` and the cursor;
+     two hours later it resolves a new window bound by all four panels and the
+     first table page), `:320` (recording health from the view, metadata
+     independent of payload).
+   - Native/browser `crates/wyrd/wyrd-server/wyrd-ui/src/lib/ui-pages.integration.test.ts:6007` (real recorder: one
+     openai call priced in EUR, price retired, one backup call priced in USD;
+     tiles 10/1/1/6, costs EUR 0.2 and USD 0.2 kept apart, each model's cost in
+     its own currency; seven statements, approx p95 bounds, equal scan counts,
+     deployment filter prunes to at most one file), `:6385` (browser Overview
+     caption, p95 within 0.05 s of observed min/max, denied post 4xx), `:6585`
+     (52 models: 50 rows, Next 2, mask `^0+1$`, Previous 50; from a later page a
+     call made since plus choosing "24 hours" again gives 54 requests in the
+     tiles and table page one; deployment change drops the cursor).
+   - Command (rc=0, 3 passed): `mise exec -- scripts/postgres/with-test-postgres.sh -- env WYRD_UI_INTEGRATION=1 pnpm --dir crates/wyrd/wyrd-server/wyrd-ui test src/lib/ui-pages.integration.test.ts -t '^(the Gateway Overview reads its calls in seven flat statements, and a deployment filter prunes the other deployments|an administrator reads Gateway calls, prices a model, saves limits and budgets, and follows its key to Secrets and back|an administrator picks a deployment and a principal beyond the first page of choices)$'`.
+     `mise run ui:check` rc=0 (203 tests). Unit: `pnpm exec vitest run src/lib/gateway.test.ts` (10 passed).
    - Pre-fix failures observed: deployment-filtered cost reads opened 0 files
      (`cost IS NOT NULL` prunes), so the assertion is at most one file, exactly
-     one for tiles; a denied form post returned 200 because Kit streams
-     promises, fixed by settling data on non-GET requests.
-   - Limitations: native journeys record one currency (multi-currency is unit
-     proof); clicking the current range while paged refreshes the table but not
-     the layout panels; the page loader derives its window from the URL instead
-     of awaiting `parent()`, because Kit reruns parent server loads on every
-     server `parent()` call, which would break the three-read paging budget.
+     one for tiles; a denied form post returned 200 because Kit streams promises
+     (fixed by settling data on non-GET requests), and again 200 once the layout
+     redirected posts (fixed by not redirecting non-GET); freezing a
+     bucket-aligned `to` left the refresh URL identical within the hour, so Kit
+     kept the layout and the tiles stayed at 53 requests (fixed by stamping the
+     resolution instant `at`).
+   - Limitation: a hand-made form post to an Overview URL without `at` renders
+     the panels over a fresh window and no model table (no browser flow does
+     this; every form posts from a URL that carries `at`).
 
 8. **Configure Gateway and inspect prices.** With configured deployments, revoked
    credentials, saved policies, future/retired overrides, catalog fallback and an
@@ -461,8 +478,8 @@ boundaries, with pure logic tested once at its owner.
      (`gateway_views_and_section_writes_cost_fixed_statements`); history plan
      `crates/wyrd/wyrd-sql/src/queries/gateway.rs`
      `pricing_listing_seeks_each_model_once_however_long_its_history`. Controls
-     pages Roles on demand from `roles.json` (unit `crates/wyrd/wyrd-server/wyrd-ui/src/lib/gateway.test.ts:220`).
-     Browser journey `crates/wyrd/wyrd-server/wyrd-ui/src/lib/ui-pages.integration.test.ts:6367` (prices a model,
+     pages Roles on demand from `roles.json` (unit `crates/wyrd/wyrd-server/wyrd-ui/src/lib/gateway.test.ts:237`).
+     Browser journey `crates/wyrd/wyrd-server/wyrd-ui/src/lib/ui-pages.integration.test.ts:6385` (prices a model,
      saves limits and budgets, Secrets link and back; denied post is 4xx).
    - Command (rc=0; 17 passed, 1 passed): `mise exec -- scripts/postgres/with-test-postgres.sh -- bash -lc 'mise run db:migrate:inner >/dev/null && cargo nextest run --locked -p wyrd-server --lib --run-ignored=all -E "test(/components::gateway::pg_administration_tests::/)" && cargo nextest run --locked -p wyrd-sql --lib --run-ignored=all -E "test(/queries::gateway::/)"'`.
 

@@ -8666,9 +8666,9 @@ export interface PublishEvidenceResponse {
  * or draft conversion cancels it with `pull_request_closed` or
  * `pull_request_draft`, and losing the repository through removal,
  * suspension or disconnect with `repository_access_lost`. Settled history
- * keeps these pins. The review generation the execution belongs to, its
- * complete membership and what admitted it are recorded once per
- * generation in `bifrost.github.pull_request_reviews`, not here.
+ * keeps these pins. The review generation the execution belongs to and
+ * what admitted it are recorded on the execution's row of
+ * `bifrost.github.pull_request_reviews`, not here.
  */
 export interface PullRequestActivation {
   /**

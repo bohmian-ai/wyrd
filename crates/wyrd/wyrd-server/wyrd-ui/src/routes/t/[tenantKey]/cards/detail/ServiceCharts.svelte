@@ -1,12 +1,14 @@
 <!--
-  The Charts tab of one exact Service: the range, the population every chart
-  reads, the built-in charts, one chart per custom metric, the charts saved to
-  the Service family and the charts this version declares in
-  ServiceSpec.charts, each drawn by the shared Chart from its own execution.
+  The Charts tab of one Service: the range, the population every chart
+  reads (the Service's recorded name, across every version), the family's
+  charts and the charts this version declares in ServiceSpec.charts, each
+  drawn by the shared Chart from its own execution. Until the family saves
+  a layout its charts are the four starters; removing one saves the layout
+  without it, and a saved layout, empty included, replaces the starters.
   New chart saves to the family; editing a declared chart registers the next
   version and keeps its typed bindings. The editor's Preview runs the edited
-  chart once in this Service's scope and never gates saving. Open in Query
-  carries the exact SQL, binds and Service scope.
+  chart once in this population and never gates saving. Open in Query
+  carries the exact SQL, binds and the Service name.
 -->
 <script lang="ts">
   import { enhance } from '$app/forms';
@@ -14,10 +16,9 @@
   import { Chart, EmptyState, Panel, fmtYaml, type ActionIntent } from 'wyrd-ai-ui';
   import type { CardTypes, DashboardExecution } from 'wyrd-ai';
   import type { ChartProps, Problem } from 'wyrd-ai-ui/loaders';
-  import { RANGES, panelProps, type ChartDefinition } from '$lib/dashboards-host';
-  import { BIND_LABELS, BUILT_INS, METRICS, costTotal, declaredId, editedBindings, editedChart, metricCharts, nextMinor, runOf } from '$lib/service-charts';
+  import { RANGES, dashboardOf, panelProps, type ChartDefinition, type Dashboard } from '$lib/dashboards-host';
+  import { BIND_LABELS, STARTERS, declaredId, editedBindings, editedChart, nextMinor, runOf, startersDefinition, without } from '$lib/service-charts';
   import type { ServiceSelection } from '$lib/service-host';
-  import type { AnalyticsAssetSummary } from 'wyrd-ai';
 
   interface Props {
     base: string;
@@ -26,15 +27,27 @@
     selection: ServiceSelection;
     spec: CardTypes.ServiceSpec;
     defined: DashboardExecution | { problem: Problem };
-    family?: { summary: AnalyticsAssetSummary; execution?: DashboardExecution | { problem: Problem } };
+    /** The family's saved dashboard, run; absent while the family has saved none. */
+    family?: DashboardExecution;
+    /** The starters, run in place of a saved layout; a refusal is their problem. */
+    starters?: DashboardExecution | { problem: Problem };
     form?: { problem?: Problem; done?: string } | null;
   }
 
-  let { base, back, range, selection, spec, defined, family, form }: Props = $props();
+  let { base, back, range, selection, spec, defined, family, starters, form }: Props = $props();
   const service = $derived(selection.service.ref);
   const execution = $derived('problem' in defined ? undefined : defined);
-  const saved = $derived(family?.execution && !('problem' in family.execution) ? family.execution : undefined);
   const declared = $derived(spec.charts ?? []);
+
+  /** The family's charts as shown: the saved layout and its revision, else the starters, unsaved. */
+  const shown = $derived.by(() => {
+    const saved = family?.asset ? dashboardOf(family.asset) : undefined;
+    if (family?.asset && saved) return { runs: family.panels, layout: saved, asset: family.asset };
+    if (starters && !('problem' in starters)) return { runs: starters.panels, layout: startersDefinition() as Dashboard, asset: undefined };
+    return undefined;
+  });
+  const colors = (id: string) => STARTERS.find((each) => each.id === id)?.colors;
+  const sources = (id: string) => STARTERS.find((each) => each.id === id)?.source;
 
   /** The chart being edited: a declared one by index, a new family chart, or none. */
   let editing = $state<{ index: number } | { new: true } | undefined>(undefined);
@@ -79,7 +92,7 @@
     const response = await fetch(`${base}/observe/dashboards/preview`, {
       method: 'POST',
       headers: { 'content-type': 'application/json', accept: 'application/json' },
-      body: JSON.stringify({ chart, range: { last: range }, scope: { service_uid: selection.service.uid } }),
+      body: JSON.stringify({ chart, range: { last: range }, service: service.name }),
       signal: controller.signal
     }).catch(() => undefined);
     if (!response || controller.signal.aborted) return;
@@ -88,18 +101,14 @@
     previewed = panelProps({ id: 'preview', title: fields.title || 'Preview', chart: answer.chart ?? chart, executed: answer.executed as never, outcome: answer.outcome });
   }
 
-  /** Open the exact SQL and binds in Query, keeping this Service's population. */
+  /** Open the exact SQL and binds in Query, keeping this Service's population across its versions. */
   function onaction(intent: ActionIntent) {
     if (intent.name !== 'chart.open_in_query') return { state: 'unavailable' as const, reason: `Service charts do not offer ${intent.name}` };
     const input = intent.input as { sql: string; params: unknown[] };
-    void goto(`${base}/query?${new URLSearchParams({ sql: input.sql, params: JSON.stringify(input.params), back, service_uid: selection.service.uid })}`);
+    void goto(`${base}/query?${new URLSearchParams({ sql: input.sql, params: JSON.stringify(input.params), back, service_name: service.name })}`);
   }
 
   const drawn = (run: ReturnType<typeof runOf>): ChartProps | undefined => (run ? panelProps(run) : undefined);
-  const metrics = $derived(metricCharts(runOf(execution, METRICS.id)));
-  const cost = $derived(costTotal(runOf(execution, 'usage')));
-  const savedRuns = $derived(saved?.panels ?? []);
-  const components = $derived(selection.components.filter((component) => component.uid).length);
 </script>
 
 <div class="charts" class:with-editor={editing}>
@@ -112,7 +121,7 @@
         </select>
       </label>
       {#if execution}<span class="chip">bucket {execution.bucket} · auto</span>{/if}
-      <span class="vs" aria-label="Population">every chart: workload_card_uid = {service.name}@{service.version}{components ? `, or subject_card_uid in its ${components} components` : ''}</span>
+      <span class="vs" aria-label="Population">every chart: service_name = {service.name} · every version</span>
       <button type="button" class="app-control new" onclick={() => edit({ new: true })}>+ New chart</button>
     </div>
 
@@ -129,42 +138,34 @@
     {#if 'problem' in defined}
       <EmptyState state={defined.problem.status === 403 ? 'denied' : 'error'} problem={defined.problem} />
     {:else}
-      <div class="sec"><h2>Built in</h2><span class="vs">same chart definition as custom charts · read-only</span></div>
-      <section class="grid" aria-label="Built-in charts">
-        {#each BUILT_INS as builtIn (builtIn.id)}
-          {@const chart = drawn(runOf(execution, builtIn.id))}
-          {#if chart}<Chart {...chart} {onaction} colors={builtIn.colors} note="{builtIn.source}{builtIn.id === 'usage' && cost ? ` · ${cost}` : ''}" />{/if}
-        {/each}
-      </section>
-
-      {#if metrics.length && !(metrics.length === 1 && metrics[0].result.state !== 'populated')}
-        <div class="sec"><h2>Custom metrics</h2><span class="vs">{METRICS.source} · {metrics.length}</span></div>
-        <section class="grid" aria-label="Custom metrics">
-          {#each metrics as chart (chart.input.title)}<Chart {...chart} {onaction} />{/each}
-        </section>
-      {:else}
-        <Panel title="Custom metrics" note={METRICS.source}>
-          {#if metrics[0] && metrics[0].result.state !== 'empty' && metrics[0].result.state !== 'populated'}
-            <Chart {...metrics[0]} {onaction} />
-          {:else}
-            <div class="hint">
-              <span>No metric points carry this Service in the last {range}.</span>
-              <span class="vs">Metrics appear here when the process exporting them sets <span class="code">OTEL_RESOURCE_ATTRIBUTES=wyrd.service.card_uid={selection.service.uid}</span>, or exports with a credential bound to this Service. One chart per metric_name.</span>
+      <div class="sec">
+        <h2>{shown?.asset ? `Saved to the ${service.name} family · ${shown.runs.length}` : 'Starter charts'}</h2>
+        <span class="vs">{shown?.asset ? 'shared by every version · needs family write to change' : 'until the family saves its own layout · removing one saves it'}</span>
+      </div>
+      {#if starters && 'problem' in starters}
+        <EmptyState state={starters.problem.status === 403 ? 'denied' : 'error'} problem={starters.problem} />
+      {:else if shown && shown.runs.length}
+        <section class="grid" aria-label="Family charts">
+          {#each shown.runs as run (run.id)}
+            <div class="family-chart">
+              <Chart {...panelProps(run)} {onaction} colors={shown.asset ? undefined : colors(run.id)} note={shown.asset ? undefined : sources(run.id)} />
+              <form method="POST" action="?/layout" use:enhance={() => async ({ update }) => update({ reset: false })}>
+                <input type="hidden" name="service" value={service.name} />
+                <input type="hidden" name="removed" value={run.title} />
+                <input type="hidden" name="definition" value={JSON.stringify(without(shown.layout, run.id))} />
+                {#if shown.asset}
+                  <input type="hidden" name="dashboard" value={shown.asset.summary.id} />
+                  <input type="hidden" name="base_revision" value={shown.asset.revision} />
+                  <input type="hidden" name="title" value={shown.asset.title} />
+                {/if}
+                <button type="submit" class="app-control remove">Remove {run.title}</button>
+              </form>
             </div>
-          {/if}
-        </Panel>
+          {/each}
+        </section>
+      {:else if shown}
+        <p class="vs">The {service.name} family's saved layout has no charts. + New chart adds one for every version.</p>
       {/if}
-    {/if}
-
-    <div class="sec"><h2>Saved to the {service.name} family · {savedRuns.length}</h2><span class="vs">shared by every version · needs family write to change</span></div>
-    {#if family?.execution && 'problem' in family.execution}
-      <EmptyState state={family.execution.problem.status === 403 ? 'denied' : 'error'} problem={family.execution.problem} />
-    {:else if savedRuns.length}
-      <section class="grid" aria-label="Family charts">
-        {#each savedRuns as run (run.id)}<Chart {...panelProps(run)} {onaction} />{/each}
-      </section>
-    {:else}
-      <p class="vs">No chart is saved to this family yet. + New chart saves one for every version of {service.name}.</p>
     {/if}
 
     <div class="sec"><h2>Defined in ServiceSpec.charts · {declared.length}</h2><span class="vs">versioned with {service.name} · edit opens a new version</span></div>
@@ -203,6 +204,7 @@
             }}
         >
           <input type="hidden" name="service" value={service.name} />
+          {#if !editingDeclared && shown && !shown.asset}<input type="hidden" name="starters" value={JSON.stringify(shown.layout)} />{/if}
           <input type="hidden" name="name" value={service.name} />
           <input type="hidden" name="version" value={service.version} />
           {#if editing && 'index' in editing}<input type="hidden" name="index" value={editing.index} />{/if}
@@ -348,15 +350,15 @@
     outline: 2px solid var(--declare);
     outline-offset: -1px;
   }
-  .edit {
+  .edit,
+  .family-chart form {
     align-self: flex-end;
   }
-  .hint {
+  .family-chart {
     display: flex;
     flex-direction: column;
-    gap: 8px;
-    padding: 10px 0;
-    font-size: 14px;
+    gap: 6px;
+    min-width: 0;
   }
   .code {
     overflow-wrap: anywhere;

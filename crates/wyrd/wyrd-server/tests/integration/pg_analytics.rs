@@ -27,6 +27,7 @@ const HANDLERS: &[&str] = &[
     "revoke_access",
     "execute_dashboard",
     "analytics.asset.query",
+    "get_home",
 ];
 
 /// The SQL text of the statements one captured request executed inside an
@@ -59,6 +60,11 @@ impl StatementLog {
     /// Counts the statements containing `text`.
     fn count(&self, text: &str) -> usize {
         self.0.iter().filter(|sql| sql.contains(text)).count()
+    }
+
+    /// Counts the statements other than the closing `COMMIT`.
+    fn reads(&self) -> usize {
+        self.0.iter().filter(|sql| sql.as_str() != "COMMIT").count()
     }
 }
 
@@ -1882,15 +1888,23 @@ async fn a_family_chart_is_placed_on_its_family_dashboard_in_one_request() {
 /// # Panics
 /// Panics when the declaration is refused.
 async fn declare_checkout(server: &WyrdTestServer, jwt: &str) -> Value {
+    declare_service(server, jwt, "checkout", "1.0.0").await
+}
+
+/// Declare Service `name` at `version` as `jwt` and return its UID.
+///
+/// # Panics
+/// Panics when the declaration is refused.
+async fn declare_service(server: &WyrdTestServer, jwt: &str, name: &str, version: &str) -> Value {
     let request = Request::builder()
         .method(Method::POST)
         .uri("/v1/cards")
         .header(header::CONTENT_TYPE, "application/json")
-        .header("Idempotency-Key", "checkout-1.0.0")
+        .header("Idempotency-Key", format!("{name}-{version}"))
         .body(Body::from(
             json!({"submissions": [{
                 "apiVersion": "wyrd/v1", "kind": "Service",
-                "metadata": {"name": "checkout", "version": "1.0.0"},
+                "metadata": {"name": name, "version": version},
                 "spec": {"service_type": "agent"},
                 "artifacts": []
             }]})
@@ -2425,4 +2439,577 @@ async fn reopening_resolves_the_query_an_asset_runs_in_one_read() {
         "the pinned query is authorized on its own: {refused}"
     );
     assert_eq!(refused["details"]["id"], q, "{refused}");
+}
+
+/// An empty dashboard titled `title` with the given default range.
+fn empty_dashboard() -> Value {
+    json!({"kind": "dashboard", "spec": {"default_range": {"last": "6h"}, "panels": []}})
+}
+
+/// Each user's Home points at one ordinary dashboard of their own tenant:
+/// reading it never writes, a saved empty layout stays empty, selecting is
+/// idempotent and per principal, another user's private or another tenant's
+/// dashboard, a chart and a Service family dashboard are refused, an
+/// archived selection still reads but cannot be selected again, a selection
+/// whose grant was revoked is refused rather than replaced by defaults, and
+/// reset clears only the pointer. The read costs the selection lookup alone
+/// with nothing selected, and the asset loader's one read beside it.
+///
+/// # Panics
+/// Panics when a route answers unexpectedly or a count differs.
+#[tokio::test(flavor = "current_thread")]
+async fn home_points_each_user_at_an_ordinary_dashboard_of_their_own() {
+    StatementLog::install();
+    let server = start().await;
+    let (_, alice) = user(&server, "home-alice", &["editor"]).await;
+    let (bob_id, bob) = user(&server, "home-bob", &["editor"]).await;
+    let elsewhere = server.seed_tenant("home-elsewhere").await.expect("tenant");
+    let carol = match server
+        .bootstrap_user_in_tenant(elsewhere, "home-carol", &["editor"])
+        .await
+        .expect("carol bootstraps")
+    {
+        Bootstrap::User { jwt, .. } => jwt,
+        Bootstrap::Machine { .. } => panic!("user bootstrap returned a machine principal"),
+    };
+    let home = |jwt: &str| {
+        let jwt = jwt.to_owned();
+        let server = &server;
+        async move { send(server, &jwt, Method::GET, "/v1/analytics/home", None).await }
+    };
+    let select = |jwt: &str, id: &str| {
+        let (jwt, id) = (jwt.to_owned(), id.to_owned());
+        let server = &server;
+        async move {
+            send(
+                server,
+                &jwt,
+                Method::PUT,
+                "/v1/analytics/home",
+                Some(json!({"dashboard_id": id})),
+            )
+            .await
+        }
+    };
+
+    let ((status, empty), read) = StatementLog::capture(home(&alice)).await;
+    assert_eq!(
+        (status, &empty),
+        (StatusCode::OK, &json!({"dashboard": null}))
+    );
+    assert_eq!(read.reads(), 1, "one selection lookup: {:?}", read.0);
+
+    let layout = created(&server, &alice, "my home", empty_dashboard()).await;
+    for _ in 0..2 {
+        let (status, body) = select(&alice, &layout).await;
+        assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    }
+    let ((status, selected), read) = StatementLog::capture(home(&alice)).await;
+    assert_eq!(status, StatusCode::OK, "{selected}");
+    assert_eq!(selected["dashboard"]["summary"]["id"], json!(layout));
+    assert_eq!(
+        selected["dashboard"]["definition"]["spec"]["panels"],
+        json!([])
+    );
+    assert_eq!(
+        (read.count("analytics_home_selections"), read.reads()),
+        (1, 2),
+        "the selection and the asset loader: {:?}",
+        read.0
+    );
+    let (_, again) = home(&alice).await;
+    assert_eq!(
+        again["dashboard"]["revision"],
+        json!(1),
+        "reading wrote nothing"
+    );
+    assert_eq!(
+        home(&bob).await.1,
+        json!({"dashboard": null}),
+        "per principal"
+    );
+
+    let chart_id = created(
+        &server,
+        &alice,
+        "a chart",
+        chart(json!({"inline": query(SPANS)["spec"]}), "n"),
+    )
+    .await;
+    let (status, family) = send(
+        &server,
+        &alice,
+        Method::POST,
+        "/v1/analytics/assets",
+        Some(json!({
+            "title": "checkout board",
+            "definition": empty_dashboard(),
+            "association": {"service_family": {"name": "checkout"}}
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{family}");
+    let family = family["summary"]["id"].as_str().expect("id").to_owned();
+    for (jwt, id, refused, code) in [
+        (
+            &bob,
+            &layout,
+            StatusCode::NOT_FOUND,
+            "WYRD_ANALYTICS_404_ASSET_NOT_FOUND",
+        ),
+        (
+            &carol,
+            &layout,
+            StatusCode::NOT_FOUND,
+            "WYRD_ANALYTICS_404_ASSET_NOT_FOUND",
+        ),
+        (
+            &alice,
+            &chart_id,
+            StatusCode::BAD_REQUEST,
+            "WYRD_ANALYTICS_400_INVALID_DEFINITION",
+        ),
+        (
+            &alice,
+            &family,
+            StatusCode::BAD_REQUEST,
+            "WYRD_SPEC_400_VALIDATION",
+        ),
+    ] {
+        let (status, body) = select(jwt, id).await;
+        assert_eq!(
+            (status, body["code"].as_str()),
+            (refused, Some(code)),
+            "{body}"
+        );
+    }
+    assert_eq!(
+        home(&carol).await.1,
+        json!({"dashboard": null}),
+        "per tenant"
+    );
+
+    // A grant lets bob select alice's dashboard; revoking it makes his Home
+    // an explicit refusal, never the defaults, until he resets it.
+    let shared = created(&server, &alice, "shared home", empty_dashboard()).await;
+    let (status, granted) = send(
+        &server,
+        &alice,
+        Method::POST,
+        &format!("/v1/analytics/assets/{shared}/access"),
+        Some(json!({"subject": {"principal": {"id": bob_id, "kind": "user"}}, "level": "read"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{granted}");
+    assert_eq!(select(&bob, &shared).await.0, StatusCode::NO_CONTENT);
+    let binding = granted["grants"][0]["binding_id"]
+        .as_str()
+        .expect("binding");
+    let (status, revoked) = send(
+        &server,
+        &alice,
+        Method::DELETE,
+        &format!("/v1/analytics/assets/{shared}/access/{binding}"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{revoked}");
+    let (status, denied) = home(&bob).await;
+    assert_eq!(
+        (status, denied["code"].as_str()),
+        (
+            StatusCode::NOT_FOUND,
+            Some("WYRD_ANALYTICS_404_ASSET_NOT_FOUND")
+        ),
+        "{denied}"
+    );
+    for _ in 0..2 {
+        let (status, body) = send(&server, &bob, Method::DELETE, "/v1/analytics/home", None).await;
+        assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    }
+    assert_eq!(home(&bob).await.1, json!({"dashboard": null}));
+    let (status, kept) = send(
+        &server,
+        &alice,
+        Method::GET,
+        &format!("/v1/analytics/assets/{shared}"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "reset deletes no dashboard: {kept}");
+
+    // An archived selection keeps reading; it cannot be newly selected.
+    let (status, archived) = send(
+        &server,
+        &alice,
+        Method::POST,
+        &format!("/v1/analytics/assets/{layout}/archive"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{archived}");
+    let (status, still) = home(&alice).await;
+    assert_eq!(status, StatusCode::OK, "{still}");
+    assert!(
+        still["dashboard"]["summary"]["archived_at"].is_string(),
+        "{still}"
+    );
+    let (status, body) = select(&alice, &layout).await;
+    assert_eq!(
+        (status, body["code"].as_str()),
+        (
+            StatusCode::CONFLICT,
+            Some("WYRD_ANALYTICS_409_ASSET_ARCHIVED")
+        ),
+        "{body}"
+    );
+}
+
+/// Declare Service `name` at `version` and write one span of each `kinds`
+/// one minute ago as its runtime account, which ingest records under that
+/// Service name and version, returning the version's UID.
+///
+/// # Panics
+/// Panics when the declaration, the writer or the write or flush fails.
+async fn write_service_spans(
+    server: &WyrdTestServer,
+    jwt: &str,
+    (name, version): (&str, &str),
+    kinds: &[i32],
+) -> Value {
+    use wyrd_testing::bifrost::canonical_signals::{Cell, Row, batch};
+
+    let uid = declare_service(server, jwt, name, version).await;
+    let card_ref: wyrd_spec::reference::CardRef = serde_json::from_value(
+        json!({"kind": "Service", "name": name, "version": version, "uid": uid.clone()}),
+    )
+    .expect("reference");
+    let principal = server
+        .credential_registered_service(&card_ref, &["admin"])
+        .await
+        .expect("writer credential");
+    let writer = wyrd_testing::bifrost::BifrostWriter::connect(
+        wyrd_client::config::ClientConfig {
+            grpc: wyrd_client::transport::GrpcConfig {
+                endpoint: server.grpc_url().expect("gRPC URL"),
+                connect_retries: 0,
+                ..wyrd_client::transport::GrpcConfig::default()
+            },
+            http: wyrd_client::transport::HttpConfig {
+                base_url: server.base_url().expect("HTTP URL").to_owned(),
+                ..wyrd_client::transport::HttpConfig::default()
+            },
+            credential: principal.api_key().cloned(),
+            ..wyrd_client::config::ClientConfig::default()
+        },
+        card_ref,
+    )
+    .await
+    .expect("writer connects");
+    let described =
+        wyrd_client::bifrost::TableConfig::describe_with(writer.client(), "bifrost.traces.spans")
+            .await
+            .expect("spans describe");
+    let start = chrono::Utc::now().timestamp_nanos_opt().expect("nanos") - 60_000_000_000;
+    let rows: Vec<Row> = kinds
+        .iter()
+        .zip(1_u64..)
+        .map(|(&kind, id)| {
+            Row::from([
+                ("trace_id", Cell::Bytes(vec![9; 16])),
+                ("span_id", Cell::Bytes(id.to_be_bytes().to_vec())),
+                ("name", Cell::Text("op".to_owned())),
+                ("kind", Cell::Int32(kind)),
+                ("start_time_unix_nano", Cell::Int64(start)),
+                ("end_time_unix_nano", Cell::Int64(start + 1_000_000)),
+                ("duration_nano", Cell::Int64(1_000_000)),
+            ])
+        })
+        .collect();
+    writer
+        .write_batch(
+            "bifrost.traces.spans",
+            &batch(described.user_schema(), &rows),
+        )
+        .await
+        .expect("spans write");
+    server.flush_bifrost().await.expect("flush");
+    uid
+}
+
+/// Family mode aggregates one recorded Service name across versions in
+/// every scan, whatever the SQL says: an unfiltered count sees both
+/// `checkout` versions and no `search` span, SQL naming `search` sees
+/// nothing, Open in Query's single execution reports the same family
+/// population, and the family dashboard's saved empty layout stays empty.
+/// A family run needs a Service name and Card read on the whole family:
+/// an exact-version reader gains no family data.
+///
+/// # Panics
+/// Panics when seeding or a route fails, or a count differs.
+#[tokio::test(flavor = "multi_thread")]
+async fn family_mode_aggregates_one_service_name_across_versions() {
+    let server = WyrdTestServer::start_bound()
+        .await
+        .expect("test server starts");
+    server
+        .ensure_traces_spans_table_for_test(server.data_tenant_id())
+        .await
+        .expect("traces table provisions");
+    let (_, alice) = user(&server, "fm-alice", &["editor"]).await;
+    let uid = write_service_spans(&server, &alice, ("checkout", "1.0.0"), &[2]).await;
+    write_service_spans(&server, &alice, ("checkout", "2.0.0"), &[2, 1]).await;
+    write_service_spans(&server, &alice, ("search", "1.0.0"), &[2]).await;
+    let count = "SELECT count(*) AS n FROM bifrost.traces.spans";
+    let panel = |id: &str, sql: &str| {
+        json!({
+            "id": id,
+            "layout": {"x": 0, "y": 0, "w": 6, "h": 4},
+            "chart": {"inline": {"visualization": {"type": "stat", "y": "n"}, "query": {"inline": {"sql": sql, "parameters": []}}}}
+        })
+    };
+    let family_run = |selections: Value| {
+        json!({
+            "definition": {"default_range": {"last": "1h"}, "panels": [
+                panel("all", count),
+                panel("other", &format!("{count} WHERE service_name = 'search'")),
+            ]},
+            "selections": selections,
+            "family": true
+        })
+    };
+    let selected = json!({"range": {"last": "1h"}, "service": "checkout"});
+    let (status, everything) = send(
+        &server,
+        &alice,
+        Method::POST,
+        "/v1/analytics/execute",
+        Some(json!({
+            "target": {"definition": {"kind": "query", "spec": {"sql": "SELECT service_name, service_version, count(*) AS n FROM bifrost.traces.spans GROUP BY 1, 2 ORDER BY 1, 2", "parameters": []}}},
+            "selections": {"range": {"last": "1h"}}
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{everything}");
+    assert_eq!(
+        everything["outcome"]["result"]["rows"],
+        json!([
+            ["checkout", "1.0.0", 1],
+            ["checkout", "2.0.0", 2],
+            ["search", "1.0.0", 1]
+        ]),
+        "{everything}"
+    );
+    let (status, run) = send(
+        &server,
+        &alice,
+        Method::POST,
+        "/v1/analytics/dashboards/execute",
+        Some(family_run(selected.clone())),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{run}");
+    let counted: Vec<&Value> = run["panels"]
+        .as_array()
+        .expect("panels")
+        .iter()
+        .map(|panel| &panel["outcome"]["result"]["rows"][0][0])
+        .collect();
+    assert_eq!(counted, [&json!(3), &json!(0)], "{run}");
+    assert_eq!(
+        run["panels"][0]["executed"]["population"],
+        json!({"mode": "family", "service_name": "checkout"})
+    );
+    assert!(run["family"].is_null(), "no family dashboard yet: {run}");
+
+    let (status, opened) = send(
+        &server,
+        &alice,
+        Method::POST,
+        "/v1/analytics/execute",
+        Some(json!({
+            "target": {"definition": {"kind": "query", "spec": {"sql": count, "parameters": []}}},
+            "selections": selected,
+            "family": true
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{opened}");
+    assert_eq!(
+        opened["outcome"]["result"]["rows"][0][0],
+        json!(3),
+        "{opened}"
+    );
+    assert_eq!(opened["executed"]["population"]["mode"], "family");
+
+    let (status, saved) = send(
+        &server,
+        &alice,
+        Method::POST,
+        "/v1/analytics/assets",
+        Some(json!({
+            "title": "checkout charts",
+            "definition": empty_dashboard(),
+            "association": {"service_family": {"name": "checkout"}}
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    let (status, run) = send(
+        &server,
+        &alice,
+        Method::POST,
+        "/v1/analytics/dashboards/execute",
+        Some(family_run(selected.clone())),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{run}");
+    assert_eq!(
+        run["family"]["asset"]["summary"]["id"],
+        saved["summary"]["id"]
+    );
+    assert_eq!(
+        run["family"]["panels"],
+        json!([]),
+        "saved empty stays empty"
+    );
+
+    let (status, unnamed) = send(
+        &server,
+        &alice,
+        Method::POST,
+        "/v1/analytics/dashboards/execute",
+        Some(family_run(json!({"range": {"last": "1h"}}))),
+    )
+    .await;
+    assert_eq!(
+        (status, unnamed["code"].as_str()),
+        (StatusCode::BAD_REQUEST, Some("WYRD_SPEC_400_VALIDATION")),
+        "{unnamed}"
+    );
+
+    let reference: wyrd_spec::reference::CardRef = serde_json::from_value(
+        json!({"kind": "Service", "name": "checkout", "version": "1.0.0", "uid": uid}),
+    )
+    .expect("reference");
+    let uid = wyrd_spec::ids::CardUid::new(uid.as_str().expect("uid")).expect("uid");
+    server
+        .seed_role(
+            "checkout_v1_reader",
+            &[wyrd_spec::auth::Permission {
+                resource: wyrd_spec::auth::Resource::Cards,
+                action: wyrd_spec::auth::Action::Read,
+                scope: wyrd_spec::auth::PermissionScope::Card(
+                    wyrd_spec::auth::CardPermissionScope::exact(&reference, uid),
+                ),
+            }],
+        )
+        .await
+        .expect("role seeds");
+    server
+        .seed_role(
+            "span_reader",
+            &[wyrd_spec::auth::Permission::bifrost_query_read()],
+        )
+        .await
+        .expect("role seeds");
+    let (_, reader) = user(&server, "fm-reader", &["checkout_v1_reader", "span_reader"]).await;
+    let (status, refused) = send(
+        &server,
+        &reader,
+        Method::POST,
+        "/v1/analytics/dashboards/execute",
+        Some(family_run(selected)),
+    )
+    .await;
+    assert_eq!(
+        (status, refused["code"].as_str()),
+        (
+            StatusCode::NOT_FOUND,
+            Some("WYRD_REGISTRY_404_CARD_NOT_FOUND")
+        ),
+        "an exact-version reader gains no family read: {refused}"
+    );
+}
+
+/// A family Query run that its caller abandons stops on the server, and one
+/// nobody abandons ends by its deadline: the self cross join of a family's
+/// six spans fourteen times never finishes, so the running list proves both.
+///
+/// # Panics
+/// Panics when seeding or a route fails, the abandoned run stays listed, or
+/// the unattended run outlives its deadline.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_abandoned_or_overdue_family_run_stops_on_the_server() {
+    let server = WyrdTestServer::start_bound()
+        .await
+        .expect("test server starts");
+    server
+        .ensure_traces_spans_table_for_test(server.data_tenant_id())
+        .await
+        .expect("traces table provisions");
+    let (_, alice) = user(&server, "fc-alice", &["admin"]).await;
+    write_service_spans(&server, &alice, ("checkout", "1.0.0"), &[2, 5, 1]).await;
+    write_service_spans(&server, &alice, ("checkout", "2.0.0"), &[2, 5, 1]).await;
+    let joined = (0..14)
+        .map(|at| format!("bifrost.traces.spans s{at}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let run = json!({
+        "target": {"definition": {"kind": "query", "spec": {"sql": format!("SELECT count(*) AS n FROM {joined}"), "parameters": []}}},
+        "selections": {"range": {"last": "1h"}, "service": "checkout"},
+        "family": true
+    });
+    let running = || async {
+        let (status, listed) = send(&server, &alice, Method::GET, "/v1/query/running", None).await;
+        assert_eq!(status, StatusCode::OK, "{listed}");
+        listed["queries"].as_array().expect("queries").len()
+    };
+
+    // Abandoned: the request future is dropped a second into the join, so
+    // the run is computing rather than waiting on admission or a scan.
+    let abandoned = send(
+        &server,
+        &alice,
+        Method::POST,
+        "/v1/analytics/execute",
+        Some(run.clone()),
+    );
+    tokio::select! {
+        _ = abandoned => panic!("the cross join answered"),
+        () = async {
+            while running().await == 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        } => {}
+    }
+    let stopped = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while running().await > 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+    })
+    .await;
+    assert!(stopped.is_ok(), "the abandoned family run is still running");
+
+    // Overdue: the run ends by its 30 s deadlines, never later. The edge's
+    // request timeout and the read deadline are both 30 s; whichever ends
+    // it, no result arrives.
+    let answered = tokio::time::timeout(
+        std::time::Duration::from_secs(40),
+        send(
+            &server,
+            &alice,
+            Method::POST,
+            "/v1/analytics/execute",
+            Some(run),
+        ),
+    )
+    .await;
+    let (status, body) = answered.expect("the family run outlived its deadline");
+    assert!(
+        status == StatusCode::GATEWAY_TIMEOUT || body["outcome"]["state"] == "failed",
+        "{status} {body}"
+    );
+    assert_eq!(running().await, 0, "the overdue run is still running");
 }

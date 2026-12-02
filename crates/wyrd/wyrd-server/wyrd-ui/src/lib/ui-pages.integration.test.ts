@@ -5771,13 +5771,35 @@ withConsole('the console saves signup settings and keeps the challenge secret', 
   }
 });
 
-/** A loopback hop recording each saved-analytics and query request the BFF sends the server, as `METHOD /path?query`. */
+/** A dashboard execution answer, each panel's populated result read positionally. */
+type DashboardAnswer = {
+  readonly bucket: string;
+  readonly range: { readonly from: string; readonly to: string };
+  readonly panels: readonly { readonly id: string; readonly outcome: { readonly state: string; readonly result?: { readonly columns: readonly { readonly name: string }[]; readonly rows: readonly unknown[][] } } }[];
+  readonly family?: DashboardAnswer | null;
+};
+
+/**
+ * A loopback hop recording each saved-analytics and query request the BFF
+ * sends the server, as `METHOD /path?query`, and each dashboard execution's
+ * answer as the server sent it.
+ */
 async function analyticsTap(target: string) {
   const seen: string[] = [];
+  const answers: DashboardAnswer[] = [];
   const server = createHttpServer((req, res) => {
-    if (/^\/v1\/(analytics|query)/.test(req.url ?? '')) seen.push(`${req.method} ${req.url}`);
-    const upstream = httpRequest(new URL(req.url ?? '/', target), { method: req.method, headers: req.headers }, (answer) => {
+    const url = req.url ?? '/';
+    if (/^\/v1\/(analytics|query)/.test(url)) seen.push(`${req.method} ${url}`);
+    const kept = /^\/v1\/analytics\/dashboards\/(.+\/)?execute$/.test(url);
+    // An answer read here is asked for uncompressed.
+    const headers = kept ? { ...req.headers, 'accept-encoding': 'identity' } : req.headers;
+    const upstream = httpRequest(new URL(url, target), { method: req.method, headers }, (answer) => {
       res.writeHead(answer.statusCode ?? 502, answer.headers);
+      if (kept) {
+        const chunks: Buffer[] = [];
+        answer.on('data', (chunk: Buffer) => chunks.push(chunk));
+        answer.on('end', () => answers.push(JSON.parse(Buffer.concat(chunks).toString()) as DashboardAnswer));
+      }
       answer.pipe(res);
     });
     res.once('close', () => upstream.destroy());
@@ -5790,6 +5812,8 @@ async function analyticsTap(target: string) {
     url: `http://127.0.0.1:${port}`,
     /** The requests recorded since the last call, which it clears. */
     take: () => seen.splice(0),
+    /** The dashboard execution answers recorded since the last call, which it clears. */
+    answers: () => answers.splice(0),
     stop: () => server.close()
   };
 }
@@ -7098,26 +7122,41 @@ test('Query matches the approved board at every width in light and dark', async 
   }
 });
 
+/** One exported span's OTLP kind, status code and duration in milliseconds. */
+type SpanShape = { readonly kind: number; readonly code: number; readonly ms: number };
+
 /**
- * One root span and a failing child about `subject`, ended a minute ago and
- * exported over OTLP as the exact Service release `root` that `key`'s
- * runtime account selects, so the server stamps `root` as their workload.
+ * One trace started a minute ago and exported over OTLP as the exact Service
+ * release `root` that `key`'s runtime account selects, so the server stamps
+ * `root` as its workload: the first of `shapes` is its root and each other a
+ * child of it, the first child about `subject`. By default an ok internal
+ * root and a failing internal child.
  */
-async function exportServiceTrace(server: { baseUrl: string; flushBifrost(): void }, key: string, root: string, subject: string) {
+async function exportServiceTrace(
+  server: { baseUrl: string; flushBifrost(): void },
+  key: string,
+  root: string,
+  subject: string,
+  shapes: readonly SpanShape[] = [
+    { kind: 1, code: 0, ms: 250 },
+    { kind: 1, code: 2, ms: 250 }
+  ]
+) {
   const token = await WyrdClient.connect({ serverUrl: server.baseUrl, credential: key }).forWorkload(root).accessToken();
   const trace = crypto.randomUUID().replaceAll('-', '');
   const start = BigInt(Date.now() - 60_000) * 1_000_000n;
-  const span = (spanId: string, parentSpanId: string, name: string, code: number, attributes: { key: string; value: { stringValue: string } }[]) => ({
+  const rootId = '00f067aa0ba902b7';
+  const spans = shapes.map(({ kind, code, ms }, at) => ({
     traceId: trace,
-    spanId,
-    ...(parentSpanId ? { parentSpanId } : {}),
-    name,
-    kind: 1,
+    spanId: at ? `53995c3f42cd8a${String(at).padStart(2, '0')}` : rootId,
+    ...(at ? { parentSpanId: rootId } : {}),
+    name: at ? `chat assistant-agent ${at}` : 'invoke_agent assistant',
+    kind,
     startTimeUnixNano: String(start),
-    endTimeUnixNano: String(start + 250_000_000n),
+    endTimeUnixNano: String(start + BigInt(ms) * 1_000_000n),
     status: { code },
-    attributes
-  });
+    attributes: at === 1 ? [{ key: 'wyrd.card_uid', value: { stringValue: subject } }] : []
+  }));
   const body = {
     resourceSpans: [
       {
@@ -7125,10 +7164,7 @@ async function exportServiceTrace(server: { baseUrl: string; flushBifrost(): voi
         scopeSpans: [
           {
             scope: { name: 'wyrd-ui-journey' },
-            spans: [
-              span('00f067aa0ba902b7', '', 'invoke_agent assistant', 0, []),
-              span('53995c3f42cd8ad8', '00f067aa0ba902b7', 'chat assistant-agent', 2, [{ key: 'wyrd.card_uid', value: { stringValue: subject } }])
-            ]
+            spans
           }
         ]
       }
@@ -7167,102 +7203,173 @@ async function recordedVerdicts(where: Partial<Record<'workload_card_uid' | 'sub
   return { failed: Number(failed), passed: Number(passed), results: Number(results), rate: `${Math.floor((Number(passed) / Number(results)) * 100)}%` };
 }
 
-judged('Home counts what the server lists, names failed verification and Service activity, and each action opens its evidence', async ({ server, assistant, state }) => {
+judged('Home lists failed executions and observed Services over its range, runs two starter charts, and each viewer saves, empties and resets their own Home', async ({ server, assistant, state }) => {
   const cards = await Cards.connect();
   const execution = await failedAnswer(state);
   const agent = (await cards.get(assistant.agent)).metadata.uid as string;
   await exportServiceTrace(server, assistant.key, assistant.service.uid, agent);
+  // A second observed Service with one failing server operation and an ok internal child: errors rank it first.
+  const dir = mkdtempSync(join(tmpdir(), 'wyrd-home-'));
+  const ledgerFile = join(dir, 'ledger.yaml');
+  writeFileSync(
+    ledgerFile,
+    ['apiVersion: wyrd/v1', 'kind: Service', 'metadata: {name: ledger, version: 1.0.0}', 'spec:', '  service_type: agent', '  components:', '    - alias: agent', `      ref: {kind: Agent, name: ${assistant.agent.name}, version: ${assistant.agent.version}}`, ''].join('\n')
+  );
+  const ledger = declared(await cards.declareFromPath(ledgerFile)).uid;
+  const { key: ledgerKey } = await runtimeAccount({ kind: 'Service', name: 'ledger' });
+  await exportServiceTrace(server, ledgerKey, ledger, agent, [
+    { kind: 2, code: 2, ms: 40 },
+    { kind: 1, code: 0, ms: 10 }
+  ]);
   server.flushBifrost();
 
-  // The source: every version the administrator may read, by kind, and the newest five registrations.
+  // The sources: every version the administrator may read, by kind, and the newest five registrations.
   const listed = (await cards.list({ include_prerelease: true, limit: 200 })).items;
   const byKind = new Map<string, number>();
   for (const card of listed) byKind.set(card.kind, (byKind.get(card.kind) ?? 0) + 1);
   const newest = [...listed].sort((a, b) => Date.parse(b.created_at) - Date.parse(a.created_at) || (a.card_uid < b.card_uid ? 1 : -1)).slice(0, 5);
-  const recorded = await recordedVerdicts({ workload_card_uid: assistant.service.uid });
-  expect(recorded.failed).toBeGreaterThan(0);
+  // The oracle: operations of each recorded Service name, counted by the administrator over the whole table.
+  const [counted] = await nodeExecutor(WyrdClient.connect()).run([
+    {
+      op: 'bifrost.query',
+      sql: "SELECT service_name, count(*) AS operations, count(*) FILTER (WHERE status_code = 2) AS errors FROM bifrost.traces.spans WHERE service_name IN ('assistant', 'ledger') AND (kind IN (2, 5) OR parent_span_id IS NULL) GROUP BY 1 ORDER BY 1",
+      max_rows: 2
+    }
+  ]);
+  if (!counted.ok) throw new Error(`the operations read was refused: ${counted.problem.code}`);
+  const operations = Object.fromEntries(counted.value.rows.map(([name, ops, errors]) => [String(name), { ops: Number(ops), errors: Number(errors) }]));
+  expect(operations.ledger).toEqual({ ops: 1, errors: 1 });
 
   const tenant = 'test-tenant-1';
   buildUi();
-  const bff = await startBff(server.baseUrl);
+  const tap = await analyticsTap(server.baseUrl);
+  const bff = await startBff(tap.url);
   const browser = await chromium.launch();
+  const analytics = await Analytics.connect();
+  const reads = () => server.bifrostReadDecisionCount();
+  const homeCharts = (on: Page) => on.getByRole('region', { name: 'Home charts' }).locator('section.chart');
   try {
     const page = await signIn(browser, bff.url, tenant, server.apiKey);
-    await page.goto(`${bff.url}/t/${tenant}`);
+    const home = `${bff.url}/t/${tenant}`;
+    tap.take();
+    tap.answers();
+    let before = reads();
+    await page.goto(home);
     await expect.poll(() => page.getByRole('heading', { level: 1 }).textContent()).toMatch(/^(Good (morning|afternoon|evening)|Hello), /);
-    expect(await page.locator('.hero p').textContent()).toMatch(new RegExp(`^\\s*${tenant} · \\d+ Services? · \\d+ need attention · last checked`));
+    await expect.poll(() => homeCharts(page).count()).toBe(2);
+    // Five Bifrost statements: the failed executions, the Service summary, its one batched trend read and the two starters.
+    // Of the analytics routes, the selection read and one unsaved execution; reading Home saved nothing.
+    expect(reads() - before).toBe(5);
+    expect(tap.take().filter((request) => request.includes('/analytics/'))).toEqual(['GET /v1/analytics/home', 'POST /v1/analytics/dashboards/execute']);
+    expect((await analytics.list({ kind: 'dashboard' })).assets).toEqual([]);
+    expect(await homeCharts(page).evaluateAll((charts) => charts.map((chart) => chart.getAttribute('aria-label')))).toEqual(['Service operations · per bucket', 'Completed verifications · by verdict']);
+    // The starters count what the oracle counts: every named Service's operations, and the failed execution's completed verdict.
+    const [starters] = tap.answers();
+    const column = (panel: string, name: string) => {
+      const result = starters.panels.find((each) => each.id === panel)?.outcome.result;
+      const at = result?.columns.findIndex((each) => each.name === name) ?? -1;
+      return (result?.rows ?? []).map((row) => row[at]);
+    };
+    expect(column('operations', 'operations').reduce((sum: number, each) => sum + Number(each), 0)).toBe(operations.ledger.ops + operations.assistant.ops);
+    expect(column('outcomes', 'verdict')).toContain('failed');
 
-    // Counts and recent registrations are the server's, not fixture totals.
+    // Ten failed executions at most, newest first; each opens its own execution.
+    const failures = page.getByRole('list', { name: 'Failed executions' }).getByRole('link');
+    await expect.poll(() => failures.count()).toBe(1);
+    expect(await failures.first().textContent()).toContain('answer-check');
+    expect(new URL((await failures.first().getAttribute('href')) ?? '', bff.url).pathname).toBe(`/t/${tenant}/verify/executions/${encodeURIComponent(execution)}`);
+    // View all opens Verify on every failed execution over Home's range.
+    const all = new URL((await page.getByRole('link', { name: 'View all ↗' }).getAttribute('href')) ?? '', bff.url);
+    expect(all.pathname).toBe(`/t/${tenant}/verify`);
+    expect(JSON.parse(all.searchParams.get('where') ?? '[]')).toEqual([{ column: 'verdict', value: 'failed' }]);
+    expect(Date.parse(all.searchParams.get('to') ?? '') - Date.parse(all.searchParams.get('from') ?? '')).toBe(6 * 3_600_000);
+
+    // Services rank by errors, then operations; each row is the server's aggregate and links to its name's spans and executions.
+    const services = page.locator('tr[data-service]');
+    expect((await services.evaluateAll((rows) => rows.map((row) => row.getAttribute('data-service')))).slice(0, 2)).toEqual(['ledger', 'assistant']);
+    const ledgerRow = page.locator('tr[data-service="ledger"]');
+    expect((await ledgerRow.textContent())?.replace(/\s+/g, ' ')).toContain('1 · 100.0%');
+    expect(await page.locator('tr[data-service="assistant"] td.trend').getAttribute('title')).toBe(`${operations.assistant.ops} operations`);
+    expect(await ledgerRow.getByRole('img', { name: 'ledger: 1 operations, per bucket' }).count()).toBe(1);
+    const observe = new URL((await ledgerRow.getByRole('link', { name: 'ledger' }).getAttribute('href')) ?? '', bff.url);
+    expect([observe.pathname, observe.searchParams.get('signal'), observe.searchParams.get('where')]).toEqual([`/t/${tenant}/observe`, 'spans', JSON.stringify([{ column: 'service_name', value: 'ledger' }])]);
+    const verify = new URL((await ledgerRow.getByRole('link', { name: 'Verify ↗' }).getAttribute('href')) ?? '', bff.url);
+    expect(JSON.parse(verify.searchParams.get('where') ?? '[]')).toEqual([{ column: 'service_name', value: 'ledger' }]);
+
+    // Counts and recent registrations are the server's, in its order.
     const inventory = page.getByRole('list', { name: 'Registered versions by kind' });
-    await expect.poll(() => inventory.getByRole('listitem').count()).toBe(byKind.size);
-    for (const [kind, count] of byKind) expect((await inventory.getByRole('listitem').filter({ hasText: kind }).textContent())?.replace(/\s+/g, ' ').trim()).toBe(`${kind} ${count}`);
-    // The legend keeps the order the server's inventory lists, whatever the totals.
     const served = await cards.inventory();
     expect((await inventory.getByRole('listitem').allTextContents()).map((text) => text.replace(/\s+/g, ' ').trim())).toEqual(served.counts.map((each) => `${each.kind} ${each.count}`));
-    expect(await page.getByRole('region', { name: `Cards · ${listed.length} registered`, exact: true }).count()).toBe(1);
-    // Recent registrations name the Card; each link opens its exact version.
+    expect(served.counts.length).toBe(byKind.size);
     const recent = page.getByRole('list', { name: 'Recently registered' }).getByRole('link');
     expect((await recent.allTextContents()).map((text) => text.trim())).toEqual(newest.map((card) => card.name));
-    for (const [index, card] of newest.entries()) expect(new URL((await recent.nth(index).getAttribute('href')) ?? '', bff.url).searchParams.get('version')).toBe(card.version);
 
-    // The Service row: its root span and recorded verdicts under its exact UID.
-    const row = page.locator('[data-service="assistant"]');
-    await expect.poll(() => row.textContent()).toContain(`${recorded.rate} passed`);
-    expect(await row.locator('[title]').last().getAttribute('title')).toContain(`${recorded.passed} passed · ${recorded.failed} failed`);
-    // One root span in the trend: its count is the cell's title and the sparkline's label, not a second number.
-    expect(await row.locator('td.trend').getAttribute('title')).toBe('1 root spans');
-    expect(await row.getByRole('img', { name: 'assistant: 1 root spans, per bucket' }).count()).toBe(1);
+    // Removing a starter saves the other one as this viewer's own private dashboard and selects it as Home.
+    await page.getByRole('button', { name: 'Remove Completed verifications · by verdict' }).click();
+    await expect.poll(() => page.getByRole('status').filter({ hasText: 'Saved your Home charts.' }).count()).toBe(1);
+    await expect.poll(() => homeCharts(page).count()).toBe(1);
+    const [saved] = (await analytics.list({ kind: 'dashboard' })).assets;
+    expect(saved.title).toBe('Home');
+    expect((await analytics.home()).dashboard?.summary.id).toBe(saved.id);
+    expect(tap.take().filter((request) => request.includes('/analytics/'))).toEqual(['POST /v1/analytics/assets', 'PUT /v1/analytics/home', 'GET /v1/analytics/home', `POST /v1/analytics/dashboards/${saved.id}/execute`]);
+    expect(new URL((await page.getByRole('link', { name: 'Edit or copy ↗' }).getAttribute('href')) ?? '', bff.url).pathname).toBe(`/t/${tenant}/observe/dashboards/${saved.id}`);
+    // Reopened, it runs the saved dashboard's one chart: four Bifrost statements.
+    tap.answers();
+    before = reads();
+    await page.goto(home);
+    await expect.poll(() => homeCharts(page).evaluateAll((charts) => charts.map((chart) => chart.getAttribute('aria-label')))).toEqual(['Service operations · per bucket']);
+    expect(reads() - before).toBe(4);
+    expect(tap.take().filter((request) => request.includes('/analytics/'))).toEqual(['GET /v1/analytics/home', `POST /v1/analytics/dashboards/${saved.id}/execute`]);
 
-    // The last hour of spans: the exported root and its error child, so a non-zero error rate.
-    const observe = page.locator('[aria-label="Spans over the last hour"]');
-    await expect.poll(() => observe.textContent()).toMatch(/error rate/);
-    expect(await observe.textContent()).not.toContain('—');
+    // Removing the last chart saves an empty layout as a new revision; reopened, it stays empty and runs nothing.
+    await page.getByRole('button', { name: 'Remove Service operations · per bucket' }).click();
+    await expect.poll(() => page.getByRole('status').filter({ hasText: 'Saved your Home charts as a new revision.' }).count()).toBe(1);
+    before = reads();
+    tap.take();
+    await page.goto(home);
+    await expect.poll(() => page.locator('main').textContent()).toContain('Your Home layout is empty.');
+    expect(await homeCharts(page).count()).toBe(0);
+    expect(reads() - before).toBe(3);
+    expect(tap.take().filter((request) => request.includes('/analytics/'))).toEqual(['GET /v1/analytics/home']);
 
-    // The failed group is an action; it opens Verify filtered to that exact Verifier, verdict and subject.
-    const actions = page.getByRole('region', { name: /^Requires your action/ });
-    // Its source opens in Query as the exact SQL and binds the section read.
-    const source = new URL(await actions.getByRole('link', { name: 'Open in Query ↗' }).getAttribute('href') ?? '', bff.url);
-    expect(source.pathname).toBe(`/t/${tenant}/query`);
-    expect(source.searchParams.get('sql')).toContain('FROM bifrost.verification.results WHERE ended_at >= $1::timestamptz');
-    expect(JSON.parse(source.searchParams.get('params') ?? '[]')).toContain(assistant.service.uid);
-    const action = actions.getByRole('link').filter({ hasText: 'answer-check failing' });
-    expect(await action.count()).toBe(1);
-    expect(await action.textContent()).toContain(`Agent/${assistant.agent.name}@${assistant.agent.version}`);
-    await action.click();
-    await page.waitForURL((url) => url.pathname.endsWith('/verify'));
-    const where = JSON.parse(new URL(page.url()).searchParams.get('where') ?? '[]') as { column: string; value: string }[];
-    expect(where).toEqual(
-      expect.arrayContaining([
-        { column: 'verifier_card_uid', value: assistant.answerCheck.uid },
-        { column: 'verdict', value: 'failed' },
-        { column: 'subject_card_uid', value: agent },
-        { column: 'workload_card_uid', value: assistant.service.uid }
-      ])
-    );
-    // Verify lists exactly the one failed execution of that group.
-    await expect.poll(() => page.locator('main').textContent(), { timeout: 30_000 }).toContain('Showing 1 of 1');
-    expect(execution).toBeTruthy();
+    // A teammate's Home is their own: the starters, whatever the administrator saved.
+    const teammate = await signIn(browser, bff.url, tenant, server.bootstrapService(['editor'], 'ui-home-teammate'));
+    await teammate.goto(home);
+    await expect.poll(() => homeCharts(teammate).count()).toBe(2);
+    await teammate.close();
 
-    // S04a: a reader of Cards only keeps the inventory and the results it may read; span reads are refused in place, never zero.
+    // Reset clears only the selection: the starters return and the saved dashboard is kept.
+    await page.getByRole('button', { name: 'Reset to starters' }).click();
+    await expect.poll(() => homeCharts(page).count()).toBe(2);
+    expect(await analytics.home()).toEqual({ dashboard: null });
+    expect((await analytics.get(saved.id)).summary.id).toBe(saved.id);
+    // Show on Home selects an existing dashboard again, here the saved empty layout.
+    await page.goto(`${bff.url}/t/${tenant}/observe/dashboards/${saved.id}`);
+    await page.getByRole('button', { name: 'Show on Home' }).click();
+    await expect.poll(async () => (await analytics.home()).dashboard?.summary.id).toBe(saved.id);
+    await page.goto(home);
+    await expect.poll(() => page.locator('main').textContent()).toContain('Your Home layout is empty.');
+
+    // S04a: a reader of Cards only keeps the inventory; every read it may not make is refused in place, never zero.
     const reader = await signIn(browser, bff.url, tenant, server.scopedApiKey('ui_home_cards_only', ['cards:read']));
-    await reader.goto(`${bff.url}/t/${tenant}`);
+    await reader.goto(home);
     await expect.poll(() => reader.getByRole('list', { name: 'Registered versions by kind' }).getByRole('listitem').count()).toBe(byKind.size);
-    const observed = (await reader.getByRole('region', { name: /^Observe/ }).innerText()).replace(/\s+/g, ' ');
-    expect(observed).toContain('WYRD_VALA_403_QUERY_FORBIDDEN');
-    expect(observed).not.toMatch(/SPANS\/MIN|ERROR RATE/);
-    expect(await reader.getByRole('region', { name: /^Requires your action/ }).getByRole('link').filter({ hasText: 'answer-check failing' }).count()).toBe(1);
+    const refused = (await reader.getByRole('region', { name: 'Services' }).innerText()).replace(/\s+/g, ' ');
+    expect(refused).toContain('WYRD_VALA_403_QUERY_FORBIDDEN');
+    expect(await reader.locator('tr[data-service]').count()).toBe(0);
     await reader.close();
 
-    // S04b: on a phone the action list comes before every other section.
+    // S04b: on a phone the failed executions come before every other section.
     await page.setViewportSize({ width: 390, height: 900 });
-    await page.goto(`${bff.url}/t/${tenant}`);
-    const top = async (name: RegExp) => (await page.getByRole('region', { name }).boundingBox())?.y ?? Number.NaN;
-    const first = await top(/^Requires your action/);
-    for (const name of [/^Services$/, /^Observe/, /^Cards/, /^Recently registered$/]) expect(first).toBeLessThan(await top(name));
-    await checkLayout(page, `${bff.url}/t/${tenant}`, 'home');
+    await page.goto(home);
+    const top = async (name: RegExp) => (await page.getByRole('region', { name }).first().boundingBox())?.y ?? Number.NaN;
+    const first = await top(/^Recent failed verifications/);
+    for (const name of [/^Services$/, /^Your charts/, /^Cards/, /^Recently registered$/]) expect(first).toBeLessThan(await top(name));
+    await checkLayout(page, home, 'home');
   } finally {
     await browser.close();
     bff.stop();
+    tap.stop();
   }
 });
 
@@ -7426,7 +7533,7 @@ judged('a Service page binds one exact release and its own components, and each 
   }
 });
 
-judged('a Service Charts tab reads only its exact release, saves new charts to the family and registers a new version for a declared edit', async ({ server, assistant }) => {
+judged('a Service Charts tab reads its Service name across versions, runs its starters until the family saves a layout, and registers a new version for a declared edit', async ({ server, assistant, state }) => {
   const cards = await Cards.connect();
   const agentUid = (await cards.get(assistant.agent)).metadata.uid as string;
   const dir = mkdtempSync(join(tmpdir(), 'wyrd-service-charts-'));
@@ -7457,21 +7564,18 @@ judged('a Service Charts tab reads only its exact release, saves new charts to t
   };
   const first = await release('1.0.0');
   const second = await release('2.0.0');
-  // Release 1.0.0 exports one trace (2 spans) and 2.0.0 two traces (4 spans), each under its own workload. One span of
-  // each trace names the declared agent as its subject, so each release's population is its own spans plus every
-  // other release's agent spans: 2 + 2 = 4 for 1.0.0 and 4 + 1 = 5 for 2.0.0.
+  // Each release exports one trace: an ok 100 ms server root, a failing 300 ms consumer child and a failing internal
+  // child. The family's operations are the two roots and two consumers, half of them errors; its spans are all six.
+  // The assistant's own trace carries another Service name, so no chart-desk chart counts it.
   const { key } = await runtimeAccount({ kind: 'Service', name: 'chart-desk' });
-  await exportServiceTrace(server, key, first, agentUid);
-  for (let trace = 0; trace < 2; trace += 1) await exportServiceTrace(server, key, second, agentUid);
-  // Release 1.0.0 also records one custom gauge.
-  const token = await WyrdClient.connect({ serverUrl: server.baseUrl, credential: key }).forWorkload(first).accessToken();
-  const gauge = { name: 'queue.depth', unit: '1', gauge: { dataPoints: [{ asDouble: 3, timeUnixNano: String(BigInt(Date.now() - 60_000) * 1_000_000n) }] } };
-  const metrics = await fetch(new URL('/v1/metrics', server.baseUrl), {
-    method: 'POST',
-    headers: { 'content-type': 'application/json', 'x-wyrd-access-token': `Bearer ${token}` },
-    body: JSON.stringify({ resourceMetrics: [{ resource: { attributes: [] }, scopeMetrics: [{ scope: { name: 'wyrd-ui-journey' }, metrics: [gauge] }] }] })
-  });
-  expect(metrics.status).toBe(200);
+  for (const uid of [first, second])
+    await exportServiceTrace(server, key, uid, agentUid, [
+      { kind: 2, code: 0, ms: 100 },
+      { kind: 5, code: 2, ms: 300 },
+      { kind: 1, code: 2, ms: 50 }
+    ]);
+  await exportServiceTrace(server, assistant.key, assistant.service.uid, agentUid);
+  await failedAnswer(state);
   server.flushBifrost();
 
   const tenant = 'test-tenant-1';
@@ -7479,131 +7583,148 @@ judged('a Service Charts tab reads only its exact release, saves new charts to t
   const tap = await analyticsTap(server.baseUrl);
   const bff = await startBff(tap.url);
   const browser = await chromium.launch();
+  const analytics = await Analytics.connect();
   try {
     const page = await signIn(browser, bff.url, tenant, server.apiKey);
-    const charts = (version: string) => `${bff.url}/t/${tenant}/cards/detail?${new URLSearchParams({ kind: 'Service', name: 'chart-desk', version, tab: 'charts' })}`;
+    const charts = (version: string, name = 'chart-desk') => `${bff.url}/t/${tenant}/cards/detail?${new URLSearchParams({ kind: 'Service', name, version, tab: 'charts' })}`;
     const declaredStat = (on: Page) => on.getByRole('region', { name: 'Declared charts' }).locator('[data-chart="span-count"] .stat');
     const familyCharts = (on: Page) => on.getByRole('region', { name: 'Family charts' }).locator('section.chart');
-
-    // S03a: each release's built-in and declared charts and its family dashboard read only its own population, in one
-    // execution per load: the three built-ins, the metrics read and the one declared chart are five Bifrost queries.
-    tap.take();
+    const titles = (on: Page) => familyCharts(on).evaluateAll((each) => each.map((chart) => chart.getAttribute('aria-label')));
     const reads = () => server.bifrostReadDecisionCount();
+    /** A panel's result column by name, as the server answered it. */
+    const column = (answer: DashboardAnswer, panel: string, name: string) => {
+      const result = answer.panels.find((each) => each.id === panel)?.outcome.result;
+      const at = result?.columns.findIndex((each) => each.name === name) ?? -1;
+      return (result?.rows ?? []).map((row) => row[at]);
+    };
+
+    // S03a: an unsaved family runs its declared chart and then its four starters, each over the Service name in every
+    // version: five Bifrost statements in two executions.
+    tap.take();
+    tap.answers();
     let before = reads();
     await page.goto(charts('1.0.0'));
-    await expect.poll(() => declaredStat(page).textContent()).toBe('4');
+    await expect.poll(() => declaredStat(page).textContent()).toBe('6');
+    await expect.poll(() => familyCharts(page).count()).toBe(4);
     expect(reads() - before).toBe(5);
-    expect(await page.getByLabel('Population').textContent()).toContain('workload_card_uid = chart-desk@1.0.0');
-    expect(await page.getByRole('region', { name: 'Built-in charts' }).locator('section.chart').count()).toBe(3);
-    expect(tap.take()).toEqual(['POST /v1/analytics/dashboards/execute']);
-    expect(await page.getByRole('region', { name: 'Custom metrics' }).locator('section.chart').getAttribute('aria-label')).toBe('queue.depth');
-    await page.goto(charts('2.0.0'));
-    await expect.poll(() => declaredStat(page).textContent()).toBe('5');
-    expect(await page.getByRole('region', { name: 'queue.depth' }).count()).toBe(0);
-    expect(await page.locator('main').textContent()).toContain('No metric points carry this Service');
-    tap.take();
+    expect(tap.take()).toEqual(['POST /v1/analytics/dashboards/execute', 'POST /v1/analytics/dashboards/execute']);
+    expect(await page.getByLabel('Population').textContent()).toBe('every chart: service_name = chart-desk · every version');
+    expect(await page.getByRole('heading', { name: 'Starter charts' }).count()).toBe(1);
+    expect(await titles(page)).toEqual(['Operations · per second', 'Errors · % of operations', 'Duration · p50, p95, p99', 'Verification outcomes · by completion']);
+    const startersOf = (answers: DashboardAnswer[]) => answers.find((answer) => answer.panels.some((panel) => panel.id === 'duration')) as DashboardAnswer;
+    const starters = startersOf(tap.answers());
+    // Every point is binned from the range start, at most 200 per series.
+    const width = Date.parse(starters.range.to) - Date.parse(starters.range.from);
+    const bucket = (() => {
+      const [, amount, unit] = /^(\d+)\s*([a-z]+)$/.exec(starters.bucket.trim()) ?? [];
+      const unitMs: Record<string, number> = { s: 1_000, second: 1_000, seconds: 1_000, m: 60_000, min: 60_000, minute: 60_000, minutes: 60_000, h: 3_600_000, hour: 3_600_000, hours: 3_600_000, d: 86_400_000, day: 86_400_000, days: 86_400_000 };
+      return Number(amount) * unitMs[unit];
+    })();
+    expect(bucket, `bucket ${starters.bucket}`).toBeGreaterThan(0);
+    expect(width / bucket).toBeLessThanOrEqual(200);
+    for (const panel of ['operations', 'errors', 'duration'])
+      for (const at of column(starters, panel, 'at')) expect((Date.parse(String(at)) - Date.parse(starters.range.from)) % bucket).toBe(0);
+    // Operations per second times the bucket's seconds is the four operations; half of them recorded ERROR.
+    expect(column(starters, 'operations', 'operations_per_second').reduce((sum: number, each) => sum + Number(each) * (bucket / 1_000), 0)).toBeCloseTo(4, 6);
+    expect(column(starters, 'errors', 'error_rate_percent').map(Number)).toEqual([50]);
+    // Durations are approximate percentiles of the operations, in milliseconds: 100 ms and 300 ms ones, never the 50 ms child.
+    const [p50, p95, p99] = ['p50_ms', 'p95_ms', 'p99_ms'].map((name) => Number(column(starters, 'duration', name)[0]));
+    expect(p50).toBeGreaterThanOrEqual(100);
+    expect(p50).toBeLessThanOrEqual(p95);
+    expect(p95).toBeLessThanOrEqual(p99);
+    expect(p99).toBeLessThanOrEqual(300);
+    // No execution has completed for this Service: the outcome chart is honestly empty, not zero.
+    expect(column(starters, 'verification', 'executions')).toEqual([]);
+    expect(await page.getByRole('region', { name: 'Verification outcomes · by completion' }).textContent()).not.toMatch(/\b0\b executions/);
 
-    // S03b: + New chart saves to the family in one request; every release shows it, still one execution per load.
-    await page.goto(charts('1.0.0'));
+    // The same family reads the same, from any version.
+    await page.goto(charts('2.0.0'));
+    await expect.poll(() => declaredStat(page).textContent()).toBe('6');
     tap.take();
+    tap.answers();
+
+    // S03b: + New chart keeps the starters: the family's first change saves them as its layout and adds the chart.
     await page.getByRole('button', { name: '+ New chart' }).click();
     const editor = page.getByRole('complementary', { name: 'Edit chart' });
     await editor.getByLabel('Title').fill('Family spans');
-    // Opening and filling the editor reads nothing; its one Preview runs the edited chart once in this release's scope.
+    // Opening and filling the editor reads nothing; its one Preview runs the edited chart once over the family.
     expect(tap.take()).toEqual([]);
     before = reads();
     await editor.getByRole('button', { name: 'Preview' }).click();
     await expect.poll(() => editor.getByRole('region', { name: 'Family spans' }).locator('svg').count()).toBeGreaterThan(0);
     expect(reads() - before).toBe(1);
     expect(tap.take().map((request) => request.split('?')[0])).toEqual(['POST /v1/analytics/execute']);
-    expect(await editor.getByLabel('Chart definition').textContent()).toContain('range_start');
     await editor.getByRole('button', { name: 'Save to the chart-desk family' }).click();
     await expect.poll(() => page.getByRole('status').filter({ hasText: 'Saved “Family spans” to the chart-desk family.' }).count()).toBe(1);
-    await expect.poll(() => familyCharts(page).count()).toBe(1);
-    // One create places the chart on the new family dashboard; the page then reads itself once.
-    expect(tap.take()).toEqual(['POST /v1/analytics/assets', 'POST /v1/analytics/dashboards/execute']);
-    before = reads();
-    await page.goto(charts('2.0.0'));
-    await expect.poll(() => familyCharts(page).count()).toBe(1);
-    expect(await familyCharts(page).first().getAttribute('aria-label')).toBe('Family spans');
-    // The same five queries plus the family chart's one.
-    expect(reads() - before).toBe(6);
-    expect(tap.take()).toEqual(['POST /v1/analytics/dashboards/execute']);
+    await expect.poll(() => familyCharts(page).count()).toBe(5);
+    expect(tap.take()).toEqual(['POST /v1/analytics/assets', 'POST /v1/analytics/assets', 'POST /v1/analytics/dashboards/execute']);
 
-    // S03d: Open in Query carries the chart's exact SQL, its binds and this release's scope.
-    await page.getByRole('region', { name: 'Signals · records per bucket' }).getByRole('button', { name: /Open in Query/ }).click();
+    // Removing a chart saves the family layout as a new revision without it; every version shows the result.
+    await page.getByRole('button', { name: 'Remove Errors · % of operations' }).click();
+    await expect.poll(() => page.getByRole('status').filter({ hasText: 'Removed “Errors · % of operations” from the chart-desk family\'s charts.' }).count()).toBe(1);
+    await expect.poll(() => familyCharts(page).count()).toBe(4);
+    tap.take();
+    before = reads();
+    await page.goto(charts('1.0.0'));
+    await expect.poll(() => titles(page)).toEqual(['Operations · per second', 'Duration · p50, p95, p99', 'Verification outcomes · by completion', 'Family spans']);
+    expect(await page.getByRole('heading', { name: 'Saved to the chart-desk family · 4' }).count()).toBe(1);
+    // A saved layout runs in the one execution beside the declared chart: no starters behind it.
+    expect(reads() - before).toBe(5);
+    expect(tap.take()).toEqual(['POST /v1/analytics/dashboards/execute']);
+    const family = (await analytics.list({ kind: 'dashboard' })).assets;
+    expect(family.map((asset) => asset.title)).toEqual(['chart-desk charts']);
+
+    // S03d: Open in Query carries the chart's exact SQL and binds and the family population, and reports it when run.
+    await page.getByRole('region', { name: 'Operations · per second' }).getByRole('button', { name: /Open in Query/ }).click();
     await page.waitForURL((url) => url.pathname.endsWith('/query'));
     const opened = new URL(page.url()).searchParams;
-    expect(opened.get('service_uid')).toBe(second);
+    expect(opened.get('service_name')).toBe('chart-desk');
     expect(opened.get('sql')).toContain('bifrost.traces.spans');
-    expect(JSON.parse(opened.get('params') ?? '[]')).toHaveLength(3);
-    // Running it there keeps this release's population.
-    await expect.poll(() => page.getByLabel('Population').textContent()).toContain(second);
+    expect(JSON.parse(opened.get('params') ?? '[]')).toHaveLength(4);
     await page.getByRole('button', { name: /^▶ Run/ }).click();
-    await expect.poll(() => page.getByLabel('Population').getByRole('status').textContent()).toBe('chart-desk@2.0.0 · 1 declared component');
-    // S03b: saving it there keeps its exact SQL and binds as a shared query; reopening it in this release's scope
-    // restores both and runs it against the same population.
+    await expect.poll(() => page.getByLabel('Population').getByRole('status').textContent()).toBe('service_name = chart-desk · every version');
+    // Saving it keeps its exact SQL and binds; reopened over the family, it restores both and runs over the same population.
     const openedSql = opened.get('sql') as string;
     const openedParams = JSON.parse(opened.get('params') ?? '[]') as unknown[];
     const save = page.getByRole('form', { name: 'Save' });
     await page.getByRole('button', { name: 'Save', exact: true }).click();
-    await save.getByLabel('Title').fill('Release signals');
+    await save.getByLabel('Title').fill('Family operations');
     await save.getByRole('button', { name: 'Save query' }).click();
-    await expect.poll(() => save.getByRole('status').textContent()).toBe('Saved Release signals · query revision 1');
+    await expect.poll(() => save.getByRole('status').textContent()).toBe('Saved Family operations · query revision 1');
     const savedId = new URL(page.url()).searchParams.get('asset') as string;
-    const savedQuery = await (await Analytics.connect()).get(savedId);
-    expect(savedQuery.definition).toEqual({
+    expect((await analytics.get(savedId)).definition).toEqual({
       kind: 'query',
       spec: { sql: openedSql, parameters: openedParams.map((value, at) => ({ binding: 'variable', name: `p${at + 1}`, value_type: expect.any(String), default: value })) }
     });
-    await page.goto(`${bff.url}/t/${tenant}/query?${new URLSearchParams({ asset: savedId, service_uid: second })}`);
+    await page.goto(`${bff.url}/t/${tenant}/query?${new URLSearchParams({ asset: savedId, service_name: 'chart-desk' })}`);
     expect(await page.getByRole('textbox', { name: 'SQL' }).inputValue()).toBe(openedSql);
     for (const [at, value] of openedParams.entries()) expect(await page.getByLabel(`Bind $${at + 1}`, { exact: true }).inputValue()).toBe(String(value));
+    // SQL naming another Service still reads only this family: the assistant's spans stay outside it.
+    await page.getByRole('textbox', { name: 'SQL' }).fill("SELECT count(*) AS spans FROM bifrost.traces.spans WHERE service_name = 'assistant'");
     await page.getByRole('button', { name: /^▶ Run/ }).click();
-    await expect.poll(() => page.getByLabel('Population').getByRole('status').textContent()).toBe('chart-desk@2.0.0 · 1 declared component');
+    await expect.poll(() => page.getByRole('region', { name: 'Query rows' }).getByRole('row').nth(1).textContent(), { timeout: 30_000 }).toMatch(/^1\s*0$/);
 
-    // Cancel on the release-scoped path: the server stops the scoped execution and the next scoped Run answers.
-    const bifrost = await Bifrost.connect();
-    // A Service-scoped query may read only tables carrying the population, so no recursive CTE here: the release's
-    // five spans joined with themselves fourteen times are 5^14 rows, and the population filter keeps statistics from
-    // answering the count, so it executes far longer than this test runs.
-    const slow = `SELECT count(*) AS steps FROM ${Array.from({ length: 14 }, (_, at) => `bifrost.traces.spans s${at}`).join(', ')}`;
-    await page.getByRole('textbox', { name: 'SQL' }).fill(slow);
-    await page.getByRole('button', { name: /^▶ Run/ }).click();
-    let executing: string | undefined;
-    await expect
-      .poll(async () => {
-        executing = (await bifrost.running()).find((query) => query.state === 'admitted' || query.state === 'running')?.requestId;
-        return executing;
-      }, { timeout: 30_000 })
-      .toBeDefined();
-    await page.getByRole('button', { name: '■ Cancel' }).click();
-    await expect.poll(() => page.getByRole('status').filter({ hasText: 'Cancelled; no result was kept.' }).count()).toBe(1);
-    await expect.poll(async () => (await bifrost.running()).some((query) => query.requestId === executing), { timeout: 30_000 }).toBe(false);
-    expect(await page.getByRole('region', { name: 'Query rows' }).count()).toBe(0);
-    await page.getByRole('textbox', { name: 'SQL' }).fill('SELECT count(*) AS spans FROM bifrost.traces.spans');
-    await page.getByRole('button', { name: /^▶ Run/ }).click();
-    await expect.poll(() => page.getByRole('region', { name: 'Query rows' }).getByRole('row').nth(1).textContent(), { timeout: 30_000 }).toMatch(/^1\s*5$/);
-    expect(await page.getByLabel('Population').getByRole('status').textContent()).toBe('chart-desk@2.0.0 · 1 declared component');
-
-    // S03c: a principal who may edit only release 1.0.0 reads the family chart but cannot save one.
+    // S03c: a principal who may read and edit only release 1.0.0 gains no family data or edit: the tab is refused.
     const version = { card: { version: { kind: 'Service', name: 'chart-desk', uid: first } } };
     const narrow = server.scopedApiKey('ui_charts_version_editor', [
       { resource: 'cards', action: 'read', scope: version },
       { resource: 'cards', action: 'write', scope: version },
       'bifrost_query:read'
     ]);
-    const editorOnly = await signIn(browser, bff.url, tenant, narrow);
-    await editorOnly.goto(charts('1.0.0'));
-    await expect.poll(() => familyCharts(editorOnly).count()).toBe(1);
-    await expect.poll(() => declaredStat(editorOnly).textContent()).toBe('4');
-    await editorOnly.getByRole('button', { name: '+ New chart' }).click();
-    await editorOnly.getByRole('complementary', { name: 'Edit chart' }).getByLabel('Title').fill('Not allowed');
-    await editorOnly.getByRole('button', { name: 'Save to the chart-desk family' }).click();
-    await expect.poll(() => editorOnly.getByRole('alert').getAttribute('data-state')).toBe('unauthorized');
-    await editorOnly.close();
-    const listed = await (await Analytics.connect()).list({ kind: 'chart' });
-    expect(listed.assets.map((asset) => asset.title)).toEqual(['Family spans']);
+    const versionOnly = await signIn(browser, bff.url, tenant, narrow);
+    await versionOnly.goto(charts('1.0.0'));
+    // The server's family refusal reaches the browser as the safe not-found problem, in place of every family chart.
+    await expect.poll(() => versionOnly.locator('main').textContent()).toContain('WYRD_SPEC_404_NOT_FOUND');
+    expect(await familyCharts(versionOnly).count()).toBe(0);
+    expect(await declaredStat(versionOnly).count()).toBe(0);
+    await versionOnly.close();
+
+    // The verification starter counts each execution of the Service name by its completion, queued ones included.
+    tap.answers();
+    await page.goto(charts(assistant.service.version, 'assistant'));
+    await expect.poll(() => familyCharts(page).count()).toBe(4);
+    const assistantStarters = startersOf(tap.answers());
+    expect(column(assistantStarters, 'verification', 'verdict')).toContain('failed');
 
     // S05a: editing a declared chart registers the next minor version with it changed; the edited release is untouched.
     // A preview of a mismatched mapping reports the drift and changes nothing.
@@ -7626,8 +7747,8 @@ judged('a Service Charts tab reads only its exact release, saves new charts to t
     await editor.getByRole('button', { name: 'Save chart → registers chart-desk v2.1.0' }).click();
     await page.waitForURL((url) => url.searchParams.get('version') === '2.1.0' && url.searchParams.get('tab') === 'charts');
     await expect.poll(() => page.getByRole('region', { name: 'Declared charts' }).getByRole('button', { name: 'Edit Spans in this release' }).count()).toBe(1);
-    // The new release has exported nothing yet; its population is the three agent spans its declared component names.
-    await expect.poll(() => declaredStat(page).textContent()).toBe('3');
+    // The new version reads the same family: every chart-desk span.
+    await expect.poll(() => declaredStat(page).textContent()).toBe('6');
     const declaredIn = async (v: string) => ((await cards.get({ kind: 'Service', name: 'chart-desk', version: v })).spec as CardTypes.ServiceSpec).charts ?? [];
     const [older, newer] = [await declaredIn('2.0.0'), await declaredIn('2.1.0')];
     expect([older.map((chart) => chart.title), newer.map((chart) => chart.title)]).toEqual([['Spans recorded'], ['Spans in this release']]);
@@ -7639,6 +7760,42 @@ judged('a Service Charts tab reads only its exact release, saves new charts to t
       await on.getByRole('complementary', { name: 'Edit chart' }).getByRole('button', { name: 'Preview' }).click();
       await on.getByRole('complementary', { name: 'Edit chart' }).getByRole('region', { name: 'Spans recorded' }).waitFor();
     });
+
+    // Removing every remaining chart saves an empty layout, which stays empty: the starters never return behind it.
+    await page.goto(charts('1.0.0'));
+    for (const title of ['Operations · per second', 'Duration · p50, p95, p99', 'Verification outcomes · by completion', 'Family spans']) {
+      await page.getByRole('button', { name: `Remove ${title}` }).click();
+      await expect.poll(() => page.getByRole('status').filter({ hasText: `Removed “${title}”` }).count()).toBe(1);
+    }
+    tap.take();
+    before = reads();
+    await page.goto(charts('1.0.0'));
+    await expect.poll(() => page.locator('main').textContent()).toContain("The chart-desk family's saved layout has no charts.");
+    expect(await familyCharts(page).count()).toBe(0);
+    expect(reads() - before).toBe(1);
+    expect(tap.take()).toEqual(['POST /v1/analytics/dashboards/execute']);
+
+    // Cancel on the family path: the server stops the execution and the next Run answers.
+    await page.goto(`${bff.url}/t/${tenant}/query?${new URLSearchParams({ service_name: 'chart-desk' })}`);
+    const bifrost = await Bifrost.connect();
+    // A family query may read only tables carrying service_name, so no recursive CTE here: the family's six spans
+    // joined with themselves fourteen times are 6^14 rows, far longer than this test runs.
+    const slow = `SELECT count(*) AS steps FROM ${Array.from({ length: 14 }, (_, at) => `bifrost.traces.spans s${at}`).join(', ')}`;
+    await page.getByRole('textbox', { name: 'SQL' }).fill(slow);
+    await page.getByRole('button', { name: /^▶ Run/ }).click();
+    let executing: string | undefined;
+    await expect
+      .poll(async () => {
+        executing = (await bifrost.running()).find((query) => query.state === 'admitted' || query.state === 'running')?.requestId;
+        return executing;
+      }, { timeout: 30_000 })
+      .toBeDefined();
+    await page.getByRole('button', { name: '■ Cancel' }).click();
+    await expect.poll(() => page.getByRole('status').filter({ hasText: 'Cancelled; no result was kept.' }).count()).toBe(1);
+    await expect.poll(async () => (await bifrost.running()).some((query) => query.requestId === executing), { timeout: 30_000 }).toBe(false);
+    await page.getByRole('textbox', { name: 'SQL' }).fill('SELECT count(*) AS spans FROM bifrost.traces.spans');
+    await page.getByRole('button', { name: /^▶ Run/ }).click();
+    await expect.poll(() => page.getByRole('region', { name: 'Query rows' }).getByRole('row').nth(1).textContent(), { timeout: 30_000 }).toMatch(/^1\s*6$/);
   } finally {
     await browser.close();
     bff.stop();

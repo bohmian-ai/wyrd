@@ -236,6 +236,7 @@
       {:else}
         {#if summary.access.edit && !summary.archived_at}<a class="app-control lg" href={withParam('edit', '1')}>Edit</a>{/if}
         <a class="app-control lg" href={withParam('drawer', 'duplicate')} data-sveltekit-noscroll>Duplicate</a>
+        {#if !summary.archived_at && !summary.association}<form method="POST" action="?/home" use:enhance><button class="app-control lg" type="submit">Show on Home</button></form>{/if}
         {#if summary.access.manage}<a class="app-control lg" href={withParam('drawer', 'share')} data-sveltekit-noscroll>Share</a>{/if}
         {#if summary.access.edit && !summary.archived_at}
           <details class="menu">

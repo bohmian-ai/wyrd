@@ -288,6 +288,7 @@ class ExecuteAnalyticsRequest(TypedDict):
 
     target: AssetTarget | DefinitionTarget
     selections: NotRequired[ExecutionSelections]
+    family: NotRequired[bool]
 
 class ExecuteDashboardRequest(TypedDict, total=False):
     """Run a dashboard at ``revision`` (current when omitted), optionally only ``panels``."""
@@ -298,7 +299,11 @@ class ExecuteDashboardRequest(TypedDict, total=False):
     variable_text: dict[str, str]
 
 class ExecuteDashboardDefinitionRequest(TypedDict):
-    """Run unsaved dashboard definitions, and with ``family`` the scoped Service's family dashboard."""
+    """Run unsaved dashboard definitions, and with ``family`` the Service's family dashboard.
+
+    With ``family`` and no ``selections.scope``, every read is restricted to the
+    ``selections.service`` name across all its versions.
+    """
 
     definition: DashboardDefinition
     batches: NotRequired[list[DashboardDefinition]]
@@ -308,12 +313,27 @@ class ExecuteDashboardDefinitionRequest(TypedDict):
 ResolvedRange = TypedDict("ResolvedRange", {"from": str, "to": str})
 """The absolute RFC 3339 range an execution read."""
 
-class ResolvedPopulation(TypedDict):
-    """The exact population a scoped execution read."""
+class ExactPopulation(TypedDict):
+    """The exact Service release and its direct components a scoped execution read."""
 
+    mode: Literal["exact"]
     service: CardRefWire
     service_uid: str
     component_uids: list[str]
+
+class FamilyPopulation(TypedDict):
+    """Every version recorded under one Service name a family execution read."""
+
+    mode: Literal["family"]
+    service_name: str
+
+ResolvedPopulation = ExactPopulation | FamilyPopulation
+"""The Service population an execution read."""
+
+class AnalyticsHome(TypedDict):
+    """The caller's personal Home: the selected dashboard, or ``None`` for the defaults."""
+
+    dashboard: AnalyticsAsset | None
 
 class ExecutedQuery(TypedDict):
     """The SQL and bound parameters an execution ran."""
@@ -712,6 +732,37 @@ class Analytics:
                 definition; the server's stable code otherwise.
 
         """
+        ...
+
+    def home(self) -> AnalyticsHome:
+        """Read the caller's personal Home selection; never writes.
+
+        Raises:
+            WyrdError: ``WYRD_ANALYTICS_404_ASSET_NOT_FOUND`` when the selected
+                dashboard no longer exists or is unreadable; the server's
+                stable code otherwise.
+
+        """
+        ...
+
+    def select_home(self, dashboard_id: str) -> None:
+        """Select one readable, unassociated, unarchived dashboard as Home.
+
+        Selecting the current dashboard again changes nothing.
+
+        Args:
+            dashboard_id: the dashboard asset id.
+
+        Raises:
+            WyrdError: ``WYRD_ANALYTICS_404_ASSET_NOT_FOUND`` for an asset the
+                caller cannot read, ``WYRD_ANALYTICS_409_ASSET_ARCHIVED`` for
+                an archived one; the server's stable code otherwise.
+
+        """
+        ...
+
+    def reset_home(self) -> None:
+        """Clear the caller's Home selection; no dashboard is deleted."""
         ...
 
 __all__ = ["Analytics"]

@@ -1,15 +1,15 @@
 /**
- * The Service Charts tab: the built-in charts every Service has, the charts
- * its exact version declares in `ServiceSpec.charts`, and the charts saved to
- * its family, all one chart definition drawn by the shared Chart. Built-in and
- * declared charts run as one unsaved dashboard definition and the family's
- * saved dashboard as one saved execution, each scoped to the selected exact
- * Service so the server restricts every scan to its population. The browser
- * never reads Bifrost chart by chart. Browser-safe: wire types only.
+ * The Service Charts tab: four removable starter charts, the charts the
+ * family's saved dashboard holds in their place once anyone customizes them,
+ * and the charts the exact version declares in `ServiceSpec.charts`, all one
+ * chart definition drawn by the shared Chart. Every chart runs in the
+ * Service family's population: the server keeps only rows whose recorded
+ * `service_name` is this Service's, across every version, at every scan.
+ * The browser never reads Bifrost chart by chart. Browser-safe: wire types only.
  */
 import type { CardTypes, DashboardExecution } from 'wyrd-ai';
-import { shapeChart, type ChartProps, type QueryResult } from 'wyrd-ai-ui/loaders';
-import { panelInput, panelProps, type ChartDefinition, type Dashboard, type Panel, type PanelRun } from '$lib/dashboards-host';
+import { executionsCompleted } from 'wyrd-ai-ui/loaders';
+import type { ChartDefinition, Dashboard, Panel, PanelRun } from '$lib/dashboards-host';
 
 /** The range a Service Charts tab reads when the URL names none. */
 export const CHARTS_RANGE = '24h';
@@ -17,28 +17,33 @@ export const CHARTS_RANGE = '24h';
 /** One query binding as the wire spells it. */
 export type Binding = ChartDefinition extends { query: infer Q } ? (Q extends { inline: { parameters?: readonly (infer B)[] } } ? B : never) : never;
 
-/** The binds every Service chart may use: `$1` range start, `$2` range end, `$3` bucket. */
-const BINDS: readonly Binding[] = [{ binding: 'range_start' }, { binding: 'range_end' }, { binding: 'bucket' }] as Binding[];
+/** The binds every Service chart may use: `$1` range start, `$2` range end, `$3` bucket, `$4` the recorded Service name. */
+const BINDS: readonly Binding[] = [{ binding: 'range_start' }, { binding: 'range_end' }, { binding: 'bucket' }, { binding: 'service' }] as Binding[];
 
 /** What each page-supplied bind means. */
-export const BIND_LABELS: Readonly<Record<string, string>> = { range_start: 'range start', range_end: 'range end', bucket: 'bucket for the range' };
+export const BIND_LABELS: Readonly<Record<string, string>> = { range_start: 'range start', range_end: 'range end', bucket: 'bucket for the range', service: 'recorded Service name' };
 
-/** The page binds `sql` uses: `$1` through its highest placeholder, at most `$3`. */
+/** The page binds `sql` uses: `$1` through its highest placeholder, at most `$4`. */
 export function bindsOf(sql: string): Binding[] {
   const highest = Math.max(0, ...[...sql.matchAll(/\$(\d+)/g)].map((match) => Number(match[1])));
   return BINDS.slice(0, Math.min(highest, BINDS.length));
 }
 
 /** One timeseries chart over inline `sql` using the page binds. */
-const timeseries = (sql: string, y: string, extra: { series?: string; mark?: 'bar' } = {}): ChartDefinition => ({
-  visualization: { type: 'timeseries', x: 'at', y: [y], ...extra },
-  query: { inline: { sql, parameters: bindsOf(sql) } }
-});
+const timeseries = (sql: string, y: string[], extra: { series?: string; mark?: 'bar'; unit?: string } = {}): ChartDefinition => {
+  const { unit, ...shape } = extra;
+  return { visualization: { type: 'timeseries', x: 'at', y, ...shape }, ...(unit ? { unit } : {}), query: { inline: { sql, parameters: bindsOf(sql) } } } as ChartDefinition;
+};
 
-const WINDOW = (time: string) => `${time} >= $1::timestamptz AND ${time} < $2::timestamptz`;
+/** Each bucket of the range, anchored at its start, so no partial epoch-aligned bucket opens the chart. */
+const BIN = 'date_bin($3::interval, start_time_unix_nano, $1::timestamptz) AS at';
+/** The Service's operations in range: its server and consumer spans, and its roots, of every version. */
+const OPERATIONS =
+  'FROM bifrost.traces.spans WHERE start_time_unix_nano >= $1::timestamptz AND start_time_unix_nano < $2::timestamptz ' +
+  'AND service_name = $4 AND (kind IN (2, 5) OR parent_span_id IS NULL) GROUP BY 1 ORDER BY at';
 
-/** One built-in chart: its panel and the caption naming its source. */
-export interface BuiltIn {
+/** One starter chart: its panel and the caption naming its source. */
+export interface Starter {
   readonly id: string;
   readonly title: string;
   readonly source: string;
@@ -48,132 +53,84 @@ export interface BuiltIn {
 }
 
 /**
- * The charts every Service has. Each names no Service: the execution's scope
- * restricts every scan to the selected release's population.
+ * The four charts a Service starts with until its family saves its own
+ * layout: operation rate, error share and duration over one operation
+ * population, and completed verification outcomes through the shared
+ * execution source. Each binds the Service name as `$4`.
  */
-export const BUILT_INS: readonly BuiltIn[] = [
+export const STARTERS: readonly Starter[] = [
   {
-    id: 'verification',
-    title: 'Verification executions · by verdict',
-    source: 'verification.results',
-    chart: timeseries(
-      `SELECT date_bin($3::interval, ended_at) AS at, verdict, count(*) AS results FROM bifrost.verification.results WHERE ${WINDOW('ended_at')} GROUP BY 1, 2 ORDER BY 1`,
-      'results',
-      { series: 'verdict', mark: 'bar' }
-    ),
-    colors: { passed: 'var(--ok)', failed: 'var(--danger)', inconclusive: 'var(--muted)' }
+    id: 'operations',
+    title: 'Operations · per second',
+    source: 'traces.spans · server, consumer and root spans',
+    chart: timeseries(`SELECT ${BIN}, count(*) / EXTRACT(EPOCH FROM $3::interval) AS operations_per_second ${OPERATIONS}`, ['operations_per_second'], { unit: 'ops/s' })
   },
   {
-    id: 'usage',
-    title: 'Model usage · tokens',
-    source: 'gateway.calls',
-    // Each call's usage list is summed back to one row per call, so its cost is counted once; `array_append(usage, NULL)` keeps a call without usage.
+    id: 'errors',
+    title: 'Errors · % of operations',
+    source: 'traces.spans · recorded ERROR status',
+    chart: timeseries(`SELECT ${BIN}, 100.0 * count(*) FILTER (WHERE status_code = 2) / NULLIF(count(*), 0) AS error_rate_percent ${OPERATIONS}`, ['error_rate_percent'], { unit: '%' })
+  },
+  {
+    id: 'duration',
+    title: 'Duration · p50, p95, p99',
+    source: 'traces.spans · approximate percentiles',
     chart: timeseries(
-      'SELECT at, currency, sum(tokens) AS tokens, sum(cost) AS cost FROM (SELECT call_id, date_bin($3::interval, started_at) AS at, currency, CAST(cost AS DOUBLE) AS cost, ' +
-        "sum(CASE WHEN u['unit'] = 'tokens' THEN CAST(u['quantity'] AS DOUBLE) END) AS tokens " +
-        `FROM (SELECT call_id, started_at, currency, cost, unnest(array_append(usage, NULL)) AS u FROM bifrost.gateway.calls WHERE ${WINDOW('started_at')}) AS used ` +
-        'GROUP BY call_id, started_at, currency, cost) AS per_call GROUP BY 1, 2 ORDER BY 1',
-      'tokens',
-      { mark: 'bar' }
+      `SELECT ${BIN}, ${[50, 95, 99].map((q) => `approx_percentile_cont(duration_nano, 0.${q}) / 1e6 AS p${q}_ms`).join(', ')} ${OPERATIONS}`,
+      ['p50_ms', 'p95_ms', 'p99_ms'],
+      { unit: 'ms' }
     )
   },
   {
-    id: 'signals',
-    title: 'Signals · records per bucket',
-    source: 'traces.spans · logs.records',
+    id: 'verification',
+    title: 'Verification outcomes · by completion',
+    source: 'verification executions · selected results',
     chart: timeseries(
-      `SELECT date_bin($3::interval, start_time_unix_nano) AS at, 'spans' AS signal, count(*) AS records FROM bifrost.traces.spans WHERE ${WINDOW('start_time_unix_nano')} GROUP BY 1 ` +
-        `UNION ALL SELECT date_bin($3::interval, time_unix_nano) AS at, 'logs' AS signal, count(*) AS records FROM bifrost.logs.records WHERE ${WINDOW('time_unix_nano')} GROUP BY 1 ORDER BY 1`,
-      'records',
-      { series: 'signal' }
+      `SELECT date_bin($3::interval, ended_at, $1::timestamptz) AS at, verdict, count(*) AS executions FROM ${executionsCompleted(' AND i.service_name = $4')} ` +
+        'WHERE result_id IS NOT NULL GROUP BY 1, 2 ORDER BY at, verdict',
+      ['executions'],
+      { series: 'verdict', mark: 'bar' }
     ),
-    colors: { spans: 'var(--declare)', logs: 'var(--series-4)' }
+    colors: { passed: 'var(--ok)', failed: 'var(--danger)', inconclusive: 'var(--muted)' }
   }
 ];
-
-/** The custom-metrics read: one mean per bucket and metric name, drawn as one chart per name. */
-export const METRICS: BuiltIn = {
-  id: 'metrics',
-  title: 'Custom metrics',
-  source: 'metrics.points · grouped by metric_name',
-  chart: timeseries(
-    'SELECT date_bin($3::interval, time_unix_nano) AS at, metric_name, avg(COALESCE(double_value, CAST(int_value AS DOUBLE))) AS value ' +
-      `FROM bifrost.metrics.points WHERE ${WINDOW('time_unix_nano')} AND metric_type IN ('gauge', 'sum') GROUP BY 1, 2 ORDER BY 1`,
-    'value',
-    { series: 'metric_name' }
-  )
-};
 
 /** The panel id of the declared chart at `index`. */
 export const declaredId = (index: number) => `declared-${index}`;
 
 /** The most panels one dashboard execution runs. */
-const EXECUTION_PANELS = 24;
+export const EXECUTION_PANELS = 24;
+
+/** Panel `index` of a two-column grid of half-width charts. */
+const place = (index: number): Panel['layout'] => ({ x: (index % 2) * 6, y: Math.floor(index / 2) * 6, w: 6, h: 6 });
+
+/** `panels` as one dashboard on the Service Charts range, laid out in reading order. */
+export const layout = (panels: readonly Omit<Panel, 'layout'>[]): Dashboard => ({ default_range: { last: CHARTS_RANGE }, panels: panels.map((panel, index) => ({ ...panel, layout: place(index) }) as Panel) });
+
+/** The starter charts as one unsaved dashboard. */
+export const startersDefinition = (): Dashboard => layout(STARTERS.map((each) => ({ id: each.id, title: each.title, chart: { inline: each.chart } })));
 
 /**
- * The unsaved definitions that run every built-in chart and every chart
- * `spec` declares: the built-ins first, then the declared charts in order,
- * at most 24 panels per definition, so no declared chart is left out.
+ * The unsaved definitions that run every chart `spec` declares, in order, at
+ * most 24 panels per definition, so no declared chart is left out; one empty
+ * definition when it declares none, which still looks up the family's saved
+ * dashboard.
  */
-export function chartsDefinitions(spec: CardTypes.ServiceSpec): Dashboard[] {
-  const place = (index: number): Panel['layout'] => ({ x: (index % 2) * 6, y: Math.floor(index / 2) * 6, w: 6, h: 6 });
-  const panels: Omit<Panel, 'layout'>[] = [
-    ...[...BUILT_INS, METRICS].map((each) => ({ id: each.id, title: each.title, chart: { inline: each.chart } })),
-    ...(spec.charts ?? []).map((declared, index) => ({ id: declaredId(index), title: declared.title, chart: { inline: declared.chart as ChartDefinition } }))
-  ];
+export function declaredDefinitions(spec: CardTypes.ServiceSpec): Dashboard[] {
+  const panels = (spec.charts ?? []).map((declared, index) => ({ id: declaredId(index), title: declared.title, chart: { inline: declared.chart as ChartDefinition } }));
   const definitions: Dashboard[] = [];
-  for (let start = 0; start < panels.length; start += EXECUTION_PANELS) {
-    const batch = panels.slice(start, start + EXECUTION_PANELS).map((panel, index) => ({ ...panel, layout: place(index) }) as Panel);
-    definitions.push({ default_range: { last: CHARTS_RANGE }, panels: batch });
-  }
+  for (let start = 0; start < panels.length || definitions.length === 0; start += EXECUTION_PANELS) definitions.push(layout(panels.slice(start, start + EXECUTION_PANELS)));
   return definitions;
 }
 
-/** The selections of one scoped execution: the range and the exact Service whose population every scan keeps. */
-export const scopedSelections = (last: string, serviceUid: string) => ({ range: { last }, scope: { service_uid: serviceUid } });
+/** The selections of one family execution: the range and the recorded Service name every scan keeps. */
+export const familySelections = (last: string, service: string) => ({ range: { last }, service });
+
+/** `dashboard` without panel `id`; every other panel keeps its place. */
+export const without = (dashboard: Dashboard, id: string): Dashboard => ({ ...dashboard, panels: dashboard.panels.filter((panel) => panel.id !== id) });
 
 /** The run of panel `id`, if the execution has it. */
 export const runOf = (execution: DashboardExecution | undefined, id: string): PanelRun | undefined => execution?.panels.find((run) => run.id === id);
-
-/** The result rows of a populated run. */
-function rowsOf(run: PanelRun | undefined): QueryResult | undefined {
-  return run?.outcome.state === 'populated' ? (run.outcome.result as unknown as QueryResult) : undefined;
-}
-
-/**
- * The custom-metrics run as one Chart per metric name, each drawing only its
- * own rows; empty when no metric point carries this Service, and the run's
- * own props when it did not populate.
- */
-export function metricCharts(run: PanelRun | undefined): ChartProps[] {
-  const result = rowsOf(run);
-  if (!run || !result) return run ? [panelProps(run)] : [];
-  const at = result.columns.findIndex((column) => column.name === 'metric_name');
-  const names = [...new Set(result.rows.map((row) => String(row[at])))];
-  const executed = run.executed ? { sql: run.executed.sql, params: [...run.executed.params] } : undefined;
-  return names.map((name) => {
-    const input = { ...panelInput({ ...run, title: name }), series: undefined };
-    const rows = result.rows.filter((row) => String(row[at]) === name);
-    return { input, executed, result: shapeChart(input, { ...result, rows, terminal: { ...result.terminal, row_count: rows.length } }) };
-  });
-}
-
-/** The usage run's summed cost, when every costed row shares one currency; undefined otherwise. */
-export function costTotal(run: PanelRun | undefined): string | undefined {
-  const result = rowsOf(run);
-  if (!result) return undefined;
-  const [currency, cost] = ['currency', 'cost'].map((name) => result.columns.findIndex((column) => column.name === name));
-  const costed = result.rows.filter((row) => row[cost] !== null && row[currency] !== null);
-  const currencies = new Set(costed.map((row) => String(row[currency])));
-  if (currencies.size !== 1) return undefined;
-  const [code] = currencies;
-  const total = costed.reduce((sum, row) => sum + Number(row[cost]), 0);
-  try {
-    return `${new Intl.NumberFormat('en-US', { style: 'currency', currency: code }).format(total)} total`;
-  } catch {
-    return `${total.toFixed(2)} ${code} total`;
-  }
-}
 
 /** The next minor version of `version`, the version an edited declaration registers. */
 export function nextMinor(version: string): string | undefined {

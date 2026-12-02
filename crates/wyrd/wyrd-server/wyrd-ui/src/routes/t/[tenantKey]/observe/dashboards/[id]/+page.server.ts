@@ -66,6 +66,12 @@ export const actions: Actions = {
       const copy = (await (await call(session, 'POST', `/analytics/assets/${id(event.params.id)}/copy`, { title: text(form, 'title') })).json()) as AnalyticsAsset;
       redirect(303, `${event.url.pathname.replace(/[^/]+$/, '')}${encodeURIComponent(copy.summary.id)}`);
     }),
+  /** Show this dashboard on the viewer's own Home; reading it is enough, and it stays the author's to edit. */
+  home: (event) =>
+    act(event, async (_form, session) => {
+      await call(session, 'PUT', '/analytics/home', { dashboard_id: event.params.id });
+      return { done: 'Home now shows this dashboard.' };
+    }),
   /** Archive the dashboard; it stays readable and listed with archived ones. */
   archive: (event) =>
     act(event, async (_form, session) => {

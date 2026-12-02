@@ -355,4 +355,49 @@ impl Analytics {
             )
             .await
     }
+
+    /// Read the caller's personal Home: the selected dashboard at its current
+    /// revision, or `dashboard: None` when Home shows its defaults. Never
+    /// writes.
+    ///
+    /// # Errors
+    /// Returns a Wyrd error when the selected dashboard no longer exists or
+    /// is unreadable, or the request fails.
+    pub async fn home(&self) -> Result<AnalyticsHome, WyrdError> {
+        self.client
+            .http
+            .request_json::<(), _>(Method::GET, "/v1/analytics/home", None)
+            .await
+    }
+
+    /// Select one readable, unassociated, unarchived dashboard as the
+    /// caller's personal Home. Selecting the current one again changes
+    /// nothing and grants nothing on the dashboard.
+    ///
+    /// # Errors
+    /// Returns a Wyrd error when the asset is unreadable, not a dashboard,
+    /// Service-associated or archived, or the request fails.
+    pub async fn select_home(&self, dashboard_id: &AnalyticsAssetId) -> Result<(), WyrdError> {
+        self.client
+            .http
+            .request_json(
+                Method::PUT,
+                "/v1/analytics/home",
+                Some(&SelectAnalyticsHomeRequest {
+                    dashboard_id: *dashboard_id,
+                }),
+            )
+            .await
+    }
+
+    /// Clear the caller's personal Home selection; no dashboard is deleted.
+    ///
+    /// # Errors
+    /// Returns a Wyrd error when the request fails.
+    pub async fn reset_home(&self) -> Result<(), WyrdError> {
+        self.client
+            .http
+            .request_json::<(), _>(Method::DELETE, "/v1/analytics/home", None)
+            .await
+    }
 }

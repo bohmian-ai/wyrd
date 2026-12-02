@@ -147,7 +147,8 @@ mod pg_tests {
         (types, scans)
     }
 
-    /// With 20,000 analyzed live and 2,000 deleted tenants, a directory page,
+    /// On the operator session, with 20,000 analyzed live and 2,000 deleted
+    /// tenants, a directory page,
     /// first or continued, reads tenants newest first on the live-directory
     /// order index and the resume key by its primary key: no sequential scan
     /// and no sort.
@@ -181,10 +182,14 @@ mod pg_tests {
             .await
             .expect("analyze");
 
-        // Explained as the superuser, as the other platform directory plans
-        // are: the operator row policy is a constant filter the planner
-        // estimates at 0.5% selectivity, which would hide the query's shape.
-        let mut conn = superuser.acquire().await.expect("explain connection");
+        // Explained on the operator pool, the role and session the directory
+        // is read under in production, so its row policy is planned too.
+        let mut conn = fixture
+            .operator_pool()
+            .pool()
+            .acquire()
+            .await
+            .expect("operator conn");
         for after in [None, Some(ids[ids.len() / 2])] {
             let (Json(plan),): (Json<Value>,) = sqlx::query_as(AssertSqlSafe(format!(
                 "EXPLAIN (FORMAT JSON) {LIST_TENANTS_SQL}"

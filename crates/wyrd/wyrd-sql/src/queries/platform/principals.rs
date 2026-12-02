@@ -387,14 +387,14 @@ mod pg_tests {
         (types, scans)
     }
 
-    /// With 20,000 analyzed platform principals, an administrator page,
-    /// first or continued, live-only or not, reads principals newest first
-    /// on the primary key and each identity by its principal: no sequential
-    /// scan of principals and no sort.
+    /// On the operator session, with 20,000 analyzed platform principals each
+    /// holding an identity, an administrator page, first or continued,
+    /// live-only or not, reads principals newest first on the primary key and
+    /// each identity by its principal: no sequential scan and no sort.
     ///
     /// # Panics
     /// Panics when the fixture cannot start, seeding or `EXPLAIN` fails, or a
-    /// plan scans or sorts the principals.
+    /// plan scans a table or sorts.
     #[tokio::test]
     async fn administrator_pages_read_principals_in_key_order() {
         let fixture = PgFixture::start().await.expect("fixture starts");
@@ -409,7 +409,15 @@ mod pg_tests {
         .execute(&mut *seed)
         .await
         .expect("principals seed");
-        sqlx::query("ANALYZE platform.principals")
+        sqlx::query(
+            "INSERT INTO platform.principal_identities (principal_id, issuer, match_claim)
+             SELECT id, 'https://issuer.example', format('email:%s', name)
+               FROM platform.principals",
+        )
+        .execute(&mut *seed)
+        .await
+        .expect("identities seed");
+        sqlx::query("ANALYZE platform.principals, platform.principal_identities")
             .execute(&mut *seed)
             .await
             .expect("analyze");
@@ -420,10 +428,14 @@ mod pg_tests {
         .await
         .expect("middle principal");
 
-        // Explained as the superuser, as the other platform directory plans
-        // are: the operator row policy is a constant filter the planner
-        // estimates at 0.5% selectivity, which would hide the query's shape.
-        let mut conn = superuser.acquire().await.expect("explain connection");
+        // Explained on the operator pool, the role and session the directory
+        // is read under in production, so its row policy is planned too.
+        let mut conn = fixture
+            .operator_pool()
+            .pool()
+            .acquire()
+            .await
+            .expect("operator conn");
         for (after, include_deleted) in [(None, true), (Some(middle), false)] {
             let (Json(plan),): (Json<Value>,) = sqlx::query_as(AssertSqlSafe(format!(
                 "EXPLAIN (FORMAT JSON) {LIST_PLATFORM_PRINCIPALS_SQL}"
@@ -435,7 +447,7 @@ mod pg_tests {
             .await
             .expect("administrator page explains");
             let (types, scans) = shape(&plan);
-            assert!(!scans.contains(&Value::from("principals")), "{plan}");
+            assert!(scans.is_empty(), "{plan}");
             assert!(!types.contains(&Value::from("Sort")), "{plan}");
         }
     }

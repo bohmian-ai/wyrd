@@ -136,9 +136,13 @@ pub(crate) async fn list_access_roles(
         name: query.name.as_deref(),
         after: after.as_deref(),
     };
-    let mut rows = role_page(&mut conn, selection, ROLE_PAGE_SIZE as i64 + 1)
-        .await
-        .map_err(internal)?;
+    let mut rows = role_page(
+        &mut conn,
+        selection,
+        i64::try_from(ROLE_PAGE_SIZE + 1).expect("the Role page size fits a SQL limit"),
+    )
+    .await
+    .map_err(internal)?;
     let more = rows.len() > ROLE_PAGE_SIZE;
     rows.truncate(ROLE_PAGE_SIZE);
     let ids: Vec<Uuid> = rows.iter().map(|row| row.id).collect();
@@ -935,9 +939,14 @@ pub(crate) async fn principal_access(
     let contributions = account_contributions(&mut conn, account)
         .await
         .map_err(internal)?;
-    let mut rows = account_grant_page(&mut conn, account, after, ACCESS_GRANT_PAGE_SIZE as i64 + 1)
-        .await
-        .map_err(internal)?;
+    let mut rows = account_grant_page(
+        &mut conn,
+        account,
+        after,
+        i64::try_from(ACCESS_GRANT_PAGE_SIZE + 1).expect("the grant page size fits a SQL limit"),
+    )
+    .await
+    .map_err(internal)?;
     conn.commit().await.map_err(internal)?;
     let more = rows.len() > ACCESS_GRANT_PAGE_SIZE;
     rows.truncate(ACCESS_GRANT_PAGE_SIZE);

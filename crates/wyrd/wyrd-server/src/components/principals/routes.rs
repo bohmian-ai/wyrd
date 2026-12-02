@@ -1151,20 +1151,17 @@ pub(super) async fn summaries(
     rows.into_iter()
         .map(|row| {
             let kind = assignable_kind(&row.kind)?;
-            let (workload_restriction, authentication) = match kind {
-                PrincipalKindTag::Service => {
-                    (Some(row.workload_family().map_err(internal)?.into()), None)
-                }
-                _ => {
-                    let issuer = issuers
-                        .iter()
-                        .find(|(user, _)| *user == row.id)
-                        .map(|(_, issuer)| issuer.as_str());
-                    (
-                        None,
-                        Some(account_authentication(state, row.name.as_deref(), issuer)),
-                    )
-                }
+            let (workload_restriction, authentication) = if kind == PrincipalKindTag::Service {
+                (Some(row.workload_family().map_err(internal)?.into()), None)
+            } else {
+                let issuer = issuers
+                    .iter()
+                    .find(|(user, _)| *user == row.id)
+                    .map(|(_, issuer)| issuer.as_str());
+                (
+                    None,
+                    Some(account_authentication(state, row.name.as_deref(), issuer)),
+                )
             };
             let roles = assignments
                 .iter()

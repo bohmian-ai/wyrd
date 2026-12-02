@@ -789,7 +789,10 @@ mod pg_tests {
     use uuid::Uuid;
     use wyrd_dev_fixtures::pg::PgFixture;
 
-    use super::{AssetListFilter, LATEST_FAMILY_DASHBOARD_SQL, Visible, list_query};
+    use super::{
+        AssetListFilter, HIDDEN_REFERENCES_SQL, LATEST_FAMILY_DASHBOARD_SQL, REFERENCES_SQL,
+        REVISIONS_SQL, Visible, list_query,
+    };
 
     /// Seed 60,000 assets of every kind across 50 Service families and
     /// none, each with its current revision, after analyzing the tables
@@ -917,5 +920,115 @@ mod pg_tests {
             [Value::from("analytics_assets_family_listing")],
             "{plan}"
         );
+    }
+
+    /// Every `(node type, relation, index)` of `plan`.
+    fn scans(plan: &Value) -> Vec<(Value, Value, Value)> {
+        let mut found = Vec::new();
+        let mut nodes = vec![&plan[0]["Plan"]];
+        while let Some(node) = nodes.pop() {
+            found.push((
+                node["Node Type"].clone(),
+                node["Relation Name"].clone(),
+                node["Index Name"].clone(),
+            ));
+            nodes.extend(node["Plans"].as_array().into_iter().flatten());
+        }
+        found
+    }
+
+    /// A revision page walks the revision primary key backwards with no
+    /// sort, and a reference page and the hidden count reach the target's
+    /// references through the target index and each referrer by its primary
+    /// key, never scanning a table, however many references other targets
+    /// hold. The reference page orders only the target's own rows.
+    ///
+    /// # Panics
+    /// Panics when the fixture cannot start, seeding or `EXPLAIN` fails, or
+    /// a plan scans a table or reads other than through the intended index.
+    #[tokio::test]
+    async fn collections_reach_only_their_target_through_its_indexes() {
+        let fixture = PgFixture::start().await.expect("fixture starts");
+        let superuser = fixture.superuser_pool().expect("superuser pool");
+        sqlx::query("ANALYZE wyrd.analytics_asset_references")
+            .execute(&superuser)
+            .await
+            .expect("empty references analyze");
+        seed(&fixture).await;
+        let tenant = fixture.data_tenant_id().as_uuid();
+        let mut writes = superuser.begin().await.expect("seed transaction");
+        sqlx::query("SET LOCAL session_replication_role = replica")
+            .execute(&mut *writes)
+            .await
+            .expect("seeding skips foreign keys");
+        // Every asset pins one of 200 targets: 300 references each.
+        let targets: Vec<Uuid> = (0..200).map(|_| Uuid::now_v7()).collect();
+        sqlx::query(
+            "INSERT INTO wyrd.analytics_asset_references
+                 (data_tenant_id, asset_id, revision, target_id, target_revision)
+             SELECT data_tenant_id, id, 1,
+                    ($2::uuid[])[(row_number() OVER (ORDER BY id)) % 200 + 1], 1
+               FROM wyrd.analytics_assets WHERE data_tenant_id = $1",
+        )
+        .bind(tenant)
+        .bind(&targets)
+        .execute(&mut *writes)
+        .await
+        .expect("references seed");
+        let asset: Uuid = sqlx::query_scalar(
+            "SELECT id FROM wyrd.analytics_assets WHERE data_tenant_id = $1 LIMIT 1",
+        )
+        .bind(tenant)
+        .fetch_one(&mut *writes)
+        .await
+        .expect("an asset");
+        writes.commit().await.expect("seed commits");
+
+        let mut conn = fixture.tenant_conn().await.expect("tenant connection");
+        let explain = |sql: &str| AssertSqlSafe(format!("EXPLAIN (FORMAT JSON) {sql}"));
+        let (Json(plan),): (Json<Value>,) = sqlx::query_as(explain(REVISIONS_SQL))
+            .bind(asset)
+            .bind(Some(40_i32))
+            .bind(51_i64)
+            .fetch_one(&mut **conn.transaction())
+            .await
+            .expect("revisions explain");
+        let found = scans(&plan);
+        assert!(found.iter().all(|(kind, ..)| kind != "Sort" && kind != "Seq Scan"), "{plan}");
+        assert!(
+            found.iter().any(|(_, _, index)| index == "analytics_asset_revisions_pkey"),
+            "{plan}"
+        );
+
+        let caller = Uuid::now_v7();
+        let granted = [Uuid::now_v7()];
+        let families = ["family-4".to_owned()];
+        for (sql, page) in [(REFERENCES_SQL, true), (HIDDEN_REFERENCES_SQL, false)] {
+            let mut query = sqlx::query_as::<_, (Json<Value>,)>(explain(sql))
+                .bind(targets[7])
+                .bind(caller)
+                .bind(false)
+                .bind(&granted[..])
+                .bind(false)
+                .bind(&families[..]);
+            if page {
+                query = query
+                    .bind(Some(Uuid::nil()))
+                    .bind(Some(1_i32))
+                    .bind(51_i64);
+            }
+            let (Json(plan),) = query
+                .fetch_one(&mut **conn.transaction())
+                .await
+                .expect("references explain");
+            let found = scans(&plan);
+            assert!(found.iter().all(|(kind, ..)| kind != "Seq Scan"), "{plan}");
+            let indexes: Vec<&Value> = found.iter().map(|(_, _, index)| index).collect();
+            assert!(
+                indexes.contains(&&Value::from("analytics_asset_references_by_target")),
+                "{plan}"
+            );
+            assert!(indexes.contains(&&Value::from("analytics_assets_pkey")), "{plan}");
+        }
     }
 }

@@ -94,8 +94,8 @@ A token already minted from a revoked credential lapses within five minutes.
 
 | Tool | Permission | Input → output | Purpose |
 | --- | --- | --- | --- |
-| `principals.access` | `service_accounts:write` | `{principal_id}` → AccessSummary | Read an account's grants, their sources, and combined permissions |
-| `principals.list_roles` | `service_accounts:write` | `{}` → RoleList | List built-in and custom roles |
+| `principals.access` | `service_accounts:write` | `{principal_id, after?}` → AccessSummary | Read one page of an account's grants and their sources with its complete combined permissions; pass `next_cursor` as `after` for the next page |
+| `principals.list_roles` | `service_accounts:write` | `{q?, name?, after?}` → RoleList | List one page of built-in and custom roles by name prefix `q`, or the one role named exactly `name`; pass `next_cursor` as `after` for the next page |
 | `principals.list_bindings` | `service_accounts:write` | `{principal_id?, group_id?, role?}` → RoleBindingList | List role bindings, optionally for one account, group, or role |
 | `principals.list_groups` | `service_accounts:write` | `{}` → GroupList | List local groups and their members |
 | `principals.put_role` | `*` | `{role, operations}` → RoleView | Create or replace a custom role |

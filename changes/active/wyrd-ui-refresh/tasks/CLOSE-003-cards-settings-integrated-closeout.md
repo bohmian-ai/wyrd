@@ -321,6 +321,46 @@ boundaries, with pure logic tested once at its owner.
    requests. Extend the existing Home browser journey; shared selected-result
    semantics are tested once at the delivered owner. (REQ-002.)
 
+   **Evidence (home stream, `close003/home`).**
+   - UI: `src/lib/overview.ts` keeps only the design's reads: `readServices`
+     (one summary statement, operations = server/consumer spans or roots of a
+     recorded `service_name`, ranked errors, operations, name, `LIMIT 12`) and
+     `readTrends` (one `service_name IN (...)` statement over exactly those
+     names, fixed slots from the range start, missing buckets 0); the two
+     `HOME_STARTERS` panels (operations per bucket; completed outcomes by
+     verdict through the shared `executionsCompleted()` source in
+     `packages/ui/src/lib/schemas.ts`, which reuses CLOSE-002's
+     `executionSource`). `src/routes/t/[tenantKey]/+page.server.ts` starts four
+     independent chains (Home selection → its execution; failed executions →
+     one Verifier lookup; Services → trends; inventory) with no barrier; an
+     empty list skips its dependent request. Failures use the delivered
+     `executions` RecordTable signal (`verdict = failed`, 10 rows).
+   - Unit (`crates/wyrd/wyrd-server/wyrd-ui/src/lib/ui-pages.test.ts`):
+     `:2690` "Home starts each source at once and each dependent read as soon as
+     its own source answers, within seven requests" (holds the Services summary
+     while asserting the lookup and the execution already started; 7 requests by
+     default, 4 for a saved empty layout with empty sources, a denied summary
+     skips trends); `:2846` inventory order. `mise run ui:check` → svelte-check 0
+     errors, 15 files / 203 tests passed.
+   - Browser (`crates/wyrd/wyrd-server/wyrd-ui/src/lib/ui-pages.integration.test.ts:7038`, replaces
+     "Home counts what the server lists..."): `:7094` five Bifrost statements
+     and only `GET /v1/analytics/home` + `POST /v1/analytics/dashboards/execute`
+     on the analytics routes; the starters' answer sums to the administrator
+     oracle's operations and holds the failed verdict; the failed execution
+     links to `/verify/executions/{id}`; View all opens Verify `verdict=failed`
+     over the 6 h range; `ledger` (1 failing server op) ranks above
+     `assistant`, its row shows `1 · 100.0%`, Observe (spans, `service_name`)
+     and Verify (`service_name`) links; inventory and recent five match the
+     server; a Cards-only reader sees `WYRD_VALA_403_QUERY_FORBIDDEN` in place
+     of Services, never zeros; phone order and `checkLayout`.
+     `mise exec -- scripts/postgres/with-test-postgres.sh -- env WYRD_UI_INTEGRATION=1 pnpm --dir crates/wyrd/wyrd-server/wyrd-ui test src/lib/ui-pages.integration.test.ts -t 'Home lists failed executions'`
+     → 1 passed.
+   - Removed: grouped action-needed panel, `readVerification`, `readActivity`,
+     `readObserved`, `nameVerifiers`, `failedHref`, the Observe spans panel and
+     the per-Service pass rate.
+   - Limitation: the first-wave/second-wave timing is proven in the unit test;
+     the browser journey checks counts and routes, not timing.
+
 5. **Customize personal Home and Service Charts.** As two users in two tenants,
    remove starters, save/reopen an empty layout, reset Home and edit/copy existing
    dashboards. Home GET does not write; its tenant/principal pointer selects the
@@ -346,6 +386,110 @@ boundaries, with pure logic tested once at its owner.
    Assert Home saved-empty skips execution (six API/three Bifrost maximum),
    custom bounds 24 panels/four concurrent reads and request-local deduplication;
    no hidden defaults or extra batches multiply the cap. (REQ-002/003/007–011.)
+
+   **Evidence (home stream, `close003/home`).**
+   - Contract (`b4e6af31d`): `ResolvedPopulation` is tagged `exact`
+     (`service`, `service_uid`, `component_uids`) or `family` (`service_name`);
+     `ExecuteAnalyticsRequest.family`; `AnalyticsHome`,
+     `SelectAnalyticsHomeRequest`; `GET|PUT|DELETE /v1/analytics/home`;
+     migration `crates/wyrd/wyrd-sql/migrations/20261201110000_analytics_home_selections.sql`
+     (RLS, composite FK, cascade on hard delete); Oracle
+     `restrict_service_population` adds `service_name = name` to every scan in
+     family mode and refuses a scan without the column; family runs need Card
+     read on the whole family (`WYRD_REGISTRY_404_CARD_NOT_FOUND` otherwise); an
+     unreadable family dashboard is refused, never omitted. Clients: Rust,
+     Python (`.pyi` authored) and TypeScript `home`/`select_home`/`reset_home`;
+     TS wire types regenerated through `scripts/gen_ts_types.py`.
+   - SQL: `crates/wyrd/wyrd-sql/src/queries/analytics.rs`
+     `pg_tests::home_selections_are_per_principal_and_tenant` (EXPLAIN on the
+     selection key). `mise exec -- scripts/postgres/with-test-postgres.sh -- bash -lc "mise run db:migrate:all:inner && cargo nextest run --locked -p wyrd-sql --lib -E 'test(/queries::analytics::/)'"`
+     → 2 passed.
+   - Server: `crates/wyrd/wyrd-server/tests/integration/pg_analytics.rs:2082`
+     `home_points_each_user_at_an_ordinary_dashboard_of_their_own` (GET never
+     writes; two users and a second tenant; private, chart and family
+     dashboards refused; archived reads but cannot be selected; a revoked grant
+     is an explicit refusal until reset; reset clears only the pointer;
+     StatementLog counts), `:2372` `family_mode_aggregates_one_service_name_across_versions`
+     (both versions counted, SQL naming another Service sees nothing, Open in
+     Query reports the family population, exact-version reader refused, saved
+     empty family layout stays empty), plus `service_charts_and_their_family_dashboard_run_in_one_request`,
+     `unsaved_definitions_run_in_one_request`, `an_associated_save_plans_each_distinct_query_once`
+     (24-panel/four-concurrent bounds and request-local deduplication).
+     `mise exec -- scripts/postgres/with-test-postgres.sh -- bash -lc "mise run db:migrate:all:inner && cargo nextest run --locked -p wyrd-server --test integration -E 'test(/pg_analytics::(home_points|family_mode|service_charts_and|unsaved_definitions|an_associated_save)/)'"`
+     → 5 passed.
+   - SDK journeys (`fd9ac36ab`): a teammate selects a shared dashboard, the
+     author's Home is untouched, a revoked grant refuses the selection, reset
+     returns `{dashboard: null}`. Rust
+     `mise exec -- scripts/postgres/with-test-postgres.sh -- bash -lc 'mise run db:migrate:all:inner && cargo nextest run --locked -p wyrd-ai --test integration --run-ignored only -E "test(/saved_analytics::/)"'`
+     → 1 passed; Python `... -- bash -lc 'mise run db:migrate:inner && cd sdks/wyrd-sdk-python && uv run python -m pytest -q tests/integration/test_saved_analytics.py'`
+     → 2 passed; TypeScript `... -- bash -lc 'cd sdks/wyrd-sdk-ts/wyrd && pnpm exec vitest run tests/integration/saved-analytics.test.ts'`
+     → 1 passed.
+   - UI: `src/lib/service-charts.ts` holds the four removable starters
+     (operations/s = `count / bucket seconds`, ERROR share as a SQL percentage,
+     `approx_percentile_cont` p50/p95/p99 in ms, verification outcomes by
+     completion through `executionsCompleted`), all over server/consumer
+     spans or roots with `service_name = $4`. The Charts tab runs declared
+     charts in family mode; starters run in a second request only while the
+     family has no saved dashboard, and a saved (even empty) layout replaces
+     them. Removals POST the family dashboard (first change) or PUT it with
+     `base_revision`. Home's `layout`/`select`/`reset` actions and the
+     dashboard page's "Show on Home" use the pointer routes; a failed selection
+     after a create returns the created ID for one retry. Query and the editor
+     preview hand off `service_name` + `family: true`.
+   - Unit: `crates/wyrd/wyrd-server/wyrd-ui/src/lib/service-charts.test.ts:4` (binds, four
+     starters, `without`, declared batching 0→[0], 24→[24], 25→[24, 1]);
+     `ui-pages.test.ts:2756` (create-then-select, 404 selection keeps the ID,
+     retry selects it, a later change revises with `base_revision`), `:2859`
+     (saved empty and unreadable selections stay explicit), `:3314` (starters
+     only without a saved layout; removal saves without the chart).
+   - Browser Home (`ui-pages.integration.test.ts:7139`–`:7185`): removing a
+     starter creates one private "Home" dashboard and selects it (one create,
+     one select), reopened it runs one saved execution with four Bifrost
+     statements (`:7153`); removing the last chart saves an empty revision and
+     reopening runs nothing: three Bifrost statements and only `GET
+     /v1/analytics/home` (`:7164`); a second principal still sees the starters;
+     Reset returns the starters and keeps the dashboard; "Show on Home"
+     reselects it.
+   - Browser Service Charts (`ui-pages.integration.test.ts:7368`, replaces "a
+     Service Charts tab reads only its exact release..."): two releases each
+     export an ok 100 ms server root, a failing 300 ms consumer and a failing
+     internal child; another Service's trace is excluded. Unsaved: declared
+     stat 6 in both versions, five Bifrost statements in two executions
+     (`:7441`); population label `service_name = chart-desk · every version`;
+     from the captured answers: every bin starts on the range start (15 min
+     buckets, ≤200 per series), operations/s × 900 s = 4, errors `[50]`,
+     100 ≤ p50 ≤ p95 ≤ p99 ≤ 300 ms, verification empty (no fabricated zero).
+     + New chart saves the starters then the chart (5 charts); removing
+     Errors saves a revision; reopened, one execution and five statements
+     (`:7504`). Open in Query carries `service_name`, runs with status
+     `service_name = chart-desk · every version`, saves/reopens exact SQL and
+     binds, and SQL naming `assistant` counts 0. An exact-version
+     reader/editor gets the refusal (`WYRD_SPEC_404_NOT_FOUND` after the BFF's
+     safe mapping) and no family or declared data. The `assistant` family's
+     verification starter counts its queued failed execution. Declared edit
+     registers 2.1.0 (stat 6). Removing every chart saves an empty layout; reopened
+     it runs one statement and one execution (`:7607`).
+     `mise exec -- scripts/postgres/with-test-postgres.sh -- env WYRD_UI_INTEGRATION=1 pnpm --dir crates/wyrd/wyrd-server/wyrd-ui test src/lib/ui-pages.integration.test.ts -t 'a Service Charts tab reads its Service name'`
+     → every step above passes; the journey fails at its last step, `:7610`
+     (see below).
+   - Pre-fix failures observed: the first Charts run read the sign-in Home
+     execution as the starters (fixed by clearing the tap); the refusal code is
+     the BFF's safe `WYRD_SPEC_404_NOT_FOUND`, not the server's registry code.
+   - Removed: `BUILT_INS`, `METRICS`, `chartsDefinitions`, `scopedSelections`,
+     `metricCharts`, `costTotal`, custom-metrics and cost UI, the exact
+     `service_uid` Query handoff and the preview `scope` input.
+   - **Open (BLOCKED step):** cancelling Query on the family path does not
+     stop the server execution. The inherited cancel step (`:7610`) runs a
+     14-way self cross join of the family's spans; after `■ Cancel` the query
+     stays `admitted` with `cancellationRequested: false` past its 30 s
+     deadline. An A/B against the server with a raw aborted request: exact
+     scope disappears from `running()` in 0.5–1 s, family scope is still there
+     after 15 s. Neither completes within 40 s when not aborted, so the deadline
+     is not enforced for either. Logical and physical planning are identical
+     (one file group each side, 5.7 ms at 14 joins). The likely cause is that
+     this execution never yields, which depends on the shape of the data, so
+     drop and deadline only take effect at a yield. That fix belongs in Oracle
+     execution (cooperative yielding, deadline enforcement), not in this stream.
 
 6. **Read accepted ingress and retained storage.** As a usage-only member, select
    each supported month and switch chart/table, legend and CSV. The existing fixed

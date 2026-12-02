@@ -864,10 +864,6 @@ async fn interrupted_or_denied_passes_resume_without_losing_committed_work() {
 /// connections, two trusted issuers, and the platform connection.
 const GATEWAY_STORE: usize = 5;
 
-/// Stored envelopes the pass wraps before the Operator store: the above and
-/// two Gateway credentials.
-const OPERATOR_STORE: usize = 7;
-
 /// Waits until a maintenance pass is wrapping a given row.
 ///
 /// A pass reads one store, then wraps its rows in order, sending one
@@ -892,6 +888,18 @@ impl<'a> WrapBarrier<'a> {
     /// envelopes.
     async fn first_row_of(&self, earlier: usize) {
         while self.transit.requests("decrypt").await <= self.before + earlier {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    }
+
+    /// Return once the pass opens `owner`'s envelope after this call starts.
+    ///
+    /// Unlike [`Self::first_row_of`], this counts only that one envelope, so
+    /// decrypts the server makes for other reasons, such as a Gateway write
+    /// re-warming its snapshot, cannot release it early or late.
+    async fn unwrapping(&self, owner: &str) {
+        let seen = self.transit.decrypts_naming(owner).await;
+        while self.transit.decrypts_naming(owner).await == seen {
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
     }
@@ -942,8 +950,10 @@ async fn a_pass_never_overwrites_or_reenables_a_concurrently_changed_owner() {
 
     // While the pass wraps the first tenant's row in a store, the second
     // tenant replaces its secret there (committing before the pass reaches
-    // it) and the first tenant changes its own row's lifecycle.
-    let racers = async {
+    // it) and the first tenant changes its own row's lifecycle. The two
+    // stores race independently, so a slow Gateway write cannot push the
+    // Operator writes past the pass.
+    let gateway = async {
         wrapping.first_row_of(GATEWAY_STORE).await;
         second.replace_gateway_credential(&srv, "sk-replaced").await;
         first
@@ -954,8 +964,9 @@ async fn a_pass_never_overwrites_or_reenables_a_concurrently_changed_owner() {
                 None,
             )
             .await;
-
-        wrapping.first_row_of(OPERATOR_STORE).await;
+    };
+    let operator = async {
+        wrapping.unwrapping(&first_operator).await;
         second
             .expect_ok(
                 &srv,
@@ -972,6 +983,9 @@ async fn a_pass_never_overwrites_or_reenables_a_concurrently_changed_owner() {
                 None,
             )
             .await;
+    };
+    let racers = async {
+        tokio::join!(gateway, operator);
         stored_envelopes(&srv).await
     };
     let ((status, report), winners) = tokio::join!(

@@ -15,6 +15,7 @@ use vala_bifrost_redux::forge::{
     ForgeWorkerCompletionObserver, ForgeWorkerConfig,
 };
 use wyrd_server::ServerTarget;
+use wyrd_spec::DataTenantId;
 use wyrd_testing::WyrdTestServer;
 use wyrd_testing::bifrost::ForgeFixture;
 
@@ -44,7 +45,15 @@ pub(crate) async fn start_engine_fixture_server() -> WyrdTestServer {
 }
 
 /// Production scheduler and worker supervisors retained for one journey.
+///
+/// A pass also promotes what the server itself owes, such as the
+/// `bifrost.storage.objects` rows recording the fixture's own objects, so the
+/// held attempt and the completions a journey counts are the fixture table's.
 pub(crate) struct SupervisedForge {
+    /// Tenant of the fixture table this journey observes.
+    tenant: DataTenantId,
+    /// Physical name of the fixture table this journey observes.
+    table: String,
     /// Privileged SQL pool used only for bounded lifecycle diagnostics.
     operator_pool: vala_sql::OperatorPool,
     /// Passive wake-up for deterministic production scheduler passes.
@@ -122,6 +131,8 @@ impl SupervisedForge {
             async move { worker.run(stop, ForgeRoleReadiness::detached()).await }
         });
         Self {
+            tenant: fixture.tenant,
+            table: fixture.binding.table_name.clone(),
             operator_pool: fixture.operator_pool.clone(),
             scheduler_trigger,
             worker_observer,
@@ -130,6 +141,36 @@ impl SupervisedForge {
             scheduler_task,
             worker_task: Some(worker_task),
         }
+    }
+
+    /// Successful attempts of the fixture table's durable tasks.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the read-only diagnostic query fails.
+    async fn fixture_completions(&self) -> usize {
+        let tasks: BTreeSet<uuid::Uuid> = sqlx::query_scalar(
+            "SELECT task_id FROM vala.forge_tasks \
+             WHERE data_tenant_id = $1 AND table_name = $2",
+        )
+        .bind(self.tenant.as_uuid())
+        .bind(&self.table)
+        .fetch_all(self.operator_pool.pool())
+        .await
+        .expect("Forge task inspection")
+        .into_iter()
+        .collect();
+        self.worker_observer
+            .completed_tasks()
+            .iter()
+            .filter(|task| tasks.contains(task))
+            .count()
+    }
+
+    /// Holds the fixture table's next attempt after it returns.
+    fn hold_next_fixture_attempt(&self) {
+        self.worker_observer
+            .hold_after_next_table_attempt_for_test(self.tenant, &self.table);
     }
 
     /// Request and await one pass from the running production scheduler.
@@ -175,10 +216,10 @@ impl SupervisedForge {
     /// Panics when the scheduler or worker misses its deterministic bound, or
     /// when the attempt returned an error.
     pub(crate) async fn run_one_success(&mut self) {
-        let expected = self.worker_observer.completed().saturating_add(1);
+        let expected = self.fixture_completions().await.saturating_add(1);
         let expected_attempt = self.worker_observer.attempts().saturating_add(1);
         let expected_errors = self.worker_observer.returned_errors().len();
-        self.worker_observer.hold_after_next_attempt_for_test();
+        self.hold_next_fixture_attempt();
         let pass = self.request_pass();
         if tokio::time::timeout(
             Duration::from_secs(30),
@@ -221,7 +262,7 @@ impl SupervisedForge {
         );
         self.stop_worker().await;
         self.await_pass(pass).await;
-        assert_eq!(self.worker_observer.completed(), expected);
+        assert_eq!(self.fixture_completions().await, expected);
     }
 
     /// Schedule one pass and await exactly one *returned error* from the worker.
@@ -241,7 +282,7 @@ impl SupervisedForge {
             .returned_errors()
             .len()
             .saturating_add(1);
-        self.worker_observer.hold_after_next_attempt_for_test();
+        self.hold_next_fixture_attempt();
         let pass = self.request_pass();
         tokio::time::timeout(
             Duration::from_secs(30),
@@ -280,7 +321,7 @@ impl SupervisedForge {
             .returned_errors()
             .len()
             .saturating_add(1);
-        self.worker_observer.hold_after_next_attempt_for_test();
+        self.hold_next_fixture_attempt();
         let pass = self.request_pass();
         tokio::time::timeout(Duration::from_secs(30), during)
             .await

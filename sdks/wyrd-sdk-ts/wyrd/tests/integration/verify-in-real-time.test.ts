@@ -1046,7 +1046,7 @@ test("grouped conversations coexist with drift", async ({ server, state: drift }
   }
 });
 
-/** Scribe outbox capacity of the staging-pressure story: its reserved three quarters, six writes, is what two direct judgments reserve, two result writes and one gateway capture each. */
+/** Scribe outbox capacity of the staging-pressure story: its reserved three quarters, six writes, is what three direct judgments reserve, an inputs and a result write each. */
 const STAGING_CAPACITY = 8;
 
 /** How long the staging-pressure story's judge holds each call. */
@@ -1085,7 +1085,7 @@ stagingTest("verification_staging_refuses_and_recovers", async ({ server, state 
   const burst: Promise<VerificationResult>[] = [];
   const finished: boolean[] = [];
   let offered = 0;
-  for (const inFlight of [1, 2]) {
+  for (const inFlight of [1, 2, 3]) {
     const judging = state.run("agent").observe.verify("answer-judged", { answer: "yes" });
     void judging.then(
       () => (finished[inFlight - 1] = true),
@@ -1158,5 +1158,5 @@ stagingTest("verification_staging_refuses_and_recovers", async ({ server, state 
     [],
     z.object({ n: z.coerce.number() }),
   );
-  expect(rows).toEqual([{ n: 5 + offered }]);
+  expect(rows).toEqual([{ n: 6 + offered }]);
 });

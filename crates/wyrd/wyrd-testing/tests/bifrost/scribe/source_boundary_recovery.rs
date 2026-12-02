@@ -237,15 +237,16 @@ async fn published_generations(server: &WyrdTestServer, tenant: DataTenantId, na
 /// assertion can see, because the rows themselves are correct either way.
 ///
 /// The reads just before this check stage audit decisions that the outbox
-/// inserts into `audit_log` through this Scribe. The check settles them, then
+/// inserts into `audit_log` through this Scribe, and each committed object
+/// stages its `storage.objects` row there. The check settles the audit, then
 /// requires every active and immutable byte the ledger charges to be held by an
-/// `audit_log` bucket, so any byte the publication left behind still fails it.
+/// engine-owned bucket, so any byte the publication left behind still fails it.
 ///
 /// # Panics
 ///
 /// Panics when the outbox does not settle, when the Scribe cannot be
 /// inspected, or when any active or immutable generation byte is not held by an
-/// `audit_log` bucket.
+/// engine-owned bucket.
 async fn assert_no_leaked_scribe_ownership(server: &WyrdTestServer, boundary: &str) {
     server
         .await_audit_retained()
@@ -257,7 +258,7 @@ async fn assert_no_leaked_scribe_ownership(server: &WyrdTestServer, boundary: &s
     let audit = snapshot
         .memory_by_bucket
         .iter()
-        .filter(|bucket| bucket.seal_key.table.namespace == BifrostNamespace::Audit);
+        .filter(|bucket| super::support::engine_owned(&bucket.seal_key.table));
     let (writable, immutable) = audit.fold((0, 0), |(writable, immutable), bucket| {
         (
             writable + bucket.writable_bytes,
@@ -271,7 +272,7 @@ async fn assert_no_leaked_scribe_ownership(server: &WyrdTestServer, boundary: &s
     ] {
         assert_eq!(
             memory[category as usize], audit_bytes,
-            "{boundary} must retain no {category:?} generation bytes beyond audit_log: \
+            "{boundary} must retain no {category:?} generation bytes beyond engine-owned tables: \
              {memory:?} buckets {:?}",
             snapshot.memory_by_bucket
         );

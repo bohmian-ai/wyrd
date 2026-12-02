@@ -83,17 +83,19 @@ test-group = 'release-server-ports'
 # (WYRD_DB_MAX_CONNECTIONS), an 8-connection Vala pool
 # (WYRD_DB_MAX_CONNECTIONS_VALA), and a 2-connection platform-admin pool, so
 # about 36 at most, plus brief migrator and superuser connections while its
-# database is created. Pools fill lazily and a test rarely holds more than a
-# third of that. The default profile runs one test per CPU, so a wide host
-# oversubscribes max_connections=400 (docker-compose.yml), and SQLx reports the
-# refused connections as pool timeouts. A `PgFixture` opens the same serving
-# pools, so every `pg_*tests` module and the wyrd-sql and vala-sql `pg_*`
-# integration modules cost as much as a server and share the cap. Sixteen at
-# once plus the six `postgres-fixtures` stays under the limit at typical use.
+# database is created. One `pg_durable_verifier_work` test alone peaks at 28
+# client connections, so the budget is worst-case, not typical: the default
+# profile runs one test per CPU, and a wide host otherwise oversubscribes
+# max_connections=400 (docker-compose.yml, three reserved for superusers), which
+# a booting server reports as "remaining connection slots are reserved". A
+# `PgFixture` opens the same serving pools, so every `pg_*tests` module and the
+# wyrd-sql and vala-sql `pg_*` integration modules cost as much as a server and
+# share the cap. Eight at once plus the six `postgres-fixtures` is fourteen
+# servers, 392 connections at that peak. Raise this only with max_connections.
 # Binaries already in `postgres-fixtures` keep that group: the first matching
 # override wins.
 [test-groups.pg-servers]
-max-threads = 16
+max-threads = 8
 
 [[profile.default.overrides]]
 filter = '((package(wyrd-server) | package(wyrd-sql) | package(vala-sql)) and binary(integration) and test(/^pg_/)) or test(/pg_[a-z_]*tests::/)'

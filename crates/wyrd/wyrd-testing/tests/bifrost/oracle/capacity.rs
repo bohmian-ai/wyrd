@@ -57,13 +57,14 @@ const ORACLE_SCRATCH_BYTES: u64 = 8 * 1024 * 1024 * 1024;
 /// Rows in each tenant's bounded Interactive table.
 ///
 /// Small enough to stay a flat sub-second scan admission classifies
-/// Interactive, and large enough that its encoded result cannot fit in the
+/// Interactive: one ingest chunk inside one Scribe file candidate of 102,400
+/// rows, so the table publishes one object. Large enough that its encoded result cannot fit in the
 /// transport's buffers. The second half is what makes the observation window
 /// real rather than racy: a result that fits in a socket buffer lets the server
 /// finish and release the query before the client has sampled anything, so the
 /// window would observe an already-completed query. This size makes the
 /// undrained client the thing holding the query open.
-const INTERACTIVE_ROWS: i64 = 200_000;
+const INTERACTIVE_ROWS: i64 = 100_000;
 
 /// Distinct `filter_key` groups in a bounded Interactive table.
 const INTERACTIVE_GROUPS: i64 = 1_000;
@@ -757,7 +758,8 @@ fn accept_frame(
 /// surface uses and then frozen and published, so the files a later query reads
 /// are ones this cluster's own Scribe encoded. Ids `0..rows` are split into
 /// `objects` contiguous ranges, each flushed on its own so it publishes as one
-/// object. Query class follows that layout, not the statement's operators: a
+/// object while it fits one Scribe file candidate of 102,400 rows; a larger
+/// range seals several. Query class follows that layout, not the statement's operators: a
 /// table of more than one object distributes as Analytical, while a
 /// one-object table is one partition with no repartition and so no stage
 /// boundary, and stays on the leader as Interactive.

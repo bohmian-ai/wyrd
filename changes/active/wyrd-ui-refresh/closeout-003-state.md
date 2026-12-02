@@ -60,6 +60,10 @@ tracks execution mechanics, progress and orchestrator decisions.
    ("bounded/redacted ... directories ... HTTP/UI consumers"; excludes
    "Client-surface expansion") and closeout-003/administration.md:78-81 ("do not
    ... add machine surfaces for the HTTP/UI-only optimization reads").
+5. Card header keeps "registered <time>": the approved mock shows it
+   (design/mock/src/pages/{Service,Model,Data,ServiceCharts}.svelte:28-29).
+   Source: UI `cards.get_by_ref` returns the server's whole GetCardResponse
+   (card + created_at/updated_at); hosts pass it through; no SDK change, no extra read.
 
 ## Log
 

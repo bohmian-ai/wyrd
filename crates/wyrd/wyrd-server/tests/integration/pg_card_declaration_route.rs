@@ -32,7 +32,7 @@ use wyrd_spec::auth::{Sha256Hex, TokenAudience};
 use wyrd_spec::envelope::{CardKind, Spec};
 use wyrd_spec::ids::{CardName, CardUid, DataTenantId};
 use wyrd_spec::reference::{CardRef, InlineableRef};
-use wyrd_spec::registry::{CardLifecycleStatus, DeclarationOutcomeKind};
+use wyrd_spec::registry::{CardLifecycleStatus, CardListOrder, DeclarationOutcomeKind};
 use wyrd_spec::storage::{ObjectDetail, ObjectState, UploadId};
 use wyrd_sql::queries::cards::{get_card_by_uid, lock_version_line};
 use wyrd_sql::queries::verification::{InactivityTimeout, binding_activity};
@@ -589,6 +589,120 @@ async fn client_declaration_saga_returns_active_receipt() {
     .expect("artifact manifest loads");
     assert_eq!(manifest_status, "verified");
     conn.commit().await.expect("assertion transaction commits");
+
+    server.shutdown().await.expect("test server shuts down");
+}
+
+/// A Card family's versions list highest SemVer precedence first through
+/// the public client and HTTP query: multi-digit numbers and numeric
+/// prerelease identifiers in precedence order, pages continuing from their
+/// cursor, a registration cursor refused, and version order without a
+/// family name refused.
+///
+/// # Panics
+/// Panics when the server cannot start, seeding fails or a listing answers
+/// otherwise.
+#[tokio::test(flavor = "current_thread")]
+async fn family_versions_list_by_semver_precedence_through_the_public_client() {
+    let server = WyrdTestServer::builder()
+        .start_bound()
+        .await
+        .expect("bound test server starts");
+    let Bootstrap::User { jwt, .. } = server
+        .bootstrap_user("registry-version-reader", &["editor"])
+        .await
+        .expect("reader bootstraps")
+    else {
+        panic!("user bootstrap returned a non-user principal");
+    };
+    let pool = server
+        .pg_fixture()
+        .superuser_pool()
+        .expect("superuser pool opens");
+    for version in [
+        "1.0.0",
+        "1.10.0",
+        "1.2.0",
+        "1.10.0-rc.1",
+        "1.10.0-rc.10",
+        "1.10.0-rc.2",
+    ] {
+        sqlx::query(
+            "INSERT INTO wyrd.cards \
+                (card_uid, data_tenant_id, kind, name, version, spec, spec_hash, status, \
+                 sub_principal_id, act_principal_id) \
+             VALUES ($1, $2, 'Prompt', 'versions', $3, '{}', 'h', 'active', $1, $1)",
+        )
+        .bind(Uuid::now_v7())
+        .bind(server.data_tenant_id().as_uuid())
+        .bind(version)
+        .execute(&pool)
+        .await
+        .expect("version row inserts");
+    }
+    let cards = Cards::connect_with(&registry_client(
+        server.base_url().expect("bound server has a base URL"),
+        &jwt,
+    ))
+    .await
+    .expect("handle connects");
+    let listed = |name: Option<&str>, order, cursor| ListCardsRequest {
+        kind: Some(CardKind::Prompt),
+        name: name.map(|name| CardName::new(name).expect("test name is valid")),
+        version_range: None,
+        status: None,
+        filter: None,
+        include_prerelease: true,
+        limit: Some(4),
+        cursor,
+        order,
+    };
+    let versions = |response: &wyrd_spec::registry::ListCardsResponse| -> Vec<String> {
+        response
+            .items
+            .iter()
+            .map(|item| item.version.to_string())
+            .collect()
+    };
+
+    let descending = Some(CardListOrder::VersionDesc);
+    let first = cards
+        .list(listed(Some("versions"), descending, None))
+        .await
+        .expect("the first version page lists");
+    assert_eq!(
+        versions(&first),
+        ["1.10.0", "1.10.0-rc.10", "1.10.0-rc.2", "1.10.0-rc.1"]
+    );
+    let second = cards
+        .list(listed(Some("versions"), descending, first.next_cursor))
+        .await
+        .expect("the next version page lists");
+    assert_eq!(versions(&second), ["1.2.0", "1.0.0"]);
+    assert_eq!(second.next_cursor, None);
+
+    let registration = cards
+        .list(listed(Some("versions"), None, None))
+        .await
+        .expect("the registration page lists");
+    assert_eq!(
+        versions(&registration),
+        ["1.0.0", "1.10.0", "1.2.0", "1.10.0-rc.1"]
+    );
+    let refused = cards
+        .list(listed(
+            Some("versions"),
+            descending,
+            registration.next_cursor,
+        ))
+        .await
+        .expect_err("a registration cursor cannot continue version order");
+    assert_eq!(refused.code(), "WYRD_REGISTRY_400_INVALID_CARD_SPEC");
+    let refused = cards
+        .list(listed(None, descending, None))
+        .await
+        .expect_err("version order lists one named family");
+    assert_eq!(refused.code(), "WYRD_SPEC_400_VALIDATION");
 
     server.shutdown().await.expect("test server shuts down");
 }

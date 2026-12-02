@@ -9,6 +9,7 @@ use vala_bifrost_redux::catalog::{CreateTableRequest, TableRef};
 use vala_bifrost_redux::namespaces::BifrostNamespace;
 use vala_bifrost_redux::scribe::geometry::ScribeGeometry;
 use vala_bifrost_redux::scribe::telemetry::{ScribeBucketMemorySnapshot, ScribeInspectionSnapshot};
+use vala_bifrost_redux::tables::{DomainTable, ObjectsTable};
 use wyrd_spec::DataTenantId;
 use wyrd_spec::vala::api::{PartitionFieldWire, PartitionTransformWire, PhysicalLayoutWire};
 use wyrd_testing::WyrdTestServer;
@@ -644,21 +645,30 @@ pub(super) fn hour_start(at: chrono::DateTime<chrono::Utc>) -> chrono::DateTime<
         .expect("an hour boundary is a valid instant")
 }
 
-/// The inspected buckets this journey is answerable for.
+/// Whether the server itself writes `table` beside whatever a journey drives.
 ///
 /// The server runs its own retained-audit publisher on a fixed interval, and it
 /// appends `bifrost.system.audit_log` through the same local Scribe as any other
-/// writer. Those buckets are live engine state owned by that publisher's
-/// schedule, not ownership left behind by the publication a journey drove, so a
-/// case proving it returned every byte it borrowed must read past them. Every
-/// other bucket still belongs to the journey and is returned intact so a
-/// failure names the surviving seal keys.
+/// writer. Every object a publication commits is recorded as a
+/// `bifrost.storage.objects` row staged through that Scribe too. Both are live
+/// engine state owned by the server's own schedule, not ownership left behind
+/// by the publication a journey drove.
+pub(super) fn engine_owned(table: &TableRef) -> bool {
+    table.namespace == BifrostNamespace::Audit
+        || (table.namespace == BifrostNamespace::Storage && table.name == ObjectsTable::NAME)
+}
+
+/// The inspected buckets this journey is answerable for.
+///
+/// A case proving it returned every byte it borrowed reads past the
+/// [`engine_owned`] buckets. Every other bucket still belongs to the journey
+/// and is returned intact so a failure names the surviving seal keys.
 pub(super) fn journey_buckets(
     snapshot: &ScribeInspectionSnapshot,
 ) -> Vec<&ScribeBucketMemorySnapshot> {
     snapshot
         .memory_by_bucket
         .iter()
-        .filter(|bucket| bucket.seal_key.table.namespace != BifrostNamespace::Audit)
+        .filter(|bucket| !engine_owned(&bucket.seal_key.table))
         .collect()
 }

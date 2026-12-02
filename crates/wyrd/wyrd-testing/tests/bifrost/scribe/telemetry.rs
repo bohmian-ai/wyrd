@@ -10,6 +10,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use vala_bifrost_redux::namespaces::BifrostNamespace;
+use vala_bifrost_redux::tables::{DomainTable, ObjectsTable};
 use wyrd_telemetry::CapturedSpan;
 use wyrd_testing::WyrdTestServer;
 use wyrd_testing::bifrost::telemetry::{
@@ -233,23 +234,30 @@ async fn settled_writable_rows(server: &WyrdTestServer) -> usize {
         .writable_rows
 }
 
-/// Counts the tenant's committed `audit_log` hot files and their bytes.
+/// Counts the tenant's committed engine-owned hot files and their bytes:
+/// `audit_log` and `storage.objects`.
 ///
 /// Publication drives every due claim, so the process-wide publication
-/// counters also count the audit claims committed beside the case's table.
+/// counters also count the audit and object-inventory claims committed beside
+/// the case's table.
 ///
 /// # Panics
 ///
 /// Panics when the committed files are not inspectable.
-async fn audit_files(server: &WyrdTestServer, tenant: wyrd_spec::DataTenantId) -> (usize, u64) {
-    let files = server
-        .published_hot_files_for_test(tenant, BifrostNamespace::Audit.as_str(), "audit_log")
-        .await
-        .expect("published audit files are inspectable");
-    (
-        files.len(),
-        files.iter().map(|file| file.file_size).sum::<u64>(),
-    )
+async fn engine_files(server: &WyrdTestServer, tenant: wyrd_spec::DataTenantId) -> (usize, u64) {
+    let mut counted = (0, 0);
+    for (namespace, name) in [
+        (BifrostNamespace::Audit, "audit_log"),
+        (BifrostNamespace::Storage, ObjectsTable::NAME),
+    ] {
+        let files = server
+            .published_hot_files_for_test(tenant, namespace.as_str(), name)
+            .await
+            .expect("published engine-owned files are inspectable");
+        counted.0 += files.len();
+        counted.1 += files.iter().map(|file| file.file_size).sum::<u64>();
+    }
+    counted
 }
 
 /// Polls the staging owner until publication has settled, or the deadline passes.
@@ -703,7 +711,7 @@ async fn scribe_hot_path_telemetry_reconciles() {
     );
 
     // Publish: committed output counters equal the committed hot files.
-    let (audit_files_before, audit_bytes_before) = audit_files(&server, tenant).await;
+    let (engine_files_before, engine_bytes_before) = engine_files(&server, tenant).await;
     let publish = checkpoint(&telemetry);
     server
         .flush_bifrost()
@@ -711,7 +719,7 @@ async fn scribe_hot_path_telemetry_reconciles() {
         .expect("the staged members publish");
     await_settled(&server, &telemetry).await;
     let published_window = telemetry.delta_since(&publish).expect("publish window");
-    let (audit_files_after, audit_bytes_after) = audit_files(&server, tenant).await;
+    let (engine_files_after, engine_bytes_after) = engine_files(&server, tenant).await;
     let files = server
         .published_hot_files_for_test(tenant, BifrostNamespace::Datasets.as_str(), &name)
         .await
@@ -734,8 +742,8 @@ async fn scribe_hot_path_telemetry_reconciles() {
             "bifrost_scribe_publication_files_total",
             BifrostMetricKind::Counter
         ),
-        (files.len() + audit_files_after - audit_files_before) as f64,
-        "committed publication files equal the table's and audit_log's committed hot files"
+        (files.len() + engine_files_after - engine_files_before) as f64,
+        "committed publication files equal the table's and engine-owned tables' committed hot files"
     );
     assert_eq!(
         delta_value(
@@ -743,9 +751,9 @@ async fn scribe_hot_path_telemetry_reconciles() {
             "bifrost_scribe_publication_bytes_total",
             BifrostMetricKind::Counter
         ),
-        (files.iter().map(|file| file.file_size).sum::<u64>() + audit_bytes_after
-            - audit_bytes_before) as f64,
-        "committed publication bytes equal the table's and audit_log's hot-file sizes"
+        (files.iter().map(|file| file.file_size).sum::<u64>() + engine_bytes_after
+            - engine_bytes_before) as f64,
+        "committed publication bytes equal the table's and engine-owned tables' hot-file sizes"
     );
     assert!(
         delta_value(

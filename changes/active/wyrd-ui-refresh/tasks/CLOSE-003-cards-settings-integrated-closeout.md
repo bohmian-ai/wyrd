@@ -295,8 +295,9 @@ boundaries, with pure logic tested once at its owner.
        to its search.
      - Shell counts: `access.rs:1497` `settings_counts_cost_two_reads` covers
        `/v1/access/counts` in two scalar reads.
-   - Plans (native EXPLAIN on seeded large tables; no seq scan or sort on the
-     owning table):
+   - Plans (native EXPLAIN on seeded large tables, on `fixture.tenant_conn()`,
+     the role and session production reads them under; no seq scan or sort on
+     the owning table):
      - `wyrd-sql/src/queries/auth/principal_directory.rs:422`
        `enrichment_reads_only_the_displayed_accounts`
      - `queries/auth/roles.rs:376`
@@ -422,19 +423,49 @@ boundaries, with pure logic tested once at its owner.
         live-only pages exclude deleted; the complete list includes deleted.
       - `http/mod.rs:66` `a_directory_limit_pages_only_when_named`: the shared
         `DirectoryLimit` page/next logic, tested once at its owner.
-    - Plans (native EXPLAIN; no seq scan; bounded pages unsorted):
-      - `wyrd-sql/src/queries/operator_connections.rs:379`: 20k neighbor rows,
-        300 own.
-      - `queries/auth/trusted_issuers.rs:395`
-      - `queries/platform/tenants.rs:159`: uses the new partial index
-        `tenants_live_newest_first` (migration
-        `20261201100000_tenant_directory_order.sql`).
-      - `queries/platform/principals.rs:399`
-      - Pre-fix failures were observed: tenants and principals showed
-        `Limit → Sort → Seq Scan` before the index and median-cursor
-        correction; the unbounded issuer read sorts 300 rows, which is
-        expected for the complete list and is now asserted only for bounded
-        pages.
+    - Plans (native EXPLAIN on the role and session production uses; no seq
+      scan; bounded pages unsorted):
+      - `wyrd-sql/src/queries/operator_connections.rs:379` and
+        `queries/auth/trusted_issuers.rs:395`, on `fixture.tenant_conn()`:
+        20k neighbor rows, 300 own.
+      - `queries/platform/tenants.rs` `tenant_pages_read_the_live_directory_in_index_order`
+        and `queries/platform/principals.rs`
+        `administrator_pages_read_principals_in_key_order`, on
+        `fixture.operator_pool()` (`wyrd_platform`, `app.operator=on`): 20k
+        tenants; 20k principals, each with an identity.
+      - Root cause of the operator-session plans: the inlined `operator_access`
+        policy `wyrd.operator_session()` is an opaque equality the planner
+        estimates at 0.5% of rows, so it expected a page of 101 to need the
+        whole table and sorted it. Fix in migration
+        `20261201100000_platform_directory_pages.sql`: the
+        `tenants_live_newest_first` partial index, and `operator_access` on
+        `platform.tenants` and `platform.principals` as
+        `USING ((SELECT wyrd.operator_session()))`, an InitPlan evaluated once
+        per statement. `WITH CHECK` is unchanged. Readiness
+        (`schema_check.rs` `verify_row_security`) accepts that form only on
+        tables without the tenant policy. The shared function is unchanged:
+        tenant reads OR it with `tenant_isolation`, so a global change would
+        move tenant estimates.
+      - Before (migration's policy change reverted, both tests failing):
+        - tenants: `Limit → Sort (created_at DESC, data_tenant_id DESC) →
+          Seq Scan on tenants`, Filter `(deleted_at IS NULL) AND
+          (COALESCE(current_setting('app.operator', true), '') = 'on')`, est.
+          rows 100.
+        - principals: `Limit → Merge Join → Sort (p.id DESC) → Seq Scan on
+          principals`, Filter `COALESCE(...) = 'on'`, est. rows 100.
+      - After (both passing):
+        - tenants, first page: `Limit (cost 13.17) → InitPlan Result →
+          Index Scan using tenants_live_newest_first`, Filter `$0`.
+          Continued page: the cursor row by `tenants_pkey`, then
+          `tenants_live_newest_first` with Index Cond
+          `ROW(created_at, data_tenant_id) < ROW($1, $2)`.
+        - principals, all and live-only continued: `Limit → InitPlan Result →
+          Nested Loop → Index Scan Backward using principals_pkey` (Filter
+          `$0`, live-only adds `status <> 'deleted'`, Index Cond `id < $1`)
+          `→ Index Scan using principal_identities_pkey` (Index Cond
+          `principal_id = p.id`).
+      - The unbounded issuer read sorts 300 rows, which is expected for the
+        complete list and is asserted only for bounded pages.
     - HTTP routes: `tests/integration/pg_operator_connection_routes.rs:414`
       `admin_manages_redacted_encrypted_connections` pages with `?limit=2` and
       `after`; `limit=0`, `limit=201` and a malformed `after` → 400
@@ -461,6 +492,12 @@ boundaries, with pure logic tested once at its owner.
       - CLI `expiration_journey::`: 1/1.
       - `platform_admin_e2e::tenant_policy::`: 7/7. Operator and tenant
         sources compose, retention changes and missing vs zero.
+    - Re-run after dd62738f3 and e26612354:
+      - `-p wyrd-sql -p wyrd-dev-fixtures` (all, including `pg_migration::`
+        and readiness refusals): 290/290.
+      - `-p wyrd-server` `platform_admin_e2e|pg_operator_connection_routes` and
+        the three capture tests: 123/124 before the stored-secrets fix (the
+        flake above), 121/121 after; `mise run fmt` and `lints` green.
     - Commands, run on c7625c79b unless noted, every run passing:
       - `nextest -p wyrd-sql --lib` on the four plan tests: 4/4.
       - `-p wyrd-sql --test integration`
@@ -478,19 +515,38 @@ boundaries, with pure logic tested once at its owner.
       - `mise run test:identity:ui` (onboarding, usage, production BFF): 3/3.
       - `mise run ui:check` (199 unit), `lints`, `codegen:check`, `py:lints`
         and `ts:lints`: green.
-    - Limitations:
-      - The tenant and principal plans are explained as the superuser,
-        following `tenant_policies.rs`. Under the operator session the row
-        policy is a constant filter the planner estimates at 0.5% selectivity,
-        so it chooses `Seq Scan + Sort` there. The directory cost is still
-        bounded by `LIMIT`, but the index use is proven without RLS.
+    - Limitation:
       - The overview's provider/mail/login reads are fixed-size settings rows.
         Its only directory read is `count_active`, which is pinned at two
         sizes. The handler itself is not captured, because the lib test state
         has no social/mail owners. The console browser tests cover it.
-      - `platform_admin_e2e::stored_secrets::a_pass_never_overwrites_or_reenables_a_concurrently_changed_owner`
-        failed once in the full selector run and passed in isolation (20/20).
-        It is a timing-sensitive concurrency test.
+    - Diagnosis of
+      `platform_admin_e2e::stored_secrets::a_pass_never_overwrites_or_reenables_a_concurrently_changed_owner`
+      (failed in the full selector run on this branch):
+      - Symptom: reproduced 1 in 4 isolated runs with
+        `WYRD_LOG=info,wyrd_server=debug,wyrd_sql=debug`; the report was
+        `changed 8, remaining 1` with only the Gateway `concurrent_change`.
+      - Evidence (read-only diagnosis of the traces): in the failing run the
+        Gateway replacement's post-commit `warm` took three delayed snapshot
+        decrypts, so the revoke committed 1.2s after the replacement (0.4s in
+        passing runs). The Operator rotation was queued behind it. It started
+        after the pass had read, opened and swapped the second tenant's
+        Operator row and committed after the pass finished. The fence never had
+        a concurrent change to catch. The Gateway fence in the same run caught
+        its change. No stale write won.
+      - Cause: test synchronization. The Operator barrier counted all Transit
+        decrypts. Gateway `warm` decrypts inflate that count, and the count
+        gives no upper bound on when the racer acts.
+      - Independence: the branch changes neither the pass
+        (`components/platform/stored_secrets.rs`), the swap
+        (`human_connections.rs`), Gateway, `wyrd-kms` nor the fixture before
+        this fix. Its only edit to the test is the `connections` list key,
+        read during setup.
+      - Fix (e26612354): `TransitFixture::decrypts_naming` counts decrypts by
+        the owner in their associated data. The Operator writes start when
+        the pass opens the first tenant's connection envelope and race
+        independently of the Gateway writes. Result: 10/10 isolated runs with
+        tracing, each `changed 7, remaining 2`, then `current 9`.
     - Removed machinery:
       - The full-row Operator connection listing with sealed secrets.
       - The client-side Secret issuer filter.

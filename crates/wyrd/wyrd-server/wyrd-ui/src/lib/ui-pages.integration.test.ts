@@ -18,9 +18,9 @@ import { AGREES, assistantTest, judgeReply } from '../../../../../../sdks/wyrd-s
 import { declared, fixture, groupExecution, runtimeAccount, scheduledResult, serverTest } from '../../../../../../sdks/wyrd-sdk-ts/wyrd/tests/support/server';
 import { Analytics, Bifrost, Cards, GithubConnection, Principals, WyrdClient, WyrdState, verify, type CardTypes } from 'wyrd-ai';
 import { z } from 'zod';
-import { bucketFor, loadExecution, loadFacetRail, loadLogTimeline, loadMetric, loadRecordDetail, loadRecordTable, loadTraceOverview, loadTraceWaterfall, overviewBucket, overviewQueries, type Filter, type WireRequest } from 'wyrd-ai-ui/loaders';
+import { bucketFor, loadExecution, loadFacetRail, loadLogTimeline, loadMetric, loadRecordDetail, loadRecordTable, loadTraceOverview, loadTraceWaterfall, overviewBucket, overviewQueries, type Executor, type Filter, type WireRequest } from 'wyrd-ai-ui/loaders';
 import { nodeExecutor } from 'wyrd-ai-ui/node';
-import { fmtClock, fmtMoney, fmtSeconds, fmtWhen, overviewRead, shapeOverview, windowOf } from '$lib/gateway';
+import { fmtClock, fmtMoney, fmtWhen, loadModels, loadPanels, windowOf } from '$lib/gateway';
 import { OVERVIEW_RANGE, declarePolicy, exportOtlp, nanos, seedOverview, seedSignals } from '$lib/ui-signals.integration';
 import { startFakeGoogle } from '$lib/fake-google.integration';
 import type { ChartDefinition, Dashboard } from '$lib/dashboards-host';
@@ -5995,15 +5995,16 @@ function scanWork(plan: string) {
 }
 
 /**
- * The Overview reads real `bifrost.gateway.calls` rows in one statement and
- * one scan of the table, whatever the usage each call reported: successful
- * calls with two token amounts, a failed call with none and a refused call
- * count once each, tokens sum exactly, and p50/p95 are the exact interpolated
- * percentiles of the recorded latencies. Filtering one deployment prunes the
- * other deployment's flushed file through `requested_deployment`, which the
- * nested `requested_model` field it replaces could not.
+ * The Overview reads real `bifrost.gateway.calls` rows in seven flat
+ * statements, whatever the usage each call reported: successful calls with
+ * two token amounts, a failed call with none and a refused call count once
+ * each, tokens sum exactly, and p50/p95 are approximate percentiles within the
+ * recorded durations. Each statement scans the table as a plain read over the
+ * range does, and filtering one deployment prunes the other deployment's
+ * flushed file through `requested_deployment`, which the nested
+ * `requested_model` field it replaces could not.
  */
-routed('the Gateway Overview reads its calls in one scan, and a deployment filter prunes the other deployments', async ({ server }) => {
+routed('the Gateway Overview reads its calls in seven flat statements, and a deployment filter prunes the other deployments', async ({ server }) => {
   vi.stubEnv('WYRD_TEST_GATEWAY_PROVIDER_KEY', 'sk-ui-upstream');
   const adminKey = server.bootstrapService(['admin'], 'gateway_scan_admin');
   const api = await tenantApi(server.baseUrl, adminKey);
@@ -6024,7 +6025,22 @@ routed('the Gateway Overview reads its calls in one scan, and a deployment filte
     });
     expect(answer.status, await answer.clone().text()).toBe(status);
   };
-  // Each deployment's calls land in their own flushed file within the same hour.
+  /** A negotiated price for `deployment`'s model in `currency`, in force from today. */
+  const price = (deployment: string, currency: string) =>
+    must('POST', '/admin/gateway/model-prices', {
+      model: { deployment, model: 'gpt-4o' },
+      currency,
+      effective_at: `${new Date().toISOString().slice(0, 10)}T00:00:00Z`,
+      rates: [
+        { dimension: 'input_tokens', unit: '1m_tokens', price: '1' },
+        { dimension: 'output_tokens', unit: '1m_tokens', price: '2' }
+      ]
+    });
+  // Each deployment's calls land in their own flushed file within the same hour. One openai call is priced in EUR;
+  // retiring that price lets a later price use USD, and every call keeps the currency it was recorded in.
+  await price('openai', 'EUR');
+  await ask('openai', 200);
+  await must('POST', '/admin/gateway/model-prices/retire', { model: { deployment: 'openai', model: 'gpt-4o' } });
   for (let n = 0; n < 3; n++) await ask('openai', 200);
   providerDown = true;
   try {
@@ -6032,17 +6048,16 @@ routed('the Gateway Overview reads its calls in one scan, and a deployment filte
   } finally {
     providerDown = false;
   }
-  await must('PUT', '/admin/gateway/governance-policy', {
-    limits: [{ subject: 'tenant', target: { deployment: { deployment: 'openai' } }, requests_per_minute: 1, tokens_per_minute: null, concurrent_calls: null }],
-    budgets: [],
-    pricing: [],
-    unknown_cost: 'allow_unpriced'
+  await must('PATCH', '/admin/gateway/governance-policy', {
+    limits: [{ subject: 'tenant', target: { deployment: { deployment: 'openai' } }, requests_per_minute: 1, tokens_per_minute: null, concurrent_calls: null }]
   });
   // The limit admits one more call in this minute and refuses the next.
   await ask('openai', 200);
   await ask('openai', 429);
   server.flushBifrost();
   for (let n = 0; n < 2; n++) await ask('backup', 200);
+  await price('backup', 'USD');
+  await ask('backup', 200);
   server.flushBifrost();
 
   const run = nodeExecutor(WyrdClient.connect({ serverUrl: server.baseUrl, credential: adminKey }));
@@ -6063,7 +6078,7 @@ routed('the Gateway Overview reads its calls in one scan, and a deployment filte
   );
   const facts = raw.rows.map(([deployment, outcome, refused, usage, latency]) => ({ deployment, outcome, refused, usage, latency: Number(latency) }));
   expect(facts.filter((row) => row.deployment === 'openai').map((row) => [row.outcome === 'succeeded', row.refused, row.usage]).sort()).toEqual(
-    [[false, false, false], [false, true, false], [true, false, true], [true, false, true], [true, false, true], [true, false, true]].sort()
+    [[false, false, false], [false, true, false], [true, false, true], [true, false, true], [true, false, true], [true, false, true], [true, false, true]].sort()
   );
   const percentile = (values: number[], at: number) => {
     const sorted = [...values].sort((a, b) => a - b);
@@ -6072,32 +6087,55 @@ routed('the Gateway Overview reads its calls in one scan, and a deployment filte
     return sorted[below] + (sorted[Math.ceil(rank)] - sorted[below]) * (rank - below);
   };
 
-  const all = overviewRead('24h', window, null);
-  const overview = shapeOverview('24h', window, (await query(all.sql, all.params)) as never);
-  expect(overview.totals).toEqual({ requests: 8, failed: 1, refused: 1, unpriced: 6 });
-  const openai = overview.models.find((row) => row.deployment === 'openai');
-  expect(openai).toMatchObject({ requests: 6, failed: 1, refused: 1, tokens: { input_tokens: 400_000, output_tokens: 200_000 } });
-  expect(openai?.p95).toBeCloseTo(percentile(facts.filter((row) => row.deployment === 'openai').map((row) => row.latency), 0.95), 9);
-  expect(overview.models.find((row) => row.deployment === 'backup')).toMatchObject({ requests: 2, tokens: { input_tokens: 200_000, output_tokens: 100_000 } });
+  /** The Overview's reads over `deployment`, with every statement they issued. */
+  const overviewOf = async (deployment: string | null) => {
+    const reads: { sql: string; params?: readonly unknown[] }[] = [];
+    const recording: Executor = { run: (requests, signal) => (reads.push(...(requests as unknown as typeof reads)), run.run(requests, signal)) };
+    const panels = loadPanels(recording, '24h', window, deployment);
+    const [tiles, costs, outcomes, latency, models] = await Promise.all([panels.tiles, panels.costs, panels.outcomes, panels.latency, loadModels(recording, window, deployment, null)]);
+    return { tiles: tiles.value, costs: costs.value, outcomes: outcomes.value, latency: latency.value, models: models.value, reads };
+  };
+  const all = await overviewOf(null);
+  expect(all.reads).toHaveLength(7);
+  expect(all.tiles).toEqual({ requests: 10, failed: 1, refused: 1, unpriced: 6 });
+  // Each priced call costs 100k input and 50k output tokens at 1 and 2 per million: 0.2 in its own currency, never summed across them.
+  const amounts = (costs: { currency: string; amount: string }[] = []) => costs.map(({ currency, amount }) => [currency, Number(amount)]);
+  expect(amounts(all.costs ?? [])).toEqual([['EUR', 0.2], ['USD', 0.2]]);
+  const total = (values: (number | null)[] = []) => values.reduce<number>((sum, n) => sum + (n ?? 0), 0);
+  expect([total(all.outcomes?.succeeded), total(all.outcomes?.failed), total(all.outcomes?.refused)]).toEqual([8, 1, 1]);
+  const openai = all.models?.rows.find((row) => row.deployment === 'openai');
+  expect(openai).toMatchObject({ requests: 7, failed: 1, refused: 1, tokens: { input_tokens: '500000', output_tokens: '250000' } });
+  expect(amounts(openai?.costs ?? [])).toEqual([['EUR', 0.2]]);
+  const latencies = facts.filter((row) => row.deployment === 'openai').map((row) => row.latency);
+  expect(openai?.p95).toBeGreaterThanOrEqual(percentile(latencies, 0.5));
+  expect(openai?.p95).toBeLessThanOrEqual(Math.max(...latencies));
+  const [p50, p95] = [all.latency?.p50.find((v) => v !== null) ?? NaN, all.latency?.p95.find((v) => v !== null) ?? NaN];
+  expect(p50).toBeGreaterThanOrEqual(Math.min(...facts.map((row) => row.latency)));
+  expect(p95).toBeGreaterThanOrEqual(p50);
+  expect(p95).toBeLessThanOrEqual(Math.max(...facts.map((row) => row.latency)));
+  const backupRow = all.models?.rows.find((row) => row.deployment === 'backup');
+  expect(backupRow).toMatchObject({ requests: 3, tokens: { input_tokens: '300000', output_tokens: '150000' } });
+  expect(amounts(backupRow?.costs ?? [])).toEqual([['USD', 0.2]]);
 
-  // One statement, and the same scans as a plain read of the table over the range.
-  const plain = { sql: 'SELECT count(*) FROM bifrost.gateway.calls WHERE started_at >= $1::timestamptz AND started_at < $2::timestamptz', params: (all.params ?? []).slice(0, 2) };
+  // Each statement scans the table as a plain read of the range does.
+  const plain = { sql: 'SELECT count(*) FROM bifrost.gateway.calls WHERE started_at >= $1::timestamptz AND started_at < $2::timestamptz', params: (all.reads[0].params ?? []).slice(0, 2) };
   const reference = { ...plain, ...(await explained(plain)) };
-  const whole = await explained(all);
-  expect(whole.scans, whole.lines.join('\n')).toBe(reference.scans);
-  expect(whole.rows).toBe(8);
+  const whole = await Promise.all(all.reads.map(explained));
+  for (const plan of whole) expect(plan.scans, plan.lines.join('\n')).toBe(reference.scans);
+  expect(whole[0].files, whole[0].lines.join('\n')).toBe(2);
+  expect(whole[0].rows).toBe(10);
 
-  // One deployment's Overview reads only its own file; the other is pruned.
-  const filtered = overviewRead('24h', window, 'backup');
-  const backup = await explained(filtered);
-  expect(backup.scans).toBe(reference.scans);
-  expect(whole.files, whole.lines.join('\n')).toBe(2);
-  expect(backup.files, backup.lines.join('\n')).toBe(1);
-  expect(backup.rows).toBe(2);
+  // One deployment's Overview reads only its own file in every statement; the other is pruned.
+  const filtered = await overviewOf('backup');
+  expect(filtered.reads).toHaveLength(7);
+  expect(filtered.tiles?.requests).toBe(3);
+  const backup = await Promise.all(filtered.reads.map(explained));
+  expect(backup[0].files, backup[0].lines.join('\n')).toBe(1);
+  // A read that also needs a recorded cost opens at most that file.
+  for (const plan of backup) expect(plan.files, plan.lines.join('\n')).toBeLessThanOrEqual(1);
   // The same filter on the nested model field has no file statistics or Bloom filter to prune by.
   const nested = await explained({ sql: `${reference.sql} AND requested_model['deployment'] = $3`, params: [...(reference.params ?? []), 'backup'] });
   expect(nested.files, nested.lines.join('\n')).toBe(2);
-  expect(shapeOverview('24h', window, (await query(filtered.sql, filtered.params)) as never).totals.requests).toBe(2);
   if (process.env.WYRD_QUERY_DIAGNOSTICS) writeFileSync(process.env.WYRD_QUERY_DIAGNOSTICS, JSON.stringify({ reference, whole, backup, nested }, null, 2));
 });
 
@@ -6386,10 +6424,12 @@ routed('an administrator reads Gateway calls, prices a model, saves limits and b
 
     // No catalog answers, so the two calls are counted and their tokens summed, and their cost stays unknown.
     await page.goto(`${gateway}?range=24h`);
-    expect(await stats.textContent()).toContain('2Requests');
+    await expect.poll(() => stats.textContent()).toContain('2Requests');
     expect(await page.getByTestId('unpriced').textContent()).toContain('2Unpriced calls');
     expect(await stats.textContent()).not.toContain('Known cost');
-    expect(await usage.textContent()).toContain('200k100k');
+    await expect.poll(() => usage.textContent()).toContain('200k100k');
+    // Duration is every terminal call's, start to completion.
+    expect(await page.getByRole('region', { name: 'Latency' }).textContent()).toContain('call start to completion');
     expect(await usage.getByTestId('cost').textContent()).toContain('Unknown');
     await captureGateway(page, `${gateway}?range=24h`, 'overview-unpriced');
 
@@ -6427,19 +6467,20 @@ routed('an administrator reads Gateway calls, prices a model, saves limits and b
     await ask();
     server.flushBifrost();
     await page.goto(`${gateway}?range=24h`);
-    expect(await stats.textContent()).toContain('3Requests');
-    expect(await stats.textContent()).toContain('$0.75Known cost, USD');
+    await expect.poll(() => stats.textContent()).toContain('3Requests');
+    await expect.poll(() => stats.textContent()).toContain('$0.75Known cost, USD');
     expect(await page.getByTestId('unpriced').textContent()).toContain('2Unpriced calls');
-    expect(await usage.getByTestId('cost').textContent()).toContain('+ unknown');
-    // p95 is the exact interpolated percentile of the three calls' recorded latencies.
+    await expect.poll(() => usage.getByTestId('cost').textContent()).toContain('+ unknown');
+    // p95 is approximate, so it lies within the three calls' recorded durations, shown in seconds.
     const Latency = z.object({ latency_s: z.coerce.number() });
     const rows = await Bifrost.connect({ client: WyrdClient.connect({ serverUrl: server.baseUrl, credential: adminKey }) });
     const latencies = (await rows.sql("SELECT date_part('epoch', terminal_at) - date_part('epoch', started_at) AS latency_s FROM bifrost.gateway.calls", [], Latency)).map((row) => row.latency_s).sort((a, b) => a - b);
     expect(latencies).toHaveLength(3);
-    const rank = 0.95 * (latencies.length - 1);
-    const below = Math.floor(rank);
-    const p95 = latencies[below] + (latencies[Math.ceil(rank)] - latencies[below]) * (rank - below);
-    expect(await usage.getByTestId('p95').textContent()).toBe(fmtSeconds(p95));
+    const p95 = (await usage.getByTestId('p95').textContent())!;
+    const seconds = p95.endsWith(' ms') ? Number(p95.slice(0, -3).replace(/,/g, '')) / 1000 : Number(p95.slice(0, -2));
+    // Display rounding is at most 0.05 s.
+    expect(seconds).toBeGreaterThanOrEqual(latencies[0] - 0.05);
+    expect(seconds).toBeLessThanOrEqual(latencies[2] + 0.05);
     // Recording health is this server's own, as status reports it: three rows staged, none lost.
     const recording = (await status()).recording;
     expect(recording).toMatchObject({ staged: 3, dropped: 0 });
@@ -6535,10 +6576,11 @@ routed('an administrator reads Gateway calls, prices a model, saves limits and b
 });
 
 /**
- * With more than one page of deployments and principals, an administrator
- * pages each select once, filters the Overview to the last deployment, and
- * saves a limit for the last principal on it; each More is one bounded read
- * and nothing reloads the page.
+ * With more than one page of deployments, called models and principals, an
+ * administrator pages the Overview's model table, which reloads that table
+ * alone, pages each select once, filters the Overview to the last deployment,
+ * which starts the table over, and saves a limit for the last principal on
+ * it; each More is one bounded read and nothing reloads the page.
  */
 routed('an administrator picks a deployment and a principal beyond the first page of choices', async ({ server }) => {
   vi.stubEnv('WYRD_TEST_GATEWAY_PROVIDER_KEY', 'sk-ui-upstream');
@@ -6557,14 +6599,16 @@ routed('an administrator picks a deployment and a principal beyond the first pag
   for (let i = 0; i < 201; i++) server.bootstrapService([], `gw-choice-${String(i).padStart(3, '0')}`);
   await must('PUT', '/admin/gateway/capture-policy', { mode: 'metadata', payload_fields: [] });
   const token = await WyrdClient.connect({ serverUrl: server.baseUrl, credential: adminKey }).accessToken();
-  for (const deployment of ['d-000', 'd-200', 'd-200']) {
+  const ask = async (deployment: string) => {
     const answer = await fetch(`${server.baseUrl}/v1/chat/completions`, {
       method: 'POST',
       headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
       body: JSON.stringify({ model: `${deployment}/m`, messages: [{ role: 'user', content: 'hi' }] })
     });
     expect(answer.status, await answer.clone().text()).toBe(200);
-  }
+  };
+  // 52 called deployment models: one more than a table page of 50 plus one.
+  for (const deployment of [...names.slice(0, 51), 'd-200', 'd-200']) await ask(deployment);
   server.flushBifrost();
 
   buildUi();
@@ -6584,15 +6628,56 @@ routed('an administrator picks a deployment and a principal beyond the first pag
     await page.goto(`${gateway}?range=24h`);
     const select = page.locator('#gw-deployment');
     expect(await select.locator('option').count()).toBe(201);
-    expect(await page.getByTestId('gateway-stats').textContent()).toContain('3Requests');
+    const stats = page.getByTestId('gateway-stats');
+    await expect.poll(() => stats.textContent()).toContain('53Requests');
+
+    // The model table shows 50 of 52 models; its next page reloads only the page's own data, never the range panels.
+    const models = page.getByRole('region', { name: 'Usage by deployment and model' }).locator('tbody tr');
+    await expect.poll(() => models.count()).toBe(50);
+    expect(await models.first().textContent()).toContain('d-000');
+    expect(await page.getByTestId('models-previous').count()).toBe(0);
+    await page.getByTestId('models-next').click();
+    await page.waitForURL(/after=/);
+    await expect.poll(() => models.count()).toBe(2);
+    expect(await models.allTextContents()).toEqual([expect.stringContaining('d-050'), expect.stringContaining('d-200')]);
+    // Only the last loader, the page's, was invalidated: layouts and their range panels were not rerun.
+    expect(reloads.map((url) => new URL(url).searchParams.get('x-sveltekit-invalidated'))).toEqual([expect.stringMatching(/^0+1$/)]);
+    expect(await stats.textContent()).toContain('53Requests');
+    expect(await page.getByTestId('models-next').count()).toBe(0);
+    await page.getByTestId('models-previous').click();
+    await page.waitForURL(/before=/);
+    await expect.poll(() => models.count()).toBe(50);
+    expect(await models.first().textContent()).toContain('d-000');
+    expect(await page.getByTestId('models-previous').count()).toBe(0);
+    await page.getByTestId('models-next').click();
+    await page.waitForURL(/after=/);
+    // Every page of the table keeps the window the panels read, frozen in the URL.
+    const frozen = Number(new URL(page.url()).searchParams.get('at'));
+    expect(frozen).toBeGreaterThan(0);
+    // Choosing the shown range again from a later page resolves the window anew: the panels count a call made since,
+    // and the table starts over on its first page.
+    await ask('d-000');
+    server.flushBifrost();
+    await page.getByRole('navigation', { name: 'Range' }).getByRole('link', { name: '24 hours' }).click();
+    await page.waitForURL((url) => Number(url.searchParams.get('at')) > frozen && !url.searchParams.has('after'));
+    await expect.poll(() => stats.textContent()).toContain('54Requests');
+    await expect.poll(() => models.count()).toBe(50);
+    expect(await page.getByTestId('models-previous').count()).toBe(0);
+    await page.getByTestId('models-next').click();
+    await page.waitForURL(/after=/);
+    reloads.length = 0;
+
     await page.getByTestId('more-overview').click();
     await expect.poll(() => select.locator('option').count()).toBe(202);
     expect(more).toHaveLength(1);
     expect(reloads).toEqual([]);
     await select.selectOption('d-200');
     await page.waitForURL(/deployment=d-200/);
-    await expect.poll(() => page.getByTestId('gateway-stats').textContent()).toContain('2Requests');
+    await expect.poll(() => stats.textContent()).toContain('2Requests');
     expect(await select.inputValue()).toBe('d-200');
+    // A new deployment is a new population, so the model table starts over.
+    expect(new URL(page.url()).searchParams.has('after')).toBe(false);
+    await expect.poll(() => models.allTextContents()).toEqual([expect.stringContaining('d-200')]);
 
     // Controls pages its callers and targets the same way, and saves a limit for the last of each.
     await page.goto(`${gateway}?tab=controls`);

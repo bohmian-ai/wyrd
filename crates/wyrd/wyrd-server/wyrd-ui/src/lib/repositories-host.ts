@@ -65,8 +65,8 @@ export function pullHref(base: string, link: PullLink): string {
   return `${base}/repositories/${encodeURIComponent(link.repository)}/pulls/${link.number}${params.size ? `?${params}` : ''}`;
 }
 
-/** A page cursor a reviews URL holds under `name`: the JSON array of one row's cursor values, else undefined. */
-export function readCursor(params: URLSearchParams, name: 'history' | 'members'): QueryParam[] | undefined {
+/** A page cursor a URL holds under `name`: the JSON array of one row's cursor values, else undefined. */
+export function readCursor(params: URLSearchParams, name: string): QueryParam[] | undefined {
   try {
     const value: unknown = JSON.parse(params.get(name) ?? 'null');
     return Array.isArray(value) ? (value as QueryParam[]) : undefined;

@@ -684,9 +684,10 @@ async fn operator_token(srv: &WyrdTestServer, server: &str) -> String {
 /// A seeded tenant's administrator writes three labels of 6 logical bytes
 /// through the SDK and the pod records their usage. The Vitest journey
 /// `src/lib/server/usage.integration.test.ts` signs in on the tenant's API key
-/// page and asserts the exact totals and export, the legend selection across
-/// Table and Chart, one page-data load per month change and none per view
-/// change, the refusal of a viewer, and the session's tenant boundary. The
+/// page as a member holding only `usage:read` and asserts the exact totals and
+/// export, the legend selection across Table and Chart, one page-data load per
+/// month change and none per view change, the refusal of a viewer, and the
+/// session's tenant boundary. The
 /// host then makes the deployment's accounting unreadable and runs the
 /// journey's `unavailable` phase, which must show the outage, never zero.
 ///
@@ -726,6 +727,35 @@ async fn usage_ui_journey() {
         .bootstrap_service_in_tenant(tenant, "ui-usage-viewer", &["viewer"])
         .await
         .expect("viewer bootstraps"));
+    // A member holding only `usage:read`, granted as the administrator grants one.
+    let reader = srv
+        .bootstrap_service_in_tenant(tenant, "ui-usage-reader", &[])
+        .await
+        .expect("a member bootstraps");
+    let token = access_token(&server, &admin_key).await;
+    call(
+        &server,
+        &host,
+        &token,
+        reqwest::Method::PUT,
+        "/v1/access/roles/usage_reader",
+        json!({ "operations": [{ "resource": "usage", "action": "read" }] }),
+    )
+    .await;
+    call(
+        &server,
+        &host,
+        &token,
+        reqwest::Method::POST,
+        "/v1/access/bindings",
+        json!({
+            "subject": { "principal": { "id": reader.id(), "kind": "service" } },
+            "role": "usage_reader",
+            "scope": "all",
+        }),
+    )
+    .await;
+    let reader_key = key(reader);
     let admin = WyrdClient::with_config(ClientConfig {
         http: HttpConfig {
             base_url: server.clone(),
@@ -778,6 +808,7 @@ async fn usage_ui_journey() {
         "otherTenant": "ui-usage-other",
         "adminKey": admin_key,
         "viewerKey": viewer_key,
+        "readerKey": reader_key,
     });
     let phase = |name: &str| {
         let mut vitest = Command::new("pnpm");

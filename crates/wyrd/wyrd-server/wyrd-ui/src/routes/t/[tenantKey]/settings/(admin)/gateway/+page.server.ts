@@ -1,16 +1,13 @@
 import { isHttpError } from '@sveltejs/kit';
 import type { CardTypes } from 'wyrd-ai';
 import { nodeExecutor } from 'wyrd-ai-ui/node';
-import { SECTIONS, budgetsOf, captureOf, draftOf, fallbackOf, limitsOf, loadOverview, loadUnpricedMonth, modelRef, rangeOf, type Draft, type Section } from '$lib/gateway';
+import { SECTIONS, budgetsOf, captureOf, draftOf, fallbackOf, limitsOf, frozenWindow, loadModels, loadUnpricedMonth, modelCursor, modelRef, rangeOf, tabOf, type Draft, type Section, type Tab } from '$lib/gateway';
+import { readCursor } from '$lib/repositories-host';
 import { act, call, read } from '$lib/server/admin';
 import type { BrowserSession } from '$lib/server/auth/browser-sessions';
 import { reject } from '$lib/server/auth/session';
 import { safeProblem, type WyrdProblem } from '$lib/server/problem';
 import type { Actions, PageServerLoad } from './$types';
-
-/** The four tabs, in the URL as `?tab=`; Overview has no parameter. */
-const TABS = ['overview', 'deployments', 'controls', 'pricing'] as const;
-type Tab = (typeof TABS)[number];
 
 const GOVERNANCE = '/admin/gateway/governance-policy';
 const FALLBACK = '/admin/gateway/fallback-policy';
@@ -63,36 +60,30 @@ type List = (typeof LISTS)[number];
 
 /**
  * One tab's reads as this session, issued together. Each tab reads one
- * bounded administration view; Overview adds its one grouped
- * `bifrost.gateway.calls` read, and Controls the names its selects offer and
- * one count of this month's unpriced calls. Controls reads Role pages itself,
- * through the Settings Role picker route.
+ * bounded administration view; the Gateway layout owns Overview's view and
+ * range panels, so Overview here reads one page of its model table over the
+ * layout's window from the URL, which alone reruns when that table pages. Controls adds the names its selects
+ * offer and one count of this month's unpriced calls, and reads Role pages
+ * itself, through the Settings Role picker route.
  */
 export const load: PageServerLoad = async ({ locals, url, request }) => {
   const session = locals.browserSession ?? reject('unauthenticated');
-  const param = url.searchParams.get('tab');
-  const tab: Tab = TABS.includes(param as Tab) ? (param as Tab) : 'overview';
+  const tab = tabOf(url.searchParams.get('tab'));
   const executor = () => nodeExecutor(session.client(), (path) => session.api('GET', path));
-  const now = Date.now();
 
   if (tab === 'overview') {
-    const range = rangeOf(url.searchParams.get('range'));
-    // The deployment filter is a bound parameter, so the calls are read alongside the view; a name no deployment has matches no call.
+    // The window is the layout's, frozen in the URL; without one the layout redirects to it, so nothing is read here.
+    const window = frozenWindow(rangeOf(url.searchParams.get('range')), url.searchParams.get('at'));
+    if (!window) return { tab: 'overview' as const, models: null };
     const deployment = url.searchParams.get('deployment') || null;
-    const [listed, { overview, problem }] = await Promise.all([view<CardTypes.GatewayOverviewView>(session, tab, url), loadOverview(executor(), range, now, deployment, request.signal)]);
-    return {
-      tab: 'overview' as const,
-      now,
-      deployments: listed.value?.deployments ?? null,
-      next: listed.value?.next ?? null,
-      problem: listed.problem,
-      range,
-      deployment,
-      overview,
-      overviewProblem: problem,
-      recording: listed.value?.recording ?? null
-    };
+    const after = modelCursor(readCursor(url.searchParams, 'after'));
+    const before = after ? null : modelCursor(readCursor(url.searchParams, 'before'));
+    const cursor = after ? { after } : before ? { before } : null;
+    const models = loadModels(executor(), window, deployment, cursor, request.signal);
+    // A form post's page renders settled, keeping the action's status; see `settled`.
+    return { tab: 'overview' as const, models: request.method === 'GET' ? models : await models };
   }
+  const now = Date.now();
   if (tab === 'deployments') return { tab: 'deployments' as const, now, view: await view<CardTypes.GatewayDeploymentsView>(session, tab, url, ['after']) };
   if (tab === 'controls') {
     const controls = view<CardTypes.GatewayControlsView>(session, tab, url);

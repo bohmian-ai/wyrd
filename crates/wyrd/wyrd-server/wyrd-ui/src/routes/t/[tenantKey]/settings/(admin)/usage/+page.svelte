@@ -183,7 +183,10 @@
   </section>
 
   <section class="card" aria-labelledby="retained-title" data-testid="retained">
-    <header><h2 id="retained-title">Retained storage</h2><span class="muted small">All periods, now. Reported apart from ingress.</span></header>
+    <header>
+      <h2 id="retained-title">Retained storage</h2><span class="muted small">All periods, now. Reported apart from ingress.</span>
+      {#if report.storage.provisional}<span class="pill info" data-testid="retained-provisional"><span class="g" aria-hidden="true">◐</span>May still change</span>{/if}
+    </header>
     <div class="cardbody retained">
       <div><span class="k">Stored, compressed</span><b data-testid="retained-stored">{gb(report.storage.stored_bytes)}</b><span class="mono muted">{bytes(report.storage.stored_bytes)}</span></div>
       <div><span class="k">Accepted data it holds</span><b class="muted">Not measured</b><span class="muted small">Accepted ingress above is exact</span></div>

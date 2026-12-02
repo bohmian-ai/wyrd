@@ -71,7 +71,7 @@ import { mcpExecutor } from 'wyrd-ai-ui/mcp';
 import { nodeExecutor } from 'wyrd-ai-ui/node';
 import { env } from '$env/dynamic/private';
 import { browserSessions } from '$lib/server/auth/browser-sessions';
-import { AGENT, PROMPT, agent as agentCard, card, inventory, notFound, observeAnswer, prompts, registered, related, series, summary, timeseries } from '$lib/ui-fixtures';
+import { AGENT, PROMPT, agent as agentCard, card, inventory, notFound, observeAnswer, prompts, registered, related, series, timeseries } from '$lib/ui-fixtures';
 import { OVERVIEW_RANGE, declarePolicy, exportOtlp, nanos, seedOverview, seedPopulated, seedSignals } from '$lib/ui-signals.integration';
 import { overviewDashboard } from '$lib/observe-host';
 import { verifySupport } from '$lib/server/support';
@@ -289,7 +289,6 @@ test('TASK-003: Actual four-host foundation proof', async ({ server, seeded }) =
   };
   const app = await appBridgeView(doc, (name) => {
     if (name === 'cards.get') return { card: registered, created_at: '2026-10-19T00:00:00Z', updated_at: '2026-10-19T00:00:00Z' };
-    if (name === 'cards.list') return { items: [summary('1.4.2')], next_cursor: null };
     return series;
   });
   await vi.waitFor(() => expect(app.document.querySelector('[data-panel="latency"] svg')).not.toBeNull());
@@ -297,8 +296,8 @@ test('TASK-003: Actual four-host foundation proof', async ({ server, seeded }) =
   expect(app.document.querySelector('h2')?.textContent).toBe('Ranker');
   expect(app.document.querySelector('[data-panel="header"]')?.textContent).toContain(registered.metadata.name);
   expect(app.document.querySelector('[data-panel="invalid"]')?.textContent).toContain('WYRD_SPEC_400_VALIDATION');
-  // The header's version list may settle after the chart draws.
-  await vi.waitFor(() => expect(app.calls.map((call) => call.name).sort()).toEqual(['bifrost.query', 'cards.get', 'cards.list']));
+  // The closed version chooser reads no version list.
+  await vi.waitFor(() => expect(app.calls.map((call) => call.name).sort()).toEqual(['bifrost.query', 'cards.get']));
   expect(app.calls.find((call) => call.name === 'bifrost.query')?.arguments).toEqual({
     sql: timeseries.sql,
     params: ['2026-10-19T00:00:00Z', '2026-10-19T12:00:00Z']
@@ -2761,7 +2760,7 @@ reviewed('Repository Cards join GitHub access by repository id through the Node 
     { card: 'web', selected: web.version, versions: 1, fullName: 'acme/web', repositoryId: '2', bindings: 0, access: 'granted', readiness: 'none' },
     { card: undefined, selected: undefined, versions: undefined, fullName: 'acme/docs', repositoryId: '3', bindings: 0, access: 'granted', readiness: 'undeclared' }
   ]);
-  expect(node.inactive.result.state === 'populated' && [node.inactive.result.data.rows.map((each) => each.card?.name), node.inactive.result.data.total]).toEqual([['web'], 3]);
+  expect(node.inactive.result.state === 'populated' && [node.inactive.result.data.rows.map((each) => each.card?.name), node.inactive.result.data.total]).toEqual([['web'], 1]);
   // Viewing the older version reads it as not selected; the selected policy and its readiness stay the server's.
   expect(node.older.result.state === 'populated' && node.older.result.data).toMatchObject({
     selected: false,

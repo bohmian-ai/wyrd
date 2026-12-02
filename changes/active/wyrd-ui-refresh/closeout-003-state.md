@@ -48,6 +48,18 @@ tracks execution mechanics, progress and orchestrator decisions.
 1. Wave order: gateway follows admin because task S8 says "Controls uses the
    later administration contract's on-demand Role pages". Home follows cards
    because both edit Service detail UI (S2 Overview, S5 Charts).
+2. admin owns the layout `roleNames` removal and adds the shared Role page owner
+   (BFF `settings/roles.json` + RolePicker); it makes only the minimal Gateway
+   Controls change needed to build. Gateway stream consumes it (task S8, S9).
+3. admin owns stale Settings Usage `object_content` consumers (task S11;
+   closeout-001-state.md integration obligations).
+4. Redacted issuer/Operator/platform lists: HTTP takes optional limit/after;
+   without them it keeps the complete listing; response becomes a page object;
+   client/CLI/MCP keep complete-list semantics, the client only unwraps. Every
+   UI consumer always sends limit. Basis: delete-list.md row afdca2754
+   ("bounded/redacted ... directories ... HTTP/UI consumers"; excludes
+   "Client-surface expansion") and closeout-003/administration.md:78-81 ("do not
+   ... add machine surfaces for the HTTP/UI-only optimization reads").
 
 ## Log
 

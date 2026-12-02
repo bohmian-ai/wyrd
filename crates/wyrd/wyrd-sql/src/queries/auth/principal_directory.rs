@@ -53,20 +53,28 @@ macro_rules! assignable_principals_sql {
 }
 
 /// The distinct `(role, scope)` pairs each listed account holds directly or
-/// through a Group, ordered by account, role and scope.
+/// through a Group, ordered by account, role and scope. Direct bindings and
+/// Group memberships are each matched on their own account columns, so both
+/// arms read through the account indexes rather than every binding.
 const PRINCIPAL_ASSIGNMENTS_SQL: &str = r"
-        SELECT coalesce(b.user_id, b.service_account_id, m.user_id, m.service_account_id)
-                   AS principal_id,
-               r.name AS role, b.scope
-          FROM wyrd.auth_role_bindings b
-          JOIN wyrd.auth_roles r
-            ON r.data_tenant_id = b.data_tenant_id AND r.id = b.role_id
-          LEFT JOIN wyrd.auth_group_memberships m
-            ON m.data_tenant_id = b.data_tenant_id AND m.group_id = b.group_id
-         WHERE coalesce(b.user_id, b.service_account_id, m.user_id, m.service_account_id)
-               = ANY($1::uuid[])
-         GROUP BY 1, r.name, b.scope
-         ORDER BY 1, r.name, b.scope";
+        SELECT principal_id, role, scope
+          FROM (
+                SELECT coalesce(b.user_id, b.service_account_id) AS principal_id,
+                       r.name AS role, b.scope
+                  FROM wyrd.auth_role_bindings b
+                  JOIN wyrd.auth_roles r
+                    ON r.data_tenant_id = b.data_tenant_id AND r.id = b.role_id
+                 WHERE b.user_id = ANY($1::uuid[]) OR b.service_account_id = ANY($1::uuid[])
+                UNION
+                SELECT coalesce(m.user_id, m.service_account_id), r.name, b.scope
+                  FROM wyrd.auth_group_memberships m
+                  JOIN wyrd.auth_role_bindings b
+                    ON b.data_tenant_id = m.data_tenant_id AND b.group_id = m.group_id
+                  JOIN wyrd.auth_roles r
+                    ON r.data_tenant_id = b.data_tenant_id AND r.id = b.role_id
+                 WHERE m.user_id = ANY($1::uuid[]) OR m.service_account_id = ANY($1::uuid[])
+               ) assignments
+         ORDER BY principal_id, role, scope";
 
 /// The first linked identity issuer of each listed User, by
 /// `(created_at, issuer)`.
@@ -376,6 +384,110 @@ pub async fn access_counts(conn: &mut TenantConn<'_>) -> Result<AccessCountsRow,
     sqlx::query_as::<_, AccessCountsRow>(ACCESS_COUNTS_SQL)
         .fetch_one(&mut **conn.transaction())
         .await
+}
+
+/// Native plans of the directory enrichment over a large tenant.
+#[cfg(test)]
+mod pg_tests {
+    use serde_json::Value;
+    use sqlx::AssertSqlSafe;
+    use sqlx::types::{Json, Uuid};
+    use wyrd_dev_fixtures::pg::PgFixture;
+
+    use super::{FIRST_ISSUERS_SQL, PRINCIPAL_ASSIGNMENTS_SQL};
+
+    /// Every relation `plan` scans sequentially.
+    fn seq_scans(plan: &Value) -> Vec<Value> {
+        let mut scans = Vec::new();
+        let mut nodes = vec![&plan[0]["Plan"]];
+        while let Some(node) = nodes.pop() {
+            if node["Node Type"] == "Seq Scan" {
+                scans.push(node["Relation Name"].clone());
+            }
+            nodes.extend(node["Plans"].as_array().into_iter().flatten());
+        }
+        scans
+    }
+
+    /// Under the tenant policy, with 60,000 analyzed bindings, 20,000 Group
+    /// memberships and 20,000 linked identities of other accounts, the Roles
+    /// and issuers of 100 displayed accounts read bindings, memberships and
+    /// identities through their account and Group indexes, never by a
+    /// sequential scan.
+    ///
+    /// # Panics
+    /// Panics when the fixture cannot start, seeding or `EXPLAIN` fails, or
+    /// a plan scans one of those tables sequentially.
+    #[tokio::test]
+    async fn enrichment_reads_only_the_displayed_accounts() {
+        let fixture = PgFixture::start().await.expect("fixture starts");
+        let superuser = fixture.superuser_pool().expect("superuser pool");
+        let tenant = fixture.data_tenant_id().as_uuid();
+        let role = Uuid::now_v7();
+        let mut seed = superuser.acquire().await.expect("seed connection");
+        sqlx::query("SET session_replication_role = replica")
+            .execute(&mut *seed)
+            .await
+            .expect("seeding skips foreign keys");
+        for statement in [
+            "INSERT INTO wyrd.auth_roles (id, data_tenant_id, name, permissions)
+             VALUES ($2, $1, 'plan_reader', '[]')",
+            "INSERT INTO wyrd.auth_role_bindings
+                 (data_tenant_id, id, role_id, user_id, scope, source)
+             SELECT $1, gen_random_uuid(), $2, gen_random_uuid(),
+                    jsonb_build_object('analytics', gen_random_uuid()), 'direct'
+               FROM generate_series(1, 40000)",
+            "INSERT INTO wyrd.auth_role_bindings
+                 (data_tenant_id, id, role_id, group_id, scope, source)
+             SELECT $1, gen_random_uuid(), $2, gen_random_uuid(),
+                    jsonb_build_object('analytics', gen_random_uuid()), 'direct'
+               FROM generate_series(1, 20000)",
+            "INSERT INTO wyrd.auth_group_memberships (data_tenant_id, group_id, user_id)
+             SELECT $1, gen_random_uuid(), gen_random_uuid() FROM generate_series(1, 20000)",
+            "INSERT INTO wyrd.auth_user_identities
+                 (data_tenant_id, issuer, subject, user_id)
+             SELECT $1, 'https://idp.plan.test', g::text, gen_random_uuid()
+               FROM generate_series(1, 20000) g",
+        ] {
+            sqlx::query(AssertSqlSafe(statement))
+                .bind(tenant)
+                .bind(role)
+                .execute(&mut *seed)
+                .await
+                .expect("seed statement");
+        }
+        sqlx::query("RESET session_replication_role")
+            .execute(&mut *seed)
+            .await
+            .expect("seeding restores foreign keys");
+        drop(seed);
+        sqlx::query(
+            "ANALYZE wyrd.auth_role_bindings, wyrd.auth_group_memberships, \
+             wyrd.auth_user_identities, wyrd.auth_roles",
+        )
+        .execute(&superuser)
+        .await
+        .expect("analyze");
+
+        let displayed: Vec<Uuid> = (0..100).map(|_| Uuid::now_v7()).collect();
+        let mut conn = fixture.tenant_conn().await.expect("tenant connection");
+        for statement in [PRINCIPAL_ASSIGNMENTS_SQL, FIRST_ISSUERS_SQL] {
+            let (Json(plan),): (Json<Value>,) =
+                sqlx::query_as(AssertSqlSafe(format!("EXPLAIN (FORMAT JSON) {statement}")))
+                    .bind(&displayed)
+                    .fetch_one(&mut **conn.transaction())
+                    .await
+                    .expect("enrichment explains");
+            let scans = seq_scans(&plan);
+            for table in [
+                "auth_role_bindings",
+                "auth_group_memberships",
+                "auth_user_identities",
+            ] {
+                assert!(!scans.contains(&Value::from(table)), "{plan}");
+            }
+        }
+    }
 }
 
 /// SQL-shape checks of the assignable-principal directory statements.

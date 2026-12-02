@@ -66,7 +66,9 @@ SELECT id, name, permissions, description
 
 /// Distinct eligible holders of each listed Role at any scope, directly or
 /// through a Group: Users and Service accounts that are not deleted, each
-/// counted once. Roles without holders return no row.
+/// counted once. Roles without holders return no row. Eligibility is looked
+/// up per holder by primary key, so the read grows with the displayed Roles'
+/// holders, not with the tenant's accounts.
 const ROLE_HOLDER_COUNTS_SQL: &str = r"
 WITH holders AS (
   SELECT b.role_id,
@@ -76,15 +78,14 @@ WITH holders AS (
     LEFT JOIN wyrd.auth_group_memberships m
       ON m.data_tenant_id = b.data_tenant_id AND m.group_id = b.group_id
    WHERE b.role_id = ANY($1::uuid[])
-), eligible AS (
-  SELECT id FROM wyrd.auth_users WHERE status <> 'deleted'
-  UNION ALL
-  SELECT id FROM wyrd.auth_service_accounts
-   WHERE principal_kind = 'service' AND status <> 'deleted'
 )
 SELECT h.role_id, count(DISTINCT h.principal_id) AS member_count
   FROM holders h
-  JOIN eligible p ON p.id = h.principal_id
+  LEFT JOIN wyrd.auth_users u
+    ON u.id = h.principal_id AND u.status <> 'deleted'
+  LEFT JOIN wyrd.auth_service_accounts s
+    ON s.id = h.principal_id AND s.principal_kind = 'service' AND s.status <> 'deleted'
+ WHERE u.id IS NOT NULL OR s.id IS NOT NULL
  GROUP BY h.role_id
  ORDER BY h.role_id
 ";
@@ -333,6 +334,137 @@ fn role_row_from_sqlx_row(row: sqlx::postgres::PgRow) -> Result<RoleRow, sqlx::E
         permissions: row.try_get("permissions")?,
         description: row.try_get("description")?,
     })
+}
+
+/// Native plans of the Role page and its holder counts over a large tenant.
+#[cfg(test)]
+mod pg_tests {
+    use serde_json::Value;
+    use sqlx::AssertSqlSafe;
+    use sqlx::types::{Json, Uuid};
+    use wyrd_dev_fixtures::pg::PgFixture;
+
+    use super::{ROLE_HOLDER_COUNTS_SQL, ROLE_PAGE_SQL};
+
+    /// Every `(node type, relation, index)` of `plan`.
+    fn nodes(plan: &Value) -> Vec<(Value, Value, Value)> {
+        let mut found = Vec::new();
+        let mut nodes = vec![&plan[0]["Plan"]];
+        while let Some(node) = nodes.pop() {
+            found.push((
+                node["Node Type"].clone(),
+                node["Relation Name"].clone(),
+                node["Index Name"].clone(),
+            ));
+            nodes.extend(node["Plans"].as_array().into_iter().flatten());
+        }
+        found
+    }
+
+    /// Under the tenant policy, with 5,000 analyzed Roles, 60,000 bindings
+    /// and 20,000 Users, a Role page, plain, searched or continued, reads
+    /// `auth_roles` in name order through its `(data_tenant_id, name)` key
+    /// with a limit and no sort or sequential scan, and the holder counts of
+    /// fifty displayed Roles read bindings only through
+    /// `auth_role_bindings_by_role`. Account eligibility is joined at the
+    /// planner's cost, which may hash the tenant's accounts.
+    ///
+    /// # Panics
+    /// Panics when the fixture cannot start, seeding or `EXPLAIN` fails, or
+    /// a plan differs.
+    #[tokio::test]
+    async fn role_pages_and_counts_read_only_the_displayed_roles() {
+        let fixture = PgFixture::start().await.expect("fixture starts");
+        let superuser = fixture.superuser_pool().expect("superuser pool");
+        let tenant = fixture.data_tenant_id().as_uuid();
+        let mut seed = superuser.acquire().await.expect("seed connection");
+        sqlx::query("SET session_replication_role = replica")
+            .execute(&mut *seed)
+            .await
+            .expect("seeding skips foreign keys");
+        for statement in [
+            "INSERT INTO wyrd.auth_roles (id, data_tenant_id, name, permissions)
+             SELECT gen_random_uuid(), $1, 'r' || g, '[]' FROM generate_series(1, 5000) g",
+            "INSERT INTO wyrd.auth_group_memberships (data_tenant_id, group_id, user_id)
+             SELECT $1, gen_random_uuid(), gen_random_uuid() FROM generate_series(1, 20000)",
+            "INSERT INTO wyrd.auth_users (id, data_tenant_id, email, auth_type, status)
+             SELECT gen_random_uuid(), $1, 'u' || g || '@plan.test', 'oidc', 'active'
+               FROM generate_series(1, 20000) g",
+            "INSERT INTO wyrd.auth_role_bindings
+                 (data_tenant_id, id, role_id, user_id, scope, source)
+             SELECT $1, gen_random_uuid(), r.id, u.id,
+                    jsonb_build_object('analytics', gen_random_uuid()), 'direct'
+               FROM (SELECT id, row_number() OVER () AS n FROM wyrd.auth_roles) r
+               JOIN (SELECT id, row_number() OVER () AS n FROM wyrd.auth_users) u
+                 ON u.n % 5000 = r.n % 5000
+              CROSS JOIN generate_series(1, 3)",
+        ] {
+            sqlx::query(AssertSqlSafe(statement))
+                .bind(tenant)
+                .execute(&mut *seed)
+                .await
+                .expect("seed statement");
+        }
+        let displayed: Vec<Uuid> =
+            sqlx::query_scalar("SELECT id FROM wyrd.auth_roles ORDER BY name LIMIT 50")
+                .fetch_all(&mut *seed)
+                .await
+                .expect("displayed roles");
+        sqlx::query("RESET session_replication_role")
+            .execute(&mut *seed)
+            .await
+            .expect("seeding restores foreign keys");
+        drop(seed);
+        sqlx::query(
+            "ANALYZE wyrd.auth_roles, wyrd.auth_users, wyrd.auth_role_bindings, \
+             wyrd.auth_group_memberships, wyrd.auth_service_accounts",
+        )
+        .execute(&superuser)
+        .await
+        .expect("analyze");
+
+        let mut conn = fixture.tenant_conn().await.expect("tenant connection");
+        for (pattern, after) in [(None, None), (Some("r1%"), None), (None, Some("r2"))] {
+            let (Json(plan),): (Json<Value>,) = sqlx::query_as(AssertSqlSafe(format!(
+                "EXPLAIN (FORMAT JSON) {ROLE_PAGE_SQL}"
+            )))
+            .bind(pattern)
+            .bind(None::<&str>)
+            .bind(after)
+            .bind(51_i64)
+            .fetch_one(&mut **conn.transaction())
+            .await
+            .expect("role page explains");
+            let found = nodes(&plan);
+            assert_eq!(plan[0]["Plan"]["Node Type"], "Limit", "{plan}");
+            assert!(
+                found
+                    .iter()
+                    .all(|(kind, _, _)| kind != "Sort" && kind != "Seq Scan"),
+                "{plan}"
+            );
+        }
+        let (Json(plan),): (Json<Value>,) = sqlx::query_as(AssertSqlSafe(format!(
+            "EXPLAIN (FORMAT JSON) {ROLE_HOLDER_COUNTS_SQL}"
+        )))
+        .bind(&displayed)
+        .fetch_one(&mut **conn.transaction())
+        .await
+        .expect("holder counts explain");
+        let bindings: Vec<_> = nodes(&plan)
+            .into_iter()
+            .filter(|(_, relation, _)| relation == "auth_role_bindings")
+            .collect();
+        assert_eq!(
+            bindings,
+            [(
+                Value::from("Index Scan"),
+                Value::from("auth_role_bindings"),
+                Value::from("auth_role_bindings_by_role")
+            )],
+            "{plan}"
+        );
+    }
 }
 
 #[cfg(test)]

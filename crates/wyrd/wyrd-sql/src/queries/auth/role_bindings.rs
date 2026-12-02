@@ -45,14 +45,16 @@ SELECT b.id, b.role_id, r.name AS role_name, r.permissions AS role_operations,
 
 /// Bindings that reach one account: `$1` its User id or `NULL`, `$2` its
 /// Service-account id or `NULL`; direct and provider bindings of the account
-/// plus bindings of every Group it belongs to.
+/// plus bindings of every Group it belongs to. The account's Groups are an
+/// array, not an `IN` subquery, so each arm reads through its own account or
+/// Group index instead of filtering every binding of the tenant.
 macro_rules! account_bindings_predicate {
     () => {
         r"
  (b.user_id = $1::uuid OR b.service_account_id = $2::uuid
-  OR b.group_id IN (
+  OR b.group_id = ANY(ARRAY(
       SELECT m.group_id FROM wyrd.auth_group_memberships m
-       WHERE m.user_id = $1::uuid OR m.service_account_id = $2::uuid))"
+       WHERE m.user_id = $1::uuid OR m.service_account_id = $2::uuid)))"
     };
 }
 
@@ -738,7 +740,10 @@ mod pg_tests {
     use uuid::Uuid;
     use wyrd_dev_fixtures::pg::PgFixture;
 
-    use super::{LIST_SCOPE_BINDINGS_SQL, SUBJECT_SCOPES_SQL};
+    use super::{
+        ACCOUNT_CONTRIBUTIONS_SQL, ACCOUNT_GRANT_PAGE_SQL, LIST_SCOPE_BINDINGS_SQL,
+        SUBJECT_SCOPES_SQL,
+    };
 
     /// The node types of `plan` and the index each read of
     /// `auth_role_bindings` uses.
@@ -895,6 +900,112 @@ mod pg_tests {
             .await
             .expect("recipient lookup reads");
         assert_eq!(held, [(Json(scope),)], "the recipient's one held scope");
+    }
+
+    /// Every relation `plan` scans sequentially.
+    fn seq_scans(plan: &Value) -> Vec<Value> {
+        let mut scans = Vec::new();
+        let mut nodes = vec![&plan[0]["Plan"]];
+        while let Some(node) = nodes.pop() {
+            if node["Node Type"] == "Seq Scan" {
+                scans.push(node["Relation Name"].clone());
+            }
+            nodes.extend(node["Plans"].as_array().into_iter().flatten());
+        }
+        scans
+    }
+
+    /// One account's access reads only the account's bindings and Group
+    /// memberships: under the tenant policy, with 60,000 analyzed bindings
+    /// and 20,000 memberships of other accounts, the contribution and grant
+    /// page statements reach `auth_role_bindings` and
+    /// `auth_group_memberships` only through their account and Group
+    /// indexes, never by a sequential scan, and the grant page is limited.
+    ///
+    /// # Panics
+    /// Panics when the fixture cannot start, seeding or `EXPLAIN` fails, or
+    /// a plan scans either table sequentially.
+    #[tokio::test]
+    async fn account_access_reads_only_the_accounts_bindings() {
+        let fixture = PgFixture::start().await.expect("fixture starts");
+        let superuser = fixture.superuser_pool().expect("superuser pool");
+        let tenant = fixture.data_tenant_id().as_uuid();
+        let (role, user, group) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
+        let mut seed = superuser.acquire().await.expect("seed connection");
+        sqlx::query("SET session_replication_role = replica")
+            .execute(&mut *seed)
+            .await
+            .expect("seeding skips foreign keys");
+        for statement in [
+            "INSERT INTO wyrd.auth_roles (id, data_tenant_id, name, permissions)
+             VALUES ($2, $1, 'explain_reader', '[]')",
+            "INSERT INTO wyrd.auth_role_bindings
+                 (data_tenant_id, id, role_id, user_id, scope, source)
+             SELECT $1, gen_random_uuid(), $2, gen_random_uuid(),
+                    jsonb_build_object('analytics', gen_random_uuid()), 'direct'
+               FROM generate_series(1, 60000)",
+            "INSERT INTO wyrd.auth_group_memberships (data_tenant_id, group_id, user_id)
+             SELECT $1, gen_random_uuid(), gen_random_uuid() FROM generate_series(1, 20000)",
+            "INSERT INTO wyrd.auth_role_bindings
+                 (data_tenant_id, id, role_id, user_id, scope, source)
+             SELECT $1, gen_random_uuid(), $2, $3,
+                    jsonb_build_object('analytics', gen_random_uuid()), 'direct'
+               FROM generate_series(1, 120)",
+            "INSERT INTO wyrd.auth_group_memberships (data_tenant_id, group_id, user_id)
+             VALUES ($1, $4, $3)",
+            "INSERT INTO wyrd.auth_role_bindings
+                 (data_tenant_id, id, role_id, group_id, scope, source)
+             VALUES ($1, gen_random_uuid(), $2, $4, '\"all\"', 'direct')",
+        ] {
+            sqlx::query(AssertSqlSafe(statement))
+                .bind(tenant)
+                .bind(role)
+                .bind(user)
+                .bind(group)
+                .execute(&mut *seed)
+                .await
+                .expect("seed statement");
+        }
+        sqlx::query("RESET session_replication_role")
+            .execute(&mut *seed)
+            .await
+            .expect("seeding restores foreign keys");
+        drop(seed);
+        sqlx::query(
+            "ANALYZE wyrd.auth_role_bindings, wyrd.auth_group_memberships, wyrd.auth_roles",
+        )
+        .execute(&superuser)
+        .await
+        .expect("analyze");
+
+        let mut conn = fixture.tenant_conn().await.expect("tenant connection");
+        let (Json(contributions),): (Json<Value>,) = sqlx::query_as(AssertSqlSafe(format!(
+            "EXPLAIN (FORMAT JSON) {ACCOUNT_CONTRIBUTIONS_SQL}"
+        )))
+        .bind(Some(user))
+        .bind(None::<Uuid>)
+        .fetch_one(&mut **conn.transaction())
+        .await
+        .expect("contributions explain");
+        let (Json(page),): (Json<Value>,) = sqlx::query_as(AssertSqlSafe(format!(
+            "EXPLAIN (FORMAT JSON) {ACCOUNT_GRANT_PAGE_SQL}"
+        )))
+        .bind(Some(user))
+        .bind(None::<Uuid>)
+        .bind(None::<Uuid>)
+        .bind(51_i64)
+        .fetch_one(&mut **conn.transaction())
+        .await
+        .expect("grant page explains");
+        for plan in [&contributions, &page] {
+            let scans = seq_scans(plan);
+            assert!(
+                !scans.contains(&Value::from("auth_role_bindings"))
+                    && !scans.contains(&Value::from("auth_group_memberships")),
+                "{plan}"
+            );
+        }
+        assert_eq!(page[0]["Plan"]["Node Type"], "Limit", "{page}");
     }
 }
 

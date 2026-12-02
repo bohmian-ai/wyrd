@@ -106,8 +106,8 @@ pub fn remote_partition_attempts_for_test() -> u64 {
 /// matched by statistics, then, of those statistics kept, as pruned or matched
 /// by Bloom filters; with no predicate both stages record every group as
 /// matched. The groups read are therefore the Bloom stage's matches. Files
-/// (or file ranges) its `FilePruner` skipped before opening them are counted
-/// separately, so a planned file count can be reduced to the files opened.
+/// its `FilePruner` skipped before opening them are counted per file by
+/// [`files_pruned`], so a planned file count can be reduced to the files opened.
 fn parquet_pruning(metrics: &MetricsSet) -> PruningEvidence {
     let pruning = |name: &str| match metrics.sum_by_name(name) {
         Some(MetricValue::PruningMetrics {
@@ -118,7 +118,7 @@ fn parquet_pruning(metrics: &MetricsSet) -> PruningEvidence {
         ),
         _ => (0, 0),
     };
-    let (files_pruned, _) = pruning("files_ranges_pruned_statistics");
+    let files_pruned = files_pruned(metrics);
     let (statistics_pruned, _) = pruning("row_groups_pruned_statistics");
     let (bloom_pruned, bloom_matched) = pruning("row_groups_pruned_bloom_filter");
     let (page_rows_pruned, _) = pruning("page_index_rows_pruned");
@@ -131,6 +131,41 @@ fn parquet_pruning(metrics: &MetricsSet) -> PruningEvidence {
     }
 }
 
+/// Counts the files of one scan its `FilePruner` skipped, per file.
+///
+/// `DataFusion` splits a large file into byte ranges and records a skip once
+/// per range, without naming the file, so that count can exceed the files
+/// planned. Every opened range instead registers `filename`-labelled
+/// row-group metrics, and a range that passed the `FilePruner` records each
+/// row group it holds as pruned or matched. A file is opened when any of its
+/// ranges recorded a row group, and skipped when none did. `metrics` must
+/// keep each metric's labels: a set aggregated by name has lost them.
+fn files_pruned(metrics: &MetricsSet) -> u64 {
+    let mut opened = std::collections::HashMap::<&str, bool>::new();
+    for metric in metrics.iter() {
+        let MetricValue::PruningMetrics {
+            name,
+            pruning_metrics,
+        } = metric.value()
+        else {
+            continue;
+        };
+        if name.as_ref() != "row_groups_pruned_statistics" {
+            continue;
+        }
+        let Some(file) = metric
+            .labels()
+            .iter()
+            .find(|label| label.name() == "filename")
+        else {
+            continue;
+        };
+        let recorded = pruning_metrics.pruned() + pruning_metrics.matched() > 0;
+        *opened.entry(file.value()).or_default() |= recorded;
+    }
+    opened.values().filter(|opened| !**opened).count() as u64
+}
+
 /// Per-mechanism row-group and page pruning evidence of one or more scans.
 ///
 /// `row_groups_pruned` counts every excluded row group whatever excluded it;
@@ -140,8 +175,8 @@ fn parquet_pruning(metrics: &MetricsSet) -> PruningEvidence {
 /// `files_pruned` counts planned files a scan skipped without opening them.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct PruningEvidence {
-    /// Planned files (or file ranges) `DataFusion`'s `FilePruner` skipped
-    /// from their statistics before reading any footer.
+    /// Planned files `DataFusion`'s `FilePruner` skipped from their
+    /// statistics before reading any footer, counted per file.
     pub(crate) files_pruned: u64,
     /// Row groups read after every row-group pruning mechanism.
     pub(crate) row_groups_scanned: u64,
@@ -321,9 +356,7 @@ impl OracleQueryScanStats {
     ///
     /// Files are counted from the plan before execution, and `DataFusion`
     /// skips files whose statistics exclude them only as it opens each one,
-    /// so the skipped files are subtracted last. `DataFusion` reports skips per
-    /// byte range, not per file, so a file split into several ranges and
-    /// skipped is subtracted once per range; the count saturates at zero.
+    /// so the skipped files, counted per file, are subtracted last.
     pub(crate) fn finalize(&mut self) {
         if self.finalized {
             return;
@@ -473,7 +506,7 @@ pub(crate) async fn record_distributed_scan_metrics(
     )
     .await?;
     let metrics = datafusion_distributed::aggregate_plan_metrics(&with_metrics);
-    let pruning = parquet_pruning(&metrics);
+    let pruning = parquet_pruning(&labelled_plan_metrics(&with_metrics));
     sink.record_footer(WorkerScanStats {
         bytes_scanned: sum_named_count(&metrics, "bytes_scanned"),
         row_groups_scanned: pruning.row_groups_scanned,
@@ -484,6 +517,23 @@ pub(crate) async fn record_distributed_scan_metrics(
     });
     sink.record_pruned_files(pruning.files_pruned);
     Ok(with_metrics)
+}
+
+/// Every metric of `plan` and its descendants with its labels kept.
+///
+/// [`datafusion_distributed::aggregate_plan_metrics`] merges metrics by name
+/// and drops the `filename` label [`files_pruned`] counts files by, so the
+/// pruning evidence reads this unmerged set; its sums are the same.
+fn labelled_plan_metrics(plan: &Arc<dyn ExecutionPlan>) -> MetricsSet {
+    let mut all = MetricsSet::new();
+    let mut pending = vec![Arc::clone(plan)];
+    while let Some(node) = pending.pop() {
+        for metric in node.metrics().iter().flat_map(MetricsSet::iter) {
+            all.push(Arc::clone(metric));
+        }
+        pending.extend(node.children().into_iter().cloned());
+    }
+    all
 }
 
 /// Reads the completed plan's own physical shape and retained spill evidence.
@@ -2911,6 +2961,88 @@ pub(super) mod tests {
             actual.sort_unstable();
             assert_eq!(actual, expected, "{partitions} partitions");
         }
+    }
+
+    /// A real scan whose files are split into byte ranges reports each file
+    /// once: the one file the event-time window keeps is scanned, and the two
+    /// it excludes are pruned once each, however many ranges they span.
+    ///
+    /// # Panics
+    /// Panics when the files are not split into ranges, the scan fails, or
+    /// the scanned or pruned file counts differ.
+    #[tokio::test]
+    async fn a_split_scan_counts_scanned_and_pruned_files_once_each() {
+        use datafusion::scalar::ScalarValue;
+
+        let zone: Arc<str> = "UTC".into();
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            FIXTURE_TIME_COLUMN,
+            DataType::Timestamp(arrow::datatypes::TimeUnit::Microsecond, Some(zone.clone())),
+            false,
+        )]));
+        let root = tempfile::tempdir().expect("split-count fixture directory");
+        let files = [0_i64, 100, 200]
+            .into_iter()
+            .map(|start| {
+                let name = format!("{start}.parquet");
+                let values: Vec<i64> = (start..start + 11).collect();
+                HotFileSource {
+                    event_time: crate::catalog::event_time::EventTimeStatistics::Bounded {
+                        min_micros: start,
+                        max_micros: start + 10,
+                    },
+                    ..split_file(
+                        &name,
+                        write_split_fixture(&root.path().join(&name), &schema, &values),
+                    )
+                }
+            })
+            .collect::<Vec<_>>();
+        let mut options = crate::resources::OracleSessionShape::for_test().config_options();
+        options.execution.target_partitions = 8;
+        options.optimizer.repartition_file_min_size = 0;
+        let scan = fixture_hot_scan(root.path(), files, *FIXTURE_TENANT, &schema, &options);
+        let scan = scan
+            .repartitioned(8, &options)
+            .expect("repartition")
+            .unwrap_or(scan);
+        let bound = |micros| {
+            lit(ScalarValue::TimestampMicrosecond(
+                Some(micros),
+                Some(zone.clone()),
+            ))
+        };
+        let filter = col(FIXTURE_TIME_COLUMN)
+            .gt_eq(bound(100))
+            .and(col(FIXTURE_TIME_COLUMN).lt_eq(bound(110)));
+        let plan = pushed_filter(scan, &filter, &options);
+        let batches =
+            datafusion::physical_plan::collect(Arc::clone(&plan), Arc::new(TaskContext::default()))
+                .await
+                .expect("the split scan reads");
+        assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 11);
+
+        let mut stats = OracleQueryScanStats::from_plan(plan.as_ref());
+        stats.finalize();
+        let leaf = match plan.downcast_ref::<DataSourceExec>() {
+            Some(_) => &plan,
+            None => plan.children()[0],
+        };
+        let ranges_pruned = match leaf
+            .metrics()
+            .and_then(|metrics| metrics.sum_by_name("files_ranges_pruned_statistics"))
+        {
+            Some(MetricValue::PruningMetrics {
+                pruning_metrics, ..
+            }) => pruning_metrics.pruned(),
+            _ => 0,
+        };
+        assert!(
+            ranges_pruned > 2,
+            "the excluded files span several ranges, not {ranges_pruned}"
+        );
+        assert_eq!(stats.pruning.files_pruned, 2, "two files are pruned");
+        assert_eq!(stats.files_scanned, 1, "one file is scanned");
     }
 
     /// A hot scan given its row-group count splits into no more partitions

@@ -7,8 +7,8 @@ use std::collections::BTreeMap;
 use secrecy::ExposeSecret as _;
 use wyrd_ai::WyrdError;
 use wyrd_ai::analytics::{
-    AccessLevel, Analytics, AnalyticsDefinition, AssetRevisionRef, BindingSubject, ChartDefinition,
-    ChartQuery, CreateAnalyticsAssetRequest, DashboardDefinition, DashboardPanel,
+    AccessLevel, Analytics, AnalyticsDefinition, AssetPageQuery, AssetRevisionRef, BindingSubject,
+    ChartDefinition, ChartQuery, CreateAnalyticsAssetRequest, DashboardDefinition, DashboardPanel,
     ExecuteAnalyticsRequest, ExecuteDashboardDefinitionRequest, ExecuteDashboardRequest,
     ExecutionOutcome, ExecutionSelections, ExecutionTarget, GrantAssetAccessRequest,
     ListAnalyticsAssetsQuery, PanelChart, PanelLayout, ParameterBinding, PrincipalKindTag,
@@ -266,4 +266,163 @@ async fn engineer_saves_shares_and_runs_a_dashboard() {
         .await
         .expect_err("revocation applies at once");
     assert_eq!(gone.problem().code, "WYRD_ANALYTICS_404_ASSET_NOT_FOUND");
+}
+
+/// A chart drawing `n` from the saved query revision `pinned`.
+fn pinning(pinned: AssetRevisionRef) -> AnalyticsDefinition {
+    AnalyticsDefinition::Chart(ChartDefinition {
+        visualization: Visualization::Timeseries {
+            x: "t".to_owned(),
+            y: vec!["n".to_owned()],
+            series: None,
+            mark: None,
+        },
+        unit: None,
+        query: ChartQuery::Saved(pinned),
+    })
+}
+
+/// The author pages a query's 52 revisions newest first and its 51
+/// references by `next_cursor`; a teammate granted the query and one chart
+/// sees that one reference and 50 hidden on its single page; a cursor of
+/// another collection is refused.
+///
+/// # Panics
+/// Panics when a call fails or answers differently.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the repository-managed Postgres journey lifecycle"]
+async fn engineer_pages_an_assets_revisions_and_references() {
+    let deployment = Deployment::start().await;
+    let author = Analytics::connect_with(
+        &deployment.client(&deployment.key("sp-author", &["editor"]).await),
+    )
+    .await
+    .expect("author connects");
+    let teammate_account = deployment
+        .server()
+        .bootstrap_service("sp-teammate", &["viewer"])
+        .await
+        .expect("teammate bootstraps");
+    let teammate = Analytics::connect_with(
+        &deployment.client(
+            teammate_account
+                .api_key()
+                .expect("teammate has an API key")
+                .expose_secret(),
+        ),
+    )
+    .await
+    .expect("teammate connects");
+
+    let saved = author
+        .create(&create("requests", query(SQL)))
+        .await
+        .expect("query saves");
+    let id = saved.summary.id;
+    for base in 1..52 {
+        author
+            .update(
+                &id,
+                &UpdateAnalyticsAssetRequest {
+                    base_revision: base,
+                    title: format!("requests {}", base + 1),
+                    description: None,
+                    definition: query(SQL),
+                },
+            )
+            .await
+            .expect("query revises");
+    }
+    let first = author
+        .revisions(&id, &AssetPageQuery::default())
+        .await
+        .expect("first revision page");
+    assert_eq!(first.revisions.len(), 50);
+    assert_eq!(first.revisions[0].revision, 52);
+    let after = first.next_cursor.clone().expect("a second page");
+    let second = author
+        .revisions(
+            &id,
+            &AssetPageQuery {
+                after: Some(after.clone()),
+            },
+        )
+        .await
+        .expect("second revision page");
+    assert_eq!(
+        second
+            .revisions
+            .iter()
+            .map(|r| r.revision)
+            .collect::<Vec<_>>(),
+        [2, 1]
+    );
+    assert_eq!(second.next_cursor, None);
+
+    let pinned = AssetRevisionRef { id, revision: 1 };
+    let mut charts = Vec::new();
+    for index in 0..51 {
+        charts.push(
+            author
+                .create(&create(&format!("chart {index}"), pinning(pinned)))
+                .await
+                .expect("chart saves")
+                .summary
+                .id,
+        );
+    }
+    charts.sort_by_key(wyrd_ai::analytics::AnalyticsAssetId::as_uuid);
+    let page = author
+        .references(&id, &AssetPageQuery::default())
+        .await
+        .expect("first reference page");
+    assert_eq!((page.references.len(), page.hidden), (50, 0));
+    let rest = author
+        .references(
+            &id,
+            &AssetPageQuery {
+                after: page.next_cursor.clone(),
+            },
+        )
+        .await
+        .expect("second reference page");
+    assert_eq!(
+        (rest.references.len(), rest.next_cursor.as_deref()),
+        (1, None)
+    );
+    assert_eq!(
+        page.references
+            .iter()
+            .chain(&rest.references)
+            .map(|reference| reference.from.id)
+            .collect::<Vec<_>>(),
+        charts,
+        "by referencing asset id"
+    );
+
+    let grant = GrantAssetAccessRequest {
+        subject: BindingSubject::Principal {
+            id: teammate_account.id(),
+            kind: PrincipalKindTag::Service,
+        },
+        level: AccessLevel::Read,
+        include_dependencies: true,
+    };
+    author
+        .grant(&charts[7], &grant)
+        .await
+        .expect("shares one chart");
+    let seen = teammate
+        .references(&id, &AssetPageQuery::default())
+        .await
+        .expect("teammate reads the references");
+    assert_eq!(seen.references.len(), 1);
+    assert_eq!(seen.references[0].from.id, charts[7]);
+    assert_eq!((seen.hidden, seen.next_cursor), (50, None));
+
+    let refused = author
+        .references(&id, &AssetPageQuery { after: Some(after) })
+        .await
+        .expect_err("a revision cursor does not continue references");
+    assert_eq!(refused.problem().code, "WYRD_SPEC_400_VALIDATION");
 }

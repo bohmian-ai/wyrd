@@ -68,7 +68,21 @@ test("engineer saves, shares and runs a dashboard", async ({ server }) => {
     code: "WYRD_ANALYTICS_409_REVISION_CONFLICT",
   });
   expect((await author.revision(queryId, 1)).title).toBe("requests");
-  expect((await author.revisions(queryId)).revisions).toHaveLength(2);
+  for (let base = 2; base < 52; base++) {
+    await author.update(queryId, { base_revision: base, title: "v2", definition: query(SQL) });
+  }
+  const first = await author.revisions(queryId);
+  expect(first.revisions.map((entry) => entry.revision)).toEqual(Array.from({ length: 50 }, (_, i) => 52 - i));
+  const rest = await author.revisions(queryId, { after: first.next_cursor });
+  expect(rest.revisions.map((entry) => entry.revision)).toEqual([2, 1]);
+  expect(rest.next_cursor).toBeUndefined();
+  const referrers = await author.references(queryId);
+  expect(referrers.references.map((entry) => entry.from.id)).toEqual([chart.summary.id]);
+  expect(referrers.hidden).toBe(0);
+  expect(referrers.next_cursor).toBeUndefined();
+  await expect(author.references(queryId, { after: first.next_cursor })).rejects.toMatchObject({
+    code: "WYRD_SPEC_400_VALIDATION",
+  });
   expect((await author.list()).assets.map((asset) => asset.id)).toEqual(expect.arrayContaining([queryId, boardId]));
 
   await expect(teammate.get(boardId)).rejects.toMatchObject({ code: "WYRD_ANALYTICS_404_ASSET_NOT_FOUND" });

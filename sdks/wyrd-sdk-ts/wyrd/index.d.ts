@@ -46,12 +46,13 @@ export declare class NativeAnalytics {
    */
   revision(id: string, revision: number): Promise<NativeLifecycleResult>
   /**
-   * Lists one asset's revisions.
+   * Lists the page of one asset's revisions a serialized
+   * `AssetPageQuery` names, newest first.
    *
    * # Errors
    * See the impl note.
    */
-  revisions(id: string): Promise<NativeLifecycleResult>
+  revisions(id: string, queryJson: string): Promise<NativeLifecycleResult>
   /**
    * Saves a new revision from a serialized `UpdateAnalyticsAssetRequest`.
    *
@@ -74,12 +75,13 @@ export declare class NativeAnalytics {
    */
   archive(id: string): Promise<NativeLifecycleResult>
   /**
-   * Lists the readable assets pinning one asset.
+   * Lists the page of readable references to one asset a serialized
+   * `AssetPageQuery` names, with the hidden count.
    *
    * # Errors
    * See the impl note.
    */
-  references(id: string): Promise<NativeLifecycleResult>
+  references(id: string, queryJson: string): Promise<NativeLifecycleResult>
   /**
    * Shows one asset's maintainer, association and the page of explicit
    * grants a serialized `ListAssetAccessQuery` names.

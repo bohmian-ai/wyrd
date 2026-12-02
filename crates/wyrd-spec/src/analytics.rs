@@ -49,6 +49,8 @@ pub const MAX_CONCURRENT_PANEL_READS: usize = 4;
 pub const MAX_RESULT_ROWS: u32 = 5_000;
 /// Most assets one list page returns.
 pub const LIST_PAGE_SIZE: usize = 100;
+/// Most entries one revision or reference page returns.
+pub const COLLECTION_PAGE_SIZE: usize = 50;
 /// Most definitions one unsaved dashboard execution runs: `definition` plus
 /// its `batches`.
 pub const MAX_EXECUTION_DEFINITIONS: usize = 8;
@@ -1146,13 +1148,30 @@ pub struct AssetRevisionSummary {
     pub created_at: DateTime<Utc>,
 }
 
-/// An asset's revisions, newest first.
+/// Which page of one asset's revisions or references to read.
+///
+/// A cursor continues only the collection and asset that returned it, and
+/// grants nothing: every page is authorized again.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[cfg_attr(feature = "server", derive(utoipa::IntoParams, utoipa::ToSchema))]
+#[serde(deny_unknown_fields)]
+pub struct AssetPageQuery {
+    /// The previous page's `next_cursor`; the first page when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after: Option<String>,
+}
+
+/// One page of at most [`COLLECTION_PAGE_SIZE`] of an asset's revisions,
+/// newest first.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
 #[serde(deny_unknown_fields)]
 pub struct AssetRevisionList {
     /// Revisions.
     pub revisions: Vec<AssetRevisionSummary>,
+    /// Pass as `after` for the next page; absent on the last page.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<String>,
 }
 
 /// One current revision of an asset that references the requested asset.
@@ -1170,15 +1189,24 @@ pub struct AssetReference {
     pub pinned: AssetRevisionRef,
 }
 
-/// Readable assets whose current revision references the requested asset.
+/// One page of at most [`COLLECTION_PAGE_SIZE`] readable references to the
+/// requested asset from current revisions, by referencing asset id and
+/// pinned revision.
+///
+/// Only readable references fill a page, so unreadable ones never shorten
+/// it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
 #[serde(deny_unknown_fields)]
 pub struct AssetReferenceList {
-    /// Visible references.
+    /// Visible references on this page.
     pub references: Vec<AssetReference>,
-    /// References in assets the caller cannot read.
+    /// References, over the whole collection and whatever the page, in
+    /// assets the caller cannot read; one per pinned revision.
     pub hidden: u32,
+    /// Pass as `after` for the next page; absent on the last page.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<String>,
 }
 
 /// Definition access one grant confers.

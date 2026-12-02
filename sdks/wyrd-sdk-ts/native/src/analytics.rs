@@ -12,10 +12,10 @@ use napi::bindgen_prelude::PromiseRaw;
 use napi_derive::napi;
 use serde::Serialize;
 use wyrd_client::analytics::{
-    Analytics, AnalyticsAssetId, CopyAnalyticsAssetRequest, CreateAnalyticsAssetRequest,
-    ExecuteAnalyticsRequest, ExecuteDashboardDefinitionRequest, ExecuteDashboardRequest,
-    GrantAssetAccessRequest, ListAnalyticsAssetsQuery, ListAssetAccessQuery, RoleBindingId,
-    SetMaintainerRequest, UpdateAnalyticsAssetRequest,
+    Analytics, AnalyticsAssetId, AssetPageQuery, CopyAnalyticsAssetRequest,
+    CreateAnalyticsAssetRequest, ExecuteAnalyticsRequest, ExecuteDashboardDefinitionRequest,
+    ExecuteDashboardRequest, GrantAssetAccessRequest, ListAnalyticsAssetsQuery,
+    ListAssetAccessQuery, RoleBindingId, SetMaintainerRequest, UpdateAnalyticsAssetRequest,
 };
 use wyrd_spec::error::WyrdError;
 
@@ -164,7 +164,8 @@ impl NativeAnalytics {
         })
     }
 
-    /// Lists one asset's revisions.
+    /// Lists the page of one asset's revisions a serialized
+    /// `AssetPageQuery` names, newest first.
     ///
     /// # Errors
     /// See the impl note.
@@ -173,9 +174,17 @@ impl NativeAnalytics {
         &self,
         env: &'env Env,
         id: String,
+        query_json: String,
     ) -> napi::Result<PromiseRaw<'env, NativeLifecycleResult>> {
         let analytics = self.analytics.clone();
-        run(env, async move { analytics.revisions(&asset(&id)?).await })
+        run(env, async move {
+            analytics
+                .revisions(
+                    &asset(&id)?,
+                    &decode::<AssetPageQuery>("query", &query_json)?,
+                )
+                .await
+        })
     }
 
     /// Saves a new revision from a serialized `UpdateAnalyticsAssetRequest`.
@@ -228,7 +237,8 @@ impl NativeAnalytics {
         run(env, async move { analytics.archive(&asset(&id)?).await })
     }
 
-    /// Lists the readable assets pinning one asset.
+    /// Lists the page of readable references to one asset a serialized
+    /// `AssetPageQuery` names, with the hidden count.
     ///
     /// # Errors
     /// See the impl note.
@@ -237,9 +247,17 @@ impl NativeAnalytics {
         &self,
         env: &'env Env,
         id: String,
+        query_json: String,
     ) -> napi::Result<PromiseRaw<'env, NativeLifecycleResult>> {
         let analytics = self.analytics.clone();
-        run(env, async move { analytics.references(&asset(&id)?).await })
+        run(env, async move {
+            analytics
+                .references(
+                    &asset(&id)?,
+                    &decode::<AssetPageQuery>("query", &query_json)?,
+                )
+                .await
+        })
     }
 
     /// Shows one asset's maintainer, association and the page of explicit

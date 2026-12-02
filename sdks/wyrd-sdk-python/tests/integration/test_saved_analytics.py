@@ -87,7 +87,20 @@ def test_engineer_saves_shares_and_runs_a_dashboard(wyrd_server: WyrdTestServer)
         author.update(query_id, {"base_revision": 1, "title": "lost", "definition": query(SQL)})
     assert stale.value.code == "WYRD_ANALYTICS_409_REVISION_CONFLICT"
     assert author.revision(query_id, 1)["title"] == "requests"
-    assert len(author.revisions(query_id)["revisions"]) == 2
+    for base in range(2, 52):
+        author.update(query_id, {"base_revision": base, "title": "v2", "definition": query(SQL)})
+    first = author.revisions(query_id)
+    assert [entry["revision"] for entry in first["revisions"]] == list(range(52, 2, -1))
+    rest = author.revisions(query_id, after=first["next_cursor"])
+    assert [entry["revision"] for entry in rest["revisions"]] == [2, 1]
+    assert "next_cursor" not in rest
+    referrers = author.references(query_id)
+    assert [entry["from"]["id"] for entry in referrers["references"]] == [chart["summary"]["id"]]
+    assert referrers["hidden"] == 0
+    assert "next_cursor" not in referrers
+    with pytest.raises(WyrdError) as foreign:
+        author.references(query_id, after=first["next_cursor"])
+    assert foreign.value.code == "WYRD_SPEC_400_VALIDATION"
     assert {asset["id"] for asset in author.list()["assets"]} >= {query_id, board_id}
 
     with pytest.raises(WyrdError) as hidden:

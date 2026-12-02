@@ -14,7 +14,7 @@ use schemars::SchemaGenerator;
 use serde_json::{Map, Value, json, to_string_pretty};
 use wyrd_spec::analytics::{
     AnalyticsAsset, AnalyticsAssetList, AnalyticsAssetQuery, AnalyticsAssetSummary,
-    AnalyticsExecution, AssetAccessList, AssetReferenceList, AssetRevisionList,
+    AnalyticsExecution, AssetAccessList, AssetPageQuery, AssetReferenceList, AssetRevisionList,
     CopyAnalyticsAssetRequest, CreateAnalyticsAssetRequest, DashboardExecution,
     ExecuteAnalyticsRequest, ExecuteDashboardDefinitionRequest, ExecuteDashboardRequest,
     GrantAssetAccessRequest, ListAnalyticsAssetsQuery, ListAssetAccessQuery, SetMaintainerRequest,
@@ -449,6 +449,7 @@ fn contracts() -> Value {
         AnalyticsAssetSummary,
         AnalyticsExecution,
         AssetAccessList,
+        AssetPageQuery,
         AssetReferenceList,
         AssetRevisionList,
         CopyAnalyticsAssetRequest,

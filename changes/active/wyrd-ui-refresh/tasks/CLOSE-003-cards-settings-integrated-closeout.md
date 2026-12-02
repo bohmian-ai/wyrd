@@ -1482,9 +1482,12 @@ mise run ts:build:testing
 mise run build:server
 mise exec -- scripts/postgres/with-test-postgres.sh -- env WYRD_UI_INTEGRATION=1 \
   pnpm --dir crates/wyrd/wyrd-server/wyrd-ui test src/lib/ui-pages.integration.test.ts \
-  -t '^(Home counts what the server lists, names failed verification and Service activity, and each action opens its evidence|a Service page binds one exact release and its own components, and each component shows only its own evidence|a Service Charts tab reads only its exact release, saves new charts to the family and registers a new version for a declared edit|Model and Data pages show their declaration, then only the drift and telemetry recorded for that exact version|an administrator manages direct and custom-role grants in People and Roles, sees group grants, and a refused grant saves nothing|an administrator reads Gateway calls, prices a model, saves limits and budgets, and follows its key to Secrets and back|the Query workbench browses the schema, runs one profiled query per Run, and reopens its profile|a platform administrator reads Performance and opens a platform trace)$'
+  -t '^(Home lists failed executions and observed Services over its range, runs two starter charts, and each viewer saves, empties and resets their own Home|a Service page binds one exact release and its own components, and each component shows only its own evidence|a Service Charts tab reads its Service name across versions, runs its starters until the family saves a layout, and registers a new version for a declared edit|Model and Data pages show their declaration and link to the records naming that exact version, reading no telemetry or results|an administrator manages direct and custom-role grants in People and Roles, sees group grants, and a refused grant saves nothing|an administrator reads Gateway calls, prices a model, saves limits and budgets, and follows its key to Secrets and back|the Query workbench browses the schema, runs one profiled query per Run, and reopens its profile|a platform administrator reads Performance and opens a platform trace)$'
 ```
 
+The selection above carries the journey titles as renamed by this task's
+streams (Home, Service Charts, Model and Data); the integrated run under
+scenario 16 ran every journey in the file rather than this selection.
 For added/renamed tests record actual focused commands in the relevant scenario;
 do not reuse this selection after renaming or claim a zero-selection run as proof.
 Use existing SQL integration owners for Cards, analytics, principal directories,

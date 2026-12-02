@@ -7296,6 +7296,30 @@ judged('Home lists failed executions and observed Services over its range, runs 
     const verify = new URL((await ledgerRow.getByRole('link', { name: 'Verify ↗' }).getAttribute('href')) ?? '', bff.url);
     expect(JSON.parse(verify.searchParams.get('where') ?? '[]')).toEqual([{ column: 'service_name', value: 'ledger' }]);
 
+    // Open in Query hands over the Services summary's own SQL and binds over Home's range; one Run answers its rows.
+    const shown = await services.count();
+    await page.getByRole('region', { name: 'Services' }).getByRole('link', { name: 'Open in Query ↗' }).click();
+    await page.waitForURL(/\/query\?/);
+    expect(await page.getByRole('textbox', { name: 'SQL' }).inputValue()).toContain('service_name');
+    expect(await page.getByLabel('Bind $1', { exact: true }).inputValue()).toBe(all.searchParams.get('from'));
+    expect(await page.getByLabel('Bind $2', { exact: true }).inputValue()).toBe(all.searchParams.get('to'));
+    await page.getByRole('button', { name: '▶ Run ⌘↵' }).click();
+    await expect.poll(() => page.getByRole('status').textContent()).toMatch(new RegExp(`success · ${shown} rows?`));
+    await page.getByRole('link', { name: '← Back' }).click();
+    await page.waitForURL(home);
+    // Back resolves a new window; a starter chart opens the SQL and binds it ran over that window.
+    await expect.poll(() => homeCharts(page).count()).toBe(2);
+    const window = new URL((await page.getByRole('link', { name: 'View all ↗' }).getAttribute('href')) ?? '', bff.url).searchParams;
+    await homeCharts(page).first().getByRole('button', { name: /Open in Query/ }).click();
+    await page.waitForURL(/\/query\?/);
+    expect(await page.getByRole('textbox', { name: 'SQL' }).inputValue()).toContain('bifrost.traces.spans');
+    expect(Date.parse(await page.getByLabel('Bind $1', { exact: true }).inputValue())).toBe(Date.parse(window.get('from') ?? ''));
+    expect(Date.parse(await page.getByLabel('Bind $2', { exact: true }).inputValue())).toBe(Date.parse(window.get('to') ?? ''));
+    await page.getByRole('link', { name: '← Back' }).click();
+    await page.waitForURL(home);
+    await expect.poll(() => homeCharts(page).count()).toBe(2);
+    tap.take();
+
     // Counts and recent registrations are the server's, in its order.
     const inventory = page.getByRole('list', { name: 'Registered versions by kind' });
     const served = await cards.inventory();

@@ -1,0 +1,71 @@
+---
+id: CLOSE-003-R2
+kind: remediation
+status: proposed
+spec: SPEC-wyrd-ui-refresh
+spec_revision: 9
+obligations: [REQ-028, REQ-030]
+parent_task: CLOSE-003
+remediates: [RUM-PG-RECEIPTS]
+start_after: [CLOSE-003]
+---
+
+# Remediate CLOSE-003 RUM ingest by removing `wyrd.rum_event_receipts` per-event Postgres writes
+
+> Governed by approved [`spec.md`](../spec.md) **revision 9** (approved 2026-12-02). This task also synchronizes [`architecture/wyrd-design.md`](../../../../architecture/wyrd-design.md#L3037-L3040) alongside the code changes.
+
+## Outcome and scope
+
+Remove `wyrd.rum_event_receipts` and all per-event PostgreSQL writes from the browser RUM ingest hot path (`POST /v1/rum/events` / `RumService::ingest`), relying instead on Scribe's existing deterministic batch-id fence (`Uuid::new_v5(&application.application_id, batch.batch_id.as_bytes())`)—matching every other Scribe ingest path in Wyrd (OTLP traces, logs, metrics, Gate, and Gateway calls, none of which write per-event receipt rows to Postgres).
+
+### Exclusions
+- Keep `wyrd.rum_applications` (app config metadata) and `wyrd.rum_source_artifacts` (sourcemap index metadata) unchanged.
+- Keep `bifrost.rum.events` schema, RUM exploration reads, sessions/errors/performance queries, and browser SDK / relay wire contracts (`RumBatchReceipt`) unchanged.
+- Do not add a new in-memory or Redis dedup cache, or a new Postgres table.
+
+## Existing owners, diagnosed defect, and implementation flow
+
+- **Diagnosed defect:** [`RumService::ingest`](file:///home/thorrester/Documents/GitHub/wyrd-worktrees/wyrd-ui-refresh/crates/wyrd/wyrd-server/src/components/rum/service.rs#L513-L550) calls [`rum::claim_rum_events`](file:///home/thorrester/Documents/GitHub/wyrd-worktrees/wyrd-ui-refresh/crates/wyrd/wyrd-sql/src/queries/rum.rs#L235-L270), executing a `DELETE` + `INSERT` + `SELECT` against `wyrd.rum_event_receipts` on every RUM ingest batch—writing one Postgres row per browser event—even though line 543 already stages the batch through Scribe under the deterministic batch-id fence `Uuid::new_v5(&application.application_id, batch.batch_id.as_bytes())`.
+- **Agreed change:**
+  1. Nothing has shipped yet—do **not** add a new `DROP TABLE` migration. Remove `wyrd.rum_event_receipts` directly from `crates/wyrd/wyrd-sql/migrations/20261125008000_rum.sql` and remove `claim_rum_events` from `crates/wyrd/wyrd-sql/src/queries/rum.rs`.
+  2. In `RumService::ingest` (`crates/wyrd/wyrd-server/src/components/rum/service.rs`), deduplicate duplicate `event_id`s **within the incoming batch in memory** (counting intra-batch duplicates in `RumBatchReceipt.duplicates`), stamp `accepted_at` from the server's clock/ingestion instant, and stage directly to Scribe under the existing deterministic batch-id fence `Uuid::new_v5(&application.application_id, batch.batch_id.as_bytes())`.
+  3. Update `architecture/wyrd-design.md:3037-3040` and `spec.md` (rev 9) to state that RUM batch retries are deduplicated by Scribe's existing batch-id fence (and intra-batch duplicate `event_id`s are collapsed on ingest), with no per-event Postgres receipt table.
+
+## Ordered acceptance scenarios and evidence record
+
+> Implementers record actual test locations, exact focused commands, execution results, and any material limitations inline under each scenario.
+
+1. **S1 — RUM ingest executes zero Postgres writes (`REQ-028`, `RUM-PG-RECEIPTS`)**
+   - **Starting state:** Registered RUM application (`wyrd.rum_applications`) and registered Service version Card.
+   - **Input / trigger:** Submit a valid `RumBatch` via `POST /v1/rum/events` under `StatementCapture`.
+   - **Expected transition:** Events are accepted into `bifrost.rum.events` and return `RumBatchReceipt { batch_id, accepted, duplicates: 0 }`; `StatementCapture` records **zero** `INSERT`, `UPDATE`, or `DELETE` statements against PostgreSQL (read-only app/Card lookup only).
+   - **Required absence of side effects:** `wyrd.rum_event_receipts` does not exist; authorization, environment, release Card, and `BifrostIngress` budget checks remain enforced.
+   - **Tier & consumer:** `wyrd-server` RUM integration test with `StatementCapture`.
+   - **Evidence:** _pending implementation_
+
+2. **S2 — Retried RUM batch is deduplicated by Scribe's batch-id fence, and intra-batch duplicate `event_id`s collapse once (`REQ-028`)**
+   - **Starting state:** Registered RUM application and Service version Card.
+   - **Input / trigger:**
+     1. Submit a batch containing 2 distinct `event_id`s plus 1 repeated `event_id` within the same batch.
+     2. Resubmit the identical `(application_id, batch_id)` payload (simulating a browser/relay retry).
+   - **Expected transition:**
+     1. First submission returns `accepted: 2, duplicates: 1` and writes 2 rows to `bifrost.rum.events`.
+     2. Retry with the same `batch_id` succeeds idempotently and Scribe's batch-id fence stores no duplicate rows in `bifrost.rum.events` (total rows remain 2).
+   - **Tier & consumer:** `wyrd-server` RUM journey (`test:rum:journey`) + Python/TS RUM journeys.
+   - **Evidence:** _pending implementation_
+
+3. **S3 — Existing RUM exploration & sourcemap journeys remain green (`REQ-028`, `REQ-030`)**
+   - **Starting state:** Ingested RUM events and uploaded sourcemap (`wyrd.rum_source_artifacts`).
+   - **Input / trigger:** Query sessions, errors (with stack unminification), and performance endpoints.
+   - **Expected transition:** All existing RUM read journeys and UI flows pass unchanged; tenant isolation holds.
+   - **Tier & consumer:** `mise run test:rum:journey`, `mise run ts:test:rum:journey`, `mise run py:test:rum:journey`.
+   - **Evidence:** _pending implementation_
+
+## Focused verification
+
+- `mise run fmt && mise run lints`
+- `mise run test:sql`
+- `mise run test:rum:journey`
+- `mise run ts:test:rum:journey`
+- `mise run py:test:rum:journey`
+- Focused `mise exec -- cargo nextest run --locked -p wyrd-server ...` commands recorded by the implementer under each scenario above.

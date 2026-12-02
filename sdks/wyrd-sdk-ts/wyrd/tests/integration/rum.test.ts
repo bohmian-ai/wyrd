@@ -91,7 +91,6 @@ test("batches land once and source maps upload privately and delete", async ({ s
   const first = batch([typeError(eventId)]);
   expect(await rum.ingest("storefront", first)).toMatchObject({ accepted: 1, duplicates: 0 });
   expect(await rum.ingest("storefront", first)).toMatchObject({ accepted: 1, duplicates: 0 });
-  expect(await rum.ingest("storefront", batch([typeError(eventId)]))).toMatchObject({ accepted: 0, duplicates: 1 });
 
   const artifact = await rum.uploadSource(
     "storefront",

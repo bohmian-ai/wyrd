@@ -18,7 +18,7 @@ use wyrd_client::rum::{
 use wyrd_client::transport::HttpConfig;
 use wyrd_spec::error::WyrdError;
 use wyrd_spec::rum::RumSourceArtifactIdentity;
-use wyrd_testing::{Bootstrap, WyrdTestServer};
+use wyrd_testing::{Bootstrap, StatementCapture, WyrdTestServer};
 
 /// Sets the fixture tenant's own ingress and object-capacity budgets, both
 /// 10 bytes with `on_exhaustion`, and publishes 10 measured bytes of each.
@@ -191,5 +191,71 @@ async fn exhausted_budgets_refuse_new_browser_events_and_source_maps() {
     rum.upload_source(&storefront, &identity("/static/new.js"), map)
         .await
         .expect("a tracking budget admits a map");
+    server.shutdown().await.expect("server stops");
+}
+
+/// Browser RUM ingestion executes zero PostgreSQL writes: intra-batch
+/// duplicate event ids collapse in memory and retried batches rely on
+/// Scribe's deterministic batch-id fence without `wyrd.rum_event_receipts`.
+///
+/// # Panics
+/// Panics when server setup fails, RUM ingest fails, or Postgres receives any
+/// write statement during ingest.
+#[tokio::test(flavor = "multi_thread")]
+async fn rum_ingest_writes_no_postgres_rows_and_deduplicates_within_batch() {
+    let capture = StatementCapture::installed(&["ingest"]);
+    let server = WyrdTestServer::start_bound()
+        .await
+        .expect("test server starts");
+    let admin = server
+        .bootstrap_service("rum_no_pg_admin", &["admin"])
+        .await
+        .expect("administrator bootstraps");
+    let root = admin.card_ref().expect("a Service has a root").clone();
+    let Bootstrap::Machine { api_key, .. } = admin else {
+        panic!("expected a machine principal");
+    };
+    let client = WyrdClient::with_config(ClientConfig {
+        http: HttpConfig {
+            base_url: server.base_url().expect("server is bound").to_owned(),
+            ..HttpConfig::default()
+        },
+        credential: Some(api_key),
+        ..ClientConfig::default()
+    })
+    .expect("client builds");
+    let rum = Rum::connect_with(&client).await.expect("handle connects");
+    let storefront = RumApplicationName::new("storefront-no-pg").expect("valid name");
+    rum.put_application(
+        &storefront,
+        &RumApplicationWrite {
+            service: root.name.clone(),
+            environments: BTreeSet::from(["production".to_owned()]),
+        },
+    )
+    .await
+    .expect("application writes");
+
+    let payload = batch(&root.version.to_string());
+
+    let _ = capture.take();
+    let receipt = rum.ingest(&storefront, &payload).await.expect("ingests");
+    let writes: Vec<(String, String)> = capture
+        .take()
+        .into_iter()
+        .filter(|(_, stmt)| {
+            let upper = stmt.to_ascii_uppercase();
+            upper.contains("INSERT INTO")
+                || upper.contains("UPDATE ")
+                || upper.contains("DELETE FROM")
+        })
+        .collect();
+    assert_eq!((receipt.accepted, receipt.duplicates), (1, 0));
+    assert!(
+        writes.is_empty(),
+        "RUM ingest must execute zero Postgres writes, saw: {writes:?}"
+    );
+    let retried = rum.ingest(&storefront, &payload).await.expect("retry ingests");
+    assert_eq!((retried.accepted, retried.duplicates), (1, 0));
     server.shutdown().await.expect("server stops");
 }

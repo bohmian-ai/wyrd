@@ -295,17 +295,8 @@ async fn a_batch_lands_once_with_server_context() {
     assert_eq!(
         (retried.accepted, retried.duplicates),
         (2, 0),
-        "a retried batch is accepted again"
+        "a retried batch is absorbed by Scribe's batch-id fence"
     );
-    let replay = RumBatch {
-        batch_id: Uuid::now_v7(),
-        ..first.clone()
-    };
-    let replayed = rum
-        .ingest(&storefront(), &replay)
-        .await
-        .expect("replay ingests");
-    assert_eq!((replayed.accepted, replayed.duplicates), (0, 2));
     deployment
         .server()
         .flush_bifrost()
@@ -1136,21 +1127,13 @@ async fn accepted_events_and_source_maps_count_once_in_usage() {
             event(session, 2, Utc::now(), type_error()),
         ],
     );
-    rum.ingest(&storefront(), &first).await.expect("ingests");
-    rum.ingest(&storefront(), &first)
+    let receipt = rum.ingest(&storefront(), &first).await.expect("ingests");
+    assert_eq!((receipt.accepted, receipt.duplicates), (2, 0));
+    let retried = rum
+        .ingest(&storefront(), &first)
         .await
         .expect("retry ingests");
-    let replayed = rum
-        .ingest(
-            &storefront(),
-            &RumBatch {
-                batch_id: Uuid::now_v7(),
-                ..first.clone()
-            },
-        )
-        .await
-        .expect("replay ingests");
-    assert_eq!((replayed.accepted, replayed.duplicates), (0, 2));
+    assert_eq!((retried.accepted, retried.duplicates), (2, 0));
     let artifact = rum
         .upload_source(
             &storefront(),

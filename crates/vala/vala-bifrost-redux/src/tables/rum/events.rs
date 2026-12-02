@@ -45,7 +45,6 @@ impl DomainTable for EventsTable {
             int64("sequence", false),
             utf8("kind", false),
             ts_us_utc("client_time", false),
-            ts_us_utc("ingested_at", false),
             utf8("release", false),
             utf8("environment", false),
             float64("sample_rate", false),
@@ -65,13 +64,13 @@ impl DomainTable for EventsTable {
         ])
     }
 
-    /// Hourly partitions on `ingested_at`, attribution-sorted, Bloom-pruned on
+    /// Hourly partitions on `wyrd_ingested_at`, attribution-sorted, Bloom-pruned on
     /// the shared attribution set and the session, event, and trace ids a
     /// timeline, error detail, or trace link selects by.
     fn physical_layout() -> PhysicalLayoutWire {
         attributed_layout(
             hourly_layout,
-            "ingested_at",
+            wyrd_spec::vala::WYRD_INGESTED_AT,
             &["application_id", "session_id", "event_id", "trace_id"],
         )
     }

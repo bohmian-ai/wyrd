@@ -25,7 +25,7 @@ const READ_ROWS: usize = RUM_PAGE_ROWS + 1;
 const CURSOR_MAX_BYTES: usize = 8 * 1024;
 
 /// The range and application predicate every statement starts with.
-const SCOPE: &str = "ingested_at >= $1::timestamptz AND ingested_at < $2::timestamptz \
+const SCOPE: &str = "wyrd_ingested_at >= $1::timestamptz AND wyrd_ingested_at < $2::timestamptz \
                      AND application_id = $3";
 
 /// One statement and its bound parameters.
@@ -287,7 +287,7 @@ impl RumSql {
         };
         Ok(Statement {
             sql: format!(
-                "SELECT event, release, environment, sample_rate, ingested_at, \
+                "SELECT event, release, environment, sample_rate, wyrd_ingested_at AS ingested_at, \
                         sequence, client_time, event_id \
                  FROM {EVENTS} WHERE {SCOPE} AND session_id = $4{continuation} \
                  ORDER BY sequence ASC, client_time ASC, event_id ASC LIMIT {READ_ROWS}"
@@ -334,9 +334,9 @@ impl RumSql {
                     QueryParam::String(message),
                 ]);
                 " HAVING count(*) < $4 \
-                   OR (count(*) = $4 AND max(ingested_at) < $5::timestamptz) \
-                   OR (count(*) = $4 AND max(ingested_at) = $5::timestamptz AND error_type > $6) \
-                   OR (count(*) = $4 AND max(ingested_at) = $5::timestamptz \
+                   OR (count(*) = $4 AND max(wyrd_ingested_at) < $5::timestamptz) \
+                   OR (count(*) = $4 AND max(wyrd_ingested_at) = $5::timestamptz AND error_type > $6) \
+                   OR (count(*) = $4 AND max(wyrd_ingested_at) = $5::timestamptz \
                        AND error_type = $6 AND message > $7)"
             }
             Some(_) => return Err(foreign()),
@@ -345,7 +345,7 @@ impl RumSql {
             sql: format!(
                 "SELECT error_type, message, count(*) AS occurrences, \
                         approx_distinct(session_id) AS sessions_estimate, \
-                        max(ingested_at) AS last_seen \
+                        max(wyrd_ingested_at) AS last_seen \
                  FROM {EVENTS} WHERE {SCOPE} AND kind = 'error' \
                  GROUP BY error_type, message{continuation} \
                  ORDER BY occurrences DESC, last_seen DESC, error_type ASC, message ASC \
@@ -403,17 +403,17 @@ impl RumSql {
             None => "",
             Some((at, id)) => {
                 params.extend([instant(at), QueryParam::String(id.to_string())]);
-                " AND (ingested_at < $6::timestamptz \
-                   OR (ingested_at = $6::timestamptz AND event_id > $7))"
+                " AND (wyrd_ingested_at < $6::timestamptz \
+                   OR (wyrd_ingested_at = $6::timestamptz AND event_id > $7))"
             }
         };
         Ok(Statement {
             sql: format!(
-                "SELECT event_id, ingested_at, client_time, session_id, view_id, \
+                "SELECT event_id, wyrd_ingested_at AS ingested_at, client_time, session_id, view_id, \
                         release, environment \
                  FROM {EVENTS} WHERE {SCOPE} AND kind = 'error' \
                    AND error_type = $4 AND message = $5{continuation} \
-                 ORDER BY ingested_at DESC, event_id ASC LIMIT {READ_ROWS}"
+                 ORDER BY wyrd_ingested_at DESC, event_id ASC LIMIT {READ_ROWS}"
             ),
             params: self.bind(params),
         })
@@ -439,7 +439,7 @@ impl RumSql {
     pub(super) fn error(&self, event_id: Uuid) -> Statement {
         Statement {
             sql: format!(
-                "SELECT event, release, environment, sample_rate, ingested_at \
+                "SELECT event, release, environment, sample_rate, wyrd_ingested_at AS ingested_at \
                  FROM {EVENTS} WHERE {SCOPE} AND kind = 'error' AND event_id = $4 LIMIT 1"
             ),
             params: self.bind([QueryParam::String(event_id.to_string())]),
@@ -468,7 +468,7 @@ impl RumSql {
         Statement {
             sql: format!(
                 "WITH bucket_vitals AS ( \
-                   SELECT date_bin($4::interval, ingested_at, $1::timestamptz) AS at, view_id, \
+                   SELECT date_bin($4::interval, wyrd_ingested_at, $1::timestamptz) AS at, view_id, \
                           last_value(value ORDER BY client_time, sequence) AS value \
                    FROM {EVENTS} WHERE {SCOPE} AND kind = 'vital' AND name = $5 \
                    GROUP BY at, view_id) \

@@ -1,8 +1,8 @@
--- Browser real-user monitoring: tenant applications, cross-batch event
--- receipts, and the private source-artifact index.
+-- Browser real-user monitoring: tenant applications and the private
+-- source-artifact index.
 --
 -- Every table is tenant-owned and FORCE RLS. Event rows themselves live in
--- bifrost.rum.events; these tables hold only coordination state.
+-- bifrost.rum.events; these tables hold only coordination metadata.
 
 -- ---------------------------------------------------------------------------
 -- Applications
@@ -26,36 +26,6 @@ CREATE POLICY tenant_isolation ON wyrd.rum_applications
     USING (data_tenant_id = wyrd.current_tenant())
     WITH CHECK (data_tenant_id = wyrd.current_tenant());
 CREATE POLICY operator_access ON wyrd.rum_applications TO CURRENT_USER
-    USING (wyrd.operator_session()) WITH CHECK (wyrd.operator_session());
-
--- ---------------------------------------------------------------------------
--- Event receipts
---
--- The first batch to present an event id claims it; a retry of that batch
--- re-selects the same claimed events, and a different batch carrying the
--- same event skips it. Receipts older than the dedup window are purged on
--- write, so the table stays bounded by recent traffic.
--- ---------------------------------------------------------------------------
-CREATE TABLE wyrd.rum_event_receipts (
-    data_tenant_id  UUID        NOT NULL,
-    application_id  UUID        NOT NULL,
-    event_id        UUID        NOT NULL,
-    batch_id        UUID        NOT NULL,
-    accepted_at     TIMESTAMPTZ NOT NULL DEFAULT statement_timestamp(),
-    PRIMARY KEY (data_tenant_id, application_id, event_id),
-    FOREIGN KEY (data_tenant_id, application_id)
-        REFERENCES wyrd.rum_applications (data_tenant_id, application_id) ON DELETE CASCADE
-);
-
-CREATE INDEX rum_event_receipts_accepted_idx
-    ON wyrd.rum_event_receipts (data_tenant_id, accepted_at);
-
-ALTER TABLE wyrd.rum_event_receipts ENABLE ROW LEVEL SECURITY;
-ALTER TABLE wyrd.rum_event_receipts FORCE ROW LEVEL SECURITY;
-CREATE POLICY tenant_isolation ON wyrd.rum_event_receipts
-    USING (data_tenant_id = wyrd.current_tenant())
-    WITH CHECK (data_tenant_id = wyrd.current_tenant());
-CREATE POLICY operator_access ON wyrd.rum_event_receipts TO CURRENT_USER
     USING (wyrd.operator_session()) WITH CHECK (wyrd.operator_session());
 
 -- ---------------------------------------------------------------------------

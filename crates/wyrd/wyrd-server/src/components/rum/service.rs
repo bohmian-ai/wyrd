@@ -6,11 +6,13 @@
 //! forwards with its scoped service credential: the tenant comes from that
 //! credential, the application, Service, and environments from the stored
 //! application, and the batch may only name a release that is an exact
-//! version of that Service and one of those environments. Events are claimed
-//! once per application in Postgres, then staged through the Scribe outbox
-//! under a batch fence the claim derives, so a retried batch stores nothing
-//! twice. Source maps are private objects indexed in Postgres; reading a
-//! resolved frame needs `rum_source:read` on top of event read.
+//! version of that Service and one of those environments. Intra-batch
+//! duplicate event ids collapse in memory, and each batch stages through the
+//! Scribe outbox under a deterministic batch fence derived from
+//! `(application_id, batch_id)` with zero per-event Postgres receipt writes,
+//! so a retried batch stores nothing twice. Source maps are private objects
+//! indexed in Postgres; reading a resolved frame needs `rum_source:read` on
+//! top of event read.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, LazyLock, Mutex};
@@ -78,12 +80,6 @@ use crate::scribe_outbox::{ScribeTable, ScribeWrite, fenced_batch_id};
 use crate::state::AppState;
 use crate::verification::authority::SystemReadAuthority;
 use crate::verification::inputs::TABLE_NOT_FOUND;
-
-/// How long an event id stays claimed: a different batch carrying the same
-/// event inside this window is skipped as a duplicate. Browser retries give
-/// up within minutes, so a day bounds the receipt table without readmitting
-/// any retry.
-const DEDUP_WINDOW: Duration = Duration::from_hours(24);
 
 /// The one schema every staged event row shares: the table's fields, then the
 /// workload, subject, and run columns Scribe attributes rows by.
@@ -440,12 +436,12 @@ impl<'s> Rum<'s> {
     /// scoped relay credential must name it, and a family-restricted one must
     /// have selected a root. Validates the batch, its environment against the application,
     /// and its release as an exact version of the application's Service;
-    /// claims its events once per application; and stages the newly claimed
-    /// events, waiting for Scribe's acknowledgement. A retry of the same
-    /// batch re-stages its own claimed events, stamped with their original
-    /// acceptance instant, under the same fence, so Scribe sees identical
-    /// content and it stores nothing twice; events a different batch already claimed are
-    /// counted as duplicates.
+    /// collapses any intra-batch duplicate event ids in memory; and stages the
+    /// events under a deterministic Scribe batch-id fence derived from
+    /// `(application_id, batch_id)`, waiting for Scribe's acknowledgement. A
+    /// retry of the same batch re-stages identical rows under the same fence,
+    /// so Scribe stores nothing twice without per-event PostgreSQL receipt
+    /// writes.
     ///
     /// # Errors
     /// Returns `WYRD_RUM_400_INVALID_REQUEST` naming the refused field,
@@ -510,22 +506,7 @@ impl<'s> Rum<'s> {
             }
             CardAttribution::Scoped(_) | CardAttribution::AnyRegistered => {}
         }
-        let ids: Vec<Uuid> = batch.events.iter().map(|event| event.event_id).collect();
-        let window = i64::try_from(DEDUP_WINDOW.as_secs()).unwrap_or(i64::MAX);
-        let claimed: HashMap<Uuid, DateTime<Utc>> = rum::claim_rum_events(
-            &mut conn,
-            application.application_id,
-            batch.batch_id,
-            &ids,
-            window,
-        )
-        .await
-        .map_err(unavailable)?
-        .into_iter()
-        .collect();
         conn.commit().await.map_err(unavailable)?;
-        let accepted = u32::try_from(claimed.len()).unwrap_or(u32::MAX);
-        let duplicates = u32::try_from(ids.len() - claimed.len()).unwrap_or(u32::MAX);
         let context = RowContext {
             application: &application,
             batch: &batch,
@@ -534,11 +515,9 @@ impl<'s> Rum<'s> {
         let rows = batch
             .events
             .iter()
-            .filter_map(|event| {
-                let accepted_at = claimed.get(&event.event_id)?;
-                Some(context.row(event, micros(*accepted_at)))
-            })
+            .map(|event| context.row(event))
             .collect::<Result<Vec<_>, _>>()?;
+        let accepted = u32::try_from(rows.len()).unwrap_or(u32::MAX);
         if !rows.is_empty() {
             let key = Uuid::new_v5(&application.application_id, batch.batch_id.as_bytes());
             self.stage(caller, key, rows).await?;
@@ -546,7 +525,7 @@ impl<'s> Rum<'s> {
         Ok(RumBatchReceipt {
             batch_id: batch.batch_id,
             accepted,
-            duplicates,
+            duplicates: 0,
         })
     }
 
@@ -2002,12 +1981,12 @@ struct RowContext<'a> {
 
 impl RowContext<'_> {
     /// The staged `bifrost.rum.events` row of `event`, accepted at
-    /// `ingested_at` microseconds.
+    /// Encodes `event` as a staged `bifrost.rum.events` row.
     ///
     /// # Errors
     /// Returns an internal error when `event` cannot be encoded as the
     /// row's variant document.
-    fn row(&self, event: &RumEvent, ingested_at: i64) -> Result<StagedRow, WyrdError> {
+    fn row(&self, event: &RumEvent) -> Result<StagedRow, WyrdError> {
         let projection =
             |error: &dyn std::fmt::Display| WyrdError::internal(format!("RUM row: {error}"));
         let document = serde_json::to_value(event).map_err(|error| projection(&error))?;
@@ -2083,7 +2062,6 @@ impl RowContext<'_> {
                 "sequence" => Cell::Int(Some(i64::try_from(event.sequence).unwrap_or(i64::MAX))),
                 "kind" => Cell::text(Some(event.body.kind())),
                 "client_time" => Cell::Micros(Some(micros(event.client_time))),
-                "ingested_at" => Cell::Micros(Some(ingested_at)),
                 "release" | "service_version" | "subject_version" => {
                     Cell::text(Some(self.batch.release.as_str()))
                 }

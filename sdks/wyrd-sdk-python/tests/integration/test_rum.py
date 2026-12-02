@@ -103,11 +103,10 @@ def test_batches_land_once_and_source_maps_upload_and_delete(server: WyrdTestSer
 
     error = type_error()
     first = batch([error])
-    assert rum.ingest("storefront", first)["accepted"] == 1
+    receipt = rum.ingest("storefront", first)
+    assert (receipt["accepted"], receipt["duplicates"]) == (1, 0)
     retried = rum.ingest("storefront", first)
     assert (retried["accepted"], retried["duplicates"]) == (1, 0)
-    replayed = rum.ingest("storefront", batch([error]))
-    assert (replayed["accepted"], replayed["duplicates"]) == (0, 1)
 
     artifact = rum.upload_source(
         "storefront", {"release": "1.0.0", "minified_path": "/assets/app.js"}, MAP

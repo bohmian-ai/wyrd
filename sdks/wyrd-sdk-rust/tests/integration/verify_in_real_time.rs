@@ -152,7 +152,15 @@ impl Assistant {
     /// # Panics
     /// Panics when the server does not restart.
     pub(crate) async fn restart(self) -> Self {
-        let builder = on_judge(WyrdTestServer::builder(), &self.judge);
+        self.restart_with(WyrdTestServer::builder()).await
+    }
+
+    /// [`Self::restart`] onto `builder`, still on the same judge.
+    ///
+    /// # Panics
+    /// Panics when the server does not restart.
+    async fn restart_with(self, builder: WyrdTestServerBuilder) -> Self {
+        let builder = on_judge(builder, &self.judge);
         Self {
             deployment: self.deployment.restart(builder).await,
             ..self
@@ -176,17 +184,15 @@ impl Assistant {
         state
     }
 
-    /// The assistant registered and hydrated in a new tenant `slug`, loaded
-    /// as that tenant's assistant Service with Bifrost started, beside the
-    /// bundle directory it was loaded from.
+    /// The assistant registered and hydrated in the tenant `admin_key`
+    /// administers, loaded as that tenant's assistant Service with Bifrost
+    /// started, beside the bundle directory it was loaded from.
     ///
     /// # Panics
-    /// Panics when the tenant, a registration, the hydration, the key, or
-    /// Bifrost startup fails.
-    async fn in_tenant(&self, slug: &str) -> (WyrdState, TempDir) {
-        let admin = self
-            .deployment
-            .client(&self.deployment.other_tenant_admin(slug).await);
+    /// Panics when a registration, the hydration, the key, or Bifrost
+    /// startup fails.
+    async fn in_tenant(&self, admin_key: &str) -> (WyrdState, TempDir) {
+        let admin = self.deployment.client(admin_key);
         let cards = Cards::connect_with(&admin).await.expect("handle connects");
         declare(&cards, "cards/latency_baseline/latency-baseline.yaml").await;
         declare(&cards, "cards/verify_in_real_time/latency-model.yaml").await;
@@ -3209,9 +3215,13 @@ async fn grouped_executions_include_late_evidence() {
 }
 
 /// Scribe outbox capacity of the staging-pressure story: three quarters of
-/// it, six writes, is what two direct judgments reserve, two result writes
-/// and one gateway capture each.
+/// it, six writes, is what three direct judgments reserve, an inputs and a
+/// result write each.
 const STAGING_CAPACITY: usize = 8;
+
+/// Direct judgments the staging-pressure story holds in flight to fill the
+/// reserved share.
+const BURST: usize = 3;
 
 /// How long the slow judge of the staging-pressure story holds each call.
 const JUDGE_DELAY: Duration = Duration::from_secs(15);
@@ -3247,11 +3257,20 @@ struct InputRows {
 #[ignore = "requires the repository-managed Postgres journey lifecycle"]
 async fn verification_staging_refuses_and_recovers() {
     let assistant = Box::pin(Assistant::start_with(
-        WyrdTestServer::builder().with_scribe_outbox_capacity_for_test(STAGING_CAPACITY),
+        WyrdTestServer::builder(),
         JUDGE_DELAY,
     ))
     .await;
-    let (neighbor, _neighbor_bundle) = assistant.in_tenant("burst-neighbor").await;
+    let neighbor_key = assistant
+        .deployment
+        .other_tenant_admin("burst-neighbor")
+        .await;
+    let assistant = assistant
+        .restart_with(
+            WyrdTestServer::builder().with_scribe_outbox_capacity_for_test(STAGING_CAPACITY),
+        )
+        .await;
+    let (neighbor, _neighbor_bundle) = assistant.in_tenant(&neighbor_key).await;
     let state = assistant.state().await;
     let support = assistant
         .grouped("cards/verify_in_real_time/support.yaml")
@@ -3262,7 +3281,7 @@ async fn verification_staging_refuses_and_recovers() {
 
     let mut burst = Vec::new();
     let mut offered = 0;
-    for in_flight in 1..=2 {
+    for in_flight in 1..=BURST {
         let judging = state.clone();
         burst.push(tokio::spawn(async move {
             judging
@@ -3403,7 +3422,7 @@ async fn verification_staging_refuses_and_recovers() {
         .expect("the inputs rows count");
     assert_eq!(
         recorded.iter().map(|count| count.rows).collect::<Vec<_>>(),
-        [5 + offered],
+        [6 + offered],
         "the burst judgments, the normal calls, the recovered and grouped calls, and the group's selector; nothing of the refused calls"
     );
     assistant.deployment.shutdown().await;

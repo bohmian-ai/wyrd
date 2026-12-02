@@ -1,27 +1,31 @@
-import { exploreRum, readRumView, rumExplorerHref, rumWindow, spentBoots as spent, type RumExplored } from '$lib/rum-host';
+import { redirect } from '@sveltejs/kit';
+import { exploreRum, readRumView, rumExplorerHref, rumResolved, spentBoots as spent, type RumExplored } from '$lib/rum-host';
 import type { LayoutLoad } from './$types';
 
 /**
- * The explorer's application and active view. It reads only `app`, `range`
- * and `tab`, so opening or closing a drawer never reruns it. The first paint
- * reuses the server's boot read, also once its URL names the application the
- * boot resolved; a later view change fetches that view alone.
+ * The explorer's application and active view over the URL's window. It
+ * reads only the view's keys, so opening or closing an error group or a
+ * drawer never reruns it. The first paint reuses the server's boot read,
+ * also once its URL names the application the boot resolved; a later view,
+ * list page or filter change fetches that view alone. A URL without a
+ * window resolves one now and redirects.
  */
-export const load: LayoutLoad = async ({ fetch, params, parent, url }) => {
+export const load: LayoutLoad = async ({ fetch, params, parent, url, untrack }) => {
+  const resolved = untrack(() => rumResolved(url, Date.now()));
+  if (resolved) redirect(307, resolved);
   const { boot } = await parent();
   const view = readRumView(url.searchParams);
   const first = boot.state;
+  const app = boot.explored.application?.name;
   let explored: RumExplored;
-  let window = boot.window;
-  const resolved = boot.explored.application?.name;
-  if (!spent.has(boot) && (view.app ?? resolved) === (first.app ?? resolved) && view.range === first.range && view.tab === first.tab) {
+  if (!spent.has(boot) && (view.app ?? app) === (first.app ?? app) && view.from === first.from && view.to === first.to && view.tab === first.tab && view.page === first.page && view.cursor === first.cursor) {
     explored = boot.explored;
   } else {
     spent.add(boot);
-    window = rumWindow(view.range, Date.now());
     const base = `/t/${encodeURIComponent(params.tenantKey)}`;
-    explored = await exploreRum(fetch, rumExplorerHref(base, { app: view.app, tab: view.tab, window }));
+    const { range: _range, ...ask } = view;
+    explored = await exploreRum(fetch, rumExplorerHref(base, ask));
   }
   const { application, sessions, errors, performance } = explored;
-  return { window, application, sessions, errors, performance };
+  return { view, application, sessions, errors, performance };
 };

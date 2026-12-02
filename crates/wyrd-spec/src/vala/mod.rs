@@ -21,8 +21,6 @@ pub mod audit_detail;
 pub mod drift;
 /// Public Bifrost error catalog for HTTP, MCP, and Python SDK boundaries.
 pub mod error;
-/// Table expiration declarations, tenant policy wire contracts, and the
-/// enforced-horizon rule.
 pub mod expiration;
 pub mod ids;
 /// Log observation records (faithful OTel LogRecord).
@@ -34,7 +32,6 @@ pub mod metrics;
 /// Observation forward contract — envelope, closed kind taxonomy, and record
 /// descriptor for the Vala ingest surface.
 pub mod observation;
-/// Executed Query Profile document and its history request shapes.
 pub mod query_profile;
 pub mod trace;
 

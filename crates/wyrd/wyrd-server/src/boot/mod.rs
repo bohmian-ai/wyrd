@@ -482,7 +482,8 @@ async fn build_bifrost_external_dependencies(
 ///
 /// Returns [`ServerBootError`] when built-in table reconciliation, Scribe,
 /// Forge, Oracle, role fencing, or request-boundary construction fails before
-/// publication.
+/// publication; a failure after the storage recorder is bound releases it, so
+/// later object mutations through that storage are refused.
 ///
 /// # Panics
 ///
@@ -963,132 +964,139 @@ pub async fn compose_bifrost(
     );
     // Every confirmed Bifrost object effect is recorded on the outbox from
     // here on, before any role writes; standalone storage binds when the
-    // application state is assembled.
-    bifrost_storage
-        .recorder()
-        .bind(Arc::new(Arc::clone(&scribe_outbox)));
-    let scribe = if let Some(parts) = scribe {
-        let fragment_security_audit = Arc::new(
-            crate::oracle::PostgresPeerSecurityAudit::try_new(
-                &postgres,
-                Arc::clone(&scribe_outbox),
-            )
-            .await
-            .map_err(|error| ServerBootError::Scribe(error.to_string()))?,
-        );
-        let fragment_authority = Arc::new(crate::oracle::OraclePeerAuthority::new(
-            fragment_security_audit.clone(),
-        ));
-        Some(Arc::new(Scribe::new(crate::state::ScribeBuildInputs {
-            ingest: parts.scribe,
-            catalog: Arc::clone(&bifrost),
-            resources: bifrost_resources.scribe().ok_or_else(|| {
-                ServerBootError::Scribe(
-                    "selected Scribe role has no root-derived resource capability".to_owned(),
+    // application state is assembled. A composition that fails after this
+    // releases the binding, as shutdown does, so the outbox's sink does not
+    // keep the storage owner alive.
+    let recorder = bifrost_storage.recorder().clone();
+    recorder.bind(Arc::new(Arc::clone(&scribe_outbox)));
+    let composed = async {
+        let scribe = if let Some(parts) = scribe {
+            let fragment_security_audit = Arc::new(
+                crate::oracle::PostgresPeerSecurityAudit::try_new(
+                    &postgres,
+                    Arc::clone(&scribe_outbox),
                 )
-            })?,
+                .await
+                .map_err(|error| ServerBootError::Scribe(error.to_string()))?,
+            );
+            let fragment_authority = Arc::new(crate::oracle::OraclePeerAuthority::new(
+                fragment_security_audit.clone(),
+            ));
+            Some(Arc::new(Scribe::new(crate::state::ScribeBuildInputs {
+                ingest: parts.scribe,
+                catalog: Arc::clone(&bifrost),
+                resources: bifrost_resources.scribe().ok_or_else(|| {
+                    ServerBootError::Scribe(
+                        "selected Scribe role has no root-derived resource capability".to_owned(),
+                    )
+                })?,
+                cluster: Arc::clone(&cluster_registry),
+                registered_role: parts.scribe_role,
+                fragment_verifier: fragment_authority,
+                fragment_security_audit,
+                process_drain: shutdown.clone(),
+                activated: peer_tls.is_none(),
+            })))
+        } else {
+            None
+        };
+        let oracle = OracleRoleBuilder {
+            postgres: Arc::clone(&postgres),
+            catalog: Arc::clone(&bifrost),
+            resources: bifrost_resources.clone(),
+            config: &bifrost_config,
+            target,
+            deployment_profile,
             cluster: Arc::clone(&cluster_registry),
-            registered_role: parts.scribe_role,
-            fragment_verifier: fragment_authority,
-            fragment_security_audit,
-            process_drain: shutdown.clone(),
-            activated: peer_tls.is_none(),
-        })))
-    } else {
-        None
-    };
-    let oracle = OracleRoleBuilder {
-        postgres: Arc::clone(&postgres),
-        catalog: Arc::clone(&bifrost),
-        resources: bifrost_resources.clone(),
-        config: &bifrost_config,
-        target,
-        deployment_profile,
-        cluster: Arc::clone(&cluster_registry),
-        node_id,
-        advertise_addr: &advertise_addr,
-        peer_tls: peer_tls.clone(),
-        local_scribe: scribe.clone(),
-        audit: Arc::clone(&scribe_outbox),
-        shutdown: shutdown.clone(),
-    }
-    .build()
-    .await?;
-    let forwarding_audit = Arc::new(
-        PostgresPeerSecurityAudit::try_new(&postgres, Arc::clone(&scribe_outbox))
-            .await
-            .map_err(|error| ServerBootError::OraclePeer(error.to_string()))?,
-    );
-    let forwarding_authority = Arc::new(OraclePeerAuthority::new(forwarding_audit));
-    let query_controls = oracle.as_ref().map_or_else(
-        || {
-            crate::oracle::RunningQueryControls::new(
-                None,
-                Arc::new(crate::oracle::OracleLifecycleTransport::new(
+            node_id,
+            advertise_addr: &advertise_addr,
+            peer_tls: peer_tls.clone(),
+            local_scribe: scribe.clone(),
+            audit: Arc::clone(&scribe_outbox),
+            shutdown: shutdown.clone(),
+        }
+        .build()
+        .await?;
+        let forwarding_audit = Arc::new(
+            PostgresPeerSecurityAudit::try_new(&postgres, Arc::clone(&scribe_outbox))
+                .await
+                .map_err(|error| ServerBootError::OraclePeer(error.to_string()))?,
+        );
+        let forwarding_authority = Arc::new(OraclePeerAuthority::new(forwarding_audit));
+        let query_controls = oracle.as_ref().map_or_else(
+            || {
+                crate::oracle::RunningQueryControls::new(
+                    None,
+                    Arc::new(crate::oracle::OracleLifecycleTransport::new(
+                        Arc::clone(&cluster_registry),
+                        node_id,
+                        peer_tls.clone(),
+                    )),
                     Arc::clone(&cluster_registry),
-                    node_id,
-                    peer_tls.clone(),
-                )),
-                Arc::clone(&cluster_registry),
-            )
-        },
-        |runtime| runtime.query_controls().clone(),
-    );
-    let query_forwarder = Arc::new(crate::oracle::ReadyOracleForwarder::new(
-        crate::oracle::ReadyOracleForwarderInputs {
-            cluster: Arc::clone(&cluster_registry),
-            local_oracle: oracle.as_ref().map(|runtime| Arc::clone(runtime.engine())),
-            local_node_id: node_id,
-            local_fence: oracle
-                .as_ref()
-                .map(|runtime| runtime.registered_role().fencing_token),
-            tls: peer_tls,
-            authority: forwarding_authority,
-            config: OracleConfig {
-                default_deadline: bifrost_config.oracle.default_query_deadline(),
-                max_deadline: bifrost_config.oracle.max_query_deadline(),
-                ..OracleConfig::default()
+                )
             },
-            workloads: bifrost_resources.process().workloads().clone(),
-        },
-    ));
-    let interceptor =
-        vala_bifrost_redux::gate::auth::ingest_auth_interceptor(Arc::clone(&token_verifier));
-    let ingest_limits = scribe_config.ingest_limits();
-    let gate = match scribe.as_ref() {
-        Some(runtime) => vala_bifrost_redux::gate::Gate::with_scribe(
-            Arc::clone(runtime.ingest()),
-            interceptor,
-            ingest_limits,
-        ),
-        None => vala_bifrost_redux::gate::Gate::without_scribe(interceptor, ingest_limits),
+            |runtime| runtime.query_controls().clone(),
+        );
+        let query_forwarder = Arc::new(crate::oracle::ReadyOracleForwarder::new(
+            crate::oracle::ReadyOracleForwarderInputs {
+                cluster: Arc::clone(&cluster_registry),
+                local_oracle: oracle.as_ref().map(|runtime| Arc::clone(runtime.engine())),
+                local_node_id: node_id,
+                local_fence: oracle
+                    .as_ref()
+                    .map(|runtime| runtime.registered_role().fencing_token),
+                tls: peer_tls,
+                authority: forwarding_authority,
+                config: OracleConfig {
+                    default_deadline: bifrost_config.oracle.default_query_deadline(),
+                    max_deadline: bifrost_config.oracle.max_query_deadline(),
+                    ..OracleConfig::default()
+                },
+                workloads: bifrost_resources.process().workloads().clone(),
+            },
+        ));
+        let interceptor =
+            vala_bifrost_redux::gate::auth::ingest_auth_interceptor(Arc::clone(&token_verifier));
+        let ingest_limits = scribe_config.ingest_limits();
+        let gate = match scribe.as_ref() {
+            Some(runtime) => vala_bifrost_redux::gate::Gate::with_scribe(
+                Arc::clone(runtime.ingest()),
+                interceptor,
+                ingest_limits,
+            ),
+            None => vala_bifrost_redux::gate::Gate::without_scribe(interceptor, ingest_limits),
+        }
+        .with_query_dispatch(Arc::clone(&query_forwarder)
+            as Arc<dyn vala_bifrost_redux::contracts::OracleQueryDispatch>)
+        .with_audit(Arc::clone(&scribe_outbox))
+        .with_card_registry(cards)
+        .with_ingress_admission(tenant_policies.ingress_admission(operator_pool.clone()));
+        Ok::<_, ServerBootError>(crate::state::ComposedBifrost {
+            bifrost: crate::state::Bifrost::assembled(crate::state::BifrostComposition {
+                gate,
+                scribe,
+                forge,
+                oracle,
+                bifrost_storage,
+                transport: bifrost_resources.transport_admission(),
+                token_verifier,
+                query_forwarder: Some(query_forwarder),
+                query_controls: Some(query_controls),
+                scribe_outbox,
+                membership_poller,
+                #[cfg(feature = "test-support")]
+                resources: Some(bifrost_resources.clone()),
+            }),
+            coordination_runtime,
+            compaction_runtime,
+            data_root,
+        })
     }
-    .with_query_dispatch(
-        Arc::clone(&query_forwarder) as Arc<dyn vala_bifrost_redux::contracts::OracleQueryDispatch>
-    )
-    .with_audit(Arc::clone(&scribe_outbox))
-    .with_card_registry(cards)
-    .with_ingress_admission(tenant_policies.ingress_admission(operator_pool.clone()));
-    Ok(crate::state::ComposedBifrost {
-        bifrost: crate::state::Bifrost::assembled(crate::state::BifrostComposition {
-            gate,
-            scribe,
-            forge,
-            oracle,
-            bifrost_storage,
-            transport: bifrost_resources.transport_admission(),
-            token_verifier,
-            query_forwarder: Some(query_forwarder),
-            query_controls: Some(query_controls),
-            scribe_outbox,
-            membership_poller,
-            #[cfg(feature = "test-support")]
-            resources: Some(bifrost_resources.clone()),
-        }),
-        coordination_runtime,
-        compaction_runtime,
-        data_root,
-    })
+    .await;
+    if composed.is_err() {
+        recorder.release();
+    }
+    composed
 }
 
 /// Derives one Forge worker's local compaction-admission bounds.

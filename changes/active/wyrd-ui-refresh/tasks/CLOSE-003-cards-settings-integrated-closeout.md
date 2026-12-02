@@ -1334,6 +1334,13 @@ boundaries, with pure logic tested once at its owner.
         handoff (`ServiceCharts.svelte:95` always passes the exact
         `service_uid`) is scenario 5's "Open in Query reports actual scope"
         obligation and was not touched here.
+      - Corrected on the integrated candidate (scenario 16): the Service
+        Charts handoff now carries `service_name` with `family: true`, not
+        `service_uid`, and the `:7261` journey cited above is replaced by
+        scenario 5's "a Service Charts tab reads its Service name across
+        versions…" journey (family population, Open in Query, cancel). Home's
+        Services and starter-chart handoffs are asserted in the Home journey
+        (scenario 16).
       - Open wording question: "Preserve actual SQL, population, chart and
         resolved range". Under REQ-006 (SQL, typed binds, range, population),
         every case is proven above. No handoff carries the source chart's

@@ -39,7 +39,7 @@ tracks execution mechanics, progress and orchestrator decisions.
 | rum | 13 | 1 | `close003/rum` | MERGED at e22e93392 (head f6f09a583; release proof added after one send-back) |
 | home | 4, 5 | 2 | `close003/home` | pending |
 | gateway | 6, 7, 8 (S8 Controls consumes admin Role pages) | 2 | `close003/gateway` | pending |
-| analytics | 12 | 2 | `close003/analytics` | pending |
+| analytics | 12 | 2 (started early: independent of cards/admin) | `close003/analytics` | running (from 4c-merge base after rum) |
 | query-platform | 14, 15 | 3 | `close003/query-platform` | pending |
 | integrated | 16 + authority docs + final checks | 4 | change branch | pending |
 
@@ -67,3 +67,4 @@ tracks execution mechanics, progress and orchestrator decisions.
 - 2026-12-01: wave 1 launched (cards, admin, rum) with task/design-only briefs.
 - 2026-12-01: rum returned IMPLEMENTED (8 commits, all focused lanes green). Sent back: S13 "latest-event release ... instead of lexical maxima" unproven for release.
 - 2026-12-01: rum release gap closed (f6f09a583, journey 1/1, test:rum:journey green); merged into change branch at e22e93392.
+- 2026-12-01: analytics stream launched early in rum's slot (no dependency on cards/admin).

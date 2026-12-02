@@ -6,7 +6,7 @@
 //! so they never name the server's sink, exactly as audit uses
 //! [`crate::audit::AuditStage`].
 
-use std::sync::Arc;
+use std::sync::Weak;
 
 use tokio::sync::oneshot;
 use wyrd_spec::DataTenantId;
@@ -43,15 +43,29 @@ pub trait ObjectSlots: Send + Sync {
     fn stage(&self, tenant: DataTenantId, fact: ObjectFact) -> oneshot::Receiver<()>;
 }
 
-impl<S> ObjectStage for Arc<Outbox<S>>
+/// The recorder holds its outbox weakly: the outbox's sink reaches the
+/// storage that owns the recorder, so a strong hold would keep that storage
+/// alive past shutdown.
+impl<S> ObjectStage for Weak<Outbox<S>>
 where
     S: OutboxSink,
     S::Item: From<StagedObject>,
 {
     /// Reserves through the outbox's ordinary non-blocking
     /// [`Outbox::reserve`].
+    ///
+    /// # Errors
+    /// Returns [`OutboxFull`] when the reserved share is full, and with a
+    /// zero limit once the outbox is gone, so a mutation after shutdown is
+    /// refused rather than left unrecorded.
     fn reserve(&self, slots: usize) -> Result<Box<dyn ObjectSlots>, OutboxFull> {
-        Ok(Box::new(Outbox::reserve(self, slots)?))
+        let outbox = self.upgrade().ok_or(OutboxFull {
+            outbox: S::NAME,
+            admitted: 0,
+            limit: 0,
+            unit: "items",
+        })?;
+        Ok(Box::new(Outbox::reserve(&outbox, slots)?))
     }
 }
 

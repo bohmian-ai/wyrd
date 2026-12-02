@@ -1,3 +1,4 @@
+import type { CardTypes } from 'wyrd-ai';
 import { expect, test } from 'vitest';
 import {
   loadExecutionDiscovery,
@@ -1647,7 +1648,7 @@ test('Usage reads its month once and shows a refusal or outage as a problem, nev
       { start: '2026-11-04T00:00:00Z', source: 'traces', bytes: 3_000_000_000, rows: 10, objects: 0 },
       { start: '2026-11-04T00:00:00Z', source: 'custom_data', bytes: 1_000_000_000, rows: 5, objects: 0 }
     ],
-    totals: ['traces', 'logs', 'metrics', 'verification', 'gateway', 'custom_data', 'other_managed'].map((source) => ({
+    totals: (['traces', 'logs', 'metrics', 'verification', 'gateway', 'custom_data', 'other_managed'] as const).map((source) => ({
       source,
       bytes: source === 'traces' ? 3_000_000_000 : source === 'custom_data' ? 1_000_000_000 : 0,
       rows: 0,
@@ -1656,8 +1657,10 @@ test('Usage reads its month once and shows a refusal or outage as a problem, nev
     total_bytes: 4_000_000_000,
     provisional: true,
     freshness: { last_projected_at: '2026-11-24T13:24:00Z', pending_summaries: 2, oldest_pending_at: '2026-11-24T13:00:00Z' },
-    storage: { stored_bytes: 312_500_000, measured_at: '2026-11-24T13:30:00Z' }
-  };
+    storage: { stored_bytes: 312_500_000, standalone_bytes: 12_500_000, measured_at: '2026-11-24T13:30:00Z', provisional: true },
+    storage_period: { from: '2026-11-01T00:00:00Z', to: '2026-12-01T00:00:00Z', measured_through: '2026-11-24T13:30:00Z', standalone_byte_microseconds: '0', provisional: true },
+    estimate: null
+  } satisfies CardTypes.UsageReport;
   const requested: string[] = [];
   const answer = (status: number, body: unknown) => (path: string) => {
     requested.push(path);
@@ -1698,6 +1701,8 @@ test('Usage reads its month once and shows a refusal or outage as a problem, nev
     'date_utc,source,accepted_bytes\n2026-11-04,traces,3000000000\n2026-11-04,custom_data,1000000000\n'
   );
   expect(shown.getByTestId('retained-stored')).toHaveTextContent('0.31 GB');
+  // Current storage that may still change says so, as provisional ingress does.
+  expect(shown.getByTestId('retained-provisional')).toHaveTextContent('May still change');
   expect(shown.getByTestId('retained')).toHaveTextContent('312,500,000 bytes');
   // The accepted data storage holds and the compression are never inferred from ingress.
   expect(shown.getByTestId('retained').textContent?.match(/Not measured/g)).toHaveLength(2);

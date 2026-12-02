@@ -2326,7 +2326,7 @@ pub(crate) fn bind_object_inventory(
     bifrost: Option<&vala_bifrost_redux::storage::BifrostStorage>,
     outbox: &Arc<ScribeOutbox>,
 ) {
-    let stage: Arc<dyn wyrd_runtime::objects::ObjectStage> = Arc::new(Arc::downgrade(outbox));
+    let stage: Arc<dyn wyrd_runtime::objects::ObjectStage> = Arc::new(Arc::clone(outbox));
     storage.recorder().bind(Arc::clone(&stage));
     if let Some(bifrost) = bifrost {
         bifrost.recorder().bind(stage);

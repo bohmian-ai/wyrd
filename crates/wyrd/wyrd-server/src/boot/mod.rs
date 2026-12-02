@@ -966,7 +966,7 @@ pub async fn compose_bifrost(
     // application state is assembled.
     bifrost_storage
         .recorder()
-        .bind(Arc::new(Arc::downgrade(&scribe_outbox)));
+        .bind(Arc::new(Arc::clone(&scribe_outbox)));
     let scribe = if let Some(parts) = scribe {
         let fragment_security_audit = Arc::new(
             crate::oracle::PostgresPeerSecurityAudit::try_new(

@@ -981,7 +981,7 @@ pub(crate) mod tests {
             },
         );
         let recorder = ObjectRecorder::default();
-        recorder.bind(Arc::new(Arc::downgrade(&outbox)));
+        recorder.bind(Arc::new(Arc::clone(&outbox)));
         let store = RecordedObjectStore::new(
             Arc::new(InMemory::new()),
             recorder,

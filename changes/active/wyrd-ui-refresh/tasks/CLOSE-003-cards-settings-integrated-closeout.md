@@ -387,7 +387,11 @@ boundaries, with pure logic tested once at its owner.
         - an injected failure gives one problem with six sections present
       - `collected_events_read_in_bounded_pages_over_http` (l.1811):
         - 52 sessions paged 50+2
-        - latest-event environment, first/last seen
+        - latest-event release and environment, first/last seen: the focus
+          session's earlier events are release `1.9.0`/production and its
+          latest is `1.10.0`/canary (both registered versions of the root
+          Service), and the summary shows `1.10.0`/canary, which the lexical
+          maxima (`1.9.0`, `production`) would not
         - cursor refused for another window or filter, a forged value, or the `limit` param
         - `page=/checkout` keeps whole sessions
         - a 53-event timeline is paged
@@ -455,9 +459,6 @@ boundaries, with pure logic tested once at its owner.
 
     Limitations:
     - Concurrency four is proven by source (`PERFORMANCE_READS`), not timing.
-    - Latest-event release cannot be told apart from the lexical maximum,
-      because the fixture registers one Service version. Environment proves the
-      same `last_value` rule.
     - UI panel isolation is proven by a component render and by the forged-cursor
       section failure. The TS test harness has no query-fault control, and
       adding one would widen its eight documented controls.

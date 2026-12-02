@@ -1797,7 +1797,7 @@ fn with(
 
 /// Sessions, a selected timeline, error groups and a group's occurrences
 /// each read fifty rows and continue with a cursor bound to their own read:
-/// a session's summary carries its latest event's environment and its
+/// a session's summary carries its latest event's release and environment and its
 /// observed first and last event, a page filter selects whole sessions,
 /// groups split exact type and message pairs with an estimated session
 /// count, and a direct link costs its sections' statements whatever the
@@ -1809,7 +1809,7 @@ fn with(
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires the repository-managed Postgres journey lifecycle"]
 async fn collected_events_read_in_bounded_pages_over_http() {
-    let (deployment, rum, release) = registered().await;
+    let (deployment, rum, _) = registered().await;
     let root = deployment.admin_root().clone();
     rum.put_application(
         &storefront(),
@@ -1820,6 +1820,25 @@ async fn collected_events_read_in_bounded_pages_over_http() {
     )
     .await
     .expect("canary registers");
+    // The latest release, 1.10.0, sorts lexically below the earlier 1.9.0.
+    let (earlier_release, latest_release) = ("1.9.0", "1.10.0");
+    let cards = deployment.cards().await;
+    let dir = tempfile::tempdir().expect("card directory creates");
+    for version in [earlier_release, latest_release] {
+        let path = dir.path().join(format!("service-{version}.yaml"));
+        std::fs::write(
+            &path,
+            format!(
+                "apiVersion: wyrd/v1\nkind: Service\nmetadata:\n  name: {}\n  version: {version}\nspec:\n  components: []\n",
+                root.name
+            ),
+        )
+        .expect("card writes");
+        cards
+            .declare_from_path(&path)
+            .await
+            .expect("release registers");
+    }
     let at = Utc::now().trunc_subsecs(6);
     let earlier = at - Duration::minutes(10);
     let (focus, long) = (Uuid::now_v7(), Uuid::now_v7());
@@ -1858,7 +1877,7 @@ async fn collected_events_read_in_bounded_pages_over_http() {
             error_of("Error", &format!("boom {each:02}")),
         ));
     }
-    rum.ingest(&storefront(), &batch(&release, events))
+    rum.ingest(&storefront(), &batch(earlier_release, events))
         .await
         .expect("ingests");
     let last = at + Duration::seconds(1);
@@ -1866,7 +1885,10 @@ async fn collected_events_read_in_bounded_pages_over_http() {
         &storefront(),
         &RumBatch {
             environment: "canary".to_owned(),
-            ..batch(&release, vec![event(focus, 4, last, view_of("/home"))])
+            ..batch(
+                latest_release,
+                vec![event(focus, 4, last, view_of("/home"))],
+            )
         },
     )
     .await
@@ -1889,7 +1911,10 @@ async fn collected_events_read_in_bounded_pages_over_http() {
         summary.environment, "canary",
         "the latest event's environment, not the lexical maximum"
     );
-    assert_eq!(summary.release, release);
+    assert_eq!(
+        summary.release, latest_release,
+        "the latest event's release, not the lexical maximum"
+    );
     assert_eq!(
         (summary.first_seen, summary.last_seen),
         (at, last),

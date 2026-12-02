@@ -1830,27 +1830,26 @@ impl BifrostCatalog {
     /// fingerprint are derived from it, and the follower re-derives the same
     /// schema after resolution, so a caller that guesses either one is rejected.
     ///
+    /// It is the Arrow form of the current definition's Iceberg schema, the
+    /// same conversion the scan provider applies, so it answers from this
+    /// node's cached registration and definition and issues no statement
+    /// while both are warm. A caller holding a newer fingerprint evicts the
+    /// definition with [`Self::evict_current_definition`] and asks again.
+    ///
     /// # Errors
-    /// Returns a catalog error when the tenant does not own the registration or
-    /// the physical provider cannot be built.
+    /// Returns [`BifrostCatalogError::TableNotFound`] when the tenant does not
+    /// own the registration, and a catalog error when the current definition
+    /// cannot be loaded or its schema has no Arrow form.
     pub async fn assignment_schema(
         &self,
         table: &TableRef,
         tenant: DataTenantId,
     ) -> Result<SchemaRef, BifrostCatalogError> {
-        // Schema only: the provider is built from the loaded metadata document
-        // and dropped here, so this path opens no snapshot object.
-        let fqn = table.fqn();
-        let Some(_row) = self.lookup_table_row(&fqn, tenant).await? else {
-            return Err(BifrostCatalogError::TableNotFound(fqn));
-        };
-        let binding = TenantTableBinding::resolve((tenant, table.clone()))
-            .map_err(|error| BifrostCatalogError::InvalidBinding(error.to_string()))?;
-        let iceberg_table = self.catalog.load_table(&binding.table_ident()).await?;
-        let provider = IcebergStaticTableProvider::try_new_from_table(iceberg_table)
-            .await
-            .map_err(provider_error)?;
-        Ok(datafusion::datasource::TableProvider::schema(&provider))
+        self.registration(table, tenant).await?;
+        let definition = self.current_definition(table, tenant).await?;
+        Ok(Arc::new(iceberg::arrow::schema_to_arrow_schema(
+            &definition.schema,
+        )?))
     }
 
     /// List registrations visible under the exact tenant RLS bind.

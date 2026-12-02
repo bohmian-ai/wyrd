@@ -418,21 +418,9 @@ pub struct ScribeTailResolver<T = FetchLiveTailService> {
 
 /// Closed Scribe schema source separating production catalog IO from unit fixtures.
 enum ScribeSchemaSource {
-    /// Shared tenant-qualified production catalog, and the last schema it
-    /// returned for each tenant's table.
-    ///
-    /// A cached schema is used only while its fingerprint equals the one the
-    /// signed assignment carries, so a schema change reloads from the
-    /// catalog. Without it every hot query paid a registration read and an
-    /// Iceberg metadata load just to rebuild an unchanged schema.
-    // ponytail: one entry per tenant table ever queried, never evicted; bound
-    // it if registrations churn.
-    Catalog {
-        /// Shared tenant-qualified production catalog.
-        catalog: Arc<BifrostCatalog>,
-        /// Last catalog schema of each tenant's table.
-        schemas: std::sync::RwLock<HashMap<(DataTenantId, TableRef), SchemaRef>>,
-    },
+    /// Shared tenant-qualified production catalog, whose cached current
+    /// definition answers warm resolutions without a statement.
+    Catalog(Arc<BifrostCatalog>),
     /// Focused unit-test schema with no external catalog.
     #[cfg(test)]
     Fixed(arrow::datatypes::SchemaRef),
@@ -456,10 +444,7 @@ impl ScribeTailResolver<FetchLiveTailService> {
     ) -> Self {
         Self {
             tail,
-            schema_source: ScribeSchemaSource::Catalog {
-                catalog,
-                schemas: std::sync::RwLock::default(),
-            },
+            schema_source: ScribeSchemaSource::Catalog(catalog),
             partitioning,
         }
     }
@@ -749,30 +734,25 @@ where
         ))
         .map_err(|_| "Scribe tenant/table binding is invalid".to_owned())?;
         let full_schema = match &self.schema_source {
-            ScribeSchemaSource::Catalog { catalog, schemas } => {
-                let key = (
-                    assignment.binding.tenant_id,
-                    assignment_table(&assignment.binding)?,
-                );
-                let cached = schemas
-                    .read()
-                    .ok()
-                    .and_then(|schemas| schemas.get(&key).cloned())
-                    .filter(|schema| {
-                        super::assignment_schema_fingerprint(schema.as_ref())
-                            == assignment.schema_fingerprint
-                    });
-                if let Some(schema) = cached {
+            ScribeSchemaSource::Catalog(catalog) => {
+                let (tenant, table) = (binding.tenant, &binding.table_ref);
+                let failed = |_| "authenticated Scribe schema resolution failed".to_owned();
+                let schema = catalog
+                    .assignment_schema(table, tenant)
+                    .await
+                    .map_err(failed)?;
+                // A leader that planned a version this node has not heard of
+                // yet signs a different fingerprint: reload it once.
+                if super::assignment_schema_fingerprint(schema.as_ref())
+                    == assignment.schema_fingerprint
+                {
                     schema
                 } else {
-                    let schema = catalog
-                        .assignment_schema(&key.1, key.0)
+                    catalog.evict_current_definition(table, tenant);
+                    catalog
+                        .assignment_schema(table, tenant)
                         .await
-                        .map_err(|_| "authenticated Scribe schema resolution failed".to_owned())?;
-                    if let Ok(mut schemas) = schemas.write() {
-                        schemas.insert(key, Arc::clone(&schema));
-                    }
-                    schema
+                        .map_err(failed)?
                 }
             }
             #[cfg(test)]

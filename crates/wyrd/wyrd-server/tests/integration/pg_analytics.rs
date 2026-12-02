@@ -2552,3 +2552,85 @@ async fn family_mode_aggregates_one_service_name_across_versions() {
         "an exact-version reader gains no family read: {refused}"
     );
 }
+
+/// A family Query run that its caller abandons stops on the server, and one
+/// nobody abandons ends by its deadline: the self cross join of a family's
+/// six spans fourteen times never finishes, so the running list proves both.
+///
+/// # Panics
+/// Panics when seeding or a route fails, the abandoned run stays listed, or
+/// the unattended run outlives its deadline.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_abandoned_or_overdue_family_run_stops_on_the_server() {
+    let server = WyrdTestServer::start_bound()
+        .await
+        .expect("test server starts");
+    server
+        .ensure_traces_spans_table_for_test(server.data_tenant_id())
+        .await
+        .expect("traces table provisions");
+    let (_, alice) = user(&server, "fc-alice", &["admin"]).await;
+    write_service_spans(&server, &alice, ("checkout", "1.0.0"), &[2, 5, 1]).await;
+    write_service_spans(&server, &alice, ("checkout", "2.0.0"), &[2, 5, 1]).await;
+    let joined = (0..14)
+        .map(|at| format!("bifrost.traces.spans s{at}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let run = json!({
+        "target": {"definition": {"kind": "query", "spec": {"sql": format!("SELECT count(*) AS n FROM {joined}"), "parameters": []}}},
+        "selections": {"range": {"last": "1h"}, "service": "checkout"},
+        "family": true
+    });
+    let running = || async {
+        let (status, listed) = send(&server, &alice, Method::GET, "/v1/query/running", None).await;
+        assert_eq!(status, StatusCode::OK, "{listed}");
+        listed["queries"].as_array().expect("queries").len()
+    };
+
+    // Abandoned: the request future is dropped a second into the join, so
+    // the run is computing rather than waiting on admission or a scan.
+    let abandoned = send(
+        &server,
+        &alice,
+        Method::POST,
+        "/v1/analytics/execute",
+        Some(run.clone()),
+    );
+    tokio::select! {
+        _ = abandoned => panic!("the cross join answered"),
+        () = async {
+            while running().await == 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        } => {}
+    }
+    let stopped = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while running().await > 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+    })
+    .await;
+    assert!(stopped.is_ok(), "the abandoned family run is still running");
+
+    // Overdue: the run ends by its 30 s deadlines, never later. The edge's
+    // request timeout and the read deadline are both 30 s; whichever ends
+    // it, no result arrives.
+    let answered = tokio::time::timeout(
+        std::time::Duration::from_secs(40),
+        send(
+            &server,
+            &alice,
+            Method::POST,
+            "/v1/analytics/execute",
+            Some(run),
+        ),
+    )
+    .await;
+    let (status, body) = answered.expect("the family run outlived its deadline");
+    assert!(
+        status == StatusCode::GATEWAY_TIMEOUT || body["outcome"]["state"] == "failed",
+        "{status} {body}"
+    );
+    assert_eq!(running().await, 0, "the overdue run is still running");
+}

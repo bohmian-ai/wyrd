@@ -470,26 +470,76 @@ boundaries, with pure logic tested once at its owner.
      registers 2.1.0 (stat 6). Removing every chart saves an empty layout; reopened
      it runs one statement and one execution (`:7607`).
      `mise exec -- scripts/postgres/with-test-postgres.sh -- env WYRD_UI_INTEGRATION=1 pnpm --dir crates/wyrd/wyrd-server/wyrd-ui test src/lib/ui-pages.integration.test.ts -t 'a Service Charts tab reads its Service name'`
-     → every step above passes; the journey fails at its last step, `:7610`
-     (see below).
+     → 1 passed, including the family-path Cancel step (`:7610`), after the
+     Oracle fix below (it failed at that step before).
    - Pre-fix failures observed: the first Charts run read the sign-in Home
      execution as the starters (fixed by clearing the tap); the refusal code is
      the BFF's safe `WYRD_SPEC_404_NOT_FOUND`, not the server's registry code.
    - Removed: `BUILT_INS`, `METRICS`, `chartsDefinitions`, `scopedSelections`,
      `metricCharts`, `costTotal`, custom-metrics and cost UI, the exact
      `service_uid` Query handoff and the preview `scope` input.
-   - **Open (BLOCKED step):** cancelling Query on the family path does not
-     stop the server execution. The inherited cancel step (`:7610`) runs a
-     14-way self cross join of the family's spans; after `■ Cancel` the query
-     stays `admitted` with `cancellationRequested: false` past its 30 s
-     deadline. An A/B against the server with a raw aborted request: exact
-     scope disappears from `running()` in 0.5–1 s, family scope is still there
-     after 15 s. Neither completes within 40 s when not aborted, so the deadline
-     is not enforced for either. Logical and physical planning are identical
-     (one file group each side, 5.7 ms at 14 joins). The likely cause is that
-     this execution never yields, which depends on the shape of the data, so
-     drop and deadline only take effect at a yield. That fix belongs in Oracle
-     execution (cooperative yielding, deadline enforcement), not in this stream.
+   - **Diagnosis: family-path Cancel and the missed deadline.**
+     - Symptom: after `■ Cancel` on `/query?service_name=chart-desk` (`:7610`)
+       the 14-way self cross join stayed in `bifrost.running()` (`admitted`,
+       `cancellationRequested: false`) past its 30 s deadline; not aborted,
+       no run answered within 40 s.
+     - Evidence: owner repro
+       `pg_analytics::an_abandoned_or_overdue_family_run_stops_on_the_server`
+       (`crates/wyrd/wyrd-server/tests/integration/pg_analytics.rs`), run with
+       `WYRD_LOG=info,vala_bifrost_redux=debug,wyrd_server=debug`: the second
+       (overdue) run logged nothing after Scribe tail capture and the test's
+       own 40 s `timeout` never fired; nextest reported SLOW >600 s and it was
+       killed at about 11 min while governor ticks and Forge passes kept
+       running. The diagnostician's re-run found only the test thread busy,
+       sampled in `datafusion_physical_plan::joins::cross_join::build_batch`.
+       The first (abandoned) leg passed only because it was dropped before
+       the join started computing.
+     - Cause: Oracle races its read deadline and the caller's cancellation
+       against `batches.next()` (`settle_attempt_output`,
+       `next_query_stream_event`, `ResultCollector::consume`); those selects
+       act only when the poll returns `Pending`. `DataFusion` makes only leaf
+       scans cooperative (`EnsureCooperative`); once they are drained,
+       `CrossJoinStream` emits batches from memory and is always ready, so the
+       `AggregateExec` above consumes the whole join inside one poll that
+       never returns. Deadline, cancellation and the dropped request future
+       never get control. It depends on the plan shape (a join whose output
+       outlasts its scans), not on family scope; the exact-scope browser A/B
+       cancelled because it was cancelled before the join was computing.
+     - Fix site: the Oracle session template (`vala-bifrost-redux`
+       `oracle/session.rs`), which every Oracle planning session, interactive
+       and analytical, is cloned from. `YieldingJoins` wraps every join
+       (`CrossJoinExec`, `NestedLoopJoinExec`, `HashJoinExec`,
+       `SortMergeJoinExec`, `SymmetricHashJoinExec`) in `DataFusion`'s
+       `CooperativeExec`, so a join spends the tokio task budget and returns
+       `Pending` when it is spent; results are unchanged and the wrapper is a
+       built-in proto node, so follower fragments keep it. Other callers
+       checked, all through `laned_execution`/`laned_batches`: `BoundedQuery`
+       (analytics execute, dashboards, the agent `bifrost.query` tool), the
+       gate `/v1/query` stream, Verifier and Drift reads, follower fragments.
+       They shared the defect and gain the same yields. The distributed
+       planner's join downcasts (`insert_broadcast`, `recursion`) see the join
+       below the wrapper, and Oracle's profile walks recurse through it.
+     - Diagnostician (fresh, read-only; given only the failing command, the
+       trace and the diff): same cause and fix site; called it a local fix,
+       not a redesign; preferred the Oracle rule to a fork patch of each
+       operator; listed the same callers; asked that the abandoned leg be
+       proven while the run is computing.
+     - Regression tests: `oracle::session::tests::an_endless_join_yields_to_a_timeout`
+       (a 200 ms timeout around a 14-way join elapses; without the rule it
+       held its thread for the 30 s guard and failed);
+       `mise exec -- cargo nextest run --locked -p vala-bifrost-redux --lib -E 'test(=oracle::session::tests::an_endless_join_yields_to_a_timeout)'`
+       → 1 passed. The server repro now drops the request a second into the
+       join and requires the run to leave `running()` within 5 s, then
+       requires an unattended run to end within 40 s with no result:
+       `mise exec -- scripts/postgres/with-test-postgres.sh -- bash -lc "mise run db:migrate:all:inner && cargo nextest run --locked -p wyrd-server --test integration -E 'test(/pg_analytics::(an_abandoned_or_overdue|home_points|family_mode|service_charts_and|unsaved_definitions|an_associated_save)/)'"`
+       → 6 passed (the repro in 35.5 s). The whole Oracle crate:
+       `... cargo nextest run --locked -p vala-bifrost-redux --lib` under
+       test Postgres → 1054 passed. `mise run fmt`, `mise run lints` clean.
+     - Observed, not changed: the overdue analytics run ends with the edge's
+       `WYRD_SERVER_504_REQUEST_TIMEOUT`, not a failed panel outcome, because
+       `/v1/analytics/execute` is not a staged edge route and the edge's 30 s
+       request timeout starts before the 30 s read deadline. No late result
+       reaches the caller either way.
 
 6. **Read accepted ingress and retained storage.** As a usage-only member, select
    each supported month and switch chart/table, legend and CSV. The existing fixed

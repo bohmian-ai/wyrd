@@ -1174,14 +1174,16 @@ async fn typed_builtin_payloads_are_queryable() -> Result<(), ServerJourneyError
 
 /// Every built-in and a dynamic table share one attribution envelope.
 ///
-/// Each of the ten freshly provisioned built-ins describes, through the
-/// public HTTP route, exactly `subject_card_uid` then `run_id` as writer
-/// correlation inputs, its declared ledger layout as the resolved layout, and
-/// the six shared dimensions once each as nullable text, with no managed or
+/// Each freshly provisioned built-in describes, through the public HTTP
+/// route, exactly `subject_card_uid` then `run_id` as writer correlation
+/// inputs, its declared ledger layout as the resolved layout, and the six
+/// shared dimensions once each as nullable text, except
+/// `bifrost.system.usage_hourly`, which declares none, with no managed or
 /// retired `card_uid`/`owner_card_uid` name among its own fields. A dynamic
 /// table describes its two declared fields and the same correlation inputs,
-/// and no shared dimension. All eleven tables plan a read of the seven managed
-/// columns, and the dynamic table refuses a read of a shared dimension.
+/// and no shared dimension. Every table but the System-only
+/// `bifrost.system.query_profiles` plans a read of the managed columns, and
+/// the dynamic table refuses a read of a shared dimension.
 /// Rows written by three producers carry their own origin: a verification
 /// result names its binding owner as workload and its subject Card, written
 /// by the tenant SYSTEM principal; a gateway call stores its own request as
@@ -1251,6 +1253,11 @@ async fn system_and_dynamic_tables_share_attribution() -> Result<(), ServerJourn
             &description.physical_layout,
             &(table.physical_layout)(),
         )?;
+        let dimensions = if fqn == "bifrost.system.usage_hourly" {
+            Vec::new()
+        } else {
+            vec![(wyrd_spec::vala::api::DataTypeSpec::Utf8, true)]
+        };
         for dimension in SHARED_DIMENSIONS {
             let declared: Vec<_> = description
                 .user_fields
@@ -1258,11 +1265,7 @@ async fn system_and_dynamic_tables_share_attribution() -> Result<(), ServerJourn
                 .filter(|field| field.name == dimension)
                 .map(|field| (field.data_type.clone(), field.nullable))
                 .collect();
-            expect_eq(
-                &format!("{fqn} {dimension}"),
-                &declared,
-                &vec![(wyrd_spec::vala::api::DataTypeSpec::Utf8, true)],
-            )?;
+            expect_eq(&format!("{fqn} {dimension}"), &declared, &dimensions)?;
         }
         if let Some(field) = description.user_fields.iter().find(|field| {
             is_managed_column(&field.name) || ["card_uid", "owner_card_uid"].contains(&&*field.name)
@@ -1295,7 +1298,12 @@ async fn system_and_dynamic_tables_share_attribution() -> Result<(), ServerJourn
         .map(|column| column.field.name)
         .collect::<Vec<_>>()
         .join(", ");
-    for fqn in &fqns {
+    // Oracle refuses a direct query of executed query profiles to all but the
+    // System principal, so that table's envelope is only described.
+    for fqn in fqns
+        .iter()
+        .filter(|fqn| *fqn != "bifrost.system.query_profiles")
+    {
         journey
             .rows(format!("SELECT {managed} FROM {fqn} LIMIT 1"))
             .await
@@ -5252,7 +5260,7 @@ async fn listener_loss_disables_cache_before_reconnect() -> Result<(), ServerJou
     let listeners: Vec<i32> = sqlx::query_scalar(
         "SELECT pid FROM pg_stat_activity WHERE datname = current_database() AND query = $1",
     )
-    .bind(format!("LISTEN \"{CHANNEL}\""))
+    .bind(format!("LISTEN \"{CHANNEL}\";"))
     .fetch_all(&superuser)
     .await?;
     expect_eq("listener backends", &listeners.len(), &1)?;
@@ -7030,6 +7038,8 @@ struct StoredBlooms {
 impl StoredBlooms {
     /// Walk `root` and total the Bloom filters of every Parquet file, apart
     /// for the audit log, whose writes follow reads rather than the writers.
+    /// `bifrost.storage.objects` files, the server's record of every object
+    /// written, are neither and are skipped.
     ///
     /// Returns the eight writer tables' total, then the audit log's.
     ///
@@ -7048,6 +7058,7 @@ impl StoredBlooms {
                 if path
                     .extension()
                     .is_none_or(|extension| extension != "parquet")
+                    || path.to_string_lossy().contains("/storage/objects/")
                 {
                     continue;
                 }

@@ -19,8 +19,9 @@ use wyrd_spec::ids::{RumApplicationName, RumSourceArtifactId};
 use wyrd_spec::rum::{
     MAX_BATCH_BYTES, MAX_SOURCE_MAP_BYTES, RumApplication, RumApplicationList, RumApplicationPage,
     RumApplicationWrite, RumBatch, RumBatchReceipt, RumContractError, RumErrorDetail,
-    RumErrorGroupList, RumExplorer, RumExplorerQuery, RumPerformance, RumRange, RumSessionList,
-    RumSessionTimeline, RumSourceArtifact, RumSourceArtifactIdentity, RumSourceArtifactList,
+    RumErrorGroupList, RumExplorer, RumExplorerQuery, RumPageQuery, RumPerformance, RumRange,
+    RumSessionList, RumSessionTimeline, RumSourceArtifact, RumSourceArtifactIdentity,
+    RumSourceArtifactList,
 };
 
 use super::service::{Rum, invalid};
@@ -351,15 +352,15 @@ pub(crate) async fn delete_source(
 #[utoipa::path(
     get,
     path = "/rum/applications/{name}/sessions",
-    params(("name" = String, Path, description = "Application name"), RumRange),
+    params(("name" = String, Path, description = "Application name"), RumPageQuery),
     responses(
         (status = 200, body = RumSessionList),
-        (status = 400, description = "Invalid range (WYRD_RUM_400_INVALID_REQUEST)", body = WyrdProblem, content_type = "application/problem+json"),
+        (status = 400, description = "Invalid range, page or cursor (WYRD_RUM_400_INVALID_REQUEST)", body = WyrdProblem, content_type = "application/problem+json"),
         (status = 403, description = "Service read and bifrost_query:read required (WYRD_PERMISSION_403_DENIED_RBAC)", body = WyrdProblem, content_type = "application/problem+json")
     ),
     tag = "RUM"
 )]
-/// `GET /v1/rum/applications/{name}/sessions`.
+/// `GET /v1/rum/applications/{name}/sessions`: one page of sessions, latest first.
 ///
 /// # Errors
 /// Returns validation, permission, or query errors.
@@ -368,7 +369,7 @@ pub(crate) async fn list_sessions(
     State(state): State<AppState>,
     caller: Caller,
     Path(name): Path<String>,
-    range: Result<Query<RumRange>, QueryRejection>,
+    range: Result<Query<RumPageQuery>, QueryRejection>,
 ) -> RumResult<Json<RumSessionList>> {
     let name = application(&name)?;
     let range = query(range)?;
@@ -383,7 +384,7 @@ pub(crate) async fn list_sessions(
     params(
         ("name" = String, Path, description = "Application name"),
         ("session_id" = Uuid, Path, description = "Session id"),
-        RumRange
+        RumPageQuery
     ),
     responses(
         (status = 200, body = RumSessionTimeline),
@@ -392,7 +393,8 @@ pub(crate) async fn list_sessions(
     ),
     tag = "RUM"
 )]
-/// `GET /v1/rum/applications/{name}/sessions/{session_id}`: one session's timeline.
+/// `GET /v1/rum/applications/{name}/sessions/{session_id}`: one page of one
+/// session's timeline.
 ///
 /// # Errors
 /// Returns not-found, permission, or query errors.
@@ -401,7 +403,7 @@ pub(crate) async fn get_session(
     State(state): State<AppState>,
     caller: Caller,
     Path((name, session_id)): Path<(String, Uuid)>,
-    range: Result<Query<RumRange>, QueryRejection>,
+    range: Result<Query<RumPageQuery>, QueryRejection>,
 ) -> RumResult<Json<RumSessionTimeline>> {
     let name = application(&name)?;
     let range = query(range)?;
@@ -415,7 +417,7 @@ pub(crate) async fn get_session(
 #[utoipa::path(
     get,
     path = "/rum/applications/{name}/errors",
-    params(("name" = String, Path, description = "Application name"), RumRange),
+    params(("name" = String, Path, description = "Application name"), RumPageQuery),
     responses(
         (status = 200, body = RumErrorGroupList),
         (status = 400, description = "Invalid range (WYRD_RUM_400_INVALID_REQUEST)", body = WyrdProblem, content_type = "application/problem+json"),
@@ -423,7 +425,8 @@ pub(crate) async fn get_session(
     ),
     tag = "RUM"
 )]
-/// `GET /v1/rum/applications/{name}/errors`: errors grouped by type and message.
+/// `GET /v1/rum/applications/{name}/errors`: one page of errors grouped by
+/// exact type and message.
 ///
 /// # Errors
 /// Returns validation, permission, or query errors.
@@ -432,7 +435,7 @@ pub(crate) async fn list_errors(
     State(state): State<AppState>,
     caller: Caller,
     Path(name): Path<String>,
-    range: Result<Query<RumRange>, QueryRejection>,
+    range: Result<Query<RumPageQuery>, QueryRejection>,
 ) -> RumResult<Json<RumErrorGroupList>> {
     let name = application(&name)?;
     let range = query(range)?;
@@ -490,7 +493,9 @@ pub(crate) async fn get_error(
     ),
     tag = "RUM"
 )]
-/// `GET /v1/rum/applications/{name}/performance`: Web Vitals and resource latency.
+/// `GET /v1/rum/applications/{name}/performance`: Web Vitals, their trends,
+/// slow pages and requests, and sampling; a failed section is named in
+/// `problems`.
 ///
 /// # Errors
 /// Returns validation, permission, or query errors.
@@ -519,8 +524,8 @@ pub(crate) async fn get_performance(
     ),
     tag = "RUM"
 )]
-/// `GET /v1/rum/explorer`: one application's requested view and open
-/// session or error, with the first selector page when asked, in one read;
+/// `GET /v1/rum/explorer`: one application's requested view, open error
+/// group, and open session or error, with the first selector page when asked, in one read;
 /// a refused section is named in `problems`.
 ///
 /// # Errors
@@ -532,5 +537,7 @@ pub(crate) async fn get_explorer(
     explorer: Result<Query<RumExplorerQuery>, QueryRejection>,
 ) -> RumResult<Json<RumExplorer>> {
     let explorer = query(explorer)?;
-    Ok(Json(Rum::new(&state).explorer(&caller, &explorer).await?))
+    Ok(Json(
+        Box::pin(Rum::new(&state).explorer(&caller, &explorer)).await?,
+    ))
 }

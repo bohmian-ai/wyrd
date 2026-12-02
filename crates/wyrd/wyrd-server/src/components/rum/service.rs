@@ -38,18 +38,21 @@ use wyrd_runtime::principal::{CardAttribution, PrincipalId};
 use wyrd_runtime::{Action, Permission, Resource};
 use wyrd_semver::VersionBlock;
 use wyrd_spec::DataTenantId;
+use wyrd_spec::analytics::ResolvedRange;
 use wyrd_spec::auth::CardPermissionScope;
 use wyrd_spec::envelope::CardKind;
 use wyrd_spec::error::WyrdError;
 use wyrd_spec::ids::{RumApplicationName, RumSourceArtifactId};
 use wyrd_spec::rum::{
-    MAX_SOURCE_MAP_BYTES, RumApplication, RumApplicationList, RumApplicationPage,
+    MAX_SOURCE_MAP_BYTES, RUM_PAGE_ROWS, RumApplication, RumApplicationList, RumApplicationPage,
     RumApplicationWrite, RumBatch, RumBatchReceipt, RumContractError, RumErrorDetail,
-    RumErrorGroup, RumErrorGroupList, RumEvent, RumEventBody, RumExplorer, RumExplorerQuery,
-    RumExplorerSection, RumExplorerTab, RumMappingStatus, RumPerformance, RumRange,
-    RumResolvedFrame, RumResourceSummary, RumSectionProblem, RumSessionList, RumSessionSummary,
-    RumSessionTimeline, RumSourceArtifact, RumSourceArtifactIdentity, RumSourceArtifactList,
-    RumStackFrame, RumStackMapping, RumStoredEvent, RumVitalName, RumVitalSummary,
+    RumErrorGroup, RumErrorGroupList, RumErrorOccurrence, RumErrorOccurrenceList, RumEvent,
+    RumEventBody, RumExplorer, RumExplorerQuery, RumExplorerSection, RumExplorerTab,
+    RumMappingStatus, RumPageQuery, RumPageSummary, RumPerformance, RumPerformanceProblem,
+    RumPerformanceSection, RumRange, RumResolvedFrame, RumResourceSummary, RumSampling,
+    RumSectionProblem, RumSessionList, RumSessionSummary, RumSessionTimeline, RumSourceArtifact,
+    RumSourceArtifactIdentity, RumSourceArtifactList, RumStackFrame, RumStackMapping,
+    RumStoredEvent, RumVitalName, RumVitalPoint, RumVitalSummary,
 };
 use wyrd_spec::storage::ObjectDetail;
 use wyrd_spec::vala::BifrostError;
@@ -67,7 +70,7 @@ use wyrd_storage::tenant_path;
 use super::source_map::{
     DECODE_PERMITS, SourceMap, admit, admitted, off_worker, parse_stack, url_path,
 };
-use super::sql::{EVENTS, RumSql};
+use super::sql::{EVENTS, RumSql, Statement};
 use crate::audit;
 use crate::components::auth::Caller;
 use crate::query::scheduled::ScheduledQueryCaller;
@@ -871,229 +874,119 @@ impl<'s> Rum<'s> {
         Ok(table.is_some())
     }
 
-    /// Runs `select` over `bifrost.rum.events` of `tenant` as its SYSTEM
-    /// principal granted only that table.
-    ///
-    /// # Errors
-    /// Returns query visibility unavailability when the tenant's SYSTEM
-    /// principal or read authority cannot resolve, or the query's own
-    /// error; a table not yet written reads as no batches.
-    async fn query(
-        &self,
-        tenant: DataTenantId,
-        sql: String,
-    ) -> Result<Vec<RecordBatch>, WyrdError> {
+    /// Where `tenant`'s event reads run: nowhere when the table is
+    /// unwritten, else under its SYSTEM principal granted only that table,
+    /// resolved once for every statement of one request.
+    async fn source(&self, tenant: DataTenantId, exists: bool) -> Source {
+        if !exists {
+            return Source::Unwritten;
+        }
         let read_failed = |error: &dyn std::fmt::Display| {
             tracing::warn!(%error, "RUM events cannot be read");
-            WyrdError::from(BifrostError::QueryVisibilityUnavailable)
+            Source::Unreadable
         };
-        let mut conn = self.state.registry_tenant_conn(tenant).await?;
-        let system = system_principal_id(&mut conn)
-            .await
-            .map_err(|error| read_failed(&error))?;
-        conn.commit().await.map_err(|error| read_failed(&error))?;
-        let table = [TableRef::new(BifrostNamespace::Rum, RumEventsTable::NAME)];
-        let read =
-            SystemReadAuthority::resolve(self.state, tenant, system.map(PrincipalId::new), &table)
-                .await
-                .map_err(|error| read_failed(&error))?;
-        let query = ScheduledQueryCaller::new(
-            self.state.clone(),
-            read.into_context(),
-            CancellationToken::new(),
-        );
-        let mut batches = Vec::new();
-        let run = query.run_with(
-            BifrostQueryRequest {
-                params: Vec::new(),
-                sql,
-                deadline_ms: Some(i64::try_from(self.budget().as_millis()).unwrap_or(i64::MAX)),
-                profile: false,
-                row_limit: None,
-            },
-            |batch| {
-                batches.push(batch);
-                Ok(())
-            },
-        );
-        match run.await {
-            Err(error) if error.code() == TABLE_NOT_FOUND => {}
-            Err(error) => return Err(error),
-            Ok(_) => {}
+        let mut conn = match self.state.registry_tenant_conn(tenant).await {
+            Ok(conn) => conn,
+            Err(error) => return read_failed(&error),
+        };
+        let system = match system_principal_id(&mut conn).await {
+            Ok(system) => system,
+            Err(error) => return read_failed(&error),
+        };
+        if let Err(error) = conn.commit().await {
+            return read_failed(&error);
         }
-        Ok(batches)
+        let table = [TableRef::new(BifrostNamespace::Rum, RumEventsTable::NAME)];
+        match SystemReadAuthority::resolve(self.state, tenant, system.map(PrincipalId::new), &table)
+            .await
+        {
+            Ok(read) => Source::Ready(Box::new(read)),
+            Err(error) => read_failed(&error),
+        }
     }
 
-    /// Sessions of application `name` in `range`, most recent first: one
-    /// grouped statement.
+    /// Validates `range`, authorizes `operation`'s event read of application
+    /// `name`, and returns its reads.
     ///
     /// # Errors
-    /// Returns `WYRD_RUM_400_INVALID_REQUEST` for an invalid range, the
-    /// errors of an event read, or query unavailability.
-    pub async fn sessions(
+    /// Returns `WYRD_RUM_400_INVALID_REQUEST` for an invalid range, or the
+    /// errors of [`Self::readable`].
+    async fn events(
         &self,
         caller: &Caller,
         name: &RumApplicationName,
         range: &RumRange,
+        operation: &str,
+    ) -> Result<(RumApplicationRow, Events<'_, 's>), WyrdError> {
+        range.validate().map_err(|error| invalid(&error))?;
+        let (application, exists) = self.readable(caller, name, operation).await?;
+        let events = Events {
+            rum: self,
+            sql: RumSql::new(application.application_id, range.clone()),
+            source: self.source(caller.data_tenant_id, exists).await,
+        };
+        Ok((application, events))
+    }
+
+    /// One page of application `name`'s sessions in the query's range,
+    /// latest first, optionally only those that viewed its page: one
+    /// grouped statement.
+    ///
+    /// # Errors
+    /// Returns `WYRD_RUM_400_INVALID_REQUEST` for an invalid range or
+    /// cursor, the errors of an event read, or query unavailability.
+    pub async fn sessions(
+        &self,
+        caller: &Caller,
+        name: &RumApplicationName,
+        query: &RumPageQuery,
     ) -> Result<RumSessionList, WyrdError> {
-        let limit = range.limit().map_err(|error| invalid(&error))?;
-        let (application, exists) = self.readable(caller, name, "rum.sessions.list").await?;
-        let sql = RumSql::new(application.application_id, range, limit);
-        self.sessions_of(caller.data_tenant_id, exists.then_some(&sql))
+        let (_, events) = self
+            .events(caller, name, &query.range(), "rum.sessions.list")
+            .await?;
+        events
+            .sessions(query.page.as_deref(), query.cursor.as_deref())
             .await
     }
 
-    /// The sessions `sql` selects, none when the event table is unwritten.
+    /// One page of one session's events in the query's range, in sequence
+    /// order: one bounded statement.
     ///
     /// # Errors
-    /// Returns query unavailability.
-    async fn sessions_of(
-        &self,
-        tenant: DataTenantId,
-        sql: Option<&RumSql>,
-    ) -> Result<RumSessionList, WyrdError> {
-        let mut sessions = Vec::new();
-        let Some(sql) = sql else {
-            return Ok(RumSessionList { sessions });
-        };
-        for batch in self.query(tenant, sql.sessions()).await? {
-            let columns = Columns(&batch);
-            for row in 0..batch.num_rows() {
-                sessions.push(RumSessionSummary {
-                    session_id: columns.uuid("session_id", row)?,
-                    started_at: columns.time("started_at", row)?,
-                    ended_at: columns.time("ended_at", row)?,
-                    release: columns.text("release", row)?.unwrap_or_default(),
-                    environment: columns.text("environment", row)?.unwrap_or_default(),
-                    views: columns.count("views", row)?,
-                    errors: columns.count("errors", row)?,
-                    events: columns.count("events", row)?,
-                    sample_rate: columns.float("sample_rate", row)?.unwrap_or(1.0),
-                });
-            }
-        }
-        Ok(RumSessionList { sessions })
-    }
-
-    /// One session's stored events in `range`, in sequence order: one
-    /// bounded statement.
-    ///
-    /// # Errors
-    /// Returns `WYRD_RUM_400_INVALID_REQUEST` for an invalid range,
-    /// `WYRD_RUM_404_NOT_FOUND` for a session with no events, the errors of
-    /// an event read, or query unavailability.
+    /// Returns `WYRD_RUM_400_INVALID_REQUEST` for an invalid range, cursor
+    /// or page filter, `WYRD_RUM_404_NOT_FOUND` for a session with no
+    /// events, the errors of an event read, or query unavailability.
     pub async fn timeline(
         &self,
         caller: &Caller,
         name: &RumApplicationName,
         session_id: Uuid,
-        range: &RumRange,
+        query: &RumPageQuery,
     ) -> Result<RumSessionTimeline, WyrdError> {
-        let limit = range.limit().map_err(|error| invalid(&error))?;
-        let (application, exists) = self.readable(caller, name, "rum.session.get").await?;
-        let sql = RumSql::new(application.application_id, range, limit);
-        self.timeline_of(caller.data_tenant_id, exists.then_some(&sql), session_id)
-            .await
+        sessions_only(query)?;
+        let (_, events) = self
+            .events(caller, name, &query.range(), "rum.session.get")
+            .await?;
+        events.timeline(session_id, query.cursor.as_deref()).await
     }
 
-    /// Session `session_id`'s events `sql` selects.
+    /// One page of application `name`'s errors in the query's range,
+    /// grouped by exact type and message: one grouped statement.
     ///
     /// # Errors
-    /// Returns `WYRD_RUM_404_NOT_FOUND` for a session with no events, or
-    /// query unavailability.
-    async fn timeline_of(
-        &self,
-        tenant: DataTenantId,
-        sql: Option<&RumSql>,
-        session_id: Uuid,
-    ) -> Result<RumSessionTimeline, WyrdError> {
-        let events = match sql {
-            Some(sql) => self.stored(tenant, sql.timeline(session_id)).await?,
-            None => Vec::new(),
-        };
-        if events.is_empty() {
-            return Err(not_found("session", &session_id.to_string()));
-        }
-        Ok(RumSessionTimeline { session_id, events })
-    }
-
-    /// The stored events `sql` selects.
-    ///
-    /// # Errors
-    /// Returns the errors of [`Self::query`], or query visibility
-    /// unavailability for a malformed `event` column.
-    async fn stored(
-        &self,
-        tenant: DataTenantId,
-        sql: String,
-    ) -> Result<Vec<RumStoredEvent>, WyrdError> {
-        let mut events = Vec::new();
-        for batch in self.query(tenant, sql).await? {
-            let columns = Columns(&batch);
-            let event = batch
-                .column_by_name("event")
-                .ok_or_else(|| columns.malformed("event"))?;
-            for row in 0..batch.num_rows() {
-                let value = variant_cell_to_json(event.as_ref(), row)
-                    .map_err(|_| columns.malformed("event"))?;
-                events.push(RumStoredEvent {
-                    event: serde_json::from_value(value).map_err(|_| columns.malformed("event"))?,
-                    release: columns.text("release", row)?.unwrap_or_default(),
-                    environment: columns.text("environment", row)?.unwrap_or_default(),
-                    sample_rate: columns.float("sample_rate", row)?.unwrap_or(1.0),
-                    ingested_at: columns.time("ingested_at", row)?,
-                });
-            }
-        }
-        Ok(events)
-    }
-
-    /// Errors of application `name` in `range`, grouped by type and message:
-    /// one grouped statement.
-    ///
-    /// # Errors
-    /// Returns `WYRD_RUM_400_INVALID_REQUEST` for an invalid range, the
-    /// errors of an event read, or query unavailability.
+    /// Returns `WYRD_RUM_400_INVALID_REQUEST` for an invalid range, cursor
+    /// or page filter, the errors of an event read, or query unavailability.
     pub async fn error_groups(
         &self,
         caller: &Caller,
         name: &RumApplicationName,
-        range: &RumRange,
+        query: &RumPageQuery,
     ) -> Result<RumErrorGroupList, WyrdError> {
-        let limit = range.limit().map_err(|error| invalid(&error))?;
-        let (application, exists) = self.readable(caller, name, "rum.errors.list").await?;
-        let sql = RumSql::new(application.application_id, range, limit);
-        self.error_groups_of(caller.data_tenant_id, exists.then_some(&sql))
-            .await
-    }
-
-    /// The error groups `sql` selects, none when the table is unwritten.
-    ///
-    /// # Errors
-    /// Returns query unavailability.
-    async fn error_groups_of(
-        &self,
-        tenant: DataTenantId,
-        sql: Option<&RumSql>,
-    ) -> Result<RumErrorGroupList, WyrdError> {
-        let mut groups = Vec::new();
-        let Some(sql) = sql else {
-            return Ok(RumErrorGroupList { groups });
-        };
-        for batch in self.query(tenant, sql.error_groups()).await? {
-            let columns = Columns(&batch);
-            for row in 0..batch.num_rows() {
-                groups.push(RumErrorGroup {
-                    error_type: columns.text("error_type", row)?.unwrap_or_default(),
-                    message: columns.text("message", row)?.unwrap_or_default(),
-                    count: columns.count("occurrences", row)?,
-                    sessions: columns.count("sessions", row)?,
-                    last_seen: columns.time("last_seen", row)?,
-                    latest_event_id: columns.uuid("latest_event_id", row)?,
-                });
-            }
-        }
-        Ok(RumErrorGroupList { groups })
+        sessions_only(query)?;
+        let (_, events) = self
+            .events(caller, name, &query.range(), "rum.errors.list")
+            .await?;
+        events.error_groups(query.cursor.as_deref()).await
     }
 
     /// One error occurrence in `range` with its stack mapping: one bounded
@@ -1115,15 +1008,12 @@ impl<'s> Rum<'s> {
         event_id: Uuid,
         range: &RumRange,
     ) -> Result<RumErrorDetail, WyrdError> {
-        let limit = range.limit().map_err(|error| invalid(&error))?;
-        let operation = "rum.error.get";
-        let (application, exists) = self.readable(caller, name, operation).await?;
-        let sql = RumSql::new(application.application_id, range, limit);
-        self.error_detail_of(caller, &application, exists.then_some(&sql), event_id)
+        let (application, events) = self.events(caller, name, range, "rum.error.get").await?;
+        self.error_detail_of(caller, &application, &events, event_id)
             .await
     }
 
-    /// Error `event_id` that `sql` selects, with its stack mapping.
+    /// Error `event_id` that `events` selects, with its stack mapping.
     ///
     /// # Errors
     /// Returns `WYRD_RUM_404_NOT_FOUND` for an unknown error event, or
@@ -1132,21 +1022,12 @@ impl<'s> Rum<'s> {
         &self,
         caller: &Caller,
         application: &RumApplicationRow,
-        sql: Option<&RumSql>,
+        events: &Events<'_, '_>,
         event_id: Uuid,
     ) -> Result<RumErrorDetail, WyrdError> {
         let operation = "rum.error.get";
         let name = &application.name;
-        let mut events = match sql {
-            Some(sql) => {
-                self.stored(caller.data_tenant_id, sql.error(event_id))
-                    .await?
-            }
-            None => Vec::new(),
-        };
-        let event = events
-            .pop()
-            .ok_or_else(|| not_found("error event", &event_id.to_string()))?;
+        let event = events.error(event_id).await?;
         let source_access = audit::authorize(
             self.state,
             caller,
@@ -1301,125 +1182,40 @@ impl<'s> Rum<'s> {
         Ok((status, frames))
     }
 
-    /// Web Vitals and resource latency of application `name` in `range`:
-    /// one statement, one scan of the range, whose rows are tagged by
-    /// section.
-    ///
-    /// A view's vital is its latest sample, so a vital updated several times
-    /// counts once, and its p75 is exact. Views whose browser cannot measure
-    /// a vital are reported apart from views that measured nothing, never as
-    /// zero. Sampling rates are listed up to [`wyrd_spec::rum::MAX_SAMPLE_RATES`], with
-    /// their full distinct count.
+    /// Browser performance of application `name` in `range`: seven
+    /// statements, at most four at a time, answered together once all
+    /// settle. A failed statement is named in `problems` and fails no other.
     ///
     /// # Errors
-    /// Returns `WYRD_RUM_400_INVALID_REQUEST` for an invalid range, the
-    /// errors of an event read, or query unavailability.
+    /// Returns `WYRD_RUM_400_INVALID_REQUEST` for an invalid range, or the
+    /// errors of authorizing an event read.
     pub async fn performance(
         &self,
         caller: &Caller,
         name: &RumApplicationName,
         range: &RumRange,
     ) -> Result<RumPerformance, WyrdError> {
-        let limit = range.limit().map_err(|error| invalid(&error))?;
-        let (application, exists) = self.readable(caller, name, "rum.performance.get").await?;
-        let sql = RumSql::new(application.application_id, range, limit);
-        self.performance_of(caller.data_tenant_id, exists.then_some(&sql))
-            .await
-    }
-
-    /// The performance summary `sql` selects, empty when the table is
-    /// unwritten.
-    ///
-    /// # Errors
-    /// Returns query unavailability, or query visibility unavailability for
-    /// a row of an unknown section.
-    async fn performance_of(
-        &self,
-        tenant: DataTenantId,
-        sql: Option<&RumSql>,
-    ) -> Result<RumPerformance, WyrdError> {
-        let mut performance = RumPerformance {
-            vitals: RumVitalName::ALL
-                .iter()
-                .map(|vital| RumVitalSummary {
-                    name: *vital,
-                    unit: vital.unit(),
-                    views: 0,
-                    supported_views: 0,
-                    total_views: 0,
-                    p75: None,
-                })
-                .collect(),
-            resources: Vec::new(),
-            sample_rates: Vec::new(),
-            sample_rate_count: 0,
-        };
-        let Some(sql) = sql else {
-            return Ok(performance);
-        };
-        let mut supported = [0_u64; 3];
-        let mut total = 0;
-        let mut measured: HashMap<String, (u64, Option<f64>)> = HashMap::new();
-        for batch in self.query(tenant, sql.performance()).await? {
-            let columns = Columns(&batch);
-            for row in 0..batch.num_rows() {
-                match columns.text("section", row)?.as_deref() {
-                    Some("vital") => {
-                        if let Some(name) = columns.text("name", row)? {
-                            measured.insert(
-                                name,
-                                (columns.count("n", row)?, columns.float("p75", row)?),
-                            );
-                        }
-                    }
-                    Some("view") => {
-                        total = columns.count("n", row)?;
-                        for (index, column) in ["lcp", "inp", "cls"].into_iter().enumerate() {
-                            supported[index] = columns.count(column, row)?;
-                        }
-                        performance.sample_rate_count = columns.count("rates", row)?;
-                        if let Some(rate) = columns.float("sample_rate", row)? {
-                            performance.sample_rates.push(rate);
-                        }
-                    }
-                    Some("resource") => performance.resources.push(RumResourceSummary {
-                        url: columns.text("name", row)?.unwrap_or_default(),
-                        method: columns.text("method", row)?.unwrap_or_default(),
-                        count: columns.count("n", row)?,
-                        failures: columns.count("failures", row)?,
-                        p75_ms: columns.float("p75", row)?.unwrap_or_default(),
-                    }),
-                    _ => return Err(columns.malformed("section")),
-                }
-            }
-        }
-        performance.sample_rates.sort_by(f64::total_cmp);
-        performance
-            .resources
-            .sort_by(|left, right| right.p75_ms.total_cmp(&left.p75_ms));
-        for (index, summary) in performance.vitals.iter_mut().enumerate() {
-            summary.total_views = total;
-            summary.supported_views = supported[index];
-            if let Some((count, p75)) = measured.get(summary.name.as_str()) {
-                (summary.views, summary.p75) = (*count, *p75);
-            }
-        }
-        Ok(performance)
+        let (_, events) = self
+            .events(caller, name, range, "rum.performance.get")
+            .await?;
+        Ok(events.performance().await)
     }
 
     /// One explorer read: the application (named, or the caller's first
     /// readable one), the first selector page when asked, the requested
-    /// view, and the open error or else session, from one shared
-    /// application lookup and catalog lookup.
+    /// view, the open error group's occurrences, and the open error or else
+    /// session, from one shared application lookup, catalog lookup and read
+    /// authority.
     ///
     /// The selector page and the selected application are one statement.
     /// Each section authorizes and audits its own event read and runs
     /// beside the others; a refused or failed section is named in
     /// `problems` and never fails the rest. A missing or refused
-    /// application reads no section.
+    /// application reads no section, and an unrequested section reads
+    /// nothing.
     ///
     /// # Errors
-    /// Returns `WYRD_RUM_400_INVALID_REQUEST` for an invalid range, or
+    /// Returns `WYRD_RUM_400_INVALID_REQUEST` for an invalid query, or
     /// storage unavailability when the application lookup or the Bifrost
     /// catalog cannot answer.
     pub async fn explorer(
@@ -1427,14 +1223,14 @@ impl<'s> Rum<'s> {
         caller: &Caller,
         query: &RumExplorerQuery,
     ) -> Result<RumExplorer, WyrdError> {
-        let range = query.range();
-        let limit = range.limit().map_err(|error| invalid(&error))?;
+        query.validate().map_err(|error| invalid(&error))?;
         let mut answer = RumExplorer {
             applications: None,
             application: None,
             sessions: None,
             errors: None,
             performance: None,
+            occurrences: None,
             timeline: None,
             error: None,
             problems: Vec::new(),
@@ -1477,67 +1273,148 @@ impl<'s> Rum<'s> {
             }
         };
         answer.application = Some(Self::view(row.clone())?);
-        let table = self.event_table(caller).await?;
-        let sql = RumSql::new(row.application_id, &range, limit);
-        let tenant = caller.data_tenant_id;
-        let readable = |operation: &str| {
-            self.authorize_events(caller, table.as_ref(), operation)
-                .map(|exists| exists.then_some(&sql))
+        let detail = match (query.error, query.session) {
+            (Some(_), _) => Some((RumExplorerSection::Error, "rum.error.get")),
+            (None, Some(_)) => Some((RumExplorerSection::Timeline, "rum.session.get")),
+            (None, None) => None,
         };
+        let requested = [
+            query.tab.map(|tab| match tab {
+                RumExplorerTab::Sessions => (RumExplorerSection::Sessions, "rum.sessions.list"),
+                RumExplorerTab::Errors => (RumExplorerSection::Errors, "rum.errors.list"),
+                RumExplorerTab::Performance => {
+                    (RumExplorerSection::Performance, "rum.performance.get")
+                }
+            }),
+            query
+                .group()
+                .map(|_| (RumExplorerSection::Occurrences, "rum.errors.list")),
+            detail,
+        ];
+        if requested.iter().all(Option::is_none) {
+            return Ok(answer);
+        }
+        let table = self.event_table(caller).await?;
+        // Each requested section's own authorization, audited under its operation.
+        let [view, group, detail] = requested.map(|section| {
+            section.map(|(section, operation)| {
+                (
+                    section,
+                    self.authorize_events(caller, table.as_ref(), operation),
+                )
+            })
+        });
+        let authorized = [&view, &group, &detail]
+            .into_iter()
+            .flatten()
+            .any(|(_, allowed)| allowed.is_ok());
+        let events = Events {
+            rum: self,
+            sql: RumSql::new(row.application_id, query.range()),
+            source: if authorized {
+                self.source(caller.data_tenant_id, table.is_some()).await
+            } else {
+                Source::Unwritten
+            },
+        };
+        let events = &events;
         let view = async {
-            match query.tab {
-                None => (None, None, None),
-                Some(RumExplorerTab::Sessions) => {
-                    let read = match readable("rum.sessions.list") {
-                        Ok(sql) => self.sessions_of(tenant, sql).await,
-                        Err(error) => Err(error),
-                    };
-                    (Some(read), None, None)
+            let (section, allowed) = view?;
+            let read = match allowed {
+                Err(error) => Err(error),
+                Ok(_) => match section {
+                    RumExplorerSection::Sessions => events
+                        .sessions(query.page.as_deref(), query.cursor.as_deref())
+                        .await
+                        .map(View::Sessions),
+                    RumExplorerSection::Errors => events
+                        .error_groups(query.cursor.as_deref())
+                        .await
+                        .map(View::Errors),
+                    _ => Ok(View::Performance(events.performance().await)),
+                },
+            };
+            Some((section, read))
+        };
+        let group = async {
+            let (_, allowed) = group?;
+            let (error_type, message) = query.group()?;
+            Some(match allowed {
+                Err(error) => Err(error),
+                Ok(_) => {
+                    events
+                        .occurrences(error_type, message, query.occurrence_cursor.as_deref())
+                        .await
                 }
-                Some(RumExplorerTab::Errors) => {
-                    let read = match readable("rum.errors.list") {
-                        Ok(sql) => self.error_groups_of(tenant, sql).await,
-                        Err(error) => Err(error),
-                    };
-                    (None, Some(read), None)
-                }
-                Some(RumExplorerTab::Performance) => {
-                    let read = match readable("rum.performance.get") {
-                        Ok(sql) => self.performance_of(tenant, sql).await,
-                        Err(error) => Err(error),
-                    };
-                    (None, None, Some(read))
-                }
-            }
+            })
         };
         let detail = async {
-            match (query.error, query.session) {
-                (Some(event_id), _) => {
-                    let read = match readable("rum.error.get") {
-                        Ok(sql) => self.error_detail_of(caller, &row, sql, event_id).await,
-                        Err(error) => Err(error),
-                    };
-                    (None, Some(read))
-                }
-                (None, Some(session_id)) => {
-                    let read = match readable("rum.session.get") {
-                        Ok(sql) => self.timeline_of(tenant, sql, session_id).await,
-                        Err(error) => Err(error),
-                    };
-                    (Some(read), None)
-                }
-                (None, None) => (None, None),
+            let (_, allowed) = detail?;
+            if let Err(error) = allowed {
+                return Some(match query.error {
+                    Some(_) => (Err(error), None),
+                    None => (Ok(None), Some(Err(error))),
+                });
             }
+            Some(match (query.error, query.session) {
+                (Some(event_id), _) => (
+                    self.error_detail_of(caller, &row, events, event_id)
+                        .await
+                        .map(Some),
+                    None,
+                ),
+                (None, Some(session_id)) => (
+                    Ok(None),
+                    Some(
+                        events
+                            .timeline(session_id, query.event_cursor.as_deref())
+                            .await,
+                    ),
+                ),
+                (None, None) => (Ok(None), None),
+            })
         };
-        let ((sessions, errors, performance), (timeline, error)) = tokio::join!(view, detail);
+        let (view, group, detail) = tokio::join!(view, group, detail);
         let problems = &mut answer.problems;
-        answer.sessions = settle(problems, RumExplorerSection::Sessions, sessions);
-        answer.errors = settle(problems, RumExplorerSection::Errors, errors);
-        answer.performance = settle(problems, RumExplorerSection::Performance, performance);
-        answer.timeline = settle(problems, RumExplorerSection::Timeline, timeline);
-        answer.error = settle(problems, RumExplorerSection::Error, error);
+        if let Some((section, read)) = view {
+            match settle(problems, section, Some(read)) {
+                Some(View::Sessions(sessions)) => answer.sessions = Some(sessions),
+                Some(View::Errors(errors)) => answer.errors = Some(errors),
+                Some(View::Performance(performance)) => answer.performance = Some(performance),
+                None => {}
+            }
+        }
+        answer.occurrences = settle(problems, RumExplorerSection::Occurrences, group);
+        if let Some((error, timeline)) = detail {
+            answer.error = settle(problems, RumExplorerSection::Error, Some(error)).flatten();
+            answer.timeline = settle(problems, RumExplorerSection::Timeline, timeline);
+        }
         Ok(answer)
     }
+}
+
+/// Refuses a page filter on a read other than the session list.
+///
+/// # Errors
+/// Returns `WYRD_RUM_400_INVALID_REQUEST` naming `page`.
+fn sessions_only(query: &RumPageQuery) -> Result<(), WyrdError> {
+    match query.page {
+        Some(_) => Err(invalid(&RumContractError::new(
+            "page",
+            "filters the session list only",
+        ))),
+        None => Ok(()),
+    }
+}
+
+/// The explorer view one read answered.
+enum View {
+    /// The session list.
+    Sessions(RumSessionList),
+    /// The error groups.
+    Errors(RumErrorGroupList),
+    /// The performance summary.
+    Performance(RumPerformance),
 }
 
 /// The value of a requested section `read`, or `None` with its refusal
@@ -1557,6 +1434,465 @@ fn settle<T>(
             None
         }
     }
+}
+
+/// Where one request's event reads run.
+enum Source {
+    /// The tenant never wrote the table: every read is empty.
+    Unwritten,
+    /// The read authority did not resolve: every read is unavailable.
+    Unreadable,
+    /// The tenant SYSTEM principal's read authority over the table.
+    Ready(Box<SystemReadAuthority>),
+}
+
+/// One request's event reads of one application over one range, each one
+/// bound statement under the request's one read authority.
+struct Events<'r, 's> {
+    /// The owning workflows.
+    rum: &'r Rum<'s>,
+    /// The application's statements over the range.
+    sql: RumSql,
+    /// Where the statements run.
+    source: Source,
+}
+
+/// The first [`RUM_PAGE_ROWS`] of `rows`, and the cursor `next` builds from
+/// the last of them when a further row was read.
+fn paged<T>(mut rows: Vec<T>, next: impl FnOnce(&T) -> String) -> (Vec<T>, Option<String>) {
+    let more = rows.len() > RUM_PAGE_ROWS;
+    rows.truncate(RUM_PAGE_ROWS);
+    let cursor = rows.last().filter(|_| more).map(next);
+    (rows, cursor)
+}
+
+impl Events<'_, '_> {
+    /// Runs `statement`, its batches in order; none when the table is
+    /// unwritten.
+    ///
+    /// # Errors
+    /// Returns query visibility unavailability when the read authority did
+    /// not resolve, or the query's own error; a table not yet written reads
+    /// as no batches.
+    async fn rows(&self, statement: Statement) -> Result<Vec<RecordBatch>, WyrdError> {
+        let read = match &self.source {
+            Source::Unwritten => return Ok(Vec::new()),
+            Source::Unreadable => return Err(BifrostError::QueryVisibilityUnavailable.into()),
+            Source::Ready(read) => read,
+        };
+        let state = self.rum.state;
+        let query = ScheduledQueryCaller::new(
+            state.clone(),
+            read.for_statement().into_context(),
+            CancellationToken::new(),
+        );
+        let mut batches = Vec::new();
+        let run = query.run_with(
+            BifrostQueryRequest {
+                params: statement.params,
+                sql: statement.sql,
+                deadline_ms: Some(i64::try_from(self.rum.budget().as_millis()).unwrap_or(i64::MAX)),
+                profile: false,
+                row_limit: None,
+            },
+            |batch| {
+                batches.push(batch);
+                Ok(())
+            },
+        );
+        match run.await {
+            Err(error) if error.code() == TABLE_NOT_FOUND => {}
+            Err(error) => return Err(error),
+            Ok(_) => {}
+        }
+        Ok(batches)
+    }
+
+    /// One page of sessions, optionally only those that viewed `page`.
+    ///
+    /// # Errors
+    /// Returns `WYRD_RUM_400_INVALID_REQUEST` for a foreign cursor, or query
+    /// unavailability.
+    async fn sessions(
+        &self,
+        page: Option<&str>,
+        cursor: Option<&str>,
+    ) -> Result<RumSessionList, WyrdError> {
+        let statement = self
+            .sql
+            .sessions(page, cursor)
+            .map_err(|error| invalid(&error))?;
+        let mut sessions = Vec::new();
+        for batch in self.rows(statement).await? {
+            let columns = Columns(&batch);
+            for row in 0..batch.num_rows() {
+                sessions.push(RumSessionSummary {
+                    session_id: columns.uuid("session_id", row)?,
+                    first_seen: columns.time("first_seen", row)?,
+                    last_seen: columns.time("last_seen", row)?,
+                    release: columns.text("release", row)?.unwrap_or_default(),
+                    environment: columns.text("environment", row)?.unwrap_or_default(),
+                    views: columns.count("views", row)?,
+                    errors: columns.count("errors", row)?,
+                    events: columns.count("events", row)?,
+                    sample_rate: columns.float("sample_rate", row)?.unwrap_or(1.0),
+                });
+            }
+        }
+        let (sessions, next_cursor) = paged(sessions, |last| {
+            self.sql
+                .after_session(page, last.last_seen, last.session_id)
+        });
+        Ok(RumSessionList {
+            sessions,
+            next_cursor,
+        })
+    }
+
+    /// One page of session `session_id`'s events.
+    ///
+    /// # Errors
+    /// Returns `WYRD_RUM_400_INVALID_REQUEST` for a foreign cursor,
+    /// `WYRD_RUM_404_NOT_FOUND` for a session with no events in range, or
+    /// query unavailability.
+    async fn timeline(
+        &self,
+        session_id: Uuid,
+        cursor: Option<&str>,
+    ) -> Result<RumSessionTimeline, WyrdError> {
+        let statement = self
+            .sql
+            .timeline(session_id, cursor)
+            .map_err(|error| invalid(&error))?;
+        let events = self.stored(statement).await?;
+        if events.is_empty() && cursor.is_none() {
+            return Err(not_found("session", &session_id.to_string()));
+        }
+        let (events, next_cursor) = paged(events, |last| {
+            self.sql.after_event(
+                session_id,
+                i64::try_from(last.event.sequence).unwrap_or(i64::MAX),
+                last.event.client_time,
+                last.event.event_id,
+            )
+        });
+        Ok(RumSessionTimeline {
+            session_id,
+            events,
+            next_cursor,
+        })
+    }
+
+    /// The stored events `statement` selects.
+    ///
+    /// # Errors
+    /// Returns the errors of [`Self::rows`], or query visibility
+    /// unavailability for a malformed `event` column.
+    async fn stored(&self, statement: Statement) -> Result<Vec<RumStoredEvent>, WyrdError> {
+        let mut events = Vec::new();
+        for batch in self.rows(statement).await? {
+            let columns = Columns(&batch);
+            let event = batch
+                .column_by_name("event")
+                .ok_or_else(|| columns.malformed("event"))?;
+            for row in 0..batch.num_rows() {
+                let value = variant_cell_to_json(event.as_ref(), row)
+                    .map_err(|_| columns.malformed("event"))?;
+                events.push(RumStoredEvent {
+                    event: serde_json::from_value(value).map_err(|_| columns.malformed("event"))?,
+                    release: columns.text("release", row)?.unwrap_or_default(),
+                    environment: columns.text("environment", row)?.unwrap_or_default(),
+                    sample_rate: columns.float("sample_rate", row)?.unwrap_or(1.0),
+                    ingested_at: columns.time("ingested_at", row)?,
+                });
+            }
+        }
+        Ok(events)
+    }
+
+    /// One page of error groups.
+    ///
+    /// # Errors
+    /// Returns `WYRD_RUM_400_INVALID_REQUEST` for a foreign cursor, or query
+    /// unavailability.
+    async fn error_groups(&self, cursor: Option<&str>) -> Result<RumErrorGroupList, WyrdError> {
+        let statement = self
+            .sql
+            .error_groups(cursor)
+            .map_err(|error| invalid(&error))?;
+        let mut groups = Vec::new();
+        for batch in self.rows(statement).await? {
+            let columns = Columns(&batch);
+            for row in 0..batch.num_rows() {
+                groups.push(RumErrorGroup {
+                    error_type: columns.text("error_type", row)?.unwrap_or_default(),
+                    message: columns.text("message", row)?.unwrap_or_default(),
+                    occurrences: columns.count("occurrences", row)?,
+                    sessions_estimate: columns.count("sessions_estimate", row)?,
+                    last_seen: columns.time("last_seen", row)?,
+                });
+            }
+        }
+        let (groups, next_cursor) = paged(groups, |last| {
+            self.sql.after_group(
+                last.occurrences,
+                last.last_seen,
+                &last.error_type,
+                &last.message,
+            )
+        });
+        Ok(RumErrorGroupList {
+            groups,
+            next_cursor,
+        })
+    }
+
+    /// One page of the exact error group's occurrences.
+    ///
+    /// # Errors
+    /// Returns `WYRD_RUM_400_INVALID_REQUEST` for a foreign cursor, or query
+    /// unavailability.
+    async fn occurrences(
+        &self,
+        error_type: &str,
+        message: &str,
+        cursor: Option<&str>,
+    ) -> Result<RumErrorOccurrenceList, WyrdError> {
+        let statement = self
+            .sql
+            .occurrences(error_type, message, cursor)
+            .map_err(|error| invalid(&error))?;
+        let mut occurrences = Vec::new();
+        for batch in self.rows(statement).await? {
+            let columns = Columns(&batch);
+            for row in 0..batch.num_rows() {
+                occurrences.push(RumErrorOccurrence {
+                    event_id: columns.uuid("event_id", row)?,
+                    ingested_at: columns.time("ingested_at", row)?,
+                    client_time: columns.time("client_time", row)?,
+                    session_id: columns.uuid("session_id", row)?,
+                    view_id: columns
+                        .text("view_id", row)?
+                        .map(|id| Uuid::parse_str(&id).map_err(|_| columns.malformed("view_id")))
+                        .transpose()?,
+                    release: columns.text("release", row)?.unwrap_or_default(),
+                    environment: columns.text("environment", row)?.unwrap_or_default(),
+                });
+            }
+        }
+        let (occurrences, next_cursor) = paged(occurrences, |last| {
+            self.sql
+                .after_occurrence(error_type, message, last.ingested_at, last.event_id)
+        });
+        Ok(RumErrorOccurrenceList {
+            occurrences,
+            next_cursor,
+        })
+    }
+
+    /// The one error event `event_id` in range.
+    ///
+    /// # Errors
+    /// Returns `WYRD_RUM_404_NOT_FOUND` for an unknown error event, or query
+    /// unavailability.
+    async fn error(&self, event_id: Uuid) -> Result<RumStoredEvent, WyrdError> {
+        self.stored(self.sql.error(event_id))
+            .await?
+            .pop()
+            .ok_or_else(|| not_found("error event", &event_id.to_string()))
+    }
+
+    /// The seven performance sections, at most four statements at a time;
+    /// each failure is named in `problems` and fails no other section.
+    async fn performance(&self) -> RumPerformance {
+        let interval = ResolvedRange {
+            from: self.sql.range().from,
+            to: self.sql.range().to,
+        }
+        .bucket();
+        let statements = [
+            (RumPerformanceSection::Vitals, self.sql.vitals()),
+            (
+                RumPerformanceSection::LcpTrend,
+                self.sql.trend(RumVitalName::Lcp, interval),
+            ),
+            (
+                RumPerformanceSection::InpTrend,
+                self.sql.trend(RumVitalName::Inp, interval),
+            ),
+            (
+                RumPerformanceSection::ClsTrend,
+                self.sql.trend(RumVitalName::Cls, interval),
+            ),
+            (RumPerformanceSection::Pages, self.sql.pages()),
+            (RumPerformanceSection::Resources, self.sql.resources()),
+            (RumPerformanceSection::Sampling, self.sql.sampling()),
+        ];
+        let settled: Vec<_> = futures_util::stream::iter(statements)
+            .map(|(section, statement)| async move { (section, self.rows(statement).await) })
+            .buffer_unordered(PERFORMANCE_READS)
+            .collect()
+            .await;
+        let mut performance = RumPerformance {
+            vitals: None,
+            lcp_trend: None,
+            inp_trend: None,
+            cls_trend: None,
+            pages: None,
+            resources: None,
+            sampling: None,
+            problems: Vec::new(),
+        };
+        for (section, batches) in settled {
+            let decoded = batches.and_then(|batches| {
+                match section {
+                    RumPerformanceSection::Vitals => performance.vitals = Some(vitals(&batches)?),
+                    RumPerformanceSection::LcpTrend => {
+                        performance.lcp_trend = Some(trend(&batches)?);
+                    }
+                    RumPerformanceSection::InpTrend => {
+                        performance.inp_trend = Some(trend(&batches)?);
+                    }
+                    RumPerformanceSection::ClsTrend => {
+                        performance.cls_trend = Some(trend(&batches)?);
+                    }
+                    RumPerformanceSection::Pages => performance.pages = Some(pages(&batches)?),
+                    RumPerformanceSection::Resources => {
+                        performance.resources = Some(resources(&batches)?);
+                    }
+                    RumPerformanceSection::Sampling => {
+                        performance.sampling = Some(sampling(&batches)?);
+                    }
+                }
+                Ok(())
+            });
+            if let Err(error) = decoded {
+                performance.problems.push(RumPerformanceProblem {
+                    section,
+                    problem: error.problem(),
+                });
+            }
+        }
+        performance
+            .problems
+            .sort_by_key(|problem| problem.section as u8);
+        performance
+    }
+}
+
+/// Performance statements one request runs at once.
+const PERFORMANCE_READS: usize = 4;
+
+/// One summary per vital, unmeasured vitals unknown with no views.
+///
+/// # Errors
+/// Returns query visibility unavailability for a malformed column.
+fn vitals(batches: &[RecordBatch]) -> Result<Vec<RumVitalSummary>, WyrdError> {
+    let mut vitals: Vec<RumVitalSummary> = RumVitalName::ALL
+        .iter()
+        .map(|vital| RumVitalSummary {
+            name: *vital,
+            unit: vital.unit(),
+            measured_views: 0,
+            p75: None,
+        })
+        .collect();
+    for batch in batches {
+        let columns = Columns(batch);
+        for row in 0..batch.num_rows() {
+            let name = columns.text("name", row)?;
+            if let Some(summary) = vitals
+                .iter_mut()
+                .find(|summary| Some(summary.name.as_str()) == name.as_deref())
+            {
+                summary.measured_views = columns.count("measured_views", row)?;
+                summary.p75 = columns.float("p75", row)?;
+            }
+        }
+    }
+    Ok(vitals)
+}
+
+/// A vital trend's buckets, in time order.
+///
+/// # Errors
+/// Returns query visibility unavailability for a malformed column.
+fn trend(batches: &[RecordBatch]) -> Result<Vec<RumVitalPoint>, WyrdError> {
+    let mut points = Vec::new();
+    for batch in batches {
+        let columns = Columns(batch);
+        for row in 0..batch.num_rows() {
+            points.push(RumVitalPoint {
+                at: columns.time("at", row)?,
+                measured_views: columns.count("measured_views", row)?,
+                p75: columns.float("p75", row)?,
+            });
+        }
+    }
+    Ok(points)
+}
+
+/// The slow-page preview.
+///
+/// # Errors
+/// Returns query visibility unavailability for a malformed column.
+fn pages(batches: &[RecordBatch]) -> Result<Vec<RumPageSummary>, WyrdError> {
+    let mut pages = Vec::new();
+    for batch in batches {
+        let columns = Columns(batch);
+        for row in 0..batch.num_rows() {
+            pages.push(RumPageSummary {
+                page: columns.text("page", row)?.unwrap_or_default(),
+                views: columns.count("views", row)?,
+                lcp_views: columns.count("lcp_views", row)?,
+                inp_views: columns.count("inp_views", row)?,
+                cls_views: columns.count("cls_views", row)?,
+                lcp_p75_ms: columns.float("lcp_p75_ms", row)?,
+                inp_p75_ms: columns.float("inp_p75_ms", row)?,
+                cls_p75: columns.float("cls_p75", row)?,
+            });
+        }
+    }
+    Ok(pages)
+}
+
+/// The slow-request preview.
+///
+/// # Errors
+/// Returns query visibility unavailability for a malformed column.
+fn resources(batches: &[RecordBatch]) -> Result<Vec<RumResourceSummary>, WyrdError> {
+    let mut resources = Vec::new();
+    for batch in batches {
+        let columns = Columns(batch);
+        for row in 0..batch.num_rows() {
+            resources.push(RumResourceSummary {
+                method: columns.text("method", row)?.unwrap_or_default(),
+                url: columns.text("url", row)?.unwrap_or_default(),
+                requests: columns.count("requests", row)?,
+                failures: columns.count("failures", row)?,
+                failure_percent: columns.float("failure_percent", row)?.unwrap_or_default(),
+                p75_ms: columns.float("p75_ms", row)?,
+            });
+        }
+    }
+    Ok(resources)
+}
+
+/// The observed sampling rates; both unknown when no event was received.
+///
+/// # Errors
+/// Returns query visibility unavailability for a malformed column.
+fn sampling(batches: &[RecordBatch]) -> Result<RumSampling, WyrdError> {
+    let mut sampling = RumSampling {
+        min_sample_rate: None,
+        max_sample_rate: None,
+    };
+    for batch in batches.iter().filter(|batch| batch.num_rows() > 0) {
+        let columns = Columns(batch);
+        sampling.min_sample_rate = columns.float("min_sample_rate", 0)?;
+        sampling.max_sample_rate = columns.float("max_sample_rate", 0)?;
+    }
+    Ok(sampling)
 }
 
 /// One readable page of the application selector.

@@ -355,6 +355,114 @@ boundaries, with pure logic tested once at its owner.
     establish connected HTTP/page budgets or published-file pruning.
     (REQ-027/028/029/030; three RUM page owners.)
 
+    **Evidence (rum stream, branch `close003/rum`, base `6d382fa59`).**
+    Server SQL lives in `crates/wyrd/wyrd-server/src/components/rum/sql.rs`
+    (`RumSql`). Cursors are opaque and bound to the application, window and
+    selection, and use read-51/show-50.
+
+    The service is `components/rum/service.rs`:
+    - Performance runs seven statements through `buffer_unordered(PERFORMANCE_READS = 4)`
+      and returns one aggregate response. A failed section is reported as a
+      `RumPerformanceProblem`.
+    - The explorer reads only the requested sections. A failed section settles
+      into `problems` while its siblings still answer. A failed application or
+      permission check returns before any event read.
+
+    Removed:
+    - The SDK read wrappers in `wyrd-client`, Python (`.pyi`/PyO3) and
+      TypeScript (napi).
+    - The generic `limit` parameter.
+    - The coverage and sampling-rate list fields.
+
+    The remaining surfaces are `Rum` lifecycle, ingest and source methods.
+
+    - Rust HTTP journeys in `sdks/wyrd-sdk-rust/tests/integration/rum.rs`:
+      - `performance_reads_seven_sections_from_each_views_latest_vitals` (l.1353):
+        - seven reads at two sizes
+        - latest-per-view p75 and measured views
+        - INP Unknown is null; CLS `Some(0.0)` is kept
+        - ten-row pages and resources
+        - page `lcp_views` (2) differs from the tile (3)
+        - sampling min/max 0.25/0.5
+        - an injected failure gives one problem with six sections present
+      - `collected_events_read_in_bounded_pages_over_http` (l.1811):
+        - 52 sessions paged 50+2
+        - latest-event release and environment, first/last seen: the focus
+          session's earlier events are release `1.9.0`/production and its
+          latest is `1.10.0`/canary (both registered versions of the root
+          Service), and the summary shows `1.10.0`/canary, which the lexical
+          maxima (`1.9.0`, `production`) would not
+        - cursor refused for another window or filter, a forged value, or the `limit` param
+        - `page=/checkout` keeps whole sessions
+        - a 53-event timeline is paged
+        - exact type/message groups paged, with `sessions_estimate`
+        - explorer statement counts: group 2, direct URL 3, session drawer 2;
+          `error_type` without `message` gives 400
+      - `a_deep_link_reads_its_application_once` (l.1691): 2 reads.
+      - `an_error_read_matches_maps_once_and_resolves_the_reader_once`
+        (l.1599): one SYSTEM lookup across seven statements, and a map only
+        for the selected error.
+      - The existing source-map journeys (l.577, l.642) are retained.
+    - Real-browser UI journeys in
+      `crates/wyrd/wyrd-server/wyrd-ui/src/lib/ui-rum.integration.test.ts`
+      (browser SDK → shop relay → `Rum.ingest` → server → production BFF,
+      with a counting hop):
+      - l.297:
+        - collection, trace correlation
+        - redirect to a resolved window, boot is 1 read
+        - session 1, deep link 2, close 0
+        - range button gives a new window, 1 read
+        - group occurrences 1, error 1 with resolved map
+        - Performance 7 with tiles and sampling
+        - error over Performance 8, close 0
+        - an analyst without source permission sees the mapping only
+      - l.495: a refused reader with a group+error URL reads 0 events.
+      - l.586: a timeline read through the BFF.
+      - l.745, 52 sessions at sample rates 0.5 and 1:
+        - boot 1; Next 50 is 1 read over the same window
+        - timeline 1, next page 1, Escape 0 (list cursor kept)
+        - Performance 7: LCP 300ms with 1 view, INP Unknown with 0, CLS 0 with 1,
+          "Sampled at 50%–100%"
+        - slow page `/checkout` gives one session with 4 events, 1 read
+        - groups 1+1+1; occurrences 1, next 1; error 1; close 0
+        - direct URL is 1 request of 3 reads
+        - a forged `occurrence_cursor` shows `WYRD_RUM_400_INVALID_REQUEST`
+          in its panel while the 50 groups render, 1 read
+        - Refresh and range each give a new window, clear the group, 1 read
+    - Unit and component tests in `src/lib/rum-host.test.ts`:
+      - URL readers: page only on Sessions, no cursor on Performance,
+        group only as an Errors pair, error wins over session
+      - window resolution, href defaults
+      - one failed Performance panel shows its code while the tiles, the
+        Unknown, CLS 0, the sampling text and the slow-page link render
+    - Contract and generated changes:
+      - wyrd-spec RUM page/explorer shapes
+      - regenerated `card-types.ts`, `index.d.ts`/`.d.cts`
+      - `rumInvalid` added to `gen_schemas.rs` problem examples, which
+        regenerates `ui_problem_examples.json` and `packages/ui/src/lib/problems.json`
+      - the BFF keeps its `field` detail
+
+    Commands, all passing:
+
+    | Command | Result |
+    |---|---|
+    | `mise run test:rum:journey` | 13/13 Rust SDK and CLI journey passed |
+    | `mise run ts:test:rum:journey` | 2/2 |
+    | `mise run py:test:rum:journey` | 2/2 |
+    | `mise exec -- scripts/postgres/with-test-postgres.sh -- env WYRD_UI_INTEGRATION=1 pnpm --dir crates/wyrd/wyrd-server/wyrd-ui exec vitest run src/lib/ui-rum.integration.test.ts` | 7/7 |
+    | `mise run ui:check` | 202 tests, 0 svelte-check errors |
+    | `mise exec -- cargo nextest run --locked -p wyrd-server --lib -E 'test(/components::rum::/)'` | 8 |
+    | `mise exec -- scripts/postgres/with-test-postgres.sh -- cargo nextest run --locked -p wyrd-sql --lib -E 'test(=queries::rum::pg_tests::current_artifacts_probe_one_newest_row_per_identity)'` | 1 |
+
+    These also pass: `codegen:check`, `ts:napi:check`, `fmt`, `lints`,
+    `py:format`, `py:lints`, `py:typecheck`, `docs:check`, `git diff --check`.
+
+    Limitations:
+    - Concurrency four is proven by source (`PERFORMANCE_READS`), not timing.
+    - UI panel isolation is proven by a component render and by the forged-cursor
+      section failure. The TS test harness has no query-fault control, and
+      adding one would widen its eight documented controls.
+
 14. **Run and reopen the actual Query execution.** Enter authored SQL/typed binds
     or open a Home/Service/Observe chart in Query. Preserve actual SQL, population,
     chart and resolved range; do not impose built-in restrictions on authored SQL

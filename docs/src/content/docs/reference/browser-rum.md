@@ -16,7 +16,7 @@ The pieces, in the order a team sets them up:
 | Collector in the page | `initBrowserRum` from `wyrd-ai/browser` (`pnpm add wyrd-ai`) |
 | Relay: a same-origin route in the application's backend | `Rum.ingest` with a credential rooted at the application's Service |
 | Debug ids and private source maps from CI | `wyrd rum sourcemaps inject` and `wyrd rum sourcemaps upload` |
-| Sessions, errors and performance | the `Rum` reads, or **Observe → Browser** in the Wyrd UI |
+| Sessions, errors and performance | **Observe → Browser** in the Wyrd UI, or the HTTP reads below |
 
 ## Collector options
 
@@ -97,8 +97,9 @@ Once a rule removes a map, its errors read with mapping `unavailable` and keep t
 | `GET /v1/rum/applications/{name}/sources` | `rum_source:read` |
 | `DELETE /v1/rum/applications/{name}/sources/{artifact_id}` | `rum_source:write` |
 | `GET /v1/rum/applications/{name}/sessions`, `/sessions/{session_id}`, `/errors`, `/errors/{event_id}`, `/performance` | `cards:read` on the Service family and `bifrost_query:read` |
+| `GET /v1/rum/explorer` | the same, per section: one application's view, an error group's occurrences, and an open session or error in one request |
 
-Reads take `from` and `to` (ingestion time, `to` exclusive) and `limit` (1 to 500, default 100). An error's original frames appear only for a caller with `rum_source:read`; others see its mapping status alone. Events follow tenant table expiration, and source maps follow the bucket lifecycle rule above; RUM adds no default expiry.
+Reads take `from` and `to` (ingestion time, `to` exclusive). Lists return 50 rows and a `next_cursor`; pass it back as `cursor` with the same application, window and filter to read the next 50, and a cursor from another read is refused with `WYRD_RUM_400_INVALID_REQUEST`. Sessions take `page` to keep only sessions that viewed that exact page, with all their events. Errors group by exact type and message, and their session counts are estimates. Performance reports each view's latest vital sample, ten slowest pages and requests, and the minimum and maximum sampling rate; a failed section is named in `problems` while the others still answer. An error's original frames appear only for a caller with `rum_source:read`; others see its mapping status alone. Events follow tenant table expiration, and source maps follow the bucket lifecycle rule above; RUM adds no default expiry.
 
 ## Errors
 

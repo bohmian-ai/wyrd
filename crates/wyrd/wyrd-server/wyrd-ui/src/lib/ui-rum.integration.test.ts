@@ -18,6 +18,7 @@ import { serverTest } from '../../../../../../sdks/wyrd-sdk-ts/wyrd/tests/suppor
 import { Rum, WyrdClient, WyrdError, type RumBatch, type RumEvent } from 'wyrd-ai';
 import type { BrowserRum, RumDiagnostics } from 'wyrd-ai/browser';
 import { exportOtlp } from '$lib/ui-signals.integration';
+import type { RumExplored } from '$lib/rum-host';
 
 vi.setConfig({ testTimeout: 300_000 });
 
@@ -366,9 +367,10 @@ test('a shop collects through its relay and the explorer reads sessions, errors,
   expect(resources.find((each) => each.url.endsWith('/pixel'))?.trace_id).toBeNull();
   ui.flush();
 
-  // The explorer: the first paint is one read of the selector, the application, its view and any open
-  // drawer; later navigation reads only what changed. Each read is the Bifrost executions its sections
-  // need: one for the tab's view, one for an open drawer.
+  // The explorer: a URL without a window resolves one and redirects; the first paint is then one read of
+  // the selector, the application, its view and any open drawer; later navigation reads only what changed.
+  // Each read is the Bifrost executions its sections need: one for a list, one for an open drawer, seven
+  // for Performance.
   const page = await signIn(ui.browser, ui.base, ui.adminKey);
   const root = `${ui.base}/t/${TENANT}/rum`;
   const reads = (...queries: string[]) => queries.map((query) => `GET /v1/rum/explorer?${query}`);
@@ -378,7 +380,8 @@ test('a shop collects through its relay and the explorer reads sessions, errors,
   const sessionRow = page.getByRole('region', { name: 'Sessions' }).getByRole('row');
   await sessionRow.nth(1).waitFor();
   expect(await sessionRow.count()).toBe(2);
-  expect(await page.getByTestId('rum-sampled').textContent()).toContain('Sampled at 100%');
+  expect(await sessionRow.nth(1).textContent()).toContain('100%');
+  expect(new URL(page.url()).searchParams.has('from')).toBe(true);
   expect(await page.getByTestId('rum-setup').textContent()).toContain(`Service ${APP}`);
   expect(ui.hop.take()).toEqual(reads('tab=sessions&applications=true'));
   expect(ui.reads() - before).toBe(1);
@@ -415,22 +418,33 @@ test('a shop collects through its relay and the explorer reads sessions, errors,
   expect(ui.hop.take()).toEqual([]);
   expect(ui.reads() - before).toBe(0);
 
-  // Changing the range rereads the view alone, never the selector.
-  await page.getByRole('navigation', { name: 'Range' }).getByRole('link', { name: '6h' }).click();
+  // Changing the range resolves a new window and rereads the view alone, never the selector.
+  await page.getByRole('group', { name: 'Range' }).getByRole('button', { name: '6h' }).click();
   await expect.poll(() => new URL(page.url()).searchParams.get('range')).toBe('6h');
   await expect.poll(() => ui.hop.take()).toEqual(reads(`app=${APP}&tab=sessions`));
   expect(ui.reads() - before).toBe(1);
 
-  // Errors group by type and message; the stack resolves against the uploaded map for a source reader.
+  // Errors group by exact type and message and open their occurrences; an occurrence's stack resolves
+  // against the uploaded map for a source reader.
   before = ui.reads();
   await page.goto(`${root}?tab=errors`);
   const groups = page.getByRole('region', { name: 'Errors' }).getByRole('row');
   await groups.nth(2).waitFor();
   expect(await groups.count()).toBe(3);
+  expect(await groups.filter({ hasText: 'TypeError' }).textContent()).toContain('~1');
   expect(ui.hop.take()).toEqual(reads('tab=errors&applications=true'));
   expect(ui.reads() - before).toBe(1);
   before = ui.reads();
   await groups.filter({ hasText: 'TypeError' }).getByRole('link').click();
+  const occurrences = page.getByRole('region', { name: 'Occurrence list' }).getByRole('row');
+  await occurrences.nth(1).waitFor();
+  expect(await occurrences.count()).toBe(2);
+  const typeError = events.find((event): event is Extract<RumEvent, { kind: 'error' }> => event.kind === 'error' && event.error.type === 'TypeError');
+  const group = new URLSearchParams({ error_type: 'TypeError', message: typeError?.error.message ?? '' });
+  expect(ui.hop.take()).toEqual(reads(`app=${APP}&${group}`));
+  expect(ui.reads() - before).toBe(1);
+  before = ui.reads();
+  await occurrences.nth(1).getByRole('link').first().click();
   await page.getByTestId('rum-mapping').waitFor();
   expect(await page.getByTestId('rum-mapping').textContent()).toBe('Resolved');
   const errorId = new URL(page.url()).searchParams.get('error');
@@ -442,23 +456,23 @@ test('a shop collects through its relay and the explorer reads sessions, errors,
   await capture(page, page.url(), 'error');
   ui.hop.take();
 
-  // Performance: vitals over each view's final sample with their coverage, and the slowest requests.
+  // Performance: each view's latest vitals with their measured views, and the slowest requests, from seven reads.
   before = ui.reads();
   await page.goto(`${root}?tab=performance`);
-  const vitals = page.getByRole('region', { name: 'Web Vitals' });
-  await vitals.getByRole('row').nth(3).waitFor();
-  expect(await vitals.getByRole('row').count()).toBe(4);
-  expect(await vitals.getByRole('row', { name: /^LCP/ }).textContent()).toMatch(/of 2/);
+  const lcpTile = page.getByTestId('rum-vital-LCP');
+  await lcpTile.waitFor();
+  expect(await lcpTile.textContent()).toMatch(/measured views/);
   expect(await page.getByRole('region', { name: 'Slowest requests' }).textContent()).toContain('/api/fail');
+  expect(await page.getByTestId('rum-sampled').textContent()).toContain('Sampled at 100% of sessions');
   expect(ui.hop.take()).toEqual(reads('tab=performance&applications=true'));
-  expect(ui.reads() - before).toBe(1);
+  expect(ui.reads() - before).toBe(7);
 
   // An error opened over performance adds its one execution, and closing it reads nothing.
   before = ui.reads();
   await page.goto(`${root}?tab=performance&error=${errorId}`);
   await page.getByTestId('rum-mapping').waitFor();
   expect(ui.hop.take()).toEqual(reads(`tab=performance&error=${errorId}&applications=true`));
-  expect(ui.reads() - before).toBe(2);
+  expect(ui.reads() - before).toBe(8);
   before = ui.reads();
   await page.keyboard.press('Escape');
   await expect.poll(() => new URL(page.url()).searchParams.has('error')).toBe(false);
@@ -502,10 +516,13 @@ test('the explorer names an empty tenant, a missing application and a refused re
   expect(ui.reads() - beforeGone).toBe(0);
   expect(await admin.locator('ul.apps').getByRole('link', { name: APP, exact: true }).count()).toBe(1);
 
+  // A reader refused the application's events is refused before any event read.
   const viewer = await signIn(ui.browser, ui.base, ui.viewerKey);
-  await viewer.goto(`${ui.base}/t/${TENANT}/rum`);
-  await viewer.getByText('WYRD_PERMISSION_403_DENIED_RBAC').waitFor();
-  expect(await viewer.getByText('Not authorized').count()).toBe(1);
+  const beforeViewer = ui.reads();
+  await viewer.goto(`${ui.base}/t/${TENANT}/rum?tab=errors&error_type=TypeError&message=x&error=00000000-0000-4000-8000-000000000000`);
+  await viewer.getByText('WYRD_PERMISSION_403_DENIED_RBAC').first().waitFor();
+  expect(await viewer.getByText('Not authorized').count()).toBeGreaterThan(0);
+  expect(ui.reads() - beforeViewer).toBe(0);
   await capture(viewer, viewer.url(), 'denied');
 });
 
@@ -566,7 +583,7 @@ test('host controls start, stop, clear, sample, filter and redact collection', a
   expect(ui.shop.batches.length).toBe(relayedBefore);
 });
 
-test('unsupported vitals stay unknown and an endpoint outage never blocks the page', async ({ ui }) => {
+test('a browser without vital support sends no vitals and an endpoint outage never blocks the page', async ({ ui }) => {
   const before = ui.shop.batches.length;
   const { page } = await openShop(ui.browser, `${ui.shop.url}/legacy`, () => {
     delete (globalThis as { PerformanceObserver?: unknown }).PerformanceObserver;
@@ -607,16 +624,11 @@ test('unsupported vitals stay unknown and an endpoint outage never blocks the pa
   expect(relayed(copies).some((event) => event.kind === 'vital')).toBe(false);
   ui.flush();
   const now = Date.now();
-  const range = { from: new Date(now - 3_600_000).toISOString(), to: new Date(now + 60_000).toISOString(), limit: null };
-  const session = await ui.rum.session(APP, view?.session_id ?? '', range);
-  expect(session.events.map((event) => event.event.kind)).toEqual(['view', 'action', 'resource']);
-  const summary = await ui.rum.performance(APP, range);
-  expect(summary.vitals.map((each) => [each.name, each.unit])).toEqual([
-    ['LCP', 'ms'],
-    ['INP', 'ms'],
-    ['CLS', 'unitless']
-  ]);
-  for (const vital of summary.vitals) expect(vital.supported_views).toBeLessThan(vital.total_views);
+  const reader = await signIn(ui.browser, ui.base, ui.adminKey);
+  const query = new URLSearchParams({ app: APP, from: new Date(now - 3_600_000).toISOString(), to: new Date(now + 60_000).toISOString(), session: view?.session_id ?? '' });
+  const read = await reader.request.get(`${ui.base}/t/${TENANT}/rum/explorer?${query}`);
+  const explored = (await read.json()) as RumExplored;
+  expect(explored.timeline?.value?.events.map((event) => event.event.kind)).toEqual(['view', 'action', 'resource']);
 
   // A batch that never gets through is dropped after its retries, and the page says why.
   ui.shop.setRelay('down');
@@ -702,6 +714,186 @@ test('a reused XHR records each request once and a stopped page sends nothing as
   expect(events.flatMap((event) => (event.kind === 'action' ? [event.action.name] : []))).toEqual(['held-while-stopped']);
   expect([states.stopped.state, states.stopped.queued, states.stopped.delivered]).toEqual(['stopped', 10, 0]);
   expect([states.final.state, states.final.queued, states.final.delivered, states.final.dropped.cleared]).toEqual(['started', 0, 10, 1]);
+});
+
+/** A fresh UUIDv7, the identity the server requires of batches and events. */
+function uuid7(): string {
+  const bytes = crypto.getRandomValues(new Uint8Array(16));
+  const ms = BigInt(Date.now());
+  for (let i = 0; i < 6; i++) bytes[i] = Number((ms >> BigInt(8 * (5 - i))) & 0xffn);
+  bytes[6] = ((bytes[6] ?? 0) & 0x0f) | 0x70;
+  bytes[8] = ((bytes[8] ?? 0) & 0x3f) | 0x80;
+  const hex = Array.from(bytes, (byte) => byte.toString(16).padStart(2, '0')).join('');
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+}
+
+/** One session's events at `at` milliseconds: a view of `page`, then each body in it, in sequence. */
+function visit(page: string, at: number, bodies: readonly ({ kind: 'error'; error: { type: string; message: string } } | { kind: 'vital'; vital: { name: 'LCP' | 'CLS'; value: number } })[]): RumEvent[] {
+  const session_id = uuid7();
+  const view_id = uuid7();
+  const event = (sequence: number) => ({ event_id: sequence ? uuid7() : view_id, session_id, view_id, sequence, client_time: new Date(at + sequence).toISOString(), user_id: null });
+  return [
+    { ...event(0), kind: 'view', view: { name: page, loading_type: 'initial', vital_support: { lcp: true, inp: true, cls: true } } },
+    ...bodies.map((body, index): RumEvent =>
+      body.kind === 'error'
+        ? { ...event(index + 1), kind: 'error', error: { source: 'error', type: body.error.type, message: body.error.message, stack: null } }
+        : { ...event(index + 1), kind: 'vital', vital: { metric_id: `${body.vital.name}-${view_id}`, name: body.vital.name, unit: body.vital.name === 'CLS' ? 'unitless' : 'ms', value: body.vital.value } }
+    )
+  ];
+}
+
+test('the explorer pages, filters and drills down within one resolved window, reading only what changed', async ({ ui }) => {
+  // 52 sessions: one on /checkout with LCP and a zero CLS, one with 51 TypeErrors, and fifty sampled at half with an error each.
+  const now = Date.now();
+  const batch = (sample_rate: number, events: RumEvent[]): RumBatch => ({ batch_id: uuid7(), release: '1.0.0', environment: 'production', sample_rate, sdk: { name: 'wyrd-ai/browser', version: '0.1.0' }, events });
+  const typeError = { kind: 'error', error: { type: 'TypeError', message: 'b is undefined' } } as const;
+  const long = visit('/home', now - 900_000, Array.from({ length: 51 }, () => typeError));
+  const extra = Array.from({ length: 50 }, (_, index) => visit('/home', now - 600_000 - index * 1_000, [{ kind: 'error', error: { type: 'Error', message: `boom ${String(index).padStart(2, '0')}` } }]));
+  const focus = visit('/checkout', now - 1_000, [{ kind: 'vital', vital: { name: 'LCP', value: 300 } }, { kind: 'vital', vital: { name: 'CLS', value: 0 } }, typeError]);
+  await ui.rum.putApplication('bulk', { service: APP, environments: ['production'] });
+  try {
+    await ui.rum.ingest('bulk', batch(1, long));
+    await ui.rum.ingest('bulk', batch(0.5, extra.flat()));
+    await ui.rum.ingest('bulk', batch(1, focus));
+    ui.flush();
+    const page = await signIn(ui.browser, ui.base, ui.adminKey);
+    const reads = (query: string | RegExp) => [typeof query === 'string' ? `GET /v1/rum/explorer?${query}` : expect.stringMatching(query)];
+    const span = () => ['from', 'to'].map((key) => new URL(page.url()).searchParams.get(key));
+    const sessionRows = page.getByRole('region', { name: 'Sessions' }).getByRole('row');
+    ui.hop.take();
+
+    // A URL without a window is redirected to one resolved now; the first paint is one read of the first fifty sessions.
+    let before = ui.reads();
+    await page.goto(`${ui.base}/t/${TENANT}/rum?app=bulk`);
+    await sessionRows.nth(50).waitFor();
+    expect(await sessionRows.count()).toBe(51);
+    expect(ui.hop.take()).toEqual(reads('app=bulk&tab=sessions&applications=true'));
+    expect(ui.reads() - before).toBe(1);
+    const resolved = span();
+    expect(resolved.every(Boolean)).toBe(true);
+
+    // The next page reads once over the same window.
+    before = ui.reads();
+    await page.getByRole('navigation', { name: 'Sessions pages' }).getByRole('link', { name: 'Next 50' }).click();
+    await expect.poll(() => sessionRows.count()).toBe(3);
+    expect(span()).toEqual(resolved);
+    expect(ui.hop.take()).toEqual(reads(/^GET \/v1\/rum\/explorer\?app=bulk&tab=sessions&cursor=[^&]+$/));
+    expect(ui.reads() - before).toBe(1);
+
+    // The oldest session opens its timeline in one read, pages it in one more, and closes for none, keeping the list page.
+    before = ui.reads();
+    await page.getByTitle(long[0]?.session_id ?? '').click();
+    const timeline = page.getByRole('list', { name: 'Session timeline' });
+    await timeline.waitFor();
+    expect(await timeline.getByRole('listitem').count()).toBe(50);
+    await page.getByRole('navigation', { name: 'Timeline pages' }).getByRole('link', { name: 'Next 50' }).click();
+    await expect.poll(() => timeline.getByRole('listitem').count()).toBe(2);
+    expect(ui.hop.take()).toEqual([...reads(/^GET \/v1\/rum\/explorer\?app=bulk&session=[^&]+$/), ...reads(/^GET \/v1\/rum\/explorer\?app=bulk&session=[^&]+&event_cursor=[^&]+$/)]);
+    expect(ui.reads() - before).toBe(2);
+    before = ui.reads();
+    await page.keyboard.press('Escape');
+    await timeline.waitFor({ state: 'detached' });
+    expect(new URL(page.url()).searchParams.has('cursor')).toBe(true);
+    expect(ui.hop.take()).toEqual([]);
+    expect(ui.reads() - before).toBe(0);
+
+    // Performance is seven reads: each view's latest vitals with measured views, Unknown where none was, and the sampling span.
+    before = ui.reads();
+    await page.getByRole('navigation', { name: 'Browser views' }).getByRole('link', { name: 'Performance' }).click();
+    await page.getByTestId('rum-vital-LCP').waitFor();
+    expect(await page.getByTestId('rum-vital-LCP').textContent()).toMatch(/300ms.*1 measured views/);
+    expect(await page.getByTestId('rum-vital-INP').textContent()).toMatch(/Unknown.*0 measured views/);
+    expect(await page.getByTestId('rum-vital-CLS').textContent()).toMatch(/p75\s*0\s*1 measured views/);
+    expect(await page.getByTestId('rum-sampled').textContent()).toContain('Sampled at 50%–100% of sessions');
+    expect(span()).toEqual(resolved);
+    expect(ui.hop.take()).toEqual(reads('app=bulk&tab=performance'));
+    expect(ui.reads() - before).toBe(7);
+
+    // A slow page opens the sessions that viewed it, with every event they recorded.
+    before = ui.reads();
+    await page.getByRole('region', { name: 'Slow page list' }).getByRole('link', { name: '/checkout' }).click();
+    await page.getByTestId('rum-page-filter').waitFor();
+    await expect.poll(() => sessionRows.count()).toBe(2);
+    expect(await sessionRows.nth(1).getByRole('cell').nth(5).textContent()).toBe('4');
+    expect(ui.hop.take()).toEqual(reads('app=bulk&tab=sessions&page=%2Fcheckout'));
+    expect(ui.reads() - before).toBe(1);
+
+    // Errors group the exact type and message, fifty to a page.
+    const groupRows = page.getByRole('region', { name: 'Errors' }).getByRole('row');
+    before = ui.reads();
+    await page.getByRole('navigation', { name: 'Browser views' }).getByRole('link', { name: 'Errors' }).click();
+    await groupRows.nth(50).waitFor();
+    expect(await groupRows.count()).toBe(51);
+    expect(await groupRows.nth(1).textContent()).toMatch(/TypeError.*b is undefined.*52.*~2/);
+    await page.getByRole('navigation', { name: 'Errors pages' }).getByRole('link', { name: 'Next 50' }).click();
+    await expect.poll(() => groupRows.count()).toBe(2);
+    await page.getByRole('navigation', { name: 'Errors pages' }).getByRole('link', { name: 'First page' }).click();
+    await expect.poll(() => groupRows.count()).toBe(51);
+    expect(ui.hop.take()).toEqual([...reads('app=bulk&tab=errors'), ...reads(/^GET \/v1\/rum\/explorer\?app=bulk&tab=errors&cursor=[^&]+$/), ...reads('app=bulk&tab=errors')]);
+    expect(ui.reads() - before).toBe(3);
+
+    // A group's occurrences page in one read each, and an occurrence opens its error for one more and closes for none.
+    const occurrenceRows = page.getByRole('region', { name: 'Occurrence list' }).getByRole('row');
+    const group = 'error_type=TypeError&message=b+is+undefined';
+    before = ui.reads();
+    await groupRows.nth(1).getByRole('link').click();
+    await occurrenceRows.nth(50).waitFor();
+    expect(await occurrenceRows.count()).toBe(51);
+    await page.getByRole('navigation', { name: 'Occurrences pages' }).getByRole('link', { name: 'Next 50' }).click();
+    await expect.poll(() => occurrenceRows.count()).toBe(3);
+    await occurrenceRows.nth(1).getByRole('link').first().click();
+    await page.getByTestId('rum-mapping').waitFor();
+    expect(await page.getByTestId('rum-mapping').textContent()).toBe('No stack');
+    expect(ui.hop.take()).toEqual([...reads(`app=bulk&${group}`), ...reads(new RegExp(`^GET /v1/rum/explorer\\?app=bulk&${group.replaceAll('+', '\\+')}&occurrence_cursor=[^&]+$`)), ...reads(/^GET \/v1\/rum\/explorer\?app=bulk&error=[^&]+$/)]);
+    expect(ui.reads() - before).toBe(3);
+    before = ui.reads();
+    await page.keyboard.press('Escape');
+    await page.getByTestId('rum-mapping').waitFor({ state: 'detached' });
+    expect(await occurrenceRows.count()).toBe(3);
+    expect(ui.hop.take()).toEqual([]);
+    expect(ui.reads() - before).toBe(0);
+    expect(span()).toEqual(resolved);
+
+    // The same URL opened directly is one request of three reads: groups, the occurrence page and the error.
+    await occurrenceRows.nth(1).getByRole('link').first().click();
+    await page.getByTestId('rum-mapping').waitFor();
+    ui.hop.take();
+    before = ui.reads();
+    await page.reload();
+    await page.getByTestId('rum-mapping').waitFor();
+    expect(ui.hop.take()).toEqual(reads(new RegExp(`^GET /v1/rum/explorer\\?app=bulk&tab=errors&${group.replaceAll('+', '\\+')}&occurrence_cursor=[^&]+&error=[^&]+&applications=true$`)));
+    expect(ui.reads() - before).toBe(3);
+
+    // A forged occurrence page fails only its own panel; the groups beside it still render.
+    const forged = new URL(page.url());
+    forged.searchParams.set('occurrence_cursor', 'forged');
+    forged.searchParams.delete('error');
+    before = ui.reads();
+    await page.goto(forged.href);
+    await page.getByRole('region', { name: 'Occurrences' }).getByText('WYRD_RUM_400_INVALID_REQUEST').waitFor();
+    expect(await groupRows.count()).toBe(51);
+    expect(ui.reads() - before).toBe(1);
+
+    // Refresh resolves a new window and closes the group; a new range does the same.
+    await new Promise((done) => setTimeout(done, 5));
+    ui.hop.take();
+    before = ui.reads();
+    await page.getByRole('button', { name: 'Refresh' }).click();
+    await expect.poll(() => span()).not.toEqual(resolved);
+    await expect.poll(() => new URL(page.url()).searchParams.has('error_type')).toBe(false);
+    await expect.poll(() => ui.hop.take()).toEqual(reads('app=bulk&tab=errors'));
+    expect(ui.reads() - before).toBe(1);
+    const refreshed = span();
+    before = ui.reads();
+    await page.getByRole('group', { name: 'Range' }).getByRole('button', { name: '1h' }).click();
+    await expect.poll(() => new URL(page.url()).searchParams.get('range')).toBe('1h');
+    expect(span()).not.toEqual(refreshed);
+    await expect.poll(() => ui.hop.take()).toEqual(reads('app=bulk&tab=errors'));
+    expect(ui.reads() - before).toBe(1);
+    await capture(page, page.url(), 'errors-paged');
+  } finally {
+    await ui.rum.deleteApplication('bulk');
+  }
 });
 
 test('a tenant with more applications than one selector page reaches the next page in one request', async ({ ui }) => {

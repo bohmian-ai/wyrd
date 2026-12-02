@@ -212,6 +212,15 @@
     "title": "Recent sign-in required",
     "type": "https://wyrd.dev/problems/WYRD_AUTH_403_RECENT_LOGIN_REQUIRED"
   },
+  "rumInvalid": {
+    "code": "WYRD_RUM_400_INVALID_REQUEST",
+    "detail": "RUM request is invalid",
+    "details": {},
+    "remediation": "Correct the field named in details.field; a batch must declare a release that is an exact version of the application's Service and one of its environments.",
+    "status": 400,
+    "title": "RUM request is invalid",
+    "type": "https://wyrd.dev/problems/WYRD_RUM_400_INVALID_REQUEST"
+  },
   "signInAttempts": {
     "code": "WYRD_AUTH_429_SIGN_IN_ATTEMPTS",
     "detail": "Too many sign-in starts",

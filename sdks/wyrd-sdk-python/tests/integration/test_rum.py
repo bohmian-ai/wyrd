@@ -1,8 +1,8 @@
-"""A team registers a browser application, relays batches, and reads readable errors from Python.
+"""A team registers a browser application, relays batches, and manages source maps from Python.
 
 The server stores each event once, refuses a relay that does not run as the
-application's Service, and resolves an error stack against an uploaded private source map only for a
-caller who may read source.
+application's Service, and keeps uploaded source maps private; collected events
+are explored over HTTP in the Wyrd UI.
 """
 
 from __future__ import annotations
@@ -11,7 +11,7 @@ import os
 import time
 import uuid
 from collections.abc import Iterator
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 from typing import TYPE_CHECKING, cast
 
 import pytest
@@ -23,7 +23,7 @@ from wyrd.testing import WyrdTestServer
 from .support import runtime_account
 
 if TYPE_CHECKING:
-    from wyrd.rum import RumBatch, RumErrorEvent, RumEvent, RumRange
+    from wyrd.rum import RumBatch, RumErrorEvent, RumEvent
 
 pytestmark = pytest.mark.integration
 
@@ -61,15 +61,6 @@ def uuid7() -> str:
     return str(uuid.UUID(int=value | 0b10 << 62 | random & (1 << 62) - 1))
 
 
-def window() -> RumRange:
-    """The hour around now."""
-    now = datetime.now(UTC)
-    return {
-        "from": (now - timedelta(hours=1)).isoformat(),
-        "to": (now + timedelta(hours=1)).isoformat(),
-    }
-
-
 def batch(events: list[RumEvent], batch_id: str | None = None) -> RumBatch:
     """A production batch of ``events`` from the bootstrapped Service's release."""
     return {
@@ -101,7 +92,7 @@ def type_error(event_id: str | None = None) -> RumErrorEvent:
     }
 
 
-def test_batches_land_once_and_stacks_resolve_for_source_readers(server: WyrdTestServer) -> None:
+def test_batches_land_once_and_source_maps_upload_and_delete(server: WyrdTestServer) -> None:
     key = server.bootstrap_service(["admin"], name="rum-admin")
     rum = handle(server, key)
     application = rum.put_application(
@@ -110,19 +101,13 @@ def test_batches_land_once_and_stacks_resolve_for_source_readers(server: WyrdTes
     assert application["service"] == "rum-admin"
     assert [app["name"] for app in rum.applications()["applications"]] == ["storefront"]
 
-    event_id = uuid7()
-    error = type_error(event_id)
+    error = type_error()
     first = batch([error])
     assert rum.ingest("storefront", first)["accepted"] == 1
     retried = rum.ingest("storefront", first)
     assert (retried["accepted"], retried["duplicates"]) == (1, 0)
     replayed = rum.ingest("storefront", batch([error]))
     assert (replayed["accepted"], replayed["duplicates"]) == (0, 1)
-    server.flush_bifrost()
-
-    groups = rum.errors("storefront", window())
-    assert [(group["type"], group["count"]) for group in groups["groups"]] == [("TypeError", 1)]
-    assert rum.error("storefront", event_id, window())["mapping"]["status"] == "unmatched"
 
     artifact = rum.upload_source(
         "storefront", {"release": "1.0.0", "minified_path": "/assets/app.js"}, MAP
@@ -130,27 +115,9 @@ def test_batches_land_once_and_stacks_resolve_for_source_readers(server: WyrdTes
     assert [a["artifact_id"] for a in rum.sources("storefront")["artifacts"]] == [
         artifact["artifact_id"]
     ]
-    detail = rum.error("storefront", event_id, window())
-    assert detail["mapping"]["status"] == "resolved"
-    frames = detail["mapping"].get("frames")
-    assert frames is not None
-    original = frames[0].get("original")
-    assert original is not None
-    assert original["file"] == "webpack://src/math.ts"
-    assert "secret source" not in repr(detail)
-
-    reader = handle(
-        server, server.scoped_api_key("rum_reader", ["cards:read", "bifrost_query:read"])
-    )
-    hidden = reader.error("storefront", event_id, window())["mapping"]
-    assert (hidden["status"], hidden["source_access"], hidden.get("frames")) == (
-        "resolved",
-        False,
-        None,
-    )
-
+    assert "secret source" not in repr(artifact)
     rum.delete_source("storefront", artifact["artifact_id"])
-    assert rum.error("storefront", event_id, window())["mapping"]["status"] == "unavailable"
+    assert rum.sources("storefront")["artifacts"] == []
 
 
 def test_foreign_relays_and_invalid_input_are_refused(server: WyrdTestServer) -> None:

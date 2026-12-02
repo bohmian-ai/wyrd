@@ -1566,47 +1566,6 @@ export declare class NativeRum {
    * Returns a napi error only when the answer cannot be serialized.
    */
   deleteSource(name: string, artifactId: string): Promise<NativeLifecycleResult>
-  /**
-   * Lists application `name`'s sessions inside a serialized `RumRange`.
-   *
-   * # Errors
-   *
-   * Returns a napi error only when the answer cannot be serialized.
-   */
-  sessions(name: string, rangeJson: string): Promise<NativeLifecycleResult>
-  /**
-   * Reads one session's ordered timeline inside a serialized `RumRange`.
-   *
-   * # Errors
-   *
-   * Returns a napi error only when the answer cannot be serialized.
-   */
-  session(name: string, sessionId: string, rangeJson: string): Promise<NativeLifecycleResult>
-  /**
-   * Lists application `name`'s error groups inside a serialized `RumRange`.
-   *
-   * # Errors
-   *
-   * Returns a napi error only when the answer cannot be serialized.
-   */
-  errors(name: string, rangeJson: string): Promise<NativeLifecycleResult>
-  /**
-   * Reads one error event with its mapping inside a serialized `RumRange`.
-   *
-   * # Errors
-   *
-   * Returns a napi error only when the answer cannot be serialized.
-   */
-  error(name: string, eventId: string, rangeJson: string): Promise<NativeLifecycleResult>
-  /**
-   * Summarizes application `name`'s view vitals and resources inside a
-   * serialized `RumRange`.
-   *
-   * # Errors
-   *
-   * Returns a napi error only when the answer cannot be serialized.
-   */
-  performance(name: string, rangeJson: string): Promise<NativeLifecycleResult>
 }
 
 /**

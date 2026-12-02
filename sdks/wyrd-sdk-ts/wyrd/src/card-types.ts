@@ -10430,43 +10430,93 @@ export interface RumErrorDetail {
 }
 
 /**
- * Errors grouped by type and message.
+ * Error events with one exact stored type and message.
  */
 export interface RumErrorGroup {
   /**
-   * Occurrences.
-   */
-  readonly count: number;
-  /**
-   * Latest occurrence time.
+   * Latest receipt time of an occurrence.
    */
   readonly last_seen: string;
   /**
-   * The latest occurrence, to open.
-   */
-  readonly latest_event_id: string;
-  /**
-   * Error message.
+   * Error message, as stored.
    */
   readonly message: string;
   /**
-   * Sessions affected.
+   * Occurrences received in range.
    */
-  readonly sessions: number;
+  readonly occurrences: number;
   /**
-   * Error constructor name.
+   * Approximate number of sessions affected; an estimate, not a count.
+   */
+  readonly sessions_estimate: number;
+  /**
+   * Error constructor name, as stored.
    */
   readonly type: string;
 }
 
 /**
- * Error groups in a time range.
+ * One page of error groups in a time range.
  */
 export interface RumErrorGroupList {
   /**
-   * Groups, most frequent first.
+   * At most [`RUM_PAGE_ROWS`] groups, most occurrences first, then latest
+   * `last_seen`, type, and message.
    */
   readonly groups: readonly RumErrorGroup[];
+  /**
+   * The opaque continuation of this page, present only when more follow.
+   */
+  readonly next_cursor?: string | null;
+}
+
+/**
+ * One occurrence of an error group, without its payload.
+ */
+export interface RumErrorOccurrence {
+  /**
+   * When the browser recorded it.
+   */
+  readonly client_time: string;
+  /**
+   * The environment it was collected under.
+   */
+  readonly environment: string;
+  /**
+   * The error event, to open.
+   */
+  readonly event_id: string;
+  /**
+   * When the server accepted it.
+   */
+  readonly ingested_at: string;
+  /**
+   * The release it was collected under.
+   */
+  readonly release: string;
+  /**
+   * Its session.
+   */
+  readonly session_id: string;
+  /**
+   * Its view, when it had one.
+   */
+  readonly view_id?: string | null;
+}
+
+/**
+ * One page of an error group's occurrences in a time range.
+ */
+export interface RumErrorOccurrenceList {
+  /**
+   * The opaque continuation of this page, present only when more follow.
+   */
+  readonly next_cursor?: string | null;
+  /**
+   * At most [`RUM_PAGE_ROWS`] occurrences, latest receipt first, then by
+   * event id.
+   */
+  readonly occurrences: readonly RumErrorOccurrence[];
 }
 
 /**
@@ -10712,6 +10762,10 @@ export interface RumExplorer {
    */
   readonly errors?: RumErrorGroupList | null;
   /**
+   * The open error group's occurrences.
+   */
+  readonly occurrences?: RumErrorOccurrenceList | null;
+  /**
    * The performance summary, when that view was requested.
    */
   readonly performance?: RumPerformance | null;
@@ -10731,8 +10785,9 @@ export interface RumExplorer {
 
 /**
  * One explorer read: an application, optionally the first selector page,
- * one view over one range, and one open session or error, composed by the
- * server so a page needs one request and one application lookup.
+ * one view over one range, an open error group's occurrences, and one open
+ * session or error, composed by the server so a page needs one request and
+ * one application lookup. Only the requested sections read events.
  */
 export interface RumExplorerQuery {
   /**
@@ -10744,17 +10799,40 @@ export interface RumExplorerQuery {
    */
   readonly applications: boolean;
   /**
+   * Continuation of the session list or error groups; needs
+   * `tab=sessions` or `tab=errors`.
+   */
+  readonly cursor: string | null;
+  /**
    * The error event to read; it wins over `session`.
    */
   readonly error: string | null;
+  /**
+   * The open error group's exact type; needs `message`.
+   */
+  readonly error_type: string | null;
+  /**
+   * Continuation of the open session's timeline; needs `session` and no
+   * `error`.
+   */
+  readonly event_cursor: string | null;
   /**
    * Inclusive start of ingestion time.
    */
   readonly from: string;
   /**
-   * Most rows a view returns, 1 to 500; default 100.
+   * The open error group's exact message; needs `error_type`.
    */
-  readonly limit: number | null;
+  readonly message: string | null;
+  /**
+   * Continuation of the open group's occurrences; needs the group.
+   */
+  readonly occurrence_cursor: string | null;
+  /**
+   * Only sessions that viewed this exact normalized page name; needs
+   * `tab=sessions`.
+   */
+  readonly page: string | null;
   /**
    * The session whose timeline to read.
    */
@@ -10772,7 +10850,7 @@ export interface RumExplorerQuery {
 /**
  * A section of an explorer read.
  */
-export type RumExplorerSection = "application" | "sessions" | "errors" | "performance" | "timeline" | "error";
+export type RumExplorerSection = "application" | "sessions" | "errors" | "performance" | "occurrences" | "timeline" | "error";
 
 /**
  * One view of the Browser explorer.
@@ -10805,41 +10883,133 @@ export interface RumLongTask {
 export type RumMappingStatus = "pending" | "resolved" | "unmatched" | "unavailable" | "not_applicable";
 
 /**
- * Performance in a time range.
+ * One page of a paged RUM read over a range.
  */
-export interface RumPerformance {
+export interface RumPageQuery {
   /**
-   * Slowest resources by p75.
+   * The `next_cursor` of the previous page, for the same application,
+   * range, and selection.
    */
-  readonly resources: readonly RumResourceSummary[];
+  readonly cursor: string | null;
   /**
-   * How many distinct sampling rates the range holds; more than
-   * `sample_rates.len()` when the list is cut at [`MAX_SAMPLE_RATES`].
+   * Inclusive start of ingestion time.
    */
-  readonly sample_rate_count: number;
+  readonly from: string;
   /**
-   * The lowest distinct sampling rates in range, at most
-   * [`MAX_SAMPLE_RATES`]; sampled data is not total traffic.
+   * Only sessions that viewed this exact normalized page name; sessions
+   * reads only.
    */
-  readonly sample_rates: readonly number[];
+  readonly page: string | null;
   /**
-   * One entry per vital.
+   * Exclusive end of ingestion time.
    */
-  readonly vitals: readonly RumVitalSummary[];
+  readonly to: string;
 }
 
 /**
- * A time range and limit of a RUM read.
+ * One page name's views and vitals received in range.
+ */
+export interface RumPageSummary {
+  /**
+   * Approximate unitless CLS p75; `None` is unknown.
+   */
+  readonly cls_p75?: number | null;
+  /**
+   * Of those, views with a CLS sample in range.
+   */
+  readonly cls_views: number;
+  /**
+   * Approximate INP p75 in milliseconds; `None` is unknown.
+   */
+  readonly inp_p75_ms?: number | null;
+  /**
+   * Of those, views with an INP sample in range.
+   */
+  readonly inp_views: number;
+  /**
+   * Approximate LCP p75 in milliseconds; `None` is unknown.
+   */
+  readonly lcp_p75_ms?: number | null;
+  /**
+   * Of those, views with an LCP sample in range.
+   */
+  readonly lcp_views: number;
+  /**
+   * Normalized view name.
+   */
+  readonly page: string;
+  /**
+   * Views declared in range.
+   */
+  readonly views: number;
+}
+
+/**
+ * Browser performance in a time range. Each section is either present or
+ * named in `problems`; a failed section never fails the others.
+ */
+export interface RumPerformance {
+  /**
+   * CLS buckets in time order.
+   */
+  readonly cls_trend?: readonly RumVitalPoint[] | null;
+  /**
+   * INP buckets in time order.
+   */
+  readonly inp_trend?: readonly RumVitalPoint[] | null;
+  /**
+   * LCP buckets in time order; an absent bucket is unmeasured.
+   */
+  readonly lcp_trend?: readonly RumVitalPoint[] | null;
+  /**
+   * At most [`RUM_PREVIEW_ROWS`] pages, highest LCP p75 first.
+   */
+  readonly pages?: readonly RumPageSummary[] | null;
+  /**
+   * The sections that failed.
+   */
+  readonly problems: readonly RumPerformanceProblem[];
+  /**
+   * At most [`RUM_PREVIEW_ROWS`] requests, highest p75 first.
+   */
+  readonly resources?: readonly RumResourceSummary[] | null;
+  /**
+   * The observed sampling rates.
+   */
+  readonly sampling?: RumSampling | null;
+  /**
+   * One summary per vital, in [`RumVitalName::ALL`] order.
+   */
+  readonly vitals?: readonly RumVitalSummary[] | null;
+}
+
+/**
+ * The refusal one performance section was answered with.
+ */
+export interface RumPerformanceProblem {
+  /**
+   * Its stable problem.
+   */
+  readonly problem: WyrdProblem;
+  /**
+   * The failed section.
+   */
+  readonly section: RumPerformanceSection;
+}
+
+/**
+ * A section of a performance read.
+ */
+export type RumPerformanceSection = "vitals" | "lcp_trend" | "inp_trend" | "cls_trend" | "pages" | "resources" | "sampling";
+
+/**
+ * The ingestion-time range of a RUM read.
  */
 export interface RumRange {
   /**
    * Inclusive start of ingestion time.
    */
   readonly from: string;
-  /**
-   * Most rows returned, 1 to 500; default 100.
-   */
-  readonly limit: number | null;
   /**
    * Exclusive end of ingestion time.
    */
@@ -10904,13 +11074,13 @@ export interface RumResource {
 export type RumResourceOutcome = "ok" | "error" | "aborted";
 
 /**
- * One resource's latency.
+ * One method and normalized URL's request latency and failures.
  */
 export interface RumResourceSummary {
   /**
-   * Requests.
+   * `failures` as a percentage of `requests`.
    */
-  readonly count: number;
+  readonly failure_percent: number;
   /**
    * Requests without a response or with status ≥ 500.
    */
@@ -10920,13 +11090,32 @@ export interface RumResourceSummary {
    */
   readonly method: string;
   /**
-   * 75th percentile duration in milliseconds.
+   * Approximate 75th percentile duration in milliseconds.
    */
-  readonly p75_ms: number;
+  readonly p75_ms?: number | null;
   /**
-   * Normalized resource name.
+   * Requests recorded in range.
+   */
+  readonly requests: number;
+  /**
+   * Normalized resource URL.
    */
   readonly url: string;
+}
+
+/**
+ * The session sampling rates observed in range; both `None` when no event
+ * was received. Sampled data is not total traffic.
+ */
+export interface RumSampling {
+  /**
+   * Highest observed rate.
+   */
+  readonly max_sample_rate?: number | null;
+  /**
+   * Lowest observed rate.
+   */
+  readonly min_sample_rate?: number | null;
 }
 
 /**
@@ -10958,41 +11147,50 @@ export interface RumSectionProblem {
 }
 
 /**
- * Sessions in a time range.
+ * One page of sessions with events in a time range.
  */
 export interface RumSessionList {
   /**
-   * Sessions, most recent first.
+   * The opaque continuation of this page, present only when more follow.
+   */
+  readonly next_cursor?: string | null;
+  /**
+   * At most [`RUM_PAGE_ROWS`] sessions, latest `last_seen` first, then by
+   * session id.
    */
   readonly sessions: readonly RumSessionSummary[];
 }
 
 /**
- * Summary of one session.
+ * Summary of one session's events received in the selected range.
  */
 export interface RumSessionSummary {
   /**
-   * Latest event client time.
-   */
-  readonly ended_at: string;
-  /**
-   * Environment of its latest event.
+   * Environment of its latest event in range.
    */
   readonly environment: string;
   /**
-   * Errors it reported.
+   * Error events in range.
    */
   readonly errors: number;
   /**
-   * Events stored.
+   * Events in range.
    */
   readonly events: number;
   /**
-   * Release of its latest event.
+   * Earliest client time of its events in range; not the session start.
+   */
+  readonly first_seen: string;
+  /**
+   * Latest client time of its events in range; not the session end.
+   */
+  readonly last_seen: string;
+  /**
+   * Release of its latest event in range.
    */
   readonly release: string;
   /**
-   * Sampling rate it was collected under.
+   * Lowest session sampling rate its events were collected under.
    */
   readonly sample_rate: number;
   /**
@@ -11000,23 +11198,23 @@ export interface RumSessionSummary {
    */
   readonly session_id: string;
   /**
-   * Earliest event client time.
-   */
-  readonly started_at: string;
-  /**
-   * Views it began.
+   * View events in range.
    */
   readonly views: number;
 }
 
 /**
- * One session's events in sequence order.
+ * One page of a session's events in a time range, in sequence order.
  */
 export interface RumSessionTimeline {
   /**
-   * Its events.
+   * At most [`RUM_PAGE_ROWS`] events, by sequence, client time, then id.
    */
   readonly events: readonly RumStoredEvent[];
+  /**
+   * The opaque continuation of this page, present only when more follow.
+   */
+  readonly next_cursor?: string | null;
   /**
    * The session.
    */
@@ -11206,33 +11404,44 @@ export interface RumVital {
 export type RumVitalName = "LCP" | "INP" | "CLS";
 
 /**
- * One vital's distribution over the latest sample of each view.
+ * One bucket of a vital trend: each view's latest sample received in it.
+ */
+export interface RumVitalPoint {
+  /**
+   * Bucket start, binned by ingestion time from the range start.
+   */
+  readonly at: string;
+  /**
+   * Views with a sample received in the bucket.
+   */
+  readonly measured_views: number;
+  /**
+   * Approximate 75th percentile of those samples, in the vital's unit.
+   */
+  readonly p75?: number | null;
+}
+
+/**
+ * One vital's approximate p75 over each measured view's latest sample.
  */
 export interface RumVitalSummary {
+  /**
+   * Views with a sample received in range; zero when none was measured.
+   */
+  readonly measured_views: number;
   /**
    * The vital.
    */
   readonly name: RumVitalName;
   /**
-   * 75th percentile of the latest per-view samples, when any exist.
+   * Approximate 75th percentile of those latest samples; `None` is
+   * unknown, never zero. A measured CLS of zero is `Some(0.0)`.
    */
   readonly p75?: number | null;
-  /**
-   * Views whose browser can measure the vital.
-   */
-  readonly supported_views: number;
-  /**
-   * All views in range; views without support are unknown, not zero.
-   */
-  readonly total_views: number;
   /**
    * Its unit.
    */
   readonly unit: RumVitalUnit;
-  /**
-   * Views with a sample.
-   */
-  readonly views: number;
 }
 
 /**

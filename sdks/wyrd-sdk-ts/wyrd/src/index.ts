@@ -111,13 +111,7 @@ import type {
   RumApplicationWrite,
   RumBatch,
   RumBatchReceipt,
-  RumErrorDetail,
-  RumErrorGroupList,
   RumEvent,
-  RumPerformance,
-  RumRange,
-  RumSessionList,
-  RumSessionTimeline,
   RumSourceArtifact,
   RumSourceArtifactIdentity,
   RumSourceArtifactList,
@@ -376,13 +370,7 @@ export type {
   RumApplicationWrite,
   RumBatch,
   RumBatchReceipt,
-  RumErrorDetail,
-  RumErrorGroupList,
   RumEvent,
-  RumPerformance,
-  RumRange,
-  RumSessionList,
-  RumSessionTimeline,
   RumSourceArtifact,
   RumSourceArtifactIdentity,
   RumSourceArtifactList,
@@ -2736,13 +2724,12 @@ export class GithubConnection {
 
 /**
  * Browser RUM client over the shared Rust handle: register applications,
- * relay browser batches, upload private source maps, and read sessions,
- * errors, and performance.
+ * relay browser batches, and upload private source maps. Collected events are
+ * explored over HTTP in the Wyrd UI.
  *
  * The server validates every batch against the application's Service,
- * release, and environment, stores each event once, and resolves error stacks
- * only for callers who may read private source; failures throw a structured
- * {@link WyrdError}. Browser code uses `wyrd-ai/browser`, never this client.
+ * release, and environment, and stores each event once; failures throw a
+ * structured {@link WyrdError}. Browser code uses `wyrd-ai/browser`, never this client.
  */
 export class Rum {
   readonly #native: NativeRum;
@@ -2846,42 +2833,6 @@ export class Rum {
    */
   async deleteSource(name: string, artifactId: string): Promise<void> {
     lifecycleValue<null>(await this.#native.deleteSource(name, artifactId));
-  }
-
-  /** List application `name`'s sessions inside `range`. */
-  async sessions(name: string, range: RumRange): Promise<RumSessionList> {
-    return lifecycleValue<RumSessionList>(await this.#native.sessions(name, JSON.stringify(range)));
-  }
-
-  /**
-   * Read one session's ordered timeline inside `range`.
-   *
-   * @throws {@link WyrdError} `WYRD_RUM_404_NOT_FOUND` when no event of it is
-   * in range.
-   */
-  async session(name: string, sessionId: string, range: RumRange): Promise<RumSessionTimeline> {
-    return lifecycleValue<RumSessionTimeline>(await this.#native.session(name, sessionId, JSON.stringify(range)));
-  }
-
-  /** List application `name`'s error groups inside `range`, most frequent first. */
-  async errors(name: string, range: RumRange): Promise<RumErrorGroupList> {
-    return lifecycleValue<RumErrorGroupList>(await this.#native.errors(name, JSON.stringify(range)));
-  }
-
-  /**
-   * Read one error with its mapping; `mapping.frames` is `null` unless the
-   * caller may read private source.
-   *
-   * @throws {@link WyrdError} `WYRD_RUM_404_NOT_FOUND` when the event is not in
-   * range.
-   */
-  async error(name: string, eventId: string, range: RumRange): Promise<RumErrorDetail> {
-    return lifecycleValue<RumErrorDetail>(await this.#native.error(name, eventId, JSON.stringify(range)));
-  }
-
-  /** Summarize application `name`'s view vitals and resources inside `range`. */
-  async performance(name: string, range: RumRange): Promise<RumPerformance> {
-    return lifecycleValue<RumPerformance>(await this.#native.performance(name, JSON.stringify(range)));
   }
 }
 

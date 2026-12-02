@@ -1,15 +1,14 @@
 //! Browser real-user-monitoring client.
 //!
 //! [`Rum`] projects the `/v1/rum/applications` routes onto typed `wyrd-spec`
-//! contracts: application registration, batch ingest, private source-map
-//! artifacts, and the session, error, and performance reads. The server owns
+//! contracts: application registration, batch ingest, and private source-map
+//! artifacts. Collected events are explored over HTTP in the Wyrd UI. The server owns
 //! authorization, deduplication, storage, and source-map resolution; this
 //! handle only chooses the route, encodes the input, and decodes the response.
 
 use reqwest::Method;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
-use uuid::Uuid;
 use wyrd_spec::error::WyrdError;
 
 /// RUM contracts, so SDK callers build every input and decode every response
@@ -173,83 +172,6 @@ impl Rum {
             .request_raw(Method::DELETE, &path)
             .await
             .map(drop)
-    }
-
-    /// Lists sessions active in `range`, most recent first.
-    ///
-    /// # Errors
-    /// Returns the server's permission, invalid-request, or availability error.
-    pub async fn sessions(
-        &self,
-        name: &RumApplicationName,
-        range: &RumRange,
-    ) -> Result<RumSessionList, WyrdError> {
-        self.read(name, "sessions", range).await
-    }
-
-    /// Reads session `session`'s events in `range`, in sequence order.
-    ///
-    /// # Errors
-    /// Returns the server's permission, not-found, or availability error.
-    pub async fn session(
-        &self,
-        name: &RumApplicationName,
-        session: Uuid,
-        range: &RumRange,
-    ) -> Result<RumSessionTimeline, WyrdError> {
-        self.read(name, &format!("sessions/{session}"), range).await
-    }
-
-    /// Lists errors in `range` grouped by type and message.
-    ///
-    /// # Errors
-    /// Returns the server's permission, invalid-request, or availability error.
-    pub async fn errors(
-        &self,
-        name: &RumApplicationName,
-        range: &RumRange,
-    ) -> Result<RumErrorGroupList, WyrdError> {
-        self.read(name, "errors", range).await
-    }
-
-    /// Reads one error event with its source-mapped stack.
-    ///
-    /// # Errors
-    /// Returns the server's permission, not-found, or availability error.
-    pub async fn error(
-        &self,
-        name: &RumApplicationName,
-        event: Uuid,
-        range: &RumRange,
-    ) -> Result<RumErrorDetail, WyrdError> {
-        self.read(name, &format!("errors/{event}"), range).await
-    }
-
-    /// Reads vital and resource performance in `range`.
-    ///
-    /// # Errors
-    /// Returns the server's permission, invalid-request, or availability error.
-    pub async fn performance(
-        &self,
-        name: &RumApplicationName,
-        range: &RumRange,
-    ) -> Result<RumPerformance, WyrdError> {
-        self.read(name, "performance", range).await
-    }
-
-    /// GETs `rest` under application `name` with `range` as the query.
-    ///
-    /// # Errors
-    /// Returns an internal error when `range` cannot be encoded, or the
-    /// transport and server errors of [`Self::send`].
-    async fn read<D: DeserializeOwned>(
-        &self,
-        name: &RumApplicationName,
-        rest: &str,
-        range: &RumRange,
-    ) -> Result<D, WyrdError> {
-        let path = format!("{}/{rest}?{}", application_path(name), encode(range)?);
-        self.send(Method::GET, &path, None::<&()>).await
     }
 
     /// Sends one JSON request through the shared transport.

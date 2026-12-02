@@ -1936,13 +1936,13 @@ impl WyrdTestCluster {
         if let Some((_, tls)) = &self.oracle_peer_tls {
             builder = builder.with_peer_tls(tls.clone());
         }
-        Ok(Box::pin(builder.start_with_resources(
-            Arc::clone(&self.fixture),
-            Arc::clone(&self.storage),
-            None,
-        ))
-        .await?
-        .bind()
+        let (fixture, storage) = (Arc::clone(&self.fixture), Arc::clone(&self.storage));
+        Ok(crate::server::on_shared_runtime(move || async move {
+            Box::pin(builder.start_with_resources(fixture, storage, None))
+                .await?
+                .bind()
+                .await
+        })
         .await?)
     }
 

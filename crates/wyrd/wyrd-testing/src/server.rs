@@ -1069,10 +1069,13 @@ impl WyrdTestServer {
         if builder.bind_addrs.is_none() {
             builder.bind_addrs = Some((reserve_loopback_addr()?, reserve_loopback_addr()?));
         }
-        Box::pin(builder.start_with_resources(fixture, storage, storage_root))
-            .await?
-            .bind()
-            .await
+        on_shared_runtime(move || async move {
+            Box::pin(builder.start_with_resources(fixture, storage, storage_root))
+                .await?
+                .bind()
+                .await
+        })
+        .await
     }
 
     /// Start `builder` as a second in-process replica over this server's
@@ -6183,7 +6186,7 @@ impl WyrdTestServerBuilder {
 /// # Errors
 /// Returns the start failure, or [`WyrdTestServerError::Join`] when the
 /// starting thread panics.
-async fn on_shared_runtime<F, Fut>(start: F) -> Result<WyrdTestServer, WyrdTestServerError>
+pub(crate) async fn on_shared_runtime<F, Fut>(start: F) -> Result<WyrdTestServer, WyrdTestServerError>
 where
     F: FnOnce() -> Fut + Send + 'static,
     Fut: std::future::Future<Output = Result<WyrdTestServer, WyrdTestServerError>>,

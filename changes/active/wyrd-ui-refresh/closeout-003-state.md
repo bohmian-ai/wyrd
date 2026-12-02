@@ -34,7 +34,7 @@ tracks execution mechanics, progress and orchestrator decisions.
 
 | Stream | Scenarios | Wave | Branch | Status |
 |---|---|---|---|---|
-| cards | 1, 2, 3 | 1 | `close003/cards` | running (worktree `../wyrd-ui-refresh-CLOSE-003-cards`) |
+| cards | 1, 2, 3 | 1 | `close003/cards` | IMPLEMENTED at 05891242c; sent back: header registration time removed without design basis |
 | admin | 9, 10, 11 | 1 | `close003/admin` | running (worktree `../wyrd-ui-refresh-CLOSE-003-admin`) |
 | rum | 13 | 1 | `close003/rum` | MERGED at e22e93392 (head f6f09a583; release proof added after one send-back) |
 | home | 4, 5 | 2 | `close003/home` | pending |
@@ -68,3 +68,4 @@ tracks execution mechanics, progress and orchestrator decisions.
 - 2026-12-01: rum returned IMPLEMENTED (8 commits, all focused lanes green). Sent back: S13 "latest-event release ... instead of lexical maxima" unproven for release.
 - 2026-12-01: rum release gap closed (f6f09a583, journey 1/1, test:rum:journey green); merged into change branch at e22e93392.
 - 2026-12-01: analytics stream launched early in rum's slot (no dependency on cards/admin).
+- 2026-12-01: cards returned IMPLEMENTED (6 commits). Accepted: no CLI --order (task S1 names Postgres/SDK journeys only; TS SDK takes the typed request); Data drops Observe/Query actions (S2 "Data follows a referencing Verifier to Verify"); Repository index keeps its connection read (S3 removes it from detail only). Sent back: header "registered <time>" removal has no design basis.

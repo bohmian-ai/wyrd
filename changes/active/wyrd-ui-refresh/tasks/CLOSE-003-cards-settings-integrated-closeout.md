@@ -363,6 +363,27 @@ boundaries, with pure logic tested once at its owner.
    journeys plus the actual Settings page, consuming CLOSE-001 output rather than
    seeding disconnected report-only rows. (REQ-016/030; Usage page contract.)
 
+   **Evidence (gateway stream).**
+   - The Settings Usage loader types its report from the generated
+     `CardTypes.UsageReport`; the hand-written copy, which lacked
+     `storage_period`, `estimate` and `storage.{standalone_bytes,provisional}`,
+     is removed. Provisional retained storage shows a "May still change" pill.
+     Unit `crates/wyrd/wyrd-server/wyrd-ui/src/lib/ui-pages.test.ts:1705` (fixture `satisfies CardTypes.UsageReport`).
+   - Browser journey `crates/wyrd/wyrd-server/wyrd-ui/src/lib/server/usage.integration.test.ts:55` signs in as a
+     member whose only grant is `usage:read` (role and binding created by the
+     administrator over `/v1/access`,
+     `crates/wyrd/wyrd-server/tests/integration/identity_ui_e2e.rs:698`), opens
+     each earlier month (one report load each, `period=` in the URL) and the
+     current month, switches chart/table and legend and exports CSV. Pre-fix:
+     the journey ran as the administrator, so a usage-only member was never
+     exercised.
+   - Command (rc=0, 1 passed): `mise exec -- scripts/postgres/with-test-postgres.sh -- bash -lc 'mise run db:migrate:inner >/dev/null && pnpm --dir crates/wyrd/wyrd-server/wyrd-ui build >/dev/null && cargo nextest run --locked -p wyrd-server --test integration --run-ignored=all --no-capture -E "test(=identity_ui_e2e::usage_ui_journey)"'`. Owner proof under the same wrapper
+     (rc=0, 8 passed): `cargo nextest run --locked -p wyrd-testing --test scribe --run-ignored=all -E "test(usage::)"`
+     (delivery dedup, takeover, late summaries, restart, budget month,
+     three-query read budget, principal/start resolved once).
+   - No report-owner change was needed, so no contract or generated artifact
+     changed.
+
 7. **Investigate Gateway calls.** Populate through the existing Gateway execution
    and delivered accounting recorder, including refusal, no/multiple token
    dimensions, unknown prices and separate currencies. Opening Overview or
@@ -378,6 +399,37 @@ boundaries, with pure logic tested once at its owner.
    overflow is explicit. Adapt existing Gateway browser and native query journeys;
    retain metadata-independent-of-payload recording proof at its shared owner.
    (REQ-017/018/019; Gateway Overview contract.)
+
+   **Evidence (gateway stream).**
+   - A Gateway layout loader owns the deployment choices (one metadata SELECT)
+     and four independently streamed range panels (tiles, per-currency costs,
+     outcomes, approximate p50/p95 latency captioned "call start to
+     completion"); the page loader owns a 51-row keyset model page plus one token
+     and one cost batch for the shown pairs, skipped when empty. Every read sets
+     `max_bytes` 4 MiB. `overviewRead`/`shapeOverview`/`loadOverview` and the
+     packed single read are removed. Paging sends an invalidation mask matching
+     `^0+1$`, so only the page node reruns (three reads); range/deployment links
+     drop `after`/`before`.
+   - Unit `crates/wyrd/wyrd-server/wyrd-ui/src/lib/gateway.test.ts:142` (seven reads in separate batches with bounds
+     and binds; paging forward/back reruns three; empty page one; failed token
+     batch isolated), `:237` (currencies apart, 403 latency panel in place,
+     caption, unknown cost, range links without cursor), `:275` (recording
+     health from the view, metadata independent of payload).
+   - Native/browser `crates/wyrd/wyrd-server/wyrd-ui/src/lib/ui-pages.integration.test.ts:6007` (seven statements,
+     totals, approx p95 bounds, equal scan counts, deployment filter prunes to at
+     most one file), `:6367` (browser Overview caption, p95 within 0.05 s of the
+     observed min/max), `:6567` (52 models: 50 rows, Next 2, mask `^0+1$`,
+     Previous 50, deployment change drops the cursor).
+   - Command (rc=0, 3 passed): `mise exec -- scripts/postgres/with-test-postgres.sh -- env WYRD_UI_INTEGRATION=1 pnpm --dir crates/wyrd/wyrd-server/wyrd-ui test src/lib/ui-pages.integration.test.ts -t '^(the Gateway Overview reads its calls in seven flat statements, and a deployment filter prunes the other deployments|an administrator reads Gateway calls, prices a model, saves limits and budgets, and follows its key to Secrets and back|an administrator picks a deployment and a principal beyond the first page of choices)$'`. `mise run ui:check` rc=0 (202 tests).
+   - Pre-fix failures observed: deployment-filtered cost reads opened 0 files
+     (`cost IS NOT NULL` prunes), so the assertion is at most one file, exactly
+     one for tiles; a denied form post returned 200 because Kit streams
+     promises, fixed by settling data on non-GET requests.
+   - Limitations: native journeys record one currency (multi-currency is unit
+     proof); clicking the current range while paged refreshes the table but not
+     the layout panels; the page loader derives its window from the URL instead
+     of awaiting `parent()`, because Kit reruns parent server loads on every
+     server `parent()` call, which would break the three-read paging budget.
 
 8. **Configure Gateway and inspect prices.** With configured deployments, revoked
    credentials, saved policies, future/retired overrides, catalog fallback and an
@@ -395,6 +447,24 @@ boundaries, with pure logic tested once at its owner.
    administration contract's on-demand Role pages, superseding its old layout
    Role-array sentence. Use Gateway/Secrets journeys, StatementCapture and native
    metadata/history plans; denied writes save nothing. (REQ-018/019/030.)
+
+   **Evidence (gateway stream).**
+   - Commit 62442ad05: Deployments reads its page with credential state and the
+     policy row (two SELECTs); Controls the policy row, active currency and
+     deployment models (three) plus the monthly unpriced Bifrost aggregate;
+     Pricing the policy row, active currency, model identities, one price batch
+     for the shown and off-page opened model (skipped when empty) and the opened
+     model's history (four/five). SQL-built JSON pages are removed;
+     `architecture/wyrd-design.md` records the counts.
+   - Statement counts
+     `crates/wyrd/wyrd-server/src/components/gateway/pg_administration_tests.rs:2113`
+     (`gateway_views_and_section_writes_cost_fixed_statements`); history plan
+     `crates/wyrd/wyrd-sql/src/queries/gateway.rs`
+     `pricing_listing_seeks_each_model_once_however_long_its_history`. Controls
+     pages Roles on demand from `roles.json` (unit `crates/wyrd/wyrd-server/wyrd-ui/src/lib/gateway.test.ts:220`).
+     Browser journey `crates/wyrd/wyrd-server/wyrd-ui/src/lib/ui-pages.integration.test.ts:6367` (prices a model,
+     saves limits and budgets, Secrets link and back; denied post is 4xx).
+   - Command (rc=0; 17 passed, 1 passed): `mise exec -- scripts/postgres/with-test-postgres.sh -- bash -lc 'mise run db:migrate:inner >/dev/null && cargo nextest run --locked -p wyrd-server --lib --run-ignored=all -E "test(/components::gateway::pg_administration_tests::/)" && cargo nextest run --locked -p wyrd-sql --lib --run-ignored=all -E "test(/queries::gateway::/)"'`.
 
 9. **Browse administration and select any Role.** Create enough eligible accounts,
    Roles and direct/Group holders to exceed a page. People/Service accounts retain

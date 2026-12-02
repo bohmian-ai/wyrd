@@ -5787,24 +5787,41 @@ type DashboardAnswer = {
 async function analyticsTap(target: string) {
   const seen: string[] = [];
   const answers: DashboardAnswer[] = [];
+  let intercept: ((method: string, url: string) => Promise<{ status: number; body: unknown } | void> | undefined) | undefined;
   const server = createHttpServer((req, res) => {
     const url = req.url ?? '/';
-    if (/^\/v1\/(analytics|query)/.test(url)) seen.push(`${req.method} ${url}`);
-    const kept = /^\/v1\/analytics\/dashboards\/(.+\/)?execute$/.test(url);
-    // An answer read here is asked for uncompressed.
-    const headers = kept ? { ...req.headers, 'accept-encoding': 'identity' } : req.headers;
-    const upstream = httpRequest(new URL(url, target), { method: req.method, headers }, (answer) => {
-      res.writeHead(answer.statusCode ?? 502, answer.headers);
-      if (kept) {
-        const chunks: Buffer[] = [];
-        answer.on('data', (chunk: Buffer) => chunks.push(chunk));
-        answer.on('end', () => answers.push(JSON.parse(Buffer.concat(chunks).toString()) as DashboardAnswer));
+    const method = req.method ?? 'GET';
+    if (/^\/v1\/(analytics|query)/.test(url)) seen.push(`${method} ${url}`);
+    const forward = () => {
+      const kept = /^\/v1\/analytics\/dashboards\/(.+\/)?execute$/.test(url);
+      // An answer read here is asked for uncompressed.
+      const headers = kept ? { ...req.headers, 'accept-encoding': 'identity' } : req.headers;
+      const upstream = httpRequest(new URL(url, target), { method, headers }, (answer) => {
+        res.writeHead(answer.statusCode ?? 502, answer.headers);
+        if (kept) {
+          const chunks: Buffer[] = [];
+          answer.on('data', (chunk: Buffer) => chunks.push(chunk));
+          answer.on('end', () => {
+            if ((answer.statusCode ?? 500) < 300) answers.push(JSON.parse(Buffer.concat(chunks).toString()) as DashboardAnswer);
+          });
+        }
+        answer.pipe(res);
+      });
+      res.once('close', () => upstream.destroy());
+      upstream.on('error', () => res.destroy());
+      req.pipe(upstream);
+    };
+    const held = intercept?.(method, url);
+    if (!held) return forward();
+    void held.then((override) => {
+      if (res.destroyed || res.writableEnded) return;
+      if (override) {
+        res.writeHead(override.status, { 'content-type': 'application/problem+json' });
+        res.end(JSON.stringify(override.body));
+        return;
       }
-      answer.pipe(res);
+      forward();
     });
-    res.once('close', () => upstream.destroy());
-    upstream.on('error', () => res.destroy());
-    req.pipe(upstream);
   });
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
   const { port } = server.address() as { port: number };
@@ -5814,6 +5831,10 @@ async function analyticsTap(target: string) {
     take: () => seen.splice(0),
     /** The dashboard execution answers recorded since the last call, which it clears. */
     answers: () => answers.splice(0),
+    /** Optionally hold or override matching requests before forwarding upstream. */
+    intercept: (fn: typeof intercept) => {
+      intercept = fn;
+    },
     stop: () => server.close()
   };
 }
@@ -7254,8 +7275,28 @@ judged('Home lists failed executions and observed Services over its range, runs 
     tap.take();
     tap.answers();
     let before = reads();
-    await page.goto(home);
+    // Hold the starter charts execution while every other Home section settles: Failures, Cards and Services must be visible before release.
+    let releaseCharts!: () => void;
+    let chartsHeld!: () => void;
+    const chartsArrived = new Promise<void>((resolve) => (chartsHeld = resolve));
+    const chartsGate = new Promise<void>((resolve) => (releaseCharts = resolve));
+    tap.intercept((method, url) => {
+      if (method === 'POST' && url === '/v1/analytics/dashboards/execute') {
+        chartsHeld();
+        return chartsGate;
+      }
+      return undefined;
+    });
+    await page.goto(home, { waitUntil: 'commit' });
+    await chartsArrived;
     await expect.poll(() => page.getByRole('heading', { level: 1 }).textContent()).toMatch(/^(Good (morning|afternoon|evening)|Hello), /);
+    await expect.poll(() => page.getByRole('list', { name: 'Failed executions' }).getByRole('link').count()).toBe(1);
+    await expect.poll(() => page.locator('tr[data-service="ledger"]').count()).toBe(1);
+    await expect.poll(() => page.getByRole('list', { name: 'Registered versions by kind' }).getByRole('listitem').count()).toBe(byKind.size);
+    expect(await homeCharts(page).count()).toBe(0);
+    expect(await page.getByText('Loading charts').isVisible()).toBe(true);
+    tap.intercept(undefined);
+    releaseCharts();
     await expect.poll(() => homeCharts(page).count()).toBe(2);
     // Five Bifrost statements: the failed executions, the Service summary, its one batched trend read and the two starters.
     // Of the analytics routes, the selection read and one unsaved execution; reading Home saved nothing.
@@ -7265,6 +7306,55 @@ judged('Home lists failed executions and observed Services over its range, runs 
     expect(await homeCharts(page).evaluateAll((charts) => charts.map((chart) => chart.getAttribute('aria-label')))).toEqual(['Service operations · per bucket', 'Completed verifications · by verdict']);
     // The starters count what the oracle counts: every named Service's operations, and the failed execution's completed verdict.
     const [starters] = tap.answers();
+
+    // A later charts refusal stays local while Failures, Services and Cards remain visible; changing range discards an obsolete pending charts read.
+    let releaseRefusal!: () => void;
+    let refusalHeld!: () => void;
+    const refusalArrived = new Promise<void>((resolve) => (refusalHeld = resolve));
+    const refusalGate = new Promise<{ status: number; body: unknown }>((resolve) =>
+      (releaseRefusal = () => resolve({ status: 403, body: { code: 'WYRD_PERMISSION_403_DENIED_RBAC', title: 'Forbidden', status: 403 } }))
+    );
+    tap.intercept((method, url) => {
+      if (method === 'POST' && url === '/v1/analytics/dashboards/execute') {
+        refusalHeld();
+        return refusalGate;
+      }
+      return undefined;
+    });
+    await page.goto(`${home}?last=1h`, { waitUntil: 'commit' });
+    await refusalArrived;
+    await expect.poll(() => page.locator('tr[data-service="ledger"]').count()).toBe(1);
+    releaseRefusal();
+    await expect.poll(() => page.getByText('WYRD_PERMISSION_403_DENIED_RBAC').isVisible()).toBe(true);
+    expect(await page.locator('tr[data-service="ledger"]').count()).toBe(1);
+    expect(await page.getByRole('list', { name: 'Failed executions' }).getByRole('link').count()).toBe(1);
+    // Hold a 1h reload, switch range to 6h before release, then release the stale refusal: the 6h charts stand.
+    let releaseStale!: () => void;
+    let staleHeld!: () => void;
+    let heldOnce = false;
+    const staleArrived = new Promise<void>((resolve) => (staleHeld = resolve));
+    const staleGate = new Promise<{ status: number; body: unknown }>((resolve) =>
+      (releaseStale = () => resolve({ status: 403, body: { code: 'WYRD_PERMISSION_403_DENIED_RBAC', title: 'Forbidden', status: 403 } }))
+    );
+    tap.intercept((method, url) => {
+      if (!heldOnce && method === 'POST' && url === '/v1/analytics/dashboards/execute') {
+        heldOnce = true;
+        staleHeld();
+        return staleGate;
+      }
+      return undefined;
+    });
+    await page.goto(`${home}?last=1h`, { waitUntil: 'commit' });
+    await staleArrived;
+    await page.getByLabel('Range').selectOption('6h');
+    await page.waitForURL(/\?last=6h/);
+    await expect.poll(() => homeCharts(page).count()).toBe(2);
+    releaseStale();
+    await expect.poll(() => homeCharts(page).count()).toBe(2);
+    expect(await page.getByText('WYRD_PERMISSION_403_DENIED_RBAC').count()).toBe(0);
+    tap.intercept(undefined);
+    tap.take();
+    tap.answers();
     const column = (panel: string, name: string) => {
       const result = starters.panels.find((each) => each.id === panel)?.outcome.result;
       const at = result?.columns.findIndex((each) => each.name === name) ?? -1;
@@ -7348,6 +7438,7 @@ judged('Home lists failed executions and observed Services over its range, runs 
     // Removing the last chart saves an empty layout as a new revision; reopened, it stays empty and runs nothing.
     await page.getByRole('button', { name: 'Remove Service operations · per bucket' }).click();
     await expect.poll(() => page.getByRole('status').filter({ hasText: 'Saved your Home charts as a new revision.' }).count()).toBe(1);
+    await page.waitForLoadState('networkidle');
     before = reads();
     tap.take();
     await page.goto(home);

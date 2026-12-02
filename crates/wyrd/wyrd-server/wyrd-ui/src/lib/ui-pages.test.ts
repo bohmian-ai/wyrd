@@ -2748,8 +2748,22 @@ test('Home starts each source at once and each dependent read as soon as its own
       return Response.json({ range: RANGE, bucket: '5 minutes', panels: [] });
     };
     const url = new URL('http://ui.test/t/acme');
-    const loaded = (await loadHome({ locals: { browserSession: { client: () => ({}), api } }, request: new Request(url), url } as never)) as { home: Record<string, unknown> };
-    return { requests: requests.sort(), reads, loaded };
+    const loaded = (await loadHome({ locals: { browserSession: { client: () => ({}), api } }, request: new Request(url), url } as never)) as {
+      home: {
+        charts: Promise<unknown>;
+        failures: Promise<unknown>;
+        services: { summary: Promise<unknown>; trends: Promise<unknown> };
+        inventory: Promise<unknown>;
+      };
+    };
+    const [charts, failures, summary, trends, inventory] = await Promise.all([
+      loaded.home.charts,
+      loaded.home.failures,
+      loaded.home.services.summary,
+      loaded.home.services.trends,
+      loaded.home.inventory
+    ]);
+    return { requests: requests.sort(), reads, loaded: { home: { charts, failures, services: { summary, trends }, inventory } } };
   };
 
   // Defaults: configuration then the two starters, failures then one lookup, summary then one trend read, and the inventory.
@@ -2883,6 +2897,92 @@ test('Home keeps a saved empty layout empty, and an unreadable selection explici
   expect(denied.container.textContent).toContain('WYRD_ANALYTICS_404_ASSET_NOT_FOUND');
   expect(denied.getByRole('button', { name: 'Reset to starters' })).toBeTruthy();
   denied.unmount();
+});
+
+test('Home renders completed sections while trends and charts are pending, settles locally, and discards obsolete answers on range change', async () => {
+  const deferred = <T,>() => {
+    let resolve!: (value: T) => void;
+    const promise = new Promise<T>((done) => (resolve = done));
+    return { promise, resolve };
+  };
+  const trends = deferred<unknown>();
+  const charts = deferred<unknown>();
+  const summary = {
+    state: 'populated',
+    data: [{ service_name: 'ledger', operations: 4, errors: 1, error_percent: 25, p95_ms: 12 }],
+    query: noQuery
+  };
+  const inventory = {
+    state: 'populated',
+    data: {
+      counts: [{ kind: 'Service', count: 2 }],
+      recent: [{ card_uid: 'c1', kind: 'Service', name: 'ledger', version: '1.0.0', created_at: RANGE.to }]
+    }
+  };
+  const failures = {
+    table: {
+      input: {},
+      result: {
+        state: 'populated',
+        data: {
+          rows: {
+            columns: ['recorded_at', 'execution_id', 'verifier_card_uid', 'subject_kind', 'subject_name', 'subject_version', 'service_name', 'status', 'verdict'].map((name) => ({
+              name,
+              data_type: 'Utf8',
+              nullable: true
+            })),
+            rows: [[RANGE.to, 'exec-1', 'v-1', 'Service', 'ledger', '1.0.0', 'ledger', 'completed', 'failed']],
+            terminal: { outcome: 'success', row_count: 1, warnings: [] }
+          }
+        }
+      }
+    },
+    labels: { 'v-1': 'answer-check' }
+  };
+
+  const page = render(HomePage, {
+    data: homeData({
+      failures: Promise.resolve(failures),
+      inventory: Promise.resolve(inventory),
+      services: { summary: Promise.resolve(summary), trends: trends.promise },
+      charts: charts.promise
+    })
+  } as never);
+
+  // Completed sections appear while trends and charts are still pending.
+  await vi.waitFor(() => {
+    expect(page.container.textContent).toContain('answer-check failed');
+    expect(page.container.querySelector('tr[data-service="ledger"]')).toBeTruthy();
+    expect(page.container.textContent).toContain('Cards · 2 registered');
+    expect(page.container.textContent).toContain('Loading charts');
+  });
+  expect(page.container.querySelector('tr[data-service="ledger"] svg')).toBeNull();
+
+  // Trends settle locally with sparklines; charts later refuse locally without hiding other sections.
+  trends.resolve({ state: 'populated', data: new Map([['ledger', [1, 3]]]), query: noQuery });
+  await vi.waitFor(() => {
+    expect(page.container.querySelector('tr[data-service="ledger"] [role="img"]')).toBeTruthy();
+  });
+  charts.resolve({ selected: { dashboard: null }, execution: { problem: forbidden } });
+  await vi.waitFor(() => {
+    expect(page.container.textContent).toContain('WYRD_PERMISSION_403_DENIED_RBAC');
+    expect(page.container.querySelector('tr[data-service="ledger"]')).toBeTruthy();
+  });
+
+  // Switching range replaces the charts promise; an obsolete late answer never overwrites the new range.
+  const stale = deferred<unknown>();
+  const fresh = deferred<unknown>();
+  await page.rerender({ data: homeData({ last: '6h', charts: stale.promise }) } as never);
+  await page.rerender({ data: homeData({ last: '24h', charts: fresh.promise }) } as never);
+  fresh.resolve({ selected: { dashboard: { ...BOARD, title: 'Fresh 24h', definition: { kind: 'dashboard', spec: { default_range: { last: '24h' }, panels: [] } } } } });
+  await vi.waitFor(() => {
+    expect(page.container.textContent).toContain('Your charts · Fresh 24h');
+  });
+  stale.resolve({ selected: { dashboard: { ...BOARD, title: 'Stale 6h', definition: { kind: 'dashboard', spec: { default_range: { last: '6h' }, panels: [] } } } } });
+  await Promise.resolve();
+  expect(page.container.textContent).toContain('Your charts · Fresh 24h');
+  expect(page.container.textContent).not.toContain('Stale 6h');
+  page.unmount();
 });
 
 test('a Service lists its declared bindings and links once to its verification over the resolved range', () => {

@@ -60,14 +60,27 @@ export const load: PageServerLoad = async ({ locals, request, url }) => {
     const at = columns.findIndex((column) => column.name === 'verifier_card_uid');
     return { table, labels: await verifierLabels(rows.slice(0, HOME_FAILURES).map((row) => row[at]), context) };
   });
-  const services = readServices(context, range).then(async (summary) => ({
-    summary,
-    trends: summary.state === 'populated' ? await readTrends(context, range, { interval: bucketFor(range), width: bucketWidth(range) }, summary.data.map((each) => each.service_name)) : undefined
-  }));
+  const summary = readServices(context, range);
+  const trends = summary.then((read) =>
+    read.state === 'populated'
+      ? readTrends(
+          context,
+          range,
+          { interval: bucketFor(range), width: bucketWidth(range) },
+          read.data.map((each) => each.service_name)
+        )
+      : undefined
+  );
   const inventory = context.executor.run([{ op: 'cards.inventory' }], signal).then(([read]): Loaded<CardTypes.CardInventoryResponse> => (read.ok ? { state: 'populated', data: read.value } : failed(read.problem)));
 
-  const [shown, failed_, observed, cards] = await Promise.all([charts, failures, services, inventory]);
-  return { home: { range, last, checked: new Date(now).toISOString(), charts: shown, failures: failed_, services: observed, inventory: cards } };
+  const checked = new Date(now).toISOString();
+  // Stream each section independently on GET so completed sections render while slower reads are still pending;
+  // a form post renders settled so the action's status stays intact.
+  if (request.method === 'GET') {
+    return { home: { range, last, checked, charts, failures, services: { summary, trends }, inventory } };
+  }
+  const [shown, failed_, serviceSummary, serviceTrends, cards] = await Promise.all([charts, failures, summary, trends, inventory]);
+  return { home: { range, last, checked, charts: shown, failures: failed_, services: { summary: serviceSummary, trends: serviceTrends }, inventory: cards } };
 };
 
 export const actions: Actions = {

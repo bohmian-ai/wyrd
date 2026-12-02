@@ -12,6 +12,6 @@ pub use human_connections::{
 };
 pub use refresh_tokens::RefreshTokenRow;
 pub use roles::RoleRow;
-pub use trusted_issuers::TrustedIssuerRow;
+pub use trusted_issuers::{TrustedIssuerListRow, TrustedIssuerRow};
 pub use users::UserRow;
 pub use workload_bindings::WorkloadBindingRow;

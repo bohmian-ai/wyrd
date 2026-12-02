@@ -99,7 +99,7 @@ pub use service_accounts::{
 };
 pub use trusted_issuers::{
     TrustedIssuerWrite, delete_trusted_issuer, insert_trusted_issuer, swap_trusted_issuer_secret,
-    trusted_issuer_by_url, trusted_issuer_exists, trusted_issuers_for_tenant,
+    trusted_issuer_by_url, trusted_issuer_exists, trusted_issuer_page, trusted_issuers_for_tenant,
     upsert_trusted_issuer,
 };
 pub use user_identities::{

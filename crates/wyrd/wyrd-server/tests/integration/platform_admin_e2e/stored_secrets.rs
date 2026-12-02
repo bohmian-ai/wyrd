@@ -205,8 +205,8 @@ impl Tenant {
             .call(srv, Method::GET, "/v1/operator-connections", None)
             .await;
         assert_eq!(status, StatusCode::OK, "{list}");
-        list.as_array()
-            .or_else(|| list["connections"].as_array())
+        list["connections"]
+            .as_array()
             .and_then(|views| views.first())
             .and_then(|view| view["connection_id"].as_str())
             .expect("an Operator connection")

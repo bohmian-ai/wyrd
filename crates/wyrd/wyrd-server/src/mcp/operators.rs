@@ -16,7 +16,8 @@ use wyrd_runtime::Permission;
 use wyrd_spec::error::WyrdError;
 use wyrd_spec::ids::OperatorConnectionId;
 use wyrd_spec::operator_connection::{
-    CreateOperatorConnectionRequest, OperatorConnectionView, UpdateOperatorConnectionRequest,
+    CreateOperatorConnectionRequest, OperatorConnectionQuery, OperatorConnectionView,
+    UpdateOperatorConnectionRequest,
 };
 
 use super::principals::{parse_args, tool};
@@ -174,7 +175,10 @@ impl WyrdMcpHandler {
             LIST => {
                 let _: ListArgs = parse_args(Some(arguments.unwrap_or_default()), LIST)?;
                 structured(&ListAnswer {
-                    connections: control.list(&caller).await?,
+                    connections: control
+                        .list(&caller, &OperatorConnectionQuery::default())
+                        .await?
+                        .connections,
                 })
             }
             GET => {

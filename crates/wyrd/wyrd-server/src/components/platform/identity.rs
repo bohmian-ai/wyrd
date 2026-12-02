@@ -12,8 +12,8 @@
 use crate::scribe_outbox::ScribeOutbox;
 use axum::Extension;
 use axum::Json;
-use axum::extract::rejection::PathRejection;
-use axum::extract::{Path, State};
+use axum::extract::rejection::{PathRejection, QueryRejection};
+use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use secrecy::{ExposeSecret, SecretString};
 use serde_json::Value as JsonValue;
@@ -33,9 +33,9 @@ use wyrd_runtime::Permission;
 use wyrd_spec::auth::{
     ConfigurePlatformOidcRequest, IssuerUrl, LoginInitResponse, PlatformCallbackRequest,
     PlatformClientAuth, PlatformLoginRequest, PlatformOidcConnectionView,
-    PlatformPrincipalListResponse, PlatformPrincipalSummary, PrincipalId, PrincipalKindTag,
-    RegisterPlatformAdminRequest, RegisterPlatformAdminResponse, SetPlatformPasswordRequest,
-    SetPlatformPrincipalStatusRequest, TokenResponse,
+    PlatformPrincipalListResponse, PlatformPrincipalQuery, PlatformPrincipalSummary, PrincipalId,
+    PrincipalKindTag, RegisterPlatformAdminRequest, RegisterPlatformAdminResponse,
+    SetPlatformPasswordRequest, SetPlatformPrincipalStatusRequest, TokenResponse,
 };
 use wyrd_spec::error::{WyrdError, WyrdProblem};
 use wyrd_spec::request_id::RequestId;
@@ -56,7 +56,8 @@ use crate::components::platform::social::admit_sign_in;
 use wyrd_sql::queries::platform::principal_grants::set_platform_grant_tx;
 
 use crate::boot::init::platform_administrator_grant;
-use crate::http::error::{WyrdErrorResponse, internal_failure, path_rejection};
+use crate::http::DirectoryLimit;
+use crate::http::error::{WyrdErrorResponse, internal_failure, path_rejection, query_rejection};
 use crate::state::AppState;
 use utoipa_axum::router::OpenApiRouter;
 use utoipa_axum::routes;
@@ -691,8 +692,9 @@ async fn register_admin(
     }))
 }
 
-/// List every platform principal, including the ones no longer permitted to
-/// act.
+/// List platform principals newest first, including the ones no longer
+/// permitted to act: every principal, or one page when `limit` is given, and
+/// deleted ones only unless `include_deleted=false`.
 ///
 /// A suspended administrator is shown rather than hidden: an operator auditing
 /// who can administer the deployment needs to see that a revoked one really is
@@ -705,9 +707,12 @@ async fn register_admin(
 #[utoipa::path(
     get,
     path = "/platform/admins",
+    params(PlatformPrincipalQuery),
     responses(
-        (status = 200, description = "Every platform principal, including suspended ones",
+        (status = 200, description = "Platform principals, or one page of them, including suspended ones",
          body = PlatformPrincipalListResponse),
+        (status = 400, description = "The query is malformed or its limit is outside 1-200 \
+          (WYRD_SPEC_400_VALIDATION)", body = WyrdProblem),
         (status = 401, description = "Platform session required (WYRD_AUTH_401_UNAUTHENTICATED)", body = WyrdProblem),
         (status = 403, description = "Platform identity administration required \
           (WYRD_PERMISSION_403_DENIED_RBAC)", body = WyrdProblem),
@@ -715,11 +720,18 @@ async fn register_admin(
     ),
     tag = "Platform"
 )]
-#[tracing::instrument(level = "info", skip(state, caller))]
+#[tracing::instrument(
+    name = "platform.admin.list",
+    level = "info",
+    skip(state, caller, query)
+)]
 async fn list_platform_admins(
     State(state): State<AppState>,
     caller: PlatformCaller,
+    query: Result<Query<PlatformPrincipalQuery>, QueryRejection>,
 ) -> Result<Json<PlatformPrincipalListResponse>, WyrdErrorResponse> {
+    let Query(query) = query.map_err(|rejection| query_rejection(&rejection))?;
+    let limit = DirectoryLimit::new(query.limit)?;
     let pool = operator(&state)?;
     authorize_read(
         &pool,
@@ -730,8 +742,17 @@ async fn list_platform_admins(
     )
     .await?;
 
-    let rows = list_platform_principals(&pool).await.map_err(store_error)?;
+    let mut rows = list_platform_principals(
+        &pool,
+        query.after.map(|id| id.as_uuid()),
+        query.include_deleted.unwrap_or(true),
+        limit.fetch(),
+    )
+    .await
+    .map_err(store_error)?;
+    let next = limit.page(&mut rows, |row| PrincipalId::new(row.id));
     Ok(Json(PlatformPrincipalListResponse {
+        next,
         principals: rows
             .into_iter()
             .map(|row| PlatformPrincipalSummary {
@@ -1080,4 +1101,123 @@ fn taken_or_store(error: SqlError) -> WyrdErrorResponse {
 /// Project a platform store failure onto the public catalog.
 fn store_error(error: SqlError) -> WyrdErrorResponse {
     WyrdErrorResponse::from(internal_failure("platform identity store failed", &error))
+}
+
+/// Postgres-backed proofs for the bounded platform administrator directory.
+#[cfg(test)]
+mod pg_tests {
+    use axum::Json;
+    use axum::extract::{Query, State};
+    use wyrd_dev_fixtures::pg::PgFixture;
+    use wyrd_runtime::Permission;
+    use wyrd_spec::auth::{PlatformPrincipalListResponse, PlatformPrincipalQuery, PrincipalId};
+    use wyrd_spec::error::WyrdError;
+
+    use super::list_platform_admins;
+    use crate::state::AppState;
+    use crate::test_support::{StatementLog, fixture_state, platform_caller};
+
+    /// Insert `count` platform users, every third one deleted.
+    ///
+    /// # Panics
+    /// Panics when the insert fails.
+    async fn seed(fixture: &PgFixture, count: i32) {
+        let superuser = fixture.superuser_pool().expect("superuser pool");
+        sqlx::query(
+            "INSERT INTO platform.principals (id, principal_kind, name, status)
+             SELECT gen_random_uuid(), 'user', format('admin-%s', gen_random_uuid()),
+                    CASE WHEN g % 3 = 0 THEN 'deleted' ELSE 'active' END
+               FROM generate_series(1, $1) AS g",
+        )
+        .bind(count)
+        .execute(&superuser)
+        .await
+        .expect("principals seed");
+    }
+
+    /// One administrator request and the statements naming
+    /// `platform.principals`.
+    async fn page(
+        state: &AppState,
+        permissions: &[Permission],
+        query: PlatformPrincipalQuery,
+    ) -> (Result<PlatformPrincipalListResponse, WyrdError>, usize) {
+        let (result, log) = StatementLog::capture(list_platform_admins(
+            State(state.clone()),
+            platform_caller(permissions.iter().cloned()),
+            Ok(Query(query)),
+        ))
+        .await;
+        let reads = log.naming(&["platform.principals"]).len();
+        (
+            result.map(|Json(page)| page).map_err(|error| error.0),
+            reads,
+        )
+    }
+
+    /// An administrator page is one principal read whether it shows one
+    /// administrator or fifty; a live-only page never shows a deleted
+    /// principal; continuation reaches every live administrator once; no
+    /// page size still answers the complete list, deleted included, that the
+    /// client and CLI rely on; and a refused page size or caller reads
+    /// nothing.
+    #[tokio::test]
+    async fn administrator_pages_are_one_read_at_any_size() {
+        let fixture = PgFixture::start().await.expect("fixture starts");
+        let state = fixture_state(&fixture).await;
+        let read = [Permission::platform_identity_read()];
+        let live = |limit: u32, after: Option<PrincipalId>| PlatformPrincipalQuery {
+            limit: Some(limit),
+            after,
+            include_deleted: Some(false),
+        };
+
+        seed(&fixture, 1).await;
+        let (one, reads) = page(&state, &read, live(1, None)).await;
+        assert_eq!(
+            (one.expect("one-administrator page").principals.len(), reads),
+            (1, 1)
+        );
+
+        seed(&fixture, 150).await;
+        let (all, reads) = page(&state, &read, PlatformPrincipalQuery::default()).await;
+        let all = all.expect("complete list");
+        assert_eq!((all.next, reads), (None, 1));
+        assert!(all.principals.iter().any(|row| row.status == "deleted"));
+
+        let (first, reads) = page(&state, &read, live(50, None)).await;
+        let first = first.expect("first page");
+        assert_eq!((first.principals.len(), reads), (50, 1));
+        let (rest, reads) = page(&state, &read, live(200, first.next)).await;
+        let rest = rest.expect("last page");
+        assert_eq!((rest.next, reads), (None, 1));
+        let paged: Vec<PrincipalId> = first
+            .principals
+            .iter()
+            .chain(&rest.principals)
+            .map(|row| row.principal_id)
+            .collect();
+        let expected: Vec<PrincipalId> = all
+            .principals
+            .iter()
+            .filter(|row| row.status != "deleted")
+            .map(|row| row.principal_id)
+            .collect();
+        assert_eq!(paged, expected);
+
+        for limit in [0, 201] {
+            let (refused, reads) = page(&state, &read, live(limit, None)).await;
+            assert!(
+                matches!(refused, Err(WyrdError::Validation { .. })),
+                "{refused:?}"
+            );
+            assert_eq!(reads, 0);
+        }
+        let (denied, reads) = page(&state, &[], live(20, None)).await;
+        assert!(
+            matches!(denied, Err(WyrdError::PermissionDeniedRbac { .. })),
+            "{denied:?}"
+        );
+        assert_eq!(reads, 0);
+    }
 }

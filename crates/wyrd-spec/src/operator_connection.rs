@@ -510,6 +510,37 @@ pub struct OperatorConnectionView {
     pub updated_at: DateTime<Utc>,
 }
 
+/// Query of `GET /v1/operator-connections`: keyset paging in provider and
+/// name order. Without `limit` every connection is listed.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[cfg_attr(feature = "server", derive(utoipa::IntoParams))]
+#[cfg_attr(feature = "server", into_params(parameter_in = Query))]
+#[serde(deny_unknown_fields)]
+pub struct OperatorConnectionQuery {
+    /// Page size between 1 and 200; every row when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(range(min = 1, max = 200))]
+    #[cfg_attr(feature = "server", param(minimum = 1, maximum = 200))]
+    pub limit: Option<u32>,
+    /// Last `connection_id` of the previous page.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "server", param(value_type = Option<String>))]
+    pub after: Option<OperatorConnectionId>,
+}
+
+/// The tenant's connections, or one page of them, redacted, ordered by
+/// provider then name.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
+#[serde(deny_unknown_fields)]
+pub struct OperatorConnectionPage {
+    /// Redacted connections.
+    pub connections: Vec<OperatorConnectionView>,
+    /// `after` for the next page; `null` when no further connection exists.
+    #[serde(default)]
+    pub next: Option<OperatorConnectionId>,
+}
+
 /// Plaintext secret of one connection version; encrypted before storage.
 ///
 /// Never a wire response. `Debug` stays redacted through [`SecretBearer`].

@@ -42,12 +42,13 @@ use wyrd_sql::queries::platform::provisioning::{
     claim_signup_tenant, insert_provisioning_tenant, mark_tenant_active, mark_tenant_failed,
     set_tenant_suspended,
 };
-use wyrd_sql::queries::platform::tenants::{list_tenants, tenant_by_id};
+use wyrd_sql::queries::platform::tenants::{count_active_tenants, list_tenants, tenant_by_id};
 use wyrd_sql::row_types::platform::TenantRow;
 use wyrd_sql::{OperatorPool, SqlError, TenantConn};
 
 use crate::components::auth::PlatformCaller;
 use crate::components::platform::builtins::BuiltinTables;
+use crate::http::DirectoryLimit;
 use crate::scribe_outbox::ScribeOutbox;
 use std::fmt::{Debug, Formatter, Result as FmtResult};
 use std::sync::Arc;
@@ -567,7 +568,8 @@ impl TenantProvisioning {
         }
     }
 
-    /// List the tenant directory an operator administers.
+    /// List the tenant directory an operator administers, newest first: every
+    /// live tenant, or one page after the tenant `after` names.
     ///
     /// Every lifecycle state is included, because the states an operator needs
     /// to see are precisely the non-active ones. Reading the directory is an
@@ -577,21 +579,47 @@ impl TenantProvisioning {
     /// Returns [`ProvisionError::Denied`] when the caller lacks `tenants:read`,
     /// and [`ProvisionError::Store`] when the read fails.
     #[tracing::instrument(level = "info", skip(self, caller), err)]
-    pub async fn list(
+    pub(crate) async fn list(
         &self,
         caller: &PlatformCaller,
+        after: Option<DataTenantId>,
+        limit: DirectoryLimit,
     ) -> Result<TenantListResponse, ProvisionError> {
         self.authorize_read(caller, PLATFORM_TENANTS_RESOURCE)
             .await?;
-        let rows = list_tenants(&self.operator)
+        let mut rows = list_tenants(&self.operator, after, limit.fetch())
             .await
+            .map_err(|e| ProvisionError::Store(e.to_string()))?;
+        let next = limit
+            .page(&mut rows, |row| DataTenantId::new(row.data_tenant_id))
+            .transpose()
             .map_err(|e| ProvisionError::Store(e.to_string()))?;
         Ok(TenantListResponse {
             tenants: rows
                 .into_iter()
                 .map(summarize)
                 .collect::<Result<Vec<_>, _>>()?,
+            next,
         })
+    }
+
+    /// Count the live tenants whose status is `active`, authorized and audited
+    /// as a directory read.
+    ///
+    /// # Errors
+    /// Returns [`ProvisionError::Denied`] when the caller lacks `tenants:read`,
+    /// and [`ProvisionError::Store`] when the count fails.
+    #[tracing::instrument(level = "info", skip(self, caller), err)]
+    pub(crate) async fn count_active(
+        &self,
+        caller: &PlatformCaller,
+    ) -> Result<u64, ProvisionError> {
+        self.authorize_read(caller, PLATFORM_TENANTS_RESOURCE)
+            .await?;
+        let count = count_active_tenants(&self.operator)
+            .await
+            .map_err(|e| ProvisionError::Store(e.to_string()))?;
+        u64::try_from(count).map_err(|e| ProvisionError::Store(e.to_string()))
     }
 
     /// Read one tenant's directory row.

@@ -182,28 +182,41 @@ pub struct PlatformPrincipalListRow {
     pub subject: Option<String>,
 }
 
-/// List every platform principal, newest first.
+/// Platform principals newest first before `$1`, with deleted ones only when
+/// `$2`, at most `$3` rows (all when `NULL`), on the primary key.
+const LIST_PLATFORM_PRINCIPALS_SQL: &str = "
+    SELECT p.id, p.principal_kind, p.name, p.status,
+           i.match_claim, i.subject
+      FROM platform.principals p
+      LEFT JOIN platform.principal_identities i ON i.principal_id = p.id
+     WHERE ($1::uuid IS NULL OR p.id < $1)
+       AND ($2 OR p.status <> 'deleted')
+     ORDER BY p.id DESC
+     LIMIT $3";
+
+/// List platform principals newest first, after `after`, up to `limit` rows
+/// or all of them when `None`, on the primary key.
 ///
-/// Includes suspended and deleted principals deliberately: an operator
-/// reviewing who holds platform authority needs to see that a revoked
-/// administrator really is revoked, which a listing of only live rows could not
-/// tell them.
+/// Includes suspended principals always and deleted ones when
+/// `include_deleted`: an operator reviewing who holds platform authority
+/// needs to see that a revoked administrator really is revoked, which a
+/// listing of only live rows could not tell them.
 ///
 /// # Errors
 /// Returns [`SqlError::Query`] when the read fails.
 pub async fn list_platform_principals(
     pool: &OperatorPool,
+    after: Option<Uuid>,
+    include_deleted: bool,
+    limit: Option<i64>,
 ) -> Result<Vec<PlatformPrincipalListRow>, SqlError> {
-    sqlx::query_as::<_, PlatformPrincipalListRow>(
-        "SELECT p.id, p.principal_kind, p.name, p.status,
-                i.match_claim, i.subject
-           FROM platform.principals p
-           LEFT JOIN platform.principal_identities i ON i.principal_id = p.id
-          ORDER BY p.id DESC",
-    )
-    .fetch_all(pool.pool())
-    .await
-    .map_err(SqlError::from)
+    sqlx::query_as::<_, PlatformPrincipalListRow>(LIST_PLATFORM_PRINCIPALS_SQL)
+        .bind(after)
+        .bind(include_deleted)
+        .bind(limit)
+        .fetch_all(pool.pool())
+        .await
+        .map_err(SqlError::from)
 }
 
 /// Outcome of a guarded platform principal status change.
@@ -350,3 +363,80 @@ const USABLE_ADMINISTRATORS_SQL: &str = "WITH usable AS (
       )
       SELECT EXISTS (SELECT 1 FROM usable WHERE id = $1),
              (SELECT count(*) FROM usable WHERE id <> $1)";
+
+#[cfg(test)]
+mod pg_tests {
+    use serde_json::Value;
+    use sqlx::AssertSqlSafe;
+    use sqlx::types::{Json, Uuid};
+    use wyrd_dev_fixtures::pg::PgFixture;
+
+    use super::LIST_PLATFORM_PRINCIPALS_SQL;
+
+    /// The node types of `plan` and every relation it scans sequentially.
+    fn shape(plan: &Value) -> (Vec<Value>, Vec<Value>) {
+        let (mut types, mut scans) = (Vec::new(), Vec::new());
+        let mut nodes = vec![&plan[0]["Plan"]];
+        while let Some(node) = nodes.pop() {
+            types.push(node["Node Type"].clone());
+            if node["Node Type"] == "Seq Scan" {
+                scans.push(node["Relation Name"].clone());
+            }
+            nodes.extend(node["Plans"].as_array().into_iter().flatten());
+        }
+        (types, scans)
+    }
+
+    /// With 20,000 analyzed platform principals, an administrator page,
+    /// first or continued, live-only or not, reads principals newest first
+    /// on the primary key and each identity by its principal: no sequential
+    /// scan of principals and no sort.
+    ///
+    /// # Panics
+    /// Panics when the fixture cannot start, seeding or `EXPLAIN` fails, or a
+    /// plan scans or sorts the principals.
+    #[tokio::test]
+    async fn administrator_pages_read_principals_in_key_order() {
+        let fixture = PgFixture::start().await.expect("fixture starts");
+        let superuser = fixture.superuser_pool().expect("superuser pool");
+        let mut seed = superuser.acquire().await.expect("seed connection");
+        sqlx::query(
+            "INSERT INTO platform.principals (id, principal_kind, name, status)
+             SELECT gen_random_uuid(), 'user', format('admin-%s', g),
+                    CASE WHEN g % 7 = 0 THEN 'deleted' ELSE 'active' END
+               FROM generate_series(1, 20000) AS g",
+        )
+        .execute(&mut *seed)
+        .await
+        .expect("principals seed");
+        sqlx::query("ANALYZE platform.principals")
+            .execute(&mut *seed)
+            .await
+            .expect("analyze");
+        let middle: Uuid = sqlx::query_scalar(
+            "SELECT id FROM platform.principals ORDER BY id OFFSET 10000 LIMIT 1",
+        )
+        .fetch_one(&mut *seed)
+        .await
+        .expect("middle principal");
+
+        // Explained as the superuser, as the other platform directory plans
+        // are: the operator row policy is a constant filter the planner
+        // estimates at 0.5% selectivity, which would hide the query's shape.
+        let mut conn = superuser.acquire().await.expect("explain connection");
+        for (after, include_deleted) in [(None, true), (Some(middle), false)] {
+            let (Json(plan),): (Json<Value>,) = sqlx::query_as(AssertSqlSafe(format!(
+                "EXPLAIN (FORMAT JSON) {LIST_PLATFORM_PRINCIPALS_SQL}"
+            )))
+            .bind(after)
+            .bind(include_deleted)
+            .bind(101_i64)
+            .fetch_one(&mut *conn)
+            .await
+            .expect("administrator page explains");
+            let (types, scans) = shape(&plan);
+            assert!(!scans.contains(&Value::from("principals")), "{plan}");
+            assert!(!types.contains(&Value::from("Sort")), "{plan}");
+        }
+    }
+}

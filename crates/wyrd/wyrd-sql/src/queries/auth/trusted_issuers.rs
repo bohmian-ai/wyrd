@@ -9,7 +9,7 @@
 use serde_json::Value;
 
 use crate::TenantConn;
-use crate::row_types::auth::TrustedIssuerRow;
+use crate::row_types::auth::{TrustedIssuerListRow, TrustedIssuerRow};
 
 const TRUSTED_ISSUERS_FOR_TENANT_SQL: &str = r"
     SELECT data_tenant_id, issuer_url, jwks_uri, expected_audience, client_id,
@@ -17,6 +17,19 @@ const TRUSTED_ISSUERS_FOR_TENANT_SQL: &str = r"
            principal_kind, jwks_ttl_secs, client_secret_enc,
            created_at, updated_at
       FROM wyrd.auth_trusted_issuers
+";
+
+/// The redacted issuers in issuer order, resuming after `$1`, stopping after
+/// `$3` rows (all when `NULL`), and keeping only `SecretBasic` and
+/// `SecretPost` issuers when `$2`; on the tenant/issuer primary key.
+const TRUSTED_ISSUER_PAGE_SQL: &str = r"
+    SELECT issuer_url, jwks_uri, expected_audience, client_id, client_auth,
+           claim_mapping, group_role_map, default_roles, principal_kind, jwks_ttl_secs
+      FROM wyrd.auth_trusted_issuers
+     WHERE ($1::text IS NULL OR issuer_url > $1)
+       AND (NOT $2 OR client_auth IN ('SecretBasic', 'SecretPost'))
+     ORDER BY issuer_url
+     LIMIT $3
 ";
 
 const UPSERT_TRUSTED_ISSUER_SQL: &str = r"
@@ -123,6 +136,27 @@ pub async fn trusted_issuers_for_tenant(
     conn: &mut TenantConn<'_>,
 ) -> Result<Vec<TrustedIssuerRow>, sqlx::Error> {
     sqlx::query_as::<_, TrustedIssuerRow>(TRUSTED_ISSUERS_FOR_TENANT_SQL)
+        .fetch_all(&mut **conn.transaction())
+        .await
+}
+
+/// List the current tenant's redacted issuers in issuer order after `after`,
+/// up to `limit` rows or all of them when `None`, keeping only `SecretBasic`
+/// and `SecretPost` issuers when `secret_only`. The sealed client secret is
+/// never read.
+///
+/// # Errors
+/// Returns a SQLx error when Postgres rejects the query.
+pub async fn trusted_issuer_page(
+    conn: &mut TenantConn<'_>,
+    after: Option<&str>,
+    secret_only: bool,
+    limit: Option<i64>,
+) -> Result<Vec<TrustedIssuerListRow>, sqlx::Error> {
+    sqlx::query_as::<_, TrustedIssuerListRow>(TRUSTED_ISSUER_PAGE_SQL)
+        .bind(after)
+        .bind(secret_only)
+        .bind(limit)
         .fetch_all(&mut **conn.transaction())
         .await
 }
@@ -322,5 +356,96 @@ mod tests {
         assert!(TRUSTED_ISSUERS_FOR_TENANT_SQL.contains("jwks_ttl_secs"));
         // No per-query tenant predicate — RLS handles isolation.
         assert!(!TRUSTED_ISSUERS_FOR_TENANT_SQL.contains("data_tenant_id ="));
+    }
+}
+
+#[cfg(test)]
+mod pg_tests {
+    use serde_json::Value;
+    use sqlx::AssertSqlSafe;
+    use sqlx::types::Json;
+    use wyrd_dev_fixtures::pg::PgFixture;
+
+    use super::TRUSTED_ISSUER_PAGE_SQL;
+
+    /// The node types of `plan` and every relation it scans sequentially.
+    fn shape(plan: &Value) -> (Vec<Value>, Vec<Value>) {
+        let (mut types, mut scans) = (Vec::new(), Vec::new());
+        let mut nodes = vec![&plan[0]["Plan"]];
+        while let Some(node) = nodes.pop() {
+            types.push(node["Node Type"].clone());
+            if node["Node Type"] == "Seq Scan" {
+                scans.push(node["Relation Name"].clone());
+            }
+            nodes.extend(node["Plans"].as_array().into_iter().flatten());
+        }
+        (types, scans)
+    }
+
+    /// Under the tenant policy, with 20,000 analyzed issuers of another
+    /// tenant and 300 of this one, every issuer read (first, continued,
+    /// secret-only, bounded or not) reads only this tenant's issuers on the
+    /// tenant/issuer primary key with no sequential scan, and a bounded page
+    /// reads them in issuer order with no sort.
+    ///
+    /// # Panics
+    /// Panics when the fixture cannot start, seeding or `EXPLAIN` fails, or a
+    /// plan scans the issuers or sorts a bounded page.
+    #[tokio::test]
+    async fn issuer_pages_read_the_tenant_issuers_in_key_order() {
+        let fixture = PgFixture::start().await.expect("fixture starts");
+        let neighbor = fixture
+            .seed_additional_tenant("issuer-plan-neighbor")
+            .await
+            .expect("neighbor tenant");
+        let superuser = fixture.superuser_pool().expect("superuser pool");
+        let mut seed = superuser.acquire().await.expect("seed connection");
+        for (tenant, count) in [
+            (neighbor.as_uuid(), 20_000),
+            (fixture.data_tenant_id().as_uuid(), 300),
+        ] {
+            sqlx::query(
+                "INSERT INTO wyrd.auth_trusted_issuers
+                     (data_tenant_id, issuer_url, jwks_uri, expected_audience, client_id,
+                      client_auth, claim_mapping, group_role_map, default_roles,
+                      principal_kind, jwks_ttl_secs, client_secret_enc)
+                 SELECT $1, format('https://idp-%s.plan.test', g), 'https://jwks.plan.test',
+                        'wyrd-api', 'wyrd', CASE WHEN g % 2 = 0 THEN 'SecretPost' ELSE 'PrivateKeyJwt' END,
+                        '{\"subject\":\"sub\"}', '{}', '[]', 'Workload', 3600,
+                        CASE WHEN g % 2 = 0 THEN '\\x07'::bytea END
+                   FROM generate_series(1, $2) AS g",
+            )
+            .bind(tenant)
+            .bind(count)
+            .execute(&mut *seed)
+            .await
+            .expect("issuers seed");
+        }
+        sqlx::query("ANALYZE wyrd.auth_trusted_issuers")
+            .execute(&mut *seed)
+            .await
+            .expect("analyze");
+
+        let mut conn = fixture.tenant_conn().await.expect("tenant conn");
+        for (after, secret_only, limit) in [
+            (None, false, Some(101_i64)),
+            (Some("https://idp-150.plan.test"), true, Some(101)),
+            (None, false, None),
+        ] {
+            let (Json(plan),): (Json<Value>,) = sqlx::query_as(AssertSqlSafe(format!(
+                "EXPLAIN (FORMAT JSON) {TRUSTED_ISSUER_PAGE_SQL}"
+            )))
+            .bind(after)
+            .bind(secret_only)
+            .bind(limit)
+            .fetch_one(&mut **conn.transaction())
+            .await
+            .expect("issuer page explains");
+            let (types, scans) = shape(&plan);
+            assert!(scans.is_empty(), "{plan}");
+            if limit.is_some() {
+                assert!(!types.contains(&Value::from("Sort")), "{plan}");
+            }
+        }
     }
 }

@@ -24,6 +24,7 @@ use std::fmt::Display;
 use std::time::Duration;
 
 use axum::Json;
+use axum::extract::rejection::QueryRejection;
 use axum::extract::{Query, State};
 use axum::http::StatusCode;
 use secrecy::SecretString;
@@ -35,17 +36,18 @@ use wyrd_auth_oidc::{
 use wyrd_spec::auth::{
     ClaimMappingPayload, ClientAuthKind, CreateTrustedIssuerRequest, CreateWorkloadBindingRequest,
     IssuerTokenPolicy, IssuerUrl, PrincipalId, ReplaceTrustedIssuerSecretRequest,
-    TrustedIssuerView, WorkloadBindingView, refuse_human_trusted_issuer,
+    TrustedIssuerPage, TrustedIssuerQuery, TrustedIssuerView, WorkloadBindingView,
+    refuse_human_trusted_issuer,
 };
 use wyrd_spec::error::{WyrdError, WyrdProblem};
 use wyrd_spec::ids::CardUid;
 use wyrd_sql::queries::auth::{
     TrustedIssuerWrite, delete_trusted_issuer, delete_workload_binding,
     delete_workload_bindings_for_issuer, insert_trusted_issuer, insert_workload_binding,
-    swap_trusted_issuer_secret, trusted_issuer_by_url, trusted_issuers_for_tenant,
+    swap_trusted_issuer_secret, trusted_issuer_by_url, trusted_issuer_page,
     workload_bindings_for_tenant,
 };
-use wyrd_sql::row_types::auth::{TrustedIssuerRow, WorkloadBindingRow};
+use wyrd_sql::row_types::auth::{TrustedIssuerListRow, WorkloadBindingRow};
 use wyrd_sql::{SqlError, TenantConn};
 
 use crate::audit;
@@ -55,7 +57,8 @@ use crate::auth::pg_resolvers::{
 };
 use crate::components::auth::Caller;
 use crate::config::DeploymentProfile;
-use crate::http::error::{WyrdErrorResponse, internal_failure};
+use crate::http::DirectoryLimit;
+use crate::http::error::{WyrdErrorResponse, internal_failure, query_rejection};
 use crate::state::AppState;
 use utoipa_axum::router::OpenApiRouter;
 use utoipa_axum::routes;
@@ -165,7 +168,7 @@ fn trusted_issuer_view_from_write(
 /// Returns [`WyrdError::Internal`] when a stored JSONB column does not decode
 /// into its contract type.
 fn trusted_issuer_view_from_row(
-    row: TrustedIssuerRow,
+    row: TrustedIssuerListRow,
 ) -> Result<TrustedIssuerView, WyrdErrorResponse> {
     Ok(TrustedIssuerView {
         issuer: row.issuer_url,
@@ -360,20 +363,26 @@ async fn create_trusted_issuer(
 }
 
 /// `GET /v1/admin/trusted-issuers` — list the caller tenant's trusted issuers as
-/// redacted [`TrustedIssuerView`]s. Gated on `service_accounts:write`; no
-/// discovery or secret ever leaves the store.
+/// redacted [`TrustedIssuerView`]s in issuer order: every issuer, or one page
+/// when `limit` is given, optionally only those holding a client secret.
+/// Gated on `service_accounts:write`; no discovery or secret ever leaves the
+/// store, and the list never reads a sealed secret.
 ///
 /// # Errors
-/// Returns a `401` when the request carries no usable token, a `403` when the
+/// Returns a `400` for a malformed query or a limit outside 1–200, a `401`
+/// when the request carries no usable token, a `403` when the
 /// caller lacks `service_accounts:write`, a `500` when the store read fails,
 /// and a `503` when the store is unavailable or no
 /// token verifier is configured.
 #[utoipa::path(
     get,
     path = "/admin/trusted-issuers",
+    params(TrustedIssuerQuery),
     responses(
-        (status = 200, description = "The tenant's trusted issuers, client secrets redacted",
-         body = Vec<TrustedIssuerView>),
+        (status = 200, description = "The tenant's trusted issuers, or one page of them, \
+          client secrets redacted", body = TrustedIssuerPage),
+        (status = 400, description = "The query is malformed or its limit is outside 1-200 \
+          (WYRD_SPEC_400_VALIDATION)", body = WyrdProblem),
         (status = 401, description = "The request carried no usable access token \
           (WYRD_AUTH_401_UNAUTHENTICATED, WYRD_AUTH_401_INVALID_TOKEN, \
           WYRD_AUTH_401_TOKEN_EXPIRED)", body = WyrdProblem),
@@ -387,10 +396,14 @@ async fn create_trusted_issuer(
     ),
     tag = "Admin"
 )]
+#[tracing::instrument(name = "admin.trusted_issuer.list", skip(state, caller, query))]
 async fn list_trusted_issuers(
     State(state): State<AppState>,
     caller: Caller,
-) -> Result<Json<Vec<TrustedIssuerView>>, WyrdErrorResponse> {
+    query: Result<Query<TrustedIssuerQuery>, QueryRejection>,
+) -> Result<Json<TrustedIssuerPage>, WyrdErrorResponse> {
+    let Query(query) = query.map_err(|rejection| query_rejection(&rejection))?;
+    let limit = DirectoryLimit::new(query.limit)?;
     let decision = audit::authorize_service_accounts_write(
         &state,
         &caller,
@@ -405,16 +418,22 @@ async fn list_trusted_issuers(
         .stage(caller.data_tenant_id, decision);
 
     let mut conn = acquire_conn(&state, &caller).await?;
-    let rows = trusted_issuers_for_tenant(&mut conn)
-        .await
-        .map_err(sql_unavailable)?;
+    let mut rows = trusted_issuer_page(
+        &mut conn,
+        query.after.as_deref(),
+        query.secret_only.unwrap_or(false),
+        limit.fetch(),
+    )
+    .await
+    .map_err(sql_unavailable)?;
     conn.commit().await.map_err(sql_unavailable)?;
 
-    let views = rows
+    let next = limit.page(&mut rows, |row| row.issuer_url.clone());
+    let issuers = rows
         .into_iter()
         .map(trusted_issuer_view_from_row)
         .collect::<Result<Vec<_>, _>>()?;
-    Ok(Json(views))
+    Ok(Json(TrustedIssuerPage { issuers, next }))
 }
 
 /// `DELETE /v1/admin/trusted-issuers?issuer=&cascade=` — remove one issuer.
@@ -590,7 +609,7 @@ async fn renew_trusted_issuer_encryption(
     let row = swapped.ok_or_else(|| {
         issuer_conflict(&issuer, "the issuer changed during the encryption renewal")
     })?;
-    trusted_issuer_view_from_row(row).map(Json)
+    trusted_issuer_view_from_row(row.into()).map(Json)
 }
 
 /// `PUT /v1/admin/trusted-issuers/client-secret?issuer=` — replace a
@@ -697,7 +716,7 @@ async fn replace_trusted_issuer_secret(
     conn.commit().await.map_err(sql_unavailable)?;
     let row = swapped
         .ok_or_else(|| issuer_conflict(&issuer, "the issuer changed during the replacement"))?;
-    trusted_issuer_view_from_row(row).map(Json)
+    trusted_issuer_view_from_row(row.into()).map(Json)
 }
 
 // --------------------------------------------------------------------------
@@ -1579,10 +1598,16 @@ mod pg_tests {
         }
 
         // LIST returns the redacted view.
-        let listed = list_trusted_issuers(State(state.clone()), writer(tenant))
-            .await
-            .expect("list succeeds")
-            .0;
+        let listed = list_trusted_issuers(
+            State(state.clone()),
+            writer(tenant),
+            Ok(Query(TrustedIssuerQuery::default())),
+        )
+        .await
+        .expect("list succeeds")
+        .0;
+        assert_eq!(listed.next, None);
+        let listed = listed.issuers;
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].issuer, issuer.as_str());
         let listed_body = serde_json::to_value(&listed).expect("views serialize");
@@ -2072,11 +2097,15 @@ mod pg_tests {
         let (state, scribe) = RecordingScribe::attach(test_state(&fixture).await);
 
         // An empty tenant lists no issuers — absence is an empty Vec, not a 404.
-        let listed = list_trusted_issuers(State(state.clone()), writer(tenant))
-            .await
-            .expect("list succeeds on an empty tenant")
-            .0;
-        assert!(listed.is_empty());
+        let listed = list_trusted_issuers(
+            State(state.clone()),
+            writer(tenant),
+            Ok(Query(TrustedIssuerQuery::default())),
+        )
+        .await
+        .expect("list succeeds on an empty tenant")
+        .0;
+        assert!(listed.issuers.is_empty());
 
         let delete_err = delete_trusted_issuer_route(
             State(state.clone()),
@@ -2293,47 +2322,126 @@ mod pg_tests {
         settle_audit(&state).await;
     }
 
+    /// Seed issuer `url` authenticating with `client_auth`; a stand-in
+    /// envelope seals a secret, because listing never opens one.
+    async fn seed_listed_issuer(fixture: &PgFixture, url: &str, client_auth: ClientAuth) {
+        let envelope = (!matches!(client_auth, ClientAuth::PrivateKeyJwt)).then(|| vec![7_u8; 64]);
+        let trusted = TrustedIssuer {
+            tenant_id: fixture.data_tenant_id(),
+            issuer: IssuerUrl::new(url).expect("issuer is valid"),
+            jwks_uri: format!("{url}/jwks").parse().expect("jwks uri"),
+            expected_audience: "wyrd-api".to_owned(),
+            client_id: "wyrd-client".to_owned(),
+            client_auth,
+            claim_mapping: ClaimMapping {
+                subject: ClaimPath::new("sub"),
+                email: None,
+                groups: None,
+            },
+            group_role_map: HashMap::new(),
+            default_roles: Vec::new(),
+            principal_kind: IssuerTokenPolicy::Workload,
+            jwks_ttl: Duration::from_hours(1),
+        };
+        let write = crate::auth::pg_resolvers::issuer_write_with_envelope(&trusted, envelope)
+            .expect("issuer encodes");
+        let mut conn = fixture.tenant_conn().await.expect("tenant conn opens");
+        upsert_trusted_issuer(&mut conn, &write)
+            .await
+            .expect("issuer upsert");
+        conn.commit().await.expect("issuer seed commits");
+    }
+
+    /// List issuers with `query`, with the issuer reads it ran.
+    async fn issuer_page(
+        state: &AppState,
+        tenant: DataTenantId,
+        query: TrustedIssuerQuery,
+    ) -> (Result<TrustedIssuerPage, WyrdError>, usize) {
+        let (result, log) = crate::test_support::StatementLog::capture(list_trusted_issuers(
+            State(state.clone()),
+            writer(tenant),
+            Ok(Query(query)),
+        ))
+        .await;
+        let reads = log.naming(&["wyrd.auth_trusted_issuers"]).len();
+        (
+            result.map(|Json(page)| page).map_err(|error| error.0),
+            reads,
+        )
+    }
+
+    /// Without a limit the list returns every issuer of the tenant; with one,
+    /// each page is one redacted issuer read whether one or 60 issuers exist,
+    /// `secret_only` keeps only secret-authenticated issuers, continuation
+    /// reaches every issuer once in URL order, and an out-of-range page size
+    /// is refused before any read.
     #[tokio::test]
-    async fn list_returns_every_issuer_for_the_tenant() {
+    async fn issuer_pages_are_one_redacted_read_at_any_size() {
         let fixture = PgFixture::start().await.expect("fixture starts");
         let tenant = fixture.data_tenant_id();
         let state = test_state(&fixture).await;
+        let secret_only = |after: Option<String>| TrustedIssuerQuery {
+            limit: Some(20),
+            after,
+            secret_only: Some(true),
+        };
 
-        // Seed two distinct issuers directly; the list must return both, proving
-        // GET is a tenant-scoped collection read, not a single-resource get.
-        for url in ["https://idp-a.example.com", "https://idp-b.example.com"] {
-            let trusted = TrustedIssuer {
-                tenant_id: tenant,
-                issuer: IssuerUrl::new(url).expect("issuer is valid"),
-                jwks_uri: format!("{url}/jwks").parse().expect("jwks uri"),
-                expected_audience: "wyrd-api".to_owned(),
-                client_id: "wyrd-client".to_owned(),
-                client_auth: ClientAuth::PrivateKeyJwt,
-                claim_mapping: ClaimMapping {
-                    subject: ClaimPath::new("sub"),
-                    email: None,
-                    groups: None,
-                },
-                group_role_map: HashMap::new(),
-                default_roles: Vec::new(),
-                principal_kind: IssuerTokenPolicy::Workload,
-                jwks_ttl: Duration::from_hours(1),
-            };
-            let write = issuer_write_from_trusted(&trusted, None)
-                .await
-                .expect("issuer encodes");
-            let mut conn = fixture.tenant_conn().await.expect("tenant conn opens");
-            upsert_trusted_issuer(&mut conn, &write)
-                .await
-                .expect("issuer upsert");
-            conn.commit().await.expect("issuer seed commits");
+        seed_listed_issuer(
+            &fixture,
+            "https://idp-00.example.com",
+            ClientAuth::SecretPost(SECRET.into()),
+        )
+        .await;
+        let (small, reads) = issuer_page(&state, tenant, secret_only(None)).await;
+        let small = small.expect("small page");
+        assert_eq!(reads, 1, "one issuer read");
+        assert_eq!(small.issuers.len(), 1);
+        assert_eq!(small.next, None);
+
+        let mut secret = vec!["https://idp-00.example.com".to_owned()];
+        for index in 1..60 {
+            let url = format!("https://idp-{index:02}.example.com");
+            if index % 3 == 0 {
+                seed_listed_issuer(&fixture, &url, ClientAuth::PrivateKeyJwt).await;
+            } else {
+                seed_listed_issuer(&fixture, &url, ClientAuth::SecretBasic(SECRET.into())).await;
+                secret.push(url);
+            }
         }
 
-        let listed = list_trusted_issuers(State(state.clone()), writer(tenant))
-            .await
-            .expect("list succeeds")
-            .0;
-        assert_eq!(listed.len(), 2);
+        let mut seen = Vec::new();
+        let mut after = None;
+        loop {
+            let (page, reads) = issuer_page(&state, tenant, secret_only(after)).await;
+            let page = page.expect("secret page");
+            assert_eq!(reads, 1, "one issuer read per page");
+            assert!(page.issuers.len() <= 20);
+            let body = serde_json::to_string(&page).expect("page serializes");
+            assert!(!body.contains(SECRET), "no secret leaves the list");
+            seen.extend(page.issuers.into_iter().map(|view| view.issuer));
+            match page.next {
+                Some(next) => after = Some(next),
+                None => break,
+            }
+        }
+        assert_eq!(seen, secret, "every secret issuer once, in URL order");
+
+        let (every, reads) = issuer_page(&state, tenant, TrustedIssuerQuery::default()).await;
+        let every = every.expect("complete list");
+        assert_eq!(reads, 1);
+        assert_eq!(every.issuers.len(), 60, "no limit lists every issuer");
+        assert_eq!(every.next, None);
+
+        for limit in [0, 201] {
+            let query = TrustedIssuerQuery {
+                limit: Some(limit),
+                ..TrustedIssuerQuery::default()
+            };
+            let (refused, reads) = issuer_page(&state, tenant, query).await;
+            assert!(matches!(refused, Err(WyrdError::Validation { .. })));
+            assert_eq!(reads, 0, "refused before any read");
+        }
         settle_audit(&state).await;
     }
 

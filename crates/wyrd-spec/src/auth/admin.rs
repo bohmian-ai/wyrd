@@ -137,6 +137,40 @@ pub struct TrustedIssuerView {
     pub default_roles: Vec<String>,
 }
 
+/// Query of `GET /v1/admin/trusted-issuers`: issuer-keyed paging and an
+/// optional filter to issuers that hold a client secret. Without `limit`
+/// every matching issuer is listed.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[cfg_attr(feature = "server", derive(utoipa::IntoParams))]
+#[cfg_attr(feature = "server", into_params(parameter_in = Query))]
+#[serde(deny_unknown_fields)]
+pub struct TrustedIssuerQuery {
+    /// Page size between 1 and 200; every row when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(range(min = 1, max = 200))]
+    #[cfg_attr(feature = "server", param(minimum = 1, maximum = 200))]
+    pub limit: Option<u32>,
+    /// Last `issuer` of the previous page.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after: Option<String>,
+    /// `true` lists only issuers authenticating with a client secret
+    /// (`SecretBasic` or `SecretPost`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secret_only: Option<bool>,
+}
+
+/// The tenant's trusted issuers, or one page of them, ordered by issuer.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
+#[serde(deny_unknown_fields)]
+pub struct TrustedIssuerPage {
+    /// Redacted issuers.
+    pub issuers: Vec<TrustedIssuerView>,
+    /// `after` for the next page; `null` when no further issuer exists.
+    #[serde(default)]
+    pub next: Option<String>,
+}
+
 /// `POST /v1/admin/workload-bindings` body.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[cfg_attr(feature = "server", derive(utoipa::ToSchema))]

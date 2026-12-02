@@ -537,5 +537,7 @@ pub(crate) async fn get_explorer(
     explorer: Result<Query<RumExplorerQuery>, QueryRejection>,
 ) -> RumResult<Json<RumExplorer>> {
     let explorer = query(explorer)?;
-    Ok(Json(Rum::new(&state).explorer(&caller, &explorer).await?))
+    Ok(Json(
+        Box::pin(Rum::new(&state).explorer(&caller, &explorer)).await?,
+    ))
 }

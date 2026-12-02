@@ -900,7 +900,7 @@ impl<'s> Rum<'s> {
         match SystemReadAuthority::resolve(self.state, tenant, system.map(PrincipalId::new), &table)
             .await
         {
-            Ok(read) => Source::Ready(read),
+            Ok(read) => Source::Ready(Box::new(read)),
             Err(error) => read_failed(&error),
         }
     }
@@ -1443,7 +1443,7 @@ enum Source {
     /// The read authority did not resolve: every read is unavailable.
     Unreadable,
     /// The tenant SYSTEM principal's read authority over the table.
-    Ready(SystemReadAuthority),
+    Ready(Box<SystemReadAuthority>),
 }
 
 /// One request's event reads of one application over one range, each one

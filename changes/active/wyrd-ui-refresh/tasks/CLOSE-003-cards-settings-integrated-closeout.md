@@ -325,6 +325,112 @@ boundaries, with pure logic tested once at its owner.
     Analytics SQL and real-server machine journeys; no new UI rendering is needed.
     (REQ-007/008/009/035.)
 
+    **Evidence (analytics stream, branch `close003/analytics`, base `2da1c8d90`).**
+    The contract lives in `crates/wyrd-spec/src/analytics.rs`:
+    - `COLLECTION_PAGE_SIZE = 50`.
+    - `AssetPageQuery { after }`, with unknown query parameters refused.
+    - `next_cursor` on `AssetRevisionList` and `AssetReferenceList`.
+
+    The SQL lives in `crates/wyrd/wyrd-sql/src/queries/analytics.rs`:
+    - `REVISIONS_SQL` returns revision summaries with no definition, newest
+      first, with a seek on `revision < $2`.
+    - `REFERENCES_SQL` seeks on `(a.id, x.target_revision)` and applies
+      `readable_referrer!()` before `LIMIT`. It reads only referrers whose
+      current revision pins the target.
+    - `HIDDEN_REFERENCES_SQL` uses the negated predicate. It takes no cursor
+      and no limit, and returns only `count(*)` of entries.
+
+    The predicate's inputs come from `AnalyticsService::readable_referrers`
+    in `crates/wyrd/wyrd-server/src/components/analytics/service.rs`:
+    - It covers the maintainer, analytics All, and each granted or ceiling
+      asset scope that `holds` admits.
+    - It covers Service Cards Read/Write at All or at a family scope that
+      `holds` admits.
+    - The existing `access()` check still runs on every returned row as an
+      internal-error assertion, never as a filter.
+
+    Cursors are `{collection}.{tenant}.{asset}.{position}`. Every page
+    reloads and reauthorizes the target before any read.
+
+    Removed:
+    - `REFERENCING_SQL` / `analytics_referencing`, which loaded every
+      referrer and counted hidden ones in Rust.
+    - The all-history definition load in `REVISIONS_SQL`.
+
+    - Server HTTP: `crates/wyrd/wyrd-server/tests/integration/pg_analytics.rs`
+      `revision_and_reference_pages_hold_exactly_what_the_viewer_reads` (l.1528):
+      - The target has 52 revisions, paged 50+2, ordered 52..1, summary keys only.
+      - carol holds a family grant plus asset grants. She reads 50+4 entries,
+        with `hidden` 60 on every page. The exact set includes `both` (pins
+        rev 1 and rev 2, two entries), `archived` (archived, still listed) and
+        her own asset. `dropped`, whose current revision no longer pins the
+        target, is absent.
+      - erin holds asset grants withheld by a `cards:read` ceiling. She reads
+        30 family entries with `hidden` 84. That count includes both of
+        `both`'s entries, so it counts entries, not assets.
+      - alice reads 50/50/13 entries with `hidden` 1.
+      - Statement counts at 1 and 50 rows are equal: 2 `analytics_`
+        statements for revisions and 3 for references.
+      - A cross-collection, cross-asset or forged cursor, or `limit=5`,
+        returns 400 `WYRD_SPEC_400_VALIDATION`.
+      - These all return 404 `WYRD_ANALYTICS_404_ASSET_NOT_FOUND` with no
+        `references` or `hidden`: an exact-version-only reader, an auditor
+        holding a valid cursor, another tenant, and an absent id.
+    - Native plans: `queries::analytics::pg_tests::collections_reach_only_their_target_through_its_indexes`
+      (l.950), seeded with 60k assets and references:
+      - Revisions use a Limit over an Index Scan on
+        `analytics_asset_revisions_pkey`, with no Sort.
+      - References use `analytics_asset_references_by_target`,
+        `analytics_assets_pkey` and the revisions pkey.
+      - The hidden count uses an Aggregate over a `by_target` bitmap and
+        `assets_pkey`.
+      - No plan has a Seq Scan.
+    - Rust SDK: `sdks/wyrd-sdk-rust/tests/integration/saved_analytics.rs`
+      `engineer_pages_an_assets_revisions_and_references` (l.294):
+      - 52 revisions paged 50+2.
+      - 51 referencing charts paged 50+1, ordered by asset id.
+      - A grantee of one chart sees 1 entry with `hidden` 50 and no cursor.
+      - A revisions cursor on references returns 400.
+    - Python (`test_saved_analytics.py` l.90), TypeScript
+      (`saved-analytics.test.ts` l.71) and MCP
+      (`crates/wyrd/wyrd-mcp/tests/bifrost/mcp/analytics.rs` l.154) each
+      check:
+      - 52 revisions paged 50+[2,1] with `after`.
+      - References returning the chart, `hidden` 0 and no cursor.
+      - A revisions cursor on references refused with `WYRD_SPEC_400_VALIDATION`.
+    - CLI: `crates/wyrd/wyrd-cli/tests/analytics_journey.rs` (l.189–203):
+      - No cursor on single pages.
+      - References return the one chart with `hidden` 0.
+      - `--after nope` fails on both verbs.
+
+    Commands (all PASS):
+    - `mise exec -- scripts/postgres/with-test-postgres.sh -- cargo nextest run --locked -p wyrd-server --test integration -E 'test(/^pg_analytics::/)'`: 16/16.
+    - `mise exec -- scripts/postgres/with-test-postgres.sh -- cargo nextest run --locked -p wyrd-sql --lib -E 'test(=queries::analytics::pg_tests::collections_reach_only_their_target_through_its_indexes)'`.
+    - `mise run build:server`, then `mise exec -- scripts/postgres/with-test-postgres.sh -- bash -lc "mise run db:migrate:all:inner && cargo nextest run --locked -p wyrd-ai -P journey --run-ignored=all -E 'test(/^saved_analytics::/)'"`: 2/2.
+    - `mise exec -- scripts/postgres/with-test-postgres.sh -- cargo nextest run --locked -p wyrd-cli --test cli -E 'test(=analytics_journey::pg_tests::engineer_saves_and_runs_analytics_through_the_cli)'`.
+    - `mise run py:setup`, then `mise exec -- scripts/postgres/with-test-postgres.sh -- bash -lc 'mise run db:migrate:inner && cd sdks/wyrd-sdk-python && uv run python -m pytest -q -m integration tests/integration/test_saved_analytics.py'`: 2 passed.
+    - `mise run ts:build && mise run ts:build:testing`, then `mise exec -- scripts/postgres/with-test-postgres.sh -- bash -lc 'mise run db:migrate:inner && cd sdks/wyrd-sdk-ts/wyrd && pnpm exec vitest run tests/integration/saved-analytics.test.ts'`: 1 passed.
+    - `mise exec -- scripts/postgres/with-test-postgres.sh -- bash -lc "mise run db:migrate:all:inner && cargo nextest run --locked -p wyrd-mcp --test mcp --run-ignored=all -E 'test(/analytics::pg_tests::an_agent_saves_revises_and_runs_analytics|discovery|connectivity/)'"`: 7/7.
+    - `mise run fmt`, `lints`, `codegen:check`, `ts:napi:check`, `py:format`,
+      `py:lints`, `py:typecheck`, `docs:check` and `git diff --check` all pass.
+
+    Deviations and limitations:
+    - No pre-fix failure was observed, because the tests were written after
+      the implementation.
+    - The page projection adds `maintainer` and `service_family`, so the
+      retained row check can run.
+    - `LIMIT` is bound as a parameter (51) rather than a literal.
+    - There are no filters for a cursor to bind. Cursors bind tenant,
+      collection and parent asset.
+    - Count failure propagates as an internal error through `?` and is never
+      zero. This is proven by source only; no runtime fault is injected.
+    - Under the same-family save rule, a hidden *associated* referrer cannot
+      be seen by any target reader, so connected tests cannot reach one. The
+      family branch is proven positively (carol, erin), and exact-version
+      readers are proven through a target 404.
+    - Copy, save, execution and pin behavior are retained by the unchanged
+      `pg_analytics` suite (16/16) and the existing SDK journeys.
+
 13. **Explore collected browser evidence.** Feed the real browser SDK/relay/ingest
     path, then use HTTP/BFF Browser Performance, Sessions and Errors. Performance
     runs seven approved section queries with concurrency four and one aggregate

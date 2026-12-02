@@ -1,0 +1,54 @@
+# CLOSE-003 execution state
+
+Task: [CLOSE-003](tasks/CLOSE-003-cards-settings-integrated-closeout.md). Status: IN PROGRESS.
+Authority is the task, [spec revision 8](spec.md) and the task's linked design
+owners only. Evidence is recorded in the task's scenario entries; this file
+tracks execution mechanics, progress and orchestrator decisions.
+
+## Inputs
+
+- Base: `change/wyrd-ui-refresh` at `9f1424463` (CLOSE-003 design inputs
+  committed on top of `e1c339f74`).
+- CLOSE-001: PASSED (maintainer, candidate e3563a285), already on the branch.
+- CLOSE-002: maintainer instruction (2026-12-01) to treat `e1c339f74` (the
+  FIND-CLOSE-002-4 remediation after r2 FIX_REQUIRED) as accepted CLOSE-002
+  output. No r3 review record exists; this is the maintainer's ruling, not a PASS.
+- Commits: the maintainer asked to commit often (overrides the task's "do not
+  commit" line for local commits only). No push, merge to main, or review launch.
+
+## Mechanics
+
+- Streams run in separate worktrees `../wyrd-ui-refresh-CLOSE-003-<stream>` on
+  `close003/<stream>` branches from the base, committing locally. Finished
+  streams are merged into `change/wyrd-ui-refresh` by the orchestrator.
+- Worker briefs contain only: owned scenario numbers (read verbatim from the
+  task), the design owners those scenarios link, repository rules and the
+  `$wyrd-implement` / `$wyrd-ui` skills. No orchestrator-added behavior.
+  (CLOSE-001 restart 1 was discarded for violating this.)
+- Orchestrator decisions cite the exact design passage; reversible local
+  details are the worker's. Conflicts between approved readings go to the
+  maintainer, quoted.
+- At most three concurrent streams (cargo/Postgres load).
+
+## Streams
+
+| Stream | Scenarios | Wave | Branch | Status |
+|---|---|---|---|---|
+| cards | 1, 2, 3 | 1 | `close003/cards` | pending |
+| admin | 9, 10, 11 | 1 | `close003/admin` | pending |
+| rum | 13 | 1 | `close003/rum` | pending |
+| home | 4, 5 | 2 | `close003/home` | pending |
+| gateway | 6, 7, 8 (S8 Controls consumes admin Role pages) | 2 | `close003/gateway` | pending |
+| analytics | 12 | 2 | `close003/analytics` | pending |
+| query-platform | 14, 15 | 3 | `close003/query-platform` | pending |
+| integrated | 16 + authority docs + final checks | 4 | change branch | pending |
+
+## Orchestrator decisions
+
+1. Wave order: gateway follows admin because task S8 says "Controls uses the
+   later administration contract's on-demand Role pages". Home follows cards
+   because both edit Service detail UI (S2 Overview, S5 Charts).
+
+## Log
+
+- 2026-12-01: state file created; planning inputs committed at 9f1424463.

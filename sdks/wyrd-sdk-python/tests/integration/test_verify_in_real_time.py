@@ -1030,9 +1030,15 @@ def test_grouped_conversations_coexist_with_drift(
 
 STAGING_CAPACITY = 27
 """Scribe outbox capacity of the staging-pressure story: the smallest a server
-boots with. Its reserved three quarters, 20 writes, is shared with the
-server's own background work, so the story fills what is left with direct
-judgments, an inputs and a result write each, until one is refused."""
+boots with. Its reserved three quarters, 20 writes, is what verifier calls may
+hold."""
+
+STAGING_BURST = STAGING_CAPACITY * 3 // 4 // 2
+"""Direct judgments that hold the whole reserved share, an inputs and a result
+write each. The server's own background writes, such as object inventory
+records, also reserve from the share while staged, so a judgment refused before
+the burst is complete is retried after they drain; once the burst holds every
+slot, no other call can fit."""
 
 JUDGE_DELAY_SECONDS = 15.0
 """How long the staging-pressure story's judge holds each call."""
@@ -1089,7 +1095,8 @@ def test_verification_staging_refuses_and_recovers(tmp_path: Path) -> None:
         offered = 0
         with ThreadPoolExecutor(max_workers=STAGING_CAPACITY) as pool:
             burst = []
-            while True:
+            refusals = 0
+            while len(burst) < STAGING_BURST:
                 judging = pool.submit(
                     lambda: state.run("agent").observe.verify("answer-judged", "yes")
                 )
@@ -1097,7 +1104,13 @@ def test_verification_staging_refuses_and_recovers(tmp_path: Path) -> None:
                     with pytest.raises(WyrdError) as filled:
                         judging.result()
                     assert filled.value.code == STAGING_FULL
-                    break
+                    refusals += 1
+                    assert refusals <= STAGING_BURST, (
+                        f"staging refused {refusals} judgments with only {len(burst)} held; "
+                        "drained background writes must free the verify share"
+                    )
+                    server.flush_bifrost()
+                    continue
                 burst.append(judging)
                 if len(burst) == 1:
                     accepted = neighbor.run("agent").observe.submit("answer-check", "yes")
@@ -1128,7 +1141,6 @@ def test_verification_staging_refuses_and_recovers(tmp_path: Path) -> None:
                 assert refused.value.status == 429
                 assert refused.value.details["retry_after_seconds"] == 1
             assert not any(judging.done() for judging in burst)
-            assert burst, "the share admits at least one judgment before it is full"
             assert [judging.result().verdict for judging in burst] == ["passed"] * len(burst)
 
         server.flush_bifrost()

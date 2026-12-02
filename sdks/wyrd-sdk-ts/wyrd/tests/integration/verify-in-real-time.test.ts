@@ -1046,8 +1046,11 @@ test("grouped conversations coexist with drift", async ({ server, state: drift }
   }
 });
 
-/** Scribe outbox capacity of the staging-pressure story: the smallest a server boots with. Its reserved three quarters, 20 writes, is shared with the server's own background work, so the story fills what is left with direct judgments, an inputs and a result write each, until one is refused. */
+/** Scribe outbox capacity of the staging-pressure story: the smallest a server boots with. Its reserved three quarters, 20 writes, is what verifier calls may hold. */
 const STAGING_CAPACITY = 27;
+
+/** Direct judgments that hold the whole reserved share, an inputs and a result write each. The server's own background writes, such as object inventory records, also reserve from the share while staged, so a judgment refused before the burst is complete is retried after they drain; once the burst holds every slot, no other call can fit. */
+const STAGING_BURST = Math.floor((STAGING_CAPACITY * 3) / 4 / 2);
 
 /** How long the staging-pressure story's judge holds each call. */
 const JUDGE_DELAY_MS = 15_000;
@@ -1089,7 +1092,8 @@ stagingTest("verification_staging_refuses_and_recovers", async ({ server, state 
   const burst: Promise<VerificationResult>[] = [];
   const finished: boolean[] = [];
   let offered = 0;
-  for (;;) {
+  let refusals = 0;
+  while (burst.length < STAGING_BURST) {
     const inFlight = burst.length + 1;
     const judging = state.run("agent").observe.verify("answer-judged", { answer: "yes" });
     const settled = { settled: false };
@@ -1099,7 +1103,13 @@ stagingTest("verification_staging_refuses_and_recovers", async ({ server, state 
     );
     if (!(await reachesJudge(inFlight, settled))) {
       await expect(judging).rejects.toMatchObject({ code: "WYRD_VERIFICATION_429_STAGING_FULL" });
-      break;
+      refusals += 1;
+      expect(
+        refusals,
+        `staging refused ${refusals} judgments with only ${burst.length} held; drained background writes must free the verify share`,
+      ).toBeLessThanOrEqual(STAGING_BURST);
+      server.flushBifrost();
+      continue;
     }
     void judging.then(
       () => (finished[inFlight - 1] = true),
@@ -1128,7 +1138,6 @@ stagingTest("verification_staging_refuses_and_recovers", async ({ server, state 
     }
   }
 
-  expect(burst.length, "the share admits at least one judgment before it is full").toBeGreaterThan(0);
   const refusedRun = state.run("agent");
   const refusal = {
     code: "WYRD_VERIFICATION_429_STAGING_FULL",

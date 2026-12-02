@@ -7036,10 +7036,11 @@ struct StoredBlooms {
 }
 
 impl StoredBlooms {
-    /// Walk `root` and total the Bloom filters of every Parquet file, apart
-    /// for the audit log, whose writes follow reads rather than the writers.
-    /// `bifrost.storage.objects` files, the server's record of every object
-    /// written, are neither and are skipped.
+    /// Walk `root` and total the Bloom filters of the [`EXPLORED`] tables'
+    /// Parquet files, apart for the audit log, whose writes follow reads
+    /// rather than the writers. Every other table is skipped: background
+    /// owners such as the usage projector publish their own tables, with
+    /// their own Bloom declarations, while a round is measured.
     ///
     /// Returns the eight writer tables' total, then the audit log's.
     ///
@@ -7055,10 +7056,14 @@ impl StoredBlooms {
                     pending.push(path);
                     continue;
                 }
+                let shown = path.to_string_lossy();
                 if path
                     .extension()
                     .is_none_or(|extension| extension != "parquet")
-                    || path.to_string_lossy().contains("/storage/objects/")
+                    || !EXPLORED.iter().any(|explored| {
+                        let table = explored.table.trim_start_matches("bifrost.");
+                        shown.contains(&format!("/{}/", table.replace('.', "/")))
+                    })
                 {
                     continue;
                 }

@@ -3215,11 +3215,16 @@ async fn grouped_executions_include_late_evidence() {
 }
 
 /// Scribe outbox capacity of the staging-pressure story: the smallest a
-/// server boots with. Its reserved three quarters, 20 writes, is shared with
-/// the server's own background work, so the story fills what is left with
-/// direct judgments, an inputs and a result write each, until one is
-/// refused.
+/// server boots with. Its reserved three quarters, 20 writes, is what
+/// verifier calls may hold.
 const STAGING_CAPACITY: usize = 27;
+
+/// Direct judgments that hold the whole reserved share, an inputs and a
+/// result write each. The server's own background writes, such as object
+/// inventory records, also reserve from the share while they are staged, so
+/// a judgment refused before the burst is complete is retried after they
+/// drain; once the burst holds every slot, no other call can fit.
+const STAGING_BURST: usize = STAGING_CAPACITY * 3 / 4 / 2;
 
 /// How long the slow judge of the staging-pressure story holds each call.
 const JUDGE_DELAY: Duration = Duration::from_secs(15);
@@ -3234,8 +3239,8 @@ struct InputRows {
     rows: i64,
 }
 
-/// A tenant's slow judgments, started until one is refused, fill the server's
-/// reserved staging share while
+/// A tenant's slow judgments fill the server's whole reserved staging share
+/// while
 /// another tenant's submission is accepted and judged beside the first of
 /// them, the bursting tenant offering normal calls one at a time until the
 /// neighbor's execution completes; once the share is full, further verify and
@@ -3281,7 +3286,8 @@ async fn verification_staging_refuses_and_recovers() {
 
     let mut burst = Vec::new();
     let mut offered = 0;
-    loop {
+    let mut refusals = 0;
+    while burst.len() < STAGING_BURST {
         let judging = state.clone();
         let mut call = tokio::spawn(async move {
             judging
@@ -3299,7 +3305,15 @@ async fn verification_staging_refuses_and_recovers() {
                     .expect("the judgment joins")
                     .expect_err("a judgment that never reached the judge was refused");
                 assert_eq!(refused.code(), STAGING_FULL, "{refused}");
-                break;
+                refusals += 1;
+                assert!(
+                    refusals <= STAGING_BURST,
+                    "staging refused {refusals} judgments with only {} held; drained \
+                     background writes must free the verify share",
+                    burst.len()
+                );
+                server.flush_bifrost().await.expect("background writes drain");
+                continue;
             }
         }
         if in_flight == 1 {
@@ -3345,10 +3359,6 @@ async fn verification_staging_refuses_and_recovers() {
         }
     }
 
-    assert!(
-        !burst.is_empty(),
-        "the share admits at least one judgment before it is full"
-    );
     let refused_run = state.run_for_card("agent").expect("agent run opens");
     let refused_verify = refused_run
         .observe()

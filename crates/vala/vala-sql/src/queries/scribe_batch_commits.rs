@@ -535,9 +535,6 @@ pub async fn delete_handed_off(
               AND (receipt.ingested_at < $8 - ($5 * interval '1 second') \
                    OR (receipt.ingested_at, receipt.batch_id) \
                       <= (horizon.ingested_at, horizon.batch_id)) \
-              AND NOT (receipt.logical_table_fqn = 'bifrost.system.usage_hourly' \
-                       AND EXISTS (SELECT 1 FROM vala.usage_deliveries AS pending \
-                                    WHERE pending.data_tenant_id = receipt.data_tenant_id)) \
             LIMIT $7) \
          DELETE FROM vala.scribe_batch_commits AS receipt USING due \
           WHERE receipt.logical_table_fqn = due.logical_table_fqn \

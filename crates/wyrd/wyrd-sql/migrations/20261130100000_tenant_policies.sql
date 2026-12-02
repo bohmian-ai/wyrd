@@ -217,3 +217,48 @@ $$;
 CREATE TRIGGER usage_pricing_revisions_protect
     BEFORE INSERT OR UPDATE OR DELETE ON wyrd.usage_pricing_revisions
     FOR EACH STATEMENT EXECUTE FUNCTION wyrd.usage_pricing_revisions_protect();
+
+-- Per-server real-time Bifrost ingress byte totals for the current UTC day
+-- and UTC month. Each wyrd-server pod upserts its own server_id row from its
+-- in-memory Scribe counter every 5-10s and deletes expired periods, matching
+-- wyrd.gateway_usage_spend.
+CREATE TABLE wyrd.tenant_ingress_budget_usage (
+    data_tenant_id uuid        NOT NULL
+        REFERENCES platform.tenants(data_tenant_id) ON DELETE CASCADE,
+    period_kind    text        NOT NULL
+        CHECK (period_kind IN ('calendar_day_utc', 'calendar_month_utc')),
+    period_start   timestamptz NOT NULL,
+    server_id      uuid        NOT NULL,
+    bytes          bigint      NOT NULL CHECK (bytes >= 0),
+    updated_at     timestamptz NOT NULL DEFAULT statement_timestamp(),
+    PRIMARY KEY (data_tenant_id, period_kind, period_start, server_id)
+);
+
+ALTER TABLE wyrd.tenant_ingress_budget_usage ENABLE ROW LEVEL SECURITY;
+ALTER TABLE wyrd.tenant_ingress_budget_usage FORCE ROW LEVEL SECURITY;
+CREATE POLICY tenant_isolation ON wyrd.tenant_ingress_budget_usage
+    USING (data_tenant_id = wyrd.current_tenant())
+    WITH CHECK (data_tenant_id = wyrd.current_tenant());
+CREATE POLICY operator_access ON wyrd.tenant_ingress_budget_usage TO CURRENT_USER
+    USING (wyrd.operator_session()) WITH CHECK (wyrd.operator_session());
+
+-- Reconciled current physical storage summary per tenant. The hourly storage
+-- reconciler is its sole writer; GET /v1/usage and object_storage budgets read
+-- it in O(1) without scanning bifrost.storage.objects.
+CREATE TABLE wyrd.tenant_storage_summary (
+    data_tenant_id     uuid        PRIMARY KEY
+        REFERENCES platform.tenants(data_tenant_id) ON DELETE CASCADE,
+    standalone_bytes   bigint      NOT NULL CHECK (standalone_bytes >= 0),
+    bifrost_bytes      bigint      NOT NULL CHECK (bifrost_bytes >= 0),
+    stored_bytes       bigint      NOT NULL CHECK (stored_bytes >= 0),
+    measured_at        timestamptz NOT NULL,
+    reconciled_through timestamptz NOT NULL
+);
+
+ALTER TABLE wyrd.tenant_storage_summary ENABLE ROW LEVEL SECURITY;
+ALTER TABLE wyrd.tenant_storage_summary FORCE ROW LEVEL SECURITY;
+CREATE POLICY tenant_isolation ON wyrd.tenant_storage_summary
+    USING (data_tenant_id = wyrd.current_tenant())
+    WITH CHECK (data_tenant_id = wyrd.current_tenant());
+CREATE POLICY operator_access ON wyrd.tenant_storage_summary TO CURRENT_USER
+    USING (wyrd.operator_session()) WITH CHECK (wyrd.operator_session());

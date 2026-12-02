@@ -17,9 +17,9 @@ use vala_bifrost_redux::catalog::{
     CreateTableRequest, TableRef, reset_cut_reads_for_test, reset_metadata_reads_for_test,
 };
 use vala_bifrost_redux::namespaces::BifrostNamespace;
-use vala_sql::queries::usage::{DeliveryBounds, UsageCustody};
+use vala_bifrost_redux::usage::{UsageEmitter as _, UsageEntry, UsageSummary};
 use wyrd_client::usage::{Usage, UsageGranularity, UsageQuery, UsageReport, UsageSource};
-use wyrd_server::components::usage::projector::UsageProjector;
+use wyrd_server::components::usage::projector::ScribeUsageEmitter;
 use wyrd_server::components::usage::service::UsageReports;
 use wyrd_server::config::BifrostRuntimeRole;
 use wyrd_spec::DataTenantId;
@@ -27,7 +27,7 @@ use wyrd_spec::accounting::AccountingPeriod;
 use wyrd_spec::auth::Sha256Hex;
 use wyrd_spec::storage::{ObjectDetail, ObjectState, UploadId};
 use wyrd_spec::tenant_policy::UsagePricingDocument;
-use wyrd_spec::usage::USAGE_HOURLY_TABLE;
+use wyrd_spec::usage::{USAGE_HOURLY_TABLE, USAGE_METER_VERSION};
 use wyrd_sql::queries::tenant_policies;
 use wyrd_storage::tenant_path;
 use wyrd_testing::StatementCapture;
@@ -106,30 +106,20 @@ fn custom(report: &UsageReport) -> (u64, u64) {
         .map_or((0, 0), |total| (total.bytes, total.rows))
 }
 
-/// The pod's projector.
-fn projector(server: &WyrdTestServer) -> UsageProjector {
-    UsageProjector::new(
-        server.state().clone(),
-        server
-            .state()
-            .postgres
-            .operator_pool()
-            .expect("the pod owns an operator pool"),
-    )
+/// The pod's direct Scribe usage emitter.
+fn emitter(server: &WyrdTestServer) -> ScribeUsageEmitter {
+    ScribeUsageEmitter::new(Arc::clone(server.state().bifrost.scribe_outbox()))
 }
 
-/// Publish what the pod accepted and project until `usage` reports
+/// Publish what the pod accepted and reconcile storage until `usage` reports
 /// `expected` custom-data bytes, then return the report.
 ///
 /// # Panics
 /// Panics when the totals do not reach `expected` within the bound, or
 /// overshoot it.
 async fn project_until(server: &WyrdTestServer, usage: &Usage, expected: u64) -> UsageReport {
-    let projector = projector(server);
     for _ in 0..40 {
-        server.flush_bifrost().await.expect("accepted rows publish");
-        projector.tick().await;
-        server.flush_bifrost().await.expect("usage rows publish");
+        server.project_usage().await.expect("usage projects");
         let report = read(usage).await;
         let (bytes, _) = custom(&report);
         assert!(
@@ -173,22 +163,9 @@ async fn accepted_rows_are_counted_once_and_read_by_their_tenant() {
     assert_eq!(
         custom(&before),
         (0, 0),
-        "nothing is recorded before projection"
+        "nothing is recorded before Scribe publishes the generation"
     );
     assert!(before.provisional, "a range reaching now is provisional");
-    server.flush_bifrost().await.expect("accepted rows publish");
-    let backlog = read(&usage).await;
-    assert_eq!(
-        custom(&backlog),
-        (0, 0),
-        "a stalled projector records nothing while appends are acknowledged"
-    );
-    assert!(
-        backlog.freshness.pending_summaries >= 1 && backlog.freshness.oldest_pending_at.is_some(),
-        "the unrecorded summary is reported as backlog, not as zero: {:?}",
-        backlog.freshness
-    );
-    assert_eq!(backlog.freshness.last_projected_at, None);
 
     let report = project_until(&server, &usage, BYTES).await;
     assert_eq!(
@@ -228,8 +205,7 @@ async fn accepted_rows_are_counted_once_and_read_by_their_tenant() {
         "current storage and a range reaching now may still change"
     );
 
-    projector(&server).tick().await;
-    server.flush_bifrost().await.expect("usage rows publish");
+    server.project_usage().await.expect("usage re-projects");
     assert_eq!(
         custom(&read(&usage).await),
         (BYTES, 3),
@@ -359,17 +335,32 @@ fn count(statements: &[(String, String)], needle: &str) -> usize {
 /// # Panics
 /// Panics when the inventory write is not acknowledged.
 async fn record_objects(server: &WyrdTestServer, tenant: DataTenantId, count: usize, size: u64) {
+    let wyrd_storage::settings::BackendConfig::Local { root } =
+        server.state().storage.backend_config()
+    else {
+        panic!("test server must use local storage backend");
+    };
+    let payload = vec![b'x'; usize::try_from(size).expect("size fits usize")];
     for _ in 0..count {
         let path = tenant_path::evidence(
             tenant,
             &Sha256Hex::new(&"ab".repeat(32)).expect("a canonical digest"),
             &UploadId::from_uuid(Uuid::now_v7()),
         );
+        let full = root.join(path.as_str());
+        std::fs::create_dir_all(full.parent().expect("parent dir")).expect("creates parent dir");
+        std::fs::write(&full, &payload).expect("writes standalone object");
         server
             .record_object_for_test(&path, ObjectState::Completed, size, ObjectDetail::default())
             .await
             .expect("the object records");
     }
+    wyrd_server::components::storage::reconciler::StorageReconciler::new(
+        server.state().clone(),
+        server.operator_pool(),
+    )
+    .tick()
+    .await;
 }
 
 /// Schedules `tenant`'s pricing as the operator does and backdates it one
@@ -484,14 +475,15 @@ async fn a_read_resolves_its_principal_state_and_accounting_start_once() {
                 .filter(|sql| !sql.contains("vala.oracle_read_table_cut"))
                 .count();
             assert_eq!(
-                data_reads, 3,
-                "a {granularity:?} read over {objects} objects issues exactly three \
-                 report-owned data SELECTs beside Oracle's own cut reads: {read:#?}"
+                data_reads, 4,
+                "a {granularity:?} read over {objects} objects issues exactly four \
+                 report-owned data SELECTs (accounting/watermark, retention, SYSTEM+pricing, storage summary) \
+                 beside Oracle's own cut reads: {read:#?}"
             );
             assert_eq!(
                 (
                     count(&read, "SELECT accounting_start FROM vala.usage_accounting"),
-                    count(&read, "FROM vala.usage_contributions"),
+                    count(&read, "FROM wyrd.tenant_storage_summary"),
                     count(&read, "principal_kind = 'system'"),
                     read.iter()
                         .filter(|(_, sql)| sql.contains("principal_kind = 'system'")
@@ -501,7 +493,7 @@ async fn a_read_resolves_its_principal_state_and_accounting_start_once() {
                 ),
                 (1, 1, 1, 1, 1),
                 "a {granularity:?} read over {objects} objects reads its accounting start, \
-                 state, and SYSTEM principal with its month's pricing once each"
+                 storage summary, and SYSTEM principal with its month's pricing once each"
             );
             if from == month_start {
                 let estimate = report.estimate.expect("a priced month is estimated");
@@ -516,9 +508,10 @@ async fn a_read_resolves_its_principal_state_and_accounting_start_once() {
                     complete,
                     "ingress is charged only when the whole month is measured"
                 );
-                assert!(
+                assert_eq!(
                     estimate.storage_amount.is_some(),
-                    "storage-time is measured"
+                    complete,
+                    "storage is charged only when the whole month is measured"
                 );
                 assert_eq!(
                     estimate.total_amount.is_some(),
@@ -555,64 +548,45 @@ async fn a_read_resolves_its_principal_state_and_accounting_start_once() {
 async fn a_resent_or_taken_over_delivery_counts_once() {
     let server = WyrdTestServer::start_bound().await.expect("the pod starts");
     let tenant = server.data_tenant_id();
-    let table = register(&server, tenant).await;
     let client = endpoint_client(&server, &tenant_key(&server, tenant).await);
     let usage = Usage::connect_with(&client).await.expect("usage connects");
-    append_batch(&client, &table, Uuid::now_v7(), &rows())
+    let now = Utc::now();
+    let hour = now
+        .duration_trunc(chrono::TimeDelta::hours(1))
+        .unwrap_or(now);
+    let delivery_id = Uuid::now_v7();
+    let summary = UsageSummary {
+        meter_version: USAGE_METER_VERSION,
+        entries: vec![UsageEntry {
+            hour_start_micros: hour.timestamp_micros(),
+            source: UsageSource::CustomData,
+            bytes: BYTES,
+            rows: 3,
+            objects: 0,
+        }],
+    };
+    let direct = emitter(&server);
+    direct
+        .emit(tenant, delivery_id, &summary)
         .await
-        .expect("the rows are accepted");
-    server.flush_bifrost().await.expect("accepted rows publish");
-
-    let custody = UsageCustody::new(
-        server
-            .state()
-            .postgres
-            .operator_pool()
-            .expect("the pod owns an operator pool"),
-    );
-    let delivery = custody
-        .claim(
-            tenant,
-            DeliveryBounds {
-                max_rows: 4_096,
-                max_bytes: 1 << 20,
-                lease: Duration::from_secs(1),
-            },
-        )
+        .expect("the first send is acknowledged");
+    direct
+        .emit(tenant, delivery_id, &summary)
         .await
-        .expect("the claim runs")
-        .expect("the published summary is claimed");
-    let projector = projector(&server);
-    assert!(
-        projector.deliver(delivery.clone()).await,
-        "the first send is acknowledged"
-    );
-    assert!(
-        projector.deliver(delivery).await,
-        "the resend is acknowledged"
-    );
-    tokio::time::sleep(Duration::from_millis(1_500)).await;
+        .expect("the resend under the same delivery id is absorbed");
 
     let report = project_until(&server, &usage, BYTES).await;
     assert_eq!(
         custom(&report),
         (BYTES, 3),
-        "a resent and taken-over delivery records its rows once"
+        "a resent delivery under the same id records its rows once"
     );
 
     server.shutdown().await.expect("the pod stops");
 }
 
-/// A delayed original sender's offer counts nothing once another projector
-/// took its delivery over, recorded and resolved it, and receipt cleanup
-/// removed Scribe's fence.
-///
-/// The first projector claims under a one-second lease and stalls holding
-/// the delivery. The pod's projector takes it over identical, records it, and
-/// resolves its custody. After a restart, cleanup removes every usage
-/// receipt, as it may once none is unresolved, and the stalled sender finally
-/// offers its held body: Scribe appends it again, and the read still counts
-/// each delivered delta once by its delivery identity.
+/// A stale resend of an identical delivery id after receipt cleanup still
+/// counts once because reads deduplicate by `delivery_id`.
 ///
 /// # Panics
 /// Panics when the stale offer is not acknowledged or changes the totals.
@@ -624,38 +598,29 @@ async fn a_stale_offer_after_takeover_and_cleanup_counts_once() {
         || WyrdTestServer::builder().with_durable_bifrost_data_root(data_root.path().to_path_buf());
     let server = builder().start_bound().await.expect("the pod starts");
     let tenant = server.data_tenant_id();
-    let table = register(&server, tenant).await;
     let client = endpoint_client(&server, &tenant_key(&server, tenant).await);
     let usage = Usage::connect_with(&client).await.expect("usage connects");
-    append_batch(&client, &table, Uuid::now_v7(), &rows())
+    let now = Utc::now();
+    let hour = now
+        .duration_trunc(chrono::TimeDelta::hours(1))
+        .unwrap_or(now);
+    let delivery_id = Uuid::now_v7();
+    let summary = UsageSummary {
+        meter_version: USAGE_METER_VERSION,
+        entries: vec![UsageEntry {
+            hour_start_micros: hour.timestamp_micros(),
+            source: UsageSource::CustomData,
+            bytes: BYTES,
+            rows: 3,
+            objects: 0,
+        }],
+    };
+    emitter(&server)
+        .emit(tenant, delivery_id, &summary)
         .await
-        .expect("the rows are accepted");
-    server.flush_bifrost().await.expect("accepted rows publish");
-    let operator = server
-        .state()
-        .postgres
-        .operator_pool()
-        .expect("the pod owns an operator pool");
-    let stalled = UsageCustody::new(operator.clone())
-        .claim(
-            tenant,
-            DeliveryBounds {
-                max_rows: 4_096,
-                max_bytes: 1 << 20,
-                lease: Duration::from_secs(1),
-            },
-        )
-        .await
-        .expect("the claim runs")
-        .expect("the published summary is claimed");
-    tokio::time::sleep(Duration::from_millis(1_500)).await;
-    server
-        .project_usage()
-        .await
-        .expect("the lapsed delivery is taken over and resolved");
+        .expect("first emission succeeds");
+    server.project_usage().await.expect("usage records");
     assert_eq!(custom(&read(&usage).await), (BYTES, 3));
-    // A restart retires the Scribe's in-process fences, so the receipts are
-    // the only ones left for cleanup to remove.
     let server = Box::pin(server.restart_bound(builder()))
         .await
         .expect("the pod restarts on its retained data root");
@@ -682,10 +647,10 @@ async fn a_stale_offer_after_takeover_and_cleanup_counts_once() {
         cleaned.rows_affected() > 0,
         "the delivery's receipt is cleaned"
     );
-    assert!(
-        projector(&server).deliver(stalled).await,
-        "the stale offer is appended"
-    );
+    emitter(&server)
+        .emit(tenant, delivery_id, &summary)
+        .await
+        .expect("the stale offer is appended");
     server
         .flush_bifrost()
         .await
@@ -693,7 +658,7 @@ async fn a_stale_offer_after_takeover_and_cleanup_counts_once() {
     assert_eq!(
         custom(&read(&usage).await),
         (BYTES, 3),
-        "a stale offer after takeover and cleanup records nothing again"
+        "a stale offer after cleanup records nothing again"
     );
 
     server.shutdown().await.expect("the pod stops");
@@ -810,31 +775,26 @@ async fn late_summaries_update_their_original_hours_and_days() {
     let yesterday = today - chrono::TimeDelta::days(1);
     let before = yesterday - chrono::TimeDelta::days(1);
     let hour = chrono::TimeDelta::hours;
-    let operator = server
-        .state()
-        .postgres
-        .operator_pool()
-        .expect("the pod owns an operator pool");
-    for (lsn, at, bytes) in [
-        (1_i64, yesterday + hour(3), 40_u64),
-        (2, yesterday + hour(20), 2),
-        (3, before + hour(23), 5),
+    let direct = emitter(&server);
+    for (at, bytes) in [
+        (yesterday + hour(3), 40_u64),
+        (yesterday + hour(20), 2),
+        (before + hour(23), 5),
     ] {
-        sqlx::query(
-            "INSERT INTO vala.usage_contributions \
-               (data_tenant_id, node_id, writer_epoch, wal_lsn_min, wal_lsn_max, meter_version, entries) \
-             VALUES ($1, $2, 1, $3, $3, 1, $4)",
-        )
-        .bind(tenant.as_uuid())
-        .bind(Uuid::now_v7())
-        .bind(lsn)
-        .bind(serde_json::json!([{
-            "hour_start_micros": at.timestamp_micros(), "source": "custom_data",
-            "bytes": bytes, "rows": 1, "objects": 0
-        }]))
-        .execute(operator.pool())
-        .await
-        .expect("the late publication's contribution records");
+        let summary = UsageSummary {
+            meter_version: USAGE_METER_VERSION,
+            entries: vec![UsageEntry {
+                hour_start_micros: at.timestamp_micros(),
+                source: UsageSource::CustomData,
+                bytes,
+                rows: 1,
+                objects: 0,
+            }],
+        };
+        direct
+            .emit(tenant, Uuid::now_v7(), &summary)
+            .await
+            .expect("the late summary emits directly");
         server
             .project_usage()
             .await
@@ -1003,11 +963,11 @@ async fn a_read_issues_three_queries_whatever_its_range_sources_or_inventory() {
             heads_by_inventory.push((recorded, probe.heads() - heads));
             let queries = sum("oracle_query_profiles_total");
             assert!(
-                (queries - 3.0).abs() < 0.5,
-                "a {granularity:?} read from {from} issues three queries, not {queries}"
+                (queries - 2.0).abs() < 0.5,
+                "a {granularity:?} read from {from} issues two queries, not {queries}"
             );
             let cuts = reset_cut_reads_for_test();
-            assert!(cuts <= 3, "a read takes at most three cuts, not {cuts}");
+            assert!(cuts <= 2, "a read takes at most two cuts, not {cuts}");
             assert_eq!(
                 reset_metadata_reads_for_test(),
                 0,
@@ -1132,6 +1092,146 @@ async fn the_budget_refresh_measures_the_reports_month_of_ingress() {
     assert_eq!(
         measured.bytes, report.total_bytes,
         "the budget and the report measure the month alike"
+    );
+
+    server.shutdown().await.expect("the pod stops");
+}
+
+/// Real-time `bifrost_ingress` budget totals update right after Scribe
+/// acceptance and the periodic Postgres sync, before any memtable seal or
+/// `bifrost.system.usage_hourly` emission.
+///
+/// # Panics
+/// Panics when the server, append, sync, or measurement fails or reports the
+/// wrong byte count.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires Postgres and object storage"]
+async fn ingress_budget_updates_before_memtable_seal() {
+    let server = WyrdTestServer::start_bound().await.expect("the pod starts");
+    let tenant = server.data_tenant_id();
+    let table = register(&server, tenant).await;
+    let client = endpoint_client(&server, &tenant_key(&server, tenant).await);
+    let usage = Usage::connect_with(&client).await.expect("usage connects");
+    let now = Utc::now();
+    let day_start = wyrd_spec::accounting::AccountingPeriod::CalendarDayUtc
+        .bounds(now)
+        .expect("day bounds")
+        .0;
+    let month_start = wyrd_spec::accounting::AccountingPeriod::CalendarMonthUtc
+        .bounds(now)
+        .expect("month bounds")
+        .0;
+    server
+        .state()
+        .tenant_policies
+        .ingress_budget()
+        .sync_once(&server.operator_pool(), None, None)
+        .await
+        .expect("initial ingress budget sync succeeds");
+    let (day_before, month_before) =
+        wyrd_sql::queries::tenant_policies::read_tenant_ingress_budget_totals(
+            &server.operator_pool(),
+            tenant,
+            day_start,
+            month_start,
+        )
+        .await
+        .expect("initial ingress budget totals read");
+
+    let batch_id = Uuid::now_v7();
+    append_batch(&client, &table, batch_id, &rows())
+        .await
+        .expect("the rows are accepted");
+    // A retried batch must not double-count in the real-time budget counter.
+    append_batch(&client, &table, batch_id, &rows())
+        .await
+        .expect("the retried batch is absorbed");
+
+    // Before flushing Bifrost, `usage_hourly` has not received the generation
+    // yet, but syncing `IngressBudgetTracker` makes the accepted bytes
+    // immediately visible to `wyrd.tenant_ingress_budget_usage`.
+    let before = read(&usage).await;
+    assert_eq!(
+        custom(&before),
+        (0, 0),
+        "usage_hourly is empty before memtable seal"
+    );
+    server
+        .state()
+        .tenant_policies
+        .ingress_budget()
+        .sync_once(&server.operator_pool(), None, None)
+        .await
+        .expect("ingress budget sync succeeds");
+    let (day_bytes, month_bytes) =
+        wyrd_sql::queries::tenant_policies::read_tenant_ingress_budget_totals(
+            &server.operator_pool(),
+            tenant,
+            day_start,
+            month_start,
+        )
+        .await
+        .expect("ingress budget totals read");
+    assert_eq!(
+        day_bytes - day_before,
+        BYTES,
+        "day ingress budget reflects exact accepted rows delta before seal"
+    );
+    assert_eq!(
+        month_bytes - month_before,
+        BYTES,
+        "month ingress budget reflects exact accepted rows delta before seal"
+    );
+
+    server.shutdown().await.expect("the pod stops");
+}
+
+/// The hourly `StorageReconciler` reconciles standalone object storage
+/// directly from physical prefix listings, healing creates and deletes that
+/// bypassed `RecordedObjectStore`.
+///
+/// # Panics
+/// Panics when writing, deleting, reconciling, or reading storage totals fails.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires Postgres and object storage"]
+async fn storage_reconciler_heals_unrecorded_standalone_creates_and_deletes() {
+    let server = WyrdTestServer::start_bound().await.expect("the pod starts");
+    let tenant = server.data_tenant_id();
+    let client = endpoint_client(&server, &tenant_key(&server, tenant).await);
+    let usage = Usage::connect_with(&client).await.expect("usage connects");
+    let wyrd_storage::settings::BackendConfig::Local { root } =
+        server.state().storage.backend_config()
+    else {
+        panic!("test server must use local storage backend");
+    };
+    let path = root.join(format!("{tenant}/rum/app/unrecorded.map"));
+    std::fs::create_dir_all(path.parent().expect("parent dir")).expect("creates parent dir");
+    std::fs::write(&path, b"1234567890").expect("raw standalone write succeeds");
+
+    wyrd_server::components::storage::reconciler::StorageReconciler::new(
+        server.state().clone(),
+        server.operator_pool(),
+    )
+    .tick()
+    .await;
+    server.flush_bifrost().await.expect("storage_hourly flushes");
+    let after_create = read(&usage).await;
+    assert_eq!(
+        after_create.storage.standalone_bytes, 10,
+        "reconciler heals unrecorded standalone create"
+    );
+
+    std::fs::remove_file(&path).expect("raw standalone delete succeeds");
+    wyrd_server::components::storage::reconciler::StorageReconciler::new(
+        server.state().clone(),
+        server.operator_pool(),
+    )
+    .tick()
+    .await;
+    let after_delete = read(&usage).await;
+    assert_eq!(
+        after_delete.storage.standalone_bytes, 0,
+        "reconciler heals unrecorded standalone delete"
     );
 
     server.shutdown().await.expect("the pod stops");

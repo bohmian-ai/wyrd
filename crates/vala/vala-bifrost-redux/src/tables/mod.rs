@@ -42,7 +42,8 @@ pub mod traces;
 pub mod verification;
 
 pub use audit::{
-    AuditLogTable, QUERY_PROFILE_DEFAULT_HORIZON, QueryProfilesTable, UsageHourlyTable,
+    AuditLogTable, QUERY_PROFILE_DEFAULT_HORIZON, QueryProfilesTable, StorageHourlyTable,
+    UsageHourlyTable,
 };
 pub use drift::ObservationsTable;
 pub use drift::ObservationsTable as DriftObservationsTable;
@@ -1293,7 +1294,7 @@ const fn definition<T: DomainTable>() -> BuiltinTableDefinition {
 }
 
 /// The single canonical list of eighteen server-owned built-in tables.
-pub static BUILTIN_TABLES: [BuiltinTableDefinition; 18] = [
+pub static BUILTIN_TABLES: [BuiltinTableDefinition; 19] = [
     definition::<SpansTable>(),
     definition::<PointsTable>(),
     definition::<SeriesTable>(),
@@ -1311,12 +1312,13 @@ pub static BUILTIN_TABLES: [BuiltinTableDefinition; 18] = [
     definition::<ObjectsTable>(),
     definition::<RumEventsTable>(),
     definition::<UsageHourlyTable>(),
+    definition::<StorageHourlyTable>(),
     definition::<PullRequestReviewsTable>(),
 ];
 
 /// Return all immutable built-in definitions.
 #[must_use]
-pub const fn builtin_tables() -> &'static [BuiltinTableDefinition; 18] {
+pub const fn builtin_tables() -> &'static [BuiltinTableDefinition; 19] {
     &BUILTIN_TABLES
 }
 
@@ -1670,7 +1672,7 @@ mod tests {
                         &["storage_path", "sha256"],
                     ),
                     ("rum", "events") => (
-                        "ingested_at",
+                        "wyrd_ingested_at",
                         PartitionTransformWire::Hour,
                         &["application_id", "session_id", "event_id", "trace_id"],
                     ),
@@ -1682,6 +1684,9 @@ mod tests {
                     ),
                     ("system", "usage_hourly") => {
                         ("hour_start", PartitionTransformWire::Day, &["delivery_id"])
+                    }
+                    ("system", "storage_hourly") => {
+                        ("hour_start", PartitionTransformWire::Day, &["origin"])
                     }
                     ("github", "pull_request_reviews") => (
                         "observed_at",
@@ -1701,6 +1706,7 @@ mod tests {
                     _ => panic!("{fqn} declares no pinned time column"),
                 };
             let usage = definition.name == "usage_hourly";
+            let storage_hourly = definition.name == "storage_hourly";
             let audit = matches!(definition.name, "audit_log" | "query_profiles");
             let declared = (definition.physical_layout)();
             assert_eq!(declared.time_column.as_deref(), Some(column), "{fqn}");
@@ -1711,6 +1717,8 @@ mod tests {
             );
             let sort = if usage {
                 vec![sort_asc(column), sort_asc("source")]
+            } else if storage_hourly {
+                vec![sort_asc(column), sort_asc("origin")]
             } else if definition.namespace == "github" {
                 vec![
                     sort_asc("host"),
@@ -1730,7 +1738,7 @@ mod tests {
                 ]
             };
             assert_eq!(declared.sort_keys, sort, "{fqn} sort keys");
-            let blooms: Vec<&str> = if usage || definition.name == "query_profiles" {
+            let blooms: Vec<&str> = if usage || storage_hourly || definition.name == "query_profiles" {
                 lookup.to_vec()
             } else if audit {
                 vec![
@@ -1750,7 +1758,7 @@ mod tests {
                     .iter()
                     .filter(|field| field.name() == dimension)
                     .collect();
-                if usage {
+                if usage || storage_hourly {
                     assert!(declared.is_empty(), "{fqn} declares no {dimension}");
                     continue;
                 }

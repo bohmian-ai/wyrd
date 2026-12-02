@@ -1,5 +1,16 @@
 # Settings -> Usage
 
+> **Superseded by `spec.md` revision 9 (`CLOSE-003-R1`, 2026-12-02):** The
+> historical lifetime scans of `bifrost.storage.objects` (`STORED_BYTES_SQL`
+> and `STORAGE_TIME_SQL`) and the `vala.usage_contributions` / `UsageProjector`
+> pipeline below are superseded. `GET /v1/usage` now executes at most **two**
+> range-bounded Bifrost queries (`bifrost.system.usage_hourly` and
+> `bifrost.system.storage_hourly`) plus bounded Postgres metadata reads
+> (`vala.usage_accounting`, `vala.cluster_nodes` watermark,
+> `wyrd.tenant_storage_summary`, SYSTEM principal + pricing revision). Budgets
+> read `wyrd.tenant_ingress_budget_usage` and `wyrd.tenant_storage_summary`
+> with zero Oracle queries and per-resource staleness TTLs.
+
 Status: layout, ingress/storage queries, authority and complete report budget
 approved. The closeout spec delta reconciles authority wording. Implementation
 and native/integrated verification remain pending.

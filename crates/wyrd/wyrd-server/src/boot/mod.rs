@@ -971,6 +971,14 @@ pub async fn compose_bifrost(
     recorder.bind(Arc::new(Arc::clone(&scribe_outbox)));
     let composed = async {
         let scribe = if let Some(parts) = scribe {
+            parts.scribe.set_usage_emitter(Arc::new(
+                crate::components::usage::projector::ScribeUsageEmitter::new(Arc::clone(
+                    &scribe_outbox,
+                )),
+            ));
+            let ingress_observer: Arc<dyn vala_bifrost_redux::usage::IngressBudgetObserver> =
+                Arc::clone(tenant_policies.ingress_budget()) as _;
+            parts.scribe.set_ingress_observer(ingress_observer);
             let fragment_security_audit = Arc::new(
                 crate::oracle::PostgresPeerSecurityAudit::try_new(
                     &postgres,

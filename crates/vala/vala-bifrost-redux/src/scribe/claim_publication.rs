@@ -13,7 +13,7 @@
 //! members' staged bytes.
 
 use crate::scribe::hot_stage::HotStageError;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 
 use uuid::Uuid;
 
@@ -82,12 +82,15 @@ pub struct ClaimPublisher {
     reconciler: ScribePublicationReconciler,
     /// Pod authority registry whose leases cleanup waits on, when one is owned.
     hot_sources: Option<Arc<crate::scribe::hot_source::ScribeHotSourceRegistry>>,
+    /// Late-bound emitter that writes published `UsageSummary` rows directly
+    /// to `bifrost.system.usage_hourly` before retiring staged records.
+    usage_emitter: Arc<RwLock<Option<Arc<dyn crate::usage::UsageEmitter>>>>,
 }
 
 impl ClaimPublisher {
     /// Binds the publisher to the staged namespace, uploader, and fenced owner.
     #[must_use]
-    pub const fn new(
+    pub fn new(
         stage: Arc<ScribeHotStage>,
         mover: ScribeStageMover,
         reconciler: ScribePublicationReconciler,
@@ -97,7 +100,18 @@ impl ClaimPublisher {
             mover,
             reconciler,
             hot_sources: None,
+            usage_emitter: Arc::new(RwLock::new(None)),
         }
+    }
+
+    /// Shares `emitter` so [`Self::retire_members`] writes published usage
+    /// summaries directly to `bifrost.system.usage_hourly` before retiring
+    /// staged records.
+    pub fn set_usage_emitter_slot(
+        &mut self,
+        emitter: Arc<RwLock<Option<Arc<dyn crate::usage::UsageEmitter>>>>,
+    ) {
+        self.usage_emitter = emitter;
     }
 
     /// Binds the authority registry whose staged leases cleanup must respect.
@@ -564,6 +578,36 @@ impl ClaimPublisher {
     ) -> Result<(), ScribeError> {
         let key = request.claim.key();
         let claim_id = request.claim.id().to_string();
+        let emitter = self
+            .usage_emitter
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        if let Some(emitter) = emitter {
+            let combined = crate::usage::UsageSummary::combine(
+                records.iter().filter_map(StagedHotSourceRecordV1::usage),
+            )
+            .map_err(|error| ScribeError::Internal {
+                detail: format!("combine claim {claim_id} usage summaries: {error}"),
+            })?;
+            if !combined.is_empty() {
+                let delivery_id = crate::usage::usage_delivery_id(
+                    key.tenant(),
+                    commit_key.node_id,
+                    commit_key.writer_epoch,
+                    commit_key.wal_lsn_min,
+                    commit_key.wal_lsn_max,
+                );
+                emitter
+                    .emit(key.tenant(), delivery_id, &combined)
+                    .await
+                    .map_err(|error| ScribeError::Internal {
+                        detail: format!(
+                            "emit usage delivery {delivery_id} for claim {claim_id}: {error}"
+                        ),
+                    })?;
+            }
+        }
         let file_list_commit_key = format!(
             "{}:{}:{}",
             commit_key.node_id, commit_key.wal_lsn_min, commit_key.wal_lsn_max

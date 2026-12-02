@@ -1,6 +1,6 @@
 ---
 id: SPEC-wyrd-ui-refresh
-revision: 8
+revision: 9
 status: approved
 ---
 
@@ -303,69 +303,60 @@ resource terms. Nothing has shipped: correct the current meter definition in
 place, retaining its version field without a version bump, backfill or legacy
 branch.
 
-**REQ-013 — Shared background collection.** Calculate usage from frozen accepted memtable
-generations on the existing bounded persistence CPU lane. The source hour is UTC
-`wyrd_ingested_at`, not client event/publication time. Preserve cross-hour/source sums
-in versioned staged records before WAL retirement, then publication manifests and a
-tenant-qualified durable contribution in the existing publication transaction.
-Each publication claim creates one tenant-qualified contribution under a unique
-publication identity. Publication recovery/reconciliation reuses that identity and
-validates identical contents. Ordinary rewrites do not emit new contributions. No usage byte traversal, counter lock, channel send,
-queue reservation, fence/WAL field, sync, SQL, timer or ACK dependency is added to
-incoming append execution; existing group commit and acceptance remain unchanged.
+**REQ-013 — Shared background collection and real-time budget metering.** Calculate durable
+hourly ingress usage from frozen accepted memtable generations on the existing bounded
+persistence CPU lane. The source hour is UTC `wyrd_ingested_at`, not client event/publication
+time. Preserve cross-hour/source sums in the existing versioned `StagedHotSourceRecordV1`
+before WAL retirement; do not introduce a second local disk journal. Ordinary rewrites and
+compaction do not emit new ingress. Separately, for real-time `bifrost_ingress` budget
+enforcement, each Scribe pod increments an in-memory per-tenant `(day, month)` byte counter
+from the batch byte size already computed at acceptance (no DB/network IO on the synchronous
+append path) and syncs its absolute `server_id` totals every 5–10s to
+`wyrd.tenant_ingress_budget_usage`, deleting expired periods and reading `SUM(bytes)` across
+pods into its local budget cache.
 
-**REQ-014 — Shared physical storage inventory.** bifrost.storage.objects records
-confirmed physical additions/deletions for all Wyrd-managed cloud objects,
-including Bifrost data and metadata. One RecordedObjectStore at the shared
-storage owner serves StorageHandle and BifrostStorage; presigned uploads record
-at the shared verified completion boundary. Remove producer-specific duplicate
-emitters. Keep PostgreSQL file_list and Iceberg for custody, publication,
-reference/deletion safety; inventory does not replace them.
+**REQ-014 — Shared physical storage inventory and hourly reconciliation.** `bifrost.storage.objects`
+records confirmed standalone physical additions/deletions (`<tenant_uuid>/{cards,evidence,rum}/...`)
+for Card/File lookups and physical audit; stop recording `BifrostData`/`BifrostMetadata` files in
+`bifrost.storage.objects` and never scan `bifrost.storage.objects` for usage reports or budgets.
+An hourly background storage metering and reconciliation pass is the sole writer of
+`wyrd.tenant_storage_summary` (`standalone_bytes`, `bifrost_bytes`, `stored_bytes`,
+`measured_at`, `reconciled_through`) and `bifrost.system.storage_hourly` (`hour_start`, `origin`,
+`end_of_hour_bytes`, `byte_microseconds`, `object_count`, `reconciled`; daily-partitioned,
+13-month default retention): it reconciles each tenant's standalone prefix directly against
+object storage (healing any crash-lost create or delete within ≤ 1 hour) and sums Bifrost
+physical bytes (`tenants/<tenant_uuid>/...`) from Iceberg snapshot metadata / `vala.file_list`
+for operational visibility only. Bifrost-owned files appear in `storage.stored_bytes` and
+`storage_hourly` for operational visibility but never count toward standalone storage charges or
+`object_storage` capacity budgets.
 
-Reuse recorded_at as confirmed-effect time, preserved on replay, and the existing
-automatically injected wyrd_ingested_at as Bifrost acceptance time. Record only
-confirmed mutation outcomes, including partial deletion results and completed
-multipart objects, using existing identities and recovery. Exclude only
-storage.objects' own backing files from automatic self-recording and tenant
-billing to prevent recursion. Bifrost-owned files count in operational physical
-storage but never standalone-object storage charges. No per-operation database
-ledger, new WAL, recursive metering or new Scribe acknowledgment wait. Reserve
-existing nonblocking outbox capacity before server-controlled mutation; preserve
-existing verified completion/reconciliation guarantees.
+**REQ-015 — Direct Scribe usage emission.** After hot publication, Scribe submits the staged
+record's `UsageSummary` directly to `bifrost.system.usage_hourly` under its deterministic batch
+identity `(tenant, node_id, writer_epoch, wal_lsn_min, wal_lsn_max)` using Scribe's existing
+group-commit ACK and batch-id dedup fence before retiring `StagedHotSourceRecordV1`; crash
+recovery replays unretired staged records under the identical batch identity. Remove
+`vala.usage_contributions`, `vala.usage_deliveries`, `vala.usage_projection_state`, and
+`UsageProjector` (retaining only `accounting_start`). `bifrost.system.usage_hourly` uses Forge's
+existing lossless bin-packing compaction with no custom aggregating compactor. Each active Scribe
+node publishes its `oldest_unemitted_usage_at` watermark on its `vala.cluster_nodes` heartbeat.
 
-**REQ-015 — Batched delivery and recovery.** Background delivery targets 60 seconds after
-staging/publication. Claim durable contributions in bulk and persist stable immutable
-delivery ID/membership before sending one multirow aggregate through the existing
-outbox/group writer. Each delivery has at most 4,096 aggregate rows and 1 MiB encoded
-summary; drain bounded additional deliveries when full. Each key is tenant/hour/source/
-meter-version. Each contribution belongs to at most one persisted delivery; retries
-and multi-replica takeover preserve delivery identity and contents. ACK triggers
-bulk contribution checkpoint; ambiguous delivery, receipt cleanup and crash recovery
-cannot lose or double-count accepted summaries. Protect unresolved source payloads/
-dedup receipts; retain compact resolved identity until source recovery cannot reoffer
-it. Cleanup does not require keeping request history/WAL forever. Bounded retries for
-one tenant do not indefinitely monopolize another tenant's worker slot.
-
-**REQ-016 — Usage history and reads.** `bifrost.system.usage_hourly` is append-only hourly
-bucketed deltas with delivery identity, meter version, hour, closed source category,
-byte/row/object-count deltas and managed attribution. Sum deltas for UTC hourly/daily
-periods and sources; never sum cumulative snapshots or create a usage row per request.
-Authorized read/export returns exact totals, meter version, accounting start,
-projection time/backlog and provisional status, plus inventory-derived current
-physical storage, standalone storage-time and optional configured cost estimates. Missing accounting is unavailable. Tenant callers cannot read
-other tenants or control queues. Reads bind parameters and bound exports.
-
-Retain hourly history for 13 calendar months by default, with longer configurable
-accounting retention; physical expiry uses REQ-031. Start at an explicit rollout
-cutoff; reconcile pre-cutoff WAL under existing custody rules, but do not fabricate historical usage from old staged
-records or compressed storage. Late deltas update the original ingestion hour.
-Freshness includes staging/publication dwell plus projector delay; latest projection
-alone does not certify completeness. Enterprise must reconcile outstanding streams
-before invoice finalization. OSS supports optional generic tenant/operator budgets,
-with AllowAndReport by default and Reject explicitly opted in. Enforcement uses
-approximate background-refreshed caches, not a strict shared admission counter. Sink outage retains durable contributions, exposes backlog/
-oldest age and obeys resource limits, without forcing extra seals or silently dropping
-usage. Indefinite outage can exhaust shared resources; unlimited buffering is not promised.
+**REQ-016 — Usage history, watermarks, pricing, and bounded budgets.** `bifrost.system.usage_hourly`
+and `bifrost.system.storage_hourly` hold daily-partitioned hourly history with a 13-calendar-month
+default and minimum retention (longer configurable via REQ-031). `GET /v1/usage` (HTTP + MCP)
+reads bounded Postgres metadata (`accounting_start`, ingress/storage watermarks,
+`wyrd.tenant_storage_summary`, SYSTEM principal and pricing revision) and executes at most two
+strictly range-bounded Oracle queries over `[max(from, retained_from), to)` on
+`bifrost.system.usage_hourly` and `bifrost.system.storage_hourly` — O(requested range), never
+O(lifetime history). A range `[from, to)` is final (`provisional: false`) only when `to <= now`,
+the ingress watermark `>= to`, and the storage reconciliation watermark `>= to`. For a calendar
+month with pricing, any priced category whose usage is incomplete (predates `accounting_start`,
+clipped by `retained_from`, or missing unreconciled storage hours) returns `null` for that
+category and `null` for `total_amount` across both ingress and storage. Tenant/operator budgets
+remain eventual (AllowAndReport by default, explicit Reject opt-in), backed by
+`wyrd.tenant_ingress_budget_usage` and `wyrd.tenant_storage_summary` (zero Oracle scans in
+`PolicyRefresh`), with per-resource staleness TTLs on `measured_at` (e.g., 5 minutes for
+`bifrost_ingress` vs. 5–10s sync; 2 hours for `object_storage` vs. hourly reconciliation) after
+which expired slots become `NotMeasured` and emit a staleness metric.
 
 ### Gateway administration
 
@@ -546,7 +537,10 @@ cannot choose tenant/authority. Server validation binds configured application a
 allowed exact Service/release/environment context and stamps attribution/ingestion time.
 Typed events retain session/view/event identity, kind/sequence, client time and measured
 fields. Reuse Scribe admission/group commit and shared background usage accounting;
-retries cannot duplicate events/charges and sampled-away events create no stored ingress.
+batch retries are deduplicated by Scribe's deterministic batch-id fence
+(`Uuid::new_v5(application_id, batch_id)`) and intra-batch duplicate `event_id`s
+collapse in memory on ingest, with zero per-event PostgreSQL receipt writes
+(`wyrd.rum_event_receipts` removed); sampled-away events create no stored ingress.
 
 Provide application setup/collection diagnostics, viewer-authorized session timelines,
 error and performance exploration and shared charts. Tenant event/artifact retention
@@ -893,3 +887,17 @@ product choices. CLOSE-001/002 retain their prior task contracts and acceptance
 records; revision 8 adds no predecessor implementation or review obligation.
 This records existing human approvals and authorizes planning, not implementation,
 new review, staging, commits or runtime-proof claims.
+
+Revision 9: approved by the maintainer on 2026-12-02 for CLOSE-003 remediation
+(`CLOSE-003-R1`, `CLOSE-003-R2`). REQ-013–016 separate real-time budget metering
+(in-memory per-server Scribe counters synced to `wyrd.tenant_ingress_budget_usage`,
+reconciler-only `wyrd.tenant_storage_summary`, and per-resource staleness TTLs)
+from durable OLAP usage history (direct Scribe emission from `StagedHotSourceRecordV1`
+to `bifrost.system.usage_hourly` under existing lossless Forge bin-packing, removing
+`vala.usage_contributions`, `vala.usage_deliveries`, `vala.usage_projection_state`,
+and `UsageProjector`; hourly storage reconciliation into `bifrost.system.storage_hourly`
+with `bifrost.storage.objects` scoped to standalone lookups/audit only; watermark-driven
+finality and uniform `null` pricing on incomplete ingress or storage). REQ-028 removes
+`wyrd.rum_event_receipts` per-event Postgres writes on RUM ingest in favor of Scribe's
+existing deterministic batch-id fence and intra-batch deduplication. Authorizes
+`CLOSE-003-R1` and `CLOSE-003-R2`; no implementation, commits, or runtime proof yet.

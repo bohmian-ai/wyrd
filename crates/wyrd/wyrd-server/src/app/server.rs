@@ -685,12 +685,26 @@ impl BoundServer {
             .filter(|_| self.config.role.serves_api())
         {
             set.spawn(worker_task(
-                TaskId::Worker("usage_projector"),
-                crate::components::usage::projector::UsageProjector::new(
+                TaskId::Worker("storage_reconciler"),
+                crate::components::storage::reconciler::StorageReconciler::new(
                     self.state.clone(),
                     operator.clone(),
                 )
                 .run(shutdown.clone()),
+            ));
+            let local_scribe = self
+                .state
+                .bifrost
+                .scribe()
+                .map(|s| (s.node_id(), Arc::clone(s.scribe_impl())));
+            set.spawn(worker_task(
+                TaskId::Worker("ingress_budget_sync"),
+                Arc::clone(self.state.tenant_policies.ingress_budget()).run(
+                    operator.clone(),
+                    self.state.postgres.operator_pool(),
+                    local_scribe,
+                    shutdown.clone(),
+                ),
             ));
             set.spawn(worker_task(
                 TaskId::Worker("card_reconciler"),

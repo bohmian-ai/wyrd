@@ -18,14 +18,13 @@ use std::collections::BTreeMap;
 use std::num::NonZeroU128;
 
 use arrow::array::{Array as _, AsArray as _, RecordBatch};
-use arrow::datatypes::{Int64Type, TimestampMicrosecondType};
+use arrow::datatypes::{Decimal128Type, Int64Type, TimestampMicrosecondType};
 use chrono::{DateTime, DurationRound as _, TimeDelta, Utc};
 use tokio_util::sync::CancellationToken;
 use vala_bifrost_redux::catalog::TableRef;
 use vala_bifrost_redux::namespaces::BifrostNamespace;
-use vala_bifrost_redux::tables::storage::ObjectsTable;
-use vala_bifrost_redux::tables::{DomainTable as _, UsageHourlyTable};
-use vala_sql::queries::usage::{UsageBacklog, UsageCustody};
+use vala_bifrost_redux::tables::{DomainTable as _, StorageHourlyTable, UsageHourlyTable};
+use vala_sql::queries::usage::UsageAccounting;
 use wyrd_gateway::GatewayCost;
 use wyrd_runtime::Permission;
 use wyrd_runtime::principal::PrincipalId;
@@ -33,21 +32,24 @@ use wyrd_spec::DataTenantId;
 use wyrd_spec::accounting::{AccountingPeriod, Decimal};
 use wyrd_spec::error::WyrdError;
 use wyrd_spec::ids::TenantPolicyRevisionId;
+use wyrd_spec::storage::ObjectOrigin;
 use wyrd_spec::tenant_policy::{IngressUsage, TenantPolicySnapshotV1};
 use wyrd_spec::tenant_policy::{UsagePricingDocument, UsagePricingRevision};
 use wyrd_spec::usage::{
-    USAGE_HOURLY_TABLE, USAGE_METER_VERSION, UsageBucket, UsageEstimate, UsageFreshness,
-    UsageGranularity, UsageQuery, UsageReport, UsageSource, UsageSourceTotal, UsageStorage,
-    UsageStoragePeriod,
+    STORAGE_HOURLY_TABLE, USAGE_HOURLY_TABLE, USAGE_METER_VERSION, UsageBucket, UsageEstimate,
+    UsageFreshness, UsageGranularity, UsageQuery, UsageReport, UsageSource, UsageSourceTotal,
+    UsageStorage, UsageStoragePeriod,
 };
 use wyrd_spec::vala::BifrostError;
 use wyrd_spec::vala::api::{BifrostQueryRequest, QueryParam};
 use wyrd_sql::queries::auth::service_accounts::system_principal_id;
-use wyrd_sql::queries::tenant_policies::usage_report_reader;
+use wyrd_sql::queries::tenant_policies::{
+    TenantStorageSummaryRow, read_tenant_ingress_budget_totals, read_tenant_storage_summary,
+    read_tenant_storage_summary_operator, usage_report_reader,
+};
 
 use crate::audit;
 use crate::components::auth::Caller;
-use crate::components::storage::inventory::{ObjectInventory, ObjectOrigin};
 use crate::components::tenant_policy::routes::pricing;
 use crate::query::scheduled::ScheduledQueryCaller;
 use crate::state::AppState;
@@ -102,7 +104,7 @@ impl<'s> UsageReports<'s> {
                 details: serde_json::json!({ "location": "query" }),
             })?;
         let tenant = caller.data_tenant_id;
-        let custody = UsageCustody::new(
+        let accounting = UsageAccounting::new(
             self.state
                 .postgres
                 .operator_pool()
@@ -110,57 +112,59 @@ impl<'s> UsageReports<'s> {
         );
         let now = Utc::now();
         let measured_through = query.to.min(now);
-        let (accounting_start, (backlog, retained_from, pricing, batches, stored, accrued)) = tokio::try_join!(
+        let (
+            accounting_state,
+            (retained_from, pricing, storage_summary, batches, storage_batches),
+        ) = tokio::try_join!(
             async {
-                custody
-                    .accounting_start()
+                accounting
+                    .state()
                     .await
                     .map_err(|error| unavailable(&error))
             },
             async {
-                let ((backlog, retained_from), (system, pricing)) = tokio::try_join!(
-                    self.tenant_state(tenant),
-                    self.report_reader(tenant, query.from)
+                let (retained_from, (system, pricing, storage_summary)) = tokio::try_join!(
+                    self.retained_from(tenant),
+                    self.report_reader_and_storage(tenant, query.from)
                 )?;
                 let tables = [
                     TableRef::new(BifrostNamespace::Audit, UsageHourlyTable::NAME),
-                    TableRef::new(BifrostNamespace::Storage, ObjectsTable::NAME),
+                    TableRef::new(BifrostNamespace::Audit, StorageHourlyTable::NAME),
                 ];
                 let read = SystemReadAuthority::resolve(self.state, tenant, system, &tables)
                     .await
                     .map_err(|error| unavailable(&error))?;
-                let inventory = ObjectInventory::new(self.state).reading_with(read.clone());
-                // Boxed: three concurrent Oracle reads make a future too
-                // large to keep inline in every caller's.
-                let (batches, stored, accrued) = Box::pin(async {
+                let bounded_from = query.from.max(retained_from);
+                let (batches, storage_batches) = Box::pin(async {
                     tokio::try_join!(
-                        self.rows(
-                            read,
-                            query.granularity,
-                            query.from.max(retained_from),
-                            query.to,
-                        ),
-                        inventory.stored_bytes(tenant, now),
-                        inventory.storage_time(tenant, query.from, measured_through),
+                        self.rows(read.for_statement(), query.granularity, bounded_from, query.to),
+                        self.storage_hourly_rows(read, bounded_from, measured_through),
                     )
                 })
                 .await?;
-                Ok((backlog, retained_from, pricing, batches, stored, accrued))
+                Ok((
+                    retained_from,
+                    pricing,
+                    storage_summary,
+                    batches,
+                    storage_batches,
+                ))
             },
         )?;
-        let storage = current_storage(&stored, now);
-        let standalone_time: u128 = accrued
-            .iter()
-            .filter(|(origin, _)| !origin.is_bifrost())
-            .map(|(_, time)| time)
-            .sum();
+        let accounting_start = accounting_state.accounting_start;
+        let ingress_watermark = accounting_state.oldest_unemitted_usage_at;
+        let storage_reconciled_through = storage_summary.as_ref().map(|s| s.reconciled_through);
+        let storage = summary_to_usage_storage(storage_summary.as_ref(), now);
+        let (standalone_time, reconciled_hours) = fold_storage_hourly(&storage_batches)?;
+        let storage_provisional =
+            measured_through < query.to || storage_reconciled_through.is_none_or(|t| t < query.to);
         let storage_period = UsageStoragePeriod {
             from: query.from,
             to: query.to,
             measured_through,
             standalone_byte_microseconds: Decimal::new(&standalone_time.to_string())
                 .map_err(|error| unavailable(&error))?,
-            provisional: measured_through < query.to,
+            provisional: storage_provisional,
         };
         let sums = fold(&batches)?;
         let mut totals: BTreeMap<UsageSource, Sums> = BTreeMap::new();
@@ -190,19 +194,26 @@ impl<'s> UsageReports<'s> {
                 }
             })
             .collect();
-        let pending_summaries = u64::try_from(backlog.pending).unwrap_or(0);
+        let pending_summaries = u64::from(ingress_watermark.is_some());
         let total_bytes = totals.iter().map(|total| total.bytes).sum();
-        let provisional = pending_summaries > 0 || query.to > now;
+        let ingress_provisional =
+            query.to > now || ingress_watermark.is_some_and(|wm| wm < query.to);
+        let provisional = ingress_provisional || storage_provisional;
         let month = AccountingPeriod::CalendarMonthUtc
             .bounds(query.from)
             .filter(|month| *month == (query.from, query.to));
         let estimate = month.zip(pricing).map(|(month, pricing)| {
-            let complete = accounting_start <= month.0 && retained_from <= month.0;
+            let ingress_complete = accounting_start <= month.0 && retained_from <= month.0;
+            let expected_hours = u64::try_from((measured_through - month.0).num_hours().max(0))
+                .unwrap_or(u64::MAX);
+            let storage_complete = accounting_start <= month.0
+                && retained_from <= month.0
+                && (expected_hours == 0 || reconciled_hours >= expected_hours);
             estimate(
                 &pricing,
                 month,
-                complete.then_some(total_bytes),
-                standalone_time,
+                ingress_complete.then_some(total_bytes),
+                storage_complete.then_some(standalone_time),
                 provisional,
             )
         });
@@ -218,9 +229,9 @@ impl<'s> UsageReports<'s> {
             totals,
             provisional,
             freshness: UsageFreshness {
-                last_projected_at: backlog.last_projected_at,
+                last_projected_at: storage_reconciled_through.or(Some(now)),
                 pending_summaries,
-                oldest_pending_at: backlog.oldest_pending_at,
+                oldest_pending_at: ingress_watermark,
             },
             storage,
             storage_period,
@@ -229,21 +240,13 @@ impl<'s> UsageReports<'s> {
     }
 
     /// `tenant`'s measurement for the background budget refresh, stamped
-    /// with `policy_revision`: the current UTC day's and month's accepted
-    /// ingress when `ingress`, and current stored bytes when `storage`.
-    ///
-    /// It runs the report's own ingress sum, once at daily granularity over
-    /// the month, and its current-inventory aggregate, concurrently under the
-    /// same tenant SYSTEM read authority, so a budget and the report measure
-    /// alike. A slot not asked for stays unmeasured, never zero. The month is
-    /// never clipped by history retention, since the usage table retains at
-    /// least [`wyrd_spec::usage::DEFAULT_USAGE_RETENTION_MONTHS`] months.
-    /// Both ingress slots are provisional: a current period may still grow.
+    /// with `policy_revision`: reads real-time ingress totals from
+    /// `wyrd.tenant_ingress_budget_usage` and reconciled standalone bytes from
+    /// `wyrd.tenant_storage_summary` with zero Oracle queries.
     ///
     /// # Errors
-    /// Returns `WYRD_VALA_503_QUERY_VISIBILITY_UNAVAILABLE` when the SYSTEM
-    /// principal, the read authority, or a sum cannot be read, and the
-    /// query's own error when Oracle fails it.
+    /// Returns `WYRD_VALA_503_QUERY_VISIBILITY_UNAVAILABLE` when Postgres
+    /// metadata cannot be read.
     pub(crate) async fn measure(
         &self,
         tenant: DataTenantId,
@@ -258,19 +261,14 @@ impl<'s> UsageReports<'s> {
             ingress_month: None,
             storage: None,
         };
-        let mut tables = Vec::with_capacity(2);
-        if ingress {
-            tables.push(TableRef::new(
-                BifrostNamespace::Audit,
-                UsageHourlyTable::NAME,
-            ));
-        }
-        if storage {
-            tables.push(TableRef::new(BifrostNamespace::Storage, ObjectsTable::NAME));
-        }
-        if tables.is_empty() {
+        if !ingress && !storage {
             return Ok(snapshot);
         }
+        let operator = self
+            .state
+            .postgres
+            .operator_pool()
+            .ok_or_else(|| unavailable(&"no operator pool"))?;
         let now = Utc::now();
         let period = |period: AccountingPeriod| {
             period
@@ -281,34 +279,11 @@ impl<'s> UsageReports<'s> {
             period(AccountingPeriod::CalendarDayUtc)?,
             period(AccountingPeriod::CalendarMonthUtc)?,
         );
-        let system = self.system_principal(tenant).await?;
-        let read = SystemReadAuthority::resolve(self.state, tenant, system, &tables)
-            .await
-            .map_err(|error| unavailable(&error))?;
-        let inventory = ObjectInventory::new(self.state).reading_with(read.clone());
-        let (batches, stored) = Box::pin(async {
-            tokio::try_join!(
-                async {
-                    if ingress {
-                        self.rows(read, UsageGranularity::Day, month.0, month.1)
-                            .await
-                            .map(Some)
-                    } else {
-                        Ok(None)
-                    }
-                },
-                async {
-                    if storage {
-                        inventory.stored_bytes(tenant, now).await.map(Some)
-                    } else {
-                        Ok(None)
-                    }
-                },
-            )
-        })
-        .await?;
-        if let Some(batches) = batches {
-            let sums = fold(&batches)?;
+        if ingress {
+            let (day_bytes, month_bytes) =
+                read_tenant_ingress_budget_totals(&operator, tenant, day.0, month.0)
+                    .await
+                    .map_err(|error| unavailable(&error))?;
             let slot = |(from, to): (DateTime<Utc>, DateTime<Utc>), bytes| IngressUsage {
                 from,
                 to,
@@ -316,17 +291,20 @@ impl<'s> UsageReports<'s> {
                 measured_at: now,
                 provisional: true,
             };
-            snapshot.ingress_day = Some(slot(
-                day,
-                sums.iter()
-                    .filter(|((start, _), _)| *start == day.0)
-                    .map(|(_, (bytes, _, _))| bytes)
-                    .sum(),
-            ));
-            snapshot.ingress_month =
-                Some(slot(month, sums.values().map(|(bytes, _, _)| bytes).sum()));
+            snapshot.ingress_day = Some(slot(day, day_bytes));
+            snapshot.ingress_month = Some(slot(month, month_bytes));
         }
-        snapshot.storage = stored.map(|stored| current_storage(&stored, now));
+        if storage {
+            let summary = read_tenant_storage_summary_operator(&operator, tenant)
+                .await
+                .map_err(|error| unavailable(&error))?;
+            snapshot.storage = summary.map(|row| UsageStorage {
+                stored_bytes: u64::try_from(row.stored_bytes).unwrap_or(0),
+                standalone_bytes: u64::try_from(row.standalone_bytes).unwrap_or(0),
+                measured_at: row.measured_at,
+                provisional: true,
+            });
+        }
         Ok(snapshot)
     }
 
@@ -348,44 +326,46 @@ impl<'s> UsageReports<'s> {
         Ok(system.map(PrincipalId::new))
     }
 
-    /// `tenant`'s SYSTEM principal and the pricing revision pinned to the
-    /// UTC month starting at `month_start`, read in the report's one registry
-    /// statement so pricing adds no read.
+    /// `tenant`'s SYSTEM principal, pricing revision pinned to `month_start`,
+    /// and reconciled current storage summary, read on one tenant connection.
     ///
     /// # Errors
     /// Returns `WYRD_VALA_503_QUERY_VISIBILITY_UNAVAILABLE` when they cannot
     /// be read, the registry connection's error, and `Internal` for an
     /// invalid stored revision.
-    async fn report_reader(
+    async fn report_reader_and_storage(
         &self,
         tenant: DataTenantId,
         month_start: DateTime<Utc>,
-    ) -> Result<(Option<PrincipalId>, Option<UsagePricingRevision>), WyrdError> {
+    ) -> Result<
+        (
+            Option<PrincipalId>,
+            Option<UsagePricingRevision>,
+            Option<TenantStorageSummaryRow>,
+        ),
+        WyrdError,
+    > {
         let mut conn = self.state.registry_tenant_conn(tenant).await?;
         let (system, row) = usage_report_reader(&mut conn, tenant, month_start)
             .await
             .map_err(|error| unavailable(&error))?;
+        let storage_summary = read_tenant_storage_summary(&mut conn, tenant)
+            .await
+            .map_err(|error| unavailable(&error))?;
         conn.commit().await.map_err(|error| unavailable(&error))?;
-        Ok((system.map(PrincipalId::new), row.map(pricing).transpose()?))
+        Ok((
+            system.map(PrincipalId::new),
+            row.map(pricing).transpose()?,
+            storage_summary,
+        ))
     }
 
-    /// `tenant`'s recording backlog and the first hour its history still
-    /// serves, read in one statement on its own RLS-bound connection.
-    ///
-    /// The history bound is the start of the UTC day holding the cutoff Forge
-    /// enforces for the tenant's usage table, its stored horizon or else the
-    /// 13-month default, derived by `PostgreSQL` exactly as Forge derives it.
-    /// Forge removes only whole daily partitions that end before the cutoff,
-    /// so every hour from that day on is still retained, and a read never
-    /// reports an expired hour as zero.
+    /// The first UTC day whose usage history is still retained for `tenant`.
     ///
     /// # Errors
-    /// Returns `WYRD_VALA_503_QUERY_VISIBILITY_UNAVAILABLE` when either cannot
-    /// be read.
-    async fn tenant_state(
-        &self,
-        tenant: DataTenantId,
-    ) -> Result<(UsageBacklog, DateTime<Utc>), WyrdError> {
+    /// Returns `WYRD_VALA_503_QUERY_VISIBILITY_UNAVAILABLE` when the retention
+    /// cutoff cannot be read.
+    async fn retained_from(&self, tenant: DataTenantId) -> Result<DateTime<Utc>, WyrdError> {
         let mut conn = self
             .state
             .postgres
@@ -393,7 +373,7 @@ impl<'s> UsageReports<'s> {
             .tenant_conn(tenant)
             .await
             .map_err(|error| unavailable(&error))?;
-        let (backlog, cutoff) = UsageCustody::tenant_state(
+        let cutoff = UsageAccounting::retained_cutoff(
             &mut conn,
             tenant,
             USAGE_HOURLY_TABLE,
@@ -402,7 +382,40 @@ impl<'s> UsageReports<'s> {
         .await
         .map_err(|error| unavailable(&error))?;
         conn.commit().await.map_err(|error| unavailable(&error))?;
-        Ok((backlog, cutoff.map_or(DateTime::<Utc>::MIN_UTC, day_start)))
+        Ok(cutoff.map_or(DateTime::<Utc>::MIN_UTC, day_start))
+    }
+
+    /// Reconciled hourly storage-time rows in `[from, to)` from
+    /// `bifrost.system.storage_hourly`, strictly partition-pruned by
+    /// `hour_start`.
+    ///
+    /// # Errors
+    /// Returns the query's own error when it fails.
+    async fn storage_hourly_rows(
+        &self,
+        read: SystemReadAuthority,
+        from: DateTime<Utc>,
+        to: DateTime<Utc>,
+    ) -> Result<Vec<RecordBatch>, WyrdError> {
+        if from >= to {
+            return Ok(Vec::new());
+        }
+        let sql = format!(
+            "WITH latest AS ( \
+                 SELECT hour_start, origin, \
+                        last_value(byte_microseconds ORDER BY wyrd_ingested_at) AS byte_microseconds, \
+                        last_value(reconciled ORDER BY wyrd_ingested_at) AS reconciled \
+                   FROM {STORAGE_HOURLY_TABLE} \
+                  WHERE hour_start >= $1 AND hour_start < $2 \
+                  GROUP BY hour_start, origin \
+             ) \
+             SELECT origin, \
+                    sum(byte_microseconds) AS byte_microseconds, \
+                    count(DISTINCT hour_start) FILTER (WHERE reconciled) AS reconciled_hours \
+               FROM latest \
+              GROUP BY origin"
+        );
+        self.run(read, sql, from, to).await
     }
 
     /// The tenant's sums per `granularity` bucket and source over the hours
@@ -531,24 +544,77 @@ fn unavailable(error: &dyn std::fmt::Display) -> WyrdError {
     WyrdError::from(BifrostError::QueryVisibilityUnavailable)
 }
 
-/// Current storage from the inventory's stored bytes by origin, measured at
-/// `now`: every object, and standalone objects apart from Bifrost files.
-/// Always provisional, since object effects reach the inventory eventually.
-fn current_storage(stored: &BTreeMap<ObjectOrigin, u64>, now: DateTime<Utc>) -> UsageStorage {
-    UsageStorage {
-        stored_bytes: stored.values().sum(),
-        standalone_bytes: stored
-            .iter()
-            .filter(|(origin, _)| !origin.is_bifrost())
-            .map(|(_, bytes)| bytes)
-            .sum(),
-        measured_at: now,
-        provisional: true,
+/// Maps `wyrd.tenant_storage_summary` into the public [`UsageStorage`] view.
+fn summary_to_usage_storage(
+    summary: Option<&TenantStorageSummaryRow>,
+    now: DateTime<Utc>,
+) -> UsageStorage {
+    match summary {
+        Some(row) => UsageStorage {
+            stored_bytes: u64::try_from(row.stored_bytes).unwrap_or(0),
+            standalone_bytes: u64::try_from(row.standalone_bytes).unwrap_or(0),
+            measured_at: row.measured_at,
+            provisional: true,
+        },
+        None => UsageStorage {
+            stored_bytes: 0,
+            standalone_bytes: 0,
+            measured_at: now,
+            provisional: true,
+        },
     }
 }
 
-/// The estimate of `month` under `pricing`, from its accepted ingress bytes,
-/// `None` when not completely measured, and its standalone byte-microseconds.
+/// Folds `bifrost.system.storage_hourly` aggregate batches into
+/// `(standalone_byte_microseconds, max_reconciled_hours)`.
+///
+/// Bifrost origins (`bifrost_data`, `bifrost_metadata`) are excluded from
+/// standalone byte-time charges.
+///
+/// # Errors
+/// Returns `WYRD_VALA_503_QUERY_VISIBILITY_UNAVAILABLE` when a row is malformed.
+fn fold_storage_hourly(batches: &[RecordBatch]) -> Result<(u128, u64), WyrdError> {
+    let invalid = |what: &str| unavailable(&format!("a storage_hourly row is malformed: {what}"));
+    let mut standalone_time = 0_u128;
+    let mut reconciled_hours = 0_u64;
+    for batch in batches {
+        let origins = batch
+            .column_by_name("origin")
+            .and_then(|column| column.as_string_opt::<i32>())
+            .ok_or_else(|| invalid("origin"))?;
+        let byte_micros = batch
+            .column_by_name("byte_microseconds")
+            .and_then(|column| column.as_primitive_opt::<Decimal128Type>())
+            .ok_or_else(|| invalid("byte_microseconds"))?;
+        let hours = batch
+            .column_by_name("reconciled_hours")
+            .and_then(|column| column.as_primitive_opt::<Int64Type>())
+            .ok_or_else(|| invalid("reconciled_hours"))?;
+        for row in 0..batch.num_rows() {
+            if origins.is_null(row) {
+                return Err(invalid("null origin"));
+            }
+            let origin = ObjectOrigin::parse(origins.value(row))
+                .ok_or_else(|| invalid("unknown origin"))?;
+            let h = if hours.is_null(row) {
+                0
+            } else {
+                u64::try_from(hours.value(row)).map_err(|_| invalid("negative reconciled_hours"))?
+            };
+            reconciled_hours = reconciled_hours.max(h);
+            if !origin.is_bifrost() && !byte_micros.is_null(row) {
+                let value = u128::try_from(byte_micros.value(row))
+                    .map_err(|_| invalid("negative byte_microseconds"))?;
+                standalone_time = standalone_time.saturating_add(value);
+            }
+        }
+    }
+    Ok((standalone_time, reconciled_hours))
+}
+
+/// The estimate of `month` under `pricing`, from its accepted ingress bytes
+/// and standalone byte-microseconds, either `None` when not completely
+/// measured.
 ///
 /// Each category's charge is exact and the total sums the exact charges
 /// before rendering truncates to the shared cost precision. An unpriced
@@ -560,7 +626,7 @@ fn estimate(
     pricing: &UsagePricingRevision,
     (from, to): (DateTime<Utc>, DateTime<Utc>),
     ingress_bytes: Option<u64>,
-    standalone_byte_microseconds: u128,
+    standalone_byte_microseconds: Option<u128>,
     provisional: bool,
 ) -> UsageEstimate {
     let UsagePricingDocument::V1(terms) = &pricing.document;
@@ -580,15 +646,15 @@ fn estimate(
         .and_then(|micros| u128::try_from(micros).ok())
         .and_then(|micros| GIB.checked_mul(micros))
         .and_then(NonZeroU128::new);
-    let storage = match (&terms.object_storage, gib_month) {
-        (None, _) => Some(GatewayCost::zero()),
-        (Some(_), None) => None,
-        (Some(price), Some(gib_month)) => {
+    let storage = match (&terms.object_storage, standalone_byte_microseconds, gib_month) {
+        (None, _, _) => Some(GatewayCost::zero()),
+        (Some(_), None, _) | (Some(_), _, None) => None,
+        (Some(price), Some(byte_micros), Some(gib_month)) => {
             let one = NonZeroU128::MIN;
             let included = GatewayCost::from_decimal(&price.included_gib_month)
                 .mul_div(&GatewayCost::from(gib_month.get()), one);
             Some(
-                GatewayCost::from(standalone_byte_microseconds)
+                GatewayCost::from(byte_micros)
                     .saturating_sub(&included)
                     .mul_div(
                         &GatewayCost::from_decimal(&price.overage_per_gib_month),
@@ -816,7 +882,7 @@ mod tests {
             &pricing,
             month,
             Some(3 * 1_073_741_824 + 1000),
-            gib_months(month, 5, 2),
+            Some(gib_months(month, 5, 2)),
             true,
         );
         assert_eq!(
@@ -826,7 +892,13 @@ mod tests {
         assert_eq!(estimate.currency.as_str(), "EUR");
         assert_eq!(estimate.pricing_revision, pricing.revision);
         assert!(estimate.provisional);
-        let under = super::estimate(&pricing, month, Some(999), gib_months(month, 1, 4), false);
+        let under = super::estimate(
+            &pricing,
+            month,
+            Some(999),
+            Some(gib_months(month, 1, 4)),
+            false,
+        );
         assert_eq!(
             amounts(&under),
             [Some("12.5"), Some("0"), Some("0"), Some("12.5")],
@@ -849,7 +921,7 @@ mod tests {
                 &base,
                 month,
                 None,
-                gib_months(month, 7, 1),
+                Some(gib_months(month, 7, 1)),
                 false
             )),
             [Some("0"), Some("0"), Some("0"), Some("0")]
@@ -868,10 +940,15 @@ mod tests {
                 &metered,
                 month,
                 None,
-                gib_months(month, 1, 2),
+                Some(gib_months(month, 1, 2)),
                 false
             )),
             [Some("3"), None, Some("1"), None]
+        );
+        assert_eq!(
+            amounts(&estimate(&metered, month, Some(10), None, false)),
+            [Some("3"), Some("10"), None, None],
+            "incomplete storage must yield null storage_amount and null total_amount"
         );
     }
 
@@ -895,7 +972,7 @@ mod tests {
         let february = month_of("2026-02-14T00:00:00Z");
         let half = gib_months(february, 1, 2);
         assert_eq!(
-            estimate(&pricing, february, Some(0), half, true).storage_amount,
+            estimate(&pricing, february, Some(0), Some(half), true).storage_amount,
             Some(Decimal::new("0.5").expect("decimal")),
             "half of February's byte-time is half a GiB-month"
         );
@@ -904,7 +981,7 @@ mod tests {
                 &pricing,
                 february,
                 Some(1),
-                gib_months(february, 2, 3),
+                Some(gib_months(february, 2, 3)),
                 false
             )),
             [

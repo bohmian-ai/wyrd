@@ -1451,41 +1451,41 @@ impl WyrdTestServer {
     /// Publish every accepted row, then record and publish its usage, so a
     /// following usage read reports it.
     ///
-    /// Runs the production [`UsageProjector`] pass, which the pod otherwise
-    /// runs every minute, until no tenant has a pending summary, between two
-    /// [`flush_bifrost`](Self::flush_bifrost) calls: the first publishes the
-    /// accepted rows and their usage contributions, the second the recorded
-    /// `usage_hourly` deltas.
+    /// Flushes accepted rows (which directly emits `usage_hourly` on
+    /// publication), runs one [`StorageReconciler`] pass into
+    /// `bifrost.system.storage_hourly` and `wyrd.tenant_storage_summary`,
+    /// syncs real-time ingress budget totals and the Scribe watermark, and
+    /// flushes the emitted usage/storage rows to published visibility.
     ///
     /// # Errors
-    /// Returns the flush errors, and an error when the pod has no operator
-    /// pool or a summary is still unrecorded after 30 seconds of passes.
+    /// Returns flush or sync errors when the pod has no operator pool or
+    /// publication fails.
     ///
-    /// [`UsageProjector`]: wyrd_server::components::usage::projector::UsageProjector
+    /// [`StorageReconciler`]: wyrd_server::components::storage::reconciler::StorageReconciler
     pub async fn project_usage(&self) -> Result<(), WyrdTestServerError> {
-        use wyrd_server::components::usage::projector::UsageProjector;
+        use wyrd_server::components::storage::reconciler::StorageReconciler;
         self.flush_bifrost().await?;
         let operator = self.inner.state.postgres.operator_pool().ok_or_else(|| {
             WyrdTestServerError::Flush("the pod owns no operator pool".to_owned())
         })?;
-        let custody = vala_sql::queries::usage::UsageCustody::new(operator.clone());
-        let projector = UsageProjector::new(self.inner.state.clone(), operator);
-        // The pod's own projector may hold a delivery under its lease, so a
-        // pass that resolves nothing waits briefly for that holder.
-        for _ in 0..120 {
-            projector.tick().await;
-            let outstanding = custody
-                .outstanding()
-                .await
-                .map_err(|error| WyrdTestServerError::Flush(error.to_string()))?;
-            if outstanding == 0 {
-                return self.flush_bifrost().await;
-            }
-            tokio::time::sleep(Duration::from_millis(250)).await;
-        }
-        Err(WyrdTestServerError::Flush(
-            "usage summaries are still pending after 30 s of projection".to_owned(),
-        ))
+        StorageReconciler::new(self.inner.state.clone(), operator.clone())
+            .tick()
+            .await;
+        let local_scribe = self
+            .inner
+            .state
+            .bifrost
+            .scribe()
+            .map(|s| (s.node_id(), std::sync::Arc::clone(s.scribe_impl())));
+        let scribe_ref = local_scribe.as_ref().map(|(id, s)| (*id, s));
+        self.inner
+            .state
+            .tenant_policies
+            .ingress_budget()
+            .sync_once(&operator, Some(&operator), scribe_ref)
+            .await
+            .map_err(WyrdTestServerError::Flush)?;
+        self.flush_bifrost().await
     }
 
     /// Freeze every writable generation into an immutable staged member.

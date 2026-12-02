@@ -93,7 +93,7 @@ use vala_bifrost_redux::tables::traces::project_resource_spans;
 use vala_bifrost_redux::tables::{
     ApprovalsTable, AuditLogTable, DomainTable, EvidenceTable, ExecutionEventsTable,
     ExecutionInputsTable, ExecutionOutputsTable, PullRequestReviewsTable, QueryProfilesTable,
-    ResultsTable, RumEventsTable, SpansTable, UsageHourlyTable,
+    ResultsTable, RumEventsTable, SpansTable, StorageHourlyTable, UsageHourlyTable,
 };
 use wyrd_queue::variant::EncodedVariant;
 use wyrd_runtime::outbox::{LossReason, Outbox, OutboxLimits, OutboxSink, Reservation, count_lost};
@@ -407,6 +407,15 @@ pub enum ScribeWrite {
         /// a refused, unprojectable, or dropped write drops the sender instead.
         acked: Mutex<Option<oneshot::Sender<()>>>,
     },
+    /// One reconciled hourly storage batch for `bifrost.system.storage_hourly`.
+    StorageHourly {
+        /// Deterministic batch identity derived from `(tenant, hour_start)`.
+        delivery: Uuid,
+        /// Reconciled rows for the hour, one per origin.
+        rows: RecordBatch,
+        /// Fired once Scribe acknowledges the frame.
+        acked: Mutex<Option<oneshot::Sender<()>>>,
+    },
 }
 
 /// One queued execution whose input record Scribe acknowledged. Only the
@@ -644,6 +653,11 @@ impl ScribeWrite {
                 attribution: Attribution::unresolved(),
                 part: Part::Batch(rows.clone()),
             }]),
+            Self::StorageHourly { rows, .. } => Ok(vec![Rows {
+                table: ScribeTable::StorageHourly,
+                attribution: Attribution::unresolved(),
+                part: Part::Batch(rows.clone()),
+            }]),
         }
     }
 
@@ -734,6 +748,7 @@ impl ScribeWrite {
             | Self::Fenced { .. }
             | Self::Rum { .. }
             | Self::UsageDelivery { .. }
+            | Self::StorageHourly { .. }
             | Self::Status { .. } => {
                 return None;
             }
@@ -786,6 +801,9 @@ pub enum ScribeTable {
     /// `bifrost.system.usage_hourly`, one row per tenant, ingestion hour,
     /// source, and meter version of a usage delivery.
     UsageHourly,
+    /// `bifrost.system.storage_hourly`, one row per tenant, UTC hour, and
+    /// object origin of a reconciled storage pass.
+    StorageHourly,
     /// `bifrost.github.pull_request_reviews`, one row per execution admitted
     /// for a pull request review generation.
     PullRequestReviews,
@@ -793,7 +811,7 @@ pub enum ScribeTable {
 
 impl ScribeTable {
     /// Every destination, in a fixed order.
-    const ALL: [Self; 14] = [
+    const ALL: [Self; 15] = [
         Self::AuditLog,
         Self::QueryProfiles,
         Self::Calls,
@@ -807,6 +825,7 @@ impl ScribeTable {
         Self::Approvals,
         Self::RumEvents,
         Self::UsageHourly,
+        Self::StorageHourly,
         Self::PullRequestReviews,
     ];
 
@@ -827,6 +846,7 @@ impl ScribeTable {
             Self::Approvals => "bifrost.verification.approvals",
             Self::RumEvents => "bifrost.rum.events",
             Self::UsageHourly => wyrd_spec::usage::USAGE_HOURLY_TABLE,
+            Self::StorageHourly => wyrd_spec::usage::STORAGE_HOURLY_TABLE,
             Self::PullRequestReviews => "bifrost.github.pull_request_reviews",
         }
     }
@@ -864,6 +884,7 @@ impl ScribeTable {
             Self::Approvals => TableRef::new(BifrostNamespace::Verification, ApprovalsTable::NAME),
             Self::RumEvents => TableRef::new(BifrostNamespace::Rum, RumEventsTable::NAME),
             Self::UsageHourly => TableRef::new(BifrostNamespace::Audit, UsageHourlyTable::NAME),
+            Self::StorageHourly => TableRef::new(BifrostNamespace::Audit, StorageHourlyTable::NAME),
             Self::PullRequestReviews => {
                 TableRef::new(BifrostNamespace::Github, PullRequestReviewsTable::NAME)
             }
@@ -1726,7 +1747,8 @@ impl ScribeSink {
                     Some(payload.result_id().as_uuid())
                 }
                 ScribeWrite::Fenced { batch, .. } | ScribeWrite::Rum { batch, .. } => Some(*batch),
-                ScribeWrite::UsageDelivery { delivery, .. } => Some(*delivery),
+                ScribeWrite::UsageDelivery { delivery, .. }
+                | ScribeWrite::StorageHourly { delivery, .. } => Some(*delivery),
                 // An object intake travels under its own stable fence, so a
                 // retried completion is absorbed rather than recorded again.
                 ScribeWrite::Object { row, .. } => row
@@ -2260,7 +2282,8 @@ impl ScribeSink {
                             | ScribeWrite::ExecutionState { acked, .. }
                             | ScribeWrite::Fenced { acked, .. }
                             | ScribeWrite::Rum { acked, .. }
-                            | ScribeWrite::UsageDelivery { acked, .. },
+                            | ScribeWrite::UsageDelivery { acked, .. }
+                            | ScribeWrite::StorageHourly { acked, .. },
                         ) = items.get(position)
                             && let Some(sender) = acked
                                 .lock()
@@ -2350,7 +2373,8 @@ impl OutboxSink for ScribeSink {
             | ScribeWrite::QueryProfile(None)
             | ScribeWrite::Status { row: None, .. }
             | ScribeWrite::ServerSpans { .. }
-            | ScribeWrite::UsageDelivery { .. } => None,
+            | ScribeWrite::UsageDelivery { .. }
+            | ScribeWrite::StorageHourly { .. } => None,
         };
         key.map_or(0, |key| {
             let mut hasher = DefaultHasher::new();
@@ -2377,7 +2401,9 @@ impl OutboxSink for ScribeSink {
             ScribeWrite::Rum { rows, .. } => rows.iter().map(StagedRow::owned_bytes).sum(),
             ScribeWrite::ExecutionState { checkpoint, .. } => checkpoint.weight(),
             ScribeWrite::ServerSpans { spans, .. } => spans.encoded_len(),
-            ScribeWrite::UsageDelivery { rows, .. } => rows.get_array_memory_size(),
+            ScribeWrite::UsageDelivery { rows, .. } | ScribeWrite::StorageHourly { rows, .. } => {
+                rows.get_array_memory_size()
+            }
         }
     }
 

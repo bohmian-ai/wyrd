@@ -518,6 +518,46 @@ impl StorageHandle {
         active.finish(result, 0)
     }
 
+    /// Lists all standalone objects under `tenant`'s disjoint prefix
+    /// (`<tenant>/...`), returning `(total_bytes, object_count)` per
+    /// standalone [`wyrd_spec::storage::ObjectOrigin`].
+    ///
+    /// Uses [`ObjectScope::Standalone`] to classify paths and excludes any
+    /// key outside the standalone grammar (including Bifrost's `tenants/...`
+    /// prefix even when sharing one bucket).
+    ///
+    /// # Errors
+    /// Returns [`StorageError::Backend`] when listing fails.
+    #[tracing::instrument(skip(self), fields(backend = ?self.backend(), %tenant))]
+    pub async fn list_tenant_standalone_usage(
+        &self,
+        tenant: wyrd_spec::DataTenantId,
+    ) -> Result<std::collections::BTreeMap<wyrd_spec::storage::ObjectOrigin, (u64, u64)>, StorageError>
+    {
+        let active = self.start(StorageOperation::List);
+        let prefix = object_store::path::Path::from(tenant.to_string());
+        let mut by_origin: std::collections::BTreeMap<wyrd_spec::storage::ObjectOrigin, (u64, u64)> =
+            std::collections::BTreeMap::new();
+        let mut stream = self.objects.list(Some(&prefix));
+        while let Some(item) = futures_util::TryStreamExt::try_next(&mut stream)
+            .await
+            .map_err(|error| StorageError::Backend {
+                backend: self.backend(),
+                op: "list_tenant_standalone_usage",
+                message: format!("list_tenant_standalone_usage({tenant}): {error}"),
+            })?
+        {
+            if let Some(located) = ObjectScope::Standalone.locate(item.location.as_ref()) {
+                if located.tenant == tenant {
+                    let entry = by_origin.entry(located.origin).or_default();
+                    entry.0 = entry.0.saturating_add(item.size);
+                    entry.1 = entry.1.saturating_add(1);
+                }
+            }
+        }
+        active.finish(Ok(by_origin), 0)
+    }
+
     /// Delete an object directly from the backend.
     ///
     /// Deleting an absent object succeeds, so a repeated delete is idempotent.

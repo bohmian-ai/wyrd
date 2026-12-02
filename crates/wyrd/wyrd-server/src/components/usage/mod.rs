@@ -1,10 +1,11 @@
-//! Tenant ingress accounting: the read of `bifrost.system.usage_hourly` and
-//! the background projector that records it.
+//! Tenant ingress and storage usage accounting: the read of
+//! `bifrost.system.usage_hourly` and `bifrost.system.storage_hourly`, and
+//! direct Scribe usage emission.
 //!
 //! [`service::UsageReports`] owns the authorized tenant read every surface
-//! projects; HTTP and MCP are thin adapters of it. [`projector::UsageProjector`] drains the
-//! durable usage custody `vala_sql::queries::usage::UsageCustody` holds into
-//! the usage table through the process Scribe outbox.
+//! projects; HTTP and MCP are thin adapters of it.
+//! [`projector::ScribeUsageEmitter`] writes published Scribe usage summaries
+//! directly to `bifrost.system.usage_hourly` through the process Scribe outbox.
 
 pub mod projector;
 pub mod routes;

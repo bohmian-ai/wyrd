@@ -774,25 +774,24 @@ async fn record_usage(
     at: DateTime<Utc>,
     bytes: u64,
 ) {
-    let operator = server
-        .state()
-        .postgres
-        .operator_pool()
-        .expect("the pod owns an operator pool");
-    sqlx::query(
-        "INSERT INTO vala.usage_contributions \
-           (data_tenant_id, node_id, writer_epoch, wal_lsn_min, wal_lsn_max, meter_version, entries) \
-         VALUES ($1, $2, 1, 1, 1, 1, $3)",
-    )
-    .bind(tenant.as_uuid())
-    .bind(uuid::Uuid::now_v7())
-    .bind(json!([{
-        "hour_start_micros": at.timestamp_micros(), "source": "custom_data",
-        "bytes": bytes, "rows": 1, "objects": 0
-    }]))
-    .execute(operator.pool())
-    .await
-    .expect("the contribution records");
+    use vala_bifrost_redux::usage::{UsageEmitter as _, UsageEntry, UsageSummary};
+    use wyrd_server::components::usage::projector::ScribeUsageEmitter;
+    use wyrd_spec::usage::{USAGE_METER_VERSION, UsageSource};
+    let emitter = ScribeUsageEmitter::new(Arc::clone(server.state().bifrost.scribe_outbox()));
+    let summary = UsageSummary {
+        meter_version: USAGE_METER_VERSION,
+        entries: vec![UsageEntry {
+            hour_start_micros: at.timestamp_micros(),
+            source: UsageSource::CustomData,
+            bytes,
+            rows: 1,
+            objects: 0,
+        }],
+    };
+    emitter
+        .emit(tenant, uuid::Uuid::now_v7(), &summary)
+        .await
+        .expect("usage summary emits directly");
     server
         .project_usage()
         .await

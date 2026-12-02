@@ -818,20 +818,10 @@ async fn compaction_publishes_replacements_without_deleting_inputs() {
     let digests_before = promoted.fixture.object_digests().await;
     let deletes_before = object_store.deletes();
     let recorded = promoted.fixture.record_objects();
-    let contributions_before = usage_contributions(&promoted).await;
-    assert!(
-        !contributions_before.is_empty(),
-        "the sealed rows' publications recorded their accepted ingress"
-    );
 
     supervisor.restart_worker();
     supervisor.run_one_success().await;
     supervisor.shutdown().await;
-    assert_eq!(
-        usage_contributions(&promoted).await,
-        contributions_before,
-        "compaction rewrites files without recording any accepted ingress"
-    );
 
     let after = promoted.load_table().await;
     // One snapshot per admitted plan: each plan publishes independently, so
@@ -913,23 +903,6 @@ async fn compaction_publishes_replacements_without_deleting_inputs() {
         deletes_before, 0,
         "nothing before the rewrite deleted either"
     );
-}
-
-/// The fixture tenant's recorded ingress contributions, as publication
-/// identity and metered entries, in identity order.
-///
-/// # Panics
-///
-/// Panics when the read-only inspection fails.
-async fn usage_contributions(promoted: &PromotedRewriteFixture) -> Vec<(i64, i64, String)> {
-    sqlx::query_as(
-        "SELECT wal_lsn_min, wal_lsn_max, entries::text FROM vala.usage_contributions \
-         WHERE data_tenant_id = $1 ORDER BY node_id, writer_epoch, wal_lsn_min, wal_lsn_max",
-    )
-    .bind(promoted.fixture.tenant.as_uuid())
-    .fetch_all(promoted.fixture.operator_pool.pool())
-    .await
-    .expect("usage contributions read")
 }
 
 /// Rows in every staged object the small-files scenario seals.

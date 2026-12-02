@@ -282,6 +282,7 @@ mod pg_tests {
             ("capability_version", "smallint", "NO"),
             ("capabilities", "jsonb", "NO"),
             ("ready", "boolean", "NO"),
+            ("oldest_unemitted_usage_at", "timestamp with time zone", "YES"),
         ];
 
         assert_eq!(

@@ -145,15 +145,15 @@ struct Slots(Option<Box<dyn ObjectSlots>>);
 
 /// Where a path lives: the owning tenant, its origin, and its Card binding.
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct Located {
+pub(crate) struct Located {
     /// The tenant the object belongs to.
-    tenant: DataTenantId,
+    pub(crate) tenant: DataTenantId,
     /// The trusted origin the path implies.
-    origin: ObjectOrigin,
+    pub(crate) origin: ObjectOrigin,
     /// The owning Card of a Card file or envelope.
-    card_uid: Option<CardUid>,
+    pub(crate) card_uid: Option<CardUid>,
     /// The Card-relative path of a Card file.
-    relative_path: Option<String>,
+    pub(crate) relative_path: Option<String>,
 }
 
 /// Which path grammar a recorded store's objects follow.
@@ -171,7 +171,7 @@ impl ObjectScope {
     /// Locates `path`, or `None` for an object that is not recorded: a path
     /// outside the grammar, the review cache, the system tenant's tables,
     /// and the inventory table's own files, which never record themselves.
-    fn locate(self, path: &str) -> Option<Located> {
+    pub(crate) fn locate(self, path: &str) -> Option<Located> {
         let segments: Vec<&str> = path.split('/').collect();
         match self {
             Self::Standalone => {
@@ -208,26 +208,11 @@ impl ObjectScope {
                 })
             }
             Self::Bifrost => {
-                let ["tenants", tenant, namespace, table, kind, _, ..] = segments.as_slice() else {
-                    return None;
-                };
-                let tenant: DataTenantId = tenant.parse().ok()?;
-                if tenant == DataTenantId::SYSTEM_OWNER
-                    || (*namespace == "storage" && *table == "objects")
-                {
-                    return None;
-                }
-                let origin = match *kind {
-                    "data" => ObjectOrigin::BifrostData,
-                    "metadata" => ObjectOrigin::BifrostMetadata,
-                    _ => return None,
-                };
-                Some(Located {
-                    tenant,
-                    origin,
-                    card_uid: None,
-                    relative_path: None,
-                })
+                // Bifrost internal Parquet and metadata files are operational
+                // storage summed from Iceberg/catalog metadata by the hourly
+                // storage reconciler, never recorded in `bifrost.storage.objects`.
+                let _ = segments;
+                None
             }
         }
     }
@@ -983,11 +968,11 @@ pub(crate) mod tests {
         };
         assert_eq!(
             bifrost(format!("tenants/{tenant}/vala/spans/data/p.parquet")),
-            Some((tenant, ObjectOrigin::BifrostData))
+            None
         );
         assert_eq!(
             bifrost(format!("tenants/{tenant}/vala/spans/metadata/v1.json")),
-            Some((tenant, ObjectOrigin::BifrostMetadata))
+            None
         );
         assert_eq!(
             bifrost(format!("tenants/{tenant}/storage/objects/data/p.parquet")),
@@ -1028,15 +1013,15 @@ pub(crate) mod tests {
         }
     }
 
-    /// A Bifrost fact is stamped once, when its effect is confirmed: the
-    /// outbox's retry of a failed write re-sends the identical fact, so the
+    /// A standalone object fact is stamped once, when its effect is confirmed:
+    /// the outbox's retry of a failed write re-sends the identical fact, so the
     /// stored row keeps the first attempt's `recorded_at`.
     ///
     /// # Panics
     /// Panics when the put fails, the outbox does not settle, or the retried
     /// fact differs from the first attempt.
     #[tokio::test]
-    async fn a_retried_bifrost_fact_keeps_its_recorded_at() {
+    async fn a_retried_standalone_fact_keeps_its_recorded_at() {
         let outbox = wyrd_runtime::outbox::Outbox::new(
             FailsOnce::default(),
             1,
@@ -1050,13 +1035,13 @@ pub(crate) mod tests {
         let store = RecordedObjectStore::new(
             Arc::new(InMemory::new()),
             recorder,
-            ObjectScope::Bifrost,
+            ObjectScope::Standalone,
             StorageBackendKind::Local,
         );
         let tenant = DataTenantId::new_v7();
         store
             .put(
-                &Path::from(format!("tenants/{tenant}/vala/spans/data/p.parquet")),
+                &Path::from(format!("{tenant}/rum/app/artifact")),
                 PutPayload::from_static(b"rows"),
             )
             .await

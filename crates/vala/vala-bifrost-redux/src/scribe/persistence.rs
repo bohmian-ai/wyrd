@@ -771,6 +771,10 @@ pub(crate) struct PersistenceRuntimeContext {
     /// Catalog holding the retained revisions staged members are written
     /// under; absent only where every table stays at its initial revision.
     pub(crate) catalog: Option<Arc<crate::catalog::BifrostCatalog>>,
+    /// Late-bound emitter that writes published `UsageSummary` rows directly
+    /// to `bifrost.system.usage_hourly` before retiring staged records.
+    pub(crate) usage_emitter:
+        Arc<std::sync::RwLock<Option<Arc<dyn crate::usage::UsageEmitter>>>>,
     /// Deterministic fault points used only by test-tier persistence paths.
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) faults: PersistenceFaults,
@@ -907,7 +911,7 @@ impl PersistenceRuntime {
             crate::scribe::hot_stage::ScribeHotStage::new(stage_root)
                 .with_wal_root(context.wal.base_dir().to_path_buf()),
         );
-        let publisher = crate::scribe::claim_publication::ClaimPublisher::new(
+        let mut publisher = crate::scribe::claim_publication::ClaimPublisher::new(
             Arc::clone(&stage),
             ScribeStageMover::new(context.wal.base_dir(), Arc::clone(&context.operator)),
             ScribePublicationReconciler::new(
@@ -917,6 +921,7 @@ impl PersistenceRuntime {
                 context.faults.clone(),
             ),
         );
+        publisher.set_usage_emitter_slot(Arc::clone(&context.usage_emitter));
         Some(Arc::new(
             ScribeStagingRuntime::new(stage, publisher, config)
                 .with_hot_sources(Arc::clone(&context.hot_sources))
@@ -1021,6 +1026,15 @@ impl PersistenceRuntime {
             }
         }
         runtime_state
+    }
+
+    /// Earliest persisted ready time among unretired staged members, if any.
+    pub(crate) fn oldest_staged_at(&self) -> Option<chrono::DateTime<chrono::Utc>> {
+        self.worker
+            .as_ref()
+            .and_then(|worker| worker.staging.as_ref())
+            .and_then(|staging| staging.backlog(None).ok())
+            .and_then(|backlog| backlog.oldest_ready_at)
     }
 
     /// Try to enqueue a job without waiting in the shard owner.
@@ -3146,6 +3160,7 @@ mod tests {
                     geometry: crate::scribe::geometry::ScribeGeometry::default(),
                     hot_sources: Arc::clone(&hot_sources),
                     catalog: None,
+                    usage_emitter: Arc::new(std::sync::RwLock::new(None)),
                     faults: PersistenceFaults::default(),
                 },
                 &Handle::current(),

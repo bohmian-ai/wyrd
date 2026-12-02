@@ -670,16 +670,6 @@ pub(crate) mod pg_tests {
             ],
         )
         .await;
-        let unresolved = Uuid::now_v7();
-        sqlx::query(
-            "INSERT INTO vala.usage_deliveries (data_tenant_id, delivery_id, body, lease_expires_at) \
-             VALUES ($1, $2, '[{}]', statement_timestamp())",
-        )
-        .bind(tenant.as_uuid())
-        .bind(unresolved)
-        .execute(fixture.operator_pool().pool())
-        .await
-        .expect("an unresolved delivery records");
         let sweep = || async {
             let mut conn = TenantConn::acquire(fixture.app_pool(), tenant)
                 .await
@@ -699,21 +689,13 @@ pub(crate) mod pg_tests {
             conn.commit().await.expect("commit");
             deleted
         };
-
+        let mut swept = sweep().await;
+        swept.sort();
+        let mut expected = vec![other.batch_id, usage.batch_id];
+        expected.sort();
         assert_eq!(
-            sweep().await,
-            [other.batch_id],
-            "only the non-usage receipt goes while the delivery is unresolved"
-        );
-        sqlx::query("DELETE FROM vala.usage_deliveries WHERE data_tenant_id = $1")
-            .bind(tenant.as_uuid())
-            .execute(fixture.operator_pool().pool())
-            .await
-            .expect("the delivery resolves");
-        assert_eq!(
-            sweep().await,
-            [usage.batch_id],
-            "the usage receipt goes once its tenant has no unresolved delivery"
+            swept, expected,
+            "both old receipts sweep once handed off without a usage_deliveries hold"
         );
     }
 

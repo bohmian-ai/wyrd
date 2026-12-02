@@ -30,6 +30,9 @@ pub const USAGE_METER_VERSION: u16 = 1;
 /// Fully qualified name of the managed hourly usage table.
 pub const USAGE_HOURLY_TABLE: &str = "bifrost.system.usage_hourly";
 
+/// Fully qualified name of the managed hourly reconciled storage table.
+pub const STORAGE_HOURLY_TABLE: &str = "bifrost.system.storage_hourly";
+
 /// Default calendar months of hourly usage history a read can reach.
 pub const DEFAULT_USAGE_RETENTION_MONTHS: u32 = 13;
 

@@ -26,7 +26,6 @@ use wyrd_client::transport::credential::ResolvedCredential;
 use wyrd_client::{Bifrost, WyrdClient};
 use wyrd_loader::{build_declaration_input, load};
 use wyrd_server::components::storage::inventory::ObjectInventory;
-use wyrd_server::components::usage::projector::UsageProjector;
 use wyrd_server::verification::authority::BackgroundAuthority;
 use wyrd_spec::auth::{Sha256Hex, TokenAudience};
 use wyrd_spec::envelope::{CardKind, Spec};
@@ -6570,14 +6569,6 @@ async fn completed_objects_use_one_inventory() {
 /// Panics when a flush, the read, or its body fails, or summaries still
 /// await recording after the bound.
 async fn recorded_usage(server: &WyrdTestServer, jwt: &str) -> Value {
-    let projector = UsageProjector::new(
-        server.state().clone(),
-        server
-            .state()
-            .postgres
-            .operator_pool()
-            .expect("the pod owns an operator pool"),
-    );
     let now = Utc::now();
     let uri = format!(
         "/v1/usage?from={}&to={}&granularity=hour",
@@ -6585,9 +6576,7 @@ async fn recorded_usage(server: &WyrdTestServer, jwt: &str) -> Value {
         (now + chrono::TimeDelta::hours(1)).format("%Y-%m-%dT%H:%M:%SZ"),
     );
     for _ in 0..40 {
-        server.flush_bifrost().await.expect("accepted rows publish");
-        projector.tick().await;
-        server.flush_bifrost().await.expect("usage rows publish");
+        server.project_usage().await.expect("usage records and reconciles");
         let request = Request::builder()
             .method(Method::GET)
             .uri(&uri)

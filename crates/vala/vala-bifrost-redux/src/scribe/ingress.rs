@@ -812,6 +812,20 @@ impl ScribeImpl {
         if let Some(series) = series {
             self.admit_series_first(series, &prepared).await?;
         }
+        let metered_bytes = if crate::usage::usage_source(prepared.tenant, &prepared.table).is_some()
+        {
+            let super::preprocess::PreparedSliceSet::Materialized(slices) = &prepared.slices;
+            let batches: Vec<arrow::array::RecordBatch> =
+                slices.iter().map(|slice| slice.rows.clone()).collect();
+            crate::usage::meter_rows(prepared.tenant, &prepared.table, &batches)
+                .ok()
+                .flatten()
+                .map_or(0, |summary| {
+                    summary.entries.iter().map(|entry| entry.bytes).sum()
+                })
+        } else {
+            0
+        };
         self.shards
             .try_send(prepared)
             .inspect_err(|_| super::record_scribe_rejection("queue"))?;
@@ -820,6 +834,16 @@ impl ScribeImpl {
         })??;
         if let Some(accepted) = completion.accepted_under {
             return Ok(Dispatched::AcceptedUnder(accepted));
+        }
+        if completion.first_commit && metered_bytes > 0 {
+            if let Some(observer) = self
+                .ingress_observer
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .as_ref()
+            {
+                observer.record(tenant, receipt_micros, metered_bytes);
+            }
         }
         let elapsed = append_started.elapsed();
         // A benchmark keeps this acknowledgement as the write timing alone.

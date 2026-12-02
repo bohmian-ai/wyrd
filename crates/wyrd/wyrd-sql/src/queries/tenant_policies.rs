@@ -472,6 +472,205 @@ pub async fn usage_pricing_schedule(
         .await
 }
 
+/// One tenant's reconciled current physical storage summary.
+#[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
+pub struct TenantStorageSummaryRow {
+    /// Owning tenant.
+    pub data_tenant_id: Uuid,
+    /// Reconciled standalone object bytes (Card, File, RUM, Gateway capture).
+    pub standalone_bytes: i64,
+    /// Operational Bifrost Parquet/metadata bytes (excluded from standalone charges/caps).
+    pub bifrost_bytes: i64,
+    /// Total physical bytes (`standalone_bytes + bifrost_bytes`).
+    pub stored_bytes: i64,
+    /// When the summary was measured.
+    pub measured_at: DateTime<Utc>,
+    /// Exclusive end of the latest reconciled storage hour.
+    pub reconciled_through: DateTime<Utc>,
+}
+
+/// One server's current-period ingress byte total for `wyrd.tenant_ingress_budget_usage`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IngressBudgetWrite {
+    /// Owning tenant.
+    pub data_tenant_id: Uuid,
+    /// `'calendar_day_utc'` or `'calendar_month_utc'`.
+    pub period_kind: &'static str,
+    /// UTC start of the period.
+    pub period_start: DateTime<Utc>,
+    /// Absolute bytes accepted by this server in the period so far.
+    pub bytes: i64,
+}
+
+/// Upserts one server's absolute ingress byte totals into
+/// `wyrd.tenant_ingress_budget_usage` and deletes rows from expired periods.
+///
+/// # Errors
+/// Returns a SQLx error when Postgres rejects the write.
+pub async fn sync_tenant_ingress_budget_usage(
+    operator: &OperatorPool,
+    server_id: Uuid,
+    writes: &[IngressBudgetWrite],
+    day_start: DateTime<Utc>,
+    month_start: DateTime<Utc>,
+) -> Result<(), Error> {
+    let mut tx = operator.pool().begin().await?;
+    sqlx::query(
+        "DELETE FROM wyrd.tenant_ingress_budget_usage
+          WHERE (period_kind = 'calendar_day_utc' AND period_start < $1)
+             OR (period_kind = 'calendar_month_utc' AND period_start < $2)",
+    )
+    .bind(day_start)
+    .bind(month_start)
+    .execute(&mut *tx)
+    .await?;
+    if !writes.is_empty() {
+        let tenants: Vec<Uuid> = writes.iter().map(|w| w.data_tenant_id).collect();
+        let kinds: Vec<&str> = writes.iter().map(|w| w.period_kind).collect();
+        let starts: Vec<DateTime<Utc>> = writes.iter().map(|w| w.period_start).collect();
+        let bytes: Vec<i64> = writes.iter().map(|w| w.bytes).collect();
+        sqlx::query(
+            "INSERT INTO wyrd.tenant_ingress_budget_usage
+                    (data_tenant_id, period_kind, period_start, server_id, bytes, updated_at)
+             SELECT tenant_id, period_kind, period_start, $1, bytes, statement_timestamp()
+               FROM unnest($2::uuid[], $3::text[], $4::timestamptz[], $5::bigint[])
+                 AS v(tenant_id, period_kind, period_start, bytes)
+             ON CONFLICT (data_tenant_id, period_kind, period_start, server_id)
+             DO UPDATE SET bytes = EXCLUDED.bytes, updated_at = EXCLUDED.updated_at",
+        )
+        .bind(server_id)
+        .bind(tenants)
+        .bind(kinds)
+        .bind(starts)
+        .bind(bytes)
+        .execute(&mut *tx)
+        .await?;
+    }
+    tx.commit().await
+}
+
+/// Reads the cluster-wide summed ingress bytes for `tenant` for `day_start`
+/// and `month_start` from `wyrd.tenant_ingress_budget_usage` in one statement.
+///
+/// # Errors
+/// Returns a SQLx error when Postgres rejects the read.
+pub async fn read_tenant_ingress_budget_totals(
+    operator: &OperatorPool,
+    tenant: DataTenantId,
+    day_start: DateTime<Utc>,
+    month_start: DateTime<Utc>,
+) -> Result<(u64, u64), Error> {
+    let (day, month): (i64, i64) = sqlx::query_as(
+        "SELECT COALESCE(SUM(bytes) FILTER (
+                    WHERE period_kind = 'calendar_day_utc' AND period_start = $2
+                ), 0)::bigint,
+                COALESCE(SUM(bytes) FILTER (
+                    WHERE period_kind = 'calendar_month_utc' AND period_start = $3
+                ), 0)::bigint
+           FROM wyrd.tenant_ingress_budget_usage
+          WHERE data_tenant_id = $1",
+    )
+    .bind(tenant.as_uuid())
+    .bind(day_start)
+    .bind(month_start)
+    .fetch_one(operator.pool())
+    .await?;
+    Ok((
+        u64::try_from(day).unwrap_or(0),
+        u64::try_from(month).unwrap_or(0),
+    ))
+}
+
+/// Upserts `summary` into `wyrd.tenant_storage_summary` as the hourly storage
+/// reconciler (its sole writer).
+///
+/// # Errors
+/// Returns a SQLx error when Postgres rejects the write.
+pub async fn upsert_tenant_storage_summary(
+    operator: &OperatorPool,
+    summary: &TenantStorageSummaryRow,
+) -> Result<(), Error> {
+    sqlx::query(
+        "INSERT INTO wyrd.tenant_storage_summary
+                (data_tenant_id, standalone_bytes, bifrost_bytes, stored_bytes,
+                 measured_at, reconciled_through)
+         VALUES ($1, $2, $3, $4, $5, $6)
+         ON CONFLICT (data_tenant_id) DO UPDATE SET
+             standalone_bytes   = EXCLUDED.standalone_bytes,
+             bifrost_bytes      = EXCLUDED.bifrost_bytes,
+             stored_bytes       = EXCLUDED.stored_bytes,
+             measured_at        = EXCLUDED.measured_at,
+             reconciled_through = EXCLUDED.reconciled_through",
+    )
+    .bind(summary.data_tenant_id)
+    .bind(summary.standalone_bytes)
+    .bind(summary.bifrost_bytes)
+    .bind(summary.stored_bytes)
+    .bind(summary.measured_at)
+    .bind(summary.reconciled_through)
+    .execute(operator.pool())
+    .await?;
+    Ok(())
+}
+
+/// Reads `tenant`'s reconciled storage summary on a tenant-scoped connection.
+///
+/// # Errors
+/// Returns a SQLx error when Postgres rejects the query.
+pub async fn read_tenant_storage_summary(
+    conn: &mut TenantConn<'_>,
+    tenant: DataTenantId,
+) -> Result<Option<TenantStorageSummaryRow>, Error> {
+    sqlx::query_as::<_, TenantStorageSummaryRow>(
+        "SELECT data_tenant_id, standalone_bytes, bifrost_bytes, stored_bytes,
+                measured_at, reconciled_through
+           FROM wyrd.tenant_storage_summary
+          WHERE data_tenant_id = $1",
+    )
+    .bind(tenant.as_uuid())
+    .fetch_optional(&mut **conn.transaction())
+    .await
+}
+
+/// Reads `tenant`'s reconciled storage summary on the operator pool.
+///
+/// # Errors
+/// Returns a SQLx error when Postgres rejects the query.
+pub async fn read_tenant_storage_summary_operator(
+    operator: &OperatorPool,
+    tenant: DataTenantId,
+) -> Result<Option<TenantStorageSummaryRow>, Error> {
+    sqlx::query_as::<_, TenantStorageSummaryRow>(
+        "SELECT data_tenant_id, standalone_bytes, bifrost_bytes, stored_bytes,
+                measured_at, reconciled_through
+           FROM wyrd.tenant_storage_summary
+          WHERE data_tenant_id = $1",
+    )
+    .bind(tenant.as_uuid())
+    .fetch_optional(operator.pool())
+    .await
+}
+
+/// Lists all active non-system tenant IDs for scheduled background storage
+/// reconciliation.
+///
+/// # Errors
+/// Returns a SQLx error when Postgres rejects the query.
+pub async fn list_reconcilable_tenants(operator: &OperatorPool) -> Result<Vec<DataTenantId>, Error> {
+    let ids: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT data_tenant_id FROM platform.tenants
+          WHERE data_tenant_id <> $1
+          ORDER BY data_tenant_id",
+    )
+    .bind(DataTenantId::SYSTEM_OWNER.as_uuid())
+    .fetch_all(operator.pool())
+    .await?;
+    Ok(ids
+        .into_iter()
+        .filter_map(|id| DataTenantId::new(id).ok())
+        .collect())
+}
+
 #[cfg(test)]
 mod pg_tests {
     use serde_json::Value;
@@ -652,6 +851,107 @@ mod pg_tests {
                 .any(|node| node
                     .ends_with("usage_pricing_revisions_data_tenant_id_effective_from_key")),
             "reads pricing through its tenant and month key: {nodes:?}"
+        );
+    }
+
+    /// Reads of `wyrd.tenant_ingress_budget_usage` and
+    /// `wyrd.tenant_storage_summary` seek by their tenant primary keys with no
+    /// sequential scan or sort on a large seeded table.
+    ///
+    /// # Panics
+    /// Panics when seeding fails or either plan scans or sorts.
+    #[tokio::test]
+    async fn ingress_budget_and_storage_summary_use_primary_key_indexes() {
+        let fixture = PgFixture::start().await.expect("fixture starts");
+        let superuser = fixture.superuser_pool().expect("superuser pool");
+        let mut seed = superuser.begin().await.expect("seed tx");
+        let tenants: Vec<uuid::Uuid> = sqlx::query_scalar(
+            "INSERT INTO platform.tenants (data_tenant_id, slug, display_name, status)
+             SELECT gen_random_uuid(), 'b-' || g, 'Budget ' || g, 'active'
+               FROM generate_series(1, $1) AS g
+             RETURNING data_tenant_id",
+        )
+        .bind(TENANTS)
+        .fetch_all(&mut *seed)
+        .await
+        .expect("tenants seed");
+        let now = chrono::Utc::now();
+        let server_id = uuid::Uuid::now_v7();
+        sqlx::query(
+            "INSERT INTO wyrd.tenant_ingress_budget_usage
+                    (data_tenant_id, period_kind, period_start, server_id, bytes)
+             SELECT t, 'calendar_day_utc', $2, $3, 42
+               FROM unnest($1::uuid[]) AS t",
+        )
+        .bind(&tenants)
+        .bind(now)
+        .bind(server_id)
+        .execute(&mut *seed)
+        .await
+        .expect("ingress budget rows seed");
+        sqlx::query(
+            "INSERT INTO wyrd.tenant_storage_summary
+                    (data_tenant_id, standalone_bytes, bifrost_bytes, stored_bytes,
+                     measured_at, reconciled_through)
+             SELECT t, 100, 50, 150, $2, $2
+               FROM unnest($1::uuid[]) AS t",
+        )
+        .bind(&tenants)
+        .bind(now)
+        .execute(&mut *seed)
+        .await
+        .expect("storage summary rows seed");
+        seed.commit().await.expect("seed commits");
+        sqlx::query(
+            "ANALYZE wyrd.tenant_ingress_budget_usage, wyrd.tenant_storage_summary",
+        )
+        .execute(&superuser)
+        .await
+        .expect("analyzes");
+
+        let target = tenants[17];
+        let (Json(ingress_plan),): (Json<Value>,) = sqlx::query_as(AssertSqlSafe(
+            "EXPLAIN (FORMAT JSON)
+             SELECT COALESCE(SUM(bytes) FILTER (
+                        WHERE period_kind = 'calendar_day_utc' AND period_start = $2
+                    ), 0)::bigint,
+                    COALESCE(SUM(bytes) FILTER (
+                        WHERE period_kind = 'calendar_month_utc' AND period_start = $3
+                    ), 0)::bigint
+               FROM wyrd.tenant_ingress_budget_usage
+              WHERE data_tenant_id = $1",
+        ))
+        .bind(target)
+        .bind(now)
+        .bind(now)
+        .fetch_one(fixture.operator_pool().pool())
+        .await
+        .expect("ingress budget explains");
+        let ingress_nodes = nodes(&ingress_plan);
+        assert!(
+            ingress_nodes
+                .iter()
+                .all(|node| !node.starts_with("Seq Scan") && !node.starts_with("Sort")),
+            "ingress budget query must use PK index without scan or sort: {ingress_nodes:?}"
+        );
+
+        let (Json(storage_plan),): (Json<Value>,) = sqlx::query_as(AssertSqlSafe(
+            "EXPLAIN (FORMAT JSON)
+             SELECT data_tenant_id, standalone_bytes, bifrost_bytes, stored_bytes,
+                    measured_at, reconciled_through
+               FROM wyrd.tenant_storage_summary
+              WHERE data_tenant_id = $1",
+        ))
+        .bind(target)
+        .fetch_one(fixture.operator_pool().pool())
+        .await
+        .expect("storage summary explains");
+        let storage_nodes = nodes(&storage_plan);
+        assert!(
+            storage_nodes
+                .iter()
+                .all(|node| !node.starts_with("Seq Scan") && !node.starts_with("Sort")),
+            "storage summary query must use PK index without scan or sort: {storage_nodes:?}"
         );
     }
 }

@@ -35,9 +35,62 @@ use wyrd_spec::vala::WYRD_INGESTED_AT;
 use crate::catalog::TableRef;
 use crate::namespaces::BifrostNamespace;
 use crate::tables::DomainTable as _;
-use crate::tables::UsageHourlyTable;
+use crate::tables::{StorageHourlyTable, UsageHourlyTable};
 use crate::tables::managed_columns::MANAGED_COLUMNS;
 use crate::tables::storage::ObjectsTable;
+
+/// Namespace UUID for deterministic `bifrost.system.usage_hourly` delivery ids
+/// derived from `(tenant, node_id, writer_epoch, wal_lsn_min, wal_lsn_max)`.
+const USAGE_DELIVERY_NAMESPACE: uuid::Uuid =
+    uuid::Uuid::from_u128(0x019a_7c2e_4f81_7b00_9c3d_6e2a_1f84_0b51);
+
+/// Deterministic delivery identity for one published claim's usage summary.
+///
+/// Replaying or recovering the same published claim produces the identical id
+/// so Scribe's existing batch-id fence deduplicates retries.
+#[must_use]
+pub fn usage_delivery_id(
+    tenant: DataTenantId,
+    node_id: uuid::Uuid,
+    writer_epoch: i64,
+    wal_lsn_min: i64,
+    wal_lsn_max: i64,
+) -> uuid::Uuid {
+    let mut name = Vec::with_capacity(56);
+    name.extend_from_slice(tenant.as_uuid().as_bytes());
+    name.extend_from_slice(node_id.as_bytes());
+    name.extend_from_slice(&writer_epoch.to_be_bytes());
+    name.extend_from_slice(&wal_lsn_min.to_be_bytes());
+    name.extend_from_slice(&wal_lsn_max.to_be_bytes());
+    uuid::Uuid::new_v5(&USAGE_DELIVERY_NAMESPACE, &name)
+}
+
+/// Sink that durably writes one published claim's metered [`UsageSummary`] to
+/// `bifrost.system.usage_hourly` under `delivery_id` and awaits Scribe's
+/// group-commit acknowledgement.
+#[async_trait::async_trait]
+pub trait UsageEmitter: Send + Sync {
+    /// Emits `summary` for `tenant` under `delivery_id`, returning `Ok(())`
+    /// only after Scribe acknowledges durable acceptance.
+    ///
+    /// # Errors
+    /// Returns a diagnostic string when Scribe refuses or times out the write.
+    async fn emit(
+        &self,
+        tenant: DataTenantId,
+        delivery_id: uuid::Uuid,
+        summary: &UsageSummary,
+    ) -> Result<(), String>;
+}
+
+/// Lock-free in-memory observer invoked on Scribe's first durable commit of a
+/// metered tenant batch so real-time `bifrost_ingress` budgets update within
+/// seconds without waiting for memtable seals or publication.
+pub trait IngressBudgetObserver: Send + Sync {
+    /// Records `bytes` accepted for `tenant` at `receipt_micros` (UTC epoch
+    /// microseconds). Must perform no IO or blocking.
+    fn record(&self, tenant: DataTenantId, receipt_micros: i64, bytes: u64);
+}
 
 /// Microseconds in one UTC hour.
 const HOUR_MICROS: i64 = 3_600_000_000;
@@ -172,7 +225,11 @@ pub fn usage_source(tenant: DataTenantId, table: &TableRef) -> Option<UsageSourc
         return None;
     }
     Some(match table.namespace {
-        BifrostNamespace::Audit if table.name == UsageHourlyTable::NAME => return None,
+        BifrostNamespace::Audit
+            if table.name == UsageHourlyTable::NAME || table.name == StorageHourlyTable::NAME =>
+        {
+            return None;
+        }
         BifrostNamespace::Storage if table.name == ObjectsTable::NAME => return None,
         BifrostNamespace::Audit
         | BifrostNamespace::Bifrost

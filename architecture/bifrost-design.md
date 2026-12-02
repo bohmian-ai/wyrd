@@ -1245,52 +1245,53 @@ lock, send, WAL field, SQL or wait.
 
 The summary is stored in the staged record (`usage`, absent for records staged
 before metering, which add no backfill) and so survives WAL retirement and
-restart. A claim combines its members' summaries once. The publication
-transaction inserts one `vala.usage_contributions` row keyed by tenant, node,
-writer epoch and WAL LSN range; a reconciled or recovered replay inserts
-nothing and only checks that a still-pending contribution is identical.
-Compaction and other rewrites never write contributions.
+restart. A claim combines its members' summaries once. After hot publication,
+Scribe submits that combined summary directly to append-only
+`bifrost.system.usage_hourly` under a deterministic delivery id derived from
+`(tenant, node_id, writer_epoch, wal_lsn_min, wal_lsn_max)` and awaits Scribe's
+existing group-commit acknowledgement and batch-id fence before retiring
+`StagedHotSourceRecordV1`. Crash recovery replays unretired staged records
+under the identical delivery id. Compaction and other rewrites never emit new
+ingress, and `usage_hourly` uses Forge's existing lossless bin-packing. No
+PostgreSQL usage queue tables (`usage_contributions`, `usage_deliveries`,
+`usage_projection_state`) or projector loop exist. Each active Scribe node
+publishes its `oldest_unemitted_usage_at` watermark on `vala.cluster_nodes`.
+Separately, for real-time `bifrost_ingress` budget enforcement, each pod
+increments an in-memory per-tenant `(day, month)` counter on Scribe's first
+durable commit and syncs its absolute `server_id` totals every 5–10s to
+`wyrd.tenant_ingress_budget_usage`.
 
-The background `UsageProjector` takes due tenants oldest first and claims one
-leased delivery per tenant (at most 4,096 grouped rows and 1 MiB, an oversized
-contribution alone). It writes the delivery through `ScribeWrite::UsageDelivery`
-into append-only `bifrost.system.usage_hourly` under the delivery id, and resolves
-the custody rows after the write is acknowledged. A lapsed lease is taken over
-with the identical id and rows. The delivery id is the Scribe batch identity,
-so the existing batch fence absorbs a resend or takeover. A stale offer
-arriving after its receipt was cleaned appends exact duplicate rows; reads sum
-each `delivery_id`'s rows once, so it still counts once. One tenant's retry never blocks another. Receipt
-cleanup keeps a usage receipt while its delivery is unresolved. Late deltas
-land in their original hour.
+`bifrost.storage.objects` records confirmed standalone physical effects
+(`<tenant_uuid>/{cards,evidence,rum}/...`) for Card/File lookups and physical
+audit; Bifrost internal files (`bifrost_data`, `bifrost_metadata`) are not
+recorded there, and neither usage reports nor budgets scan
+`bifrost.storage.objects`. Instead, an hourly storage metering and
+reconciliation pass reconciles each tenant's standalone prefix directly against
+object storage (healing any crash-lost create or delete within one hour), sums
+operational Bifrost physical bytes from `vala.file_list` / Iceberg metadata,
+writes daily-partitioned `bifrost.system.storage_hourly` (13-calendar-month
+default and minimum retention), and is the sole writer of
+`wyrd.tenant_storage_summary`.
 
-`UsageReports::read` authorizes `usage:read`, reads accounting start, the
-tenant's backlog freshness, and its SYSTEM principal once each, the last in
-one registry statement with the pricing revision pinned to the range's month,
-and resolves one restricted system read over `usage_hourly` and
-`bifrost.storage.objects`.
-It then runs three Oracle aggregates in parallel, each reading only the caller
-tenant's own physical table binding: the grouped ingress sum over
-`usage_hourly`, bounded by the requested range and the retained-from bound
-bound as parameters; current stored bytes by origin, each physical object's
-latest recorded state at the measurement instant summed when completed; and
-standalone storage-time by origin, each completed object's size times its
-stored interval inside the requested range through `min(to, now)`. `storage`
-reports all origins and standalone origins apart and is always provisional;
-`storage_period` is provisional while the range has not ended. Missing
-accounting is reported as pending backlog, never as zero. A range of exactly
+`UsageReports::read` authorizes `usage:read`, reads `accounting_start`, the
+Scribe ingress watermark, `retained_from`, `wyrd.tenant_storage_summary`, and
+its SYSTEM principal with the month's pricing revision from PostgreSQL, and
+resolves one restricted system read over `bifrost.system.usage_hourly` and
+`bifrost.system.storage_hourly`. It then runs two strictly range-bounded Oracle
+aggregates in parallel over `[max(from, retained_from), to)`: grouped ingress
+sums from `usage_hourly` and reconciled standalone storage-time from
+`storage_hourly`. `storage` is read in O(1) from `wyrd.tenant_storage_summary`.
+A range `[from, to)` is final (`provisional: false`) only when `to <= now`, the
+ingress watermark `>= to`, and `reconciled_through >= to`. A range of exactly
 one UTC calendar month with a pricing revision in effect at its start also
-carries `estimate`: the base fee, ingress overage above `included_bytes` at
-its `ByteRate`, and standalone storage-time overage in GiB-months of the full
+carries `estimate`: the base fee, ingress overage above `included_bytes` at its
+`ByteRate`, and standalone storage-time overage in GiB-months of the full
 calendar month, each exact and rendered with 12 fractional digits, truncated.
-An unpriced category charges zero; ingress of a month that starts before
-`accounting_start` or `retained_from` is unknown, and an unknown charge makes
-the total unknown. `usage_hourly` declares tenant-owned
-expiration with a 13-calendar-month default and minimum, so a tenant
-administrator may keep longer history and Forge background expiration removes
-its whole daily partitions past the effective cutoff. The retained-from bound
-is the start of the UTC day holding that cutoff, which `PostgreSQL` derives from
-the tenant's stored horizon in the backlog transaction, so a read never serves
-an expired hour as zero.
+An unpriced category charges zero; any priced category whose usage is
+incomplete (predates `accounting_start`, clipped by `retained_from`, or missing
+reconciled storage hours) is `null`, and so is the total. `usage_hourly` and
+`storage_hourly` declare tenant-owned expiration with a 13-calendar-month
+default and minimum, and Forge removes whole daily partitions past the cutoff.
 
 ## Query: Oracle
 

@@ -18,6 +18,7 @@
 //! [`worker::PolicyRefresh`] measures due budget tenants in the background;
 //! see that module.
 
+pub mod ingress_budget;
 pub mod routes;
 pub(crate) mod worker;
 
@@ -191,8 +192,24 @@ impl TenantBudgets {
                     (measured, budget.bytes.get(), budget.on_exhaustion)
                 }
             };
+            let ttl = match resource {
+                BudgetedResource::BifrostIngress => chrono::TimeDelta::minutes(5),
+                BudgetedResource::ObjectStorage => chrono::TimeDelta::hours(2),
+            };
             let decision = match &measured {
                 None => BudgetDecision::NotMeasured,
+                Some(measured) if now.signed_duration_since(measured.at) > ttl => {
+                    let label = match resource {
+                        BudgetedResource::BifrostIngress => "bifrost_ingress",
+                        BudgetedResource::ObjectStorage => "object_storage",
+                    };
+                    metrics::counter!(
+                        "wyrd_tenant_budget_snapshot_stale_total",
+                        "resource" => label
+                    )
+                    .increment(1);
+                    BudgetDecision::NotMeasured
+                }
                 Some(measured) if measured.used < limit => BudgetDecision::Within,
                 Some(_) if action == BudgetExhaustionAction::Reject => BudgetDecision::Rejected,
                 Some(_) => BudgetDecision::ExhaustedReported,
@@ -304,6 +321,9 @@ pub struct TenantPolicies {
     sessions: AtomicU64,
     /// Whether the listener is live; fills are kept only while it is.
     live: watch::Sender<bool>,
+    /// Per-pod in-memory Scribe ingress counter synced to
+    /// `wyrd.tenant_ingress_budget_usage`.
+    ingress_budget: Arc<ingress_budget::IngressBudgetTracker>,
 }
 
 impl Default for TenantPolicies {
@@ -317,7 +337,16 @@ impl Default for TenantPolicies {
             heard: AtomicU64::new(0),
             sessions: AtomicU64::new(0),
             live: watch::Sender::new(false),
+            ingress_budget: Arc::new(ingress_budget::IngressBudgetTracker::new()),
         }
+    }
+}
+
+impl TenantPolicies {
+    /// Returns this pod's real-time Scribe ingress budget tracker.
+    #[must_use]
+    pub fn ingress_budget(&self) -> &Arc<ingress_budget::IngressBudgetTracker> {
+        &self.ingress_budget
     }
 }
 
@@ -1106,6 +1135,21 @@ mod tests {
                 .is_empty(),
             "the next period is not measured, never refused"
         );
+        assert!(
+            both.violations(
+                BudgetedResource::BifrostIngress,
+                hour(12) + chrono::TimeDelta::minutes(6),
+            )
+            .is_empty(),
+            "an ingress measurement older than 5 minutes expires to NotMeasured"
+        );
+        assert_eq!(
+            both.decide(
+                BudgetedResource::BifrostIngress,
+                hour(12) + chrono::TimeDelta::minutes(6),
+            ),
+            BudgetDecision::NotMeasured
+        );
 
         let tracked = budgets(
             daily(100, BudgetExhaustionAction::AllowAndReport),
@@ -1141,6 +1185,22 @@ mod tests {
                 period_from: None,
                 period_to: None,
             }]
+        );
+        assert_eq!(
+            capacity.decide(
+                BudgetedResource::ObjectStorage,
+                hour(12) + chrono::TimeDelta::hours(1),
+            ),
+            BudgetDecision::Rejected,
+            "a storage summary within its 2-hour TTL remains enforced"
+        );
+        assert_eq!(
+            capacity.decide(
+                BudgetedResource::ObjectStorage,
+                hour(12) + chrono::TimeDelta::hours(2) + chrono::TimeDelta::seconds(1),
+            ),
+            BudgetDecision::NotMeasured,
+            "a storage summary older than 2 hours expires to NotMeasured"
         );
     }
 

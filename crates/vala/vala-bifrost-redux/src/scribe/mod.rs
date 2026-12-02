@@ -242,6 +242,9 @@ struct PersistenceDependencies {
     hot_sources: Arc<hot_source::ScribeHotSourceRegistry>,
     /// Catalog holding the retained revisions staged members are written under.
     catalog: Option<Arc<BifrostCatalog>>,
+    /// Late-bound emitter that writes published `UsageSummary` rows directly
+    /// to `bifrost.system.usage_hourly` before retiring staged records.
+    usage_emitter: Arc<std::sync::RwLock<Option<Arc<dyn crate::usage::UsageEmitter>>>>,
 }
 
 /// The Scribe engine: the one owner of this node's durable ingest path.
@@ -312,6 +315,13 @@ pub struct ScribeImpl {
     shutdown_state: std::sync::atomic::AtomicU8,
     /// Wakes callers waiting for the shutdown owner to finish.
     shutdown_notify: tokio::sync::Notify,
+    /// Late-bound emitter that writes published `UsageSummary` rows directly
+    /// to `bifrost.system.usage_hourly` before retiring staged records.
+    usage_emitter: Arc<std::sync::RwLock<Option<Arc<dyn crate::usage::UsageEmitter>>>>,
+    /// Late-bound in-memory observer updated on first durable commit of
+    /// metered tenant batches for real-time `bifrost_ingress` budgets.
+    ingress_observer:
+        Arc<std::sync::RwLock<Option<Arc<dyn crate::usage::IngressBudgetObserver>>>>,
     /// Wakes test-tier observers after the owner enters draining.
     #[cfg(any(test, feature = "test-support"))]
     shutdown_draining_notify: tokio::sync::Notify,
@@ -1120,6 +1130,7 @@ impl ScribeImpl {
             geometry,
             hot_sources,
             catalog,
+            usage_emitter,
         } = dependencies;
         persistence::PersistenceRuntime::start(
             config,
@@ -1133,6 +1144,7 @@ impl ScribeImpl {
                 geometry,
                 hot_sources,
                 catalog,
+                usage_emitter,
                 #[cfg(any(test, feature = "test-support"))]
                 faults,
             },
@@ -1191,6 +1203,8 @@ impl ScribeImpl {
             .as_ref()
             .and_then(|config| config.operator_pool.clone());
         let hot_sources = Arc::new(hot_source::ScribeHotSourceRegistry::new());
+        let usage_emitter = Arc::new(std::sync::RwLock::new(None));
+        let ingress_observer = Arc::new(std::sync::RwLock::new(None));
         let persistence = persistence_config.map(|config| {
             Self::start_persistence(
                 config,
@@ -1204,6 +1218,7 @@ impl ScribeImpl {
                     geometry,
                     hot_sources: Arc::clone(&hot_sources),
                     catalog: catalog.clone(),
+                    usage_emitter: Arc::clone(&usage_emitter),
                 },
                 &coordination_runtime,
             )
@@ -1262,6 +1277,8 @@ impl ScribeImpl {
             closed: AtomicBool::new(false),
             shutdown_state: std::sync::atomic::AtomicU8::new(SHUTDOWN_RUNNING),
             shutdown_notify: tokio::sync::Notify::new(),
+            usage_emitter,
+            ingress_observer,
             #[cfg(any(test, feature = "test-support"))]
             shutdown_draining_notify: tokio::sync::Notify::new(),
             recovery_ready: AtomicBool::new(true),
@@ -1278,6 +1295,52 @@ impl ScribeImpl {
             decoded_request_limit_for_test: AtomicUsize::new(0),
             #[cfg(any(test, feature = "test-support"))]
             receipt_offset_micros_for_test: std::sync::atomic::AtomicI64::new(0),
+        }
+    }
+
+    /// Returns this Scribe pod's node UUID.
+    #[must_use]
+    pub fn node_id_uuid(&self) -> uuid::Uuid {
+        self.stream.node_id.as_uuid()
+    }
+
+    /// Binds the emitter that writes published `UsageSummary` rows directly to
+    /// `bifrost.system.usage_hourly` before retiring staged records.
+    pub fn set_usage_emitter(&self, emitter: Arc<dyn crate::usage::UsageEmitter>) {
+        *self
+            .usage_emitter
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(emitter);
+    }
+
+    /// Binds the in-memory observer invoked on Scribe's first durable commit
+    /// of a metered tenant batch for real-time `bifrost_ingress` budgets.
+    pub fn set_ingress_observer(&self, observer: Arc<dyn crate::usage::IngressBudgetObserver>) {
+        *self
+            .ingress_observer
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(observer);
+    }
+
+    /// Oldest unemitted usage instant on this pod, or `None` when no active
+    /// memtable or unretired staged record holds unemitted usage.
+    ///
+    /// Published on the pod's `vala.cluster_nodes` heartbeat so usage reads
+    /// derive ingress finality from real watermarks rather than wall-clock.
+    #[must_use]
+    pub fn oldest_unemitted_usage_at(&self) -> Option<chrono::DateTime<chrono::Utc>> {
+        let now = chrono::Utc::now();
+        let memtable_oldest = self.aggregate_memtable_stats().ok().and_then(|stats| {
+            (stats.writable_bytes > 0 || stats.immutable_bytes > 0).then(|| {
+                now - chrono::TimeDelta::from_std(self.pressure_config.seal_max_age)
+                    .unwrap_or(chrono::TimeDelta::minutes(10))
+            })
+        });
+        let staging_oldest = self.persistence.as_ref().and_then(|p| p.oldest_staged_at());
+        match (memtable_oldest, staging_oldest) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) | (None, Some(a)) => Some(a),
+            (None, None) => None,
         }
     }
 
@@ -1960,8 +2023,7 @@ impl Scribe for ScribeImpl {
             record_scribe_rejection("closed");
             return Err(ScribeError::IngressClosed);
         }
-        let admission = self
-            .prepare_and_dispatch(frame)
+        self.prepare_and_dispatch(frame)
             .await
             .inspect_err(|error| {
                 let reason = match error {
@@ -1984,8 +2046,7 @@ impl Scribe for ScribeImpl {
                 if let Some(reason) = reason {
                     record_scribe_rejection(reason);
                 }
-            })?;
-        Ok(admission)
+            })
     }
 }
 

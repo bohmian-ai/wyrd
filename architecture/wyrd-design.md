@@ -1407,15 +1407,17 @@ Each replica caches tenants' rules and published snapshot lazily. A hit
 issues no SQL; concurrent misses share one read; a committed change hints the
 tenant on `wyrd_tenant_policy`, and the replica re-reads hinted tenants in
 one batched statement. A background refresh claims due budget tenants from
-their scheduling rows under a lease, measures them, and publishes their
-snapshots in bulk, each only under its live claim on the still-effective
-revision; a stale result is discarded without holding back the others. The Usage owner measures with the
-Usage report's own aggregates under the tenant SYSTEM read authority: the
-current UTC day's and month's accepted ingress when either source budgets
-ingress, and current stored bytes when either budgets object storage, whose
-capacity counts standalone objects only. A measurement counts only inside its
-own period, so a new period is not measured, never refused, until the refresh
-publishes it.
+their scheduling rows under a lease, measures them from PostgreSQL control-plane
+state with zero Oracle queries—reading real-time per-server ingress sums from
+`wyrd.tenant_ingress_budget_usage` (synced every 5–10s from each pod's
+in-memory Scribe acceptance counter) and current reconciled standalone bytes
+from `wyrd.tenant_storage_summary` (written solely by the hourly storage
+reconciler)—and publishes their snapshots in bulk under their live claim on the
+still-effective revision; a stale result is discarded without holding back the
+others. A measurement counts only inside its own period and within its
+per-resource staleness TTL (5 minutes for `bifrost_ingress`, 2 hours for
+`object_storage`), after which an expired slot becomes unmeasured and emits a
+staleness metric rather than enforcing stale values indefinitely.
 
 #### Request correlator — `Wyrd-Request-Id`
 
@@ -3034,10 +3036,12 @@ browser (wyrd-ai/browser) -> application's same-origin relay
   their own consent through `start`, `stop` and `clear`. It never captures DOM
   text, form values, bodies, headers or cookies. Delivery is bounded and never
   blocks the page; diagnostics report queue, retries and drops.
-- **Ingest.** Event and batch ids are UUIDv7 and stable across retries. Events
-  are claimed once per application in Postgres and staged under a fence the
-  claim derives, so a retry stores nothing twice and an event replayed in
-  another batch counts as a duplicate.
+- **Ingest.** Event and batch ids are UUIDv7 and stable across retries.
+  Intra-batch duplicate event ids collapse in memory on ingest, and each batch
+  stages directly to Scribe under a deterministic batch-id fence derived from
+  `(application_id, batch_id)` with zero per-event PostgreSQL receipt writes,
+  so a retried batch stores nothing twice and `wyrd_ingested_at` records the
+  server-stamped ingestion time.
 - **Source maps.** CI injects content-derived debug ids
   (`wyrd rum sourcemaps inject`) and uploads maps
   (`wyrd rum sourcemaps upload`) as private storage objects indexed in

@@ -811,6 +811,18 @@ impl Scribe {
         &self.ingest
     }
 
+    /// Returns this Scribe pod's node UUID.
+    #[must_use]
+    pub fn node_id(&self) -> uuid::Uuid {
+        self.ingest.node_id_uuid()
+    }
+
+    /// Borrows the underlying [`ScribeImpl`] for background watermark reads.
+    #[must_use]
+    pub const fn scribe_impl(&self) -> &Arc<ScribeImpl> {
+        &self.ingest
+    }
+
     /// Reports whether the injected process shutdown token reached Scribe lifecycle work.
     #[cfg(feature = "test-support")]
     #[must_use]

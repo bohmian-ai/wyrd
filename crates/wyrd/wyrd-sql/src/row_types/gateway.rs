@@ -124,45 +124,58 @@ pub struct GatewayCredentialUseRow {
     pub deployments: Vec<String>,
 }
 
-/// One page of deployments with their credential states and the fallback
-/// policy, read in one statement.
+/// One configured deployment with the state of the credential it names.
 #[derive(Debug, Clone, FromRow)]
-pub struct GatewayDeploymentsViewRow {
-    /// `[{deployment, credential_state}]` ordered by name.
-    pub deployments: Value,
-    /// Fallback policy JSON.
-    pub fallback: Option<Value>,
+pub struct GatewayDeploymentStateRow {
+    /// Deployment name.
+    pub name: String,
+    /// Stored deployment document.
+    pub deployment: Value,
+    /// `active` or `revoked`; `None` when the named credential is missing.
+    pub credential_state: Option<String>,
 }
 
-/// The Controls view's policies, workspace currency and deployment page,
-/// read in one statement.
+/// One configured deployment's name and listed models.
 #[derive(Debug, Clone, FromRow)]
-pub struct GatewayControlsViewRow {
-    /// Fallback, governance and capture documents.
-    #[sqlx(flatten)]
-    pub policies: GatewayPolicyRow,
-    /// Currency of any one active pricing version.
-    pub currency: Option<String>,
-    /// `[{name, models}]` ordered by name.
-    pub deployments: Value,
+pub struct GatewayDeploymentModelsRow {
+    /// Deployment name.
+    pub name: String,
+    /// The deployment document's `models` list, if it has one.
+    pub models: Option<Value>,
 }
 
-/// The Pricing view's model page, currency, governance and optional history,
-/// read in one statement.
+/// One `(deployment, model)` identity of the Pricing listing.
+#[derive(Debug, Clone, PartialEq, Eq, FromRow)]
+pub struct GatewayModelKeyRow {
+    /// Deployment name.
+    pub deployment: String,
+    /// Model id.
+    pub model: String,
+}
+
+/// One requested model's stored deployment, tenant price in force and
+/// override marker.
 #[derive(Debug, Clone, FromRow)]
-pub struct GatewayPricingViewRow {
-    /// `[{deployment, model, stored, in_force, overridden}]`; `stored` is the
-    /// deployment document, or null ordered by
-    /// deployment then model; `in_force` is the active tenant version in
-    /// force now, or null.
-    pub models: Value,
-    /// Currency of any one active pricing version.
-    pub currency: Option<String>,
-    /// Governance policy JSON without pricing.
-    pub governance: Option<Value>,
-    /// `{stored, in_force, overridden, versions}` of the requested model,
-    /// versions newest first; null when none was requested.
-    pub history: Option<Value>,
+pub struct GatewayModelPriceRow {
+    /// Deployment name.
+    pub deployment: String,
+    /// Model id.
+    pub model: String,
+    /// The deployment document, if the deployment exists.
+    pub stored: Option<Value>,
+    /// The active tenant version in force at the requested instant.
+    pub in_force: Option<Value>,
+    /// Whether any tenant version of the model is active, future ones included.
+    pub overridden: bool,
+}
+
+/// One retained pricing version of a model's history.
+#[derive(Debug, Clone, FromRow)]
+pub struct GatewayPriceVersionRow {
+    /// Complete pricing entry JSON with its authoritative `active` flag.
+    pub entry: Value,
+    /// When the version takes effect.
+    pub effective_at: DateTime<Utc>,
 }
 
 /// The locked policy row with the facts a governance section write

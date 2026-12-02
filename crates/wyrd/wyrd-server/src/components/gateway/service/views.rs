@@ -1,14 +1,15 @@
 //! Bounded administration views and section mutations.
 //!
 //! Each view authorizes `gateway:read` once, reads its stored configuration
-//! in one bounded statement, and attaches facts this replica holds in memory.
+//! in a fixed number of flat, bounded statements on one tenant transaction,
+//! and attaches facts this replica holds in memory.
 //! None loads the runtime snapshot, so no view prepares an inference
 //! credential; the pinned enforcement catalog is the only other read, and
 //! only when this replica does not hold it. Section mutations lock the
 //! policy row once and write only the section or model they name.
 
 use chrono::Utc;
-use serde::Deserialize;
+use serde_json::Value;
 use wyrd_gateway::{PriceBook, PriceCatalog};
 use wyrd_runtime::Permission;
 use wyrd_spec::error::WyrdError;
@@ -18,14 +19,15 @@ use wyrd_spec::gateway::{
     GatewayFallbackPolicy, GatewayGovernancePatch, GatewayGovernancePolicy, GatewayModelPricing,
     GatewayModelPricingSummary, GatewayOverviewView, GatewayPriceHistory, GatewayPriceRetired,
     GatewayPriceRetirement, GatewayPriceSource, GatewayPriceVersionWrite, GatewayPricingView,
-    GatewayViewQuery, ModelRef, ProviderAdapter, ProviderCredentialInventory,
-    ProviderCredentialState, ProviderCredentialUse, ProviderDeployment,
+    GatewayViewQuery, ModelRef, ProviderCredentialInventory, ProviderCredentialState,
+    ProviderCredentialUse, ProviderDeployment,
 };
 use wyrd_spec::ids::{ProviderCredentialName, ProviderDeploymentName};
 use wyrd_sql::queries::gateway::{
-    GatewayPriceProbe, GatewayPricingViewPage, GatewayPricingWrite, gateway_controls_view,
-    gateway_credential_inventory, gateway_deployment_names, gateway_deployments_view,
-    gateway_pricing_view, insert_gateway_pricing, lock_gateway_governance, retire_gateway_pricing,
+    GatewayPriceProbe, GatewayPricingWrite, gateway_active_currency, gateway_credential_inventory,
+    gateway_deployment_models, gateway_deployment_names, gateway_deployment_states,
+    gateway_model_keys, gateway_model_prices, gateway_policies, gateway_price_history,
+    insert_gateway_pricing, lock_gateway_governance, retire_gateway_pricing,
     update_gateway_policies,
 };
 use wyrd_sql::queries::tenant_policies::advance;
@@ -89,22 +91,10 @@ impl Page {
     }
 }
 
-/// One deployment-page element of the Deployments statement.
-#[derive(Deserialize)]
-struct StoredDeploymentState {
-    /// Stored deployment document.
-    deployment: ProviderDeployment,
-    /// State of the credential it names, if that credential exists.
-    credential_state: Option<ProviderCredentialState>,
-}
-
-/// One model-page element of the Pricing statement.
-#[derive(Deserialize)]
+/// One model of the Pricing view's price batch, decoded.
 struct StoredModel {
-    /// Deployment name.
-    deployment: ProviderDeploymentName,
-    /// Model id.
-    model: wyrd_spec::ids::ModelId,
+    /// The model's address.
+    model: ModelRef,
     /// The deployment document, if it exists.
     stored: Option<ProviderDeployment>,
     /// Active tenant version in force now.
@@ -113,17 +103,15 @@ struct StoredModel {
     overridden: bool,
 }
 
-/// The history element of the Pricing statement.
-#[derive(Deserialize)]
-struct StoredHistory {
-    /// The deployment document, if it exists.
-    stored: Option<ProviderDeployment>,
-    /// Active tenant version in force now.
-    in_force: Option<GatewayModelPricing>,
-    /// Whether any tenant version is active.
-    overridden: bool,
-    /// One page plus one of versions, newest first.
-    versions: Vec<GatewayModelPricing>,
+/// A stored `(deployment, model)` key as a model address.
+///
+/// # Errors
+/// Returns `Internal` when a stored name is not a valid identifier.
+fn model_ref(deployment: String, model: String) -> Result<ModelRef, WyrdError> {
+    Ok(ModelRef {
+        deployment: ProviderDeploymentName::new(deployment).map_err(internal)?,
+        model: wyrd_spec::ids::ModelId::new(model).map_err(internal)?,
+    })
 }
 
 impl GatewayAdministration<'_> {
@@ -181,36 +169,42 @@ impl GatewayAdministration<'_> {
     ) -> Result<GatewayDeploymentsView, WyrdError> {
         let page = Page::of(query)?;
         let (after, probe) = (page.after.clone(), page.probe());
-        let row = self
+        let (mut rows, policies) = self
             .audited(
                 caller,
                 &Permission::gateway_read(),
                 "gateway.view.deployments",
                 "gateway_provider_deployments",
                 |mut conn| async move {
-                    let row = gateway_deployments_view(&mut conn, after.as_deref(), probe)
+                    let rows = gateway_deployment_states(&mut conn, after.as_deref(), probe)
                         .await
                         .map_err(unavailable)?;
+                    let policies = gateway_policies(&mut conn).await.map_err(unavailable)?;
                     conn.commit().await.map_err(unavailable)?;
-                    Ok(row)
+                    Ok((rows, policies))
                 },
             )
             .await?;
-        let mut stored: Vec<StoredDeploymentState> = decode(row.deployments)?;
-        let next = page.cut(&mut stored, |state| state.deployment.name.to_string());
+        let next = page.cut(&mut rows, |row| row.name.clone());
         let health = self.state.gateway.engine().health();
         let tenant = caller.data_tenant_id;
         Ok(GatewayDeploymentsView {
-            deployments: stored
+            deployments: rows
                 .into_iter()
-                .map(|state| GatewayDeploymentState {
-                    cooling_down: !health.is_healthy(tenant, &state.deployment.name),
-                    deployment: state.deployment,
-                    credential_state: state.credential_state,
+                .map(|row| {
+                    let deployment: ProviderDeployment = decode(row.deployment)?;
+                    Ok(GatewayDeploymentState {
+                        cooling_down: !health.is_healthy(tenant, &deployment.name),
+                        deployment,
+                        credential_state: row
+                            .credential_state
+                            .map(|state| decode::<ProviderCredentialState>(Value::String(state)))
+                            .transpose()?,
+                    })
                 })
-                .collect(),
+                .collect::<Result<_, WyrdError>>()?,
             next,
-            fallback: decode_or_default(row.fallback)?,
+            fallback: decode_or_default(policies.fallback)?,
         })
     }
 
@@ -228,37 +222,49 @@ impl GatewayAdministration<'_> {
     ) -> Result<GatewayControlsView, WyrdError> {
         let page = Page::of(query)?;
         let (after, probe) = (page.after.clone(), page.probe());
-        let row = self
+        let (policies, currency, mut rows) = self
             .audited(
                 caller,
                 &Permission::gateway_read(),
                 "gateway.view.controls",
                 "gateway_governance_policy",
                 |mut conn| async move {
-                    let row = gateway_controls_view(&mut conn, after.as_deref(), probe)
+                    let policies = gateway_policies(&mut conn).await.map_err(unavailable)?;
+                    let currency = gateway_active_currency(&mut conn)
+                        .await
+                        .map_err(unavailable)?;
+                    let rows = gateway_deployment_models(&mut conn, after.as_deref(), probe)
                         .await
                         .map_err(unavailable)?;
                     conn.commit().await.map_err(unavailable)?;
-                    Ok(row)
+                    Ok((policies, currency, rows))
                 },
             )
             .await?;
-        let governance: GatewayGovernancePolicy = decode_or_default(row.policies.governance)?;
-        let mut deployments: Vec<GatewayDeploymentModels> = decode(row.deployments)?;
-        let next = page.cut(&mut deployments, |d| d.name.to_string());
+        let governance: GatewayGovernancePolicy = decode_or_default(policies.governance)?;
+        let next = page.cut(&mut rows, |row| row.name.clone());
+        let deployments = rows
+            .into_iter()
+            .map(|row| {
+                Ok(GatewayDeploymentModels {
+                    name: ProviderDeploymentName::new(row.name).map_err(internal)?,
+                    models: decode(row.models.unwrap_or(Value::Null))?,
+                })
+            })
+            .collect::<Result<Vec<_>, WyrdError>>()?;
         let quotas = GatewayLedger::new(self.state.gateway.usage()).quotas(
             caller.data_tenant_id,
             &governance,
             Utc::now(),
         )?;
-        let currency = workspace_currency(row.currency.as_deref(), &governance)?;
+        let currency = workspace_currency(currency.as_deref(), &governance)?;
         Ok(GatewayControlsView {
             limits: governance.limits,
             budgets: governance.budgets,
             unknown_cost: governance.unknown_cost,
             currency,
-            fallback: decode_or_default::<GatewayFallbackPolicy>(row.policies.fallback)?,
-            capture: capture_from(row.policies.capture)?,
+            fallback: decode_or_default::<GatewayFallbackPolicy>(policies.fallback)?,
+            capture: capture_from(policies.capture)?,
             quotas,
             deployments,
             next,
@@ -291,62 +297,98 @@ impl GatewayAdministration<'_> {
             .transpose()
             .map_err(invalid)?;
         let now = Utc::now();
-        let (after_ref, history_ref, before, probe) =
-            (after.as_ref(), history.as_ref(), query.before, page.probe());
-        let row = self
+        let (after_ref, history_ref, before, probe, size) = (
+            after.as_ref(),
+            history.as_ref(),
+            query.before,
+            page.probe(),
+            page.limit as usize,
+        );
+        let (policies, currency, mut keys, prices, versions) = self
             .audited(
                 caller,
                 &Permission::gateway_read(),
                 "gateway.view.pricing",
                 "gateway_governance_policy",
                 |mut conn| async move {
-                    let row = gateway_pricing_view(
+                    let policies = gateway_policies(&mut conn).await.map_err(unavailable)?;
+                    let currency = gateway_active_currency(&mut conn)
+                        .await
+                        .map_err(unavailable)?;
+                    let keys = gateway_model_keys(
                         &mut conn,
-                        GatewayPricingViewPage {
-                            after: after_ref.map(|m| (m.deployment.as_str(), m.model.as_str())),
-                            limit: probe,
-                            now,
-                            history: history_ref.map(|m| (m.deployment.as_str(), m.model.as_str())),
-                            before,
-                            history_limit: i64::from(GATEWAY_PRICE_HISTORY_PAGE) + 1,
-                        },
+                        after_ref.map(|m| (m.deployment.as_str(), m.model.as_str())),
+                        probe,
                     )
                     .await
                     .map_err(unavailable)?;
+                    // The shown page and the opened model, which may lie off
+                    // it; the probe row is never priced.
+                    let mut wanted: Vec<(&str, &str)> = keys
+                        .iter()
+                        .take(size)
+                        .map(|key| (key.deployment.as_str(), key.model.as_str()))
+                        .collect();
+                    if let Some(model) = history_ref {
+                        let pair = (model.deployment.as_str(), model.model.as_str());
+                        if !wanted.contains(&pair) {
+                            wanted.push(pair);
+                        }
+                    }
+                    let prices = if wanted.is_empty() {
+                        Vec::new()
+                    } else {
+                        gateway_model_prices(&mut conn, &wanted, now)
+                            .await
+                            .map_err(unavailable)?
+                    };
+                    let versions = match history_ref {
+                        Some(model) => Some(
+                            gateway_price_history(
+                                &mut conn,
+                                (model.deployment.as_str(), model.model.as_str()),
+                                before,
+                                i64::from(GATEWAY_PRICE_HISTORY_PAGE) + 1,
+                            )
+                            .await
+                            .map_err(unavailable)?,
+                        ),
+                        None => None,
+                    };
                     conn.commit().await.map_err(unavailable)?;
-                    Ok(row)
+                    Ok((policies, currency, keys, prices, versions))
                 },
             )
             .await?;
-        let mut governance: GatewayGovernancePolicy = decode_or_default(row.governance)?;
-        let currency = workspace_currency(row.currency.as_deref(), &governance)?;
-        let mut stored: Vec<StoredModel> = decode(row.models)?;
-        let next = page.cut(&mut stored, |m| format!("{}/{}", m.deployment, m.model));
-        let history = row
-            .history
-            .map(decode::<StoredHistory>)
-            .transpose()?
-            .zip(history);
+        let mut governance: GatewayGovernancePolicy = decode_or_default(policies.governance)?;
+        let currency = workspace_currency(currency.as_deref(), &governance)?;
+        let next = page.cut(&mut keys, |key| format!("{}/{}", key.deployment, key.model));
+        let priced = prices
+            .into_iter()
+            .map(|row| {
+                Ok(StoredModel {
+                    model: model_ref(row.deployment, row.model)?,
+                    stored: row.stored.map(decode::<ProviderDeployment>).transpose()?,
+                    in_force: row
+                        .in_force
+                        .map(decode::<GatewayModelPricing>)
+                        .transpose()?,
+                    overridden: row.overridden,
+                })
+            })
+            .collect::<Result<Vec<_>, WyrdError>>()?;
         let enforcement_catalog = self.enforcement_catalog(caller, &governance).await?;
         let analytics_catalog = self.state.gateway.catalogs().active();
-        // The book needs only each listed model's version in force and
+        // The book needs only each priced model's version in force and
         // deployment adapter; retained history never enters it.
-        governance.pricing = stored
-            .iter()
-            .filter_map(|m| m.in_force.clone())
-            .chain(history.iter().filter_map(|(h, _)| h.in_force.clone()))
-            .collect();
-        let deployments: Vec<ProviderDeployment> = stored
-            .iter()
-            .filter_map(|m| m.stored.clone())
-            .chain(history.iter().filter_map(|(h, _)| h.stored.clone()))
-            .collect();
+        governance.pricing = priced.iter().filter_map(|m| m.in_force.clone()).collect();
+        let deployments: Vec<ProviderDeployment> =
+            priced.iter().filter_map(|m| m.stored.clone()).collect();
         let analytics = PriceBook::new(&governance, &deployments, analytics_catalog.as_deref());
         let enforcement = PriceBook::new(&governance, &deployments, enforcement_catalog.as_deref());
-        let summary = |model: ModelRef,
-                       adapter: Option<ProviderAdapter>,
-                       in_force: Option<&GatewayModelPricing>,
-                       overridden: bool| {
+        let summary = |model: ModelRef| {
+            let stored = priced.iter().find(|m| m.model == model);
+            let in_force = stored.and_then(|m| m.in_force.as_ref());
             let analytics = price_in_force(&analytics, &model, now);
             let since = analytics
                 .as_ref()
@@ -357,42 +399,36 @@ impl GatewayAdministration<'_> {
                 analytics,
                 enforcement: price_in_force(&enforcement, &model, now),
                 since,
+                adapter: stored
+                    .and_then(|m| m.stored.as_ref())
+                    .map(|d| d.adapter.clone()),
+                overridden: stored.is_some_and(|m| m.overridden),
                 model,
-                adapter,
-                overridden,
             }
         };
-        let models = stored
+        let models = keys
             .into_iter()
-            .map(|m| {
-                summary(
-                    ModelRef {
-                        deployment: m.deployment,
-                        model: m.model,
-                    },
-                    m.stored.map(|d| d.adapter),
-                    m.in_force.as_ref(),
-                    m.overridden,
-                )
-            })
-            .collect();
-        let history = history.map(|(mut h, model)| {
-            let size = GATEWAY_PRICE_HISTORY_PAGE as usize;
-            let next_before = (h.versions.len() > size).then(|| {
-                h.versions.truncate(size);
-                h.versions.last().map(|v| v.effective_at)
-            });
-            GatewayPriceHistory {
-                summary: summary(
-                    model,
-                    h.stored.map(|d| d.adapter),
-                    h.in_force.as_ref(),
-                    h.overridden,
-                ),
-                versions: h.versions,
-                next_before: next_before.flatten(),
+            .map(|key| Ok(summary(model_ref(key.deployment, key.model)?)))
+            .collect::<Result<_, WyrdError>>()?;
+        let history = match history.zip(versions) {
+            Some((model, rows)) => {
+                let mut versions = rows
+                    .into_iter()
+                    .map(|row| decode::<GatewayModelPricing>(row.entry))
+                    .collect::<Result<Vec<_>, _>>()?;
+                let size = GATEWAY_PRICE_HISTORY_PAGE as usize;
+                let next_before = (versions.len() > size).then(|| {
+                    versions.truncate(size);
+                    versions.last().map(|v| v.effective_at)
+                });
+                Some(GatewayPriceHistory {
+                    summary: summary(model),
+                    versions,
+                    next_before: next_before.flatten(),
+                })
             }
-        });
+            None => None,
+        };
         Ok(GatewayPricingView {
             catalog: self.state.gateway.catalogs().status(),
             enforcement_catalog_revision: governance.catalog_revision.clone(),

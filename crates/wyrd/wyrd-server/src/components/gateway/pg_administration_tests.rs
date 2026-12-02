@@ -2182,8 +2182,8 @@ async fn gateway_views_and_section_writes_cost_fixed_statements() {
     assert!(deployments.next.is_some());
     assert_eq!(
         log.naming(GATEWAY_TABLES).len(),
-        1,
-        "deployments: {:?}",
+        2,
+        "deployments: a page and the fallback policy: {:?}",
         log.0
     );
     let names: Vec<String> = deployments
@@ -2206,7 +2206,7 @@ async fn gateway_views_and_section_writes_cost_fixed_statements() {
     let rest = rest.expect("second page");
     assert_eq!(
         log.naming(GATEWAY_TABLES).len(),
-        1,
+        2,
         "next page: {:?}",
         log.0
     );
@@ -2223,7 +2223,27 @@ async fn gateway_views_and_section_writes_cost_fixed_statements() {
     let controls = controls.expect("controls");
     assert_eq!(controls.limits.len(), 1);
     assert_eq!(controls.deployments.len(), 200);
-    assert_eq!(log.naming(GATEWAY_TABLES).len(), 1, "controls: {:?}", log.0);
+    assert_eq!(
+        log.naming(GATEWAY_TABLES).len(),
+        3,
+        "controls: policies, currency and a page of choices: {:?}",
+        log.0
+    );
+    let (small, log) = StatementLog::capture(gateway.controls_view(
+        &admin,
+        &GatewayViewQuery {
+            limit: Some(1),
+            ..GatewayViewQuery::default()
+        },
+    ))
+    .await;
+    assert_eq!(small.expect("one choice").deployments.len(), 1);
+    assert_eq!(
+        log.naming(GATEWAY_TABLES).len(),
+        3,
+        "controls of one: {:?}",
+        log.0
+    );
 
     let history = GatewayViewQuery {
         model: Some("openai/gpt-4o".to_owned()),
@@ -2235,7 +2255,12 @@ async fn gateway_views_and_section_writes_cost_fixed_statements() {
     assert!(pricing.next.is_some());
     let page = pricing.history.expect("gpt-4o history");
     assert!(page.next_before.is_some(), "1000 versions span pages");
-    assert_eq!(log.naming(GATEWAY_TABLES).len(), 1, "pricing: {:?}", log.0);
+    assert_eq!(
+        log.naming(GATEWAY_TABLES).len(),
+        5,
+        "pricing with history: governance, currency, models, prices, history: {:?}",
+        log.0
+    );
     assert!(
         page.versions
             .iter()
@@ -2262,7 +2287,7 @@ async fn gateway_views_and_section_writes_cost_fixed_statements() {
     ))
     .await;
     let older = older.expect("older history").history.expect("history");
-    assert_eq!(log.naming(GATEWAY_TABLES).len(), 1, "older: {:?}", log.0);
+    assert_eq!(log.naming(GATEWAY_TABLES).len(), 5, "older: {:?}", log.0);
     assert!(
         older.versions[0].effective_at < page.versions[page.versions.len() - 1].effective_at,
         "the next history page starts before the last version shown"
@@ -2278,12 +2303,53 @@ async fn gateway_views_and_section_writes_cost_fixed_statements() {
     let models = models.expect("next models");
     assert_eq!(
         log.naming(GATEWAY_TABLES).len(),
-        1,
-        "next models: {:?}",
+        4,
+        "pricing without history: {:?}",
         log.0
     );
     assert_eq!(models.models.len(), 2, "202 models, 200 per page");
     assert!(models.next.is_none());
+    // One shown model and the opened one beyond it are priced in the same one batch.
+    let (one, log) = StatementLog::capture(gateway.pricing_view(
+        &admin,
+        &GatewayViewQuery {
+            limit: Some(1),
+            model: Some("openai/m200".to_owned()),
+            ..GatewayViewQuery::default()
+        },
+    ))
+    .await;
+    let one = one.expect("one model");
+    assert_eq!(one.models.len(), 1);
+    assert_eq!(one.models[0].model.model.as_str(), "gpt-4o");
+    let off_page = one.history.expect("the opened model off the page");
+    assert_eq!(off_page.summary.model.model.as_str(), "m200");
+    assert!(
+        off_page.summary.overridden,
+        "the off-page model's override is read"
+    );
+    assert_eq!(
+        log.naming(GATEWAY_TABLES).len(),
+        5,
+        "pricing of one: {:?}",
+        log.0
+    );
+    // A page past the last model prices nothing, so its empty batch is skipped.
+    let (none, log) = StatementLog::capture(gateway.pricing_view(
+        &admin,
+        &GatewayViewQuery {
+            after: Some("zzz/zzz".to_owned()),
+            ..GatewayViewQuery::default()
+        },
+    ))
+    .await;
+    assert!(none.expect("empty page").models.is_empty());
+    assert_eq!(
+        log.naming(GATEWAY_TABLES).len(),
+        3,
+        "empty pricing page: {:?}",
+        log.0
+    );
 
     let (inventory, log) =
         StatementLog::capture(gateway.credential_inventory(&admin, &query)).await;
@@ -2490,6 +2556,27 @@ async fn gateway_credential_inventory_is_one_statement_and_keyless() {
         Some(ProviderCredentialState::Active)
     );
     assert!(!managed_deployment.cooling_down, "no failure seen here");
+    // A revoked key stays named by its deployments, which show it revoked.
+    gateway
+        .revoke_credential(&admin, &credential_name("shared"))
+        .await
+        .expect("revoke");
+    let revoked = keyless_gateway
+        .deployments_view(&admin, &query)
+        .await
+        .expect("deployments after a revocation");
+    assert_eq!(
+        revoked
+            .deployments
+            .iter()
+            .map(|state| (state.deployment.name.to_string(), state.credential_state))
+            .collect::<Vec<_>>(),
+        [
+            ("dep-a".to_owned(), Some(ProviderCredentialState::Revoked)),
+            ("dep-b".to_owned(), Some(ProviderCredentialState::Revoked)),
+            ("dep-c".to_owned(), Some(ProviderCredentialState::Active)),
+        ]
+    );
     let controls = keyless_gateway
         .controls_view(&admin, &query)
         .await

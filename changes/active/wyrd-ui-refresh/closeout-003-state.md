@@ -37,7 +37,7 @@ tracks execution mechanics, progress and orchestrator decisions.
 | cards | 1, 2, 3 | 1 | `close003/cards` | MERGED at 8a9356892 (head 481553a38; header time restored per decision 5) |
 | admin | 9, 10, 11 | 1 | `close003/admin` | MERGED at a048c262e (head 23e373c4c) |
 | rum | 13 | 1 | `close003/rum` | MERGED at e22e93392 (head f6f09a583; release proof added after one send-back) |
-| home | 4, 5 | 2 | `close003/home` | running (from 8a9356892) |
+| home | 4, 5 | 2 | `close003/home` | returned BLOCKED at d88f22899 (family-scope cancel/deadline); sent back to diagnose |
 | gateway | 6, 7, 8 (S8 Controls consumes admin Role pages) | 2 | `close003/gateway` | running (from a048c262e) |
 | analytics | 12 | 2 (started early: independent of cards/admin) | `close003/analytics` | MERGED (head 40c876ef0) |
 | query-platform | 14, 15 | 3 (started early) | `close003/query-platform` | MERGED (head b9edc4bf4, evidence only; no drift found) |
@@ -84,3 +84,4 @@ tracks execution mechanics, progress and orchestrator decisions.
 - 2026-12-01: admin returned IMPLEMENTED (12 commits). Accepted: `GET /platform/overview` (salvage afdca2754 platform/ui +page.server.ts). Sent back: (a) tenant/admin directory plan under the operator session picks full scan + sort (production defect; S16 native-plan requirement); (b) undiagnosed `stored_secrets` concurrency failure in a file this stream edited.
 - 2026-12-01: query-platform returned IMPLEMENTED (no code change; existing proof rerun on 1482bd5b3). Merged. Integrated stream owes: Home/Service Charts Open-in-Query handoff after home merges; Verification/Gateway subsystem trace match only unit-proven (same check as Bifrost).
 - 2026-12-01: admin fixes: dd62738f3 (operator_access policy on platform.tenants/principals rewritten to `USING ((SELECT wyrd.operator_session()))`, same predicate evaluated once; schema_check accepts it only on tables without a tenant policy; plans now indexed under operator_pool), e26612354 (stored_secrets test barrier counted all decrypts; now per-owner). Merged at a048c262e. Integrated stream: reflect the policy form in wyrd-security-posture.md if it documents operator_access; flag the readiness-check change to the maintainer. Gateway launched.
+- 2026-12-02: home returned BLOCKED: everything passes except the Service Charts browser cancel (family scope: aborted query keeps running; 30 s deadline unenforced in both modes). Rejected as blocker: cause undiagnosed and the fix site is in scope (S14 "Correct integrated drift at existing owners"; REQ-006 cancel). Sent back with the diagnose procedure; redesign of Oracle execution, if needed, comes to the maintainer. Integrated stream owes: update the Focused verification `-t` selection (old journey names).

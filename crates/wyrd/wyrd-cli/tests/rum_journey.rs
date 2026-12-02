@@ -15,8 +15,8 @@ use uuid::Uuid;
 use wyrd_client::WyrdClient;
 use wyrd_client::config::ClientConfig;
 use wyrd_client::rum::{
-    Rum, RumApplicationName, RumApplicationWrite, RumBatch, RumError, RumErrorSource, RumEvent,
-    RumEventBody, RumMappingStatus, RumRange, RumSdk,
+    Rum, RumApplicationName, RumApplicationWrite, RumBatch, RumError, RumErrorDetail,
+    RumErrorSource, RumEvent, RumEventBody, RumMappingStatus, RumSdk,
 };
 use wyrd_client::transport::HttpConfig;
 use wyrd_testing::Bootstrap;
@@ -219,18 +219,19 @@ async fn injected_maps_upload_and_resolve_by_debug_id() {
     .await
     .expect("ingests");
     server.flush_bifrost().await.expect("rows publish");
-    let detail = rum
-        .error(
-            &storefront,
-            event_id,
-            &RumRange {
-                from: Utc::now() - Duration::hours(1),
-                to: Utc::now() + Duration::hours(1),
-                limit: None,
-            },
+    let instant = |at: chrono::DateTime<Utc>| at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let detail: RumErrorDetail = client
+        .request_json(
+            reqwest::Method::GET,
+            &format!(
+                "/v1/rum/applications/storefront/errors/{event_id}?from={}&to={}",
+                instant(Utc::now() - Duration::hours(1)),
+                instant(Utc::now() + Duration::hours(1)),
+            ),
+            None::<&()>,
         )
         .await
-        .expect("error reads");
+        .expect("error reads over HTTP");
     assert_eq!(detail.mapping.status, RumMappingStatus::Resolved);
     assert_eq!(
         detail.mapping.frames.expect("frames")[0]

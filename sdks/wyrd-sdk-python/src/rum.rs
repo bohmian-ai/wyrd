@@ -10,8 +10,8 @@ use pyo3::types::PyModule;
 use serde_json::Value;
 use wyrd_client::Rum as NativeRum;
 use wyrd_client::rum::{
-    RumApplicationName, RumApplicationPage, RumApplicationWrite, RumBatch, RumRange,
-    RumSourceArtifactId, RumSourceArtifactIdentity,
+    RumApplicationName, RumApplicationPage, RumApplicationWrite, RumBatch, RumSourceArtifactId,
+    RumSourceArtifactIdentity,
 };
 use wyrd_utils::py::{WyrdPyResult, pyobject_to_json};
 
@@ -223,98 +223,6 @@ impl Rum {
             py,
             self.handle(py)?.delete_source(&name, artifact),
         )?)
-    }
-
-    /// List application `name`'s sessions inside a `RumRange` dict.
-    ///
-    /// # Errors
-    /// Raises `WyrdError` for an invalid range, a missing permission, or a
-    /// failed request.
-    fn sessions(
-        &self,
-        py: Python<'_>,
-        name: &str,
-        range: &Bound<'_, PyAny>,
-    ) -> WyrdPyResult<Py<PyAny>> {
-        let name: RumApplicationName = identifier("name", name)?;
-        let range: RumRange = document("range", range)?;
-        let list = crate::trace::block_on(py, self.handle(py)?.sessions(&name, &range))?;
-        to_python(py, &list)
-    }
-
-    /// Read one session's ordered timeline inside a `RumRange` dict.
-    ///
-    /// # Errors
-    /// Raises `WyrdError` for an invalid id or range, an unknown session, a
-    /// missing permission, or a failed request.
-    fn session(
-        &self,
-        py: Python<'_>,
-        name: &str,
-        session_id: &str,
-        range: &Bound<'_, PyAny>,
-    ) -> WyrdPyResult<Py<PyAny>> {
-        let name: RumApplicationName = identifier("name", name)?;
-        let session = identifier("session_id", session_id)?;
-        let range: RumRange = document("range", range)?;
-        let timeline =
-            crate::trace::block_on(py, self.handle(py)?.session(&name, session, &range))?;
-        to_python(py, &timeline)
-    }
-
-    /// List application `name`'s error groups inside a `RumRange` dict.
-    ///
-    /// # Errors
-    /// Raises `WyrdError` for an invalid range, a missing permission, or a
-    /// failed request.
-    fn errors(
-        &self,
-        py: Python<'_>,
-        name: &str,
-        range: &Bound<'_, PyAny>,
-    ) -> WyrdPyResult<Py<PyAny>> {
-        let name: RumApplicationName = identifier("name", name)?;
-        let range: RumRange = document("range", range)?;
-        let groups = crate::trace::block_on(py, self.handle(py)?.errors(&name, &range))?;
-        to_python(py, &groups)
-    }
-
-    /// Read one error event with its mapping; original frames appear only
-    /// for a caller who may read private source.
-    ///
-    /// # Errors
-    /// Raises `WyrdError` for an invalid id or range, an unknown event, a
-    /// missing permission, or a failed request.
-    fn error(
-        &self,
-        py: Python<'_>,
-        name: &str,
-        event_id: &str,
-        range: &Bound<'_, PyAny>,
-    ) -> WyrdPyResult<Py<PyAny>> {
-        let name: RumApplicationName = identifier("name", name)?;
-        let event = identifier("event_id", event_id)?;
-        let range: RumRange = document("range", range)?;
-        let detail = crate::trace::block_on(py, self.handle(py)?.error(&name, event, &range))?;
-        to_python(py, &detail)
-    }
-
-    /// Summarize application `name`'s view vitals and resources inside a
-    /// `RumRange` dict.
-    ///
-    /// # Errors
-    /// Raises `WyrdError` for an invalid range, a missing permission, or a
-    /// failed request.
-    fn performance(
-        &self,
-        py: Python<'_>,
-        name: &str,
-        range: &Bound<'_, PyAny>,
-    ) -> WyrdPyResult<Py<PyAny>> {
-        let name: RumApplicationName = identifier("name", name)?;
-        let range: RumRange = document("range", range)?;
-        let summary = crate::trace::block_on(py, self.handle(py)?.performance(&name, &range))?;
-        to_python(py, &summary)
     }
 }
 

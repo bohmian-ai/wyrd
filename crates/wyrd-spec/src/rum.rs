@@ -840,78 +840,124 @@ pub struct RumStoredEvent {
     pub ingested_at: DateTime<Utc>,
 }
 
-/// Summary of one session.
+/// Rows one page of sessions, error groups, error occurrences, or timeline
+/// events shows; one more is read to know whether `next_cursor` is set.
+pub const RUM_PAGE_ROWS: usize = 50;
+
+/// Rows a slow-page or slow-request preview shows; previews are not paged.
+pub const RUM_PREVIEW_ROWS: usize = 10;
+
+/// Summary of one session's events received in the selected range.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
 #[serde(deny_unknown_fields)]
 pub struct RumSessionSummary {
     /// The session.
     pub session_id: Uuid,
-    /// Earliest event client time.
-    pub started_at: DateTime<Utc>,
-    /// Latest event client time.
-    pub ended_at: DateTime<Utc>,
-    /// Release of its latest event.
+    /// Earliest client time of its events in range; not the session start.
+    pub first_seen: DateTime<Utc>,
+    /// Latest client time of its events in range; not the session end.
+    pub last_seen: DateTime<Utc>,
+    /// Release of its latest event in range.
     pub release: String,
-    /// Environment of its latest event.
+    /// Environment of its latest event in range.
     pub environment: String,
-    /// Views it began.
+    /// View events in range.
     pub views: u64,
-    /// Errors it reported.
+    /// Error events in range.
     pub errors: u64,
-    /// Events stored.
+    /// Events in range.
     pub events: u64,
-    /// Sampling rate it was collected under.
+    /// Lowest session sampling rate its events were collected under.
     pub sample_rate: f64,
 }
 
-/// Sessions in a time range.
+/// One page of sessions with events in a time range.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
 #[serde(deny_unknown_fields)]
 pub struct RumSessionList {
-    /// Sessions, most recent first.
+    /// At most [`RUM_PAGE_ROWS`] sessions, latest `last_seen` first, then by
+    /// session id.
     pub sessions: Vec<RumSessionSummary>,
+    /// The opaque continuation of this page, present only when more follow.
+    pub next_cursor: Option<String>,
 }
 
-/// One session's events in sequence order.
+/// One page of a session's events in a time range, in sequence order.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
 #[serde(deny_unknown_fields)]
 pub struct RumSessionTimeline {
     /// The session.
     pub session_id: Uuid,
-    /// Its events.
+    /// At most [`RUM_PAGE_ROWS`] events, by sequence, client time, then id.
     pub events: Vec<RumStoredEvent>,
+    /// The opaque continuation of this page, present only when more follow.
+    pub next_cursor: Option<String>,
 }
 
-/// Errors grouped by type and message.
+/// Error events with one exact stored type and message.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
 #[serde(deny_unknown_fields)]
 pub struct RumErrorGroup {
-    /// Error constructor name.
+    /// Error constructor name, as stored.
     #[serde(rename = "type")]
     pub error_type: String,
-    /// Error message.
+    /// Error message, as stored.
     pub message: String,
-    /// Occurrences.
-    pub count: u64,
-    /// Sessions affected.
-    pub sessions: u64,
-    /// Latest occurrence time.
+    /// Occurrences received in range.
+    pub occurrences: u64,
+    /// Approximate number of sessions affected; an estimate, not a count.
+    pub sessions_estimate: u64,
+    /// Latest receipt time of an occurrence.
     pub last_seen: DateTime<Utc>,
-    /// The latest occurrence, to open.
-    pub latest_event_id: Uuid,
 }
 
-/// Error groups in a time range.
+/// One page of error groups in a time range.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
 #[serde(deny_unknown_fields)]
 pub struct RumErrorGroupList {
-    /// Groups, most frequent first.
+    /// At most [`RUM_PAGE_ROWS`] groups, most occurrences first, then latest
+    /// `last_seen`, type, and message.
     pub groups: Vec<RumErrorGroup>,
+    /// The opaque continuation of this page, present only when more follow.
+    pub next_cursor: Option<String>,
+}
+
+/// One occurrence of an error group, without its payload.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
+#[serde(deny_unknown_fields)]
+pub struct RumErrorOccurrence {
+    /// The error event, to open.
+    pub event_id: Uuid,
+    /// When the server accepted it.
+    pub ingested_at: DateTime<Utc>,
+    /// When the browser recorded it.
+    pub client_time: DateTime<Utc>,
+    /// Its session.
+    pub session_id: Uuid,
+    /// Its view, when it had one.
+    pub view_id: Option<Uuid>,
+    /// The release it was collected under.
+    pub release: String,
+    /// The environment it was collected under.
+    pub environment: String,
+}
+
+/// One page of an error group's occurrences in a time range.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
+#[serde(deny_unknown_fields)]
+pub struct RumErrorOccurrenceList {
+    /// At most [`RUM_PAGE_ROWS`] occurrences, latest receipt first, then by
+    /// event id.
+    pub occurrences: Vec<RumErrorOccurrence>,
+    /// The opaque continuation of this page, present only when more follow.
+    pub next_cursor: Option<String>,
 }
 
 /// One error occurrence with its stack mapping.
@@ -925,7 +971,7 @@ pub struct RumErrorDetail {
     pub mapping: RumStackMapping,
 }
 
-/// One vital's distribution over the latest sample of each view.
+/// One vital's approximate p75 over each measured view's latest sample.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
 #[serde(deny_unknown_fields)]
@@ -934,54 +980,137 @@ pub struct RumVitalSummary {
     pub name: RumVitalName,
     /// Its unit.
     pub unit: RumVitalUnit,
-    /// Views with a sample.
-    pub views: u64,
-    /// Views whose browser can measure the vital.
-    pub supported_views: u64,
-    /// All views in range; views without support are unknown, not zero.
-    pub total_views: u64,
-    /// 75th percentile of the latest per-view samples, when any exist.
+    /// Views with a sample received in range; zero when none was measured.
+    pub measured_views: u64,
+    /// Approximate 75th percentile of those latest samples; `None` is
+    /// unknown, never zero. A measured CLS of zero is `Some(0.0)`.
     pub p75: Option<f64>,
 }
 
-/// One resource's latency.
+/// One bucket of a vital trend: each view's latest sample received in it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
+#[serde(deny_unknown_fields)]
+pub struct RumVitalPoint {
+    /// Bucket start, binned by ingestion time from the range start.
+    pub at: DateTime<Utc>,
+    /// Views with a sample received in the bucket.
+    pub measured_views: u64,
+    /// Approximate 75th percentile of those samples, in the vital's unit.
+    pub p75: Option<f64>,
+}
+
+/// One page name's views and vitals received in range.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
+#[serde(deny_unknown_fields)]
+pub struct RumPageSummary {
+    /// Normalized view name.
+    pub page: String,
+    /// Views declared in range.
+    pub views: u64,
+    /// Of those, views with an LCP sample in range.
+    pub lcp_views: u64,
+    /// Of those, views with an INP sample in range.
+    pub inp_views: u64,
+    /// Of those, views with a CLS sample in range.
+    pub cls_views: u64,
+    /// Approximate LCP p75 in milliseconds; `None` is unknown.
+    pub lcp_p75_ms: Option<f64>,
+    /// Approximate INP p75 in milliseconds; `None` is unknown.
+    pub inp_p75_ms: Option<f64>,
+    /// Approximate unitless CLS p75; `None` is unknown.
+    pub cls_p75: Option<f64>,
+}
+
+/// One method and normalized URL's request latency and failures.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
 #[serde(deny_unknown_fields)]
 pub struct RumResourceSummary {
-    /// Normalized resource name.
-    pub url: String,
     /// Upper-case method.
     pub method: String,
-    /// Requests.
-    pub count: u64,
+    /// Normalized resource URL.
+    pub url: String,
+    /// Requests recorded in range.
+    pub requests: u64,
     /// Requests without a response or with status ≥ 500.
     pub failures: u64,
-    /// 75th percentile duration in milliseconds.
-    pub p75_ms: f64,
+    /// `failures` as a percentage of `requests`.
+    pub failure_percent: f64,
+    /// Approximate 75th percentile duration in milliseconds.
+    pub p75_ms: Option<f64>,
 }
 
-/// Performance in a time range.
+/// The session sampling rates observed in range; both `None` when no event
+/// was received. Sampled data is not total traffic.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
+#[serde(deny_unknown_fields)]
+pub struct RumSampling {
+    /// Lowest observed rate.
+    pub min_sample_rate: Option<f64>,
+    /// Highest observed rate.
+    pub max_sample_rate: Option<f64>,
+}
+
+/// A section of a performance read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum RumPerformanceSection {
+    /// The vital tiles.
+    Vitals,
+    /// The LCP trend.
+    LcpTrend,
+    /// The INP trend.
+    InpTrend,
+    /// The CLS trend.
+    ClsTrend,
+    /// The slow pages.
+    Pages,
+    /// The slow requests.
+    Resources,
+    /// The sampling notice.
+    Sampling,
+}
+
+/// The refusal one performance section was answered with.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
+#[serde(deny_unknown_fields)]
+pub struct RumPerformanceProblem {
+    /// The failed section.
+    pub section: RumPerformanceSection,
+    /// Its stable problem.
+    pub problem: crate::error::WyrdProblem,
+}
+
+/// Browser performance in a time range. Each section is either present or
+/// named in `problems`; a failed section never fails the others.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
 #[serde(deny_unknown_fields)]
 pub struct RumPerformance {
-    /// One entry per vital.
-    pub vitals: Vec<RumVitalSummary>,
-    /// Slowest resources by p75.
-    pub resources: Vec<RumResourceSummary>,
-    /// The lowest distinct sampling rates in range, at most
-    /// [`MAX_SAMPLE_RATES`]; sampled data is not total traffic.
-    pub sample_rates: Vec<f64>,
-    /// How many distinct sampling rates the range holds; more than
-    /// `sample_rates.len()` when the list is cut at [`MAX_SAMPLE_RATES`].
-    pub sample_rate_count: u64,
+    /// One summary per vital, in [`RumVitalName::ALL`] order.
+    pub vitals: Option<Vec<RumVitalSummary>>,
+    /// LCP buckets in time order; an absent bucket is unmeasured.
+    pub lcp_trend: Option<Vec<RumVitalPoint>>,
+    /// INP buckets in time order.
+    pub inp_trend: Option<Vec<RumVitalPoint>>,
+    /// CLS buckets in time order.
+    pub cls_trend: Option<Vec<RumVitalPoint>>,
+    /// At most [`RUM_PREVIEW_ROWS`] pages, highest LCP p75 first.
+    pub pages: Option<Vec<RumPageSummary>>,
+    /// At most [`RUM_PREVIEW_ROWS`] requests, highest p75 first.
+    pub resources: Option<Vec<RumResourceSummary>>,
+    /// The observed sampling rates.
+    pub sampling: Option<RumSampling>,
+    /// The sections that failed.
+    pub problems: Vec<RumPerformanceProblem>,
 }
 
-/// Most distinct sampling rates a performance read lists.
-pub const MAX_SAMPLE_RATES: u32 = 16;
-
-/// A time range and limit of a RUM read.
+/// The ingestion-time range of a RUM read.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[cfg_attr(feature = "server", derive(utoipa::ToSchema, utoipa::IntoParams))]
 #[serde(deny_unknown_fields)]
@@ -990,24 +1119,47 @@ pub struct RumRange {
     pub from: DateTime<Utc>,
     /// Exclusive end of ingestion time.
     pub to: DateTime<Utc>,
-    /// Most rows returned, 1 to 500; default 100.
-    #[serde(default)]
-    pub limit: Option<u32>,
 }
 
 impl RumRange {
-    /// The validated row limit.
+    /// Refuses an empty or inverted range.
     ///
     /// # Errors
-    /// Returns [`RumContractError`] for an empty range or a limit outside 1..=500.
-    pub fn limit(&self) -> Result<u32, RumContractError> {
+    /// Returns [`RumContractError`] naming `to` unless it is after `from`.
+    pub fn validate(&self) -> Result<(), RumContractError> {
         if self.from >= self.to {
             return Err(RumContractError::new("to", "must be after from"));
         }
-        match self.limit {
-            None => Ok(100),
-            Some(limit @ 1..=500) => Ok(limit),
-            Some(_) => Err(RumContractError::new("limit", "must be from 1 to 500")),
+        Ok(())
+    }
+}
+
+/// One page of a paged RUM read over a range.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[cfg_attr(feature = "server", derive(utoipa::ToSchema, utoipa::IntoParams))]
+#[serde(deny_unknown_fields)]
+pub struct RumPageQuery {
+    /// Inclusive start of ingestion time.
+    pub from: DateTime<Utc>,
+    /// Exclusive end of ingestion time.
+    pub to: DateTime<Utc>,
+    /// Only sessions that viewed this exact normalized page name; sessions
+    /// reads only.
+    #[serde(default)]
+    pub page: Option<String>,
+    /// The `next_cursor` of the previous page, for the same application,
+    /// range, and selection.
+    #[serde(default)]
+    pub cursor: Option<String>,
+}
+
+impl RumPageQuery {
+    /// The range this page reads.
+    #[must_use]
+    pub const fn range(&self) -> RumRange {
+        RumRange {
+            from: self.from,
+            to: self.to,
         }
     }
 }
@@ -1021,13 +1173,14 @@ pub enum RumExplorerTab {
     Sessions,
     /// The error groups.
     Errors,
-    /// Web Vitals and resource latency.
+    /// Web Vitals, pages, and request latency.
     Performance,
 }
 
 /// One explorer read: an application, optionally the first selector page,
-/// one view over one range, and one open session or error, composed by the
-/// server so a page needs one request and one application lookup.
+/// one view over one range, an open error group's occurrences, and one open
+/// session or error, composed by the server so a page needs one request and
+/// one application lookup. Only the requested sections read events.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[cfg_attr(feature = "server", derive(utoipa::ToSchema, utoipa::IntoParams))]
 #[serde(deny_unknown_fields)]
@@ -1039,15 +1192,33 @@ pub struct RumExplorerQuery {
     pub from: DateTime<Utc>,
     /// Exclusive end of ingestion time.
     pub to: DateTime<Utc>,
-    /// Most rows a view returns, 1 to 500; default 100.
-    #[serde(default)]
-    pub limit: Option<u32>,
     /// The view to read; absent reads none.
     #[serde(default)]
     pub tab: Option<RumExplorerTab>,
+    /// Only sessions that viewed this exact normalized page name; needs
+    /// `tab=sessions`.
+    #[serde(default)]
+    pub page: Option<String>,
+    /// Continuation of the session list or error groups; needs
+    /// `tab=sessions` or `tab=errors`.
+    #[serde(default)]
+    pub cursor: Option<String>,
     /// The session whose timeline to read.
     #[serde(default)]
     pub session: Option<Uuid>,
+    /// Continuation of the open session's timeline; needs `session` and no
+    /// `error`.
+    #[serde(default)]
+    pub event_cursor: Option<String>,
+    /// The open error group's exact type; needs `message`.
+    #[serde(default)]
+    pub error_type: Option<String>,
+    /// The open error group's exact message; needs `error_type`.
+    #[serde(default)]
+    pub message: Option<String>,
+    /// Continuation of the open group's occurrences; needs the group.
+    #[serde(default)]
+    pub occurrence_cursor: Option<String>,
     /// The error event to read; it wins over `session`.
     #[serde(default)]
     pub error: Option<Uuid>,
@@ -1063,8 +1234,53 @@ impl RumExplorerQuery {
         RumRange {
             from: self.from,
             to: self.to,
-            limit: self.limit,
         }
+    }
+
+    /// The open error group, when both halves are named.
+    #[must_use]
+    pub fn group(&self) -> Option<(&str, &str)> {
+        self.error_type.as_deref().zip(self.message.as_deref())
+    }
+
+    /// Refuses an empty range and selections without the section they
+    /// continue or filter, so no parameter is silently ignored.
+    ///
+    /// # Errors
+    /// Returns [`RumContractError`] naming the offending parameter.
+    pub fn validate(&self) -> Result<(), RumContractError> {
+        self.range().validate()?;
+        let tab = self.tab;
+        if self.page.is_some() && tab != Some(RumExplorerTab::Sessions) {
+            return Err(RumContractError::new("page", "needs tab=sessions"));
+        }
+        if self.cursor.is_some()
+            && !matches!(tab, Some(RumExplorerTab::Sessions | RumExplorerTab::Errors))
+        {
+            return Err(RumContractError::new(
+                "cursor",
+                "needs tab=sessions or tab=errors",
+            ));
+        }
+        if self.event_cursor.is_some() && (self.session.is_none() || self.error.is_some()) {
+            return Err(RumContractError::new(
+                "event_cursor",
+                "needs session and no error",
+            ));
+        }
+        if self.error_type.is_some() != self.message.is_some() {
+            return Err(RumContractError::new(
+                "error_type",
+                "error_type and message are named together",
+            ));
+        }
+        if self.occurrence_cursor.is_some() && self.error_type.is_none() {
+            return Err(RumContractError::new(
+                "occurrence_cursor",
+                "needs error_type and message",
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -1081,6 +1297,8 @@ pub enum RumExplorerSection {
     Errors,
     /// The performance summary.
     Performance,
+    /// The open error group's occurrences.
+    Occurrences,
     /// The open session's timeline.
     Timeline,
     /// The open error.
@@ -1115,6 +1333,8 @@ pub struct RumExplorer {
     pub errors: Option<RumErrorGroupList>,
     /// The performance summary, when that view was requested.
     pub performance: Option<RumPerformance>,
+    /// The open error group's occurrences.
+    pub occurrences: Option<RumErrorOccurrenceList>,
     /// The open session's timeline.
     pub timeline: Option<RumSessionTimeline>,
     /// The open error.
@@ -1291,6 +1511,62 @@ mod tests {
                 json!("00f067aa0ba902b7")
             )
             .is_err()
+        );
+    }
+
+    /// Proves an explorer read refuses each selection whose section is not
+    /// requested, so no continuation or filter is silently ignored.
+    ///
+    /// # Panics
+    /// Panics when an orphaned selection is accepted or names another field.
+    #[test]
+    fn explorer_selections_need_their_sections() {
+        let refused = |query: serde_json::Value| {
+            let mut base = json!({ "from": "2026-11-25T00:00:00Z", "to": "2026-11-26T00:00:00Z" });
+            base.as_object_mut()
+                .expect("object")
+                .extend(query.as_object().expect("object").clone());
+            serde_json::from_value::<RumExplorerQuery>(base)
+                .expect("query decodes")
+                .validate()
+                .err()
+                .map(|error| error.field)
+        };
+        assert_eq!(
+            refused(json!({ "tab": "sessions", "page": "/cart", "cursor": "x" })),
+            None
+        );
+        assert_eq!(
+            refused(json!({ "tab": "errors", "error_type": "E", "message": "m",
+                            "occurrence_cursor": "x", "error": Uuid::nil() })),
+            None
+        );
+        assert_eq!(
+            refused(json!({ "session": Uuid::nil(), "event_cursor": "x" })),
+            None
+        );
+        let cases = [
+            (json!({ "to": "2026-11-25T00:00:00Z" }), "to"),
+            (json!({ "tab": "errors", "page": "/cart" }), "page"),
+            (json!({ "tab": "performance", "cursor": "x" }), "cursor"),
+            (json!({ "cursor": "x" }), "cursor"),
+            (json!({ "event_cursor": "x" }), "event_cursor"),
+            (
+                json!({ "session": Uuid::nil(), "error": Uuid::nil(), "event_cursor": "x" }),
+                "event_cursor",
+            ),
+            (json!({ "error_type": "E" }), "error_type"),
+            (json!({ "message": "m" }), "error_type"),
+            (json!({ "occurrence_cursor": "x" }), "occurrence_cursor"),
+        ];
+        for (query, field) in cases {
+            assert_eq!(refused(query.clone()), Some(field.to_owned()), "{query}");
+        }
+        let limit =
+            json!({ "from": "2026-11-25T00:00:00Z", "to": "2026-11-26T00:00:00Z", "limit": 10 });
+        assert!(
+            serde_json::from_value::<RumExplorerQuery>(limit).is_err(),
+            "limit is not accepted"
         );
     }
 

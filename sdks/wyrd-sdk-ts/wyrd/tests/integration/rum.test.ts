@@ -1,10 +1,10 @@
-// A team registers a browser application, relays batches, and reads readable
-// errors from Node: each event is stored once, a relay that does not run as
-// the application's Service is refused, and an error stack resolves against an
-// uploaded private source map only for a caller who may read source.
+// A team registers a browser application, relays batches, and manages source
+// maps from Node: each event is stored once, a relay that does not run as the
+// application's Service is refused, and uploaded source maps stay private.
+// Collected events are explored over HTTP in the Wyrd UI.
 import { expect, vi } from "vitest";
 
-import { Rum, type RumBatch, type RumEvent, type RumRange, WyrdClient, WyrdError } from "wyrd-ai";
+import { Rum, type RumBatch, type RumEvent, WyrdClient, WyrdError } from "wyrd-ai";
 
 import { runtimeAccount, serverTest } from "../support/server.js";
 
@@ -32,15 +32,6 @@ function uuid7(): string {
   bytes[8] = ((bytes[8] ?? 0) & 0x3f) | 0x80;
   const hex = Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("");
   return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
-}
-
-/** The hour around now. */
-function window(): RumRange {
-  return {
-    from: new Date(Date.now() - 3_600_000).toISOString(),
-    to: new Date(Date.now() + 3_600_000).toISOString(),
-    limit: null,
-  };
 }
 
 /** An uncaught `TypeError` event thrown at `ASSET` line 1, column 11. */
@@ -89,7 +80,7 @@ async function refusal(call: Promise<unknown>): Promise<string> {
   return (error as WyrdError).code;
 }
 
-test("batches land once and stacks resolve only for source readers", async ({ server }) => {
+test("batches land once and source maps upload privately and delete", async ({ server }) => {
   const key = server.bootstrapService(["admin"], "rum_admin");
   const rum = await rumAs(key);
   const application = await rum.putApplication("storefront", { service: "rum_admin", environments: ["production"] });
@@ -101,11 +92,6 @@ test("batches land once and stacks resolve only for source readers", async ({ se
   expect(await rum.ingest("storefront", first)).toMatchObject({ accepted: 1, duplicates: 0 });
   expect(await rum.ingest("storefront", first)).toMatchObject({ accepted: 1, duplicates: 0 });
   expect(await rum.ingest("storefront", batch([typeError(eventId)]))).toMatchObject({ accepted: 0, duplicates: 1 });
-  server.flushBifrost();
-
-  const groups = (await rum.errors("storefront", window())).groups;
-  expect(groups.map((group) => [group.type, group.count])).toEqual([["TypeError", 1]]);
-  expect((await rum.error("storefront", eventId, window())).mapping.status).toBe("unmatched");
 
   const artifact = await rum.uploadSource(
     "storefront",
@@ -113,17 +99,9 @@ test("batches land once and stacks resolve only for source readers", async ({ se
     MAP,
   );
   expect((await rum.sources("storefront")).artifacts.map((each) => each.artifact_id)).toEqual([artifact.artifact_id]);
-  const detail = await rum.error("storefront", eventId, window());
-  expect(detail.mapping.status).toBe("resolved");
-  expect(detail.mapping.frames?.[0]?.original?.file).toBe("webpack://src/math.ts");
-  expect(JSON.stringify(detail)).not.toContain("secret source");
-
-  const reader = await rumAs(server.scopedApiKey("rum_reader", ["cards:read", "bifrost_query:read"]));
-  const hidden = (await reader.error("storefront", eventId, window())).mapping;
-  expect([hidden.status, hidden.source_access, hidden.frames]).toEqual(["resolved", false, null]);
-
+  expect(JSON.stringify(artifact)).not.toContain("secret source");
   await rum.deleteSource("storefront", artifact.artifact_id);
-  expect((await rum.error("storefront", eventId, window())).mapping.status).toBe("unavailable");
+  expect((await rum.sources("storefront")).artifacts).toEqual([]);
 });
 
 test("relays outside the Service and invalid input are refused", async ({ server }) => {

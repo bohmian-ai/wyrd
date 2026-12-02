@@ -13,7 +13,7 @@ use napi_derive::napi;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use wyrd_client::rum::{
-    Rum, RumApplicationName, RumApplicationPage, RumApplicationWrite, RumBatch, RumRange,
+    Rum, RumApplicationName, RumApplicationPage, RumApplicationWrite, RumBatch,
     RumSourceArtifactIdentity,
 };
 use wyrd_spec::error::WyrdError;
@@ -259,101 +259,6 @@ impl NativeRum {
         self.run(env, name, move |rum, name| {
             let artifact = identifier("artifact_id", &artifact_id)?;
             Ok(async move { rum.delete_source(&name, artifact).await })
-        })
-    }
-
-    /// Lists application `name`'s sessions inside a serialized `RumRange`.
-    ///
-    /// # Errors
-    ///
-    /// Returns a napi error only when the answer cannot be serialized.
-    #[napi]
-    pub fn sessions<'env>(
-        &self,
-        env: &'env Env,
-        name: String,
-        range_json: String,
-    ) -> napi::Result<PromiseRaw<'env, NativeLifecycleResult>> {
-        self.run(env, name, move |rum, name| {
-            let range: RumRange = decode("range", &range_json)?;
-            Ok(async move { rum.sessions(&name, &range).await })
-        })
-    }
-
-    /// Reads one session's ordered timeline inside a serialized `RumRange`.
-    ///
-    /// # Errors
-    ///
-    /// Returns a napi error only when the answer cannot be serialized.
-    #[napi]
-    pub fn session<'env>(
-        &self,
-        env: &'env Env,
-        name: String,
-        session_id: String,
-        range_json: String,
-    ) -> napi::Result<PromiseRaw<'env, NativeLifecycleResult>> {
-        self.run(env, name, move |rum, name| {
-            let session = identifier("session_id", &session_id)?;
-            let range: RumRange = decode("range", &range_json)?;
-            Ok(async move { rum.session(&name, session, &range).await })
-        })
-    }
-
-    /// Lists application `name`'s error groups inside a serialized `RumRange`.
-    ///
-    /// # Errors
-    ///
-    /// Returns a napi error only when the answer cannot be serialized.
-    #[napi]
-    pub fn errors<'env>(
-        &self,
-        env: &'env Env,
-        name: String,
-        range_json: String,
-    ) -> napi::Result<PromiseRaw<'env, NativeLifecycleResult>> {
-        self.run(env, name, move |rum, name| {
-            let range: RumRange = decode("range", &range_json)?;
-            Ok(async move { rum.errors(&name, &range).await })
-        })
-    }
-
-    /// Reads one error event with its mapping inside a serialized `RumRange`.
-    ///
-    /// # Errors
-    ///
-    /// Returns a napi error only when the answer cannot be serialized.
-    #[napi]
-    pub fn error<'env>(
-        &self,
-        env: &'env Env,
-        name: String,
-        event_id: String,
-        range_json: String,
-    ) -> napi::Result<PromiseRaw<'env, NativeLifecycleResult>> {
-        self.run(env, name, move |rum, name| {
-            let event = identifier("event_id", &event_id)?;
-            let range: RumRange = decode("range", &range_json)?;
-            Ok(async move { rum.error(&name, event, &range).await })
-        })
-    }
-
-    /// Summarizes application `name`'s view vitals and resources inside a
-    /// serialized `RumRange`.
-    ///
-    /// # Errors
-    ///
-    /// Returns a napi error only when the answer cannot be serialized.
-    #[napi]
-    pub fn performance<'env>(
-        &self,
-        env: &'env Env,
-        name: String,
-        range_json: String,
-    ) -> napi::Result<PromiseRaw<'env, NativeLifecycleResult>> {
-        self.run(env, name, move |rum, name| {
-            let range: RumRange = decode("range", &range_json)?;
-            Ok(async move { rum.performance(&name, &range).await })
         })
     }
 }

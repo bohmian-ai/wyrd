@@ -2,11 +2,6 @@ from typing import Literal, NotRequired, TypeAlias, TypedDict
 
 from ..client import WyrdClient
 
-RumMappingStatus: TypeAlias = Literal[
-    "pending", "resolved", "unmatched", "unavailable", "not_applicable"
-]
-"""Whether an error's stack resolved against an uploaded source map."""
-
 RumLoadingType: TypeAlias = Literal["initial", "route_change"]
 RumInitiator: TypeAlias = Literal["fetch", "xhr"]
 RumResourceOutcome: TypeAlias = Literal["ok", "error", "aborted"]
@@ -196,120 +191,14 @@ class RumSourceArtifactList(TypedDict):
 
     artifacts: list[RumSourceArtifact]
 
-RumRange = TypedDict("RumRange", {"from": str, "to": str, "limit": NotRequired[int | None]})
-"""A read window: ``from`` before ``to`` (RFC 3339), and ``limit`` from 1 to 500 (default 100)."""
-
-class RumStoredEvent(TypedDict):
-    """An event with the batch context and ingestion time the server stored."""
-
-    event: RumEvent
-    release: str
-    environment: str
-    sample_rate: float
-    ingested_at: str
-
-class RumSessionSummary(TypedDict):
-    """One session's span, counts, release and sampling."""
-
-    session_id: str
-    started_at: str
-    ended_at: str
-    events: int
-    views: int
-    errors: int
-    release: str
-    environment: str
-    sample_rate: float
-
-class RumSessionList(TypedDict):
-    """Sessions, most recent first."""
-
-    sessions: list[RumSessionSummary]
-
-class RumSessionTimeline(TypedDict):
-    """One session's events in order."""
-
-    session_id: str
-    events: list[RumStoredEvent]
-
-class RumErrorGroup(TypedDict):
-    """Errors grouped by type and message."""
-
-    type: str
-    message: str
-    count: int
-    sessions: int
-    last_seen: str
-    latest_event_id: str
-
-class RumErrorGroupList(TypedDict):
-    """Error groups, most frequent first."""
-
-    groups: list[RumErrorGroup]
-
-class RumStackFrame(TypedDict):
-    """One stack frame; ``line`` and ``column`` are 1-based."""
-
-    function: NotRequired[str | None]
-    file: str
-    line: int
-    column: int
-
-class RumResolvedFrame(TypedDict):
-    """A minified frame and its original location, when the map has one."""
-
-    minified: RumStackFrame
-    original: NotRequired[RumStackFrame | None]
-
-class RumStackMapping(TypedDict):
-    """An error's mapping; ``frames`` is set only for a ``rum_source:read`` caller."""
-
-    status: RumMappingStatus
-    source_access: bool
-    frames: NotRequired[list[RumResolvedFrame] | None]
-
-class RumErrorDetail(TypedDict):
-    """One error event with its stack mapping."""
-
-    event: RumStoredEvent
-    mapping: RumStackMapping
-
-class RumVitalSummary(TypedDict):
-    """A vital's p75 over each view's final sample, with browser coverage."""
-
-    name: RumVitalName
-    unit: RumVitalUnit
-    p75: NotRequired[float | None]
-    views: int
-    supported_views: int
-    total_views: int
-
-class RumResourceSummary(TypedDict):
-    """Request latency and failures by method and URL."""
-
-    method: str
-    url: str
-    count: int
-    failures: int
-    p75_ms: float
-
-class RumPerformance(TypedDict):
-    """Vitals, slowest requests, and the sampling rates in range."""
-
-    vitals: list[RumVitalSummary]
-    resources: list[RumResourceSummary]
-    sample_rates: list[float]
-    sample_rate_count: int
-
 class Rum:
     """Tenant-scoped browser RUM handle.
 
     Every call blocks with the GIL released until the server answers.
     Application writes need ``cards:write`` on the application's Service
     family; ingest needs ``bifrost_record:write`` and a caller running as the
-    application's Service; uploads need ``rum_source:write``; reads need
-    ``cards:read`` on the Service family and ``bifrost_query:read``, and
-    original error frames also need ``rum_source:read``.
+    application's Service; uploads need ``rum_source:write``. Collected
+    events are explored over HTTP in the Wyrd UI.
     """
 
     def __init__(self, client: WyrdClient | None = None) -> None:
@@ -442,61 +331,3 @@ class Rum:
 
         """
         ...
-    def sessions(self, name: str, range: RumRange) -> RumSessionList:
-        """List sessions, most recent first.
-
-        Args:
-            name: the application's name.
-            range: the read window.
-
-        """
-        ...
-    def session(self, name: str, session_id: str, range: RumRange) -> RumSessionTimeline:
-        """Read one session's ordered timeline.
-
-        Args:
-            name: the application's name.
-            session_id: the browser session id.
-            range: the read window.
-
-        Raises:
-            WyrdError: ``WYRD_RUM_404_NOT_FOUND`` when no event of it is in range.
-
-        """
-        ...
-    def errors(self, name: str, range: RumRange) -> RumErrorGroupList:
-        """List error groups.
-
-        Args:
-            name: the application's name.
-            range: the read window.
-
-        """
-        ...
-    def error(self, name: str, event_id: str, range: RumRange) -> RumErrorDetail:
-        """Read one error with its stack mapping.
-
-        ``mapping["frames"]`` is ``None`` unless the caller may read private
-        source; ``mapping["status"]`` is a ``RumMappingStatus``.
-
-        Args:
-            name: the application's name.
-            event_id: the error event's id.
-            range: the read window.
-
-        Raises:
-            WyrdError: ``WYRD_RUM_404_NOT_FOUND`` when the event is not in range.
-
-        """
-        ...
-    def performance(self, name: str, range: RumRange) -> RumPerformance:
-        """Summarize view vitals and resources.
-
-        Args:
-            name: the application's name.
-            range: the read window.
-
-        """
-        ...
-
-__all__ = ["Rum"]

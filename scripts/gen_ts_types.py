@@ -154,6 +154,8 @@ WIRE_ROOTS = [
     "RumBatchReceipt",
     "RumErrorDetail",
     "RumErrorGroupList",
+    "RumErrorOccurrenceList",
+    "RumPageQuery",
     "RumPerformance",
     "RumRange",
     "RumSessionList",

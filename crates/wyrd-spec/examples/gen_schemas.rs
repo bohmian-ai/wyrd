@@ -89,9 +89,9 @@ use wyrd_spec::registry::{
 };
 use wyrd_spec::rum::{
     RumApplication, RumApplicationList, RumApplicationPage, RumApplicationWrite, RumBatch,
-    RumBatchReceipt, RumErrorDetail, RumErrorGroupList, RumExplorer, RumExplorerQuery,
-    RumPerformance, RumRange, RumSessionList, RumSessionTimeline, RumSourceArtifact,
-    RumSourceArtifactIdentity, RumSourceArtifactList,
+    RumBatchReceipt, RumErrorDetail, RumErrorGroupList, RumErrorOccurrenceList, RumExplorer,
+    RumExplorerQuery, RumPageQuery, RumPerformance, RumRange, RumSessionList, RumSessionTimeline,
+    RumSourceArtifact, RumSourceArtifactIdentity, RumSourceArtifactList,
 };
 use wyrd_spec::run::{RunKind, RunRef};
 use wyrd_spec::security::{SecretRef, TlsConfig};
@@ -436,9 +436,11 @@ fn contracts() -> Value {
         RumSourceArtifact,
         RumSourceArtifactList,
         RumRange,
+        RumPageQuery,
         RumSessionList,
         RumSessionTimeline,
         RumErrorGroupList,
+        RumErrorOccurrenceList,
         RumErrorDetail,
         RumPerformance,
         AnalyticsAsset,

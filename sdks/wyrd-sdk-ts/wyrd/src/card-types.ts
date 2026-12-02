@@ -828,6 +828,19 @@ export interface AssetAccessList {
 }
 
 /**
+ * Which page of one asset's revisions or references to read.
+ *
+ * A cursor continues only the collection and asset that returned it, and
+ * grants nothing: every page is authorized again.
+ */
+export interface AssetPageQuery {
+  /**
+   * The previous page's `next_cursor`; the first page when absent.
+   */
+  readonly after?: string | null;
+}
+
+/**
  * Where an asset's definition came from.
  */
 export type AssetProvenance = AssetProvenanceCopy | AssetProvenanceDeclaration;
@@ -880,23 +893,38 @@ export interface AssetReference {
 }
 
 /**
- * Readable assets whose current revision references the requested asset.
+ * One page of at most [`COLLECTION_PAGE_SIZE`] readable references to the
+ * requested asset from current revisions, by referencing asset id and
+ * pinned revision.
+ *
+ * Only readable references fill a page, so unreadable ones never shorten
+ * it.
  */
 export interface AssetReferenceList {
   /**
-   * References in assets the caller cannot read.
+   * References, over the whole collection and whatever the page, in
+   * assets the caller cannot read; one per pinned revision.
    */
   readonly hidden: number;
   /**
-   * Visible references.
+   * Pass as `after` for the next page; absent on the last page.
+   */
+  readonly next_cursor?: string | null;
+  /**
+   * Visible references on this page.
    */
   readonly references: readonly AssetReference[];
 }
 
 /**
- * An asset's revisions, newest first.
+ * One page of at most [`COLLECTION_PAGE_SIZE`] of an asset's revisions,
+ * newest first.
  */
 export interface AssetRevisionList {
+  /**
+   * Pass as `after` for the next page; absent on the last page.
+   */
+  readonly next_cursor?: string | null;
   /**
    * Revisions.
    */

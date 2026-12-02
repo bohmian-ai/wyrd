@@ -11,7 +11,7 @@ use std::process::ExitCode;
 
 use clap::{Args, Subcommand};
 use wyrd_client::analytics::{
-    Analytics, AnalyticsAssetId, AnalyticsAssetKind, CardName, CardUid, ExecuteDashboardRequest,
+    Analytics, AnalyticsAssetId, AnalyticsAssetKind, AssetPageQuery, CardName, CardUid, ExecuteDashboardRequest,
     ExecutionSelections, ListAnalyticsAssetsQuery, ListAssetAccessQuery, RoleBindingId,
 };
 
@@ -30,12 +30,13 @@ pub enum AnalyticsCommand {
     List(ListArgs),
     /// Read one asset at its current or an exact revision.
     Get(GetArgs),
-    /// List one asset's immutable revisions, newest first.
-    Revisions(IdArgs),
-    /// List the readable assets pinning one asset.
-    References(IdArgs),
+    /// List one page of one asset's immutable revisions, newest first.
+    Revisions(PageArgs),
+    /// List one page of readable references to one asset, and how many
+    /// references in unreadable assets are hidden.
+    References(PageArgs),
     /// Show one asset's maintainer, association and one page of grants.
-    Access(AccessArgs),
+    Access(PageArgs),
     /// Save a new asset from a `CreateAnalyticsAssetRequest` body.
     Create(BodyArgs),
     /// Save a new revision from an `UpdateAnalyticsAssetRequest` body.
@@ -104,9 +105,9 @@ pub struct GetArgs {
     pub revision: Option<u32>,
 }
 
-/// Read one page of one asset's access.
+/// Read one page of one asset's revisions, references or access.
 #[derive(Debug, Args)]
-pub struct AccessArgs {
+pub struct PageArgs {
     /// Asset and deployment.
     #[command(flatten)]
     pub asset: IdArgs,
@@ -203,13 +204,19 @@ pub async fn dispatch(command: AnalyticsCommand) -> Result<ExitCode, WyrdCliErro
                 None => print_json(&analytics.get(&asset.id).await?),
             }
         }
-        AnalyticsCommand::Revisions(args) => {
-            print_json(&connect(&args.endpoint).await?.revisions(&args.id).await?)
-        }
-        AnalyticsCommand::References(args) => {
-            print_json(&connect(&args.endpoint).await?.references(&args.id).await?)
-        }
-        AnalyticsCommand::Access(AccessArgs { asset, after }) => print_json(
+        AnalyticsCommand::Revisions(PageArgs { asset, after }) => print_json(
+            &connect(&asset.endpoint)
+                .await?
+                .revisions(&asset.id, &AssetPageQuery { after })
+                .await?,
+        ),
+        AnalyticsCommand::References(PageArgs { asset, after }) => print_json(
+            &connect(&asset.endpoint)
+                .await?
+                .references(&asset.id, &AssetPageQuery { after })
+                .await?,
+        ),
+        AnalyticsCommand::Access(PageArgs { asset, after }) => print_json(
             &connect(&asset.endpoint)
                 .await?
                 .access(&asset.id, &ListAssetAccessQuery { after })

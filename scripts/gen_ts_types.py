@@ -170,6 +170,7 @@ WIRE_ROOTS = [
     "AnalyticsAssetSummary",
     "AnalyticsExecution",
     "AssetAccessList",
+    "AssetPageQuery",
     "AssetReferenceList",
     "AssetRevisionList",
     "CopyAnalyticsAssetRequest",
@@ -228,6 +229,7 @@ REQUEST_ROOTS = {
 # field stays optional without loosening the response.
 SPLIT_REQUEST_ROOTS = {
     "AlterTableRequest",
+    "AssetPageQuery",
     "CopyAnalyticsAssetRequest",
     "CreateAnalyticsAssetRequest",
     "ExecuteAnalyticsRequest",

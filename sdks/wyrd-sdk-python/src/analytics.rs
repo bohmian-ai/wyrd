@@ -9,7 +9,7 @@ use pyo3::prelude::*;
 use pyo3::types::PyModule;
 use serde_json::Value;
 use wyrd_client::analytics::{
-    Analytics as NativeAnalytics, AnalyticsAssetId, CopyAnalyticsAssetRequest,
+    Analytics as NativeAnalytics, AnalyticsAssetId, AssetPageQuery, CopyAnalyticsAssetRequest,
     CreateAnalyticsAssetRequest, ExecuteAnalyticsRequest, ExecuteDashboardDefinitionRequest,
     ExecuteDashboardRequest, GrantAssetAccessRequest, ListAnalyticsAssetsQuery,
     ListAssetAccessQuery, RoleBindingId, SetMaintainerRequest, UpdateAnalyticsAssetRequest,
@@ -140,15 +140,23 @@ impl Analytics {
         to_python(py, &value)
     }
 
-    /// List one asset's revisions, newest first.
+    /// List the page of one asset's revisions after `after`, the previous
+    /// page's `next_cursor`, newest first.
     ///
     /// # Errors
     /// Raises `WyrdError` with the server's stable error when an argument does
     /// not match the wire contract, the caller lacks the needed access, or the
     /// request fails.
-    fn revisions(&self, py: Python<'_>, id: &str) -> WyrdPyResult<Py<PyAny>> {
+    #[pyo3(signature = (id, *, after=None))]
+    fn revisions(
+        &self,
+        py: Python<'_>,
+        id: &str,
+        after: Option<String>,
+    ) -> WyrdPyResult<Py<PyAny>> {
         let id = asset(id)?;
-        let value = crate::trace::block_on(py, self.handle(py)?.revisions(&id))?;
+        let query = AssetPageQuery { after };
+        let value = crate::trace::block_on(py, self.handle(py)?.revisions(&id, &query))?;
         to_python(py, &value)
     }
 
@@ -200,15 +208,23 @@ impl Analytics {
         to_python(py, &value)
     }
 
-    /// List the readable assets pinning one asset.
+    /// List the page of readable references to one asset after `after`,
+    /// the previous page's `next_cursor`, with the hidden count.
     ///
     /// # Errors
     /// Raises `WyrdError` with the server's stable error when an argument does
     /// not match the wire contract, the caller lacks the needed access, or the
     /// request fails.
-    fn references(&self, py: Python<'_>, id: &str) -> WyrdPyResult<Py<PyAny>> {
+    #[pyo3(signature = (id, *, after=None))]
+    fn references(
+        &self,
+        py: Python<'_>,
+        id: &str,
+        after: Option<String>,
+    ) -> WyrdPyResult<Py<PyAny>> {
         let id = asset(id)?;
-        let value = crate::trace::block_on(py, self.handle(py)?.references(&id))?;
+        let query = AssetPageQuery { after };
+        let value = crate::trace::block_on(py, self.handle(py)?.references(&id, &query))?;
         to_python(py, &value)
     }
 

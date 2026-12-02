@@ -31,6 +31,7 @@ import type {
   AnalyticsDefinition,
   AnalyticsExecution,
   AssetAccessList,
+  AssetPageQuery,
   AssetReferenceList,
   AssetRevisionList,
   CopyAnalyticsAssetRequest,
@@ -295,6 +296,7 @@ export type {
   AnalyticsDefinition,
   AnalyticsExecution,
   AssetAccessList,
+  AssetPageQuery,
   AssetReferenceList,
   AssetRevisionList,
   CopyAnalyticsAssetRequest,
@@ -2482,14 +2484,17 @@ export class Analytics {
   }
 
   /**
-   * List one asset's revisions, newest first.
+   * List one page of an asset's revisions, newest first.
    *
    * @param id - The asset id.
-   * @returns The revision summaries.
-   * @throws {@link WyrdError} when the asset is not readable.
+   * @param query - `after`, the previous page's `next_cursor`; the first page when absent.
+   * @returns At most 50 revision summaries and `next_cursor` when more remain.
+   * @throws {@link WyrdError} when the asset is not readable or `after` is not a returned cursor.
    */
-  async revisions(id: string): Promise<AssetRevisionList> {
-    return lifecycleValue<AssetRevisionList>(await this.#native.revisions(id));
+  async revisions(id: string, query: AssetPageQuery = {}): Promise<AssetRevisionList> {
+    return lifecycleValue<AssetRevisionList>(
+      await this.#native.revisions(id, JSON.stringify(query)),
+    );
   }
 
   /**
@@ -2529,14 +2534,18 @@ export class Analytics {
   }
 
   /**
-   * List the readable assets pinning one asset and how many are hidden.
+   * List one page of readable references to an asset and how many
+   * references in unreadable assets are hidden across every page.
    *
    * @param id - The asset id.
-   * @returns The references.
-   * @throws {@link WyrdError} when the asset is not readable.
+   * @param query - `after`, the previous page's `next_cursor`; the first page when absent.
+   * @returns At most 50 references, the hidden count and `next_cursor` when more remain.
+   * @throws {@link WyrdError} when the asset is not readable or `after` is not a returned cursor.
    */
-  async references(id: string): Promise<AssetReferenceList> {
-    return lifecycleValue<AssetReferenceList>(await this.#native.references(id));
+  async references(id: string, query: AssetPageQuery = {}): Promise<AssetReferenceList> {
+    return lifecycleValue<AssetReferenceList>(
+      await this.#native.references(id, JSON.stringify(query)),
+    );
   }
 
   /**

@@ -137,25 +137,62 @@ const LATEST_FAMILY_DASHBOARD_SQL: &str = concat!(
      LIMIT 1"
 );
 
-/// List one asset's revisions, newest first.
+/// One page of an asset's revision summaries, newest first, before revision
+/// `$2` when it is not `NULL`, by the revision primary key.
 const REVISIONS_SQL: &str = r"
-SELECT revision, title, description, definition, created_by, created_at
+SELECT revision, title, created_by, created_at
   FROM wyrd.analytics_asset_revisions
  WHERE asset_id = $1
+   AND ($2::integer IS NULL OR revision < $2)
  ORDER BY revision DESC
+ LIMIT $3
 ";
 
-/// Current revisions of assets that pin any revision of the target.
-const REFERENCING_SQL: &str = concat!(
-    "SELECT ",
-    asset_columns!(),
-    ", x.target_revision",
-    asset_from!(),
-    " JOIN wyrd.analytics_asset_references x
-        ON x.data_tenant_id = a.data_tenant_id AND x.asset_id = a.id
-       AND x.revision = a.current_revision
-     WHERE x.target_id = $1
-     ORDER BY a.updated_at DESC, a.id"
+/// Which referencing assets the caller may read, as `$2`–`$6`: maintained
+/// by `$2`, every asset when `$3`, a granted id in `$4`, or associated with
+/// a Service family, every one when `$5` or one in `$6`. Exact, not a
+/// superset: the server derives each binding from the caller's authority.
+macro_rules! readable_referrer {
+    () => {
+        "(a.maintainer = $2 OR $3::boolean OR a.id = ANY($4::uuid[]) \
+          OR (a.service_family IS NOT NULL \
+              AND ($5::boolean OR a.service_family = ANY($6::text[]))))"
+    };
+}
+
+/// One page of readable references to `$1` from current revisions, by
+/// referencing asset id and pinned revision, after `($7, $8)` when they are
+/// not `NULL`.
+const REFERENCES_SQL: &str = concat!(
+    "SELECT a.id, a.kind, a.current_revision, a.maintainer, a.service_family, r.title, \
+            x.target_revision
+       FROM wyrd.analytics_asset_references x
+       JOIN wyrd.analytics_assets a
+         ON a.data_tenant_id = x.data_tenant_id AND a.id = x.asset_id
+        AND a.current_revision = x.revision
+       JOIN wyrd.analytics_asset_revisions r
+         ON r.data_tenant_id = a.data_tenant_id AND r.asset_id = a.id
+        AND r.revision = a.current_revision
+      WHERE x.target_id = $1
+        AND ",
+    readable_referrer!(),
+    "
+        AND ($7::uuid IS NULL OR (a.id, x.target_revision) > ($7, $8::integer))
+      ORDER BY a.id, x.target_revision
+      LIMIT $9"
+);
+
+/// References to `$1` from current revisions of assets the caller cannot
+/// read, one per pinned revision, over the whole collection.
+const HIDDEN_REFERENCES_SQL: &str = concat!(
+    "SELECT count(*)
+       FROM wyrd.analytics_asset_references x
+       JOIN wyrd.analytics_assets a
+         ON a.data_tenant_id = x.data_tenant_id AND a.id = x.asset_id
+        AND a.current_revision = x.revision
+      WHERE x.target_id = $1
+        AND NOT ",
+    readable_referrer!()
 );
 
 /// Archive one asset; an archived asset stays archived.
@@ -289,12 +326,52 @@ pub struct Visible<'a> {
     pub families: Option<&'a [String]>,
 }
 
-/// One referencing asset and the revision of the target it pins.
-#[derive(Debug, Clone, PartialEq, sqlx::FromRow)]
+/// One revision without its definition.
+#[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
+pub struct AnalyticsRevisionSummaryRow {
+    /// Revision number.
+    pub revision: i32,
+    /// Title.
+    pub title: String,
+    /// Saving account.
+    pub created_by: Uuid,
+    /// When it was saved.
+    pub created_at: DateTime<Utc>,
+}
+
+/// The referencing assets one caller may read, decided by the server from
+/// the caller's current authority before the read; see
+/// [`analytics_references`].
+#[derive(Debug, Clone, Copy)]
+pub struct ReadableReferrers<'a> {
+    /// The caller, as maintainer.
+    pub maintainer: Uuid,
+    /// The caller reads every asset.
+    pub every_asset: bool,
+    /// Assets the caller may read by an asset grant.
+    pub assets: &'a [Uuid],
+    /// The caller reads every Service-associated asset.
+    pub every_family: bool,
+    /// Service families whose associated assets the caller may read.
+    pub families: &'a [String],
+}
+
+/// One readable reference: the referencing asset at its current revision
+/// and the revision of the target it pins.
+#[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
 pub struct AnalyticsReferenceRow {
-    /// The referencing asset at its current revision.
-    #[sqlx(flatten)]
-    pub asset: AnalyticsAssetRow,
+    /// Referencing asset.
+    pub id: Uuid,
+    /// `query`, `chart` or `dashboard`.
+    pub kind: String,
+    /// Its current revision, which holds the reference.
+    pub current_revision: i32,
+    /// Its maintainer.
+    pub maintainer: Uuid,
+    /// Its associated Service family, if any.
+    pub service_family: Option<String>,
+    /// Current revision title.
+    pub title: String,
     /// Pinned target revision.
     pub target_revision: i32,
 }
@@ -519,31 +596,73 @@ fn list_query(filter: AssetListFilter<'_>) -> sqlx::QueryBuilder<sqlx::Postgres>
     query
 }
 
-/// List one asset's revisions, newest first.
+/// One page of at most `limit` of an asset's revisions, newest first,
+/// before `before` when given.
 ///
 /// # Errors
 /// Returns [`SqlError`] when Postgres rejects the read.
 pub async fn analytics_revisions(
     conn: &mut TenantConn<'_>,
     asset_id: Uuid,
-) -> Result<Vec<AnalyticsRevisionRow>, SqlError> {
+    before: Option<i32>,
+    limit: i64,
+) -> Result<Vec<AnalyticsRevisionSummaryRow>, SqlError> {
     Ok(sqlx::query_as(REVISIONS_SQL)
         .bind(asset_id)
+        .bind(before)
+        .bind(limit)
         .fetch_all(&mut **conn.transaction())
         .await?)
 }
 
-/// Assets whose current revision pins any revision of `target`.
+/// One page of at most `limit` references to `target` from current
+/// revisions of assets `readable` admits, ordered by referencing asset id
+/// and pinned revision, after `after` when given.
+///
+/// Visibility is a predicate of the read, so a page holds only readable
+/// references however many unreadable ones precede them.
 ///
 /// # Errors
 /// Returns [`SqlError`] when Postgres rejects the read.
-pub async fn analytics_referencing(
+pub async fn analytics_references(
     conn: &mut TenantConn<'_>,
     target: Uuid,
+    readable: ReadableReferrers<'_>,
+    after: Option<(Uuid, i32)>,
+    limit: i64,
 ) -> Result<Vec<AnalyticsReferenceRow>, SqlError> {
-    Ok(sqlx::query_as(REFERENCING_SQL)
+    Ok(sqlx::query_as(REFERENCES_SQL)
         .bind(target)
+        .bind(readable.maintainer)
+        .bind(readable.every_asset)
+        .bind(readable.assets)
+        .bind(readable.every_family)
+        .bind(readable.families)
+        .bind(after.map(|(id, _)| id))
+        .bind(after.map(|(_, revision)| revision))
+        .bind(limit)
         .fetch_all(&mut **conn.transaction())
+        .await?)
+}
+
+/// How many references to `target` from current revisions of assets
+/// `readable` does not admit, one per pinned revision.
+///
+/// # Errors
+/// Returns [`SqlError`] when Postgres rejects the read.
+pub async fn analytics_hidden_references(
+    conn: &mut TenantConn<'_>,
+    target: Uuid,
+    readable: ReadableReferrers<'_>,
+) -> Result<i64, SqlError> {
+    Ok(sqlx::query_scalar(HIDDEN_REFERENCES_SQL)
+        .bind(target)
+        .bind(readable.maintainer)
+        .bind(readable.every_asset)
+        .bind(readable.assets)
+        .bind(readable.every_family)
+        .bind(readable.families)
+        .fetch_one(&mut **conn.transaction())
         .await?)
 }
 

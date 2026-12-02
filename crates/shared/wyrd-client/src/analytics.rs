@@ -130,15 +130,18 @@ impl Analytics {
             .await
     }
 
-    /// List one asset's revisions, newest first.
+    /// List the page of one asset's revisions `query` names, newest first;
+    /// follow `next_cursor` as `after` for the next page.
     ///
     /// # Errors
-    /// Returns a Wyrd error when the asset is not readable, or the request fails.
-    pub async fn revisions(&self, id: &AnalyticsAssetId) -> Result<AssetRevisionList, WyrdError> {
-        self.client
-            .http
-            .request_json::<(), _>(Method::GET, &Self::path(id, "/revisions"), None)
-            .await
+    /// Returns a Wyrd error when the asset is not readable, `after` is not a
+    /// cursor of this asset's revisions, or the request fails.
+    pub async fn revisions(
+        &self,
+        id: &AnalyticsAssetId,
+        query: &AssetPageQuery,
+    ) -> Result<AssetRevisionList, WyrdError> {
+        self.page(id, "/revisions", query).await
     }
 
     /// Save a new immutable revision from `request.base_revision`.
@@ -182,14 +185,44 @@ impl Analytics {
             .await
     }
 
-    /// List the readable assets pinning one asset.
+    /// List the page of readable references to one asset `query` names,
+    /// with how many references in unreadable assets are hidden; follow
+    /// `next_cursor` as `after` for the next page.
     ///
     /// # Errors
-    /// Returns a Wyrd error when the asset is not readable, or the request fails.
-    pub async fn references(&self, id: &AnalyticsAssetId) -> Result<AssetReferenceList, WyrdError> {
+    /// Returns a Wyrd error when the asset is not readable, `after` is not a
+    /// cursor of this asset's references, or the request fails.
+    pub async fn references(
+        &self,
+        id: &AnalyticsAssetId,
+        query: &AssetPageQuery,
+    ) -> Result<AssetReferenceList, WyrdError> {
+        self.page(id, "/references", query).await
+    }
+
+    /// Read one page of the asset collection at `suffix`.
+    ///
+    /// # Errors
+    /// Returns a Wyrd error when the server refuses the page or the request
+    /// fails.
+    ///
+    /// # Panics
+    /// Never in practice: a query of one optional string always URL-encodes.
+    async fn page<T: serde::de::DeserializeOwned>(
+        &self,
+        id: &AnalyticsAssetId,
+        suffix: &str,
+        query: &AssetPageQuery,
+    ) -> Result<T, WyrdError> {
+        let query = serde_urlencoded::to_string(query)
+            .expect("a page query of one optional string always URL-encodes");
         self.client
             .http
-            .request_json::<(), _>(Method::GET, &Self::path(id, "/references"), None)
+            .request_json::<(), _>(
+                Method::GET,
+                &Self::path(id, &format!("{suffix}?{query}")),
+                None,
+            )
             .await
     }
 

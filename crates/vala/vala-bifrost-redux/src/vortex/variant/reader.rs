@@ -5,13 +5,14 @@
 
 use std::any::Any;
 use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 use std::ops::BitAnd;
 use std::ops::BitOr;
 use std::ops::Range;
 use std::sync::Arc;
 
 use arrow_schema::DataType;
-use arrow_schema::Field;
+use arrow_schema::Field as ArrowField;
 use datafusion::functions_variant::get::VariantGetPath;
 use datafusion::functions_variant::get::VariantPathStep;
 use futures_util::FutureExt;
@@ -20,21 +21,29 @@ use vortex::array::IntoArray;
 use vortex::array::MaskFuture;
 use vortex::array::VortexSessionExecute;
 use vortex::array::arrays::ConstantArray;
+use vortex::array::arrays::StructArray;
 use vortex::array::builtins::ArrayBuiltins;
 use vortex::array::dtype::DType;
+use vortex::array::dtype::Field;
 use vortex::array::dtype::FieldMask;
+use vortex::array::dtype::FieldNames;
 use vortex::array::dtype::Nullability;
 use vortex::array::dtype::PType;
 use vortex::array::scalar::Scalar;
 use vortex::array::scalar_fn::builtin::boolean::Boolean;
 use vortex::array::scalar_fn::builtin::cast::Cast;
 use vortex::array::scalar_fn::builtin::compare::Compare;
+use vortex::array::scalar_fn::builtin::is_not_null::IsNotNull;
 use vortex::array::scalar_fn::builtin::literal::Literal;
+use vortex::array::scalar_fn::builtin::not::Not;
 use vortex::array::scalar_fn::builtin::operators::BooleanOperator;
+use vortex::array::scalar_fn::builtin::operators::CompareOperator;
 use vortex::array::validity::Validity;
 use vortex::arrow::ArrowSessionExt;
 use vortex::encodings::parquet_variant::ParquetVariant;
 use vortex::error::VortexResult;
+use vortex::error::vortex_bail;
+use vortex::error::vortex_err;
 use vortex::expr::ArrayExprExt;
 use vortex::expr::BoundExpression;
 use vortex::expr::Expression;
@@ -49,6 +58,8 @@ use vortex::expr::or;
 use vortex::expr::pack;
 use vortex::expr::root;
 use vortex::functions::between::Between;
+use vortex::functions::expr::is_null;
+use vortex::functions::is_null::IsNull;
 use vortex::functions::list_contains::ListContains;
 use vortex::functions::variant_get::VariantGet;
 use vortex::functions::variant_get::VariantPathElement;
@@ -67,6 +78,7 @@ use crate::vortex::variant::VALIDITY_SLOT;
 use crate::vortex::variant::VALUE_SLOT;
 use crate::vortex::variant::WyrdVariantLayout;
 use crate::vortex::variant::get::WyrdVariantGet;
+use crate::vortex::variant::get::path_keys;
 
 /// Reader for [`WyrdVariantLayout`].
 ///
@@ -117,6 +129,25 @@ impl Paths {
             Self::Fields(fields) => fields.get(name),
         }
     }
+}
+
+/// One shredded leaf below `typed_value`: its enclosing `{value?, typed_value}` struct path, its
+/// `typed_value` field path, optional path-local residual `value` field path, and leaf dtype.
+struct ShreddedLeaf {
+    struct_path: Vec<String>,
+    typed_path: Vec<String>,
+    residual_path: Option<Vec<String>>,
+    leaf_dtype: DType,
+}
+
+/// Rewritten Vortex expression over `typed_value` (with and without an outer validity wrapper)
+/// that is exact whenever every path-local residual in `residuals` is proven all-null on the
+/// evaluated row range.
+struct DirectTypedPlan {
+    expr_no_validity: Expression,
+    expr_with_validity: Expression,
+    residuals: Vec<Vec<String>>,
+    typed_paths: Paths,
 }
 
 impl VariantReader {
@@ -181,9 +212,9 @@ impl VariantReader {
     /// The Arrow type of the column's Parquet Variant storage, which is what DataFusion computes
     /// required storage paths against.
     fn storage_type(&self) -> VortexResult<DataType> {
-        let mut fields = vec![Field::new("metadata", DataType::BinaryView, false)];
+        let mut fields = vec![ArrowField::new("metadata", DataType::BinaryView, false)];
         if self.value.is_some() {
-            fields.push(Field::new("value", DataType::BinaryView, true));
+            fields.push(ArrowField::new("value", DataType::BinaryView, true));
         }
         if let Some(typed_value) = self.layout.typed_value() {
             fields.push(
@@ -195,7 +226,319 @@ impl VariantReader {
         Ok(DataType::Struct(fields.into()))
     }
 
+    /// Resolves `path` against `self.layout.typed_value()` when every key step is shredded as an
+    /// object down to the final key's `{value?, typed_value}` struct.
+    fn shredded_leaf(&self, path: &VariantGetPath) -> Option<ShreddedLeaf> {
+        let keys = path_keys(path)?;
+        let (last, parents) = keys.split_last()?;
+        let mut current = self.layout.typed_value()?.clone();
+        let mut prefix = Vec::with_capacity(keys.len() * 2);
+        for parent in parents {
+            let child = current.as_struct_fields_opt()?.field(parent)?;
+            current = child.as_struct_fields_opt()?.field("typed_value")?;
+            prefix.push((*parent).to_owned());
+            prefix.push("typed_value".to_owned());
+        }
+        let leaf_field = current.as_struct_fields_opt()?.field(last)?;
+        let leaf_struct = leaf_field.as_struct_fields_opt()?;
+        let leaf_dtype = leaf_struct.field("typed_value")?;
+        let has_residual = leaf_struct.find("value").is_some();
+        prefix.push((*last).to_owned());
+        let struct_path = prefix.clone();
+        let mut typed_path = prefix.clone();
+        typed_path.push("typed_value".to_owned());
+        let residual_path = has_residual.then(|| {
+            let mut residual = prefix;
+            residual.push("value".to_owned());
+            residual
+        });
+        Some(ShreddedLeaf {
+            struct_path,
+            typed_path,
+            residual_path,
+            leaf_dtype,
+        })
+    }
+
+    /// Attempts to rewrite `expr` so that every Variant access runs directly over shredded
+    /// `typed_value` leaves natively in Vortex without reading `metadata` or any residual `value`,
+    /// valid whenever every collected path-local residual is all-null on the evaluated range.
+    fn direct_typed_plan(&self, expr: &BoundExpression) -> Option<DirectTypedPlan> {
+        let mut residuals = BTreeSet::new();
+        let mut typed_paths = Paths::Fields(BTreeMap::new());
+        let no_validity_base = root();
+        let with_validity_base = get_item("typed", root());
+        let outer_valid = get_item("valid", root());
+
+        let (expr_no_validity, expr_with_validity) = self.rewrite_to_typed(
+            expr,
+            &no_validity_base,
+            &with_validity_base,
+            &outer_valid,
+            &mut residuals,
+            &mut typed_paths,
+        )?;
+        Some(DirectTypedPlan {
+            expr_no_validity,
+            expr_with_validity,
+            residuals: residuals.into_iter().collect(),
+            typed_paths,
+        })
+    }
+
+    /// Recursively rewrites `expr` into `(expr_no_validity, expr_with_validity)` over shredded
+    /// `typed_value` leaves, returning `None` if any sub-expression needs `metadata` or a residual
+    /// value.
+    fn rewrite_to_typed(
+        &self,
+        expr: &BoundExpression,
+        no_valid_base: &Expression,
+        with_valid_base: &Expression,
+        outer_valid: &Expression,
+        residuals: &mut BTreeSet<Vec<String>>,
+        typed_paths: &mut Paths,
+    ) -> Option<(Expression, Expression)> {
+        if expr.is_root() {
+            return None;
+        }
+        // `variant_get_text(root, path) IS NOT NULL` / `variant_get(root, path) IS NOT NULL`:
+        // - For `variant_get_text` (`text = true`), absent keys and JSON `null` both render as SQL
+        //   NULL, so when the path-local residual is all-null the predicate is
+        //   `is_not_null(masked_typed_leaf)`.
+        // - For `variant_get` (`text = false`), arrow-rs / DataFusion unshreds an absent shredded
+        //   field inside a valid object to `Variant::Null` (non-null Variant), so only outer SQL
+        //   NULL or a null ancestor struct produces SQL NULL: `is_not_null(masked_leaf_struct)`.
+        if expr.is::<IsNotNull>()
+            && let Some((path, text)) = extract_variant_get(expr.child(0))
+        {
+            let leaf = self.shredded_leaf(&path)?;
+            let target_path = if text {
+                if let Some(residual) = leaf.residual_path {
+                    residuals.insert(residual);
+                }
+                &leaf.typed_path
+            } else {
+                &leaf.struct_path
+            };
+            typed_paths.insert(&leaf.typed_path);
+            let a = is_not_null(field_expr_from(no_valid_base, target_path));
+            let b = is_not_null(mask(
+                field_expr_from(with_valid_base, target_path),
+                outer_valid.clone(),
+            ));
+            return Some((a, b));
+        }
+        // `variant_get_text(root, path) IS NULL` / `variant_get(root, path) IS NULL`
+        if expr.is::<IsNull>()
+            && let Some((path, text)) = extract_variant_get(expr.child(0))
+        {
+            let leaf = self.shredded_leaf(&path)?;
+            let target_path = if text {
+                if let Some(residual) = leaf.residual_path {
+                    residuals.insert(residual);
+                }
+                &leaf.typed_path
+            } else {
+                &leaf.struct_path
+            };
+            typed_paths.insert(&leaf.typed_path);
+            let a = is_null(field_expr_from(no_valid_base, target_path));
+            let b = is_null(mask(
+                field_expr_from(with_valid_base, target_path),
+                outer_valid.clone(),
+            ));
+            return Some((a, b));
+        }
+        // `CAST(variant_get_text(root, path) AS T)` for compatible shredded primitive/bool/utf8.
+        if let Some(target) = expr.as_opt::<Cast>()
+            && let Some((path, true)) = extract_variant_get(expr.child(0))
+        {
+            let leaf = self.shredded_leaf(&path)?;
+            if !direct_cast_compatible(&leaf.leaf_dtype, target) {
+                return None;
+            }
+            if let Some(residual) = leaf.residual_path {
+                residuals.insert(residual);
+            }
+            typed_paths.insert(&leaf.typed_path);
+            let a = cast(
+                field_expr_from(no_valid_base, &leaf.typed_path),
+                target.clone(),
+            );
+            let b = cast(
+                mask(
+                    field_expr_from(with_valid_base, &leaf.typed_path),
+                    outer_valid.clone(),
+                ),
+                target.clone(),
+            );
+            return Some((a, b));
+        }
+        // `variant_get_text(root, path)` over a shredded `Utf8` leaf.
+        if let Some((path, text)) = extract_variant_get(expr) {
+            if !text {
+                return None;
+            }
+            let leaf = self.shredded_leaf(&path)?;
+            if !matches!(leaf.leaf_dtype, DType::Utf8(_)) {
+                return None;
+            }
+            if let Some(residual) = leaf.residual_path {
+                residuals.insert(residual);
+            }
+            typed_paths.insert(&leaf.typed_path);
+            let target = DType::Utf8(Nullability::Nullable);
+            let a_leaf = field_expr_from(no_valid_base, &leaf.typed_path);
+            let a = if leaf.leaf_dtype == target {
+                a_leaf
+            } else {
+                cast(a_leaf, target.clone())
+            };
+            let b_leaf = mask(
+                field_expr_from(with_valid_base, &leaf.typed_path),
+                outer_valid.clone(),
+            );
+            let b = cast(b_leaf, target);
+            return Some((a, b));
+        }
+
+        let scalar_fn = expr.as_scalar()?;
+        let mut children_no_valid = Vec::with_capacity(expr.children().len());
+        let mut children_with_valid = Vec::with_capacity(expr.children().len());
+        for child in expr.children() {
+            let (a, b) = self.rewrite_to_typed(
+                child,
+                no_valid_base,
+                with_valid_base,
+                outer_valid,
+                residuals,
+                typed_paths,
+            )?;
+            children_no_valid.push(a);
+            children_with_valid.push(b);
+        }
+        let a = Expression::try_new(scalar_fn.clone(), children_no_valid).ok()?;
+        let b = Expression::try_new(scalar_fn.clone(), children_with_valid).ok()?;
+        Some((a, b))
+    }
+
+    /// Returns whether every path-local residual in `residuals` is proven all-null across
+    /// `row_range` using zone-map statistics alone (without reading residual data segments).
+    async fn residuals_all_null(
+        &self,
+        typed_value: &LayoutReaderRef,
+        row_range: &Range<u64>,
+        len: usize,
+        residuals: &[Vec<String>],
+    ) -> VortexResult<bool> {
+        for residual_path in residuals {
+            let pred = is_not_null(field_expr(residual_path)).bind(typed_value.dtype())?;
+            let mask = typed_value
+                .pruning_evaluation(row_range, &pred, Mask::new_true(len))?
+                .await?;
+            if !mask.all_false() {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// Returns whether the Variant column's outer row validity is proven all-true across `row_range`
+    /// without reading validity data segments.
+    async fn outer_validity_all_true(
+        &self,
+        row_range: &Range<u64>,
+        len: usize,
+    ) -> VortexResult<bool> {
+        let Some(validity) = &self.validity else {
+            return Ok(true);
+        };
+        if self.layout.null_count() == Some(0) {
+            return Ok(true);
+        }
+        let pred = compare(CompareOperator::Eq, root(), lit(false)).bind(validity.dtype())?;
+        let mask = validity
+            .pruning_evaluation(row_range, &pred, Mask::new_true(len))?
+            .await?;
+        Ok(mask.all_false())
+    }
+
+    /// Evaluates a verified [`DirectTypedPlan`] natively in Vortex over `typed_value` (and outer
+    /// `validity` only when outer nulls cannot be ruled out), skipping `metadata` and all residual
+    /// `value` reads and avoiding any Arrow round-trip.
+    async fn eval_direct_typed(
+        &self,
+        typed_value: &LayoutReaderRef,
+        row_range: &Range<u64>,
+        len: usize,
+        mask: MaskFuture,
+        plan: DirectTypedPlan,
+    ) -> VortexResult<vortex::array::ArrayRef> {
+        if self.outer_validity_all_true(row_range, len).await? {
+            let bound = plan.expr_no_validity.bind(typed_value.dtype())?;
+            return typed_value
+                .projection_evaluation(row_range, &bound, mask)?
+                .await;
+        }
+        let Some(validity) = &self.validity else {
+            let bound = plan.expr_no_validity.bind(typed_value.dtype())?;
+            return typed_value
+                .projection_evaluation(row_range, &bound, mask)?
+                .await;
+        };
+        let valid_fut = validity.projection_evaluation(
+            row_range,
+            &root().bind(validity.dtype())?,
+            mask.clone(),
+        )?;
+        let pruned_typed =
+            pruned(root(), typed_value.dtype(), &plan.typed_paths).bind(typed_value.dtype())?;
+        let typed_fut = typed_value.projection_evaluation(row_range, &pruned_typed, mask)?;
+        let (valid_arr, typed_arr) = try_join!(valid_fut, typed_fut)?;
+        let out_len = valid_arr.len();
+        let pair = StructArray::try_new(
+            FieldNames::from(["valid", "typed"]),
+            vec![valid_arr, typed_arr],
+            out_len,
+            Validity::NonNullable,
+        )?
+        .into_array();
+        let bound = plan.expr_with_validity.bind(pair.dtype())?;
+        pair.apply_bound(&bound)
+    }
+
     fn project(
+        &self,
+        row_range: &Range<u64>,
+        expr: &BoundExpression,
+        mask: MaskFuture,
+    ) -> VortexResult<ArrayFuture> {
+        if let (Some(typed_value), Some(plan)) = (&self.typed_value, self.direct_typed_plan(expr)) {
+            let row_range = row_range.clone();
+            let reader = self.clone();
+            let expr = expr.clone();
+            let typed_value = Arc::clone(typed_value);
+            return Ok(async move {
+                let len = usize::try_from(row_range.end - row_range.start)
+                    .map_err(|_| vortex_err!("Variant row range length exceeds usize"))?;
+                if reader
+                    .residuals_all_null(&typed_value, &row_range, len, &plan.residuals)
+                    .await?
+                {
+                    return reader
+                        .eval_direct_typed(&typed_value, &row_range, len, mask, plan)
+                        .await;
+                }
+                reader.project_full(&row_range, &expr, mask)?.await
+            }
+            .boxed());
+        }
+        self.project_full(row_range, expr, mask)
+    }
+
+    /// Standard Variant projection path: reads outer validity, `metadata`, and the storage paths
+    /// required by `expr`, then rebuilds a `ParquetVariant` and applies `expr`.
+    fn project_full(
         &self,
         row_range: &Range<u64>,
         expr: &BoundExpression,
@@ -282,47 +625,25 @@ impl VariantReader {
     ///
     /// Any cast targets `target.as_nullable()` so pruning evaluation over an all-null `typed_value`
     /// zone never fails on a non-nullable cast target.
-    fn typed_operand(&self, operand: &BoundExpression) -> Option<(Expression, Expression)> {
+    fn typed_operand(&self, operand: &BoundExpression) -> Option<(Expression, Option<Expression>)> {
         let (call, target) = match operand.as_opt::<Cast>() {
             Some(target) => (operand.child(0), Some(target)),
             None => (operand, None),
         };
-        let options = call
-            .as_opt::<WyrdVariantGet>()
-            .filter(|options| options.text() && call.child(0).is_root())?;
-        let stored = options
-            .path()
-            .text_stored_value(&self.storage_type().ok()?)?;
-        // Both paths start at the `typed_value` child, which the predicate is bound to.
-        let below_typed = |path: &[String]| {
-            let (first, rest) = path.split_first()?;
-            (first == "typed_value").then_some(rest.to_vec())
+        let (path, true) = extract_variant_get(call)? else {
+            return None;
         };
-        let (typed_path, residual_path) = (
-            below_typed(&stored.typed_path)?,
-            below_typed(&stored.residual_path)?,
-        );
-        let leaf = typed_path
-            .iter()
-            .try_fold(self.layout.typed_value()?.clone(), |dtype, name| {
-                dtype.as_struct_fields_opt()?.field(name.as_str())
-            })?;
-        let field = |path: &[String]| {
-            path.iter()
-                .fold(root(), |expr, name| get_item(name.as_str(), expr))
-        };
-        let typed = field(&typed_path);
-        let value = match (target, &leaf) {
+        let leaf = self.shredded_leaf(&path)?;
+        let typed = field_expr(&leaf.typed_path);
+        let value = match (target, &leaf.leaf_dtype) {
             (None, DType::Utf8(_)) => typed,
-            (Some(target @ DType::Primitive(to, _)), DType::Primitive(from, _))
-                if holds_every(*from, *to) =>
-            {
+            (Some(target), leaf_dtype) if direct_cast_compatible(leaf_dtype, target) => {
                 cast(typed, target.as_nullable())
             }
-            (Some(target @ DType::Bool(_)), DType::Bool(_)) => cast(typed, target.as_nullable()),
             _ => return None,
         };
-        Some((value, field(&residual_path)))
+        let residual = leaf.residual_path.as_deref().map(field_expr);
+        Some((value, residual))
     }
 
     /// `expr` as a leaf predicate over the `typed_value` child whose statistics prune as
@@ -333,6 +654,10 @@ impl VariantReader {
     /// the function returns the leaf as text, so each leaf predicate is guarded by
     /// `OR residual IS NOT NULL`, which a zone fails only when its residual is all null.
     fn typed_predicate(&self, expr: &BoundExpression) -> Option<Expression> {
+        let guard = |leaf_pred: Expression, residual: Option<Expression>| match residual {
+            Some(residual) => or(leaf_pred, is_not_null(residual)),
+            None => leaf_pred,
+        };
         if let Some(&operator) = expr.as_opt::<Compare>() {
             let (operand, operator, literal) = match (
                 expr.child(0).as_opt::<Literal>(),
@@ -343,21 +668,21 @@ impl VariantReader {
                 _ => return None,
             };
             let (value, residual) = self.typed_operand(operand)?;
-            return Some(or(
+            return Some(guard(
                 compare(operator, value, lit(literal.clone())),
-                is_not_null(residual),
+                residual,
             ));
         }
         if let Some(options) = expr.as_opt::<Between>() {
             let lower = expr.child(1).as_opt::<Literal>()?;
             let upper = expr.child(2).as_opt::<Literal>()?;
             let (value, residual) = self.typed_operand(expr.child(0))?;
-            return Some(or(
+            return Some(guard(
                 Between.new_expr(
                     options.clone(),
                     [value, lit(lower.clone()), lit(upper.clone())],
                 ),
-                is_not_null(residual),
+                residual,
             ));
         }
         if let Some(&options) = expr.as_opt::<ListContains>() {
@@ -367,12 +692,122 @@ impl VariantReader {
             }
             let list_expr = Expression::try_new(list.as_scalar()?.clone(), []).ok()?;
             let (value, residual) = self.typed_operand(expr.child(1))?;
-            return Some(or(
+            return Some(guard(
                 ListContains.new_expr(options, [list_expr, value]),
-                is_not_null(residual),
+                residual,
             ));
         }
         None
+    }
+
+    /// Evaluates zone-map pruning for `IS NOT NULL(target)` (or `NOT(IS NULL(target))`),
+    /// supporting the Variant root itself as well as `variant_get` and `variant_get_text` over
+    /// any shredded leaf.
+    fn prune_is_not_null(
+        &self,
+        row_range: &Range<u64>,
+        target: &BoundExpression,
+        mask: Mask,
+    ) -> VortexResult<MaskFuture> {
+        if target.is_root() {
+            return match &self.validity {
+                Some(validity) => validity.pruning_evaluation(
+                    row_range,
+                    &compare(CompareOperator::Eq, root(), lit(true)).bind(validity.dtype())?,
+                    mask,
+                ),
+                None => Ok(MaskFuture::ready(mask)),
+            };
+        }
+        let Some((path, text)) = extract_variant_get(target) else {
+            return Ok(MaskFuture::ready(mask));
+        };
+        let (Some(typed_value), Some(leaf)) = (&self.typed_value, self.shredded_leaf(&path)) else {
+            return Ok(MaskFuture::ready(mask));
+        };
+        let inner = if text {
+            let typed = field_expr(&leaf.typed_path);
+            let pred = match &leaf.residual_path {
+                Some(residual) => or(is_not_null(typed), is_not_null(field_expr(residual))),
+                None => is_not_null(typed),
+            };
+            typed_value.pruning_evaluation(
+                row_range,
+                &pred.bind(typed_value.dtype())?,
+                mask.clone(),
+            )?
+        } else {
+            // For `variant_get`, an absent shredded key in a valid object yields `Variant::Null`
+            // (non-null Variant), so only null ancestor structs or outer SQL NULLs prune.
+            MaskFuture::ready(mask.clone())
+        };
+        match &self.validity {
+            Some(validity) if self.layout.null_count() != Some(0) => {
+                let outer = validity.pruning_evaluation(
+                    row_range,
+                    &compare(CompareOperator::Eq, root(), lit(true)).bind(validity.dtype())?,
+                    mask.clone(),
+                )?;
+                Ok(MaskFuture::new(mask.len(), async move {
+                    let (outer, inner) = try_join!(outer, inner)?;
+                    Ok(outer.bitand(&inner))
+                }))
+            }
+            _ => Ok(inner),
+        }
+    }
+
+    /// Evaluates zone-map pruning for `IS NULL(target)` (or `NOT(IS NOT NULL(target))`),
+    /// supporting the Variant root itself as well as `variant_get` and `variant_get_text` over
+    /// any shredded leaf.
+    ///
+    /// A zone is pruned only when every outer row is non-null AND the shredded target (`typed_value`
+    /// for `variant_get_text`, or the leaf struct for `variant_get`) is non-null for every row in
+    /// the zone.
+    fn prune_is_null(
+        &self,
+        row_range: &Range<u64>,
+        target: &BoundExpression,
+        mask: Mask,
+    ) -> VortexResult<MaskFuture> {
+        if target.is_root() {
+            return match &self.validity {
+                Some(validity) => validity.pruning_evaluation(
+                    row_range,
+                    &compare(CompareOperator::Eq, root(), lit(false)).bind(validity.dtype())?,
+                    mask,
+                ),
+                None => Ok(MaskFuture::ready(Mask::new_false(mask.len()))),
+            };
+        }
+        let Some((path, _text)) = extract_variant_get(target) else {
+            return Ok(MaskFuture::ready(mask));
+        };
+        let (Some(typed_value), Some(leaf)) = (&self.typed_value, self.shredded_leaf(&path)) else {
+            return Ok(MaskFuture::ready(mask));
+        };
+        // A zone where every row has a non-null shredded `typed_value` leaf (and non-null outer
+        // validity) is guaranteed non-null for both `variant_get` and `variant_get_text`.
+        let typed = field_expr(&leaf.typed_path);
+        let inner = typed_value.pruning_evaluation(
+            row_range,
+            &is_null(typed).bind(typed_value.dtype())?,
+            mask.clone(),
+        )?;
+        match &self.validity {
+            Some(validity) if self.layout.null_count() != Some(0) => {
+                let outer = validity.pruning_evaluation(
+                    row_range,
+                    &compare(CompareOperator::Eq, root(), lit(false)).bind(validity.dtype())?,
+                    mask.clone(),
+                )?;
+                Ok(MaskFuture::new(mask.len(), async move {
+                    let (outer, inner) = try_join!(outer, inner)?;
+                    Ok(outer.bitor(&inner))
+                }))
+            }
+            _ => Ok(inner),
+        }
     }
 
     fn children(&self) -> impl Iterator<Item = &LayoutReaderRef> {
@@ -382,6 +817,55 @@ impl VariantReader {
             .chain(self.value.iter())
             .chain(self.typed_value.iter())
     }
+}
+
+/// Builds nested `get_item` projections along `path` starting from `root()`.
+fn field_expr(path: &[String]) -> Expression {
+    field_expr_from(&root(), path)
+}
+
+/// Builds nested `get_item` projections along `path` starting from `base`.
+fn field_expr_from(base: &Expression, path: &[String]) -> Expression {
+    path.iter()
+        .fold(base.clone(), |expr, name| get_item(name.as_str(), expr))
+}
+
+/// Whether `CAST(variant_get_text(root, path) AS target)` over a shredded leaf of `leaf_dtype`
+/// (with all-null residual) is equivalent to `CAST(leaf AS target)` in Vortex.
+fn direct_cast_compatible(leaf_dtype: &DType, target: &DType) -> bool {
+    match (target, leaf_dtype) {
+        (DType::Primitive(to, _), DType::Primitive(from, _)) => holds_every(*from, *to),
+        (DType::Bool(_), DType::Bool(_)) | (DType::Utf8(_), DType::Utf8(_)) => true,
+        _ => false,
+    }
+}
+
+/// Extracts `(path, text)` if `expr` is a literal-path [`WyrdVariantGet`] or Vortex
+/// [`VariantGet`] directly over `root()`.
+fn extract_variant_get(expr: &BoundExpression) -> Option<(VariantGetPath, bool)> {
+    if !expr
+        .children()
+        .first()
+        .is_some_and(BoundExpression::is_root)
+    {
+        return None;
+    }
+    if let Some(options) = expr.as_opt::<WyrdVariantGet>() {
+        return Some((options.path().clone(), options.text()));
+    }
+    let options = expr.as_opt::<VariantGet>()?;
+    let steps = options
+        .path()
+        .elements()
+        .iter()
+        .map(|element| match element {
+            VariantPathElement::Field(key) => Some(VariantPathStep::Key(key.to_string())),
+            VariantPathElement::Index(index) => {
+                i64::try_from(*index).ok().map(VariantPathStep::Index)
+            }
+        })
+        .collect::<Option<Vec<_>>>()?;
+    Some((VariantGetPath::new(steps)?, false))
 }
 
 /// Whether integer type `to` holds every value of integer type `from`.
@@ -403,38 +887,11 @@ fn collect_paths(expr: &BoundExpression, storage: &DataType, paths: &mut Paths) 
         paths.insert(&[]);
         return;
     }
-    if expr
-        .children()
-        .first()
-        .is_some_and(BoundExpression::is_root)
-    {
-        let path = if let Some(options) = expr.as_opt::<WyrdVariantGet>() {
-            Some(options.path().clone())
-        } else {
-            expr.as_opt::<VariantGet>().and_then(|options| {
-                VariantGetPath::new(
-                    options
-                        .path()
-                        .elements()
-                        .iter()
-                        .map(|element| match element {
-                            VariantPathElement::Field(key) => {
-                                Some(VariantPathStep::Key(key.to_string()))
-                            }
-                            VariantPathElement::Index(index) => {
-                                i64::try_from(*index).ok().map(VariantPathStep::Index)
-                            }
-                        })
-                        .collect::<Option<_>>()?,
-                )
-            })
-        };
-        if let Some(path) = path {
-            for required in path.required_storage_paths(storage) {
-                paths.insert(&required);
-            }
-            return;
+    if let Some((path, _text)) = extract_variant_get(expr) {
+        for required in path.required_storage_paths(storage) {
+            paths.insert(&required);
         }
+        return;
     }
     for child in expr.children() {
         collect_paths(child, storage, paths);
@@ -490,9 +947,40 @@ impl LayoutReader for VariantReader {
         split_range: &SplitRange,
         splits: &mut RowSplits,
     ) -> VortexResult<()> {
-        // Every child shares the Variant's row space.
-        for child in self.children() {
-            child.register_splits(field_mask, split_range, splits)?;
+        if field_mask.is_empty() {
+            return Ok(());
+        }
+        if field_mask.iter().any(FieldMask::matches_all) {
+            for child in self.children() {
+                child.register_splits(&[FieldMask::All], split_range, splits)?;
+            }
+            return Ok(());
+        }
+        if field_mask.iter().any(FieldMask::matches_root) {
+            if let Some(validity) = &self.validity {
+                validity.register_splits(&[FieldMask::All], split_range, splits)?;
+            } else {
+                splits.push(split_range.root_row_range().end);
+            }
+        }
+        for mask in field_mask {
+            let Some(field) = mask.starting_field()? else {
+                continue;
+            };
+            let Field::Name(name) = field else {
+                vortex_bail!("Expected Variant child field name, got {field:?}");
+            };
+            let child = match name.as_ref() {
+                "validity" => self.validity.as_ref(),
+                "metadata" => Some(&self.metadata),
+                "value" => self.value.as_ref(),
+                "typed_value" => self.typed_value.as_ref(),
+                other => vortex_bail!("Unknown Variant child field: {other}"),
+            };
+            if let Some(child) = child {
+                let stepped = mask.clone().step_into()?;
+                child.register_splits(&[stepped], split_range, splits)?;
+            }
         }
         Ok(())
     }
@@ -518,6 +1006,22 @@ impl LayoutReader for VariantReader {
                     lhs.bitor(&rhs)
                 })
             }));
+        }
+
+        if expr.is::<IsNotNull>() {
+            return self.prune_is_not_null(row_range, expr.child(0), mask);
+        }
+        if expr.is::<IsNull>() {
+            return self.prune_is_null(row_range, expr.child(0), mask);
+        }
+        if expr.is::<Not>() {
+            let inner = expr.child(0);
+            if inner.is::<IsNull>() {
+                return self.prune_is_not_null(row_range, inner.child(0), mask);
+            }
+            if inner.is::<IsNotNull>() {
+                return self.prune_is_null(row_range, inner.child(0), mask);
+            }
         }
 
         // Only a predicate over a shredded leaf's stored value has statistics; the children's

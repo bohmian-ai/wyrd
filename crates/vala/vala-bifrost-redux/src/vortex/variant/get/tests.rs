@@ -415,3 +415,190 @@ async fn test_variant_get_projection_reads_only_the_selected_shredded_key() -> T
     }
     Ok(())
 }
+
+/// For a shredded key whose path-local residual `value` is all-null (`region`), both
+/// `attributes ->> 'region' = 'us-east-1'` and `attributes -> 'region' IS NOT NULL` skip
+/// `metadata`, root residual `value`, and sibling shredded leaves completely, while mixed-type,
+/// long-tail `custom.*`, JSON `null`, SQL `NULL`, absent-key, and nested list queries match
+/// DataFusion exactly.
+#[tokio::test]
+async fn test_all_null_residual_skips_metadata_and_matches_datafusion() -> TestResult {
+    // Use 50_000 rows with 64-byte hashes in `custom.tag` so the root residual `value` exceeds
+    // object_store's range-coalescing gap between `validity` and `typed_value.region`.
+    let rows = 50_000_i64;
+    let hash = |row: i64, salt: u8| {
+        hex::encode(blake3::hash(&[&row.to_le_bytes()[..], &[salt]].concat()).as_bytes())
+    };
+    let json: ArrowArrayRef = Arc::new(StringArray::from((0..rows).map(|row| {
+        if row % 10_000 == 0 {
+            return None;
+        }
+        let region = match row % 4 {
+            0 => r#""us-east-1""#,
+            1 => r#""eu-west-1""#,
+            2 => r#""us-west-2""#,
+            _ => "",
+        };
+        let region_field = if region.is_empty() {
+            String::new()
+        } else {
+            format!(r#""region":{region},"#)
+        };
+        let mixed = match row % 5 {
+            0 => r#""mixed":null"#.to_owned(),
+            1 => r#""mixed":"text""#.to_owned(),
+            _ => format!(r#""mixed":{row}"#),
+        };
+        Some(format!(
+            r#"{{{region_field}{mixed},"sibling":"{}","custom.tag":"{}","arr":[1,{{"k":{row}}}]}}"#,
+            hash(row, 0),
+            hash(row, 1),
+        ))
+    }).collect::<Vec<_>>()));
+    let shredding = DataType::Struct(
+        vec![
+            Field::new("region", DataType::Utf8, true),
+            Field::new("mixed", DataType::Int64, true),
+            Field::new("sibling", DataType::Utf8, true),
+        ]
+        .into(),
+    );
+    let variant = parquet_variant_compute::shred_variant(
+        &parquet_variant_compute::json_to_variant(&json)?,
+        &shredding,
+    )?;
+    let batch = RecordBatch::try_new(
+        Arc::new(Schema::new(vec![variant.field("v")])),
+        vec![ArrowArrayRef::from(variant)],
+    )?;
+    let file = Bytes::from(crate::vortex::tests::write_sealed(
+        &batch,
+        &[],
+        wyrd_spec::DataTenantId::new_v7(),
+    ));
+    let metadata_ranges = payload_ranges(&file, &["v", "metadata"]);
+    let root_value_ranges = payload_ranges(&file, &["v", "value"]);
+    let region_typed_ranges = payload_ranges(&file, &["v", "typed_value", "region", "typed_value"]);
+    let sibling_ranges = payload_ranges(&file, &["v", "typed_value", "sibling"]);
+    assert!(
+        !metadata_ranges.is_empty()
+            && !root_value_ranges.is_empty()
+            && !region_typed_ranges.is_empty()
+            && !sibling_ranges.is_empty(),
+        "every storage path precedes the footer"
+    );
+
+    let run_query = |filter: Expr, projection: Vec<Expr>| {
+        let file = file.clone();
+        let batch = batch.clone();
+        async move {
+            let log = Arc::new(ReadLog::default());
+            let store = Arc::new(LoggedStore {
+                inner: Arc::new(InMemory::new()),
+                log: Arc::clone(&log),
+            });
+            store
+                .put(&Path::from("files/variant.vortex"), file.clone().into())
+                .await?;
+            let ctx = SessionContext::new();
+            let url = ListingTableUrl::parse("memory:///files/")?;
+            ctx.runtime_env()
+                .register_object_store(url.object_store().as_ref(), store);
+            let session = session()?;
+            let mut options = VortexTableOptions::default();
+            options.projection_pushdown = true;
+            let format = VortexFormat::new_with_options(session.clone(), options)
+                .with_expression_converter(expression_converter(&session));
+            let config = ListingTableConfig::new(url)
+                .with_listing_options(
+                    ListingOptions::new(Arc::new(format)).with_file_extension("vortex"),
+                )
+                .with_schema(batch.schema());
+            let provider = Arc::new(ListingTable::try_new(config)?);
+
+            let vortex = ctx
+                .read_table(provider)?
+                .filter(filter.clone())?
+                .select(projection.clone())?
+                .collect()
+                .await?;
+            let expected = ctx
+                .read_batch(batch)?
+                .filter(filter)?
+                .select(projection)?
+                .collect()
+                .await?;
+            assert_eq!(
+                pretty_format_batches(&vortex)?.to_string(),
+                pretty_format_batches(&expected)?.to_string(),
+            );
+            Ok::<_, Box<dyn Error>>(log.ranges(file.len() as u64))
+        }
+    };
+
+    // 1. Shredded all-null-residual equality filter + text projection skips metadata, root value,
+    //    and sibling leaves completely.
+    let reads = run_query(
+        variant_get(true, vec![lit("region")]).eq(lit("us-east-1")),
+        vec![variant_get(true, vec![lit("region")]).alias("region")],
+    )
+    .await?;
+    assert!(
+        overlaps(&reads, &region_typed_ranges),
+        "reads region typed_value"
+    );
+    assert!(
+        !overlaps(&reads, &metadata_ranges),
+        "all-null residual path must skip metadata"
+    );
+    assert!(
+        !overlaps(&reads, &root_value_ranges),
+        "all-null residual path must skip root residual value"
+    );
+    assert!(
+        !overlaps(&reads, &sibling_ranges),
+        "all-null residual path must skip sibling typed leaves"
+    );
+
+    // 2. Shredded all-null-residual `variant_get IS NOT NULL` skips metadata, root value, and
+    //    sibling leaves completely.
+    let reads = run_query(
+        variant_get(false, vec![lit("region")]).is_not_null(),
+        vec![variant_get(true, vec![lit("region")]).alias("region")],
+    )
+    .await?;
+    assert!(
+        overlaps(&reads, &region_typed_ranges),
+        "reads region typed_value"
+    );
+    assert!(
+        !overlaps(&reads, &metadata_ranges),
+        "variant_get IS NOT NULL with all-null residual must skip metadata"
+    );
+    assert!(
+        !overlaps(&reads, &root_value_ranges),
+        "variant_get IS NOT NULL with all-null residual must skip root residual value"
+    );
+    assert!(
+        !overlaps(&reads, &sibling_ranges),
+        "variant_get IS NOT NULL with all-null residual must skip sibling typed leaves"
+    );
+
+    // 3. Mixed-type + JSON null (`mixed`), long-tail (`custom.tag`), and nested list (`arr[1].k`)
+    //    match DataFusion reference exactly.
+    let _ = run_query(
+        variant_get(false, vec![lit("mixed")]).is_not_null(),
+        vec![
+            variant_get(true, vec![lit("mixed")]).alias("mixed_text"),
+            variant_get(true, vec![lit("custom.tag")]).alias("custom_tag"),
+            variant_get(true, vec![lit("arr"), lit(1i64), lit("k")]).alias("arr_k"),
+        ],
+    )
+    .await?;
+    let _ = run_query(
+        variant_get(true, vec![lit("mixed")]).is_not_null(),
+        vec![variant_get(true, vec![lit("mixed")]).alias("mixed_text")],
+    )
+    .await?;
+    Ok(())
+}

@@ -7334,10 +7334,18 @@ async fn measured_capacity_refusal_clears_after_explicit_deletion() {
     assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
     assert!(!root.join(&stored).exists());
     wait_file_unserved(server, &file).await;
-    server
-        .reconcile_storage_for_test()
+    {
+        let now = chrono::Utc::now();
+        let hour = chrono::DurationRound::duration_trunc(now, chrono::TimeDelta::hours(1))
+            .unwrap_or(now);
+        wyrd_server::components::storage::reconciler::StorageReconciler::new(
+            server.state().clone(),
+            server.operator_pool(),
+        )
+        .reconcile_tenant(tenant, hour, now)
         .await
         .expect("storage reconciler refreshes summary after deletion");
+    }
     plan_until(server, &prompt.jwt, b"next File", true).await;
     assert!(
         root.join(&card_path).exists(),

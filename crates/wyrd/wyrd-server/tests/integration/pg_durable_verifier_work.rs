@@ -843,10 +843,18 @@ async fn server_produced_files_are_reclaimed_by_explicit_deletion() {
         used - report.len() as u64,
         "only the confirmed deletion leaves the measurement"
     );
-    server
-        .reconcile_storage_for_test()
+    {
+        let now = chrono::Utc::now();
+        let hour = chrono::DurationRound::duration_trunc(now, chrono::TimeDelta::hours(1))
+            .unwrap_or(now);
+        wyrd_server::components::storage::reconciler::StorageReconciler::new(
+            server.state().clone(),
+            server.operator_pool(),
+        )
+        .reconcile_tenant(tenant, hour, now)
         .await
         .expect("storage reconciler refreshes summary after deletion");
+    }
     plan_until(server, &editor, b"next File", true).await;
 
     leased

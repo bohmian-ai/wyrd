@@ -617,9 +617,12 @@ async fn startup_refresh_measures_budget_tenants_and_the_cache_follows_changes()
             .collect::<std::collections::HashMap<_, _>>()
     };
     let configured = entries(configuring.operator_pool()).await;
+    let configured_entry = &configured[&tenant_id.as_uuid()];
     assert!(
-        configured[&tenant_id.as_uuid()].has_budget
-            && configured[&tenant_id.as_uuid()].snapshot.is_none(),
+        configured_entry.has_budget
+            && configured_entry.ingress_day_measured_at.is_none()
+            && configured_entry.ingress_month_measured_at.is_none()
+            && configured_entry.storage_measured_at.is_none(),
         "the in-process server runs no refresh, so the budget starts unmeasured"
     );
 
@@ -690,7 +693,10 @@ async fn startup_refresh_measures_budget_tenants_and_the_cache_follows_changes()
     );
     let idle = &entries(srv.operator_pool()).await[&idle.as_uuid()];
     assert!(
-        !idle.has_budget && idle.snapshot.is_none(),
+        !idle.has_budget
+            && idle.ingress_day_measured_at.is_none()
+            && idle.ingress_month_measured_at.is_none()
+            && idle.storage_measured_at.is_none(),
         "an unbudgeted tenant is never measured"
     );
 

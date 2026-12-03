@@ -136,7 +136,9 @@ impl TenantBudgets {
             measured_at,
             provisional: false,
         });
-        let snapshot = if ingress_day.is_some() || ingress_month.is_some() || storage.is_some() {
+        let snapshot = if row.has_budget
+            && (ingress_day.is_some() || ingress_month.is_some() || storage.is_some())
+        {
             Some(TenantPolicySnapshotV1 {
                 policy_revision: revision,
                 meter_version: USAGE_METER_VERSION,

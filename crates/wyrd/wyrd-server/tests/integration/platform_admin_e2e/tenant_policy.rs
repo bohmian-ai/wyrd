@@ -574,13 +574,22 @@ async fn startup_refresh_measures_budget_tenants_and_the_cache_follows_changes()
         .await
         .expect("an unbudgeted tenant seeds");
     let admin = user(&configuring, "budget-admin", &["admin"]).await;
+    let evidence_path = tenant_path::evidence(
+        tenant_id,
+        &Sha256Hex::new(&"cd".repeat(32)).expect("a canonical digest"),
+        &UploadId::from_uuid(Uuid::now_v7()),
+    );
+    let wyrd_storage::settings::BackendConfig::Local { root } =
+        configuring.state().storage.backend_config()
+    else {
+        panic!("test server must use local storage backend");
+    };
+    let full = root.join(evidence_path.full.as_str());
+    std::fs::create_dir_all(full.parent().expect("parent dir")).expect("creates parent dir");
+    std::fs::write(&full, vec![b'x'; 2_048]).expect("writes standalone object");
     configuring
         .record_object_for_test(
-            &tenant_path::evidence(
-                tenant_id,
-                &Sha256Hex::new(&"cd".repeat(32)).expect("a canonical digest"),
-                &UploadId::from_uuid(Uuid::now_v7()),
-            ),
+            &evidence_path,
             ObjectState::Completed,
             2_048,
             ObjectDetail {
@@ -677,11 +686,9 @@ async fn startup_refresh_measures_budget_tenants_and_the_cache_follows_changes()
         storage.standalone_bytes, standalone,
         "the budget measures the inventory's standalone bytes"
     );
-    let day = snapshot.ingress_day.as_ref().expect("the day is measured");
-    assert!(day.from <= now && now < day.to && day.provisional);
     assert!(
-        snapshot.ingress_month.is_some(),
-        "the month is measured alongside"
+        snapshot.ingress_day.is_none() && snapshot.ingress_month.is_none(),
+        "a tenant with no recorded ingress keeps its ingress slots unknown, never zero"
     );
     assert_eq!(
         after.decide(BudgetedResource::ObjectStorage, now),
@@ -689,15 +696,23 @@ async fn startup_refresh_measures_budget_tenants_and_the_cache_follows_changes()
     );
     assert_eq!(
         after.decide(BudgetedResource::BifrostIngress, now),
-        BudgetDecision::Within
+        BudgetDecision::NotMeasured
     );
-    let idle = &entries(srv.operator_pool()).await[&idle.as_uuid()];
+    let idle_entry = &entries(srv.operator_pool()).await[&idle.as_uuid()];
     assert!(
-        !idle.has_budget
-            && idle.ingress_day_measured_at.is_none()
-            && idle.ingress_month_measured_at.is_none()
-            && idle.storage_measured_at.is_none(),
-        "an unbudgeted tenant is never measured"
+        !idle_entry.has_budget
+            && idle_entry.ingress_day_measured_at.is_none()
+            && idle_entry.ingress_month_measured_at.is_none(),
+        "an unbudgeted tenant carries no budget and no ingress measurement"
+    );
+    let idle_budgets = cache
+        .budgets(&operator_pool, idle)
+        .await
+        .expect("idle budgets read")
+        .expect("idle tenant exists");
+    assert!(
+        !idle_budgets.has_budget() && idle_budgets.snapshot.is_none(),
+        "an unbudgeted tenant never builds a budget snapshot"
     );
 
     let admin = user(&srv, "budget-disabler", &["admin"]).await;

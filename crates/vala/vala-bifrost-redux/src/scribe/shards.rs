@@ -8569,9 +8569,15 @@ mod tests {
                     DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())),
                     false,
                 ),
+                Field::new(
+                    "wyrd_ingested_at",
+                    DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())),
+                    false,
+                ),
             ])),
             vec![
                 Arc::new(Int64Array::from(vec![1_i64])),
+                Arc::new(TimestampMicrosecondArray::from(vec![event_micros]).with_timezone("UTC")),
                 Arc::new(TimestampMicrosecondArray::from(vec![event_micros]).with_timezone("UTC")),
             ],
         )
@@ -9497,10 +9503,19 @@ mod tests {
                     DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())),
                     false,
                 ),
+                Field::new(
+                    "wyrd_ingested_at",
+                    DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())),
+                    false,
+                ),
                 wyrd_types::variant::variant_field("attrs", true),
             ])),
             vec![
                 Arc::new(Int64Array::from_iter_values(0..rows)),
+                Arc::new(
+                    TimestampMicrosecondArray::from(vec![event_micros; json.len()])
+                        .with_timezone("UTC"),
+                ),
                 Arc::new(
                     TimestampMicrosecondArray::from(vec![event_micros; json.len()])
                         .with_timezone("UTC"),
@@ -10190,6 +10205,7 @@ mod tests {
             vec![
                 Arc::new(Int64Array::from(vec![2_i64])),
                 Arc::clone(original.column(1)),
+                Arc::clone(original.column(2)),
             ],
         )
         .expect("contradictory rows");
@@ -12185,6 +12201,7 @@ mod tests {
             owner_prepared_batch().schema(),
             vec![
                 Arc::new(Int64Array::from(values)),
+                Arc::new(TimestampMicrosecondArray::from(times.clone()).with_timezone("UTC")),
                 Arc::new(TimestampMicrosecondArray::from(times).with_timezone("UTC")),
             ],
         )

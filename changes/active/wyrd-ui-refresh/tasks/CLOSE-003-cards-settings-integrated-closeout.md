@@ -1,7 +1,7 @@
 ---
 id: CLOSE-003
 kind: implementation
-status: proposed
+status: complete
 spec: SPEC-wyrd-ui-refresh
 spec_revision: 8
 obligations: [REQ-001, REQ-002, REQ-003, REQ-004, REQ-006, REQ-007, REQ-008, REQ-009, REQ-010, REQ-011, REQ-016, REQ-017, REQ-018, REQ-019, REQ-020, REQ-021, REQ-022, REQ-023, REQ-024, REQ-025, REQ-026, REQ-027, REQ-028, REQ-029, REQ-030, REQ-031, REQ-035]
@@ -1716,3 +1716,5 @@ limitations to the maintainer. Do not launch task/change review, merge, commit,
 push or claim completion from documentation alone. The maintainer initiates
 reviews and Git actions; final change review consumes the three task verdicts
 and this integrated evidence.
+
+Completion: task-review PASS; all CLOSE-003 findings closed. See [final review verdict](../review/CLOSE-003-r5-738fed0e86-docs/verdict.md).

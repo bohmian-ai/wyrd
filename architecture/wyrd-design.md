@@ -1378,10 +1378,11 @@ enterprise billing owns agreements, invoices and payments.
   (12 fractional digits, truncated). An unpriced category is zero; a charge
   whose usage is not completely measured is `null`, and so is the total.
 - **Serving snapshot.** `TenantPolicySnapshot` (`schema_version` `"1"`) is
-  derived, rebuildable state. It holds the policy revision it was calculated
-  for, the meter version, and optional current-day ingress, current-month
-  ingress and current-storage slots. It has no history, and a missing slot is
-  unknown, never zero.
+  derived, rebuildable state assembled on read from the tenant's effective
+  policy revision and live PostgreSQL budget tables. It carries the effective
+  policy revision, the meter version, and optional current-day ingress,
+  current-month ingress and current-storage slots with their real source
+  timestamps. It has no history, and a missing slot is unknown, never zero.
 
 Documents decode with unknown fields refused. `TenantPolicyDocument::validate`
 refuses an out-of-range horizon, a duplicated retention table, and any Gateway
@@ -1403,21 +1404,28 @@ the operator rules, retention ceilings included, at
 one new effective revision; a stale expected revision is refused with 409 and
 changes nothing.
 
-Each replica caches tenants' rules and published snapshot lazily. A hit
-issues no SQL; concurrent misses share one read; a committed change hints the
-tenant on `wyrd_tenant_policy`, and the replica re-reads hinted tenants in
-one batched statement. A background refresh claims due budget tenants from
-their scheduling rows under a lease, measures them from PostgreSQL control-plane
-state with zero Oracle queries—reading real-time per-server ingress sums from
+Each replica caches tenants' effective rules and derived serving snapshot
+lazily. A cache hit answers budget admission with no SQL; concurrent misses
+share one bounded PostgreSQL read (`tenant_policy_entries`) that joins
+`wyrd.tenant_policies` with live active-period per-server ingress sums from
 `wyrd.tenant_ingress_budget_usage` (synced every 5–10s from each pod's
 in-memory Scribe acceptance counter) and current reconciled standalone bytes
 from `wyrd.tenant_storage_summary` (written solely by the hourly storage
-reconciler)—and publishes their snapshots in bulk under their live claim on the
-still-effective revision; a stale result is discarded without holding back the
-others. A measurement counts only inside its own period and within its
-per-resource staleness TTL (5 minutes for `bifrost_ingress`, 2 hours for
-`object_storage`), after which an expired slot becomes unmeasured and emits a
-staleness metric rather than enforcing stale values indefinitely.
+reconciler), with zero Oracle queries. Committed policy updates or deletions,
+storage summary updates, and ingress syncs that change a budgeted tenant's
+synced bytes hint the tenant on `wyrd_tenant_policy` (unchanged ingress
+heartbeats update freshness without emitting a hint). Each replica's listener
+marks hinted cached tenants dirty; a bounded background pull re-reads dirty
+tenants in batches (up to 256 every second) using the same single combined
+query, and a 60-second fallback reconciliation marks every cached tenant dirty
+so a dropped hint heals without reviving evicted entries or overwriting a newer
+fill. Because budget admission reads cached rules and synced control-plane
+totals, `reject` budgets are enforced eventually across replicas. Each slot
+carries its real source timestamp (`updated_at` for ingress, `measured_at` for
+storage), remains absent when unmeasured, and counts only inside its own period
+and within its per-resource staleness TTL (5 minutes for `bifrost_ingress`, 2
+hours for `object_storage`), after which an expired slot becomes unmeasured and
+emits a staleness metric rather than enforcing stale values indefinitely.
 
 #### Request correlator — `Wyrd-Request-Id`
 

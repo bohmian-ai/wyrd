@@ -1031,6 +1031,7 @@ impl WyrdTestServer {
                 .await;
             self.bifrost_settled = true;
         }
+        self.inner.state.postgres.close().await;
         outcome
     }
 

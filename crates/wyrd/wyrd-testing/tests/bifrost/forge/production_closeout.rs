@@ -2866,11 +2866,13 @@ async fn restart_recovers_hot_promotion_with_empty_schedule() {
         Some(1),
         "the recovered promotion is the only counted commit"
     );
-    // The stopping leader's drain sealed the tenant's audit_log and
-    // storage.objects rows, so the new term's sweep may promote that debt
-    // too; neither uses a rewrite setting.
+    // The stopping leader's drain sealed the tenant's engine-owned tables
+    // (audit_log, usage_hourly, storage_hourly, storage.objects), so the new
+    // term's sweep may promote that debt too; none uses a rewrite setting.
     let debt = [
         (BifrostNamespace::Audit, "audit_log"),
+        (BifrostNamespace::Audit, "usage_hourly"),
+        (BifrostNamespace::Audit, "storage_hourly"),
         (BifrostNamespace::Storage, "objects"),
     ]
     .into_iter()

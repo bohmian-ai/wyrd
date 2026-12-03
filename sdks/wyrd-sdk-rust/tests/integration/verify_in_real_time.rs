@@ -3214,10 +3214,10 @@ async fn grouped_executions_include_late_evidence() {
     assistant.deployment.shutdown().await;
 }
 
-/// Scribe outbox capacity of the staging-pressure story: the smallest a
-/// server boots with. Its reserved three quarters, 20 writes, is what
-/// verifier calls may hold.
-const STAGING_CAPACITY: usize = 27;
+/// Scribe outbox capacity of the staging-pressure story: the smallest even
+/// reserved-share capacity a server boots with. Its reserved three quarters,
+/// 22 writes, is what verifier calls may hold.
+const STAGING_CAPACITY: usize = 30;
 
 /// Direct judgments that hold the whole reserved share, an inputs and a
 /// result write each. The server's own background writes, such as object

@@ -1047,7 +1047,7 @@ test("grouped conversations coexist with drift", async ({ server, state: drift }
 });
 
 /** Scribe outbox capacity of the staging-pressure story: the smallest a server boots with. Its reserved three quarters, 20 writes, is what verifier calls may hold. */
-const STAGING_CAPACITY = 27;
+const STAGING_CAPACITY = 30;
 
 /** Direct judgments that hold the whole reserved share, an inputs and a result write each. The server's own background writes, such as object inventory records, also reserve from the share while staged, so a judgment refused before the burst is complete is retried after they drain; once the burst holds every slot, no other call can fit. */
 const STAGING_BURST = Math.floor((STAGING_CAPACITY * 3) / 4 / 2);

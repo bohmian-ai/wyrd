@@ -23,7 +23,6 @@ use vala_sql::row_types::forge_tasks::{
     ForgeTaskClaim, ForgeTaskStrategy, ForgeTaskTableIdentity, NewForgeTask,
 };
 use vala_sql::row_types::oracle_reader_authority::TableAuthorityIdentity;
-use wyrd_spec::storage::ObjectState;
 
 use super::snapshot_expiration::{
     ExpirableTable, expirable_table, object_exists, seed_ready_expiry_task,
@@ -615,24 +614,13 @@ async fn candidate_preparation_releases_sql_and_blocks_active_reads_and_competin
             "every prepared candidate is gone"
         );
     }
-    let mut deleted: Vec<_> = recorded
-        .facts()
-        .into_iter()
-        .filter(|(tenant, fact)| {
-            *tenant == table.fixture.tenant && fact.state == ObjectState::Deleted
-        })
-        .map(|(_, fact)| fact.storage_path)
-        .collect();
-    deleted.sort();
-    let mut candidates: Vec<_> = payload
-        .cleanup_candidates
-        .iter()
-        .map(|candidate| candidate.path.as_str().to_owned())
-        .collect();
-    candidates.sort();
-    assert_eq!(
-        deleted, candidates,
-        "each confirmed cleanup deletion is recorded once"
+    // Bifrost internal Parquet and metadata files are operational storage
+    // summed from Iceberg/catalog metadata by the hourly storage reconciler,
+    // never recorded in `bifrost.storage.objects`.
+    assert!(
+        recorded.facts().is_empty(),
+        "Bifrost cleanup deletions are not recorded in the standalone object inventory: {:?}",
+        recorded.facts()
     );
 
     // Cleanup evaluates no principal permission, so the task's own evidence is

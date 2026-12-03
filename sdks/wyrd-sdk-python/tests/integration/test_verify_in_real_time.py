@@ -1028,7 +1028,7 @@ def test_grouped_conversations_coexist_with_drift(
         time.sleep(0.5)
 
 
-STAGING_CAPACITY = 27
+STAGING_CAPACITY = 30
 """Scribe outbox capacity of the staging-pressure story: the smallest a server
 boots with. Its reserved three quarters, 20 writes, is what verifier calls may
 hold."""

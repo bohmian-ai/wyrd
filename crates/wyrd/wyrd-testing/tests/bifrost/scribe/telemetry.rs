@@ -248,6 +248,8 @@ async fn engine_files(server: &WyrdTestServer, tenant: wyrd_spec::DataTenantId) 
     let mut counted = (0, 0);
     for (namespace, name) in [
         (BifrostNamespace::Audit, "audit_log"),
+        (BifrostNamespace::Audit, "usage_hourly"),
+        (BifrostNamespace::Audit, "storage_hourly"),
         (BifrostNamespace::Storage, ObjectsTable::NAME),
     ] {
         let files = server

@@ -447,7 +447,7 @@ pub struct ScribeRuntimeConfig {
     /// all of it, unreserved writes such as audit decisions are counted lost.
     /// Default 1,048,576, so `outbox_bytes` is the bound that normally binds.
     ///
-    /// At least [`Self::MIN_OUTBOX_CAPACITY`] (27): three quarters of it must
+    /// At least [`Self::MIN_OUTBOX_CAPACITY`] (28): three quarters of it must
     /// hold the 20 object inventory facts a first boot stages before any is
     /// written, one per built-in table it creates (two for the system owner
     /// and 18 for one tenant). A smaller value is refused at validation.

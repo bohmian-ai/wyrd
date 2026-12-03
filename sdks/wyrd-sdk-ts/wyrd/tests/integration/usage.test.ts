@@ -164,7 +164,9 @@ test("a priced month is estimated exactly under its pinned revision, never with 
   });
 
   // Written fifteen months earlier, the revision prices a month older than the
-  // retained ingress history: its ingress charge and total are unknown, not zero.
+  // retained ingress and storage history: its metered charges and total are
+  // unknown, never zero.
+  server.projectUsage();
   server.backdateUsagePricing(tenant, 15);
   const old = await usage.read(month(-14));
   expect(old.retained_from > old.from).toBe(true);
@@ -173,7 +175,7 @@ test("a priced month is estimated exactly under its pinned revision, never with 
     currency: "USD",
     base_amount: "12.5",
     ingress_amount: null,
-    storage_amount: "0",
+    storage_amount: null,
     total_amount: null,
     provisional: false,
   });

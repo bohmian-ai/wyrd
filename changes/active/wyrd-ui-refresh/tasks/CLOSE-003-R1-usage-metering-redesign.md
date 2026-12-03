@@ -1,7 +1,7 @@
 ---
 id: CLOSE-003-R1
 kind: remediation
-status: proposed
+status: complete
 spec: SPEC-wyrd-ui-refresh
 spec_revision: 9
 obligations: [REQ-013, REQ-014, REQ-015, REQ-016, REQ-030, REQ-031]
@@ -118,3 +118,5 @@ Run the narrowest owning lanes plus exact nextest selectors for every added/modi
 - `mise run test:wyrd`
 - `mise run codegen:check` (if any `wyrd-spec` wire type changed)
 - Focused `mise exec -- cargo nextest run --locked -p <crate> ...` commands recorded by the implementer under each scenario above.
+
+Completion: task-review PASS; all CLOSE-003 findings closed. See [final review verdict](../review/CLOSE-003-r5-738fed0e86-docs/verdict.md).

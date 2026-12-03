@@ -62,6 +62,10 @@ mod pg_tests {
     }
 
     /// Reads `tenant`'s combined policy-and-usage cache entry as replicas see it.
+    ///
+    /// # Panics
+    /// Panics if the `tenant_policy_entries` query fails against the test
+    /// database.
     async fn entry(fixture: &PgFixture, tenant: DataTenantId) -> Option<TenantPolicyEntryRow> {
         tenant_policies::tenant_policy_entries(fixture.operator_pool(), &[tenant.as_uuid()])
             .await
@@ -130,6 +134,12 @@ mod pg_tests {
 
     /// Creation writes the default policy row with a UUIDv7 revision and no
     /// measured ingress or storage totals yet.
+    ///
+    /// # Panics
+    /// Panics if starting the Postgres fixture, seeding the tenant, or reading
+    /// the policy or combined cache entry fails, or if the created policy
+    /// defaults, UUIDv7 revision, `has_budget` flag, or absent initial
+    /// measurement assertions fail.
     #[tokio::test]
     async fn tenant_creation_inserts_default_policy_row() {
         if database_url().is_none() {
@@ -484,6 +494,14 @@ mod pg_tests {
     /// Policy, changed ingress totals, and storage summary updates hint
     /// replicas after commit while unchanged ingress heartbeats stay quiet.
     /// Deleting a tenant cascades all policy and usage rows and hints removal.
+    ///
+    /// # Panics
+    /// Panics if starting the Postgres fixture, connecting or subscribing the
+    /// `wyrd_tenant_policy` listener, computing UTC period bounds, writing or
+    /// deleting tenant policy, ingress, or storage rows, or reading the
+    /// combined cache entry fails; or if any notification payload, quiet
+    /// unchanged-heartbeat, cross-server ingress sum, storage summary, or
+    /// tenant-deletion cascade assertion fails.
     #[tokio::test]
     async fn changes_notify_and_tenant_deletion_cascades() {
         if database_url().is_none() {

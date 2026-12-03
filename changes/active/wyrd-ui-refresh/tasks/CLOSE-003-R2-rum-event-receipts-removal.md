@@ -1,7 +1,7 @@
 ---
 id: CLOSE-003-R2
 kind: remediation
-status: proposed
+status: complete
 spec: SPEC-wyrd-ui-refresh
 spec_revision: 9
 obligations: [REQ-028, REQ-030]
@@ -68,3 +68,5 @@ Remove `wyrd.rum_event_receipts` and all per-event PostgreSQL writes from the br
 - `mise run ts:test:rum:journey`
 - `mise run py:test:rum:journey`
 - Focused `mise exec -- cargo nextest run --locked -p wyrd-server ...` commands recorded by the implementer under each scenario above.
+
+Completion: task-review PASS; all CLOSE-003 findings closed. See [final review verdict](../review/CLOSE-003-r5-738fed0e86-docs/verdict.md).

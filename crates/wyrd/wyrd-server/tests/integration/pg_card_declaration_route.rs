@@ -6768,6 +6768,11 @@ async fn deleted_objects_survive_completion_replay() {
         )
     };
     let unowned = file_path();
+    {
+        let full = prompt.storage_root.path().join(unowned.full.as_str());
+        std::fs::create_dir_all(full.parent().expect("parent dir")).expect("creates parent dir");
+        std::fs::write(&full, vec![b'u'; 11]).expect("writes unowned standalone object");
+    }
     for _ in 0..2 {
         server
             .record_object_for_test(
@@ -6836,9 +6841,15 @@ async fn deleted_objects_survive_completion_replay() {
         );
     }
     let old = Utc::now() - chrono::TimeDelta::days(120);
+    let old_path = file_path();
+    {
+        let full = prompt.storage_root.path().join(old_path.full.as_str());
+        std::fs::create_dir_all(full.parent().expect("parent dir")).expect("creates parent dir");
+        std::fs::write(&full, vec![b'o'; 29]).expect("writes old standalone object");
+    }
     server
         .record_object_for_test(
-            &file_path(),
+            &old_path,
             ObjectState::Completed,
             29,
             ObjectDetail {
@@ -6850,9 +6861,9 @@ async fn deleted_objects_survive_completion_replay() {
         .await
         .expect("an old completion records");
     server
-        .flush_bifrost()
+        .project_usage()
         .await
-        .expect("inventory rows publish");
+        .expect("inventory rows publish and storage reconciles");
     let old_day = old
         .date_naive()
         .and_hms_opt(0, 0, 0)
@@ -7309,6 +7320,18 @@ async fn measured_capacity_refusal_clears_after_explicit_deletion() {
         .expect("policy write builds");
     let (status, body) = send_json(server, &admin, request).await;
     assert_eq!(status, StatusCode::OK, "{body}");
+    {
+        let now = chrono::Utc::now();
+        let hour =
+            chrono::DurationRound::duration_trunc(now, chrono::TimeDelta::hours(1)).unwrap_or(now);
+        wyrd_server::components::storage::reconciler::StorageReconciler::new(
+            server.state().clone(),
+            server.operator_pool(),
+        )
+        .reconcile_tenant(tenant, hour, now)
+        .await
+        .expect("storage reconciler refreshes summary before admission check");
+    }
 
     let refused = plan_until(server, &prompt.jwt, b"next File", false).await;
     assert_eq!(

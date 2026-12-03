@@ -407,6 +407,7 @@ pub struct IngressBudgetWrite {
 ///
 /// # Errors
 /// Returns a SQLx error when Postgres rejects the write.
+// tenant-isolation: cross-tenant OperatorPool
 pub async fn sync_tenant_ingress_budget_usage(
     operator: &OperatorPool,
     server_id: Uuid,
@@ -414,59 +415,66 @@ pub async fn sync_tenant_ingress_budget_usage(
     day_start: DateTime<Utc>,
     month_start: DateTime<Utc>,
 ) -> Result<(), Error> {
-    let mut tx = operator.pool().begin().await?;
+    if writes.is_empty() {
+        sqlx::query(
+            "DELETE FROM wyrd.tenant_ingress_budget_usage
+              WHERE (period_kind = 'calendar_day_utc' AND period_start < $1)
+                 OR (period_kind = 'calendar_month_utc' AND period_start < $2)",
+        )
+        .bind(day_start)
+        .bind(month_start)
+        .execute(operator.pool())
+        .await?;
+        return Ok(());
+    }
+    let tenants: Vec<Uuid> = writes.iter().map(|w| w.data_tenant_id).collect();
+    let kinds: Vec<&str> = writes.iter().map(|w| w.period_kind).collect();
+    let starts: Vec<DateTime<Utc>> = writes.iter().map(|w| w.period_start).collect();
+    let bytes: Vec<i64> = writes.iter().map(|w| w.bytes).collect();
     sqlx::query(
-        "DELETE FROM wyrd.tenant_ingress_budget_usage
-          WHERE (period_kind = 'calendar_day_utc' AND period_start < $1)
-             OR (period_kind = 'calendar_month_utc' AND period_start < $2)",
+        "WITH expired AS (
+             DELETE FROM wyrd.tenant_ingress_budget_usage
+              WHERE (period_kind = 'calendar_day_utc' AND period_start < $1)
+                 OR (period_kind = 'calendar_month_utc' AND period_start < $2)
+         ),
+         incoming AS (
+             SELECT tenant_id, period_kind, period_start, bytes
+               FROM unnest($4::uuid[], $5::text[], $6::timestamptz[], $7::bigint[])
+                 AS v(tenant_id, period_kind, period_start, bytes)
+         ),
+         changed_tenants AS (
+             SELECT DISTINCT i.tenant_id
+               FROM incoming i
+               LEFT JOIN wyrd.tenant_ingress_budget_usage u
+                 ON u.data_tenant_id = i.tenant_id
+                AND u.period_kind = i.period_kind
+                AND u.period_start = i.period_start
+                AND u.server_id = $3
+              WHERE u.bytes IS DISTINCT FROM i.bytes
+         ),
+         upserted AS (
+             INSERT INTO wyrd.tenant_ingress_budget_usage
+                    (data_tenant_id, period_kind, period_start, server_id, bytes, updated_at)
+             SELECT tenant_id, period_kind, period_start, $3, bytes, statement_timestamp()
+               FROM incoming
+             ON CONFLICT (data_tenant_id, period_kind, period_start, server_id)
+             DO UPDATE SET bytes = EXCLUDED.bytes, updated_at = EXCLUDED.updated_at
+         )
+         SELECT pg_notify('wyrd_tenant_policy', p.data_tenant_id::text)
+           FROM wyrd.tenant_policies p
+          WHERE p.data_tenant_id IN (SELECT tenant_id FROM changed_tenants)
+            AND p.has_budget",
     )
     .bind(day_start)
     .bind(month_start)
-    .execute(&mut *tx)
+    .bind(server_id)
+    .bind(tenants)
+    .bind(kinds)
+    .bind(starts)
+    .bind(bytes)
+    .execute(operator.pool())
     .await?;
-    if !writes.is_empty() {
-        let tenants: Vec<Uuid> = writes.iter().map(|w| w.data_tenant_id).collect();
-        let kinds: Vec<&str> = writes.iter().map(|w| w.period_kind).collect();
-        let starts: Vec<DateTime<Utc>> = writes.iter().map(|w| w.period_start).collect();
-        let bytes: Vec<i64> = writes.iter().map(|w| w.bytes).collect();
-        sqlx::query(
-            "WITH incoming AS (
-                 SELECT tenant_id, period_kind, period_start, bytes
-                   FROM unnest($2::uuid[], $3::text[], $4::timestamptz[], $5::bigint[])
-                     AS v(tenant_id, period_kind, period_start, bytes)
-             ),
-             changed_tenants AS (
-                 SELECT DISTINCT i.tenant_id
-                   FROM incoming i
-                   LEFT JOIN wyrd.tenant_ingress_budget_usage u
-                     ON u.data_tenant_id = i.tenant_id
-                    AND u.period_kind = i.period_kind
-                    AND u.period_start = i.period_start
-                    AND u.server_id = $1
-                  WHERE u.bytes IS DISTINCT FROM i.bytes
-             ),
-             upserted AS (
-                 INSERT INTO wyrd.tenant_ingress_budget_usage
-                        (data_tenant_id, period_kind, period_start, server_id, bytes, updated_at)
-                 SELECT tenant_id, period_kind, period_start, $1, bytes, statement_timestamp()
-                   FROM incoming
-                 ON CONFLICT (data_tenant_id, period_kind, period_start, server_id)
-                 DO UPDATE SET bytes = EXCLUDED.bytes, updated_at = EXCLUDED.updated_at
-             )
-             SELECT pg_notify('wyrd_tenant_policy', p.data_tenant_id::text)
-               FROM wyrd.tenant_policies p
-              WHERE p.data_tenant_id IN (SELECT tenant_id FROM changed_tenants)
-                AND p.has_budget",
-        )
-        .bind(server_id)
-        .bind(tenants)
-        .bind(kinds)
-        .bind(starts)
-        .bind(bytes)
-        .execute(&mut *tx)
-        .await?;
-    }
-    tx.commit().await
+    Ok(())
 }
 
 /// Summed active-period ingress bytes and newest real sync timestamps for a
@@ -489,6 +497,7 @@ pub struct TenantIngressBudgetTotals {
 ///
 /// # Errors
 /// Returns a SQLx error when Postgres rejects the read.
+// tenant-isolation: cross-tenant OperatorPool
 pub async fn read_tenant_ingress_budget_totals(
     operator: &OperatorPool,
     tenant: DataTenantId,
@@ -534,6 +543,7 @@ pub async fn read_tenant_ingress_budget_totals(
 ///
 /// # Errors
 /// Returns a SQLx error when Postgres rejects the write.
+// tenant-isolation: cross-tenant OperatorPool
 pub async fn upsert_tenant_storage_summary(
     operator: &OperatorPool,
     summary: &TenantStorageSummaryRow,
@@ -584,6 +594,7 @@ pub async fn read_tenant_storage_summary(
 ///
 /// # Errors
 /// Returns a SQLx error when Postgres rejects the query.
+// tenant-isolation: cross-tenant OperatorPool
 pub async fn read_tenant_storage_summary_operator(
     operator: &OperatorPool,
     tenant: DataTenantId,
@@ -604,6 +615,7 @@ pub async fn read_tenant_storage_summary_operator(
 ///
 /// # Errors
 /// Returns a SQLx error when Postgres rejects the query.
+// tenant-isolation: cross-tenant OperatorPool
 pub async fn list_reconcilable_tenants(
     operator: &OperatorPool,
 ) -> Result<Vec<DataTenantId>, Error> {

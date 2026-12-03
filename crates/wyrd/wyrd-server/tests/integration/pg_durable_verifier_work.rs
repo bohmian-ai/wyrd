@@ -845,8 +845,8 @@ async fn server_produced_files_are_reclaimed_by_explicit_deletion() {
     );
     {
         let now = chrono::Utc::now();
-        let hour = chrono::DurationRound::duration_trunc(now, chrono::TimeDelta::hours(1))
-            .unwrap_or(now);
+        let hour =
+            chrono::DurationRound::duration_trunc(now, chrono::TimeDelta::hours(1)).unwrap_or(now);
         wyrd_server::components::storage::reconciler::StorageReconciler::new(
             server.state().clone(),
             server.operator_pool(),

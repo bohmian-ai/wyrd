@@ -7336,8 +7336,8 @@ async fn measured_capacity_refusal_clears_after_explicit_deletion() {
     wait_file_unserved(server, &file).await;
     {
         let now = chrono::Utc::now();
-        let hour = chrono::DurationRound::duration_trunc(now, chrono::TimeDelta::hours(1))
-            .unwrap_or(now);
+        let hour =
+            chrono::DurationRound::duration_trunc(now, chrono::TimeDelta::hours(1)).unwrap_or(now);
         wyrd_server::components::storage::reconciler::StorageReconciler::new(
             server.state().clone(),
             server.operator_pool(),

@@ -38,8 +38,8 @@ use wyrd_spec::accounting::{AccountingPeriod, BudgetExhaustionAction};
 use wyrd_spec::error::WyrdError;
 use wyrd_spec::ids::TenantPolicyRevisionId;
 use wyrd_spec::tenant_policy::{
-    BudgetOrigin, BudgetedResource, IngressUsage, ResourceBudgetViolation,
-    TenantPolicySnapshotV1, TenantResourcePolicyV1,
+    BudgetOrigin, BudgetedResource, IngressUsage, ResourceBudgetViolation, TenantPolicySnapshotV1,
+    TenantResourcePolicyV1,
 };
 use wyrd_spec::usage::{USAGE_METER_VERSION, UsageStorage};
 use wyrd_sql::queries::tenant_policies::{TenantPolicyEntryRow, advance, tenant_policy_entries};

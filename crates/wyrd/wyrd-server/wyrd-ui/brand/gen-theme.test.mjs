@@ -10,10 +10,10 @@ const ROLES = {
   '--surface': ['#ffffff', '#12141c'],
   '--surface-2': ['#eef0f4', '#1a1d28'],
   '--surface-hover': ['#e9ecf2', '#1f2230'],
-  '--text': ['#101014', '#e6e4da'],
+  '--text': ['#101014', '#edf0f7'],
   '--muted': ['#62626d', '#8f92a5'],
-  '--border': ['#d9dde5', '#252838'],
-  '--border-soft': ['#e8ebf0', '#1c1f2c'],
+  '--border': ['#d9dde5', '#2b3044'],
+  '--border-soft': ['#e8ebf0', '#212536'],
   '--declare': ['#4d5ef0', '#7a8cff'],
   '--declare-soft': ['#eceefe', '#1a2040'],
   '--declare-ink': ['#ffffff', '#0b0c12'],
@@ -27,11 +27,11 @@ const ROLES = {
   '--danger-soft': ['#fbe9ea', '#2b1a22'],
   // Light code surfaces and finding severity, approved with the verification workflow UI specification (revision 11).
   '--code-bg': ['#ffffff', '#12141c'],
-  '--code-text': ['#101014', '#e6e4da'],
+  '--code-text': ['#101014', '#edf0f7'],
   '--code-muted': ['#62626d', '#8f92a5'],
   '--code-keyword': ['#4452cf', '#7a8cff'],
   '--code-string': ['#5c6f21', '#c5f23b'],
-  '--code-number': ['#845b29', '#f0a13c'],
+  '--code-number': ['#a84b06', '#f0a13c'],
   '--code-hit': ['#eceefe', '#21253c'],
   '--sev-critical': ['#b91c1c', '#f87171'],
   '--sev-high': ['#c2410c', '#fb923c'],
@@ -91,12 +91,12 @@ test('projections emit no retired hard-shadow, arcade, or superseded font contra
     assert.doesNotMatch(content, /box-shadow|--shadow/, `${path} emits a shadow`);
     assert.doesNotMatch(
       content,
-      /Archivo|Space Grotesk|JetBrains|Fraunces|VT323|Press Start|--font-(display|serif|pixel)/,
+      /Archivo|Space Grotesk|Familjen Grotesk|Fragment Mono|Fraunces|VT323|Press Start|--font-(display|serif|pixel)/,
       `${path} emits a superseded font`
     );
   }
-  assert.match(byName('brand/theme.css'), /--font-sans: "Familjen Grotesk"/);
-  assert.match(byName('brand/theme.css'), /--font-mono: "Fragment Mono"/);
+  assert.match(byName('brand/theme.css'), /--font-sans: "Inter"/);
+  assert.match(byName('brand/theme.css'), /--font-mono: "JetBrains Mono"/);
 });
 
 test('every Wyrd mark rendering keeps the exact README geometry', () => {

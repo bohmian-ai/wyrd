@@ -716,7 +716,7 @@
   .obs-crumbs {
     margin: 0;
     color: var(--muted);
-    font: 13px var(--font-mono);
+    font: 13px var(--font-sans);
   }
   .obs-crumbs strong {
     color: var(--text);
@@ -741,7 +741,7 @@
     padding: 0 14px;
     border-bottom: 2px solid transparent;
     color: var(--muted);
-    font: 13px var(--font-mono);
+    font: 500 13px var(--font-sans);
     text-decoration: none;
     white-space: nowrap;
   }

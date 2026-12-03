@@ -716,7 +716,7 @@
   .crumbs {
     margin: 0;
     color: var(--muted);
-    font: 13px var(--font-mono);
+    font: 13px var(--font-sans);
   }
   .crumbs strong {
     color: var(--text);
@@ -733,7 +733,7 @@
     align-items: center;
     padding: 0 14px;
     color: var(--muted);
-    font: 13px var(--font-mono);
+    font: 500 13px var(--font-sans);
     text-decoration: none;
     white-space: nowrap;
   }

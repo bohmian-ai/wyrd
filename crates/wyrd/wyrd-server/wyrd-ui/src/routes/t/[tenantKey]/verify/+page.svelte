@@ -296,7 +296,7 @@
   .crumbs {
     margin: 0;
     color: var(--muted);
-    font: 13px var(--font-mono);
+    font: 13px var(--font-sans);
   }
   .crumbs strong {
     color: var(--text);

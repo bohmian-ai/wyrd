@@ -3,8 +3,8 @@
  * Regenerate with `node brand/gen-theme.mjs` from crates/wyrd/wyrd-server/wyrd-ui. */
 
 :root {
-  --font-sans: "Familjen Grotesk", system-ui, sans-serif;
-  --font-mono: "Fragment Mono", ui-monospace, monospace;
+  --font-sans: "Inter", system-ui, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, monospace;
 }
 
 [data-mode="light"] {
@@ -45,7 +45,7 @@
   --code-muted: #62626d;
   --code-keyword: #4452cf;
   --code-string: #5c6f21;
-  --code-number: #845b29;
+  --code-number: #a84b06;
   --code-hit: #eceefe;
 
   /* severity */
@@ -66,7 +66,7 @@
   --weight-strong: 700;
 
   /* geometry */
-  --r: 2px;
+  --r: 4px;
 
   /* native controls */
   color-scheme: light;
@@ -80,10 +80,10 @@
   --surface-hover: #1f2230;
 
   /* ink */
-  --text: #e6e4da;
+  --text: #edf0f7;
   --muted: #8f92a5;
-  --border: #252838;
-  --border-soft: #1c1f2c;
+  --border: #2b3044;
+  --border-soft: #212536;
 
   /* declare */
   --declare: #7a8cff;
@@ -106,7 +106,7 @@
 
   /* code */
   --code-bg: #12141c;
-  --code-text: #e6e4da;
+  --code-text: #edf0f7;
   --code-muted: #8f92a5;
   --code-keyword: #7a8cff;
   --code-string: #c5f23b;
@@ -131,7 +131,7 @@
   --weight-strong: 600;
 
   /* geometry */
-  --r: 2px;
+  --r: 4px;
 
   /* native controls */
   color-scheme: dark;

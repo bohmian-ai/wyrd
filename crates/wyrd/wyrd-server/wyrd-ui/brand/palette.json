@@ -4,10 +4,10 @@
   "modes": ["light", "dark"],
   "scale": {
     "fonts": {
-      "sans": "\"Familjen Grotesk\", system-ui, sans-serif",
-      "mono": "\"Fragment Mono\", ui-monospace, monospace"
+      "sans": "\"Inter\", system-ui, sans-serif",
+      "mono": "\"JetBrains Mono\", ui-monospace, monospace"
     },
-    "radius": "2px"
+    "radius": "4px"
   },
   "tokens": {
     "--bg":            { "group": "surface", "light": "#f5f6f8", "dark": "#0b0c12", "role": "Canvas — the page field. Light is Bohmian cool paper; dark is the blue-black canvas, always darker than its panels." },
@@ -15,10 +15,10 @@
     "--surface-2":     { "group": "surface", "light": "#eef0f4", "dark": "#1a1d28", "role": "Surface secondary — subordinate regions, panel headers, and neutral controls." },
     "--surface-hover": { "group": "surface", "light": "#e9ecf2", "dark": "#1f2230", "role": "Surface hover — neutral interaction feedback." },
 
-    "--text":          { "group": "ink", "light": "#101014", "dark": "#e6e4da", "role": "Ink — primary text and the strongest rule." },
+    "--text":          { "group": "ink", "light": "#101014", "dark": "#edf0f7", "role": "Ink — primary text and the strongest rule." },
     "--muted":         { "group": "ink", "light": "#62626d", "dark": "#8f92a5", "role": "Muted ink — supporting text and metadata." },
-    "--border":        { "group": "ink", "light": "#d9dde5", "dark": "#252838", "role": "Rule — one-pixel structural dividers and control borders. Separation only; never the sole identifier of a control." },
-    "--border-soft":   { "group": "ink", "light": "#e8ebf0", "dark": "#1c1f2c", "role": "Rule soft — row and subordinate dividers." },
+    "--border":        { "group": "ink", "light": "#d9dde5", "dark": "#2b3044", "role": "Rule — one-pixel structural dividers and control borders. Separation only; never the sole identifier of a control." },
+    "--border-soft":   { "group": "ink", "light": "#e8ebf0", "dark": "#212536", "role": "Rule soft — row and subordinate dividers." },
 
     "--declare":       { "group": "declare", "light": "#4d5ef0", "dark": "#7a8cff", "role": "Declare / primary — cobalt in light, periwinkle in dark: the one hue that shifts per mode. Declaration identity, links, selection, focus, and the primary action." },
     "--declare-soft":  { "group": "declare", "light": "#eceefe", "dark": "#1a2040", "role": "Declare soft — selected or contextual declaration field." },
@@ -36,11 +36,11 @@
     "--danger-soft":   { "group": "status", "light": "#fbe9ea", "dark": "#2b1a22", "role": "Failure soft — red wash for a failure context field; ordinary ink on top." },
 
     "--code-bg":       { "group": "code", "light": "#ffffff", "dark": "#12141c", "role": "Code surface — code and terminal blocks: the panel surface in light mode, the dark panel field lifted above the dark canvas in dark mode." },
-    "--code-text":     { "group": "code", "light": "#101014", "dark": "#e6e4da", "role": "Code ink — default code text." },
+    "--code-text":     { "group": "code", "light": "#101014", "dark": "#edf0f7", "role": "Code ink — default code text." },
     "--code-muted":    { "group": "code", "light": "#62626d", "dark": "#8f92a5", "role": "Code comment and punctuation ink." },
     "--code-keyword":  { "group": "code", "light": "#4452cf", "dark": "#7a8cff", "role": "Code keyword and storage ink (declaration syntax); light mode deepens the declaration hue toward ink." },
     "--code-string":   { "group": "code", "light": "#5c6f21", "dark": "#c5f23b", "role": "Code string and literal-value ink (lime, the evidence hue); light mode deepens it toward ink." },
-    "--code-number":   { "group": "code", "light": "#845b29", "dark": "#f0a13c", "role": "Code number, constant, function-name, and control-keyword ink (amber); light mode deepens it toward ink." },
+    "--code-number":   { "group": "code", "light": "#a84b06", "dark": "#f0a13c", "role": "Code number, constant, function-name, and control-keyword ink (amber); light mode deepens it toward ink." },
     "--code-hit":      { "group": "code", "light": "#eceefe", "dark": "#21253c", "role": "Anchored code line — the lines a finding names inside an excerpt, with a --declare edge; every code ink stays readable on it." },
 
     "--sev-critical":  { "group": "severity", "light": "#b91c1c", "dark": "#f87171", "role": "Critical finding — word, glyph and outline of its badge on --surface. Severity describes a finding, never a verdict or status." },
@@ -56,7 +56,7 @@
     "--series-5":        { "group": "observe-canvas", "light": "#8fae2a", "dark": "#8fae2a", "role": "Fifth chart and waterfall series; always paired with a dash, marker, or label." },
 
     "--weight-strong": { "group": "type", "light": "700", "dark": "600", "role": "Strong weight — headings, labels, and emphasis. Capped at 600 in dark mode, where light-on-dark text renders heavier." },
-    "--r":             { "group": "geometry", "light": "2px", "dark": "2px", "role": "Radius — restrained two-pixel corners (true circles only for dots/avatars)." }
+    "--r":             { "group": "geometry", "light": "4px", "dark": "4px", "role": "Radius — crisp four-pixel corners (true circles only for dots/avatars)." }
   },
 
   "$pairs": "Contrast contract, asserted by gen-theme.mjs in BOTH modes. Every foreground/background pairing the applications render as text is declared here so a palette edit that breaks one fails the token gate instead of shipping. `min` is the floor for the role: 7.0 for body ink, 4.5 for secondary and link ink, 4.0 for declare ink on its own wash, 1.2 for structural rules (separation only). The lime, green, amber, and red hues are deliberately identical in both modes (approved 2026-09-26) and are not text-contrast contracts on light fields: lime renders only as a fill, line, or underline with --evidence-ink on top; status hues render as labels that always carry a glyph or word and a two-pixel colored border. Rule pairs are structural separation and never the sole identifier of a control; see DESIGN.md 'Rules are structure'.",

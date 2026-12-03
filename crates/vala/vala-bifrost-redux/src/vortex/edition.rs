@@ -30,6 +30,7 @@ use vortex::layout::session::LayoutSessionExt;
 use vortex::session::VortexSession;
 
 use crate::vortex::bloom::WyrdBloom;
+use crate::vortex::bloom::WyrdBloomV1;
 use crate::vortex::bloom::writer::WyrdBloomStrategy;
 use crate::vortex::variant::WyrdVariant;
 use crate::vortex::variant::get::WyrdVariantGet;
@@ -58,6 +59,7 @@ pub static DECLARATION: EditionDeclaration = EditionDeclaration {
     },
     added: &[
         EditionMember::layout(&"wyrd.bloom.v1"),
+        EditionMember::layout(&"wyrd.bloom.v2"),
         EditionMember::layout(&"vortex.list"),
         EditionMember::layout(&"wyrd.variant.v1"),
         EditionMember::aggregate(&"vortex.bounded_max_v2"),
@@ -79,6 +81,7 @@ pub static DECLARATION: EditionDeclaration = EditionDeclaration {
 pub fn initialize(session: &VortexSession) -> VortexResult<()> {
     let layouts = session.layouts();
     layouts.register(&WyrdBloom as &dyn LayoutPlugin);
+    layouts.register(&WyrdBloomV1 as &dyn LayoutPlugin);
     layouts.register(&WyrdVariant as &dyn LayoutPlugin);
     drop(layouts);
     session.scalar_fns().register(WyrdVariantGet);

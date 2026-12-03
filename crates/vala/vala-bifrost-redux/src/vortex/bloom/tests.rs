@@ -51,12 +51,15 @@ use vortex::mask::Mask;
 use vortex::session::VortexSession;
 use vortex::session::registry::ReadContext;
 
+use super::BLOOM_V2_BLOCK_ROWS;
 use super::BloomData;
-use super::BloomLayoutMetadata;
-use super::BloomMetadata;
+use super::BloomV2LayoutMetadata;
+use super::BloomV2Metadata;
 use super::MAX_ZONE_ROWS;
 use super::WyrdBloom;
+use super::WyrdBloomV1;
 use super::writer::WyrdBloomStrategy;
+use super::writer::v1_test_writer::WyrdBloomV1Strategy;
 use crate::vortex::test_session::new_session;
 
 const ROWS: usize = 2 * MAX_ZONE_ROWS + 1000;
@@ -178,11 +181,16 @@ async fn test_inserted_values_are_never_pruned_case(family: Family) -> VortexRes
     let (segments, layout) = write(&session, chunked).await?;
     let bloom = indexed(&layout);
     assert_eq!(bloom.field_id(), 7);
-    let zones: Vec<_> = bloom.zones().iter().map(|zone| zone.count).collect();
     assert_eq!(
-        zones,
-        vec![100, 8192, 8192, 900],
-        "zones restart at each chunk"
+        layout.segment_ids().len(),
+        1,
+        "wyrd.bloom.v2 writes strictly one packed segment per column"
+    );
+    let blocks: Vec<_> = bloom.blocks().iter().map(|block| block.count).collect();
+    assert_eq!(
+        blocks,
+        vec![u64::try_from(ROWS)?],
+        "rows within BLOOM_V2_BLOCK_ROWS pack into a single coarse block"
     );
 
     let read = layout
@@ -353,13 +361,13 @@ async fn test_empty_and_all_null_columns() -> VortexResult<()> {
     let session = new_session();
     let (_, empty) = write(&session, column(Family::Utf8, &[])?).await?;
     assert_eq!(empty.row_count(), 0);
-    assert!(indexed(&empty).zones().is_empty());
+    assert!(indexed(&empty).blocks().is_empty());
     assert!(empty.segment_ids().is_empty());
 
     let (segments, nulls) = write(&session, column(Family::Utf8, &[None; 10])?).await?;
-    let zones = indexed(&nulls).zones();
-    assert_eq!(zones.len(), 1);
-    assert!(zones[0].segment.is_none() && zones[0].values == 0);
+    let blocks = indexed(&nulls).blocks();
+    assert_eq!(blocks.len(), 1);
+    assert!(indexed(&nulls).segment().is_none() && blocks[0].values == 0);
 
     let counting = CountingSegmentSource::new(Arc::new(segments));
     let mask = prune(
@@ -376,7 +384,7 @@ async fn test_empty_and_all_null_columns() -> VortexResult<()> {
 
 /// The directory of a written Int32 column, its row count and its segments.
 async fn directory() -> VortexResult<(
-    BloomLayoutMetadata,
+    BloomV2LayoutMetadata,
     u64,
     Vec<SegmentId>,
     TestSegments,
@@ -394,10 +402,10 @@ async fn directory() -> VortexResult<(
     ))
 }
 
-/// Rebuilds the written layout around `metadata` and returns the rows a value in no zone may
+/// Rebuilds the written layout around `metadata` and returns the rows a value in no block may
 /// match.
 async fn prune_with_directory(
-    metadata: VortexResult<BloomLayoutMetadata>,
+    metadata: VortexResult<BloomV2LayoutMetadata>,
 ) -> VortexResult<(bool, Mask)> {
     let (_, rows, segments, test_segments, layout) = directory().await?;
     let session = new_session();
@@ -426,15 +434,15 @@ async fn prune_with_directory(
 }
 
 /// A directory that disagrees with the column, its rows or its segments still opens the column,
-/// as Parquet skips a Bloom header it cannot read: no zone is pruned and no filter is probed.
+/// as Parquet skips a Bloom header it cannot read: no block is pruned and no filter is probed.
 async fn test_malformed_directory_reads_as_unindexed_case(
-    corrupt: fn(&mut BloomLayoutMetadata),
+    corrupt: fn(&mut BloomV2LayoutMetadata),
 ) -> VortexResult<()> {
     let (mut metadata, rows, ..) = directory().await?;
     let (indexed, mask) = prune_with_directory(Ok(metadata.clone())).await?;
     assert!(
         indexed && mask.all_false(),
-        "the valid directory prunes every zone"
+        "the valid directory prunes every block"
     );
     corrupt(&mut metadata);
     let (indexed, mask) = prune_with_directory(Ok(metadata)).await?;
@@ -446,66 +454,64 @@ async fn test_malformed_directory_reads_as_unindexed_case(
 #[tokio::test]
 async fn test_malformed_directory_reads_as_unindexed() -> VortexResult<()> {
     // wrong_type
-    test_malformed_directory_reads_as_unindexed_case(|m: &mut BloomLayoutMetadata| {
+    test_malformed_directory_reads_as_unindexed_case(|m: &mut BloomV2LayoutMetadata| {
         m.physical_type = 3;
     })
     .await?;
     // unknown_type
-    test_malformed_directory_reads_as_unindexed_case(|m: &mut BloomLayoutMetadata| {
+    test_malformed_directory_reads_as_unindexed_case(|m: &mut BloomV2LayoutMetadata| {
         m.physical_type = 99;
     })
     .await?;
     // unknown_algorithm
-    test_malformed_directory_reads_as_unindexed_case(|m: &mut BloomLayoutMetadata| m.algorithm = 2)
-        .await?;
+    test_malformed_directory_reads_as_unindexed_case(|m: &mut BloomV2LayoutMetadata| {
+        m.algorithm = 2;
+    })
+    .await?;
     // bad_fpp
-    test_malformed_directory_reads_as_unindexed_case(|m: &mut BloomLayoutMetadata| m.fpp = 1.0)
-        .await?;
-    // bitset_length
-    test_malformed_directory_reads_as_unindexed_case(|m: &mut BloomLayoutMetadata| {
-        m.zones[0].bitset_length += 32;
+    test_malformed_directory_reads_as_unindexed_case(|m: &mut BloomV2LayoutMetadata| {
+        m.fpp = 1.0;
+    })
+    .await?;
+    // summary_bitset_length not power of two
+    test_malformed_directory_reads_as_unindexed_case(|m: &mut BloomV2LayoutMetadata| {
+        m.summary_bitset_length += 3;
     })
     .await?;
     // values_over_rows
-    test_malformed_directory_reads_as_unindexed_case(|m: &mut BloomLayoutMetadata| {
-        m.zones[0].value_count = m.zones[0].row_count + 1;
+    test_malformed_directory_reads_as_unindexed_case(|m: &mut BloomV2LayoutMetadata| {
+        m.blocks[0].value_count = m.blocks[0].row_count + 1;
     })
     .await?;
-    // oversized_zone
-    test_malformed_directory_reads_as_unindexed_case(|m: &mut BloomLayoutMetadata| {
-        m.zones[0].row_count += m.zones[1].row_count;
-        m.zones.remove(1);
+    // oversized_block
+    test_malformed_directory_reads_as_unindexed_case(|m: &mut BloomV2LayoutMetadata| {
+        m.blocks[0].row_count = BLOOM_V2_BLOCK_ROWS as u64 + 1;
     })
     .await?;
     // gap
-    test_malformed_directory_reads_as_unindexed_case(|m: &mut BloomLayoutMetadata| {
-        m.zones[1].row_start += 1;
+    test_malformed_directory_reads_as_unindexed_case(|m: &mut BloomV2LayoutMetadata| {
+        m.blocks[0].row_start = 1;
     })
     .await?;
     // short_coverage
-    test_malformed_directory_reads_as_unindexed_case(|m: &mut BloomLayoutMetadata| {
-        m.zones.pop();
+    test_malformed_directory_reads_as_unindexed_case(|m: &mut BloomV2LayoutMetadata| {
+        m.blocks.pop();
     })
     .await?;
-    // segment_order
-    test_malformed_directory_reads_as_unindexed_case(|m: &mut BloomLayoutMetadata| {
-        m.zones.swap(0, 1);
-    })
-    .await?;
-    // filter_without_values
-    test_malformed_directory_reads_as_unindexed_case(|m: &mut BloomLayoutMetadata| {
-        m.zones[0].value_count = 0;
+    // total_values mismatch
+    test_malformed_directory_reads_as_unindexed_case(|m: &mut BloomV2LayoutMetadata| {
+        m.total_values = 0;
     })
     .await?;
     // undecodable
-    let undecodable = <BloomMetadata as DeserializeMetadata>::deserialize(&[0xff])?;
+    let undecodable = <BloomV2Metadata as DeserializeMetadata>::deserialize(&[0xff])?;
     let (indexed, mask) = prune_with_directory(undecodable).await?;
     assert!(!indexed && mask.all_true());
     Ok(())
 }
 
-/// A filter segment whose length differs from its directory entry is skipped: its zone is kept
-/// for ordinary evaluation instead of probing a truncated filter.
+/// A packed filter segment whose length differs from its directory entry is skipped: all rows are
+/// kept for ordinary evaluation instead of probing a truncated filter.
 #[tokio::test]
 async fn test_short_filter_segment_is_skipped() -> VortexResult<()> {
     struct Truncating(TestSegments, SegmentId);
@@ -528,18 +534,15 @@ async fn test_short_filter_segment_is_skipped() -> VortexResult<()> {
         }
     }
 
-    let (metadata, _, segments, test_segments, layout) = directory().await?;
+    let (_, rows, segments, test_segments, layout) = directory().await?;
     let session = new_session();
     let source = Arc::new(Truncating(test_segments, segments[0]));
     let mask = prune(&session, &layout, source, eq(root(), lit(-1i32))).await?;
-    let first = &metadata.zones[0];
-    let kept = usize::try_from(first.row_start + first.row_count)?;
     assert_eq!(
         mask.true_count(),
-        kept,
-        "only the zone whose filter is unreadable survives a value in no zone"
+        usize::try_from(rows)?,
+        "a truncated packed segment is skipped and all rows survive for ordinary evaluation"
     );
-    assert!(mask.value(kept - 1) && !mask.value(kept));
     Ok(())
 }
 
@@ -642,9 +645,8 @@ async fn test_split_pruning_counts_only_splits_bloom_alone_rejects() -> VortexRe
     Ok(())
 }
 
-/// Bloom filters probe only the zones the data layout's zone maps keep, as Parquet probes Bloom
-/// filters only for the row groups its statistics keep: a filter whose zone the zone maps ruled
-/// out is never read.
+/// `wyrd.bloom.v2` skips reading its packed segment completely when zone maps already rule out
+/// every row, and reads strictly 1 packed segment when zone maps keep rows.
 #[tokio::test]
 async fn test_bloom_reads_only_filters_of_zones_the_zone_maps_keep() -> VortexResult<()> {
     use std::sync::Mutex;
@@ -659,13 +661,23 @@ async fn test_bloom_reads_only_filters_of_zones_the_zone_maps_keep() -> VortexRe
 
     let session = new_session();
     let (segments, layout) = write_zoned(&session).await?;
-    let zones = indexed(&layout).zones();
-    assert_eq!(zones.len(), 3, "two full zones and a partial one");
+    let bloom_seg = indexed(&layout).segment().expect("one packed segment");
 
-    // Values are `row / 2`, so only the last zone holds values above the second zone's maximum,
-    // and only its bounds admit the probed value.
-    let above = i32::try_from(zones[1].start + zones[1].count - 1)? / 2;
-    let probed = i32::try_from(zones[2].start)? / 2;
+    // When zone maps rule out all rows, Bloom never requests its packed segment.
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let source = Arc::new(Recording(segments.clone(), Arc::clone(&requests)));
+    let mask = prune(&session, &layout, source, eq(root(), lit(-1i32))).await?;
+    assert!(mask.all_false());
+    assert!(
+        !requests.lock().expect("requests lock").contains(&bloom_seg),
+        "zone maps emptied every row so the packed Bloom segment is never read"
+    );
+
+    // When zone maps keep the last zone, Bloom reads strictly its 1 packed segment.
+    let zone2_start = 2 * MAX_ZONE_ROWS;
+    let zone2_len = ROWS - zone2_start;
+    let above = i32::try_from(zone2_start - 1)? / 2;
+    let probed = i32::try_from(zone2_start)? / 2;
     let requests = Arc::new(Mutex::new(Vec::new()));
     let source = Arc::new(Recording(segments, Arc::clone(&requests)));
     let mask = prune(
@@ -677,22 +689,132 @@ async fn test_bloom_reads_only_filters_of_zones_the_zone_maps_keep() -> VortexRe
     .await?;
     assert_eq!(
         (mask.first(), mask.true_count()),
-        (
-            Some(usize::try_from(zones[2].start)?),
-            usize::try_from(zones[2].count)?
-        ),
+        (Some(zone2_start), zone2_len),
         "zone maps prune the first two zones and Bloom keeps the last"
     );
-    let requested = requests.lock().expect("requests lock").clone();
-    let filters: Vec<bool> = zones
+    let bloom_reads = requests
+        .lock()
+        .expect("requests lock")
         .iter()
-        .map(|zone| zone.segment.is_some_and(|id| requested.contains(&id)))
-        .collect();
+        .filter(|&&id| id == bloom_seg)
+        .count();
     assert_eq!(
-        filters,
-        [false, false, true],
-        "only the filter of the zone the zone maps keep is read"
+        bloom_reads, 1,
+        "strictly one packed Bloom segment lookup per file"
     );
+    Ok(())
+}
+
+/// A multi-block (> `BLOOM_V2_BLOCK_ROWS`) `wyrd.bloom.v2` column packs summary + sub-blocks into
+/// strictly 1 segment, performs strictly 1 segment request even across multiple splits, rejects
+/// absent keys via the file-level summary, and prunes non-matching coarse blocks while keeping
+/// every inserted value with 0 false negatives.
+#[tokio::test]
+async fn test_bloom_v2_multi_block_single_segment_lookup_and_sub_block_pruning() -> VortexResult<()>
+{
+    let session = new_session();
+    let total_rows = BLOOM_V2_BLOCK_ROWS + 16_384;
+    let values: Vec<i64> = (0..i64::try_from(total_rows)?).collect();
+    let array = PrimitiveArray::from_iter(values).into_array();
+    let (segments, layout) = write(&session, array).await?;
+
+    let directory = indexed(&layout);
+    assert_eq!(
+        layout.segment_ids().len(),
+        1,
+        "multi-block wyrd.bloom.v2 must still emit strictly 1 packed segment"
+    );
+    assert_eq!(directory.blocks().len(), 2, "two coarse blocks");
+    assert_eq!(directory.blocks()[0].count, BLOOM_V2_BLOCK_ROWS as u64);
+    assert_eq!(directory.blocks()[1].count, 16_384);
+
+    let counting = CountingSegmentSource::new(Arc::new(segments));
+    let reader = layout.new_reader(
+        "id".into(),
+        Arc::new(counting.clone()),
+        &session,
+        &LayoutReaderContext::new(),
+    )?;
+
+    // Probe a value that exists only in block 1 (row >= BLOOM_V2_BLOCK_ROWS).
+    let target = i64::try_from(BLOOM_V2_BLOCK_ROWS + 42)?;
+    let expr = eq(root(), lit(target)).bind(reader.dtype())?;
+    let mask = reader
+        .pruning_evaluation(&(0..total_rows as u64), &expr, Mask::new_true(total_rows))?
+        .await?;
+    assert!(
+        mask.value(BLOOM_V2_BLOCK_ROWS + 42),
+        "inserted value in block 1 must never be pruned"
+    );
+    assert!(
+        !mask.value(0),
+        "block 0 does not contain target and should be pruned by its coarse sub-block filter"
+    );
+    assert_eq!(
+        counting.requests(),
+        1,
+        "strictly 1 segment lookup for the entire multi-block file"
+    );
+
+    // A second probe on the same reader (e.g., absent key or second split) reuses the cached
+    // packed segment with 0 additional segment requests.
+    let absent = eq(root(), lit(-999_i64)).bind(reader.dtype())?;
+    let mask = reader
+        .pruning_evaluation(&(0..total_rows as u64), &absent, Mask::new_true(total_rows))?
+        .await?;
+    assert!(
+        mask.all_false(),
+        "absent key rejected by file-level summary"
+    );
+    assert_eq!(
+        counting.requests(),
+        1,
+        "subsequent probes on the same reader reuse the cached packed segment"
+    );
+    Ok(())
+}
+
+/// Legacy `wyrd.bloom.v1` layouts remain registered and readable alongside `wyrd.bloom.v2`.
+#[tokio::test]
+async fn test_bloom_v1_backwards_compatibility() -> VortexResult<()> {
+    let session = new_session();
+    let values = present_values();
+    let array = column(Family::Int32, &values)?;
+    let segments = TestSegments::default();
+    let (ptr, eof) = SequenceId::root().split();
+    let layout = WyrdBloomV1Strategy::new(
+        7,
+        0.01,
+        Arc::new(ChunkedLayoutStrategy::new(FlatLayoutStrategy::default())),
+    )?
+    .write_stream(
+        ArrayContext::empty().into(),
+        Arc::new(segments.clone()),
+        array.to_array_stream().sequenced(ptr),
+        eof,
+        &session,
+    )
+    .await?;
+    assert_eq!(layout.encoding_id(), WyrdBloomV1.id());
+    assert!(layout.as_opt::<WyrdBloomV1>().is_some());
+
+    let mask_present = prune(
+        &session,
+        &layout,
+        Arc::new(segments.clone()),
+        eq(root(), lit(1i32)),
+    )
+    .await?;
+    assert!(mask_present.value(2), "v1 reader keeps matching zone");
+
+    let mask_absent = prune(
+        &session,
+        &layout,
+        Arc::new(segments),
+        eq(root(), lit(-1i32)),
+    )
+    .await?;
+    assert!(mask_absent.all_false(), "v1 reader prunes absent value");
     Ok(())
 }
 

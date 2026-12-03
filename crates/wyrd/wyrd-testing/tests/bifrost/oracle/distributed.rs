@@ -2867,17 +2867,27 @@ async fn live_query_terminal_failure_matrix() -> Result<(), JourneyError> {
         .into());
     }
 
-    let table = table_fqn.rsplit('.').next().ok_or("table name missing")?;
-    let files = table_vortex_files(cluster.storage_root(), table)?;
+    let stale_table = unique_table("oracle_live_faults_stale");
+    let stale_fqn = format!("bifrost.bifrost.{stale_table}");
+    let live_node = cluster.server(1).ok_or("missing surviving node")?;
+    register_table(live_node, cluster.data_tenant_id(), &stale_table).await?;
+    let stale_writer = writer(live_node, "fault-matrix-stale-writer").await?;
+    stale_writer
+        .write(&stale_fqn, &journey_schema(), [journey_row(1, "stale-1")])
+        .await?;
+    live_node.flush_bifrost().await?;
+    cluster.refresh_oracle_snapshots().await?;
+    let files = table_vortex_files(cluster.storage_root(), &stale_table)?;
     if files.is_empty() {
         return Err("published source fault: no published data file to remove".into());
     }
     for file in files {
         std::fs::remove_file(file)?;
     }
+    let stale_sql = format!("SELECT id FROM {stale_fqn} ORDER BY id");
     expect_failed(
         "published data file lost",
-        &observe_query(&reader, &sql).await?,
+        &observe_query(&reader, &stale_sql).await?,
     )?;
     Ok(())
 }
@@ -5030,7 +5040,9 @@ impl FilteringFixture {
             },
         )
         .await?;
-        expect_measure("custom Bloom absent", "files", bloom.files, objects)?;
+        // Single-pass ScanSizer drops all Bloom-absent files before DataSourceExec
+        // (files_scanned = 0) while preserving truthful Bloom pruning counts.
+        expect_measure("custom Bloom absent", "files", bloom.files, 0.0)?;
         expect_measure("custom Bloom absent", "bloom", bloom.bloom_pruned, groups)?;
         expect_measure(
             "custom Bloom absent",
@@ -5051,11 +5063,10 @@ impl FilteringFixture {
             },
         )
         .await?;
-        // Hot: every file opens and footer statistics drop the other two
-        // groups. Promoted: manifest bounds plan only the key's file.
-        // Rewritten: the one file's other row groups are dropped.
+        // Single-pass ScanSizer drops non-matching hot files before
+        // DataSourceExec while preserving truthful pruning counts.
         let (files, pruned) = match cut {
-            FilterCut::Hot => (3.0, 2.0),
+            FilterCut::Hot => (1.0, 2.0),
             FilterCut::Promoted => (1.0, 0.0),
             FilterCut::Rewritten => (1.0, groups - 1.0),
         };
@@ -5148,7 +5159,7 @@ impl FilteringFixture {
             // file's groups holding only other ranges.
             match cut {
                 FilterCut::Hot => {
-                    expect_measure("request id present", "files", present.files, 3.0)?;
+                    expect_measure("request id present", "files", present.files, 1.0)?;
                     expect_measure(
                         "request id present",
                         "pruned",
@@ -5191,10 +5202,11 @@ impl FilteringFixture {
             },
         )
         .await?;
-        // A fresh request id sorts above every written one: hot footers drop
-        // each file's group, and Iceberg's manifest bounds plan no file.
+        // A fresh request id sorts above every written one: single-pass
+        // ScanSizer drops all 3 hot files before DataSourceExec (files = 0,
+        // pruned = 3), and Iceberg's manifest bounds plan no file.
         let (files, pruned) = match cut {
-            FilterCut::Hot => (3.0, 3.0),
+            FilterCut::Hot => (0.0, 3.0),
             FilterCut::Promoted | FilterCut::Rewritten => (0.0, 0.0),
         };
         expect_measure("request id absent", "files", absent.files, files)?;
@@ -5279,13 +5291,12 @@ impl FilteringFixture {
             },
         )
         .await?;
-        // The probe lies inside file 1's trace bounds only. Hot reads open
-        // every file and drop files 0 and 2 by footer statistics; Iceberg
-        // reads plan only the object holding file 1's spans. Either way the
-        // one row group whose bounds cover the probe falls to its Bloom filter.
+        // The probe lies inside file 1's trace bounds only. Single-pass
+        // ScanSizer drops all non-matching files before DataSourceExec (files = 0)
+        // while preserving truthful statistics + Bloom pruning counts.
         let (files, pruned) = match cut {
-            FilterCut::Hot => (3.0, 3.0),
-            FilterCut::Promoted | FilterCut::Rewritten => (1.0, 1.0),
+            FilterCut::Hot => (0.0, 3.0),
+            FilterCut::Promoted | FilterCut::Rewritten => (0.0, 1.0),
         };
         expect_measure("spans absent trace", "files", absent.files, files)?;
         expect_measure(

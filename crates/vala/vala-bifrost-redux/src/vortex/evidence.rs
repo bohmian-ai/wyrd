@@ -22,7 +22,7 @@ use vortex::file::Footer;
 use vortex::layout::{LayoutChildType, LayoutRef};
 
 use super::VortexFormatError;
-use super::bloom::WyrdBloom;
+use super::bloom::{WyrdBloom, WyrdBloomV1};
 use super::variant::{VariantBytes, WyrdVariant};
 
 /// Value of `stat` the footer records at `path`, if any, and whether it is
@@ -339,12 +339,13 @@ fn variant_bytes(footer: &Footer) -> Vec<(&str, VariantBytes)> {
         .collect()
 }
 
-/// The top-level columns whose layout carries a `wyrd.bloom.v1` layout, the
+/// The top-level columns whose layout carries a `wyrd.bloom.v2` or `wyrd.bloom.v1` layout, the
 /// physical trace of the Bloom policy the object was written under.
 #[must_use]
 pub fn bloom_columns(footer: &Footer) -> std::collections::BTreeSet<String> {
     fn carries_bloom(layout: &LayoutRef) -> bool {
         layout.as_opt::<WyrdBloom>().is_some()
+            || layout.as_opt::<WyrdBloomV1>().is_some()
             || layout
                 .children()
                 .into_iter()
@@ -366,12 +367,18 @@ pub fn bloom_columns(footer: &Footer) -> std::collections::BTreeSet<String> {
         .collect()
 }
 
-/// Total Bloom filter bitset bytes the footer's `wyrd.bloom.v1` layouts record.
+/// Total Bloom filter bytes the footer's `wyrd.bloom.v2` and `wyrd.bloom.v1` layouts record.
 #[must_use]
 pub fn bloom_bytes(footer: &Footer) -> u64 {
     fn sum(layout: &LayoutRef) -> u64 {
-        let own: u64 = layout
+        let own_v2: u64 = layout
             .as_opt::<WyrdBloom>()
+            .and_then(|bloom| Option::as_ref(bloom))
+            .map_or(0, |data| {
+                u64::try_from(data.packed_segment_length()).unwrap_or(u64::MAX)
+            });
+        let own_v1: u64 = layout
+            .as_opt::<WyrdBloomV1>()
             .and_then(|bloom| Option::as_ref(bloom))
             .map_or(0, |data| {
                 data.zones()
@@ -379,6 +386,7 @@ pub fn bloom_bytes(footer: &Footer) -> u64 {
                     .map(|zone| u64::try_from(zone.bitset_length).unwrap_or(u64::MAX))
                     .sum()
             });
+        let own = own_v2.saturating_add(own_v1);
         let children: u64 = layout
             .children()
             .into_iter()

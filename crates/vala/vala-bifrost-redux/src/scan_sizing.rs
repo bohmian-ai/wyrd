@@ -326,71 +326,135 @@ impl<'scope> ScanSizer<'scope> {
     /// read, recorded as [`SizingFallback::UnreadFooter`].
     ///
     /// The filters prune as the scan's own do: the footer's file statistics
-    /// rule out the whole file, then the zone maps rule out zones, read
-    /// through `file`'s segment source. The kept bytes are each covered
-    /// column's uncompressed bytes times the kept rows over the file's rows.
-    /// The scan reports an unreadable file itself; sizing it by its whole
+    /// rule out the whole file, then the zone maps and Bloom filters rule out
+    /// blocks, read through `file`'s segment source. The kept bytes are each
+    /// covered column's uncompressed bytes times the kept rows over the file's
+    /// rows. The scan reports an unreadable file itself; sizing it by its whole
     /// size only keeps more bytes.
+    #[cfg(test)]
     pub(crate) async fn file_size(
         &self,
         file: Option<&vortex::file::VortexFile>,
         on_disk: u64,
     ) -> ScanSize {
+        self.size_vortex_file(file, None, on_disk).await.size
+    }
+
+    /// Sizes and prunes one Vortex file in a single pass, returning both its
+    /// estimated [`ScanSize`] (with kept split count in `row_groups`) and
+    /// whether the file has any surviving rows.
+    ///
+    /// When `layout_reader` is supplied (for example, a cached reader backed by
+    /// a cache-only `RangeCache::peek_segment` source), pruning reuses it
+    /// directly without rebuilding the layout reader tree or issuing remote IO.
+    pub(crate) async fn size_vortex_file(
+        &self,
+        file: Option<&vortex::file::VortexFile>,
+        layout_reader: Option<&vortex::layout::LayoutReaderRef>,
+        on_disk: u64,
+    ) -> VortexFileSizing {
         let Some(file) = file else {
             record_fallback(SizingFallback::UnreadFooter, "footer not cached");
-            return ScanSize {
-                bytes: on_disk,
-                row_groups: 0,
+            return VortexFileSizing {
+                size: ScanSize {
+                    bytes: on_disk,
+                    row_groups: 0,
+                },
+                keep: true,
+                pruned_by: None,
+                fell_back: true,
             };
         };
-        let bytes =
+        let total_bytes =
             crate::vortex::evidence::column_bytes(file.footer(), |name| self.scope.covers(name));
         let rows = file.row_count();
-        let kept = self.kept_rows(file).await;
-        let bytes = if rows == 0 {
-            0
-        } else {
-            u64::try_from(u128::from(bytes) * u128::from(kept) / u128::from(rows))
-                .unwrap_or(u64::MAX)
-        };
-        ScanSize {
-            bytes,
-            row_groups: 0,
+        if rows == 0 {
+            return VortexFileSizing {
+                size: ScanSize {
+                    bytes: 0,
+                    row_groups: 0,
+                },
+                keep: false,
+                pruned_by: Some(FilePrunedBy::Statistics),
+                fell_back: false,
+            };
+        }
+        let (kept, pruned_by, fell_back) = self.kept_rows_and_cause(file, layout_reader).await;
+        if kept == 0 {
+            return VortexFileSizing {
+                size: ScanSize {
+                    bytes: 0,
+                    row_groups: 0,
+                },
+                keep: false,
+                pruned_by: pruned_by.or(Some(FilePrunedBy::Statistics)),
+                fell_back,
+            };
+        }
+        let bytes = u64::try_from(u128::from(total_bytes) * u128::from(kept) / u128::from(rows))
+            .unwrap_or(u64::MAX);
+        let kept_splits = bytes.div_ceil(ORACLE_PARTITION_SCAN_BYTES).max(1);
+        VortexFileSizing {
+            size: ScanSize {
+                bytes,
+                row_groups: kept_splits,
+            },
+            keep: true,
+            pruned_by: None,
+            fell_back,
         }
     }
 
-    /// Returns how many of `file`'s rows the scope's filters leave: none
-    /// when its file statistics rule it out, else the rows of the zones its
-    /// zone maps keep.
-    ///
-    /// A zone map that cannot be read keeps every row, recorded as
-    /// [`SizingFallback::UnreadFooter`]: zone maps are the Vortex
-    /// counterpart of the row-group bounds a Parquet footer holds.
-    async fn kept_rows(&self, file: &vortex::file::VortexFile) -> u64 {
+    /// Returns how many of `file`'s rows the scope's filters leave, whether
+    /// statistics or Bloom alone ruled the file out when zero rows survive,
+    /// and whether sizing fell back due to an unread or uncached segment.
+    async fn kept_rows_and_cause(
+        &self,
+        file: &vortex::file::VortexFile,
+        layout_reader: Option<&vortex::layout::LayoutReaderRef>,
+    ) -> (u64, Option<FilePrunedBy>, bool) {
         let rows = file.row_count();
         let Some(filter) = self.vortex_filter(file.session()) else {
-            return rows;
+            return (rows, None, false);
         };
         let kept = async {
             if file.can_prune(&filter)? {
-                return Ok(0);
+                return Ok((0_usize, Some(FilePrunedBy::Statistics)));
             }
-            let rows = usize::try_from(rows).map_err(vortex::error::VortexError::external)?;
-            let mask = file
-                .layout_reader()?
-                .pruning_evaluation(
+            let rows_usize = usize::try_from(rows).map_err(vortex::error::VortexError::external)?;
+            let owned_reader;
+            let reader = if let Some(reader) = layout_reader {
+                reader
+            } else {
+                owned_reader = file.layout_reader()?;
+                &owned_reader
+            };
+            let usage = Arc::new(vortex::layout::scan::metrics::ScanUsage::default());
+            let mask = reader
+                .split_pruning_evaluation(
                     &(0..file.row_count()),
                     &filter.bind(file.dtype())?,
-                    vortex::mask::Mask::new_true(rows),
+                    vortex::mask::Mask::new_true(rows_usize),
+                    Some(&usage),
                 )?
                 .await?;
-            Ok::<_, vortex::error::VortexError>(mask.true_count())
+            let count = mask.true_count();
+            let cause = if count == 0 {
+                if usage.snapshot().splits_pruned_bloom > 0 {
+                    Some(FilePrunedBy::Bloom)
+                } else {
+                    Some(FilePrunedBy::Statistics)
+                }
+            } else {
+                None
+            };
+            Ok::<_, vortex::error::VortexError>((count, cause))
         };
         match kept.await {
-            Ok(kept) => u64::try_from(kept).unwrap_or(rows),
+            Ok((kept, cause)) => (u64::try_from(kept).unwrap_or(rows), cause, false),
             Err(error) => {
                 record_fallback(SizingFallback::UnreadFooter, &error.to_string());
-                rows
+                (rows, None, true)
             }
         }
     }
@@ -460,18 +524,42 @@ impl<'scope> ScanSizer<'scope> {
     }
 }
 
-/// What a scan of some Parquet files reads: decoded bytes and the row groups
-/// they lie in.
+/// What a scan of some files reads: decoded bytes and the kept splits/row
+/// groups they lie in.
 ///
-/// The row groups are the unit the scan's own pruning reports, so Oracle
-/// counts them beside the scan's to show where sizing kept more than the
-/// scan read.
+/// The row groups / splits are the unit the scan's own pruning reports, so
+/// Oracle counts them beside the scan's to show where sizing kept more than
+/// the scan read.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct ScanSize {
     /// Uncompressed bytes of the covered column chunks.
     pub(crate) bytes: u64,
-    /// Row groups the filters could not rule out.
+    /// Row groups or splits the filters could not rule out.
     pub(crate) row_groups: u64,
+}
+
+/// Mechanism that ruled out an entire Vortex file during single-pass sizing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FilePrunedBy {
+    /// File-level or zone-map statistics ruled out every row.
+    Statistics,
+    /// Statistics kept rows, and the Bloom filter alone ruled them all out.
+    Bloom,
+}
+
+/// Result of sizing and pruning one Vortex file in a single pass.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct VortexFileSizing {
+    /// Estimated uncompressed bytes and kept split count for this file.
+    pub(crate) size: ScanSize,
+    /// Whether this file has at least one surviving row (or could not be
+    /// pruned because its footer or filter segments were unavailable).
+    pub(crate) keep: bool,
+    /// Mechanism that ruled out this file when `keep == false`.
+    pub(crate) pruned_by: Option<FilePrunedBy>,
+    /// Whether sizing fell back because a footer or cached segment was
+    /// unavailable (used by callers to discard a cold `LayoutReader`).
+    pub(crate) fell_back: bool,
 }
 
 impl ScanSize {
@@ -1029,5 +1117,105 @@ mod tests {
             [false, true, true, true, false, false],
             "disjoint exact containers are pruned and unknown ones kept"
         );
+    }
+
+    /// Single-pass [`ScanSizer::size_vortex_file`] returns `keep = false` with
+    /// exact [`FilePrunedBy::Bloom`] or [`FilePrunedBy::Statistics`] when
+    /// filters rule out all rows, and `keep = true` with `row_groups >= 1`
+    /// when rows survive.
+    #[tokio::test]
+    async fn scan_sizer_single_pass_pruning_reports_bloom_and_statistics_causes() {
+        use arrow::array::{Int64Array, StringArray};
+        use arrow::datatypes::{DataType, Field, Schema};
+        use datafusion::logical_expr::{col, lit};
+
+        let field = |name: &str, data_type: DataType, id: &str| {
+            Field::new(name, data_type, false).with_metadata(std::collections::HashMap::from([(
+                crate::tables::fields::PARQUET_FIELD_ID.to_owned(),
+                id.to_owned(),
+            )]))
+        };
+        let schema = Arc::new(Schema::new(vec![
+            field("id", DataType::Int64, "1"),
+            field("trace_id", DataType::Utf8, "2"),
+        ]));
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int64Array::from_iter_values(0..100)),
+                Arc::new(StringArray::from_iter_values(
+                    (0..100).map(|i| format!("trace-{i:04}")),
+                )),
+            ],
+        )
+        .expect("batch");
+        let bytes = crate::vortex::tests::write_sealed(
+            &batch,
+            &["trace_id"],
+            wyrd_spec::DataTenantId::new_v7(),
+        );
+        let compressed = u64::try_from(bytes.len()).expect("size");
+        let file = crate::vortex::tests::open(bytes);
+
+        // Matching filter keeps the file with >= 1 split.
+        let matching = ScanScope {
+            columns: vec!["id".to_owned()],
+            filters: vec![col("trace_id").eq(lit("trace-0042"))],
+        };
+        let kept = ScanSizer::new(&matching, &schema)
+            .size_vortex_file(Some(&file), None, compressed)
+            .await;
+        assert!(kept.keep, "matching key must keep file");
+        assert_eq!(kept.pruned_by, None);
+        assert!(kept.size.row_groups >= 1);
+
+        // Absent Bloom key within the min/max range ("trace-0050a" lies between
+        // "trace-0000" and "trace-0099") is pruned by Bloom alone.
+        let bloom_absent = ScanScope {
+            columns: vec!["id".to_owned()],
+            filters: vec![col("trace_id").eq(lit("trace-0050-absent"))],
+        };
+        let bloom_pruned = ScanSizer::new(&bloom_absent, &schema)
+            .size_vortex_file(Some(&file), None, compressed)
+            .await;
+        assert!(!bloom_pruned.keep, "absent Bloom key must drop file");
+        assert_eq!(bloom_pruned.size.bytes, 0);
+        assert_eq!(bloom_pruned.size.row_groups, 0);
+        assert_eq!(bloom_pruned.pruned_by, Some(FilePrunedBy::Bloom));
+
+        // Also verify Utf8View logical schema (OracleTableProvider::physical_schema
+        // promotes Utf8 -> Utf8View) prunes identically via Bloom.
+        let view_schema = Arc::new(Schema::new(vec![
+            field("id", DataType::Int64, "1"),
+            field("trace_id", DataType::Utf8View, "2"),
+        ]));
+        let view_absent = ScanScope {
+            columns: vec!["id".to_owned()],
+            filters: vec![
+                col("trace_id").eq(lit(datafusion::scalar::ScalarValue::Utf8View(Some(
+                    "trace-0050-absent".to_owned(),
+                )))),
+            ],
+        };
+        let view_pruned = ScanSizer::new(&view_absent, &view_schema)
+            .size_vortex_file(Some(&file), None, compressed)
+            .await;
+        assert!(
+            !view_pruned.keep,
+            "Utf8View absent Bloom key must drop file"
+        );
+        assert_eq!(view_pruned.pruned_by, Some(FilePrunedBy::Bloom));
+
+        // Out-of-range id is pruned by statistics before Bloom.
+        let stats_absent = ScanScope {
+            columns: vec!["id".to_owned()],
+            filters: vec![col("id").gt(lit(500_i64))],
+        };
+        let stats_pruned = ScanSizer::new(&stats_absent, &schema)
+            .size_vortex_file(Some(&file), None, compressed)
+            .await;
+        assert!(!stats_pruned.keep, "out-of-range filter must drop file");
+        assert_eq!(stats_pruned.size.bytes, 0);
+        assert_eq!(stats_pruned.pruned_by, Some(FilePrunedBy::Statistics));
     }
 }

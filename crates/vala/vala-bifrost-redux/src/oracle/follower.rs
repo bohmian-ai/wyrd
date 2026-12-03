@@ -608,19 +608,35 @@ pub(super) fn staged_scan(
     requirements: Option<&ReadRequirements>,
     options: &Arc<datafusion::config::ConfigOptions>,
 ) -> datafusion::error::Result<Arc<dyn ExecutionPlan>> {
-    // A staged run's footer is never cached, so its row groups are
-    // unknown; one partition per run is the split a decoded follower
-    // plan has always had.
+    // Allow intra-file partitioning when a single staged run exceeds the
+    // per-partition scan byte threshold; otherwise keep one partition per run.
     let runs = files.len();
+    let single_large_run = runs == 1
+        && u64::try_from(files[0].size_bytes).unwrap_or(0)
+            > crate::scan_sizing::ORACLE_PARTITION_SCAN_BYTES;
+    let max_partitions = if single_large_run { None } else { Some(runs) };
+    let scan_concurrency = if single_large_run {
+        Some(options.execution.target_partitions.clamp(2, 4))
+    } else if runs >= options.execution.target_partitions.max(1) || runs > 1 {
+        Some(1)
+    } else {
+        Some(2)
+    };
     let objects = super::exec::HotObjects::Staged(lease);
     let mut staged = super::exec::hot_file_scan(
-        super::vortex_scan::vortex_source(&objects, tenant, required_schema),
+        super::vortex_scan::vortex_source_with_options(
+            &objects,
+            tenant,
+            required_schema,
+            false,
+            scan_concurrency,
+        ),
         files,
         &objects,
         required_schema,
         None,
         options,
-        Some(runs),
+        max_partitions,
     )?;
     if let Some(requirements) = requirements {
         if let Some(filter) = &requirements.filter {

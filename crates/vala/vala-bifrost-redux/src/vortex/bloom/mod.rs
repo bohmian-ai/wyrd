@@ -1,22 +1,29 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
-//! `wyrd.bloom.v1`: per-zone split-block Bloom filters over one column.
+//! `wyrd.bloom.v2` (and backwards-compatible `wyrd.bloom.v1`): split-block Bloom filters over one
+//! column.
 //!
-//! The layout wraps the column's ordinary data layout as its only child. Its metadata is the
-//! directory: the column's field ID and physical type, the false-positive probability, the
-//! algorithm version, and one entry per row zone with the zone's start, row count, non-null value
-//! count, filter length and filter segment. Zones hold at most [`MAX_ZONE_ROWS`] rows and cover
-//! the column exactly once, in order. A zone with no non-null values has no filter.
+//! [`WyrdBloom`] (`wyrd.bloom.v2`) is the default layout written by [`writer::WyrdBloomStrategy`].
+//! It wraps the column's ordinary data layout as its only child and stores **at most one packed
+//! segment** per column containing:
+//! - a 16-byte header (`magic = "WBL2"`, `algorithm`, `summary_len`, `block_count`),
+//! - a file-level summary Parquet split-block Bloom filter (`Sbbf`) over every non-null value in
+//!   the column, and
+//! - coarse sub-block `Sbbf` bitsets covering at most [`BLOOM_V2_BLOCK_ROWS`] rows each (omitted
+//!   when the column fits in a single block, where the summary filter *is* the block filter, or
+//!   when a very large column would exceed [`BLOOM_V2_MAX_PACKED_BYTES`]).
 //!
-//! Each filter is the raw little-endian bitset of Parquet's split-block Bloom filter (algorithm
-//! version 1: XXH64 with seed zero) over the [value bytes](BloomValue) of every non-null value in
-//! its zone. The reader uses the filters only to prove that equality and `IN` predicates cannot
-//! match a zone; every other predicate passes through to the data child.
+//! Because every filter for the column lives in one segment, probing a file costs strictly **1**
+//! segment/cache lookup even for multi-gigabyte compacted files, and non-matching files are
+//! rejected by the file-level summary filter without touching any sub-block.
 //!
-//! A directory that does not decode or does not validate leaves the column without Bloom
-//! filters, as Parquet skips a Bloom header it cannot read: the file still opens and every
-//! predicate is evaluated by the data child.
+//! [`WyrdBloomV1`] (`wyrd.bloom.v1`) remains registered so previously written per-zone Bloom files
+//! continue to decode and prune identically.
+//!
+//! A directory that does not decode or does not validate leaves the column without Bloom filters,
+//! as Parquet skips a Bloom header it cannot read: the file still opens and every predicate is
+//! evaluated by the data child.
 
 mod reader;
 pub mod writer;
@@ -49,15 +56,34 @@ use vortex::layout::segments::SegmentSource;
 use vortex::session::VortexSession;
 use vortex::session::registry::CachedId;
 
-use crate::vortex::bloom::reader::BloomReader;
+use crate::vortex::bloom::reader::BloomV1Reader;
+use crate::vortex::bloom::reader::BloomV2Reader;
 
-/// The most rows one Bloom zone covers.
+/// The most rows one `wyrd.bloom.v1` Bloom zone covers.
 pub const MAX_ZONE_ROWS: usize = 8192;
+
+/// The most rows one `wyrd.bloom.v2` coarse Bloom sub-block covers (256K rows).
+pub const BLOOM_V2_BLOCK_ROWS: usize = 262_144;
+
+/// Initial size in bytes of the `wyrd.bloom.v2` file-level summary filter before folding to the
+/// target false-positive probability at EOF (2 MiB).
+pub(crate) const BLOOM_V2_SUMMARY_INITIAL_BYTES: usize = 2 * 1024 * 1024;
+
+/// Maximum packed segment size in bytes for one `wyrd.bloom.v2` column (4 MiB, matching
+/// `RangeCache::MAX_CACHED_RANGE_BYTES` so every Bloom segment stays cacheable).
+pub(crate) const BLOOM_V2_MAX_PACKED_BYTES: usize = 4 * 1024 * 1024;
+
+/// Magic header prefix of a `wyrd.bloom.v2` packed segment.
+pub(crate) const PACKED_MAGIC: [u8; 4] = *b"WBL2";
+
+/// Fixed byte length of the `wyrd.bloom.v2` packed segment header:
+/// `magic (4) + algorithm (4) + summary_len (4) + block_count (4)`.
+pub(crate) const PACKED_HEADER_BYTES: usize = 16;
 
 /// The only Bloom algorithm version: Parquet's split-block filter with XXH64, seed zero.
 pub const ALGORITHM_V1: u32 = 1;
 
-/// The physical type families a `wyrd.bloom.v1` filter indexes.
+/// The physical type families a `wyrd.bloom.v1` / `wyrd.bloom.v2` filter indexes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BloomType {
     /// Non-nullable or nullable `i32`.
@@ -199,7 +225,7 @@ pub fn filter_bytes(values: u64, fpp: f64) -> VortexResult<usize> {
     );
     #[expect(
         clippy::cast_precision_loss,
-        reason = "a zone holds at most 8192 values, which f64 represents exactly"
+        reason = "values counts rows in a single Bloom block or file, well within f64 exact range"
     )]
     let bits = -8.0 * values as f64 / (1.0 - fpp.powf(1.0 / 8.0)).ln();
     let max = BITSET_MAX_LENGTH as f64;
@@ -221,7 +247,425 @@ pub fn filter_bytes(values: u64, fpp: f64) -> VortexResult<usize> {
     Ok(bytes)
 }
 
-/// One Bloom zone: a run of rows and its filter.
+/// Returns whether `len` is a valid Parquet split-block Bloom filter bitset length.
+fn is_valid_bitset_length(len: usize) -> bool {
+    (BITSET_MIN_LENGTH..=BITSET_MAX_LENGTH).contains(&len) && len.is_power_of_two()
+}
+
+// ============================================================================
+// wyrd.bloom.v2 — Packed single-segment multi-block Bloom layout (default)
+// ============================================================================
+
+/// One coarse sub-block inside a `wyrd.bloom.v2` packed segment.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BloomBlock {
+    /// The first row of the block.
+    pub start: u64,
+    /// The number of rows in the block.
+    pub count: u64,
+    /// The number of non-null values in the block.
+    pub values: u64,
+    /// Byte offset of this block's `Sbbf` bitset inside the packed segment, or zero when
+    /// `bitset_length == 0`.
+    pub bitset_offset: usize,
+    /// Byte length of this block's `Sbbf` bitset, or zero when the block has no values or relies
+    /// on the file-level summary filter alone.
+    pub bitset_length: usize,
+}
+
+/// The validated directory of a `wyrd.bloom.v2` layout.
+#[derive(Clone, Debug)]
+pub struct BloomData {
+    field_id: i32,
+    kind: BloomType,
+    fpp: f64,
+    total_values: u64,
+    summary_bitset_length: usize,
+    packed_segment_length: usize,
+    segment: Option<SegmentId>,
+    blocks: Arc<[BloomBlock]>,
+}
+
+impl BloomData {
+    /// The column's field ID.
+    #[must_use]
+    pub fn field_id(&self) -> i32 {
+        self.field_id
+    }
+
+    /// The column's physical type family.
+    #[must_use]
+    pub fn kind(&self) -> BloomType {
+        self.kind
+    }
+
+    /// The false-positive probability every filter was sized for.
+    #[must_use]
+    pub fn fpp(&self) -> f64 {
+        self.fpp
+    }
+
+    /// Total non-null values indexed by the file-level summary filter.
+    #[must_use]
+    pub fn total_values(&self) -> u64 {
+        self.total_values
+    }
+
+    /// Byte length of the file-level summary `Sbbf` bitset, zero iff `total_values == 0`.
+    #[must_use]
+    pub fn summary_bitset_length(&self) -> usize {
+        self.summary_bitset_length
+    }
+
+    /// Total byte length of the single packed segment, zero iff `total_values == 0`.
+    #[must_use]
+    pub fn packed_segment_length(&self) -> usize {
+        self.packed_segment_length
+    }
+
+    /// The single packed segment holding the summary and sub-block filters, present iff
+    /// `total_values > 0`.
+    #[must_use]
+    pub fn segment(&self) -> Option<SegmentId> {
+        self.segment
+    }
+
+    /// The coarse sub-blocks, in row order.
+    #[must_use]
+    pub fn blocks(&self) -> &[BloomBlock] {
+        &self.blocks
+    }
+}
+
+/// The `wyrd.bloom.v2` layout vtable (single packed segment: header + summary + coarse blocks).
+#[derive(Clone, Debug)]
+pub struct WyrdBloom;
+
+/// A column with a packed single-segment `wyrd.bloom.v2` Bloom filter over its data child.
+pub type WyrdBloomLayout = Layout<WyrdBloom>;
+
+impl VTable for WyrdBloom {
+    /// The validated directory, or `None` when the column has no readable Bloom filters.
+    type LayoutData = Option<BloomData>;
+    type Metadata = BloomV2Metadata;
+
+    fn id(&self) -> LayoutId {
+        static ID: CachedId = CachedId::new("wyrd.bloom.v2");
+        *ID
+    }
+
+    fn metadata(layout: &Layout<Self>) -> Self::Metadata {
+        let Some(layout) = Option::as_ref(layout) else {
+            return BloomV2Metadata(BloomV2LayoutMetadata::default());
+        };
+        let (physical_type, fixed_width) = layout.kind.to_code();
+        let blocks = layout
+            .blocks
+            .iter()
+            .map(|block| BloomBlockMetadata {
+                row_start: block.start,
+                row_count: block.count,
+                value_count: block.values,
+                bitset_offset: block.bitset_offset as u64,
+                bitset_length: block.bitset_length as u64,
+            })
+            .collect();
+        BloomV2Metadata(BloomV2LayoutMetadata {
+            field_id: layout.field_id,
+            physical_type,
+            fixed_width,
+            fpp: layout.fpp,
+            algorithm: ALGORITHM_V1,
+            total_values: layout.total_values,
+            summary_bitset_length: layout.summary_bitset_length as u64,
+            packed_segment_length: layout.packed_segment_length as u64,
+            blocks,
+        })
+    }
+
+    fn deserialize(
+        &self,
+        args: &LayoutDeserializeArgs<'_>,
+        metadata: &VortexResult<BloomV2LayoutMetadata>,
+    ) -> VortexResult<Self::LayoutData> {
+        let directory = match metadata {
+            Ok(metadata) => metadata.validate(args.dtype, args.row_count, &args.segment_ids),
+            Err(error) => Err(vortex_err!("Bloom v2 directory does not decode: {error}")),
+        };
+        let data = match directory {
+            Ok(directory) => Some(directory),
+            Err(error) => {
+                tracing::debug!(%error, "reading a column with a malformed Bloom v2 directory as unindexed");
+                None
+            }
+        };
+        vortex_ensure_eq!(
+            args.children.nchildren(),
+            1,
+            "Bloom v2 layout must have exactly one data child"
+        );
+        let child = args.children.child(0, args.dtype)?;
+        vortex_ensure_eq!(
+            child.row_count(),
+            args.row_count,
+            "Bloom v2 data child row count does not match parent"
+        );
+        Ok(data)
+    }
+
+    fn child_dtype(layout: &Layout<Self>, _slot: usize) -> VortexResult<DType> {
+        Ok(layout.dtype().clone())
+    }
+
+    fn child_type(_layout: &Layout<Self>, _slot: usize) -> LayoutChildType {
+        LayoutChildType::Transparent("data".into())
+    }
+
+    fn new_reader(
+        layout: &Layout<Self>,
+        name: Arc<str>,
+        segment_source: Arc<dyn SegmentSource>,
+        session: &VortexSession,
+        ctx: &LayoutReaderContext,
+    ) -> VortexResult<LayoutReaderRef> {
+        Ok(Arc::new(BloomV2Reader::try_new(
+            layout.clone(),
+            name,
+            segment_source,
+            session,
+            ctx,
+        )?))
+    }
+}
+
+/// Whether `layout`'s Bloom filter may contain the value hashed as `value`, through the same
+/// probe [`BloomV2Reader`] prunes an equality literal with.
+///
+/// # Errors
+///
+/// Returns an error when the directory does not validate or the packed filter cannot be read.
+#[cfg(feature = "test-support")]
+pub(crate) async fn may_contain(
+    layout: &WyrdBloomLayout,
+    segment_source: Arc<dyn SegmentSource>,
+    session: &VortexSession,
+    value: &[u8],
+) -> VortexResult<bool> {
+    BloomV2Reader::try_new(
+        layout.clone(),
+        Arc::from("bloom probe"),
+        segment_source,
+        session,
+        &LayoutReaderContext::default(),
+    )?
+    .may_contain(value)
+    .await
+}
+
+/// The serialized directory of the `wyrd.bloom.v2` layout.
+///
+/// Decoding never fails the layout: bytes that are not a directory reach
+/// [`WyrdBloom::deserialize`] as an error, which reads the column as having no Bloom filters.
+#[derive(Debug)]
+pub struct BloomV2Metadata(pub BloomV2LayoutMetadata);
+
+impl SerializeMetadata for BloomV2Metadata {
+    fn serialize(self) -> Vec<u8> {
+        self.0.encode_to_vec()
+    }
+}
+
+impl DeserializeMetadata for BloomV2Metadata {
+    type Output = VortexResult<BloomV2LayoutMetadata>;
+
+    fn deserialize(metadata: &[u8]) -> VortexResult<Self::Output> {
+        Ok(BloomV2LayoutMetadata::decode(metadata).map_err(Into::into))
+    }
+}
+
+/// Serialized directory of the `wyrd.bloom.v2` layout.
+#[derive(Clone, prost::Message)]
+pub struct BloomV2LayoutMetadata {
+    /// The column's field ID.
+    #[prost(int32, tag = "1")]
+    field_id: i32,
+    /// The physical type family code.
+    #[prost(int32, tag = "2")]
+    physical_type: i32,
+    /// The value width of a fixed-width binary family, otherwise zero.
+    #[prost(uint32, tag = "3")]
+    fixed_width: u32,
+    /// The false-positive probability every filter was sized for.
+    #[prost(double, tag = "4")]
+    fpp: f64,
+    /// The Bloom algorithm version.
+    #[prost(uint32, tag = "5")]
+    algorithm: u32,
+    /// Total non-null values indexed in the column.
+    #[prost(uint64, tag = "6")]
+    total_values: u64,
+    /// Byte length of the file-level summary bitset, zero iff `total_values == 0`.
+    #[prost(uint64, tag = "7")]
+    summary_bitset_length: u64,
+    /// Byte length of the packed segment, zero iff `total_values == 0`.
+    #[prost(uint64, tag = "8")]
+    packed_segment_length: u64,
+    /// The coarse sub-blocks, in row order.
+    #[prost(message, repeated, tag = "9")]
+    blocks: Vec<BloomBlockMetadata>,
+}
+
+/// Serialized directory entry for one `wyrd.bloom.v2` coarse sub-block.
+#[derive(Clone, prost::Message)]
+pub struct BloomBlockMetadata {
+    #[prost(uint64, tag = "1")]
+    row_start: u64,
+    #[prost(uint64, tag = "2")]
+    row_count: u64,
+    #[prost(uint64, tag = "3")]
+    value_count: u64,
+    #[prost(uint64, tag = "4")]
+    bitset_offset: u64,
+    #[prost(uint64, tag = "5")]
+    bitset_length: u64,
+}
+
+impl BloomV2LayoutMetadata {
+    /// Validate the `wyrd.bloom.v2` directory against `dtype`, `row_count`, and `segments` before
+    /// any segment is read.
+    fn validate(
+        &self,
+        dtype: &DType,
+        row_count: u64,
+        segments: &[SegmentId],
+    ) -> VortexResult<BloomData> {
+        let kind = BloomType::from_code(self.physical_type, self.fixed_width)?;
+        vortex_ensure!(
+            BloomType::for_dtype(dtype) == Some(kind),
+            "Bloom v2 physical type {kind:?} does not index column type {dtype}"
+        );
+        vortex_ensure_eq!(
+            self.algorithm,
+            ALGORITHM_V1,
+            "Unsupported Bloom algorithm version"
+        );
+        filter_bytes(0, self.fpp)?;
+
+        let summary_bitset_length = usize::try_from(self.summary_bitset_length)?;
+        let packed_segment_length = usize::try_from(self.packed_segment_length)?;
+
+        let segment = if self.total_values == 0 {
+            vortex_ensure!(
+                summary_bitset_length == 0 && packed_segment_length == 0 && segments.is_empty(),
+                "Bloom v2 column with no values must not carry a packed segment"
+            );
+            None
+        } else {
+            vortex_ensure_eq!(
+                segments.len(),
+                1,
+                "Bloom v2 column with values must carry exactly one packed segment"
+            );
+            vortex_ensure!(
+                is_valid_bitset_length(summary_bitset_length),
+                "Bloom v2 summary bitset length {summary_bitset_length} is invalid"
+            );
+            let min_packed = PACKED_HEADER_BYTES
+                .checked_add(summary_bitset_length)
+                .ok_or_else(|| vortex_err!("Bloom v2 packed length overflow"))?;
+            vortex_ensure!(
+                packed_segment_length >= min_packed,
+                "Bloom v2 packed segment length {packed_segment_length} is smaller than header + summary ({min_packed})"
+            );
+            Some(segments[0])
+        };
+
+        let mut blocks = Vec::with_capacity(self.blocks.len());
+        let mut next_row = 0u64;
+        let mut total_values = 0u64;
+        for (idx, block) in self.blocks.iter().enumerate() {
+            vortex_ensure!(
+                block.row_start == next_row,
+                "Bloom v2 block {idx} starts at row {} instead of {next_row}",
+                block.row_start
+            );
+            vortex_ensure!(
+                block.row_count > 0 && block.row_count <= BLOOM_V2_BLOCK_ROWS as u64,
+                "Bloom v2 block {idx} has {} rows, outside 1..={BLOOM_V2_BLOCK_ROWS}",
+                block.row_count
+            );
+            vortex_ensure!(
+                block.value_count <= block.row_count,
+                "Bloom v2 block {idx} has more values than rows"
+            );
+            let bitset_offset = usize::try_from(block.bitset_offset)?;
+            let bitset_length = usize::try_from(block.bitset_length)?;
+            if block.value_count == 0 {
+                vortex_ensure!(
+                    bitset_offset == 0 && bitset_length == 0,
+                    "Bloom v2 block {idx} has no values but declares a bitset"
+                );
+            } else if bitset_length == 0 {
+                vortex_ensure!(
+                    bitset_offset == 0,
+                    "Bloom v2 block {idx} has zero bitset_length with non-zero offset"
+                );
+            } else {
+                vortex_ensure!(
+                    is_valid_bitset_length(bitset_length),
+                    "Bloom v2 block {idx} bitset length {bitset_length} is invalid"
+                );
+                let end = bitset_offset
+                    .checked_add(bitset_length)
+                    .ok_or_else(|| vortex_err!("Bloom v2 block {idx} bitset offset overflow"))?;
+                vortex_ensure!(
+                    bitset_offset >= PACKED_HEADER_BYTES && end <= packed_segment_length,
+                    "Bloom v2 block {idx} bitset range {bitset_offset}..{end} exceeds packed segment length {packed_segment_length}"
+                );
+            }
+            blocks.push(BloomBlock {
+                start: block.row_start,
+                count: block.row_count,
+                values: block.value_count,
+                bitset_offset,
+                bitset_length,
+            });
+            next_row = next_row
+                .checked_add(block.row_count)
+                .ok_or_else(|| vortex_err!("Bloom v2 block rows overflow"))?;
+            total_values = total_values
+                .checked_add(block.value_count)
+                .ok_or_else(|| vortex_err!("Bloom v2 value count overflow"))?;
+        }
+        vortex_ensure_eq!(
+            next_row,
+            row_count,
+            "Bloom v2 blocks do not cover the column rows"
+        );
+        vortex_ensure_eq!(
+            total_values,
+            self.total_values,
+            "Bloom v2 total_values does not match sum of block values"
+        );
+
+        Ok(BloomData {
+            field_id: self.field_id,
+            kind,
+            fpp: self.fpp,
+            total_values: self.total_values,
+            summary_bitset_length,
+            packed_segment_length,
+            segment,
+            blocks: blocks.into(),
+        })
+    }
+}
+
+// ============================================================================
+// wyrd.bloom.v1 — Backwards-compatible per-zone Bloom layout (read support)
+// ============================================================================
+
+/// One `wyrd.bloom.v1` Bloom zone: a run of rows and its filter.
 #[derive(Clone, Debug)]
 pub struct BloomZone {
     /// The first row of the zone.
@@ -238,45 +682,49 @@ pub struct BloomZone {
 
 /// The validated directory of a `wyrd.bloom.v1` layout.
 #[derive(Clone, Debug)]
-pub struct BloomData {
+pub struct BloomV1Data {
     field_id: i32,
     kind: BloomType,
     fpp: f64,
     zones: Arc<[BloomZone]>,
 }
 
-impl BloomData {
+impl BloomV1Data {
     /// The column's field ID.
+    #[must_use]
     pub fn field_id(&self) -> i32 {
         self.field_id
     }
 
     /// The column's physical type family.
+    #[must_use]
     pub fn kind(&self) -> BloomType {
         self.kind
     }
 
     /// The false-positive probability every filter was sized for.
+    #[must_use]
     pub fn fpp(&self) -> f64 {
         self.fpp
     }
 
     /// The zones, in row order.
+    #[must_use]
     pub fn zones(&self) -> &[BloomZone] {
         &self.zones
     }
 }
 
-/// The `wyrd.bloom.v1` layout vtable.
+/// The backwards-compatible `wyrd.bloom.v1` layout vtable.
 #[derive(Clone, Debug)]
-pub struct WyrdBloom;
+pub struct WyrdBloomV1;
 
-/// A column with per-zone Bloom filters over its data child.
-pub type WyrdBloomLayout = Layout<WyrdBloom>;
+/// A column with legacy per-zone `wyrd.bloom.v1` Bloom filters over its data child.
+pub type WyrdBloomV1Layout = Layout<WyrdBloomV1>;
 
-impl VTable for WyrdBloom {
+impl VTable for WyrdBloomV1 {
     /// The validated directory, or `None` when the column has no readable Bloom filters.
-    type LayoutData = Option<BloomData>;
+    type LayoutData = Option<BloomV1Data>;
     type Metadata = BloomMetadata;
 
     fn id(&self) -> LayoutId {
@@ -285,7 +733,6 @@ impl VTable for WyrdBloom {
     }
 
     fn metadata(layout: &Layout<Self>) -> Self::Metadata {
-        // A column read without a directory writes an empty one, which again reads as no Bloom.
         let Some(layout) = Option::as_ref(layout) else {
             return BloomMetadata(BloomLayoutMetadata::default());
         };
@@ -360,7 +807,7 @@ impl VTable for WyrdBloom {
         session: &VortexSession,
         ctx: &LayoutReaderContext,
     ) -> VortexResult<LayoutReaderRef> {
-        Ok(Arc::new(BloomReader::try_new(
+        Ok(Arc::new(BloomV1Reader::try_new(
             layout.clone(),
             name,
             segment_source,
@@ -370,34 +817,10 @@ impl VTable for WyrdBloom {
     }
 }
 
-/// Whether `layout`'s zone filters may contain the value hashed as `value`, through the same
-/// probe [`BloomReader`] prunes an equality literal with.
-///
-/// # Errors
-///
-/// Returns an error when the directory does not validate or a filter cannot be read.
-#[cfg(feature = "test-support")]
-pub(crate) async fn may_contain(
-    layout: &WyrdBloomLayout,
-    segment_source: Arc<dyn SegmentSource>,
-    session: &VortexSession,
-    value: &[u8],
-) -> VortexResult<bool> {
-    BloomReader::try_new(
-        layout.clone(),
-        Arc::from("bloom probe"),
-        segment_source,
-        session,
-        &LayoutReaderContext::default(),
-    )?
-    .may_contain(value)
-    .await
-}
-
 /// The serialized directory of the `wyrd.bloom.v1` layout.
 ///
 /// Decoding never fails the layout: bytes that are not a directory reach
-/// [`WyrdBloom::deserialize`] as an error, which reads the column as having no Bloom filters.
+/// [`WyrdBloomV1::deserialize`] as an error, which reads the column as having no Bloom filters.
 #[derive(Debug)]
 pub struct BloomMetadata(pub BloomLayoutMetadata);
 
@@ -438,7 +861,7 @@ pub struct BloomLayoutMetadata {
     zones: Vec<BloomZoneMetadata>,
 }
 
-/// Serialized directory entry for one Bloom zone.
+/// Serialized directory entry for one `wyrd.bloom.v1` Bloom zone.
 #[derive(Clone, prost::Message)]
 pub struct BloomZoneMetadata {
     #[prost(uint64, tag = "1")]
@@ -455,14 +878,14 @@ pub struct BloomZoneMetadata {
 }
 
 impl BloomLayoutMetadata {
-    /// Validate the directory against the column `dtype`, its `row_count` and the layout's
-    /// `segments`, before any filter is read.
+    /// Validate the `wyrd.bloom.v1` directory against the column `dtype`, its `row_count` and
+    /// the layout's `segments`, before any filter is read.
     fn validate(
         &self,
         dtype: &DType,
         row_count: u64,
         segments: &[SegmentId],
-    ) -> VortexResult<BloomData> {
+    ) -> VortexResult<BloomV1Data> {
         let kind = BloomType::from_code(self.physical_type, self.fixed_width)?;
         vortex_ensure!(
             BloomType::for_dtype(dtype) == Some(kind),
@@ -539,7 +962,7 @@ impl BloomLayoutMetadata {
             segments.len(),
             "Bloom layout has segments no zone uses"
         );
-        Ok(BloomData {
+        Ok(BloomV1Data {
             field_id: self.field_id,
             kind,
             fpp: self.fpp,

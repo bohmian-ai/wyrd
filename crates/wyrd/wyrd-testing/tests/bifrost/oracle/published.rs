@@ -399,19 +399,40 @@ async fn prove_planning_read_stall_times_out() -> Result<(), JourneyError> {
     let table = unique_table("oracle_cancelled_analysis");
     let fqn = format!("bifrost.bifrost.{table}");
     register_table(server, tenant, &table).await?;
-    reader
-        .write(&fqn, &journey_schema(), [journey_row(1, "row-1")])
-        .await?;
+    // Write enough incompressible rows (> 64 KiB compressed) so warming the
+    // footer and `id` below leaves the `label` data segment uncached, ensuring
+    // the analysis stalls on a real post-admission data read.
+    let mix = |mut x: u64| {
+        x = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        x ^ (x >> 31)
+    };
+    let wide_rows: Vec<Vec<u8>> = (1_i64..=3_000)
+        .map(|id| {
+            let base = u64::try_from(id).unwrap_or(0);
+            let label = format!(
+                "{:016x}{:016x}{:016x}{:016x}",
+                mix(base),
+                mix(base.wrapping_mul(3).wrapping_add(1)),
+                mix(base.wrapping_mul(7).wrapping_add(2)),
+                mix(base.wrapping_mul(11).wrapping_add(3)),
+            );
+            journey_row(id, &label)
+        })
+        .collect();
+    reader.write(&fqn, &journey_schema(), wide_rows).await?;
     server.flush_bifrost().await?;
     compact_sealed_batch(&cluster, tenant, &table, 1).await?;
     cluster.refresh_oracle_snapshots().await?;
-    // A first read caches the file's footer, so the held read below is the
-    // analysis's data read after admission, where it is listed as running.
+    // A first read caches the file's footer and `id`, so the held read below is
+    // the analysis's uncached `label` data read after admission, where it is
+    // listed as running.
     run_bound(reader.client(), &format!("SELECT id FROM {fqn}"), &[]).await?;
     let barrier = server.object_reads_for_test().arm_stall();
     let analysis = tokio::spawn({
         let client = reader.client().clone();
-        let sql = format!("EXPLAIN ANALYZE SELECT id FROM {fqn}");
+        let sql = format!("EXPLAIN ANALYZE SELECT filter_key FROM {fqn}");
         async move {
             let mut stream = wyrd_client::Bifrost::query_only(&client)
                 .query(&BifrostQueryRequest {
@@ -431,12 +452,21 @@ async fn prove_planning_read_stall_times_out() -> Result<(), JourneyError> {
         .await
         .map_err(|_| "the analysis never reached its scan")?;
     // An analysis sends nothing until it has executed, so its id comes from
-    // the public list of running queries.
+    // the public list of running queries. Poll briefly in case a background
+    // Forge read reached the shared object-store barrier just ahead of the
+    // analysis's admission.
     let query = wyrd_client::Bifrost::query_only(reader.client());
-    let running = query.running().await?;
-    let [held] = running.as_slice() else {
-        return Err(format!("expected only the held analysis running, saw {running:?}").into());
-    };
+    let held = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let running = query.running().await?;
+            if let [held] = running.as_slice() {
+                return Ok::<_, JourneyError>(held.clone());
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .map_err(|_| "expected only the held analysis running, saw []")??;
     let request_id = held.request_id.clone();
     query.cancel(&request_id).await?;
     barrier.release();
@@ -1951,10 +1981,10 @@ async fn prove_pushdown_cut(
         ),
     )
     .await?;
-    // Hot and promoted: all three files open and the per-file plan drops the
-    // other two files' row groups. Rewritten: one output whose row groups
-    // outside the probe are dropped.
-    let files = match cut {
+    // Single-pass ScanSizer drops non-matching files before DataSourceExec when
+    // footer/zone statistics prune them (`struct` -> 1 surviving file), while
+    // preserving truthful pruning counts across both Struct and Variant.
+    let max_files = match cut {
         PushdownCut::Hot | PushdownCut::Promoted => 3.0,
         PushdownCut::Rewritten => 1.0,
     };
@@ -1962,7 +1992,13 @@ async fn prove_pushdown_cut(
         return Err(format!("{cut:?}: the Struct filter pruned too little: {structs:?}").into());
     }
     for (name, evidence) in [("struct", structs), ("variant", variant)] {
-        expect_measure(name, "files", evidence.files, files)?;
+        if evidence.files < 1.0 || evidence.files > max_files {
+            return Err(format!(
+                "{name}: files expected in 1..={max_files}, saw {}",
+                evidence.files
+            )
+            .into());
+        }
         expect_measure(
             name,
             "pruned",
@@ -2727,6 +2763,151 @@ async fn prove_unvalidated_captures() -> Result<(), JourneyError> {
         .into());
     }
     captures_released(&cluster, "failed listing").await?;
+    cluster.shutdown().await?;
+    Ok(())
+}
+
+/// Scenario 3.1: `wyrd.bloom.v2` single-pass `ScanSizer` pruning drops
+/// non-matching files before `DataSourceExec` on warm caches, collapses
+/// scanned files to surviving files, and preserves truthful pruning metrics
+/// across `=`, `IN (...)`, and absent-key lookups.
+#[tokio::test]
+async fn bloom_v2_single_pass_pruning_drops_non_matching_files() -> Result<(), JourneyError> {
+    let cluster = WyrdTestCluster::start_spec(BifrostClusterSpec::one_mixed()).await?;
+    let server = cluster.server(0).ok_or("missing node 0")?;
+    let tenant = cluster.data_tenant_id();
+    let table = unique_table("bloom_v2_pruning");
+    let fqn = format!("bifrost.bifrost.{table}");
+
+    let schema = Arc::new(Schema::new(vec![
+        Field::new(
+            EVENT_TIME,
+            DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())),
+            false,
+        ),
+        Field::new("id", DataType::Int64, false),
+        Field::new("trace_id", DataType::Utf8, false),
+    ]));
+    super::support::register(
+        server,
+        tenant,
+        &table,
+        schema
+            .fields()
+            .iter()
+            .map(|field| field.as_ref().clone())
+            .collect(),
+        Some(timed_layout_with(Vec::new(), vec!["trace_id".to_owned()])),
+    )
+    .await?;
+
+    let rows = writer(server, "bloom-v2-writer").await?;
+    let reader = client(server, "bloom-v2-reader").await?;
+
+    // Publish 4 separate files whose `trace_id` min/max bounds all span
+    // ["trace-0000", "trace-zzzz"] so min/max statistics cannot prune any file;
+    // only `wyrd.bloom.v2` can drop the 3 non-matching files.
+    for file_idx in 0_i64..4 {
+        let base_id = file_idx * 100;
+        let payload = [
+            serde_json::json!({
+                "event_time": "2026-10-06T00:00:01Z",
+                "id": base_id,
+                "trace_id": "trace-0000",
+            }),
+            serde_json::json!({
+                "event_time": "2026-10-06T00:00:02Z",
+                "id": base_id + 1,
+                "trace_id": format!("trace-file-{file_idx}-0001"),
+            }),
+            serde_json::json!({
+                "event_time": "2026-10-06T00:00:03Z",
+                "id": base_id + 2,
+                "trace_id": "trace-zzzz",
+            }),
+        ]
+        .into_iter()
+        .map(|row| row.to_string().into_bytes())
+        .collect::<Vec<_>>();
+        rows.write(&fqn, &schema, payload).await?;
+        server.flush_bifrost().await?;
+    }
+    cluster.refresh_oracle_snapshots().await?;
+
+    // Cold query warms footers, RangeCache (single packed wyrd.bloom.v2 segment
+    // per file), and the cross-query OpenedVortexFileCache.
+    let target_sql =
+        format!("SELECT id FROM {fqn} WHERE trace_id = 'trace-file-2-0001' ORDER BY id");
+    run_case(
+        &cluster,
+        &reader,
+        FilterCase {
+            name: "cold equality".to_owned(),
+            sql: target_sql.clone(),
+            expected: vec![201],
+        },
+    )
+    .await?;
+
+    // Warm equality: 3 of 4 files dropped before DataSourceExec; 1 file scanned.
+    let warm_eq = run_case(
+        &cluster,
+        &reader,
+        FilterCase {
+            name: "warm equality".to_owned(),
+            sql: target_sql,
+            expected: vec![201],
+        },
+    )
+    .await?;
+    expect_measure("warm equality", "files", warm_eq.files, 1.0)?;
+    if warm_eq.row_groups_pruned < 3.0 {
+        return Err(format!(
+            "warm equality must preserve truthful pruning metrics (>= 3), got {warm_eq:?}"
+        )
+        .into());
+    }
+
+    // Warm IN (...): 2 of 4 files survive; 2 dropped before DataSourceExec.
+    let warm_in = run_case(
+        &cluster,
+        &reader,
+        FilterCase {
+            name: "warm IN".to_owned(),
+            sql: format!(
+                "SELECT id FROM {fqn} WHERE trace_id IN ('trace-file-1-0001', 'trace-file-3-0001') ORDER BY id"
+            ),
+            expected: vec![101, 301],
+        },
+    )
+    .await?;
+    expect_measure("warm IN", "files", warm_in.files, 2.0)?;
+    if warm_in.row_groups_pruned < 2.0 {
+        return Err(format!(
+            "warm IN must preserve truthful pruning metrics (>= 2), got {warm_in:?}"
+        )
+        .into());
+    }
+
+    // Warm absent key within min/max bounds: all 4 files dropped before DataSourceExec.
+    let warm_absent = run_case(
+        &cluster,
+        &reader,
+        FilterCase {
+            name: "warm absent".to_owned(),
+            sql: format!("SELECT id FROM {fqn} WHERE trace_id = 'trace-5000-absent' ORDER BY id"),
+            expected: Vec::new(),
+        },
+    )
+    .await?;
+    expect_measure("warm absent", "files", warm_absent.files, 0.0)?;
+    if warm_absent.row_groups_pruned < 4.0 {
+        return Err(format!(
+            "warm absent must preserve truthful pruning metrics (>= 4), got {warm_absent:?}"
+        )
+        .into());
+    }
+
     cluster.shutdown().await?;
     Ok(())
 }

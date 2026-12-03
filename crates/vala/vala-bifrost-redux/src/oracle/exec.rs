@@ -49,8 +49,10 @@ use datafusion::physical_plan::ExecutionPlan;
 use datafusion::physical_plan::aggregates::AggregateExec;
 use datafusion::physical_plan::joins::{HashJoinExec, SortMergeJoinExec};
 #[cfg(test)]
-use datafusion::physical_plan::metrics::{Count, MetricBuilder, MetricType};
-use datafusion::physical_plan::metrics::{ExecutionPlanMetricsSet, MetricValue, MetricsSet};
+use datafusion::physical_plan::metrics::{Count, MetricType};
+use datafusion::physical_plan::metrics::{
+    ExecutionPlanMetricsSet, MetricBuilder, MetricValue, MetricsSet,
+};
 use datafusion::physical_plan::projection::ProjectionExec;
 use datafusion::physical_plan::sorts::sort::SortExec;
 use datafusion::physical_plan::union::UnionExec;
@@ -1805,10 +1807,40 @@ pub(crate) struct OracleTableProvider {
     /// rebuilding every file's statistics, and looking every footer up in
     /// the node's footer cache again.
     planned: std::sync::Mutex<Option<(Vec<Expr>, Arc<PlannedFiles>)>>,
+    /// Single-pass per-file pruning result produced by [`Self::scan_size`]
+    /// and consumed by [`Self::persisted_input`], keyed by the pushed filters.
+    pruned: std::sync::Mutex<Option<(Vec<Expr>, PrePrunedPlan)>>,
     /// Persisted uncompressed bytes sized by [`Self::scan_size`], used by
     /// [`Self::persisted_input`] to disable `RangeCache` writes on bulk scans
     /// larger than the cache ceiling.
     last_scan_bytes: std::sync::atomic::AtomicU64,
+}
+
+/// Strips table qualifiers from pushed filter expressions so memo keys match
+/// between logical-plan sizing (`OracleScans::collect`, which sees qualified
+/// columns) and physical planning (`TableProvider::scan`, which receives
+/// unqualified columns).
+fn normalize_filter_key(filters: &[Expr]) -> Vec<Expr> {
+    filters
+        .iter()
+        .map(|expr| datafusion::logical_expr::expr_rewriter::unnormalize_col(expr.clone()))
+        .collect()
+}
+
+/// Per-file pruning result from single-pass [`OracleTableProvider::scan_size`],
+/// carried straight into [`OracleTableProvider::persisted_input`] so 0-row
+/// files are dropped before `DataSourceExec` and `max_partitions` collapses to
+/// surviving splits while preserving truthful pruning metrics.
+#[derive(Clone)]
+struct PrePrunedPlan {
+    /// Files with at least one possibly matching row (or unread footer).
+    surviving_files: Vec<HotFileSource>,
+    /// Kept split count across `surviving_files`, capping `max_partitions`.
+    kept_splits: usize,
+    /// Files ruled out by file-level bounds or zone-map statistics during sizing.
+    pruned_by_statistics: usize,
+    /// Files ruled out by Bloom filters alone during sizing.
+    pruned_by_bloom: usize,
 }
 
 /// One scan's files as planned for its pushed filters, shared by sizing and
@@ -1823,9 +1855,9 @@ struct PlannedFiles {
     /// The files whose declared bounds leave them possibly matching the
     /// pushed filters; a footer is read only for these.
     kept: Vec<HotFileSource>,
-    /// Each kept file opened on its footer in `kept` order, `None` for one
-    /// not read.
-    footers: Vec<Option<vortex::file::VortexFile>>,
+    /// Each kept file opened and validated via the cross-query cache in `kept`
+    /// order, `None` for one that could not be opened or validated.
+    footers: Vec<Option<Arc<super::vortex_scan::CachedOpenedVortexFile>>>,
 }
 
 impl fmt::Debug for OracleTableProvider {
@@ -1916,6 +1948,7 @@ impl OracleTableProvider {
             table: table_name,
             live: live.map(std::sync::OnceLock::from).unwrap_or_default(),
             planned: std::sync::Mutex::new(None),
+            pruned: std::sync::Mutex::new(None),
             last_scan_bytes: std::sync::atomic::AtomicU64::new(0),
         })
     }
@@ -1938,11 +1971,13 @@ impl OracleTableProvider {
         &self,
         files: &[HotFileSource],
         options: &ConfigOptions,
-    ) -> Vec<Option<vortex::file::VortexFile>> {
+    ) -> Vec<Option<Arc<super::vortex_scan::CachedOpenedVortexFile>>> {
         let Some(cache) = self.objects.storage().metadata_cache() else {
             return vec![None; files.len()];
         };
         let store = self.objects.storage().objects();
+        let tenant = self.context.data_tenant_id;
+        let metadata_resources = self.objects.storage().metadata_resources();
         let fetches: Vec<_> = files
             .iter()
             .map(|file| async move {
@@ -1951,10 +1986,12 @@ impl OracleTableProvider {
                     .relativize(&file.location)
                     .map_err(|error| DataFusionError::External(Box::new(error)))?;
                 let size = u64::try_from(file.size_bytes).unwrap_or(u64::MAX);
-                super::vortex_scan::cache_footer(
+                super::vortex_scan::open_cached_vortex_file(
                     store,
                     cache,
                     self.objects.storage().data_cache(),
+                    metadata_resources,
+                    tenant,
                     path,
                     size,
                 )
@@ -1986,9 +2023,10 @@ impl OracleTableProvider {
         state: &dyn Session,
         filters: &[Expr],
     ) -> DataFusionResult<Arc<PlannedFiles>> {
+        let filter_key = normalize_filter_key(filters);
         if let Ok(planned) = self.planned.lock()
             && let Some((planned_filters, files)) = planned.as_ref()
-            && planned_filters.as_slice() == filters
+            && *planned_filters == filter_key
         {
             return Ok(Arc::clone(files));
         }
@@ -2025,7 +2063,7 @@ impl OracleTableProvider {
             footers,
         });
         if let Ok(mut memo) = self.planned.lock() {
-            *memo = Some((filters.to_vec(), Arc::clone(&planned)));
+            *memo = Some((filter_key, Arc::clone(&planned)));
         }
         Ok(planned)
     }
@@ -2064,33 +2102,90 @@ impl OracleTableProvider {
     ) -> DataFusionResult<crate::scan_sizing::ScanSize> {
         let sizer = crate::scan_sizing::ScanSizer::new(scope, &self.physical_schema);
         let planned = self.planned_files(state, pushed).await?;
-        let sizes: Vec<_> = planned
-            .kept
+        let pre_dropped_bounds = planned.files.len().saturating_sub(planned.kept.len());
+        let scope_keep = self.keep(&planned.kept, &sizer);
+        let mut scope_dropped_bounds = 0_usize;
+        let mut candidates = Vec::with_capacity(planned.kept.len());
+        for ((file, footer), keep) in planned.kept.iter().zip(&planned.footers).zip(scope_keep) {
+            if keep {
+                candidates.push((file, footer));
+            } else {
+                scope_dropped_bounds += 1;
+            }
+        }
+        let futs: Vec<_> = candidates
             .iter()
-            .zip(&planned.footers)
-            .zip(self.keep(&planned.kept, &sizer))
-            .filter(|(_, keep)| *keep)
-            .map(|((file, footer), _)| {
-                sizer.file_size(
-                    footer.as_ref(),
-                    u64::try_from(file.size_bytes).unwrap_or(u64::MAX),
-                )
+            .map(|(file, footer)| {
+                let on_disk = u64::try_from(file.size_bytes).unwrap_or(u64::MAX);
+                let sizer = &sizer;
+                async move {
+                    let reader = footer
+                        .as_ref()
+                        .and_then(|cached| cached.sizing_reader().ok());
+                    let sizing = sizer
+                        .size_vortex_file(
+                            footer.as_ref().map(|c| c.file()),
+                            reader.as_ref(),
+                            on_disk,
+                        )
+                        .await;
+                    if sizing.fell_back
+                        && let Some(cached) = footer.as_ref()
+                    {
+                        cached.reset_sizing_reader();
+                    }
+                    (*file, sizing)
+                }
             })
             .collect();
-        let persisted = futures_util::stream::iter(sizes)
-            .buffered(
-                state
-                    .config()
-                    .options()
-                    .execution
-                    .meta_fetch_concurrency
-                    .get(),
-            )
-            .fold(
-                crate::scan_sizing::ScanSize::default(),
-                |total, size| async move { total.plus(size) },
-            )
-            .await;
+        let results: Vec<(&HotFileSource, crate::scan_sizing::VortexFileSizing)> =
+            futures_util::stream::iter(futs)
+                .buffered(
+                    state
+                        .config()
+                        .options()
+                        .execution
+                        .meta_fetch_concurrency
+                        .get(),
+                )
+                .collect()
+                .await;
+
+        let mut persisted = crate::scan_sizing::ScanSize::default();
+        let mut surviving_files = Vec::with_capacity(results.len());
+        let mut kept_splits = 0_usize;
+        let mut pruned_by_statistics = pre_dropped_bounds.saturating_add(scope_dropped_bounds);
+        let mut pruned_by_bloom = 0_usize;
+        for (file, sizing) in results {
+            persisted = persisted.plus(sizing.size);
+            if sizing.keep {
+                surviving_files.push(file.clone());
+                let file_splits = usize::try_from(sizing.size.row_groups)
+                    .unwrap_or(usize::MAX)
+                    .max(1);
+                kept_splits = kept_splits.saturating_add(file_splits);
+            } else {
+                match sizing.pruned_by {
+                    Some(crate::scan_sizing::FilePrunedBy::Bloom) => {
+                        pruned_by_bloom += 1;
+                    }
+                    Some(crate::scan_sizing::FilePrunedBy::Statistics) | None => {
+                        pruned_by_statistics += 1;
+                    }
+                }
+            }
+        }
+        if let Ok(mut guard) = self.pruned.lock() {
+            *guard = Some((
+                normalize_filter_key(pushed),
+                PrePrunedPlan {
+                    surviving_files,
+                    kept_splits,
+                    pruned_by_statistics,
+                    pruned_by_bloom,
+                },
+            ));
+        }
         self.last_scan_bytes
             .store(persisted.bytes, std::sync::atomic::Ordering::Relaxed);
         let live = self.live.get().map_or(0, |live| {
@@ -2159,6 +2254,13 @@ impl OracleTableProvider {
     ) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
         let options = state.config().options();
         let planned = self.planned_files(state, filters).await?;
+        let filter_key = normalize_filter_key(filters);
+        let pre_pruned = self.pruned.lock().ok().and_then(|guard| {
+            guard
+                .as_ref()
+                .filter(|(pruned_filters, _)| *pruned_filters == filter_key)
+                .map(|(_, plan)| plan.clone())
+        });
         let objects = HotObjects::Warehouse(Arc::clone(&self.objects));
         let cache_writes = self.objects.storage().data_cache().is_none_or(|cache| {
             let sized = self
@@ -2166,22 +2268,62 @@ impl OracleTableProvider {
                 .load(std::sync::atomic::Ordering::Relaxed);
             sized <= cache.limit_bytes()
         });
-        // Vortex files have no row groups, so the scan takes every partition
-        // the session targets, as a Parquet scan does when a footer was not
-        // read.
-        hot_file_scan(
-            super::vortex_scan::vortex_source_with_cache_writes(
-                &objects,
-                self.context.data_tenant_id,
-                required_schema,
-                cache_writes,
+        let (files, max_partitions, pruned_stats, pruned_bloom) = match pre_pruned {
+            Some(pruned) => (
+                pruned.surviving_files,
+                Some(pruned.kept_splits.max(1)),
+                pruned.pruned_by_statistics,
+                pruned.pruned_by_bloom,
             ),
-            planned.files.clone(),
+            None => (planned.files.clone(), None, 0, 0),
+        };
+        let effective_partitions = max_partitions
+            .map_or(options.execution.target_partitions, |cap| {
+                cap.min(options.execution.target_partitions)
+            })
+            .max(1);
+        let scan_concurrency = if files.len() >= effective_partitions {
+            1
+        } else {
+            (effective_partitions / files.len().max(1)).clamp(2, 4)
+        };
+        let source = super::vortex_scan::vortex_source_with_options(
+            &objects,
+            self.context.data_tenant_id,
+            required_schema,
+            cache_writes,
+            Some(scan_concurrency),
+        );
+        // Preserve truthful pruning metrics for files dropped before DataSourceExec.
+        if pruned_stats > 0 || pruned_bloom > 0 {
+            let stats_pm = datafusion::physical_plan::metrics::PruningMetrics::new();
+            if pruned_stats > 0 {
+                stats_pm.add_pruned(pruned_stats);
+            }
+            if pruned_bloom > 0 {
+                stats_pm.add_matched(pruned_bloom);
+            }
+            MetricBuilder::new(source.metrics()).build(MetricValue::PruningMetrics {
+                name: "row_groups_pruned_statistics".into(),
+                pruning_metrics: stats_pm,
+            });
+        }
+        if pruned_bloom > 0 {
+            let bloom_pm = datafusion::physical_plan::metrics::PruningMetrics::new();
+            bloom_pm.add_pruned(pruned_bloom);
+            MetricBuilder::new(source.metrics()).build(MetricValue::PruningMetrics {
+                name: "row_groups_pruned_bloom_filter".into(),
+                pruning_metrics: bloom_pm,
+            });
+        }
+        hot_file_scan(
+            source,
+            files,
             &objects,
             required_schema,
             Some(self.time_axis.column()),
             options,
-            None,
+            max_partitions,
         )
     }
 }

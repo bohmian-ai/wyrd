@@ -801,13 +801,22 @@ async fn prove_single_planner_routing() -> Result<(), JourneyError> {
     }
 
     // A pinned object that no longer exists is terminal on the ordinary
-    // normal-root scan: the pinned cut still names the one-object table's only
-    // object, so the leader must fail its one attempt rather than repin,
-    // replan, or rebuild.
-    let object = pinned_object(&cluster, &scan_table)?;
+    // normal-root scan: create a fresh uncached one-object table, pin its cut,
+    // remove its object so StaleMarkingReads fails the uncached segment/footer
+    // read, and verify the leader fails its sole attempt rather than repinning
+    // or rebuilding.
+    let stale_table = format!("single_planner_stale_{}", uuid::Uuid::now_v7().simple());
+    cluster.register_table(PEER_SCRIBE, &stale_table).await?;
+    cluster
+        .ingest_rows(PEER_SCRIBE, &stale_table, 0, FIXTURE_ROWS, FIXTURE_GROUPS)
+        .await?;
+    cluster.refresh_snapshot(COORDINATOR).await?;
+    let object = pinned_object(&cluster, &stale_table)?;
     cluster.remove_storage_object(&object)?;
+    let stale_sql =
+        format!("SELECT id FROM bifrost.bifrost.{stale_table} WHERE filter_key = 'group_0'");
     let stale_cut =
-        expect_single_build_failure(&mut cluster, &client, &scan_sql, "missing pinned object")
+        expect_single_build_failure(&mut cluster, &client, &stale_sql, "missing pinned object")
             .await?;
     // Each phase froze its own membership, so an observation carried over from
     // the refusal above could not be mistaken for this phase's evidence.

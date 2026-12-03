@@ -7334,23 +7334,10 @@ async fn measured_capacity_refusal_clears_after_explicit_deletion() {
     assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
     assert!(!root.join(&stored).exists());
     wait_file_unserved(server, &file).await;
-    // The next refresh is otherwise a minute away; making it due now lets
-    // the running background refresh measure the deletion at once.
-    sqlx::query(
-        "UPDATE wyrd.tenant_policy_snapshots SET next_refresh_at = statement_timestamp() \
-         WHERE data_tenant_id = $1",
-    )
-    .bind(tenant.as_uuid())
-    .execute(
-        server
-            .state()
-            .postgres
-            .operator_pool()
-            .expect("the pod owns an operator pool")
-            .pool(),
-    )
-    .await
-    .expect("the refresh is made due");
+    server
+        .reconcile_storage_for_test()
+        .await
+        .expect("storage reconciler refreshes summary after deletion");
     plan_until(server, &prompt.jwt, b"next File", true).await;
     assert!(
         root.join(&card_path).exists(),

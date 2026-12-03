@@ -843,23 +843,10 @@ async fn server_produced_files_are_reclaimed_by_explicit_deletion() {
         used - report.len() as u64,
         "only the confirmed deletion leaves the measurement"
     );
-    // The next refresh is otherwise a minute away; making it due now lets
-    // the running background refresh measure the deletion at once.
-    sqlx::query(
-        "UPDATE wyrd.tenant_policy_snapshots SET next_refresh_at = statement_timestamp() \
-         WHERE data_tenant_id = $1",
-    )
-    .bind(tenant.as_uuid())
-    .execute(
-        server
-            .state()
-            .postgres
-            .operator_pool()
-            .expect("the pod owns an operator pool")
-            .pool(),
-    )
-    .await
-    .expect("the refresh is made due");
+    server
+        .reconcile_storage_for_test()
+        .await
+        .expect("storage reconciler refreshes summary after deletion");
     plan_until(server, &editor, b"next File", true).await;
 
     leased

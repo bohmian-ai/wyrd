@@ -1,14 +1,17 @@
--- Tenant resource policy, its serving snapshot, and resource pricing.
+-- Tenant resource policy, live budget usage summaries, and resource pricing.
 --
 -- wyrd.tenant_policies holds one current row per tenant: the effective
 -- revision, the tenant-editable resource section, and the operator's
 -- separately protected resource rules. Either source changing mints a new
--- revision. Retention lives in the Vala table expiration store and Gateway
--- governance in wyrd.gateway_policies; their writers advance this revision.
+-- revision and notifies wyrd_tenant_policy. Retention lives in the Vala table
+-- expiration store and Gateway governance in wyrd.gateway_policies; their
+-- writers advance this revision.
 --
--- wyrd.tenant_policy_snapshots is the approved one-row-per-tenant scheduling
--- and serving row: the background worker claims due rows and publishes the
--- fixed-slot measurement snapshot under a lease fenced by revision.
+-- Real-time budget totals live directly in wyrd.tenant_ingress_budget_usage
+-- (per-server ingress byte totals synced every 5-10s) and
+-- wyrd.tenant_storage_summary (hourly reconciled standalone storage bytes);
+-- replicas read them together with wyrd.tenant_policies into their LRU cache
+-- on wyrd_tenant_policy notifications.
 --
 -- wyrd.usage_pricing_revisions keeps every pricing revision, each pinned to
 -- the UTC calendar month it takes effect in, so historical estimates keep
@@ -74,35 +77,10 @@ CREATE TRIGGER tenant_policies_protect_operator
     BEFORE UPDATE ON wyrd.tenant_policies
     FOR EACH ROW EXECUTE FUNCTION wyrd.tenant_policies_protect_operator();
 
-CREATE TABLE wyrd.tenant_policy_snapshots (
-    data_tenant_id uuid PRIMARY KEY
-        REFERENCES platform.tenants(data_tenant_id) ON DELETE CASCADE,
-    policy_revision uuid NOT NULL,
-    has_budget boolean NOT NULL DEFAULT false,
-    next_refresh_at timestamptz NOT NULL DEFAULT statement_timestamp(),
-    lease_token uuid,
-    lease_expires_at timestamptz,
-    refresh_started_at timestamptz,
-    refreshed_at timestamptz,
-    snapshot jsonb
-);
-
-CREATE INDEX tenant_policy_snapshots_due
-    ON wyrd.tenant_policy_snapshots (next_refresh_at, data_tenant_id)
-    WHERE has_budget;
-
-ALTER TABLE wyrd.tenant_policy_snapshots ENABLE ROW LEVEL SECURITY;
-ALTER TABLE wyrd.tenant_policy_snapshots FORCE ROW LEVEL SECURITY;
-CREATE POLICY tenant_isolation ON wyrd.tenant_policy_snapshots
-    USING (data_tenant_id = wyrd.current_tenant())
-    WITH CHECK (data_tenant_id = wyrd.current_tenant());
-CREATE POLICY operator_access ON wyrd.tenant_policy_snapshots TO CURRENT_USER
-    USING (wyrd.operator_session()) WITH CHECK (wyrd.operator_session());
-
--- A committed change to what a replica caches (revision, budget presence or
--- published snapshot) hints the tenant on wyrd_tenant_policy. Claims and
--- lease bookkeeping do not. Identical hints in one transaction coalesce.
-CREATE FUNCTION wyrd.tenant_policy_snapshots_notify() RETURNS trigger
+-- A committed change to what a replica caches (policy revision or storage
+-- summary) hints the tenant on wyrd_tenant_policy. Identical hints in one
+-- transaction coalesce.
+CREATE FUNCTION wyrd.tenant_policy_notify() RETURNS trigger
 LANGUAGE plpgsql AS $$
 BEGIN
     PERFORM pg_notify('wyrd_tenant_policy',
@@ -111,30 +89,24 @@ BEGIN
 END
 $$;
 
-CREATE TRIGGER tenant_policy_snapshots_notify_change
-    AFTER UPDATE ON wyrd.tenant_policy_snapshots
+CREATE TRIGGER tenant_policies_notify_change
+    AFTER UPDATE ON wyrd.tenant_policies
     FOR EACH ROW
-    WHEN (OLD.policy_revision IS DISTINCT FROM NEW.policy_revision
-          OR OLD.has_budget IS DISTINCT FROM NEW.has_budget
-          OR OLD.snapshot IS DISTINCT FROM NEW.snapshot)
-    EXECUTE FUNCTION wyrd.tenant_policy_snapshots_notify();
+    WHEN (OLD.revision IS DISTINCT FROM NEW.revision)
+    EXECUTE FUNCTION wyrd.tenant_policy_notify();
 
-CREATE TRIGGER tenant_policy_snapshots_notify_delete
-    AFTER DELETE ON wyrd.tenant_policy_snapshots
-    FOR EACH ROW EXECUTE FUNCTION wyrd.tenant_policy_snapshots_notify();
+CREATE TRIGGER tenant_policies_notify_delete
+    AFTER DELETE ON wyrd.tenant_policies
+    FOR EACH ROW EXECUTE FUNCTION wyrd.tenant_policy_notify();
 
--- Every tenant is created with its default policy and its one scheduling row
--- in the creating transaction. Tenant inserts run in operator sessions, which
--- operator_access admits.
+-- Every tenant is created with its default policy row in the creating
+-- transaction. Tenant inserts run in operator sessions, which operator_access
+-- admits.
 CREATE FUNCTION wyrd.tenant_policies_create() RETURNS trigger
 LANGUAGE plpgsql AS $$
-DECLARE
-    minted uuid := wyrd.uuid_v7();
 BEGIN
     INSERT INTO wyrd.tenant_policies (data_tenant_id, revision)
-    VALUES (NEW.data_tenant_id, minted);
-    INSERT INTO wyrd.tenant_policy_snapshots (data_tenant_id, policy_revision)
-    VALUES (NEW.data_tenant_id, minted);
+    VALUES (NEW.data_tenant_id, wyrd.uuid_v7());
     RETURN NULL;
 END
 $$;
@@ -143,13 +115,8 @@ CREATE TRIGGER tenant_policies_create
     AFTER INSERT ON platform.tenants
     FOR EACH ROW EXECUTE FUNCTION wyrd.tenant_policies_create();
 
-WITH minted AS (
-    INSERT INTO wyrd.tenant_policies (data_tenant_id, revision)
-    SELECT data_tenant_id, wyrd.uuid_v7() FROM platform.tenants
-    RETURNING data_tenant_id, revision
-)
-INSERT INTO wyrd.tenant_policy_snapshots (data_tenant_id, policy_revision)
-SELECT data_tenant_id, revision FROM minted;
+INSERT INTO wyrd.tenant_policies (data_tenant_id, revision)
+SELECT data_tenant_id, wyrd.uuid_v7() FROM platform.tenants;
 
 -- A new member is refused once the tenant holds its member limit of
 -- non-deleted Users. The policy row lock serializes concurrent creations, and
@@ -262,3 +229,7 @@ CREATE POLICY tenant_isolation ON wyrd.tenant_storage_summary
     WITH CHECK (data_tenant_id = wyrd.current_tenant());
 CREATE POLICY operator_access ON wyrd.tenant_storage_summary TO CURRENT_USER
     USING (wyrd.operator_session()) WITH CHECK (wyrd.operator_session());
+
+CREATE TRIGGER tenant_storage_summary_notify_change
+    AFTER INSERT OR UPDATE OR DELETE ON wyrd.tenant_storage_summary
+    FOR EACH ROW EXECUTE FUNCTION wyrd.tenant_policy_notify();

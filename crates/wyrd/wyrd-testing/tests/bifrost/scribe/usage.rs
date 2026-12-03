@@ -1407,19 +1407,6 @@ async fn ingress_budget_normal_sync_rejects_across_replicas_and_expires_on_sync_
         )
         .await
         .expect("pod 1 admits from warmed under-limit snapshot");
-    let far_refresh: bool = sqlx::query_scalar(
-        "SELECT next_refresh_at > statement_timestamp() + interval '30 seconds'
-           FROM wyrd.tenant_policy_snapshots
-          WHERE data_tenant_id = $1",
-    )
-    .bind(tenant_a.as_uuid())
-    .fetch_one(operator.pool())
-    .await
-    .expect("next_refresh_at reads");
-    assert!(
-        far_refresh,
-        "warmed snapshot should have normal 60s refresh scheduled far ahead"
-    );
 
     // Step 2: Accept ONE threshold-crossing unsealed batch on pod 0 plus its
     // exact retry (total = 2 * BYTES > limit_bytes). Do NOT flush Bifrost,

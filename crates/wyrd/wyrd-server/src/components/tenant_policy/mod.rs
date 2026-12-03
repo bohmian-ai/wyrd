@@ -1,26 +1,24 @@
-//! Tenant resource policy: administration, the per-replica budget cache, and
-//! the background measurement refresh.
+//! Tenant resource policy: administration and the per-replica budget cache.
 //!
 //! Each tenant has one effective policy revision in PostgreSQL combining its
 //! own resource rules and the operator's protected rules
-//! ([`wyrd_sql::queries::tenant_policies`]). [`TenantPolicies`] caches, per
-//! replica and lazily, at most [`TENANTS`] tenants' rules with the snapshot
-//! published for that revision, so a hit answers a budget question with no
-//! SQL. A miss reads the policy and snapshot in one statement shared by every
-//! concurrent miss; no request starts a measurement. Committed changes hint
-//! the tenant on [`POLICY_CHANNEL`]; hints mark cached tenants dirty, and
+//! ([`wyrd_sql::queries::tenant_policies`]). Live budget measurements live
+//! directly in `wyrd.tenant_ingress_budget_usage` (synced every 5s per pod by
+//! [`ingress_budget::IngressBudgetTracker`]) and `wyrd.tenant_storage_summary`
+//! (written hourly by the storage reconciler). [`TenantPolicies`] caches, per
+//! replica and lazily, at most [`TENANTS`] tenants' rules together with those
+//! live totals, so a hit answers a budget question with no SQL. A miss reads
+//! all three tables in one statement shared by every concurrent miss.
+//! Committed policy, ingress, or storage changes hint the tenant on
+//! [`POLICY_CHANNEL`]; hints mark cached tenants dirty, and
 //! [`TenantPolicies::run`] pulls at most [`PULL_BATCH`] dirty tenants each
 //! [`PULL_EVERY`] and marks every cached tenant dirty each
 //! [`RECONCILE_EVERY`], so a dropped hint heals. Entries are replaced, never
 //! revived: a pull touches only tenants still cached, and an older fill never
 //! overwrites a newer one.
-//!
-//! [`worker::PolicyRefresh`] measures due budget tenants in the background;
-//! see that module.
 
 pub mod ingress_budget;
 pub mod routes;
-pub(crate) mod worker;
 
 use std::collections::HashSet;
 use std::num::NonZeroUsize;
@@ -40,9 +38,10 @@ use wyrd_spec::accounting::{AccountingPeriod, BudgetExhaustionAction};
 use wyrd_spec::error::WyrdError;
 use wyrd_spec::ids::TenantPolicyRevisionId;
 use wyrd_spec::tenant_policy::{
-    BudgetOrigin, BudgetedResource, ResourceBudgetViolation, TenantPolicySnapshot,
+    BudgetOrigin, BudgetedResource, IngressUsage, ResourceBudgetViolation,
     TenantPolicySnapshotV1, TenantResourcePolicyV1,
 };
+use wyrd_spec::usage::{USAGE_METER_VERSION, UsageStorage};
 use wyrd_sql::queries::tenant_policies::{TenantPolicyEntryRow, advance, tenant_policy_entries};
 use wyrd_sql::{OperatorPool, TenantConn};
 
@@ -99,7 +98,7 @@ pub struct TenantBudgets {
 }
 
 impl TenantBudgets {
-    /// Decodes one stored row.
+    /// Decodes one stored policy-and-usage entry row.
     ///
     /// # Errors
     /// Returns the internal error when the stored revision is not a UUIDv7.
@@ -109,16 +108,50 @@ impl TenantBudgets {
                 message: format!("stored tenant policy revision is invalid: {error}"),
                 details: json!({}),
             })?;
+        let ingress_day = row.ingress_day_measured_at.and_then(|measured_at| {
+            AccountingPeriod::CalendarDayUtc
+                .bounds(row.day_start)
+                .map(|(from, to)| IngressUsage {
+                    from,
+                    to,
+                    bytes: u64::try_from(row.ingress_day_bytes.unwrap_or(0)).unwrap_or(0),
+                    measured_at,
+                    provisional: true,
+                })
+        });
+        let ingress_month = row.ingress_month_measured_at.and_then(|measured_at| {
+            AccountingPeriod::CalendarMonthUtc
+                .bounds(row.month_start)
+                .map(|(from, to)| IngressUsage {
+                    from,
+                    to,
+                    bytes: u64::try_from(row.ingress_month_bytes.unwrap_or(0)).unwrap_or(0),
+                    measured_at,
+                    provisional: true,
+                })
+        });
+        let storage = row.storage_measured_at.map(|measured_at| UsageStorage {
+            stored_bytes: u64::try_from(row.storage_stored_bytes.unwrap_or(0)).unwrap_or(0),
+            standalone_bytes: u64::try_from(row.storage_standalone_bytes.unwrap_or(0)).unwrap_or(0),
+            measured_at,
+            provisional: false,
+        });
+        let snapshot = if ingress_day.is_some() || ingress_month.is_some() || storage.is_some() {
+            Some(TenantPolicySnapshotV1 {
+                policy_revision: revision,
+                meter_version: USAGE_METER_VERSION,
+                ingress_day,
+                ingress_month,
+                storage,
+            })
+        } else {
+            None
+        };
         Ok(Self {
             revision,
             tenant: row.resources.0,
             operator: row.operator_resources.0,
-            snapshot: row
-                .snapshot
-                .map(|snapshot| match snapshot.0 {
-                    TenantPolicySnapshot::V1(snapshot) => snapshot,
-                })
-                .filter(|snapshot| snapshot.policy_revision == revision),
+            snapshot,
             loaded_at: Instant::now(),
         })
     }
@@ -447,18 +480,14 @@ impl TenantPolicies {
         })
     }
 
-    /// Replaces `tenant`'s own resource rules with `resources`, publishes
-    /// `used_bytes` as its measured ingress (current day and month) and
-    /// standalone object bytes at the new revision, as the background refresh
-    /// does once it measures, and waits until this replica answers from it.
-    ///
-    /// The publish clears any background claim and defers the next refresh
-    /// by an hour, so a concurrent claim can neither publish over nor
-    /// release the seeded snapshot.
+    /// Replaces `tenant`'s own resource rules with `resources`, seeds
+    /// `used_bytes` into `wyrd.tenant_ingress_budget_usage` (current UTC day
+    /// and month) and `wyrd.tenant_storage_summary`, and waits until this
+    /// replica answers from the updated totals.
     ///
     /// # Panics
     /// Panics when the tenant has no policy, a write fails, or the replica
-    /// does not serve the snapshot within ten seconds.
+    /// does not serve the updated totals within ten seconds.
     #[cfg(any(test, feature = "test-support"))]
     pub async fn set_usage_for_test(
         &self,
@@ -467,9 +496,11 @@ impl TenantPolicies {
         resources: &TenantResourcePolicyV1,
         used_bytes: u64,
     ) {
-        use wyrd_spec::tenant_policy::IngressUsage;
-        use wyrd_spec::usage::{USAGE_METER_VERSION, UsageStorage};
-        use wyrd_sql::queries::tenant_policies::{ResourceWrite, tenant_policy, write_resources};
+        use wyrd_sql::queries::tenant_policies::{
+            IngressBudgetWrite, ResourceWrite, TenantStorageSummaryRow,
+            sync_tenant_ingress_budget_usage, tenant_policy, upsert_tenant_storage_summary,
+            write_resources,
+        };
 
         let mut conn = postgres.tenant_conn(tenant).await.expect("tenant connects");
         let current = tenant_policy(&mut conn, tenant)
@@ -489,48 +520,69 @@ impl TenantPolicies {
         conn.commit().await.expect("policy commits");
         let operator = postgres.operator_pool().expect("an operator pool");
         let now = Utc::now();
-        let ingress = Some(IngressUsage {
-            from: now - chrono::Duration::days(1),
-            to: now + chrono::Duration::days(1),
-            bytes: used_bytes,
-            measured_at: now,
-            provisional: false,
-        });
-        let snapshot = TenantPolicySnapshotV1 {
-            policy_revision: TenantPolicyRevisionId::new(revision).expect("a v7 revision"),
-            meter_version: USAGE_METER_VERSION,
-            ingress_day: ingress.clone(),
-            ingress_month: ingress,
-            storage: Some(UsageStorage {
-                stored_bytes: used_bytes,
-                standalone_bytes: used_bytes,
-                measured_at: now,
-                provisional: false,
-            }),
-        };
-        sqlx::query(
-            "UPDATE wyrd.tenant_policy_snapshots
-                SET snapshot = $3, refreshed_at = statement_timestamp(),
-                    next_refresh_at = statement_timestamp() + interval '1 hour',
-                    lease_token = NULL, lease_expires_at = NULL, refresh_started_at = NULL
-              WHERE data_tenant_id = $1 AND policy_revision = $2",
+        let (day_start, _) = AccountingPeriod::CalendarDayUtc
+            .bounds(now)
+            .expect("day bounds");
+        let (month_start, _) = AccountingPeriod::CalendarMonthUtc
+            .bounds(now)
+            .expect("month bounds");
+        let signed = i64::try_from(used_bytes).unwrap_or(i64::MAX);
+        sqlx::query("DELETE FROM wyrd.tenant_ingress_budget_usage WHERE data_tenant_id = $1")
+            .bind(tenant.as_uuid())
+            .execute(operator.pool())
+            .await
+            .expect("clears prior test ingress rows");
+        sync_tenant_ingress_budget_usage(
+            &operator,
+            Uuid::now_v7(),
+            &[
+                IngressBudgetWrite {
+                    data_tenant_id: tenant.as_uuid(),
+                    period_kind: "calendar_day_utc",
+                    period_start: day_start,
+                    bytes: signed,
+                },
+                IngressBudgetWrite {
+                    data_tenant_id: tenant.as_uuid(),
+                    period_kind: "calendar_month_utc",
+                    period_start: month_start,
+                    bytes: signed,
+                },
+            ],
+            day_start,
+            month_start,
         )
-        .bind(tenant.as_uuid())
-        .bind(revision)
-        .bind(sqlx::types::Json(TenantPolicySnapshot::V1(
-            snapshot.clone(),
-        )))
-        .execute(operator.pool())
         .await
-        .expect("the snapshot publishes");
+        .expect("seeds ingress budget usage");
+        upsert_tenant_storage_summary(
+            &operator,
+            &TenantStorageSummaryRow {
+                data_tenant_id: tenant.as_uuid(),
+                standalone_bytes: signed,
+                bifrost_bytes: 0,
+                stored_bytes: signed,
+                measured_at: now,
+                reconciled_through: now,
+            },
+        )
+        .await
+        .expect("seeds storage summary");
+        let expected_rev = TenantPolicyRevisionId::new(revision).expect("a v7 revision");
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
-            let served = self
-                .budgets(&operator, tenant)
-                .await
-                .expect("budgets read")
-                .and_then(|budgets| budgets.snapshot.clone());
-            if served.as_ref() == Some(&snapshot) {
+            let served = self.budgets(&operator, tenant).await.expect("budgets read");
+            if let Some(budgets) = served
+                && budgets.revision == expected_rev
+                && let Some(snapshot) = budgets.snapshot.as_ref()
+                && snapshot
+                    .ingress_day
+                    .as_ref()
+                    .is_some_and(|d| d.bytes == used_bytes)
+                && snapshot
+                    .storage
+                    .as_ref()
+                    .is_some_and(|s| s.standalone_bytes == used_bytes)
+            {
                 return;
             }
             assert!(Instant::now() < deadline, "the replica serves the snapshot");
@@ -747,12 +799,10 @@ impl TenantPolicies {
         }
     }
 
-    /// The engine worker that keeps this cache current and refreshes budget
-    /// measurements: one listener on [`POLICY_CHANNEL`], the dirty-tenant
-    /// pull, and the background [`worker::PolicyRefresh`] measuring through
-    /// the Usage owner, all until `shutdown`. `None` without an operator
-    /// pool, since every read here is cross-tenant; budget questions then
-    /// fail closed as unavailable.
+    /// The engine worker that keeps this cache current: one listener on
+    /// [`POLICY_CHANNEL`] plus the bounded dirty-tenant pull loop, all until
+    /// `shutdown`. `None` without an operator pool, since every read here is
+    /// cross-tenant; budget questions then fail closed as unavailable.
     pub(crate) fn refresh_worker(
         self: &Arc<Self>,
         state: &AppState,
@@ -762,13 +812,9 @@ impl TenantPolicies {
         let operator = postgres.operator_pool()?;
         let listener = postgres.listener(POLICY_CHANNEL);
         let cache = Arc::clone(self);
-        let state = state.clone();
         Some((
             "tenant_policy_cache",
             Box::pin(async move {
-                let refresh = worker::PolicyRefresh::new(move |claim| {
-                    worker::usage_measurement(state.clone(), claim)
-                });
                 tokio::select! {
                     () = listener.watch(
                         shutdown.clone(),
@@ -776,7 +822,6 @@ impl TenantPolicies {
                         |payload| cache.changed(payload),
                     ) => {}
                     () = cache.run(&operator, shutdown.clone()) => {}
-                    () = refresh.run(&operator, shutdown.clone()) => {}
                 }
             }),
         ))
@@ -1498,7 +1543,6 @@ mod pg_tests {
         let capture = StatementCapture::installed(&["tenant_policy_cache"]);
         let fixture = PgFixture::start().await.expect("fixture starts");
         let operator = fixture.operator_pool();
-        let superuser = fixture.superuser_pool().expect("superuser pool");
         let tenant = fixture.data_tenant_id();
         let mut conn = fixture.tenant_conn().await.expect("tenant conn");
         let current: Uuid = sqlx::query_scalar(
@@ -1526,17 +1570,6 @@ mod pg_tests {
             .expect("writes")
             .expect("current revision");
         conn.commit().await.expect("commits");
-        let schedule = || async {
-            sqlx::query_as::<_, (bool, bool, bool)>(
-                "SELECT snapshot IS NULL, lease_token IS NULL, refresh_started_at IS NULL
-                   FROM wyrd.tenant_policy_snapshots WHERE data_tenant_id = $1",
-            )
-            .bind(tenant.as_uuid())
-            .fetch_one(&superuser)
-            .await
-            .expect("schedule reads")
-        };
-        let before = schedule().await;
         let cache = TenantPolicies::default();
         cache.listening(true);
         let resources = [
@@ -1576,11 +1609,5 @@ mod pg_tests {
                 BudgetDecision::NotMeasured
             );
         }
-        assert_eq!(before, (true, true, true), "the tenant is unmeasured");
-        assert_eq!(
-            schedule().await,
-            before,
-            "no admission measures, claims or reschedules the tenant"
-        );
     }
 }

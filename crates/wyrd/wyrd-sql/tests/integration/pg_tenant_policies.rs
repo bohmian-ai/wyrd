@@ -17,11 +17,12 @@ mod pg_tests {
     use wyrd_spec::gateway::CurrencyCode;
     use wyrd_spec::ids::TenantPolicyRevisionId;
     use wyrd_spec::tenant_policy::{
-        IngressBudget, StorageCapacityBudget, TenantPolicySnapshot, TenantPolicySnapshotV1,
-        TenantResourcePolicyV1, UsagePricing, UsagePricingDocument,
+        IngressBudget, StorageCapacityBudget, TenantResourcePolicyV1, UsagePricing,
+        UsagePricingDocument,
     };
     use wyrd_sql::queries::tenant_policies::{
-        self, ResourceWrite, TenantPolicyClaim, TenantPolicyRow,
+        self, IngressBudgetWrite, ResourceWrite, TenantPolicyEntryRow, TenantPolicyRow,
+        TenantStorageSummaryRow,
     };
 
     /// Skip when no database is configured, matching the sibling suites.
@@ -60,27 +61,13 @@ mod pg_tests {
         }
     }
 
-    /// `tenant`'s scheduling row as the worker and replicas see it.
-    #[derive(Debug, sqlx::FromRow)]
-    struct Schedule {
-        policy_revision: Uuid,
-        has_budget: bool,
-        due: bool,
-        leased: bool,
-        snapshot: Option<serde_json::Value>,
-    }
-
-    async fn schedule(fixture: &PgFixture, tenant: DataTenantId) -> Option<Schedule> {
-        sqlx::query_as(
-            "SELECT policy_revision, has_budget,
-                    next_refresh_at <= statement_timestamp() AS due,
-                    lease_token IS NOT NULL AS leased, snapshot
-               FROM wyrd.tenant_policy_snapshots WHERE data_tenant_id = $1",
-        )
-        .bind(tenant.as_uuid())
-        .fetch_optional(&fixture.superuser_pool().expect("superuser pool"))
-        .await
-        .expect("schedule reads")
+    /// Reads `tenant`'s combined policy-and-usage cache entry as replicas see it.
+    async fn entry(fixture: &PgFixture, tenant: DataTenantId) -> Option<TenantPolicyEntryRow> {
+        tenant_policies::tenant_policy_entries(fixture.operator_pool(), &[tenant.as_uuid()])
+            .await
+            .expect("entry reads")
+            .into_iter()
+            .next()
     }
 
     async fn policy(fixture: &PgFixture, tenant: DataTenantId) -> TenantPolicyRow {
@@ -133,39 +120,6 @@ mod pg_tests {
         row
     }
 
-    async fn claim(fixture: &PgFixture, lease_secs: f64) -> Vec<TenantPolicyClaim> {
-        tenant_policies::claim_due_tenant_policies(fixture.operator_pool(), 256, lease_secs)
-            .await
-            .expect("claim runs")
-    }
-
-    fn snapshot_for(claim: &TenantPolicyClaim) -> TenantPolicySnapshot {
-        TenantPolicySnapshot::V1(TenantPolicySnapshotV1 {
-            policy_revision: TenantPolicyRevisionId::new(claim.policy_revision)
-                .expect("revision is a UUIDv7"),
-            meter_version: 1,
-            ingress_day: None,
-            ingress_month: None,
-            storage: None,
-        })
-    }
-
-    /// Publishes one result through the bulk publish; `true` when it landed.
-    async fn publish(
-        fixture: &PgFixture,
-        claim: &TenantPolicyClaim,
-        snapshot: TenantPolicySnapshot,
-    ) -> bool {
-        let published = tenant_policies::publish_tenant_policy_snapshots(
-            fixture.operator_pool(),
-            &[(claim.clone(), snapshot)],
-            60.0,
-        )
-        .await
-        .expect("publish runs");
-        published == [claim.data_tenant_id]
-    }
-
     async fn seed(fixture: &PgFixture, name: &str) -> DataTenantId {
         let slug = format!("{name}-{}", DataTenantId::new_v7().as_uuid().simple());
         fixture
@@ -174,10 +128,10 @@ mod pg_tests {
             .expect("tenant seeds")
     }
 
-    /// Creation writes the default policy and its one scheduling row with the
-    /// same revision; a tenant without budgets is never due work.
+    /// Creation writes the default policy row with a UUIDv7 revision and no
+    /// measured ingress or storage totals yet.
     #[tokio::test]
-    async fn tenant_creation_inserts_default_policy_and_schedule_row() {
+    async fn tenant_creation_inserts_default_policy_row() {
         if database_url().is_none() {
             return;
         }
@@ -191,20 +145,12 @@ mod pg_tests {
             TenantPolicyRevisionId::new(row.revision).is_ok(),
             "the minted revision is a UUIDv7"
         );
-        let schedule = schedule(&fixture, tenant).await.expect("schedule row");
-        assert_eq!(schedule.policy_revision, row.revision);
-        assert!(!schedule.has_budget);
-        assert!(
-            schedule.snapshot.is_none(),
-            "no snapshot means not measured"
-        );
-        assert!(
-            claim(&fixture, 120.0)
-                .await
-                .iter()
-                .all(|claim| claim.data_tenant_id != tenant.as_uuid()),
-            "a budget-free tenant is not claimed"
-        );
+        let loaded = entry(&fixture, tenant).await.expect("entry row");
+        assert_eq!(loaded.revision, row.revision);
+        assert!(!loaded.has_budget);
+        assert!(loaded.ingress_day_measured_at.is_none());
+        assert!(loaded.ingress_month_measured_at.is_none());
+        assert!(loaded.storage_measured_at.is_none());
     }
 
     /// Both sources evaluate into one revision: each write preserves the other
@@ -224,10 +170,9 @@ mod pg_tests {
             .await
             .expect("current revision writes");
         assert_ne!(enabled.revision, created.revision);
-        let row = schedule(&fixture, tenant).await.expect("schedule row");
+        let row = entry(&fixture, tenant).await.expect("entry row");
         assert!(row.has_budget, "a tracking budget counts");
-        assert!(row.due, "an enabled budget is due at once");
-        assert_eq!(row.policy_revision, enabled.revision);
+        assert_eq!(row.revision, enabled.revision);
 
         assert!(
             write(&fixture, tenant, created.revision, &rejecting_storage())
@@ -257,7 +202,7 @@ mod pg_tests {
             "operator rules kept"
         );
         assert!(
-            schedule(&fixture, tenant).await.expect("row").has_budget,
+            entry(&fixture, tenant).await.expect("row").has_budget,
             "the operator budget keeps the tenant budgeted"
         );
 
@@ -269,9 +214,9 @@ mod pg_tests {
         )
         .await
         .expect("operator clears its budget");
-        let row = schedule(&fixture, tenant).await.expect("row");
+        let row = entry(&fixture, tenant).await.expect("row");
         assert!(!row.has_budget, "no source has a budget");
-        assert_eq!(row.policy_revision, cleared.revision);
+        assert_eq!(row.revision, cleared.revision);
 
         let mut conn = fixture.tenant_conn_for(tenant).await.expect("tenant conn");
         let refused = sqlx::query(
@@ -325,225 +270,8 @@ mod pg_tests {
         };
         assert_eq!(policy(&fixture, tenant).await, winner);
         assert_eq!(
-            schedule(&fixture, tenant)
-                .await
-                .expect("row")
-                .policy_revision,
+            entry(&fixture, tenant).await.expect("row").revision,
             winner.revision
-        );
-    }
-
-    /// A claim publishes only under its live lease and the still-effective
-    /// revision; a replaced revision or lapsed lease discards the result,
-    /// and a failed attempt keeps the last published snapshot.
-    #[tokio::test]
-    async fn refresh_claims_publish_only_under_live_matching_lease() {
-        if database_url().is_none() {
-            return;
-        }
-        let fixture = PgFixture::start().await.expect("fixture starts");
-        let tenant = seed(&fixture, "policy-claims").await;
-        let created = policy(&fixture, tenant).await;
-        let enabled = write(&fixture, tenant, created.revision, &tracking_budget())
-            .await
-            .expect("budget enabled");
-        let mine = |claims: Vec<TenantPolicyClaim>| {
-            claims
-                .into_iter()
-                .find(|claim| claim.data_tenant_id == tenant.as_uuid())
-        };
-
-        let stale = mine(claim(&fixture, 120.0).await).expect("due tenant is claimed");
-        assert_eq!(stale.policy_revision, enabled.revision);
-        assert_eq!(stale.resources.0, tracking_budget());
-        assert!(
-            mine(claim(&fixture, 120.0).await).is_none(),
-            "a leased tenant is not claimed twice"
-        );
-
-        let edited = write(&fixture, tenant, enabled.revision, &rejecting_storage())
-            .await
-            .expect("edit while claimed");
-        assert!(
-            !publish(&fixture, &stale, snapshot_for(&stale)).await,
-            "a replaced revision discards the stale result"
-        );
-        assert!(
-            schedule(&fixture, tenant)
-                .await
-                .expect("row")
-                .snapshot
-                .is_none()
-        );
-
-        let current = mine(claim(&fixture, 120.0).await).expect("edit made it due");
-        assert_eq!(current.policy_revision, edited.revision);
-        let published = snapshot_for(&current);
-        assert!(publish(&fixture, &current, published.clone()).await);
-        let row = schedule(&fixture, tenant).await.expect("row");
-        assert!(!row.due && !row.leased, "next refresh is scheduled");
-        assert_eq!(
-            row.snapshot,
-            Some(serde_json::to_value(&published).expect("snapshot json"))
-        );
-
-        sqlx::query(
-            "UPDATE wyrd.tenant_policy_snapshots SET next_refresh_at = statement_timestamp()
-              WHERE data_tenant_id = $1",
-        )
-        .bind(tenant.as_uuid())
-        .execute(&fixture.superuser_pool().expect("superuser pool"))
-        .await
-        .expect("make due");
-        let lapsed = mine(claim(&fixture, 0.0).await).expect("due again");
-        assert!(
-            !publish(&fixture, &lapsed, snapshot_for(&lapsed)).await,
-            "a lapsed lease cannot publish"
-        );
-        let failed = mine(claim(&fixture, 120.0).await).expect("lapsed lease is reclaimed");
-        tenant_policies::release_tenant_policy_claim(fixture.operator_pool(), &lapsed, 0.0)
-            .await
-            .expect("stale release runs");
-        assert!(
-            schedule(&fixture, tenant).await.expect("row").leased,
-            "a stale release leaves the live claim"
-        );
-        tenant_policies::release_tenant_policy_claim(fixture.operator_pool(), &failed, 60.0)
-            .await
-            .expect("release runs");
-        let row = schedule(&fixture, tenant).await.expect("row");
-        assert!(!row.leased && !row.due, "the failure retries later");
-        assert_eq!(
-            row.snapshot,
-            Some(serde_json::to_value(&published).expect("snapshot json")),
-            "a failed attempt keeps the last published snapshot"
-        );
-
-        sqlx::query(
-            "UPDATE wyrd.tenant_policy_snapshots SET next_refresh_at = statement_timestamp()
-              WHERE data_tenant_id = $1",
-        )
-        .bind(tenant.as_uuid())
-        .execute(&fixture.superuser_pool().expect("superuser pool"))
-        .await
-        .expect("make due");
-        let held = mine(claim(&fixture, 120.0).await).expect("due again");
-        let disabled = write(
-            &fixture,
-            tenant,
-            edited.revision,
-            &TenantResourcePolicyV1::default(),
-        )
-        .await
-        .expect("budget disabled while claimed");
-        let row = schedule(&fixture, tenant).await.expect("row");
-        assert!(
-            !row.has_budget && !row.leased && row.snapshot.is_none(),
-            "disabling drops the claim and the measured snapshot"
-        );
-        let reenabled = write(&fixture, tenant, disabled.revision, &rejecting_storage())
-            .await
-            .expect("budget re-enabled");
-        assert!(
-            !publish(&fixture, &held, snapshot_for(&held)).await,
-            "a calculation from before the disable cannot publish"
-        );
-        let row = schedule(&fixture, tenant).await.expect("row");
-        assert_eq!(row.policy_revision, reenabled.revision);
-        assert!(
-            row.has_budget && row.due && row.snapshot.is_none(),
-            "re-enabling starts unmeasured, never from the old result"
-        );
-    }
-
-    /// One bulk publish lands every live claim on its current revision and
-    /// discards a replaced-revision claim and a lapsed claim beside them,
-    /// leaving both to be measured again.
-    #[tokio::test]
-    async fn bulk_publish_lands_live_claims_beside_stale_ones() {
-        if database_url().is_none() {
-            return;
-        }
-        let fixture = PgFixture::start().await.expect("fixture starts");
-        let mut tenants = Vec::new();
-        for name in ["bulk-live", "bulk-edited", "bulk-lapsed"] {
-            let tenant = seed(&fixture, name).await;
-            let created = policy(&fixture, tenant).await;
-            write(&fixture, tenant, created.revision, &tracking_budget())
-                .await
-                .expect("budget enabled");
-            tenants.push(tenant);
-        }
-        let [live, edited, lapsed] = tenants[..] else {
-            unreachable!("three tenants seeded")
-        };
-        let claim_of = |claims: &[TenantPolicyClaim], tenant: DataTenantId| {
-            claims
-                .iter()
-                .find(|claim| claim.data_tenant_id == tenant.as_uuid())
-                .cloned()
-                .expect("tenant claimed")
-        };
-        let held = claim(&fixture, 120.0).await;
-        let (live_claim, edited_claim) = (claim_of(&held, live), claim_of(&held, edited));
-        sqlx::query(
-            "UPDATE wyrd.tenant_policy_snapshots
-                SET lease_expires_at = statement_timestamp() - interval '1 second',
-                    next_refresh_at = statement_timestamp() - interval '1 second'
-              WHERE data_tenant_id = $1",
-        )
-        .bind(lapsed.as_uuid())
-        .execute(&fixture.superuser_pool().expect("superuser pool"))
-        .await
-        .expect("lapse the lease");
-        let lapsed_claim = claim_of(&held, lapsed);
-        let replaced = write(
-            &fixture,
-            edited,
-            edited_claim.policy_revision,
-            &rejecting_storage(),
-        )
-        .await
-        .expect("edit while claimed");
-
-        let results: Vec<_> = [&edited_claim, &live_claim, &lapsed_claim]
-            .into_iter()
-            .map(|claim| (claim.clone(), snapshot_for(claim)))
-            .collect();
-        let published = tenant_policies::publish_tenant_policy_snapshots(
-            fixture.operator_pool(),
-            &results,
-            60.0,
-        )
-        .await
-        .expect("publish runs");
-
-        assert_eq!(published, [live.as_uuid()], "only the live claim lands");
-        let row = schedule(&fixture, live).await.expect("row");
-        assert!(!row.due && !row.leased);
-        assert_eq!(
-            row.snapshot,
-            Some(serde_json::to_value(snapshot_for(&live_claim)).expect("snapshot json"))
-        );
-        let row = schedule(&fixture, edited).await.expect("row");
-        assert_eq!(row.policy_revision, replaced.revision);
-        assert!(
-            row.due && row.snapshot.is_none(),
-            "the edit is measured anew"
-        );
-        let row = schedule(&fixture, lapsed).await.expect("row");
-        assert!(
-            row.due && row.snapshot.is_none(),
-            "the lapsed claim is due again"
-        );
-        let reclaimed = claim(&fixture, 120.0).await;
-        assert_eq!(
-            claim_of(&reclaimed, edited).policy_revision,
-            replaced.revision
-        );
-        assert_ne!(
-            claim_of(&reclaimed, lapsed).lease_token,
-            lapsed_claim.lease_token
         );
     }
 
@@ -753,9 +481,9 @@ mod pg_tests {
         assert_eq!(foreign, None, "pricing never crosses tenants");
     }
 
-    /// Policy changes hint replicas after commit; claims and publication
-    /// bookkeeping hint only when the published snapshot changes. Deleting a
-    /// tenant cascades both rows and hints its removal.
+    /// Policy, changed ingress totals, and storage summary updates hint
+    /// replicas after commit while unchanged ingress heartbeats stay quiet.
+    /// Deleting a tenant cascades all policy and usage rows and hints removal.
     #[tokio::test]
     async fn changes_notify_and_tenant_deletion_cascades() {
         if database_url().is_none() {
@@ -784,22 +512,107 @@ mod pg_tests {
             .expect("budget enabled");
         let hint = listener.recv().await.expect("hint");
         assert_eq!(hint.payload(), tenant.as_uuid().to_string());
-        let claimed = claim(&fixture, 120.0)
-            .await
-            .into_iter()
-            .find(|claim| claim.data_tenant_id == tenant.as_uuid())
-            .expect("claimed");
+
+        let now = Utc::now();
+        let (day_start, _) = AccountingPeriod::CalendarDayUtc
+            .bounds(now)
+            .expect("day bounds");
+        let (month_start, _) = AccountingPeriod::CalendarMonthUtc
+            .bounds(now)
+            .expect("month bounds");
+        let server_a = Uuid::now_v7();
+        let server_b = Uuid::now_v7();
+        let writes = [
+            IngressBudgetWrite {
+                data_tenant_id: tenant.as_uuid(),
+                period_kind: "calendar_day_utc",
+                period_start: day_start,
+                bytes: 400,
+            },
+            IngressBudgetWrite {
+                data_tenant_id: tenant.as_uuid(),
+                period_kind: "calendar_month_utc",
+                period_start: month_start,
+                bytes: 400,
+            },
+        ];
+        tenant_policies::sync_tenant_ingress_budget_usage(
+            fixture.operator_pool(),
+            server_a,
+            &writes,
+            day_start,
+            month_start,
+        )
+        .await
+        .expect("first sync writes");
+        assert_eq!(
+            listener.recv().await.expect("ingress hint").payload(),
+            tenant.as_uuid().to_string()
+        );
+
+        // Unchanged bytes on the same server update freshness without re-notifying.
+        tenant_policies::sync_tenant_ingress_budget_usage(
+            fixture.operator_pool(),
+            server_a,
+            &writes,
+            day_start,
+            month_start,
+        )
+        .await
+        .expect("idle sync writes");
         assert!(
             tokio::time::timeout(std::time::Duration::from_millis(200), listener.recv())
                 .await
                 .is_err(),
-            "a claim does not hint"
+            "unchanged ingress bytes do not spam notifications"
         );
-        assert!(publish(&fixture, &claimed, snapshot_for(&claimed)).await);
+
+        // Second server contribution sums in one tenant_policy_entries read.
+        tenant_policies::sync_tenant_ingress_budget_usage(
+            fixture.operator_pool(),
+            server_b,
+            &[IngressBudgetWrite {
+                data_tenant_id: tenant.as_uuid(),
+                period_kind: "calendar_day_utc",
+                period_start: day_start,
+                bytes: 250,
+            }],
+            day_start,
+            month_start,
+        )
+        .await
+        .expect("second server sync writes");
         assert_eq!(
-            listener.recv().await.expect("hint").payload(),
+            listener.recv().await.expect("second server hint").payload(),
             tenant.as_uuid().to_string()
         );
+
+        tenant_policies::upsert_tenant_storage_summary(
+            fixture.operator_pool(),
+            &TenantStorageSummaryRow {
+                data_tenant_id: tenant.as_uuid(),
+                standalone_bytes: 900,
+                bifrost_bytes: 300,
+                stored_bytes: 1_200,
+                measured_at: now,
+                reconciled_through: now,
+            },
+        )
+        .await
+        .expect("storage summary upserts");
+        assert_eq!(
+            listener.recv().await.expect("storage hint").payload(),
+            tenant.as_uuid().to_string()
+        );
+
+        let combined = entry(&fixture, tenant).await.expect("combined entry");
+        assert_eq!(combined.ingress_day_bytes, Some(650));
+        assert!(combined.ingress_day_measured_at.is_some());
+        assert_eq!(combined.ingress_month_bytes, Some(400));
+        assert!(combined.ingress_month_measured_at.is_some());
+        assert_eq!(combined.storage_standalone_bytes, Some(900));
+        assert_eq!(combined.storage_stored_bytes, Some(1_200));
+        assert!(combined.storage_measured_at.is_some());
 
         sqlx::query("DELETE FROM platform.tenants WHERE data_tenant_id = $1")
             .bind(tenant.as_uuid())
@@ -807,24 +620,12 @@ mod pg_tests {
             .await
             .expect("tenant deletes");
         assert_eq!(
-            listener.recv().await.expect("hint").payload(),
+            listener.recv().await.expect("delete hint").payload(),
             tenant.as_uuid().to_string()
         );
         assert!(
-            schedule(&fixture, tenant).await.is_none(),
-            "schedule row cascades"
-        );
-        let mut conn = fixture
-            .operator_pool()
-            .begin_platform_audited()
-            .await
-            .expect("operator conn");
-        assert!(
-            tenant_policies::tenant_policy(&mut conn, tenant)
-                .await
-                .expect("policy reads")
-                .is_none(),
-            "policy row cascades"
+            entry(&fixture, tenant).await.is_none(),
+            "policy and usage rows cascade"
         );
     }
 }

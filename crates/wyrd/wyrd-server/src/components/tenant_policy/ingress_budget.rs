@@ -47,10 +47,13 @@ fn saturating_add(counter: &AtomicU64, bytes: u64) {
 
 /// One tenant-partitioned shard of lock-free atomic period byte counters.
 struct TrackerShard {
+    /// Immutable active-period counter map swapped via lock-free RCU so
+    /// appends read wait-free and update shared `Arc<AtomicU64>` counters.
     totals: ArcSwap<BucketTable>,
 }
 
 impl TrackerShard {
+    /// Initializes an empty counter shard with an empty lock-free table.
     fn new() -> Self {
         Self {
             totals: ArcSwap::from_pointee(HashMap::new()),

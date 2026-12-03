@@ -34,6 +34,7 @@
 
 <svelte:head><title>Cards · {data.tenant.name} · Wyrd</title></svelte:head>
 <header class="bar">
+  <h1 class="sr-only">Cards</h1>
   <span>{data.tenant.key} /</span><span class="here">Cards</span>
 </header>
 <div class="cards">

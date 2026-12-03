@@ -1378,16 +1378,25 @@ description = "Boot MockServer, wyrd-server, the UI on :3000 and the canonical w
 usage = """
 flag "--requests <n>" default="500" help="Workload requests in the startup batch"
 flag "--concurrency <n>" default="8" help="Requests in flight at once"
+flag "--real-github" help="Use configured WYRD_GITHUB_* credentials instead of the local mock GitHub App"
 """
 shell = "bash -c"
 run = """
 set -Eeuo pipefail
 cargo build -p wyrd-server -p wyrd-cli
 scripts/dev/example-app.sh prepare
-# Without a real GitHub App (CONTRIBUTING.md), a local one serves the demo repository and one pull request.
+# By default, a local loopback GitHub App serves the demo repository and pull request #1
+# with no external GitHub credentials; pass --real-github to use configured WYRD_GITHUB_* settings.
 # A separate build: one with the server would unify the test harness's features into the development server.
 github=
-if [[ -z ${WYRD_GITHUB_APP_ID:-} ]]; then cargo build -p wyrd-testing --bin dev-github; github=1; fi
+if [[ ${usage_real_github:-false} != true ]]; then
+  unset WYRD_GITHUB_APP_ID WYRD_GITHUB_APP_SLUG WYRD_GITHUB_PUBLIC_URL \
+    WYRD_GITHUB_OAUTH_CLIENT_ID WYRD_GITHUB_OAUTH_CLIENT_SECRET \
+    WYRD_GITHUB_WEBHOOK_SECRET WYRD_GITHUB_APP_PRIVATE_KEY_FILE \
+    WYRD_GITHUB_APP_PRIVATE_KEY WYRD_GITHUB_API_BASE_URL WYRD_GITHUB_WEB_BASE_URL
+  cargo build -p wyrd-testing --bin dev-github
+  github=1
+fi
 # Each service runs in its own process group, so stopping one stops all of its children.
 # The app stops first so its telemetry drains into a still-running server.
 set -m
@@ -1441,7 +1450,8 @@ until curl -sf -o /dev/null "$ui/t/dev/login"; do
   sleep 1
 done
 rm -f "$started"
-printf '\nUI ready     %s/t/dev/login (sign in as development / development-local)\n\n' "$ui"
+printf '\nUI ready     %s/t/dev/login (sign in as development / development-local)\n' "$ui"
+printf 'Platform UI  %s/platform (sign in as development / development-local)\n\n' "$ui"
 until curl -sf http://127.0.0.1:1080/mockserver/ready >/dev/null; do
   kill -0 "${pids[0]}" 2>/dev/null || { echo "MockServer exited before it was ready" >&2; exit 1; }
   sleep 1
@@ -1478,6 +1488,7 @@ else
 fi
 printf '\nwyrd-server  http://127.0.0.1:8080 (fresh database; tenant dev key replaced %s)\n' "$credentials"
 printf 'UI           %s/t/dev/login (sign in as development / development-local)\n' "$ui"
+printf 'Platform UI  %s/platform (sign in as development / development-local)\n' "$ui"
 printf 'example app  %s\n' "$example"
 printf 'MockServer   http://127.0.0.1:1080/mockserver/dashboard\n'
 printf 'batch        %s\n' "$batch"

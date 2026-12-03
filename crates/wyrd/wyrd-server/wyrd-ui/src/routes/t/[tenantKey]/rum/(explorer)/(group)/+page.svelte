@@ -14,7 +14,6 @@
   import { Drawer, EmptyState, LineChart, fmtDuration, fmtInstant, fmtNumber, fmtShortId, parseInstant } from 'wyrd-ai-ui';
   import { bucketWidth } from 'wyrd-ai-ui/loaders';
   import type { CardTypes } from 'wyrd-ai';
-  import Crumbs from '$lib/Crumbs.svelte';
   import { RUM_RANGES, RUM_TABS, rumHref, rumWindow, type RumPerformanceShown, type RumRangeKey, type RumState, type RumTab } from '$lib/rum-host';
   import type { WyrdProblem } from '$lib/server/problem';
   import type { PageProps } from './$types';
@@ -101,7 +100,17 @@
 </script>
 
 <svelte:head><title>Browser · Observe · {data.tenant.name} · Wyrd</title></svelte:head>
-<Crumbs items={[{ label: data.tenant.key }, { label: 'Observe', href: `${base}/observe` }, { label: 'Browser' }]} />
+<header class="obs-top">
+  <p class="obs-crumbs"><span>{data.tenant.name}</span> / <a href="{base}/observe/overview">Observe</a> / <strong>Browser</strong></p>
+  <nav class="obs-tabs" aria-label="Signal">
+    <a href="{base}/observe/overview">Overview</a>
+    <a href="{base}/observe?signal=logs">Logs</a>
+    <a href="{base}/observe?signal=metrics">Metrics</a>
+    <a href="{base}/observe">Traces</a>
+    <a href="{base}/rum" aria-current="page">Browser</a>
+    <a href="{base}/observe/dashboards">Dashboards</a>
+  </nav>
+</header>
 
 <div class="work">
   <header class="pagehead">
@@ -693,6 +702,56 @@
     color: var(--text);
     font: 12px/1.7 var(--font-mono);
     white-space: pre;
+  }
+  .obs-top {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px 48px;
+    min-height: 58px;
+    box-sizing: border-box;
+    padding: 0 24px;
+    border-bottom: 1px solid var(--border);
+  }
+  .obs-crumbs {
+    margin: 0;
+    color: var(--muted);
+    font: 13px var(--font-mono);
+  }
+  .obs-crumbs strong {
+    color: var(--text);
+    font-weight: var(--weight-strong);
+  }
+  .obs-crumbs a {
+    color: var(--declare);
+    text-decoration: none;
+  }
+  .obs-crumbs a:hover {
+    text-decoration: underline;
+  }
+  .obs-tabs {
+    display: flex;
+    align-self: stretch;
+    max-width: 100%;
+    overflow-x: auto;
+  }
+  .obs-tabs a {
+    display: flex;
+    align-items: center;
+    padding: 0 14px;
+    border-bottom: 2px solid transparent;
+    color: var(--muted);
+    font: 13px var(--font-mono);
+    text-decoration: none;
+    white-space: nowrap;
+  }
+  .obs-tabs a:hover {
+    color: var(--text);
+  }
+  .obs-tabs a[aria-current='page'] {
+    border-bottom-color: var(--declare);
+    color: var(--text);
+    font-weight: var(--weight-strong);
   }
   @media (max-width: 767px) {
     .work {

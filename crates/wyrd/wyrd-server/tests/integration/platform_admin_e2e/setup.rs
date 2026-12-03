@@ -141,6 +141,19 @@ async fn sign_in(srv: &WyrdTestServer, password: &str) -> (StatusCode, Option<St
     (status, session_cookie(&resp, "acme"))
 }
 
+/// Sign in to the platform console as `founder` with `password`.
+async fn platform_sign_in(srv: &WyrdTestServer, password: &str) -> StatusCode {
+    srv.oneshot(browser_post(
+        "/platform/browser/password/login",
+        None,
+        json!({ "username": "founder", "password": password }).to_string(),
+        false,
+    ))
+    .await
+    .expect("platform login responds")
+    .status()
+}
+
 /// Setup creates a named human administrator a person can use at once:
 ///   1. without `--admin-username`, or without a password on stdin or a
 ///      terminal, setup fails before claiming anything;
@@ -249,7 +262,12 @@ async fn setup_creates_a_named_human_admin_without_smtp_or_an_idp() {
         "one active tenant, one human admin, and an unverified email"
     );
 
-    // 3. Password sign-in, CLI device approval and scoped access.
+    // 3. Password sign-in (tenant and platform), CLI device approval and scoped access.
+    assert_eq!(
+        platform_sign_in(&srv, PASSWORD).await,
+        StatusCode::OK,
+        "setup registers the initial human platform administrator"
+    );
     let (status, session) = sign_in(&srv, PASSWORD).await;
     assert_eq!(status, StatusCode::OK);
     let session = session.expect("a password session");
@@ -325,6 +343,11 @@ async fn setup_creates_a_named_human_admin_without_smtp_or_an_idp() {
         StatusCode::UNAUTHORIZED
     );
     assert_eq!(sign_in(&srv, PASSWORD).await.0, StatusCode::OK);
+    assert_eq!(
+        platform_sign_in(&srv, "another quiet harbor").await,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(platform_sign_in(&srv, PASSWORD).await, StatusCode::OK);
 
     // 5. Machine-only creation needs no human admin.
     let platform = super::platform_session(&srv, &root).await;

@@ -9,7 +9,8 @@
   import type { LayoutProps } from './$types';
 
   let { data, children }: LayoutProps = $props();
-  const base = $derived(`/t/${encodeURIComponent(data.tenant.key)}/observe`);
+  const tenantBase = $derived(`/t/${encodeURIComponent(data.tenant.key)}`);
+  const base = $derived(`${tenantBase}/observe`);
   const library = $derived(page.url.pathname === `${base}/dashboards`);
 </script>
 
@@ -20,6 +21,7 @@
     <a href="{base}?signal=logs">Logs</a>
     <a href="{base}?signal=metrics">Metrics</a>
     <a href={base}>Traces</a>
+    <a href="{tenantBase}/rum">Browser</a>
     <a href="{base}/dashboards" aria-current="page">Dashboards</a>
   </nav>
 </header>

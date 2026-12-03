@@ -148,6 +148,7 @@
 
 <svelte:head><title>{data.cardRef ? `${data.cardRef.name}@${data.cardRef.version}` : 'Card'} · Cards · Wyrd</title></svelte:head>
 <header class="bar">
+  <h1 class="sr-only">{data.cardRef ? `${data.cardRef.name} (${data.cardRef.kind})` : 'Card'}</h1>
   <a href="{base}/cards">Cards</a>
   {#if data.cardRef}<span>/</span><span>{data.cardRef.kind}</span><span>/</span><span class="here">{data.cardRef.name}</span>{/if}
 </header>

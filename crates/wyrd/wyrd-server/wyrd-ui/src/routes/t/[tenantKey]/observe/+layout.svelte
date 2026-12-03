@@ -416,6 +416,7 @@
 <svelte:head><title>Observe · {LABELS[current.signal]} · {data.tenant.name} · Wyrd</title></svelte:head>
 
 <header class="top">
+  <h1 class="sr-only">Observe · {LABELS[current.signal]}</h1>
   <p class="crumbs"><span>{data.tenant.name}</span> / <span>Observe</span> / <strong>{LABELS[current.signal]}</strong></p>
   <nav class="tabs" aria-label="Signal">
     <a href="{base}/observe/overview?{writeOverview(toOverview(current))}">Overview</a>

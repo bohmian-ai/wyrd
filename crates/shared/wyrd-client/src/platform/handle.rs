@@ -13,8 +13,8 @@ use wyrd_spec::auth::{
     CredentialListResponse, IssuePlatformCredentialRequest, IssuedCredential,
     PlatformOidcConnectionView, PlatformPrincipalListResponse, PrincipalId, ProvisionedTenant,
     ProvisionedTenantAdmin, RecoverTenantAdminRequest, RegisterPlatformAdminRequest,
-    RegisterPlatformAdminResponse, SecretBearer, SetPlatformPrincipalStatusRequest,
-    SetTenantStatusRequest, TenantListResponse,
+    RegisterPlatformAdminResponse, SecretBearer, SetPlatformPasswordRequest,
+    SetPlatformPrincipalStatusRequest, SetTenantStatusRequest, TenantListResponse,
 };
 use wyrd_spec::error::WyrdError;
 use wyrd_spec::platform_telemetry::{
@@ -309,6 +309,33 @@ impl Platform {
         self.call_no_content(
             Method::PUT,
             &format!("/platform/admins/{principal_id}/status"),
+            Some(&request),
+        )
+        .await
+    }
+
+    /// Set or replace a human platform administrator's platform-user password.
+    ///
+    /// Replacing a password ends every platform browser session created by the
+    /// previous password.
+    ///
+    /// # Arguments
+    /// * `principal_id` - The platform `user` principal whose password to set.
+    /// * `password` - The new password, subject to the local-password policy.
+    ///
+    /// # Errors
+    /// Returns a Wyrd error when the password fails policy, the caller is
+    /// unauthorized or lacks fresh proof, the principal is not a platform
+    /// `user`, or the write fails.
+    pub async fn set_admin_password(
+        &self,
+        principal_id: &PrincipalId,
+        password: SecretBearer,
+    ) -> Result<(), WyrdError> {
+        let request = SetPlatformPasswordRequest { password };
+        self.call_no_content(
+            Method::PUT,
+            &format!("/platform/admins/{principal_id}/password"),
             Some(&request),
         )
         .await

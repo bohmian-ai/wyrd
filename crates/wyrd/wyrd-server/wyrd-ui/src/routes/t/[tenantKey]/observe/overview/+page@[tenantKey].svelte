@@ -156,6 +156,7 @@
   <nav class="tabs" aria-label="Observe signals" data-testid="observe-tabs">
     <a href={here({})} aria-current="page">Overview</a>
     {#each ['logs', 'metrics', 'traces'] as const as signal (signal)}<a href={signalHref(signal)}>{SIGNALS[signal]}</a>{/each}
+    <a href="{base}/rum">Browser</a>
     <a href="{base}/observe/dashboards">Dashboards</a>
   </nav>
 

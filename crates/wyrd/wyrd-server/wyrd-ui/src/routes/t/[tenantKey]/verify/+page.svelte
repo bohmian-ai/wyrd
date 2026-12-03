@@ -200,6 +200,7 @@
 <svelte:head><title>Verify · {data.tenant.name} · Wyrd</title></svelte:head>
 
 <header class="top">
+  <h1 class="sr-only">Verify</h1>
   <p class="crumbs"><span>{data.tenant.name}</span> / <strong>Verify</strong></p>
 </header>
 

@@ -230,7 +230,10 @@
   }
   .flat th,
   .flat td {
-    padding: 8px 8px;
+    padding: 8px 6px;
+  }
+  .flat th {
+    font-size: 11px;
   }
   .bad {
     color: var(--danger);

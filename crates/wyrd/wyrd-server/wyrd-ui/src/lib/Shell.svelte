@@ -10,8 +10,8 @@
   export interface Destination {
     readonly label: string;
     readonly href?: string;
-    /** The path prefix the destination is current under, when wider than `href`. */
-    readonly section?: string;
+    /** Path prefix(es) the destination is current under, when wider than `href`. */
+    readonly section?: string | readonly string[];
     readonly icon: string;
   }
   /** Who is signed in, as the name block shows them: a label, its second line and their own page. */
@@ -47,6 +47,7 @@
   let collapsed = $state(false);
 
   const current = (href: string) => (href === home ? page.url.pathname === home : page.url.pathname.startsWith(href));
+  const matches = (target: string | readonly string[]) => (typeof target === 'string' ? current(target) : target.some(current));
   /** Up to two initials of the label, or its first character. */
   const initials = $derived(
     (/\s/.test(me.name.trim()) ? me.name.trim().split(/\s+/).map((part) => part[0]).join('') : me.name.trim()).slice(0, 2).toUpperCase()
@@ -69,7 +70,7 @@
         {#if index > 0}<div class="rule" aria-hidden="true"></div>{/if}
         {#each destinations as destination (destination.label)}
           {#if destination.href}
-            <a class="item" href={destination.href} aria-current={current(destination.section ?? destination.href) ? 'page' : undefined} title={destination.label}>
+            <a class="item" href={destination.href} aria-current={matches(destination.section ?? destination.href) ? 'page' : undefined} title={destination.label}>
               <Icon d={destination.icon} />
               <span class="label">{destination.label}</span>
             </a>

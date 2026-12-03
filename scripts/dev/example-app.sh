@@ -122,7 +122,7 @@ case ${1:-} in
     exec uv run --no-sync python -m pytest "$@" ;;
   setup) setup ;;
   github)
-    exec "$root/target/debug/dev-github" "$app" "$(git -C "$app" rev-parse "$base^")" "$base" "$2" "$3" ;;
+    exec "${CARGO_TARGET_DIR:-$root/target}/debug/dev-github" "$app" "$(git -C "$app" rev-parse "$base^")" "$base" "$2" "$3" ;;
   register)
     cd "$app"
     shift

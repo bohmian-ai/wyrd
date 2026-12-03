@@ -241,6 +241,23 @@ test('stacked bars pair colour with pattern, skip uncounted slots and keep one s
   expect(traces).toHaveAttribute('aria-pressed', 'false');
   expect(bars.container.querySelectorAll('svg[role=img] rect.seg')).toHaveLength(1);
   bars.unmount();
+
+  // A 31-day month omits day 30 so the penultimate tick never collides with day 31.
+  const days31 = Array.from({ length: 31 }, (_, i) => i + 1);
+  const month = render(StackedBars, {
+    label: 'Accepted ingress, December 2026',
+    slots: days31,
+    series: [{ key: 'traces', label: 'Traces', values: days31.map(() => 1) }],
+    xFormat: (d: number) => `${d} Dec`,
+    yFormat: String,
+    unit: 'GB'
+  });
+  const xLabels = [...month.container.querySelectorAll('svg[role=img] text.tick[text-anchor=middle]')].map((node) => node.textContent);
+  expect(xLabels).toContain('1 Dec');
+  expect(xLabels).toContain('25 Dec');
+  expect(xLabels).toContain('31 Dec');
+  expect(xLabels).not.toContain('30 Dec');
+  month.unmount();
 });
 
 test('a facet rail reads each facet on its own under the same population, keeping its typed values', async () => {

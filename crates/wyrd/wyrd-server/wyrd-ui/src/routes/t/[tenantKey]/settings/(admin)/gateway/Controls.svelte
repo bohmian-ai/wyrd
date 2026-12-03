@@ -194,7 +194,8 @@
     <div class="grow">Each card saves on its own. Enforcement across servers is approximate and can briefly overshoot.</div>
   </div>
   <div class="pages" data-testid="role-pages">
-    <input class="app-input" type="search" aria-label="Find roles by name" placeholder="Find roles by name" autocomplete="off" oninput={(event) => roles.find(event.currentTarget.value)} />
+    <label class="muted small" for="controls-role-search">Role pickers</label>
+    <input id="controls-role-search" class="app-input" type="search" aria-label="Find roles by name" placeholder="Find roles by name" autocomplete="off" oninput={(event) => roles.find(event.currentTarget.value)} />
     {#if roles.next}<button class="app-control" type="button" onclick={() => roles.more()}>More roles</button>{/if}
     {#if roles.loading}<span role="status" class="muted small">Loading roles…</span>{:else if roles.problem}<span role="status" class="small"><span class="bad-g">⊘</span> Roles: {roles.problem}</span>{/if}
   </div>

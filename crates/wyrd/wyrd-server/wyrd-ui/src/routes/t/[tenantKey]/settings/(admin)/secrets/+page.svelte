@@ -8,8 +8,6 @@
   import { fmtInstant } from 'wyrd-ai-ui';
   import { page } from '$app/state';
   import { guidance } from '$lib/Entry.svelte';
-  import { ICONS } from '$lib/icons';
-  import Icon from '$lib/Icon.svelte';
   import Overlay from '$lib/Overlay.svelte';
   import Pill from '$lib/Pill.svelte';
   import type { Resume, Secret } from './+page.server';
@@ -44,7 +42,7 @@
 <svelte:head><title>Secrets · {data.tenant.name} · Wyrd</title></svelte:head>
 <header class="pagehead">
   <div><h1>Secrets</h1><p>Credentials {data.tenant.name} stores for providers, Operators and sign-in. Values are write-only and never shown.</p></div>
-  {#if !denied}<div class="actions"><a class="app-control primary lg" href="{base}?drawer=add"><Icon d={ICONS.plus} />Add provider key</a></div>{/if}
+  {#if !denied}<div class="actions"><a class="app-control primary lg" href="{base}?drawer=add">Add provider key</a></div>{/if}
 </header>
 
 {#if form?.problem}

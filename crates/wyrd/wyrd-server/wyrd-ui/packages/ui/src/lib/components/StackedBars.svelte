@@ -71,7 +71,13 @@
   const slot = $derived((W - P.l - P.r) / Math.max(1, slots.length));
   const bw = $derived(Math.max(2, slot * 0.72));
   const sy = (v: number) => P.t + (1 - v / top) * (height - P.t - P.b);
-  const xTicks = $derived(slots.map((_, i) => i).filter((i) => i === 0 || i === slots.length - 1 || (i + 1) % (W < 520 ? 10 : 5) === 0));
+  const xTicks = $derived.by(() => {
+    const step = W < 520 ? 10 : 5;
+    const last = slots.length - 1;
+    return slots
+      .map((_, i) => i)
+      .filter((i) => i === 0 || i === last || ((i + 1) % step === 0 && last - i >= Math.ceil(step / 2)));
+  });
 </script>
 
 <figure class="sb" bind:clientWidth={width}>

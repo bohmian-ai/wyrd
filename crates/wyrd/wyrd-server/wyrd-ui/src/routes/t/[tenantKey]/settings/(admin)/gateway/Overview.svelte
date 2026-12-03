@@ -228,6 +228,10 @@
     border: 0;
     border-radius: 0;
   }
+  .flat th,
+  .flat td {
+    padding: 8px 8px;
+  }
   .bad {
     color: var(--danger);
   }

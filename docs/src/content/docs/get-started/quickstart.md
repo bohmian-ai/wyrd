@@ -50,7 +50,7 @@ The key stays on the server. [LLM gateway](/connect/set-up-the-llm-gateway/) exp
 Download the sharing policy into `quickstart`:
 
 ```bash
-curl -LO https://raw.githubusercontent.com/bohmian-ai/wyrd/v0.4.2/examples/finance-release/company-sharing-policy.pdf
+curl -LO https://raw.githubusercontent.com/bohmian-ai/wyrd/main/examples/finance-release/company-sharing-policy.pdf
 ```
 
 Save the declaration and the program beside it, and run the program. The declaration builds the Service, the Verifier, and the judge Agent; the program declares them and verifies four releases. One report names a bank account, and two are shared for purposes other than an external audit:
@@ -61,7 +61,7 @@ Save the declaration and the program beside it, and run the program. The declara
 The program declares its inputs as Pydantic models. Add Pydantic with the SDK's extra:
 
 ```bash
-uv add "wyrd-ai[pydantic]==0.4.2"
+uv add "wyrd-ai[pydantic]"
 ```
 
 <CodeFromFile file="examples/finance-release/finance_service.py" lang="python" title="finance_service.py" />
@@ -168,7 +168,7 @@ Each row names its `execution_id`. To see the exact policy file a verdict used, 
 The revised policy also permits sharing for regulator requests. Download it over the original, and run the program again:
 
 ```bash
-curl -L -o company-sharing-policy.pdf https://raw.githubusercontent.com/bohmian-ai/wyrd/v0.4.2/examples/finance-release/company-sharing-policy-revised.pdf
+curl -L -o company-sharing-policy.pdf https://raw.githubusercontent.com/bohmian-ai/wyrd/main/examples/finance-release/company-sharing-policy-revised.pdf
 ```
 
 The server registers the changed file as a new policy version, and with it `release-check@0.1.1` and `finance-release@0.1.1`. The regulator request now passes:

@@ -97,7 +97,6 @@ Copy the named page when writing a new one of the same shape.
   YAML, the recommended production route, and link to Author in code. Show a
   long example in full only on the page that runs it; other pages show the
   region that makes their point.
-- Pin versions in install commands to the documented release.
 - Public pages use the reader's tools (`uv add`, `cargo add`, `pnpm add`,
   `wyrd ...`), never repository tasks; `scripts/check_commands.py` enforces it.
   Python uses uv, not pip; TypeScript uses pnpm, not npm.

@@ -1425,7 +1425,10 @@ async fn ingress_budget_normal_sync_rejects_across_replicas_and_expires_on_sync_
     // exact retry (total = 2 * BYTES > limit_bytes). Do NOT flush Bifrost,
     // call sync_once, or inject snapshots. Measure cross-replica refusal from
     // the threshold crossing with zero Oracle queries.
-    let oracle_checkpoint = cluster.telemetry().checkpoint().expect("telemetry checkpoint");
+    let oracle_checkpoint = cluster
+        .telemetry()
+        .checkpoint()
+        .expect("telemetry checkpoint");
     let crossed_at = tokio::time::Instant::now();
     let cross_batch_id = Uuid::now_v7();
     append_batch(&client_a_pod0, &table_a, cross_batch_id, &rows())

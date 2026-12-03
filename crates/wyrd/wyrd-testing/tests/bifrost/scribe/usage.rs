@@ -1264,7 +1264,10 @@ async fn ingress_budget_normal_sync_rejects_across_replicas_and_expires_on_sync_
         .expect("two-replica cluster starts");
     let pod_a = cluster.server(0).expect("pod 0");
     let pod_b = cluster.server(1).expect("pod 1");
-    let tenant_a = pod_a.data_tenant_id();
+    let tenant_a = pod_a
+        .seed_tenant("budget-reject")
+        .await
+        .expect("first tenant creates");
     let tenant_b = pod_a
         .seed_tenant("budget-other")
         .await
@@ -1278,8 +1281,50 @@ async fn ingress_budget_normal_sync_rejects_across_replicas_and_expires_on_sync_
     let client_a_pod1 = endpoint_client(pod_b, &key_a);
     let client_b_pod1 = endpoint_client(pod_b, &key_b);
 
-    // Configure an explicit Reject daily ingress budget smaller than `BYTES` for tenant A.
+    // Step 1: Accept one under-limit batch on pod 0 plus its exact retry
+    // (must count once), then configure an explicit Reject daily ingress
+    // budget above the observed warmed total (`warm_bytes + BYTES / 2`) so
+    // both replicas hold a warmed under-limit `Within` snapshot whose next
+    // 60s refresh is far away.
     let operator = pod_a.operator_pool();
+    let warm_batch_id = Uuid::now_v7();
+    append_batch(&client_a_pod0, &table_a, warm_batch_id, &rows())
+        .await
+        .expect("initial under-limit batch accepted on pod 0");
+    append_batch(&client_a_pod0, &table_a, warm_batch_id, &rows())
+        .await
+        .expect("exact retry absorbed on pod 0");
+
+    let warm_sync_deadline = tokio::time::Instant::now() + Duration::from_secs(12);
+    let warm_bytes = loop {
+        let now = Utc::now();
+        let day_start = AccountingPeriod::CalendarDayUtc
+            .bounds(now)
+            .expect("day bounds")
+            .0;
+        let month_start = AccountingPeriod::CalendarMonthUtc
+            .bounds(now)
+            .expect("month bounds")
+            .0;
+        let totals = tenant_policies::read_tenant_ingress_budget_totals(
+            &operator,
+            tenant_a,
+            day_start,
+            month_start,
+        )
+        .await
+        .expect("totals read");
+        if totals.day_bytes >= BYTES {
+            break totals.day_bytes;
+        }
+        assert!(
+            tokio::time::Instant::now() < warm_sync_deadline,
+            "pod 0 did not sync initial batch within normal sync interval"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    };
+
+    let limit_bytes = warm_bytes + (BYTES / 2);
     let mut conn = pod_a
         .state()
         .registry_tenant_conn(tenant_a)
@@ -1294,7 +1339,7 @@ async fn ingress_budget_normal_sync_rejects_across_replicas_and_expires_on_sync_
     let rules = wyrd_spec::tenant_policy::TenantResourcePolicyV1 {
         bifrost_ingress: Some(wyrd_spec::tenant_policy::IngressBudget {
             period: AccountingPeriod::CalendarDayUtc,
-            bytes: std::num::NonZeroU64::new(BYTES - 1).expect("non-zero limit"),
+            bytes: std::num::NonZeroU64::new(limit_bytes).expect("non-zero limit"),
             on_exhaustion: wyrd_spec::accounting::BudgetExhaustionAction::Reject,
         }),
         ..wyrd_spec::tenant_policy::TenantResourcePolicyV1::default()
@@ -1309,34 +1354,159 @@ async fn ingress_budget_normal_sync_rejects_across_replicas_and_expires_on_sync_
     .expect("reject budget writes");
     conn.commit().await.expect("policy write commits");
 
-    // Accept one unsealed batch on pod 0 plus an exact retry (must count once).
-    // Do NOT flush Bifrost, call sync_once, or inject snapshots.
-    let batch_id = Uuid::now_v7();
-    append_batch(&client_a_pod0, &table_a, batch_id, &rows())
-        .await
-        .expect("initial batch accepted on pod 0");
-    append_batch(&client_a_pod0, &table_a, batch_id, &rows())
-        .await
-        .expect("exact retry absorbed on pod 0");
-
-    // Within the normal background sync (5s) + policy refresh (60s) window, pod 1
-    // refuses a new batch for tenant A while tenant B remains unaffected.
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(75);
+    let warm_deadline = tokio::time::Instant::now() + Duration::from_secs(15);
     loop {
-        if let Err(error) = append_batch(&client_a_pod1, &table_a, Uuid::now_v7(), &rows()).await {
-            let text = error.to_string();
-            assert!(
-                text.contains("budget") || text.contains("429") || text.contains("BUDGET"),
-                "unexpected refusal error on pod 1: {text}"
-            );
+        let a_cached = pod_a
+            .state()
+            .tenant_policies
+            .budgets(&operator, tenant_a)
+            .await
+            .expect("pod 0 budgets read")
+            .and_then(|b| {
+                b.snapshot
+                    .as_ref()
+                    .and_then(|s| s.ingress_day.as_ref().map(|d| d.bytes))
+            });
+        let b_cached = pod_b
+            .state()
+            .tenant_policies
+            .budgets(&operator, tenant_a)
+            .await
+            .expect("pod 1 budgets read")
+            .and_then(|b| {
+                b.snapshot
+                    .as_ref()
+                    .and_then(|s| s.ingress_day.as_ref().map(|d| d.bytes))
+            });
+        if a_cached == Some(warm_bytes) && b_cached == Some(warm_bytes) {
             break;
         }
         assert!(
-            tokio::time::Instant::now() < deadline,
-            "pod 1 did not enforce tenant A Reject budget within normal sync interval"
+            tokio::time::Instant::now() < warm_deadline,
+            "replicas did not warm under-limit snapshot: expected {warm_bytes}, got a={a_cached:?} b={b_cached:?}"
         );
-        tokio::time::sleep(Duration::from_millis(500)).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
     }
+    pod_a
+        .state()
+        .tenant_policies
+        .admit(
+            Some(&operator),
+            tenant_a,
+            &[wyrd_spec::tenant_policy::BudgetedResource::BifrostIngress],
+        )
+        .await
+        .expect("pod 0 admits from warmed under-limit snapshot");
+    pod_b
+        .state()
+        .tenant_policies
+        .admit(
+            Some(&operator),
+            tenant_a,
+            &[wyrd_spec::tenant_policy::BudgetedResource::BifrostIngress],
+        )
+        .await
+        .expect("pod 1 admits from warmed under-limit snapshot");
+    let far_refresh: bool = sqlx::query_scalar(
+        "SELECT next_refresh_at > statement_timestamp() + interval '30 seconds'
+           FROM wyrd.tenant_policy_snapshots
+          WHERE data_tenant_id = $1",
+    )
+    .bind(tenant_a.as_uuid())
+    .fetch_one(operator.pool())
+    .await
+    .expect("next_refresh_at reads");
+    assert!(
+        far_refresh,
+        "warmed snapshot should have normal 60s refresh scheduled far ahead"
+    );
+
+    // Step 2: Accept ONE threshold-crossing unsealed batch on pod 0 plus its
+    // exact retry (total = 2 * BYTES > limit_bytes). Do NOT flush Bifrost,
+    // call sync_once, or inject snapshots. Measure cross-replica refusal from
+    // the threshold crossing with zero Oracle queries.
+    let oracle_checkpoint = cluster.telemetry().checkpoint().expect("telemetry checkpoint");
+    let crossed_at = tokio::time::Instant::now();
+    let cross_batch_id = Uuid::now_v7();
+    append_batch(&client_a_pod0, &table_a, cross_batch_id, &rows())
+        .await
+        .expect("threshold-crossing batch accepted on pod 0");
+    append_batch(&client_a_pod0, &table_a, cross_batch_id, &rows())
+        .await
+        .expect("threshold-crossing exact retry absorbed on pod 0");
+
+    // Poll pod 1's cached admission (zero extra accepted batches, zero SQL on hit)
+    // and assert refusal arrives within one sync interval (<= 10 seconds).
+    let reject_deadline = crossed_at + Duration::from_secs(10);
+    loop {
+        if pod_b
+            .state()
+            .tenant_policies
+            .admit(
+                Some(&operator),
+                tenant_a,
+                &[wyrd_spec::tenant_policy::BudgetedResource::BifrostIngress],
+            )
+            .await
+            .is_err()
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < reject_deadline,
+            "pod 1 did not enforce tenant A Reject budget within <= 10s (elapsed={:?})",
+            crossed_at.elapsed()
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(
+        crossed_at.elapsed() <= Duration::from_secs(10),
+        "cross-replica rejection exceeded 10s bound: {:?}",
+        crossed_at.elapsed()
+    );
+
+    // Verify public ingest on pod 1 returns the exact typed ResourceBudgetViolation
+    // naming the exhausted daily bifrost_ingress budget, with zero Oracle budget scans.
+    let err = append_batch(&client_a_pod1, &table_a, Uuid::now_v7(), &rows())
+        .await
+        .expect_err("pod 1 refuses covered ingest once budget is crossed");
+    match &err {
+        wyrd_spec::error::WyrdError::ResourceBudgetExceeded { details, .. } => {
+            let violations: Vec<wyrd_spec::tenant_policy::ResourceBudgetViolation> =
+                serde_json::from_value(
+                    details
+                        .get("violations")
+                        .cloned()
+                        .expect("ResourceBudgetExceeded includes violations"),
+                )
+                .expect("violations decode as ResourceBudgetViolation");
+            assert!(
+                violations.iter().any(|v| {
+                    v.resource == wyrd_spec::tenant_policy::BudgetedResource::BifrostIngress
+                        && v.origin == wyrd_spec::tenant_policy::BudgetOrigin::Tenant
+                        && v.period == Some(AccountingPeriod::CalendarDayUtc)
+                        && v.limit_bytes == limit_bytes
+                        && v.used_bytes >= warm_bytes + BYTES
+                }),
+                "expected exact typed bifrost_ingress violation (used>={}, limit={limit_bytes}), got {violations:?}",
+                warm_bytes + BYTES
+            );
+        }
+        other => panic!("expected WyrdError::ResourceBudgetExceeded on pod 1, got {other:?}"),
+    }
+    let oracle_delta: f64 = cluster
+        .telemetry()
+        .delta_since(&oracle_checkpoint)
+        .expect("telemetry delta")
+        .metrics
+        .iter()
+        .filter(|sample| sample.family == "oracle_query_profiles_total")
+        .map(|sample| sample.value)
+        .sum();
+    assert_eq!(
+        oracle_delta, 0.0,
+        "budget sync/refresh/admission must not run Oracle queries"
+    );
     append_batch(&client_b_pod1, &table_b, Uuid::now_v7(), &rows())
         .await
         .expect("tenant B remains unaffected on pod 1");
@@ -1401,8 +1571,8 @@ async fn ingress_budget_normal_sync_rejects_across_replicas_and_expires_on_sync_
         .as_ref()
         .expect("day slot present");
     assert!(
-        stale_day.bytes >= 2 * BYTES,
-        "stopped-process usage stays retained: {}",
+        stale_day.bytes >= warm_bytes + 2 * BYTES,
+        "stopped-process usage stays retained alongside pod 0's batches: {}",
         stale_day.bytes
     );
     assert!(

@@ -34,12 +34,20 @@ use wyrd_testing::bifrost::{BifrostClusterSpec, WyrdTestCluster};
 
 /// One caller's HTTP reader of `/v1/rum/...` exploration endpoints.
 struct RumHttpReader {
+    /// Reusable HTTP client for issuing authenticated exploration requests.
     http: reqwest::Client,
+    /// Server base URL (scheme, host, and bound port) without a trailing slash.
     base: String,
+    /// Bearer access token minted for the test tenant administrator.
     token: String,
 }
 
 impl RumHttpReader {
+    /// Mints an access token from `client` and builds an authenticated reader
+    /// targeting `base`.
+    ///
+    /// # Panics
+    /// Panics if `client` fails to mint an access token.
     async fn of(base: &str, client: &WyrdClient) -> Self {
         let token = client.access_token().await.expect("access token mints");
         Self {
@@ -49,6 +57,12 @@ impl RumHttpReader {
         }
     }
 
+    /// Sends an authenticated `GET /v1/rum{path}` request with `query`
+    /// parameters and decodes the JSON response body as `T`.
+    ///
+    /// # Panics
+    /// Panics if the HTTP transport fails, the server returns a non-success
+    /// status, or the response body fails to parse as JSON or decode as `T`.
     async fn get<T: DeserializeOwned>(&self, path: &str, query: &[(&str, String)]) -> T {
         let response = self
             .http
@@ -71,15 +85,26 @@ impl RumHttpReader {
 /// Oracle scan and pruning counters captured around one measured read.
 #[derive(Debug, Clone, Copy)]
 struct RumScanEvidence {
+    /// Number of Oracle query profiles recorded during the measured future.
     queries: f64,
+    /// Published Parquet files opened across those queries.
     files: f64,
+    /// Parquet row groups scanned across those queries.
     row_groups: f64,
+    /// Parquet row groups pruned by statistics across those queries.
     row_groups_pruned: f64,
+    /// Parquet row groups pruned by Bloom filters across those queries.
     bloom_pruned: f64,
+    /// Total Parquet bytes scanned across those queries.
     bytes: f64,
 }
 
 impl RumScanEvidence {
+    /// Executes `fut` between two `cluster` telemetry checkpoints, logs the
+    /// Oracle scan counter deltas under `label`, and returns `(output, evidence)`.
+    ///
+    /// # Panics
+    /// Panics if capturing the before/after telemetry checkpoint or delta fails.
     async fn of<T>(
         cluster: &WyrdTestCluster,
         label: &str,
@@ -118,6 +143,8 @@ impl RumScanEvidence {
     }
 }
 
+/// Builds one synthetic browser RUM event with a fresh UUIDv7 `event_id` for
+/// the given session, optional view, sequence number, client timestamp, and body.
 fn rum_event(
     session_id: Uuid,
     view_id: Option<Uuid>,
@@ -136,6 +163,8 @@ fn rum_event(
     }
 }
 
+/// Wraps `events` in a valid `production` RUM ingest batch attributed to
+/// `release` with a fresh UUIDv7 `batch_id`.
 fn rum_batch(release: &str, events: Vec<RumEvent>) -> RumBatch {
     RumBatch {
         batch_id: Uuid::now_v7(),
@@ -150,6 +179,9 @@ fn rum_batch(release: &str, events: Vec<RumEvent>) -> RumBatch {
     }
 }
 
+/// Builds a complete five-event RUM session fixture (one view, LCP and INP
+/// vitals, one fetch resource, and one error) starting at `at` on `route`,
+/// returning `(error_event_id, events)` so callers can target the exact error.
 fn full_session_events(
     session_id: Uuid,
     at: DateTime<Utc>,
@@ -244,6 +276,8 @@ fn full_session_events(
     (error_id, events)
 }
 
+/// Recursively walks `root` and appends every `.parquet` file path to `out`,
+/// silently skipping unreadable directories.
 fn collect_parquet_files(root: &Path, out: &mut Vec<PathBuf>) {
     let Ok(entries) = std::fs::read_dir(root) else {
         return;
@@ -258,6 +292,12 @@ fn collect_parquet_files(root: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
+/// Runs `EXPLAIN ANALYZE {sql}` with bound `params` against `bifrost`, prints
+/// the rendered physical plan under `label`, and returns `(plan, files_opened)`
+/// summed from all `files_opened=` metrics in the plan output.
+///
+/// # Panics
+/// Panics if the Bifrost query fails or a result batch fails to stream.
 async fn explain_analyze(
     bifrost: &Bifrost,
     label: &str,

@@ -503,7 +503,9 @@ pub struct IngressBudgetWrite {
 }
 
 /// Upserts one server's absolute ingress byte totals into
-/// `wyrd.tenant_ingress_budget_usage` and deletes rows from expired periods.
+/// `wyrd.tenant_ingress_budget_usage`, deletes rows from expired periods, and
+/// marks unleased budgeted tenants whose synced totals changed due for
+/// immediate snapshot refresh on `wyrd.tenant_policy_snapshots`.
 ///
 /// # Errors
 /// Returns a SQLx error when Postgres rejects the write.
@@ -530,13 +532,35 @@ pub async fn sync_tenant_ingress_budget_usage(
         let starts: Vec<DateTime<Utc>> = writes.iter().map(|w| w.period_start).collect();
         let bytes: Vec<i64> = writes.iter().map(|w| w.bytes).collect();
         sqlx::query(
-            "INSERT INTO wyrd.tenant_ingress_budget_usage
-                    (data_tenant_id, period_kind, period_start, server_id, bytes, updated_at)
-             SELECT tenant_id, period_kind, period_start, $1, bytes, statement_timestamp()
-               FROM unnest($2::uuid[], $3::text[], $4::timestamptz[], $5::bigint[])
-                 AS v(tenant_id, period_kind, period_start, bytes)
-             ON CONFLICT (data_tenant_id, period_kind, period_start, server_id)
-             DO UPDATE SET bytes = EXCLUDED.bytes, updated_at = EXCLUDED.updated_at",
+            "WITH incoming AS (
+                 SELECT tenant_id, period_kind, period_start, bytes
+                   FROM unnest($2::uuid[], $3::text[], $4::timestamptz[], $5::bigint[])
+                     AS v(tenant_id, period_kind, period_start, bytes)
+             ),
+             changed_tenants AS (
+                 SELECT DISTINCT i.tenant_id
+                   FROM incoming i
+                   LEFT JOIN wyrd.tenant_ingress_budget_usage u
+                     ON u.data_tenant_id = i.tenant_id
+                    AND u.period_kind = i.period_kind
+                    AND u.period_start = i.period_start
+                    AND u.server_id = $1
+                  WHERE u.bytes IS DISTINCT FROM i.bytes
+             ),
+             upserted AS (
+                 INSERT INTO wyrd.tenant_ingress_budget_usage
+                        (data_tenant_id, period_kind, period_start, server_id, bytes, updated_at)
+                 SELECT tenant_id, period_kind, period_start, $1, bytes, statement_timestamp()
+                   FROM incoming
+                 ON CONFLICT (data_tenant_id, period_kind, period_start, server_id)
+                 DO UPDATE SET bytes = EXCLUDED.bytes, updated_at = EXCLUDED.updated_at
+             )
+             UPDATE wyrd.tenant_policy_snapshots s
+                SET next_refresh_at = LEAST(s.next_refresh_at, statement_timestamp())
+              WHERE s.data_tenant_id IN (SELECT tenant_id FROM changed_tenants)
+                AND s.has_budget
+                AND s.lease_token IS NULL
+                AND s.next_refresh_at > statement_timestamp()",
         )
         .bind(server_id)
         .bind(tenants)

@@ -24,7 +24,7 @@ pub mod seal;
 mod test_session;
 pub mod variant;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::Write;
 use std::num::NonZeroUsize;
 use std::sync::{Arc, LazyLock, Mutex};
@@ -32,6 +32,7 @@ use std::sync::{Arc, LazyLock, Mutex};
 use arrow::array::{ArrayRef as ArrowArrayRef, RecordBatch, RecordBatchOptions};
 use arrow::datatypes::{DataType, Field, FieldRef, Fields, Schema, SchemaRef};
 use arrow::error::ArrowError;
+use serde::{Deserialize, Serialize};
 use variant::WyrdVariant;
 use vortex::VortexSessionDefault;
 use vortex::array::aggregate_fn::fns::bounded_max::{BoundedMaxOptions, BoundedMaxV2};
@@ -39,10 +40,15 @@ use vortex::array::aggregate_fn::fns::bounded_min::{BoundedMinOptions, BoundedMi
 use vortex::array::aggregate_fn::fns::null_count::NullCount;
 use vortex::array::aggregate_fn::fns::uncompressed_size_in_bytes::UncompressedSizeInBytes;
 use vortex::array::aggregate_fn::{AggregateFnRef, AggregateFnVTableExt, EmptyOptions};
+use vortex::array::arrays::{VarBinView, VarBinViewArray};
+use vortex::array::{ArrayRef, ExecutionCtx, IntoArray};
 use vortex::arrow::ArrowSessionExt;
-use vortex::compressor::BtrBlocksCompressorBuilder;
+use vortex::compressor::{
+    BtrBlocksCompressor, BtrBlocksCompressorBuilder, CompressionSessionExt, Scheme, SchemeId,
+};
 use vortex::dtype::{DType, FieldPath};
 use vortex::editions::{CORE_2026_08_3, EditionId, EditionSessionExt, EnabledEditions};
+use vortex::encodings::zstd::Zstd;
 use vortex::error::{VortexError, VortexResult};
 use vortex::file::WriteStrategyBuilder;
 use vortex::file::{
@@ -52,7 +58,19 @@ use vortex::io::runtime::current::CurrentThreadRuntime;
 use vortex::io::runtime::{BlockingRuntime, Handle};
 use vortex::io::session::RuntimeSessionExt;
 use vortex::io::{IoBuf, VortexWrite};
+use vortex::layout::LayoutStrategy;
+use vortex::layout::layouts::buffered::BufferedStrategy;
+use vortex::layout::layouts::chunked::writer::ChunkedLayoutStrategy;
+use vortex::layout::layouts::compressed::{CompressingStrategy, CompressorPlugin};
+use vortex::layout::layouts::constant::ConstantStrategy;
+use vortex::layout::layouts::dict::writer::{
+    DictLayoutConstraints, DictLayoutOptions, DictStrategy,
+};
+use vortex::layout::layouts::flat::writer::FlatLayoutStrategy;
+use vortex::layout::layouts::repartition::{RepartitionStrategy, RepartitionWriterOptions};
+use vortex::layout::layouts::zoned::writer::{ZonedLayoutOptions, ZonedStrategy};
 use vortex::layout::scan::split_by::SplitBy;
+use vortex::mask::Mask;
 use vortex::session::VortexSession;
 use wyrd_spec::DataTenantId;
 use wyrd_types::variant::{is_variant, variant_storage_type};
@@ -70,8 +88,355 @@ pub use seal::{
 /// File extension of every Bifrost Vortex object.
 pub const VORTEX_EXTENSION: &str = "vortex";
 
+/// Environment variable selecting the Vortex writer compression preset
+/// (`balanced`, `native`, or `compact`; defaults to `balanced`).
+pub const VORTEX_COMPRESSION_ENV: &str = "WYRD_BIFROST_VORTEX_COMPRESSION";
+
 /// The frozen core edition every Bifrost Vortex writer enables.
 const CORE_EDITION: EditionId = CORE_2026_08_3;
+
+/// Maximum uncompressed dictionary size in bytes (`256 KiB`), capping
+/// per-lookup dictionary decode cost on point and trace reads.
+const VORTEX_DICT_MAX_BYTES: usize = 256 * 1024;
+
+/// Default row block size for Vortex repartitioning and zoned statistics.
+const DEFAULT_ROW_BLOCK_SIZE: usize = 8_192;
+
+/// Target uncompressed byte size for coalesced data blocks (`1 MiB`), matching
+/// `WriteStrategyBuilder`'s default.
+const DATA_BLOCK_TARGET_BYTES: u64 = 1 << 20;
+
+/// Buffered layout chunk budget (`2 MiB`), matching `WriteStrategyBuilder`'s
+/// default.
+const BUFFERED_BYTES: u64 = 2 << 20;
+
+/// Minimum total valid UTF-8 bytes in a chunk before [`LongTextCompressor`]
+/// applies Zstd (`64 KiB`).
+const LONG_TEXT_MIN_TOTAL_BYTES: usize = 64 * 1024;
+
+/// Minimum UTF-8 value length in bytes considered "long" by
+/// [`LongTextCompressor`].
+const LONG_TEXT_MIN_VALUE_BYTES: usize = 64;
+
+/// Minimum percentage of valid UTF-8 values at least
+/// [`LONG_TEXT_MIN_VALUE_BYTES`] bytes long that triggers Zstd even if the
+/// chunk's mean length is below [`LONG_TEXT_MIN_VALUE_BYTES`].
+const LONG_TEXT_MIN_LONG_RATIO_PERCENT: usize = 80;
+
+/// Zstd compression level used by [`LongTextCompressor`].
+const LONG_TEXT_ZSTD_LEVEL: i32 = 1;
+
+/// Values per Zstd frame used by [`LongTextCompressor`], keeping random-access
+/// and point reads to small frames (`1024..=2048`).
+const LONG_TEXT_VALUES_PER_PAGE: usize = 1_024;
+
+/// Compression preset applied by [`BifrostVortexWriter`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VortexCompressionPreset {
+    /// Lightweight BtrBlocks everywhere, plus selective Zstd level 1 on long
+    /// non-key UTF-8 chunks (`>= 64 KiB` total and `>= 64 B` mean or `>= 80%`
+    /// long values) with `1024`-value frames.
+    #[default]
+    Balanced,
+    /// Pure lightweight BtrBlocks (FastLanes/FOR/Dict/FSST/ALP) with zero Zstd.
+    Native,
+    /// Vortex's `with_compact()` preset (Zstd for strings/binary, Pco for
+    /// numerics).
+    Compact,
+}
+
+impl VortexCompressionPreset {
+    /// Parses a preset name (`"balanced"`, `"native"`, or `"compact"`, ASCII
+    /// case-insensitive).
+    #[must_use]
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "balanced" => Some(Self::Balanced),
+            "native" => Some(Self::Native),
+            "compact" => Some(Self::Compact),
+            _ => None,
+        }
+    }
+
+    /// Resolves the active preset from [`VORTEX_COMPRESSION_ENV`], defaulting
+    /// to [`Self::Balanced`] when unset, empty, or unrecognized.
+    #[must_use]
+    pub fn from_env() -> Self {
+        let Ok(raw) = std::env::var(VORTEX_COMPRESSION_ENV) else {
+            return Self::Balanced;
+        };
+        if raw.trim().is_empty() {
+            return Self::Balanced;
+        }
+        Self::parse(&raw).unwrap_or_else(|| {
+            tracing::warn!(
+                env = VORTEX_COMPRESSION_ENV,
+                value = %raw,
+                "unrecognized Bifrost Vortex compression preset; falling back to balanced"
+            );
+            Self::Balanced
+        })
+    }
+
+    /// Canonical lowercase name of this preset.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Balanced => "balanced",
+            Self::Native => "native",
+            Self::Compact => "compact",
+        }
+    }
+}
+
+/// Column-role hints and overrides for [`BifrostVortexWriter`].
+#[derive(Debug, Clone, Default)]
+pub struct VortexWriterOptions<'a> {
+    /// Table time column; skips dictionary probing so near-monotonic timestamps
+    /// stay on lightweight integer encodings.
+    pub time_column: Option<&'a str>,
+    /// Table sort-key column names; exempted from selective Zstd so sorted and
+    /// filtered string keys stay on FSST/Dict.
+    pub sort_keys: &'a [String],
+    /// Columns carrying Bloom filters; wrapped in the Bloom layout and exempted
+    /// from selective Zstd.
+    pub bloom_columns: &'a [String],
+    /// Optional row block size override for test fixtures.
+    pub row_block_size: Option<usize>,
+    /// Optional compression preset override; `None` reads
+    /// [`VORTEX_COMPRESSION_ENV`].
+    pub compression_preset: Option<VortexCompressionPreset>,
+}
+
+/// Selective long-text compressor for the [`VortexCompressionPreset::Balanced`]
+/// preset.
+///
+/// Wraps a lightweight [`BtrBlocksCompressor`] and applies Zstd (level 1,
+/// `1024` values per frame) only to `DType::Utf8` chunks whose valid string
+/// payload is at least `64 KiB` and either averages at least `64` bytes per
+/// valid value or has at least `80%` valid values of `64` bytes or longer.
+/// Every other chunk (binary, short strings, integers, floats, booleans) uses
+/// the underlying lightweight BtrBlocks compressor.
+struct LongTextCompressor {
+    base: BtrBlocksCompressor,
+}
+
+impl LongTextCompressor {
+    /// Wraps `base` with selective Zstd compression for long UTF-8 chunks.
+    const fn new(base: BtrBlocksCompressor) -> Self {
+        Self { base }
+    }
+
+    /// Whether `vbv` meets the long-text threshold for selective Zstd.
+    ///
+    /// # Errors
+    ///
+    /// Returns a Vortex error if the array's validity mask cannot be evaluated.
+    fn is_long_utf8(vbv: &VarBinViewArray, ctx: &mut ExecutionCtx) -> VortexResult<bool> {
+        let views = vbv.views();
+        if views.is_empty() {
+            return Ok(false);
+        }
+        let mask = vbv.validity()?.execute_mask(vbv.len(), ctx)?;
+        let (valid_count, total_bytes, long_count) = match &mask {
+            Mask::AllFalse(_) => return Ok(false),
+            Mask::AllTrue(_) => {
+                let mut total_bytes: usize = 0;
+                let mut long_count: usize = 0;
+                for view in views {
+                    let len = view.len() as usize;
+                    total_bytes = total_bytes.saturating_add(len);
+                    if len >= LONG_TEXT_MIN_VALUE_BYTES {
+                        long_count += 1;
+                    }
+                }
+                (views.len(), total_bytes, long_count)
+            }
+            Mask::Values(values) => {
+                let mut valid_count: usize = 0;
+                let mut total_bytes: usize = 0;
+                let mut long_count: usize = 0;
+                for &idx in values.indices() {
+                    let len = views[idx].len() as usize;
+                    valid_count += 1;
+                    total_bytes = total_bytes.saturating_add(len);
+                    if len >= LONG_TEXT_MIN_VALUE_BYTES {
+                        long_count += 1;
+                    }
+                }
+                (valid_count, total_bytes, long_count)
+            }
+        };
+
+        if valid_count == 0 || total_bytes < LONG_TEXT_MIN_TOTAL_BYTES {
+            return Ok(false);
+        }
+        let avg_qualifies = u128::from(total_bytes as u64)
+            >= u128::from(valid_count as u64) * (LONG_TEXT_MIN_VALUE_BYTES as u128);
+        let ratio_qualifies = u128::from(long_count as u64) * 100
+            >= u128::from(valid_count as u64) * (LONG_TEXT_MIN_LONG_RATIO_PERCENT as u128);
+        Ok(avg_qualifies || ratio_qualifies)
+    }
+}
+
+impl CompressorPlugin for LongTextCompressor {
+    fn compress_chunk(&self, chunk: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
+        if matches!(chunk.dtype(), DType::Utf8(_)) {
+            let owned_vbv;
+            let vbv = if let Some(existing) = chunk.as_opt::<VarBinView>() {
+                existing.into_owned()
+            } else {
+                owned_vbv = chunk.clone().execute::<VarBinViewArray>(ctx)?;
+                owned_vbv
+            };
+            if Self::is_long_utf8(&vbv, ctx)? {
+                return Ok(Zstd::from_var_bin_view(
+                    &vbv,
+                    LONG_TEXT_ZSTD_LEVEL,
+                    LONG_TEXT_VALUES_PER_PAGE,
+                    ctx,
+                )?
+                .into_array());
+            }
+        }
+        self.base.compress(chunk, ctx)
+    }
+}
+
+/// Resolves Vortex's built-in `vortex.int.dict` [`SchemeId`] from `session`'s
+/// registered compression schemes without depending on `vortex-compressor`
+/// directly.
+fn int_dict_scheme_id(session: &VortexSession) -> Option<SchemeId> {
+    session
+        .compression()
+        .schemes()
+        .into_iter()
+        .flat_map(Scheme::descendant_exclusions)
+        .map(|rule| rule.excluded)
+        .find(|id| id.to_string() == "vortex.int.dict")
+}
+
+/// Coalesces chunks up to [`DATA_BLOCK_TARGET_BYTES`] and compresses them with
+/// `compressor` into `buffered`.
+fn coalesce_then_compress(
+    buffered: BufferedStrategy,
+    compressor: Arc<dyn CompressorPlugin>,
+    row_block_size: usize,
+) -> RepartitionStrategy {
+    RepartitionStrategy::new(
+        CompressingStrategy::new(buffered, compressor),
+        RepartitionWriterOptions {
+            block_size_minimum: DATA_BLOCK_TARGET_BYTES,
+            block_len_multiple: row_block_size,
+            block_size_target: Some(DATA_BLOCK_TARGET_BYTES),
+            canonicalize: true,
+        },
+    )
+}
+
+/// Builds a leaf strategy identical to `WriteStrategyBuilder`'s pipeline but
+/// omitting `DictStrategy`, used for `time_column` so near-monotonic
+/// timestamps skip dictionary probing and stay on lightweight integer
+/// encodings.
+fn build_no_dict_leaf(
+    compressor: Arc<dyn CompressorPlugin>,
+    row_block_size: usize,
+) -> Arc<dyn LayoutStrategy> {
+    let row_block_size = row_block_size.max(1);
+    let row_block_size_nz = NonZeroUsize::new(row_block_size).expect("row_block_size >= 1");
+    let flat: Arc<dyn LayoutStrategy> = Arc::new(FlatLayoutStrategy::default());
+    let chunked = ChunkedLayoutStrategy::new(Arc::clone(&flat));
+    let buffered = BufferedStrategy::new(chunked, BUFFERED_BYTES);
+    let coalesced = coalesce_then_compress(buffered, Arc::clone(&compressor), row_block_size);
+    let compress_then_flat = CompressingStrategy::new(Arc::clone(&flat), compressor);
+    let zoned = ZonedStrategy::new(
+        coalesced,
+        compress_then_flat.clone(),
+        ZonedLayoutOptions {
+            block_size: row_block_size_nz,
+            ..Default::default()
+        },
+    );
+    let repartition = RepartitionStrategy::new(
+        zoned,
+        RepartitionWriterOptions {
+            block_size_minimum: 0,
+            block_len_multiple: row_block_size,
+            block_size_target: None,
+            canonicalize: false,
+        },
+    );
+    let constant = ConstantStrategy::new(repartition, flat).with_zoned_constant(
+        compress_then_flat,
+        ZonedLayoutOptions {
+            block_size: row_block_size_nz,
+            ..Default::default()
+        },
+    );
+    Arc::new(constant)
+}
+
+/// Builds a Zstd-exempt lightweight BtrBlocks leaf strategy with dictionary
+/// probing capped at [`VORTEX_DICT_MAX_BYTES`], used for `sort_keys` and
+/// `bloom_columns` under [`VortexCompressionPreset::Balanced`].
+fn build_exempt_leaf(session: &VortexSession, row_block_size: usize) -> Arc<dyn LayoutStrategy> {
+    let row_block_size = row_block_size.max(1);
+    let row_block_size_nz = NonZeroUsize::new(row_block_size).expect("row_block_size >= 1");
+    let full_builder = BtrBlocksCompressorBuilder::from_session(session);
+    let mut codes_builder = full_builder.clone();
+    if let Some(int_dict_id) = int_dict_scheme_id(session) {
+        codes_builder = codes_builder.exclude_schemes([int_dict_id]);
+    }
+    let codes_compressor: Arc<dyn CompressorPlugin> = Arc::new(codes_builder.build());
+    let full_compressor: Arc<dyn CompressorPlugin> = Arc::new(full_builder.build());
+
+    let flat: Arc<dyn LayoutStrategy> = Arc::new(FlatLayoutStrategy::default());
+    let chunked = ChunkedLayoutStrategy::new(Arc::clone(&flat));
+    let buffered = BufferedStrategy::new(chunked, BUFFERED_BYTES);
+    let codes = coalesce_then_compress(buffered.clone(), codes_compressor, row_block_size);
+    let fallback = coalesce_then_compress(buffered, Arc::clone(&full_compressor), row_block_size);
+    let compress_then_flat =
+        CompressingStrategy::new(Arc::clone(&flat), Arc::clone(&full_compressor));
+    let dict = DictStrategy::new(
+        codes,
+        compress_then_flat.clone(),
+        fallback,
+        DictLayoutOptions {
+            constraints: DictLayoutConstraints {
+                max_bytes: VORTEX_DICT_MAX_BYTES,
+                ..Default::default()
+            },
+            probe_len: row_block_size,
+        },
+        full_compressor,
+    );
+    let zoned = ZonedStrategy::new(
+        dict,
+        compress_then_flat.clone(),
+        ZonedLayoutOptions {
+            block_size: row_block_size_nz,
+            ..Default::default()
+        },
+    );
+    let repartition = RepartitionStrategy::new(
+        zoned,
+        RepartitionWriterOptions {
+            block_size_minimum: 0,
+            block_len_multiple: row_block_size,
+            block_size_target: None,
+            canonicalize: false,
+        },
+    );
+    let constant = ConstantStrategy::new(repartition, flat).with_zoned_constant(
+        compress_then_flat,
+        ZonedLayoutOptions {
+            block_size: row_block_size_nz,
+            ..Default::default()
+        },
+    );
+    Arc::new(constant)
+}
 
 /// Why a Bifrost Vortex write or open failed.
 #[derive(Debug, thiserror::Error)]
@@ -298,6 +663,8 @@ pub struct BifrostVortexWriter<W> {
     storage: Option<(SchemaRef, SchemaRef)>,
     /// The committed object identity the seal binds.
     object_identity: String,
+    /// Compression preset applied to this file and recorded in its seal.
+    compression_preset: VortexCompressionPreset,
 }
 
 impl<W: Write + Send + 'static> BifrostVortexWriter<W> {
@@ -319,7 +686,33 @@ impl<W: Write + Send + 'static> BifrostVortexWriter<W> {
         object_identity: &str,
         bloom_columns: &[String],
     ) -> Result<Self, VortexFormatError> {
-        Self::open(sink, schema, object_identity, bloom_columns, None)
+        Self::try_new_with_options(
+            sink,
+            schema,
+            object_identity,
+            VortexWriterOptions {
+                bloom_columns,
+                ..Default::default()
+            },
+        )
+    }
+
+    /// Opens a writer of `schema` into `sink` for `object_identity`, applying
+    /// `options` for column-role compression hints (`time_column`, `sort_keys`,
+    /// `bloom_columns`), row block sizing, and compression preset selection.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VortexFormatError::BloomColumn`] for a Bloom column without a
+    /// top-level field ID, and the Vortex error when a type has no Vortex
+    /// import or a Bloom column cannot be built.
+    pub fn try_new_with_options(
+        sink: W,
+        schema: &Schema,
+        object_identity: &str,
+        options: VortexWriterOptions<'_>,
+    ) -> Result<Self, VortexFormatError> {
+        Self::open(sink, schema, object_identity, options)
     }
 
     /// Opens a writer as [`Self::try_new`] does, but repartitioning rows and
@@ -341,23 +734,25 @@ impl<W: Write + Send + 'static> BifrostVortexWriter<W> {
             sink,
             schema,
             object_identity,
-            bloom_columns,
-            Some(row_block_size),
+            VortexWriterOptions {
+                bloom_columns,
+                row_block_size: Some(row_block_size),
+                ..Default::default()
+            },
         )
     }
 
-    /// Opens a writer of `schema` into `sink` for `object_identity`, at the default
-    /// row block size unless `row_block_size` names one.
+    /// Opens a writer of `schema` into `sink` for `object_identity` using
+    /// `options`.
     ///
     /// # Errors
     ///
-    /// As [`Self::try_new`].
+    /// As [`Self::try_new_with_options`].
     fn open(
         sink: W,
         schema: &Schema,
         object_identity: &str,
-        bloom_columns: &[String],
-        row_block_size: Option<usize>,
+        options: VortexWriterOptions<'_>,
     ) -> Result<Self, VortexFormatError> {
         let schema = Arc::new(Schema::new_with_metadata(
             schema
@@ -369,7 +764,8 @@ impl<W: Write + Send + 'static> BifrostVortexWriter<W> {
         ));
         let storage = storage_schema(&schema);
         let dtype = storage_dtype(&storage)?;
-        let columns = bloom_columns
+        let columns = options
+            .bloom_columns
             .iter()
             .map(|column| {
                 let field_id = schema
@@ -385,16 +781,95 @@ impl<W: Write + Send + 'static> BifrostVortexWriter<W> {
                 )?)
             })
             .collect::<Result<Vec<_>, VortexFormatError>>()?;
+        let bloom_names: HashSet<String> = options.bloom_columns.iter().cloned().collect();
+        let sort_keys: Vec<String> = options
+            .sort_keys
+            .iter()
+            .filter(|name| schema.field_with_name(name).is_ok())
+            .cloned()
+            .collect();
+        let time_column: Option<String> = options
+            .time_column
+            .filter(|name| schema.field_with_name(name).is_ok())
+            .map(str::to_owned);
+        let effective_row_block_size = options.row_block_size.unwrap_or(DEFAULT_ROW_BLOCK_SIZE);
+        let compression_preset = options
+            .compression_preset
+            .unwrap_or_else(VortexCompressionPreset::from_env);
+
         let runtime = CurrentThreadRuntime::new();
         let session = bifrost_session(runtime.handle());
-        // The compact preset keeps Zstd for strings and binary, the counterpart
-        // of the ZSTD codec Bifrost's Parquet writer applies to every column.
-        let mut strategy = WriteStrategyBuilder::from_session(&session)
-            .with_btrblocks_builder(
+        let no_dict_compressor: Arc<dyn CompressorPlugin> =
+            Arc::new(BtrBlocksCompressorBuilder::from_session(&session).build());
+        let no_dict_leaf = build_no_dict_leaf(no_dict_compressor, effective_row_block_size);
+        let exempt_leaf = (compression_preset == VortexCompressionPreset::Balanced)
+            .then(|| build_exempt_leaf(&session, effective_row_block_size));
+
+        let mut strategy =
+            WriteStrategyBuilder::from_session(&session).with_dict_max_bytes(VORTEX_DICT_MAX_BYTES);
+        strategy = match compression_preset {
+            VortexCompressionPreset::Balanced => {
+                let probe = BtrBlocksCompressorBuilder::from_session(&session).build();
+                let mut data_builder = BtrBlocksCompressorBuilder::from_session(&session);
+                if let Some(int_dict_id) = int_dict_scheme_id(&session) {
+                    data_builder = data_builder.exclude_schemes([int_dict_id]);
+                }
+                let data = LongTextCompressor::new(data_builder.build());
+                strategy.with_probe_compressor(probe).with_compressor(data)
+            }
+            VortexCompressionPreset::Native => {
+                strategy.with_btrblocks_builder(BtrBlocksCompressorBuilder::from_session(&session))
+            }
+            VortexCompressionPreset::Compact => strategy.with_btrblocks_builder(
                 BtrBlocksCompressorBuilder::from_session(&session).with_compact(),
-            )
-            .with_table_customizer(move |table| wyrd_table_strategy(table, &columns));
-        if let Some(row_block_size) = row_block_size {
+            ),
+        };
+        strategy = strategy.with_table_customizer(move |table| {
+            let default_leaf = Arc::clone(table.leaf());
+            let (time_blooms, other_blooms): (Vec<BloomColumn>, Vec<BloomColumn>) =
+                columns.into_iter().partition(|col| {
+                    time_column
+                        .as_deref()
+                        .is_some_and(|time| col.path == FieldPath::from_name(time))
+                });
+
+            let mut table = if let Some(ref exempt) = exempt_leaf {
+                let with_exempt = table.with_default_strategy(Arc::clone(exempt));
+                let with_blooms = wyrd_table_strategy(with_exempt, &other_blooms);
+                with_blooms.with_default_strategy(default_leaf)
+            } else {
+                wyrd_table_strategy(table, &other_blooms)
+            };
+
+            if !time_blooms.is_empty() {
+                let current_default = Arc::clone(table.leaf());
+                let with_no_dict = table.with_default_strategy(Arc::clone(&no_dict_leaf));
+                let with_time_blooms = wyrd_table_strategy(with_no_dict, &time_blooms);
+                table = with_time_blooms.with_default_strategy(current_default);
+            }
+
+            if let Some(ref exempt) = exempt_leaf {
+                for sort_key in &sort_keys {
+                    if !bloom_names.contains(sort_key) {
+                        table = table.with_field_writer(
+                            FieldPath::from_name(sort_key.as_str()),
+                            Arc::clone(exempt),
+                        );
+                    }
+                }
+            }
+
+            if let Some(ref time_col) = time_column
+                && !bloom_names.contains(time_col)
+            {
+                table = table.with_field_writer(
+                    FieldPath::from_name(time_col.as_str()),
+                    Arc::clone(&no_dict_leaf),
+                );
+            }
+            table
+        });
+        if let Some(row_block_size) = options.row_block_size {
             strategy = strategy.with_row_block_size(row_block_size);
         }
         let strategy = strategy.build();
@@ -416,6 +891,7 @@ impl<W: Write + Send + 'static> BifrostVortexWriter<W> {
             schema,
             storage: None,
             object_identity: object_identity.to_owned(),
+            compression_preset,
         })
     }
 
@@ -490,7 +966,8 @@ impl<W: Write + Send + 'static> BifrostVortexWriter<W> {
         tenant: DataTenantId,
         staged_member: Option<StagedMemberFacts>,
     ) -> Result<(WriteSummary, VortexSeal, W), VortexFormatError> {
-        let seal = VortexSeal::new(&self.schema, self.object_identity, tenant, staged_member);
+        let seal = VortexSeal::new(&self.schema, self.object_identity, tenant, staged_member)
+            .with_compression_preset(self.compression_preset);
         let summary = self
             .runtime
             .block_on(self.writer.finish_with_metadata(seal.segments()?))?;
@@ -1237,5 +1714,408 @@ pub(crate) mod tests {
         );
         let storage = storage_schema(&Schema::new(vec![field.clone()]));
         assert_eq!(storage.field(0), &field.with_data_type(DataType::Binary));
+    }
+
+    /// Summary of the physical encodings and layouts stored under one top-level
+    /// column of a written Vortex file.
+    #[derive(Debug, Default)]
+    struct ColumnEncodingSummary {
+        has_zstd: bool,
+        max_zstd_frame_values: u64,
+        has_dict_layout: bool,
+    }
+
+    /// Inspects every layout node and decoded flat segment under top-level
+    /// `column` in `file`.
+    fn inspect_column_encodings(file: &VortexFile, column: &str) -> ColumnEncodingSummary {
+        use vortex::array::serde::SerializedArray;
+        use vortex::encodings::zstd::Zstd;
+        use vortex::layout::layouts::dict::Dict;
+        use vortex::layout::layouts::flat::Flat;
+
+        fn walk_array(array: &vortex::array::ArrayRef, summary: &mut ColumnEncodingSummary) {
+            #[derive(prost::Message)]
+            struct FrameProbe {
+                #[prost(uint64, tag = "1")]
+                _uncompressed_size: u64,
+                #[prost(uint64, tag = "2")]
+                n_values: u64,
+            }
+
+            if let Some(zstd) = array.as_opt::<Zstd>() {
+                summary.has_zstd = true;
+                let validity = zstd.validity().expect("zstd validity");
+                let parts = zstd.data().clone().into_parts(validity);
+                for frame in parts.metadata.frames() {
+                    let encoded = prost::Message::encode_to_vec(frame);
+                    let probe =
+                        <FrameProbe as prost::Message>::decode(encoded.as_slice()).expect("probe");
+                    summary.max_zstd_frame_values =
+                        summary.max_zstd_frame_values.max(probe.n_values);
+                }
+            }
+            for child in array.children() {
+                walk_array(&child, summary);
+            }
+        }
+
+        let runtime = CurrentThreadRuntime::new();
+        let footer = file.footer();
+        let index = footer
+            .dtype()
+            .as_struct_fields_opt()
+            .and_then(|fields| fields.find(column))
+            .expect("column present in footer");
+        let column_layout = footer
+            .layout()
+            .children()
+            .expect("root children")
+            .get(index)
+            .cloned()
+            .expect("column layout");
+
+        let mut summary = ColumnEncodingSummary::default();
+        for node in column_layout.depth_first_traversal() {
+            let node = node.expect("layout node");
+            if node.as_opt::<Dict>().is_some() {
+                summary.has_dict_layout = true;
+            }
+            if let Some(flat) = node.as_opt::<Flat>() {
+                let segment = runtime
+                    .block_on(file.segment_source().request(flat.segment_id()))
+                    .expect("flat segment");
+                let parts = if let Some(array_tree) = flat.array_tree().cloned() {
+                    SerializedArray::from_flatbuffer_and_segment(array_tree, segment)
+                        .expect("flat parts from tree")
+                } else {
+                    SerializedArray::try_from(segment).expect("flat parts from segment")
+                };
+                let array = parts
+                    .decode(
+                        flat.dtype(),
+                        usize::try_from(flat.row_count()).expect("row count"),
+                        flat.array_ctx(),
+                        file.session(),
+                    )
+                    .expect("decode flat array");
+                walk_array(&array, &mut summary);
+            }
+        }
+        summary
+    }
+
+    /// Builds a mixed telemetry batch with repeating timestamps, long sort-key
+    /// and Bloom-key strings, short strings, `FixedSizeBinary`, integers, and a
+    /// long UTF-8 payload (`>= 64 KiB`, `>= 64 B` average, `> 1024` rows).
+    fn mixed_telemetry_batch(rows: usize) -> RecordBatch {
+        use arrow::array::{FixedSizeBinaryArray, TimestampNanosecondArray};
+        use arrow::datatypes::TimeUnit;
+
+        let id = |field: Field, id: &str| {
+            field.with_metadata(std::collections::HashMap::from([(
+                PARQUET_FIELD_ID.to_owned(),
+                id.to_owned(),
+            )]))
+        };
+        let schema = Arc::new(Schema::new(vec![
+            id(
+                Field::new(
+                    "event_time",
+                    DataType::Timestamp(TimeUnit::Nanosecond, None),
+                    false,
+                ),
+                "1",
+            ),
+            id(Field::new("url", DataType::Utf8, false), "2"),
+            id(Field::new("trace_label", DataType::Utf8, false), "3"),
+            id(Field::new("short_str", DataType::Utf8, false), "4"),
+            id(
+                Field::new("trace_id", DataType::FixedSizeBinary(16), false),
+                "5",
+            ),
+            id(Field::new("status_code", DataType::Int64, false), "6"),
+            id(Field::new("payload", DataType::Utf8, true), "7"),
+        ]));
+
+        // Repeating timestamps (only 4 distinct values) so a dict probe would
+        // dictionary-encode `event_time` unless dictionary probing is disabled.
+        let event_time = TimestampNanosecondArray::from(
+            (0..rows)
+                .map(|i| 1_700_000_000_000_000_000_i64 + i64::try_from((i % 4) * 1_000).unwrap())
+                .collect::<Vec<_>>(),
+        );
+        let url = StringArray::from(
+            (0..rows)
+                .map(|i| {
+                    format!(
+                        "https://service.wyrd.internal/api/v1/traces/partition-{:04}/request-{:08}/detail?region=us-east-1&env=prod-cluster-alpha",
+                        i % 97,
+                        i
+                    )
+                })
+                .collect::<Vec<_>>(),
+        );
+        let trace_label = StringArray::from(
+            (0..rows)
+                .map(|i| {
+                    format!(
+                        "span-correlation-envelope-tenant-alpha-worker-{:04}-sequence-{:08}-verification-trace-payload-key-padding",
+                        i % 89,
+                        i
+                    )
+                })
+                .collect::<Vec<_>>(),
+        );
+        let short_str =
+            StringArray::from((0..rows).map(|i| format!("svc-{i:04}")).collect::<Vec<_>>());
+        let trace_id = FixedSizeBinaryArray::try_from_iter((0..rows).map(|i| {
+            let mut bytes = [0u8; 16];
+            bytes[..8].copy_from_slice(&(i as u64).to_le_bytes());
+            bytes[8..]
+                .copy_from_slice(&((i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)).to_le_bytes());
+            bytes
+        }))
+        .expect("trace_id");
+        let status_code = Int64Array::from(
+            (0..rows)
+                .map(|i| 200 + i64::try_from(i % 5).unwrap())
+                .collect::<Vec<_>>(),
+        );
+        let payload = StringArray::from(
+            (0..rows)
+                .map(|i| {
+                    Some(format!(
+                        "{{\"event_id\":{i},\"service\":\"wyrd-verifier\",\"stage\":\"evaluate\",\"message\":\"observed model output deviated from declared contract expectation on checkpoint shard {:04} with detailed structured diagnostic trace context\"}}",
+                        i % 64
+                    ))
+                })
+                .collect::<Vec<_>>(),
+        );
+
+        RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(event_time),
+                Arc::new(url),
+                Arc::new(trace_label),
+                Arc::new(short_str),
+                Arc::new(trace_id),
+                Arc::new(status_code),
+                Arc::new(payload),
+            ],
+        )
+        .expect("mixed telemetry batch")
+    }
+
+    /// Writes `batch` using `options` into a temporary file, reads it back
+    /// through [`SealedRun`], and asserts exact column-by-column equality.
+    fn write_and_round_trip(
+        batch: &RecordBatch,
+        options: VortexWriterOptions<'_>,
+        tenant: DataTenantId,
+    ) -> (VortexFile, VortexSeal) {
+        let mut writer = BifrostVortexWriter::try_new_with_options(
+            Vec::new(),
+            batch.schema_ref(),
+            FIXTURE_OBJECT,
+            options,
+        )
+        .expect("writer opens");
+        writer.write(batch).expect("batch writes");
+        let (_, seal, bytes) = writer.finish(tenant, None).expect("writer seals");
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("roundtrip.vortex");
+        std::fs::write(&path, &bytes).expect("write temp file");
+        let run = SealedRun::open(&path, tenant).expect("open sealed run");
+        assert_eq!(run.seal().identity(), seal.identity());
+        let decoded: Vec<RecordBatch> = run
+            .into_batches(None, 4_096)
+            .expect("plan scan")
+            .collect::<Result<Vec<_>, _>>()
+            .expect("decode batches");
+        let combined = arrow::compute::concat_batches(batch.schema_ref(), &decoded)
+            .expect("concat decoded batches");
+        assert_eq!(combined.num_rows(), batch.num_rows());
+        assert_eq!(combined.num_columns(), batch.num_columns());
+        for col in 0..batch.num_columns() {
+            assert_eq!(
+                combined.column(col).as_ref(),
+                batch.column(col).as_ref(),
+                "column {} round-trip mismatch",
+                batch.schema().field(col).name()
+            );
+        }
+
+        let file = open(bytes);
+        let read_seal = VortexSeal::read(&file, tenant).expect("read seal");
+        (file, read_seal)
+    }
+
+    #[test]
+    fn default_writer_does_not_zstd_short_strings_or_binary() {
+        let tenant = DataTenantId::new_v7();
+        let batch = mixed_telemetry_batch(3_000);
+        let bytes = write_sealed(&batch, &["trace_label"], tenant);
+        let file = open(bytes);
+
+        let short_str = inspect_column_encodings(&file, "short_str");
+        let trace_id = inspect_column_encodings(&file, "trace_id");
+        assert!(
+            !short_str.has_zstd,
+            "short strings must not use Zstd under default balanced preset"
+        );
+        assert!(
+            !trace_id.has_zstd,
+            "FixedSizeBinary must not use Zstd under default balanced preset"
+        );
+    }
+
+    #[test]
+    fn balanced_selective_zstd_exempts_keys_blooms_short_strings_binary_and_time() {
+        let tenant = DataTenantId::new_v7();
+        let batch = mixed_telemetry_batch(3_000);
+        let sort_keys = vec!["url".to_owned()];
+        let bloom_columns = vec!["trace_label".to_owned()];
+        let (file, seal) = write_and_round_trip(
+            &batch,
+            VortexWriterOptions {
+                time_column: Some("event_time"),
+                sort_keys: &sort_keys,
+                bloom_columns: &bloom_columns,
+                row_block_size: None,
+                compression_preset: Some(VortexCompressionPreset::Balanced),
+            },
+            tenant,
+        );
+
+        assert_eq!(
+            seal.identity().compression_preset,
+            Some(VortexCompressionPreset::Balanced)
+        );
+
+        let payload = inspect_column_encodings(&file, "payload");
+        assert!(
+            payload.has_zstd,
+            "long non-key UTF-8 payload must use vortex.zstd under balanced"
+        );
+        assert!(
+            payload.max_zstd_frame_values > 0 && payload.max_zstd_frame_values <= 2_048,
+            "balanced Zstd frames must stay <= 2048 values, got {}",
+            payload.max_zstd_frame_values
+        );
+
+        for exempt_col in [
+            "url",
+            "trace_label",
+            "short_str",
+            "trace_id",
+            "status_code",
+            "event_time",
+        ] {
+            let summary = inspect_column_encodings(&file, exempt_col);
+            assert!(
+                !summary.has_zstd,
+                "column {exempt_col} must not use Zstd under balanced preset"
+            );
+        }
+
+        let event_time = inspect_column_encodings(&file, "event_time");
+        assert!(
+            !event_time.has_dict_layout,
+            "time_column must skip dictionary probing"
+        );
+    }
+
+    #[test]
+    fn native_preset_emits_zero_zstd_and_records_seal_preset() {
+        let tenant = DataTenantId::new_v7();
+        let batch = mixed_telemetry_batch(3_000);
+        let sort_keys = vec!["url".to_owned()];
+        let bloom_columns = vec!["trace_label".to_owned()];
+        let (file, seal) = write_and_round_trip(
+            &batch,
+            VortexWriterOptions {
+                time_column: Some("event_time"),
+                sort_keys: &sort_keys,
+                bloom_columns: &bloom_columns,
+                row_block_size: None,
+                compression_preset: Some(VortexCompressionPreset::Native),
+            },
+            tenant,
+        );
+
+        assert_eq!(
+            seal.identity().compression_preset,
+            Some(VortexCompressionPreset::Native)
+        );
+        for field in batch.schema().fields() {
+            let summary = inspect_column_encodings(&file, field.name());
+            assert!(
+                !summary.has_zstd,
+                "native preset must emit zero vortex.zstd (column {})",
+                field.name()
+            );
+        }
+        let event_time = inspect_column_encodings(&file, "event_time");
+        assert!(
+            !event_time.has_dict_layout,
+            "time_column must skip dictionary probing under native preset"
+        );
+    }
+
+    #[test]
+    fn compact_preset_round_trips_and_records_seal_preset() {
+        let tenant = DataTenantId::new_v7();
+        let batch = mixed_telemetry_batch(3_000);
+        let bloom_columns = vec!["trace_label".to_owned()];
+        let (file, seal) = write_and_round_trip(
+            &batch,
+            VortexWriterOptions {
+                time_column: Some("event_time"),
+                sort_keys: &[],
+                bloom_columns: &bloom_columns,
+                row_block_size: None,
+                compression_preset: Some(VortexCompressionPreset::Compact),
+            },
+            tenant,
+        );
+
+        assert_eq!(
+            seal.identity().compression_preset,
+            Some(VortexCompressionPreset::Compact)
+        );
+        let payload = inspect_column_encodings(&file, "payload");
+        assert!(
+            payload.has_zstd,
+            "compact preset compresses strings with Zstd"
+        );
+    }
+
+    #[test]
+    fn preset_parsing_and_int_dict_scheme_resolution() {
+        assert_eq!(
+            VortexCompressionPreset::parse("balanced"),
+            Some(VortexCompressionPreset::Balanced)
+        );
+        assert_eq!(
+            VortexCompressionPreset::parse(" NATIVE "),
+            Some(VortexCompressionPreset::Native)
+        );
+        assert_eq!(
+            VortexCompressionPreset::parse("Compact"),
+            Some(VortexCompressionPreset::Compact)
+        );
+        assert_eq!(VortexCompressionPreset::parse("invalid"), None);
+        assert_eq!(VortexCompressionPreset::Balanced.as_str(), "balanced");
+        assert_eq!(VortexCompressionPreset::Native.as_str(), "native");
+        assert_eq!(VortexCompressionPreset::Compact.as_str(), "compact");
+
+        let runtime = CurrentThreadRuntime::new();
+        let session = bifrost_session(runtime.handle());
+        assert!(
+            int_dict_scheme_id(&session).is_some(),
+            "session must expose vortex.int.dict for balanced data-compressor exclusion"
+        );
     }
 }

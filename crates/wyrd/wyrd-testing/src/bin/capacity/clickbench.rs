@@ -433,7 +433,10 @@ impl ClickBenchRunner {
             .map_err(|error| format!("locate release wyrd-server binary: {error}"))?;
 
         let server_env: &[(&str, &str)] = if self.config.tuned {
-            &[("WYRD_BIFROST_PARQUET_COMPRESSION", "lz4_raw")]
+            &[
+                ("WYRD_BIFROST_PARQUET_COMPRESSION", "lz4_raw"),
+                ("WYRD_BIFROST_VORTEX_COMPRESSION", "native"),
+            ]
         } else {
             &[]
         };

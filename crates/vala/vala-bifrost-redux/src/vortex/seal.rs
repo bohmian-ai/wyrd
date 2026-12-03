@@ -25,7 +25,7 @@ use vortex::buffer::ByteBuffer;
 use vortex::file::VortexFile;
 use wyrd_spec::DataTenantId;
 
-use super::VortexFormatError;
+use super::{VortexCompressionPreset, VortexFormatError};
 use crate::parquet::footer::schema_fingerprint;
 
 /// Metadata key carrying the tenant whose authenticated binding wrote the
@@ -59,6 +59,12 @@ pub struct VortexFileIdentityV1 {
     pub schema_fingerprint: String,
     /// Scribe's staged-member facts, present only on a recovery stage run.
     pub staged_member: Option<StagedMemberFacts>,
+    /// Writer compression preset recorded when this object was sealed.
+    ///
+    /// Optional for backwards-compatible reading of objects sealed before the
+    /// preset field existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compression_preset: Option<VortexCompressionPreset>,
 }
 
 /// Why an opened file's seal was refused.
@@ -108,10 +114,19 @@ impl VortexSeal {
                 object_identity,
                 schema_fingerprint: hex::encode(schema_fingerprint(schema).0),
                 staged_member,
+                compression_preset: None,
             },
             schema: Arc::clone(schema),
             schema_ipc,
         }
+    }
+
+    /// Records the writer [`VortexCompressionPreset`] in this seal's identity
+    /// document.
+    #[must_use]
+    pub const fn with_compression_preset(mut self, preset: VortexCompressionPreset) -> Self {
+        self.identity.compression_preset = Some(preset);
+        self
     }
 
     /// The three keyed segments a writer stores with the file.

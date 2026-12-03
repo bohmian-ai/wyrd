@@ -32,7 +32,7 @@ use crate::parquet::variant_residual::VariantWriter;
 use crate::scribe::hot_stage::StagedMemberFacts;
 use crate::scribe::memtable::FrozenMemtable;
 use crate::scribe::wal::ScribeAppendMeta;
-use crate::vortex::{BifrostVortexWriter, VORTEX_EXTENSION};
+use crate::vortex::{BifrostVortexWriter, VORTEX_EXTENSION, VortexWriterOptions};
 
 /// Target rows for one whole-batch file candidate.
 const FILE_CANDIDATE_TARGET_ROWS: usize = 100 * 1024;
@@ -1181,11 +1181,24 @@ impl<'a> RollingArtifactWriter<'a> {
         };
         let physical_fingerprint =
             crate::schema::SchemaFingerprint::from_arrow_schema_exact(&physical);
-        let writer = BifrostVortexWriter::try_new(
+        let sort_keys: Vec<String> = self
+            .plan
+            .layout
+            .sort_keys()
+            .iter()
+            .map(|key| key.column.clone())
+            .collect();
+        let writer = BifrostVortexWriter::try_new_with_options(
             sink,
             &physical,
             &object_identity,
-            self.plan.layout.bloom_columns(),
+            VortexWriterOptions {
+                time_column: Some(self.plan.layout.time_column()),
+                sort_keys: &sort_keys,
+                bloom_columns: self.plan.layout.bloom_columns(),
+                row_block_size: None,
+                compression_preset: None,
+            },
         )
         .map_err(vortex_error)?;
         Ok(OpenArtifact {

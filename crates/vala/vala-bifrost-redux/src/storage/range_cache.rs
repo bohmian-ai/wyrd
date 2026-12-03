@@ -3,10 +3,18 @@
 #[cfg(test)]
 use std::ops::Range;
 
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 use object_store::path::Path;
+use vortex::buffer::ByteBuffer;
 
 use crate::resources::{MetadataReservation, OracleMetadataResources};
+
+/// Maximum single byte range or Vortex segment admitted to [`RangeCache`].
+///
+/// Ranges larger than this belong to bulk scans rather than reusable point
+/// pages; skipping them keeps full scans from evicting hot point-lookup
+/// entries.
+pub(crate) const MAX_CACHED_RANGE_BYTES: usize = 4 * 1024 * 1024;
 
 /// Bytes Oracle scans read from warehouse objects, served again without a
 /// store read.
@@ -17,16 +25,17 @@ use crate::resources::{MetadataReservation, OracleMetadataResources};
 /// queries read the same column chunks and pages, so the same ranges recur.
 /// Each Vortex entry is one segment, the unit a Vortex scan requests before
 /// it coalesces reads, so a segment recurs however its reads were merged.
-/// Entries
-/// are weighed by their bytes against a byte limit, a ceiling rather than a
-/// reservation. Each entry's allocation carries its own charge on the Oracle
-/// memory root, so the cache withholds nothing while empty and an evicted
-/// range a scan still holds stays charged until its last reference drops.
-/// Lookups read a sharded map, so concurrent scans never serialize on the
-/// cache.
+/// Entries are weighed by their actual retained backing bytes against a byte
+/// limit, a ceiling rather than a reservation. Each entry's allocation carries
+/// its own charge on the Oracle memory root, so the cache withholds nothing
+/// while empty and an evicted range a scan still holds stays charged until its
+/// last reference drops. Lookups read a sharded map, so concurrent scans never
+/// serialize on the cache.
 pub(crate) struct RangeCache {
-    /// Bytes by object path and span, weighed in bytes.
+    /// Bytes by object path and span, weighed by actual retained bytes.
     entries: mini_moka::sync::Cache<(Path, Span), Entry>,
+    /// Configured byte ceiling for this cache.
+    limit: u64,
     /// The Oracle memory root every cached allocation is charged to.
     resources: OracleMetadataResources,
 }
@@ -42,26 +51,58 @@ enum Span {
     Segment(u32),
 }
 
-/// One cached entry: its bytes and the alignment their start meets.
+/// One cached entry: its bytes, the alignment their start meets, and the
+/// exact retained backing allocation size charged to the memory ledger.
 #[derive(Clone)]
 struct Entry {
-    /// The cached bytes, backed by a [`ChargedRange`].
+    /// The cached bytes, backed by a charged owner.
     bytes: Bytes,
     /// The byte alignment `bytes` was stored at.
     alignment: usize,
+    /// Actual retained backing allocation bytes charged to the memory ledger.
+    charged_bytes: usize,
 }
 
-/// One cached entry's allocation and the charge it owns.
-struct ChargedRange {
-    /// The copied range.
+/// One cached range backed by a uniquely owned [`BytesMut`] and its charge.
+struct ChargedBytesMut {
+    /// The cached range bytes.
+    bytes: BytesMut,
+    /// Ownership of `bytes` on the Oracle memory root.
+    _reservation: MetadataReservation,
+}
+
+impl AsRef<[u8]> for ChargedBytesMut {
+    fn as_ref(&self) -> &[u8] {
+        &self.bytes
+    }
+}
+
+/// One cached aligned copy backed by a `Vec<u8>` and its charge.
+struct ChargedAlignedVec {
+    /// The copied range with optional leading alignment padding.
     bytes: Vec<u8>,
     /// Ownership of `bytes` on the Oracle memory root.
     _reservation: MetadataReservation,
 }
 
-impl AsRef<[u8]> for ChargedRange {
+impl AsRef<[u8]> for ChargedAlignedVec {
     fn as_ref(&self) -> &[u8] {
         &self.bytes
+    }
+}
+
+/// One cached Vortex segment backed by a uniquely owned [`ByteBuffer`] and its
+/// charge, avoiding any copy when the caller hands over an aligned owned buffer.
+struct ChargedByteBuffer {
+    /// The aligned Vortex segment buffer.
+    bytes: ByteBuffer,
+    /// Ownership of `bytes` on the Oracle memory root.
+    _reservation: MetadataReservation,
+}
+
+impl AsRef<[u8]> for ChargedByteBuffer {
+    fn as_ref(&self) -> &[u8] {
+        self.bytes.as_slice()
     }
 }
 
@@ -72,82 +113,276 @@ impl RangeCache {
     /// A range larger than `u32::MAX` bytes weighs `u32::MAX`, the most the
     /// cache can weigh one entry.
     pub(crate) fn new(limit: usize, resources: OracleMetadataResources) -> Self {
+        let limit = u64::try_from(limit).unwrap_or(u64::MAX);
         let entries = mini_moka::sync::Cache::builder()
-            .max_capacity(u64::try_from(limit).unwrap_or(u64::MAX))
-            .weigher(|_, entry: &Entry| u32::try_from(entry.bytes.len()).unwrap_or(u32::MAX))
+            .max_capacity(limit)
+            .weigher(|_, entry: &Entry| u32::try_from(entry.charged_bytes).unwrap_or(u32::MAX))
             .build();
-        Self { entries, resources }
+        Self {
+            entries,
+            limit,
+            resources,
+        }
+    }
+
+    /// Returns this cache's configured byte ceiling.
+    #[must_use]
+    pub(crate) const fn limit_bytes(&self) -> u64 {
+        self.limit
     }
 
     /// Returns the cached bytes of `range` in `path`.
-    #[cfg(test)]
     ///
     /// Each lookup counts in `bifrost_range_cache_hits_total` or
     /// `bifrost_range_cache_misses_total`.
+    #[cfg(test)]
     pub(crate) fn get(&self, path: &Path, range: &Range<u64>) -> Option<Bytes> {
         self.lookup(path, Span::Range(range.clone()))
             .map(|entry| entry.bytes)
     }
 
+    /// Returns the cached bytes of `range` in `path` without recording a cache
+    /// hit or miss counter.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn peek(&self, path: &Path, range: &Range<u64>) -> Option<Bytes> {
+        self.entries
+            .get(&(path.clone(), Span::Range(range.clone())))
+            .map(|entry| entry.bytes)
+    }
+
     /// Returns the cached bytes of Vortex segment `segment` in `path` and
-    /// the byte alignment they were stored at, counted as [`Self::get`]
-    /// counts a range.
+    /// the byte alignment they were stored at, counted as a hit or miss in
+    /// `bifrost_range_cache_hits_total` / `bifrost_range_cache_misses_total`.
     pub(crate) fn get_segment(&self, path: &Path, segment: u32) -> Option<(Bytes, usize)> {
         self.lookup(path, Span::Segment(segment))
             .map(|entry| (entry.bytes, entry.alignment))
     }
 
+    /// Returns the cached bytes and alignment of Vortex segment `segment` in
+    /// `path` without recording a cache hit or miss counter.
+    ///
+    /// Used by speculative cache-only probes (such as Bloom filter sizing) that
+    /// never fall back to object-store IO on a miss.
+    #[must_use]
+    #[allow(
+        dead_code,
+        reason = "TASK-03 cache-only Bloom sizing consumes peek_segment; exercised by unit tests now"
+    )]
+    pub(crate) fn peek_segment(&self, path: &Path, segment: u32) -> Option<(Bytes, usize)> {
+        self.entries
+            .get(&(path.clone(), Span::Segment(segment)))
+            .map(|entry| (entry.bytes, entry.alignment))
+    }
+
+    /// Caches `buffer` as Vortex segment `segment` of `path`, transferring
+    /// ownership without copying when `buffer` is uniquely owned, aligned to
+    /// its declared alignment, and its backing capacity is within `2 * len`,
+    /// [`MAX_CACHED_RANGE_BYTES`], and [`Self::limit_bytes`].
+    ///
+    /// Shared slices (such as coalesced reads) or oversized backing buffers are
+    /// copied into an exact-sized aligned allocation so a small segment never
+    /// pins a larger read. Segments above [`MAX_CACHED_RANGE_BYTES`] or
+    /// [`Self::limit_bytes`] are skipped without allocating; memory refusals
+    /// count in `bifrost_range_cache_refusals_total`.
+    pub(crate) fn put_segment_buffer(&self, path: &Path, segment: u32, buffer: ByteBuffer) {
+        let len = buffer.len();
+        if len > MAX_CACHED_RANGE_BYTES || u64::try_from(len).unwrap_or(u64::MAX) > self.limit {
+            return;
+        }
+        let alignment = usize::from(buffer.alignment()).max(1);
+        match buffer.try_into_mut() {
+            Ok(mut_buf)
+                if mut_buf.as_ptr().align_offset(alignment) == 0
+                    && mut_buf.capacity() <= len.saturating_mul(2)
+                    && mut_buf.capacity() <= MAX_CACHED_RANGE_BYTES
+                    && u64::try_from(mut_buf.capacity()).unwrap_or(u64::MAX) <= self.limit =>
+            {
+                let charge = mut_buf.capacity();
+                let Ok(reservation) = self.resources.try_reserve_metadata(charge) else {
+                    metrics::counter!("bifrost_range_cache_refusals_total").increment(1);
+                    return;
+                };
+                let frozen = mut_buf.freeze();
+                let cached = Bytes::from_owner(ChargedByteBuffer {
+                    bytes: frozen,
+                    _reservation: reservation,
+                });
+                self.entries.insert(
+                    (path.clone(), Span::Segment(segment)),
+                    Entry {
+                        bytes: cached,
+                        alignment,
+                        charged_bytes: charge,
+                    },
+                );
+            }
+            Ok(mut_buf) => {
+                self.insert_aligned_copy(
+                    path,
+                    Span::Segment(segment),
+                    mut_buf.as_slice(),
+                    alignment,
+                );
+            }
+            Err(shared_buf) => {
+                let bytes = shared_buf.into_bytes();
+                match bytes.try_into_mut() {
+                    Ok(mut_bytes)
+                        if mut_bytes.as_ptr().align_offset(alignment) == 0
+                            && mut_bytes.capacity() <= len.saturating_mul(2)
+                            && mut_bytes.capacity() <= MAX_CACHED_RANGE_BYTES
+                            && u64::try_from(mut_bytes.capacity()).unwrap_or(u64::MAX)
+                                <= self.limit =>
+                    {
+                        let charge = mut_bytes.capacity();
+                        let Ok(reservation) = self.resources.try_reserve_metadata(charge) else {
+                            metrics::counter!("bifrost_range_cache_refusals_total").increment(1);
+                            return;
+                        };
+                        let cached = Bytes::from_owner(ChargedBytesMut {
+                            bytes: mut_bytes,
+                            _reservation: reservation,
+                        });
+                        self.entries.insert(
+                            (path.clone(), Span::Segment(segment)),
+                            Entry {
+                                bytes: cached,
+                                alignment,
+                                charged_bytes: charge,
+                            },
+                        );
+                    }
+                    Ok(mut_bytes) => {
+                        self.insert_aligned_copy(
+                            path,
+                            Span::Segment(segment),
+                            mut_bytes.as_ref(),
+                            alignment,
+                        );
+                    }
+                    Err(shared_bytes) => {
+                        self.insert_aligned_copy(
+                            path,
+                            Span::Segment(segment),
+                            shared_bytes.as_ref(),
+                            alignment,
+                        );
+                    }
+                }
+            }
+        }
+    }
+
     /// Caches a charged copy of `bytes` as Vortex segment `segment` of
     /// `path`, its start aligned to `alignment` bytes so a hit is served
-    /// without another copy. Refused as [`Self::put`] refuses a range.
+    /// without another copy.
+    #[cfg(test)]
     pub(crate) fn put_segment(&self, path: &Path, segment: u32, bytes: &[u8], alignment: usize) {
-        self.insert(path, Span::Segment(segment), bytes, alignment);
+        self.insert_aligned_copy(path, Span::Segment(segment), bytes, alignment);
     }
 
     /// Looks up one entry, counting the hit or miss.
     fn lookup(&self, path: &Path, span: Span) -> Option<Entry> {
-        let bytes = self.entries.get(&(path.clone(), span));
-        let counter = if bytes.is_some() {
+        let entry = self.entries.get(&(path.clone(), span));
+        let counter = if entry.is_some() {
             "bifrost_range_cache_hits_total"
         } else {
             "bifrost_range_cache_misses_total"
         };
         metrics::counter!(counter).increment(1);
-        bytes
+        entry
     }
 
-    /// Caches a charged copy of `bytes` as `range` of `path`.
+    /// Caches `bytes` as `range` of `path` and returns the shared handle.
     #[cfg(test)]
-    ///
-    /// The copy is what makes an entry's weight and charge its true size: a
-    /// range a store returns may be a slice of a larger coalesced read, which
-    /// the slice would otherwise keep alive. When the Oracle memory root
-    /// cannot cover the copy, the range is not cached, so cache growth never
-    /// displaces active work; the refusal counts in
-    /// `bifrost_range_cache_refusals_total`.
-    pub(crate) fn put(&self, path: &Path, range: Range<u64>, bytes: &[u8]) {
-        self.insert(path, Span::Range(range), bytes, 1);
+    pub(crate) fn put(&self, path: &Path, range: Range<u64>, bytes: Bytes) -> Bytes {
+        if bytes.len() > MAX_CACHED_RANGE_BYTES
+            || u64::try_from(bytes.len()).unwrap_or(u64::MAX) > self.limit
+        {
+            return bytes;
+        }
+        let (backing, reservation) = match bytes.try_into_mut() {
+            Ok(mut_bytes)
+                if mut_bytes.capacity() <= mut_bytes.len().saturating_mul(2)
+                    && mut_bytes.capacity() <= MAX_CACHED_RANGE_BYTES
+                    && u64::try_from(mut_bytes.capacity()).unwrap_or(u64::MAX) <= self.limit =>
+            {
+                let charge = mut_bytes.capacity();
+                let Ok(reservation) = self.resources.try_reserve_metadata(charge) else {
+                    metrics::counter!("bifrost_range_cache_refusals_total").increment(1);
+                    return mut_bytes.freeze();
+                };
+                (mut_bytes, reservation)
+            }
+            Ok(mut_bytes) => {
+                let exact = BytesMut::from(mut_bytes.as_ref());
+                let Ok(reservation) = self.resources.try_reserve_metadata(exact.capacity()) else {
+                    metrics::counter!("bifrost_range_cache_refusals_total").increment(1);
+                    return mut_bytes.freeze();
+                };
+                (exact, reservation)
+            }
+            Err(shared) => {
+                let exact = BytesMut::from(shared.as_ref());
+                let Ok(reservation) = self.resources.try_reserve_metadata(exact.capacity()) else {
+                    metrics::counter!("bifrost_range_cache_refusals_total").increment(1);
+                    return shared;
+                };
+                (exact, reservation)
+            }
+        };
+        let charged_bytes = backing.capacity();
+        let charged = ChargedBytesMut {
+            bytes: backing,
+            _reservation: reservation,
+        };
+        let cached = Bytes::from_owner(charged);
+        self.entries.insert(
+            (path.clone(), Span::Range(range)),
+            Entry {
+                bytes: cached.clone(),
+                alignment: 1,
+                charged_bytes,
+            },
+        );
+        cached
     }
 
     /// Caches a charged copy of `bytes` starting at an `alignment`-byte
     /// boundary; the padding that alignment needs is charged with it.
-    fn insert(&self, path: &Path, span: Span, bytes: &[u8], alignment: usize) {
+    fn insert_aligned_copy(&self, path: &Path, span: Span, bytes: &[u8], alignment: usize) {
+        if bytes.len() > MAX_CACHED_RANGE_BYTES
+            || u64::try_from(bytes.len()).unwrap_or(u64::MAX) > self.limit
+        {
+            return;
+        }
+        let alignment = alignment.max(1);
         let padded = bytes.len().saturating_add(alignment.saturating_sub(1));
+        if u64::try_from(padded).unwrap_or(u64::MAX) > self.limit {
+            return;
+        }
         let Ok(reservation) = self.resources.try_reserve_metadata(padded) else {
             metrics::counter!("bifrost_range_cache_refusals_total").increment(1);
             return;
         };
         let mut copy = vec![0_u8; padded];
-        let alignment = alignment.max(1);
         let start = copy.as_ptr().align_offset(alignment);
         copy[start..start + bytes.len()].copy_from_slice(bytes);
-        let charged = ChargedRange {
+        let charged_bytes = copy.capacity();
+        let charged = ChargedAlignedVec {
             bytes: copy,
             _reservation: reservation,
         };
         let bytes = Bytes::from_owner(charged).slice(start..start + bytes.len());
-        self.entries
-            .insert((path.clone(), span), Entry { bytes, alignment });
+        self.entries.insert(
+            (path.clone(), span),
+            Entry {
+                bytes,
+                alignment,
+                charged_bytes,
+            },
+        );
     }
 }
 
@@ -179,13 +414,55 @@ mod tests {
             crate::resources::OracleResources::for_test().metadata(),
         );
         let path = Path::from("tenant/spans/a.parquet");
-        cache.put(&path, 4..8, b"abcd");
+        let returned = cache.put(&path, 4..8, Bytes::from_static(b"abcd"));
+        assert_eq!(returned.as_ref(), b"abcd");
         assert_eq!(cache.get(&path, &(4..8)).as_deref(), Some(&b"abcd"[..]));
         assert_eq!(cache.get(&path, &(4..9)), None);
         assert_eq!(
             cache.get(&Path::from("tenant/spans/b.parquet"), &(4..8)),
             None
         );
+    }
+
+    /// Proves unique exact-sized buffers are cached without copying and share
+    /// the same backing memory with the caller, while shared slices copy into
+    /// an exact-sized allocation.
+    ///
+    /// # Panics
+    ///
+    /// Panics when a unique buffer is copied or a shared slice is not isolated.
+    #[test]
+    fn range_cache_zero_copy_for_unique_and_isolates_shared_slices() {
+        let cache = RangeCache::new(
+            1 << 20,
+            crate::resources::OracleResources::for_test().metadata(),
+        );
+        let path = Path::from("tenant/spans/zero.parquet");
+        let owned = Bytes::from(vec![7_u8; 256]);
+        let orig_ptr = owned.as_ptr();
+        let returned = cache.put(&path, 0..256, owned);
+        assert_eq!(
+            returned.as_ptr(),
+            orig_ptr,
+            "unique exact buffer must not copy"
+        );
+        let fetched = cache.peek(&path, &(0..256)).expect("range is cached");
+        assert_eq!(
+            fetched.as_ptr(),
+            orig_ptr,
+            "caller and cache share one buffer"
+        );
+
+        let coalesced = Bytes::from(vec![9_u8; 4096]);
+        let slice = coalesced.slice(100..200);
+        let slice_ptr = slice.as_ptr();
+        let cached_slice = cache.put(&path, 100..200, slice);
+        assert_ne!(
+            cached_slice.as_ptr(),
+            slice_ptr,
+            "shared coalesced slice must copy to avoid pinning the parent buffer"
+        );
+        assert_eq!(cached_slice.as_ref(), &coalesced[100..200]);
     }
 
     /// Proves a cached Vortex segment is served back as written, starting at
@@ -210,6 +487,61 @@ mod tests {
         assert_eq!(cache.get(&path, &(3..4)), None);
     }
 
+    /// Proves uniquely owned aligned Vortex `ByteBuffer`s are admitted
+    /// zero-copy, oversized segments (> 4 MiB) are rejected without evicting
+    /// hot segments, and `peek_segment` never inserts or evicts entries.
+    ///
+    /// # Panics
+    ///
+    /// Panics when zero-copy admission copies, an oversized segment enters the
+    /// cache, or `peek_segment` alters cache state.
+    #[test]
+    fn range_cache_segment_zero_copy_cap_and_peek() {
+        use mini_moka::sync::ConcurrentCacheExt as _;
+        use vortex::buffer::{Alignment, BufferMut};
+
+        let cache = RangeCache::new(
+            8 * 1024 * 1024,
+            crate::resources::OracleResources::for_test().metadata(),
+        );
+        let path = Path::from("tenant/spans/seg.vortex");
+
+        // Uniquely owned aligned ByteBuffer is admitted zero-copy.
+        let mut owned = BufferMut::<u8>::with_capacity_aligned(256, Alignment::new(64));
+        owned.extend_from_slice(&[3_u8; 256]);
+        let buffer = owned.freeze();
+        let orig_ptr = buffer.as_ptr();
+        cache.put_segment_buffer(&path, 1, buffer);
+        let (hit, alignment) = cache
+            .peek_segment(&path, 1)
+            .expect("unique aligned segment is cached");
+        assert_eq!(
+            hit.as_ptr(),
+            orig_ptr,
+            "unique aligned ByteBuffer must not copy"
+        );
+        assert_eq!(alignment, 64);
+        assert_eq!(hit.as_ref(), &[3_u8; 256]);
+
+        // Peek on missing segment returns None and does not insert.
+        assert!(cache.peek_segment(&path, 99).is_none());
+        cache.entries.sync();
+        assert_eq!(cache.entries.entry_count(), 1);
+
+        // Oversized segment (> MAX_CACHED_RANGE_BYTES) is not admitted and does not evict hot segment 1.
+        let oversized = ByteBuffer::copy_from(vec![8_u8; MAX_CACHED_RANGE_BYTES + 1]);
+        cache.put_segment_buffer(&path, 2, oversized);
+        cache.entries.sync();
+        assert!(
+            cache.peek_segment(&path, 2).is_none(),
+            "segments above MAX_CACHED_RANGE_BYTES must not be admitted"
+        );
+        assert!(
+            cache.peek_segment(&path, 1).is_some(),
+            "hot segment must survive rejected oversized write"
+        );
+    }
+
     /// Proves the cache holds no more than its byte limit.
     ///
     /// # Panics
@@ -225,7 +557,11 @@ mod tests {
         );
         let path = Path::from("tenant/spans/a.parquet");
         for start in 0..8_u64 {
-            cache.put(&path, start * 512..(start + 1) * 512, &[0; 512]);
+            let _ = cache.put(
+                &path,
+                start * 512..(start + 1) * 512,
+                Bytes::from(vec![0; 512]),
+            );
         }
         cache.entries.sync();
         assert!(cache.entries.weighted_size() <= 1_024);
@@ -252,7 +588,7 @@ mod tests {
         let idle = used();
         let cache = RangeCache::new(1 << 20, oracle.metadata());
         let path = Path::from("tenant/spans/a.parquet");
-        cache.put(&path, 0..4_096, &[1; 4_096]);
+        let _ = cache.put(&path, 0..4_096, Bytes::from(vec![1; 4_096]));
         assert_eq!(used(), idle + 4_096);
         let held = cache.get(&path, &(0..4_096)).expect("the range is cached");
         cache
@@ -263,11 +599,84 @@ mod tests {
         drop(held);
         assert_eq!(used(), idle, "the last reference returns the bytes");
 
-        cache.put(&path, 0..2, &vec![0; 2 << 30]);
+        let _ = cache.put(&path, 0..2, Bytes::from(vec![0; 2 << 30]));
         assert!(
             cache.get(&path, &(0..2)).is_none(),
             "an uncovered range is not cached"
         );
+        assert_eq!(used(), idle);
+    }
+
+    /// Unique buffers with spare capacity must charge and weigh their full
+    /// retained backing allocation, refuse caching when the ledger cannot cover
+    /// it, and hold the charge until the last borrower drops after eviction.
+    #[test]
+    fn range_cache_charges_full_backing_capacity_for_unique_spare_capacity_buffer() {
+        use mini_moka::sync::ConcurrentCacheExt as _;
+
+        let oracle = crate::resources::OracleResources::for_test();
+        let used = || {
+            oracle
+                .snapshot()
+                .expect("snapshot")
+                .oracle_memory_used_bytes
+        };
+        let idle = used();
+        let cache = RangeCache::new(1 << 20, oracle.metadata());
+        let path = Path::from("tenant/spans/spare.parquet");
+
+        let mut buf = BytesMut::with_capacity(4_096);
+        buf.extend_from_slice(&[5_u8; 2_048]);
+        let spare_cap = buf.capacity();
+        assert!(spare_cap >= 4_096);
+        let bytes = buf.freeze();
+        let orig_ptr = bytes.as_ptr();
+
+        let held = cache.put(&path, 0..2_048, bytes);
+        assert_eq!(held.as_ptr(), orig_ptr, "zero-copy transfer preserved");
+        assert_eq!(
+            used(),
+            idle + spare_cap,
+            "ledger must charge full retained backing capacity, not just len"
+        );
+        cache.entries.sync();
+        assert_eq!(
+            cache.entries.weighted_size(),
+            spare_cap as u64,
+            "cache weight must match retained backing capacity"
+        );
+
+        cache
+            .entries
+            .invalidate(&(path.clone(), Span::Range(0..2_048)));
+        cache.entries.sync();
+        assert_eq!(
+            used(),
+            idle + spare_cap,
+            "eviction must not release charge while borrower holds handle"
+        );
+        drop(held);
+        assert_eq!(used(), idle, "final owner drop releases full charge");
+
+        // Insufficient ledger room for spare capacity leaves the read valid and uncached.
+        let cap = oracle
+            .snapshot()
+            .expect("snapshot")
+            .plan
+            .managed_memory_bytes;
+        let fill = oracle
+            .metadata()
+            .try_reserve_metadata(cap.saturating_sub(idle).saturating_sub(3_000))
+            .expect("fill ledger to leave less than 4096 bytes");
+        let mut tight_buf = BytesMut::with_capacity(4_096);
+        tight_buf.extend_from_slice(&[6_u8; 2_048]);
+        let refused = cache.put(&path, 4_096..6_144, tight_buf.freeze());
+        assert_eq!(refused.as_ref(), &[6_u8; 2_048]);
+        assert!(
+            cache.peek(&path, &(4_096..6_144)).is_none(),
+            "insufficient room for backing capacity must refuse caching"
+        );
+        drop(fill);
         assert_eq!(used(), idle);
     }
 }

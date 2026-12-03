@@ -18,18 +18,83 @@ use super::{
 };
 use crate::catalog::{PinnedSealedTable, TableUid, TenantTableBinding};
 
+/// Byte ceiling for cached parsed SQL statements per [`OraclePlanner`].
+const PARSE_CACHE_MAX_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Byte ceiling for cached pre-bind logical plan templates per [`OraclePlanner`].
+const LOGICAL_PLAN_CACHE_MAX_BYTES: u64 = 32 * 1024 * 1024;
+
+/// Cache key for pre-bind, pre-authorization `LogicalPlan` templates.
+///
+/// Keyed by `(sql, [(table_uid, current_schema_id)])` so schema evolution
+/// automatically invalidates the template; tenant isolation, row restriction,
+/// parameter binding, and payload-column authorization still run fresh on
+/// every query after rebinding `TableScan::source` to the current cut.
+pub(super) type LogicalPlanCacheKey = (String, Vec<(TableUid, i32)>);
+
+/// Cached pre-bind logical plan template coupled with its shared memory-ledger
+/// reservation so eviction never releases charges while a borrower holds it.
+pub(super) struct ChargedLogicalPlan {
+    /// The stripped pre-bind logical plan template.
+    pub(super) plan: datafusion::logical_expr::LogicalPlan,
+    /// Conservative retained heap bytes charged to the Oracle memory root.
+    retained_bytes: usize,
+    /// Ownership of `retained_bytes` on the Oracle memory root.
+    _reservation: crate::resources::MetadataReservation,
+}
+
+/// Estimates conservative retained heap bytes for one parsed SQL entry.
+fn estimate_parsed_query_bytes(sql: &str, tables: &[TableRef]) -> usize {
+    let tables_bytes: usize = tables
+        .iter()
+        .map(|table| std::mem::size_of::<TableRef>() + table.name.capacity())
+        .sum();
+    std::mem::size_of::<ParsedQuery>()
+        .saturating_add(sql.len().saturating_mul(4))
+        .saturating_add(tables_bytes)
+        .max(256)
+}
+
+/// Estimates conservative retained heap bytes for one pre-bind logical plan
+/// template entry.
+fn estimate_logical_plan_bytes(
+    key: &LogicalPlanCacheKey,
+    plan: &datafusion::logical_expr::LogicalPlan,
+) -> usize {
+    use datafusion::common::tree_node::TreeNode as _;
+
+    let mut nodes = 0_usize;
+    let _ = plan.apply(|_| {
+        nodes = nodes.saturating_add(1);
+        Ok(datafusion::common::tree_node::TreeNodeRecursion::Continue)
+    });
+    std::mem::size_of::<ChargedLogicalPlan>()
+        .saturating_add(key.0.len())
+        .saturating_add(
+            key.1
+                .len()
+                .saturating_mul(std::mem::size_of::<(TableUid, i32)>()),
+        )
+        .saturating_add(nodes.saturating_mul(512))
+        .max(512)
+}
+
 /// One validated request's only parse: the statement planning lowers and the
 /// distinct canonical tables it reads.
 ///
 /// Only [`OraclePlanner::parse_query`] builds one, so holding it proves the
 /// request passed the query floor. Whoever passes it on keeps it with the
 /// request it was parsed from.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct ParsedQuery {
     /// The validated statement.
-    pub(super) statement: DfStatement,
+    pub(super) statement: Arc<DfStatement>,
     /// The statement's distinct canonical table references.
-    pub(super) tables: Vec<TableRef>,
+    pub(super) tables: Arc<Vec<TableRef>>,
+    /// Conservative retained heap bytes charged when cached.
+    retained_bytes: usize,
+    /// Shared memory-ledger ownership held until the last borrower drops.
+    _reservation: Option<Arc<crate::resources::MetadataReservation>>,
 }
 
 /// Query floor and logical-plan preparation owner.
@@ -38,17 +103,101 @@ pub struct ParsedQuery {
 /// wait for a connection from the bounded runtime Postgres pool inside their
 /// leader deadline, and execution is bounded later by Oracle's query
 /// admission.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct OraclePlanner {
     /// Synchronous floor, deadline, and capacity configuration.
     pub(super) config: OracleConfig,
+    /// Shared Oracle metadata-memory issuer; when absent, parse and logical
+    /// caches skip insertion so no retained heap escapes ledger admission.
+    metadata_resources: Option<crate::resources::OracleMetadataResources>,
+    /// Bounded cache of validated parsed SQL statements keyed by SQL text.
+    parse_cache: mini_moka::sync::Cache<String, ParsedQuery>,
+    /// Bounded cache of pre-bind logical plan templates keyed by SQL text and
+    /// table `(TableUid, current_schema_id)` pairs.
+    logical_cache: mini_moka::sync::Cache<LogicalPlanCacheKey, Arc<ChargedLogicalPlan>>,
+}
+
+impl std::fmt::Debug for OraclePlanner {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("OraclePlanner")
+            .field("config", &self.config)
+            .field("parse_cache_entries", &self.parse_cache.entry_count())
+            .field("logical_cache_entries", &self.logical_cache.entry_count())
+            .finish_non_exhaustive()
+    }
 }
 
 impl OraclePlanner {
     /// Creates a planner with bounded synchronous validation settings.
+    ///
+    /// Parse and logical-template caches admit entries only once
+    /// [`Self::with_metadata_resources`] attaches the shared Oracle memory root.
     #[must_use]
     pub fn new(config: OracleConfig) -> Self {
-        Self { config }
+        let parse_cache = mini_moka::sync::Cache::builder()
+            .max_capacity(PARSE_CACHE_MAX_BYTES)
+            .weigher(|_, parsed: &ParsedQuery| {
+                u32::try_from(parsed.retained_bytes).unwrap_or(u32::MAX)
+            })
+            .build();
+        let logical_cache = mini_moka::sync::Cache::builder()
+            .max_capacity(LOGICAL_PLAN_CACHE_MAX_BYTES)
+            .weigher(|_, entry: &Arc<ChargedLogicalPlan>| {
+                u32::try_from(entry.retained_bytes).unwrap_or(u32::MAX)
+            })
+            .build();
+        Self {
+            config,
+            metadata_resources: None,
+            parse_cache,
+            logical_cache,
+        }
+    }
+
+    /// Attaches the shared Oracle metadata-memory issuer so parse and
+    /// logical-template cache entries are admitted and charged on the process
+    /// memory ledger.
+    #[must_use]
+    pub fn with_metadata_resources(
+        mut self,
+        resources: crate::resources::OracleMetadataResources,
+    ) -> Self {
+        self.metadata_resources = Some(resources);
+        self
+    }
+
+    /// Returns a cached pre-bind logical plan template for `key`, if present.
+    #[must_use]
+    pub(super) fn get_logical_plan(
+        &self,
+        key: &LogicalPlanCacheKey,
+    ) -> Option<Arc<ChargedLogicalPlan>> {
+        self.logical_cache.get(key)
+    }
+
+    /// Reserves retained bytes on the shared ledger and stores a pre-bind
+    /// logical plan template under `key`, skipping caching on refusal.
+    pub(super) fn put_logical_plan(
+        &self,
+        key: LogicalPlanCacheKey,
+        plan: datafusion::logical_expr::LogicalPlan,
+    ) {
+        let Some(resources) = &self.metadata_resources else {
+            return;
+        };
+        let retained_bytes = estimate_logical_plan_bytes(&key, &plan);
+        let Ok(reservation) = resources.try_reserve_metadata(retained_bytes) else {
+            return;
+        };
+        self.logical_cache.insert(
+            key,
+            Arc::new(ChargedLogicalPlan {
+                plan,
+                retained_bytes,
+                _reservation: reservation,
+            }),
+        );
     }
 
     /// Checks one request against the floor that needs no parse: its public
@@ -95,6 +244,9 @@ impl OraclePlanner {
         deadline: Instant,
     ) -> Result<(BifrostQueryRequest, ParsedQuery), BifrostError> {
         self.check_floor(&request)?;
+        if let Some(cached) = self.parse_cache.get(&request.sql) {
+            return Ok((request, cached));
+        }
         let operation = workloads.begin(
             wyrd_runtime::resources::Workload::Bifrost,
             Some(tenant),
@@ -113,7 +265,23 @@ impl OraclePlanner {
                 .map_err(|_| BifrostError::QueryTimeout)?
                 .map_err(|_| BifrostError::QueryExecutionFailed)?;
         let (statement, tables) = parsed?;
-        Ok((request, ParsedQuery { statement, tables }))
+        let retained_bytes = estimate_parsed_query_bytes(&request.sql, &tables);
+        let reservation = self
+            .metadata_resources
+            .as_ref()
+            .and_then(|resources| resources.try_reserve_metadata(retained_bytes).ok())
+            .map(Arc::new);
+        let should_cache = reservation.is_some();
+        let parsed = ParsedQuery {
+            statement: Arc::new(statement),
+            tables: Arc::new(tables),
+            retained_bytes,
+            _reservation: reservation,
+        };
+        if should_cache {
+            self.parse_cache.insert(request.sql.clone(), parsed.clone());
+        }
+        Ok((request, parsed))
     }
 
     /// Projects one request's `deadline_ms` to the total budget it runs under.
@@ -226,7 +394,7 @@ impl OraclePlanner {
     pub(super) async fn pin_cut(
         &self,
         context: &AuthorizedQueryContext,
-        (statement, tables): (DfStatement, &[TableRef]),
+        (statement, tables): (Arc<DfStatement>, &[TableRef]),
         deadline: Instant,
         catalog: &Arc<BifrostCatalog>,
         profile: Arc<super::profile::QueryProfile>,
@@ -451,5 +619,128 @@ mod tests {
                 .await
                 .unwrap_or_else(|error| panic!("{sql} must resolve: {error}"));
         }
+    }
+
+    /// Parse and logical-template caches charge retained bytes on the shared
+    /// Oracle ledger, continue uncached on admission refusal, and retain
+    /// charges across cache eviction until the final borrower drops.
+    #[tokio::test]
+    async fn parse_and_logical_caches_charge_ledger_handle_refusal_and_retain_until_drop() {
+        use mini_moka::sync::ConcurrentCacheExt as _;
+        use std::time::{Duration, Instant};
+        use wyrd_runtime::resources::ProcessResources;
+
+        let oracle = crate::resources::OracleResources::for_test();
+        let used = || {
+            oracle
+                .snapshot()
+                .expect("snapshot")
+                .oracle_memory_used_bytes
+        };
+        let cap = oracle
+            .snapshot()
+            .expect("snapshot")
+            .plan
+            .managed_memory_bytes;
+        let idle = used();
+
+        let workloads = ProcessResources::new(std::num::NonZeroUsize::MIN, 1 << 30, 1 << 30)
+            .workloads()
+            .clone();
+        let planner = super::OraclePlanner::new(super::OracleConfig::default())
+            .with_metadata_resources(oracle.metadata());
+        let tenant = DataTenantId::new(uuid::Uuid::now_v7()).expect("test tenant identity");
+        let sql = "SELECT * FROM bifrost.traces.spans";
+
+        // 1. Parse cache miss -> inserts charged entry.
+        let (_, parsed_held) = planner
+            .parse_query(
+                &workloads,
+                tenant,
+                request(sql),
+                Instant::now() + Duration::from_secs(5),
+            )
+            .await
+            .expect("parse succeeds");
+        let after_parse = used();
+        assert!(
+            after_parse > idle,
+            "parse cache entry must charge the shared ledger"
+        );
+
+        // Eviction retains charge while caller holds `parsed_held`.
+        let sql_key = sql.to_owned();
+        planner.parse_cache.invalidate(&sql_key);
+        planner.parse_cache.sync();
+        assert_eq!(
+            used(),
+            after_parse,
+            "evicted parse entry stays charged until final borrower drops"
+        );
+        drop(parsed_held);
+        assert_eq!(
+            used(),
+            idle,
+            "dropping final parse borrower releases charge"
+        );
+
+        // 2. Logical plan cache miss -> inserts charged entry.
+        let plan = datafusion::logical_expr::LogicalPlan::EmptyRelation(
+            datafusion::logical_expr::EmptyRelation {
+                produce_one_row: false,
+                schema: Arc::new(datafusion::common::DFSchema::empty()),
+            },
+        );
+        let key: super::LogicalPlanCacheKey = (sql.to_owned(), vec![]);
+        planner.put_logical_plan(key.clone(), plan.clone());
+        let after_logical = used();
+        assert!(
+            after_logical > idle,
+            "logical plan template must charge the shared ledger"
+        );
+        let held_plan = planner
+            .get_logical_plan(&key)
+            .expect("logical template is cached");
+        planner.logical_cache.invalidate(&key);
+        planner.logical_cache.sync();
+        assert_eq!(
+            used(),
+            after_logical,
+            "evicted logical template stays charged until final borrower drops"
+        );
+        drop(held_plan);
+        assert_eq!(
+            used(),
+            idle,
+            "dropping final logical borrower releases charge"
+        );
+
+        // 3. Admission refusal preserves valid uncached operation for both caches.
+        let fill = oracle
+            .metadata()
+            .try_reserve_metadata(cap.saturating_sub(idle))
+            .expect("exhaust ledger room");
+        let (_, uncached_parsed) = planner
+            .parse_query(
+                &workloads,
+                tenant,
+                request(sql),
+                Instant::now() + Duration::from_secs(5),
+            )
+            .await
+            .expect("refusal must still parse query");
+        assert_eq!(uncached_parsed.tables.len(), 1);
+        assert!(
+            planner.parse_cache.get(&sql_key).is_none(),
+            "refused parse must not enter cache"
+        );
+        planner.put_logical_plan(key.clone(), plan);
+        assert!(
+            planner.get_logical_plan(&key).is_none(),
+            "refused logical plan must not enter cache"
+        );
+        drop(uncached_parsed);
+        drop(fill);
+        assert_eq!(used(), idle);
     }
 }

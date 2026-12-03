@@ -62,6 +62,7 @@ base64 = { workspace = true }
 bytes = { workspace = true }
 chrono = { workspace = true }
 clap = { workspace = true }
+datafusion = { workspace = true }
 ed25519-dalek = { workspace = true, features = ["pkcs8"] }
 flate2 = { workspace = true }
 num-traits = { workspace = true }
@@ -131,8 +132,6 @@ sysinfo = { workspace = true }
 [dev-dependencies]
 # The peer-context journey encodes a Scribe fragment exactly as a leader does.
 datafusion-proto = { workspace = true }
-# The leaf-predicate peer journey plans its filter as a leader's session does.
-datafusion = { workspace = true }
 # The Variant recovery journey builds Variant ingest batches from JSON.
 parquet-variant-compute = { workspace = true }
 metrics = { workspace = true }

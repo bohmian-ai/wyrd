@@ -274,6 +274,34 @@ impl<'scope> ScanSizer<'scope> {
         }
     }
 
+    /// Returns whether the sizer's planned filters reference `column`.
+    ///
+    /// Callers whose file-level statistics only carry bounds on one column
+    /// (such as the table's time column) use this to skip per-file statistics
+    /// construction when no filter can prune on that column.
+    #[must_use]
+    pub(crate) fn prunes_column(&self, column: &str) -> bool {
+        self.pruning.is_some()
+            && self
+                .scope
+                .filters
+                .iter()
+                .any(|filter| filter.column_refs().iter().any(|col| col.name() == column))
+    }
+
+    /// Returns, per container of `statistics`, whether its bounds leave it
+    /// possibly matching the sizer's filters.
+    #[must_use]
+    pub(crate) fn keep_with(
+        &self,
+        statistics: &impl datafusion::common::pruning::PruningStatistics,
+    ) -> Vec<bool> {
+        self.pruning.as_ref().map_or_else(
+            || vec![true; statistics.num_containers()],
+            |pruning| pruning.keep_with(statistics),
+        )
+    }
+
     /// Returns, per unit of `units` many, whether its recorded `statistics`
     /// leave it possibly matching the scope's filters.
     ///

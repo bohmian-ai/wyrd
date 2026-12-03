@@ -1342,10 +1342,11 @@ semantics through the pinned fork revision.
 When every use of a Struct or Variant column in a query's projection and
 filter is a literal path — `s['a']['b']`, `v -> 'a' ->> 'k'`,
 `l[i]['f'] ->> 'k'`, or such a path on an `unnest(l)` output — each Oracle
-reader decodes only that path's leaves. A Struct path reads its field's
-leaves; a shredded Variant path reads its `typed_value` subtree, its
-path-local residual `value`, and the top-level `metadata`; a List element path
-reads those leaves of every element. Sibling leaves are not decoded. A query
+reader decodes only that path's leaves. A Struct path reads its field's leaves; a shredded Variant path reads its
+`typed_value` subtree, omitting `metadata` and its path-local residual `value`
+when every row group in the file proves the residual is all-null (and reading
+`metadata` and `value` otherwise); a List element path reads those leaves of
+every element. Sibling leaves are not decoded. A query
 that uses the whole column, or a path a file did not shred, reads the whole
 root, with the same result.
 

@@ -120,27 +120,74 @@ pub fn remote_partition_attempts_for_test() -> u64 {
 /// Bloom-pruned groups. Files
 /// (or file ranges) its `FilePruner` skipped before opening them are counted
 /// separately, so a planned file count can be reduced to the files opened.
-fn parquet_pruning(metrics: &MetricsSet) -> PruningEvidence {
-    let pruning = |name: &str| match metrics.sum_by_name(name) {
-        Some(MetricValue::PruningMetrics {
-            pruning_metrics, ..
-        }) => (
-            pruning_metrics.pruned() as u64,
-            pruning_metrics.matched() as u64,
-        ),
-        _ => (0, 0),
-    };
-    let (files_pruned, _) = pruning("files_ranges_pruned_statistics");
-    let (statistics_pruned, statistics_matched) = pruning("row_groups_pruned_statistics");
-    let (bloom_pruned, _) = pruning("row_groups_pruned_bloom_filter");
-    let (page_rows_pruned, _) = pruning("page_index_rows_pruned");
-    PruningEvidence {
-        files_pruned,
-        row_groups_scanned: statistics_matched.saturating_sub(bloom_pruned),
-        row_groups_pruned: statistics_pruned.saturating_add(bloom_pruned),
-        row_groups_pruned_bloom: bloom_pruned,
-        rows_pruned_page_index: page_rows_pruned,
+/// Extracts pruning evidence, output rows, and scanned bytes from one scan's
+/// `MetricsSet` in a single pass.
+fn fold_scan_metrics(metrics: &MetricsSet) -> (PruningEvidence, Option<u64>, Option<u64>) {
+    let mut files_pruned = 0_u64;
+    let mut statistics_pruned = 0_u64;
+    let mut statistics_matched = 0_u64;
+    let mut bloom_pruned = 0_u64;
+    let mut page_rows_pruned = 0_u64;
+    let mut output_rows: Option<u64> = None;
+    let mut bytes_scanned: Option<u64> = None;
+
+    for metric in metrics.iter() {
+        match metric.value() {
+            MetricValue::PruningMetrics {
+                name,
+                pruning_metrics,
+            } => match name.as_ref() {
+                "files_ranges_pruned_statistics" => {
+                    files_pruned = files_pruned.saturating_add(pruning_metrics.pruned() as u64);
+                }
+                "row_groups_pruned_statistics" => {
+                    statistics_pruned =
+                        statistics_pruned.saturating_add(pruning_metrics.pruned() as u64);
+                    statistics_matched =
+                        statistics_matched.saturating_add(pruning_metrics.matched() as u64);
+                }
+                "row_groups_pruned_bloom_filter" => {
+                    bloom_pruned = bloom_pruned.saturating_add(pruning_metrics.pruned() as u64);
+                }
+                "page_index_rows_pruned" => {
+                    page_rows_pruned =
+                        page_rows_pruned.saturating_add(pruning_metrics.pruned() as u64);
+                }
+                _ => {}
+            },
+            MetricValue::OutputRows(count) => {
+                output_rows = Some(
+                    output_rows
+                        .unwrap_or(0)
+                        .saturating_add(count.value() as u64),
+                );
+            }
+            MetricValue::Count { name, count } if name.as_ref() == "bytes_scanned" => {
+                bytes_scanned = Some(
+                    bytes_scanned
+                        .unwrap_or(0)
+                        .saturating_add(count.value() as u64),
+                );
+            }
+            _ => {}
+        }
     }
+
+    (
+        PruningEvidence {
+            files_pruned,
+            row_groups_scanned: statistics_matched.saturating_sub(bloom_pruned),
+            row_groups_pruned: statistics_pruned.saturating_add(bloom_pruned),
+            row_groups_pruned_bloom: bloom_pruned,
+            rows_pruned_page_index: page_rows_pruned,
+        },
+        output_rows,
+        bytes_scanned,
+    )
+}
+
+fn parquet_pruning(metrics: &MetricsSet) -> PruningEvidence {
+    fold_scan_metrics(metrics).0
 }
 
 /// Per-mechanism row-group and page pruning evidence of one or more scans.
@@ -346,16 +393,15 @@ impl OracleQueryScanStats {
         let mut rows: Option<u64> = None;
         for metrics in &self.physical_metrics {
             let metrics = metrics.clone_inner();
-            self.pruning.add(parquet_pruning(&metrics));
-            if let Some(output) = metrics.output_rows() {
-                rows = Some(rows.unwrap_or(0).saturating_add(output as u64));
+            let (pruning, output, scanned) = fold_scan_metrics(&metrics);
+            self.pruning.add(pruning);
+            if let Some(output) = output {
+                rows = Some(rows.unwrap_or(0).saturating_add(output));
             }
-            let Some(MetricValue::Count { count, .. }) = metrics.sum_by_name("bytes_scanned")
-            else {
-                continue;
-            };
-            available = true;
-            total = total.saturating_add(count.value() as u64);
+            if let Some(scanned) = scanned {
+                available = true;
+                total = total.saturating_add(scanned);
+            }
         }
         if available {
             self.physical_bytes_scanned = Some(total);
@@ -946,9 +992,11 @@ impl AsyncFileReader for TenantParquetReader {
                 .get_bytes(range.clone())
                 .await
                 .map_err(mark_stale)?;
-            if let Some(ranges) = &self.ranges {
-                ranges.cache.put(&ranges.path, range, &bytes);
-            }
+            let bytes = if let Some(ranges) = &self.ranges {
+                ranges.cache.put(&ranges.path, range, bytes)
+            } else {
+                bytes
+            };
             Ok(bytes)
         }
         .boxed()
@@ -994,7 +1042,7 @@ impl AsyncFileReader for TenantParquetReader {
                             "the object store returned fewer byte ranges than requested".to_owned(),
                         )
                     })?;
-                    cached.cache.put(&cached.path, range, &bytes);
+                    let bytes = cached.cache.put(&cached.path, range, bytes);
                     *slot = Some(bytes);
                 }
             }
@@ -1397,20 +1445,67 @@ impl HotFileSource {
     /// without `time_column`, or no `time_column` at all, carries no bounds,
     /// and the file is kept.
     fn statistics(&self, schema: &Schema, time_column: Option<&str>) -> Option<Statistics> {
+        let bounds = match (self.event_time, time_column) {
+            (
+                crate::catalog::event_time::EventTimeStatistics::Bounded {
+                    min_micros,
+                    max_micros,
+                },
+                Some(column),
+            ) => Some((column, min_micros, max_micros)),
+            _ => None,
+        };
+        if self.row_count.is_none() && bounds.is_none() {
+            return None;
+        }
         let mut statistics = Statistics::new_unknown(schema);
+        let mut populated = false;
         if let Some(rows) = self.row_count {
             statistics.num_rows = Precision::Inexact(usize::try_from(rows).unwrap_or(usize::MAX));
+            populated = true;
         }
-        if let crate::catalog::event_time::EventTimeStatistics::Bounded {
-            min_micros,
-            max_micros,
-        } = self.event_time
-            && let Some(time_column) = time_column
+        if let Some((column, min_micros, max_micros)) = bounds
+            && set_time_bounds_checked(&mut statistics, schema, column, min_micros, max_micros)
         {
-            set_time_bounds(&mut statistics, schema, time_column, min_micros, max_micros);
+            populated = true;
         }
-        (statistics != Statistics::new_unknown(schema)).then_some(statistics)
+        populated.then_some(statistics)
     }
+}
+
+/// Records exact min/max of `time_column` in `statistics`, returning whether
+/// bounds were applied.
+fn set_time_bounds_checked(
+    statistics: &mut Statistics,
+    schema: &Schema,
+    time_column: &str,
+    min_micros: i64,
+    max_micros: i64,
+) -> bool {
+    use datafusion::scalar::ScalarValue;
+    let Ok(index) = schema.index_of(time_column) else {
+        return false;
+    };
+    let arrow::datatypes::DataType::Timestamp(_, zone) = schema.field(index).data_type() else {
+        return false;
+    };
+    let Some(precision) = TimePrecision::of(schema.field(index).data_type()) else {
+        return false;
+    };
+    let (Some(min), Some(max)) = (
+        precision.lower_from_micros(min_micros),
+        precision.upper_from_micros(max_micros),
+    ) else {
+        return false;
+    };
+    let scalar = |value| match precision {
+        TimePrecision::Micros => ScalarValue::TimestampMicrosecond(Some(value), zone.clone()),
+        TimePrecision::Nanos => ScalarValue::TimestampNanosecond(Some(value), zone.clone()),
+    };
+    let column = &mut statistics.column_statistics[index];
+    column.min_value = Precision::Exact(scalar(min));
+    column.max_value = Precision::Exact(scalar(max));
+    true
 }
 
 /// Records exact min/max of `time_column` in `statistics`, which describe one
@@ -1429,35 +1524,241 @@ pub(crate) fn set_time_bounds(
     min_micros: i64,
     max_micros: i64,
 ) {
+    let _ = set_time_bounds_checked(statistics, schema, time_column, min_micros, max_micros);
+}
+
+/// Lists the published data files from a cached immutable Iceberg snapshot,
+/// pruning synchronously in memory against each file's recorded Iceberg column
+/// bounds without invoking async `iceberg::scan::TableScan::plan_files`.
+///
+/// Refuses encrypted files and snapshots carrying delete files identically to
+/// [`published_files`]. Any column with NaN counts, missing bounds, or an
+/// unsupported type fails open so files are never falsely pruned.
+///
+/// # Errors
+///
+/// Returns [`BifrostError::QueryTenantInvariant`] when any data file carries
+/// encryption key metadata and a not-implemented error when the snapshot
+/// carries delete files.
+fn cached_published_files(
+    snapshot: &crate::catalog::CachedPinnedSnapshot,
+    schema: &SchemaRef,
+    filters: &[Expr],
+) -> DataFusionResult<Vec<HotFileSource>> {
+    if snapshot.has_key_metadata {
+        return Err(QueryCatalogError::external(
+            BifrostError::QueryTenantInvariant,
+        ));
+    }
+    if snapshot.has_deletes {
+        return Err(DataFusionError::NotImplemented(
+            "a published snapshot carries delete files, which Oracle does not apply".to_owned(),
+        ));
+    }
+    if snapshot.data_files.is_empty() {
+        return Ok(Vec::new());
+    }
+    let to_source = |file: &crate::catalog::CachedSnapshotDataFile| HotFileSource {
+        location: file.data_file_path.clone(),
+        size_bytes: usize::try_from(file.file_size_in_bytes).unwrap_or(usize::MAX),
+        row_count: Some(file.record_count),
+        event_time: crate::catalog::event_time::EventTimeStatistics::Unusable(
+            crate::catalog::event_time::EventTimeBoundsDefect::Missing,
+        ),
+    };
+    if filters.is_empty() {
+        return Ok(snapshot.data_files.iter().map(to_source).collect());
+    }
+    let scope = crate::scan_sizing::ScanScope {
+        columns: Vec::new(),
+        filters: filters.to_vec(),
+    };
+    let sizer = crate::scan_sizing::ScanSizer::new(&scope, schema);
+    let stats = CachedSnapshotPruningStatistics {
+        files: &snapshot.data_files,
+        schema,
+    };
+    let keep = sizer.keep_with(&stats);
+    Ok(snapshot
+        .data_files
+        .iter()
+        .zip(keep)
+        .filter(|(_, keep)| *keep)
+        .map(|(file, _)| to_source(file))
+        .collect())
+}
+
+/// Synchronous `DataFusion` [`PruningStatistics`] adapter over cached Iceberg
+/// `DataFile` lower/upper bounds and null counts.
+struct CachedSnapshotPruningStatistics<'a> {
+    /// Cached live data files for one immutable snapshot.
+    files: &'a [crate::catalog::CachedSnapshotDataFile],
+    /// Physical Arrow schema carrying `PARQUET:field_id` metadata per field.
+    schema: &'a SchemaRef,
+}
+
+impl CachedSnapshotPruningStatistics<'_> {
+    /// Resolves `(field_id, data_type)` for a top-level column in `self.schema`.
+    fn column_field(
+        &self,
+        column: &datafusion::common::Column,
+    ) -> Option<(i32, &arrow::datatypes::DataType)> {
+        let field = self.schema.field_with_name(&column.name).ok()?;
+        let id = field
+            .metadata()
+            .get("PARQUET:field_id")
+            .and_then(|value| value.parse::<i32>().ok())?;
+        Some((id, field.data_type()))
+    }
+
+    /// Projects one bound map (`lower_bounds` or `upper_bounds`) across all
+    /// cached files into an Arrow array, returning `None` if any file reports
+    /// NaN values on `field_id` or if the column type is not supported.
+    fn bound_array(
+        &self,
+        column: &datafusion::common::Column,
+        upper: bool,
+    ) -> Option<arrow::array::ArrayRef> {
+        use datafusion::scalar::ScalarValue;
+        let (field_id, data_type) = self.column_field(column)?;
+        if self
+            .files
+            .iter()
+            .any(|file| file.nan_value_counts.get(&field_id).copied().unwrap_or(0) > 0)
+        {
+            return None;
+        }
+        let null_scalar = ScalarValue::try_from(data_type).ok()?;
+        let mut scalars = Vec::with_capacity(self.files.len());
+        let mut any_present = false;
+        for file in self.files {
+            let map = if upper {
+                &file.upper_bounds
+            } else {
+                &file.lower_bounds
+            };
+            match map.get(&field_id) {
+                Some(datum) => {
+                    let scalar = iceberg_datum_to_scalar(datum, data_type)?;
+                    any_present = true;
+                    scalars.push(scalar);
+                }
+                None => scalars.push(null_scalar.clone()),
+            }
+        }
+        if !any_present {
+            return None;
+        }
+        ScalarValue::iter_to_array(scalars).ok()
+    }
+}
+
+/// Converts a primitive Iceberg [`Datum`](iceberg::spec::Datum) to a
+/// `DataFusion` [`ScalarValue`] matching `target`, returning `None` for
+/// unsupported or mismatched types so pruning fails open.
+fn iceberg_datum_to_scalar(
+    datum: &iceberg::spec::Datum,
+    target: &arrow::datatypes::DataType,
+) -> Option<datafusion::scalar::ScalarValue> {
+    use arrow::datatypes::{DataType, TimeUnit};
     use datafusion::scalar::ScalarValue;
-    let Ok(index) = schema.index_of(time_column) else {
-        return;
-    };
-    let arrow::datatypes::DataType::Timestamp(_, zone) = schema.field(index).data_type() else {
-        return;
-    };
-    let Some(precision) = TimePrecision::of(schema.field(index).data_type()) else {
-        return;
-    };
-    let (Some(min), Some(max)) = (
-        precision.lower_from_micros(min_micros),
-        precision.upper_from_micros(max_micros),
-    ) else {
-        return;
-    };
-    let scalar = |value| match precision {
-        TimePrecision::Micros => ScalarValue::TimestampMicrosecond(Some(value), zone.clone()),
-        TimePrecision::Nanos => ScalarValue::TimestampNanosecond(Some(value), zone.clone()),
-    };
-    let column = &mut statistics.column_statistics[index];
-    column.min_value = Precision::Exact(scalar(min));
-    column.max_value = Precision::Exact(scalar(max));
+    use iceberg::spec::PrimitiveLiteral;
+
+    match (datum.literal(), target) {
+        (PrimitiveLiteral::Boolean(v), DataType::Boolean) => Some(ScalarValue::Boolean(Some(*v))),
+        (PrimitiveLiteral::Int(v), DataType::Int32) => Some(ScalarValue::Int32(Some(*v))),
+        (PrimitiveLiteral::Int(v), DataType::Date32) => Some(ScalarValue::Date32(Some(*v))),
+        (PrimitiveLiteral::Long(v), DataType::Int64) => Some(ScalarValue::Int64(Some(*v))),
+        (PrimitiveLiteral::Float(v), DataType::Float32) => {
+            Some(ScalarValue::Float32(Some(v.into_inner())))
+        }
+        (PrimitiveLiteral::Double(v), DataType::Float64) => {
+            Some(ScalarValue::Float64(Some(v.into_inner())))
+        }
+        (PrimitiveLiteral::String(v), DataType::Utf8) => Some(ScalarValue::Utf8(Some(v.clone()))),
+        (PrimitiveLiteral::String(v), DataType::Utf8View) => {
+            Some(ScalarValue::Utf8View(Some(v.clone())))
+        }
+        (PrimitiveLiteral::String(v), DataType::LargeUtf8) => {
+            Some(ScalarValue::LargeUtf8(Some(v.clone())))
+        }
+        (PrimitiveLiteral::Binary(v), DataType::Binary) => {
+            Some(ScalarValue::Binary(Some(v.clone())))
+        }
+        (PrimitiveLiteral::Binary(v), DataType::FixedSizeBinary(size))
+            if i32::try_from(v.len()).ok() == Some(*size) =>
+        {
+            Some(ScalarValue::FixedSizeBinary(*size, Some(v.clone())))
+        }
+        (PrimitiveLiteral::Long(v), DataType::Timestamp(TimeUnit::Microsecond, tz))
+            if matches!(
+                datum.data_type(),
+                iceberg::spec::PrimitiveType::Timestamp | iceberg::spec::PrimitiveType::Timestamptz
+            ) =>
+        {
+            Some(ScalarValue::TimestampMicrosecond(Some(*v), tz.clone()))
+        }
+        (PrimitiveLiteral::Long(v), DataType::Timestamp(TimeUnit::Nanosecond, tz))
+            if matches!(
+                datum.data_type(),
+                iceberg::spec::PrimitiveType::TimestampNs
+                    | iceberg::spec::PrimitiveType::TimestamptzNs
+            ) =>
+        {
+            Some(ScalarValue::TimestampNanosecond(Some(*v), tz.clone()))
+        }
+        _ => None,
+    }
+}
+
+impl datafusion::common::pruning::PruningStatistics for CachedSnapshotPruningStatistics<'_> {
+    fn min_values(&self, column: &datafusion::common::Column) -> Option<arrow::array::ArrayRef> {
+        self.bound_array(column, false)
+    }
+
+    fn max_values(&self, column: &datafusion::common::Column) -> Option<arrow::array::ArrayRef> {
+        self.bound_array(column, true)
+    }
+
+    fn num_containers(&self) -> usize {
+        self.files.len()
+    }
+
+    fn null_counts(&self, column: &datafusion::common::Column) -> Option<arrow::array::ArrayRef> {
+        let (field_id, _) = self.column_field(column)?;
+        let counts: arrow::array::UInt64Array = self
+            .files
+            .iter()
+            .map(|file| file.null_value_counts.get(&field_id).copied())
+            .collect();
+        Some(Arc::new(counts))
+    }
+
+    fn row_counts(&self) -> Option<arrow::array::ArrayRef> {
+        let counts: arrow::array::UInt64Array = self
+            .files
+            .iter()
+            .map(|file| Some(file.record_count))
+            .collect();
+        Some(Arc::new(counts))
+    }
+
+    fn contained(
+        &self,
+        _column: &datafusion::common::Column,
+        _values: &std::collections::HashSet<datafusion::scalar::ScalarValue>,
+    ) -> Option<arrow::array::BooleanArray> {
+        None
+    }
 }
 
 /// Complete immutable inputs for constructing one authenticated table provider.
 pub(crate) struct OracleTableInputs {
     /// Pinned Iceberg table for the sealed cut.
     pub(crate) table: iceberg::table::Table,
+    /// Cached immutable snapshot file list and column bounds from
+    /// `BifrostCatalog::materialize_cut`, when available.
+    pub(crate) cached_snapshot: Option<Arc<crate::catalog::CachedPinnedSnapshot>>,
     /// The warehouse store every published footer and hot object is read through.
     pub(crate) objects: Arc<BifrostIcebergStorage>,
     /// Leader-local hot files absent from the pinned Iceberg snapshot.
@@ -1474,6 +1775,9 @@ pub(crate) struct OracleTableInputs {
 pub(crate) struct OracleTableProvider {
     /// Pinned Iceberg provider built from immutable table metadata.
     iceberg: IcebergStaticTableProvider,
+    /// Cached immutable snapshot file list and bounds, allowing synchronous
+    /// file pruning without invoking async `iceberg::scan::TableScan::plan_files`.
+    cached_snapshot: Option<Arc<crate::catalog::CachedPinnedSnapshot>>,
     /// Pinned hot files absent from the selected Iceberg manifest.
     hot_files: Vec<HotFileSource>,
     /// The warehouse store every published footer and hot object is read through.
@@ -1501,6 +1805,10 @@ pub(crate) struct OracleTableProvider {
     /// rebuilding every file's statistics, and looking every footer up in
     /// the node's footer cache again.
     planned: std::sync::Mutex<Option<(Vec<Expr>, Arc<PlannedFiles>)>>,
+    /// Persisted uncompressed bytes sized by [`Self::scan_size`], used by
+    /// [`Self::persisted_input`] to disable `RangeCache` writes on bulk scans
+    /// larger than the cache ceiling.
+    last_scan_bytes: std::sync::atomic::AtomicU64,
 }
 
 /// One scan's files as planned for its pushed filters, shared by sizing and
@@ -1581,6 +1889,7 @@ impl OracleTableProvider {
     pub(crate) async fn try_new(inputs: OracleTableInputs) -> DataFusionResult<Self> {
         let OracleTableInputs {
             table,
+            cached_snapshot,
             objects,
             hot_files,
             context,
@@ -1595,9 +1904,10 @@ impl OracleTableProvider {
         let iceberg = IcebergStaticTableProvider::try_new_from_table(table)
             .await
             .map_err(|error| DataFusionError::External(Box::new(error)))?;
-        let physical_schema = iceberg.schema();
+        let physical_schema = promote_utf8_to_view(&iceberg.schema());
         Ok(Self {
             iceberg,
+            cached_snapshot,
             time_axis,
             hot_files,
             objects,
@@ -1606,6 +1916,7 @@ impl OracleTableProvider {
             table: table_name,
             live: live.map(std::sync::OnceLock::from).unwrap_or_default(),
             planned: std::sync::Mutex::new(None),
+            last_scan_bytes: std::sync::atomic::AtomicU64::new(0),
         })
     }
 }
@@ -1681,13 +1992,17 @@ impl OracleTableProvider {
         {
             return Ok(Arc::clone(files));
         }
-        let published = self.iceberg.scan(state, None, filters, None).await?;
-        let published = published
-            .downcast_ref::<IcebergTableScan>()
-            .ok_or_else(|| {
-                DataFusionError::Plan("Oracle requires the pinned IcebergTableScan".to_owned())
-            })?;
-        let mut files = published_files(published, state.config().target_partitions()).await?;
+        let mut files = if let Some(snapshot) = &self.cached_snapshot {
+            cached_published_files(snapshot, &self.physical_schema, filters)?
+        } else {
+            let published = self.iceberg.scan(state, None, filters, None).await?;
+            let published = published
+                .downcast_ref::<IcebergTableScan>()
+                .ok_or_else(|| {
+                    DataFusionError::Plan("Oracle requires the pinned IcebergTableScan".to_owned())
+                })?;
+            published_files(published, state.config().target_partitions()).await?
+        };
         files.extend(self.hot_files.iter().cloned());
         let pushed = crate::scan_sizing::ScanScope {
             columns: Vec::new(),
@@ -1776,6 +2091,8 @@ impl OracleTableProvider {
                 |total, size| async move { total.plus(size) },
             )
             .await;
+        self.last_scan_bytes
+            .store(persisted.bytes, std::sync::atomic::Ordering::Relaxed);
         let live = self.live.get().map_or(0, |live| {
             live.routes
                 .iter()
@@ -1800,13 +2117,23 @@ impl OracleTableProvider {
         files: &[HotFileSource],
         sizer: &crate::scan_sizing::ScanSizer<'_>,
     ) -> Vec<bool> {
+        let time_column = self.time_axis.column();
+        if !sizer.prunes_column(time_column)
+            || !files.iter().any(|file| {
+                matches!(
+                    file.event_time,
+                    crate::catalog::event_time::EventTimeStatistics::Bounded { .. }
+                )
+            })
+        {
+            return vec![true; files.len()];
+        }
+        let unknown = Arc::new(Statistics::new_unknown(&self.physical_schema));
         let statistics: Vec<_> = files
             .iter()
             .map(|file| {
-                Arc::new(
-                    file.statistics(&self.physical_schema, Some(self.time_axis.column()))
-                        .unwrap_or_else(|| Statistics::new_unknown(&self.physical_schema)),
-                )
+                file.statistics(&self.physical_schema, Some(time_column))
+                    .map_or_else(|| Arc::clone(&unknown), Arc::new)
             })
             .collect();
         sizer.keep(&statistics, files.len())
@@ -1833,14 +2160,21 @@ impl OracleTableProvider {
         let options = state.config().options();
         let planned = self.planned_files(state, filters).await?;
         let objects = HotObjects::Warehouse(Arc::clone(&self.objects));
+        let cache_writes = self.objects.storage().data_cache().is_none_or(|cache| {
+            let sized = self
+                .last_scan_bytes
+                .load(std::sync::atomic::Ordering::Relaxed);
+            sized <= cache.limit_bytes()
+        });
         // Vortex files have no row groups, so the scan takes every partition
         // the session targets, as a Parquet scan does when a footer was not
         // read.
         hot_file_scan(
-            super::vortex_scan::vortex_source(
+            super::vortex_scan::vortex_source_with_cache_writes(
                 &objects,
                 self.context.data_tenant_id,
                 required_schema,
+                cache_writes,
             ),
             planned.files.clone(),
             &objects,
@@ -2136,6 +2470,37 @@ pub(super) fn project_plan_by_name(
 ///
 /// Returns a `DataFusion` error when a required field is missing, a cast fails,
 /// or Arrow rejects the projected batch.
+/// Promotes top-level `DataType::Utf8` columns to `DataType::Utf8View` so
+/// scans, `FilterExec`, `AggregateExec`, and `SortExec` operate on
+/// inline-prefix string views without copying `StringArray` buffers.
+///
+/// [`super::query_stream::QueryIpcEncoder`] demotes `Utf8View` back to `Utf8`
+/// at the wire boundary so external callers continue to observe `Utf8`.
+pub(crate) fn promote_utf8_to_view(schema: &SchemaRef) -> SchemaRef {
+    use arrow::datatypes::{DataType, Field};
+    if !schema
+        .fields()
+        .iter()
+        .any(|field| matches!(field.data_type(), DataType::Utf8))
+    {
+        return Arc::clone(schema);
+    }
+    let fields: Vec<Field> = schema
+        .fields()
+        .iter()
+        .map(|field| {
+            if matches!(field.data_type(), DataType::Utf8) {
+                Field::new(field.name(), DataType::Utf8View, field.is_nullable())
+                    .with_metadata(field.metadata().clone())
+            } else {
+                field.as_ref().clone()
+            }
+        })
+        .collect();
+    Arc::new(Schema::new_with_metadata(fields, schema.metadata().clone()))
+}
+
+/// Projects and casts a hot/memtable batch into the target closure schema.
 pub(super) fn project_batch(
     batch: &RecordBatch,
     schema: SchemaRef,
@@ -2219,7 +2584,7 @@ pub(super) mod tests {
     ///
     /// # Panics
     /// Panics when the temporary root cannot be created.
-    fn fixture_objects() -> Arc<BifrostIcebergStorage> {
+    pub(in crate::oracle) fn fixture_objects() -> Arc<BifrostIcebergStorage> {
         warehouse_objects(&tempfile::tempdir().expect("fixture storage root").keep())
     }
 
@@ -4011,7 +4376,7 @@ pub(super) mod tests {
     /// # Panics
     /// Panics if the fixture schema, metadata, or table cannot be constructed,
     /// which would mean the fixture no longer has the shape the owner asserts.
-    fn projection_fixture_table() -> iceberg::table::Table {
+    pub(in crate::oracle) fn projection_fixture_table() -> iceberg::table::Table {
         use iceberg::spec::TableMetadataBuilder;
         use iceberg::spec::{
             FormatVersion, NestedField, PrimitiveType, Schema as IcebergSchema, SortOrder,
@@ -4155,6 +4520,7 @@ pub(super) mod tests {
         .expect("live fixture batch");
         let provider = OracleTableProvider::try_new(OracleTableInputs {
             table: projection_fixture_table(),
+            cached_snapshot: None,
             objects: fixture_objects(),
             hot_files: Vec::new(),
             context,

@@ -34,6 +34,7 @@
 //! `target/benchmarks/smoke/`; the L1 smoke is the harness test lane's.
 
 mod cases;
+mod clickbench;
 mod client_queue;
 mod flags;
 mod gateway;
@@ -143,6 +144,25 @@ async fn dispatch(arguments: &[String], root: &Path) -> u8 {
                 }
                 Err(message) => {
                     eprintln!("capacity profile: {message}");
+                    2
+                }
+            }
+        }
+        (Some("clickbench"), _) => {
+            if let Err(error) = start_benchmark() {
+                eprintln!("capacity clickbench: {error}");
+                return 2;
+            }
+            match clickbench::ClickBenchRunner::parse_args(&arguments[2..], root) {
+                Ok(runner) => match runner.run().await {
+                    Ok(code) => code,
+                    Err(message) => {
+                        eprintln!("capacity clickbench: {message}");
+                        2
+                    }
+                },
+                Err(message) => {
+                    eprintln!("capacity clickbench: {message}");
                     2
                 }
             }

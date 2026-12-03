@@ -50,6 +50,9 @@ pub struct BifrostStorage {
     /// warehouse objects; absent on a node that serves no Oracle or has a zero
     /// budget.
     data_cache: Option<Arc<RangeCache>>,
+    /// Shared Oracle metadata-memory issuer bound when Oracle caches are
+    /// attached, reused by catalog snapshot caching.
+    metadata_resources: Option<OracleMetadataResources>,
 }
 
 impl BifrostStorage {
@@ -78,6 +81,7 @@ impl BifrostStorage {
             policy,
             metadata_cache: None,
             data_cache: None,
+            metadata_resources: None,
         })
     }
 
@@ -159,7 +163,15 @@ impl BifrostStorage {
         if ranges > 0 {
             self.data_cache = Some(Arc::new(RangeCache::new(ranges, resources.clone())));
         }
+        self.metadata_resources = Some(resources.clone());
         Ok(self)
+    }
+
+    /// Returns the shared Oracle metadata-memory issuer when Oracle caches are
+    /// enabled on this storage owner.
+    #[must_use]
+    pub(crate) const fn metadata_resources(&self) -> Option<&OracleMetadataResources> {
+        self.metadata_resources.as_ref()
     }
 
     /// Returns the store every Bifrost read and write goes through.

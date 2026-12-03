@@ -52,4 +52,4 @@ mise run bench:build
 if [[ $category == verification ]]; then
   mise run bench:build:sdks
 fi
-exec target/profiling/release/capacity l1 "$category" "$@"
+exec target/profiling/dist/capacity l1 "$category" "$@"

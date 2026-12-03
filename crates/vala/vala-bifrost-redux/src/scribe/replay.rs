@@ -709,12 +709,23 @@ impl<'a> ReplayAccumulator<'a> {
             }
             return Ok(());
         }
-        let pending = self
-            .pending_batches
-            .remove(&record.batch_id)
-            .ok_or_else(|| ScribeError::Internal {
+        let Some(pending) = self.pending_batches.remove(&record.batch_id) else {
+            // A batch whose SLICE records lived in an older WAL segment that was
+            // retired after sealing can leave its terminal COMMIT in the next
+            // surviving segment. When the shard's manifest watermark already
+            // covers `record.lsn`, every slice of that batch is durably sealed
+            // and the orphan COMMIT is safe to skip.
+            if self
+                .sealed_lsn_map
+                .values()
+                .any(|sealed| record.lsn <= *sealed)
+            {
+                return Ok(());
+            }
+            return Err(ScribeError::Internal {
                 detail: "WAL v8 COMMIT has no preceding complete slice set".to_owned(),
-            })?;
+            });
+        };
         validate_pending_batch(&pending, record, &identity)?;
         let pending_bytes = pending.memory_bytes()?;
         self.transfer_pending_to_completed(pending_bytes)?;

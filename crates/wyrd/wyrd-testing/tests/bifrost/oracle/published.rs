@@ -1494,10 +1494,14 @@ async fn prove_late_failures(
     suffix: &impl Display,
     invalid_json: &WyrdProblem,
 ) -> Result<(), JourneyError> {
+    let batch_size = vala_bifrost_redux::resources::ORACLE_BATCH_SIZE as u64;
+    let interactive_rows = i64::try_from(batch_size + 2_000).expect("interactive row count");
+    let analytical_cutoff = batch_size * 2;
+    let analytical_delivered = analytical_cutoff * 2;
     let interactive = format!("variant_late_one_{suffix}");
     cluster.register_table(PEER_SCRIBE, &interactive).await?;
     cluster
-        .ingest_rows(PEER_SCRIBE, &interactive, 0, 10_000, 3)
+        .ingest_rows(PEER_SCRIBE, &interactive, 0, interactive_rows, 3)
         .await?;
     let analytical = format!("variant_late_two_{suffix}");
     cluster.register_table(PEER_SCRIBE, &analytical).await?;
@@ -1522,30 +1526,32 @@ async fn prove_late_failures(
             "Interactive late invalid JSON",
             QueryClass::Interactive,
             late(
-                "parse_json(CASE WHEN id < 8192 THEN '1' ELSE '{bad' END)",
+                &format!("parse_json(CASE WHEN id < {batch_size} THEN '1' ELSE '{{bad' END)"),
                 &interactive,
             ),
-            8192,
+            batch_size,
             invalid_json,
         ),
         (
             "Analytical late invalid JSON",
             QueryClass::Analytical,
             late(
-                "parse_json(CASE WHEN id < 36864 THEN '1' ELSE '{bad' END)",
+                &format!(
+                    "parse_json(CASE WHEN id < {analytical_cutoff} THEN '1' ELSE '{{bad' END)"
+                ),
                 &sorted,
             ),
-            73728,
+            analytical_delivered,
             invalid_json,
         ),
         (
             "Interactive late cast failure",
             QueryClass::Interactive,
             late(
-                "CAST(CASE WHEN id < 8192 THEN '1' ELSE 'x' END AS BIGINT)",
+                &format!("CAST(CASE WHEN id < {batch_size} THEN '1' ELSE 'x' END AS BIGINT)"),
                 &interactive,
             ),
-            8192,
+            batch_size,
             &generic,
         ),
     ] {

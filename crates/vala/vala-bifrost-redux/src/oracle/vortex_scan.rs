@@ -125,6 +125,11 @@ struct CachedSegments {
     cache: Arc<RangeCache>,
     /// The object's path in the cache.
     path: Path,
+    /// Whether misses should admit newly read segments into `cache`.
+    ///
+    /// Bulk scans larger than `cache.limit_bytes()` set this to `false` so
+    /// they still benefit from hot cached segments without evicting them.
+    cache_writes: bool,
 }
 
 #[async_trait::async_trait]
@@ -142,18 +147,18 @@ impl SegmentCache for CachedSegments {
             .map(|(bytes, alignment)| ByteBuffer::from(bytes).aligned(Alignment::new(alignment))))
     }
 
-    /// Caches a charged copy of segment `id` at its alignment.
+    /// Caches segment `id` at its alignment when `cache_writes` is enabled,
+    /// transferring ownership without copying when the buffer is uniquely
+    /// owned and aligned.
     ///
     /// # Errors
     ///
-    /// Never fails; a copy the Oracle memory root refuses is not cached.
+    /// Never fails; a segment refused by the cache ceiling or Oracle memory
+    /// root is left uncached.
     async fn put(&self, id: SegmentId, buffer: ByteBuffer) -> VortexResult<()> {
-        self.cache.put_segment(
-            &self.path,
-            *id,
-            buffer.as_slice(),
-            usize::from(buffer.alignment()),
-        );
+        if self.cache_writes {
+            self.cache.put_segment_buffer(&self.path, *id, buffer);
+        }
         Ok(())
     }
 }
@@ -166,6 +171,8 @@ struct TenantVortexReaderFactory {
     /// The node's byte cache, for warehouse objects only: a staged scratch
     /// path can be reused, so staged scans read uncached.
     ranges: Option<Arc<RangeCache>>,
+    /// Whether newly read segments should be admitted into `ranges`.
+    cache_writes: bool,
     /// Authenticated tenant every seal must name.
     tenant: DataTenantId,
 }
@@ -207,6 +214,7 @@ impl VortexReaderFactory for TenantVortexReaderFactory {
         Some(Arc::new(CachedSegments {
             cache: Arc::clone(cache),
             path: file.path().clone(),
+            cache_writes: self.cache_writes,
         }))
     }
 
@@ -270,10 +278,25 @@ pub(super) fn vortex_source(
     tenant: DataTenantId,
     schema: &SchemaRef,
 ) -> Arc<dyn FileSource> {
+    vortex_source_with_cache_writes(objects, tenant, schema, true)
+}
+
+/// Like [`vortex_source`], with explicit control over whether warehouse
+/// segment cache misses are admitted into the node's [`RangeCache`].
+///
+/// Bulk scans whose estimated read size exceeds the cache ceiling pass
+/// `cache_writes = false` so they still read hot cached segments without
+/// evicting them.
+pub(super) fn vortex_source_with_cache_writes(
+    objects: &HotObjects,
+    tenant: DataTenantId,
+    schema: &SchemaRef,
+    cache_writes: bool,
+) -> Arc<dyn FileSource> {
     let session = bifrost_session(laned_vortex_runtime());
     let source = VortexSource::new(TableSchema::from(Arc::clone(schema)), session.clone())
         .with_projection_pushdown(true);
-    tenant_reads(source, &session, objects, tenant)
+    tenant_reads(source, &session, objects, tenant, cache_writes)
 }
 
 /// The codec that carries a Vortex file scan in a distributed stage plan.
@@ -303,6 +326,7 @@ pub(super) fn bind_warehouse_source(
         &bifrost_session(laned_vortex_runtime()),
         &HotObjects::Warehouse(Arc::clone(storage)),
         tenant,
+        true,
     )
 }
 
@@ -314,6 +338,7 @@ fn tenant_reads(
     session: &VortexSession,
     objects: &HotObjects,
     tenant: DataTenantId,
+    cache_writes: bool,
 ) -> Arc<dyn FileSource> {
     let (store, cache, ranges) = match objects {
         HotObjects::Warehouse(storage) => (
@@ -330,6 +355,7 @@ fn tenant_reads(
     let factory = TenantVortexReaderFactory {
         store,
         ranges,
+        cache_writes,
         tenant,
     };
     let source = source
@@ -386,6 +412,7 @@ pub(super) async fn cache_footer(
         options = options.with_segment_cache(Arc::new(CachedSegments {
             cache: Arc::clone(ranges),
             path: meta.location.clone(),
+            cache_writes: true,
         }));
     }
     let open = |options: vortex::file::VortexOpenOptions| async move {
@@ -859,7 +886,11 @@ pub(crate) mod tests {
         for id in 0..8 {
             cache.put_segment(&path, id, &[1; 8], 8);
         }
-        let segments = CachedSegments { cache, path };
+        let segments = CachedSegments {
+            cache,
+            path,
+            cache_writes: true,
+        };
         let mut waiting: Vec<_> = (0..7).map(|id| segments.get(SegmentId::from(id))).collect();
         for lookup in &mut waiting {
             assert!(
@@ -1106,5 +1137,55 @@ pub(crate) mod tests {
                 .await;
             assert_eq!(texts(&names), [vec![Some(format!("span-{trace}"))]]);
         }
+    }
+
+    /// A bulk scan with `cache_writes = false` must still read hot segments
+    /// from [`RangeCache`] while refusing to insert new segments or evict hot
+    /// entries.
+    #[tokio::test]
+    async fn cached_segments_scan_resistance_preserves_hot_segments() {
+        let cache = Arc::new(RangeCache::new(
+            1_024,
+            crate::resources::OracleResources::for_test().metadata(),
+        ));
+        let path = Path::from("tenant/spans/hot.vortex");
+        let hot_writer = CachedSegments {
+            cache: Arc::clone(&cache),
+            path: path.clone(),
+            cache_writes: true,
+        };
+        hot_writer
+            .put(SegmentId::from(1), ByteBuffer::copy_from(vec![7_u8; 512]))
+            .await
+            .expect("hot segment put");
+
+        let bulk_reader = CachedSegments {
+            cache: Arc::clone(&cache),
+            path: path.clone(),
+            cache_writes: false,
+        };
+        // Bulk scan still benefits from hot cached segment 1.
+        let hit = bulk_reader
+            .get(SegmentId::from(1))
+            .await
+            .expect("hot get")
+            .expect("hot segment must hit");
+        assert_eq!(hit.as_slice(), &[7_u8; 512]);
+
+        // Bulk scan writes many segments exceeding cache limit; none are admitted.
+        for seg in 2..10_u32 {
+            bulk_reader
+                .put(SegmentId::from(seg), ByteBuffer::copy_from(vec![9_u8; 512]))
+                .await
+                .expect("bulk put");
+        }
+        assert!(
+            cache.peek_segment(&path, 2).is_none(),
+            "bulk scan with cache_writes=false must not insert into RangeCache"
+        );
+        assert!(
+            cache.peek_segment(&path, 1).is_some(),
+            "bulk scan with cache_writes=false must not evict hot segments"
+        );
     }
 }

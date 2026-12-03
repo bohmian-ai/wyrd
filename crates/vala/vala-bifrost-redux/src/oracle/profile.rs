@@ -134,7 +134,7 @@ impl QueryProfile {
     /// Folds one operator's metrics and then its children's.
     fn fold_plan(plan: &dyn ExecutionPlan, events: &mut BTreeMap<String, ProfileValue>) {
         if let Some(metrics) = plan.metrics() {
-            ProfileValue::fold(plan.name(), &metrics.aggregate_by_name(), events);
+            ProfileValue::fold(plan.name(), &metrics, events);
         }
         for child in plan.children() {
             Self::fold_plan(child.as_ref(), events);

@@ -26,6 +26,18 @@ pub const BIFROST_ROW_GROUP_TARGET_BYTES: usize = 128 * 1024 * 1024;
 /// while low-cardinality columns still fit their dictionaries.
 const BIFROST_DICTIONARY_PAGE_BYTES: usize = 256 * 1024;
 
+/// Encoded byte target at which a Bifrost writer closes a Parquet data page.
+///
+/// 1 MiB pages keep ZSTD compression ratio high and minimize per-page
+/// decompression and decode overhead on wide analytical scans.
+const BIFROST_DATA_PAGE_SIZE_BYTES: usize = 1024 * 1024;
+
+/// Maximum rows packed into one Parquet data page before closing it.
+///
+/// Matches parquet-rs's 20,000-row default so full-column analytical scans
+/// avoid excessive page framing overhead while keeping Page Index granularity.
+const BIFROST_DATA_PAGE_ROW_COUNT_LIMIT: usize = 20_000;
+
 /// Target false-positive probability of every Bifrost Bloom filter.
 pub(crate) const BLOOM_FPP: f64 = 0.01;
 
@@ -155,6 +167,8 @@ fn recipe_builder(time_column: &str, bloom_columns: &[String]) -> WriterProperti
             ZstdLevel::try_new(3).expect("zstd level 3 is valid"),
         ))
         .set_max_row_group_bytes(Some(BIFROST_ROW_GROUP_TARGET_BYTES))
+        .set_data_page_size_limit(BIFROST_DATA_PAGE_SIZE_BYTES)
+        .set_data_page_row_count_limit(BIFROST_DATA_PAGE_ROW_COUNT_LIMIT)
         .set_dictionary_enabled(true)
         .set_dictionary_page_size_limit(BIFROST_DICTIONARY_PAGE_BYTES)
         .set_column_dictionary_enabled(ColumnPath::from(time_column), false)
@@ -269,11 +283,11 @@ mod tests {
         );
         assert_eq!(
             properties.data_page_size_limit(),
-            parquet::file::properties::DEFAULT_PAGE_SIZE
+            BIFROST_DATA_PAGE_SIZE_BYTES
         );
         assert_eq!(
             properties.data_page_row_count_limit(),
-            parquet::file::properties::DEFAULT_DATA_PAGE_ROW_COUNT_LIMIT
+            BIFROST_DATA_PAGE_ROW_COUNT_LIMIT
         );
         assert!(!properties.dictionary_enabled(&timestamp));
         assert_eq!(

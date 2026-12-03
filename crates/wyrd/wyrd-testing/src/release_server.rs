@@ -165,8 +165,10 @@ const SETUP_CONCURRENCY: usize = 16;
 ///
 /// Dropping it kills the process; [`LocalServer::stop`] is the clean exit.
 pub struct LocalServer {
-    /// Working directory holding the store, `.wyrd/` state, and the log.
+    /// Working directory holding `.wyrd/` state, the log, and the default store.
     root: TempDir,
+    /// Optional caller-owned persistent store directory that survives server drop.
+    storage_override: Option<PathBuf>,
     /// The serving process until it is reaped.
     child: Option<Child>,
     /// The machine the process runs on.
@@ -206,8 +208,60 @@ impl LocalServer {
     /// `setup`'s stderr file kept. Rows `migrate` and the finished `setup`s
     /// wrote stay in the database; a retry starts from a fresh database.
     pub async fn start(binary: &Path, tenants: &[&str], env: &[(&str, &str)]) -> Result<Self> {
+        Self::start_inner(binary, None, tenants, env).await
+    }
+
+    /// Like [`Self::start`], but publishes into caller-owned `storage_dir`
+    /// instead of a temporary directory so the published object store survives
+    /// after the server stops.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::start`].
+    pub async fn start_with_storage(
+        binary: &Path,
+        storage_dir: PathBuf,
+        tenants: &[&str],
+        env: &[(&str, &str)],
+    ) -> Result<Self> {
+        Self::start_inner(binary, Some(storage_dir), tenants, env).await
+    }
+
+    /// Serves `binary` against a pre-populated `storage_dir` and already-migrated
+    /// database using a previously provisioned `api_key`, keeping a fresh
+    /// temporary working directory for logs and WAL.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the server cannot spawn, exits, or never becomes
+    /// ready.
+    pub async fn start_reusing_storage(
+        binary: &Path,
+        storage_dir: PathBuf,
+        api_key: SecretString,
+        env: &[(&str, &str)],
+    ) -> Result<Self> {
         let root = tempfile::Builder::new().prefix("wyrd-bench-").tempdir()?;
-        let storage = root.path().join("storage");
+        let storage_url = format!("file://{}", storage_dir.display());
+        let mut server = Self::serve(binary, root, Some(storage_dir), &storage_url, env).await?;
+        server.tenants.push(SetupTenant {
+            slug: "bench".to_owned(),
+            tenant_id: String::new(),
+            api_key,
+        });
+        Ok(server)
+    }
+
+    async fn start_inner(
+        binary: &Path,
+        storage_override: Option<PathBuf>,
+        tenants: &[&str],
+        env: &[(&str, &str)],
+    ) -> Result<Self> {
+        let root = tempfile::Builder::new().prefix("wyrd-bench-").tempdir()?;
+        let storage = storage_override
+            .clone()
+            .unwrap_or_else(|| root.path().join("storage"));
         std::fs::create_dir_all(&storage)?;
         let storage_url = format!("file://{}", storage.display());
         let workdir = root.path().to_path_buf();
@@ -218,7 +272,7 @@ impl LocalServer {
         )?
         .finish()
         .await?;
-        let mut server = Self::serve(binary, root, &storage_url, env).await?;
+        let mut server = Self::serve(binary, root, storage_override, &storage_url, env).await?;
 
         let Some((first, rest)) = tenants.split_first() else {
             return Ok(server);
@@ -276,6 +330,7 @@ impl LocalServer {
     async fn serve(
         binary: &Path,
         root: TempDir,
+        storage_override: Option<PathBuf>,
         storage_url: &str,
         env: &[(&str, &str)],
     ) -> Result<Self> {
@@ -284,6 +339,7 @@ impl LocalServer {
             host: Host::detect()?,
             child: None,
             root,
+            storage_override,
             tenants: Vec::new(),
             platform: None,
         };
@@ -383,7 +439,9 @@ impl LocalServer {
 
     /// The `file://` store the server publishes into.
     pub fn storage_dir(&self) -> PathBuf {
-        self.root.path().join("storage")
+        self.storage_override
+            .clone()
+            .unwrap_or_else(|| self.root.path().join("storage"))
     }
 
     /// The standard counters, gauges, and histogram counts of one benchmark

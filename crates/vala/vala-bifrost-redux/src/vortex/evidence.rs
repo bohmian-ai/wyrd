@@ -956,6 +956,11 @@ mod tests {
     /// `compressed_column_bytes` sums only the selected columns' segment bytes
     /// and is strictly smaller than uncompressed `column_bytes` on compressible
     /// long-text columns.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the fixture batch cannot be constructed or any byte-size
+    /// assertion fails.
     #[test]
     fn compressed_column_bytes_projects_selected_columns_only() {
         let schema = Arc::new(Schema::new(vec![

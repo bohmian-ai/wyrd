@@ -462,7 +462,12 @@ impl<'scope> ScanSizer<'scope> {
         }
         let total_bytes =
             crate::vortex::evidence::column_bytes(file.footer(), |name| self.scope.covers(name));
-        let total_compressed_bytes = if self.scope.columns.is_empty() {
+        // Keep the full projected compressed total for every surviving file
+        // rather than scaling by `kept / rows`: compressed segment sizes can
+        // vary sharply across equally populated pruning regions, so scaling by
+        // the surviving-row fraction would underestimate `RangeCache` working
+        // set size when a dense region survives.
+        let compressed_bytes = if self.scope.columns.is_empty() {
             on_disk
         } else {
             crate::vortex::evidence::compressed_column_bytes(file.footer(), |name| {
@@ -471,9 +476,6 @@ impl<'scope> ScanSizer<'scope> {
         };
         let bytes = u64::try_from(u128::from(total_bytes) * u128::from(kept) / u128::from(rows))
             .unwrap_or(u64::MAX);
-        let compressed_bytes =
-            u64::try_from(u128::from(total_compressed_bytes) * u128::from(kept) / u128::from(rows))
-                .unwrap_or(u64::MAX);
         let kept_splits = bytes.div_ceil(ORACLE_PARTITION_SCAN_BYTES).max(1);
         VortexFileSizing {
             size: ScanSize {
@@ -627,8 +629,9 @@ pub(crate) enum FilePrunedBy {
 pub(crate) struct VortexFileSizing {
     /// Estimated uncompressed bytes and kept split count for this file.
     pub(crate) size: ScanSize,
-    /// Estimated compressed segment bytes for the projected columns and
-    /// surviving rows, used to gate `RangeCache` admission.
+    /// Projected compressed segment bytes for this surviving file (not scaled
+    /// by the surviving-row fraction, since compressed sizes vary across
+    /// pruning regions), used to gate `RangeCache` admission.
     pub(crate) compressed_bytes: u64,
     /// Whether this file has at least one surviving row (or could not be
     /// pruned because its footer or filter segments were unavailable).
@@ -1201,6 +1204,11 @@ mod tests {
     /// exact [`FilePrunedBy::Bloom`] or [`FilePrunedBy::Statistics`] when
     /// filters rule out all rows, and `keep = true` with `row_groups >= 1`
     /// when rows survive.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the fixture batch cannot be constructed or any pruning or
+    /// sizing assertion fails.
     #[tokio::test]
     async fn scan_sizer_single_pass_pruning_reports_bloom_and_statistics_causes() {
         use arrow::array::{Int64Array, StringArray};
@@ -1302,5 +1310,110 @@ mod tests {
         assert_eq!(stats_pruned.size.bytes, 0);
         assert_eq!(stats_pruned.compressed_bytes, 0);
         assert_eq!(stats_pruned.pruned_by, Some(FilePrunedBy::Statistics));
+    }
+
+    /// Filtered [`ScanSizer::size_vortex_file`] keeps the full projected
+    /// `compressed_bytes` for every surviving file while still scaling the
+    /// decoded-row `size.bytes` estimate, so equally populated pruning regions
+    /// with unequal compressed sizes never underestimate `compressed_bytes`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the multi-region Vortex fixture cannot be written or opened,
+    /// or if the compressed-byte or decoded-byte assertions fail.
+    #[tokio::test]
+    async fn scan_sizer_filtered_compressed_bytes_does_not_scale_by_surviving_row_fraction() {
+        use arrow::array::{Int64Array, StringArray};
+        use arrow::datatypes::{DataType, Field, Schema};
+        use datafusion::logical_expr::{col, lit};
+
+        let field = |name: &str, data_type: DataType, id: &str| {
+            Field::new(name, data_type, false).with_metadata(std::collections::HashMap::from([(
+                crate::tables::fields::PARQUET_FIELD_ID.to_owned(),
+                id.to_owned(),
+            )]))
+        };
+        let schema = Arc::new(Schema::new(vec![
+            field("id", DataType::Int64, "1"),
+            field("payload", DataType::Utf8, "2"),
+        ]));
+
+        // Two equally populated 64-row pruning regions:
+        // - Region 0 (`id` in 0..64): trivial constant string `"a"` (tiny compressed size).
+        // - Region 1 (`id` in 64..128): 256-byte high-entropy strings (nearly all of the
+        //   compressed payload bytes).
+        let region_rows: i64 = 64;
+        let ids = Int64Array::from_iter_values(0..(region_rows * 2));
+        let mut state: u64 = 0x9e37_79b9_7f4a_7c15;
+        let mut next_ascii = || -> char {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            let idx = u8::try_from((state >> 56) % 62).expect("mod 62 fits u8");
+            match idx {
+                0..=25 => (b'a' + idx) as char,
+                26..=51 => (b'A' + (idx - 26)) as char,
+                _ => (b'0' + (idx - 52)) as char,
+            }
+        };
+        let payloads: Vec<String> = (0..(region_rows * 2))
+            .map(|row| {
+                if row < region_rows {
+                    "a".to_owned()
+                } else {
+                    (0..256).map(|_| next_ascii()).collect()
+                }
+            })
+            .collect();
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![Arc::new(ids), Arc::new(StringArray::from(payloads))],
+        )
+        .expect("batch");
+
+        let mut writer = crate::vortex::BifrostVortexWriter::try_new_with_options(
+            Vec::new(),
+            &schema,
+            "tenant/table/unequal-regions.vortex",
+            crate::vortex::VortexWriterOptions {
+                row_block_size: Some(usize::try_from(region_rows).expect("region_rows fits usize")),
+                ..Default::default()
+            },
+        )
+        .expect("open vortex writer");
+        writer.write(&batch).expect("write batch");
+        let (_, _, bytes) = writer
+            .finish(wyrd_spec::DataTenantId::new_v7(), None)
+            .expect("finish vortex file");
+        let on_disk = u64::try_from(bytes.len()).expect("size");
+        let file = crate::vortex::tests::open(bytes);
+
+        let full_projected_compressed =
+            crate::vortex::evidence::compressed_column_bytes(file.footer(), |name| {
+                name == "payload"
+            });
+        let full_projected_uncompressed =
+            crate::vortex::evidence::column_bytes(file.footer(), |name| name == "payload");
+        assert!(full_projected_compressed > 0);
+
+        // Filter selects only Region 1 (half of the rows, almost all of the compressed bytes).
+        let scope = ScanScope {
+            columns: vec!["payload".to_owned()],
+            filters: vec![col("id").gt_eq(lit(region_rows))],
+        };
+        let sized = ScanSizer::new(&scope, &schema)
+            .size_vortex_file(Some(&file), on_disk)
+            .await;
+
+        assert!(sized.keep, "region 1 must survive filter");
+        assert_eq!(
+            sized.compressed_bytes, full_projected_compressed,
+            "compressed_bytes must stay at full projected total rather than halving by surviving row fraction"
+        );
+        assert!(
+            sized.size.bytes < full_projected_uncompressed,
+            "decoded-row estimate ({}) must remain scaled separately from full uncompressed bytes ({full_projected_uncompressed})",
+            sized.size.bytes
+        );
     }
 }

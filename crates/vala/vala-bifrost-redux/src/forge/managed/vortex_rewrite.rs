@@ -6357,10 +6357,6 @@ mod tests {
         // `plan_input_bytes == 1.0× target <= 1.5× target` (single-writer
         // branch), while widened Float64 output expands past `1.5× target`.
         let target_expand = total_expand_input_bytes;
-        assert!(
-            total_expand_input_bytes <= target_expand * 3 / 2,
-            "expansion test must stay on the single-group branch"
-        );
         let policy_expand = test_policy(&expand_table, target_expand);
         let mut plan_expand = CompactionPlan::new(FileGroup::new(expand_tasks), "main", 1);
         plan_expand.file_group.executor_parallelism = 4;

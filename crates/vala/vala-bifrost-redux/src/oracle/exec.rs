@@ -1810,10 +1810,10 @@ pub(crate) struct OracleTableProvider {
     /// Single-pass per-file pruning result produced by [`Self::scan_size`]
     /// and consumed by [`Self::persisted_input`], keyed by the pushed filters.
     pruned: std::sync::Mutex<Option<(Vec<Expr>, PrePrunedPlan)>>,
-    /// Persisted compressed segment bytes sized by [`Self::scan_size`] for the
-    /// projected columns and surviving rows, used by [`Self::persisted_input`]
-    /// to disable `RangeCache` writes only when the compressed working set
-    /// exceeds the cache ceiling.
+    /// Persisted projected compressed segment bytes sized by [`Self::scan_size`]
+    /// across surviving files, used by [`Self::persisted_input`] to disable
+    /// `RangeCache` writes only when the compressed working set exceeds the
+    /// cache ceiling.
     last_scan_compressed_bytes: std::sync::atomic::AtomicU64,
 }
 
@@ -1849,7 +1849,7 @@ pub(super) fn vortex_scan_concurrency(
     if planned_partitions >= effective_partitions {
         1
     } else {
-        (effective_partitions / planned_partitions).clamp(2, 4)
+        (effective_partitions / planned_partitions).clamp(1, 4)
     }
 }
 
@@ -5401,7 +5401,11 @@ pub(super) mod tests {
     /// repartitioning already fans out across `effective_partitions` (avoiding
     /// 2×–4× pipeline over-subscription on compacted files), and enables
     /// bounded intra-file concurrency only when files stay unsplit below
-    /// `repartition_file_min_size`.
+    /// `repartition_file_min_size` without oversubscribing `effective_partitions`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if any concurrency expectation fails.
     #[test]
     fn vortex_scan_concurrency_avoids_oversubscription_on_repartitioned_scans() {
         let make_files = |count: usize, size_bytes: usize| -> Vec<HotFileSource> {
@@ -5437,15 +5441,23 @@ pub(super) mod tests {
 
         // Below repartition_file_min_size with more effective partitions than
         // files: DataFusion keeps 1 partition per file, so bounded intra-file
-        // concurrency (2..=4) fills unused cores.
+        // concurrency (1..=4) fills unused cores without oversubscribing.
         assert_eq!(vortex_scan_concurrency(&single_small, 4, min_split), 4);
         let two_small = make_files(2, 256 * 1024);
         assert_eq!(vortex_scan_concurrency(&two_small, 4, min_split), 2);
+        // 3 small files on 4 effective partitions: 4 / 3 == 1, avoiding 6
+        // oversubscribed pipelines.
+        let three_small = make_files(3, 256 * 1024);
+        assert_eq!(vortex_scan_concurrency(&three_small, 4, min_split), 1);
         assert_eq!(vortex_scan_concurrency(&[], 16, min_split), 1);
     }
 
     /// `should_admit_range_cache_writes` gates `RangeCache` admission on
     /// projected compressed segment bytes rather than uncompressed bytes.
+    ///
+    /// # Panics
+    ///
+    /// Panics if any `RangeCache` write-gate assertion fails.
     #[test]
     fn range_cache_write_gate_uses_compressed_projected_bytes() {
         let limit_4gib = 4 * 1024 * 1024 * 1024;

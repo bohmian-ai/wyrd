@@ -435,12 +435,16 @@ impl ClickBenchRunner {
         let binary = wyrd_capacity::capacity::release_binary()
             .map_err(|error| format!("locate release wyrd-server binary: {error}"))?;
 
-        // Under `--tuned`, keep Vortex's default `Balanced` compression preset
+        // Under `--tuned`, pin Vortex to the `Balanced` compression preset
         // (which exempts sort keys and Bloom columns from Zstd and uses small
         // 1024-row Zstd frames only on long text) so compacted working sets stay
-        // compact, while setting `LZ4_RAW` for Parquet runs.
+        // compact regardless of parent environment variables, while setting
+        // `LZ4_RAW` for Parquet runs.
         let server_env: &[(&str, &str)] = if self.config.tuned {
-            &[("WYRD_BIFROST_PARQUET_COMPRESSION", "lz4_raw")]
+            &[
+                ("WYRD_BIFROST_PARQUET_COMPRESSION", "lz4_raw"),
+                ("WYRD_BIFROST_VORTEX_COMPRESSION", "balanced"),
+            ]
         } else {
             &[]
         };

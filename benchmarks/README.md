@@ -48,7 +48,7 @@ and staged Variant filters), every `ui-sql` page, and the
 
 - `--list-cases` prints every exact selector with its family and its
   routine or targeted status from the registry file the driver compiles in,
-  `crates/wyrd/wyrd-testing/src/bin/capacity/cases.tsv`, and builds and runs
+  `crates/wyrd/wyrd-capacity/src/bin/capacity/cases.tsv`, and builds and runs
   nothing.
 - `--cases <id>[,<id>...]` runs exactly those cases in the given order. A
   Bifrost id that recurs across families takes its family:

@@ -49,6 +49,7 @@ path = "tests/gateway/main.rs"
 
 [dependencies]
 wyrd-benchmark = { workspace = true, features = ["bench"] }
+wyrd-capacity = { workspace = true }
 # A normal edge, unlike every other member's dev-only one: the Python
 # `testing` extension and the TypeScript testing addon reach the hack only
 # through this harness, so their builds reuse the Rust test builds' third-party
@@ -151,14 +152,6 @@ rmcp = { workspace = true, features = [
     "client",
     "transport-streamable-http-client-reqwest",
 ] }
-
-# The opt-in benchmark experiments. Run only through `mise run benchmark:l1:*`
-# and `mise run bench:l2:*`; only their unit tests run in a lane, with the
-# crate's other tests, and their sweep smoke in `test:benchmark:l1`.
-[[bin]]
-name = "capacity"
-path = "src/bin/capacity/main.rs"
-bench = false
 
 [lints]
 workspace = true

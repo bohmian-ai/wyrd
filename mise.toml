@@ -555,7 +555,7 @@ run = "cargo nextest run --locked -p wyrd-testing --test oracle -P journey --run
 
 [tasks."bench:build"]
 hide = true
-description = "Builds the dist-profile wyrd-server and the capacity benchmark driver with frame pointers (and x86-64-v3 on Linux x86_64) into target/profiling/dist for the benchmark:l1 sweeps, ClickBench, and bench:l2 experiments. The server builds alone with only its `bench` feature (the benchmark recorder, timings, heap sampler, and Scribe control), so the driver's test-support features never unify into the measured binary."
+description = "Builds the dist-profile wyrd-server and the capacity benchmark driver with frame pointers (and x86-64-v3 on Linux x86_64) into target/profiling/dist in one uniform cargo build for the benchmark:l1 sweeps, ClickBench, and bench:l2 experiments. wyrd-capacity has zero dependency on wyrd-server, vala-bifrost-redux, or any test-support feature, so building both binaries together never unifies test-support features into the measured server binary and compiles wyrd-server / vala-bifrost-redux strictly once."
 run = """
 flags="-C force-frame-pointers=yes"
 if [ "$(uname -s)" = "Linux" ] && [ "$(uname -m)" = "x86_64" ]; then
@@ -564,8 +564,7 @@ fi
 export RUSTFLAGS="$flags"
 export CARGO_PROFILE_DIST_DEBUG="line-tables-only"
 export CARGO_PROFILE_DIST_STRIP="none"
-cargo build --locked --profile dist -p wyrd-server --bin wyrd-server --features bench --target-dir target/profiling
-cargo build --locked --profile dist -p wyrd-testing --bin capacity --target-dir target/profiling
+cargo build --locked --profile dist -p wyrd-server --bin wyrd-server --features bench -p wyrd-capacity --bin capacity --target-dir target/profiling
 """
 
 [tasks."bench:build:sdks"]
@@ -579,7 +578,7 @@ run = [
 
 [tasks."bench:results"]
 description = "Writes every recorded benchmark run under benchmarks/history/ (the benchmark-records worktree) into one self-contained HTML page at target/benchmarks/results.html: each experiment's question, method, results and verdict, and its runs in chronological order with a history chart per metric and step and a side-by-side comparison of chosen runs. Reads only the records; runs no benchmark."
-run = "cargo run --locked --quiet -p wyrd-testing --bin capacity -- results"
+run = "cargo run --locked --quiet -p wyrd-capacity --bin capacity -- results"
 
 [tasks."bench:smoke"]
 description = "Smoke of every L2 benchmark plan: `capacity l2 <engine> --smoke` for Bifrost, Verification and Gateway, each under its own fresh Postgres. A smoke runs the normal command's whole workflow (fixture loading and publication waits, capacity/overload/recovery, measured stop, drain, exact reconciliation, judgment, record, timing evidence and report) at smoke-scale fixtures with one 3 s warmup and one 36 s repetition, within a 15 min budget. A smoke judges no criterion: readings, errors and target misses are recorded beside inapplicable criteria, so it is VALID, or INVALID when the measurement itself is broken. Records `mode: smoke` under target/benchmarks/smoke/, never benchmarks/history/, and is never a calibration. The L1 sweep smoke is the test:benchmark:l1 harness lane. Exits 0 only when every smoke exits 0, else 2. Opt-in; part of no gate, CI or verify lane."
@@ -617,7 +616,7 @@ run = "scripts/postgres/with-test-postgres.sh -- target/profiling/dist/capacity 
 description = "Harness lane for the L1 sweep path: one smoke-scale case per category (Bifrost reads, Bifrost writes, Verification, Gateway) runs through the real supervisor, PostgreSQL wrapper and records, and each must be VALID, keep its case record and summary row, and leave no Compose resource or storage behind; the four run one at a time, each case with its own fresh PostgreSQL project. Checks the workflow, never performance; needs Docker and is part of no gate or CI lane."
 depends = ["bench:build"]
 env = { CARGO_PROFILE_RELEASE_DEBUG = "line-tables-only", RUSTFLAGS = "-C force-frame-pointers=yes" }
-run = "cargo nextest run --locked --release --target-dir target/profiling -p wyrd-testing --bin capacity --run-ignored=only --test-threads 1 -E 'test(/^tests::pg_tests::l1_smoke_/)'"
+run = "cargo nextest run --locked --release --target-dir target/profiling -p wyrd-capacity --bin capacity --run-ignored=only --test-threads 1 -E 'test(/^tests::pg_tests::l1_smoke_/)'"
 
 [tasks."bench:l2:bifrost"]
 description = "Level 2 Bifrost `competing` (120 s warmup, 3 x 360 s, 20-30 min): every repetition runs capacity, overload and recovery over the 100M-row Parquet fixture with Forge compaction, open-loop 50/30/20 spans/logs/native ingest at 70% of the mixed capacity calibrated from the newest compatible schema-3 writes-parquet record in benchmarks/history/bifrost/writes-parquet/ (INVALID without one; L1 case-protocol records never calibrate it) times --server-cores (default 8), mixed queries offered open loop at 12/s with at most 32 in flight, a full query queue, and three client-queue lanes. Opt-in benchmark experiment; part of no gate, CI or verify lane. Builds the release wyrd-server and capacity driver with frame pointers into target/profiling before the experiment clock starts, `--smoke` runs the same plan at smoke scale instead (see bench:smoke), then runs under a fresh repository Postgres on the whole host (macOS arm64, Linux x86_64, Linux arm64) with a file:// store. Exits 0 (VALID) or 2 (INVALID: a busy host, dirty source unless --allow-dirty, overrun, unresolved evidence, or a correctness or integrity criterion failing in any repetition); performance targets are reported as met, missed or unsettled and never change the exit. Appends one schema-3 record under benchmarks/history/<engine>/<experiment>/ (the benchmark-records worktree; a --steps, --profile or --allow-dirty run under target/benchmarks/ instead) and prints its report; raw artifacts stay under target/benchmarks/. `--profile` adds optional samply CPU captures and per-step server heap profiles, `--steps a,b` runs a declared subset that records its omissions. See benchmarks/README.md."

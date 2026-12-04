@@ -1,7 +1,7 @@
 # benchmarks
 
 Benchmarks are opt-in experiments run by the `capacity` harness in
-`crates/wyrd/wyrd-testing`. [README.md](README.md) owns the commands, flags,
+`crates/wyrd/wyrd-capacity`. [README.md](README.md) owns the commands, flags,
 records, and readers. These rules keep every run and every reading the same,
 whoever runs it.
 

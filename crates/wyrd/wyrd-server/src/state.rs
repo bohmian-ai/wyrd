@@ -916,6 +916,13 @@ impl Scribe {
         &self.ingest
     }
 
+    /// Borrows the Bifrost Iceberg catalog owned by this Scribe runtime.
+    #[cfg(feature = "bench")]
+    #[must_use]
+    pub(crate) fn catalog(&self) -> &Arc<BifrostCatalog> {
+        &self.catalog
+    }
+
     /// Borrows the request-local governed Scribe fragment follower.
     #[must_use]
     pub const fn fragment_follower(&self) -> &Arc<PhysicalPlanFollower<ScribeTailResolver>> {

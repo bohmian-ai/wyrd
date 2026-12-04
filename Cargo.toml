@@ -68,6 +68,7 @@ wyrd-gateway = { path = "crates/wyrd/wyrd-gateway", version = "0.4.2" }
 wyrd-kms = { path = "crates/wyrd/wyrd-kms" }
 wyrd-storage = { path = "crates/wyrd/wyrd-storage" }
 wyrd-server = { path = "crates/wyrd/wyrd-server" }
+wyrd-capacity = { path = "crates/wyrd/wyrd-capacity" }
 wyrd-testing = { path = "crates/wyrd/wyrd-testing" }
 wyrd-tonic = { path = "crates/wyrd/wyrd-tonic", version = "0.4.2" }
 wyrd-tls = { path = "crates/shared/wyrd-tls", version = "0.4.2" }

@@ -11784,6 +11784,54 @@ dependencies = [
 ]
 
 [[package]]
+name = "wyrd-capacity"
+version = "0.4.2"
+dependencies = [
+ "arrow",
+ "async-stream",
+ "async-trait",
+ "axum",
+ "bohmian-parquet-variant-compute",
+ "bytes",
+ "chrono",
+ "clap",
+ "datafusion",
+ "flate2",
+ "futures-util",
+ "hdrhistogram",
+ "hex",
+ "http",
+ "metrics",
+ "metrics-exporter-prometheus",
+ "num-traits",
+ "parquet",
+ "rand 0.9.5",
+ "reqwest 0.13.4",
+ "secrecy",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "sqlx",
+ "sysinfo",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "tracing-subscriber",
+ "url",
+ "uuid",
+ "wiremock",
+ "wyrd-benchmark",
+ "wyrd-client",
+ "wyrd-queue",
+ "wyrd-spec",
+ "wyrd-tls",
+ "wyrd-tonic",
+ "wyrd-types",
+]
+
+[[package]]
 name = "wyrd-cards"
 version = "0.4.2"
 dependencies = [
@@ -12702,6 +12750,7 @@ dependencies = [
  "wyrd-auth-oidc",
  "wyrd-auth-verify",
  "wyrd-benchmark",
+ "wyrd-capacity",
  "wyrd-client",
  "wyrd-crypt",
  "wyrd-dev-fixtures",

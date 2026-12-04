@@ -21,10 +21,14 @@ use iceberg::transaction::{ApplyTransactionAction as _, Transaction};
 use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
 use utoipa_axum::router::OpenApiRouter;
-use vala_bifrost_redux::catalog::{BifrostCatalog, TableRef, TenantTableBinding};
+use vala_bifrost_redux::catalog::{
+    BIFROST_CATALOG_NAME, BifrostCatalog, TableRef, TenantTableBinding,
+};
 use vala_bifrost_redux::contracts::ScribeError;
+use vala_bifrost_redux::forge::{ForgeCommitNotice, ForgeTableKey, ForgeTableSettings};
 use vala_bifrost_redux::namespaces::BifrostNamespace;
 use vala_bifrost_redux::scribe::ScribeImpl;
+use vala_sql::row_types::forge_tasks::ForgeTaskTableIdentity;
 use wyrd_auth::platform_authz::{PLATFORM_TENANTS_RESOURCE, PlatformAuthorization};
 use wyrd_runtime::Permission;
 use wyrd_spec::DataTenantId;
@@ -315,7 +319,8 @@ async fn enable_compaction(
         }));
     }
     let tx = Transaction::new(&table);
-    tx.update_table_properties()
+    let updated = tx
+        .update_table_properties()
         .set(ENABLE_COMPACTION.to_owned(), "true".to_owned())
         .set(
             TRIGGER_SNAPSHOT_COUNT.to_owned(),
@@ -326,11 +331,74 @@ async fn enable_compaction(
         .commit_once(iceberg.as_ref())
         .await
         .map_err(|error| internal_failure("commit compaction property update", &error))?;
+    notify_forge_compaction_enabled(
+        &state,
+        request.tenant_id,
+        namespace,
+        &request.table,
+        &updated,
+    );
     Ok(Json(EnableCompactionResponse {
         skipped: false,
         before_snapshot_id,
         before_data_files,
     }))
+}
+
+/// Immediately wakes the local Forge leader after compaction is enabled on a
+/// benchmark table so compaction starts without waiting for the cold-table
+/// sweep interval.
+fn notify_forge_compaction_enabled(
+    state: &AppState,
+    tenant: DataTenantId,
+    namespace: BifrostNamespace,
+    table_name: &str,
+    updated: &iceberg::table::Table,
+) {
+    let Some(forge) = state.forge_handle() else {
+        return;
+    };
+    let Some(term) = forge.held_leader_term() else {
+        return;
+    };
+    let Some(snapshot_id) = updated.metadata().current_snapshot_id() else {
+        return;
+    };
+    let table =
+        match ForgeTaskTableIdentity::new(BIFROST_CATALOG_NAME, namespace.as_str(), table_name) {
+            Ok(table) => table,
+            Err(error) => {
+                tracing::warn!(
+                    table = %table_name,
+                    error = %error,
+                    "benchmark compaction enable could not build Forge table identity"
+                );
+                return;
+            }
+        };
+    let settings = match ForgeTableSettings::from_properties(updated.metadata().properties()) {
+        Ok(settings) => settings,
+        Err(error) => {
+            tracing::warn!(
+                table = %table_name,
+                error = %error,
+                "benchmark compaction enable could not parse Forge table settings"
+            );
+            return;
+        }
+    };
+    let notice = ForgeCommitNotice {
+        key: ForgeTableKey { tenant, table },
+        snapshot_id,
+        settings,
+    };
+    if let Err(error) = forge.accept_commit_notice(term.fencing_token(), notice) {
+        tracing::warn!(
+            table = %table_name,
+            error = %error,
+            "benchmark compaction enable could not notify Forge leader"
+        );
+    }
 }
 
 /// Inspect the current snapshot id and data-file count of one tenant Iceberg table.

@@ -10,7 +10,7 @@
 //! is requested.
 
 use std::fmt;
-use std::sync::{Arc, OnceLock, Weak};
+use std::sync::{Arc, LazyLock, OnceLock, Weak};
 use std::time::Duration;
 
 use arrow::datatypes::{DataType, Field, SchemaRef};
@@ -748,6 +748,26 @@ impl VortexReaderFactory for TenantVortexReaderFactory {
     }
 }
 
+/// Process-wide Oracle [`VortexSession`] bound to [`laned_vortex_runtime`]
+/// with [`vortex::scan::plan::partition::PartitionSession`] already registered
+/// on the parent Bifrost session.
+///
+/// Cloning this session is an O(1) `Arc` bump with zero `ArcSwap` writes;
+/// per-query tenant isolation lives on [`TenantVortexReaderFactory`] and
+/// [`OpenedFileMetadataCache`], never on the session.
+static ORACLE_VORTEX_SESSION: LazyLock<VortexSession> =
+    LazyLock::new(|| bifrost_session(laned_vortex_runtime()));
+
+/// Returns a cheap clone of the shared process-wide Oracle [`VortexSession`].
+///
+/// Every Oracle scan, distributed stage codec, and footer open shares this
+/// session rather than forking per query. No mutable per-query or per-tenant
+/// state is stored on the session.
+#[must_use]
+pub(super) fn oracle_vortex_session() -> VortexSession {
+    ORACLE_VORTEX_SESSION.clone()
+}
+
 /// The file source of a hot leaf over Vortex objects in `objects`, read as
 /// `tenant` against table `schema`.
 ///
@@ -780,7 +800,7 @@ pub(super) fn vortex_source_with_options(
     cache_writes: bool,
     scan_concurrency: Option<usize>,
 ) -> Arc<dyn FileSource> {
-    let session = bifrost_session(laned_vortex_runtime());
+    let session = oracle_vortex_session();
     let mut options = VortexTableOptions::default();
     options.scan_v2 = true;
     let mut source = VortexSource::new(TableSchema::from(Arc::clone(schema)), session.clone())
@@ -799,7 +819,7 @@ pub(super) fn vortex_source_with_options(
 /// decoded scans read with the Bifrost session and are bound to the
 /// follower's tenant reads by [`bind_warehouse_source`].
 pub(super) fn vortex_stage_codec() -> VortexPhysicalCodec {
-    VortexPhysicalCodec::new(bifrost_session(laned_vortex_runtime()))
+    VortexPhysicalCodec::new(oracle_vortex_session())
 }
 
 /// `source`, a Vortex scan a distributed stage decoded, bound to `tenant`'s
@@ -816,7 +836,7 @@ pub(super) fn bind_warehouse_source(
 ) -> Arc<dyn FileSource> {
     tenant_reads(
         source.clone(),
-        &bifrost_session(laned_vortex_runtime()),
+        &oracle_vortex_session(),
         &HotObjects::Warehouse(Arc::clone(storage)),
         tenant,
         true,
@@ -982,7 +1002,7 @@ pub(super) async fn cache_footer(
                 .downcast_ref::<CachedVortexMetadata>()
                 .map(|cached| (cached.footer().clone(), cached.metadata().cloned()))
         });
-    let session = bifrost_session(laned_vortex_runtime());
+    let session = oracle_vortex_session();
     let reads = Arc::new(StaleMarkingReads {
         inner: Arc::new(ObjectStoreReadAt::new(
             Arc::clone(store),
@@ -2640,5 +2660,97 @@ pub(crate) mod tests {
             idle,
             "dropping the final scan handle must release the shared reservation"
         );
+    }
+
+    /// `oracle_vortex_session()` returns cheap clones of one process-wide
+    /// session with `PartitionSession` pre-warmed, runs concurrent scans
+    /// cleanly without shared mutable query state, and preserves tenant
+    /// isolation across concurrent callers.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `PartitionSession` is not pre-warmed, if clones do not share
+    /// the same `PartitionSession` instance, or if concurrent scans fail or
+    /// leak across tenants.
+    #[tokio::test]
+    async fn oracle_vortex_session_reuses_prewarmed_session_across_concurrent_scans() {
+        use datafusion::datasource::physical_plan::{FileGroup, FileScanConfigBuilder};
+        use datafusion::datasource::source::DataSourceExec;
+        use datafusion::execution::object_store::ObjectStoreUrl;
+        use vortex::scan::plan::partition::PartitionSession;
+        use vortex::session::SessionExt as _;
+
+        let first = oracle_vortex_session();
+        let second = oracle_vortex_session();
+        let first_rules = first
+            .get_opt::<PartitionSession>()
+            .expect("PartitionSession must be pre-warmed on oracle_vortex_session");
+        let second_rules = second
+            .get_opt::<PartitionSession>()
+            .expect("second clone must observe the same pre-warmed PartitionSession");
+        assert!(
+            std::ptr::eq(&raw const *first_rules, &raw const *second_rules),
+            "oracle_vortex_session must share one PartitionSession instance across calls"
+        );
+
+        let batch = large_batch(1_000);
+        let bytes = Bytes::from(write_sealed(&batch, &["name"], *FIXTURE_TENANT));
+        let size = bytes.len() as u64;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let log = Arc::new(ReadLog::default());
+        let warehouse = logged_warehouse(dir.path(), &log);
+        let path = Path::from("tenant/shared_session_concurrent.vortex");
+        warehouse
+            .storage()
+            .objects()
+            .put(&path, bytes.into())
+            .await
+            .expect("put vortex file");
+
+        let other_tenant = DataTenantId::new_v7();
+        assert_ne!(other_tenant, *FIXTURE_TENANT);
+
+        let mut tasks = tokio::task::JoinSet::new();
+        for i in 0..10 {
+            let warehouse = Arc::clone(&warehouse);
+            let schema = batch.schema();
+            let path = path.to_string();
+            let tenant = if i < 8 { *FIXTURE_TENANT } else { other_tenant };
+            let expect_ok = i < 8;
+            tasks.spawn(async move {
+                let source = vortex_source_with_options(
+                    &HotObjects::Warehouse(warehouse),
+                    tenant,
+                    &schema,
+                    true,
+                    Some(1),
+                );
+                let config = FileScanConfigBuilder::new(ObjectStoreUrl::local_filesystem(), source)
+                    .with_file_group(FileGroup::new(vec![PartitionedFile::new(path, size)]))
+                    .build();
+                let plan = DataSourceExec::from_data_source(config);
+                let ctx = datafusion::prelude::SessionContext::new();
+                let result = datafusion::physical_plan::collect(plan, ctx.task_ctx()).await;
+                (expect_ok, result)
+            });
+        }
+
+        while let Some(joined) = tasks.join_next().await {
+            let (expect_ok, result) = joined.expect("scan task did not panic");
+            if expect_ok {
+                let batches = result.expect("owning tenant concurrent scan succeeds");
+                assert_eq!(
+                    batches.iter().map(RecordBatch::num_rows).sum::<usize>(),
+                    1_000
+                );
+            } else {
+                let err = result.expect_err("foreign tenant concurrent scan must fail");
+                assert!(
+                    is_tenant_invariant_error(&err),
+                    "foreign tenant scan must fail as tenant invariant, got: {err}"
+                );
+            }
+        }
     }
 }

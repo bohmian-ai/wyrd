@@ -71,6 +71,7 @@ use vortex::layout::layouts::repartition::{RepartitionStrategy, RepartitionWrite
 use vortex::layout::layouts::zoned::writer::{ZonedLayoutOptions, ZonedStrategy};
 use vortex::layout::scan::split_by::SplitBy;
 use vortex::mask::Mask;
+use vortex::scan::plan::partition::PartitionSession;
 use vortex::session::VortexSession;
 use wyrd_spec::DataTenantId;
 use wyrd_types::variant::{is_variant, variant_storage_type};
@@ -463,7 +464,8 @@ pub enum VortexFormatError {
 
 /// The process-wide Bifrost session, built once: the default registry plus
 /// Wyrd's owned layouts, enabling only the frozen core edition and
-/// `wyrd2026.11.0` for writing. Every writer, open and scan forks it.
+/// `wyrd2026.11.0` for writing, with [`PartitionSession`] pre-warmed once so
+/// forks never lazily rebuild scan partition rules.
 ///
 /// # Panics
 ///
@@ -479,6 +481,7 @@ static PROCESS: LazyLock<VortexSession> = LazyLock::new(|| {
         .enable_edition(CORE_EDITION)
         .and_then(|()| session.enable_edition(WYRD_2026_11_0))
         .expect("a fresh Vortex session enables the frozen core and wyrd editions");
+    session.register(PartitionSession::default());
     session
 });
 

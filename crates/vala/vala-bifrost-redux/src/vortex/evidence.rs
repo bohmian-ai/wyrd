@@ -8,8 +8,12 @@
 //! `MinMaxColAggregator`.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
-use arrow::datatypes::Schema;
+use arrow::datatypes::{DataType, Field, Schema, TimeUnit};
+use datafusion::common::Statistics as DfStatistics;
+use datafusion::common::stats::{ColumnStatistics, Precision as DfPrecision};
+use datafusion::scalar::ScalarValue;
 use iceberg::spec::{
     DataContentType, DataFile, DataFileBuilder, DataFileFormat, Datum, NestedFieldRef,
     PrimitiveType, Struct, Type,
@@ -19,6 +23,7 @@ use vortex::array::scalar::Scalar;
 use vortex::dtype::{FieldName, FieldPath};
 use vortex::expr::stats::{Precision, Stat};
 use vortex::file::Footer;
+use vortex::layout::layouts::zoned::Zoned;
 use vortex::layout::{LayoutChildType, LayoutRef};
 
 use super::VortexFormatError;
@@ -495,6 +500,446 @@ pub fn variant_residual_share(footer: &Footer) -> Option<f64> {
         return None;
     }
     Some(residual.to_f64()? / total.to_f64()?)
+}
+
+/// Precomputed per-file sizing and pruning metadata derived once from a
+/// validated Vortex [`Footer`] and cached on `CachedOpenedVortexFile`.
+///
+/// Replaces per-query `O(P^2)` footer stat walks and layout depth-first
+/// traversals during `ScanSizer`, and identifies single-zone files whose
+/// non-Bloom, non-Variant predicates are already decided by file-level
+/// `VortexFile::can_prune` without building a `LayoutReader`.
+#[derive(Debug, Clone)]
+pub(crate) struct VortexFileSizingSummary {
+    /// Total rows in the file (`footer.row_count()`).
+    row_count: u64,
+    /// Per-top-level-column `(name, uncompressed_bytes, compressed_bytes)`.
+    columns: Box<[(Arc<str>, u64, u64)]>,
+    /// Total uncompressed bytes across all recorded columns.
+    total_uncompressed_bytes: u64,
+    /// Total compressed bytes across all segments in `footer.segment_map()`,
+    /// used as the fallback when the root layout is not a matching struct.
+    total_segment_bytes: u64,
+    /// Whether `columns` carries per-column compressed sizes from the root
+    /// struct layout (`false` falls back to `total_segment_bytes`).
+    has_per_column_compressed: bool,
+    /// Top-level column names carrying a `wyrd.bloom.v2` or `wyrd.bloom.v1`
+    /// layout.
+    bloom_columns: Box<[Arc<str>]>,
+    /// Top-level column names carrying a `wyrd.variant.v1` layout.
+    variant_columns: Box<[Arc<str>]>,
+    /// Whether `footer.statistics()` is present and every `Zoned` layout in
+    /// the file has at most one zone, so `VortexFile::can_prune` has identical
+    /// pruning power to `split_pruning_evaluation` on non-Bloom, non-Variant
+    /// columns.
+    single_zone: bool,
+}
+
+impl VortexFileSizingSummary {
+    /// Computes the summary once from `footer`.
+    #[must_use]
+    pub(crate) fn from_footer(footer: &Footer) -> Self {
+        let row_count = footer.row_count();
+        let segments = footer.segment_map();
+        let total_segment_bytes = segments.iter().fold(0_u64, |sum, spec| {
+            sum.saturating_add(u64::from(spec.length))
+        });
+
+        let mut uncompressed_by_col: HashMap<String, u64> = HashMap::new();
+        let mut total_uncompressed_bytes = 0_u64;
+        for (names, size) in leaf_sizes(footer) {
+            total_uncompressed_bytes = total_uncompressed_bytes.saturating_add(size);
+            if let Some(top) = names.first() {
+                let entry = uncompressed_by_col.entry((*top).to_owned()).or_insert(0);
+                *entry = entry.saturating_add(size);
+            }
+        }
+
+        let mut single_zone = footer.statistics().is_some();
+        let mut bloom_columns = Vec::new();
+        let mut variant_columns = Vec::new();
+        let mut columns = Vec::new();
+        let mut has_per_column_compressed = false;
+
+        if let Some(fields) = footer.dtype().as_struct_fields_opt()
+            && let Ok(children) = footer.layout().children()
+            && children.len() == fields.names().len()
+        {
+            has_per_column_compressed = true;
+            columns.reserve(fields.names().len());
+            for (name, child) in fields.names().iter().zip(children) {
+                let mut compressed = 0_u64;
+                let mut has_bloom = false;
+                let mut has_variant = false;
+                let mut traversal_ok = true;
+                for node in child.depth_first_traversal() {
+                    let Ok(node) = node else {
+                        traversal_ok = false;
+                        break;
+                    };
+                    if node.as_opt::<WyrdBloom>().is_some()
+                        || node.as_opt::<WyrdBloomV1>().is_some()
+                    {
+                        has_bloom = true;
+                    }
+                    if node.as_opt::<WyrdVariant>().is_some() {
+                        has_variant = true;
+                    }
+                    if let Some(zoned) = node.as_opt::<Zoned>() {
+                        let zone_len = u64::try_from(zoned.zone_len()).unwrap_or(u64::MAX).max(1);
+                        if zoned.row_count().div_ceil(zone_len) > 1 {
+                            single_zone = false;
+                        }
+                    }
+                    for id in node.segment_ids() {
+                        if let Some(spec) = segments.get(*id as usize) {
+                            compressed = compressed.saturating_add(u64::from(spec.length));
+                        }
+                    }
+                }
+                if !traversal_ok {
+                    has_per_column_compressed = false;
+                    single_zone = false;
+                }
+                let col_name: Arc<str> = Arc::from(name.as_ref());
+                if has_bloom {
+                    bloom_columns.push(Arc::clone(&col_name));
+                }
+                if has_variant {
+                    variant_columns.push(Arc::clone(&col_name));
+                }
+                let uncompressed = uncompressed_by_col.remove(name.as_ref()).unwrap_or(0);
+                columns.push((col_name, uncompressed, compressed));
+            }
+            for (name, uncompressed) in uncompressed_by_col {
+                columns.push((Arc::from(name.as_str()), uncompressed, 0));
+            }
+        } else {
+            single_zone = false;
+            columns.reserve(uncompressed_by_col.len());
+            for (name, uncompressed) in uncompressed_by_col {
+                columns.push((Arc::from(name.as_str()), uncompressed, 0));
+            }
+        }
+
+        Self {
+            row_count,
+            columns: columns.into_boxed_slice(),
+            total_uncompressed_bytes,
+            total_segment_bytes,
+            has_per_column_compressed,
+            bloom_columns: bloom_columns.into_boxed_slice(),
+            variant_columns: variant_columns.into_boxed_slice(),
+            single_zone,
+        }
+    }
+
+    /// Returns the file's total row count.
+    #[must_use]
+    pub(crate) const fn row_count(&self) -> u64 {
+        self.row_count
+    }
+
+    /// Returns uncompressed bytes for top-level columns matched by `covers`,
+    /// or the precomputed file total when `all_columns` is `true`.
+    #[must_use]
+    pub(crate) fn uncompressed_bytes(
+        &self,
+        all_columns: bool,
+        covers: impl Fn(&str) -> bool,
+    ) -> u64 {
+        if all_columns {
+            return self.total_uncompressed_bytes;
+        }
+        self.columns
+            .iter()
+            .filter(|(name, _, _)| covers(name.as_ref()))
+            .fold(0_u64, |sum, (_, uncompressed, _)| {
+                sum.saturating_add(*uncompressed)
+            })
+    }
+
+    /// Returns compressed segment bytes for top-level columns matched by
+    /// `covers`, or `on_disk` when `all_columns` is `true`.
+    #[must_use]
+    pub(crate) fn compressed_bytes(
+        &self,
+        all_columns: bool,
+        on_disk: u64,
+        covers: impl Fn(&str) -> bool,
+    ) -> u64 {
+        if all_columns {
+            return on_disk;
+        }
+        if !self.has_per_column_compressed {
+            return self.total_segment_bytes;
+        }
+        self.columns
+            .iter()
+            .filter(|(name, _, _)| covers(name.as_ref()))
+            .fold(0_u64, |sum, (_, _, compressed)| {
+                sum.saturating_add(*compressed)
+            })
+    }
+
+    /// Returns whether `split_pruning_evaluation` can prune beyond file-level
+    /// `VortexFile::can_prune` for a filter referencing `filter_columns`.
+    ///
+    /// A single-zone file whose filter touches no Bloom column and no Variant
+    /// column is already completely decided by `VortexFile::can_prune`.
+    #[must_use]
+    pub(crate) fn needs_split_pruning(&self, filter_columns: &[String]) -> bool {
+        if !self.single_zone {
+            return true;
+        }
+        filter_columns.iter().any(|col| {
+            self.bloom_columns.iter().any(|b| b.as_ref() == col)
+                || self.variant_columns.iter().any(|v| v.as_ref() == col)
+        })
+    }
+
+    /// Estimates retained heap bytes for Oracle metadata ledger accounting.
+    #[must_use]
+    pub(crate) fn estimated_bytes(&self) -> usize {
+        let col_bytes: usize = self
+            .columns
+            .iter()
+            .map(|(name, _, _)| std::mem::size_of::<(Arc<str>, u64, u64)>() + name.len())
+            .sum();
+        let bloom_bytes: usize = self
+            .bloom_columns
+            .iter()
+            .map(|name| std::mem::size_of::<Arc<str>>() + name.len())
+            .sum();
+        let variant_bytes: usize = self
+            .variant_columns
+            .iter()
+            .map(|name| std::mem::size_of::<Arc<str>>() + name.len())
+            .sum();
+        std::mem::size_of::<Self>()
+            .saturating_add(col_bytes)
+            .saturating_add(bloom_bytes)
+            .saturating_add(variant_bytes)
+    }
+}
+
+/// Checks whether a Vortex file's sealed storage field matches the query's
+/// required `field` by `PARQUET:field_id` (when present) and compatible
+/// Arrow `DataType`, so footer statistics can be interpreted without risking
+/// schema-evolution drift.
+fn storage_field_matches_exact(storage_field: &Field, required_field: &Field) -> bool {
+    if storage_field.metadata().get("PARQUET:field_id")
+        != required_field.metadata().get("PARQUET:field_id")
+    {
+        return false;
+    }
+    match (storage_field.data_type(), required_field.data_type()) {
+        (left, right) if left == right => true,
+        (DataType::Utf8, DataType::Utf8View) | (DataType::Utf8View, DataType::Utf8) => true,
+        _ => false,
+    }
+}
+
+/// Converts an exact Vortex [`Scalar`] into a `DataFusion` [`ScalarValue`]
+/// matching `target`, returning `None` for any unsupported type, NaN float, or
+/// mismatched representation so callers never emit false exact statistics.
+fn vortex_scalar_to_df_scalar(scalar: &Scalar, target: &DataType) -> Option<ScalarValue> {
+    if scalar.is_null() {
+        return None;
+    }
+    let storage = scalar
+        .as_extension_opt()
+        .map_or_else(|| scalar.clone(), |extension| extension.to_storage_scalar());
+    let prim = || storage.as_primitive_opt();
+    match target {
+        DataType::Boolean => Some(ScalarValue::Boolean(Some(storage.as_bool_opt()?.value()?))),
+        DataType::Int8 => Some(ScalarValue::Int8(Some(prim()?.typed_value::<i8>()?))),
+        DataType::Int16 => Some(ScalarValue::Int16(Some(prim()?.typed_value::<i16>()?))),
+        DataType::Int32 => Some(ScalarValue::Int32(Some(prim()?.typed_value::<i32>()?))),
+        DataType::Int64 => Some(ScalarValue::Int64(Some(prim()?.typed_value::<i64>()?))),
+        DataType::UInt8 => Some(ScalarValue::UInt8(Some(prim()?.typed_value::<u8>()?))),
+        DataType::UInt16 => Some(ScalarValue::UInt16(Some(prim()?.typed_value::<u16>()?))),
+        DataType::UInt32 => Some(ScalarValue::UInt32(Some(prim()?.typed_value::<u32>()?))),
+        DataType::UInt64 => Some(ScalarValue::UInt64(Some(prim()?.typed_value::<u64>()?))),
+        DataType::Float32 => {
+            let v = prim()?.typed_value::<f32>()?;
+            (!v.is_nan()).then_some(ScalarValue::Float32(Some(v)))
+        }
+        DataType::Float64 => {
+            let v = prim()?.typed_value::<f64>()?;
+            (!v.is_nan()).then_some(ScalarValue::Float64(Some(v)))
+        }
+        DataType::Date32 => Some(ScalarValue::Date32(Some(prim()?.typed_value::<i32>()?))),
+        DataType::Date64 => Some(ScalarValue::Date64(Some(prim()?.typed_value::<i64>()?))),
+        DataType::Timestamp(unit, tz) => {
+            let v = prim()?.typed_value::<i64>()?;
+            match unit {
+                TimeUnit::Second => Some(ScalarValue::TimestampSecond(Some(v), tz.clone())),
+                TimeUnit::Millisecond => {
+                    Some(ScalarValue::TimestampMillisecond(Some(v), tz.clone()))
+                }
+                TimeUnit::Microsecond => {
+                    Some(ScalarValue::TimestampMicrosecond(Some(v), tz.clone()))
+                }
+                TimeUnit::Nanosecond => Some(ScalarValue::TimestampNanosecond(Some(v), tz.clone())),
+            }
+        }
+        DataType::Utf8 => Some(ScalarValue::Utf8(Some(
+            storage.as_utf8_opt()?.value()?.as_str().to_owned(),
+        ))),
+        DataType::Utf8View => Some(ScalarValue::Utf8View(Some(
+            storage.as_utf8_opt()?.value()?.as_str().to_owned(),
+        ))),
+        DataType::LargeUtf8 => Some(ScalarValue::LargeUtf8(Some(
+            storage.as_utf8_opt()?.value()?.as_str().to_owned(),
+        ))),
+        DataType::Binary => Some(ScalarValue::Binary(Some(
+            storage.as_binary_opt()?.value()?.to_vec(),
+        ))),
+        DataType::BinaryView => Some(ScalarValue::BinaryView(Some(
+            storage.as_binary_opt()?.value()?.to_vec(),
+        ))),
+        DataType::LargeBinary => Some(ScalarValue::LargeBinary(Some(
+            storage.as_binary_opt()?.value()?.to_vec(),
+        ))),
+        DataType::FixedSizeBinary(len) => {
+            let bytes = storage.as_binary_opt()?.value()?.to_vec();
+            (i32::try_from(bytes.len()).ok() == Some(*len))
+                .then_some(ScalarValue::FixedSizeBinary(*len, Some(bytes)))
+        }
+        _ => None,
+    }
+}
+
+/// Aggregates exact `DataFusion` [`DfStatistics`] across a set of already
+/// tenant-validated immutable Vortex `(Footer, storage_schema)` pairs for
+/// `schema`.
+///
+/// `num_rows` is always `Precision::Exact(total_rows)` (returning `None` only
+/// on `usize` overflow). Each column's `null_count`, `min_value`, and
+/// `max_value` are marked `Precision::Exact` ONLY when every non-empty file
+/// carries a matching sealed field and exact Vortex footer statistics (with
+/// zero NaNs for floating-point columns); any missing, inexact, or mismatched
+/// per-file statistic leaves that column metric `Precision::Absent`.
+#[must_use]
+pub(crate) fn exact_vortex_statistics(
+    schema: &Schema,
+    files: &[(&Footer, &Schema)],
+) -> Option<DfStatistics> {
+    let mut total_rows = 0_usize;
+    for (footer, _) in files {
+        let rows = usize::try_from(footer.row_count()).ok()?;
+        total_rows = total_rows.checked_add(rows)?;
+    }
+
+    let mut column_statistics = Vec::with_capacity(schema.fields().len());
+    for field in schema.fields() {
+        let path = FieldPath::from_name(field.name().as_str());
+        let is_float = matches!(field.data_type(), DataType::Float32 | DataType::Float64);
+
+        let mut total_nulls: Option<usize> = Some(0);
+        let mut min_acc: Option<ScalarValue> = None;
+        let mut max_acc: Option<ScalarValue> = None;
+        let mut min_valid = true;
+        let mut max_valid = true;
+
+        for (footer, storage_schema) in files {
+            let file_rows = footer.row_count();
+            if file_rows == 0 {
+                continue;
+            }
+            let Ok(storage_field) = storage_schema.field_with_name(field.name()) else {
+                total_nulls = None;
+                min_valid = false;
+                max_valid = false;
+                break;
+            };
+            if !storage_field_matches_exact(storage_field, field) {
+                total_nulls = None;
+                min_valid = false;
+                max_valid = false;
+                break;
+            }
+
+            let file_nulls = exact_stat(footer, &path, Stat::NullCount)
+                .and_then(|s| s.as_primitive_opt()?.typed_value::<u64>());
+            match (
+                total_nulls,
+                file_nulls.and_then(|n| usize::try_from(n).ok()),
+            ) {
+                (Some(acc), Some(n)) => total_nulls = acc.checked_add(n),
+                _ => total_nulls = None,
+            }
+
+            // Without an exact null count, we cannot distinguish an all-null
+            // file from one missing min/max stats, so fail closed on bounds.
+            let Some(file_nulls) = file_nulls else {
+                min_valid = false;
+                max_valid = false;
+                continue;
+            };
+            if file_nulls == file_rows {
+                continue;
+            }
+
+            if is_float {
+                let nan_zero = exact_stat(footer, &path, Stat::NaNCount)
+                    .and_then(|s| s.as_primitive_opt()?.typed_value::<u64>())
+                    == Some(0);
+                if !nan_zero {
+                    min_valid = false;
+                    max_valid = false;
+                    continue;
+                }
+            }
+
+            if min_valid {
+                let file_min = exact_stat(footer, &path, Stat::Min)
+                    .and_then(|s| vortex_scalar_to_df_scalar(&s, field.data_type()));
+                match (min_acc.take(), file_min) {
+                    (None, Some(v)) => min_acc = Some(v),
+                    (Some(cur), Some(v)) => match v.partial_cmp(&cur) {
+                        Some(std::cmp::Ordering::Less) => min_acc = Some(v),
+                        Some(_) => min_acc = Some(cur),
+                        None => min_valid = false,
+                    },
+                    (_, None) => min_valid = false,
+                }
+            }
+
+            if max_valid {
+                let file_max = exact_stat(footer, &path, Stat::Max)
+                    .and_then(|s| vortex_scalar_to_df_scalar(&s, field.data_type()));
+                match (max_acc.take(), file_max) {
+                    (None, Some(v)) => max_acc = Some(v),
+                    (Some(cur), Some(v)) => match v.partial_cmp(&cur) {
+                        Some(std::cmp::Ordering::Greater) => max_acc = Some(v),
+                        Some(_) => max_acc = Some(cur),
+                        None => max_valid = false,
+                    },
+                    (_, None) => max_valid = false,
+                }
+            }
+        }
+
+        let mut col_stats = ColumnStatistics::new_unknown();
+        if let Some(nulls) = total_nulls {
+            col_stats.null_count = DfPrecision::Exact(nulls);
+        }
+        if min_valid && let Some(min_val) = min_acc {
+            col_stats.min_value = DfPrecision::Exact(min_val);
+        }
+        if max_valid && let Some(max_val) = max_acc {
+            col_stats.max_value = DfPrecision::Exact(max_val);
+        }
+        column_statistics.push(col_stats);
+    }
+
+    Some(DfStatistics {
+        num_rows: DfPrecision::Exact(total_rows),
+        total_byte_size: DfPrecision::Absent,
+        column_statistics,
+    })
 }
 
 #[cfg(test)]

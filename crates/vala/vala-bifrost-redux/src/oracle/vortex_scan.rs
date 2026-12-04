@@ -265,6 +265,9 @@ pub(crate) struct CachedOpenedVortexFile {
     cached_metadata: Arc<CachedVortexMetadata>,
     /// Sealed storage schema validated for the entry's [`DataTenantId`].
     storage_schema: SchemaRef,
+    /// Precomputed per-column sizing and pruning metadata derived once from
+    /// the validated footer.
+    sizing_summary: crate::vortex::evidence::VortexFileSizingSummary,
     /// Object metadata recorded when this entry was validated.
     object_meta: ObjectMeta,
     /// Weak handle to the owning [`FileMetadataCache`] so distinct or dropped
@@ -311,6 +314,12 @@ impl CachedOpenedVortexFile {
     #[must_use]
     pub(crate) fn storage_schema(&self) -> &SchemaRef {
         &self.storage_schema
+    }
+
+    /// Returns the precomputed per-column sizing and pruning summary.
+    #[must_use]
+    pub(crate) fn sizing_summary(&self) -> &crate::vortex::evidence::VortexFileSizingSummary {
+        &self.sizing_summary
     }
 
     /// Returns the retained bytes charged to the Oracle metadata ledger.
@@ -455,10 +464,12 @@ fn estimate_schema_bytes(schema: &SchemaRef) -> usize {
 fn estimate_opened_file_bytes(
     cached_metadata: &CachedVortexMetadata,
     storage_schema: &SchemaRef,
+    sizing_summary: &crate::vortex::evidence::VortexFileSizingSummary,
 ) -> usize {
     std::mem::size_of::<CachedOpenedVortexFile>()
         .saturating_add(FileMetadata::memory_size(cached_metadata))
         .saturating_add(estimate_schema_bytes(storage_schema))
+        .saturating_add(sizing_summary.estimated_bytes())
 }
 
 /// Execution-facing [`FileMetadata`] wrapper that binds the owning
@@ -720,7 +731,10 @@ impl VortexReaderFactory for TenantVortexReaderFactory {
                 None => vortex_file.clone(),
             };
             let cached_metadata = Arc::new(CachedVortexMetadata::new(vortex_file));
-            let charged_bytes = estimate_opened_file_bytes(&cached_metadata, &storage_schema);
+            let sizing_summary =
+                crate::vortex::evidence::VortexFileSizingSummary::from_footer(vortex_file.footer());
+            let charged_bytes =
+                estimate_opened_file_bytes(&cached_metadata, &storage_schema, &sizing_summary);
             let reservation = match &self.metadata_resources {
                 Some(resources) => {
                     if let Ok(res) = resources.try_reserve_metadata(charged_bytes) {
@@ -739,6 +753,7 @@ impl VortexReaderFactory for TenantVortexReaderFactory {
                     file: Arc::new(sizing_file),
                     cached_metadata,
                     storage_schema: Arc::clone(&storage_schema),
+                    sizing_summary,
                     object_meta: file.object_meta.clone(),
                     owner: Arc::downgrade(cache),
                     charged_bytes,
@@ -961,7 +976,10 @@ pub(super) async fn open_cached_vortex_file(
         None => vortex_file.clone(),
     };
     let cached_metadata = Arc::new(CachedVortexMetadata::new(&vortex_file));
-    let charged_bytes = estimate_opened_file_bytes(&cached_metadata, &storage_schema);
+    let sizing_summary =
+        crate::vortex::evidence::VortexFileSizingSummary::from_footer(vortex_file.footer());
+    let charged_bytes =
+        estimate_opened_file_bytes(&cached_metadata, &storage_schema, &sizing_summary);
     let (reservation, should_cache) = match metadata_resources {
         Some(resources) => {
             if let Ok(res) = resources.try_reserve_metadata(charged_bytes) {
@@ -978,6 +996,7 @@ pub(super) async fn open_cached_vortex_file(
         file: Arc::new(sizing_file),
         cached_metadata,
         storage_schema,
+        sizing_summary,
         object_meta: meta,
         owner: Arc::downgrade(cache),
         charged_bytes,
@@ -2330,6 +2349,7 @@ pub(crate) mod tests {
         let expected_charge = estimate_opened_file_bytes(
             &CachedVortexMetadata::new(entry.file()),
             entry.storage_schema(),
+            entry.sizing_summary(),
         );
         assert_eq!(entry.charged_bytes(), expected_charge);
         assert!(

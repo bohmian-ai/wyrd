@@ -280,6 +280,29 @@ impl<'scope> ScanSizer<'scope> {
         self.pruning.is_some()
     }
 
+    /// Returns the distinct column names referenced by the sizer's planned
+    /// filters.
+    ///
+    /// Used alongside [`crate::vortex::evidence::VortexFileSizingSummary::needs_split_pruning`]
+    /// to skip per-file `LayoutReader` construction on single-zone files whose
+    /// predicates do not reference any Bloom or Variant column.
+    #[must_use]
+    pub(crate) fn filter_columns(&self) -> Vec<String> {
+        if !self.has_pruning() {
+            return Vec::new();
+        }
+        let mut cols = Vec::new();
+        for filter in &self.scope.filters {
+            for col in filter.column_refs() {
+                let name = col.name();
+                if !cols.iter().any(|existing: &String| existing == name) {
+                    cols.push(name.to_owned());
+                }
+            }
+        }
+        cols
+    }
+
     /// Returns whether the sizer's planned filters reference `column`.
     ///
     /// Callers whose file-level statistics only carry bounds on one column
@@ -346,10 +369,148 @@ impl<'scope> ScanSizer<'scope> {
         self.size_vortex_file(file, on_disk).await.size
     }
 
+    /// Synchronously sizes one Vortex file using its precomputed
+    /// [`VortexFileSizingSummary`] and optional pre-converted Vortex `filter`.
+    ///
+    /// Used for unfiltered scans, files with no convertible Vortex predicate,
+    /// and single-zone files whose filter touches no Bloom or Variant column
+    /// (where `VortexFile::can_prune` has identical pruning power to
+    /// `split_pruning_evaluation`). Performs zero `LayoutReader` allocations,
+    /// zero `RangeCache` lookups, zero footer tree walks, and zero async polls.
+    #[must_use]
+    pub(crate) fn size_vortex_file_with_summary_sync(
+        &self,
+        file: Option<&vortex::file::VortexFile>,
+        summary: Option<&crate::vortex::evidence::VortexFileSizingSummary>,
+        filter: Option<&vortex::expr::Expression>,
+        on_disk: u64,
+    ) -> VortexFileSizing {
+        let (Some(file), Some(summary)) = (file, summary) else {
+            record_fallback(SizingFallback::UnreadFooter, "footer not cached");
+            return VortexFileSizing {
+                size: ScanSize {
+                    bytes: on_disk,
+                    row_groups: 0,
+                },
+                compressed_bytes: on_disk,
+                keep: true,
+                pruned_by: None,
+                fell_back: true,
+            };
+        };
+        let rows = summary.row_count();
+        if rows == 0 {
+            return VortexFileSizing {
+                size: ScanSize {
+                    bytes: 0,
+                    row_groups: 0,
+                },
+                compressed_bytes: 0,
+                keep: false,
+                pruned_by: Some(FilePrunedBy::Statistics),
+                fell_back: false,
+            };
+        }
+        let mut fell_back = false;
+        if let Some(filter) = filter {
+            match file.can_prune(filter) {
+                Ok(true) => {
+                    return VortexFileSizing {
+                        size: ScanSize {
+                            bytes: 0,
+                            row_groups: 0,
+                        },
+                        compressed_bytes: 0,
+                        keep: false,
+                        pruned_by: Some(FilePrunedBy::Statistics),
+                        fell_back: false,
+                    };
+                }
+                Ok(false) => {}
+                Err(error) => {
+                    record_fallback(SizingFallback::UnreadFooter, &error.to_string());
+                    fell_back = true;
+                }
+            }
+        }
+        let all_columns = self.scope.columns.is_empty();
+        let total_bytes = summary.uncompressed_bytes(all_columns, |name| self.scope.covers(name));
+        let compressed_bytes =
+            summary.compressed_bytes(all_columns, on_disk, |name| self.scope.covers(name));
+        let kept_splits = total_bytes.div_ceil(ORACLE_PARTITION_SCAN_BYTES).max(1);
+        VortexFileSizing {
+            size: ScanSize {
+                bytes: total_bytes,
+                row_groups: kept_splits,
+            },
+            compressed_bytes,
+            keep: true,
+            pruned_by: None,
+            fell_back,
+        }
+    }
+
+    /// Sizes and prunes one Vortex file using its precomputed
+    /// [`VortexFileSizingSummary`] and pre-converted Vortex `filter`,
+    /// running `split_pruning_evaluation` only after `VortexFile::can_prune`
+    /// keeps the file.
+    pub(crate) async fn size_vortex_file_with_summary(
+        &self,
+        file: &vortex::file::VortexFile,
+        summary: &crate::vortex::evidence::VortexFileSizingSummary,
+        filter: &vortex::expr::Expression,
+        on_disk: u64,
+    ) -> VortexFileSizing {
+        let rows = summary.row_count();
+        if rows == 0 {
+            return VortexFileSizing {
+                size: ScanSize {
+                    bytes: 0,
+                    row_groups: 0,
+                },
+                compressed_bytes: 0,
+                keep: false,
+                pruned_by: Some(FilePrunedBy::Statistics),
+                fell_back: false,
+            };
+        }
+        let (kept, pruned_by, fell_back) = self.kept_rows_and_cause_with_filter(file, filter).await;
+        if kept == 0 {
+            return VortexFileSizing {
+                size: ScanSize {
+                    bytes: 0,
+                    row_groups: 0,
+                },
+                compressed_bytes: 0,
+                keep: false,
+                pruned_by: pruned_by.or(Some(FilePrunedBy::Statistics)),
+                fell_back,
+            };
+        }
+        let all_columns = self.scope.columns.is_empty();
+        let total_bytes = summary.uncompressed_bytes(all_columns, |name| self.scope.covers(name));
+        let compressed_bytes =
+            summary.compressed_bytes(all_columns, on_disk, |name| self.scope.covers(name));
+        let bytes = u64::try_from(u128::from(total_bytes) * u128::from(kept) / u128::from(rows))
+            .unwrap_or(u64::MAX);
+        let kept_splits = bytes.div_ceil(ORACLE_PARTITION_SCAN_BYTES).max(1);
+        VortexFileSizing {
+            size: ScanSize {
+                bytes,
+                row_groups: kept_splits,
+            },
+            compressed_bytes,
+            keep: true,
+            pruned_by: None,
+            fell_back,
+        }
+    }
+
     /// Synchronously sizes one Vortex file when no filter pruning applies.
     ///
     /// Avoids building a `LayoutReader` or spawning async futures on
     /// unfiltered scans (for example, `LIMIT` or full-table aggregate queries).
+    #[cfg(test)]
     #[must_use]
     pub(crate) fn size_vortex_file_unfiltered(
         &self,
@@ -413,6 +574,7 @@ impl<'scope> ScanSizer<'scope> {
     /// predicate exists and file-level statistics (`file.can_prune`) do not
     /// already drop the file, avoiding per-query `LayoutReader` allocation on
     /// unfiltered or file-pruned scans.
+    #[cfg(test)]
     pub(crate) async fn size_vortex_file(
         &self,
         file: Option<&vortex::file::VortexFile>,
@@ -492,6 +654,7 @@ impl<'scope> ScanSizer<'scope> {
     /// Returns how many of `file`'s rows the scope's filters leave, whether
     /// statistics or Bloom alone ruled the file out when zero rows survive,
     /// and whether sizing fell back due to an unread or uncached segment.
+    #[cfg(test)]
     async fn kept_rows_and_cause(
         &self,
         file: &vortex::file::VortexFile,
@@ -500,8 +663,19 @@ impl<'scope> ScanSizer<'scope> {
         let Some(filter) = self.vortex_filter(file.session()) else {
             return (rows, None, false);
         };
+        self.kept_rows_and_cause_with_filter(file, &filter).await
+    }
+
+    /// Evaluates file-level statistics and zone-map/Bloom split pruning on
+    /// `file` using the already-converted Vortex `filter`.
+    async fn kept_rows_and_cause_with_filter(
+        &self,
+        file: &vortex::file::VortexFile,
+        filter: &vortex::expr::Expression,
+    ) -> (u64, Option<FilePrunedBy>, bool) {
+        let rows = file.row_count();
         let kept = async {
-            if file.can_prune(&filter)? {
+            if file.can_prune(filter)? {
                 return Ok((0_usize, Some(FilePrunedBy::Statistics)));
             }
             let rows_usize = usize::try_from(rows).map_err(vortex::error::VortexError::external)?;
@@ -540,7 +714,8 @@ impl<'scope> ScanSizer<'scope> {
     /// expression converter the Bifrost Vortex scan uses, or `None` when no
     /// conjunct converts. A conjunct that does not convert is dropped,
     /// recorded as [`SizingFallback::DroppedConjunct`].
-    fn vortex_filter(
+    #[must_use]
+    pub(crate) fn vortex_filter(
         &self,
         session: &vortex::session::VortexSession,
     ) -> Option<vortex::expr::Expression> {

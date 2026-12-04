@@ -23,6 +23,7 @@
 //! Vortex file's statistics cannot hold for a Variant. A file without them reads them as zero.
 
 pub mod get;
+mod plan;
 mod reader;
 pub mod writer;
 
@@ -52,6 +53,7 @@ use vortex::layout::LayoutRef;
 use vortex::layout::VTable;
 use vortex::layout::layout_children;
 use vortex::layout::segments::SegmentSource;
+use vortex::scan::plan::PlanRef;
 use vortex::session::VortexSession;
 use vortex::session::registry::CachedId;
 
@@ -308,6 +310,10 @@ impl VTable for WyrdVariant {
             session.clone(),
             ctx,
         )?))
+    }
+
+    fn new_plan(layout: &Layout<Self>) -> VortexResult<PlanRef> {
+        plan::variant_plan(layout)
     }
 }
 

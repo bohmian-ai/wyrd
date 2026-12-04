@@ -849,8 +849,12 @@ impl<W: Write + Send + 'static> BifrostVortexWriter<W> {
             }
 
             if let Some(ref exempt) = exempt_leaf {
+                let mut seen_sort_keys = HashSet::new();
                 for sort_key in &sort_keys {
-                    if !bloom_names.contains(sort_key) {
+                    if !bloom_names.contains(sort_key)
+                        && time_column.as_deref() != Some(sort_key.as_str())
+                        && seen_sort_keys.insert(sort_key.as_str())
+                    {
                         table = table.with_field_writer(
                             FieldPath::from_name(sort_key.as_str()),
                             Arc::clone(exempt),
@@ -2116,6 +2120,27 @@ pub(crate) mod tests {
         assert!(
             int_dict_scheme_id(&session).is_some(),
             "session must expose vortex.int.dict for balanced data-compressor exclusion"
+        );
+    }
+
+    #[test]
+    fn time_column_overlapping_sort_keys_does_not_conflict() {
+        let batch = mixed_telemetry_batch(64);
+        let sort_keys = vec![
+            "ts".to_owned(),
+            "short_str".to_owned(),
+            "short_str".to_owned(),
+        ];
+        let (_file, _seal) = write_and_round_trip(
+            &batch,
+            VortexWriterOptions {
+                time_column: Some("ts"),
+                sort_keys: &sort_keys,
+                bloom_columns: &[],
+                row_block_size: Some(32),
+                compression_preset: None,
+            },
+            DataTenantId::new_v7(),
         );
     }
 }

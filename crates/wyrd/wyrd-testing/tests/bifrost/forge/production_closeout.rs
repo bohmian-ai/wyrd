@@ -59,6 +59,7 @@ impl OracleReadBarriers {
             if server.state().bifrost.oracle().is_none() {
                 continue;
             }
+            server.state().bifrost.clear_data_cache_for_test();
             entries.push((server.node_id(), server.object_reads_for_test().arm_stall()));
         }
         assert!(
@@ -1239,18 +1240,26 @@ fn assert_output_geometry(outputs: &BTreeMap<String, DataFile>, rows: usize, tar
             file.file_size_in_bytes() <= target,
             "{path} stays within the declared target {target}: {output_sizes:?}"
         );
-        let offsets = file.split_offsets().expect("row-group offsets");
-        assert!(!offsets.is_empty(), "{path} reports its row groups");
-        assert!(
-            offsets.windows(2).all(|pair| pair[0] < pair[1]),
-            "{path} row-group offsets ascend: {offsets:?}"
-        );
-        assert!(
-            offsets.iter().all(|offset| {
-                u64::try_from(*offset).is_ok_and(|offset| offset < file.file_size_in_bytes())
-            }),
-            "{path} row groups stay inside the physical file"
-        );
+        if file.file_format() == iceberg::spec::DataFileFormat::Vortex {
+            assert!(
+                file.split_offsets().is_none(),
+                "{path} is Vortex and carries no Parquet row-group offsets"
+            );
+            assert!(file.record_count() > 0, "{path} carries compacted rows");
+        } else {
+            let offsets = file.split_offsets().expect("row-group offsets");
+            assert!(!offsets.is_empty(), "{path} reports its row groups");
+            assert!(
+                offsets.windows(2).all(|pair| pair[0] < pair[1]),
+                "{path} row-group offsets ascend: {offsets:?}"
+            );
+            assert!(
+                offsets.iter().all(|offset| {
+                    u64::try_from(*offset).is_ok_and(|offset| offset < file.file_size_in_bytes())
+                }),
+                "{path} row groups stay inside the physical file"
+            );
+        }
     }
 }
 

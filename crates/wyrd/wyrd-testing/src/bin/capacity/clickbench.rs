@@ -25,16 +25,21 @@ use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use chrono::Utc;
 use datafusion::prelude::{ParquetReadOptions, SessionConfig, SessionContext};
 use futures_util::StreamExt as _;
+use iceberg::transaction::{ApplyTransactionAction as _, Transaction};
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use secrecy::{ExposeSecret as _, SecretString};
 use serde::{Deserialize, Serialize};
 use tokio::sync::Semaphore;
+use vala_bifrost_redux::catalog::{BifrostCatalog, TableRef, TenantTableBinding};
+use vala_bifrost_redux::namespaces::BifrostNamespace;
 use wyrd_client::bifrost::{Bifrost, BifrostOptions, CollectedQueryLimits, TableConfig};
 use wyrd_client::config::ClientConfig;
 use wyrd_client::{GlobalConfig, Platform, WyrdClient};
+use wyrd_spec::DataTenantId;
 use wyrd_spec::vala::api::{
     BifrostQueryRequest, NullOrderWire, PhysicalLayoutWire, SortDirectionWire, SortKeyWire,
 };
+use wyrd_storage::{BackendConfig, StorageHandle, StorageSettings};
 use wyrd_testing::experiment::Role;
 use wyrd_testing::profile::{HeapProfiler, ProfileMode, ProfileNote, Profiler, SAMPLY, SYMBOLS};
 use wyrd_testing::release_server::{
@@ -832,6 +837,10 @@ impl ClickBenchRunner {
             .await
             .map_err(|error| format!("publish_scribe: {error}"))?;
 
+        if self.config.tuned {
+            trigger_global_forge_compaction(server).await?;
+        }
+
         let load_time_secs = load_started.elapsed().as_secs_f64();
         let storage = measure_published_storage(&server.storage_dir())?;
         let rows_per_sec = if load_time_secs > 0.0 {
@@ -1438,6 +1447,125 @@ async fn platform_client(server: &LocalServer) -> Result<Platform, String> {
     Platform::connect_with(&client)
         .await
         .map_err(|error| format!("connect Platform session: {error}"))
+}
+
+/// Enables Forge compaction on `bifrost.datasets.hits` under `--tuned` and
+/// waits for Forge's global merge-sort compaction pass over
+/// `(CounterID, EventDate, UserID, EventTime)` to commit a compacted snapshot.
+///
+/// # Errors
+///
+/// Returns an error if the catalog cannot be reached, the table properties
+/// cannot be updated, or compaction does not complete before the deadline.
+async fn trigger_global_forge_compaction(server: &LocalServer) -> Result<(), String> {
+    const ENABLE_COMPACTION: &str = "wyrd.forge.enable-compaction";
+    const TRIGGER_SNAPSHOT_COUNT: &str = "wyrd.forge.compaction.trigger-snapshot-count";
+    const COMPACTION_TIMEOUT: Duration = Duration::from_mins(15);
+
+    let tenant_setup = server
+        .tenants()
+        .first()
+        .ok_or_else(|| "clickbench server provisioned no tenant".to_owned())?;
+    let tenant: DataTenantId = tenant_setup
+        .tenant_id
+        .parse()
+        .map_err(|error| format!("parse tenant id: {error}"))?;
+
+    let dsns = wyrd_sql::dsn::ResolvedDsns::from_env()
+        .map_err(|error| format!("resolve DSNs for Forge compaction: {error}"))?;
+    let storage = StorageHandle::from_settings(StorageSettings {
+        backend: BackendConfig::Local {
+            root: server.storage_dir(),
+        },
+        require_encryption: false,
+        presign_ttl: Duration::from_mins(10),
+        part_size_bytes: 16 * 1024 * 1024,
+        multipart_threshold_bytes: 100 * 1024 * 1024,
+    })
+    .await
+    .map_err(|error| format!("open storage for Forge compaction: {error}"))?;
+    let vala = vala_sql::ValaPostgres::connect_from_dsns(&dsns)
+        .await
+        .map_err(|error| format!("connect ValaPostgres for Forge compaction: {error}"))?;
+    let catalog = BifrostCatalog::new(
+        dsns.catalog().expose_secret(),
+        wyrd_testing::server::test_storage_owner(&storage),
+        vala,
+    )
+    .await
+    .map_err(|error| format!("open BifrostCatalog for Forge compaction: {error}"))?;
+
+    let binding =
+        TenantTableBinding::resolve((tenant, TableRef::new(BifrostNamespace::Datasets, "hits")))
+            .map_err(|error| format!("resolve hits table binding: {error}"))?;
+    let iceberg = catalog.iceberg_catalog();
+    let table = iceberg
+        .load_table(&binding.table_ident())
+        .await
+        .map_err(|error| format!("load hits table for Forge compaction: {error}"))?;
+
+    let before_snapshot = table.metadata().current_snapshot_id();
+    let before_files = table.metadata().current_snapshot().and_then(|snap| {
+        snap.summary()
+            .additional_properties
+            .get("total-data-files")
+            .cloned()
+    });
+    if before_files.as_deref() == Some("1") {
+        eprintln!("[clickbench] hits table already has 1 data file; skipping Forge compaction");
+        return Ok(());
+    }
+
+    let tx = Transaction::new(&table);
+    tx.update_table_properties()
+        .set(ENABLE_COMPACTION.to_owned(), "true".to_owned())
+        .set(TRIGGER_SNAPSHOT_COUNT.to_owned(), "1".to_owned())
+        .apply(tx)
+        .map_err(|error| format!("build Forge compaction property update: {error}"))?
+        .commit_once(iceberg.as_ref())
+        .await
+        .map_err(|error| format!("enable Forge compaction on hits: {error}"))?;
+
+    eprintln!(
+        "[clickbench] enabled Forge global merge-sort compaction on {HITS_TABLE} (before_snapshot={before_snapshot:?}, files={before_files:?}); waiting..."
+    );
+
+    let started = Instant::now();
+    let mut last_log = Instant::now();
+    loop {
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        let current = iceberg
+            .load_table(&binding.table_ident())
+            .await
+            .map_err(|error| format!("reload hits table during Forge compaction: {error}"))?;
+        let current_snapshot = current.metadata().current_snapshot_id();
+        if current_snapshot != before_snapshot {
+            let after_files = current.metadata().current_snapshot().and_then(|snap| {
+                snap.summary()
+                    .additional_properties
+                    .get("total-data-files")
+                    .cloned()
+            });
+            eprintln!(
+                "[clickbench] Forge global sort compaction committed in {:.1}s (snapshot={current_snapshot:?}, files={after_files:?})",
+                started.elapsed().as_secs_f64()
+            );
+            return Ok(());
+        }
+        if last_log.elapsed() >= Duration::from_secs(15) {
+            eprintln!(
+                "[clickbench] still waiting for Forge global sort compaction ({:.0}s elapsed)...",
+                started.elapsed().as_secs_f64()
+            );
+            last_log = Instant::now();
+        }
+        if started.elapsed() >= COMPACTION_TIMEOUT {
+            return Err(format!(
+                "timed out after {}s waiting for Forge compaction on {HITS_TABLE}",
+                COMPACTION_TIMEOUT.as_secs()
+            ));
+        }
+    }
 }
 
 /// Bounded collection limits for ClickBench query results.

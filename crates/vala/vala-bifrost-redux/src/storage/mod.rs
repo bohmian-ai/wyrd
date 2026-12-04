@@ -198,6 +198,15 @@ impl BifrostStorage {
         self.data_cache.as_ref()
     }
 
+    /// Drops every cached range/segment entry so a test read barrier observes
+    /// a real object-store ranged read instead of a warm-cache hit.
+    #[cfg(feature = "test-support")]
+    pub fn clear_data_cache_for_test(&self) {
+        if let Some(cache) = &self.data_cache {
+            cache.clear_for_test();
+        }
+    }
+
     /// Returns the validated policy this owner applies.
     #[must_use]
     pub const fn policy(&self) -> BifrostStoragePolicy {

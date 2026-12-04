@@ -25,6 +25,7 @@
 //! as Parquet skips a Bloom header it cannot read: the file still opens and every predicate is
 //! evaluated by the data child.
 
+mod plan;
 mod reader;
 pub mod writer;
 
@@ -53,6 +54,7 @@ use vortex::layout::LayoutReaderRef;
 use vortex::layout::VTable;
 use vortex::layout::segments::SegmentId;
 use vortex::layout::segments::SegmentSource;
+use vortex::scan::plan::PlanRef;
 use vortex::session::VortexSession;
 use vortex::session::registry::CachedId;
 
@@ -184,7 +186,7 @@ impl BloomType {
 ///
 /// Both the writer and the predicate lookup hash a value through [`BloomValue::with_bytes`], so a
 /// value inserted by the writer is always found by a lookup for the same value.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub enum BloomValue<'a> {
     /// An `i32`, hashed as little-endian two's-complement bytes.
     Int32(i32),
@@ -435,6 +437,10 @@ impl VTable for WyrdBloom {
             session,
             ctx,
         )?))
+    }
+
+    fn new_plan(layout: &Layout<Self>) -> VortexResult<PlanRef> {
+        plan::bloom_v2_plan(layout)
     }
 }
 
@@ -814,6 +820,13 @@ impl VTable for WyrdBloomV1 {
             session,
             ctx,
         )?))
+    }
+
+    fn new_plan(layout: &Layout<Self>) -> VortexResult<PlanRef> {
+        let data = layout
+            .slot(0)?
+            .ok_or_else(|| vortex_err!("Bloom v1 layout has no data child"))?;
+        data.new_plan()
     }
 }
 

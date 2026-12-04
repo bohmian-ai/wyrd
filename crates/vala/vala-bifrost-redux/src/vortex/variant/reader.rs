@@ -100,7 +100,7 @@ pub struct VariantReader {
 
 /// The storage a projection reads below one struct node: all of it, or only some named fields.
 #[derive(Debug, PartialEq, Eq)]
-enum Paths {
+pub(super) enum Paths {
     /// The whole node.
     Whole,
     /// Only these fields, each read as far as its own [`Paths`].
@@ -109,7 +109,7 @@ enum Paths {
 
 impl Paths {
     /// Also read `path` below this node; an empty path reads the whole node.
-    fn insert(&mut self, path: &[String]) {
+    pub(super) fn insert(&mut self, path: &[String]) {
         let Self::Fields(fields) = self else {
             return;
         };
@@ -123,7 +123,7 @@ impl Paths {
     }
 
     /// The paths below field `name`, if it is read.
-    fn field(&self, name: &str) -> Option<&Self> {
+    pub(super) fn field(&self, name: &str) -> Option<&Self> {
         match self {
             Self::Whole => Some(self),
             Self::Fields(fields) => fields.get(name),
@@ -133,11 +133,11 @@ impl Paths {
 
 /// One shredded leaf below `typed_value`: its enclosing `{value?, typed_value}` struct path, its
 /// `typed_value` field path, optional path-local residual `value` field path, and leaf dtype.
-struct ShreddedLeaf {
-    struct_path: Vec<String>,
-    typed_path: Vec<String>,
-    residual_path: Option<Vec<String>>,
-    leaf_dtype: DType,
+pub(super) struct ShreddedLeaf {
+    pub(super) struct_path: Vec<String>,
+    pub(super) typed_path: Vec<String>,
+    pub(super) residual_path: Option<Vec<String>>,
+    pub(super) leaf_dtype: DType,
 }
 
 /// Rewritten Vortex expression over `typed_value` (with and without an outer validity wrapper)
@@ -229,35 +229,7 @@ impl VariantReader {
     /// Resolves `path` against `self.layout.typed_value()` when every key step is shredded as an
     /// object down to the final key's `{value?, typed_value}` struct.
     fn shredded_leaf(&self, path: &VariantGetPath) -> Option<ShreddedLeaf> {
-        let keys = path_keys(path)?;
-        let (last, parents) = keys.split_last()?;
-        let mut current = self.layout.typed_value()?.clone();
-        let mut prefix = Vec::with_capacity(keys.len() * 2);
-        for parent in parents {
-            let child = current.as_struct_fields_opt()?.field(parent)?;
-            current = child.as_struct_fields_opt()?.field("typed_value")?;
-            prefix.push((*parent).to_owned());
-            prefix.push("typed_value".to_owned());
-        }
-        let leaf_field = current.as_struct_fields_opt()?.field(last)?;
-        let leaf_struct = leaf_field.as_struct_fields_opt()?;
-        let leaf_dtype = leaf_struct.field("typed_value")?;
-        let has_residual = leaf_struct.find("value").is_some();
-        prefix.push((*last).to_owned());
-        let struct_path = prefix.clone();
-        let mut typed_path = prefix.clone();
-        typed_path.push("typed_value".to_owned());
-        let residual_path = has_residual.then(|| {
-            let mut residual = prefix;
-            residual.push("value".to_owned());
-            residual
-        });
-        Some(ShreddedLeaf {
-            struct_path,
-            typed_path,
-            residual_path,
-            leaf_dtype,
-        })
+        shredded_leaf_in(self.layout.typed_value()?, path)
     }
 
     /// Attempts to rewrite `expr` so that every Variant access runs directly over shredded
@@ -819,8 +791,42 @@ impl VariantReader {
     }
 }
 
+/// Resolves `path` against a Variant `typed_value` struct dtype when every key step is shredded
+/// as an object down to the final key's `{value?, typed_value}` struct.
+pub(super) fn shredded_leaf_in(typed_value: &DType, path: &VariantGetPath) -> Option<ShreddedLeaf> {
+    let keys = path_keys(path)?;
+    let (last, parents) = keys.split_last()?;
+    let mut current = typed_value.clone();
+    let mut prefix = Vec::with_capacity(keys.len() * 2);
+    for parent in parents {
+        let child = current.as_struct_fields_opt()?.field(parent)?;
+        current = child.as_struct_fields_opt()?.field("typed_value")?;
+        prefix.push((*parent).to_owned());
+        prefix.push("typed_value".to_owned());
+    }
+    let leaf_field = current.as_struct_fields_opt()?.field(last)?;
+    let leaf_struct = leaf_field.as_struct_fields_opt()?;
+    let leaf_dtype = leaf_struct.field("typed_value")?;
+    let has_residual = leaf_struct.find("value").is_some();
+    prefix.push((*last).to_owned());
+    let struct_path = prefix.clone();
+    let mut typed_path = prefix.clone();
+    typed_path.push("typed_value".to_owned());
+    let residual_path = has_residual.then(|| {
+        let mut residual = prefix;
+        residual.push("value".to_owned());
+        residual
+    });
+    Some(ShreddedLeaf {
+        struct_path,
+        typed_path,
+        residual_path,
+        leaf_dtype,
+    })
+}
+
 /// Builds nested `get_item` projections along `path` starting from `root()`.
-fn field_expr(path: &[String]) -> Expression {
+pub(super) fn field_expr(path: &[String]) -> Expression {
     field_expr_from(&root(), path)
 }
 
@@ -832,7 +838,7 @@ fn field_expr_from(base: &Expression, path: &[String]) -> Expression {
 
 /// Whether `CAST(variant_get_text(root, path) AS target)` over a shredded leaf of `leaf_dtype`
 /// (with all-null residual) is equivalent to `CAST(leaf AS target)` in Vortex.
-fn direct_cast_compatible(leaf_dtype: &DType, target: &DType) -> bool {
+pub(super) fn direct_cast_compatible(leaf_dtype: &DType, target: &DType) -> bool {
     match (target, leaf_dtype) {
         (DType::Primitive(to, _), DType::Primitive(from, _)) => holds_every(*from, *to),
         (DType::Bool(_), DType::Bool(_)) | (DType::Utf8(_), DType::Utf8(_)) => true,
@@ -842,7 +848,7 @@ fn direct_cast_compatible(leaf_dtype: &DType, target: &DType) -> bool {
 
 /// Extracts `(path, text)` if `expr` is a literal-path [`WyrdVariantGet`] or Vortex
 /// [`VariantGet`] directly over `root()`.
-fn extract_variant_get(expr: &BoundExpression) -> Option<(VariantGetPath, bool)> {
+pub(super) fn extract_variant_get(expr: &BoundExpression) -> Option<(VariantGetPath, bool)> {
     if !expr
         .children()
         .first()
@@ -882,7 +888,7 @@ fn holds_every(from: PType, to: PType) -> bool {
 /// Add to `paths` the storage paths, against Arrow `storage`, of every use of the Variant root in
 /// `expr`: a literal-path extraction reads DataFusion's required storage paths for that path, and
 /// any other use reads the whole column.
-fn collect_paths(expr: &BoundExpression, storage: &DataType, paths: &mut Paths) {
+pub(super) fn collect_paths(expr: &BoundExpression, storage: &DataType, paths: &mut Paths) {
     if expr.is_root() {
         paths.insert(&[]);
         return;
@@ -900,7 +906,7 @@ fn collect_paths(expr: &BoundExpression, storage: &DataType, paths: &mut Paths) 
 
 /// `expr`, a value of `dtype`, with only the struct fields `paths` reads at every depth, keeping
 /// each struct's own validity.
-fn pruned(expr: Expression, dtype: &DType, paths: &Paths) -> Expression {
+pub(super) fn pruned(expr: Expression, dtype: &DType, paths: &Paths) -> Expression {
     let (Paths::Fields(selected), Some(fields)) = (paths, dtype.as_struct_fields_opt()) else {
         return expr;
     };

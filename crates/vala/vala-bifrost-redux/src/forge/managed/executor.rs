@@ -328,17 +328,41 @@ impl ForgeManagedRewrite {
                 detail: "process memory pressure pauses new Forge rewrites".to_owned(),
             }));
         };
-        let rewrite = workloads.lanes().laned(
-            operation.context(),
-            compaction.rewrite(planned.plan, &output_view),
-        );
-        let result = match rewrite.await {
-            Ok(result) => result,
-            Err(error) => return Err(self.classify_core_failure(&error)),
+        let output_data_files_raw = if super::vortex_rewrite::is_vortex_plan(&planned.plan) {
+            let rewrite = workloads.lanes().laned(
+                operation.context(),
+                super::vortex_rewrite::rewrite_vortex_plan(
+                    super::vortex_rewrite::VortexRewriteParams {
+                        plan: &planned.plan,
+                        table,
+                        policy,
+                        tenant: self.binding.tenant,
+                        attempt_id: self.attempt_id,
+                        observer: &self.observer,
+                        context: &self.context,
+                        spill_root: &self.core.spill_root,
+                        time_column: time_axis.column(),
+                        bloom_columns: &bloom_columns,
+                    },
+                ),
+            );
+            match rewrite.await {
+                Ok(files) => files,
+                Err(error) => return Err(self.attach_possible_outputs(error)),
+            }
+        } else {
+            let rewrite = workloads.lanes().laned(
+                operation.context(),
+                compaction.rewrite(planned.plan, &output_view),
+            );
+            match rewrite.await {
+                Ok(result) => result.output_data_files,
+                Err(error) => return Err(self.classify_core_failure(&error)),
+            }
         };
         let mut output_data_files = Vec::new();
         let mut writer_keys = std::collections::HashSet::new();
-        for file in result.output_data_files {
+        for file in output_data_files_raw {
             let identity = ForgeOutputIdentity::validate(
                 file.file_path(),
                 &crate::catalog::layout::forge_data_root(table.metadata().location()),
@@ -476,6 +500,9 @@ async fn record_variant_residual_shares(table: &Table, outputs: &[iceberg::spec:
         return;
     }
     for file in outputs {
+        if file.file_format() == iceberg::spec::DataFileFormat::Vortex {
+            continue;
+        }
         let footer = async {
             let input = table
                 .file_io()

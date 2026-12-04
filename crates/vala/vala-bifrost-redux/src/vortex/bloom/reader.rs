@@ -53,8 +53,8 @@ use crate::vortex::bloom::WyrdBloomLayout;
 use crate::vortex::bloom::WyrdBloomV1Layout;
 
 /// A predicate over the column's root, reduced to what Bloom filters can disprove.
-#[derive(Debug)]
-enum Probe {
+#[derive(Clone, Debug)]
+pub(super) enum Probe {
     /// The column equals one of these values. Empty when no value can match.
     AnyOf(Vec<BloomValue<'static>>),
     And(Box<Probe>, Box<Probe>),
@@ -65,7 +65,7 @@ enum Probe {
 
 impl Probe {
     /// Reduce `expr` over a column of `dtype` and Bloom family `kind`.
-    fn parse(expr: &BoundExpression, dtype: &DType, kind: BloomType) -> Self {
+    pub(super) fn parse(expr: &BoundExpression, dtype: &DType, kind: BloomType) -> Self {
         if let Some(operator) = expr.as_opt::<Boolean>() {
             let lhs = Box::new(Self::parse(expr.child(0), dtype, kind));
             let rhs = Box::new(Self::parse(expr.child(1), dtype, kind));
@@ -104,7 +104,7 @@ impl Probe {
         Self::Unknown
     }
 
-    fn is_unknown(&self) -> bool {
+    pub(super) fn is_unknown(&self) -> bool {
         match self {
             Self::Unknown => true,
             Self::AnyOf(_) => false,
@@ -115,7 +115,7 @@ impl Probe {
 
     /// Whether a row of a block/zone whose values are in `filter` (`None` when the block/zone has
     /// no non-null values) may satisfy the predicate.
-    fn may_match(&self, filter: Option<&Sbbf>) -> bool {
+    pub(super) fn may_match(&self, filter: Option<&Sbbf>) -> bool {
         match self {
             Self::Unknown => true,
             Self::AnyOf(values) => filter.is_some_and(|filter| {
@@ -231,7 +231,7 @@ impl BloomV2Reader {
 }
 
 /// Validates the binary header and total length of a `wyrd.bloom.v2` packed segment.
-fn validate_packed_segment(
+pub(super) fn validate_packed_segment(
     bytes: &[u8],
     expected_len: usize,
     expected_summary_len: usize,

@@ -131,6 +131,13 @@ impl RangeCache {
         self.limit
     }
 
+    /// Drops every cached range/segment entry so a test read barrier observes
+    /// a real object-store ranged read instead of a warm-cache hit.
+    #[cfg(feature = "test-support")]
+    pub fn clear_for_test(&self) {
+        self.entries.invalidate_all();
+    }
+
     /// Returns the cached bytes of `range` in `path`.
     ///
     /// Each lookup counts in `bifrost_range_cache_hits_total` or

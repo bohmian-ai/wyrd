@@ -35,7 +35,9 @@ use vortex::layout::LayoutReaderRef;
 use vortex::layout::segments::{SegmentCache, SegmentFuture, SegmentId, SegmentSource};
 use vortex::session::VortexSession;
 use vortex_datafusion::reader::VortexReaderFactory;
-use vortex_datafusion::{CachedVortexMetadata, VortexPhysicalCodec, VortexSource};
+use vortex_datafusion::{
+    CachedVortexMetadata, VortexPhysicalCodec, VortexSource, VortexTableOptions,
+};
 use wyrd_spec::DataTenantId;
 use wyrd_spec::vala::error::BifrostError;
 
@@ -525,12 +527,15 @@ pub(super) fn vortex_source_with_options(
     scan_concurrency: Option<usize>,
 ) -> Arc<dyn FileSource> {
     let session = bifrost_session(laned_vortex_runtime());
+    let mut options = VortexTableOptions::default();
+    options.scan_v2 = true;
     let mut source = VortexSource::new(TableSchema::from(Arc::clone(schema)), session.clone())
+        .with_options(options)
         .with_projection_pushdown(true);
     if let Some(concurrency) = scan_concurrency {
         source = source.with_scan_concurrency(concurrency);
     }
-    tenant_reads(source, &session, objects, tenant, cache_writes)
+    tenant_reads(source, &session, objects, tenant, cache_writes).with_batch_size(8_192)
 }
 
 /// The codec that carries a Vortex file scan in a distributed stage plan.
@@ -1619,5 +1624,225 @@ pub(crate) mod tests {
             cache.peek_segment(&path, 1).is_some(),
             "bulk scan with cache_writes=false must not evict hot segments"
         );
+    }
+
+    /// Scenario 5.1: `VortexSource` enables `scan_v2 = true` (preserved through
+    /// `VortexPhysicalCodec`), accepts `DynamicFilterPhysicalExpr` for TopK
+    /// (`ORDER BY ... LIMIT N`), returns exact rows, and reports non-zero
+    /// `bytes_scanned` metrics.
+    ///
+    /// # Panics
+    /// Panics if `scan_v2` is not enabled, codec round-trip drops `scan_v2`,
+    /// TopK dynamic filter pushdown is absent, rows differ, or `bytes_scanned`
+    /// is zero.
+    #[tokio::test]
+    async fn vortex_v2_topk_dynamic_filter_and_codec_roundtrip() {
+        let batch = large_batch(20_000);
+        let file = Bytes::from(write_sealed(&batch, &["name"], *FIXTURE_TENANT));
+        let table = HotTable::new_vortex(&file, batch.schema());
+
+        let plan = table
+            .plan("SELECT id, name FROM t ORDER BY id DESC LIMIT 10")
+            .await;
+        // Re-run DataFusion's FilterPushdown after HotTable swaps in VortexSource so
+        // SortExec::TopK pushes its DynamicFilterPhysicalExpr into VortexSource.
+        let plan = datafusion::physical_optimizer::PhysicalOptimizerRule::optimize(
+            &datafusion::physical_optimizer::filter_pushdown::FilterPushdown::new_post_optimization(
+            ),
+            plan,
+            table.context().state().config_options(),
+        )
+        .expect("FilterPushdown optimize");
+        let display = datafusion::physical_plan::displayable(plan.as_ref())
+            .indent(true)
+            .to_string();
+        assert!(
+            display.contains("DynamicFilter"),
+            "TopK plan must push DynamicFilter into VortexSource (scan_v2=true):\n{display}"
+        );
+
+        // Verify VortexPhysicalCodec preserves scan_v2 = true on DataSourceExec.
+        let mut found_vortex = false;
+        let codec = vortex_stage_codec();
+        datafusion::common::tree_node::TreeNode::apply(&plan, |node| {
+            if let Some(exec) = (node.as_ref() as &dyn std::any::Any)
+                .downcast_ref::<datafusion::datasource::source::DataSourceExec>()
+                && let Some(config) = (exec.data_source().as_ref() as &dyn std::any::Any)
+                    .downcast_ref::<datafusion::datasource::physical_plan::FileScanConfig>(
+                )
+                && let Some(src) = (config.file_source().as_ref() as &dyn std::any::Any)
+                    .downcast_ref::<VortexSource>()
+            {
+                assert!(src.options().scan_v2, "VortexSource must enable scan_v2");
+                let encoded = datafusion_proto::bytes::physical_plan_to_bytes_with_extension_codec(
+                    Arc::clone(node),
+                    &codec,
+                )
+                .expect("encode DataSourceExec");
+                let decoded =
+                    datafusion_proto::bytes::physical_plan_from_bytes_with_extension_codec(
+                        &encoded,
+                        &table.context().task_ctx(),
+                        &codec,
+                    )
+                    .expect("decode DataSourceExec");
+                let decoded_exec = (decoded.as_ref() as &dyn std::any::Any)
+                    .downcast_ref::<datafusion::datasource::source::DataSourceExec>()
+                    .expect("decoded DataSourceExec");
+                let decoded_cfg = (decoded_exec.data_source().as_ref() as &dyn std::any::Any)
+                    .downcast_ref::<datafusion::datasource::physical_plan::FileScanConfig>()
+                    .expect("decoded FileScanConfig");
+                let decoded_src = (decoded_cfg.file_source().as_ref() as &dyn std::any::Any)
+                    .downcast_ref::<VortexSource>()
+                    .expect("decoded VortexSource");
+                assert!(
+                    decoded_src.options().scan_v2,
+                    "VortexPhysicalCodec must preserve scan_v2 = true"
+                );
+                found_vortex = true;
+            }
+            Ok(datafusion::common::tree_node::TreeNodeRecursion::Continue)
+        })
+        .expect("walk plan");
+        assert!(found_vortex, "plan must contain a VortexSource");
+
+        let batches =
+            datafusion::physical_plan::collect(Arc::clone(&plan), table.context().task_ctx())
+                .await
+                .expect("collect TopK");
+        let ids: Vec<i64> = batches
+            .iter()
+            .flat_map(|b| {
+                b.column(0)
+                    .as_primitive::<Int64Type>()
+                    .values()
+                    .iter()
+                    .copied()
+            })
+            .collect();
+        let expected: Vec<i64> = (19_990..20_000).rev().collect();
+        assert_eq!(ids, expected, "TopK must return exact top 10 rows");
+
+        let mut total_bytes_scanned = 0_usize;
+        datafusion::common::tree_node::TreeNode::apply(&plan, |node| {
+            if let Some(metrics) = node.metrics()
+                && let Some(bytes) = metrics.sum_by_name("bytes_scanned")
+            {
+                total_bytes_scanned += bytes.as_usize();
+            }
+            Ok(datafusion::common::tree_node::TreeNodeRecursion::Continue)
+        })
+        .expect("walk metrics");
+        assert!(
+            total_bytes_scanned > 0,
+            "V2 TopK scan must report non-zero bytes_scanned"
+        );
+    }
+
+    /// Scenario 5.1: Hash join and selective filter on Vortex V2 return exact
+    /// rows and report truthful `bytes_scanned` and zone-pruning metrics.
+    ///
+    /// # Panics
+    /// Panics if results are wrong or V2 scan metrics are missing.
+    #[tokio::test]
+    async fn vortex_v2_hash_join_and_selective_filter_report_truthful_metrics() {
+        let batch = large_batch(20_000);
+        let file = Bytes::from(write_sealed(&batch, &["name"], *FIXTURE_TENANT));
+        let table = HotTable::new_vortex(&file, batch.schema());
+
+        // Hash join with dynamic filter pushdown between two Vortex scans.
+        let join_rows = table
+            .sql(
+                "SELECT a.id, a.name FROM t AS a \
+                 JOIN t AS b ON a.id = b.id \
+                 WHERE b.id IN (10, 15000, 19999) \
+                 ORDER BY a.id",
+            )
+            .await;
+        let join_ids: Vec<i64> = join_rows
+            .column(0)
+            .as_primitive::<Int64Type>()
+            .values()
+            .to_vec();
+        assert_eq!(join_ids, vec![10, 15_000, 19_999]);
+
+        // Selective filter triggering V2 zone pruning.
+        let filter_plan = table.plan("SELECT id, name FROM t WHERE id >= 19500").await;
+        let batches = datafusion::physical_plan::collect(
+            Arc::clone(&filter_plan),
+            table.context().task_ctx(),
+        )
+        .await
+        .expect("collect selective filter");
+        let row_count: usize = batches.iter().map(RecordBatch::num_rows).sum();
+        assert_eq!(row_count, 500);
+
+        let mut bytes_scanned = 0_usize;
+        let mut page_rows_pruned = 0_usize;
+        let mut rg_pruned = 0_usize;
+        datafusion::common::tree_node::TreeNode::apply(&filter_plan, |node| {
+            if let Some(metrics) = node.metrics() {
+                for metric in metrics.iter() {
+                    match metric.value() {
+                        datafusion::physical_plan::metrics::MetricValue::Count { name, count }
+                            if name.as_ref() == "bytes_scanned" =>
+                        {
+                            bytes_scanned += count.value();
+                        }
+                        datafusion::physical_plan::metrics::MetricValue::PruningMetrics {
+                            name,
+                            pruning_metrics,
+                        } if name.as_ref() == "page_index_rows_pruned" => {
+                            page_rows_pruned += pruning_metrics.pruned();
+                        }
+                        datafusion::physical_plan::metrics::MetricValue::PruningMetrics {
+                            name,
+                            pruning_metrics,
+                        } if name.as_ref() == "row_groups_pruned_statistics" => {
+                            rg_pruned += pruning_metrics.pruned();
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            Ok(datafusion::common::tree_node::TreeNodeRecursion::Continue)
+        })
+        .expect("walk metrics");
+        assert!(
+            bytes_scanned > 0,
+            "V2 selective scan must report bytes_scanned"
+        );
+        assert!(
+            page_rows_pruned > 0 || rg_pruned > 0,
+            "V2 selective scan must report non-zero pruning metrics (page_rows_pruned={page_rows_pruned}, rg_pruned={rg_pruned})"
+        );
+    }
+
+    /// Scenario 5.1: 1-lane execution (`scan_concurrency = Some(1)`) and
+    /// mid-scan stream cancellation over a Variant + Bloom Vortex file complete
+    /// cleanly without deadlocking.
+    ///
+    /// # Panics
+    /// Panics if 1-lane execution or mid-scan cancellation errors or hangs.
+    #[tokio::test]
+    async fn vortex_v2_one_lane_and_mid_scan_cancellation_complete_cleanly() {
+        let batch = fixture_batch(true);
+        let file = Bytes::from(write_sealed(&batch, &["id"], *FIXTURE_TENANT));
+        let table = HotTable::new_vortex(&file, batch.schema());
+
+        let plan = table
+            .plan("SELECT id, variant_get_text(v, 'region') FROM t")
+            .await;
+        let mut stream = plan
+            .execute(0, table.context().task_ctx())
+            .expect("execute partition 0");
+        // Pull first batch and drop stream immediately (mid-scan cancellation).
+        let first = tokio::time::timeout(std::time::Duration::from_secs(10), stream.next())
+            .await
+            .expect("1-lane V2 Variant scan must not deadlock")
+            .expect("at least one batch")
+            .expect("first batch ok");
+        assert!(first.num_rows() > 0);
+        drop(stream);
     }
 }

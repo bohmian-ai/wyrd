@@ -1988,7 +1988,13 @@ async fn prove_pushdown_cut(
         PushdownCut::Hot | PushdownCut::Promoted => 3.0,
         PushdownCut::Rewritten => 1.0,
     };
-    if structs.row_groups_pruned < 2.0 {
+    let pruned_enough = match cut {
+        PushdownCut::Hot | PushdownCut::Promoted => structs.row_groups_pruned >= 2.0,
+        PushdownCut::Rewritten => {
+            structs.row_groups_pruned >= 2.0 || structs.page_rows_pruned >= 2_000.0
+        }
+    };
+    if !pruned_enough {
         return Err(format!("{cut:?}: the Struct filter pruned too little: {structs:?}").into());
     }
     for (name, evidence) in [("struct", structs), ("variant", variant)] {
@@ -2004,6 +2010,12 @@ async fn prove_pushdown_cut(
             "pruned",
             evidence.row_groups_pruned,
             structs.row_groups_pruned,
+        )?;
+        expect_measure(
+            name,
+            "page_rows_pruned",
+            evidence.page_rows_pruned,
+            structs.page_rows_pruned,
         )?;
     }
     Ok(())

@@ -1810,10 +1810,58 @@ pub(crate) struct OracleTableProvider {
     /// Single-pass per-file pruning result produced by [`Self::scan_size`]
     /// and consumed by [`Self::persisted_input`], keyed by the pushed filters.
     pruned: std::sync::Mutex<Option<(Vec<Expr>, PrePrunedPlan)>>,
-    /// Persisted uncompressed bytes sized by [`Self::scan_size`], used by
-    /// [`Self::persisted_input`] to disable `RangeCache` writes on bulk scans
-    /// larger than the cache ceiling.
-    last_scan_bytes: std::sync::atomic::AtomicU64,
+    /// Persisted compressed segment bytes sized by [`Self::scan_size`] for the
+    /// projected columns and surviving rows, used by [`Self::persisted_input`]
+    /// to disable `RangeCache` writes only when the compressed working set
+    /// exceeds the cache ceiling.
+    last_scan_compressed_bytes: std::sync::atomic::AtomicU64,
+}
+
+/// Computes the per-partition Vortex `scan_concurrency` for `files` under
+/// `effective_partitions` DataFusion partitions and `repartition_file_min_size`.
+///
+/// [`hot_file_scan`] runs `FileScanConfig::repartitioned`, which splits files
+/// by byte range across all `effective_partitions` whenever the total file
+/// bytes meet `repartition_file_min_size`. Setting `scan_concurrency > 1` on
+/// top of full DataFusion partitioning over-subscribes CPU cores (for example,
+/// 16 partitions × 2 pipelines = 32 pipelines on 16 vCPUs). Intra-file
+/// concurrency is therefore enabled only when DataFusion will genuinely execute
+/// fewer partitions than `effective_partitions`.
+#[must_use]
+pub(super) fn vortex_scan_concurrency(
+    files: &[HotFileSource],
+    effective_partitions: usize,
+    repartition_file_min_size: usize,
+) -> usize {
+    if files.is_empty() || effective_partitions <= 1 {
+        return 1;
+    }
+    let total_bytes = files
+        .iter()
+        .map(|file| u64::try_from(file.size_bytes).unwrap_or(0))
+        .fold(0_u64, u64::saturating_add);
+    let min_split_bytes = u64::try_from(repartition_file_min_size).unwrap_or(u64::MAX);
+    let planned_partitions = if total_bytes >= min_split_bytes {
+        effective_partitions
+    } else {
+        files.len().min(effective_partitions).max(1)
+    };
+    if planned_partitions >= effective_partitions {
+        1
+    } else {
+        (effective_partitions / planned_partitions).clamp(2, 4)
+    }
+}
+
+/// Returns whether a scan whose projected compressed segment bytes total
+/// `compressed_scan_bytes` should admit newly read segments into a
+/// `RangeCache` with ceiling `cache_limit_bytes`.
+#[must_use]
+const fn should_admit_range_cache_writes(
+    compressed_scan_bytes: u64,
+    cache_limit_bytes: u64,
+) -> bool {
+    compressed_scan_bytes <= cache_limit_bytes
 }
 
 /// Strips table qualifiers from pushed filter expressions so memo keys match
@@ -1949,7 +1997,7 @@ impl OracleTableProvider {
             live: live.map(std::sync::OnceLock::from).unwrap_or_default(),
             planned: std::sync::Mutex::new(None),
             pruned: std::sync::Mutex::new(None),
-            last_scan_bytes: std::sync::atomic::AtomicU64::new(0),
+            last_scan_compressed_bytes: std::sync::atomic::AtomicU64::new(0),
         })
     }
 }
@@ -1978,15 +2026,33 @@ impl OracleTableProvider {
         let store = self.objects.storage().objects();
         let tenant = self.context.data_tenant_id;
         let metadata_resources = self.objects.storage().metadata_resources();
-        let fetches: Vec<_> = files
-            .iter()
-            .map(|file| async move {
-                let path = self
-                    .objects
-                    .relativize(&file.location)
-                    .map_err(|error| DataFusionError::External(Box::new(error)))?;
-                let size = u64::try_from(file.size_bytes).unwrap_or(u64::MAX);
-                super::vortex_scan::open_cached_vortex_file(
+        // Fast path: when every file is already warm in OpenedVortexFileCache,
+        // return synchronously without allocating per-file futures or a
+        // buffered stream.
+        let mut results = Vec::with_capacity(files.len());
+        let mut misses = Vec::new();
+        for (idx, file) in files.iter().enumerate() {
+            let Ok(path) = self.objects.relativize(&file.location) else {
+                results.push(None);
+                continue;
+            };
+            let size = u64::try_from(file.size_bytes).unwrap_or(u64::MAX);
+            if let Some(hit) =
+                super::vortex_scan::try_get_cached_vortex_file(cache, &path, tenant, size)
+            {
+                results.push(Some(hit));
+            } else {
+                results.push(None);
+                misses.push((idx, path, size));
+            }
+        }
+        if misses.is_empty() {
+            return results;
+        }
+        let fetches: Vec<_> = misses
+            .into_iter()
+            .map(|(idx, path, size)| async move {
+                let opened = super::vortex_scan::open_cached_vortex_file(
                     store,
                     cache,
                     self.objects.storage().data_cache(),
@@ -1996,13 +2062,18 @@ impl OracleTableProvider {
                     size,
                 )
                 .await
+                .ok();
+                (idx, opened)
             })
             .collect();
-        futures_util::stream::iter(fetches)
+        let fetched: Vec<_> = futures_util::stream::iter(fetches)
             .buffered(options.execution.meta_fetch_concurrency.get())
-            .map(Result::ok)
             .collect()
-            .await
+            .await;
+        for (idx, opened) in fetched {
+            results[idx] = opened;
+        }
+        results
     }
 
     /// Plans the files one scan under the pushed `filters` reads, reusing
@@ -2113,27 +2184,38 @@ impl OracleTableProvider {
                 scope_dropped_bounds += 1;
             }
         }
-        let futs: Vec<_> = candidates
-            .iter()
-            .map(|(file, footer)| {
-                let on_disk = u64::try_from(file.size_bytes).unwrap_or(u64::MAX);
-                let sizer = &sizer;
-                async move {
-                    let reader = footer
-                        .as_ref()
-                        .and_then(|cached| cached.sizing_reader().ok());
+        let results: Vec<(&HotFileSource, crate::scan_sizing::VortexFileSizing)> = if !sizer
+            .has_pruning()
+        {
+            candidates
+                .iter()
+                .map(|(file, footer)| {
+                    let on_disk = u64::try_from(file.size_bytes).unwrap_or(u64::MAX);
                     let sizing = sizer
-                        .size_vortex_file(
-                            footer.as_ref().map(|c| c.file()),
-                            reader.as_ref(),
-                            on_disk,
-                        )
-                        .await;
+                        .size_vortex_file_unfiltered(footer.as_ref().map(|c| c.file()), on_disk);
                     (*file, sizing)
-                }
-            })
-            .collect();
-        let results: Vec<(&HotFileSource, crate::scan_sizing::VortexFileSizing)> =
+                })
+                .collect()
+        } else if let [(file, footer)] = candidates.as_slice() {
+            let on_disk = u64::try_from(file.size_bytes).unwrap_or(u64::MAX);
+            let sizing = sizer
+                .size_vortex_file(footer.as_ref().map(|c| c.file()), on_disk)
+                .await;
+            vec![(*file, sizing)]
+        } else {
+            let futs: Vec<_> = candidates
+                .iter()
+                .map(|(file, footer)| {
+                    let on_disk = u64::try_from(file.size_bytes).unwrap_or(u64::MAX);
+                    let sizer = &sizer;
+                    async move {
+                        let sizing = sizer
+                            .size_vortex_file(footer.as_ref().map(|c| c.file()), on_disk)
+                            .await;
+                        (*file, sizing)
+                    }
+                })
+                .collect();
             futures_util::stream::iter(futs)
                 .buffered(
                     state
@@ -2144,15 +2226,18 @@ impl OracleTableProvider {
                         .get(),
                 )
                 .collect()
-                .await;
+                .await
+        };
 
         let mut persisted = crate::scan_sizing::ScanSize::default();
+        let mut persisted_compressed = 0_u64;
         let mut surviving_files = Vec::with_capacity(results.len());
         let mut kept_splits = 0_usize;
         let mut pruned_by_statistics = pre_dropped_bounds.saturating_add(scope_dropped_bounds);
         let mut pruned_by_bloom = 0_usize;
         for (file, sizing) in results {
             persisted = persisted.plus(sizing.size);
+            persisted_compressed = persisted_compressed.saturating_add(sizing.compressed_bytes);
             if sizing.keep {
                 surviving_files.push(file.clone());
                 let file_splits = usize::try_from(sizing.size.row_groups)
@@ -2181,8 +2266,8 @@ impl OracleTableProvider {
                 },
             ));
         }
-        self.last_scan_bytes
-            .store(persisted.bytes, std::sync::atomic::Ordering::Relaxed);
+        self.last_scan_compressed_bytes
+            .store(persisted_compressed, std::sync::atomic::Ordering::Relaxed);
         let live = self.live.get().map_or(0, |live| {
             live.routes
                 .iter()
@@ -2258,10 +2343,10 @@ impl OracleTableProvider {
         });
         let objects = HotObjects::Warehouse(Arc::clone(&self.objects));
         let cache_writes = self.objects.storage().data_cache().is_none_or(|cache| {
-            let sized = self
-                .last_scan_bytes
+            let compressed = self
+                .last_scan_compressed_bytes
                 .load(std::sync::atomic::Ordering::Relaxed);
-            sized <= cache.limit_bytes()
+            should_admit_range_cache_writes(compressed, cache.limit_bytes())
         });
         let (files, max_partitions, pruned_stats, pruned_bloom) = match pre_pruned {
             Some(pruned) => (
@@ -2277,11 +2362,11 @@ impl OracleTableProvider {
                 cap.min(options.execution.target_partitions)
             })
             .max(1);
-        let scan_concurrency = if files.len() >= effective_partitions {
-            1
-        } else {
-            (effective_partitions / files.len().max(1)).clamp(2, 4)
-        };
+        let scan_concurrency = vortex_scan_concurrency(
+            &files,
+            effective_partitions,
+            options.optimizer.repartition_file_min_size,
+        );
         let source = super::vortex_scan::vortex_source_with_options(
             &objects,
             self.context.data_tenant_id,
@@ -5310,5 +5395,66 @@ pub(super) mod tests {
             matches!(&error, ParquetError::External(source) if source.is::<OracleIcebergStaleObject>()),
             "a vanished object fails as stale: {error}"
         );
+    }
+
+    /// `vortex_scan_concurrency` returns `1` whenever DataFusion's byte-range
+    /// repartitioning already fans out across `effective_partitions` (avoiding
+    /// 2×–4× pipeline over-subscription on compacted files), and enables
+    /// bounded intra-file concurrency only when files stay unsplit below
+    /// `repartition_file_min_size`.
+    #[test]
+    fn vortex_scan_concurrency_avoids_oversubscription_on_repartitioned_scans() {
+        let make_files = |count: usize, size_bytes: usize| -> Vec<HotFileSource> {
+            (0..count)
+                .map(|idx| HotFileSource {
+                    location: format!("tenant/hits/part-{idx}.vortex"),
+                    size_bytes,
+                    row_count: None,
+                    event_time: crate::catalog::event_time::EventTimeStatistics::Unusable(
+                        crate::catalog::event_time::EventTimeBoundsDefect::Missing,
+                    ),
+                })
+                .collect()
+        };
+        let min_split = 10 * 1024 * 1024; // DataFusion default 10 MiB
+
+        // 7 compacted 2 GiB files on 16 cores: FileScanConfig::repartitioned
+        // already splits into 16 partitions, so intra-file concurrency must be 1.
+        let compacted_7 = make_files(7, 2 * 1024 * 1024 * 1024);
+        assert_eq!(vortex_scan_concurrency(&compacted_7, 16, min_split), 1);
+
+        // Single 2 GiB file on 16 cores: also split across 16 partitions.
+        let single_2gib = make_files(1, 2 * 1024 * 1024 * 1024);
+        assert_eq!(vortex_scan_concurrency(&single_2gib, 16, min_split), 1);
+
+        // Many small files >= effective_partitions: already 1:1 with partitions.
+        let many_small = make_files(16, 256 * 1024);
+        assert_eq!(vortex_scan_concurrency(&many_small, 16, min_split), 1);
+
+        // Single small file with 1 effective partition: 1.
+        let single_small = make_files(1, 256 * 1024);
+        assert_eq!(vortex_scan_concurrency(&single_small, 1, min_split), 1);
+
+        // Below repartition_file_min_size with more effective partitions than
+        // files: DataFusion keeps 1 partition per file, so bounded intra-file
+        // concurrency (2..=4) fills unused cores.
+        assert_eq!(vortex_scan_concurrency(&single_small, 4, min_split), 4);
+        let two_small = make_files(2, 256 * 1024);
+        assert_eq!(vortex_scan_concurrency(&two_small, 4, min_split), 2);
+        assert_eq!(vortex_scan_concurrency(&[], 16, min_split), 1);
+    }
+
+    /// `should_admit_range_cache_writes` gates `RangeCache` admission on
+    /// projected compressed segment bytes rather than uncompressed bytes.
+    #[test]
+    fn range_cache_write_gate_uses_compressed_projected_bytes() {
+        let limit_4gib = 4 * 1024 * 1024 * 1024;
+        assert!(should_admit_range_cache_writes(0, limit_4gib));
+        assert!(should_admit_range_cache_writes(
+            2 * 1024 * 1024 * 1024,
+            limit_4gib
+        ));
+        assert!(should_admit_range_cache_writes(limit_4gib, limit_4gib));
+        assert!(!should_admit_range_cache_writes(limit_4gib + 1, limit_4gib));
     }
 }

@@ -615,13 +615,16 @@ pub(super) fn staged_scan(
         && u64::try_from(files[0].size_bytes).unwrap_or(0)
             > crate::scan_sizing::ORACLE_PARTITION_SCAN_BYTES;
     let max_partitions = if single_large_run { None } else { Some(runs) };
-    let scan_concurrency = if single_large_run {
-        Some(options.execution.target_partitions.clamp(2, 4))
-    } else if runs >= options.execution.target_partitions.max(1) || runs > 1 {
-        Some(1)
-    } else {
-        Some(2)
-    };
+    let effective_partitions = max_partitions
+        .map_or(options.execution.target_partitions, |cap| {
+            cap.min(options.execution.target_partitions)
+        })
+        .max(1);
+    let scan_concurrency = Some(super::exec::vortex_scan_concurrency(
+        &files,
+        effective_partitions,
+        options.optimizer.repartition_file_min_size,
+    ));
     let objects = super::exec::HotObjects::Staged(lease);
     let mut staged = super::exec::hot_file_scan(
         super::vortex_scan::vortex_source_with_options(

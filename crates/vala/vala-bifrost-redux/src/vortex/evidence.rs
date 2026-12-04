@@ -408,6 +408,49 @@ pub fn column_bytes(footer: &Footer, covers: impl Fn(&str) -> bool) -> u64 {
         .fold(0_u64, |sum, (_, size)| sum.saturating_add(size))
 }
 
+/// Compressed segment bytes the footer records for the top-level columns
+/// `covers` selects, summing every segment beneath each selected column.
+///
+/// Falls back to the total segment bytes in `footer.segment_map()` if the root
+/// layout is not a top-level struct matching `footer.dtype()`. Used by Oracle's
+/// `RangeCache` admission gate so compressed working-set size is compared
+/// directly against `RangeCache`'s byte ceiling.
+#[must_use]
+pub fn compressed_column_bytes(footer: &Footer, covers: impl Fn(&str) -> bool) -> u64 {
+    let segments = footer.segment_map();
+    let total_segments = || {
+        segments.iter().fold(0_u64, |sum, spec| {
+            sum.saturating_add(u64::from(spec.length))
+        })
+    };
+    let Some(fields) = footer.dtype().as_struct_fields_opt() else {
+        return total_segments();
+    };
+    let Ok(children) = footer.layout().children() else {
+        return total_segments();
+    };
+    if children.len() != fields.names().len() {
+        return total_segments();
+    }
+    let mut total = 0_u64;
+    for (name, child) in fields.names().iter().zip(children) {
+        if !covers(name.as_ref()) {
+            continue;
+        }
+        for node in child.depth_first_traversal() {
+            let Ok(node) = node else {
+                return total_segments();
+            };
+            for id in node.segment_ids() {
+                if let Some(spec) = segments.get(*id as usize) {
+                    total = total.saturating_add(u64::from(spec.length));
+                }
+            }
+        }
+    }
+    total
+}
+
 /// Decoded bytes per row of the top-level `columns` (every column when
 /// `None`) of `schema`, from the footer's uncompressed sizes, rounded up.
 ///
@@ -908,5 +951,38 @@ mod tests {
         assert!(!vortex_df.upper_bounds().contains_key(&4));
         assert!(vortex_df.lower_bounds().contains_key(&5));
         assert!(!vortex_df.upper_bounds().contains_key(&5));
+    }
+
+    /// `compressed_column_bytes` sums only the selected columns' segment bytes
+    /// and is strictly smaller than uncompressed `column_bytes` on compressible
+    /// long-text columns.
+    #[test]
+    fn compressed_column_bytes_projects_selected_columns_only() {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("url", DataType::Utf8, false),
+        ]));
+        let ids: ArrayRef = Arc::new(arrow::array::Int64Array::from_iter_values(0..2_048));
+        let urls: ArrayRef = Arc::new(StringArray::from_iter_values((0..2_048).map(|idx| {
+            format!(
+                "https://example.com/analytics/page/{}/{idx}/repeated-path-segment-for-compression",
+                idx % 16
+            )
+        })));
+        let batch = RecordBatch::try_new(schema, vec![ids, urls]).expect("batch");
+        let file = open(write_sealed(&batch, &[], DataTenantId::new_v7()));
+
+        let id_compressed = super::compressed_column_bytes(file.footer(), |name| name == "id");
+        let url_compressed = super::compressed_column_bytes(file.footer(), |name| name == "url");
+        let all_compressed = super::compressed_column_bytes(file.footer(), |_| true);
+        let url_uncompressed = super::column_bytes(file.footer(), |name| name == "url");
+
+        assert!(id_compressed > 0);
+        assert!(url_compressed > 0);
+        assert_eq!(id_compressed + url_compressed, all_compressed);
+        assert!(
+            url_compressed < url_uncompressed,
+            "compressed url bytes ({url_compressed}) must be smaller than uncompressed ({url_uncompressed})"
+        );
     }
 }

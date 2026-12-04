@@ -97,9 +97,10 @@ pub struct ClickBenchConfig {
     pub reuse_state: Option<PathBuf>,
     /// Whether to cross-check query results against local DataFusion.
     pub verify: bool,
-    /// Whether to enable tuned ClickBench layout (`LZ4_RAW` compression,
-    /// `(CounterID, EventDate, UserID, EventTime)` sort order, and Bloom
-    /// filters on high-cardinality filter columns).
+    /// Whether to enable tuned ClickBench layout (`Balanced` Vortex
+    /// compression / `LZ4_RAW` Parquet compression,
+    /// `(CounterID, EventDate, UserID, EventTime)` sort order, Bloom filters on
+    /// high-cardinality filter columns, and Forge compaction).
     pub tuned: bool,
     /// Whether to permit a dirty git working tree.
     pub allow_dirty: bool,
@@ -434,11 +435,12 @@ impl ClickBenchRunner {
         let binary = wyrd_capacity::capacity::release_binary()
             .map_err(|error| format!("locate release wyrd-server binary: {error}"))?;
 
+        // Under `--tuned`, keep Vortex's default `Balanced` compression preset
+        // (which exempts sort keys and Bloom columns from Zstd and uses small
+        // 1024-row Zstd frames only on long text) so compacted working sets stay
+        // compact, while setting `LZ4_RAW` for Parquet runs.
         let server_env: &[(&str, &str)] = if self.config.tuned {
-            &[
-                ("WYRD_BIFROST_PARQUET_COMPRESSION", "lz4_raw"),
-                ("WYRD_BIFROST_VORTEX_COMPRESSION", "native"),
-            ]
+            &[("WYRD_BIFROST_PARQUET_COMPRESSION", "lz4_raw")]
         } else {
             &[]
         };
@@ -2610,7 +2612,7 @@ fn render_summary_markdown(ctx: &ReportContext<'_>) -> String {
         TOTAL_PARTITIONS,
         ctx.load.rows_loaded,
         if ctx.config.tuned {
-            " — **tuned** (`LZ4_RAW`, sorted by `CounterID, EventDate, UserID, EventTime`, Bloom filters)"
+            " — **tuned** (`Balanced` Vortex / `LZ4_RAW` Parquet, sorted by `CounterID, EventDate, UserID, EventTime`, Bloom filters)"
         } else {
             ""
         }

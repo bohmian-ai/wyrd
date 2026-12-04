@@ -1499,11 +1499,11 @@ Parquet byte-range cache have byte ceilings, `metadata_cache_bytes` and
 Oracle memory root at its retained size while anyone holds it, so an empty
 cache withholds nothing, and an evicted footer or range a scan still holds
 stays charged until its last reference drops. An entry the root cannot cover
-is not cached, so cache growth never displaces active work. A zero ceiling
-sets up no cache. `metadata_cache_bytes` defaults to a twentieth of managed
-memory within 32 MiB..512 MiB (explicit 1 MiB..1 GiB), and `data_cache_bytes`
-defaults to a twentieth of managed memory within 32 MiB..2 GiB (explicit
-1 MiB..2 GiB); neither may exceed an eighth of managed memory.
+is not cached, so cache growth never displaces active work. A zero ceiling sets up no cache. `metadata_cache_bytes` defaults to a twentieth
+of managed memory within 32 MiB..512 MiB (explicit 1 MiB..1 GiB) and may not
+exceed an eighth of managed memory; `data_cache_bytes` defaults to an eighth of
+managed memory within 32 MiB..8 GiB (explicit 1 MiB..8 GiB) and may not exceed
+a quarter of managed memory.
 
 The byte-range cache keeps the exact byte ranges Oracle scans read from
 warehouse objects, which are written once under unique names and never

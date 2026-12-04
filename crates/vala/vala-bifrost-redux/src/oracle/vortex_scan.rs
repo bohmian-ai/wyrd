@@ -37,6 +37,7 @@ use vortex::file::{OpenOptionsSessionExt, VortexFile};
 use vortex::io::object_store::ObjectStoreReadAt;
 use vortex::io::session::RuntimeSessionExt;
 use vortex::io::{CoalesceConfig, ReadAtRequest, ReadAtStream, VortexReadAt};
+#[cfg(test)]
 use vortex::layout::LayoutReaderRef;
 use vortex::layout::segments::{SegmentCache, SegmentFuture, SegmentId, SegmentSource};
 use vortex::session::VortexSession;
@@ -301,6 +302,7 @@ impl CachedOpenedVortexFile {
     /// # Errors
     ///
     /// Returns the Vortex error if the layout reader cannot be constructed.
+    #[cfg(test)]
     pub(crate) fn sizing_reader(&self) -> VortexResult<LayoutReaderRef> {
         self.file.layout_reader()
     }
@@ -885,6 +887,23 @@ fn tenant_reads(
         })),
         None => source,
     })
+}
+
+/// Synchronously looks up a validated warehouse [`CachedOpenedVortexFile`] in
+/// the process-level [`OpenedVortexFileCache`] without allocating a
+/// `PartitionedFile` or spawning an async future.
+///
+/// Used by `OracleTableProvider::cache_footers` as a zero-overhead fast path
+/// when every file in the scan is already warm in cache.
+#[must_use]
+pub(super) fn try_get_cached_vortex_file(
+    cache: &Arc<FileMetadataCache>,
+    path: &str,
+    tenant: DataTenantId,
+    size: u64,
+) -> Option<Arc<CachedOpenedVortexFile>> {
+    let location = Path::from(path);
+    opened_vortex_file_cache().get(cache, &location, tenant, size)
 }
 
 /// Opens and validates one warehouse Vortex object for `tenant`, reusing the

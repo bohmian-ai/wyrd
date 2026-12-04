@@ -1102,14 +1102,50 @@ impl ClickBenchRunner {
                     verify_q24_ordered_boundary(run_rows, &reference_timed, df_row_count)
                         .map_err(|err| format!("Q24 run {}: {err}", run_idx + 1))?;
                 }
-            } else {
-                verify_all_runs(
-                    timing.query_id,
-                    timing.sample_col_names.as_deref().unwrap_or(&[]),
-                    &df_col_names,
-                    &timing.run_rows,
-                    &df_rows,
-                )?;
+            } else if let Err(initial_err) = verify_all_runs(
+                timing.query_id,
+                timing.sample_col_names.as_deref().unwrap_or(&[]),
+                &df_col_names,
+                &timing.run_rows,
+                &df_rows,
+                None,
+            ) {
+                if let Some((key_col, has_limit, has_offset)) =
+                    ordered_sort_key_column(timing.query_id, &df_col_names)
+                    && (has_limit || has_offset)
+                    && !df_rows.is_empty()
+                {
+                    let mut boundary_keys = Vec::new();
+                    if has_offset && let Some(k) = df_rows.first().and_then(|r| r.get(key_col)) {
+                        boundary_keys.push(k.clone());
+                    }
+                    if has_limit
+                        && let Some(k) = df_rows.last().and_then(|r| r.get(key_col))
+                        && !boundary_keys
+                            .iter()
+                            .any(|existing| cells_match(existing, k))
+                    {
+                        boundary_keys.push(k.clone());
+                    }
+                    let pool = fetch_ordered_boundary_pool(
+                        &ctx,
+                        df_sql,
+                        key_col,
+                        &df_batches,
+                        &boundary_keys,
+                    )
+                    .await?;
+                    verify_all_runs(
+                        timing.query_id,
+                        timing.sample_col_names.as_deref().unwrap_or(&[]),
+                        &df_col_names,
+                        &timing.run_rows,
+                        &df_rows,
+                        Some(&pool),
+                    )?;
+                } else {
+                    return Err(initial_err);
+                }
             }
         }
         Ok(())
@@ -1890,8 +1926,84 @@ async fn fetch_q24_reference_boundary(
         .collect())
 }
 
+/// Queries local DataFusion for all rows matching any boundary sort-key value
+/// in `boundary_keys` from `sql` with its trailing `LIMIT`/`OFFSET` clause
+/// removed, so tied boundary rows returned by Bifrost can be checked against
+/// the true reference boundary multiset.
+///
+/// # Errors
+///
+/// Returns an error if `sql` has no trailing `LIMIT` clause, the sort column is
+/// absent from `df_batches`, or the DataFusion reference query fails.
+async fn fetch_ordered_boundary_pool(
+    ctx: &SessionContext,
+    sql: &str,
+    key_col: usize,
+    df_batches: &[RecordBatch],
+    boundary_keys: &[String],
+) -> Result<Vec<Vec<String>>, String> {
+    if boundary_keys.is_empty() {
+        return Ok(Vec::new());
+    }
+    let Some(batch) = df_batches.first() else {
+        return Ok(Vec::new());
+    };
+    let field = batch
+        .schema()
+        .fields()
+        .get(key_col)
+        .cloned()
+        .ok_or_else(|| format!("boundary sort column index {key_col} out of range"))?;
+    let upper = sql.to_ascii_uppercase();
+    let limit_pos = upper
+        .rfind(" LIMIT ")
+        .ok_or_else(|| format!("ordered boundary query missing trailing LIMIT clause: {sql}"))?;
+    let inner_sql = sql[..limit_pos].trim().trim_end_matches(';');
+    let escaped_col = field.name().replace('"', "\"\"");
+    let is_numeric = matches!(
+        field.data_type(),
+        arrow::datatypes::DataType::Int8
+            | arrow::datatypes::DataType::Int16
+            | arrow::datatypes::DataType::Int32
+            | arrow::datatypes::DataType::Int64
+            | arrow::datatypes::DataType::UInt8
+            | arrow::datatypes::DataType::UInt16
+            | arrow::datatypes::DataType::UInt32
+            | arrow::datatypes::DataType::UInt64
+            | arrow::datatypes::DataType::Float16
+            | arrow::datatypes::DataType::Float32
+            | arrow::datatypes::DataType::Float64
+            | arrow::datatypes::DataType::Decimal128(_, _)
+            | arrow::datatypes::DataType::Decimal256(_, _)
+    );
+    let mut predicates = Vec::with_capacity(boundary_keys.len());
+    for key in boundary_keys {
+        if key.is_empty() && is_numeric {
+            predicates.push(format!(r#""{escaped_col}" IS NULL"#));
+        } else if is_numeric {
+            predicates.push(format!(r#""{escaped_col}" = {key}"#));
+        } else {
+            let escaped_val = key.replace('\'', "''");
+            predicates.push(format!(r#""{escaped_col}" = '{escaped_val}'"#));
+        }
+    }
+    let pool_sql = format!(
+        "SELECT * FROM ({inner_sql}) AS _cb_ref WHERE {}",
+        predicates.join(" OR ")
+    );
+    let batches = ctx
+        .sql(&pool_sql)
+        .await
+        .map_err(|error| format!("DataFusion plan boundary pool: {error}"))?
+        .collect()
+        .await
+        .map_err(|error| format!("DataFusion exec boundary pool: {error}"))?;
+    canonical_rows(&batches)
+}
+
 /// Validates every captured run of a standard ClickBench query against
-/// DataFusion's reference rows.
+/// DataFusion's reference rows (and an optional boundary tie pool for ordered
+/// `LIMIT`/`OFFSET` queries).
 ///
 /// # Errors
 ///
@@ -1903,13 +2015,14 @@ fn verify_all_runs(
     df_col_names: &[String],
     run_rows: &[Option<Vec<Vec<String>>>],
     df_rows: &[Vec<String>],
+    boundary_pool: Option<&[Vec<String>]>,
 ) -> Result<(), String> {
     for (run_idx, maybe_rows) in run_rows.iter().enumerate() {
         let Some(bifrost_rows) = maybe_rows else {
             continue;
         };
         let aligned = align_rows_by_column_name(query_id, bf_col_names, bifrost_rows, df_col_names);
-        verify_query_rows(query_id, df_col_names, &aligned, df_rows)
+        verify_query_rows(query_id, df_col_names, &aligned, df_rows, boundary_pool)
             .map_err(|err| format!("run {}: {err}", run_idx + 1))?;
     }
     Ok(())
@@ -2083,6 +2196,7 @@ fn verify_query_rows(
     col_names: &[String],
     bifrost_rows: &[Vec<String>],
     df_rows: &[Vec<String>],
+    boundary_pool: Option<&[Vec<String>]>,
 ) -> Result<(), String> {
     if bifrost_rows.len() != df_rows.len() {
         return Err(format!(
@@ -2147,15 +2261,18 @@ fn verify_query_rows(
             }
             let is_top_boundary = has_offset && cells_match(group_key, first_key);
             let is_bottom_boundary = has_limit && cells_match(group_key, last_key);
-            if !is_top_boundary
-                && !is_bottom_boundary
-                && !sorted_rows_match(&bifrost_rows[start..end], &df_rows[start..end])
-            {
-                return Err(format!(
-                    "verification mismatch on Q{query_id} sort-key group {group_key:?}: Bifrost={:?}, DataFusion={:?}",
-                    &bifrost_rows[start..end],
-                    &df_rows[start..end]
-                ));
+            let group_matches = sorted_rows_match(&bifrost_rows[start..end], &df_rows[start..end]);
+            if !group_matches {
+                let valid_boundary_selection = (is_top_boundary || is_bottom_boundary)
+                    && boundary_pool
+                        .is_some_and(|pool| rows_are_submultiset(&bifrost_rows[start..end], pool));
+                if !valid_boundary_selection {
+                    return Err(format!(
+                        "verification mismatch on Q{query_id} sort-key group {group_key:?}: Bifrost={:?}, DataFusion={:?}",
+                        &bifrost_rows[start..end],
+                        &df_rows[start..end]
+                    ));
+                }
             }
             start = end;
         }
@@ -2211,6 +2328,23 @@ fn cells_match(a: &str, b: &str) -> bool {
         return (fa - fb).abs() <= 1e-9 * scale;
     }
     false
+}
+
+/// Reports whether every row in `candidate` matches a distinct unused row in
+/// `pool` (respecting floating-point tolerance via [`row_cells_match`]).
+fn rows_are_submultiset(candidate: &[Vec<String>], pool: &[Vec<String>]) -> bool {
+    let mut used = vec![false; pool.len()];
+    for cand in candidate {
+        let Some(pos) = pool
+            .iter()
+            .enumerate()
+            .position(|(idx, ref_row)| !used[idx] && row_cells_match(cand, ref_row))
+        else {
+            return false;
+        };
+        used[pos] = true;
+    }
+    true
 }
 
 /// Reports whether two rows have identical length and every cell matches.
@@ -2680,7 +2814,7 @@ mod tests {
         let r = |vals: &[&str]| -> Vec<String> { vals.iter().map(|s| (*s).to_owned()).collect() };
 
         // Exact scalar mismatch hard-fails.
-        assert!(verify_query_rows(0, &[], &[r(&["100"])], &[r(&["101"])]).is_err());
+        assert!(verify_query_rows(0, &[], &[r(&["100"])], &[r(&["101"])], None).is_err());
 
         // Float AVG within 1e-9 passes; larger drift hard-fails.
         assert!(
@@ -2688,37 +2822,56 @@ mod tests {
                 3,
                 &[],
                 &[r(&["1234567890.1234567"])],
-                &[r(&["1234567890.1234569"])]
+                &[r(&["1234567890.1234569"])],
+                None,
             )
             .is_ok()
         );
-        assert!(verify_query_rows(3, &[], &[r(&["100.0"])], &[r(&["100.5"])]).is_err());
+        assert!(verify_query_rows(3, &[], &[r(&["100.0"])], &[r(&["100.5"])], None).is_err());
 
-        // ORDER BY c DESC LIMIT tie at boundary passes when sort keys and non-tied prefix match.
+        // ORDER BY c DESC LIMIT tie at boundary: valid selection from the
+        // reference boundary pool passes, while fabricated non-sort-key cells
+        // or excess duplicates fail.
         let bf = vec![r(&["1", "10", "50"]), r(&["2", "20", "5"])];
         let df = vec![r(&["1", "10", "50"]), r(&["9", "99", "5"])];
-        assert!(verify_query_rows(30, &[], &bf, &df).is_ok());
+        let boundary_pool = vec![r(&["9", "99", "5"]), r(&["2", "20", "5"])];
+        assert!(verify_query_rows(30, &[], &bf, &df, Some(&boundary_pool)).is_ok());
+        assert!(
+            verify_query_rows(30, &[], &bf, &df, None).is_err(),
+            "boundary mismatch without reference pool must fail"
+        );
+        let fabricated_boundary = vec![r(&["1", "10", "50"]), r(&["999", "fabricated", "5"])];
+        assert!(
+            verify_query_rows(30, &[], &fabricated_boundary, &df, Some(&boundary_pool)).is_err(),
+            "fabricated non-sort-key cells at LIMIT boundary must fail"
+        );
+        let dup_bf = vec![r(&["2", "20", "5"]), r(&["2", "20", "5"])];
+        let dup_df = vec![r(&["9", "99", "5"]), r(&["2", "20", "5"])];
+        assert!(
+            verify_query_rows(30, &[], &dup_bf, &dup_df, Some(&boundary_pool)).is_err(),
+            "duplicate boundary row exceeding pool multiplicity must fail"
+        );
 
         // Wrong sort key value hard-fails.
         let bad_key = vec![r(&["1", "10", "50"]), r(&["9", "99", "4"])];
-        assert!(verify_query_rows(30, &[], &bf, &bad_key).is_err());
+        assert!(verify_query_rows(30, &[], &bf, &bad_key, Some(&boundary_pool)).is_err());
 
         // Wrong non-tied prefix row hard-fails.
         let bad_prefix = vec![r(&["1", "999", "50"]), r(&["2", "20", "5"])];
-        assert!(verify_query_rows(30, &[], &bf, &bad_prefix).is_err());
+        assert!(verify_query_rows(30, &[], &bf, &bad_prefix, Some(&boundary_pool)).is_err());
 
         // Reversed ordered results MUST be rejected even when the
         // unordered multiset matches (checked before multiset comparison).
         let ordered_df = vec![r(&["1", "10", "50"]), r(&["2", "20", "5"])];
         let reversed_bf = vec![r(&["2", "20", "5"]), r(&["1", "10", "50"])];
         assert!(
-            verify_query_rows(30, &[], &reversed_bf, &ordered_df).is_err(),
+            verify_query_rows(30, &[], &reversed_bf, &ordered_df, None).is_err(),
             "reversed ORDER BY ... LIMIT result must fail"
         );
         let q7_df = vec![r(&["2", "500"]), r(&["3", "100"])];
         let q7_reversed = vec![r(&["3", "100"]), r(&["2", "500"])];
         assert!(
-            verify_query_rows(7, &[], &q7_reversed, &q7_df).is_err(),
+            verify_query_rows(7, &[], &q7_reversed, &q7_df, None).is_err(),
             "reversed Q7 (ORDER BY without LIMIT) must fail"
         );
 
@@ -2726,15 +2879,15 @@ mod tests {
         let q26_df = vec![r(&["alpha"]), r(&["beta"])];
         let q26_fabricated = vec![r(&["fabricated_1"]), r(&["fabricated_2"])];
         assert!(
-            verify_query_rows(26, &[], &q26_fabricated, &q26_df).is_err(),
+            verify_query_rows(26, &[], &q26_fabricated, &q26_df, None).is_err(),
             "fabricated Q26 values must fail"
         );
         let q26_reversed = vec![r(&["beta"]), r(&["alpha"])];
         assert!(
-            verify_query_rows(26, &[], &q26_reversed, &q26_df).is_err(),
+            verify_query_rows(26, &[], &q26_reversed, &q26_df, None).is_err(),
             "reordered Q26 values must fail"
         );
-        assert!(verify_query_rows(26, &[], &q26_df, &q26_df).is_ok());
+        assert!(verify_query_rows(26, &[], &q26_df, &q26_df, None).is_ok());
 
         // Changed warm-run values with unchanged row counts MUST fail.
         let runs = vec![
@@ -2742,7 +2895,7 @@ mod tests {
             Some(vec![r(&["99"])]),
             Some(vec![r(&["42"])]),
         ];
-        let err = verify_all_runs(0, &[], &[], &runs, &[r(&["42"])])
+        let err = verify_all_runs(0, &[], &[], &runs, &[r(&["42"])], None)
             .expect_err("corrupted warm run 2 must fail verification");
         assert!(
             err.contains("run 2"),

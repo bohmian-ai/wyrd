@@ -78,8 +78,24 @@ use crate::vortex::{
 use super::identity::ForgeOutputIdentity;
 use super::policy::ForgeTablePolicy;
 
-/// Returns whether every data file in `plan` is a Vortex object and no delete
-/// files are attached, so [`rewrite_vortex_plan`] owns the rewrite.
+/// Maximum number of partition writers kept open simultaneously during one
+/// Vortex compaction rewrite.
+///
+/// Bounding active writers caps open spill file descriptors and retained Vortex
+/// encoder buffers regardless of output partition cardinality. When a new
+/// partition arrives at capacity, the largest open writer (breaking ties by
+/// least-recently-used order) is sealed and handed to the upload pipeline first.
+const MAX_OPEN_PARTITION_WRITERS: usize = 16;
+
+/// Test-only high-water mark of simultaneously open partition writers observed
+/// by [`rewrite_vortex_plan`].
+#[cfg(test)]
+static PEAK_OPEN_PARTITION_WRITERS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+/// Returns whether every data file in `plan` is a Vortex object so
+/// [`rewrite_vortex_plan`] owns the rewrite (including any attached position
+/// and equality delete files).
 pub(super) fn is_vortex_plan(plan: &CompactionPlan) -> bool {
     !plan.file_group.data_files.is_empty()
         && plan
@@ -87,8 +103,6 @@ pub(super) fn is_vortex_plan(plan: &CompactionPlan) -> bool {
             .data_files
             .iter()
             .all(|task| task.data_file_path.ends_with(".vortex"))
-        && plan.file_group.position_delete_files.is_empty()
-        && plan.file_group.equality_delete_files.is_empty()
 }
 
 /// Parameters for one streaming Vortex compaction rewrite.
@@ -167,16 +181,40 @@ pub(super) async fn rewrite_vortex_plan(
     let (sort_exprs, sort_key_names) =
         resolve_sort_order(params.table, params.policy.sort_order_id, &physical_schema);
 
+    let plan_deletes =
+        load_plan_deletes(params.table.file_io(), params.plan, &physical_schema).await?;
     let input_tasks: Vec<VortexInputTask> = params
         .plan
         .file_group
         .data_files
         .iter()
-        .map(|task| VortexInputTask {
-            path: task.data_file_path.clone(),
-            size: task.length,
-            first_row_id: task.first_row_id,
-            data_sequence_number: task.data_sequence_number,
+        .map(|task| {
+            let data_seq = task.data_sequence_number.unwrap_or(task.sequence_number);
+            let pos_deletes: std::collections::HashSet<i64> = plan_deletes
+                .position_deletes
+                .get(&task.data_file_path)
+                .map(|entries| {
+                    entries
+                        .iter()
+                        .filter(|(delete_seq, _)| *delete_seq >= data_seq)
+                        .map(|(_, pos)| *pos)
+                        .collect()
+                })
+                .unwrap_or_default();
+            let eq_deletes: Vec<EqualityDeleteSet> = plan_deletes
+                .equality_deletes
+                .iter()
+                .filter(|eq| eq.sequence_number > data_seq)
+                .cloned()
+                .collect();
+            VortexInputTask {
+                path: task.data_file_path.clone(),
+                size: task.length,
+                first_row_id: task.first_row_id,
+                data_sequence_number: task.data_sequence_number,
+                pos_deletes: Arc::new(pos_deletes),
+                eq_deletes,
+            }
         })
         .collect();
 
@@ -233,8 +271,17 @@ pub(super) async fn rewrite_vortex_plan(
     let writer_table_version = params.policy.table_version;
     let writer_attempt_id = params.attempt_id;
     let writer_target_bytes = params.policy.target_file_size_bytes;
-    let writer_row_block_size =
-        (params.policy.row_group_target_bytes < 1024 * 1024).then_some(1_024);
+    let plan_input_bytes: u64 = params
+        .plan
+        .file_group
+        .data_files
+        .iter()
+        .map(|task| task.length)
+        .sum();
+    let allow_size_rolling = plan_input_bytes >= writer_target_bytes;
+    let writer_row_block_size = (params.policy.row_group_target_bytes < 1024 * 1024
+        || params.policy.target_file_size_bytes < 1024 * 1024)
+        .then_some(1_024);
     let writer_time_column = params.time_column.to_owned();
     let writer_sort_keys = sort_key_names.clone();
     let writer_bloom_columns = params.bloom_columns.to_vec();
@@ -247,6 +294,7 @@ pub(super) async fn rewrite_vortex_plan(
     // up via RAII on every error or cancellation path.
     let writer_task = tokio::task::spawn_blocking(move || {
         let mut local_ordinal: u64 = 0;
+        let mut touch_seq: u64 = 0;
         let mut open_writers: HashMap<Struct, OpenVortexOutput> = HashMap::new();
         let needs_variant_shredding = !VariantSampler::new(
             &writer_physical_schema,
@@ -274,7 +322,7 @@ pub(super) async fn rewrite_vortex_plan(
                 })?;
             sink.flush()
                 .map_err(|error| catalog_unexpected(format!("flush Vortex temp file: {error}")))?;
-            sink.0.finish().map_err(|error| {
+            sink.inner.finish().map_err(|error| {
                 catalog_unexpected(format!("finalize Vortex temp spill file: {error}"))
             })?;
             drop(sink);
@@ -361,13 +409,18 @@ pub(super) async fn rewrite_vortex_plan(
                     let slice_schema = slice.schema();
 
                     let slice_bytes = slice.get_array_memory_size() as u64;
-                    // Roll before adding `slice` when the open file would approach the soft target
-                    // (leaving headroom for Vortex footer/metadata bytes).
+                    // Roll before adding `slice` when the plan's total input can fill at least
+                    // one target file and either actual compressed bytes or estimated bytes
+                    // exceed the soft target. Small-file merges whose total input is already
+                    // below `writer_target_bytes` stay in one output per partition.
                     let soft_limit = writer_target_bytes.saturating_mul(85) / 100;
-                    let should_roll = open_writers.get(&partition_struct).is_some_and(|existing| {
-                        existing.estimated_bytes() > 0
-                            && existing.estimated_bytes().saturating_add(slice_bytes) > soft_limit
-                    });
+                    let should_roll = allow_size_rolling
+                        && open_writers.get(&partition_struct).is_some_and(|existing| {
+                            existing.written_bytes() >= soft_limit
+                                || (existing.estimated_bytes() > 0
+                                    && existing.estimated_bytes().saturating_add(slice_bytes)
+                                        > soft_limit)
+                        });
                     if should_roll {
                         let finished = open_writers
                             .remove(&partition_struct)
@@ -380,6 +433,18 @@ pub(super) async fn rewrite_vortex_plan(
                     }
 
                     if !open_writers.contains_key(&partition_struct) {
+                        if open_writers.len() >= MAX_OPEN_PARTITION_WRITERS {
+                            let evict_key = select_partition_to_evict(&open_writers)
+                                .expect("invariant: open_writers is non-empty at capacity");
+                            let evicted = open_writers
+                                .remove(&evict_key)
+                                .expect("invariant: selected eviction key exists");
+                            let sealed = seal_one(evicted, RollingCloseReason::Threshold);
+                            let is_err = sealed.is_err();
+                            if sealed_tx.blocking_send(sealed).is_err() || is_err {
+                                return;
+                            }
+                        }
                         let partition_path = format_partition_path(
                             &writer_partition_spec,
                             &writer_iceberg_schema,
@@ -423,6 +488,9 @@ pub(super) async fn rewrite_vortex_plan(
                         };
                         local_ordinal += 1;
                         open_writers.insert(partition_struct.clone(), opened);
+                        #[cfg(test)]
+                        PEAK_OPEN_PARTITION_WRITERS
+                            .fetch_max(open_writers.len(), std::sync::atomic::Ordering::Relaxed);
                     }
 
                     let writer_state = open_writers
@@ -432,6 +500,8 @@ pub(super) async fn rewrite_vortex_plan(
                         let _ = sealed_tx.blocking_send(Err(error));
                         return;
                     }
+                    writer_state.touch(touch_seq);
+                    touch_seq = touch_seq.saturating_add(1);
                 }
             }
         }
@@ -592,16 +662,25 @@ pub(super) async fn rewrite_vortex_plan(
 }
 
 /// Adapter letting [`BifrostVortexWriter`] write directly into a governed
-/// `DataFusion` [`SpillWriter`] charged to the process scratch ledger.
-struct SpillWriteSink(Box<dyn SpillWriter>);
+/// `DataFusion` [`SpillWriter`] charged to the process scratch ledger while
+/// tracking actual compressed bytes written.
+struct SpillWriteSink {
+    /// Underlying governed spill writer.
+    inner: Box<dyn SpillWriter>,
+    /// Cumulative compressed bytes written to `inner`.
+    written_bytes: Arc<std::sync::atomic::AtomicU64>,
+}
 
 impl Write for SpillWriteSink {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.0.write(buf)
+        let written = self.inner.write(buf)?;
+        self.written_bytes
+            .fetch_add(written as u64, std::sync::atomic::Ordering::Relaxed);
+        Ok(written)
     }
 
     fn flush(&mut self) -> std::io::Result<()> {
-        self.0.flush()
+        self.inner.flush()
     }
 }
 
@@ -637,8 +716,13 @@ struct OpenVortexOutput {
     spill_file: Arc<dyn SpillFile>,
     /// Streaming Vortex encoder writing into `spill_file` through [`SpillWriteSink`].
     writer: BifrostVortexWriter<SpillWriteSink>,
-    /// Uncompressed Arrow byte estimate used to trigger rolling near the file target.
+    /// Uncompressed Arrow byte estimate used before the first Vortex block flush.
     estimated_bytes: u64,
+    /// Shared counter of actual compressed bytes flushed to [`SpillWriteSink`].
+    written_bytes: Arc<std::sync::atomic::AtomicU64>,
+    /// Monotonic sequence number of the last batch written to this partition,
+    /// used as an LRU tie-breaker when evicting at [`MAX_OPEN_PARTITION_WRITERS`].
+    last_used_seq: u64,
 }
 
 impl OpenVortexOutput {
@@ -663,9 +747,13 @@ impl OpenVortexOutput {
             .map_err(|error| {
                 catalog_unexpected(format!("create Forge Vortex temp file: {error}"))
             })?;
-        let writer_sink = SpillWriteSink(spill_file.open_writer().map_err(|error| {
-            catalog_unexpected(format!("open Forge Vortex temp writer: {error}"))
-        })?);
+        let written_bytes = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let writer_sink = SpillWriteSink {
+            inner: spill_file.open_writer().map_err(|error| {
+                catalog_unexpected(format!("open Forge Vortex temp writer: {error}"))
+            })?,
+            written_bytes: Arc::clone(&written_bytes),
+        };
         let writer = BifrostVortexWriter::try_new_with_options(
             writer_sink,
             physical_schema,
@@ -680,6 +768,8 @@ impl OpenVortexOutput {
             spill_file,
             writer,
             estimated_bytes: 0,
+            written_bytes,
+            last_used_seq: 0,
         })
     }
 
@@ -703,6 +793,39 @@ impl OpenVortexOutput {
     fn estimated_bytes(&self) -> u64 {
         self.estimated_bytes
     }
+
+    /// Returns the actual compressed bytes written to the spill sink so far.
+    fn written_bytes(&self) -> u64 {
+        self.written_bytes
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Records the monotonic sequence number of the latest write to this writer.
+    fn touch(&mut self, seq: u64) {
+        self.last_used_seq = seq;
+    }
+
+    /// Returns the monotonic sequence number of the latest write to this writer.
+    fn last_used_seq(&self) -> u64 {
+        self.last_used_seq
+    }
+}
+
+/// Selects the open partition writer to close and flush when `open_writers`
+/// reaches [`MAX_OPEN_PARTITION_WRITERS`].
+///
+/// Prefers the writer with the largest `estimated_bytes` (to seal the fullest
+/// file first and reduce small-file fragmentation) and breaks ties by the
+/// smallest `last_used_seq` (least recently used).
+fn select_partition_to_evict(open_writers: &HashMap<Struct, OpenVortexOutput>) -> Option<Struct> {
+    open_writers
+        .iter()
+        .max_by(|(_, left), (_, right)| {
+            left.estimated_bytes()
+                .cmp(&right.estimated_bytes())
+                .then_with(|| right.last_used_seq().cmp(&left.last_used_seq()))
+        })
+        .map(|(partition, _)| partition.clone())
 }
 
 /// Validates `sealed`'s output identity, streams its governed spill file to
@@ -739,6 +862,10 @@ async fn upload_sealed_vortex(
         params.policy.table_version,
     )?;
 
+    if params.context.is_cancelled() {
+        return Err(ForgeError::Shutdown);
+    }
+
     // Record OutputOpened before touching object storage so an interrupted upload is reclaimable.
     bridge.on_event(RollingWriterEvent::OutputOpened {
         logical_ordinal: local_ordinal,
@@ -757,12 +884,6 @@ async fn upload_sealed_vortex(
 
     let mut uploaded_bytes: u64 = 0;
     while let Some(chunk_res) = chunk_stream.next().await {
-        if params.context.is_cancelled() {
-            drop(writer);
-            drop(chunk_stream);
-            drop(spill_file);
-            return Err(ForgeError::Shutdown);
-        }
         let chunk = chunk_res.map_err(|error| {
             catalog_unexpected(format!("read Forge Vortex spill stream: {error}"))
         })?;
@@ -780,6 +901,10 @@ async fn upload_sealed_vortex(
         reason: close_reason,
         output_files: Some(1),
     });
+
+    if params.context.is_cancelled() {
+        return Err(ForgeError::Shutdown);
+    }
 
     let base_df = iceberg_data_file(target_schema, &footer, &output_path, uploaded_bytes)
         .map_err(|error| catalog_unexpected(format!("build Vortex Iceberg DataFile: {error}")))?;
@@ -907,6 +1032,231 @@ fn build_output_path(
 /// One input Vortex file and the manifest row-lineage metadata needed to
 /// synthesize inherited Iceberg v3 `_row_id` and
 /// `_last_updated_sequence_number` values.
+/// Pre-loaded Iceberg position and equality delete sets for one compaction plan.
+struct PlanDeletes {
+    /// Target data file path -> list of `(delete_sequence_number, row_position)`.
+    position_deletes: HashMap<String, Vec<(i64, i64)>>,
+    /// Equality delete sets keyed against columns of `physical_schema`.
+    equality_deletes: Vec<EqualityDeleteSet>,
+}
+
+/// One Iceberg equality-delete file materialized as `arrow::row` encoded keys
+/// for fast row-level filtering during Vortex compaction.
+#[derive(Clone, Debug)]
+struct EqualityDeleteSet {
+    /// Iceberg sequence number of this equality-delete file; applies only to
+    /// data files with strictly smaller sequence numbers.
+    sequence_number: i64,
+    /// Column indices into the rewrite's `physical_schema`.
+    key_indices: Vec<usize>,
+    /// `arrow::row` sort fields matching `key_indices` for key encoding.
+    key_fields: Vec<arrow::row::SortField>,
+    /// Encoded key bytes of every deleted row in this equality-delete file.
+    deleted_rows: Arc<std::collections::HashSet<Vec<u8>>>,
+}
+
+/// Loads all Iceberg position-delete and equality-delete Parquet files attached
+/// to `plan` via `file_io`.
+///
+/// # Errors
+///
+/// Returns [`ForgeError::Catalog`] if any delete file cannot be read or decoded.
+async fn load_plan_deletes(
+    file_io: &iceberg::io::FileIO,
+    plan: &CompactionPlan,
+    physical_schema: &Schema,
+) -> Result<PlanDeletes, ForgeError> {
+    let mut position_deletes: HashMap<String, Vec<(i64, i64)>> = HashMap::new();
+    for del_task in &plan.file_group.position_delete_files {
+        let delete_seq = del_task
+            .data_sequence_number
+            .unwrap_or(del_task.sequence_number);
+        let bytes = file_io
+            .new_input(&del_task.data_file_path)
+            .map_err(ForgeError::Catalog)?
+            .read()
+            .await
+            .map_err(ForgeError::Catalog)?;
+        let batches: Vec<RecordBatch> =
+            parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(bytes)
+                .map_err(|e| catalog_unexpected(format!("open position delete Parquet: {e}")))?
+                .build()
+                .map_err(|e| catalog_unexpected(format!("build position delete reader: {e}")))?
+                .collect::<Result<_, _>>()
+                .map_err(|e| catalog_unexpected(format!("read position delete batch: {e}")))?;
+        for batch in batches {
+            let paths = batch
+                .column_by_name("file_path")
+                .or_else(|| batch.columns().first())
+                .and_then(|c| c.as_any().downcast_ref::<arrow::array::StringArray>())
+                .ok_or_else(|| {
+                    catalog_unexpected(
+                        "position delete batch missing Utf8 file_path column".to_owned(),
+                    )
+                })?;
+            let positions = batch
+                .column_by_name("pos")
+                .or_else(|| batch.columns().get(1))
+                .and_then(|c| c.as_any().downcast_ref::<arrow::array::Int64Array>())
+                .ok_or_else(|| {
+                    catalog_unexpected("position delete batch missing Int64 pos column".to_owned())
+                })?;
+            for row in 0..batch.num_rows() {
+                if !arrow::array::Array::is_null(paths, row)
+                    && !arrow::array::Array::is_null(positions, row)
+                {
+                    position_deletes
+                        .entry(paths.value(row).to_owned())
+                        .or_default()
+                        .push((delete_seq, positions.value(row)));
+                }
+            }
+        }
+    }
+
+    let mut id_to_idx: HashMap<i32, usize> = HashMap::new();
+    for (idx, field) in physical_schema.fields().iter().enumerate() {
+        if let Some(id) = field
+            .metadata()
+            .get(PARQUET_FIELD_ID)
+            .and_then(|s| s.parse::<i32>().ok())
+        {
+            id_to_idx.insert(id, idx);
+        }
+    }
+
+    let mut equality_deletes = Vec::with_capacity(plan.file_group.equality_delete_files.len());
+    for del_task in &plan.file_group.equality_delete_files {
+        let delete_seq = del_task
+            .data_sequence_number
+            .unwrap_or(del_task.sequence_number);
+        let bytes = file_io
+            .new_input(&del_task.data_file_path)
+            .map_err(ForgeError::Catalog)?
+            .read()
+            .await
+            .map_err(ForgeError::Catalog)?;
+        let reader = parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(bytes)
+            .map_err(|e| catalog_unexpected(format!("open equality delete Parquet: {e}")))?
+            .build()
+            .map_err(|e| catalog_unexpected(format!("build equality delete reader: {e}")))?;
+        let del_schema = arrow::array::RecordBatchReader::schema(&reader);
+        let mut key_indices = Vec::with_capacity(del_schema.fields().len());
+        let mut key_types = Vec::with_capacity(del_schema.fields().len());
+        let mut key_fields = Vec::with_capacity(del_schema.fields().len());
+        for del_field in del_schema.fields() {
+            let target_idx = del_field
+                .metadata()
+                .get(PARQUET_FIELD_ID)
+                .and_then(|s| s.parse::<i32>().ok())
+                .and_then(|id| id_to_idx.get(&id).copied())
+                .or_else(|| physical_schema.index_of(del_field.name()).ok())
+                .ok_or_else(|| {
+                    catalog_unexpected(format!(
+                        "equality delete column '{}' not found in table schema",
+                        del_field.name()
+                    ))
+                })?;
+            let target_type = physical_schema.field(target_idx).data_type().clone();
+            key_indices.push(target_idx);
+            key_fields.push(arrow::row::SortField::new(target_type.clone()));
+            key_types.push(target_type);
+        }
+        let converter = arrow::row::RowConverter::new(key_fields.clone())
+            .map_err(|e| catalog_unexpected(format!("build equality delete RowConverter: {e}")))?;
+        let mut deleted_rows = std::collections::HashSet::new();
+        for batch_res in reader {
+            let batch = batch_res
+                .map_err(|e| catalog_unexpected(format!("read equality delete batch: {e}")))?;
+            let cols: Vec<arrow::array::ArrayRef> = batch
+                .columns()
+                .iter()
+                .zip(&key_types)
+                .map(|(col, target_type)| {
+                    if col.data_type() == target_type {
+                        Ok(Arc::clone(col))
+                    } else {
+                        arrow::compute::cast(col, target_type)
+                    }
+                })
+                .collect::<Result<_, _>>()
+                .map_err(|e| catalog_unexpected(format!("cast equality delete column: {e}")))?;
+            let encoded = converter
+                .convert_columns(&cols)
+                .map_err(|e| catalog_unexpected(format!("encode equality delete keys: {e}")))?;
+            for row in &encoded {
+                deleted_rows.insert(row.as_ref().to_vec());
+            }
+        }
+        if !deleted_rows.is_empty() {
+            equality_deletes.push(EqualityDeleteSet {
+                sequence_number: delete_seq,
+                key_indices,
+                key_fields,
+                deleted_rows: Arc::new(deleted_rows),
+            });
+        }
+    }
+
+    Ok(PlanDeletes {
+        position_deletes,
+        equality_deletes,
+    })
+}
+
+/// Applies applicable Iceberg position and equality deletes to one aligned
+/// `RecordBatch` starting at physical row ordinal `batch_start`.
+///
+/// # Errors
+///
+/// Returns a `DataFusion` error if key encoding or Arrow batch filtering fails.
+fn apply_deletes(
+    batch: &RecordBatch,
+    batch_start: i64,
+    pos_deletes: &std::collections::HashSet<i64>,
+    eq_deletes: &[EqualityDeleteSet],
+) -> datafusion::error::Result<RecordBatch> {
+    if (pos_deletes.is_empty() && eq_deletes.is_empty()) || batch.num_rows() == 0 {
+        return Ok(batch.clone());
+    }
+    let mut keep = vec![true; batch.num_rows()];
+    let mut any_deleted = false;
+    if !pos_deletes.is_empty() {
+        for (idx, flag) in keep.iter_mut().enumerate() {
+            let pos = batch_start.saturating_add(i64::try_from(idx).unwrap_or(i64::MAX));
+            if pos_deletes.contains(&pos) {
+                *flag = false;
+                any_deleted = true;
+            }
+        }
+    }
+    for eq in eq_deletes {
+        let converter = arrow::row::RowConverter::new(eq.key_fields.clone())
+            .map_err(|e| datafusion::error::DataFusionError::ArrowError(Box::new(e), None))?;
+        let cols: Vec<arrow::array::ArrayRef> = eq
+            .key_indices
+            .iter()
+            .map(|&col_idx| Arc::clone(batch.column(col_idx)))
+            .collect();
+        let encoded = converter
+            .convert_columns(&cols)
+            .map_err(|e| datafusion::error::DataFusionError::ArrowError(Box::new(e), None))?;
+        for (idx, row) in encoded.iter().enumerate() {
+            if keep[idx] && eq.deleted_rows.contains(row.as_ref()) {
+                keep[idx] = false;
+                any_deleted = true;
+            }
+        }
+    }
+    if !any_deleted {
+        return Ok(batch.clone());
+    }
+    let mask = arrow::array::BooleanArray::from(keep);
+    arrow::compute::filter_record_batch(batch, &mask)
+        .map_err(|e| datafusion::error::DataFusionError::ArrowError(Box::new(e), None))
+}
+
+/// One input `.vortex` file scheduled for streaming read by [`VortexInputsExec`].
 #[derive(Clone, Debug)]
 struct VortexInputTask {
     /// Object path of the input `.vortex` file.
@@ -917,6 +1267,10 @@ struct VortexInputTask {
     first_row_id: Option<i64>,
     /// Manifest `data_sequence_number` for v3 inherited `_last_updated_sequence_number`.
     data_sequence_number: Option<i64>,
+    /// Physical row positions deleted from this input file by Iceberg position deletes.
+    pos_deletes: Arc<std::collections::HashSet<i64>>,
+    /// Iceberg equality-delete sets applicable to this input file.
+    eq_deletes: Vec<EqualityDeleteSet>,
 }
 
 /// Ranged [`VortexReadAt`] adapter over an Iceberg [`FileRead`] handle.
@@ -1158,6 +1512,8 @@ async fn stream_one_vortex_file(
     let sealed_physical = storage_schema(&sealed_schema);
     let first_row_id = task.first_row_id;
     let data_sequence_number = task.data_sequence_number;
+    let pos_deletes = task.pos_deletes;
+    let eq_deletes = task.eq_deletes;
     let mut next_row_offset: i64 = 0;
 
     let arrow_stream = ScanBuilder::new(session, layout_reader)
@@ -1184,7 +1540,8 @@ async fn stream_one_vortex_file(
                 data_sequence_number,
                 batch_start_row: batch_start,
             });
-            align_batch_to_schema(&batch, &sealed_physical, &target_schema, lineage)
+            let aligned = align_batch_to_schema(&batch, &sealed_physical, &target_schema, lineage)?;
+            apply_deletes(&aligned, batch_start, &pos_deletes, &eq_deletes)
         })
         .boxed();
 
@@ -1600,7 +1957,7 @@ mod tests {
         }
     }
 
-    /// Finding #3: renaming `a` (ID 2) to `b` (ID 2) and adding a new nullable
+    /// Renaming `a` (ID 2) to `b` (ID 2) and adding a new nullable
     /// `a` (ID 3) must preserve historical `b` values and emit nulls for new `a`.
     #[tokio::test]
     async fn vortex_rewrite_schema_alignment_matches_id_only_on_rename_and_readd() {
@@ -1744,7 +2101,7 @@ mod tests {
         );
     }
 
-    /// Finding #4: after evolving from hourly to daily partitioning, compaction
+    /// After evolving from hourly to daily partitioning, compaction
     /// must compute daily partition tuples and fan out rather than relabeling
     /// the first input's hourly tuple with the daily spec ID.
     #[tokio::test]
@@ -1929,7 +2286,7 @@ mod tests {
         );
     }
 
-    /// Finding #5: Iceberg v3 row lineage (`_row_id` and
+    /// Iceberg v3 row lineage (`_row_id` and
     /// `_last_updated_sequence_number`) must be synthesized from input task
     /// metadata, carried through sorting, and preserved across repeated rewrites.
     #[tokio::test]
@@ -2151,7 +2508,7 @@ mod tests {
         );
     }
 
-    /// Finding #6: repeated file rolling from wide batches and mid-rewrite
+    /// Repeated file rolling from wide batches and mid-rewrite
     /// cancellation under output backpressure must never deadlock.
     #[tokio::test]
     async fn vortex_rewrite_wide_batch_rolling_and_cancellation_do_not_deadlock() {
@@ -2188,11 +2545,25 @@ mod tests {
         let arrow_schema =
             Arc::new(iceberg::arrow::schema_to_arrow_schema(&schema).expect("arrow"));
 
-        // Wide batch: 10_240 rows * 256-byte string = ~2.6 MiB -> with target 16 KiB, rolls > 8 files
-        // inside a single sorted batch (far exceeding channel cap 2 + 4).
+        // Wide batch: 10_240 rows * 256-byte incompressible payload = ~2.6 MiB -> with target
+        // 16 KiB, genuinely rolls > 8 Vortex files inside a single sorted batch (far exceeding
+        // channel cap 2 + 4).
         let rows = 10_240_usize;
         let rows_i64 = i64::try_from(rows).expect("rows fits i64");
-        let payload = "x".repeat(256);
+        let mut state = 0x9E37_79B9_7F4A_7C15_u64;
+        let payloads: Vec<String> = (0..rows)
+            .map(|_| {
+                let mut s = String::with_capacity(256);
+                for _ in 0..16 {
+                    state ^= state << 13;
+                    state ^= state >> 7;
+                    state ^= state << 17;
+                    let _ = std::fmt::Write::write_fmt(&mut s, format_args!("{state:016x}"));
+                }
+                s
+            })
+            .collect();
+        let payload_refs: Vec<&str> = payloads.iter().map(String::as_str).collect();
         let batch = RecordBatch::try_new(
             Arc::clone(&arrow_schema),
             vec![
@@ -2201,7 +2572,7 @@ mod tests {
                         .map(|i| 1_700_000_000_000_000 + i)
                         .collect::<Vec<_>>(),
                 )),
-                Arc::new(StringArray::from(vec![payload.as_str(); rows])),
+                Arc::new(StringArray::from(payload_refs)),
             ],
         )
         .expect("wide batch");
@@ -2312,7 +2683,7 @@ mod tests {
         assert_eq!(forge2.scratch().used(), 0);
     }
 
-    /// Finding #7: sibling plans in one attempt must allocate distinct
+    /// Sibling plans in one attempt must allocate distinct
     /// attempt-wide `logical_ordinal`s so observer evidence retains every
     /// plan's outputs when publication fails.
     #[tokio::test]
@@ -2451,7 +2822,7 @@ mod tests {
         assert_eq!(paths, vec![out_a[0].file_path(), out_b[0].file_path()]);
     }
 
-    /// Finding #8: temporary Vortex outputs must charge the process scratch
+    /// Temporary Vortex outputs must charge the process scratch
     /// ledger and clean up all files and charges on write, upload, and
     /// cancellation failures.
     #[tokio::test]
@@ -2616,7 +2987,7 @@ mod tests {
         );
     }
 
-    /// Finding #15: string partition values containing reserved characters
+    /// String partition values containing reserved characters
     /// (`?`, `#`, `//`, `..`) must be escaped through Iceberg's
     /// `PartitionSpec::partition_to_path` and pass `ForgeOutputIdentity::validate`.
     #[tokio::test]
@@ -2754,5 +3125,198 @@ mod tests {
             reserved_values.into_iter().map(str::to_owned).collect();
         expected_values.sort();
         assert_eq!(seen_values, expected_values);
+    }
+
+    /// High-cardinality partition fanout exceeding `MAX_OPEN_PARTITION_WRITERS`
+    /// must cap simultaneously open partition writers while preserving every
+    /// partition and row accurately across sealed outputs.
+    #[tokio::test]
+    async fn vortex_rewrite_caps_open_partition_writers_under_high_cardinality_fanout() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let spill = tempfile::tempdir().expect("spill");
+        let tenant = test_tenant();
+        let attempt_id = Uuid::now_v7();
+        let partition_count = MAX_OPEN_PARTITION_WRITERS * 2;
+
+        let arrow_schema = Arc::new(Schema::new(vec![
+            Field::new(
+                "ts",
+                DataType::Timestamp(TimeUnit::Microsecond, None),
+                false,
+            )
+            .with_metadata(HashMap::from([(
+                PARQUET_FIELD_ID.to_owned(),
+                "1".to_owned(),
+            )])),
+            Field::new("part_key", DataType::Utf8, false).with_metadata(HashMap::from([(
+                PARQUET_FIELD_ID.to_owned(),
+                "2".to_owned(),
+            )])),
+            Field::new("seq", DataType::Int64, false).with_metadata(HashMap::from([(
+                PARQUET_FIELD_ID.to_owned(),
+                "3".to_owned(),
+            )])),
+        ]));
+
+        // Two rows per partition, interleaved across all 32 partitions so every
+        // partition is visited twice and triggers eviction under the cap.
+        let total_rows = partition_count * 2;
+        let ts_vals: Vec<i64> = (0..total_rows)
+            .map(|i| 1_000 + i64::try_from(i).expect("row index fits i64"))
+            .collect();
+        let part_vals: Vec<String> = (0..total_rows)
+            .map(|i| format!("p{:02}", i % partition_count))
+            .collect();
+        let seq_vals: Vec<i64> = (0..total_rows)
+            .map(|i| i64::try_from(i).expect("row index fits i64"))
+            .collect();
+        let part_refs: Vec<&str> = part_vals.iter().map(String::as_str).collect();
+        let batch = RecordBatch::try_new(
+            Arc::clone(&arrow_schema),
+            vec![
+                Arc::new(TimestampMicrosecondArray::from(ts_vals)),
+                Arc::new(StringArray::from(part_refs)),
+                Arc::new(Int64Array::from(seq_vals)),
+            ],
+        )
+        .expect("batch");
+
+        let input_path = dir.path().join("high_cardinality.vortex");
+        let u = input_path.to_string_lossy().into_owned();
+        let len = write_vortex_fixture(&input_path, &batch, tenant, &u);
+
+        let schema = iceberg::spec::Schema::builder()
+            .with_schema_id(0)
+            .with_fields(vec![
+                NestedField::required(1, "ts", Type::Primitive(PrimitiveType::Timestamp)).into(),
+                NestedField::required(2, "part_key", Type::Primitive(PrimitiveType::String)).into(),
+                NestedField::required(3, "seq", Type::Primitive(PrimitiveType::Long)).into(),
+            ])
+            .build()
+            .expect("schema");
+        let spec = UnboundPartitionSpec::builder()
+            .with_spec_id(0)
+            .add_partition_field(2, "part_key", Transform::Identity)
+            .expect("field")
+            .build();
+        let sort_order = SortOrder::builder()
+            .with_order_id(1)
+            .with_sort_field(SortField {
+                source_id: 1,
+                transform: Transform::Identity,
+                direction: SortDirection::Ascending,
+                null_order: NullOrder::First,
+            })
+            .build(&schema)
+            .expect("sort order");
+        let metadata = TableMetadataBuilder::new(
+            schema.clone(),
+            spec,
+            sort_order,
+            dir.path().to_string_lossy().into_owned(),
+            FormatVersion::V2,
+            HashMap::new(),
+        )
+        .expect("meta builder")
+        .build()
+        .expect("meta")
+        .metadata;
+        let table = Table::builder()
+            .file_io(local_file_io())
+            .metadata(metadata)
+            .identifier(TableIdent::from_strs(["ns", "high_card"]).expect("ident"))
+            .readonly(true)
+            .runtime(iceberg::Runtime::current())
+            .disable_cache()
+            .build()
+            .expect("table");
+
+        let plan = CompactionPlan::new(
+            FileGroup::new(vec![vortex_scan_task(
+                u,
+                len,
+                Arc::new(schema),
+                Some(Struct::from_iter([Some(Literal::Primitive(
+                    PrimitiveLiteral::String("p00".to_owned()),
+                ))])),
+                None,
+                None,
+                None,
+            )]),
+            "main",
+            1,
+        );
+        let policy = test_policy(&table, 64 * 1024 * 1024);
+        let observer = Arc::new(ForgeRewriteObserver::new());
+        let cancel = CancellationToken::new();
+        let (context, _forge) = test_managed_context(
+            attempt_id,
+            &cancel,
+            Arc::clone(&observer) as Arc<dyn RewriteObserver>,
+            spill.path(),
+            64 * 1024 * 1024,
+        );
+
+        PEAK_OPEN_PARTITION_WRITERS.store(0, std::sync::atomic::Ordering::SeqCst);
+        let outputs = rewrite_vortex_plan(VortexRewriteParams {
+            plan: &plan,
+            table: &table,
+            policy: &policy,
+            tenant,
+            attempt_id,
+            context: &context,
+            time_column: "ts",
+            bloom_columns: &[],
+        })
+        .await
+        .expect("high-cardinality partition fanout must succeed");
+
+        let peak = PEAK_OPEN_PARTITION_WRITERS.load(std::sync::atomic::Ordering::SeqCst);
+        assert!(
+            peak <= MAX_OPEN_PARTITION_WRITERS,
+            "active open partition writers ({peak}) must never exceed MAX_OPEN_PARTITION_WRITERS ({MAX_OPEN_PARTITION_WRITERS})"
+        );
+        assert!(
+            peak == MAX_OPEN_PARTITION_WRITERS,
+            "32 distinct partitions should saturate MAX_OPEN_PARTITION_WRITERS ({MAX_OPEN_PARTITION_WRITERS}), observed {peak}"
+        );
+        assert!(
+            outputs.len() >= partition_count,
+            "expected at least {partition_count} output files, got {}",
+            outputs.len()
+        );
+
+        let mut observed_rows: Vec<(String, i64)> = Vec::new();
+        for df in &outputs {
+            let batches = read_vortex_batches(df.file_path(), tenant).await;
+            for b in batches {
+                let parts = b
+                    .column_by_name("part_key")
+                    .expect("part_key")
+                    .as_any()
+                    .downcast_ref::<StringArray>()
+                    .expect("part_key string");
+                let seqs = b
+                    .column_by_name("seq")
+                    .expect("seq")
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .expect("seq int64");
+                for row in 0..b.num_rows() {
+                    observed_rows.push((parts.value(row).to_owned(), seqs.value(row)));
+                }
+            }
+        }
+        observed_rows.sort();
+        let mut expected_rows: Vec<(String, i64)> = (0..total_rows)
+            .map(|i| {
+                (
+                    format!("p{:02}", i % partition_count),
+                    i64::try_from(i).expect("row index fits i64"),
+                )
+            })
+            .collect();
+        expected_rows.sort();
+        assert_eq!(observed_rows, expected_rows);
     }
 }

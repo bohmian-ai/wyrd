@@ -85,6 +85,7 @@ pub fn initialize(session: &VortexSession) -> VortexResult<()> {
     layouts.register(&WyrdVariant as &dyn LayoutPlugin);
     drop(layouts);
     session.scalar_fns().register(WyrdVariantGet);
+    crate::vortex::variant::register_kernels(session);
     if session.editions().find_family(FAMILY.name).is_none() {
         session.editions().declare_family(&FAMILY)?;
     }

@@ -30,14 +30,26 @@ pub mod writer;
 use std::sync::Arc;
 
 use reader::VariantReader;
+use vortex::array::ArrayRef;
+use vortex::array::ArrayView;
 use vortex::array::Canonical;
+use vortex::array::ExecutionCtx;
 use vortex::array::IntoArray;
 use vortex::array::ProstMetadata;
+use vortex::array::arrays::Constant;
+use vortex::array::arrays::scalar_fn::ExactScalarFn;
+use vortex::array::arrays::scalar_fn::ScalarFnArrayView;
 use vortex::array::dtype::DType;
 use vortex::array::dtype::Nullability;
 use vortex::array::dtype::proto::dtype as pb;
+use vortex::array::kernel::ExecuteParentKernel;
+use vortex::array::optimizer::kernels::ArrayKernelsExt;
+use vortex::array::scalar_fn::ScalarFnVTable;
+use vortex::array::scalar_fn::builtin::mask::Mask as MaskScalarFn;
 use vortex::array::validity::Validity;
 use vortex::encodings::parquet_variant::ParquetVariant;
+use vortex::encodings::parquet_variant::ParquetVariantArrayExt;
+use vortex::encodings::parquet_variant::ParquetVariantArraySlotsExt;
 use vortex::error::VortexResult;
 use vortex::error::vortex_bail;
 use vortex::error::vortex_ensure_eq;
@@ -361,6 +373,63 @@ pub struct VariantLayoutMetadata {
     /// Exact logical null count of the Variant column.
     #[prost(uint64, optional, tag = "6")]
     null_count: Option<u64>,
+}
+
+/// Registers Wyrd's [`ParquetVariant`] execution kernels on `session`.
+pub(super) fn register_kernels(session: &VortexSession) {
+    session.kernels().register_execute_parent_kernel(
+        MaskScalarFn.id(),
+        ParquetVariant,
+        MaskParquetVariantKernel,
+    );
+}
+
+/// Executes `vortex.mask(parquet_variant, mask)` directly by intersecting the
+/// [`ParquetVariant`]'s outer validity with `mask`.
+///
+/// Without this kernel, masking a nullable [`ParquetVariant`] canonicalizes to
+/// `VariantArray` and re-wraps its `core_storage` in `vortex.mask`, which
+/// recurses infinitely when `to_parquet_variant_storage` executes
+/// `core_storage` back to [`ParquetVariant`].
+#[derive(Default, Debug)]
+struct MaskParquetVariantKernel;
+
+impl ExecuteParentKernel<ParquetVariant> for MaskParquetVariantKernel {
+    type Parent = ExactScalarFn<MaskScalarFn>;
+
+    fn execute_parent(
+        &self,
+        array: ArrayView<'_, ParquetVariant>,
+        parent: ScalarFnArrayView<'_, MaskScalarFn>,
+        child_idx: usize,
+        _ctx: &mut ExecutionCtx,
+    ) -> VortexResult<Option<ArrayRef>> {
+        if child_idx != 0 {
+            return Ok(None);
+        }
+        let Some(mask_array) = parent.nth_child(1) else {
+            return Ok(None);
+        };
+        let mask_validity = if let Some(constant) = mask_array.as_opt::<Constant>() {
+            if constant.scalar().as_bool().value().unwrap_or(false) {
+                Validity::AllValid
+            } else {
+                Validity::AllInvalid
+            }
+        } else {
+            Validity::Array(mask_array.clone())
+        };
+        let combined = Validity::and(array.parquet_variant_validity(), mask_validity)?;
+        Ok(Some(
+            ParquetVariant::try_new(
+                combined,
+                array.metadata().clone(),
+                array.value().cloned(),
+                array.typed_value().cloned(),
+            )?
+            .into_array(),
+        ))
+    }
 }
 
 #[cfg(test)]

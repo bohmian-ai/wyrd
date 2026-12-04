@@ -396,6 +396,8 @@ fn opened_vortex_file_cache() -> &'static OpenedVortexFileCache {
     CACHE.get_or_init(OpenedVortexFileCache::new)
 }
 
+/// Test-only counter recording how many physical scan metadata lookups hit
+/// [`OpenedVortexFileCache`] through [`OpenedFileMetadataCache`].
 #[cfg(test)]
 static EXEC_OPENED_FILE_CACHE_HITS: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
@@ -457,6 +459,34 @@ fn estimate_opened_file_bytes(
         .saturating_add(estimate_schema_bytes(storage_schema))
 }
 
+/// Execution-facing [`FileMetadata`] wrapper that binds the owning
+/// [`CachedOpenedVortexFile`] (and its [`MetadataReservation`]) to the
+/// [`CachedFileMetadataEntry`] handed to `VortexOpener`.
+///
+/// Delegating [`FileMetadata::as_any`] to `entry.cached_metadata` preserves
+/// downstream `downcast_ref::<CachedVortexMetadata>()` while guaranteeing that
+/// cache eviction cannot release the Oracle metadata ledger charge while an
+/// active scan still holds the metadata.
+struct ChargedOpenedFileMetadata {
+    /// Cached opened file whose [`MetadataReservation`] accounts for the
+    /// retained footer and seal metadata.
+    entry: Arc<CachedOpenedVortexFile>,
+}
+
+impl FileMetadata for ChargedOpenedFileMetadata {
+    fn as_any(&self) -> &dyn std::any::Any {
+        self.entry.cached_metadata.as_any()
+    }
+
+    fn memory_size(&self) -> usize {
+        self.entry.cached_metadata.memory_size()
+    }
+
+    fn extra_info(&self) -> datafusion::common::HashMap<String, String> {
+        self.entry.cached_metadata.extra_info()
+    }
+}
+
 /// Execution-facing [`FileMetadataCache`] adapter that consults the validated
 /// cross-query [`OpenedVortexFileCache`] for `tenant` before falling back to
 /// the node's [`FileMetadataCache`].
@@ -464,7 +494,8 @@ fn estimate_opened_file_bytes(
 /// Connecting this adapter to [`VortexSource::with_file_metadata_cache`] lets
 /// physical scans reuse cached `Footer` and `MetadataSegments` directly from
 /// [`OpenedVortexFileCache`] across queries (even after ordinary footer-cache
-/// eviction) while keeping per-query metrics and `cache_writes` intact.
+/// eviction) while keeping per-query metrics, `cache_writes`, and the
+/// [`MetadataReservation`] lifetime intact.
 struct OpenedFileMetadataCache {
     /// The node's underlying footer cache, also used as the ownership scope
     /// key for [`OpenedVortexFileCache`].
@@ -482,9 +513,10 @@ impl Cache<Path, CachedFileMetadataEntry> for OpenedFileMetadataCache {
             metrics::counter!("bifrost_vortex_file_cache_exec_hits_total").increment(1);
             #[cfg(test)]
             EXEC_OPENED_FILE_CACHE_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let object_meta = entry.object_meta.clone();
             return Some(CachedFileMetadataEntry::new(
-                entry.object_meta.clone(),
-                Arc::clone(&entry.cached_metadata) as Arc<dyn FileMetadata>,
+                object_meta,
+                Arc::new(ChargedOpenedFileMetadata { entry }) as Arc<dyn FileMetadata>,
             ));
         }
         self.inner.get(key)
@@ -2279,18 +2311,38 @@ pub(crate) mod tests {
             "OpenedVortexFileCache must hold its own ledger charge after FooterCache eviction"
         );
 
-        // Evict from OpenedVortexFileCache while `entry` Arc is still held.
-        opened_vortex_file_cache().invalidate_and_sync(&path, *FIXTURE_TENANT);
-        assert_eq!(
-            used(),
-            idle + expected_charge,
-            "reservation must stay alive until the final Arc owner drops"
+        // Obtain an execution-facing CachedFileMetadataEntry through
+        // OpenedFileMetadataCache before evicting the cache and dropping `entry`.
+        let exec_cache = OpenedFileMetadataCache {
+            inner: Arc::clone(meta_cache),
+            tenant: *FIXTURE_TENANT,
+        };
+        let exec_meta = exec_cache
+            .get(&path)
+            .expect("execution metadata cache must hit OpenedVortexFileCache");
+        assert!(
+            exec_meta
+                .file_metadata
+                .as_any()
+                .downcast_ref::<CachedVortexMetadata>()
+                .is_some(),
+            "ChargedOpenedFileMetadata must expose CachedVortexMetadata via as_any()"
         );
+
+        // Evict from OpenedVortexFileCache and drop `entry` while execution
+        // still retains `exec_meta`: the ledger charge must remain held.
+        opened_vortex_file_cache().invalidate_and_sync(&path, *FIXTURE_TENANT);
         drop(entry);
         assert_eq!(
             used(),
+            idle + expected_charge,
+            "reservation must stay alive while execution retains CachedFileMetadataEntry"
+        );
+        drop(exec_meta);
+        assert_eq!(
+            used(),
             idle,
-            "dropping final owner must release the full reservation"
+            "dropping final execution metadata owner must release the full reservation"
         );
 
         // Refusal under budget: leave fewer bytes than `expected_charge` and

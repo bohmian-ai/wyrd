@@ -13,6 +13,7 @@ use std::borrow::Cow;
 use std::ops::Range;
 
 use parquet::bloom_filter::Sbbf;
+use vortex::array::ArrayRef;
 use vortex::array::EmptyMetadata;
 use vortex::array::IntoArray;
 use vortex::array::aggregate_fn::fns::max::Max;
@@ -55,6 +56,7 @@ use vortex::scan::plan::PlanVTable;
 use vortex::session::VortexSession;
 use vortex::session::registry::CachedId;
 
+use crate::vortex::bloom::BloomBlock;
 use crate::vortex::bloom::BloomData;
 use crate::vortex::bloom::BloomType;
 use crate::vortex::bloom::PACKED_HEADER_BYTES;
@@ -403,21 +405,29 @@ impl Operator for BloomV2PruningSource {
         self.emitted = true;
         let out_len = self.mask.true_count();
         let Some(bytes) = self.segment_bytes.take() else {
-            // No packed segment means zero non-null values in the column, so any non-null equality
-            // predicate excludes every row.
-            return Ok(Step::Final(ConstantArray::new(true, out_len).into_array()));
+            // No packed segment means zero non-null values in the column, so exclude iff the probe
+            // cannot match an empty filter.
+            return Ok(Step::Final(
+                ConstantArray::new(!self.probe.may_match(None), out_len).into_array(),
+            ));
         };
 
-        validate_packed_segment(
+        // Fail open on malformed optional Bloom payloads so ordinary predicate evaluation still
+        // returns exact rows; missing-object and transport I/O errors fail earlier in the I/O
+        // layer before `compute` runs.
+        if let Err(error) = validate_packed_segment(
             bytes.as_slice(),
             self.directory.packed_segment_length(),
             self.directory.summary_bitset_length(),
             self.directory.blocks().len(),
-        )?;
+        ) {
+            tracing::debug!(%error, "skipping unreadable Bloom v2 packed segment in V2 scan");
+            return Ok(Step::Final(ConstantArray::new(false, out_len).into_array()));
+        }
 
         let slice = bytes.as_slice();
-        let summary_slice = &slice
-            [PACKED_HEADER_BYTES..PACKED_HEADER_BYTES + self.directory.summary_bitset_length()];
+        let summary_len = self.directory.summary_bitset_length();
+        let summary_slice = &slice[PACKED_HEADER_BYTES..PACKED_HEADER_BYTES + summary_len];
         let summary = Sbbf::new(summary_slice);
         if !self.probe.may_match(Some(&summary)) {
             return Ok(Step::Final(ConstantArray::new(true, out_len).into_array()));
@@ -428,56 +438,264 @@ impl Operator for BloomV2PruningSource {
             return Ok(Step::Final(ConstantArray::new(false, out_len).into_array()));
         }
 
-        // Probe only the coarse sub-blocks overlapping `self.rows`.
-        let mut excluded = BitBufferMut::new_unset(out_len);
-        let mut any_excluded = false;
-        let mut all_excluded = true;
-        let mut out_idx = 0_usize;
+        let Some(array) =
+            evaluate_overlapping_blocks(blocks, summary_len, &self.rows, &self.mask, |block| {
+                let end = block.bitset_offset.checked_add(block.bitset_length)?;
+                if end > slice.len() {
+                    return None;
+                }
+                let filter = Sbbf::new(&slice[block.bitset_offset..end]);
+                Some(!self.probe.may_match(Some(&filter)))
+            })
+        else {
+            tracing::debug!("skipping Bloom v2 packed segment with out-of-bounds block slice");
+            return Ok(Step::Final(ConstantArray::new(false, out_len).into_array()));
+        };
 
-        for (rel_idx, row_selected) in self.mask.to_bit_buffer().iter().enumerate() {
-            if !row_selected {
-                continue;
-            }
-            let row = self.rows.start + u64::try_from(rel_idx).unwrap_or(u64::MAX);
-            let block_excluded = match blocks.binary_search_by(|block| {
-                if row < block.start {
-                    std::cmp::Ordering::Greater
-                } else if row >= block.start.saturating_add(block.count) {
-                    std::cmp::Ordering::Less
-                } else {
-                    std::cmp::Ordering::Equal
-                }
-            }) {
-                Ok(idx) => {
-                    let block = &blocks[idx];
-                    if block.bitset_length == 0 {
-                        true
-                    } else {
-                        let start = block.bitset_offset;
-                        let end = start + block.bitset_length;
-                        vortex_ensure!(end <= slice.len(), "Bloom block slice out of bounds");
-                        let filter = Sbbf::new(&slice[start..end]);
-                        !self.probe.may_match(Some(&filter))
-                    }
-                }
-                Err(_) => false,
-            };
-            if block_excluded {
-                excluded.set(out_idx);
-                any_excluded = true;
-            } else {
+        Ok(Step::Final(array))
+    }
+}
+
+/// Evaluates the coarse Bloom sub-blocks overlapping `rows` against `mask`, probing each
+/// overlapping block with live selected rows and a distinct sub-block bitset at most once.
+///
+/// Returns an exclusion boolean array (`true` = excluded by Bloom, `false` = kept) of length
+/// `mask.true_count()`, or `None` if `probe_block` reports a malformed block slice (signaling the
+/// caller to fail open and retain all rows).
+///
+/// Invariants:
+/// - Empty blocks (`values == 0`) are excluded without calling `probe_block`.
+/// - Nonempty blocks whose sub-block bitset was omitted under memory budget (`bitset_length == 0`)
+///   or that alias the already-matched file-level summary filter are retained without calling
+///   `probe_block`.
+/// - Overlapping blocks containing zero selected rows under `mask` are skipped without calling
+///   `probe_block`.
+fn evaluate_overlapping_blocks(
+    blocks: &[BloomBlock],
+    summary_len: usize,
+    rows: &Range<u64>,
+    mask: &Mask,
+    mut probe_block: impl FnMut(&BloomBlock) -> Option<bool>,
+) -> Option<ArrayRef> {
+    let out_len = mask.true_count();
+    let mut excluded = BitBufferMut::with_capacity(out_len);
+    let mut any_excluded = false;
+    let mut all_excluded = true;
+    let mut cursor = 0_usize;
+
+    let first_idx =
+        blocks.partition_point(|block| block.start.saturating_add(block.count) <= rows.start);
+    for block in &blocks[first_idx..] {
+        if block.start >= rows.end {
+            break;
+        }
+        let overlap_start = usize::try_from(block.start.max(rows.start) - rows.start)
+            .unwrap_or(mask.len())
+            .min(mask.len());
+        let overlap_end =
+            usize::try_from(block.start.saturating_add(block.count).min(rows.end) - rows.start)
+                .unwrap_or(mask.len())
+                .min(mask.len());
+
+        if overlap_start > cursor {
+            let uncovered = mask.slice(cursor..overlap_start).true_count();
+            if uncovered > 0 {
+                excluded.append_n(false, uncovered);
                 all_excluded = false;
             }
-            out_idx += 1;
         }
 
-        let array = if all_excluded {
-            ConstantArray::new(true, out_len).into_array()
-        } else if !any_excluded {
-            ConstantArray::new(false, out_len).into_array()
-        } else {
-            BoolArray::new(excluded.freeze(), Validity::NonNullable).into_array()
-        };
-        Ok(Step::Final(array))
+        if overlap_end > overlap_start {
+            let selected_in_block = mask.slice(overlap_start..overlap_end).true_count();
+            if selected_in_block > 0 {
+                let block_excluded = if block.values == 0 {
+                    true
+                } else if block.bitset_length == 0
+                    || (block.bitset_offset == PACKED_HEADER_BYTES
+                        && block.bitset_length == summary_len)
+                {
+                    false
+                } else {
+                    probe_block(block)?
+                };
+                excluded.append_n(block_excluded, selected_in_block);
+                if block_excluded {
+                    any_excluded = true;
+                } else {
+                    all_excluded = false;
+                }
+            }
+            cursor = overlap_end;
+        }
+    }
+
+    if cursor < mask.len() {
+        let trailing = mask.slice(cursor..mask.len()).true_count();
+        if trailing > 0 {
+            excluded.append_n(false, trailing);
+            all_excluded = false;
+        }
+    }
+
+    let array = if all_excluded {
+        ConstantArray::new(true, out_len).into_array()
+    } else if !any_excluded {
+        ConstantArray::new(false, out_len).into_array()
+    } else {
+        BoolArray::new(excluded.freeze(), Validity::NonNullable).into_array()
+    };
+    Some(array)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::vortex::bloom::BLOOM_V2_BLOCK_ROWS;
+    use vortex::array::VortexSessionExecute;
+    use vortex::array::builtins::ArrayBuiltins;
+    use vortex::buffer::BitBufferMut;
+    use vortex::session::VortexSession;
+
+    /// Verifies that [`evaluate_overlapping_blocks`] probes each overlapping block with live rows
+    /// and a distinct sub-block bitset strictly once (never once per row), skips blocks with no
+    /// selected rows under sparse masks, retains nonempty omitted-bitset and summary-aliasing
+    /// blocks with zero probes, and excludes empty (`values == 0`) blocks with zero probes.
+    #[test]
+    fn test_evaluate_overlapping_blocks_probes_each_live_block_at_most_once() {
+        let block_rows = BLOOM_V2_BLOCK_ROWS as u64;
+        let summary_len = 64;
+        let blocks = vec![
+            // Block 0: distinct bitset (nonempty, will be probed once -> excluded)
+            BloomBlock {
+                start: 0,
+                count: block_rows,
+                values: block_rows,
+                bitset_offset: PACKED_HEADER_BYTES + summary_len,
+                bitset_length: 64,
+            },
+            // Block 1: nonempty block with bitset omitted under budget -> kept with 0 probes
+            BloomBlock {
+                start: block_rows,
+                count: block_rows,
+                values: 100,
+                bitset_offset: 0,
+                bitset_length: 0,
+            },
+            // Block 2: empty block (values == 0) -> excluded with 0 probes
+            BloomBlock {
+                start: 2 * block_rows,
+                count: block_rows,
+                values: 0,
+                bitset_offset: 0,
+                bitset_length: 0,
+            },
+            // Block 3: distinct bitset (nonempty, will be probed once -> kept)
+            BloomBlock {
+                start: 3 * block_rows,
+                count: block_rows,
+                values: block_rows,
+                bitset_offset: PACKED_HEADER_BYTES + summary_len + 64,
+                bitset_length: 64,
+            },
+        ];
+        let total_rows = 4 * block_rows;
+        let total_usize = usize::try_from(total_rows).expect("fits usize");
+        let mut exec = VortexSession::empty().create_execution_ctx();
+
+        // 1. Full mask across all 4 blocks (1,048,576 rows): strictly 2 probes total (blocks 0 & 3).
+        let mut probed_starts = Vec::new();
+        let arr = evaluate_overlapping_blocks(
+            &blocks,
+            summary_len,
+            &(0..total_rows),
+            &Mask::new_true(total_usize),
+            |block| {
+                probed_starts.push(block.start);
+                Some(block.start == 0)
+            },
+        )
+        .expect("valid blocks");
+        assert_eq!(
+            probed_starts,
+            vec![0, 3 * block_rows],
+            "must probe each live distinct-bitset block strictly once"
+        );
+        let excluded = arr
+            .fill_null(false)
+            .expect("fill_null")
+            .execute::<Mask>(&mut exec)
+            .expect("execute mask");
+        assert!(excluded.value(0), "block 0 excluded by probe");
+        assert!(
+            !excluded.value(BLOOM_V2_BLOCK_ROWS),
+            "block 1 nonempty omitted bitset must be kept"
+        );
+        assert!(
+            excluded.value(2 * BLOOM_V2_BLOCK_ROWS),
+            "block 2 empty (values == 0) must be excluded"
+        );
+        assert!(
+            !excluded.value(3 * BLOOM_V2_BLOCK_ROWS),
+            "block 3 kept by probe"
+        );
+
+        // 2. Sparse mask selecting 5 scattered rows strictly in block 3: strictly 1 probe total.
+        let mut sparse_bits = BitBufferMut::new_unset(total_usize);
+        for offset in [0, 17, 1024, 50_000, BLOOM_V2_BLOCK_ROWS - 1] {
+            sparse_bits.set(3 * BLOOM_V2_BLOCK_ROWS + offset);
+        }
+        let sparse_mask = Mask::from(sparse_bits.freeze());
+        let mut sparse_probes = Vec::new();
+        let arr = evaluate_overlapping_blocks(
+            &blocks,
+            summary_len,
+            &(0..total_rows),
+            &sparse_mask,
+            |block| {
+                sparse_probes.push(block.start);
+                Some(false)
+            },
+        )
+        .expect("valid sparse");
+        assert_eq!(
+            sparse_probes,
+            vec![3 * block_rows],
+            "sparse mask must only probe overlapping blocks with selected rows, once each"
+        );
+        assert_eq!(arr.len(), 5);
+
+        // 3. Single-block summary-aliasing layout: 0 sub-block probes, all rows kept.
+        let summary_alias_block = vec![BloomBlock {
+            start: 0,
+            count: block_rows,
+            values: block_rows,
+            bitset_offset: PACKED_HEADER_BYTES,
+            bitset_length: summary_len,
+        }];
+        let mut alias_probes = 0_usize;
+        let arr = evaluate_overlapping_blocks(
+            &summary_alias_block,
+            summary_len,
+            &(0..block_rows),
+            &Mask::new_true(BLOOM_V2_BLOCK_ROWS),
+            |_block| {
+                alias_probes += 1;
+                Some(true)
+            },
+        )
+        .expect("valid alias");
+        assert_eq!(
+            alias_probes, 0,
+            "summary-aliasing block must not be re-probed after summary match"
+        );
+        let excluded = arr
+            .fill_null(false)
+            .expect("fill_null")
+            .execute::<Mask>(&mut exec)
+            .expect("execute mask");
+        assert!(
+            excluded.all_false(),
+            "summary-aliasing block must keep all rows"
+        );
     }
 }

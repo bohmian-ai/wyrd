@@ -143,11 +143,11 @@ pub(super) struct ShreddedLeaf {
 /// Rewritten Vortex expression over `typed_value` (with and without an outer validity wrapper)
 /// that is exact whenever every path-local residual in `residuals` is proven all-null on the
 /// evaluated row range.
-struct DirectTypedPlan {
-    expr_no_validity: Expression,
-    expr_with_validity: Expression,
-    residuals: Vec<Vec<String>>,
-    typed_paths: Paths,
+pub(super) struct DirectTypedPlan {
+    pub(super) expr_no_validity: Expression,
+    pub(super) expr_with_validity: Expression,
+    pub(super) residuals: Vec<Vec<String>>,
+    pub(super) typed_paths: Paths,
 }
 
 impl VariantReader {
@@ -236,162 +236,7 @@ impl VariantReader {
     /// `typed_value` leaves natively in Vortex without reading `metadata` or any residual `value`,
     /// valid whenever every collected path-local residual is all-null on the evaluated range.
     fn direct_typed_plan(&self, expr: &BoundExpression) -> Option<DirectTypedPlan> {
-        let mut residuals = BTreeSet::new();
-        let mut typed_paths = Paths::Fields(BTreeMap::new());
-        let no_validity_base = root();
-        let with_validity_base = get_item("typed", root());
-        let outer_valid = get_item("valid", root());
-
-        let (expr_no_validity, expr_with_validity) = self.rewrite_to_typed(
-            expr,
-            &no_validity_base,
-            &with_validity_base,
-            &outer_valid,
-            &mut residuals,
-            &mut typed_paths,
-        )?;
-        Some(DirectTypedPlan {
-            expr_no_validity,
-            expr_with_validity,
-            residuals: residuals.into_iter().collect(),
-            typed_paths,
-        })
-    }
-
-    /// Recursively rewrites `expr` into `(expr_no_validity, expr_with_validity)` over shredded
-    /// `typed_value` leaves, returning `None` if any sub-expression needs `metadata` or a residual
-    /// value.
-    fn rewrite_to_typed(
-        &self,
-        expr: &BoundExpression,
-        no_valid_base: &Expression,
-        with_valid_base: &Expression,
-        outer_valid: &Expression,
-        residuals: &mut BTreeSet<Vec<String>>,
-        typed_paths: &mut Paths,
-    ) -> Option<(Expression, Expression)> {
-        if expr.is_root() {
-            return None;
-        }
-        // `variant_get_text(root, path) IS NOT NULL` / `variant_get(root, path) IS NOT NULL`:
-        // - For `variant_get_text` (`text = true`), absent keys and JSON `null` both render as SQL
-        //   NULL, so when the path-local residual is all-null the predicate is
-        //   `is_not_null(masked_typed_leaf)`.
-        // - For `variant_get` (`text = false`), arrow-rs / DataFusion unshreds an absent shredded
-        //   field inside a valid object to `Variant::Null` (non-null Variant), so only outer SQL
-        //   NULL or a null ancestor struct produces SQL NULL: `is_not_null(masked_leaf_struct)`.
-        if expr.is::<IsNotNull>()
-            && let Some((path, text)) = extract_variant_get(expr.child(0))
-        {
-            let leaf = self.shredded_leaf(&path)?;
-            let target_path = if text {
-                if let Some(residual) = leaf.residual_path {
-                    residuals.insert(residual);
-                }
-                &leaf.typed_path
-            } else {
-                &leaf.struct_path
-            };
-            typed_paths.insert(&leaf.typed_path);
-            let a = is_not_null(field_expr_from(no_valid_base, target_path));
-            let b = is_not_null(mask(
-                field_expr_from(with_valid_base, target_path),
-                outer_valid.clone(),
-            ));
-            return Some((a, b));
-        }
-        // `variant_get_text(root, path) IS NULL` / `variant_get(root, path) IS NULL`
-        if expr.is::<IsNull>()
-            && let Some((path, text)) = extract_variant_get(expr.child(0))
-        {
-            let leaf = self.shredded_leaf(&path)?;
-            let target_path = if text {
-                if let Some(residual) = leaf.residual_path {
-                    residuals.insert(residual);
-                }
-                &leaf.typed_path
-            } else {
-                &leaf.struct_path
-            };
-            typed_paths.insert(&leaf.typed_path);
-            let a = is_null(field_expr_from(no_valid_base, target_path));
-            let b = is_null(mask(
-                field_expr_from(with_valid_base, target_path),
-                outer_valid.clone(),
-            ));
-            return Some((a, b));
-        }
-        // `CAST(variant_get_text(root, path) AS T)` for compatible shredded primitive/bool/utf8.
-        if let Some(target) = expr.as_opt::<Cast>()
-            && let Some((path, true)) = extract_variant_get(expr.child(0))
-        {
-            let leaf = self.shredded_leaf(&path)?;
-            if !direct_cast_compatible(&leaf.leaf_dtype, target) {
-                return None;
-            }
-            if let Some(residual) = leaf.residual_path {
-                residuals.insert(residual);
-            }
-            typed_paths.insert(&leaf.typed_path);
-            let a = cast(
-                field_expr_from(no_valid_base, &leaf.typed_path),
-                target.clone(),
-            );
-            let b = cast(
-                mask(
-                    field_expr_from(with_valid_base, &leaf.typed_path),
-                    outer_valid.clone(),
-                ),
-                target.clone(),
-            );
-            return Some((a, b));
-        }
-        // `variant_get_text(root, path)` over a shredded `Utf8` leaf.
-        if let Some((path, text)) = extract_variant_get(expr) {
-            if !text {
-                return None;
-            }
-            let leaf = self.shredded_leaf(&path)?;
-            if !matches!(leaf.leaf_dtype, DType::Utf8(_)) {
-                return None;
-            }
-            if let Some(residual) = leaf.residual_path {
-                residuals.insert(residual);
-            }
-            typed_paths.insert(&leaf.typed_path);
-            let target = DType::Utf8(Nullability::Nullable);
-            let a_leaf = field_expr_from(no_valid_base, &leaf.typed_path);
-            let a = if leaf.leaf_dtype == target {
-                a_leaf
-            } else {
-                cast(a_leaf, target.clone())
-            };
-            let b_leaf = mask(
-                field_expr_from(with_valid_base, &leaf.typed_path),
-                outer_valid.clone(),
-            );
-            let b = cast(b_leaf, target);
-            return Some((a, b));
-        }
-
-        let scalar_fn = expr.as_scalar()?;
-        let mut children_no_valid = Vec::with_capacity(expr.children().len());
-        let mut children_with_valid = Vec::with_capacity(expr.children().len());
-        for child in expr.children() {
-            let (a, b) = self.rewrite_to_typed(
-                child,
-                no_valid_base,
-                with_valid_base,
-                outer_valid,
-                residuals,
-                typed_paths,
-            )?;
-            children_no_valid.push(a);
-            children_with_valid.push(b);
-        }
-        let a = Expression::try_new(scalar_fn.clone(), children_no_valid).ok()?;
-        let b = Expression::try_new(scalar_fn.clone(), children_with_valid).ok()?;
-        Some((a, b))
+        direct_typed_plan_for(self.layout.typed_value()?, expr)
     }
 
     /// Returns whether every path-local residual in `residuals` is proven all-null across
@@ -825,13 +670,183 @@ pub(super) fn shredded_leaf_in(typed_value: &DType, path: &VariantGetPath) -> Op
     })
 }
 
+/// Attempts to rewrite `expr` so that every Variant access runs directly over shredded
+/// `typed_value` leaves natively in Vortex without reading `metadata` or any residual `value`,
+/// valid whenever every collected path-local residual is all-null on the evaluated range.
+///
+/// Shared by V1 ([`VariantReader`]) and V2 ([`super::plan::WyrdVariantPlanVTable`]) so both scan
+/// engines preserve identical JSON-null, SQL-null, and absent-key semantics.
+pub(super) fn direct_typed_plan_for(
+    typed_dtype: &DType,
+    expr: &BoundExpression,
+) -> Option<DirectTypedPlan> {
+    let mut residuals = BTreeSet::new();
+    let mut typed_paths = Paths::Fields(BTreeMap::new());
+    let no_validity_base = root();
+    let with_validity_base = get_item("typed", root());
+    let outer_valid = get_item("valid", root());
+
+    let (expr_no_validity, expr_with_validity) = rewrite_to_typed_in(
+        typed_dtype,
+        expr,
+        &no_validity_base,
+        &with_validity_base,
+        &outer_valid,
+        &mut residuals,
+        &mut typed_paths,
+    )?;
+    Some(DirectTypedPlan {
+        expr_no_validity,
+        expr_with_validity,
+        residuals: residuals.into_iter().collect(),
+        typed_paths,
+    })
+}
+
+/// Recursively rewrites `expr` into `(expr_no_validity, expr_with_validity)` over shredded
+/// `typed_value` leaves of `typed_dtype`, returning `None` if any sub-expression needs `metadata`
+/// or a residual value.
+fn rewrite_to_typed_in(
+    typed_dtype: &DType,
+    expr: &BoundExpression,
+    no_valid_base: &Expression,
+    with_valid_base: &Expression,
+    outer_valid: &Expression,
+    residuals: &mut BTreeSet<Vec<String>>,
+    typed_paths: &mut Paths,
+) -> Option<(Expression, Expression)> {
+    if expr.is_root() {
+        return None;
+    }
+    // `variant_get_text(root, path) IS NOT NULL` / `variant_get(root, path) IS NOT NULL`:
+    // - For `variant_get_text` (`text = true`), absent keys and JSON `null` both render as SQL
+    //   NULL, so when the path-local residual is all-null the predicate is
+    //   `is_not_null(masked_typed_leaf)`.
+    // - For `variant_get` (`text = false`), arrow-rs / DataFusion unshreds an absent shredded
+    //   field inside a valid object to `Variant::Null` (non-null Variant), so only outer SQL
+    //   NULL or a null ancestor struct produces SQL NULL: `is_not_null(masked_leaf_struct)`.
+    if expr.is::<IsNotNull>()
+        && let Some((path, text)) = extract_variant_get(expr.child(0))
+    {
+        let leaf = shredded_leaf_in(typed_dtype, &path)?;
+        let target_path = if text {
+            if let Some(residual) = leaf.residual_path {
+                residuals.insert(residual);
+            }
+            &leaf.typed_path
+        } else {
+            &leaf.struct_path
+        };
+        typed_paths.insert(&leaf.typed_path);
+        let a = is_not_null(field_expr_from(no_valid_base, target_path));
+        let b = is_not_null(mask(
+            field_expr_from(with_valid_base, target_path),
+            outer_valid.clone(),
+        ));
+        return Some((a, b));
+    }
+    // `variant_get_text(root, path) IS NULL` / `variant_get(root, path) IS NULL`
+    if expr.is::<IsNull>()
+        && let Some((path, text)) = extract_variant_get(expr.child(0))
+    {
+        let leaf = shredded_leaf_in(typed_dtype, &path)?;
+        let target_path = if text {
+            if let Some(residual) = leaf.residual_path {
+                residuals.insert(residual);
+            }
+            &leaf.typed_path
+        } else {
+            &leaf.struct_path
+        };
+        typed_paths.insert(&leaf.typed_path);
+        let a = is_null(field_expr_from(no_valid_base, target_path));
+        let b = is_null(mask(
+            field_expr_from(with_valid_base, target_path),
+            outer_valid.clone(),
+        ));
+        return Some((a, b));
+    }
+    // `CAST(variant_get_text(root, path) AS T)` for compatible shredded primitive/bool/utf8.
+    if let Some(target) = expr.as_opt::<Cast>()
+        && let Some((path, true)) = extract_variant_get(expr.child(0))
+    {
+        let leaf = shredded_leaf_in(typed_dtype, &path)?;
+        if !direct_cast_compatible(&leaf.leaf_dtype, target) {
+            return None;
+        }
+        if let Some(residual) = leaf.residual_path {
+            residuals.insert(residual);
+        }
+        typed_paths.insert(&leaf.typed_path);
+        let a = cast(
+            field_expr_from(no_valid_base, &leaf.typed_path),
+            target.clone(),
+        );
+        let b = cast(
+            mask(
+                field_expr_from(with_valid_base, &leaf.typed_path),
+                outer_valid.clone(),
+            ),
+            target.clone(),
+        );
+        return Some((a, b));
+    }
+    // `variant_get_text(root, path)` over a shredded `Utf8` leaf.
+    if let Some((path, text)) = extract_variant_get(expr) {
+        if !text {
+            return None;
+        }
+        let leaf = shredded_leaf_in(typed_dtype, &path)?;
+        if !matches!(leaf.leaf_dtype, DType::Utf8(_)) {
+            return None;
+        }
+        if let Some(residual) = leaf.residual_path {
+            residuals.insert(residual);
+        }
+        typed_paths.insert(&leaf.typed_path);
+        let target = DType::Utf8(Nullability::Nullable);
+        let a_leaf = field_expr_from(no_valid_base, &leaf.typed_path);
+        let a = if leaf.leaf_dtype == target {
+            a_leaf
+        } else {
+            cast(a_leaf, target.clone())
+        };
+        let b_leaf = mask(
+            field_expr_from(with_valid_base, &leaf.typed_path),
+            outer_valid.clone(),
+        );
+        let b = cast(b_leaf, target);
+        return Some((a, b));
+    }
+
+    let scalar_fn = expr.as_scalar()?;
+    let mut children_no_valid = Vec::with_capacity(expr.children().len());
+    let mut children_with_valid = Vec::with_capacity(expr.children().len());
+    for child in expr.children() {
+        let (a, b) = rewrite_to_typed_in(
+            typed_dtype,
+            child,
+            no_valid_base,
+            with_valid_base,
+            outer_valid,
+            residuals,
+            typed_paths,
+        )?;
+        children_no_valid.push(a);
+        children_with_valid.push(b);
+    }
+    let a = Expression::try_new(scalar_fn.clone(), children_no_valid).ok()?;
+    let b = Expression::try_new(scalar_fn.clone(), children_with_valid).ok()?;
+    Some((a, b))
+}
+
 /// Builds nested `get_item` projections along `path` starting from `root()`.
 pub(super) fn field_expr(path: &[String]) -> Expression {
     field_expr_from(&root(), path)
 }
 
 /// Builds nested `get_item` projections along `path` starting from `base`.
-fn field_expr_from(base: &Expression, path: &[String]) -> Expression {
+pub(super) fn field_expr_from(base: &Expression, path: &[String]) -> Expression {
     path.iter()
         .fold(base.clone(), |expr, name| get_item(name.as_str(), expr))
 }

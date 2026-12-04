@@ -1181,3 +1181,390 @@ async fn test_all_null_residual_never_requests_metadata_or_residual_segments() -
     }
     Ok(())
 }
+
+/// Runs a V2 planner-driven scan (`vortex::layout::scan::v2`) over `layout` with `projection` and
+/// optional `filter`, concatenating all output batches into a single [`ArrayRef`].
+async fn scan_v2_layout(
+    session: &VortexSession,
+    layout: &LayoutRef,
+    segments: Arc<dyn SegmentSource>,
+    projection: Expression,
+    filter: Option<Expression>,
+) -> VortexResult<ArrayRef> {
+    use futures_util::TryStreamExt;
+    use vortex::io::session::RuntimeSessionExt;
+    use vortex::layout::scan::v2::ScanBuilder as V2ScanBuilder;
+    use vortex::layout::scan::v2::ScanFile;
+    use vortex::layout::scan::v2::SegmentLocation;
+    use vortex::scan::execution::driver::ScanDriver;
+
+    let max_id = subtree_segments(layout)?
+        .into_iter()
+        .map(|id| *id)
+        .max()
+        .unwrap_or(0);
+    let locations: Arc<[SegmentLocation]> = (0..=max_id)
+        .map(|id| SegmentLocation {
+            offset: u64::from(id) * 16,
+            length: 16,
+            alignment: vortex::buffer::Alignment::of::<u8>(),
+        })
+        .collect();
+    let file = ScanFile {
+        layout: Arc::clone(layout),
+        locations,
+        segments,
+        cache: None,
+    };
+    let bound_proj = projection.bind(layout.dtype())?;
+    let out_dtype = bound_proj.dtype().clone();
+    let bound_filter = filter.map(|expr| expr.bind(layout.dtype())).transpose()?;
+    let builder = V2ScanBuilder::new(session.clone(), file)
+        .with_projection(bound_proj)
+        .with_some_filter(bound_filter);
+    let batches: Vec<ArrayRef> = ScanDriver::new(session.handle(), 1, true)
+        .run(builder)
+        .try_collect()
+        .await?;
+    Ok(ChunkedArray::try_new(batches, out_dtype)?.into_array())
+}
+
+/// V2 null-sensitive pruning must account for outer Variant validity: a SQL-null outer Variant row
+/// (`validity = [false, true]`) with populated physical `typed_value` children (`["x", "x"]`) must
+/// be retained by `variant_get_text(v, 'a') IS NULL` and match an in-memory reference.
+#[tokio::test]
+async fn test_variant_v2_null_root_with_populated_typed_children_is_not_pruned() -> VortexResult<()>
+{
+    use vortex::VortexSessionDefault;
+    use vortex::array::arrays::PrimitiveArray;
+    use vortex::array::arrays::StructArray;
+    use vortex::array::builtins::ArrayBuiltins;
+    use vortex::array::dtype::FieldNames;
+    use vortex::array::validity::Validity;
+    use vortex::buffer::ByteBufferMut;
+    use vortex::encodings::parquet_variant::ParquetVariantArraySlotsExt;
+    use vortex::expr::get_item;
+    use vortex::expr::is_not_null;
+    use vortex::file::OpenOptionsSessionExt;
+    use vortex::file::WriteOptionsSessionExt;
+    use vortex::file::WriteStrategyBuilder;
+    use vortex::functions::expr::is_null;
+
+    use crate::vortex::edition::initialize;
+    use crate::vortex::edition::wyrd_table_strategy;
+
+    let session = VortexSession::default();
+    initialize(&session)?;
+    let shredding = DataType::Struct(Fields::from(vec![Field::new("a", DataType::Utf8, true)]));
+    // Start with 4 valid rows so every physical `typed_value.a.typed_value` entry is non-null
+    // (`["x", "x", "y", "z"]`), then replace outer validity with `[false, true, true, true]`.
+    let json: ArrowArrayRef = Arc::new(StringArray::from(vec![
+        Some(r#"{"a":"x"}"#),
+        Some(r#"{"a":"x"}"#),
+        Some(r#"{"a":"y"}"#),
+        Some(r#"{"a":"z"}"#),
+    ]));
+    let base_variant = ParquetVariant::from_arrow_variant(
+        &shred_variant(&json_to_variant(&json)?, &shredding)?,
+        &session.arrow(),
+    )?;
+    let pv = base_variant
+        .as_opt::<ParquetVariant>()
+        .ok_or_else(|| vortex_err!("expected ParquetVariant"))?;
+    let variant_with_null_root = ParquetVariant::try_new(
+        Validity::from_iter([false, true, true, true]),
+        pv.metadata().clone(),
+        pv.value().cloned(),
+        pv.typed_value().cloned(),
+    )?
+    .into_array();
+
+    let table = StructArray::try_new(
+        FieldNames::from(["id", "v"]),
+        vec![
+            PrimitiveArray::from_iter(0..4_i64).into_array(),
+            variant_with_null_root,
+        ],
+        4,
+        Validity::NonNullable,
+    )?
+    .into_array();
+
+    let strategy = WriteStrategyBuilder::from_session(&session)
+        .with_row_block_size(2)
+        .with_table_customizer(|table| wyrd_table_strategy(table, &[]))
+        .build();
+    let mut bytes = ByteBufferMut::empty();
+    session
+        .write_options()
+        .with_strategy(strategy)
+        .write(&mut bytes, table.to_array_stream())
+        .await?;
+    let file = session.open_options().open_buffer(bytes.freeze())?;
+
+    let a_path = VariantGetPath::new(vec![VariantPathStep::Key("a".to_owned())])
+        .ok_or_else(|| vortex_err!("path a"))?;
+    let a_text = WyrdVariantGet.new_expr(
+        WyrdVariantGetOptions::new(a_path, true),
+        [get_item("v", root())],
+    );
+
+    let mut exec = session.create_execution_ctx();
+    for (label, filter) in [
+        ("variant_get_text(v, 'a') IS NULL", is_null(a_text.clone())),
+        ("variant_get_text(v, 'a') IS NOT NULL", is_not_null(a_text)),
+    ] {
+        let scan_file = file.scan_file();
+        let actual = scan_v2_layout(
+            &session,
+            &scan_file.layout,
+            scan_file.segments,
+            get_item("id", root()),
+            Some(filter.clone()),
+        )
+        .await?;
+
+        let matches = table
+            .clone()
+            .apply(&filter)?
+            .fill_null(false)?
+            .execute::<Mask>(&mut exec)?;
+        let expected: Vec<i64> = (0..4_i64)
+            .filter(|&row| matches.value(usize::try_from(row).expect("fits")))
+            .collect();
+        let expected_arr = PrimitiveArray::from_iter(expected).into_array();
+        assert_arrays_eq(&actual, &expected_arr, &mut exec);
+        if label.ends_with("IS NULL") {
+            assert_eq!(
+                actual.len(),
+                1,
+                "{label}: SQL-null outer Variant row 0 must be retained"
+            );
+        }
+    }
+    Ok(())
+}
+
+/// V2 (`scan_v2 = true`) direct typed-read lowering: over a `ZonedLayout`-backed `wyrd.variant.v1`
+/// column with all-null path-local residuals, evaluating `region = 'us-east-1'`,
+/// `region -> IS NOT NULL`, `region -> IS NULL`, `SELECT region`, and `CAST(status AS BIGINT) = 200`
+/// reads ONLY the selected `typed_value` leaf (and outer `validity` when nullable), never
+/// requesting `metadata`, root `value`, path-local residual `value` data segments, or sibling
+/// shredded leaves; and falls back cleanly when a zone has a non-null residual (JSON `null` or
+/// type mismatch).
+#[tokio::test]
+async fn test_all_null_residual_never_requests_metadata_or_residual_segments_v2() -> VortexResult<()>
+{
+    use vortex::VortexSessionDefault;
+    use vortex::array::dtype::DType;
+    use vortex::array::dtype::Nullability;
+    use vortex::array::dtype::PType;
+    use vortex::array::scalar_fn::builtin::operators::CompareOperator;
+    use vortex::expr::cast;
+    use vortex::expr::compare;
+    use vortex::expr::is_not_null;
+    use vortex::expr::lit;
+    use vortex::functions::expr::is_null;
+    use vortex::layout::layouts::zoned::Zoned;
+    use vortex::layout::layouts::zoned::writer::ZonedLayoutOptions;
+    use vortex::layout::layouts::zoned::writer::ZonedStrategy;
+
+    use super::METADATA_SLOT;
+    use crate::vortex::edition::initialize;
+
+    let session = VortexSession::default();
+    initialize(&session)?;
+    let shredding = DataType::Struct(Fields::from(vec![
+        Field::new("region", DataType::Utf8, true),
+        Field::new("status", DataType::Int64, true),
+        Field::new("sibling", DataType::Utf8, true),
+    ]));
+    let json: ArrowArrayRef = Arc::new(StringArray::from(vec![
+        Some(r#"{"region":"us-east-1","status":200,"sibling":"s0","custom.k":"v0"}"#),
+        Some(r#"{"region":"eu-west-1","status":404,"sibling":"s1","custom.k":"v1"}"#),
+        Some(r#"{"status":500,"sibling":"s2","custom.k":"v2"}"#),
+        None,
+    ]));
+    let variant = ParquetVariant::from_arrow_variant(
+        &shred_variant(&json_to_variant(&json)?, &shredding)?,
+        &session.arrow(),
+    )?;
+
+    let segments = Arc::new(TestSegments::default());
+    let flat: Arc<dyn LayoutStrategy> =
+        Arc::new(ChunkedLayoutStrategy::new(FlatLayoutStrategy::default()));
+    let zoned: Arc<dyn LayoutStrategy> = Arc::new(ZonedStrategy::new(
+        Arc::clone(&flat),
+        Arc::clone(&flat),
+        ZonedLayoutOptions {
+            block_size: std::num::NonZero::new(2).expect("non-zero block size"),
+            ..Default::default()
+        },
+    ));
+    let children = TableStrategy::new(Arc::clone(&zoned), zoned);
+    let chunked = ChunkedArray::try_new(
+        vec![variant.slice(0..2)?, variant.slice(2..4)?],
+        variant.dtype().clone(),
+    )?
+    .into_array();
+    let (ptr, eof) = SequenceId::root().split();
+    let layout = WyrdVariantStrategy::new(Arc::new(children))
+        .write_stream(
+            ArrayContext::empty().into(),
+            Arc::<TestSegments>::clone(&segments),
+            chunked.to_array_stream().sequenced(ptr),
+            eof,
+            &session,
+        )
+        .await?;
+    let recording = Arc::new(RecordingSegments {
+        inner: segments,
+        requested: Mutex::new(Vec::new()),
+    });
+
+    let metadata_segs = subtree_segments(
+        &layout
+            .slot(METADATA_SLOT)?
+            .ok_or_else(|| vortex_err!("metadata absent"))?,
+    )?;
+    let root_value_segs = subtree_segments(
+        &layout
+            .slot(VALUE_SLOT)?
+            .ok_or_else(|| vortex_err!("root value absent"))?,
+    )?;
+    let sibling_segs = typed_segments(&layout, &["sibling"])?;
+    let region_node = struct_field(
+        &layout
+            .slot(TYPED_VALUE_SLOT)?
+            .ok_or_else(|| vortex_err!("typed_value absent"))?,
+        "region",
+    )?;
+    let region_res_layout = struct_field(&region_node, "value")?;
+    assert!(region_res_layout.is::<Zoned>());
+    let region_res_data_segs = subtree_segments(
+        &region_res_layout
+            .slot(0)?
+            .ok_or_else(|| vortex_err!("region residual data child absent"))?,
+    )?;
+
+    let region_path = VariantGetPath::new(vec![VariantPathStep::Key("region".to_owned())])
+        .ok_or_else(|| vortex_err!("path region"))?;
+    let status_path = VariantGetPath::new(vec![VariantPathStep::Key("status".to_owned())])
+        .ok_or_else(|| vortex_err!("path status"))?;
+    let region_text = WyrdVariantGet.new_expr(
+        WyrdVariantGetOptions::new(region_path.clone(), true),
+        [root()],
+    );
+    let region_val =
+        WyrdVariantGet.new_expr(WyrdVariantGetOptions::new(region_path, false), [root()]);
+    let status_i64 = cast(
+        WyrdVariantGet.new_expr(WyrdVariantGetOptions::new(status_path, true), [root()]),
+        DType::Primitive(PType::I64, Nullability::Nullable),
+    );
+
+    let exprs: [(&str, Expression); 5] = [
+        (
+            "region = 'us-east-1'",
+            compare(CompareOperator::Eq, region_text.clone(), lit("us-east-1")),
+        ),
+        ("region -> IS NOT NULL", is_not_null(region_val.clone())),
+        ("region -> IS NULL", is_null(region_val)),
+        ("SELECT region", region_text.clone()),
+        (
+            "CAST(status AS BIGINT) = 200",
+            compare(CompareOperator::Eq, status_i64, lit(200_i64)),
+        ),
+    ];
+
+    for (label, expr) in exprs {
+        recording.clear();
+        let actual = scan_v2_layout(
+            &session,
+            &layout,
+            Arc::<RecordingSegments>::clone(&recording) as Arc<dyn SegmentSource>,
+            expr.clone(),
+            None,
+        )
+        .await?;
+        let expected = variant
+            .clone()
+            .apply(&expr)?
+            .execute::<ArrayRef>(&mut session.create_execution_ctx())?;
+        assert_arrays_eq(&actual, &expected, &mut session.create_execution_ctx());
+
+        let requested = recording.requested();
+        assert!(
+            requested.is_disjoint(&metadata_segs),
+            "V2 {label}: must not request metadata segments"
+        );
+        assert!(
+            requested.is_disjoint(&root_value_segs),
+            "V2 {label}: must not request root residual value segments"
+        );
+        assert!(
+            requested.is_disjoint(&region_res_data_segs),
+            "V2 {label}: must not request region residual data segments"
+        );
+        assert!(
+            requested.is_disjoint(&sibling_segs),
+            "V2 {label}: must not request sibling typed segments"
+        );
+    }
+
+    // Also verify V2 fallback when a path-local residual is non-null (JSON null + type mismatch).
+    let mixed_json: ArrowArrayRef = Arc::new(StringArray::from(vec![
+        Some(r#"{"region":"us-east-1","status":200,"sibling":"s0"}"#),
+        Some(r#"{"region":null,"status":404,"sibling":"s1"}"#),
+        Some(r#"{"region":123,"status":500,"sibling":"s2"}"#),
+        None,
+    ]));
+    let mixed_variant = ParquetVariant::from_arrow_variant(
+        &shred_variant(&json_to_variant(&mixed_json)?, &shredding)?,
+        &session.arrow(),
+    )?;
+    let mixed_segments = Arc::new(TestSegments::default());
+    let flat2: Arc<dyn LayoutStrategy> =
+        Arc::new(ChunkedLayoutStrategy::new(FlatLayoutStrategy::default()));
+    let zoned2: Arc<dyn LayoutStrategy> = Arc::new(ZonedStrategy::new(
+        Arc::clone(&flat2),
+        Arc::clone(&flat2),
+        ZonedLayoutOptions {
+            block_size: std::num::NonZero::new(2).expect("non-zero block size"),
+            ..Default::default()
+        },
+    ));
+    let children2 = TableStrategy::new(Arc::clone(&zoned2), zoned2);
+    let mixed_chunked = ChunkedArray::try_new(
+        vec![mixed_variant.slice(0..2)?, mixed_variant.slice(2..4)?],
+        mixed_variant.dtype().clone(),
+    )?
+    .into_array();
+    let (ptr2, eof2) = SequenceId::root().split();
+    let mixed_layout = WyrdVariantStrategy::new(Arc::new(children2))
+        .write_stream(
+            ArrayContext::empty().into(),
+            Arc::<TestSegments>::clone(&mixed_segments),
+            mixed_chunked.to_array_stream().sequenced(ptr2),
+            eof2,
+            &session,
+        )
+        .await?;
+    let actual_mixed = scan_v2_layout(
+        &session,
+        &mixed_layout,
+        mixed_segments,
+        region_text.clone(),
+        None,
+    )
+    .await?;
+    let expected_mixed = mixed_variant
+        .clone()
+        .apply(&region_text)?
+        .execute::<ArrayRef>(&mut session.create_execution_ctx())?;
+    assert_arrays_eq(
+        &actual_mixed,
+        &expected_mixed,
+        &mut session.create_execution_ctx(),
+    );
+    Ok(())
+}

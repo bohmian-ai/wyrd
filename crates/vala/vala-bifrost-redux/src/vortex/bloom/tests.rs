@@ -826,3 +826,245 @@ async fn test_unindexed_type_is_rejected() -> VortexResult<()> {
     assert!(write(&session, floats).await.is_err());
     Ok(())
 }
+
+/// Returns the highest [`SegmentId`] referenced anywhere in `layout`'s subtree.
+fn max_segment_id(layout: &LayoutRef) -> VortexResult<u32> {
+    let mut max_id = layout
+        .segment_ids()
+        .into_iter()
+        .map(|id| *id)
+        .max()
+        .unwrap_or(0);
+    for child in layout.children()? {
+        max_id = max_id.max(max_segment_id(&child)?);
+    }
+    Ok(max_id)
+}
+
+/// Runs a V2 planner-driven scan (`vortex::layout::scan::v2`) over `layout` with optional `filter`
+/// and concatenates all output batches into a single [`ArrayRef`].
+async fn scan_v2_column(
+    session: &VortexSession,
+    layout: &LayoutRef,
+    segments: Arc<dyn SegmentSource>,
+    filter: Option<Expression>,
+) -> VortexResult<ArrayRef> {
+    use futures_util::TryStreamExt;
+    use vortex::io::session::RuntimeSessionExt;
+    use vortex::layout::scan::v2::ScanBuilder as V2ScanBuilder;
+    use vortex::layout::scan::v2::ScanFile;
+    use vortex::layout::scan::v2::SegmentLocation;
+    use vortex::scan::execution::driver::ScanDriver;
+
+    let max_id = max_segment_id(layout)?;
+    let locations: Arc<[SegmentLocation]> = (0..=max_id)
+        .map(|id| SegmentLocation {
+            offset: u64::from(id) * 16,
+            length: 16,
+            alignment: vortex::buffer::Alignment::of::<u8>(),
+        })
+        .collect();
+    let file = ScanFile {
+        layout: Arc::clone(layout),
+        locations,
+        segments,
+        cache: None,
+    };
+    let bound_filter = filter.map(|expr| expr.bind(layout.dtype())).transpose()?;
+    let builder = V2ScanBuilder::new(session.clone(), file).with_some_filter(bound_filter);
+    let batches: Vec<ArrayRef> = ScanDriver::new(session.handle(), 1, true)
+        .run(builder)
+        .try_collect()
+        .await?;
+    Ok(ChunkedArray::try_new(batches, layout.dtype().clone())?.into_array())
+}
+
+/// Exceeding the sub-block memory budget omits per-block bitsets (`bitset_length == 0` with
+/// `values > 0`) while retaining the file-level summary. V2 must keep those nonempty blocks after
+/// the summary matches so equality and `IN` queries never drop matching rows.
+#[tokio::test]
+async fn test_bloom_v2_omitted_subblock_filters_under_budget_keep_matching_rows() -> VortexResult<()>
+{
+    let session = new_session();
+    // With fpp = 1e-6, one full coarse block (262,144 distinct values) requires a 2 MiB bitset,
+    // which exceeds `BLOOM_V2_MAX_PACKED_BYTES - PACKED_HEADER_BYTES - summary_initial_bytes`
+    // and forces the writer to drop sub-block bitsets while retaining the file-level summary.
+    let total_rows = BLOOM_V2_BLOCK_ROWS + 1;
+    let values: Vec<i32> = (0..i32::try_from(total_rows)?).collect();
+    let array = PrimitiveArray::from_iter(values).into_array();
+    let segments = TestSegments::default();
+    let (ptr, eof) = SequenceId::root().split();
+    let layout = WyrdBloomStrategy::new(
+        7,
+        1e-6,
+        Arc::new(ChunkedLayoutStrategy::new(FlatLayoutStrategy::default())),
+    )?
+    .write_stream(
+        ArrayContext::empty().into(),
+        Arc::new(segments.clone()),
+        array.to_array_stream().sequenced(ptr),
+        eof,
+        &session,
+    )
+    .await?;
+
+    let directory = indexed(&layout);
+    assert!(
+        directory.segment().is_some(),
+        "file-level summary segment must be present"
+    );
+    assert_eq!(directory.blocks().len(), 2);
+    assert!(
+        directory
+            .blocks()
+            .iter()
+            .all(|block| block.values > 0 && block.bitset_length == 0),
+        "exceeding sub-block budget must produce nonempty blocks with omitted bitsets: {:?}",
+        directory.blocks()
+    );
+
+    let last_val = i32::try_from(BLOOM_V2_BLOCK_ROWS)?;
+    // Equality lookup in block 0.
+    let eq_block0 = scan_v2_column(
+        &session,
+        &layout,
+        Arc::new(segments.clone()),
+        Some(eq(root(), lit(42_i32))),
+    )
+    .await?;
+    assert_arrays_eq(
+        &eq_block0,
+        &PrimitiveArray::from_iter([42_i32]).into_array(),
+        &mut session.create_execution_ctx(),
+    );
+
+    // Equality lookup in block 1.
+    let eq_block1 = scan_v2_column(
+        &session,
+        &layout,
+        Arc::new(segments.clone()),
+        Some(eq(root(), lit(last_val))),
+    )
+    .await?;
+    assert_arrays_eq(
+        &eq_block1,
+        &PrimitiveArray::from_iter([last_val]).into_array(),
+        &mut session.create_execution_ctx(),
+    );
+
+    // IN-list spanning both blocks plus an absent key.
+    let in_list = scan_v2_column(
+        &session,
+        &layout,
+        Arc::new(segments.clone()),
+        Some(list_contains(
+            lit(Scalar::list(
+                DType::Primitive(PType::I32, Nullability::NonNullable),
+                vec![
+                    Scalar::primitive(-1_i32, Nullability::NonNullable),
+                    Scalar::primitive(42_i32, Nullability::NonNullable),
+                    Scalar::primitive(last_val, Nullability::NonNullable),
+                ],
+                Nullability::NonNullable,
+            )),
+            root(),
+        )),
+    )
+    .await?;
+    assert_arrays_eq(
+        &in_list,
+        &PrimitiveArray::from_iter([42_i32, last_val]).into_array(),
+        &mut session.create_execution_ctx(),
+    );
+
+    // Absent key is still rejected by the file-level summary.
+    let absent = scan_v2_column(
+        &session,
+        &layout,
+        Arc::new(segments),
+        Some(eq(root(), lit(-999_i32))),
+    )
+    .await?;
+    assert_eq!(absent.len(), 0);
+    Ok(())
+}
+
+/// A truncated packed Bloom segment fails open in V2 (keeping rows for ordinary evaluation), while
+/// actual missing-segment I/O errors continue to fail the scan.
+#[tokio::test]
+async fn test_bloom_v2_truncated_segment_fails_open() -> VortexResult<()> {
+    struct Truncating(TestSegments, SegmentId);
+    impl SegmentSource for Truncating {
+        fn request(&self, id: SegmentId) -> SegmentFuture {
+            let truncate = id == self.1;
+            self.0
+                .request(id)
+                .map(move |buffer| {
+                    let buffer = buffer?;
+                    if !truncate {
+                        return Ok(buffer);
+                    }
+                    let bytes = buffer.try_into_host_sync()?;
+                    Ok(BufferHandle::new_host(ByteBuffer::copy_from(
+                        &bytes.as_slice()[..bytes.len() - 1],
+                    )))
+                })
+                .boxed()
+        }
+    }
+
+    struct FailingIo(TestSegments, SegmentId);
+    impl SegmentSource for FailingIo {
+        fn request(&self, id: SegmentId) -> SegmentFuture {
+            if id == self.1 {
+                return futures_util::future::ready(Err(vortex::error::vortex_err!(
+                    "simulated missing Bloom object"
+                )))
+                .boxed();
+            }
+            self.0.request(id)
+        }
+    }
+
+    let (_, _, segments, test_segments, layout) = directory().await?;
+    let session = new_session();
+
+    // Truncated optional Bloom payload fails open and returns exact results for present & absent.
+    let trunc_source = Arc::new(Truncating(test_segments.clone(), segments[0]));
+    let present = scan_v2_column(
+        &session,
+        &layout,
+        Arc::clone(&trunc_source) as Arc<dyn SegmentSource>,
+        Some(eq(root(), lit(1_i32))),
+    )
+    .await?;
+    assert_arrays_eq(
+        &present,
+        &PrimitiveArray::from_option_iter([Some(1_i32), Some(1_i32)]).into_array(),
+        &mut session.create_execution_ctx(),
+    );
+
+    let absent = scan_v2_column(
+        &session,
+        &layout,
+        trunc_source,
+        Some(eq(root(), lit(-1_i32))),
+    )
+    .await?;
+    assert_eq!(absent.len(), 0);
+
+    // Real missing-object / I/O error is NOT swallowed as fail-open.
+    let io_err_source = Arc::new(FailingIo(test_segments, segments[0]));
+    let err = scan_v2_column(
+        &session,
+        &layout,
+        io_err_source,
+        Some(eq(root(), lit(-1_i32))),
+    )
+    .await;
+    assert!(
+        err.is_err(),
+        "real I/O error fetching Bloom segment must propagate"
+    );
+    Ok(())
+}

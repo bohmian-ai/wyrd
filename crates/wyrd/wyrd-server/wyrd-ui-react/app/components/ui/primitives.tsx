@@ -1,8 +1,6 @@
 import type { ReactNode, ButtonHTMLAttributes } from 'react';
-import * as Dialog from '@radix-ui/react-dialog';
 import { clsx } from 'clsx';
 import { twMerge } from 'tailwind-merge';
-import { X } from 'lucide-react';
 
 export function cn(...inputs: (string | undefined | null | false)[]) {
   return twMerge(clsx(inputs));
@@ -57,56 +55,6 @@ export function Button({
         className
       )}
     />
-  );
-}
-
-/** Accessible slide-over Drawer built on Radix Dialog (shadcn Sheet pattern) with sharp 2px Wyrd geometry. */
-export function SheetDrawer({
-  open,
-  onOpenChange,
-  width,
-  title,
-  heading,
-  tools,
-  children,
-}: {
-  open: boolean;
-  onOpenChange: (open: boolean) => void;
-  width: string;
-  title: string;
-  heading: ReactNode;
-  tools?: ReactNode;
-  children: ReactNode;
-}) {
-  return (
-    <Dialog.Root open={open} onOpenChange={onOpenChange}>
-      <Dialog.Portal>
-        <Dialog.Overlay className="fixed inset-0 z-40 bg-black/45" />
-        <Dialog.Content
-          aria-describedby={undefined}
-          className="fixed top-0 right-0 bottom-0 z-50 flex max-w-full flex-col overflow-hidden border-l border-[var(--border)] bg-[var(--surface)] shadow-2xl focus:outline-none"
-          style={{ width }}
-        >
-          <Dialog.Title className="sr-only">{title}</Dialog.Title>
-          <header className="flex shrink-0 flex-wrap items-start justify-between gap-3 border-b border-[var(--border)] px-4 py-3.5">
-            <div className="min-w-0 flex-1">{heading}</div>
-            <div className="flex shrink-0 items-center gap-1.5">
-              {tools}
-              <Dialog.Close asChild>
-                <button
-                  type="button"
-                  aria-label="Close"
-                  className="inline-flex h-7 w-7 items-center justify-center rounded-[2px] border border-transparent text-[var(--muted)] hover:border-[var(--border)] hover:text-[var(--text)] cursor-pointer"
-                >
-                  <X className="h-4 w-4" />
-                </button>
-              </Dialog.Close>
-            </div>
-          </header>
-          <div className="min-w-0 flex-1 overflow-y-auto overflow-x-hidden px-4 py-3">{children}</div>
-        </Dialog.Content>
-      </Dialog.Portal>
-    </Dialog.Root>
   );
 }
 

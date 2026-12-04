@@ -1,5 +1,5 @@
-import { useState, useMemo } from 'react';
-import { Form, Link, redirect, useActionData, useLoaderData, useNavigate } from 'react-router';
+import { useEffect, useMemo, useState } from 'react';
+import { Form, Link, redirect, useActionData, useFetcher, useLoaderData, useNavigate, useSearchParams } from 'react-router';
 import type { ActionFunctionArgs, LoaderFunctionArgs } from 'react-router';
 import {
   SIGNALS,
@@ -9,7 +9,6 @@ import {
   inputProblem,
   loadPanel,
   resolveRange,
-  shortId,
   spanTree,
   validatePanel,
   type FacetRailInput,
@@ -45,8 +44,13 @@ import { LiveTraceWaterfall } from '~/components/TraceWaterfall';
 import { LiveRecordDetail } from '~/components/RecordDetail';
 import { LiveRecordTable } from '~/components/RecordTable';
 import { LiveFacetRail } from '~/components/FacetRail';
-import { Badge, SheetDrawer, cn } from '~/components/ui/primitives';
+import { TimePicker } from '~/components/TimePicker';
+import { Badge, cn } from '~/components/ui/primitives';
+import { exceptSpanSelection } from '~/lib/revalidate';
+import type { loader as spanLoader } from './tenant-observe-span';
 import { useThemeMode } from '~/lib/chartTheme';
+
+export const shouldRevalidate = exceptSpanSelection;
 
 const DURATIONS = { p95: 'var(--observe)', p50: 'var(--declare)' } as const;
 const LEVELS = {
@@ -221,8 +225,10 @@ export default function TenantObserve() {
   const navigate = useNavigate();
   const themeMode = useThemeMode();
   const [filtersOpen, setFiltersOpen] = useState(true);
-  const [drawerExpanded, setDrawerExpanded] = useState(false);
-  const [logPanelWidth, setLogPanelWidth] = useState<number>(360);
+  const [logPanelWidth, setLogPanelWidth] = useState(440);
+  const [listTools, setListTools] = useState<HTMLElement | null>(null);
+  const [searchParams, setSearchParams] = useSearchParams();
+  const spanFetcher = useFetcher<typeof spanLoader>();
 
   const base = `/t/${encodeURIComponent(data.tenantKey)}`;
   const current = data.state;
@@ -304,6 +310,28 @@ export default function TenantObserve() {
     navigate(`${base}/observe?${next.toString()}`);
   };
 
+  // The selected span lives in the URL; its record is read alone, so no page loader re-runs.
+  const selectedSpanId = data.openTraceId ? (searchParams.get('span') ?? data.openSpanId ?? undefined) : undefined;
+  const selectSpan = (spanId: string) => {
+    const next = new URLSearchParams(searchParams);
+    next.set('span', spanId);
+    setSearchParams(next, { replace: true, preventScrollReset: true });
+    spanFetcher.load(`${base}/observe/span?${next}`);
+  };
+  const fetchedSpan = spanFetcher.data?.spanId === selectedSpanId ? spanFetcher.data?.record : undefined;
+  const spanRecord = fetchedSpan ?? (data.openSpanId === selectedSpanId ? data.record : undefined);
+  const spanPending = Boolean(selectedSpanId) && !spanRecord;
+  // While the selected span's record is read, the last one shown stays, dimmed.
+  const shownRecord = spanRecord ?? spanFetcher.data?.record ?? data.record;
+
+  const detailOpen = Boolean(data.openTraceId || data.openLogKey);
+  useEffect(() => {
+    if (!detailOpen) return;
+    const onKeyDown = (event: KeyboardEvent) => event.key === 'Escape' && closeDetail();
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  });
+
   const handleDetailAction = (act: 'include' | 'exclude' | 'logs' | 'trace', val: string) => {
     if (act === 'include') toggleWhere(isLogs ? 'service_name' : 'name', val, false);
     else if (act === 'exclude') toggleWhere(isLogs ? 'service_name' : 'name', val, true);
@@ -327,7 +355,7 @@ export default function TenantObserve() {
     const startX = e.clientX;
     const startW = logPanelWidth;
     const onMove = (ev: PointerEvent) => {
-      setLogPanelWidth(Math.max(320, Math.min(720, Math.round(startW + (startX - ev.clientX)))));
+      setLogPanelWidth(Math.max(360, Math.min(720, Math.round(startW + (startX - ev.clientX)))));
     };
     const onUp = () => {
       window.removeEventListener('pointermove', onMove);
@@ -491,18 +519,14 @@ export default function TenantObserve() {
             <RotateCcw className="h-3.5 w-3.5" />
           </button>
 
-          <select
-            aria-label="Time range"
-            value={current.last ?? '1h'}
-            onChange={(e) => go({ ...closed(current), last: e.target.value, from: undefined, to: undefined })}
-            className="h-[34px] rounded-[2px] border border-[var(--border)] bg-[var(--surface)] px-2.5 font-mono text-[12px] text-[var(--text)] cursor-pointer"
-          >
-            {PRESETS.map((p) => (
-              <option key={p} value={p}>
-                Last {p} · UTC
-              </option>
-            ))}
-          </select>
+          <TimePicker
+            range={appliedRange(current)}
+            zone={current.tz}
+            presets={PRESETS}
+            onApply={(range, tz) =>
+              go({ ...closed(current), tz, ...('last' in range ? { last: range.last, from: undefined, to: undefined } : range) })
+            }
+          />
 
           <button
             type="button"
@@ -564,7 +588,7 @@ export default function TenantObserve() {
               />
             )}
 
-            {/* Logs Work Region: FacetRail + Approved Scannable Logs Table + Inline Resizable Log Record Panel (matches Svelte .work) */}
+            {/* Logs work region: facet rail and the scannable logs table. The open record floats over the right edge, so the table never narrows. */}
             <div className="flex flex-col gap-4 lg:flex-row lg:items-start">
               <div className="w-full shrink-0 lg:w-[172px]">{renderFacetRail()}</div>
 
@@ -578,7 +602,7 @@ export default function TenantObserve() {
                           <th className="w-[68px] px-2 py-2 font-normal whitespace-nowrap">Level</th>
                           <th className="w-[112px] px-2 py-2 font-normal whitespace-nowrap">Service</th>
                           <th className="px-3 py-2 font-normal">Message</th>
-                          {!data.openLogKey && <th className="w-[100px] px-3 py-2 font-normal text-right">Trace</th>}
+                          <th className="w-[100px] px-3 py-2 font-normal text-right">Trace</th>
                         </tr>
                       </thead>
                       <tbody className="divide-y divide-[var(--border-soft)]/70">
@@ -651,22 +675,20 @@ export default function TenantObserve() {
                                   )}
                                 </div>
                               </td>
-                              {!data.openLogKey && (
-                                <td className="px-3 py-2 text-right whitespace-nowrap">
-                                  {logTraceId && (
-                                    <button
-                                      type="button"
-                                      onClick={(e) => {
-                                        e.stopPropagation();
-                                        handleDetailAction('trace', logTraceId);
-                                      }}
-                                      className="rounded-[2px] border border-[var(--border)] bg-[var(--surface)] px-1.5 py-0.5 font-mono text-[10.5px] text-[var(--declare)] hover:border-[var(--declare)] cursor-pointer"
-                                    >
-                                      {logTraceId.slice(0, 8)} →
-                                    </button>
-                                  )}
-                                </td>
-                              )}
+                              <td className="px-3 py-2 text-right whitespace-nowrap">
+                                {logTraceId && (
+                                  <button
+                                    type="button"
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      handleDetailAction('trace', logTraceId);
+                                    }}
+                                    className="rounded-[2px] border border-[var(--border)] bg-[var(--surface)] px-1.5 py-0.5 font-mono text-[10.5px] text-[var(--declare)] hover:border-[var(--declare)] cursor-pointer"
+                                  >
+                                    {logTraceId.slice(0, 8)} →
+                                  </button>
+                                )}
+                              </td>
                             </tr>
                           );
                         })}
@@ -680,40 +702,6 @@ export default function TenantObserve() {
                 )}
               </div>
 
-              {/* Svelte-style Inline Resizable Log Record Aside (matches observe/+page.svelte `.record`) */}
-              {data.openLogKey && data.record && (
-                <aside
-                  aria-label="Log record"
-                  className="relative min-w-0 w-full shrink-0 overflow-hidden rounded-[2px] border border-[var(--border)] bg-[var(--surface)]"
-                  style={{ width: `${logPanelWidth}px`, maxWidth: '100%' }}
-                >
-                  <div
-                    role="separator"
-                    aria-orientation="vertical"
-                    aria-label="Resize log record"
-                    onPointerDown={startLogResize}
-                    className="absolute top-0 bottom-0 -left-1 z-10 hidden w-2 cursor-col-resize hover:bg-[var(--declare)]/40 lg:block"
-                  />
-                  <header className="flex items-center justify-between border-b border-[var(--border)] px-3.5 py-2.5">
-                    <p className="m-0 font-mono text-[11px] uppercase tracking-[0.06em] text-[var(--muted)]">Log record</p>
-                    <button
-                      type="button"
-                      aria-label="Close log record"
-                      onClick={closeDetail}
-                      className="border-0 bg-transparent p-0 text-[var(--muted)] hover:text-[var(--text)] cursor-pointer"
-                    >
-                      <X className="h-3.5 w-3.5" />
-                    </button>
-                  </header>
-                  <div className="p-3.5">
-                    {'code' in data.record ? (
-                      <p className="font-mono text-[12px] text-[var(--danger)]">{data.record.title}</p>
-                    ) : (
-                      <LiveRecordDetail record={data.record} onFilterAction={handleDetailAction} />
-                    )}
-                  </div>
-                </aside>
-              )}
             </div>
           </>
         ) : (
@@ -729,7 +717,7 @@ export default function TenantObserve() {
                     chart={data.support.overview.spans}
                     title="Spans / min"
                     bars
-                    colors={{ spans: 'var(--series-3)' }}
+                    colors={{ spans: 'var(--declare)' }}
                     headline={
                       totals
                         ? {
@@ -818,7 +806,7 @@ export default function TenantObserve() {
                   aria-label="Group by"
                   value={current.group ?? ''}
                   onChange={(e) => go({ ...closed(current), group: e.target.value || undefined })}
-                  className="h-7 rounded-[2px] border border-[var(--border)] bg-[var(--surface)] px-2 font-mono text-[12px] text-[var(--text)] cursor-pointer"
+                  className="h-7 w-auto rounded-[2px] border border-[var(--border)] bg-[var(--surface)] px-2 font-mono text-[12px] text-[var(--text)] cursor-pointer"
                 >
                   <option value="">none</option>
                   {groupColumns(current).map((col) => (
@@ -828,6 +816,7 @@ export default function TenantObserve() {
                   ))}
                 </select>
               </label>
+              <span ref={setListTools} className="inline-flex" />
             </div>
 
             {/* Split: 1:1 FacetRail + 1:1 RecordTable */}
@@ -841,6 +830,7 @@ export default function TenantObserve() {
               {data.list && (
                 <LiveRecordTable
                   table={data.list}
+                  controls={listTools}
                   onSort={(sort) => go({ ...closed(current), sort })}
                   onColumns={(columns) => go({ ...closed(current), columns })}
                   onOpen={({ trace_id, span_id }) => {
@@ -853,58 +843,92 @@ export default function TenantObserve() {
         )}
       </div>
 
-      {/* Horizontal-Split Trace Waterfall + Span Detail Drawer (Logfire + OpsML blueprint) */}
-      <SheetDrawer
-        open={Boolean(data.openTraceId)}
-        onOpenChange={(open) => !open && closeDetail()}
-        width={drawerExpanded ? '100vw' : 'min(1180px, 96vw)'}
-        title="Trace"
-        heading={
-          <div>
-            <p className="m-0 flex flex-wrap items-center gap-2 text-[15px] font-semibold text-[var(--text)]">
-              <strong>{traceSummary?.root?.name ?? 'Trace'}</strong>
-              {traceSummary && traceSummary.errors > 0 && <Badge tone="danger">error</Badge>}
-              {traceSummary?.root?.service && (
-                <span className="rounded-[2px] border border-[var(--declare)] px-1.5 font-mono text-[11px] font-normal text-[var(--declare)]">
-                  {traceSummary.root.service}
-                </span>
-              )}
-            </p>
-            <p className="mt-1 m-0 font-mono text-[12px] text-[var(--muted)]">
-              trace {shortId(data.openTraceId ?? '')}
-              {traceSummary && (
-                <>
-                  {traceSummary.start ? ` · ${traceSummary.start}` : ''} · {fmtDuration(Math.round(traceSummary.duration))} ·{' '}
-                  {fmtCount(traceSummary.spans)} spans · {fmtCount(traceSummary.errors)}{' '}
-                  {traceSummary.errors === 1 ? 'error' : 'errors'}
-                </>
-              )}
-            </p>
-          </div>
-        }
-        tools={
-          <button
-            type="button"
-            aria-pressed={drawerExpanded}
-            onClick={() => setDrawerExpanded((e) => !e)}
-            className="h-7 rounded-[2px] border border-[var(--border)] bg-[var(--surface)] px-2.5 text-[12px] text-[var(--text)] hover:bg-[var(--surface-hover)] cursor-pointer"
-          >
-            {drawerExpanded ? 'Collapse' : 'Expand'} ↗
-          </button>
-        }
-      >
-        {data.waterfall && !('code' in data.waterfall) ? (
-          <LiveTraceWaterfall
-            waterfall={data.waterfall}
-            record={data.record && !('code' in data.record) ? data.record : undefined}
-            selectedSpanId={data.openSpanId ?? undefined}
-            onSelectSpan={(spanId) => data.openTraceId && openTrace(data.openTraceId, spanId)}
-            onFilterAction={handleDetailAction}
+      {/* Log record: fixed to the right edge, non-modal, no scrim. */}
+      {data.openLogKey && data.record && (
+        <aside
+          aria-label="Log record"
+          className="fixed top-0 right-0 bottom-0 z-30 flex max-w-full flex-col border-l border-[var(--border)] bg-[var(--surface)] shadow-[-8px_0_24px_rgba(0,0,0,0.18)]"
+          style={{ width: logPanelWidth }}
+        >
+          <div
+            role="separator"
+            aria-orientation="vertical"
+            aria-label="Resize log record"
+            aria-valuenow={logPanelWidth}
+            aria-valuemin={360}
+            aria-valuemax={720}
+            onPointerDown={startLogResize}
+            className="absolute top-0 bottom-0 -left-1 z-10 w-2 cursor-col-resize hover:bg-[var(--declare)]/40"
           />
-        ) : data.waterfall && 'code' in data.waterfall ? (
-          <p className="font-mono text-[12px] text-[var(--danger)]">{data.waterfall.title}</p>
-        ) : null}
-      </SheetDrawer>
+          <header className="flex shrink-0 items-center justify-between border-b border-[var(--border)] px-3.5 py-2.5">
+            <p className="m-0 font-mono text-[11px] uppercase tracking-[0.06em] text-[var(--muted)]">Log record</p>
+            <button
+              type="button"
+              aria-label="Close log record"
+              onClick={closeDetail}
+              className="border-0 bg-transparent p-0 text-[var(--muted)] hover:text-[var(--text)] cursor-pointer"
+            >
+              <X className="h-3.5 w-3.5" />
+            </button>
+          </header>
+          <div className="min-h-0 flex-1 overflow-y-auto p-3.5">
+            {'code' in data.record ? (
+              <p className="m-0 font-mono text-[12px] text-[var(--danger)]">{data.record.title}</p>
+            ) : (
+              <LiveRecordDetail record={data.record} onFilterAction={handleDetailAction} />
+            )}
+          </div>
+        </aside>
+      )}
+
+      {/* Trace: one flat surface from the nav edge, in three bands (header, toolbar, split). */}
+      {data.openTraceId && (
+        <section
+          role="dialog"
+          aria-label="Trace"
+          className="fixed top-0 right-0 bottom-0 left-[var(--nav-w,0px)] z-40 flex flex-col bg-[var(--surface)]"
+        >
+          <header className="flex shrink-0 items-start justify-between gap-3 border-b border-[var(--border)] px-4 py-3">
+            <div className="min-w-0">
+              <p className="m-0 flex flex-wrap items-center gap-2 text-[15px] font-semibold text-[var(--text)]">
+                <strong>{traceSummary?.root?.name ?? 'Trace'}</strong>
+                {traceSummary && traceSummary.errors > 0 && <Badge tone="danger">error</Badge>}
+                {traceSummary?.root?.service && <Badge tone="declare">{traceSummary.root.service}</Badge>}
+              </p>
+              <p className="m-0 mt-1 font-mono text-[12px] text-[var(--muted)] [overflow-wrap:anywhere]">
+                trace {data.openTraceId}
+                {traceSummary && (
+                  <>
+                    {traceSummary.start ? ` · ${traceSummary.start}` : ''} · {fmtDuration(Math.round(traceSummary.duration))} ·{' '}
+                    {fmtCount(traceSummary.spans)} spans · {fmtCount(traceSummary.errors)}{' '}
+                    {traceSummary.errors === 1 ? 'error' : 'errors'}
+                  </>
+                )}
+              </p>
+            </div>
+            <button
+              type="button"
+              aria-label="Close trace"
+              onClick={closeDetail}
+              className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-[2px] border border-transparent bg-transparent text-[var(--muted)] hover:border-[var(--border)] hover:text-[var(--text)] cursor-pointer"
+            >
+              <X className="h-4 w-4" />
+            </button>
+          </header>
+          {data.waterfall && !('code' in data.waterfall) ? (
+            <LiveTraceWaterfall
+              waterfall={data.waterfall}
+              record={shownRecord && !('code' in shownRecord) && !('log' in shownRecord.input) ? shownRecord : undefined}
+              pending={spanPending}
+              selectedSpanId={selectedSpanId}
+              onSelectSpan={selectSpan}
+              onFilterAction={handleDetailAction}
+            />
+          ) : data.waterfall ? (
+            <p className="m-0 px-4 py-6 font-mono text-[12px] text-[var(--danger)]">{data.waterfall.title}</p>
+          ) : null}
+        </section>
+      )}
     </div>
   );
 }

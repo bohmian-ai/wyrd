@@ -1,4 +1,5 @@
 import { Fragment, useState, useMemo } from 'react';
+import { createPortal } from 'react-dom';
 import {
   EXECUTION_MARKS,
   EXECUTION_VERDICTS,
@@ -26,8 +27,8 @@ interface LiveRecordTableProps {
   onSort?: (sort: ListSort) => void;
   onColumns?: (columns: readonly string[]) => void;
   onPage?: (cursor: string | undefined) => void;
-  showBar?: boolean;
-  hideControls?: boolean;
+  /** Where Wrap lines, Columns and CSV render, such as the host's list bar, instead of a bar above the table; `null` while the host mounts it. */
+  controls?: HTMLElement | null;
 }
 
 const NOUNS = {
@@ -50,8 +51,7 @@ export function LiveRecordTable({
   onOpen,
   onSort,
   onColumns,
-  showBar = true,
-  hideControls = false,
+  controls,
 }: LiveRecordTableProps) {
   const { input, result } = table;
   const signal = 'signal' in input ? input.signal : undefined;
@@ -101,6 +101,7 @@ export function LiveRecordTable({
     return sorted[Math.ceil(sorted.length * 0.95) - 1] ?? Infinity;
   }, [longest, rows]);
 
+  const inputSort = 'sort' in input ? input.sort : undefined;
   const order = signal ? listSort(signal, 'signal' in input ? input.sort : undefined) : undefined;
   const sortKey = (col: string) => (signal === 'logs' && col === 'severity_text' ? 'severity_number' : col);
   const isSortable = (col: string) => Boolean(signal && onSort && sortColumns(signal).includes(sortKey(col)));
@@ -181,6 +182,14 @@ export function LiveRecordTable({
     }
   };
 
+  const pad = signal === 'executions' ? 'px-2' : 'px-3.5';
+  const head = cn(pad, 'h-[30px] py-0 font-normal whitespace-nowrap');
+  const cell = cn(pad, signal === 'spans' ? 'h-[34px]' : 'h-10', 'py-0');
+  const pinned = (col: string) =>
+    signal === 'executions' && (col === 'status' || col === 'verdict')
+      ? cn('w-[112px]', col === 'verdict' && 'text-right')
+      : undefined;
+
   if (result.state === 'loading') {
     return (
       <div className="rounded-[2px] border border-[var(--border)] bg-[var(--surface)] px-4 py-8 text-center font-mono text-[12px] text-[var(--muted)]">
@@ -207,10 +216,10 @@ export function LiveRecordTable({
     if (signal === 'traces') {
       return (
         <>
-          <th scope="col" className="px-2.5 py-2 text-right font-normal whitespace-nowrap">
+          <th scope="col" className={cn(head, 'text-right')}>
             spans
           </th>
-          <th scope="col" className="px-2.5 py-2 text-right font-normal whitespace-nowrap">
+          <th scope="col" className={cn(head, 'text-right')}>
             errors
           </th>
         </>
@@ -219,10 +228,10 @@ export function LiveRecordTable({
     if (signal === 'spans') {
       return (
         <>
-          <th scope="col" className="px-2.5 py-2 font-normal whitespace-nowrap">
+          <th scope="col" className={head}>
             TRACE
           </th>
-          <th scope="col" className="px-2.5 py-2 font-normal whitespace-nowrap">
+          <th scope="col" className={head}>
             PARENT
           </th>
         </>
@@ -238,13 +247,14 @@ export function LiveRecordTable({
       const errCount = tc ? tc[1] : undefined;
       return (
         <>
-          <td className="px-2.5 py-2 text-right font-mono text-[12px] tabular-nums text-[var(--muted)]">
+          <td className={cn(cell, 'text-right font-mono text-[12px] tabular-nums text-[var(--text)]')}>
             {tc ? fmtCount(tc[0]) : pendingCount}
           </td>
           <td
             className={cn(
-              'px-2.5 py-2 text-right font-mono text-[12px] tabular-nums',
-              errCount && errCount > 0 ? 'font-medium text-[var(--danger)]' : 'text-[var(--muted)]'
+              cell,
+              'text-right font-mono text-[12px] tabular-nums',
+              errCount && errCount > 0 ? 'font-medium text-[var(--danger)]' : 'text-[var(--text)]'
             )}
           >
             {tc ? fmtCount(tc[1]) : pendingCount}
@@ -257,10 +267,10 @@ export function LiveRecordTable({
       const pid = row[columnIndex(rows, 'parent_span_id')];
       return (
         <>
-          <td className="px-2.5 py-2 font-mono text-[11.5px] text-[var(--muted)]" title={tid}>
+          <td className={cn(cell, 'font-mono text-[11.5px] text-[var(--muted)]')} title={tid}>
             {tid ? shortId(tid) : '—'}
           </td>
-          <td className="px-2.5 py-2 font-mono text-[11.5px] text-[var(--muted)]" title={pid ? String(pid) : undefined}>
+          <td className={cn(cell, 'font-mono text-[11.5px] text-[var(--muted)]')} title={pid ? String(pid) : undefined}>
             {pid ? shortId(String(pid)) : 'root'}
           </td>
         </>
@@ -292,7 +302,11 @@ export function LiveRecordTable({
     }
 
     if (col === 'service_name') {
-      return str ? <Badge tone="declare">{str}</Badge> : <span className="text-[var(--muted)]">∅</span>;
+      return str ? (
+        <Badge tone="declare">{str}</Badge>
+      ) : (
+        <span className="text-[var(--muted)]">{signal === 'executions' ? '—' : cellText(col, val)}</span>
+      );
     }
 
     if (col === 'status_code') {
@@ -330,10 +344,23 @@ export function LiveRecordTable({
       return <Badge tone="neutral">{str}</Badge>;
     }
 
+    if (signal === 'executions' && (val === null || val === undefined)) {
+      return <span className="text-[var(--muted)]">—</span>;
+    }
+
+    if (signal === 'executions' && col === 'verifier_card_uid') {
+      const labeled = labels[str];
+      return (
+        <span className={cn('font-mono text-[12px]', labeled ? 'text-[var(--text)]' : 'text-[var(--declare)]')} title={labeled ?? str}>
+          {labeled?.split('@')[0] ?? shortId(str)}
+        </span>
+      );
+    }
+
     if (signal === 'executions' && col === 'recorded_at' && str) {
       const formatted = Date.now() - Date.parse(str) < 86_400_000 ? str.slice(11, 19) : cellText(col, val);
       return (
-        <span className="font-mono text-[12px] tabular-nums text-[var(--muted)]" title={str}>
+        <span className="font-mono text-[12px] tabular-nums text-[var(--text)]" title={str}>
           {formatted}
         </span>
       );
@@ -360,71 +387,67 @@ export function LiveRecordTable({
     );
   };
 
+  const ordering = inputSort ? `by ${heading(inputSort.column)} ${inputSort.desc ? '↓' : '↑'}` : 'newest first';
+  const toolButton =
+    'inline-flex h-7 items-center rounded-[2px] border bg-[var(--surface)] px-2.5 font-sans text-[12px] hover:bg-[var(--surface-hover)] cursor-pointer';
+  const tools = (
+    <span className="relative flex min-w-0 flex-wrap gap-1.5">
+      <button
+        type="button"
+        aria-pressed={wrap}
+        onClick={() => setWrap((w) => !w)}
+        className={cn(toolButton, wrap ? 'border-[var(--declare)] text-[var(--declare)]' : 'border-[var(--border)] text-[var(--text)]')}
+      >
+        Wrap lines
+      </button>
+      <button
+        type="button"
+        aria-expanded={colsOpen}
+        onClick={() => setColsOpen((o) => !o)}
+        className={cn(toolButton, 'border-[var(--border)] text-[var(--text)]')}
+      >
+        Columns
+      </button>
+      <button type="button" onClick={downloadCsv} className={cn(toolButton, 'border-[var(--border)] text-[var(--text)]')}>
+        CSV
+      </button>
+      {colsOpen && (
+        <div className="absolute top-[30px] right-0 z-30 min-w-[180px] rounded-[2px] border border-[var(--border)] bg-[var(--surface)] p-2 shadow-lg">
+          <div className="mb-1.5 font-mono text-[10px] uppercase tracking-[0.06em] text-[var(--muted)]">Columns</div>
+          <div className="space-y-1">
+            {offeredColumns.map((col) => (
+              <label key={col} className="flex items-center gap-2 font-sans text-[12px] text-[var(--text)] cursor-pointer">
+                <input type="checkbox" checked={visible.includes(col)} onChange={() => toggleCol(col)} />
+                <span>{heading(col)}</span>
+              </label>
+            ))}
+          </div>
+        </div>
+      )}
+    </span>
+  );
+
   return (
     <div className="min-w-0 rounded-[2px] border border-[var(--border)] bg-[var(--surface)] shadow-[var(--card-shadow)]">
-      {showBar && !hideControls && (
-        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border-soft)] px-3 py-2 font-mono text-[11.5px] text-[var(--muted)]">
+      {controls !== undefined ? (
+        controls && createPortal(tools, controls)
+      ) : (
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border)] px-3.5 py-2.5 font-mono text-[12px] text-[var(--text)]">
           <span>
-            {counted(rows.rows.length)} · {order ? `by ${heading(order.column)} ${order.desc ? '↓' : '↑'}` : 'newest first'}
+            {counted(rows.rows.length)} · {ordering}
           </span>
-          <div className="relative flex items-center gap-1.5">
-            <button
-              type="button"
-              aria-pressed={wrap}
-              onClick={() => setWrap((w) => !w)}
-              className={cn(
-                'h-6 rounded-[2px] border px-2 font-sans text-[11.5px] cursor-pointer',
-                wrap
-                  ? 'border-[var(--selected-border)] bg-[var(--selected)] text-[var(--text)]'
-                  : 'border-[var(--border)] bg-[var(--surface)] text-[var(--text)] hover:bg-[var(--surface-hover)]'
-              )}
-            >
-              Wrap lines
-            </button>
-            <button
-              type="button"
-              aria-expanded={colsOpen}
-              onClick={() => setColsOpen((o) => !o)}
-              className="h-6 rounded-[2px] border border-[var(--border)] bg-[var(--surface)] px-2 font-sans text-[11.5px] text-[var(--text)] hover:bg-[var(--surface-hover)] cursor-pointer"
-            >
-              Columns
-            </button>
-            <button
-              type="button"
-              onClick={downloadCsv}
-              className="h-6 rounded-[2px] border border-[var(--border)] bg-[var(--surface)] px-2 font-sans text-[11.5px] text-[var(--text)] hover:bg-[var(--surface-hover)] cursor-pointer"
-            >
-              CSV
-            </button>
-            {colsOpen && (
-              <div className="absolute top-7 right-0 z-30 min-w-[180px] rounded-[2px] border border-[var(--border)] bg-[var(--surface)] p-2 shadow-lg">
-                <div className="mb-1.5 font-mono text-[10px] uppercase tracking-[0.06em] text-[var(--muted)]">Columns</div>
-                <div className="space-y-1">
-                  {offeredColumns.map((col) => (
-                    <label key={col} className="flex items-center gap-2 font-sans text-[12px] text-[var(--text)] cursor-pointer">
-                      <input
-                        type="checkbox"
-                        checked={visible.includes(col)}
-                        onChange={() => toggleCol(col)}
-                      />
-                      <span>{heading(col)}</span>
-                    </label>
-                  ))}
-                </div>
-              </div>
-            )}
-          </div>
+          {tools}
         </div>
       )}
 
       <div className="overflow-x-auto">
-        <table className="w-full text-left">
+        <table className={cn('w-full text-left', signal === 'executions' && 'min-w-[720px] table-fixed')}>
           <thead>
-            <tr className="border-b border-[var(--border)] bg-[var(--surface-2)]/50 font-mono text-[11px] uppercase tracking-[0.05em] text-[var(--muted)]">
+            <tr className="border-b border-[var(--border-soft)] font-mono text-[11px] uppercase tracking-[0.06em] text-[var(--muted)]">
               {visible.map((col) => (
                 <Fragment key={col}>
                   {col === extrasBefore && renderExtraHeads()}
-                  <th scope="col" className="px-2.5 py-2 font-normal whitespace-nowrap" title={col}>
+                  <th scope="col" className={cn(head, pinned(col))} title={col}>
                     {isSortable(col) ? (
                       <button
                         type="button"
@@ -490,8 +513,9 @@ export function LiveRecordTable({
                             {col === extrasBefore && renderExtraCells(row)}
                             <td
                               className={cn(
-                                'px-2.5 py-2',
-                                wrap ? 'whitespace-normal break-words' : 'max-w-[260px] truncate whitespace-nowrap'
+                                cell,
+                                pinned(col),
+                                wrap ? 'whitespace-normal break-words' : 'max-w-[360px] truncate whitespace-nowrap'
                               )}
                             >
                               {renderCell(col, row)}

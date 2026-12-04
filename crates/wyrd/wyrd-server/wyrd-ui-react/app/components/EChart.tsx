@@ -12,6 +12,9 @@ interface EChartProps {
 export function EChart({ option, height = 56, className = '', themeMode }: EChartProps) {
   const ref = useRef<HTMLDivElement>(null);
   const instanceRef = useRef<EChartsTypes.ECharts | null>(null);
+  // The latest option, so a chart that finishes loading after a prop change never draws a stale one.
+  const latest = useRef(option);
+  latest.current = option;
 
   useEffect(() => {
     let disposed = false;
@@ -20,7 +23,7 @@ export function EChart({ option, height = 56, className = '', themeMode }: EChar
       if (disposed || !ref.current) return;
       const chart = echarts.init(ref.current, undefined, { renderer: 'canvas' });
       instanceRef.current = chart;
-      chart.setOption(option, true);
+      chart.setOption(latest.current, true);
       ro = new ResizeObserver(() => chart.resize());
       ro.observe(ref.current);
     });

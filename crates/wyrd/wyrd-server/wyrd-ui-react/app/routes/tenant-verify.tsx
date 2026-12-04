@@ -23,6 +23,7 @@ import { requireTenantSession } from '~/server/session';
 import { WyrdChart } from '~/components/CompactChart';
 import { LiveRecordTable } from '~/components/RecordTable';
 import { LiveFacetRail } from '~/components/FacetRail';
+import { TimePicker } from '~/components/TimePicker';
 import { cn } from '~/components/ui/primitives';
 import { useThemeMode } from '~/lib/chartTheme';
 
@@ -206,18 +207,14 @@ export default function TenantVerify() {
             </button>
           </span>
 
-          <select
-            aria-label="Time range"
-            value={current.last ?? '1h'}
-            onChange={(e) => go({ ...current, last: e.target.value, from: undefined, to: undefined })}
-            className="h-[34px] rounded-[2px] border border-[var(--border)] bg-[var(--surface)] px-2.5 font-mono text-[12px] text-[var(--text)] cursor-pointer"
-          >
-            {PRESETS.map((p) => (
-              <option key={p} value={p}>
-                Last {p} · UTC
-              </option>
-            ))}
-          </select>
+          <TimePicker
+            range={appliedRange(current)}
+            zone={current.tz}
+            presets={PRESETS}
+            onApply={(range, tz) =>
+              go({ ...current, tz, ...('last' in range ? { last: range.last, from: undefined, to: undefined } : range) })
+            }
+          />
 
           <button
             type="button"
@@ -268,26 +265,24 @@ export default function TenantVerify() {
 
             {/* Listbar — 1:1 with Svelte */}
             <div className="flex flex-wrap items-center gap-3 font-mono text-[12px]">
-              <span className="inline-flex flex-wrap items-center gap-1.5 text-[var(--muted)]">
+              <span role="group" aria-label="Group by" className="inline-flex flex-wrap items-center gap-1.5 text-[var(--muted)]">
                 <span>Group by</span>
-                <span className="inline-flex">
-                  {([undefined, ...VERIFY_GROUPS] as const).map((col) => (
-                    <button
-                      key={col ?? 'none'}
-                      type="button"
-                      aria-pressed={current.group === col}
-                      onClick={() => go({ ...current, group: col })}
-                      className={cn(
-                        'h-7 border px-2.5 font-mono text-[12px] cursor-pointer first:rounded-l-[2px] last:rounded-r-[2px] not-first:-ml-px',
-                        current.group === col
-                          ? 'z-10 border-[var(--selected-border)] bg-[var(--selected)] text-[var(--text)]'
-                          : 'border-[var(--border)] bg-[var(--surface)] text-[var(--muted)] hover:text-[var(--text)]'
-                      )}
-                    >
-                      {col ? GROUP_NAMES[col] : 'none'}
-                    </button>
-                  ))}
-                </span>
+                {([undefined, ...VERIFY_GROUPS] as const).map((col) => (
+                  <button
+                    key={col ?? 'none'}
+                    type="button"
+                    aria-pressed={current.group === col}
+                    onClick={() => go({ ...current, group: col })}
+                    className={cn(
+                      '-ml-px h-7 min-w-[34px] rounded-[2px] border px-2.5 font-mono text-[12px] text-[var(--text)] cursor-pointer',
+                      current.group === col
+                        ? 'border-[var(--selected-border)] bg-[var(--selected)]'
+                        : 'border-[var(--border)] bg-[var(--surface)]'
+                    )}
+                  >
+                    {col ? GROUP_NAMES[col] : 'none'}
+                  </button>
+                ))}
               </span>
               {totalExecutions !== undefined && (
                 <span className="ml-auto text-[var(--muted)]">{totalExecutions.toLocaleString('en-US')} executions</span>
@@ -295,7 +290,7 @@ export default function TenantVerify() {
             </div>
 
             {/* Split: 1:1 FacetRail + 1:1 RecordTable with working row click */}
-            <div className="grid grid-cols-1 items-start gap-4 lg:grid-cols-[200px_minmax(0,1fr)]">
+            <div className="grid grid-cols-1 items-start gap-4 min-[721px]:grid-cols-[minmax(180px,220px)_minmax(0,1fr)]">
               <div className="space-y-3">
                 {combinedRail && (
                   <LiveFacetRail

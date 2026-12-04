@@ -1,8 +1,9 @@
 import { useState, useMemo } from 'react';
-import { cellText, shortId, type RecordDetailProps } from 'wyrd-ai-ui/loaders';
+import { cellText, type RecordDetailProps } from 'wyrd-ai-ui/loaders';
 import { fmtDuration } from 'wyrd-ai-ui/format';
 import { columnIndex, numeric } from 'wyrd-ai-ui/plot';
 import { Copy, Check, Search, ChevronRight, ChevronDown } from 'lucide-react';
+import type { ReactNode } from 'react';
 import { Badge, cn } from './ui/primitives';
 
 const MESSAGES_KEYS = ['gen_ai.system_instructions', 'gen_ai.input.messages', 'gen_ai.output.messages'] as const;
@@ -153,13 +154,110 @@ interface LiveRecordDetailProps {
   onFilterAction?: (action: 'include' | 'exclude' | 'logs' | 'trace', value: string) => void;
 }
 
+const H4 = 'm-0 mt-1 font-mono text-[11px] font-normal uppercase tracking-[0.06em] text-[var(--muted)]';
+const ACTION =
+  'h-7 rounded-[2px] border border-[var(--border)] bg-[var(--surface)] px-2.5 text-[12px] hover:bg-[var(--surface-hover)] cursor-pointer';
+/** A multi-line value keeps its lines: no wrapping, both scrollbars, capped height. */
+const LINES =
+  'm-0 max-h-[320px] overflow-auto whitespace-pre rounded-[2px] border border-[var(--border)] bg-[var(--code-bg)] p-2.5 font-mono text-[12px] leading-[1.5] text-[var(--code-text)]';
+
+function Empty({ title, detail }: { title: string; detail?: string }) {
+  return (
+    <div className="py-3 font-mono text-[12px] text-[var(--muted)]">
+      <p className="m-0 text-[var(--text)]">{title}</p>
+      {detail && <p className="m-0 mt-0.5 text-[11px]">{detail}</p>}
+    </div>
+  );
+}
+
+/** Borderless key/value list: keys take what they need up to 40%; a multi-line value spans the full width. */
+function AttributeList({ entries, tree = false }: { entries: readonly (readonly [string, unknown])[]; tree?: boolean }) {
+  if (entries.length === 0) return <Empty title="No attributes recorded" detail="Recorded in the attributes column." />;
+  return (
+    <dl className="m-0 grid grid-cols-[fit-content(40%)_minmax(0,1fr)] gap-x-3.5 gap-y-1.5 font-mono text-[12px]">
+      {entries.map(([key, value]) => {
+        if (typeof value === 'string' && value.includes('\n')) {
+          return (
+            <div key={key} className="col-span-full grid gap-1.5">
+              <dt className="text-[var(--muted)] [overflow-wrap:anywhere]">{key}</dt>
+              <dd className="m-0 min-w-0">
+                <pre className={LINES}>{value}</pre>
+              </dd>
+            </div>
+          );
+        }
+        const parsed = tree ? tryParseJson(value) : value;
+        return (
+          <div key={key} className="contents">
+            <dt className="text-[var(--muted)] [overflow-wrap:anywhere]">{key}</dt>
+            <dd className="m-0 min-w-0 whitespace-pre-wrap [overflow-wrap:anywhere]">
+              {tree && parsed !== null && typeof parsed === 'object' ? <JsonNode value={parsed} /> : asJson(value)}
+            </dd>
+          </div>
+        );
+      })}
+    </dl>
+  );
+}
+
+function Messages({ blocks }: { blocks: readonly MessageBlock[] }) {
+  return (
+    <div className="flex min-w-0 flex-col gap-2">
+      {blocks.map((block, index) => (
+        <div key={index} className="flex flex-col gap-2">
+          <h4 className={H4}>{block.label}</h4>
+          {block.parts.map((each, position) => (
+            <div
+              key={position}
+              className={cn(
+                'border border-[var(--border)] px-3 py-2.5 whitespace-pre-wrap [overflow-wrap:anywhere]',
+                each.mono ? 'font-mono text-[12px] leading-[1.5]' : 'text-[13px] leading-[1.5]'
+              )}
+            >
+              {each.text}
+            </div>
+          ))}
+        </div>
+      ))}
+    </div>
+  );
+}
+
+/** The whole record as JSON: mounted only while Raw is shown, and serialized once per record. */
+function Raw({
+  data,
+  row,
+  className,
+}: {
+  data: { readonly columns: readonly { readonly name: string }[] };
+  row: readonly unknown[];
+  className?: string;
+}) {
+  const text = useMemo(
+    () => JSON.stringify(Object.fromEntries(data.columns.map((c, i) => [c.name, row[i] ?? null])), null, 2),
+    [data, row]
+  );
+  return <pre className={cn(LINES, className)}>{text}</pre>;
+}
+
+function Section({ title, children }: { title: string; children: ReactNode }) {
+  return (
+    <details open className="group">
+      <summary className="mb-2 cursor-pointer list-none font-mono text-[11px] uppercase tracking-[0.06em] text-[var(--muted)] hover:text-[var(--text)]">
+        <span className="mr-1 inline-block group-open:rotate-90">▸</span>
+        {title}
+      </summary>
+      {children}
+    </details>
+  );
+}
+
 /**
- * Researched Logfire + OpsML + Wyrd `SpanDetail` / `RecordDetail` component:
- * - Compact metadata pill ribbon + clickable ancestor breadcrumb
- * - Smart default `Overview` tab (general OTEL first-class, progressive `Messages` & `Verification` when present)
- * - Collapsible syntax-highlighted JSON tree for parsed JSON attributes
- * - Searchable `Attributes (N)` + Resource section, `Events (N)`, `Raw`
- * - Sticky action footer (`Filter =`, `Exclude`, `Logs for this span` / `Open trace`)
+ * One stored span or log record, whole.
+ *
+ * A log record follows `RecordDetail.svelte`: severity, ids, a one-line exception note, the body,
+ * a borderless attribute list and Raw. A span adds a sticky header with its path, counted tabs and
+ * a pinned action footer; it fills its pane and scrolls only its tab body.
  */
 export function LiveRecordDetail({ record, ancestors = [], onSelectSpan, onFilterAction }: LiveRecordDetailProps) {
   const isLog = 'log' in record.input;
@@ -169,361 +267,251 @@ export function LiveRecordDetail({ record, ancestors = [], onSelectSpan, onFilte
 
   const attributes = useMemo(() => parseObject(at('attributes')), [data, row]);
   const resource = useMemo(() => parseObject(at('resource_attributes') ?? at('resource')), [data, row]);
-
-  const messages = useMemo(
-    () => MESSAGES_KEYS.filter((k) => attributes[k] !== undefined).flatMap((k) => parseMessageBlocks(k, attributes[k])),
-    [attributes]
-  );
-
-  const otherAttrs = useMemo(
-    () => Object.entries(attributes).filter(([k]) => !(MESSAGES_KEYS as readonly string[]).includes(k)),
-    [attributes]
-  );
-
-  const wyrdAttrs = useMemo(() => otherAttrs.filter(([k]) => k.startsWith('wyrd.')), [otherAttrs]);
-  const genaiAttrs = useMemo(() => otherAttrs.filter(([k]) => k.startsWith('gen_ai.')), [otherAttrs]);
-
+  const blocksOf = (keys: readonly string[]) =>
+    keys.filter((k) => attributes[k] !== undefined).flatMap((k) => parseMessageBlocks(k, attributes[k]));
+  const input = useMemo(() => blocksOf(['gen_ai.system_instructions', 'gen_ai.input.messages']), [attributes]);
+  const output = useMemo(() => blocksOf(['gen_ai.output.messages']), [attributes]);
   const events = useMemo(() => {
     const raw = tryParseJson(at('events'));
     return Array.isArray(raw) ? raw : [];
   }, [data, row]);
 
-  const exceptionFields = useMemo(
-    () =>
-      (['exception_type', 'exception_message', 'exception_stacktrace'] as const)
-        .map((k) => [k, at(k)] as const)
-        .filter(([, v]) => v !== null && v !== undefined && v !== ''),
-    [data, row]
-  );
-
-  const [tab, setTab] = useState<'Overview' | 'Messages' | 'Attributes' | 'Events' | 'Raw'>('Overview');
+  const [tab, setTab] = useState<'main' | 'Attributes' | 'Events' | 'Exception' | 'Raw'>('main');
   const [attrFilter, setAttrFilter] = useState('');
-  const [copiedId, setCopiedId] = useState<string | null>(null);
+  const [copied, setCopied] = useState(false);
+  const [rawOpen, setRawOpen] = useState(false);
 
-  const copyText = (id: string, text: string) => {
-    navigator.clipboard?.writeText(text).catch(() => {});
-    setCopiedId(id);
-    setTimeout(() => setCopiedId(null), 1200);
-  };
-
-  if (record.result.state === 'loading') {
-    return <p className="py-4 font-mono text-[12px] text-[var(--muted)]">Loading record…</p>;
-  }
-  if (record.result.state === 'empty') {
-    return <p className="py-4 font-mono text-[12px] text-[var(--muted)]">{record.result.reason}</p>;
-  }
+  if (record.result.state === 'loading') return <Empty title={isLog ? 'Loading log record' : 'Loading span'} />;
+  if (record.result.state === 'empty') return <Empty title={record.result.reason} />;
   if (record.result.state === 'error' || record.result.state === 'denied') {
-    return <p className="py-4 font-mono text-[12px] text-[var(--danger)]">{record.result.problem.title}</p>;
+    return <p className="m-0 py-3 font-mono text-[12px] text-[var(--danger)]">{record.result.problem.title}</p>;
   }
   if (!data || !row) return null;
 
-  const kindNum = at('kind') !== undefined && at('kind') !== null ? numeric(at('kind')) : undefined;
-  const kindLabel = kindNum !== undefined ? (SPAN_KIND_LABELS[kindNum] ?? String(kindNum)) : undefined;
-  const statusNum = at('status_code') !== undefined && at('status_code') !== null ? numeric(at('status_code')) : undefined;
-  const statusMeta = statusNum !== undefined ? (STATUS_CODE_LABELS[statusNum] ?? { label: String(statusNum), tone: 'neutral' as const }) : undefined;
+  const present = (name: string) => at(name) !== null && at(name) !== undefined;
+  const text = (name: string) => (present(name) ? String(at(name)) : undefined);
+  const traceId = text('trace_id');
+  const spanId = text('span_id');
+  const service = text('service_name');
+  const headline = [at('exception_type'), at('exception_message')].filter((v) => v !== null && v !== undefined && v !== '').join(': ');
+  const instantColumn = isLog ? 'time_unix_nano' : 'start_time_unix_nano';
+  const instant = at(instantColumn);
+  const filterTarget = text(isLog ? 'service_name' : 'name');
 
-  const durationNano = at('duration_nano');
-  const durationMs =
-    at('duration_ms') !== undefined && at('duration_ms') !== null
-      ? numeric(at('duration_ms'))
-      : durationNano !== undefined && durationNano !== null
-        ? numeric(durationNano) / 1_000_000
-        : undefined;
+  const meta = (
+    <p className="m-0 flex flex-wrap gap-x-2.5 gap-y-0.5 font-mono text-[11px] text-[var(--muted)] [overflow-wrap:anywhere]">
+      {traceId && <span>trace {traceId}</span>}
+      {isLog && spanId && <span>span {spanId}</span>}
+      {!isLog && present('duration_nano') && <span>{fmtDuration(Math.round(numeric(at('duration_nano')) / 1e6))}</span>}
+      {service && <span>{service}</span>}
+      <time dateTime={String(instant)} title={String(instant)}>
+        {cellText(instantColumn, instant)} UTC
+      </time>
+    </p>
+  );
+  const exceptionNote = headline ? (
+    <p
+      role="note"
+      className="m-0 border border-[color-mix(in_srgb,var(--danger)_40%,var(--border))] bg-[var(--danger-soft)] px-2.5 py-2 font-mono text-[12px] text-[var(--danger)] [overflow-wrap:anywhere]"
+    >
+      {headline}
+    </p>
+  ) : null;
+  const actions = onFilterAction && (
+    <>
+      {filterTarget && (
+        <>
+          <button type="button" onClick={() => onFilterAction('include', filterTarget)} className={cn(ACTION, 'text-[var(--text)]')}>
+            Filter = {filterTarget}
+          </button>
+          <button type="button" onClick={() => onFilterAction('exclude', filterTarget)} className={cn(ACTION, 'text-[var(--text)]')}>
+            Exclude
+          </button>
+        </>
+      )}
+      {!isLog && spanId && (
+        <button type="button" onClick={() => onFilterAction('logs', spanId)} className={cn(ACTION, 'text-[var(--declare)]')}>
+          Logs for this span
+        </button>
+      )}
+      {isLog && traceId && (
+        <button type="button" onClick={() => onFilterAction('trace', traceId)} className={cn(ACTION, 'text-[var(--declare)]')}>
+          Open trace ↗
+        </button>
+      )}
+    </>
+  );
 
-  const serviceName = at('service_name') ? String(at('service_name')) : undefined;
-  const spanName = at('name') ? String(at('name')) : undefined;
-  const spanIdStr = at('span_id') ? String(at('span_id')) : undefined;
-  const parentSpanIdStr = at('parent_span_id') ? String(at('parent_span_id')) : undefined;
-  const traceIdStr = at('trace_id') ? String(at('trace_id')) : undefined;
-  const body = at('body');
-  const severityText = at('severity_text') ? String(at('severity_text')) : undefined;
-  const severityNum = at('severity_number') !== undefined && at('severity_number') !== null ? numeric(at('severity_number')) : undefined;
-  const severityTone: 'danger' | 'warn' | 'neutral' =
-    severityNum !== undefined && severityNum >= 17 ? 'danger' : severityNum !== undefined && severityNum >= 13 ? 'warn' : 'neutral';
+  if (isLog) {
+    const severity = present('severity_number') ? numeric(at('severity_number')) : 0;
+    return (
+      <article className="flex min-w-0 flex-col gap-2.5 text-[var(--text)]">
+        <header className="flex flex-wrap items-center gap-x-2.5 gap-y-1.5">
+          <h3
+            className={cn(
+              'm-0 font-mono text-[13px] leading-[1.3] font-normal',
+              severity >= 17 ? 'text-[var(--danger)]' : severity >= 13 ? 'text-[var(--warn)]' : undefined
+            )}
+          >
+            {cellText('severity_text', at('severity_text'))}
+          </h3>
+          {meta}
+        </header>
+        {exceptionNote}
+        {present('body') ? (
+          <pre className="m-0 border border-[var(--border)] bg-[var(--bg)] p-2.5 font-mono text-[13px] leading-[1.5] whitespace-pre-wrap text-[var(--text)] [overflow-wrap:anywhere]">
+            {asJson(at('body'))}
+          </pre>
+        ) : (
+          <Empty title="No body recorded" detail="Recorded in the body column." />
+        )}
+        <h4 className={H4}>Attributes</h4>
+        <AttributeList entries={Object.entries(attributes)} />
+        <details onToggle={(event) => setRawOpen(event.currentTarget.open)}>
+          <summary className="cursor-pointer font-mono text-[11px] uppercase tracking-[0.06em] text-[var(--muted)]">Raw</summary>
+          {rawOpen && <Raw data={data} row={row} className="mt-2 max-h-[480px]" />}
+        </details>
+        {actions && <div className="flex flex-wrap gap-1.5">{actions}</div>}
+      </article>
+    );
+  }
 
-  const instant = at(isLog ? 'time_unix_nano' : 'start_time_unix_nano');
-  const model = attributes['gen_ai.request.model'] ?? attributes['gen_ai.response.model'];
-  const tokensIn = attributes['gen_ai.usage.input_tokens'];
-  const tokensOut = attributes['gen_ai.usage.output_tokens'];
+  const erring = present('status_code') && numeric(at('status_code')) === 2;
+  const kind = present('kind') ? (SPAN_KIND_LABELS[numeric(at('kind'))] ?? String(at('kind'))) : undefined;
+  const status = present('status_code') ? STATUS_CODE_LABELS[numeric(at('status_code'))] : undefined;
+  const model = attributes['gen_ai.response.model'] ?? attributes['gen_ai.request.model'];
+  const tiles = (
+    [
+      ['Model', model],
+      ['Input tokens', attributes['gen_ai.usage.input_tokens']],
+      ['Output tokens', attributes['gen_ai.usage.output_tokens']],
+    ] as const
+  ).filter(([, value]) => value !== undefined && value !== null);
+  const messageCount = input.length + output.length;
+  const plain = (key: string) => (attributes[key] === undefined ? undefined : asJson(attributes[key]));
+  const [inputValue, outputValue] = [plain('input.value'), plain('output.value')];
+  const shownElsewhere = new Set<string>([...MESSAGES_KEYS, 'input.value', 'output.value']);
+  const others = Object.entries(attributes).filter(([k]) => !shownElsewhere.has(k));
+  const lineage = others.filter(([k]) => k.startsWith('wyrd.'));
+  const rest = others.filter(([k]) => !k.startsWith('wyrd.'));
+  const exception = (['exception_type', 'exception_message', 'exception_stacktrace'] as const).filter(present);
+  const query = attrFilter.trim().toLowerCase();
+  const filtered = Object.entries(attributes).filter(
+    ([k, v]) => !query || k.toLowerCase().includes(query) || asJson(v).toLowerCase().includes(query)
+  );
 
-  const filteredAttrs = otherAttrs.filter(([k, v]) => {
-    if (!attrFilter.trim()) return true;
-    const q = attrFilter.toLowerCase();
-    return k.toLowerCase().includes(q) || asJson(v).toLowerCase().includes(q);
-  });
-
-  const tabs: Array<{ id: typeof tab; label: string; count?: number }> = [
-    { id: 'Overview', label: 'Overview' },
-    ...(messages.length > 0 ? [{ id: 'Messages' as const, label: 'Messages', count: messages.length }] : []),
-    { id: 'Attributes', label: 'Attributes', count: otherAttrs.length },
-    ...(isLog ? [] : [{ id: 'Events' as const, label: 'Events', count: events.length }]),
-    { id: 'Raw', label: 'Raw' },
-  ];
-
-  const rawObject = Object.fromEntries(data.columns.map((c, i) => [c.name, row[i] ?? null]));
-  const filterTarget = isLog ? serviceName : spanName;
+  const tabs = [
+    { id: 'main', label: messageCount ? 'Messages' : 'Overview', count: messageCount },
+    { id: 'Attributes', label: 'Attributes', count: Object.keys(attributes).length },
+    { id: 'Events', label: 'Events', count: events.length },
+    { id: 'Exception', label: 'Exception', count: 0 },
+    { id: 'Raw', label: 'Raw', count: 0 },
+  ] as const;
 
   return (
-    <article className="flex h-full min-w-0 flex-col text-[var(--text)]">
-      {/* Header & Compact Metadata Pill Ribbon (Logfire pattern) */}
-      <div className="space-y-2 border-b border-[var(--border)] pb-3">
-        {/* Clickable Ancestor Breadcrumb (OpsML pattern) */}
+    <article className="flex h-full min-h-0 min-w-0 flex-col text-[var(--text)]">
+      <header className="flex shrink-0 flex-col gap-1.5 px-4 pt-3 pb-2.5">
         {ancestors.length > 0 && onSelectSpan && (
           <nav aria-label="Span path" className="flex flex-wrap items-center gap-1 font-mono text-[11px] text-[var(--muted)]">
-            {ancestors.map((hop, i) => (
+            {ancestors.map((hop) => (
               <span key={hop.spanId} className="inline-flex items-center gap-1">
-                {i > 0 && <span>/</span>}
                 <button
                   type="button"
                   onClick={() => onSelectSpan(hop.spanId)}
-                  className="max-w-[150px] truncate border-0 bg-transparent p-0 font-mono text-[11px] text-[var(--declare)] hover:underline cursor-pointer"
+                  title={hop.name}
+                  className="max-w-[160px] truncate rounded-[2px] border border-[var(--border)] bg-transparent px-1.5 py-px font-mono text-[11px] text-[var(--muted)] hover:border-[var(--declare)] hover:text-[var(--text)] cursor-pointer"
                 >
                   {hop.name}
                 </button>
+                <span aria-hidden="true">›</span>
               </span>
             ))}
           </nav>
         )}
-
         <div className="flex flex-wrap items-center gap-1.5">
-          {isLog ? (
-            <Badge tone={severityTone}>{severityText ?? 'LOG'}</Badge>
-          ) : (
-            <>
-              <h3 className={cn('m-0 font-mono text-[13.5px] font-semibold', statusMeta?.tone === 'danger' && 'text-[var(--danger)]')}>
-                {spanName ?? 'Span'}
-              </h3>
-              {kindLabel && <Badge tone="neutral">{kindLabel}</Badge>}
-              {statusMeta && <Badge tone={statusMeta.tone}>{statusMeta.label}</Badge>}
-            </>
-          )}
-          {serviceName && <Badge tone="declare">{serviceName}</Badge>}
-          {durationMs !== undefined && (
-            <Badge tone="neutral">{fmtDuration(Math.round(durationMs))}</Badge>
-          )}
+          <h3 className={cn('m-0 font-mono text-[13px] leading-[1.3] font-semibold [overflow-wrap:anywhere]', erring && 'text-[var(--danger)]')}>
+            {String(at('name'))}
+          </h3>
+          {kind && <Badge tone="neutral">{kind}</Badge>}
+          {status && <Badge tone={status.tone}>{status.label}</Badge>}
         </div>
-
-        {/* Metadata pill ribbon */}
-        <div className="flex flex-wrap items-center gap-1.5 font-mono text-[11px] text-[var(--muted)]">
-          {instant !== undefined && (
-            <span className="rounded-[2px] border border-[var(--border-soft)] bg-[var(--surface-2)]/60 px-1.5 py-0.5">
-              {cellText(isLog ? 'time_unix_nano' : 'start_time_unix_nano', instant)}
-            </span>
-          )}
-          {spanIdStr && (
+        {spanId && (
+          <p className="m-0 flex items-center gap-1.5 font-mono text-[11px] text-[var(--muted)]">
+            <span>span {spanId}</span>
             <button
               type="button"
-              onClick={() => copyText('span_id', spanIdStr)}
-              title={`Copy span_id ${spanIdStr}`}
-              className="inline-flex items-center gap-1 rounded-[2px] border border-[var(--border-soft)] bg-[var(--surface-2)]/60 px-1.5 py-0.5 font-mono text-[11px] text-[var(--muted)] hover:text-[var(--text)] cursor-pointer"
+              aria-label="Copy span id"
+              onClick={() => {
+                navigator.clipboard?.writeText(spanId).catch(() => {});
+                setCopied(true);
+                setTimeout(() => setCopied(false), 1200);
+              }}
+              className="inline-flex border-0 bg-transparent p-0 text-[var(--muted)] hover:text-[var(--text)] cursor-pointer"
             >
-              <span>span #{shortId(spanIdStr)}</span>
-              {copiedId === 'span_id' ? <Check className="h-2.5 w-2.5 text-[var(--ok)]" /> : <Copy className="h-2.5 w-2.5" />}
+              {copied ? <Check className="h-3 w-3 text-[var(--ok)]" /> : <Copy className="h-3 w-3" />}
             </button>
-          )}
-          {parentSpanIdStr && onSelectSpan && (
-            <button
-              type="button"
-              onClick={() => onSelectSpan(parentSpanIdStr)}
-              className="rounded-[2px] border border-[var(--border-soft)] bg-[var(--surface-2)]/60 px-1.5 py-0.5 font-mono text-[11px] text-[var(--declare)] hover:border-[var(--declare)] cursor-pointer"
-            >
-              parent #{shortId(parentSpanIdStr)} ↑
-            </button>
-          )}
-          {model !== undefined && <Badge tone="observe">{String(model)}</Badge>}
-          {(tokensIn !== undefined || tokensOut !== undefined) && (
-            <span className="rounded-[2px] border border-[var(--border-soft)] bg-[var(--surface-2)]/60 px-1.5 py-0.5">
-              ↗{String(tokensIn ?? '—')} ↙{String(tokensOut ?? '—')} tok
-            </span>
-          )}
-        </div>
-      </div>
+          </p>
+        )}
+        {meta}
+      </header>
 
-      {/* Exception Banner */}
-      {exceptionFields.length > 0 && (
-        <div className="mt-3 rounded-[2px] border border-[var(--danger)]/50 bg-[var(--danger-soft)] px-3 py-2 font-mono text-[12px]">
-          <strong className="text-[var(--danger)]">
-            {String(at('exception_type') ?? 'Exception')}
-            {at('exception_message') ? `: ${String(at('exception_message'))}` : ''}
-          </strong>
-          {at('exception_stacktrace') ? (
-            <pre className="mt-2 m-0 max-h-[160px] overflow-auto whitespace-pre-wrap rounded-[2px] bg-[var(--bg)] p-2 text-[11px] text-[var(--text)]">
-              {String(at('exception_stacktrace'))}
-            </pre>
-          ) : null}
-        </div>
-      )}
-
-      {/* Tabs Bar */}
-      <div className="mt-2 flex flex-wrap items-center gap-1 border-b border-[var(--border)]">
-        {tabs.map((t) => (
+      <div className="flex shrink-0 flex-wrap border-b border-[var(--border)] px-2" role="tablist" aria-label="Record sections">
+        {tabs.map((each) => (
           <button
-            key={t.id}
+            key={each.id}
             type="button"
-            onClick={() => setTab(t.id)}
+            role="tab"
+            aria-selected={tab === each.id}
+            onClick={() => setTab(each.id)}
             className={cn(
-              'inline-flex items-center gap-1.5 border-0 bg-transparent px-2.5 py-1.5 text-[12.5px] font-medium cursor-pointer transition-colors',
-              tab === t.id
-                ? 'text-[var(--text)] shadow-[inset_0_-2px_0_var(--declare)]'
-                : 'text-[var(--muted)] hover:text-[var(--text)]'
+              'border-0 bg-transparent px-3 py-2 font-mono text-[12px] cursor-pointer',
+              tab === each.id ? 'text-[var(--text)] shadow-[inset_0_-2px_0_var(--declare)]' : 'text-[var(--muted)] hover:text-[var(--text)]'
             )}
           >
-            <span>{t.label}</span>
-            {t.count !== undefined && (
-              <span className="font-mono text-[10.5px] text-[var(--muted)]">({t.count})</span>
-            )}
+            {each.label}
+            {each.count ? ` ${each.count}` : ''}
           </button>
         ))}
       </div>
 
-      {/* Scrollable Tab Body */}
-      <div className="min-h-0 flex-1 overflow-y-auto py-3 space-y-3">
-        {tab === 'Overview' && (
+      <div className="flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto px-4 py-3" role="tabpanel">
+        {tab === 'main' && (
           <>
-            {/* Log Body */}
-            {isLog && body !== undefined && body !== null && (
-              <div className="rounded-[2px] border border-[var(--border)] bg-[var(--bg)] p-3">
-                <div className="mb-1 font-mono text-[10.5px] uppercase tracking-[0.06em] text-[var(--muted)]">Body</div>
-                <pre className="m-0 whitespace-pre-wrap break-words font-mono text-[12px] leading-[1.55] text-[var(--text)]">
-                  {asJson(body)}
-                </pre>
-              </div>
-            )}
-
-            {/* Wyrd Verification / Lineage Section (only when wyrd.* attrs exist) */}
-            {wyrdAttrs.length > 0 && (
-              <div className="overflow-hidden rounded-[2px] border border-[var(--observe)]/40 bg-[var(--surface)]">
-                <div className="border-b border-[var(--border-soft)] bg-[var(--observe-soft)]/50 px-3 py-1.5 font-mono text-[10.5px] uppercase tracking-[0.06em] text-[var(--observe-text)]">
-                  Wyrd Lineage &amp; Verification
-                </div>
-                <dl className="m-0 divide-y divide-[var(--border-soft)] font-mono text-[12px]">
-                  {wyrdAttrs.map(([k, v]) => (
-                    <div key={k} className="grid grid-cols-[minmax(120px,180px)_minmax(0,1fr)] gap-2 px-3 py-1.5">
-                      <dt className="truncate text-[var(--muted)]">{k}</dt>
-                      <dd className="m-0 break-all text-[var(--text)]">{asJson(v)}</dd>
-                    </div>
-                  ))}
-                </dl>
-              </div>
-            )}
-
-            {/* GenAI Summary & Messages Preview (only when gen_ai.* attrs exist) */}
-            {(genaiAttrs.length > 0 || messages.length > 0) && (
-              <div className="space-y-2">
-                {genaiAttrs.length > 0 && (
-                  <div className="overflow-hidden rounded-[2px] border border-[var(--border)]">
-                    <div className="border-b border-[var(--border-soft)] bg-[var(--surface-2)]/60 px-3 py-1.5 font-mono text-[10.5px] uppercase tracking-[0.06em] text-[var(--muted)]">
-                      GenAI Metadata
-                    </div>
-                    <dl className="m-0 divide-y divide-[var(--border-soft)] font-mono text-[12px]">
-                      {genaiAttrs.map(([k, v]) => (
-                        <div key={k} className="grid grid-cols-[minmax(130px,200px)_minmax(0,1fr)] gap-2 px-3 py-1.5">
-                          <dt className="truncate text-[var(--muted)]">{k}</dt>
-                          <dd className="m-0 break-all text-[var(--text)]">{asJson(v)}</dd>
-                        </div>
-                      ))}
-                    </dl>
-                  </div>
-                )}
-                {messages.slice(0, 3).map((block, idx) => (
-                  <div key={idx} className="overflow-hidden rounded-[2px] border border-[var(--border)] bg-[var(--bg)]">
-                    <div className="border-b border-[var(--border-soft)] bg-[var(--surface-2)]/60 px-3 py-1 font-mono text-[10.5px] uppercase tracking-[0.05em] text-[var(--muted)]">
-                      {block.label}
-                    </div>
-                    <div className="space-y-1.5 p-2.5">
-                      {block.parts.map((p, pIdx) =>
-                        p.mono ? (
-                          <pre key={pIdx} className="m-0 overflow-x-auto whitespace-pre-wrap font-mono text-[11.5px] text-[var(--text)]">
-                            {p.text}
-                          </pre>
-                        ) : (
-                          <p key={pIdx} className="m-0 whitespace-pre-wrap text-[12.5px] leading-relaxed text-[var(--text)]">
-                            {p.text}
-                          </p>
-                        )
-                      )}
-                    </div>
+            {exceptionNote}
+            {tiles.length > 0 && (
+              <dl className="m-0 flex flex-wrap gap-x-6 gap-y-2">
+                {tiles.map(([label, value]) => (
+                  <div key={label}>
+                    <dt className="font-mono text-[11px] uppercase tracking-[0.06em] text-[var(--muted)]">{label}</dt>
+                    <dd className="m-0 font-mono text-[13px] tabular-nums text-[var(--text)]">{String(value)}</dd>
                   </div>
                 ))}
-              </div>
+              </dl>
             )}
-
-            {/* General OTEL Structured Attributes (Logfire JSON Tree + KV) */}
-            <div className="overflow-hidden rounded-[2px] border border-[var(--border)]">
-              <div className="flex items-center justify-between border-b border-[var(--border-soft)] bg-[var(--surface-2)]/60 px-3 py-1.5">
-                <span className="font-mono text-[10.5px] uppercase tracking-[0.06em] text-[var(--muted)]">
-                  Attributes ({otherAttrs.length})
-                </span>
-                <button
-                  type="button"
-                  onClick={() => copyText('attrs-json', JSON.stringify(attributes, null, 2))}
-                  className="inline-flex items-center gap-1 border-0 bg-transparent p-0 font-mono text-[10.5px] text-[var(--declare)] hover:underline cursor-pointer"
-                >
-                  {copiedId === 'attrs-json' ? 'Copied' : 'Copy JSON'}
-                </button>
-              </div>
-              {otherAttrs.filter(([k]) => !k.startsWith('wyrd.')).length > 0 ? (
-                <dl className="m-0 divide-y divide-[var(--border-soft)] font-mono text-[12px]">
-                  {otherAttrs
-                    .filter(([k]) => !k.startsWith('wyrd.'))
-                    .map(([k, v]) => {
-                    const parsed = tryParseJson(v);
-                    const isComplex = parsed !== null && typeof parsed === 'object';
-                    return (
-                      <div
-                        key={k}
-                        className={cn(
-                          'px-3 py-1.5 hover:bg-[var(--surface-hover)]',
-                          isComplex ? 'flex flex-col gap-1' : 'grid grid-cols-[minmax(120px,190px)_minmax(0,1fr)] gap-2'
-                        )}
-                      >
-                        <dt className="truncate text-[var(--muted)]" title={k}>
-                          {k}
-                        </dt>
-                        <dd className="m-0 min-w-0 break-all text-[var(--text)]">
-                          {isComplex ? <JsonNode value={parsed} /> : asJson(v)}
-                        </dd>
-                      </div>
-                    );
-                  })}
-                </dl>
-              ) : (
-                <p className="m-0 px-3 py-4 text-center font-mono text-[12px] text-[var(--muted)]">
-                  No attributes recorded.
-                </p>
-              )}
-            </div>
+            {(input.length > 0 || inputValue !== undefined) && (
+              <Section title="Input">
+                {input.length > 0 ? <Messages blocks={input} /> : <pre className={LINES}>{inputValue}</pre>}
+              </Section>
+            )}
+            {(output.length > 0 || outputValue !== undefined) && (
+              <Section title="Output">
+                {output.length > 0 ? <Messages blocks={output} /> : <pre className={LINES}>{outputValue}</pre>}
+              </Section>
+            )}
+            {lineage.length > 0 && (
+              <>
+                <h4 className={H4}>Wyrd lineage</h4>
+                <AttributeList entries={lineage} tree />
+              </>
+            )}
+            <h4 className={H4}>Attributes</h4>
+            <AttributeList entries={rest} tree />
           </>
         )}
 
-        {tab === 'Messages' && (
-          <div className="space-y-2.5">
-            {messages.map((block, idx) => (
-              <div key={idx} className="overflow-hidden rounded-[2px] border border-[var(--border)] bg-[var(--bg)]">
-                <div className="border-b border-[var(--border-soft)] bg-[var(--surface-2)]/60 px-3 py-1 font-mono text-[11px] uppercase tracking-[0.05em] text-[var(--muted)]">
-                  {block.label}
-                </div>
-                <div className="space-y-2 p-3">
-                  {block.parts.map((p, pIdx) =>
-                    p.mono ? (
-                      <pre key={pIdx} className="m-0 overflow-x-auto whitespace-pre-wrap font-mono text-[11.5px] text-[var(--text)]">
-                        {p.text}
-                      </pre>
-                    ) : (
-                      <p key={pIdx} className="m-0 whitespace-pre-wrap text-[13px] leading-relaxed text-[var(--text)]">
-                        {p.text}
-                      </p>
-                    )
-                  )}
-                </div>
-              </div>
-            ))}
-          </div>
-        )}
-
         {tab === 'Attributes' && (
-          <div className="space-y-2.5">
-            <div className="flex h-7 items-center gap-2 rounded-[2px] border border-[var(--border)] bg-[var(--bg)] px-2.5">
+          <>
+            <div className="flex h-7 shrink-0 items-center gap-2 border border-[var(--border)] px-2.5">
               <Search className="h-3 w-3 text-[var(--muted)]" />
               <input
                 value={attrFilter}
@@ -532,110 +520,37 @@ export function LiveRecordDetail({ record, ancestors = [], onSelectSpan, onFilte
                 className="w-full border-0 bg-transparent font-mono text-[11.5px] text-[var(--text)] placeholder:text-[var(--muted)] focus:outline-none"
               />
             </div>
-            <div className="overflow-hidden rounded-[2px] border border-[var(--border)]">
-              <dl className="m-0 divide-y divide-[var(--border-soft)] font-mono text-[12px]">
-                {filteredAttrs.map(([k, v]) => {
-                  const text = asJson(v);
-                  const parsed = tryParseJson(v);
-                  const isComplex = parsed !== null && typeof parsed === 'object';
-                  return (
-                    <div
-                      key={k}
-                      className={cn(
-                        'px-3 py-1.5 hover:bg-[var(--surface-hover)]',
-                        isComplex || text.includes('\n') ? 'flex flex-col gap-1' : 'grid grid-cols-[minmax(120px,190px)_minmax(0,1fr)] gap-2'
-                      )}
-                    >
-                      <dt className="truncate text-[var(--muted)]" title={k}>{k}</dt>
-                      <dd className="m-0 min-w-0 break-all text-[var(--text)]">
-                        {isComplex ? <JsonNode value={parsed} /> : text}
-                      </dd>
-                    </div>
-                  );
-                })}
-              </dl>
-            </div>
-
+            <AttributeList entries={filtered} tree />
             {Object.keys(resource).length > 0 && (
-              <div className="overflow-hidden rounded-[2px] border border-[var(--border)]">
-                <div className="border-b border-[var(--border-soft)] bg-[var(--surface-2)]/60 px-3 py-1 font-mono text-[10.5px] uppercase tracking-[0.06em] text-[var(--muted)]">
-                  Resource ({Object.keys(resource).length})
-                </div>
-                <dl className="m-0 divide-y divide-[var(--border-soft)] font-mono text-[12px]">
-                  {Object.entries(resource).map(([k, v]) => (
-                    <div key={k} className="grid grid-cols-[minmax(120px,190px)_minmax(0,1fr)] gap-2 px-3 py-1.5">
-                      <dt className="truncate text-[var(--muted)]">{k}</dt>
-                      <dd className="m-0 break-all text-[var(--text)]">{asJson(v)}</dd>
-                    </div>
-                  ))}
-                </dl>
-              </div>
+              <>
+                <h4 className={H4}>Resource</h4>
+                <AttributeList entries={Object.entries(resource)} tree />
+              </>
             )}
-          </div>
+          </>
         )}
 
-        {tab === 'Events' && (
-          <div className="space-y-2">
-            {events.length > 0 ? (
-              events.map((ev, i) => (
-                <pre key={i} className="m-0 overflow-x-auto rounded-[2px] border border-[var(--border)] bg-[var(--bg)] p-3 font-mono text-[11.5px] text-[var(--text)]">
-                  {asJson(ev)}
-                </pre>
-              ))
-            ) : (
-              <p className="py-4 text-center font-mono text-[12px] text-[var(--muted)]">No span events recorded.</p>
-            )}
-          </div>
-        )}
+        {tab === 'Events' &&
+          (events.length === 0 ? (
+            <Empty title="No events recorded" detail="Recorded in the events column." />
+          ) : (
+            <pre className={cn(LINES, 'max-h-none')}>{asJson(events)}</pre>
+          ))}
 
-        {tab === 'Raw' && (
-          <pre className="m-0 overflow-auto rounded-[2px] border border-[var(--border)] bg-[var(--bg)] p-3 font-mono text-[11.5px] leading-[1.55] text-[var(--text)]">
-            {JSON.stringify(rawObject, null, 2)}
-          </pre>
-        )}
+        {tab === 'Exception' &&
+          (exception.length === 0 ? (
+            <Empty
+              title="No exception recorded"
+              detail="Recorded in the exception_type, exception_message and exception_stacktrace columns."
+            />
+          ) : (
+            <AttributeList entries={exception.map((name) => [name, String(at(name))] as const)} />
+          ))}
+
+        {tab === 'Raw' && <Raw data={data} row={row} className="max-h-none shrink-0" />}
       </div>
 
-      {/* Sticky Action Footer (Wyrd Svelte RecordDetail actions) */}
-      {onFilterAction && (
-        <footer className="mt-auto flex flex-wrap items-center gap-1.5 border-t border-[var(--border)] pt-2.5">
-          {filterTarget && (
-            <>
-              <button
-                type="button"
-                onClick={() => onFilterAction('include', filterTarget)}
-                className="h-7 rounded-[2px] border border-[var(--border)] bg-[var(--surface)] px-2.5 text-[12px] text-[var(--text)] hover:bg-[var(--surface-hover)] cursor-pointer"
-              >
-                Filter = {filterTarget}
-              </button>
-              <button
-                type="button"
-                onClick={() => onFilterAction('exclude', filterTarget)}
-                className="h-7 rounded-[2px] border border-[var(--border)] bg-[var(--surface)] px-2.5 text-[12px] text-[var(--text)] hover:bg-[var(--surface-hover)] cursor-pointer"
-              >
-                Exclude
-              </button>
-            </>
-          )}
-          {!isLog && spanIdStr && (
-            <button
-              type="button"
-              onClick={() => onFilterAction('logs', spanIdStr)}
-              className="h-7 rounded-[2px] border border-[var(--border)] bg-[var(--surface)] px-2.5 text-[12px] text-[var(--declare)] hover:bg-[var(--surface-hover)] cursor-pointer"
-            >
-              Logs for this span
-            </button>
-          )}
-          {isLog && traceIdStr && (
-            <button
-              type="button"
-              onClick={() => onFilterAction('trace', traceIdStr)}
-              className="h-7 rounded-[2px] border border-[var(--border)] bg-[var(--surface)] px-2.5 text-[12px] text-[var(--declare)] hover:bg-[var(--surface-hover)] cursor-pointer"
-            >
-              Open trace ↗
-            </button>
-          )}
-        </footer>
-      )}
+      {actions && <footer className="flex shrink-0 flex-wrap gap-1.5 border-t border-[var(--border)] px-4 py-2.5">{actions}</footer>}
     </article>
   );
 }

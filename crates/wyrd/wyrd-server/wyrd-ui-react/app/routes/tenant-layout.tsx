@@ -21,6 +21,9 @@ import {
 import { requireTenantSession } from '~/server/session';
 import { WyrdLogo, cn } from '~/components/ui/primitives';
 import { useThemeMode } from '~/lib/chartTheme';
+import { exceptSpanSelection } from '~/lib/revalidate';
+
+export const shouldRevalidate = exceptSpanSelection;
 
 export async function loader({ params, request }: LoaderFunctionArgs) {
   const tenantKey = params.tenantKey ?? 'dev';
@@ -116,7 +119,10 @@ export default function TenantLayout() {
   ].filter((c) => c.label.toLowerCase().includes(cmdQuery.toLowerCase()));
 
   return (
-    <div className="flex min-h-screen bg-[var(--bg)] text-[var(--text)]">
+    <div
+      className="flex min-h-screen bg-[var(--bg)] text-[var(--text)]"
+      style={{ '--nav-w': collapsed ? '56px' : '212px' } as React.CSSProperties}
+    >
       {/* Persistent Left Rail — faithful to Shell.svelte */}
       <aside
         aria-label="Primary"

@@ -797,7 +797,9 @@ pub async fn compose_bifrost(
     let forge = if roles.contains(&BifrostRuntimeRole::ForgeCoordinator)
         || roles.contains(&BifrostRuntimeRole::ForgeWorker)
     {
-        let (forge_config, maintenance_interval) = resolve_forge_config(&forge_runtime);
+        let (mut forge_config, maintenance_interval) = resolve_forge_config(&forge_runtime);
+        forge_config.max_plan_parallelism =
+            ForgeConfig::default_max_plan_parallelism(resource_plan.effective_cpu);
         #[cfg(feature = "test-support")]
         let forge_config = test_controls
             .as_ref()
@@ -2404,7 +2406,21 @@ mod tests {
         worker
             .validate()
             .expect("composition-derived bounds are usable");
+        assert_eq!(
+            ForgeConfig::default_max_plan_parallelism(plan.effective_cpu),
+            6,
+            "per-plan parallelism follows effective CPU up to the writer cap"
+        );
+        assert_eq!(ForgeConfig::default_max_plan_parallelism(1), 1);
+        assert_eq!(ForgeConfig::default_max_plan_parallelism(4), 4);
+        assert_eq!(ForgeConfig::default_max_plan_parallelism(16), 16);
+        assert_eq!(ForgeConfig::default_max_plan_parallelism(64), 16);
         plan.effective_cpu = 0;
+        assert_eq!(
+            ForgeConfig::default_max_plan_parallelism(plan.effective_cpu),
+            1,
+            "per-plan parallelism never falls below one"
+        );
         super::forge_compaction_worker_config(&plan, &forge_runtime)
             .validate()
             .expect("running parallelism never falls below one");

@@ -5793,12 +5793,20 @@ impl ForgeWorker {
         let rewrite = self
             .forge
             .managed_rewrite(binding, claim.task_id, attempt, stop)?;
+        let worker_max_parallelism = usize::try_from(self.config.max_task_parallelism)
+            .unwrap_or(usize::MAX)
+            .max(1);
         let super::managed::ForgePlannedAttempt {
             table,
             evidence,
             plans,
             policy,
-        } = rewrite.plan(Self::claim_compaction_type(claim)).await?;
+        } = rewrite
+            .plan_with_max_parallelism(
+                Self::claim_compaction_type(claim),
+                Some(worker_max_parallelism),
+            )
+            .await?;
         if plans.is_empty() {
             // Planning that selects nothing means the table is already
             // compact, not that this attempt failed: reporting a failure would

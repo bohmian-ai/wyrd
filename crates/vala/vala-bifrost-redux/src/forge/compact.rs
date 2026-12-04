@@ -26,6 +26,13 @@ use crate::storage::BifrostStorage;
 use super::Forge;
 use super::error::ForgeError;
 
+/// Default cap on per-plan compaction parallelism derived from available CPUs.
+///
+/// Matches the Vortex writer's simultaneous open-partition writer cap (16) so
+/// default single-plan fanout scales up to 16 vCPUs without opening excessive
+/// concurrent encoders or spill file descriptors on larger hosts.
+pub const DEFAULT_MAX_PLAN_PARALLELISM_CAP: usize = 16;
+
 const DEFAULT_MAX_CONCURRENT_READS: usize = 4;
 const DEFAULT_MAX_OPEN_OPERATIONS_PER_TABLE: usize = 256;
 const DEFAULT_MAX_RETAINED_SNAPSHOTS_PER_TABLE: usize = 256;
@@ -129,6 +136,16 @@ pub struct ForgeConfig {
     pub max_maintenance_bytes_per_tick: u64,
     /// Maximum concurrent staged-object reads during rewrite.
     pub max_concurrent_reads: usize,
+    /// Maximum input and output parallelism a single planned compaction group
+    /// may request from `iceberg-compaction-core`.
+    ///
+    /// Defaults to the host's portable `std::thread::available_parallelism()`
+    /// clamped to `1..=DEFAULT_MAX_PLAN_PARALLELISM_CAP` (16); server boot
+    /// derives it from `ResourcePlan::effective_cpu` clamped to the same range.
+    /// At planning time a [`ForgeWorker`](super::ForgeWorker) further bounds
+    /// this by its own `max_task_parallelism` so no planned group can exceed
+    /// the worker's admission budget.
+    pub max_plan_parallelism: usize,
     /// Maximum staging hints drained by one wake-up.
     pub max_hints_per_wake: usize,
     /// Maximum bounded open operations classified for one table and family.
@@ -153,6 +170,8 @@ pub struct ForgeConfig {
 impl Default for ForgeConfig {
     /// Return the production defaults for Forge maintenance limits.
     fn default() -> Self {
+        let default_cpus =
+            std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
         Self {
             lease_ttl: Duration::from_mins(15),
             iceberg_total_retry_timeout: Duration::from_mins(5),
@@ -168,6 +187,7 @@ impl Default for ForgeConfig {
             max_maintenance_items_per_tick: DEFAULT_MAX_MAINTENANCE_ITEMS_PER_TICK,
             max_maintenance_bytes_per_tick: DEFAULT_MAX_MAINTENANCE_BYTES_PER_TICK,
             max_concurrent_reads: DEFAULT_MAX_CONCURRENT_READS,
+            max_plan_parallelism: Self::default_max_plan_parallelism(default_cpus),
             max_hints_per_wake: 256,
             max_open_operations_per_table: DEFAULT_MAX_OPEN_OPERATIONS_PER_TABLE,
             max_retained_snapshots_per_table: DEFAULT_MAX_RETAINED_SNAPSHOTS_PER_TABLE,
@@ -178,6 +198,17 @@ impl Default for ForgeConfig {
 }
 
 impl ForgeConfig {
+    /// Derives the default per-plan compaction parallelism cap for a node with
+    /// `effective_cpu` logical CPUs.
+    ///
+    /// Clamps `effective_cpu` into `1..=DEFAULT_MAX_PLAN_PARALLELISM_CAP` so
+    /// small pods never fall below one and large hosts cap single-plan writer
+    /// fanout at [`DEFAULT_MAX_PLAN_PARALLELISM_CAP`].
+    #[must_use]
+    pub fn default_max_plan_parallelism(effective_cpu: usize) -> usize {
+        effective_cpu.clamp(1, DEFAULT_MAX_PLAN_PARALLELISM_CAP)
+    }
+
     /// Validate compaction, recovery, expiry, and garbage-collection limits.
     ///
     /// # Errors
@@ -199,6 +230,7 @@ impl ForgeConfig {
             || self.max_maintenance_items_per_tick == 0
             || self.max_maintenance_bytes_per_tick == 0
             || self.max_concurrent_reads == 0
+            || self.max_plan_parallelism == 0
             || self.max_hints_per_wake == 0
             || self.max_open_operations_per_table == 0
             || self.max_retained_snapshots_per_table == 0
@@ -691,5 +723,35 @@ mod tests {
             };
             assert_eq!(config.validate().is_ok(), valid, "percent {percent}");
         }
+    }
+
+    /// The per-plan parallelism cap defaults within `1..=16`, scales with
+    /// `effective_cpu`, and rejects zero.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the default, CPU scaling, or zero validation deviates from
+    /// the documented bounds.
+    #[test]
+    fn forge_config_bounds_max_plan_parallelism() {
+        let default = ForgeConfig::default();
+        assert!(
+            (1..=DEFAULT_MAX_PLAN_PARALLELISM_CAP).contains(&default.max_plan_parallelism),
+            "default max_plan_parallelism must lie in 1..={DEFAULT_MAX_PLAN_PARALLELISM_CAP}"
+        );
+        assert!(default.validate().is_ok());
+        assert_eq!(ForgeConfig::default_max_plan_parallelism(0), 1);
+        assert_eq!(ForgeConfig::default_max_plan_parallelism(1), 1);
+        assert_eq!(ForgeConfig::default_max_plan_parallelism(4), 4);
+        assert_eq!(ForgeConfig::default_max_plan_parallelism(16), 16);
+        assert_eq!(
+            ForgeConfig::default_max_plan_parallelism(64),
+            DEFAULT_MAX_PLAN_PARALLELISM_CAP
+        );
+        let zero = ForgeConfig {
+            max_plan_parallelism: 0,
+            ..ForgeConfig::default()
+        };
+        assert!(zero.validate().is_err());
     }
 }

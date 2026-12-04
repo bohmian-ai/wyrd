@@ -105,7 +105,7 @@ use super::policy::ForgeTablePolicy;
 /// encoder buffers regardless of output partition cardinality. When a new
 /// partition arrives at capacity, the largest open writer (breaking ties by
 /// least-recently-used order) is sealed and handed to the upload pipeline first.
-const MAX_OPEN_PARTITION_WRITERS: usize = 16;
+const MAX_OPEN_PARTITION_WRITERS: usize = crate::forge::compact::DEFAULT_MAX_PLAN_PARALLELISM_CAP;
 
 /// Sub-batch row slice ceiling for small-target tables (`< 1 MiB`) so rolling
 /// triggers accurately on small fixtures without overshooting.
@@ -2741,6 +2741,7 @@ mod tests {
             target_file_size_bytes,
             row_group_target_bytes: 512 * 1024,
             small_file_threshold_bytes: target_file_size_bytes / 2,
+            max_plan_parallelism: MAX_OPEN_PARTITION_WRITERS,
             schema_id: metadata.current_schema_id(),
             partition_spec_id: metadata.default_partition_spec_id(),
             sort_order_id: i32::try_from(metadata.default_sort_order_id()).expect("sort_order_id"),

@@ -191,13 +191,39 @@ impl ForgeManagedRewrite {
         &self,
         compaction_type: ForgeCompactionType,
     ) -> Result<ForgePlannedAttempt, ForgeError> {
+        self.plan_with_max_parallelism(compaction_type, None).await
+    }
+
+    /// Loads the table once and enumerates every real plan for
+    /// `compaction_type`, optionally capping each plan's parallelism to
+    /// `worker_max_parallelism`.
+    ///
+    /// Passing a worker's `max_task_parallelism` enforces the admission
+    /// invariant: no planned group can request more parallelism than the
+    /// worker's admission queue can ever admit.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ForgeError::InvalidConfig`] when the table's declared
+    /// geometry is unusable, [`ForgeError::Catalog`] when the table or its
+    /// manifests cannot be read or the core refuses its configuration, and
+    /// [`ForgeError::Invariant`] when the branch has no snapshot or a plan
+    /// recommends an execution parallelism outside `u32`.
+    pub(crate) async fn plan_with_max_parallelism(
+        &self,
+        compaction_type: ForgeCompactionType,
+        worker_max_parallelism: Option<usize>,
+    ) -> Result<ForgePlannedAttempt, ForgeError> {
         let table = self
             .core
             .catalog
             .load_table(&self.binding.table_ident())
             .await
             .map_err(ForgeError::Catalog)?;
-        let policy = ForgeTablePolicy::extract(table.metadata(), &self.core.config)?;
+        let mut policy = ForgeTablePolicy::extract(table.metadata(), &self.core.config)?;
+        if let Some(worker_cap) = worker_max_parallelism {
+            policy = policy.with_max_plan_parallelism(worker_cap);
+        }
         let copy_on_write = is_copy_on_write(table.metadata().properties());
         let (plans, report) = policy
             .planning(compaction_type, copy_on_write)

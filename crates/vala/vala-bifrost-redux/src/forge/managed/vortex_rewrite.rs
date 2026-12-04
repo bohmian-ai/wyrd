@@ -142,6 +142,9 @@ struct VortexRewriteTestMetrics {
     active_open_writers: std::sync::atomic::AtomicUsize,
     /// Peak simultaneously open partition writers observed during this rewrite.
     peak_open_writers: std::sync::atomic::AtomicUsize,
+    /// Optional writer-local ordinal whose spill read stream injects an I/O
+    /// error after yielding its first chunk (after destination writer creation).
+    fail_spill_read_after_first_chunk_ordinal: Option<u64>,
 }
 
 /// Returns whether every data file in `plan` is a Vortex object so
@@ -228,6 +231,15 @@ pub(super) async fn rewrite_vortex_plan(
 /// Internal implementation of [`rewrite_vortex_plan`] accepting optional
 /// test-owned per-rewrite metrics so concurrent tests never share global
 /// counters.
+///
+/// # Errors
+///
+/// Returns [`ForgeError::Shutdown`] if cancelled, [`ForgeError::InvalidConfig`]
+/// if the policy's partition spec is missing from table metadata,
+/// [`ForgeError::Catalog`] if scanning, sorting, writing, or uploading fails or
+/// if an input object's seal does not prove `params.tenant`, or
+/// [`ForgeError::Invariant`] if a generated output path fails
+/// [`ForgeOutputIdentity::validate`].
 async fn rewrite_vortex_plan_inner(
     params: VortexRewriteParams<'_>,
     #[cfg(test)] test_metrics: Option<Arc<VortexRewriteTestMetrics>>,
@@ -333,10 +345,11 @@ async fn rewrite_vortex_plan_inner(
     let single_group_soft_ceiling = params.policy.target_file_size_bytes.saturating_mul(3) / 2;
     let is_single_group = plan_input_bytes <= single_group_soft_ceiling;
     let (writer_parallelism, roll_target_bytes, roll_soft_limit) = if is_single_group {
-        // Keep a BinPack group (<= 1.5× target) on a single writer with full
-        // parallel scan + merge-sort upstream and a 1.5× rolling ceiling so
-        // modest re-encoding expansion emits 1 clean file with zero stub
-        // remainder, while pathological expansion past 1.5× target still rolls.
+        // Keep a single-group plan (<= 1.5× target input) on one writer with
+        // full parallel scan + merge-sort upstream and a 1.5× soft rolling
+        // trigger on the writer's encoded-size estimate (matching
+        // `architecture/bifrost-design.md`) so modest re-encoding expansion
+        // avoids unnecessary stub files while larger expansion still rolls.
         (1, single_group_soft_ceiling, single_group_soft_ceiling)
     } else {
         let expected_outputs =
@@ -625,6 +638,8 @@ async fn run_vortex_writer_worker(
         tokio::sync::mpsc::channel::<Result<SealedVortexTemp, ForgeError>>(upload_concurrency);
 
     let local_cancel = cfg.cancel.clone();
+    #[cfg(test)]
+    let upload_test_metrics = cfg.test_metrics.clone();
     let writer_task = tokio::task::spawn_blocking(move || {
         let mut touch_seq: u64 = 0;
         let mut open_writers: HashMap<Struct, OpenVortexOutput> = HashMap::new();
@@ -775,16 +790,17 @@ async fn run_vortex_writer_worker(
 
                     // Roll before adding `slice` when the open writer has reached
                     // `soft_limit`. Single-group plans (`plan_input_bytes <= 1.5× target`)
-                    // gate strictly on actual compressed `written_bytes()` so Vortex's
-                    // buffered `estimated_size()` never triggers a premature stub file on
-                    // compressible data, while pathological expansion past 1.5× target
-                    // still rolls safely below Iceberg's 1.8× oversized ceiling.
+                    // apply the 1.5× soft trigger against both `written_bytes()` and
+                    // Vortex's `writer_estimated_size()` so bytes still buffered in
+                    // Vortex count toward rolling (matching
+                    // `architecture/bifrost-design.md`), without the multi-group 85%
+                    // pre-write projection.
                     let should_roll = open_writers.get(&partition_struct).is_some_and(|existing| {
                         let written = existing.written_bytes();
-                        if cfg.is_single_group {
-                            return written >= soft_limit;
-                        }
                         let compressed_est = existing.writer_estimated_size();
+                        if cfg.is_single_group {
+                            return written >= soft_limit || compressed_est >= soft_limit;
+                        }
                         let existing_uncompressed = existing.estimated_bytes();
                         let projected = if compressed_est > 0 && existing_uncompressed > 0 {
                             let added_compressed = u64::try_from(
@@ -1000,6 +1016,8 @@ async fn run_vortex_writer_worker(
                                     forge_root,
                                     target_schema,
                                     &upload_cancel,
+                                    #[cfg(test)]
+                                    upload_test_metrics.as_deref(),
                                 ));
                             }
                             Some(Err(error)) => {
@@ -1028,6 +1046,8 @@ async fn run_vortex_writer_worker(
                             forge_root,
                             target_schema,
                             &upload_cancel,
+                            #[cfg(test)]
+                            upload_test_metrics.as_deref(),
                         ));
                     }
                     Some(Err(error)) => {
@@ -1291,12 +1311,15 @@ fn select_partition_to_evict(open_writers: &HashMap<Struct, OpenVortexOutput>) -
 ///
 /// # Cancellation and Multipart Lifecycle
 ///
-/// Cancellation is checked before opening the destination writer so queued
-/// uploads exit immediately with [`ForgeError::Shutdown`] without starting
-/// storage I/O. Once `output.writer().await` succeeds, every chunk is written
-/// and `writer.close().await` is awaited before returning so multipart uploads
-/// never leak uncommitted parts on drop; the attempt ledger already recorded
-/// the path via `OutputOpened`, keeping the object reclaimable on retry.
+/// Cancellation is checked before opening the spill stream or destination
+/// writer so queued uploads exit immediately with [`ForgeError::Shutdown`]
+/// without starting storage I/O. The local spill stream is opened before
+/// creating the destination writer so a local spill-open failure never opens a
+/// remote multipart upload. Once `output.writer().await` succeeds, any spill
+/// read or chunk write error is retained while `writer.close().await` is still
+/// attempted for lifecycle cleanup before returning the original error; the
+/// failed output is withheld from the handoff while its `OutputOpened` ledger
+/// entry remains recorded for reclamation.
 ///
 /// # Errors
 ///
@@ -1311,6 +1334,7 @@ async fn upload_sealed_vortex(
     forge_root: &str,
     target_schema: &Schema,
     cancel: &CancellationToken,
+    #[cfg(test)] test_metrics: Option<&VortexRewriteTestMetrics>,
 ) -> Result<(DataFile, u64), ForgeError> {
     let SealedVortexTemp {
         output_path,
@@ -1332,6 +1356,42 @@ async fn upload_sealed_vortex(
         return Err(ForgeError::Shutdown);
     }
 
+    // Open the local spill stream before creating the destination writer so a
+    // local read-open failure never opens a remote multipart upload.
+    let chunk_stream = spill_file
+        .read_stream()
+        .map_err(|error| catalog_unexpected(format!("open Forge Vortex spill stream: {error}")))?;
+
+    #[cfg(test)]
+    let mut chunk_stream: std::pin::Pin<
+        Box<dyn futures_util::Stream<Item = datafusion::error::Result<bytes::Bytes>> + Send>,
+    > = if test_metrics.and_then(|m| m.fail_spill_read_after_first_chunk_ordinal)
+        == Some(local_ordinal)
+    {
+        Box::pin(futures_util::stream::unfold(
+            (chunk_stream, false, false),
+            |(mut inner, yielded_first, failed)| async move {
+                if failed {
+                    return None;
+                }
+                let next = inner.next().await?;
+                if yielded_first {
+                    return Some((
+                        Err(datafusion::error::DataFusionError::Execution(
+                            "injected Forge Vortex spill read failure".to_owned(),
+                        )),
+                        (inner, true, true),
+                    ));
+                }
+                Some((next, (inner, true, false)))
+            },
+        ))
+    } else {
+        chunk_stream
+    };
+    #[cfg(not(test))]
+    let mut chunk_stream = chunk_stream;
+
     // Record OutputOpened before touching object storage so an interrupted upload is reclaimable.
     bridge.on_event(RollingWriterEvent::OutputOpened {
         logical_ordinal: local_ordinal,
@@ -1344,21 +1404,42 @@ async fn upload_sealed_vortex(
         .new_output(&output_path)
         .map_err(ForgeError::Catalog)?;
     let mut writer = output.writer().await.map_err(ForgeError::Catalog)?;
-    let mut chunk_stream = spill_file
-        .read_stream()
-        .map_err(|error| catalog_unexpected(format!("open Forge Vortex spill stream: {error}")))?;
 
     let mut uploaded_bytes: u64 = 0;
+    let mut transfer_error: Option<ForgeError> = None;
     while let Some(chunk_res) = chunk_stream.next().await {
-        let chunk = chunk_res.map_err(|error| {
-            catalog_unexpected(format!("read Forge Vortex spill stream: {error}"))
-        })?;
+        let chunk = match chunk_res {
+            Ok(chunk) => chunk,
+            Err(error) => {
+                transfer_error = Some(catalog_unexpected(format!(
+                    "read Forge Vortex spill stream: {error}"
+                )));
+                break;
+            }
+        };
         uploaded_bytes = uploaded_bytes.saturating_add(chunk.len() as u64);
-        writer.write(chunk).await.map_err(ForgeError::Catalog)?;
+        if let Err(error) = writer.write(chunk).await {
+            transfer_error = Some(ForgeError::Catalog(error));
+            break;
+        }
     }
-    writer.close().await.map_err(ForgeError::Catalog)?;
+
+    let close_res = writer.close().await.map_err(ForgeError::Catalog);
     drop(chunk_stream);
     drop(spill_file);
+
+    if let Some(error) = transfer_error {
+        if let Err(close_error) = close_res {
+            tracing::warn!(
+                attempt_id = %params.attempt_id,
+                output_path = %output_path,
+                %close_error,
+                "best-effort destination writer close failed after Forge Vortex upload transfer error"
+            );
+        }
+        return Err(error);
+    }
+    close_res?;
 
     bridge.on_event(RollingWriterEvent::CloseSettled {
         logical_ordinal: local_ordinal,
@@ -4392,6 +4473,11 @@ mod tests {
     /// multi-file plan admitted at parallelism 1 runs 1 scan partition and 1
     /// writer worker, while the same plan admitted at parallelism 3 runs 3
     /// scan partitions and 3 writer workers deterministically.
+    ///
+    /// # Panics
+    ///
+    /// Panics if fixture construction fails or scan/writer fanout deviates from
+    /// the plan's admitted parallelism.
     #[tokio::test]
     async fn vortex_rewrite_strictly_bounds_scan_and_writer_fanout_by_admitted_parallelism() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -4572,10 +4658,14 @@ mod tests {
         opened: std::sync::atomic::AtomicUsize,
         /// Total destination writers cleanly closed via `FileWrite::close`.
         closed: std::sync::atomic::AtomicUsize,
+        /// Destination writers where `close` was invoked (even if `close` failed).
+        close_attempted: std::sync::atomic::AtomicUsize,
         /// Destination writers dropped without ever completing `close`.
         dropped_unclosed: std::sync::atomic::AtomicUsize,
         /// Optional writer ordinal (0-based) whose `close` returns an I/O error.
         fail_close_ordinal: Option<usize>,
+        /// Optional writer ordinal (0-based) whose second `write` chunk returns an I/O error.
+        fail_write_after_first_chunk_ordinal: Option<usize>,
         /// Notified each time a writer reaches its first `write` call.
         started_notify: tokio::sync::Notify,
         /// Gate released by the test after observing concurrent in-flight uploads.
@@ -4587,11 +4677,22 @@ mod tests {
     impl MultipartProbeState {
         /// Creates a new probe state with optional error injection on `fail_close_ordinal`.
         fn new(fail_close_ordinal: Option<usize>) -> Arc<Self> {
+            Self::with_failures(fail_close_ordinal, None)
+        }
+
+        /// Creates a new probe state with optional error injection on close or
+        /// after the first successful chunk write.
+        fn with_failures(
+            fail_close_ordinal: Option<usize>,
+            fail_write_after_first_chunk_ordinal: Option<usize>,
+        ) -> Arc<Self> {
             Arc::new(Self {
                 opened: std::sync::atomic::AtomicUsize::new(0),
                 closed: std::sync::atomic::AtomicUsize::new(0),
+                close_attempted: std::sync::atomic::AtomicUsize::new(0),
                 dropped_unclosed: std::sync::atomic::AtomicUsize::new(0),
                 fail_close_ordinal,
+                fail_write_after_first_chunk_ordinal,
                 started_notify: tokio::sync::Notify::new(),
                 release_gate: tokio::sync::Notify::new(),
                 released: std::sync::atomic::AtomicBool::new(false),
@@ -4614,6 +4715,8 @@ mod tests {
         state: Arc<MultipartProbeState>,
         /// Zero-based writer ordinal assigned when opened.
         ordinal: usize,
+        /// Number of `write` chunks successfully forwarded to `inner`.
+        writes_completed: usize,
         /// Whether this writer already waited at the pause barrier.
         paused_once: bool,
         /// Whether `close` has already been invoked.
@@ -4631,7 +4734,16 @@ mod tests {
     #[async_trait::async_trait]
     impl iceberg::io::FileWrite for InstrumentedFileWrite {
         async fn write(&mut self, bs: bytes::Bytes) -> iceberg::Result<()> {
+            if self.writes_completed >= 1
+                && self.state.fail_write_after_first_chunk_ordinal == Some(self.ordinal)
+            {
+                return Err(iceberg::Error::new(
+                    iceberg::ErrorKind::Unexpected,
+                    "injected multipart chunk write failure",
+                ));
+            }
             self.inner.write(bs).await?;
+            self.writes_completed += 1;
             if !self.paused_once {
                 self.paused_once = true;
                 self.state.started_notify.notify_waiters();
@@ -4644,6 +4756,7 @@ mod tests {
 
         async fn close(&mut self) -> iceberg::Result<()> {
             self.closed = true;
+            self.state.close_attempted.fetch_add(1, Ordering::SeqCst);
             if self.state.fail_close_ordinal == Some(self.ordinal) {
                 return Err(iceberg::Error::new(
                     iceberg::ErrorKind::Unexpected,
@@ -4710,6 +4823,7 @@ mod tests {
                 inner,
                 state: Arc::clone(&self.state),
                 ordinal,
+                writes_completed: 0,
                 paused_once: false,
                 closed: false,
             }))
@@ -4788,6 +4902,11 @@ mod tests {
     /// Cancellation and sibling upload failure while multiple uploads are in
     /// flight must drain every already-started upload cleanly to `close()` so
     /// zero multipart writers are abandoned on drop.
+    ///
+    /// # Panics
+    ///
+    /// Panics if fixture setup fails or if any started multipart upload is
+    /// dropped without `close()` or leaks scratch bytes.
     #[tokio::test]
     async fn vortex_rewrite_drains_started_uploads_cleanly_on_cancellation_and_sibling_failure() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -5002,7 +5121,256 @@ mod tests {
         assert_eq!(forge_fail.scratch().used(), 0);
     }
 
+    /// A chunk write error after one successful chunk and a spill-read error
+    /// after writer creation must both attempt `writer.close().await` lifecycle
+    /// cleanup, withhold the failed output from the handoff while keeping its
+    /// ledger entry, drain concurrent sibling uploads cleanly, and return all
+    /// scratch charges to zero.
+    ///
+    /// # Panics
+    ///
+    /// Panics if fixture setup fails, if any opened destination writer is
+    /// dropped without `close()`, if the original error is not returned, if
+    /// ledger entries are missing, or if scratch bytes leak.
+    #[tokio::test]
+    async fn vortex_rewrite_closes_writer_and_preserves_ledger_on_chunk_write_and_spill_read_errors()
+     {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let spill = tempfile::tempdir().expect("spill");
+        let tenant = test_tenant();
+
+        let schema = IcebergSchema::builder()
+            .with_schema_id(0)
+            .with_fields(vec![
+                Arc::new(NestedField::required(
+                    1,
+                    "ts",
+                    Type::Primitive(PrimitiveType::Timestamp),
+                )),
+                Arc::new(NestedField::required(
+                    2,
+                    "payload",
+                    Type::Primitive(PrimitiveType::String),
+                )),
+            ])
+            .build()
+            .expect("schema");
+        let arrow_schema =
+            Arc::new(iceberg::arrow::schema_to_arrow_schema(&schema).expect("arrow"));
+
+        let mut tasks = Vec::new();
+        let mut state_rng = 0x55AA_1234_9876_FEDC_u64;
+        for file_idx in 0..4_usize {
+            let mut ts_vals = Vec::with_capacity(4_096);
+            let mut payloads = Vec::with_capacity(4_096);
+            for row_idx in 0..4_096_usize {
+                ts_vals.push(
+                    1_700_000_000_000_000 + i64::try_from(file_idx * 4_096 + row_idx).expect("i64"),
+                );
+                let mut s = String::with_capacity(256);
+                for _ in 0..16 {
+                    state_rng ^= state_rng << 13;
+                    state_rng ^= state_rng >> 7;
+                    state_rng ^= state_rng << 17;
+                    let _ = std::fmt::Write::write_fmt(&mut s, format_args!("{state_rng:016x}"));
+                }
+                payloads.push(s);
+            }
+            let payload_refs: Vec<&str> = payloads.iter().map(String::as_str).collect();
+            let batch = RecordBatch::try_new(
+                Arc::clone(&arrow_schema),
+                vec![
+                    Arc::new(TimestampMicrosecondArray::from(ts_vals)),
+                    Arc::new(StringArray::from(payload_refs)),
+                ],
+            )
+            .expect("batch");
+            let path = dir
+                .path()
+                .join(format!("transfer_err_{file_idx:02}.vortex"));
+            let uri = path.to_string_lossy().into_owned();
+            let len = write_vortex_fixture(&path, &batch, tenant, &uri);
+            tasks.push(vortex_scan_task(
+                uri,
+                len,
+                Arc::new(schema.clone()),
+                None,
+                None,
+                None,
+                Some(1),
+            ));
+        }
+
+        let sort_order = SortOrder::builder()
+            .with_order_id(1)
+            .with_sort_field(SortField {
+                source_id: 1,
+                transform: Transform::Identity,
+                direction: SortDirection::Ascending,
+                null_order: NullOrder::First,
+            })
+            .build(&schema)
+            .expect("sort order");
+        let build_table = |probe: Arc<MultipartProbeState>| {
+            let metadata = TableMetadataBuilder::new(
+                schema.clone(),
+                UnboundPartitionSpec::builder().build(),
+                sort_order.clone(),
+                dir.path().to_string_lossy().into_owned(),
+                FormatVersion::V2,
+                HashMap::new(),
+            )
+            .expect("builder")
+            .build()
+            .expect("metadata")
+            .metadata;
+            let file_io = FileIOBuilder::new(Arc::new(InstrumentedMultipartStorageFactory {
+                state: probe,
+            }))
+            .build();
+            Table::builder()
+                .file_io(file_io)
+                .metadata(metadata)
+                .identifier(TableIdent::from_strs(["ns", "transfer_err"]).expect("ident"))
+                .readonly(true)
+                .runtime(iceberg::Runtime::current())
+                .disable_cache()
+                .build()
+                .expect("table")
+        };
+
+        // Scenario A: destination chunk write fails after one successful chunk
+        // while a sibling upload is concurrently active.
+        let probe_write = MultipartProbeState::with_failures(None, Some(0));
+        let table_write = build_table(Arc::clone(&probe_write));
+        let policy = test_policy(&table_write, 1024 * 1024);
+        let mut plan = CompactionPlan::new(FileGroup::new(tasks.clone()), "main", 1);
+        plan.file_group.executor_parallelism = 2;
+        let attempt_write = Uuid::now_v7();
+        let observer_write = Arc::new(ForgeRewriteObserver::new());
+        let cancel_write = CancellationToken::new();
+        let (ctx_write, forge_write) = test_managed_context(
+            attempt_write,
+            &cancel_write,
+            Arc::clone(&observer_write) as Arc<dyn RewriteObserver>,
+            spill.path(),
+            128 * 1024 * 1024,
+        );
+
+        let driver_write = Arc::clone(&probe_write);
+        let releaser_write = tokio::spawn(async move {
+            while driver_write.opened.load(Ordering::SeqCst) < 2 {
+                driver_write.started_notify.notified().await;
+            }
+            driver_write.release();
+        });
+
+        let write_res = rewrite_vortex_plan(VortexRewriteParams {
+            plan: &plan,
+            table: &table_write,
+            policy: &policy,
+            tenant,
+            attempt_id: attempt_write,
+            context: &ctx_write,
+            time_column: "ts",
+            bloom_columns: &[],
+        })
+        .await;
+        releaser_write.await.expect("releaser_write task");
+
+        assert!(
+            matches!(write_res, Err(ForgeError::Catalog(_))),
+            "expected Catalog error on chunk write failure, got {write_res:?}"
+        );
+        let write_opened = probe_write.opened.load(Ordering::SeqCst);
+        assert!(write_opened >= 2, "expected >= 2 concurrent uploads");
+        assert_eq!(
+            probe_write.dropped_unclosed.load(Ordering::SeqCst),
+            0,
+            "chunk write failure must still close the opened writer"
+        );
+        assert_eq!(
+            probe_write.close_attempted.load(Ordering::SeqCst),
+            write_opened,
+            "every opened upload (including failed writer and siblings) must attempt close()"
+        );
+        assert!(
+            ctx_write.ledger().outputs().len() >= write_opened,
+            "ledger must retain OutputOpened entries for every started upload"
+        );
+        assert_eq!(forge_write.scratch().used(), 0);
+
+        // Scenario B: spill-stream read fails after destination writer creation
+        // and first chunk while a sibling upload is concurrently active.
+        let probe_read = MultipartProbeState::new(None);
+        let table_read = build_table(Arc::clone(&probe_read));
+        let attempt_read = Uuid::now_v7();
+        let observer_read = Arc::new(ForgeRewriteObserver::new());
+        let cancel_read = CancellationToken::new();
+        let (ctx_read, forge_read) = test_managed_context(
+            attempt_read,
+            &cancel_read,
+            Arc::clone(&observer_read) as Arc<dyn RewriteObserver>,
+            spill.path(),
+            128 * 1024 * 1024,
+        );
+        let metrics_read = Arc::new(VortexRewriteTestMetrics {
+            fail_spill_read_after_first_chunk_ordinal: Some(0),
+            ..VortexRewriteTestMetrics::default()
+        });
+
+        let driver_read = Arc::clone(&probe_read);
+        let releaser_read = tokio::spawn(async move {
+            while driver_read.opened.load(Ordering::SeqCst) < 2 {
+                driver_read.started_notify.notified().await;
+            }
+            driver_read.release();
+        });
+
+        let read_res = rewrite_vortex_plan_inner(
+            VortexRewriteParams {
+                plan: &plan,
+                table: &table_read,
+                policy: &policy,
+                tenant,
+                attempt_id: attempt_read,
+                context: &ctx_read,
+                time_column: "ts",
+                bloom_columns: &[],
+            },
+            Some(metrics_read),
+        )
+        .await;
+        releaser_read.await.expect("releaser_read task");
+
+        assert!(
+            matches!(read_res, Err(ForgeError::Catalog(_))),
+            "expected Catalog error on spill read failure, got {read_res:?}"
+        );
+        let read_opened = probe_read.opened.load(Ordering::SeqCst);
+        assert!(read_opened >= 2, "expected >= 2 concurrent uploads");
+        assert_eq!(
+            probe_read.dropped_unclosed.load(Ordering::SeqCst),
+            0,
+            "spill read failure after writer creation must still close the opened writer"
+        );
+        assert_eq!(
+            probe_read.close_attempted.load(Ordering::SeqCst),
+            read_opened,
+            "every opened upload (including spill-read failed writer and siblings) must attempt close()"
+        );
+        assert!(
+            ctx_read.ledger().outputs().len() >= read_opened,
+            "ledger must retain OutputOpened entries for every started upload"
+        );
+        assert_eq!(forge_read.scratch().used(), 0);
+    }
+
     /// Writes a Parquet equality-delete fixture file at `path` for `batch`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if creating, writing, or closing the temporary Parquet fixture fails.
     fn write_parquet_fixture(path: &Path, batch: &RecordBatch) {
         let file = std::fs::File::create(path).expect("create parquet fixture");
         let mut writer =
@@ -5014,6 +5382,11 @@ mod tests {
     /// Equality deletes must be attached strictly through each data task's own
     /// `deletes` list (preserving partition scope in table-scoped rewrites) and
     /// respect Iceberg's strict `delete_seq > data_seq` sequence boundary.
+    ///
+    /// # Panics
+    ///
+    /// Panics if fixture setup fails or if equality deletes cross data-file or
+    /// sequence-number boundaries.
     #[tokio::test]
     async fn vortex_rewrite_scopes_equality_deletes_per_data_file_and_sequence_number() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -5221,6 +5594,11 @@ mod tests {
     /// and `Map` children strictly by Iceberg `PARQUET:field_id` even when
     /// child names are swapped, while preserving parent null validity and
     /// applying compatible leaf casts.
+    ///
+    /// # Panics
+    ///
+    /// Panics if Arrow array construction fails or if aligned nested values or
+    /// null masks do not match the expected field-ID mapping.
     #[test]
     fn schema_alignment_plan_aligns_nested_struct_list_and_map_by_field_id() {
         let with_id = |name: &str, dt: DataType, nullable: bool, id: i32| {
@@ -5474,6 +5852,11 @@ mod tests {
 
     /// Concurrent rewrites with separate [`VortexRewriteTestMetrics`] instances
     /// must track independent peak open partition writers without interfering.
+    ///
+    /// # Panics
+    ///
+    /// Panics if fixture setup fails or if concurrent rewrites observe
+    /// cross-talk in their per-rewrite peak writer counts.
     #[tokio::test]
     async fn vortex_rewrite_concurrent_rewrites_isolate_peak_writer_metrics() {
         let dir_a = tempfile::tempdir().expect("tempdir a");
@@ -5639,11 +6022,18 @@ mod tests {
         assert_eq!(metrics_b.active_open_writers.load(Ordering::SeqCst), 0);
     }
 
-    /// A single-group Vortex rewrite (`plan_input_bytes <= 1.5× target`) whose
-    /// output is `~1.2× target` emits exactly 1 clean file with zero stub
-    /// remainder while still fanning out parallel scan and merge-sort upstream,
-    /// whereas output exceeding the `1.5×` soft ceiling still rolls into
-    /// multiple files.
+    /// A single-group Vortex rewrite (`plan_input_bytes <= 1.5× target`) routes
+    /// parallel scan/sort partitions into one writer with a `1.5×` soft rolling
+    /// trigger on the writer's encoded-size estimate: `~1.2× target` data emits
+    /// one file with zero stub remainder, while single-group input whose
+    /// re-encoded output expands past `1.5× target` still rolls into multiple
+    /// files without losing rows.
+    ///
+    /// # Panics
+    ///
+    /// Panics if fixture setup fails, if the single-writer branch is not
+    /// selected, if `~1.2×` data produces a stub, if expanding single-group
+    /// output fails to roll or loses rows, or if scratch bytes leak.
     #[tokio::test]
     async fn vortex_rewrite_single_group_soft_ceiling_avoids_stubs_and_rolls_above_ceiling() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -5806,41 +6196,212 @@ mod tests {
         );
         assert_eq!(forge_single.scratch().used(), 0);
 
-        // Case 2: input exceeding 1.5× target (target = input / 2) still rolls
-        // into multiple files cleanly.
-        let target_roll = total_input_bytes / 2;
-        let policy_roll = test_policy(&table, target_roll);
-        let mut plan_roll = CompactionPlan::new(FileGroup::new(tasks), "main", 1);
-        plan_roll.file_group.executor_parallelism = 4;
-        let attempt_roll = Uuid::now_v7();
-        let observer_roll = Arc::new(ForgeRewriteObserver::new());
-        let cancel_roll = CancellationToken::new();
-        let (ctx_roll, forge_roll) = test_managed_context(
-            attempt_roll,
-            &cancel_roll,
-            Arc::clone(&observer_roll) as Arc<dyn RewriteObserver>,
+        // Case 2: keep `plan_input_bytes <= 1.5× target` (staying on the
+        // single-writer branch) while schema promotion (`Float32` -> `Float64`
+        // across 4 random numeric columns) causes re-encoded output to expand
+        // past `1.5× target` and roll cleanly without losing rows.
+        let src_expand_schema = IcebergSchema::builder()
+            .with_schema_id(0)
+            .with_fields(vec![
+                Arc::new(NestedField::required(
+                    1,
+                    "ts",
+                    Type::Primitive(PrimitiveType::Timestamp),
+                )),
+                Arc::new(NestedField::required(
+                    2,
+                    "f0",
+                    Type::Primitive(PrimitiveType::Float),
+                )),
+                Arc::new(NestedField::required(
+                    3,
+                    "f1",
+                    Type::Primitive(PrimitiveType::Float),
+                )),
+                Arc::new(NestedField::required(
+                    4,
+                    "f2",
+                    Type::Primitive(PrimitiveType::Float),
+                )),
+                Arc::new(NestedField::required(
+                    5,
+                    "f3",
+                    Type::Primitive(PrimitiveType::Float),
+                )),
+            ])
+            .build()
+            .expect("source expand schema");
+        let dst_expand_schema = IcebergSchema::builder()
+            .with_schema_id(1)
+            .with_fields(vec![
+                Arc::new(NestedField::required(
+                    1,
+                    "ts",
+                    Type::Primitive(PrimitiveType::Timestamp),
+                )),
+                Arc::new(NestedField::required(
+                    2,
+                    "f0",
+                    Type::Primitive(PrimitiveType::Double),
+                )),
+                Arc::new(NestedField::required(
+                    3,
+                    "f1",
+                    Type::Primitive(PrimitiveType::Double),
+                )),
+                Arc::new(NestedField::required(
+                    4,
+                    "f2",
+                    Type::Primitive(PrimitiveType::Double),
+                )),
+                Arc::new(NestedField::required(
+                    5,
+                    "f3",
+                    Type::Primitive(PrimitiveType::Double),
+                )),
+            ])
+            .build()
+            .expect("target expand schema");
+        let src_expand_arrow =
+            Arc::new(iceberg::arrow::schema_to_arrow_schema(&src_expand_schema).expect("arrow"));
+
+        let expand_rows_per_file = 4_096_usize;
+        let mut expand_tasks = Vec::with_capacity(file_count);
+        let mut total_expand_input_bytes = 0_u64;
+        let mut rng_f = 0xDEAD_BEEF_1357_2468_u64;
+        let mut next_f32 = || -> f32 {
+            rng_f ^= rng_f << 13;
+            rng_f ^= rng_f >> 7;
+            rng_f ^= rng_f << 17;
+            let bits = u32::try_from(rng_f & 0xFFFF_FFFF).expect("masked u32");
+            // Keep finite non-NaN IEEE-754 floats spanning mantissa bits so
+            // Vortex cannot trivially bitpack or RLE-compress them.
+            f32::from_bits((bits & 0x007F_FFFF) | 0x3F80_0000)
+        };
+        for file_idx in 0..file_count {
+            let mut ts_vals = Vec::with_capacity(expand_rows_per_file);
+            let mut f0 = Vec::with_capacity(expand_rows_per_file);
+            let mut f1 = Vec::with_capacity(expand_rows_per_file);
+            let mut f2 = Vec::with_capacity(expand_rows_per_file);
+            let mut f3 = Vec::with_capacity(expand_rows_per_file);
+            for row_idx in 0..expand_rows_per_file {
+                ts_vals.push(
+                    1_700_000_000_000_000
+                        + i64::try_from((expand_rows_per_file - row_idx) * file_count + file_idx)
+                            .expect("fits i64"),
+                );
+                f0.push(next_f32());
+                f1.push(next_f32());
+                f2.push(next_f32());
+                f3.push(next_f32());
+            }
+            let batch = RecordBatch::try_new(
+                Arc::clone(&src_expand_arrow),
+                vec![
+                    Arc::new(TimestampMicrosecondArray::from(ts_vals)),
+                    Arc::new(arrow::array::Float32Array::from(f0)),
+                    Arc::new(arrow::array::Float32Array::from(f1)),
+                    Arc::new(arrow::array::Float32Array::from(f2)),
+                    Arc::new(arrow::array::Float32Array::from(f3)),
+                ],
+            )
+            .expect("expand batch");
+            let path = dir.path().join(format!("soft_expand_{file_idx:02}.vortex"));
+            let uri = path.to_string_lossy().into_owned();
+            let len = write_vortex_fixture(&path, &batch, tenant, &uri);
+            total_expand_input_bytes += len;
+            expand_tasks.push(vortex_scan_task(
+                uri,
+                len,
+                Arc::new(src_expand_schema.clone()),
+                None,
+                None,
+                None,
+                Some(1),
+            ));
+        }
+
+        let expand_sort = SortOrder::builder()
+            .with_order_id(1)
+            .with_sort_field(SortField {
+                source_id: 1,
+                transform: Transform::Identity,
+                direction: SortDirection::Ascending,
+                null_order: NullOrder::First,
+            })
+            .build(&dst_expand_schema)
+            .expect("expand sort order");
+        let expand_metadata = TableMetadataBuilder::new(
+            dst_expand_schema,
+            UnboundPartitionSpec::builder().build(),
+            expand_sort,
+            dir.path().to_string_lossy().into_owned(),
+            FormatVersion::V2,
+            HashMap::new(),
+        )
+        .expect("expand builder")
+        .build()
+        .expect("expand metadata")
+        .metadata;
+        let expand_table = Table::builder()
+            .file_io(local_file_io())
+            .metadata(expand_metadata)
+            .identifier(TableIdent::from_strs(["ns", "soft_ceiling_expand"]).expect("ident"))
+            .readonly(true)
+            .runtime(iceberg::Runtime::current())
+            .disable_cache()
+            .build()
+            .expect("expand table");
+
+        // `target_expand` equals `total_expand_input_bytes`, so
+        // `plan_input_bytes == 1.0× target <= 1.5× target` (single-writer
+        // branch), while widened Float64 output expands past `1.5× target`.
+        let target_expand = total_expand_input_bytes;
+        assert!(
+            total_expand_input_bytes <= target_expand * 3 / 2,
+            "expansion test must stay on the single-group branch"
+        );
+        let policy_expand = test_policy(&expand_table, target_expand);
+        let mut plan_expand = CompactionPlan::new(FileGroup::new(expand_tasks), "main", 1);
+        plan_expand.file_group.executor_parallelism = 4;
+        let attempt_expand = Uuid::now_v7();
+        let observer_expand = Arc::new(ForgeRewriteObserver::new());
+        let cancel_expand = CancellationToken::new();
+        let (ctx_expand, forge_expand) = test_managed_context(
+            attempt_expand,
+            &cancel_expand,
+            Arc::clone(&observer_expand) as Arc<dyn RewriteObserver>,
             spill.path(),
             128 * 1024 * 1024,
         );
-        let outputs_roll = rewrite_vortex_plan(VortexRewriteParams {
-            plan: &plan_roll,
-            table: &table,
-            policy: &policy_roll,
-            tenant,
-            attempt_id: attempt_roll,
-            context: &ctx_roll,
-            time_column: "ts",
-            bloom_columns: &[],
-        })
+        let metrics_expand = Arc::new(VortexRewriteTestMetrics::default());
+        let outputs_expand = rewrite_vortex_plan_inner(
+            VortexRewriteParams {
+                plan: &plan_expand,
+                table: &expand_table,
+                policy: &policy_expand,
+                tenant,
+                attempt_id: attempt_expand,
+                context: &ctx_expand,
+                time_column: "ts",
+                bloom_columns: &[],
+            },
+            Some(Arc::clone(&metrics_expand)),
+        )
         .await
-        .expect("rolling rewrite above 1.5× ceiling succeeds");
-        assert!(
-            outputs_roll.len() >= 2,
-            "plan exceeding 1.5× target must roll into multiple files, got {}",
-            outputs_roll.len()
+        .expect("expanding single-group rewrite succeeds");
+        assert_eq!(
+            metrics_expand.writer_workers.load(Ordering::SeqCst),
+            1,
+            "expansion test must execute on the single-writer branch"
         );
-        let total_rows: u64 = outputs_roll.iter().map(DataFile::record_count).sum();
-        assert_eq!(total_rows, (file_count * rows_per_file) as u64);
-        assert_eq!(forge_roll.scratch().used(), 0);
+        assert!(
+            outputs_expand.len() >= 2,
+            "single-group output expanding past 1.5× target must roll into multiple files, got {}",
+            outputs_expand.len()
+        );
+        let total_rows: u64 = outputs_expand.iter().map(DataFile::record_count).sum();
+        assert_eq!(total_rows, (file_count * expand_rows_per_file) as u64);
+        assert_eq!(forge_expand.scratch().used(), 0);
     }
 }

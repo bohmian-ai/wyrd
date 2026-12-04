@@ -1915,7 +1915,7 @@ checksum, and operation evidence.
 Iceberg maintenance rewrites eligible live files toward the table's
 `write.target-file-size-bytes` resolved in the selected table-version
 definition. Creation or an effective definition edit resolves the authorized
-table/deployment default (approximately 1 GiB); an environment change cannot
+table/deployment default (approximately 2 GiB); an environment change cannot
 silently alter an existing version. Each attempt pins its output version and
 resolves writer/layout policy through the shared existing owner. Row-group
 size is

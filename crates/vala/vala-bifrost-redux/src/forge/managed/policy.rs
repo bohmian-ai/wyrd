@@ -261,9 +261,13 @@ impl ForgeTablePolicy {
         self
     }
 
-    /// Derives the per-partition size floor so a target-sized `BinPack` group
-    /// scales its `recommended_executor_parallelism()` cleanly up to
-    /// [`Self::max_plan_parallelism`].
+    /// Computes the per-partition size floor passed to `iceberg-compaction-core`
+    /// (`target_file_size_bytes / max_plan_parallelism`, clamped to at least 1).
+    ///
+    /// Note that in the pinned `iceberg-compaction-core` parallelism calculator,
+    /// `recommended_executor_parallelism()` does not read
+    /// `min_size_per_partition`; multi-file `BinPack` parallelism scaling is
+    /// driven by [`BINPACK_MAX_FILE_COUNT_PER_PARTITION`].
     #[must_use]
     fn min_size_per_partition(&self) -> u64 {
         let divisor = u64::try_from(self.max_plan_parallelism)
@@ -276,11 +280,14 @@ impl ForgeTablePolicy {
     ///
     /// Uses `GroupingStrategy::BinPack(BinPackConfig::new(target_file_size_bytes))`
     /// across `Full`, `SmallFiles`, and `FilesWithDeletes` so large partitions
-    /// split into target-sized groups instead of one monolithic plan, and
-    /// derives `min_size_per_partition` from
-    /// `target_file_size_bytes / max_plan_parallelism` so each target-sized
-    /// group scales its `recommended_executor_parallelism()` up to
-    /// `max_plan_parallelism`. Copy-on-write plans `Full` over the whole table.
+    /// split into target-sized groups instead of one monolithic plan, and sets
+    /// `max_file_count_per_partition = BINPACK_MAX_FILE_COUNT_PER_PARTITION`
+    /// (`1`) so `iceberg-compaction-core` scales each multi-file `BinPack`
+    /// group's `recommended_executor_parallelism()` up to
+    /// `max_plan_parallelism`. Copy-on-write forces `Full` candidate selection
+    /// across the whole table while grouping candidates by physical partition
+    /// and partition spec (`FileGroupScope::Partition`) so planning never
+    /// crosses partition or spec boundaries.
     ///
     /// An explicit `SmallFiles` task keeps only groups of at least
     /// [`SMALL_FILES_MIN_GROUP_FILE_COUNT`] files, so a lone staged or
@@ -309,11 +316,7 @@ impl ForgeTablePolicy {
                     grouping_strategy: GroupingStrategy::BinPack(BinPackConfig::new(
                         self.target_file_size_bytes,
                     )),
-                    file_group_scope: if copy_on_write {
-                        FileGroupScope::Table
-                    } else {
-                        FileGroupScope::Partition
-                    },
+                    file_group_scope: FileGroupScope::Partition,
                     max_file_sequence_number: None,
                 }))
             }
@@ -790,7 +793,8 @@ mod tests {
     }
 
     /// Each task type maps to `RisingWave`'s runner configuration, and
-    /// copy-on-write forces `Full` over the whole table.
+    /// copy-on-write forces `Full` candidate selection across the table while
+    /// preserving partition/spec grouping boundaries.
     ///
     /// # Panics
     /// Panics when a task type maps to the wrong planner, scope, or runner term.
@@ -823,7 +827,7 @@ mod tests {
             else {
                 panic!("copy-on-write forces full planning for {requested:?}");
             };
-            assert_eq!(cow.file_group_scope, FileGroupScope::Table);
+            assert_eq!(cow.file_group_scope, FileGroupScope::Partition);
         }
         let ForgeTaskPlanning::Explicit(CompactionPlanningConfig::FilesWithDeletes(deletes)) =
             policy.planning(ForgeCompactionType::FilesWithDelete, false)
@@ -1378,5 +1382,182 @@ mod tests {
         );
         assert_eq!(queue.running_parallelism_sum(), 16);
         assert_eq!(queue.waiting_plan_count(), plans.len() - 2);
+    }
+
+    /// Copy-on-write `Full` planning across multiple physical partitions and
+    /// partition specs selects every eligible file exactly once while keeping
+    /// each emitted `BinPack` group strictly within a single physical
+    /// `(spec_id, partition)` identity.
+    ///
+    /// # Panics
+    ///
+    /// Panics when any eligible file is omitted or duplicated, or when a
+    /// planned group mixes files from different partitions or partition specs.
+    #[test]
+    fn cow_full_planning_selects_all_files_once_and_preserves_partition_and_spec_boundaries() {
+        use std::collections::HashSet;
+
+        use iceberg::spec::{
+            Literal, NestedField, PartitionSpec, PrimitiveType, Schema, Struct, Transform, Type,
+            UnboundPartitionSpec,
+        };
+
+        let schema = Arc::new(
+            Schema::builder()
+                .with_schema_id(0)
+                .with_fields(vec![
+                    Arc::new(NestedField::required(
+                        1,
+                        "ts",
+                        Type::Primitive(PrimitiveType::Timestamp),
+                    )),
+                    Arc::new(NestedField::required(
+                        2,
+                        "part",
+                        Type::Primitive(PrimitiveType::String),
+                    )),
+                    Arc::new(NestedField::required(
+                        3,
+                        "region",
+                        Type::Primitive(PrimitiveType::String),
+                    )),
+                ])
+                .build()
+                .expect("schema"),
+        );
+
+        let spec_0: Arc<PartitionSpec> = Arc::new(
+            UnboundPartitionSpec::builder()
+                .with_spec_id(0)
+                .add_partition_field(2, "part", Transform::Identity)
+                .expect("spec 0 field")
+                .build()
+                .bind(Arc::clone(&schema))
+                .expect("bind spec 0"),
+        );
+        let spec_1: Arc<PartitionSpec> = Arc::new(
+            UnboundPartitionSpec::builder()
+                .with_spec_id(1)
+                .add_partition_field(2, "part", Transform::Identity)
+                .expect("spec 1 part")
+                .add_partition_field(3, "region", Transform::Identity)
+                .expect("spec 1 region")
+                .build()
+                .bind(Arc::clone(&schema))
+                .expect("bind spec 1"),
+        );
+
+        let make_task = |idx: usize,
+                         length: u64,
+                         spec: &Arc<PartitionSpec>,
+                         partition: Struct|
+         -> iceberg::scan::FileScanTask {
+            iceberg::scan::FileScanTask {
+                file_size_in_bytes: length,
+                start: 0,
+                length,
+                record_count: None,
+                first_row_id: None,
+                data_sequence_number: Some(1),
+                data_file_path: format!(
+                    "file:///warehouse/tenant/table/data/forge/1/cow-{idx:04}.vortex"
+                ),
+                data_file_format: iceberg::spec::DataFileFormat::Vortex,
+                schema: Arc::clone(&schema),
+                project_field_ids: Vec::new(),
+                predicate: None,
+                deletes: Vec::new(),
+                sequence_number: 1,
+                file_sequence_number: Some(1),
+                partition: Some(partition),
+                partition_spec: Some(Arc::clone(spec)),
+                name_mapping: None,
+                unified_partition_type: None,
+                case_sensitive: true,
+                key_metadata: None,
+            }
+        };
+
+        // Small files across two specs and four distinct physical partitions
+        // (well below 2 GiB target so Table-scoped BinPack would merge them).
+        let file_size = 64 * 1024 * 1024;
+        let p_a = Struct::from_iter([Some(Literal::string("a"))]);
+        let p_b = Struct::from_iter([Some(Literal::string("b"))]);
+        let p_a_us = Struct::from_iter([Some(Literal::string("a")), Some(Literal::string("us"))]);
+        let p_a_eu = Struct::from_iter([Some(Literal::string("a")), Some(Literal::string("eu"))]);
+
+        let tasks = vec![
+            make_task(0, file_size, &spec_0, p_a.clone()),
+            make_task(1, file_size, &spec_0, p_a.clone()),
+            make_task(2, file_size, &spec_0, p_b.clone()),
+            make_task(3, file_size, &spec_1, p_a_us.clone()),
+            make_task(4, file_size, &spec_1, p_a_us.clone()),
+            make_task(5, file_size, &spec_1, p_a_eu.clone()),
+        ];
+        let expected_paths: HashSet<String> =
+            tasks.iter().map(|t| t.data_file_path.clone()).collect();
+
+        let metadata = metadata_with(Vec::new());
+        let policy = ForgeTablePolicy::extract(&metadata, &limits())
+            .expect("default geometry is admissible");
+        let ForgeTaskPlanning::Explicit(planning_config) =
+            policy.planning(ForgeCompactionType::Auto, true)
+        else {
+            panic!("copy-on-write planning must be explicit Full");
+        };
+
+        let groups = FileSelector::group_tasks_with_strategy(
+            tasks,
+            PlanStrategy::from(&planning_config),
+            &planning_config,
+        )
+        .expect("CoW multi-partition BinPack grouping succeeds");
+
+        assert_eq!(
+            groups.len(),
+            4,
+            "4 distinct (spec_id, partition) identities must form 4 separate groups"
+        );
+
+        let mut seen_paths = HashSet::new();
+        for group in &groups {
+            assert!(
+                !group.data_files.is_empty(),
+                "emitted group must not be empty"
+            );
+            let first = &group.data_files[0];
+            let expected_spec_id = first
+                .partition_spec
+                .as_ref()
+                .expect("spec present")
+                .spec_id();
+            let expected_partition = first.partition.as_ref().expect("partition present");
+
+            for file in &group.data_files {
+                assert!(
+                    seen_paths.insert(file.data_file_path.clone()),
+                    "file {} was selected more than once",
+                    file.data_file_path
+                );
+                let spec_id = file
+                    .partition_spec
+                    .as_ref()
+                    .expect("spec present")
+                    .spec_id();
+                let partition = file.partition.as_ref().expect("partition present");
+                assert_eq!(
+                    spec_id, expected_spec_id,
+                    "group crossed partition spec boundary"
+                );
+                assert_eq!(
+                    partition, expected_partition,
+                    "group crossed physical partition boundary"
+                );
+            }
+        }
+        assert_eq!(
+            seen_paths, expected_paths,
+            "every eligible file must be selected exactly once"
+        );
     }
 }

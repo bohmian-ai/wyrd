@@ -7,7 +7,7 @@
 //! truncated variable-width bounds are omitted, matching Iceberg's Parquet
 //! `MinMaxColAggregator`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use arrow::datatypes::{DataType, Field, Schema, TimeUnit};
@@ -23,6 +23,7 @@ use vortex::array::scalar::Scalar;
 use vortex::dtype::{FieldName, FieldPath};
 use vortex::expr::stats::{Precision, Stat};
 use vortex::file::Footer;
+use vortex::layout::layouts::chunked::Chunked;
 use vortex::layout::layouts::zoned::Zoned;
 use vortex::layout::{LayoutChildType, LayoutRef};
 
@@ -528,10 +529,12 @@ pub(crate) struct VortexFileSizingSummary {
     bloom_columns: Box<[Arc<str>]>,
     /// Top-level column names carrying a `wyrd.variant.v1` layout.
     variant_columns: Box<[Arc<str>]>,
-    /// Whether `footer.statistics()` is present and every `Zoned` layout in
-    /// the file has at most one zone, so `VortexFile::can_prune` has identical
-    /// pruning power to `split_pruning_evaluation` on non-Bloom, non-Variant
-    /// columns.
+    /// Whether `footer.statistics()` is present, the root layout is not
+    /// chunked, no `Chunked` layout beneath any column has more than one
+    /// child, and every `Zoned` layout has at most one zone, so no column has
+    /// multiple independently prunable child ranges and `VortexFile::can_prune`
+    /// has identical pruning power to `split_pruning_evaluation` on non-Bloom,
+    /// non-Variant columns.
     single_zone: bool,
 }
 
@@ -561,7 +564,8 @@ impl VortexFileSizingSummary {
         let mut columns = Vec::new();
         let mut has_per_column_compressed = false;
 
-        if let Some(fields) = footer.dtype().as_struct_fields_opt()
+        if footer.layout().as_opt::<Chunked>().is_none()
+            && let Some(fields) = footer.dtype().as_struct_fields_opt()
             && let Ok(children) = footer.layout().children()
             && children.len() == fields.names().len()
         {
@@ -584,6 +588,9 @@ impl VortexFileSizingSummary {
                     }
                     if node.as_opt::<WyrdVariant>().is_some() {
                         has_variant = true;
+                    }
+                    if node.as_opt::<Chunked>().is_some() && node.nchildren() > 1 {
+                        single_zone = false;
                     }
                     if let Some(zoned) = node.as_opt::<Zoned>() {
                         let zone_len = u64::try_from(zoned.zone_len()).unwrap_or(u64::MAX).max(1);
@@ -685,8 +692,10 @@ impl VortexFileSizingSummary {
     /// Returns whether `split_pruning_evaluation` can prune beyond file-level
     /// `VortexFile::can_prune` for a filter referencing `filter_columns`.
     ///
-    /// A single-zone file whose filter touches no Bloom column and no Variant
-    /// column is already completely decided by `VortexFile::can_prune`.
+    /// A file with no multi-child `Chunked` layout and at most one zone per
+    /// `Zoned` layout whose filter touches no Bloom column and no Variant
+    /// column has no independently prunable child ranges, so it is already
+    /// completely decided by `VortexFile::can_prune`.
     #[must_use]
     pub(crate) fn needs_split_pruning(&self, filter_columns: &[String]) -> bool {
         if !self.single_zone {
@@ -699,27 +708,60 @@ impl VortexFileSizingSummary {
     }
 
     /// Estimates retained heap bytes for Oracle metadata ledger accounting.
+    ///
+    /// Counts each boxed slice once and each distinct `Arc<str>` backing
+    /// allocation once (including its two-word refcount header and alignment),
+    /// without double-counting shared Bloom/Variant name references or
+    /// `size_of::<Self>()` (which the enclosing `CachedOpenedVortexFile`
+    /// already accounts for inline).
     #[must_use]
-    pub(crate) fn estimated_bytes(&self) -> usize {
-        let col_bytes: usize = self
+    pub(crate) fn estimated_heap_bytes(&self) -> usize {
+        let columns_slice =
+            self.columns
+                .len()
+                .saturating_mul(std::mem::size_of::<(Arc<str>, u64, u64)>());
+        let bloom_slice = self
+            .bloom_columns
+            .len()
+            .saturating_mul(std::mem::size_of::<Arc<str>>());
+        let variant_slice = self
+            .variant_columns
+            .len()
+            .saturating_mul(std::mem::size_of::<Arc<str>>());
+
+        let mut seen_arcs: HashSet<*const u8> = HashSet::with_capacity(self.columns.len());
+        let mut arc_bytes = 0_usize;
+        for name in self
             .columns
             .iter()
-            .map(|(name, _, _)| std::mem::size_of::<(Arc<str>, u64, u64)>() + name.len())
-            .sum();
-        let bloom_bytes: usize = self
-            .bloom_columns
-            .iter()
-            .map(|name| std::mem::size_of::<Arc<str>>() + name.len())
-            .sum();
-        let variant_bytes: usize = self
-            .variant_columns
-            .iter()
-            .map(|name| std::mem::size_of::<Arc<str>>() + name.len())
-            .sum();
-        std::mem::size_of::<Self>()
-            .saturating_add(col_bytes)
-            .saturating_add(bloom_bytes)
-            .saturating_add(variant_bytes)
+            .map(|(name, _, _)| name)
+            .chain(self.bloom_columns.iter())
+            .chain(self.variant_columns.iter())
+        {
+            if seen_arcs.insert(Arc::as_ptr(name).cast::<u8>()) {
+                arc_bytes = arc_bytes.saturating_add(arc_str_allocation_bytes(name));
+            }
+        }
+
+        columns_slice
+            .saturating_add(bloom_slice)
+            .saturating_add(variant_slice)
+            .saturating_add(arc_bytes)
+    }
+}
+
+/// Estimates the heap allocation size of one `Arc<str>` backing block
+/// (`strong` + `weak` `AtomicUsize` header plus string bytes, rounded up to
+/// `usize` alignment) using saturating arithmetic.
+fn arc_str_allocation_bytes(value: &str) -> usize {
+    let header = 2_usize.saturating_mul(std::mem::size_of::<usize>());
+    let align = std::mem::align_of::<usize>();
+    let unaligned = header.saturating_add(value.len());
+    let rem = unaligned % align;
+    if rem == 0 {
+        unaligned
+    } else {
+        unaligned.saturating_add(align - rem)
     }
 }
 
@@ -1433,6 +1475,222 @@ mod tests {
         assert!(
             url_compressed < url_uncompressed,
             "compressed url bytes ({url_compressed}) must be smaller than uncompressed ({url_uncompressed})"
+        );
+    }
+
+    /// A `Chunked` column whose children are each a single-zone `Zoned` layout
+    /// with disjoint bounds has multiple independently prunable child ranges:
+    /// `VortexFileSizingSummary::needs_split_pruning` must return `true` and
+    /// production sizing must match `split_pruning_evaluation` (counting only
+    /// the surviving child), whereas a genuine single-zone file skips split
+    /// pruning on non-Bloom, non-Variant columns.
+    ///
+    /// # Panics
+    ///
+    /// Panics if writing/opening the Vortex fixture fails or if sizing diverges
+    /// from split pruning.
+    #[tokio::test]
+    async fn chunked_single_zone_children_require_split_pruning_and_match_split_evaluation() {
+        use arrow::array::Int64Array;
+        use datafusion::logical_expr::{col, lit};
+        use vortex::VortexSessionDefault as _;
+        use vortex::array::IntoArray as _;
+        use vortex::array::arrays::ChunkedArray;
+        use vortex::arrow::ArrowSessionExt as _;
+        use vortex::file::WriteOptionsSessionExt as _;
+        use vortex::layout::LayoutStrategy;
+        use vortex::layout::layouts::chunked::writer::ChunkedLayoutStrategy;
+        use vortex::layout::layouts::flat::writer::FlatLayoutStrategy;
+        use vortex::layout::layouts::table::TableStrategy;
+        use vortex::layout::layouts::zoned::writer::{ZonedLayoutOptions, ZonedStrategy};
+        use vortex::session::VortexSession;
+
+        let schema = Arc::new(Schema::new(vec![
+            field_with_id("id", DataType::Int64, false, 1),
+            field_with_id("payload", DataType::Utf8, false, 2),
+        ]));
+        let make_batch = |start: i64| -> RecordBatch {
+            RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![
+                    Arc::new(Int64Array::from_iter_values(start..(start + 10))) as ArrayRef,
+                    Arc::new(StringArray::from_iter_values(
+                        (0..10).map(|_| "p".repeat(32)),
+                    )) as ArrayRef,
+                ],
+            )
+            .expect("batch")
+        };
+        let session = VortexSession::default();
+        let chunk0 = session
+            .arrow()
+            .from_arrow_record_batch(make_batch(0), &schema)
+            .expect("chunk0");
+        let chunk1 = session
+            .arrow()
+            .from_arrow_record_batch(make_batch(100), &schema)
+            .expect("chunk1");
+        let dtype = chunk0.dtype().clone();
+        let chunked = ChunkedArray::try_new(vec![chunk0, chunk1], dtype)
+            .expect("chunked")
+            .into_array();
+
+        // Each chunk has 10 rows and Zoned block_size=1024, so every Zoned
+        // node has exactly 1 zone, yet the enclosing Chunked layout has 2
+        // independently prunable children with disjoint bounds ([0..10], [100..110]).
+        let zoned_one = ZonedStrategy::new(
+            FlatLayoutStrategy::default(),
+            FlatLayoutStrategy::default(),
+            ZonedLayoutOptions {
+                block_size: std::num::NonZeroUsize::new(1024).expect("nonzero"),
+                ..ZonedLayoutOptions::default()
+            },
+        );
+        let col_strategy: Arc<dyn LayoutStrategy> = Arc::new(ChunkedLayoutStrategy::new(zoned_one));
+        let strategy = TableStrategy::new(Arc::clone(&col_strategy), col_strategy);
+        let mut bytes = Vec::new();
+        session
+            .write_options()
+            .with_strategy(Arc::new(strategy))
+            .write(&mut bytes, chunked.to_array_stream())
+            .await
+            .expect("write chunked single-zone file");
+        let on_disk = u64::try_from(bytes.len()).expect("len");
+        let file = open(bytes);
+
+        let summary = super::VortexFileSizingSummary::from_footer(file.footer());
+        assert!(
+            summary.needs_split_pruning(&["id".to_owned()]),
+            "Chunked column with 2 one-zone children must require split pruning"
+        );
+
+        let scope = crate::scan_sizing::ScanScope {
+            columns: vec!["id".to_owned()],
+            filters: vec![col("id").gt_eq(lit(100_i64))],
+        };
+        let sizer = crate::scan_sizing::ScanSizer::new(&scope, &schema);
+        let filter = sizer
+            .vortex_filter(file.session())
+            .expect("convertible vortex filter");
+        let split_sized = sizer
+            .size_vortex_file_with_summary(&file, &summary, &filter, on_disk)
+            .await;
+        let production_sized = if summary.needs_split_pruning(&sizer.filter_columns()) {
+            sizer
+                .size_vortex_file_with_summary(&file, &summary, &filter, on_disk)
+                .await
+        } else {
+            sizer.size_vortex_file_with_summary_sync(
+                Some(&file),
+                Some(&summary),
+                Some(&filter),
+                on_disk,
+            )
+        };
+        assert_eq!(
+            production_sized.size, split_sized.size,
+            "production sizing must match split pruning on multi-child Chunked columns"
+        );
+        let full_id_bytes = super::column_bytes(file.footer(), |c| c == "id");
+        assert_eq!(
+            production_sized.size.bytes,
+            full_id_bytes / 2,
+            "only the second chunk (10 of 20 rows) should survive id >= 100"
+        );
+
+        // Contrast with a genuine single-zone file: non-Bloom/non-Variant skips
+        // split pruning, while Bloom still requires it.
+        let single_batch = make_batch(0);
+        let single_file = open(write_sealed(
+            &single_batch,
+            &["payload"],
+            DataTenantId::new_v7(),
+        ));
+        let single_summary = super::VortexFileSizingSummary::from_footer(single_file.footer());
+        assert!(
+            !single_summary.needs_split_pruning(&["id".to_owned()]),
+            "genuine single-zone plain column should use synchronous can_prune"
+        );
+        assert!(
+            single_summary.needs_split_pruning(&["payload".to_owned()]),
+            "Bloom column must still require split pruning"
+        );
+    }
+
+    /// `VortexFileSizingSummary::estimated_heap_bytes` accurately counts
+    /// boxed slices once and each distinct `Arc<str>` allocation (two-word
+    /// refcount header + string bytes rounded up to `usize` alignment) once,
+    /// without double-counting shared Bloom/Variant name references or
+    /// `size_of::<VortexFileSizingSummary>()`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if constructing the wide schema batch fails or if the reported
+    /// heap bytes disagree with the independently calculated layout.
+    #[test]
+    fn sizing_summary_estimated_heap_bytes_counts_wide_schema_and_shared_arcs_once() {
+        use arrow::array::Int64Array;
+
+        let make_variant = |values: Vec<Option<&str>>| -> ArrayRef {
+            let json: ArrayRef = Arc::new(StringArray::from(values));
+            let variant: ArrayRef = parquet_variant_compute::json_to_variant(&json)
+                .expect("valid JSON")
+                .into();
+            arrow::compute::cast(&variant, &wyrd_types::variant::variant_storage_type())
+                .expect("Variant storage")
+        };
+
+        // 64 columns with varying name lengths (exercising every alignment
+        // remainder mod size_of::<usize>()), plus one Bloom column and one
+        // Variant column whose Arc<str> names are shared with `columns`.
+        let mut fields = Vec::with_capacity(64);
+        let mut arrays: Vec<ArrayRef> = Vec::with_capacity(64);
+        fields.push(field_with_id("bloom_trace_id", DataType::Utf8, false, 1));
+        arrays.push(Arc::new(StringArray::from(vec!["t1", "t2"])) as ArrayRef);
+        fields.push(variant_field_with_id("variant_attrs", true, 2));
+        arrays.push(make_variant(vec![Some(r#"{"k":1}"#), Some(r#"{"k":2}"#)]));
+        for idx in 2..64_usize {
+            let suffix = "x".repeat(idx % 9);
+            let name = format!("c{idx}_{suffix}");
+            fields.push(field_with_id(
+                &name,
+                DataType::Int64,
+                false,
+                i32::try_from(idx + 1).expect("id"),
+            ));
+            arrays.push(Arc::new(Int64Array::from(vec![1, 2])) as ArrayRef);
+        }
+        let schema = Arc::new(Schema::new(fields));
+        let batch = RecordBatch::try_new(Arc::clone(&schema), arrays).expect("wide batch");
+        let file = open(write_sealed(
+            &batch,
+            &["bloom_trace_id"],
+            DataTenantId::new_v7(),
+        ));
+        let summary = super::VortexFileSizingSummary::from_footer(file.footer());
+
+        // Independently calculate heap allocation layout.
+        let word = std::mem::size_of::<usize>();
+        let align = std::mem::align_of::<usize>();
+        let align_up = |n: usize| -> usize { n.div_ceil(align) * align };
+
+        let expected_columns_slice = 64 * std::mem::size_of::<(Arc<str>, u64, u64)>();
+        let expected_bloom_slice = std::mem::size_of::<Arc<str>>();
+        let expected_variant_slice = std::mem::size_of::<Arc<str>>();
+        let expected_arc_allocs: usize = schema
+            .fields()
+            .iter()
+            .map(|f| align_up(2 * word + f.name().len()))
+            .sum();
+        let expected_total = expected_columns_slice
+            + expected_bloom_slice
+            + expected_variant_slice
+            + expected_arc_allocs;
+
+        assert_eq!(
+            summary.estimated_heap_bytes(),
+            expected_total,
+            "estimated_heap_bytes must count boxed slices once and each distinct Arc<str> (with 2-word header + alignment) once without size_of::<Self>()"
         );
     }
 }

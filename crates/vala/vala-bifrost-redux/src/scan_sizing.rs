@@ -349,26 +349,6 @@ impl<'scope> ScanSizer<'scope> {
         )
     }
 
-    /// Returns the size of one Vortex file: the uncompressed bytes its
-    /// footer records for the scope's columns, scaled to the rows the
-    /// scope's filters leave, or `on_disk` bytes when its footer could not be
-    /// read, recorded as [`SizingFallback::UnreadFooter`].
-    ///
-    /// The filters prune as the scan's own do: the footer's file statistics
-    /// rule out the whole file, then the zone maps and Bloom filters rule out
-    /// blocks, read through `file`'s segment source. The kept bytes are each
-    /// covered column's uncompressed bytes times the kept rows over the file's
-    /// rows. The scan reports an unreadable file itself; sizing it by its whole
-    /// size only keeps more bytes.
-    #[cfg(test)]
-    pub(crate) async fn file_size(
-        &self,
-        file: Option<&vortex::file::VortexFile>,
-        on_disk: u64,
-    ) -> ScanSize {
-        self.size_vortex_file(file, on_disk).await.size
-    }
-
     /// Synchronously sizes one Vortex file using its precomputed
     /// [`VortexFileSizingSummary`] and optional pre-converted Vortex `filter`.
     ///
@@ -504,166 +484,6 @@ impl<'scope> ScanSizer<'scope> {
             pruned_by: None,
             fell_back,
         }
-    }
-
-    /// Synchronously sizes one Vortex file when no filter pruning applies.
-    ///
-    /// Avoids building a `LayoutReader` or spawning async futures on
-    /// unfiltered scans (for example, `LIMIT` or full-table aggregate queries).
-    #[cfg(test)]
-    #[must_use]
-    pub(crate) fn size_vortex_file_unfiltered(
-        &self,
-        file: Option<&vortex::file::VortexFile>,
-        on_disk: u64,
-    ) -> VortexFileSizing {
-        let Some(file) = file else {
-            record_fallback(SizingFallback::UnreadFooter, "footer not cached");
-            return VortexFileSizing {
-                size: ScanSize {
-                    bytes: on_disk,
-                    row_groups: 0,
-                },
-                compressed_bytes: on_disk,
-                keep: true,
-                pruned_by: None,
-                fell_back: true,
-            };
-        };
-        let rows = file.row_count();
-        if rows == 0 {
-            return VortexFileSizing {
-                size: ScanSize {
-                    bytes: 0,
-                    row_groups: 0,
-                },
-                compressed_bytes: 0,
-                keep: false,
-                pruned_by: Some(FilePrunedBy::Statistics),
-                fell_back: false,
-            };
-        }
-        let total_bytes =
-            crate::vortex::evidence::column_bytes(file.footer(), |name| self.scope.covers(name));
-        let compressed_bytes = if self.scope.columns.is_empty() {
-            on_disk
-        } else {
-            crate::vortex::evidence::compressed_column_bytes(file.footer(), |name| {
-                self.scope.covers(name)
-            })
-        };
-        let kept_splits = total_bytes.div_ceil(ORACLE_PARTITION_SCAN_BYTES).max(1);
-        VortexFileSizing {
-            size: ScanSize {
-                bytes: total_bytes,
-                row_groups: kept_splits,
-            },
-            compressed_bytes,
-            keep: true,
-            pruned_by: None,
-            fell_back: false,
-        }
-    }
-
-    /// Sizes and prunes one Vortex file in a single pass, returning its
-    /// estimated [`ScanSize`] (with kept split count in `row_groups`), its
-    /// projected compressed segment bytes for `RangeCache` admission, and
-    /// whether the file has any surviving rows.
-    ///
-    /// `file.layout_reader()` is constructed lazily only when a pushable Vortex
-    /// predicate exists and file-level statistics (`file.can_prune`) do not
-    /// already drop the file, avoiding per-query `LayoutReader` allocation on
-    /// unfiltered or file-pruned scans.
-    #[cfg(test)]
-    pub(crate) async fn size_vortex_file(
-        &self,
-        file: Option<&vortex::file::VortexFile>,
-        on_disk: u64,
-    ) -> VortexFileSizing {
-        if !self.has_pruning() {
-            return self.size_vortex_file_unfiltered(file, on_disk);
-        }
-        let Some(file) = file else {
-            record_fallback(SizingFallback::UnreadFooter, "footer not cached");
-            return VortexFileSizing {
-                size: ScanSize {
-                    bytes: on_disk,
-                    row_groups: 0,
-                },
-                compressed_bytes: on_disk,
-                keep: true,
-                pruned_by: None,
-                fell_back: true,
-            };
-        };
-        let rows = file.row_count();
-        if rows == 0 {
-            return VortexFileSizing {
-                size: ScanSize {
-                    bytes: 0,
-                    row_groups: 0,
-                },
-                compressed_bytes: 0,
-                keep: false,
-                pruned_by: Some(FilePrunedBy::Statistics),
-                fell_back: false,
-            };
-        }
-        let (kept, pruned_by, fell_back) = self.kept_rows_and_cause(file).await;
-        if kept == 0 {
-            return VortexFileSizing {
-                size: ScanSize {
-                    bytes: 0,
-                    row_groups: 0,
-                },
-                compressed_bytes: 0,
-                keep: false,
-                pruned_by: pruned_by.or(Some(FilePrunedBy::Statistics)),
-                fell_back,
-            };
-        }
-        let total_bytes =
-            crate::vortex::evidence::column_bytes(file.footer(), |name| self.scope.covers(name));
-        // Keep the full projected compressed total for every surviving file
-        // rather than scaling by `kept / rows`: compressed segment sizes can
-        // vary sharply across equally populated pruning regions, so scaling by
-        // the surviving-row fraction would underestimate `RangeCache` working
-        // set size when a dense region survives.
-        let compressed_bytes = if self.scope.columns.is_empty() {
-            on_disk
-        } else {
-            crate::vortex::evidence::compressed_column_bytes(file.footer(), |name| {
-                self.scope.covers(name)
-            })
-        };
-        let bytes = u64::try_from(u128::from(total_bytes) * u128::from(kept) / u128::from(rows))
-            .unwrap_or(u64::MAX);
-        let kept_splits = bytes.div_ceil(ORACLE_PARTITION_SCAN_BYTES).max(1);
-        VortexFileSizing {
-            size: ScanSize {
-                bytes,
-                row_groups: kept_splits,
-            },
-            compressed_bytes,
-            keep: true,
-            pruned_by: None,
-            fell_back,
-        }
-    }
-
-    /// Returns how many of `file`'s rows the scope's filters leave, whether
-    /// statistics or Bloom alone ruled the file out when zero rows survive,
-    /// and whether sizing fell back due to an unread or uncached segment.
-    #[cfg(test)]
-    async fn kept_rows_and_cause(
-        &self,
-        file: &vortex::file::VortexFile,
-    ) -> (u64, Option<FilePrunedBy>, bool) {
-        let rows = file.row_count();
-        let Some(filter) = self.vortex_filter(file.session()) else {
-            return (rows, None, false);
-        };
-        self.kept_rows_and_cause_with_filter(file, &filter).await
     }
 
     /// Evaluates file-level statistics and zone-map/Bloom split pruning on
@@ -1119,6 +939,42 @@ mod tests {
         );
     }
 
+    /// Routes Vortex sizing through the exact production summary dispatch used
+    /// by `OracleTableProvider::scan_size`: computes `VortexFileSizingSummary`
+    /// once from `file.footer()`, checks `needs_split_pruning`, and dispatches
+    /// to either `size_vortex_file_with_summary` or
+    /// `size_vortex_file_with_summary_sync`.
+    async fn size_via_production_summary(
+        sizer: &ScanSizer<'_>,
+        file: Option<&vortex::file::VortexFile>,
+        on_disk: u64,
+    ) -> VortexFileSizing {
+        let summary =
+            file.map(|f| crate::vortex::evidence::VortexFileSizingSummary::from_footer(f.footer()));
+        let vortex_filter = if sizer.has_pruning() {
+            file.and_then(|f| sizer.vortex_filter(f.session()))
+        } else {
+            None
+        };
+        let filter_columns = if vortex_filter.is_some() {
+            sizer.filter_columns()
+        } else {
+            Vec::new()
+        };
+        match (file, summary.as_ref(), vortex_filter.as_ref()) {
+            (Some(file), Some(summary), Some(filter))
+                if summary.needs_split_pruning(&filter_columns) =>
+            {
+                sizer
+                    .size_vortex_file_with_summary(file, summary, filter, on_disk)
+                    .await
+            }
+            (file, summary, filter) => {
+                sizer.size_vortex_file_with_summary_sync(file, summary, filter, on_disk)
+            }
+        }
+    }
+
     /// A Vortex file is sized by the uncompressed bytes its footer records
     /// for the covered columns, and by its whole size when its footer was
     /// not read.
@@ -1166,21 +1022,25 @@ mod tests {
                 columns: columns.iter().map(|name| (*name).to_owned()).collect(),
                 filters: Vec::new(),
             };
-            ScanSizer::new(&scope, &schema)
-                .file_size(Some(&file), 7)
+            size_via_production_summary(&ScanSizer::new(&scope, &schema), Some(&file), 7)
                 .await
+                .size
         };
-        let everything = ScanSizer::new(&ScanScope::default(), &schema)
-            .file_size(Some(&file), 7)
-            .await;
+        let everything = size_via_production_summary(
+            &ScanSizer::new(&ScanScope::default(), &schema),
+            Some(&file),
+            7,
+        )
+        .await
+        .size;
         let ids = size(&["id"]).await;
         let payloads = size(&["payload"]).await;
         assert!(ids.bytes > 0 && payloads.bytes > ids.bytes);
         assert_eq!(everything.bytes, ids.bytes + payloads.bytes);
         assert_eq!(
-            ScanSizer::new(&ScanScope::default(), &schema)
-                .file_size(None, 7)
-                .await,
+            size_via_production_summary(&ScanSizer::new(&ScanScope::default(), &schema), None, 7)
+                .await
+                .size,
             ScanSize {
                 bytes: 7,
                 row_groups: 0
@@ -1244,10 +1104,14 @@ mod tests {
 
         let everything = ScanScope::default();
         assert_eq!(
-            ScanSizer::new(&everything, &schema)
-                .file_size(Some(&file), compressed)
-                .await
-                .bytes,
+            size_via_production_summary(
+                &ScanSizer::new(&everything, &schema),
+                Some(&file),
+                compressed
+            )
+            .await
+            .size
+            .bytes,
             2 * chunk("id") + 2 * chunk("payload")
         );
         assert!(2 * chunk("payload") > compressed);
@@ -1258,10 +1122,14 @@ mod tests {
             filters: vec![col("id").gt(lit(threshold))],
         };
         assert_eq!(
-            ScanSizer::new(&ids_over, &schema)
-                .file_size(Some(&file), compressed)
-                .await
-                .bytes,
+            size_via_production_summary(
+                &ScanSizer::new(&ids_over, &schema),
+                Some(&file),
+                compressed
+            )
+            .await
+            .size
+            .bytes,
             chunk("id")
         );
 
@@ -1276,10 +1144,14 @@ mod tests {
             ],
         };
         assert_eq!(
-            ScanSizer::new(&qualified, &schema)
-                .file_size(Some(&file), compressed)
-                .await
-                .bytes,
+            size_via_production_summary(
+                &ScanSizer::new(&qualified, &schema),
+                Some(&file),
+                compressed
+            )
+            .await
+            .size
+            .bytes,
             chunk("id"),
             "a plan's table-qualified filter prunes as the scan's own does"
         );
@@ -1375,7 +1247,7 @@ mod tests {
         );
     }
 
-    /// Single-pass [`ScanSizer::size_vortex_file`] returns `keep = false` with
+    /// Single-pass production summary sizing returns `keep = false` with
     /// exact [`FilePrunedBy::Bloom`] or [`FilePrunedBy::Statistics`] when
     /// filters rule out all rows, and `keep = true` with `row_groups >= 1`
     /// when rows survive.
@@ -1423,9 +1295,12 @@ mod tests {
             columns: vec!["id".to_owned()],
             filters: vec![col("trace_id").eq(lit("trace-0042"))],
         };
-        let kept = ScanSizer::new(&matching, &schema)
-            .size_vortex_file(Some(&file), compressed)
-            .await;
+        let kept = size_via_production_summary(
+            &ScanSizer::new(&matching, &schema),
+            Some(&file),
+            compressed,
+        )
+        .await;
         assert!(kept.keep, "matching key must keep file");
         assert_eq!(kept.pruned_by, None);
         assert!(kept.size.row_groups >= 1);
@@ -1441,9 +1316,12 @@ mod tests {
             columns: vec!["id".to_owned()],
             filters: vec![col("trace_id").eq(lit("trace-0050-absent"))],
         };
-        let bloom_pruned = ScanSizer::new(&bloom_absent, &schema)
-            .size_vortex_file(Some(&file), compressed)
-            .await;
+        let bloom_pruned = size_via_production_summary(
+            &ScanSizer::new(&bloom_absent, &schema),
+            Some(&file),
+            compressed,
+        )
+        .await;
         assert!(!bloom_pruned.keep, "absent Bloom key must drop file");
         assert_eq!(bloom_pruned.size.bytes, 0);
         assert_eq!(bloom_pruned.compressed_bytes, 0);
@@ -1464,9 +1342,12 @@ mod tests {
                 )))),
             ],
         };
-        let view_pruned = ScanSizer::new(&view_absent, &view_schema)
-            .size_vortex_file(Some(&file), compressed)
-            .await;
+        let view_pruned = size_via_production_summary(
+            &ScanSizer::new(&view_absent, &view_schema),
+            Some(&file),
+            compressed,
+        )
+        .await;
         assert!(
             !view_pruned.keep,
             "Utf8View absent Bloom key must drop file"
@@ -1478,16 +1359,19 @@ mod tests {
             columns: vec!["id".to_owned()],
             filters: vec![col("id").gt(lit(500_i64))],
         };
-        let stats_pruned = ScanSizer::new(&stats_absent, &schema)
-            .size_vortex_file(Some(&file), compressed)
-            .await;
+        let stats_pruned = size_via_production_summary(
+            &ScanSizer::new(&stats_absent, &schema),
+            Some(&file),
+            compressed,
+        )
+        .await;
         assert!(!stats_pruned.keep, "out-of-range filter must drop file");
         assert_eq!(stats_pruned.size.bytes, 0);
         assert_eq!(stats_pruned.compressed_bytes, 0);
         assert_eq!(stats_pruned.pruned_by, Some(FilePrunedBy::Statistics));
     }
 
-    /// Filtered [`ScanSizer::size_vortex_file`] keeps the full projected
+    /// Filtered production summary sizing keeps the full projected
     /// `compressed_bytes` for every surviving file while still scaling the
     /// decoded-row `size.bytes` estimate, so equally populated pruning regions
     /// with unequal compressed sizes never underestimate `compressed_bytes`.
@@ -1576,9 +1460,9 @@ mod tests {
             columns: vec!["payload".to_owned()],
             filters: vec![col("id").gt_eq(lit(region_rows))],
         };
-        let sized = ScanSizer::new(&scope, &schema)
-            .size_vortex_file(Some(&file), on_disk)
-            .await;
+        let sized =
+            size_via_production_summary(&ScanSizer::new(&scope, &schema), Some(&file), on_disk)
+                .await;
 
         assert!(sized.keep, "region 1 must survive filter");
         assert_eq!(

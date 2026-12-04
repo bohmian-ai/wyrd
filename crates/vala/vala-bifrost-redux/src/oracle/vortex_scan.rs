@@ -459,8 +459,9 @@ fn estimate_schema_bytes(schema: &SchemaRef) -> usize {
 /// Estimates actual retained metadata bytes for one [`CachedOpenedVortexFile`].
 ///
 /// Reuses [`CachedVortexMetadata::memory_size`] (footer + seal metadata
-/// segments) and adds the retained sealed Arrow schema allocation plus the
-/// entry's fixed struct overhead.
+/// segments), adds the retained sealed Arrow schema allocation, the entry's
+/// fixed inline struct size (which already includes `VortexFileSizingSummary`),
+/// and `sizing_summary`'s heap allocations.
 fn estimate_opened_file_bytes(
     cached_metadata: &CachedVortexMetadata,
     storage_schema: &SchemaRef,
@@ -469,7 +470,7 @@ fn estimate_opened_file_bytes(
     std::mem::size_of::<CachedOpenedVortexFile>()
         .saturating_add(FileMetadata::memory_size(cached_metadata))
         .saturating_add(estimate_schema_bytes(storage_schema))
-        .saturating_add(sizing_summary.estimated_bytes())
+        .saturating_add(sizing_summary.estimated_heap_bytes())
 }
 
 /// Execution-facing [`FileMetadata`] wrapper that binds the owning

@@ -1833,21 +1833,45 @@ pub(crate) struct OracleTableProvider {
     /// own scope; the routes are set once, before the physical plan reads
     /// them in [`TableProvider::scan`].
     live: std::sync::OnceLock<super::live::LiveTableRoutes>,
-    /// The files planned per distinct pushed-filter set for this query.
+    /// The files planned per distinct pushed-filter set for this query,
+    /// capped at [`MAX_SCAN_MEMO_ENTRIES`].
     ///
     /// Sizing plans each scan's files before the physical plan does; a query
     /// that scans the same table multiple times with different filters (such as
-    /// verification joins over `execution_events`) retains one entry per filter
-    /// set instead of thrashing a single slot.
+    /// verification joins over `execution_events`) retains up to
+    /// [`MAX_SCAN_MEMO_ENTRIES`] filter sets instead of thrashing a single
+    /// slot, evicting the oldest entry when full and recomputing cleanly on a
+    /// miss.
     planned: std::sync::Mutex<Vec<(Vec<Expr>, Arc<PlannedFiles>)>>,
     /// Single-pass per-file pruning results produced by [`Self::scan_size`]
-    /// and consumed by [`Self::persisted_input`], keyed by the pushed filters.
+    /// and consumed by [`Self::persisted_input`], keyed by the pushed filters
+    /// and capped at [`MAX_SCAN_MEMO_ENTRIES`].
+    ///
+    /// Only populated when `scope.filters` introduces no extra above-scan
+    /// predicates beyond `pushed`, so a scope-narrowed scan never pollutes
+    /// another scan sharing the same pushed filters.
     pruned: std::sync::Mutex<Vec<(Vec<Expr>, PrePrunedPlan)>>,
-    /// Persisted projected compressed segment bytes sized by [`Self::scan_size`]
-    /// across surviving files, used by [`Self::persisted_input`] to disable
-    /// `RangeCache` writes only when the compressed working set exceeds the
-    /// cache ceiling.
-    last_scan_compressed_bytes: std::sync::atomic::AtomicU64,
+}
+
+/// Maximum number of distinct filter-set entries retained in each per-query
+/// scan memo (`planned` and `pruned`) on [`OracleTableProvider`].
+///
+/// Bounding the memo keeps retained file descriptors and footer `Arc`
+/// references bounded even for queries with many distinct scans; evicted
+/// entries recompute cleanly on a miss.
+const MAX_SCAN_MEMO_ENTRIES: usize = 8;
+
+/// Inserts or updates `(key, value)` in a bounded per-query memo, evicting the
+/// oldest entry when inserting a new key would exceed [`MAX_SCAN_MEMO_ENTRIES`].
+fn insert_bounded_memo<K: PartialEq, V>(memo: &mut Vec<(K, V)>, key: K, value: V) {
+    if let Some((_, existing)) = memo.iter_mut().find(|(k, _)| *k == key) {
+        *existing = value;
+        return;
+    }
+    if memo.len() >= MAX_SCAN_MEMO_ENTRIES {
+        memo.remove(0);
+    }
+    memo.push((key, value));
 }
 
 /// Computes the per-partition Vortex `scan_concurrency` for `files` under
@@ -1897,6 +1921,28 @@ const fn should_admit_range_cache_writes(
     compressed_scan_bytes <= cache_limit_bytes
 }
 
+/// Returns whether `RangeCache` writes should be admitted for a scan over
+/// `files` with optional memoized `compressed_bytes` from [`OracleTableProvider::scan_size`],
+/// using `cache_limit_bytes` as the admission ceiling.
+///
+/// On a memo miss (`compressed_bytes == None`), conservatively sums each
+/// file's full on-disk `size_bytes` (an upper bound on projected compressed
+/// segment bytes) so an unsized large scan never thrashes the cache.
+#[must_use]
+fn should_admit_cache_writes_for_scan(
+    files: &[HotFileSource],
+    compressed_bytes: Option<u64>,
+    cache_limit_bytes: u64,
+) -> bool {
+    let estimated_compressed = compressed_bytes.unwrap_or_else(|| {
+        files
+            .iter()
+            .map(|file| u64::try_from(file.size_bytes).unwrap_or(u64::MAX))
+            .fold(0_u64, u64::saturating_add)
+    });
+    should_admit_range_cache_writes(estimated_compressed, cache_limit_bytes)
+}
+
 /// Strips table qualifiers from pushed filter expressions so memo keys match
 /// between logical-plan sizing (`OracleScans::collect`, which sees qualified
 /// columns) and physical planning (`TableProvider::scan`, which receives
@@ -1908,10 +1954,25 @@ fn normalize_filter_key(filters: &[Expr]) -> Vec<Expr> {
         .collect()
 }
 
+/// Returns whether `scope_filters` carries the exact same normalized
+/// conjunction-split predicates as `pushed` (i.e. no extra above-scan
+/// predicates contributed to file elimination).
+fn scope_filters_match_pushed(pushed: &[Expr], scope_filters: &[Expr]) -> bool {
+    let normalize_conjuncts = |exprs: &[Expr]| -> Vec<Expr> {
+        exprs
+            .iter()
+            .flat_map(datafusion::logical_expr::utils::split_conjunction)
+            .map(|expr| datafusion::logical_expr::expr_rewriter::unnormalize_col(expr.clone()))
+            .collect()
+    };
+    normalize_conjuncts(pushed) == normalize_conjuncts(scope_filters)
+}
+
 /// Per-file pruning result from single-pass [`OracleTableProvider::scan_size`],
 /// carried straight into [`OracleTableProvider::persisted_input`] so 0-row
 /// files are dropped before `DataSourceExec` and `max_partitions` collapses to
-/// surviving splits while preserving truthful pruning metrics.
+/// surviving splits while preserving truthful pruning metrics and per-scan
+/// `RangeCache` admission accounting.
 #[derive(Clone)]
 struct PrePrunedPlan {
     /// Files with at least one possibly matching row (or unread footer).
@@ -1922,9 +1983,10 @@ struct PrePrunedPlan {
     pruned_by_statistics: usize,
     /// Files ruled out by Bloom filters alone during sizing.
     pruned_by_bloom: usize,
-    /// Whether the scan scope carried any filter conjunct (pushed or directly
-    /// above the scan); gates `Precision::Exact` statistics exposure.
-    had_scope_filters: bool,
+    /// Persisted projected compressed segment bytes across `surviving_files`,
+    /// used by [`OracleTableProvider::persisted_input`] to decide `RangeCache`
+    /// write admission for this scan independently of other scans.
+    compressed_bytes: u64,
 }
 
 /// One scan's files as planned for its pushed filters, shared by sizing and
@@ -2032,7 +2094,6 @@ impl OracleTableProvider {
             live: live.map(std::sync::OnceLock::from).unwrap_or_default(),
             planned: std::sync::Mutex::new(Vec::new()),
             pruned: std::sync::Mutex::new(Vec::new()),
-            last_scan_compressed_bytes: std::sync::atomic::AtomicU64::new(0),
         })
     }
 }
@@ -2184,11 +2245,7 @@ impl OracleTableProvider {
             footers,
         });
         if let Ok(mut memo) = self.planned.lock() {
-            if let Some((_, existing)) = memo.iter_mut().find(|(k, _)| *k == filter_key) {
-                *existing = Arc::clone(&planned);
-            } else {
-                memo.push((filter_key, Arc::clone(&planned)));
-            }
+            insert_bounded_memo(&mut memo, filter_key, Arc::clone(&planned));
         }
         Ok(planned)
     }
@@ -2358,23 +2415,19 @@ impl OracleTableProvider {
                 }
             }
         }
-        let filter_key = normalize_filter_key(pushed);
-        let plan = PrePrunedPlan {
-            surviving_files,
-            kept_splits,
-            pruned_by_statistics,
-            pruned_by_bloom,
-            had_scope_filters: !scope.filters.is_empty(),
-        };
-        if let Ok(mut guard) = self.pruned.lock() {
-            if let Some((_, existing)) = guard.iter_mut().find(|(k, _)| *k == filter_key) {
-                *existing = plan;
-            } else {
-                guard.push((filter_key, plan));
+        if scope_filters_match_pushed(pushed, &scope.filters) {
+            let filter_key = normalize_filter_key(pushed);
+            let plan = PrePrunedPlan {
+                surviving_files,
+                kept_splits,
+                pruned_by_statistics,
+                pruned_by_bloom,
+                compressed_bytes: persisted_compressed,
+            };
+            if let Ok(mut guard) = self.pruned.lock() {
+                insert_bounded_memo(&mut guard, filter_key, plan);
             }
         }
-        self.last_scan_compressed_bytes
-            .store(persisted_compressed, std::sync::atomic::Ordering::Relaxed);
         let live = self.live.get().map_or(0, |live| {
             live.routes
                 .iter()
@@ -2450,34 +2503,30 @@ impl OracleTableProvider {
                 .map(|(_, plan)| plan.clone())
         });
         let objects = HotObjects::Warehouse(Arc::clone(&self.objects));
+        let (files, max_partitions, pruned_stats, pruned_bloom, compressed_bytes) = match pre_pruned
+        {
+            Some(pruned) => (
+                pruned.surviving_files,
+                Some(pruned.kept_splits.max(1)),
+                pruned.pruned_by_statistics,
+                pruned.pruned_by_bloom,
+                Some(pruned.compressed_bytes),
+            ),
+            None => (
+                planned.kept.clone(),
+                None,
+                planned.pre_dropped_bounds,
+                0,
+                None,
+            ),
+        };
         let cache_writes = self.objects.storage().data_cache().is_none_or(|cache| {
-            let compressed = self
-                .last_scan_compressed_bytes
-                .load(std::sync::atomic::Ordering::Relaxed);
-            should_admit_range_cache_writes(compressed, cache.limit_bytes())
+            should_admit_cache_writes_for_scan(&files, compressed_bytes, cache.limit_bytes())
         });
-        let (files, max_partitions, pruned_stats, pruned_bloom, had_scope_filters) =
-            match pre_pruned {
-                Some(pruned) => (
-                    pruned.surviving_files,
-                    Some(pruned.kept_splits.max(1)),
-                    pruned.pruned_by_statistics,
-                    pruned.pruned_by_bloom,
-                    pruned.had_scope_filters,
-                ),
-                None => (
-                    planned.kept.clone(),
-                    None,
-                    planned.pre_dropped_bounds,
-                    0,
-                    false,
-                ),
-            };
         let allow_exact = matches!(objects, HotObjects::Warehouse(_))
             && self.hot_files.is_empty()
             && !has_live_routes
             && filters.is_empty()
-            && !had_scope_filters
             && pruned_stats == 0
             && pruned_bloom == 0
             && self
@@ -5616,6 +5665,10 @@ pub(super) mod tests {
     }
 
     /// Computes aggregate plan statistics using `StatisticsContext::compute`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `StatisticsContext::compute` returns an error for `plan`.
     fn plan_stats(plan: &Arc<dyn ExecutionPlan>) -> Arc<Statistics> {
         datafusion::physical_plan::StatisticsContext::default()
             .compute(
@@ -5628,6 +5681,12 @@ pub(super) mod tests {
     /// Builds a `LoggedStore`-backed `BifrostIcebergStorage` with optional
     /// metadata cache and writes `batches` as sealed immutable Vortex objects
     /// for `file_tenants`, returning `(tempdir, storage, read_log, cached_snapshot)`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the temporary directory cannot be created, `BifrostStorage`
+    /// is not uniquely owned, any sealed Vortex object cannot be written, or
+    /// batch sizes overflow `u64`.
     fn exact_stats_fixture(
         with_metadata_cache: bool,
         batches: &[(DataTenantId, RecordBatch)],
@@ -5677,6 +5736,11 @@ pub(super) mod tests {
     }
 
     /// Builds an [`AuthorizedQueryContext`] for `tenant`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if constructing the internal test [`AuthorizedQueryContext`]
+    /// fails.
     fn exact_stats_context(tenant: DataTenantId) -> AuthorizedQueryContext {
         let principal = Principal::new(
             PrincipalId::new(uuid::Uuid::now_v7()),
@@ -5697,6 +5761,11 @@ pub(super) mod tests {
 
     /// Builds a projection-fixture `RecordBatch` with explicit `duration_ms`
     /// (nullable) and `event_time` values.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `durations` and `times` have different lengths or fail Arrow
+    /// `RecordBatch` validation against `schema`.
     fn exact_stats_batch(
         schema: &SchemaRef,
         durations: &[Option<i64>],
@@ -6315,5 +6384,361 @@ pub(super) mod tests {
             2,
             "both filter sets must remain in pruned memo"
         );
+    }
+
+    /// Two scans sharing one [`OracleTableProvider`] with identical `pushed`
+    /// filters (`[]`) and different above-scan `scope.filters` must never
+    /// pollute `self.pruned` or silently drop rows from either scan in either
+    /// visitation order.
+    ///
+    /// # Panics
+    ///
+    /// Panics if sizing or physical execution fails, or if any row is lost in
+    /// either visitation order.
+    #[tokio::test]
+    async fn pruned_memo_does_not_collide_on_above_scan_scope_filters() {
+        use datafusion::physical_plan::collect;
+
+        let tenant = DataTenantId::new_v7();
+        let table = projection_fixture_table();
+        let iceberg_provider = IcebergStaticTableProvider::try_new_from_table(table.clone())
+            .await
+            .expect("iceberg provider");
+        let write_schema = iceberg_provider.schema();
+
+        // Two files with disjoint duration_ms ranges: [10, 20] and [100, 200].
+        let batch_low = exact_stats_batch(
+            &write_schema,
+            &[Some(10), Some(20)],
+            &[1_700_000_000_000_000, 1_700_000_001_000_000],
+        );
+        let batch_high = exact_stats_batch(
+            &write_schema,
+            &[Some(100), Some(200)],
+            &[1_700_000_002_000_000, 1_700_000_003_000_000],
+        );
+        let (_dir, objects, _, snapshot) =
+            exact_stats_fixture(true, &[(tenant, batch_low), (tenant, batch_high)]);
+        let ctx = datafusion::prelude::SessionContext::new_with_config(
+            crate::resources::OracleSessionShape::for_test().session_config(),
+        );
+
+        let scope_low = crate::scan_sizing::ScanScope {
+            columns: vec!["duration_ms".to_owned()],
+            filters: vec![col("duration_ms").lt(lit(50_i64))],
+        };
+        let scope_high = crate::scan_sizing::ScanScope {
+            columns: vec!["duration_ms".to_owned()],
+            filters: vec![col("duration_ms").gt(lit(50_i64))],
+        };
+        let scope_all = crate::scan_sizing::ScanScope {
+            columns: vec!["duration_ms".to_owned()],
+            filters: Vec::new(),
+        };
+
+        let collect_durations = |batches: Vec<RecordBatch>| -> Vec<i64> {
+            let mut vals: Vec<i64> = batches
+                .iter()
+                .flat_map(|b| {
+                    let arr = b
+                        .column(0)
+                        .as_any()
+                        .downcast_ref::<Int64Array>()
+                        .expect("duration_ms");
+                    (0..arr.len()).map(|i| arr.value(i)).collect::<Vec<_>>()
+                })
+                .collect();
+            vals.sort_unstable();
+            vals
+        };
+
+        for scopes in [
+            [&scope_low, &scope_high],
+            [&scope_high, &scope_low],
+            [&scope_all, &scope_high],
+            [&scope_high, &scope_all],
+        ] {
+            let provider = OracleTableProvider::try_new(OracleTableInputs {
+                table: table.clone(),
+                cached_snapshot: Some(Arc::clone(&snapshot)),
+                objects: Arc::clone(&objects),
+                hot_files: Vec::new(),
+                context: exact_stats_context(tenant),
+                table_name: "bifrost.traces.spans".to_owned(),
+                live: None,
+            })
+            .await
+            .expect("provider");
+
+            for scope in scopes {
+                let _ = provider
+                    .scan_size(&ctx.state(), &[], scope)
+                    .await
+                    .expect("scan_size");
+            }
+
+            // Physical scan with `filters = []` must see all 4 rows from both
+            // files, regardless of which above-scan scope filter ran last.
+            let plan = provider
+                .scan(&ctx.state(), Some(&[1]), &[], None)
+                .await
+                .expect("physical scan");
+            let batches = collect(plan, ctx.task_ctx()).await.expect("collect");
+            assert_eq!(
+                collect_durations(batches),
+                vec![10, 20, 100, 200],
+                "above-scan scope predicates must never drop rows from another scan sharing pushed=[]"
+            );
+        }
+    }
+
+    /// Exceeding [`MAX_SCAN_MEMO_ENTRIES`] with distinct pushed filter sets
+    /// keeps both `planned` and `pruned` memos bounded and recomputes evicted
+    /// entries cleanly on a miss.
+    ///
+    /// # Panics
+    ///
+    /// Panics if either memo exceeds [`MAX_SCAN_MEMO_ENTRIES`] or if scanning
+    /// an evicted or retained filter returns wrong results.
+    #[tokio::test]
+    async fn scan_memos_stay_bounded_and_recompute_cleanly_on_eviction() {
+        use datafusion::physical_plan::collect;
+
+        let tenant = DataTenantId::new_v7();
+        let table = projection_fixture_table();
+        let iceberg_provider = IcebergStaticTableProvider::try_new_from_table(table.clone())
+            .await
+            .expect("iceberg provider");
+        let write_schema = iceberg_provider.schema();
+
+        let durations: Vec<Option<i64>> = (0..16).map(Some).collect();
+        let times: Vec<i64> = (0..16).map(|i| 1_700_000_000_000_000 + i).collect();
+        let batch = exact_stats_batch(&write_schema, &durations, &times);
+        let (_dir, objects, _, snapshot) = exact_stats_fixture(true, &[(tenant, batch)]);
+
+        let provider = OracleTableProvider::try_new(OracleTableInputs {
+            table,
+            cached_snapshot: Some(snapshot),
+            objects,
+            hot_files: Vec::new(),
+            context: exact_stats_context(tenant),
+            table_name: "bifrost.traces.spans".to_owned(),
+            live: None,
+        })
+        .await
+        .expect("provider");
+        let ctx = datafusion::prelude::SessionContext::new_with_config(
+            crate::resources::OracleSessionShape::for_test().session_config(),
+        );
+
+        let total_filters = MAX_SCAN_MEMO_ENTRIES + 4;
+        for idx in 0..total_filters {
+            let filter = vec![col("duration_ms").eq(lit(i64::try_from(idx).expect("idx")))];
+            let scope = crate::scan_sizing::ScanScope {
+                columns: vec!["duration_ms".to_owned()],
+                filters: filter.clone(),
+            };
+            let _ = provider
+                .scan_size(&ctx.state(), &filter, &scope)
+                .await
+                .expect("scan_size");
+            assert!(
+                provider.planned.lock().expect("planned").len() <= MAX_SCAN_MEMO_ENTRIES,
+                "planned memo must never exceed MAX_SCAN_MEMO_ENTRIES"
+            );
+            assert!(
+                provider.pruned.lock().expect("pruned").len() <= MAX_SCAN_MEMO_ENTRIES,
+                "pruned memo must never exceed MAX_SCAN_MEMO_ENTRIES"
+            );
+        }
+        assert_eq!(
+            provider.planned.lock().expect("planned").len(),
+            MAX_SCAN_MEMO_ENTRIES
+        );
+        assert_eq!(
+            provider.pruned.lock().expect("pruned").len(),
+            MAX_SCAN_MEMO_ENTRIES
+        );
+
+        // First filter was evicted; scanning it must recompute cleanly and
+        // still keep the memo bounded.
+        let evicted_filter = vec![col("duration_ms").eq(lit(0_i64))];
+        let evicted_plan = provider
+            .scan(&ctx.state(), Some(&[1]), &evicted_filter, None)
+            .await
+            .expect("evicted scan");
+        let evicted_rows: usize = collect(evicted_plan, ctx.task_ctx())
+            .await
+            .expect("collect evicted")
+            .iter()
+            .map(RecordBatch::num_rows)
+            .sum();
+        assert!(
+            evicted_rows >= 1,
+            "evicted scan must recompute and read file"
+        );
+        assert!(
+            provider.planned.lock().expect("planned").len() <= MAX_SCAN_MEMO_ENTRIES,
+            "recomputation after eviction must remain bounded"
+        );
+
+        // Most recent filter was retained; scanning it must also succeed.
+        let retained_filter =
+            vec![col("duration_ms").eq(lit(i64::try_from(total_filters - 1).expect("last idx")))];
+        let retained_plan = provider
+            .scan(&ctx.state(), Some(&[1]), &retained_filter, None)
+            .await
+            .expect("retained scan");
+        let retained_rows: usize = collect(retained_plan, ctx.task_ctx())
+            .await
+            .expect("collect retained")
+            .iter()
+            .map(RecordBatch::num_rows)
+            .sum();
+        assert!(retained_rows >= 1, "retained scan must read file");
+    }
+
+    /// `RangeCache` write admission uses each scan's own memoized
+    /// `compressed_bytes` regardless of sizing/planning order, and falls back
+    /// conservatively to total on-disk `size_bytes` on a memo miss.
+    ///
+    /// # Panics
+    ///
+    /// Panics if fixture construction fails or if either scan's cache-write
+    /// admission decision depends on the other scan's order.
+    #[tokio::test]
+    async fn range_cache_admission_uses_per_scan_compressed_bytes_regardless_of_order() {
+        let tenant = DataTenantId::new_v7();
+        let table = projection_fixture_table();
+        let iceberg_provider = IcebergStaticTableProvider::try_new_from_table(table.clone())
+            .await
+            .expect("iceberg provider");
+        let write_schema = iceberg_provider.schema();
+
+        // Small file: 2 rows with tiny constant payload, duration_ms = 10.
+        let small_batch = exact_stats_batch(
+            &write_schema,
+            &[Some(10), Some(10)],
+            &[1_700_000_000_000_000, 1_700_000_001_000_000],
+        );
+
+        // Large file: 512 rows with high-entropy 256-byte payloads, duration_ms = 200.
+        let mut state: u64 = 0x517c_c1b7_2722_0a95;
+        let mut next_ascii = || -> char {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            let idx = u8::try_from((state >> 56) % 26).expect("mod 26");
+            (b'a' + idx) as char
+        };
+        let n = 512_usize;
+        let large_payloads: Vec<String> = (0..n)
+            .map(|_| (0..256).map(|_| next_ascii()).collect())
+            .collect();
+        let large_statuses: Vec<&str> = (0..n).map(|_| "STATUS_CODE_OK").collect();
+        let large_durations: Vec<Option<i64>> = (0..n).map(|_| Some(200)).collect();
+        let large_times: Vec<i64> = (0..n)
+            .map(|i| 1_700_000_010_000_000 + i64::try_from(i).expect("i"))
+            .collect();
+        let large_batch = RecordBatch::try_new(
+            Arc::clone(&write_schema),
+            vec![
+                Arc::new(StringArray::from(large_payloads)) as ArrayRef,
+                Arc::new(Int64Array::from(large_durations)) as ArrayRef,
+                Arc::new(StringArray::from(large_statuses)) as ArrayRef,
+                Arc::new(TimestampMicrosecondArray::from(large_times).with_timezone("+00:00"))
+                    as ArrayRef,
+            ],
+        )
+        .expect("large batch");
+
+        let (_dir, objects, _, snapshot) =
+            exact_stats_fixture(true, &[(tenant, small_batch), (tenant, large_batch)]);
+        let ctx = datafusion::prelude::SessionContext::new_with_config(
+            crate::resources::OracleSessionShape::for_test().session_config(),
+        );
+
+        let small_filter = vec![col("duration_ms").eq(lit(10_i64))];
+        let large_filter = vec![col("duration_ms").eq(lit(200_i64))];
+        let small_scope = crate::scan_sizing::ScanScope {
+            columns: vec!["unused_payload".to_owned(), "duration_ms".to_owned()],
+            filters: small_filter.clone(),
+        };
+        let large_scope = crate::scan_sizing::ScanScope {
+            columns: vec!["unused_payload".to_owned(), "duration_ms".to_owned()],
+            filters: large_filter.clone(),
+        };
+
+        for order in [
+            [(&large_filter, &large_scope), (&small_filter, &small_scope)],
+            [(&small_filter, &small_scope), (&large_filter, &large_scope)],
+        ] {
+            let provider = OracleTableProvider::try_new(OracleTableInputs {
+                table: table.clone(),
+                cached_snapshot: Some(Arc::clone(&snapshot)),
+                objects: Arc::clone(&objects),
+                hot_files: Vec::new(),
+                context: exact_stats_context(tenant),
+                table_name: "bifrost.traces.spans".to_owned(),
+                live: None,
+            })
+            .await
+            .expect("provider");
+
+            for (filter, scope) in order {
+                let _ = provider
+                    .scan_size(&ctx.state(), filter, scope)
+                    .await
+                    .expect("scan_size");
+            }
+
+            let small_key = normalize_filter_key(&small_filter);
+            let large_key = normalize_filter_key(&large_filter);
+            let (small_plan, large_plan) = {
+                let guard = provider.pruned.lock().expect("pruned");
+                let s = guard
+                    .iter()
+                    .find(|(k, _)| *k == small_key)
+                    .expect("small plan")
+                    .1
+                    .clone();
+                let l = guard
+                    .iter()
+                    .find(|(k, _)| *k == large_key)
+                    .expect("large plan")
+                    .1
+                    .clone();
+                (s, l)
+            };
+
+            assert!(
+                small_plan.compressed_bytes < large_plan.compressed_bytes,
+                "small scan ({}) must have fewer compressed bytes than large scan ({})",
+                small_plan.compressed_bytes,
+                large_plan.compressed_bytes
+            );
+            let ceiling = u64::midpoint(small_plan.compressed_bytes, large_plan.compressed_bytes);
+            assert!(
+                should_admit_cache_writes_for_scan(
+                    &small_plan.surviving_files,
+                    Some(small_plan.compressed_bytes),
+                    ceiling,
+                ),
+                "small scan below ceiling must admit cache writes regardless of sizing order"
+            );
+            assert!(
+                !should_admit_cache_writes_for_scan(
+                    &large_plan.surviving_files,
+                    Some(large_plan.compressed_bytes),
+                    ceiling,
+                ),
+                "large scan above ceiling must reject cache writes regardless of sizing order"
+            );
+            // Conservative memo-miss policy: sums full on-disk size_bytes.
+            assert!(
+                !should_admit_cache_writes_for_scan(&large_plan.surviving_files, None, ceiling),
+                "memo miss on large files must conservatively reject cache writes"
+            );
+        }
     }
 }

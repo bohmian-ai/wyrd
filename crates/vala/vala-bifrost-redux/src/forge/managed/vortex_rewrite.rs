@@ -1,16 +1,31 @@
-//! Streaming Vortex merge-sort rewrite for Forge managed compaction.
+//! Streaming Vortex sort-and-rewrite pipeline for Forge managed compaction.
 //!
 //! `iceberg-compaction-core` reads and writes Parquet exclusively. When a
-//! planned compaction group consists of Vortex data files (with no delete
-//! files), this module streams every input object through `table.file_io()`
-//! with tenant-seal verification, preserves Iceberg v3 row lineage (`_row_id`
-//! and `_last_updated_sequence_number`), sorts globally by the selected
-//! Iceberg sort order through `DataFusion`'s `SortExec` under the attempt's
-//! governed [`ManagedExecutionContext`] runtime (sharing Forge's memory pool
-//! and charged `forge-spill` disk manager), fans out by computed partition
-//! values under the selected output partition spec, and streams rolling
-//! target-sized `.vortex` outputs through [`BifrostVortexWriter`] using the
-//! exact [`super::identity::ForgeOutputIdentity`] path grammar.
+//! planned compaction group consists of Vortex data files (including any
+//! attached position and equality delete files), this module streams every
+//! input object through `table.file_io()` with tenant-seal verification,
+//! preserves Iceberg v3 row lineage (`_row_id` and
+//! `_last_updated_sequence_number`), applies per-file position and equality
+//! deletes, sorts by the selected Iceberg sort order through `DataFusion`'s
+//! `SortExec` under the attempt's governed [`ManagedExecutionContext`] runtime
+//! (sharing Forge's memory pool and charged `forge-spill` disk manager), fans
+//! out by computed partition values under the selected output partition spec,
+//! and streams rolling target-sized `.vortex` outputs through
+//! [`BifrostVortexWriter`] using the exact
+//! [`super::identity::ForgeOutputIdentity`] path grammar.
+//!
+//! Single-writer plans merge-sort globally across all scan partitions.
+//! Multi-writer plans (bounded strictly by the plan's admitted
+//! `recommended_executor_parallelism`) sort each writer shard independently so
+//! every emitted `.vortex` file is sorted by the Iceberg sort order while
+//! key ranges across sibling output files may overlap and output completion
+//! order is unspecified.
+//!
+//! On cancellation or sibling failure, workers stop accepting new sealed
+//! outputs, close their receiver channel to unblock encoding threads, and
+//! drain already-started uploads to completion so no multipart upload is
+//! abandoned on drop. Every opened object path is recorded in the attempt
+//! ledger before storage I/O so retries safely reclaim partial outputs.
 
 use std::collections::HashMap;
 use std::fmt;
@@ -113,11 +128,21 @@ const SMALL_TARGET_THRESHOLD_BYTES: u64 = 1024 * 1024;
 /// used to prevent single-batch target-size overshoot.
 const MEDIUM_TARGET_THRESHOLD_BYTES: u64 = 64 * 1024 * 1024;
 
-/// Test-only high-water mark of simultaneously open partition writers observed
-/// by [`rewrite_vortex_plan`].
+/// Test-only per-rewrite instrumentation tracking admitted scan/writer fanout
+/// and simultaneous open partition writers without sharing global state across
+/// concurrent tests.
 #[cfg(test)]
-static PEAK_OPEN_PARTITION_WRITERS: std::sync::atomic::AtomicUsize =
-    std::sync::atomic::AtomicUsize::new(0);
+#[derive(Default, Debug)]
+struct VortexRewriteTestMetrics {
+    /// Number of `DataFusion` scan partitions scheduled for this rewrite.
+    scan_partitions: std::sync::atomic::AtomicUsize,
+    /// Number of parallel Vortex writer workers scheduled for this rewrite.
+    writer_workers: std::sync::atomic::AtomicUsize,
+    /// Currently open partition writers across all workers in this rewrite.
+    active_open_writers: std::sync::atomic::AtomicUsize,
+    /// Peak simultaneously open partition writers observed during this rewrite.
+    peak_open_writers: std::sync::atomic::AtomicUsize,
+}
 
 /// Returns whether every data file in `plan` is a Vortex object so
 /// [`rewrite_vortex_plan`] owns the rewrite (including any attached position
@@ -153,10 +178,28 @@ pub(super) struct VortexRewriteParams<'a> {
 }
 
 /// Executes one Vortex compaction plan by streaming input files through
-/// tenant-verified Vortex reads, preserving v3 row lineage, globally sorting
-/// by the selected Iceberg sort order under Forge's governed `DataFusion`
+/// tenant-verified Vortex reads, preserving v3 row lineage, applying per-file
+/// position and equality deletes, sorting under Forge's governed `DataFusion`
 /// runtime, fanning out by computed partition values under the selected output
 /// partition spec, and streaming rolling target-sized `.vortex` outputs.
+///
+/// Scan and writer fanout are strictly bounded by
+/// `params.plan.recommended_executor_parallelism().clamp(1, MAX_OPEN_PARTITION_WRITERS)`
+/// so execution never exceeds the parallelism reserved by Forge's admission
+/// queue. Single-writer plans merge-sort globally across scan partitions;
+/// multi-writer plans sort each independent writer shard so every output file
+/// is individually sorted by the Iceberg sort order (sibling file key ranges
+/// may overlap) and output files complete in unspecified order.
+///
+/// # Cancellation, Partial Progress, and Retry
+///
+/// Cancellation is cooperative via `params.context.cancellation()`. When
+/// cancelled or when any worker fails, workers stop accepting new sealed
+/// outputs, close their channel to unblock blocking encoders, drain any
+/// already-started uploads cleanly to completion (avoiding abandoned multipart
+/// uploads), and drop all local spill files. Every object path is recorded in
+/// the attempt ledger before storage I/O so unsettled partial outputs remain
+/// reclaimable by orphan GC on retry.
 ///
 /// # Errors
 ///
@@ -167,6 +210,21 @@ pub(super) struct VortexRewriteParams<'a> {
 /// [`ForgeOutputIdentity::validate`].
 pub(super) async fn rewrite_vortex_plan(
     params: VortexRewriteParams<'_>,
+) -> Result<Vec<DataFile>, ForgeError> {
+    rewrite_vortex_plan_inner(
+        params,
+        #[cfg(test)]
+        None,
+    )
+    .await
+}
+
+/// Internal implementation of [`rewrite_vortex_plan`] accepting optional
+/// test-owned per-rewrite metrics so concurrent tests never share global
+/// counters.
+async fn rewrite_vortex_plan_inner(
+    params: VortexRewriteParams<'_>,
+    #[cfg(test)] test_metrics: Option<Arc<VortexRewriteTestMetrics>>,
 ) -> Result<Vec<DataFile>, ForgeError> {
     let ledger = params.context.ledger();
     let attempt_key = AttemptId::from_uuid(params.attempt_id);
@@ -227,11 +285,19 @@ pub(super) async fn rewrite_vortex_plan(
                         .collect()
                 })
                 .unwrap_or_default();
-            let eq_deletes: Vec<EqualityDeleteSet> = plan_deletes
-                .equality_deletes
+            let mut seen_eq_paths = std::collections::HashSet::new();
+            let eq_deletes: Vec<EqualityDeleteSet> = task
+                .deletes
                 .iter()
-                .filter(|eq| eq.sequence_number > data_seq)
-                .cloned()
+                .filter(|del| del.file_type == iceberg::spec::DataContentType::EqualityDeletes)
+                .filter(|del| seen_eq_paths.insert(del.file_path.as_str()))
+                .filter_map(|del| {
+                    plan_deletes
+                        .equality_deletes
+                        .get(&del.file_path)
+                        .filter(|eq| eq.sequence_number > data_seq)
+                        .cloned()
+                })
                 .collect();
             VortexInputTask {
                 path: task.data_file_path.clone(),
@@ -245,10 +311,11 @@ pub(super) async fn rewrite_vortex_plan(
         .collect();
 
     let runtime_env = params.context.runtime_env();
-    let host_cpus = std::thread::available_parallelism()
-        .map_or(4, std::num::NonZeroUsize::get)
+    let admitted_parallelism = params
+        .plan
+        .recommended_executor_parallelism()
         .clamp(1, MAX_OPEN_PARTITION_WRITERS);
-    let scan_partitions = host_cpus.min(input_tasks.len().max(1)).max(1);
+    let scan_partitions = admitted_parallelism.min(input_tasks.len().max(1)).max(1);
 
     let plan_input_bytes: u64 = params
         .plan
@@ -266,9 +333,9 @@ pub(super) async fn rewrite_vortex_plan(
             &params.plan.file_group.data_files,
             &output_partition_spec,
         ) {
-            host_cpus
+            admitted_parallelism
         } else {
-            (host_cpus / 4).clamp(1, 4)
+            (admitted_parallelism / 4).clamp(1, 4)
         };
         scan_partitions
             .min(expected_outputs)
@@ -278,6 +345,16 @@ pub(super) async fn rewrite_vortex_plan(
         1
     };
     let per_writer_open_cap = (MAX_OPEN_PARTITION_WRITERS / writer_parallelism).max(1);
+
+    #[cfg(test)]
+    if let Some(metrics) = &test_metrics {
+        metrics
+            .scan_partitions
+            .store(scan_partitions, Ordering::Relaxed);
+        metrics
+            .writer_workers
+            .store(writer_parallelism, Ordering::Relaxed);
+    }
 
     let session_config = SessionConfig::new().with_target_partitions(scan_partitions);
     let session_ctx = SessionContext::new_with_config_rt(session_config, Arc::clone(&runtime_env));
@@ -347,8 +424,6 @@ pub(super) async fn rewrite_vortex_plan(
     )
     .is_inert();
     let shared_variant_layout: Arc<Mutex<Option<VariantLayout>>> = Arc::new(Mutex::new(None));
-    #[cfg(test)]
-    let active_open_writers = Arc::new(std::sync::atomic::AtomicUsize::new(0));
 
     let writer_row_block_size = (params.policy.row_group_target_bytes
         < SMALL_TARGET_THRESHOLD_BYTES
@@ -395,7 +470,7 @@ pub(super) async fn rewrite_vortex_plan(
             needs_variant_shredding,
             shared_variant_layout: Arc::clone(&shared_variant_layout),
             #[cfg(test)]
-            active_open_writers: Arc::clone(&active_open_writers),
+            test_metrics: test_metrics.clone(),
         };
         worker_futs.push(run_vortex_writer_worker(
             stream,
@@ -494,13 +569,21 @@ struct VortexWriterWorkerConfig {
     needs_variant_shredding: bool,
     /// Shared sampled Variant shredding layout across all workers in the plan.
     shared_variant_layout: Arc<Mutex<Option<VariantLayout>>>,
-    /// Test-only counter of live open partition writers across all workers.
+    /// Optional test-owned per-rewrite metrics for active/peak open writers.
     #[cfg(test)]
-    active_open_writers: Arc<std::sync::atomic::AtomicUsize>,
+    test_metrics: Option<Arc<VortexRewriteTestMetrics>>,
 }
 
 /// Drives one partition stream through a dedicated blocking [`BifrostVortexWriter`]
 /// thread and bounded concurrent streaming uploads.
+///
+/// # Cancellation and Partial Progress
+///
+/// Cancellation or any sibling upload/encoding error cancels the worker's
+/// shared token, stops accepting new sealed outputs, closes `sealed_rx` to
+/// unblock the blocking encoder thread, and drains every already-started
+/// upload future to completion so no multipart upload is dropped mid-flight.
+/// All temporary spill files are released before this function returns.
 ///
 /// # Errors
 ///
@@ -527,9 +610,13 @@ async fn run_vortex_writer_worker(
         let mut local_variant_layout: Option<VariantLayout> = None;
 
         #[cfg(test)]
-        let decrement_open = |active: &std::sync::atomic::AtomicUsize, count: usize| {
-            if count > 0 {
-                active.fetch_sub(count, Ordering::Relaxed);
+        let decrement_open = |metrics: &Option<Arc<VortexRewriteTestMetrics>>, count: usize| {
+            if count > 0
+                && let Some(metrics) = metrics
+            {
+                metrics
+                    .active_open_writers
+                    .fetch_sub(count, Ordering::Relaxed);
             }
         };
 
@@ -575,7 +662,7 @@ async fn run_vortex_writer_worker(
         while let Some(batch) = batch_rx.blocking_recv() {
             if cfg.cancel.is_cancelled() {
                 #[cfg(test)]
-                decrement_open(&cfg.active_open_writers, open_writers.len());
+                decrement_open(&cfg.test_metrics, open_writers.len());
                 return;
             }
             if cfg.needs_variant_shredding && local_variant_layout.is_none() {
@@ -596,7 +683,7 @@ async fn run_vortex_writer_worker(
                     if let Err(error) = sampler.offer(&batch, &strata, 0) {
                         drop(guard);
                         #[cfg(test)]
-                        decrement_open(&cfg.active_open_writers, open_writers.len());
+                        decrement_open(&cfg.test_metrics, open_writers.len());
                         let _ = sealed_tx.blocking_send(Err(catalog_unexpected(format!(
                             "sample Forge Vortex variant layout: {error}"
                         ))));
@@ -612,7 +699,7 @@ async fn run_vortex_writer_worker(
             while offset < batch.num_rows() {
                 if cfg.cancel.is_cancelled() {
                     #[cfg(test)]
-                    decrement_open(&cfg.active_open_writers, open_writers.len());
+                    decrement_open(&cfg.test_metrics, open_writers.len());
                     return;
                 }
                 let len = (batch.num_rows() - offset).min(sub_rows);
@@ -631,7 +718,7 @@ async fn run_vortex_writer_worker(
                             .collect(),
                         Err(error) => {
                             #[cfg(test)]
-                            decrement_open(&cfg.active_open_writers, open_writers.len());
+                            decrement_open(&cfg.test_metrics, open_writers.len());
                             let _ = sealed_tx.blocking_send(Err(ForgeError::Catalog(error)));
                             return;
                         }
@@ -642,7 +729,7 @@ async fn run_vortex_writer_worker(
                 for (partition_struct, part_slice) in partitioned_slices {
                     if cfg.cancel.is_cancelled() {
                         #[cfg(test)]
-                        decrement_open(&cfg.active_open_writers, open_writers.len());
+                        decrement_open(&cfg.test_metrics, open_writers.len());
                         return;
                     }
                     if part_slice.num_rows() == 0 {
@@ -653,7 +740,7 @@ async fn run_vortex_writer_worker(
                             Ok(shredded) => shredded,
                             Err(error) => {
                                 #[cfg(test)]
-                                decrement_open(&cfg.active_open_writers, open_writers.len());
+                                decrement_open(&cfg.test_metrics, open_writers.len());
                                 let _ = sealed_tx.blocking_send(Err(catalog_unexpected(format!(
                                     "shred Forge Vortex variant batch: {error}"
                                 ))));
@@ -695,12 +782,12 @@ async fn run_vortex_writer_worker(
                             .remove(&partition_struct)
                             .expect("invariant: checked writer exists for partition");
                         #[cfg(test)]
-                        decrement_open(&cfg.active_open_writers, 1);
+                        decrement_open(&cfg.test_metrics, 1);
                         let sealed = seal_one(finished, RollingCloseReason::Threshold);
                         let is_err = sealed.is_err();
                         if sealed_tx.blocking_send(sealed).is_err() || is_err {
                             #[cfg(test)]
-                            decrement_open(&cfg.active_open_writers, open_writers.len());
+                            decrement_open(&cfg.test_metrics, open_writers.len());
                             return;
                         }
                     }
@@ -713,12 +800,12 @@ async fn run_vortex_writer_worker(
                                 .remove(&evict_key)
                                 .expect("invariant: selected eviction key exists");
                             #[cfg(test)]
-                            decrement_open(&cfg.active_open_writers, 1);
+                            decrement_open(&cfg.test_metrics, 1);
                             let sealed = seal_one(evicted, RollingCloseReason::Threshold);
                             let is_err = sealed.is_err();
                             if sealed_tx.blocking_send(sealed).is_err() || is_err {
                                 #[cfg(test)]
-                                decrement_open(&cfg.active_open_writers, open_writers.len());
+                                decrement_open(&cfg.test_metrics, open_writers.len());
                                 return;
                             }
                         }
@@ -742,7 +829,7 @@ async fn run_vortex_writer_worker(
                             cfg.table_version,
                         ) {
                             #[cfg(test)]
-                            decrement_open(&cfg.active_open_writers, open_writers.len());
+                            decrement_open(&cfg.test_metrics, open_writers.len());
                             let _ = sealed_tx.blocking_send(Err(error));
                             return;
                         }
@@ -763,16 +850,17 @@ async fn run_vortex_writer_worker(
                             Ok(opened) => opened,
                             Err(error) => {
                                 #[cfg(test)]
-                                decrement_open(&cfg.active_open_writers, open_writers.len());
+                                decrement_open(&cfg.test_metrics, open_writers.len());
                                 let _ = sealed_tx.blocking_send(Err(error));
                                 return;
                             }
                         };
                         open_writers.insert(partition_struct.clone(), opened);
                         #[cfg(test)]
-                        {
-                            let live = cfg.active_open_writers.fetch_add(1, Ordering::Relaxed) + 1;
-                            PEAK_OPEN_PARTITION_WRITERS.fetch_max(live, Ordering::Relaxed);
+                        if let Some(metrics) = &cfg.test_metrics {
+                            let live =
+                                metrics.active_open_writers.fetch_add(1, Ordering::Relaxed) + 1;
+                            metrics.peak_open_writers.fetch_max(live, Ordering::Relaxed);
                         }
                     }
 
@@ -781,7 +869,7 @@ async fn run_vortex_writer_worker(
                         .expect("invariant: writer opened above for partition");
                     if let Err(error) = writer_state.write_batch(&slice) {
                         #[cfg(test)]
-                        decrement_open(&cfg.active_open_writers, open_writers.len());
+                        decrement_open(&cfg.test_metrics, open_writers.len());
                         let _ = sealed_tx.blocking_send(Err(error));
                         return;
                     }
@@ -795,16 +883,16 @@ async fn run_vortex_writer_worker(
         while let Some(finished) = remaining.pop() {
             if cfg.cancel.is_cancelled() {
                 #[cfg(test)]
-                decrement_open(&cfg.active_open_writers, remaining.len() + 1);
+                decrement_open(&cfg.test_metrics, remaining.len() + 1);
                 return;
             }
             #[cfg(test)]
-            decrement_open(&cfg.active_open_writers, 1);
+            decrement_open(&cfg.test_metrics, 1);
             let sealed = seal_one(finished, RollingCloseReason::Final);
             let is_err = sealed.is_err();
             if sealed_tx.blocking_send(sealed).is_err() || is_err {
                 #[cfg(test)]
-                decrement_open(&cfg.active_open_writers, remaining.len());
+                decrement_open(&cfg.test_metrics, remaining.len());
                 return;
             }
         }
@@ -887,6 +975,7 @@ async fn run_vortex_writer_worker(
                                     bridge,
                                     forge_root,
                                     target_schema,
+                                    &upload_cancel,
                                 ));
                             }
                             Some(Err(error)) => {
@@ -914,6 +1003,7 @@ async fn run_vortex_writer_worker(
                             bridge,
                             forge_root,
                             target_schema,
+                            &upload_cancel,
                         ));
                     }
                     Some(Err(error)) => {
@@ -947,11 +1037,19 @@ async fn run_vortex_writer_worker(
                 }
             }
         }
-        // Drop in-flight upload futures (and any held spill files) and close
-        // `sealed_rx` before joining `writer_task` so a blocked `blocking_send`
-        // unblocks immediately on cancellation or upload failure.
-        drop(in_flight);
+        // Close `sealed_rx` first to stop accepting new sealed files and
+        // immediately unblock `writer_task` if it is waiting in
+        // `blocking_send`, then drain every already-started upload future to
+        // completion so no open multipart upload is abandoned on drop.
         drop(sealed_rx);
+        while let Some(upload_res) = in_flight.next().await {
+            if let Err(error) = upload_res
+                && result.is_ok()
+                && !matches!(error, ForgeError::Shutdown)
+            {
+                result = Err(error);
+            }
+        }
         result.map(|()| (output_files, total_output_bytes))
     };
 
@@ -1167,18 +1265,28 @@ fn select_partition_to_evict(open_writers: &HashMap<Struct, OpenVortexOutput>) -
 /// open and close events through `bridge`, and constructs the Iceberg
 /// [`DataFile`].
 ///
+/// # Cancellation and Multipart Lifecycle
+///
+/// Cancellation is checked before opening the destination writer so queued
+/// uploads exit immediately with [`ForgeError::Shutdown`] without starting
+/// storage I/O. Once `output.writer().await` succeeds, every chunk is written
+/// and `writer.close().await` is awaited before returning so multipart uploads
+/// never leak uncommitted parts on drop; the attempt ledger already recorded
+/// the path via `OutputOpened`, keeping the object reclaimable on retry.
+///
 /// # Errors
 ///
 /// Returns [`ForgeError::Invariant`] if `output_path` fails
 /// [`ForgeOutputIdentity::validate`], [`ForgeError::Shutdown`] if cancelled
-/// mid-stream, or [`ForgeError::Catalog`] if reading the spill stream,
-/// uploading, or constructing the [`DataFile`] fails.
+/// before opening or after closing, or [`ForgeError::Catalog`] if reading the
+/// spill stream, uploading, or constructing the [`DataFile`] fails.
 async fn upload_sealed_vortex(
     sealed: SealedVortexTemp,
     params: &VortexRewriteParams<'_>,
     bridge: &RollingObserverBridge,
     forge_root: &str,
     target_schema: &Schema,
+    cancel: &CancellationToken,
 ) -> Result<(DataFile, u64), ForgeError> {
     let SealedVortexTemp {
         output_path,
@@ -1196,7 +1304,7 @@ async fn upload_sealed_vortex(
         params.policy.table_version,
     )?;
 
-    if params.context.is_cancelled() {
+    if cancel.is_cancelled() || params.context.is_cancelled() {
         return Err(ForgeError::Shutdown);
     }
 
@@ -1236,7 +1344,7 @@ async fn upload_sealed_vortex(
         output_files: Some(1),
     });
 
-    if params.context.is_cancelled() {
+    if cancel.is_cancelled() || params.context.is_cancelled() {
         return Err(ForgeError::Shutdown);
     }
 
@@ -1363,15 +1471,14 @@ fn build_output_path(
     }
 }
 
-/// One input Vortex file and the manifest row-lineage metadata needed to
-/// synthesize inherited Iceberg v3 `_row_id` and
-/// `_last_updated_sequence_number` values.
 /// Pre-loaded Iceberg position and equality delete sets for one compaction plan.
 struct PlanDeletes {
     /// Target data file path -> list of `(delete_sequence_number, row_position)`.
     position_deletes: HashMap<String, Vec<(i64, i64)>>,
-    /// Equality delete sets keyed against columns of `physical_schema`.
-    equality_deletes: Vec<EqualityDeleteSet>,
+    /// Equality delete file path -> materialized equality delete set keyed
+    /// against columns of `physical_schema`. Each data task attaches only the
+    /// entries referenced by its own `deletes` list.
+    equality_deletes: HashMap<String, EqualityDeleteSet>,
 }
 
 /// One Iceberg equality-delete file materialized as `arrow::row` encoded keys
@@ -1459,8 +1566,11 @@ async fn load_plan_deletes(
         }
     }
 
-    let mut equality_deletes = Vec::with_capacity(plan.file_group.equality_delete_files.len());
+    let mut equality_deletes = HashMap::with_capacity(plan.file_group.equality_delete_files.len());
     for del_task in &plan.file_group.equality_delete_files {
+        if equality_deletes.contains_key(&del_task.data_file_path) {
+            continue;
+        }
         let delete_seq = del_task
             .data_sequence_number
             .unwrap_or(del_task.sequence_number);
@@ -1523,12 +1633,15 @@ async fn load_plan_deletes(
             }
         }
         if !deleted_rows.is_empty() {
-            equality_deletes.push(EqualityDeleteSet {
-                sequence_number: delete_seq,
-                key_indices,
-                key_fields,
-                deleted_rows: Arc::new(deleted_rows),
-            });
+            equality_deletes.insert(
+                del_task.data_file_path.clone(),
+                EqualityDeleteSet {
+                    sequence_number: delete_seq,
+                    key_indices,
+                    key_fields,
+                    deleted_rows: Arc::new(deleted_rows),
+                },
+            );
         }
     }
 
@@ -1731,7 +1844,7 @@ fn shard_input_tasks(
     for (_, task) in indexed {
         let target = (0..bucket_count)
             .min_by_key(|&idx| (bucket_bytes[idx], buckets[idx].len()))
-            .expect("invariant: bucket_count >= 1");
+            .unwrap_or(0);
         bucket_bytes[target] = bucket_bytes[target].saturating_add(task.size);
         buckets[target].push(task);
     }
@@ -1963,28 +2076,283 @@ fn vortex_array_to_batch(
         .map_err(Into::into)
 }
 
+/// Precomputed recursive value-alignment plan matching nested Iceberg fields
+/// strictly by `PARQUET:field_id` rather than Arrow field name or ordinal
+/// position.
+enum ArrayAlignmentPlan {
+    /// Source and target Arrow `DataType`s (including nested field IDs, names,
+    /// types, and nullability) already match identically; zero-copy clone.
+    Copy,
+    /// Leaf or non-nested type conversion delegated to `arrow::compute::cast`.
+    Cast {
+        /// Target Arrow data type to cast into.
+        target_type: DataType,
+    },
+    /// Recursive Iceberg field-ID alignment for `DataType::Struct`.
+    Struct {
+        /// Target Arrow child fields in output order.
+        target_fields: arrow::datatypes::Fields,
+        /// Per-target-child alignment step.
+        children: Vec<StructChildAlignment>,
+    },
+    /// Recursive alignment for `DataType::List`.
+    List {
+        /// Target element field metadata and type.
+        target_field: arrow::datatypes::FieldRef,
+        /// Alignment plan for list element values.
+        element: Box<ArrayAlignmentPlan>,
+    },
+    /// Recursive alignment for `DataType::LargeList`.
+    LargeList {
+        /// Target element field metadata and type.
+        target_field: arrow::datatypes::FieldRef,
+        /// Alignment plan for large-list element values.
+        element: Box<ArrayAlignmentPlan>,
+    },
+    /// Recursive alignment for `DataType::FixedSizeList`.
+    FixedSizeList {
+        /// Target element field metadata and type.
+        target_field: arrow::datatypes::FieldRef,
+        /// Fixed element count per list entry.
+        size: i32,
+        /// Alignment plan for fixed-size list element values.
+        element: Box<ArrayAlignmentPlan>,
+    },
+    /// Recursive alignment for `DataType::Map`.
+    Map {
+        /// Target entries struct field metadata and type.
+        target_entries_field: arrow::datatypes::FieldRef,
+        /// Whether map keys are declared ordered.
+        ordered: bool,
+        /// Alignment plan for the underlying entries `StructArray`.
+        entries: Box<ArrayAlignmentPlan>,
+    },
+}
+
+/// Alignment step for one child field inside a `DataType::Struct`.
+enum StructChildAlignment {
+    /// Source child exists at `source_idx` and is aligned via `plan`.
+    Field {
+        /// Index of the matched child column in the source `StructArray`.
+        source_idx: usize,
+        /// Recursive alignment plan for that child array.
+        plan: ArrayAlignmentPlan,
+    },
+    /// Target child is absent from the source struct; synthesize a typed null array.
+    Null {
+        /// Target Arrow data type for the synthesized null child array.
+        target_type: DataType,
+    },
+}
+
+impl ArrayAlignmentPlan {
+    /// Precomputes the recursive field-ID alignment plan from `source_type` to
+    /// `target_type`.
+    fn build(source_type: &DataType, target_type: &DataType) -> Self {
+        if source_type == target_type {
+            return Self::Copy;
+        }
+        match (source_type, target_type) {
+            (DataType::Struct(src_fields), DataType::Struct(tgt_fields)) => {
+                let mut by_field_id: HashMap<&str, usize> =
+                    HashMap::with_capacity(src_fields.len());
+                for (idx, field) in src_fields.iter().enumerate() {
+                    if let Some(id) = field.metadata().get(PARQUET_FIELD_ID) {
+                        by_field_id.insert(id.as_str(), idx);
+                    }
+                }
+                let mut children = Vec::with_capacity(tgt_fields.len());
+                for tgt_field in tgt_fields {
+                    let source_idx = match tgt_field.metadata().get(PARQUET_FIELD_ID) {
+                        Some(id) => by_field_id.get(id.as_str()).copied(),
+                        None => src_fields.iter().position(|src_field| {
+                            src_field.name() == tgt_field.name()
+                                && !src_field.metadata().contains_key(PARQUET_FIELD_ID)
+                        }),
+                    };
+                    match source_idx {
+                        Some(idx) => children.push(StructChildAlignment::Field {
+                            source_idx: idx,
+                            plan: Self::build(src_fields[idx].data_type(), tgt_field.data_type()),
+                        }),
+                        None => children.push(StructChildAlignment::Null {
+                            target_type: tgt_field.data_type().clone(),
+                        }),
+                    }
+                }
+                Self::Struct {
+                    target_fields: tgt_fields.clone(),
+                    children,
+                }
+            }
+            (DataType::List(src_elem), DataType::List(tgt_elem)) => Self::List {
+                target_field: Arc::clone(tgt_elem),
+                element: Box::new(Self::build(src_elem.data_type(), tgt_elem.data_type())),
+            },
+            (DataType::LargeList(src_elem), DataType::LargeList(tgt_elem)) => Self::LargeList {
+                target_field: Arc::clone(tgt_elem),
+                element: Box::new(Self::build(src_elem.data_type(), tgt_elem.data_type())),
+            },
+            (
+                DataType::FixedSizeList(src_elem, src_size),
+                DataType::FixedSizeList(tgt_elem, tgt_size),
+            ) if src_size == tgt_size => Self::FixedSizeList {
+                target_field: Arc::clone(tgt_elem),
+                size: *tgt_size,
+                element: Box::new(Self::build(src_elem.data_type(), tgt_elem.data_type())),
+            },
+            (DataType::Map(src_entries, _), DataType::Map(tgt_entries, ordered)) => Self::Map {
+                target_entries_field: Arc::clone(tgt_entries),
+                ordered: *ordered,
+                entries: Box::new(Self::build(
+                    src_entries.data_type(),
+                    tgt_entries.data_type(),
+                )),
+            },
+            _ => Self::Cast {
+                target_type: target_type.clone(),
+            },
+        }
+    }
+
+    /// Applies this recursive alignment plan to `array`, preserving parent
+    /// validity buffers on all nested containers.
+    ///
+    /// # Errors
+    ///
+    /// Returns a `DataFusion` error when leaf casting or nested Arrow array
+    /// construction fails.
+    fn apply(&self, array: &ArrayRef) -> datafusion::error::Result<ArrayRef> {
+        match self {
+            Self::Copy => Ok(Arc::clone(array)),
+            Self::Cast { target_type } => {
+                arrow::compute::cast(array, target_type).map_err(Into::into)
+            }
+            Self::Struct {
+                target_fields,
+                children,
+            } => {
+                let struct_arr = array.as_struct();
+                if target_fields.is_empty() {
+                    return Ok(Arc::new(arrow::array::StructArray::new_empty_fields(
+                        struct_arr.len(),
+                        struct_arr.nulls().cloned(),
+                    )));
+                }
+                let mut aligned_children = Vec::with_capacity(children.len());
+                for child in children {
+                    match child {
+                        StructChildAlignment::Field { source_idx, plan } => {
+                            aligned_children.push(plan.apply(struct_arr.column(*source_idx))?);
+                        }
+                        StructChildAlignment::Null { target_type } => {
+                            aligned_children.push(new_null_array(target_type, struct_arr.len()));
+                        }
+                    }
+                }
+                let aligned = arrow::array::StructArray::try_new(
+                    target_fields.clone(),
+                    aligned_children,
+                    struct_arr.nulls().cloned(),
+                )?;
+                Ok(Arc::new(aligned))
+            }
+            Self::List {
+                target_field,
+                element,
+            } => {
+                let list_arr = array.as_list::<i32>();
+                let values = element.apply(list_arr.values())?;
+                let aligned = arrow::array::ListArray::try_new(
+                    Arc::clone(target_field),
+                    list_arr.offsets().clone(),
+                    values,
+                    list_arr.nulls().cloned(),
+                )?;
+                Ok(Arc::new(aligned))
+            }
+            Self::LargeList {
+                target_field,
+                element,
+            } => {
+                let list_arr = array.as_list::<i64>();
+                let values = element.apply(list_arr.values())?;
+                let aligned = arrow::array::LargeListArray::try_new(
+                    Arc::clone(target_field),
+                    list_arr.offsets().clone(),
+                    values,
+                    list_arr.nulls().cloned(),
+                )?;
+                Ok(Arc::new(aligned))
+            }
+            Self::FixedSizeList {
+                target_field,
+                size,
+                element,
+            } => {
+                let list_arr = array.as_fixed_size_list();
+                let values = element.apply(list_arr.values())?;
+                let aligned = arrow::array::FixedSizeListArray::try_new(
+                    Arc::clone(target_field),
+                    *size,
+                    values,
+                    list_arr.nulls().cloned(),
+                )?;
+                Ok(Arc::new(aligned))
+            }
+            Self::Map {
+                target_entries_field,
+                ordered,
+                entries,
+            } => {
+                let map_arr = array.as_map();
+                let entries_arr: ArrayRef = Arc::new(map_arr.entries().clone());
+                let aligned_entries = entries.apply(&entries_arr)?;
+                let entries_struct = aligned_entries.as_struct().clone();
+                let aligned = arrow::array::MapArray::try_new(
+                    Arc::clone(target_entries_field),
+                    map_arr.offsets().clone(),
+                    entries_struct,
+                    map_arr.nulls().cloned(),
+                    *ordered,
+                )?;
+                Ok(Arc::new(aligned))
+            }
+        }
+    }
+}
+
 /// Per-column mapping step precomputed once per input file by
 /// [`SchemaAlignmentPlan`] so hot-path batch alignment avoids per-batch
 /// `HashMap` lookups and string allocations.
 enum ColumnAlignmentStep {
     /// Iceberg v3 `_row_id` column resolved from `source_idx` or synthesized.
-    RowId { source_idx: Option<usize> },
+    RowId {
+        /// Optional source column index when `_row_id` was materialized.
+        source_idx: Option<usize>,
+    },
     /// Iceberg v3 `_last_updated_sequence_number` resolved or synthesized.
-    LastUpdatedSeq { source_idx: Option<usize> },
-    /// Direct column copy (same `DataType`).
-    Copy { source_idx: usize },
-    /// Column cast to `target_type`.
-    Cast {
+    LastUpdatedSeq {
+        /// Optional source column index when sequence number was materialized.
+        source_idx: Option<usize>,
+    },
+    /// Matched source column aligned recursively by field ID or leaf cast.
+    Transform {
+        /// Source column index in the decoded input batch.
         source_idx: usize,
-        target_type: DataType,
+        /// Recursive array alignment plan for that column.
+        plan: ArrayAlignmentPlan,
     },
     /// Target column absent in source file; emit typed null array.
-    Null { target_type: DataType },
+    Null {
+        /// Target Arrow data type for the synthesized null column.
+        target_type: DataType,
+    },
 }
 
 /// Precomputed per-file column alignment plan matching `source_schema` to
-/// `target_schema` strictly by Iceberg field ID (`PARQUET:field_id`) for
-/// ID-bearing fields.
+/// `target_schema` strictly by Iceberg field ID (`PARQUET:field_id`) across
+/// top-level and nested struct/list/map fields.
 struct SchemaAlignmentPlan {
     /// Target Arrow schema emitted for every aligned batch.
     target_schema: SchemaRef,
@@ -1993,7 +2361,7 @@ struct SchemaAlignmentPlan {
 }
 
 impl SchemaAlignmentPlan {
-    /// Builds a precomputed alignment plan from `source_schema` to
+    /// Builds a precomputed recursive alignment plan from `source_schema` to
     /// `target_schema`.
     fn new(source_schema: &Schema, target_schema: &SchemaRef, preserve_row_lineage: bool) -> Self {
         let mut by_field_id: HashMap<&str, usize> =
@@ -2035,16 +2403,13 @@ impl SchemaAlignmentPlan {
             }
 
             let step = match source_idx {
-                Some(idx) => {
-                    if source_schema.field(idx).data_type() == target_field.data_type() {
-                        ColumnAlignmentStep::Copy { source_idx: idx }
-                    } else {
-                        ColumnAlignmentStep::Cast {
-                            source_idx: idx,
-                            target_type: target_field.data_type().clone(),
-                        }
-                    }
-                }
+                Some(idx) => ColumnAlignmentStep::Transform {
+                    source_idx: idx,
+                    plan: ArrayAlignmentPlan::build(
+                        source_schema.field(idx).data_type(),
+                        target_field.data_type(),
+                    ),
+                },
                 None => ColumnAlignmentStep::Null {
                     target_type: target_field.data_type().clone(),
                 },
@@ -2063,8 +2428,9 @@ impl SchemaAlignmentPlan {
     ///
     /// # Errors
     ///
-    /// Returns a `DataFusion` error when casting, lineage arithmetic, or
-    /// `RecordBatch` construction fails.
+    /// Returns a `DataFusion` error when lineage synthesis is planned without
+    /// a `RowLineageContext`, or when recursive alignment, casting, lineage
+    /// arithmetic, or `RecordBatch` construction fails.
     fn apply(
         &self,
         batch: &RecordBatch,
@@ -2074,7 +2440,11 @@ impl SchemaAlignmentPlan {
         for step in &self.steps {
             match step {
                 ColumnAlignmentStep::RowId { source_idx } => {
-                    let ctx = lineage.expect("invariant: RowId step requires lineage context");
+                    let ctx = lineage.ok_or_else(|| {
+                        datafusion::error::DataFusionError::Internal(
+                            "RowId alignment step requires RowLineageContext".to_owned(),
+                        )
+                    })?;
                     columns.push(resolve_row_id_column(
                         source_idx.map(|idx| batch.column(idx)),
                         batch.num_rows(),
@@ -2082,25 +2452,19 @@ impl SchemaAlignmentPlan {
                     )?);
                 }
                 ColumnAlignmentStep::LastUpdatedSeq { source_idx } => {
-                    let ctx =
-                        lineage.expect("invariant: LastUpdatedSeq step requires lineage context");
+                    let ctx = lineage.ok_or_else(|| {
+                        datafusion::error::DataFusionError::Internal(
+                            "LastUpdatedSeq alignment step requires RowLineageContext".to_owned(),
+                        )
+                    })?;
                     columns.push(resolve_last_updated_seq_column(
                         source_idx.map(|idx| batch.column(idx)),
                         batch.num_rows(),
                         ctx,
                     )?);
                 }
-                ColumnAlignmentStep::Copy { source_idx } => {
-                    columns.push(Arc::clone(batch.column(*source_idx)));
-                }
-                ColumnAlignmentStep::Cast {
-                    source_idx,
-                    target_type,
-                } => {
-                    columns.push(arrow::compute::cast(
-                        batch.column(*source_idx),
-                        target_type,
-                    )?);
+                ColumnAlignmentStep::Transform { source_idx, plan } => {
+                    columns.push(plan.apply(batch.column(*source_idx))?);
                 }
                 ColumnAlignmentStep::Null { target_type } => {
                     columns.push(new_null_array(target_type, batch.num_rows()));
@@ -2129,74 +2493,65 @@ fn resolve_row_id_column(
         Some(col) => Some(arrow::compute::cast(col, &DataType::Int64)?),
         None => None,
     };
-    let existing_i64 = existing
-        .as_ref()
-        .map(arrow::array::AsArray::as_primitive::<Int64Type>);
-    if let Some(arr) = existing_i64
-        && arr.null_count() == 0
-    {
-        return Ok(existing.expect("invariant: existing is Some"));
-    }
-
-    if existing_i64.is_none() {
-        return match ctx.first_row_id {
-            Some(base) => {
-                if num_rows == 0 {
-                    return Ok(Arc::new(Int64Array::from(Vec::<i64>::new())));
-                }
-                let start = base.checked_add(ctx.batch_start_row).ok_or_else(|| {
-                    datafusion::error::DataFusionError::Execution(
-                        "synthesized _row_id overflowed i64".to_owned(),
-                    )
-                })?;
-                let span = i64::try_from(num_rows - 1).map_err(|_| {
-                    datafusion::error::DataFusionError::Execution(
-                        "row ordinal exceeds i64".to_owned(),
-                    )
-                })?;
-                let end = start.checked_add(span).ok_or_else(|| {
-                    datafusion::error::DataFusionError::Execution(
-                        "synthesized _row_id overflowed i64".to_owned(),
-                    )
-                })?;
-                Ok(Arc::new(Int64Array::from_iter_values(start..=end)))
-            }
-            None => Ok(new_null_array(&DataType::Int64, num_rows)),
-        };
-    }
-
-    let mut values: Vec<Option<i64>> = Vec::with_capacity(num_rows);
-    for row in 0..num_rows {
-        if let Some(arr) = existing_i64
-            && !arr.is_null(row)
-        {
-            values.push(Some(arr.value(row)));
-            continue;
+    if let Some(existing_arr) = existing {
+        let arr = existing_arr.as_primitive::<Int64Type>();
+        if arr.null_count() == 0 {
+            return Ok(existing_arr);
         }
-        let inherited = match ctx.first_row_id {
-            Some(base) => {
-                let offset = i64::try_from(row).map_err(|_| {
-                    datafusion::error::DataFusionError::Execution(
-                        "row ordinal exceeds i64".to_owned(),
-                    )
-                })?;
-                let pos = ctx.batch_start_row.checked_add(offset).ok_or_else(|| {
-                    datafusion::error::DataFusionError::Execution(
-                        "file row position overflowed i64".to_owned(),
-                    )
-                })?;
-                let row_id = base.checked_add(pos).ok_or_else(|| {
-                    datafusion::error::DataFusionError::Execution(
-                        "synthesized _row_id overflowed i64".to_owned(),
-                    )
-                })?;
-                Some(row_id)
+        let mut values: Vec<Option<i64>> = Vec::with_capacity(num_rows);
+        for row in 0..num_rows {
+            if !arr.is_null(row) {
+                values.push(Some(arr.value(row)));
+                continue;
             }
-            None => None,
-        };
-        values.push(inherited);
+            let inherited = match ctx.first_row_id {
+                Some(base) => {
+                    let offset = i64::try_from(row).map_err(|_| {
+                        datafusion::error::DataFusionError::Execution(
+                            "row ordinal exceeds i64".to_owned(),
+                        )
+                    })?;
+                    let pos = ctx.batch_start_row.checked_add(offset).ok_or_else(|| {
+                        datafusion::error::DataFusionError::Execution(
+                            "file row position overflowed i64".to_owned(),
+                        )
+                    })?;
+                    let row_id = base.checked_add(pos).ok_or_else(|| {
+                        datafusion::error::DataFusionError::Execution(
+                            "synthesized _row_id overflowed i64".to_owned(),
+                        )
+                    })?;
+                    Some(row_id)
+                }
+                None => None,
+            };
+            values.push(inherited);
+        }
+        return Ok(Arc::new(Int64Array::from(values)));
     }
-    Ok(Arc::new(Int64Array::from(values)))
+
+    match ctx.first_row_id {
+        Some(base) => {
+            if num_rows == 0 {
+                return Ok(Arc::new(Int64Array::from(Vec::<i64>::new())));
+            }
+            let start = base.checked_add(ctx.batch_start_row).ok_or_else(|| {
+                datafusion::error::DataFusionError::Execution(
+                    "synthesized _row_id overflowed i64".to_owned(),
+                )
+            })?;
+            let span = i64::try_from(num_rows - 1).map_err(|_| {
+                datafusion::error::DataFusionError::Execution("row ordinal exceeds i64".to_owned())
+            })?;
+            let end = start.checked_add(span).ok_or_else(|| {
+                datafusion::error::DataFusionError::Execution(
+                    "synthesized _row_id overflowed i64".to_owned(),
+                )
+            })?;
+            Ok(Arc::new(Int64Array::from_iter_values(start..=end)))
+        }
+        None => Ok(new_null_array(&DataType::Int64, num_rows)),
+    }
 }
 
 /// Resolves the Iceberg v3 `_last_updated_sequence_number` column for one
@@ -2216,33 +2571,26 @@ fn resolve_last_updated_seq_column(
         Some(col) => Some(arrow::compute::cast(col, &DataType::Int64)?),
         None => None,
     };
-    let existing_i64 = existing
-        .as_ref()
-        .map(arrow::array::AsArray::as_primitive::<Int64Type>);
-    if let Some(arr) = existing_i64
-        && arr.null_count() == 0
-    {
-        return Ok(existing.expect("invariant: existing is Some"));
-    }
-
-    if existing_i64.is_none() {
-        return match ctx.data_sequence_number {
-            Some(seq) => Ok(Arc::new(Int64Array::from_value(seq, num_rows))),
-            None => Ok(new_null_array(&DataType::Int64, num_rows)),
-        };
-    }
-
-    let mut values: Vec<Option<i64>> = Vec::with_capacity(num_rows);
-    for row in 0..num_rows {
-        if let Some(arr) = existing_i64
-            && !arr.is_null(row)
-        {
-            values.push(Some(arr.value(row)));
-        } else {
-            values.push(ctx.data_sequence_number);
+    if let Some(existing_arr) = existing {
+        let arr = existing_arr.as_primitive::<Int64Type>();
+        if arr.null_count() == 0 {
+            return Ok(existing_arr);
         }
+        let mut values: Vec<Option<i64>> = Vec::with_capacity(num_rows);
+        for row in 0..num_rows {
+            if arr.is_null(row) {
+                values.push(ctx.data_sequence_number);
+            } else {
+                values.push(Some(arr.value(row)));
+            }
+        }
+        return Ok(Arc::new(Int64Array::from(values)));
     }
-    Ok(Arc::new(Int64Array::from(values)))
+
+    match ctx.data_sequence_number {
+        Some(seq) => Ok(Arc::new(Int64Array::from_value(seq, num_rows))),
+        None => Ok(new_null_array(&DataType::Int64, num_rows)),
+    }
 }
 
 /// Wraps an unexpected Forge rewrite detail in [`ForgeError::Catalog`].
@@ -3738,21 +4086,24 @@ mod tests {
             64 * 1024 * 1024,
         );
 
-        PEAK_OPEN_PARTITION_WRITERS.store(0, std::sync::atomic::Ordering::SeqCst);
-        let outputs = rewrite_vortex_plan(VortexRewriteParams {
-            plan: &plan,
-            table: &table,
-            policy: &policy,
-            tenant,
-            attempt_id,
-            context: &context,
-            time_column: "ts",
-            bloom_columns: &[],
-        })
+        let metrics = Arc::new(VortexRewriteTestMetrics::default());
+        let outputs = rewrite_vortex_plan_inner(
+            VortexRewriteParams {
+                plan: &plan,
+                table: &table,
+                policy: &policy,
+                tenant,
+                attempt_id,
+                context: &context,
+                time_column: "ts",
+                bloom_columns: &[],
+            },
+            Some(Arc::clone(&metrics)),
+        )
         .await
         .expect("high-cardinality partition fanout must succeed");
 
-        let peak = PEAK_OPEN_PARTITION_WRITERS.load(std::sync::atomic::Ordering::SeqCst);
+        let peak = metrics.peak_open_writers.load(Ordering::SeqCst);
         assert!(
             peak <= MAX_OPEN_PARTITION_WRITERS,
             "active open partition writers ({peak}) must never exceed MAX_OPEN_PARTITION_WRITERS ({MAX_OPEN_PARTITION_WRITERS})"
@@ -3918,8 +4269,9 @@ mod tests {
             .build()
             .expect("table");
 
-        let plan = CompactionPlan::new(FileGroup::new(tasks), "main", 1);
-        // Target 64 KiB so total input (~512 KiB+) activates parallel writers (> 1).
+        let mut plan = CompactionPlan::new(FileGroup::new(tasks), "main", 1);
+        plan.file_group.executor_parallelism = 4;
+        // Target 64 KiB so total input (~512 KiB+) activates all 4 admitted parallel writers.
         let policy = test_policy(&table, 64 * 1024);
         let observer = Arc::new(ForgeRewriteObserver::new());
         let cancel = CancellationToken::new();
@@ -3931,30 +4283,36 @@ mod tests {
             128 * 1024 * 1024,
         );
 
-        PEAK_OPEN_PARTITION_WRITERS.store(0, Ordering::SeqCst);
-        let outputs = rewrite_vortex_plan(VortexRewriteParams {
-            plan: &plan,
-            table: &table,
-            policy: &policy,
-            tenant,
-            attempt_id,
-            context: &context,
-            time_column: "ts",
-            bloom_columns: &[],
-        })
+        let metrics = Arc::new(VortexRewriteTestMetrics::default());
+        let outputs = rewrite_vortex_plan_inner(
+            VortexRewriteParams {
+                plan: &plan,
+                table: &table,
+                policy: &policy,
+                tenant,
+                attempt_id,
+                context: &context,
+                time_column: "ts",
+                bloom_columns: &[],
+            },
+            Some(Arc::clone(&metrics)),
+        )
         .await
         .expect("parallel rewrite must succeed");
 
+        assert_eq!(metrics.scan_partitions.load(Ordering::SeqCst), 4);
+        assert_eq!(metrics.writer_workers.load(Ordering::SeqCst), 4);
         assert!(
-            outputs.len() >= 2,
-            "expected multiple parallel outputs, got {}",
+            outputs.len() >= 4,
+            "expected at least 4 parallel outputs, got {}",
             outputs.len()
         );
-        let peak = PEAK_OPEN_PARTITION_WRITERS.load(Ordering::SeqCst);
+        let peak = metrics.peak_open_writers.load(Ordering::SeqCst);
         assert!(
             peak <= MAX_OPEN_PARTITION_WRITERS,
             "peak open writers ({peak}) must never exceed {MAX_OPEN_PARTITION_WRITERS}"
         );
+        assert_eq!(metrics.active_open_writers.load(Ordering::SeqCst), 0);
         assert_eq!(forge.scratch().used(), 0);
 
         let forge_root = crate::catalog::layout::forge_data_root(table.metadata().location());
@@ -4002,5 +4360,1257 @@ mod tests {
         observed.sort_unstable();
         expected.sort_unstable();
         assert_eq!(observed, expected);
+    }
+
+    /// Scan and writer fanout must strictly obey the plan's admitted
+    /// `recommended_executor_parallelism` rather than host CPU count: a
+    /// multi-file plan admitted at parallelism 1 runs 1 scan partition and 1
+    /// writer worker, while the same plan admitted at parallelism 3 runs 3
+    /// scan partitions and 3 writer workers deterministically.
+    #[tokio::test]
+    async fn vortex_rewrite_strictly_bounds_scan_and_writer_fanout_by_admitted_parallelism() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let spill = tempfile::tempdir().expect("spill");
+        let tenant = test_tenant();
+
+        let schema = IcebergSchema::builder()
+            .with_schema_id(0)
+            .with_fields(vec![
+                Arc::new(NestedField::required(
+                    1,
+                    "ts",
+                    Type::Primitive(PrimitiveType::Timestamp),
+                )),
+                Arc::new(NestedField::required(
+                    2,
+                    "payload",
+                    Type::Primitive(PrimitiveType::String),
+                )),
+            ])
+            .build()
+            .expect("schema");
+        let arrow_schema =
+            Arc::new(iceberg::arrow::schema_to_arrow_schema(&schema).expect("arrow"));
+
+        let file_count = 6_usize;
+        let rows_per_file = 400_usize;
+        let mut state = 0x51A7_E9F1_C3B2_04D5_u64;
+        let mut tasks = Vec::with_capacity(file_count);
+        for file_idx in 0..file_count {
+            let mut ts_vals = Vec::with_capacity(rows_per_file);
+            let mut payloads = Vec::with_capacity(rows_per_file);
+            for row_idx in 0..rows_per_file {
+                ts_vals.push(
+                    1_700_000_000_000_000
+                        + i64::try_from((rows_per_file - row_idx) * file_count + file_idx)
+                            .expect("fits i64"),
+                );
+                let mut s = String::with_capacity(128);
+                for _ in 0..8 {
+                    state ^= state << 13;
+                    state ^= state >> 7;
+                    state ^= state << 17;
+                    let _ = std::fmt::Write::write_fmt(&mut s, format_args!("{state:016x}"));
+                }
+                payloads.push(s);
+            }
+            let payload_refs: Vec<&str> = payloads.iter().map(String::as_str).collect();
+            let batch = RecordBatch::try_new(
+                Arc::clone(&arrow_schema),
+                vec![
+                    Arc::new(TimestampMicrosecondArray::from(ts_vals)),
+                    Arc::new(StringArray::from(payload_refs)),
+                ],
+            )
+            .expect("batch");
+            let path = dir.path().join(format!("admitted_{file_idx:02}.vortex"));
+            let uri = path.to_string_lossy().into_owned();
+            let len = write_vortex_fixture(&path, &batch, tenant, &uri);
+            tasks.push(vortex_scan_task(
+                uri,
+                len,
+                Arc::new(schema.clone()),
+                None,
+                None,
+                None,
+                Some(1),
+            ));
+        }
+
+        let sort_order = SortOrder::builder()
+            .with_order_id(1)
+            .with_sort_field(SortField {
+                source_id: 1,
+                transform: Transform::Identity,
+                direction: SortDirection::Ascending,
+                null_order: NullOrder::First,
+            })
+            .build(&schema)
+            .expect("sort order");
+        let metadata = TableMetadataBuilder::new(
+            schema.clone(),
+            UnboundPartitionSpec::builder().build(),
+            sort_order,
+            dir.path().to_string_lossy().into_owned(),
+            FormatVersion::V2,
+            HashMap::new(),
+        )
+        .expect("builder")
+        .build()
+        .expect("metadata")
+        .metadata;
+        let table = Table::builder()
+            .file_io(local_file_io())
+            .metadata(metadata)
+            .identifier(TableIdent::from_strs(["ns", "admitted_par"]).expect("ident"))
+            .readonly(true)
+            .runtime(iceberg::Runtime::current())
+            .disable_cache()
+            .build()
+            .expect("table");
+        // Small target so expected_outputs >= 3 whenever admitted_parallelism allows it.
+        let policy = test_policy(&table, 64 * 1024);
+
+        // Case 1: admitted parallelism = 1 must strictly bound both scan and writer fanout to 1.
+        let mut plan_one = CompactionPlan::new(FileGroup::new(tasks.clone()), "main", 1);
+        plan_one.file_group.executor_parallelism = 1;
+        let attempt_one = Uuid::now_v7();
+        let observer_one = Arc::new(ForgeRewriteObserver::new());
+        let cancel_one = CancellationToken::new();
+        let (ctx_one, _forge_one) = test_managed_context(
+            attempt_one,
+            &cancel_one,
+            Arc::clone(&observer_one) as Arc<dyn RewriteObserver>,
+            spill.path(),
+            128 * 1024 * 1024,
+        );
+        let metrics_one = Arc::new(VortexRewriteTestMetrics::default());
+        let outputs_one = rewrite_vortex_plan_inner(
+            VortexRewriteParams {
+                plan: &plan_one,
+                table: &table,
+                policy: &policy,
+                tenant,
+                attempt_id: attempt_one,
+                context: &ctx_one,
+                time_column: "ts",
+                bloom_columns: &[],
+            },
+            Some(Arc::clone(&metrics_one)),
+        )
+        .await
+        .expect("parallelism=1 rewrite must succeed");
+        assert_eq!(metrics_one.scan_partitions.load(Ordering::SeqCst), 1);
+        assert_eq!(metrics_one.writer_workers.load(Ordering::SeqCst), 1);
+        assert_eq!(metrics_one.active_open_writers.load(Ordering::SeqCst), 0);
+        assert!(!outputs_one.is_empty());
+
+        // Case 2: admitted parallelism = 3 must deterministically run 3 scan partitions and 3 writers.
+        let mut plan_three = CompactionPlan::new(FileGroup::new(tasks), "main", 1);
+        plan_three.file_group.executor_parallelism = 3;
+        let attempt_three = Uuid::now_v7();
+        let observer_three = Arc::new(ForgeRewriteObserver::new());
+        let cancel_three = CancellationToken::new();
+        let (ctx_three, _forge_three) = test_managed_context(
+            attempt_three,
+            &cancel_three,
+            Arc::clone(&observer_three) as Arc<dyn RewriteObserver>,
+            spill.path(),
+            128 * 1024 * 1024,
+        );
+        let metrics_three = Arc::new(VortexRewriteTestMetrics::default());
+        let outputs_three = rewrite_vortex_plan_inner(
+            VortexRewriteParams {
+                plan: &plan_three,
+                table: &table,
+                policy: &policy,
+                tenant,
+                attempt_id: attempt_three,
+                context: &ctx_three,
+                time_column: "ts",
+                bloom_columns: &[],
+            },
+            Some(Arc::clone(&metrics_three)),
+        )
+        .await
+        .expect("parallelism=3 rewrite must succeed");
+        assert_eq!(metrics_three.scan_partitions.load(Ordering::SeqCst), 3);
+        assert_eq!(metrics_three.writer_workers.load(Ordering::SeqCst), 3);
+        assert_eq!(metrics_three.active_open_writers.load(Ordering::SeqCst), 0);
+        assert!(outputs_three.len() >= 3);
+    }
+
+    /// Shared instrumentation state for [`InstrumentedMultipartStorage`].
+    #[derive(Debug)]
+    struct MultipartProbeState {
+        /// Total destination writers opened.
+        opened: std::sync::atomic::AtomicUsize,
+        /// Total destination writers cleanly closed via `FileWrite::close`.
+        closed: std::sync::atomic::AtomicUsize,
+        /// Destination writers dropped without ever completing `close`.
+        dropped_unclosed: std::sync::atomic::AtomicUsize,
+        /// Optional writer ordinal (0-based) whose `close` returns an I/O error.
+        fail_close_ordinal: Option<usize>,
+        /// Notified each time a writer reaches its first `write` call.
+        started_notify: tokio::sync::Notify,
+        /// Gate released by the test after observing concurrent in-flight uploads.
+        release_gate: tokio::sync::Notify,
+        /// Whether `release_gate` has already been opened.
+        released: std::sync::atomic::AtomicBool,
+    }
+
+    impl MultipartProbeState {
+        /// Creates a new probe state with optional error injection on `fail_close_ordinal`.
+        fn new(fail_close_ordinal: Option<usize>) -> Arc<Self> {
+            Arc::new(Self {
+                opened: std::sync::atomic::AtomicUsize::new(0),
+                closed: std::sync::atomic::AtomicUsize::new(0),
+                dropped_unclosed: std::sync::atomic::AtomicUsize::new(0),
+                fail_close_ordinal,
+                started_notify: tokio::sync::Notify::new(),
+                release_gate: tokio::sync::Notify::new(),
+                released: std::sync::atomic::AtomicBool::new(false),
+            })
+        }
+
+        /// Opens the release gate so all paused writers can finish writing and closing.
+        fn release(&self) {
+            self.released.store(true, Ordering::SeqCst);
+            self.release_gate.notify_waiters();
+        }
+    }
+
+    /// Test-only [`iceberg::io::FileWrite`] wrapper that detects abandoned
+    /// multipart writers dropped before `close` completes.
+    struct InstrumentedFileWrite {
+        /// Underlying local-filesystem writer.
+        inner: Box<dyn iceberg::io::FileWrite>,
+        /// Shared probe counters and synchronization gates.
+        state: Arc<MultipartProbeState>,
+        /// Zero-based writer ordinal assigned when opened.
+        ordinal: usize,
+        /// Whether this writer already waited at the pause barrier.
+        paused_once: bool,
+        /// Whether `close` has already been invoked.
+        closed: bool,
+    }
+
+    impl Drop for InstrumentedFileWrite {
+        fn drop(&mut self) {
+            if !self.closed {
+                self.state.dropped_unclosed.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl iceberg::io::FileWrite for InstrumentedFileWrite {
+        async fn write(&mut self, bs: bytes::Bytes) -> iceberg::Result<()> {
+            self.inner.write(bs).await?;
+            if !self.paused_once {
+                self.paused_once = true;
+                self.state.started_notify.notify_waiters();
+                while !self.state.released.load(Ordering::SeqCst) {
+                    self.state.release_gate.notified().await;
+                }
+            }
+            Ok(())
+        }
+
+        async fn close(&mut self) -> iceberg::Result<()> {
+            self.closed = true;
+            if self.state.fail_close_ordinal == Some(self.ordinal) {
+                return Err(iceberg::Error::new(
+                    iceberg::ErrorKind::Unexpected,
+                    "injected multipart close failure",
+                ));
+            }
+            let res = self.inner.close().await;
+            if res.is_ok() {
+                self.state.closed.fetch_add(1, Ordering::SeqCst);
+            }
+            res
+        }
+    }
+
+    /// Test-only [`iceberg::io::Storage`] delegating reads to local disk while
+    /// wrapping every output writer in [`InstrumentedFileWrite`].
+    #[derive(Debug, Clone)]
+    struct InstrumentedMultipartStorage {
+        /// Underlying local filesystem storage.
+        inner: Arc<dyn iceberg::io::Storage>,
+        /// Shared upload lifecycle probe state.
+        state: Arc<MultipartProbeState>,
+    }
+
+    impl serde::Serialize for InstrumentedMultipartStorage {
+        fn serialize<S: serde::Serializer>(&self, _s: S) -> Result<S::Ok, S::Error> {
+            Err(serde::ser::Error::custom("test-only storage"))
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for InstrumentedMultipartStorage {
+        fn deserialize<D: serde::Deserializer<'de>>(_d: D) -> Result<Self, D::Error> {
+            Err(serde::de::Error::custom("test-only storage"))
+        }
+    }
+
+    #[async_trait::async_trait]
+    #[typetag::serde]
+    impl iceberg::io::Storage for InstrumentedMultipartStorage {
+        async fn exists(&self, path: &str) -> iceberg::Result<bool> {
+            self.inner.exists(path).await
+        }
+
+        async fn metadata(&self, path: &str) -> iceberg::Result<iceberg::io::FileMetadata> {
+            self.inner.metadata(path).await
+        }
+
+        async fn read(&self, path: &str) -> iceberg::Result<bytes::Bytes> {
+            self.inner.read(path).await
+        }
+
+        async fn reader(&self, path: &str) -> iceberg::Result<Box<dyn FileRead>> {
+            self.inner.reader(path).await
+        }
+
+        async fn write(&self, path: &str, bs: bytes::Bytes) -> iceberg::Result<()> {
+            self.inner.write(path, bs).await
+        }
+
+        async fn writer(&self, path: &str) -> iceberg::Result<Box<dyn iceberg::io::FileWrite>> {
+            let inner = self.inner.writer(path).await?;
+            let ordinal = self.state.opened.fetch_add(1, Ordering::SeqCst);
+            Ok(Box::new(InstrumentedFileWrite {
+                inner,
+                state: Arc::clone(&self.state),
+                ordinal,
+                paused_once: false,
+                closed: false,
+            }))
+        }
+
+        async fn delete(&self, path: &str) -> iceberg::Result<()> {
+            self.inner.delete(path).await
+        }
+
+        async fn delete_prefix(&self, path: &str) -> iceberg::Result<()> {
+            self.inner.delete_prefix(path).await
+        }
+
+        async fn delete_stream(
+            &self,
+            paths: futures_util::stream::BoxStream<'static, String>,
+        ) -> iceberg::Result<()> {
+            self.inner.delete_stream(paths).await
+        }
+
+        async fn list(
+            &self,
+            path: &str,
+            recursive: bool,
+        ) -> iceberg::Result<
+            futures_util::stream::BoxStream<'static, iceberg::Result<iceberg::io::ListEntry>>,
+        > {
+            self.inner.list(path, recursive).await
+        }
+
+        fn new_input(&self, path: &str) -> iceberg::Result<iceberg::io::InputFile> {
+            self.inner.new_input(path)
+        }
+
+        fn new_output(&self, path: &str) -> iceberg::Result<iceberg::io::OutputFile> {
+            Ok(iceberg::io::OutputFile::new(
+                Arc::new(self.clone()),
+                path.to_owned(),
+            ))
+        }
+    }
+
+    /// Factory building [`InstrumentedMultipartStorage`] for upload lifecycle tests.
+    #[derive(Debug, Clone)]
+    struct InstrumentedMultipartStorageFactory {
+        /// Shared upload lifecycle probe state.
+        state: Arc<MultipartProbeState>,
+    }
+
+    impl serde::Serialize for InstrumentedMultipartStorageFactory {
+        fn serialize<S: serde::Serializer>(&self, _s: S) -> Result<S::Ok, S::Error> {
+            Err(serde::ser::Error::custom("test-only factory"))
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for InstrumentedMultipartStorageFactory {
+        fn deserialize<D: serde::Deserializer<'de>>(_d: D) -> Result<Self, D::Error> {
+            Err(serde::de::Error::custom("test-only factory"))
+        }
+    }
+
+    #[typetag::serde]
+    impl iceberg::io::StorageFactory for InstrumentedMultipartStorageFactory {
+        fn build(
+            &self,
+            config: &iceberg::io::StorageConfig,
+        ) -> iceberg::Result<Arc<dyn iceberg::io::Storage>> {
+            let inner = LocalFsStorageFactory.build(config)?;
+            Ok(Arc::new(InstrumentedMultipartStorage {
+                inner,
+                state: Arc::clone(&self.state),
+            }))
+        }
+    }
+
+    /// Cancellation and sibling upload failure while multiple uploads are in
+    /// flight must drain every already-started upload cleanly to `close()` so
+    /// zero multipart writers are abandoned on drop.
+    #[tokio::test]
+    async fn vortex_rewrite_drains_started_uploads_cleanly_on_cancellation_and_sibling_failure() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let spill = tempfile::tempdir().expect("spill");
+        let tenant = test_tenant();
+
+        let schema = IcebergSchema::builder()
+            .with_schema_id(0)
+            .with_fields(vec![
+                Arc::new(NestedField::required(
+                    1,
+                    "ts",
+                    Type::Primitive(PrimitiveType::Timestamp),
+                )),
+                Arc::new(NestedField::required(
+                    2,
+                    "payload",
+                    Type::Primitive(PrimitiveType::String),
+                )),
+            ])
+            .build()
+            .expect("schema");
+        let arrow_schema =
+            Arc::new(iceberg::arrow::schema_to_arrow_schema(&schema).expect("arrow"));
+
+        let mut tasks = Vec::new();
+        let mut state_rng = 0x1234_5678_9ABC_DEF0_u64;
+        for file_idx in 0..4_usize {
+            let mut ts_vals = Vec::with_capacity(512);
+            let mut payloads = Vec::with_capacity(512);
+            for row_idx in 0..512_usize {
+                ts_vals.push(
+                    1_700_000_000_000_000 + i64::try_from(file_idx * 512 + row_idx).expect("i64"),
+                );
+                let mut s = String::with_capacity(128);
+                for _ in 0..8 {
+                    state_rng ^= state_rng << 13;
+                    state_rng ^= state_rng >> 7;
+                    state_rng ^= state_rng << 17;
+                    let _ = std::fmt::Write::write_fmt(&mut s, format_args!("{state_rng:016x}"));
+                }
+                payloads.push(s);
+            }
+            let payload_refs: Vec<&str> = payloads.iter().map(String::as_str).collect();
+            let batch = RecordBatch::try_new(
+                Arc::clone(&arrow_schema),
+                vec![
+                    Arc::new(TimestampMicrosecondArray::from(ts_vals)),
+                    Arc::new(StringArray::from(payload_refs)),
+                ],
+            )
+            .expect("batch");
+            let path = dir
+                .path()
+                .join(format!("upload_drain_{file_idx:02}.vortex"));
+            let uri = path.to_string_lossy().into_owned();
+            let len = write_vortex_fixture(&path, &batch, tenant, &uri);
+            tasks.push(vortex_scan_task(
+                uri,
+                len,
+                Arc::new(schema.clone()),
+                None,
+                None,
+                None,
+                Some(1),
+            ));
+        }
+
+        let sort_order = SortOrder::builder()
+            .with_order_id(1)
+            .with_sort_field(SortField {
+                source_id: 1,
+                transform: Transform::Identity,
+                direction: SortDirection::Ascending,
+                null_order: NullOrder::First,
+            })
+            .build(&schema)
+            .expect("sort order");
+        let build_table = |probe: Arc<MultipartProbeState>| {
+            let metadata = TableMetadataBuilder::new(
+                schema.clone(),
+                UnboundPartitionSpec::builder().build(),
+                sort_order.clone(),
+                dir.path().to_string_lossy().into_owned(),
+                FormatVersion::V2,
+                HashMap::new(),
+            )
+            .expect("builder")
+            .build()
+            .expect("metadata")
+            .metadata;
+            let file_io = FileIOBuilder::new(Arc::new(InstrumentedMultipartStorageFactory {
+                state: probe,
+            }))
+            .build();
+            Table::builder()
+                .file_io(file_io)
+                .metadata(metadata)
+                .identifier(TableIdent::from_strs(["ns", "upload_drain"]).expect("ident"))
+                .readonly(true)
+                .runtime(iceberg::Runtime::current())
+                .disable_cache()
+                .build()
+                .expect("table")
+        };
+
+        // Scenario A: external cancellation while >= 2 uploads are active.
+        let probe_cancel = MultipartProbeState::new(None);
+        let table_cancel = build_table(Arc::clone(&probe_cancel));
+        let policy = test_policy(&table_cancel, 64 * 1024);
+        let mut plan = CompactionPlan::new(FileGroup::new(tasks.clone()), "main", 1);
+        plan.file_group.executor_parallelism = 2;
+        let attempt_id = Uuid::now_v7();
+        let observer = Arc::new(ForgeRewriteObserver::new());
+        let cancel = CancellationToken::new();
+        let (context, forge) = test_managed_context(
+            attempt_id,
+            &cancel,
+            Arc::clone(&observer) as Arc<dyn RewriteObserver>,
+            spill.path(),
+            128 * 1024 * 1024,
+        );
+
+        let driver_probe = Arc::clone(&probe_cancel);
+        let driver_cancel = cancel.clone();
+        let canceller = tokio::spawn(async move {
+            while driver_probe.opened.load(Ordering::SeqCst) < 2 {
+                driver_probe.started_notify.notified().await;
+            }
+            driver_cancel.cancel();
+            driver_probe.release();
+        });
+
+        let cancel_res = rewrite_vortex_plan(VortexRewriteParams {
+            plan: &plan,
+            table: &table_cancel,
+            policy: &policy,
+            tenant,
+            attempt_id,
+            context: &context,
+            time_column: "ts",
+            bloom_columns: &[],
+        })
+        .await;
+        canceller.await.expect("canceller task");
+
+        assert!(
+            matches!(cancel_res, Err(ForgeError::Shutdown)),
+            "expected Shutdown on cancellation, got {cancel_res:?}"
+        );
+        assert!(
+            probe_cancel.opened.load(Ordering::SeqCst) >= 2,
+            "expected at least 2 active uploads before cancellation"
+        );
+        assert_eq!(
+            probe_cancel.dropped_unclosed.load(Ordering::SeqCst),
+            0,
+            "no started multipart upload may be dropped without close()"
+        );
+        assert_eq!(
+            probe_cancel.closed.load(Ordering::SeqCst),
+            probe_cancel.opened.load(Ordering::SeqCst),
+            "every started upload must drain cleanly to close()"
+        );
+        assert_eq!(forge.scratch().used(), 0);
+
+        // Scenario B: sibling upload failure while another upload is active.
+        let probe_fail = MultipartProbeState::new(Some(0));
+        let table_fail = build_table(Arc::clone(&probe_fail));
+        let attempt_fail = Uuid::now_v7();
+        let observer_fail = Arc::new(ForgeRewriteObserver::new());
+        let cancel_fail = CancellationToken::new();
+        let (ctx_fail, forge_fail) = test_managed_context(
+            attempt_fail,
+            &cancel_fail,
+            Arc::clone(&observer_fail) as Arc<dyn RewriteObserver>,
+            spill.path(),
+            128 * 1024 * 1024,
+        );
+
+        let driver_fail = Arc::clone(&probe_fail);
+        let releaser = tokio::spawn(async move {
+            while driver_fail.opened.load(Ordering::SeqCst) < 2 {
+                driver_fail.started_notify.notified().await;
+            }
+            driver_fail.release();
+        });
+
+        let fail_res = rewrite_vortex_plan(VortexRewriteParams {
+            plan: &plan,
+            table: &table_fail,
+            policy: &policy,
+            tenant,
+            attempt_id: attempt_fail,
+            context: &ctx_fail,
+            time_column: "ts",
+            bloom_columns: &[],
+        })
+        .await;
+        releaser.await.expect("releaser task");
+
+        assert!(
+            matches!(fail_res, Err(ForgeError::Catalog(_))),
+            "expected Catalog error on sibling upload failure, got {fail_res:?}"
+        );
+        assert!(probe_fail.opened.load(Ordering::SeqCst) >= 2);
+        assert_eq!(
+            probe_fail.dropped_unclosed.load(Ordering::SeqCst),
+            0,
+            "sibling failure must drain other started uploads instead of dropping them"
+        );
+        assert_eq!(forge_fail.scratch().used(), 0);
+    }
+
+    /// Writes a Parquet equality-delete fixture file at `path` for `batch`.
+    fn write_parquet_fixture(path: &Path, batch: &RecordBatch) {
+        let file = std::fs::File::create(path).expect("create parquet fixture");
+        let mut writer =
+            parquet::arrow::ArrowWriter::try_new(file, batch.schema(), None).expect("writer");
+        writer.write(batch).expect("write parquet batch");
+        writer.close().expect("close parquet writer");
+    }
+
+    /// Equality deletes must be attached strictly through each data task's own
+    /// `deletes` list (preserving partition scope in table-scoped rewrites) and
+    /// respect Iceberg's strict `delete_seq > data_seq` sequence boundary.
+    #[tokio::test]
+    async fn vortex_rewrite_scopes_equality_deletes_per_data_file_and_sequence_number() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let spill = tempfile::tempdir().expect("spill");
+        let tenant = test_tenant();
+        let attempt_id = Uuid::now_v7();
+
+        let schema = IcebergSchema::builder()
+            .with_schema_id(0)
+            .with_fields(vec![
+                Arc::new(NestedField::required(
+                    1,
+                    "ts",
+                    Type::Primitive(PrimitiveType::Timestamp),
+                )),
+                Arc::new(NestedField::required(
+                    2,
+                    "part",
+                    Type::Primitive(PrimitiveType::String),
+                )),
+                Arc::new(NestedField::required(
+                    3,
+                    "key",
+                    Type::Primitive(PrimitiveType::Long),
+                )),
+                Arc::new(NestedField::required(
+                    4,
+                    "tag",
+                    Type::Primitive(PrimitiveType::String),
+                )),
+            ])
+            .build()
+            .expect("schema");
+        let arrow_schema =
+            Arc::new(iceberg::arrow::schema_to_arrow_schema(&schema).expect("arrow"));
+
+        let make_batch = |part: &str, tag_prefix: &str, base_ts: i64| {
+            RecordBatch::try_new(
+                Arc::clone(&arrow_schema),
+                vec![
+                    Arc::new(TimestampMicrosecondArray::from(vec![base_ts, base_ts + 1])),
+                    Arc::new(StringArray::from(vec![part, part])),
+                    Arc::new(Int64Array::from(vec![42_i64, 99_i64])),
+                    Arc::new(StringArray::from(vec![
+                        format!("{tag_prefix}_42"),
+                        format!("{tag_prefix}_99"),
+                    ])),
+                ],
+            )
+            .expect("batch")
+        };
+
+        // Equality delete targeting key = 42 at sequence number 5 (scoped ONLY to part_a).
+        let eq_schema = Arc::new(Schema::new(vec![
+            Field::new("key", DataType::Int64, false).with_metadata(HashMap::from([(
+                PARQUET_FIELD_ID.to_owned(),
+                "3".to_owned(),
+            )])),
+        ]));
+        let eq_batch = RecordBatch::try_new(eq_schema, vec![Arc::new(Int64Array::from(vec![42]))])
+            .expect("eq batch");
+        let eq_path = dir.path().join("eq_delete_part_a.parquet");
+        write_parquet_fixture(&eq_path, &eq_batch);
+        let eq_uri = eq_path.to_string_lossy().into_owned();
+
+        let eq_len = std::fs::metadata(&eq_path).expect("stat eq parquet").len();
+        let eq_delete_ref = iceberg::scan::FileScanTaskDeleteFile::builder()
+            .with_file_path(eq_uri)
+            .with_file_size_in_bytes(eq_len)
+            .with_file_type(iceberg::spec::DataContentType::EqualityDeletes)
+            .with_partition_spec_id(0)
+            .with_equality_ids(Some(vec![3]))
+            .with_file_format(DataFileFormat::Parquet)
+            .with_record_count(Some(1))
+            .with_sequence_number(5)
+            .build();
+
+        let make_task = |name: &str,
+                         part: &str,
+                         tag_prefix: &str,
+                         base_ts: i64,
+                         data_seq: i64,
+                         attach_eq: bool| {
+            let path = dir.path().join(format!("{name}.vortex"));
+            let uri = path.to_string_lossy().into_owned();
+            let len =
+                write_vortex_fixture(&path, &make_batch(part, tag_prefix, base_ts), tenant, &uri);
+            let mut task = vortex_scan_task(
+                uri,
+                len,
+                Arc::new(schema.clone()),
+                Some(Struct::from_iter([Some(Literal::Primitive(
+                    PrimitiveLiteral::String(part.to_owned()),
+                ))])),
+                None,
+                None,
+                Some(data_seq),
+            );
+            task.sequence_number = data_seq;
+            if attach_eq {
+                task.deletes.push(eq_delete_ref.clone());
+            }
+            task
+        };
+
+        // part_a_old (seq=4 < 5, eq attached): key 42 DELETED, key 99 survives.
+        // part_a_eq  (seq=5 == 5, eq attached): key 42 SURVIVES (equal seq does not delete).
+        // part_a_new (seq=6 > 5, eq attached): key 42 SURVIVES (newer seq does not delete).
+        // part_b_old (seq=4 < 5, eq NOT attached): key 42 SURVIVES (other partition).
+        let tasks = vec![
+            make_task("part_a_old", "part_a", "a_old", 100, 4, true),
+            make_task("part_a_eq", "part_a", "a_eq", 200, 5, true),
+            make_task("part_a_new", "part_a", "a_new", 300, 6, true),
+            make_task("part_b_old", "part_b", "b_old", 400, 4, false),
+        ];
+
+        let spec = UnboundPartitionSpec::builder()
+            .with_spec_id(0)
+            .add_partition_field(2, "part", Transform::Identity)
+            .expect("part field")
+            .build();
+        let sort_order = SortOrder::builder()
+            .with_order_id(1)
+            .with_sort_field(SortField {
+                source_id: 1,
+                transform: Transform::Identity,
+                direction: SortDirection::Ascending,
+                null_order: NullOrder::First,
+            })
+            .build(&schema)
+            .expect("sort order");
+        let metadata = TableMetadataBuilder::new(
+            schema.clone(),
+            spec,
+            sort_order,
+            dir.path().to_string_lossy().into_owned(),
+            FormatVersion::V2,
+            HashMap::new(),
+        )
+        .expect("builder")
+        .build()
+        .expect("metadata")
+        .metadata;
+        let table = Table::builder()
+            .file_io(local_file_io())
+            .metadata(metadata)
+            .identifier(TableIdent::from_strs(["ns", "eq_delete_scope"]).expect("ident"))
+            .readonly(true)
+            .runtime(iceberg::Runtime::current())
+            .disable_cache()
+            .build()
+            .expect("table");
+
+        let mut plan = CompactionPlan::new(FileGroup::new(tasks), "main", 1);
+        plan.file_group.executor_parallelism = 2;
+        let policy = test_policy(&table, 64 * 1024 * 1024);
+        let observer = Arc::new(ForgeRewriteObserver::new());
+        let cancel = CancellationToken::new();
+        let (context, _forge) = test_managed_context(
+            attempt_id,
+            &cancel,
+            Arc::clone(&observer) as Arc<dyn RewriteObserver>,
+            spill.path(),
+            64 * 1024 * 1024,
+        );
+
+        let outputs = rewrite_vortex_plan(VortexRewriteParams {
+            plan: &plan,
+            table: &table,
+            policy: &policy,
+            tenant,
+            attempt_id,
+            context: &context,
+            time_column: "ts",
+            bloom_columns: &[],
+        })
+        .await
+        .expect("table-scoped equality delete rewrite must succeed");
+
+        let mut surviving_tags: Vec<String> = Vec::new();
+        for df in &outputs {
+            for batch in read_vortex_batches(df.file_path(), tenant).await {
+                let tags = batch
+                    .column_by_name("tag")
+                    .expect("tag")
+                    .as_any()
+                    .downcast_ref::<StringArray>()
+                    .expect("tag string");
+                for row in 0..batch.num_rows() {
+                    surviving_tags.push(tags.value(row).to_owned());
+                }
+            }
+        }
+        surviving_tags.sort();
+        assert_eq!(
+            surviving_tags,
+            vec![
+                "a_eq_42", "a_eq_99", "a_new_42", "a_new_99", "a_old_99", "b_old_42", "b_old_99",
+            ],
+            "only part_a_old's key=42 row should be deleted"
+        );
+    }
+
+    /// Recursive [`SchemaAlignmentPlan`] must align nested `Struct`, `List`,
+    /// and `Map` children strictly by Iceberg `PARQUET:field_id` even when
+    /// child names are swapped, while preserving parent null validity and
+    /// applying compatible leaf casts.
+    #[test]
+    fn schema_alignment_plan_aligns_nested_struct_list_and_map_by_field_id() {
+        let with_id = |name: &str, dt: DataType, nullable: bool, id: i32| {
+            Arc::new(
+                Field::new(name, dt, nullable).with_metadata(HashMap::from([(
+                    PARQUET_FIELD_ID.to_owned(),
+                    id.to_string(),
+                )])),
+            )
+        };
+
+        // Source schema:
+        //   struct_col (id=1): Struct { a (id=2): Int32, b (id=3): Int32 }
+        //   list_col   (id=4): List<Struct { x (id=6): Int32, y (id=7): Int32 } (id=5)>
+        //   map_col    (id=8): Map<entries(Struct { key (id=9): Utf8, value (id=10): Struct { p (id=11): Int32, q (id=12): Int32 } })>
+        let src_struct_fields = arrow::datatypes::Fields::from(vec![
+            with_id("a", DataType::Int32, true, 2),
+            with_id("b", DataType::Int32, true, 3),
+        ]);
+        let src_list_elem_fields = arrow::datatypes::Fields::from(vec![
+            with_id("x", DataType::Int32, true, 6),
+            with_id("y", DataType::Int32, true, 7),
+        ]);
+        let src_map_val_fields = arrow::datatypes::Fields::from(vec![
+            with_id("p", DataType::Int32, true, 11),
+            with_id("q", DataType::Int32, true, 12),
+        ]);
+        let src_map_entries_field = Arc::new(Field::new(
+            "entries",
+            DataType::Struct(arrow::datatypes::Fields::from(vec![
+                with_id("key", DataType::Utf8, false, 9),
+                with_id(
+                    "value",
+                    DataType::Struct(src_map_val_fields.clone()),
+                    true,
+                    10,
+                ),
+            ])),
+            false,
+        ));
+        let source_schema = Arc::new(Schema::new(vec![
+            with_id(
+                "struct_col",
+                DataType::Struct(src_struct_fields.clone()),
+                true,
+                1,
+            ),
+            with_id(
+                "list_col",
+                DataType::List(with_id(
+                    "element",
+                    DataType::Struct(src_list_elem_fields.clone()),
+                    true,
+                    5,
+                )),
+                true,
+                4,
+            ),
+            with_id(
+                "map_col",
+                DataType::Map(Arc::clone(&src_map_entries_field), false),
+                true,
+                8,
+            ),
+        ]));
+
+        // Target schema swaps child names inside every nested struct, widens one
+        // leaf (Int32 -> Int64), and adds a nullable field (id=99).
+        let tgt_struct_fields = arrow::datatypes::Fields::from(vec![
+            with_id("b", DataType::Int64, true, 2), // was `a` (id=2)
+            with_id("a", DataType::Int32, true, 3), // was `b` (id=3)
+            with_id("added", DataType::Utf8, true, 99),
+        ]);
+        let tgt_list_elem_fields = arrow::datatypes::Fields::from(vec![
+            with_id("y", DataType::Int64, true, 6), // was `x` (id=6)
+            with_id("x", DataType::Int32, true, 7), // was `y` (id=7)
+        ]);
+        let tgt_map_val_fields = arrow::datatypes::Fields::from(vec![
+            with_id("q", DataType::Int64, true, 11), // was `p` (id=11)
+            with_id("p", DataType::Int32, true, 12), // was `q` (id=12)
+        ]);
+        let tgt_map_entries_field = Arc::new(Field::new(
+            "entries",
+            DataType::Struct(arrow::datatypes::Fields::from(vec![
+                with_id("key", DataType::Utf8, false, 9),
+                with_id("value", DataType::Struct(tgt_map_val_fields), true, 10),
+            ])),
+            false,
+        ));
+        let target_schema = Arc::new(Schema::new(vec![
+            with_id("struct_col", DataType::Struct(tgt_struct_fields), true, 1),
+            with_id(
+                "list_col",
+                DataType::List(with_id(
+                    "element",
+                    DataType::Struct(tgt_list_elem_fields),
+                    true,
+                    5,
+                )),
+                true,
+                4,
+            ),
+            with_id(
+                "map_col",
+                DataType::Map(tgt_map_entries_field, false),
+                true,
+                8,
+            ),
+        ]));
+
+        // Build 2 rows: row 0 populated, row 1 has NULL parents for struct/list/map.
+        let struct_arr = arrow::array::StructArray::try_new(
+            src_struct_fields,
+            vec![
+                Arc::new(arrow::array::Int32Array::from(vec![Some(10), Some(11)])),
+                Arc::new(arrow::array::Int32Array::from(vec![Some(20), Some(21)])),
+            ],
+            Some(arrow::buffer::NullBuffer::from(vec![true, false])),
+        )
+        .expect("src struct");
+
+        let list_values = arrow::array::StructArray::try_new(
+            src_list_elem_fields.clone(),
+            vec![
+                Arc::new(arrow::array::Int32Array::from(vec![Some(100)])),
+                Arc::new(arrow::array::Int32Array::from(vec![Some(200)])),
+            ],
+            None,
+        )
+        .expect("list values");
+        let list_arr = arrow::array::ListArray::try_new(
+            with_id("element", DataType::Struct(src_list_elem_fields), true, 5),
+            arrow::buffer::OffsetBuffer::new(arrow::buffer::ScalarBuffer::from(vec![0_i32, 1, 1])),
+            Arc::new(list_values),
+            Some(arrow::buffer::NullBuffer::from(vec![true, false])),
+        )
+        .expect("src list");
+
+        let map_val_struct = arrow::array::StructArray::try_new(
+            src_map_val_fields,
+            vec![
+                Arc::new(arrow::array::Int32Array::from(vec![Some(300)])),
+                Arc::new(arrow::array::Int32Array::from(vec![Some(400)])),
+            ],
+            None,
+        )
+        .expect("map val struct");
+        let map_entries = arrow::array::StructArray::try_new(
+            match src_map_entries_field.data_type() {
+                DataType::Struct(f) => f.clone(),
+                _ => unreachable!(),
+            },
+            vec![
+                Arc::new(StringArray::from(vec!["k1"])),
+                Arc::new(map_val_struct),
+            ],
+            None,
+        )
+        .expect("map entries");
+        let map_arr = arrow::array::MapArray::try_new(
+            src_map_entries_field,
+            arrow::buffer::OffsetBuffer::new(arrow::buffer::ScalarBuffer::from(vec![0_i32, 1, 1])),
+            map_entries,
+            Some(arrow::buffer::NullBuffer::from(vec![true, false])),
+            false,
+        )
+        .expect("src map");
+
+        let batch = RecordBatch::try_new(
+            Arc::clone(&source_schema),
+            vec![Arc::new(struct_arr), Arc::new(list_arr), Arc::new(map_arr)],
+        )
+        .expect("source batch");
+
+        let plan = SchemaAlignmentPlan::new(&source_schema, &target_schema, false);
+        let aligned = plan
+            .apply(&batch, None)
+            .expect("nested alignment must succeed");
+
+        // Verify Struct: target `b` (id=2) got source `a` (10) as Int64; target `a` (id=3) got source `b` (20); row 1 stays NULL.
+        let out_struct = aligned.column(0).as_struct();
+        assert!(out_struct.is_valid(0));
+        assert!(out_struct.is_null(1));
+        assert_eq!(
+            out_struct
+                .column_by_name("b")
+                .expect("b")
+                .as_primitive::<Int64Type>()
+                .value(0),
+            10
+        );
+        assert_eq!(
+            out_struct
+                .column_by_name("a")
+                .expect("a")
+                .as_primitive::<arrow::datatypes::Int32Type>()
+                .value(0),
+            20
+        );
+        assert!(
+            out_struct
+                .column_by_name("added")
+                .expect("added")
+                .is_null(0)
+        );
+
+        // Verify List: target `y` (id=6) got source `x` (100) as Int64; target `x` (id=7) got source `y` (200); row 1 stays NULL.
+        let out_list = aligned.column(1).as_list::<i32>();
+        assert!(out_list.is_valid(0));
+        assert!(out_list.is_null(1));
+        let out_list_elem = out_list.values().as_struct();
+        assert_eq!(
+            out_list_elem
+                .column_by_name("y")
+                .expect("y")
+                .as_primitive::<Int64Type>()
+                .value(0),
+            100
+        );
+        assert_eq!(
+            out_list_elem
+                .column_by_name("x")
+                .expect("x")
+                .as_primitive::<arrow::datatypes::Int32Type>()
+                .value(0),
+            200
+        );
+
+        // Verify Map: target `q` (id=11) got source `p` (300) as Int64; target `p` (id=12) got source `q` (400); row 1 stays NULL.
+        let out_map = aligned.column(2).as_map();
+        assert!(out_map.is_valid(0));
+        assert!(out_map.is_null(1));
+        let out_map_val = out_map.values().as_struct();
+        assert_eq!(
+            out_map_val
+                .column_by_name("q")
+                .expect("q")
+                .as_primitive::<Int64Type>()
+                .value(0),
+            300
+        );
+        assert_eq!(
+            out_map_val
+                .column_by_name("p")
+                .expect("p")
+                .as_primitive::<arrow::datatypes::Int32Type>()
+                .value(0),
+            400
+        );
+    }
+
+    /// Concurrent rewrites with separate [`VortexRewriteTestMetrics`] instances
+    /// must track independent peak open partition writers without interfering.
+    #[tokio::test]
+    async fn vortex_rewrite_concurrent_rewrites_isolate_peak_writer_metrics() {
+        let dir_a = tempfile::tempdir().expect("tempdir a");
+        let dir_b = tempfile::tempdir().expect("tempdir b");
+        let spill_a = tempfile::tempdir().expect("spill a");
+        let spill_b = tempfile::tempdir().expect("spill b");
+        let tenant = test_tenant();
+
+        let schema = IcebergSchema::builder()
+            .with_schema_id(0)
+            .with_fields(vec![
+                Arc::new(NestedField::required(
+                    1,
+                    "ts",
+                    Type::Primitive(PrimitiveType::Timestamp),
+                )),
+                Arc::new(NestedField::required(
+                    2,
+                    "part_key",
+                    Type::Primitive(PrimitiveType::String),
+                )),
+            ])
+            .build()
+            .expect("schema");
+        let arrow_schema =
+            Arc::new(iceberg::arrow::schema_to_arrow_schema(&schema).expect("arrow"));
+
+        let build_fixture = |root: &Path, num_parts: usize| {
+            let total = num_parts * 8;
+            let ts: Vec<i64> = (0..total)
+                .map(|i| 1_700_000_000_000_000 + i64::try_from(i).expect("i64"))
+                .collect();
+            let parts: Vec<String> = (0..total)
+                .map(|i| format!("p{:02}", i % num_parts))
+                .collect();
+            let part_refs: Vec<&str> = parts.iter().map(String::as_str).collect();
+            let batch = RecordBatch::try_new(
+                Arc::clone(&arrow_schema),
+                vec![
+                    Arc::new(TimestampMicrosecondArray::from(ts)),
+                    Arc::new(StringArray::from(part_refs)),
+                ],
+            )
+            .expect("batch");
+            let path = root.join("input.vortex");
+            let uri = path.to_string_lossy().into_owned();
+            let len = write_vortex_fixture(&path, &batch, tenant, &uri);
+            let spec = UnboundPartitionSpec::builder()
+                .with_spec_id(0)
+                .add_partition_field(2, "part_key", Transform::Identity)
+                .expect("field")
+                .build();
+            let sort_order = SortOrder::builder()
+                .with_order_id(1)
+                .with_sort_field(SortField {
+                    source_id: 1,
+                    transform: Transform::Identity,
+                    direction: SortDirection::Ascending,
+                    null_order: NullOrder::First,
+                })
+                .build(&schema)
+                .expect("sort order");
+            let metadata = TableMetadataBuilder::new(
+                schema.clone(),
+                spec,
+                sort_order,
+                root.to_string_lossy().into_owned(),
+                FormatVersion::V2,
+                HashMap::new(),
+            )
+            .expect("builder")
+            .build()
+            .expect("meta")
+            .metadata;
+            let table = Table::builder()
+                .file_io(local_file_io())
+                .metadata(metadata)
+                .identifier(TableIdent::from_strs(["ns", "iso_metrics"]).expect("ident"))
+                .readonly(true)
+                .runtime(iceberg::Runtime::current())
+                .disable_cache()
+                .build()
+                .expect("table");
+            let plan = CompactionPlan::new(
+                FileGroup::new(vec![vortex_scan_task(
+                    uri,
+                    len,
+                    Arc::new(schema.clone()),
+                    None,
+                    None,
+                    None,
+                    None,
+                )]),
+                "main",
+                1,
+            );
+            (table, plan)
+        };
+
+        let (table_a, plan_a) = build_fixture(dir_a.path(), 1);
+        let (table_b, plan_b) = build_fixture(dir_b.path(), 20);
+        let policy_a = test_policy(&table_a, 64 * 1024 * 1024);
+        let policy_b = test_policy(&table_b, 64 * 1024 * 1024);
+        let attempt_a = Uuid::now_v7();
+        let attempt_b = Uuid::now_v7();
+        let cancel_a = CancellationToken::new();
+        let cancel_b = CancellationToken::new();
+        let (ctx_a, _forge_a) = test_managed_context(
+            attempt_a,
+            &cancel_a,
+            Arc::new(ForgeRewriteObserver::new()) as Arc<dyn RewriteObserver>,
+            spill_a.path(),
+            64 * 1024 * 1024,
+        );
+        let (ctx_b, _forge_b) = test_managed_context(
+            attempt_b,
+            &cancel_b,
+            Arc::new(ForgeRewriteObserver::new()) as Arc<dyn RewriteObserver>,
+            spill_b.path(),
+            64 * 1024 * 1024,
+        );
+
+        let metrics_a = Arc::new(VortexRewriteTestMetrics::default());
+        let metrics_b = Arc::new(VortexRewriteTestMetrics::default());
+
+        let (res_a, res_b) = tokio::join!(
+            rewrite_vortex_plan_inner(
+                VortexRewriteParams {
+                    plan: &plan_a,
+                    table: &table_a,
+                    policy: &policy_a,
+                    tenant,
+                    attempt_id: attempt_a,
+                    context: &ctx_a,
+                    time_column: "ts",
+                    bloom_columns: &[],
+                },
+                Some(Arc::clone(&metrics_a)),
+            ),
+            rewrite_vortex_plan_inner(
+                VortexRewriteParams {
+                    plan: &plan_b,
+                    table: &table_b,
+                    policy: &policy_b,
+                    tenant,
+                    attempt_id: attempt_b,
+                    context: &ctx_b,
+                    time_column: "ts",
+                    bloom_columns: &[],
+                },
+                Some(Arc::clone(&metrics_b)),
+            ),
+        );
+
+        res_a.expect("rewrite A must succeed");
+        res_b.expect("rewrite B must succeed");
+        assert_eq!(metrics_a.peak_open_writers.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            metrics_b.peak_open_writers.load(Ordering::SeqCst),
+            MAX_OPEN_PARTITION_WRITERS
+        );
+        assert_eq!(metrics_a.active_open_writers.load(Ordering::SeqCst), 0);
+        assert_eq!(metrics_b.active_open_writers.load(Ordering::SeqCst), 0);
     }
 }

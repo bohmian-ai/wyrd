@@ -3,24 +3,26 @@
 //! `iceberg-compaction-core` reads and writes Parquet exclusively. When a
 //! planned compaction group consists of Vortex data files (with no delete
 //! files), this module streams every input object through `table.file_io()`
-//! with tenant-seal verification, sorts globally by the table's default
+//! with tenant-seal verification, preserves Iceberg v3 row lineage (`_row_id`
+//! and `_last_updated_sequence_number`), sorts globally by the selected
 //! Iceberg sort order through `DataFusion`'s `SortExec` under the attempt's
 //! governed [`ManagedExecutionContext`] runtime (sharing Forge's memory pool
-//! and `forge-spill` disk manager), and writes rolling target-sized `.vortex`
-//! outputs through [`BifrostVortexWriter`] using the exact
-//! [`super::identity::ForgeOutputIdentity`] path grammar.
+//! and charged `forge-spill` disk manager), fans out by computed partition
+//! values under the selected output partition spec, and streams rolling
+//! target-sized `.vortex` outputs through [`BifrostVortexWriter`] using the
+//! exact [`super::identity::ForgeOutputIdentity`] path grammar.
 
 use std::collections::HashMap;
 use std::fmt;
 use std::io::Write;
-use std::path::Path;
 use std::sync::Arc;
 
-use arrow::array::{ArrayRef, AsArray as _, RecordBatch, new_null_array};
+use arrow::array::{Array as _, ArrayRef, AsArray as _, Int64Array, RecordBatch, new_null_array};
 use arrow::compute::SortOptions;
-use arrow::datatypes::{Schema, SchemaRef};
+use arrow::datatypes::{DataType, Field, Int64Type, Schema, SchemaRef};
 use datafusion::common::tree_node::TreeNodeRecursion;
-use datafusion::execution::TaskContext;
+use datafusion::execution::disk_manager::DiskManager;
+use datafusion::execution::{SpillFile, SpillWriter, TaskContext};
 use datafusion::physical_expr::{
     EquivalenceProperties, LexOrdering, PhysicalExpr, PhysicalSortExpr,
 };
@@ -34,14 +36,26 @@ use datafusion::physical_plan::{
 use datafusion::prelude::{SessionConfig, SessionContext};
 use futures_util::future::BoxFuture;
 use futures_util::{FutureExt as _, StreamExt as _, TryStreamExt as _};
+use iceberg::arrow::RecordBatchPartitionSplitter;
 use iceberg::io::FileRead;
-use iceberg::spec::{DataFile, DataFileBuilder, SortDirection, Struct};
+use iceberg::metadata_columns::{
+    RESERVED_COL_NAME_LAST_UPDATED_SEQUENCE_NUMBER, RESERVED_COL_NAME_ROW_ID,
+    RESERVED_FIELD_ID_LAST_UPDATED_SEQUENCE_NUMBER, RESERVED_FIELD_ID_ROW_ID,
+};
+use iceberg::spec::{
+    DataFile, DataFileBuilder, FormatVersion, PartitionSpec, PartitionSpecRef, SortDirection,
+    Struct,
+};
 use iceberg::table::Table;
+use iceberg::writer::file_writer::rolling_writer::{
+    RollingCloseReason, RollingWriterEvent, RollingWriterObserver as _,
+};
 use iceberg::writer::file_writer::variant_shredding::{VariantLayout, VariantSampler};
 use iceberg_compaction_core::compaction::CompactionPlan;
 use iceberg_compaction_core::managed::{
-    ManagedExecutionContext, OutputIdentity, RewriteEvent, RewriteObserver,
+    AttemptId, ManagedExecutionContext, RewriteEvent, RollingObserverBridge,
 };
+use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 use vortex::array::VortexSessionExecute as _;
 use vortex::array::buffer::BufferHandle;
@@ -61,7 +75,7 @@ use crate::vortex::{
     BifrostVortexWriter, VortexSeal, VortexWriterOptions, bifrost_session, storage_schema,
 };
 
-use super::observer::ForgeRewriteObserver;
+use super::identity::ForgeOutputIdentity;
 use super::policy::ForgeTablePolicy;
 
 /// Returns whether every data file in `plan` is a Vortex object and no delete
@@ -89,12 +103,9 @@ pub(super) struct VortexRewriteParams<'a> {
     pub(super) tenant: DataTenantId,
     /// Attempt identity embedded in every produced object path.
     pub(super) attempt_id: Uuid,
-    /// Attempt-shared observer accumulating possibly-produced outputs.
-    pub(super) observer: &'a ForgeRewriteObserver,
-    /// Governed execution context owning cancellation, memory pool, and spill.
+    /// Governed execution context owning cancellation, memory pool, spill disk
+    /// manager, and the attempt-wide output ledger/observer.
     pub(super) context: &'a ManagedExecutionContext,
-    /// Local spill directory for staging output `.vortex` files before upload.
-    pub(super) spill_root: &'a Path,
     /// Table time-axis column name.
     pub(super) time_column: &'a str,
     /// Table Bloom-indexed column names.
@@ -102,58 +113,97 @@ pub(super) struct VortexRewriteParams<'a> {
 }
 
 /// Executes one Vortex compaction plan by streaming input files through
-/// tenant-verified Vortex reads, globally sorting by the table's default
-/// Iceberg sort order under Forge's governed `DataFusion` runtime, and writing
-/// rolling target-sized `.vortex` outputs.
+/// tenant-verified Vortex reads, preserving v3 row lineage, globally sorting
+/// by the selected Iceberg sort order under Forge's governed `DataFusion`
+/// runtime, fanning out by computed partition values under the selected output
+/// partition spec, and streaming rolling target-sized `.vortex` outputs.
 ///
 /// # Errors
 ///
 /// Returns [`ForgeError::Shutdown`] when cancelled, [`ForgeError::Catalog`]
-/// when reading, sorting, sealing, or uploading fails, or
-/// [`ForgeError::InvalidConfig`] when the table schema or sort order cannot be
-/// resolved.
+/// when reading, sorting, partitioning, sealing, or uploading fails,
+/// [`ForgeError::InvalidConfig`] when the selected partition spec cannot be
+/// resolved, or [`ForgeError::Invariant`] when a generated output path fails
+/// [`ForgeOutputIdentity::validate`].
 pub(super) async fn rewrite_vortex_plan(
     params: VortexRewriteParams<'_>,
 ) -> Result<Vec<DataFile>, ForgeError> {
+    let ledger = params.context.ledger();
+    let attempt_key = AttemptId::from_uuid(params.attempt_id);
+
     if params.context.is_cancelled() {
+        ledger.emit(RewriteEvent::Cancelled {
+            attempt_id: attempt_key,
+            outputs: ledger.outputs(),
+        });
         return Err(ForgeError::Shutdown);
     }
 
-    let current_schema = params.table.metadata().current_schema();
-    let target_schema = Arc::new(
-        iceberg::arrow::schema_to_arrow_schema(current_schema).map_err(ForgeError::Catalog)?,
+    let current_schema = Arc::clone(params.table.metadata().current_schema());
+    let output_partition_spec: PartitionSpecRef = Arc::clone(
+        params
+            .table
+            .metadata()
+            .partition_spec_by_id(params.policy.partition_spec_id)
+            .ok_or_else(|| ForgeError::InvalidConfig {
+                detail: format!(
+                    "table metadata has no partition spec {}",
+                    params.policy.partition_spec_id
+                ),
+            })?,
     );
-    let physical_schema = storage_schema(&target_schema);
+    let preserve_row_lineage = params.table.metadata().format_version() >= FormatVersion::V3;
 
-    let (sort_exprs, sort_key_names) = resolve_sort_order(params.table, &physical_schema);
+    let target_schema = Arc::new(
+        iceberg::arrow::schema_to_arrow_schema(&current_schema).map_err(ForgeError::Catalog)?,
+    );
+    let internal_target_schema = if preserve_row_lineage {
+        append_row_lineage_fields(&target_schema)
+    } else {
+        Arc::clone(&target_schema)
+    };
+    let physical_schema = storage_schema(&internal_target_schema);
 
-    let input_paths: Vec<(String, u64)> = params
+    let (sort_exprs, sort_key_names) =
+        resolve_sort_order(params.table, params.policy.sort_order_id, &physical_schema);
+
+    let input_tasks: Vec<VortexInputTask> = params
         .plan
         .file_group
         .data_files
         .iter()
-        .map(|task| (task.data_file_path.clone(), task.length))
+        .map(|task| VortexInputTask {
+            path: task.data_file_path.clone(),
+            size: task.length,
+            first_row_id: task.first_row_id,
+            data_sequence_number: task.data_sequence_number,
+        })
         .collect();
 
-    let partition_struct = params
-        .plan
-        .file_group
-        .data_files
-        .first()
-        .and_then(|task| task.partition.clone())
-        .unwrap_or_else(Struct::empty);
-    let partition_path = format_partition_path(params.table, &partition_struct);
+    let partition_splitter = if output_partition_spec.is_unpartitioned() {
+        None
+    } else {
+        Some(
+            RecordBatchPartitionSplitter::try_new_with_computed_values(
+                Arc::clone(&current_schema),
+                Arc::clone(&output_partition_spec),
+            )
+            .map_err(ForgeError::Catalog)?,
+        )
+    };
 
+    let runtime_env = params.context.runtime_env();
     let session_config = SessionConfig::new().with_target_partitions(1);
-    let session_ctx =
-        SessionContext::new_with_config_rt(session_config, params.context.runtime_env());
+    let session_ctx = SessionContext::new_with_config_rt(session_config, Arc::clone(&runtime_env));
 
+    let local_cancel = params.context.cancellation().child_token();
     let scan: Arc<dyn ExecutionPlan> = Arc::new(VortexInputsExec::new(
         Arc::clone(&physical_schema),
         params.table.file_io().clone(),
-        input_paths,
+        input_tasks,
         params.tenant,
-        params.context.cancellation().clone(),
+        preserve_row_lineage,
+        local_cancel.clone(),
     ));
 
     let root_plan: Arc<dyn ExecutionPlan> = if let Some(ordering) = LexOrdering::new(sort_exprs) {
@@ -168,15 +218,19 @@ pub(super) async fn rewrite_vortex_plan(
             catalog_unexpected(format!("Forge Vortex sort execute failed: {error}"))
         })?;
 
+    let forge_root = crate::catalog::layout::forge_data_root(params.table.metadata().location());
     let writer_uuid = Uuid::new_v4();
     let (batch_tx, mut batch_rx) = tokio::sync::mpsc::channel::<RecordBatch>(4);
     let (sealed_tx, mut sealed_rx) =
         tokio::sync::mpsc::channel::<Result<SealedVortexTemp, ForgeError>>(2);
 
-    let writer_spill_root = params.spill_root.to_path_buf();
+    let writer_disk_manager = Arc::clone(&runtime_env.disk_manager);
     let writer_physical_schema = Arc::clone(&physical_schema);
+    let writer_iceberg_schema = Arc::clone(&current_schema);
+    let writer_partition_spec = Arc::clone(&output_partition_spec);
     let writer_data_location = params.policy.data_location.clone();
-    let writer_partition_path = partition_path.clone();
+    let writer_forge_root = forge_root.clone();
+    let writer_table_version = params.policy.table_version;
     let writer_attempt_id = params.attempt_id;
     let writer_target_bytes = params.policy.target_file_size_bytes;
     let writer_row_block_size =
@@ -185,12 +239,15 @@ pub(super) async fn rewrite_vortex_plan(
     let writer_sort_keys = sort_key_names.clone();
     let writer_bloom_columns = params.bloom_columns.to_vec();
     let writer_tenant = params.tenant;
+    let writer_cancel = local_cancel.clone();
 
     // Run synchronous Vortex encoding on a blocking thread so `BifrostVortexWriter` never
-    // crosses an `.await` boundary and never stalls the Tokio runtime.
+    // crosses an `.await` boundary and never stalls the Tokio runtime. Every temp file is
+    // created through the governed `DiskManager` so scratch bytes are charged and cleaned
+    // up via RAII on every error or cancellation path.
     let writer_task = tokio::task::spawn_blocking(move || {
-        let mut writer_ordinal: u64 = 0;
-        let mut open_writer: Option<OpenVortexOutput> = None;
+        let mut local_ordinal: u64 = 0;
+        let mut open_writers: HashMap<Struct, OpenVortexOutput> = HashMap::new();
         let needs_variant_shredding = !VariantSampler::new(
             &writer_physical_schema,
             crate::parquet::BIFROST_VARIANT_SHREDDING,
@@ -200,30 +257,41 @@ pub(super) async fn rewrite_vortex_plan(
         .is_inert();
         let mut variant_layout: Option<VariantLayout> = None;
 
-        let seal_one = |open: OpenVortexOutput| -> Result<SealedVortexTemp, ForgeError> {
+        let seal_one = |open: OpenVortexOutput,
+                        close_reason: RollingCloseReason|
+         -> Result<SealedVortexTemp, ForgeError> {
             let OpenVortexOutput {
                 output_path,
-                logical_ordinal,
-                temp_path,
+                local_ordinal,
+                partition,
+                spill_file,
                 writer,
                 ..
             } = open;
-            let (summary, _seal, mut file) =
+            let (summary, _seal, mut sink) =
                 writer.finish(writer_tenant, None).map_err(|error| {
                     catalog_unexpected(format!("finish BifrostVortexWriter: {error}"))
                 })?;
-            file.flush()
+            sink.flush()
                 .map_err(|error| catalog_unexpected(format!("flush Vortex temp file: {error}")))?;
-            drop(file);
+            sink.0.finish().map_err(|error| {
+                catalog_unexpected(format!("finalize Vortex temp spill file: {error}"))
+            })?;
+            drop(sink);
             Ok(SealedVortexTemp {
                 output_path,
-                logical_ordinal,
-                temp_path,
+                local_ordinal,
+                partition,
+                close_reason,
+                spill_file,
                 footer: summary.footer().clone(),
             })
         };
 
         while let Some(batch) = batch_rx.blocking_recv() {
+            if writer_cancel.is_cancelled() {
+                return;
+            }
             if needs_variant_shredding && variant_layout.is_none() {
                 let mut sampler = VariantSampler::new(
                     &writer_physical_schema,
@@ -246,6 +314,9 @@ pub(super) async fn rewrite_vortex_plan(
             let sub_rows = 1_024_usize;
             let mut offset = 0_usize;
             while offset < batch.num_rows() {
+                if writer_cancel.is_cancelled() {
+                    return;
+                }
                 let len = (batch.num_rows() - offset).min(sub_rows);
                 let raw_slice = if offset == 0 && len == batch.num_rows() {
                     batch.clone()
@@ -254,180 +325,371 @@ pub(super) async fn rewrite_vortex_plan(
                 };
                 offset += len;
 
-                let slice = match &variant_layout {
-                    Some(layout) => match layout.shred(&raw_slice) {
-                        Ok(shredded) => shredded,
+                let partitioned_slices: Vec<(Struct, RecordBatch)> = match &partition_splitter {
+                    Some(splitter) => match splitter.split(&raw_slice) {
+                        Ok(parts) => parts
+                            .into_iter()
+                            .map(|(key, part_batch)| (key.data().clone(), part_batch))
+                            .collect(),
                         Err(error) => {
-                            let _ = sealed_tx.blocking_send(Err(catalog_unexpected(format!(
-                                "shred Forge Vortex variant batch: {error}"
-                            ))));
+                            let _ = sealed_tx.blocking_send(Err(ForgeError::Catalog(error)));
                             return;
                         }
                     },
-                    None => raw_slice,
+                    None => vec![(Struct::empty(), raw_slice)],
                 };
-                let slice_schema = slice.schema();
 
-                let slice_bytes = slice.get_array_memory_size() as u64;
-                // Roll before adding `slice` when the open file would approach the soft target
-                // (leaving headroom for Vortex footer/metadata bytes).
-                let soft_limit = writer_target_bytes.saturating_mul(85) / 100;
-                if let Some(existing) = open_writer.as_ref()
-                    && existing.estimated_bytes() > 0
-                    && existing.estimated_bytes().saturating_add(slice_bytes) > soft_limit
-                {
-                    let finished = open_writer.take().expect("writer is open");
-                    let sealed = seal_one(finished);
-                    let is_err = sealed.is_err();
-                    if sealed_tx.blocking_send(sealed).is_err() || is_err {
+                for (partition_struct, part_slice) in partitioned_slices {
+                    if writer_cancel.is_cancelled() {
                         return;
                     }
-                }
-                let writer_state = if let Some(existing) = open_writer.as_mut() {
-                    existing
-                } else {
-                    let output_path = build_output_path(
-                        &writer_data_location,
-                        writer_partition_path.as_deref(),
-                        writer_attempt_id,
-                        writer_ordinal,
-                        writer_uuid,
-                    );
-                    let opened = match OpenVortexOutput::try_new(
-                        &writer_spill_root,
-                        &slice_schema,
-                        output_path,
-                        writer_ordinal,
-                        VortexWriterOptions {
-                            time_column: Some(&writer_time_column),
-                            sort_keys: &writer_sort_keys,
-                            bloom_columns: &writer_bloom_columns,
-                            row_block_size: writer_row_block_size,
-                            compression_preset: None,
+                    if part_slice.num_rows() == 0 {
+                        continue;
+                    }
+                    let slice = match &variant_layout {
+                        Some(layout) => match layout.shred(&part_slice) {
+                            Ok(shredded) => shredded,
+                            Err(error) => {
+                                let _ = sealed_tx.blocking_send(Err(catalog_unexpected(format!(
+                                    "shred Forge Vortex variant batch: {error}"
+                                ))));
+                                return;
+                            }
                         },
-                    ) {
-                        Ok(opened) => opened,
-                        Err(error) => {
+                        None => part_slice,
+                    };
+                    let slice_schema = slice.schema();
+
+                    let slice_bytes = slice.get_array_memory_size() as u64;
+                    // Roll before adding `slice` when the open file would approach the soft target
+                    // (leaving headroom for Vortex footer/metadata bytes).
+                    let soft_limit = writer_target_bytes.saturating_mul(85) / 100;
+                    let should_roll = open_writers.get(&partition_struct).is_some_and(|existing| {
+                        existing.estimated_bytes() > 0
+                            && existing.estimated_bytes().saturating_add(slice_bytes) > soft_limit
+                    });
+                    if should_roll {
+                        let finished = open_writers
+                            .remove(&partition_struct)
+                            .expect("invariant: checked writer exists for partition");
+                        let sealed = seal_one(finished, RollingCloseReason::Threshold);
+                        let is_err = sealed.is_err();
+                        if sealed_tx.blocking_send(sealed).is_err() || is_err {
+                            return;
+                        }
+                    }
+
+                    if !open_writers.contains_key(&partition_struct) {
+                        let partition_path = format_partition_path(
+                            &writer_partition_spec,
+                            &writer_iceberg_schema,
+                            &partition_struct,
+                        );
+                        let output_path = build_output_path(
+                            &writer_data_location,
+                            partition_path.as_deref(),
+                            writer_attempt_id,
+                            local_ordinal,
+                            writer_uuid,
+                        );
+                        if let Err(error) = ForgeOutputIdentity::validate(
+                            &output_path,
+                            &writer_forge_root,
+                            writer_attempt_id,
+                            writer_table_version,
+                        ) {
                             let _ = sealed_tx.blocking_send(Err(error));
                             return;
                         }
-                    };
-                    writer_ordinal += 1;
-                    open_writer.insert(opened)
-                };
-                if let Err(error) = writer_state.write_batch(&slice) {
-                    let _ = sealed_tx.blocking_send(Err(error));
-                    return;
+                        let opened = match OpenVortexOutput::try_new(
+                            &writer_disk_manager,
+                            &slice_schema,
+                            output_path,
+                            local_ordinal,
+                            partition_struct.clone(),
+                            VortexWriterOptions {
+                                time_column: Some(&writer_time_column),
+                                sort_keys: &writer_sort_keys,
+                                bloom_columns: &writer_bloom_columns,
+                                row_block_size: writer_row_block_size,
+                                compression_preset: None,
+                            },
+                        ) {
+                            Ok(opened) => opened,
+                            Err(error) => {
+                                let _ = sealed_tx.blocking_send(Err(error));
+                                return;
+                            }
+                        };
+                        local_ordinal += 1;
+                        open_writers.insert(partition_struct.clone(), opened);
+                    }
+
+                    let writer_state = open_writers
+                        .get_mut(&partition_struct)
+                        .expect("invariant: writer opened above for partition");
+                    if let Err(error) = writer_state.write_batch(&slice) {
+                        let _ = sealed_tx.blocking_send(Err(error));
+                        return;
+                    }
                 }
             }
         }
 
-        if let Some(finished) = open_writer.take() {
-            let _ = sealed_tx.blocking_send(seal_one(finished));
+        for finished in open_writers.into_values() {
+            if writer_cancel.is_cancelled() {
+                return;
+            }
+            let sealed = seal_one(finished, RollingCloseReason::Final);
+            let is_err = sealed.is_err();
+            if sealed_tx.blocking_send(sealed).is_err() || is_err {
+                return;
+            }
         }
     });
 
-    let mut output_files = Vec::new();
-    let mut stream_err: Option<ForgeError> = None;
-
-    // Pump sorted batches into the blocking Vortex encoder while draining any rolled files.
-    while let Some(batch_result) = stream.next().await {
-        if params.context.is_cancelled() {
-            drop(batch_tx);
-            let _ = writer_task.await;
-            return Err(ForgeError::Shutdown);
-        }
-        let batch = match batch_result {
-            Ok(batch) => batch,
-            Err(error) => {
-                stream_err = Some(catalog_unexpected(format!(
-                    "Forge Vortex sort stream failed: {error}"
-                )));
+    let bridge = ledger.writer_bridge();
+    let pump_cancel = local_cancel.clone();
+    let pump_fut = async move {
+        let mut result: Result<(), ForgeError> = Ok(());
+        loop {
+            let next_item = tokio::select! {
+                biased;
+                () = pump_cancel.cancelled() => break,
+                item = stream.next() => item,
+            };
+            let Some(batch_result) = next_item else {
+                break;
+            };
+            let batch = match batch_result {
+                Ok(batch) => batch,
+                Err(error) => {
+                    result = Err(catalog_unexpected(format!(
+                        "Forge Vortex sort stream failed: {error}"
+                    )));
+                    pump_cancel.cancel();
+                    break;
+                }
+            };
+            if batch.num_rows() == 0 {
+                continue;
+            }
+            let send_outcome = tokio::select! {
+                biased;
+                () = pump_cancel.cancelled() => break,
+                res = batch_tx.send(batch) => res,
+            };
+            if send_outcome.is_err() {
                 break;
             }
-        };
-        if batch.num_rows() == 0 {
-            continue;
         }
-        while let Ok(sealed) = sealed_rx.try_recv() {
-            let sealed = sealed?;
-            let data_file =
-                upload_sealed_vortex(sealed, &params, &target_schema, &partition_struct).await?;
-            output_files.push(data_file);
+        drop(batch_tx);
+        result
+    };
+
+    let upload_cancel = local_cancel.clone();
+    let upload_forge_root = &forge_root;
+    let upload_target_schema = &target_schema;
+    let upload_params = &params;
+    let upload_bridge = &bridge;
+    let upload_fut = async move {
+        let mut output_files = Vec::new();
+        let mut total_output_bytes: u64 = 0;
+        let mut result: Result<(), ForgeError> = Ok(());
+        loop {
+            let next_sealed = tokio::select! {
+                biased;
+                () = upload_cancel.cancelled() => break,
+                item = sealed_rx.recv() => item,
+            };
+            let Some(sealed_res) = next_sealed else {
+                break;
+            };
+            let sealed = match sealed_res {
+                Ok(sealed) => sealed,
+                Err(error) => {
+                    result = Err(error);
+                    upload_cancel.cancel();
+                    break;
+                }
+            };
+            match upload_sealed_vortex(
+                sealed,
+                upload_params,
+                upload_bridge,
+                upload_forge_root,
+                upload_target_schema,
+            )
+            .await
+            {
+                Ok((data_file, uploaded_bytes)) => {
+                    total_output_bytes = total_output_bytes.saturating_add(uploaded_bytes);
+                    output_files.push(data_file);
+                }
+                Err(error) => {
+                    result = Err(error);
+                    upload_cancel.cancel();
+                    break;
+                }
+            }
         }
-        if batch_tx.send(batch).await.is_err() {
-            break;
-        }
+        // Explicitly close `sealed_rx` before joining `writer_task` so a blocked
+        // `blocking_send` unblocks immediately on cancellation or upload failure.
+        drop(sealed_rx);
+        result.map(|()| (output_files, total_output_bytes))
+    };
+
+    let (pump_res, upload_res) = tokio::join!(pump_fut, upload_fut);
+
+    let join_res = writer_task
+        .await
+        .map_err(|error| catalog_unexpected(format!("Forge Vortex writer task panicked: {error}")));
+
+    if params.context.is_cancelled() {
+        ledger.emit(RewriteEvent::Cancelled {
+            attempt_id: attempt_key,
+            outputs: ledger.outputs(),
+        });
+        return Err(ForgeError::Shutdown);
     }
-    drop(batch_tx);
 
-    while let Some(sealed) = sealed_rx.recv().await {
-        if params.context.is_cancelled() {
-            let _ = writer_task.await;
-            return Err(ForgeError::Shutdown);
-        }
-        let sealed = sealed?;
-        let data_file =
-            upload_sealed_vortex(sealed, &params, &target_schema, &partition_struct).await?;
-        output_files.push(data_file);
-    }
-
-    writer_task.await.map_err(|error| {
-        catalog_unexpected(format!("Forge Vortex writer task panicked: {error}"))
-    })?;
-
-    if let Some(error) = stream_err {
+    if let Err(error) = upload_res {
+        ledger.emit(RewriteEvent::Failed {
+            attempt_id: attempt_key,
+            message: error.to_string(),
+            outputs: ledger.outputs(),
+        });
         return Err(error);
     }
+
+    if let Err(error) = pump_res {
+        ledger.emit(RewriteEvent::Failed {
+            attempt_id: attempt_key,
+            message: error.to_string(),
+            outputs: ledger.outputs(),
+        });
+        return Err(error);
+    }
+
+    if let Err(error) = join_res {
+        ledger.emit(RewriteEvent::Failed {
+            attempt_id: attempt_key,
+            message: error.to_string(),
+            outputs: ledger.outputs(),
+        });
+        return Err(error);
+    }
+
+    let (output_files, plan_output_bytes) = upload_res.expect("invariant: checked Ok above");
+    let cumulative_bytes = ledger.add_output_bytes(plan_output_bytes);
+    ledger.emit(RewriteEvent::Succeeded {
+        attempt_id: attempt_key,
+        output_bytes: cumulative_bytes,
+        outputs: ledger.outputs(),
+    });
 
     Ok(output_files)
 }
 
-/// One sealed `.vortex` temp file ready to be uploaded and turned into a [`DataFile`].
+/// Adapter letting [`BifrostVortexWriter`] write directly into a governed
+/// `DataFusion` [`SpillWriter`] charged to the process scratch ledger.
+struct SpillWriteSink(Box<dyn SpillWriter>);
+
+impl Write for SpillWriteSink {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.write(buf)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.0.flush()
+    }
+}
+
+/// One sealed `.vortex` spill file ready to be streamed to object storage and
+/// turned into a [`DataFile`].
+///
+/// Owns `spill_file` so dropping it on any error or cancellation deletes the
+/// temporary file and returns its scratch bytes to the ledger.
 struct SealedVortexTemp {
+    /// Canonical destination object path under the Forge table version root.
     output_path: String,
-    logical_ordinal: u64,
-    temp_path: std::path::PathBuf,
+    /// Writer-local ordinal mapped onto the attempt-wide ledger by [`RollingObserverBridge`].
+    local_ordinal: u64,
+    /// Partition tuple computed under the selected output partition spec.
+    partition: Struct,
+    /// Why this rolling output closed (`Threshold` or `Final`).
+    close_reason: RollingCloseReason,
+    /// Governed RAII spill file holding the sealed Vortex bytes.
+    spill_file: Arc<dyn SpillFile>,
+    /// Vortex footer carrying exact column statistics for Iceberg manifest metrics.
     footer: vortex::file::Footer,
 }
 
-/// One open rolling `.vortex` output backed by a temp file in `spill_root`.
+/// One open rolling `.vortex` output backed by a governed [`SpillFile`].
 struct OpenVortexOutput {
+    /// Canonical destination object path under the Forge table version root.
     output_path: String,
-    logical_ordinal: u64,
-    temp_path: std::path::PathBuf,
-    writer: BifrostVortexWriter<std::fs::File>,
+    /// Writer-local ordinal mapped onto the attempt-wide ledger by [`RollingObserverBridge`].
+    local_ordinal: u64,
+    /// Partition tuple computed under the selected output partition spec.
+    partition: Struct,
+    /// Governed RAII spill file; dropping deletes the file and releases scratch bytes.
+    spill_file: Arc<dyn SpillFile>,
+    /// Streaming Vortex encoder writing into `spill_file` through [`SpillWriteSink`].
+    writer: BifrostVortexWriter<SpillWriteSink>,
+    /// Uncompressed Arrow byte estimate used to trigger rolling near the file target.
     estimated_bytes: u64,
 }
 
 impl OpenVortexOutput {
+    /// Opens a new rolling `.vortex` output backed by a charged temp file from
+    /// `disk_manager`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ForgeError::Catalog`] when the spill file cannot be created or
+    /// opened, or when [`BifrostVortexWriter`] refuses `physical_schema` or
+    /// `options`.
     fn try_new(
-        spill_root: &Path,
+        disk_manager: &Arc<DiskManager>,
         physical_schema: &SchemaRef,
         output_path: String,
-        logical_ordinal: u64,
+        local_ordinal: u64,
+        partition: Struct,
         options: VortexWriterOptions<'_>,
     ) -> Result<Self, ForgeError> {
-        let temp = tempfile::NamedTempFile::new_in(spill_root).map_err(|error| {
-            catalog_unexpected(format!("create Forge Vortex temp file: {error}"))
-        })?;
-        let (file, temp_path) = temp.keep().map_err(|error| {
-            catalog_unexpected(format!("persist Forge Vortex temp file: {error}"))
-        })?;
-        let writer =
-            BifrostVortexWriter::try_new_with_options(file, physical_schema, &output_path, options)
-                .map_err(|error| {
-                    catalog_unexpected(format!("open BifrostVortexWriter: {error}"))
-                })?;
+        let spill_file = disk_manager
+            .create_tmp_file("forge-vortex-output")
+            .map_err(|error| {
+                catalog_unexpected(format!("create Forge Vortex temp file: {error}"))
+            })?;
+        let writer_sink = SpillWriteSink(spill_file.open_writer().map_err(|error| {
+            catalog_unexpected(format!("open Forge Vortex temp writer: {error}"))
+        })?);
+        let writer = BifrostVortexWriter::try_new_with_options(
+            writer_sink,
+            physical_schema,
+            &output_path,
+            options,
+        )
+        .map_err(|error| catalog_unexpected(format!("open BifrostVortexWriter: {error}")))?;
         Ok(Self {
             output_path,
-            logical_ordinal,
-            temp_path,
+            local_ordinal,
+            partition,
+            spill_file,
             writer,
             estimated_bytes: 0,
         })
     }
 
+    /// Encodes `batch` into the underlying Vortex writer and updates the byte
+    /// estimate used for rolling decisions.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ForgeError::Catalog`] when encoding or writing to the charged
+    /// spill file fails (including scratch budget exhaustion).
     fn write_batch(&mut self, batch: &RecordBatch) -> Result<(), ForgeError> {
         self.estimated_bytes = self
             .estimated_bytes
@@ -437,36 +699,49 @@ impl OpenVortexOutput {
             .map_err(|error| catalog_unexpected(format!("write Vortex batch: {error}")))
     }
 
+    /// Returns the cumulative uncompressed Arrow byte estimate written so far.
     fn estimated_bytes(&self) -> u64 {
         self.estimated_bytes
     }
 }
 
-/// Uploads one sealed `.vortex` temp file to `table.file_io()`, notifies
-/// `observer`, and constructs the Iceberg [`DataFile`].
+/// Validates `sealed`'s output identity, streams its governed spill file to
+/// `table.file_io()` without materializing the full object in memory, reports
+/// open and close events through `bridge`, and constructs the Iceberg
+/// [`DataFile`].
+///
+/// # Errors
+///
+/// Returns [`ForgeError::Invariant`] if `output_path` fails
+/// [`ForgeOutputIdentity::validate`], [`ForgeError::Shutdown`] if cancelled
+/// mid-stream, or [`ForgeError::Catalog`] if reading the spill stream,
+/// uploading, or constructing the [`DataFile`] fails.
 async fn upload_sealed_vortex(
     sealed: SealedVortexTemp,
     params: &VortexRewriteParams<'_>,
+    bridge: &RollingObserverBridge,
+    forge_root: &str,
     target_schema: &Schema,
-    partition_struct: &Struct,
-) -> Result<DataFile, ForgeError> {
+) -> Result<(DataFile, u64), ForgeError> {
     let SealedVortexTemp {
         output_path,
-        logical_ordinal,
-        temp_path,
+        local_ordinal,
+        partition,
+        close_reason,
+        spill_file,
         footer,
     } = sealed;
 
-    let bytes = tokio::fs::read(&temp_path)
-        .await
-        .map_err(|error| catalog_unexpected(format!("read sealed Vortex temp file: {error}")))?;
-    let _ = tokio::fs::remove_file(&temp_path).await;
-    let file_size = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+    ForgeOutputIdentity::validate(
+        &output_path,
+        forge_root,
+        params.attempt_id,
+        params.policy.table_version,
+    )?;
 
     // Record OutputOpened before touching object storage so an interrupted upload is reclaimable.
-    params.observer.on_event(RewriteEvent::OutputOpened {
-        attempt_id: iceberg_compaction_core::managed::AttemptId::from_uuid(params.attempt_id),
-        logical_ordinal,
+    bridge.on_event(RollingWriterEvent::OutputOpened {
+        logical_ordinal: local_ordinal,
         path: output_path.clone(),
     });
 
@@ -475,22 +750,38 @@ async fn upload_sealed_vortex(
         .file_io()
         .new_output(&output_path)
         .map_err(ForgeError::Catalog)?;
-    output
-        .write(bytes.into())
-        .await
-        .map_err(ForgeError::Catalog)?;
+    let mut writer = output.writer().await.map_err(ForgeError::Catalog)?;
+    let mut chunk_stream = spill_file
+        .read_stream()
+        .map_err(|error| catalog_unexpected(format!("open Forge Vortex spill stream: {error}")))?;
 
-    params.observer.on_event(RewriteEvent::Succeeded {
-        attempt_id: iceberg_compaction_core::managed::AttemptId::from_uuid(params.attempt_id),
-        output_bytes: file_size,
-        outputs: vec![OutputIdentity {
-            logical_ordinal,
-            path: output_path.clone(),
-            settled: true,
-        }],
+    let mut uploaded_bytes: u64 = 0;
+    while let Some(chunk_res) = chunk_stream.next().await {
+        if params.context.is_cancelled() {
+            drop(writer);
+            drop(chunk_stream);
+            drop(spill_file);
+            return Err(ForgeError::Shutdown);
+        }
+        let chunk = chunk_res.map_err(|error| {
+            catalog_unexpected(format!("read Forge Vortex spill stream: {error}"))
+        })?;
+        uploaded_bytes = uploaded_bytes.saturating_add(chunk.len() as u64);
+        writer.write(chunk).await.map_err(ForgeError::Catalog)?;
+    }
+    writer.close().await.map_err(ForgeError::Catalog)?;
+    drop(chunk_stream);
+    drop(spill_file);
+
+    bridge.on_event(RollingWriterEvent::CloseSettled {
+        logical_ordinal: local_ordinal,
+        completion_ordinal: 0,
+        path: output_path.clone(),
+        reason: close_reason,
+        output_files: Some(1),
     });
 
-    let base_df = iceberg_data_file(target_schema, &footer, &output_path, file_size)
+    let base_df = iceberg_data_file(target_schema, &footer, &output_path, uploaded_bytes)
         .map_err(|error| catalog_unexpected(format!("build Vortex Iceberg DataFile: {error}")))?;
 
     let mut builder = DataFileBuilder::default();
@@ -498,7 +789,7 @@ async fn upload_sealed_vortex(
         .content(base_df.content_type())
         .file_path(base_df.file_path().to_owned())
         .file_format(base_df.file_format())
-        .partition(partition_struct.clone())
+        .partition(partition)
         .record_count(base_df.record_count())
         .file_size_in_bytes(base_df.file_size_in_bytes())
         .column_sizes(base_df.column_sizes().clone())
@@ -509,18 +800,50 @@ async fn upload_sealed_vortex(
         .split_offsets(None)
         .partition_spec_id(params.policy.partition_spec_id)
         .sort_order_id(params.policy.sort_order_id);
-    builder
-        .build()
-        .map_err(|error| catalog_unexpected(format!("finalize Vortex Iceberg DataFile: {error}")))
+    let data_file = builder.build().map_err(|error| {
+        catalog_unexpected(format!("finalize Vortex Iceberg DataFile: {error}"))
+    })?;
+    Ok((data_file, uploaded_bytes))
 }
 
-/// Resolves the table's default Iceberg sort order into `DataFusion`
+/// Appends Iceberg v3 row-lineage metadata fields (`_row_id` and
+/// `_last_updated_sequence_number`) with their reserved Iceberg field IDs to
+/// `schema` for internal rewrite scanning, sorting, and Vortex output writing.
+fn append_row_lineage_fields(schema: &Schema) -> SchemaRef {
+    let mut fields: Vec<Arc<Field>> = schema.fields().iter().cloned().collect();
+    fields.push(Arc::new(
+        Field::new(RESERVED_COL_NAME_ROW_ID, DataType::Int64, true).with_metadata(HashMap::from([
+            (
+                PARQUET_FIELD_ID.to_owned(),
+                RESERVED_FIELD_ID_ROW_ID.to_string(),
+            ),
+        ])),
+    ));
+    fields.push(Arc::new(
+        Field::new(
+            RESERVED_COL_NAME_LAST_UPDATED_SEQUENCE_NUMBER,
+            DataType::Int64,
+            true,
+        )
+        .with_metadata(HashMap::from([(
+            PARQUET_FIELD_ID.to_owned(),
+            RESERVED_FIELD_ID_LAST_UPDATED_SEQUENCE_NUMBER.to_string(),
+        )])),
+    ));
+    Arc::new(Schema::new_with_metadata(fields, schema.metadata().clone()))
+}
+
+/// Resolves the selected Iceberg sort order into `DataFusion`
 /// [`PhysicalSortExpr`]s and column names.
 fn resolve_sort_order(
     table: &Table,
+    sort_order_id: i32,
     target_schema: &Schema,
 ) -> (Vec<PhysicalSortExpr>, Vec<String>) {
-    let sort_order = table.metadata().default_sort_order();
+    let sort_order = table
+        .metadata()
+        .sort_order_by_id(i64::from(sort_order_id))
+        .unwrap_or_else(|| table.metadata().default_sort_order());
     let current_schema = table.metadata().current_schema();
     let mut exprs = Vec::with_capacity(sort_order.fields.len());
     let mut names = Vec::with_capacity(sort_order.fields.len());
@@ -550,37 +873,19 @@ fn resolve_sort_order(
     (exprs, names)
 }
 
-/// Formats `partition` into Iceberg's partition subdirectory segment, or
-/// `None` for unpartitioned tables.
-fn format_partition_path(table: &Table, partition: &Struct) -> Option<String> {
-    let spec = table.metadata().default_partition_spec();
+/// Formats `partition` into Iceberg's URL-escaped partition subdirectory
+/// segment using [`PartitionSpec::partition_to_path`], or `None` for
+/// unpartitioned tables.
+fn format_partition_path(
+    spec: &PartitionSpec,
+    schema: &iceberg::spec::SchemaRef,
+    partition: &Struct,
+) -> Option<String> {
     if spec.is_unpartitioned() || partition.fields().is_empty() {
         return None;
     }
-    let parts: Vec<String> = spec
-        .fields()
-        .iter()
-        .zip(partition.fields().iter())
-        .map(|(field, value)| {
-            let rendered = match value {
-                Some(iceberg::spec::Literal::Primitive(prim)) => match prim {
-                    iceberg::spec::PrimitiveLiteral::Boolean(v) => v.to_string(),
-                    iceberg::spec::PrimitiveLiteral::Int(v) => v.to_string(),
-                    iceberg::spec::PrimitiveLiteral::Long(v) => v.to_string(),
-                    iceberg::spec::PrimitiveLiteral::String(v) => v.clone(),
-                    other => format!("{other:?}"),
-                },
-                Some(other) => format!("{other:?}"),
-                None => "null".to_owned(),
-            };
-            format!("{}={rendered}", field.name)
-        })
-        .collect();
-    if parts.is_empty() {
-        None
-    } else {
-        Some(parts.join("/"))
-    }
+    let rendered = spec.partition_to_path(partition, Arc::clone(schema));
+    (!rendered.is_empty()).then_some(rendered)
 }
 
 /// Formats one Forge output object path matching [`super::identity::ForgeOutputIdentity`].
@@ -599,10 +904,28 @@ fn build_output_path(
     }
 }
 
+/// One input Vortex file and the manifest row-lineage metadata needed to
+/// synthesize inherited Iceberg v3 `_row_id` and
+/// `_last_updated_sequence_number` values.
+#[derive(Clone, Debug)]
+struct VortexInputTask {
+    /// Object path of the input `.vortex` file.
+    path: String,
+    /// Declared byte length of the input file, or `0` to stat on open.
+    size: u64,
+    /// Manifest `first_row_id` for v3 inherited `_row_id` synthesis.
+    first_row_id: Option<i64>,
+    /// Manifest `data_sequence_number` for v3 inherited `_last_updated_sequence_number`.
+    data_sequence_number: Option<i64>,
+}
+
 /// Ranged [`VortexReadAt`] adapter over an Iceberg [`FileRead`] handle.
 struct FileIoReadAt {
+    /// Underlying Iceberg ranged reader.
     reader: Arc<dyn FileRead>,
+    /// Total object size in bytes.
     size: u64,
+    /// Object URI for Vortex diagnostics.
     uri: Arc<str>,
 }
 
@@ -645,25 +968,36 @@ impl VortexReadAt for FileIoReadAt {
 }
 
 /// Single-partition streaming `DataFusion` leaf plan that reads each input
-/// `.vortex` file lazily, verifies its tenant seal, and reconciles columns to
-/// `schema` by field ID.
+/// `.vortex` file lazily, verifies its tenant seal, reconciles columns to
+/// `schema` strictly by field ID, and synthesizes Iceberg v3 row lineage when
+/// enabled.
 #[derive(Debug)]
 struct VortexInputsExec {
+    /// Internal physical Arrow schema emitted to `SortExec` and the Vortex writer.
     schema: SchemaRef,
+    /// Table [`iceberg::io::FileIO`] used to open each input object.
     file_io: iceberg::io::FileIO,
-    inputs: Vec<(String, u64)>,
+    /// Ordered input Vortex file tasks with lineage metadata.
+    inputs: Vec<VortexInputTask>,
+    /// Authenticated tenant every input seal must prove.
     tenant: DataTenantId,
-    cancel: tokio_util::sync::CancellationToken,
+    /// Whether Iceberg v3 row-lineage synthesis is active.
+    preserve_row_lineage: bool,
+    /// Cooperative cancellation token checked between input files.
+    cancel: CancellationToken,
+    /// Cached `DataFusion` plan properties.
     properties: Arc<PlanProperties>,
 }
 
 impl VortexInputsExec {
+    /// Constructs a new [`VortexInputsExec`] over `inputs`.
     fn new(
         schema: SchemaRef,
         file_io: iceberg::io::FileIO,
-        inputs: Vec<(String, u64)>,
+        inputs: Vec<VortexInputTask>,
         tenant: DataTenantId,
-        cancel: tokio_util::sync::CancellationToken,
+        preserve_row_lineage: bool,
+        cancel: CancellationToken,
     ) -> Self {
         let properties = Arc::new(PlanProperties::new(
             EquivalenceProperties::new(Arc::clone(&schema)),
@@ -676,6 +1010,7 @@ impl VortexInputsExec {
             file_io,
             inputs,
             tenant,
+            preserve_row_lineage,
             cancel,
             properties,
         }
@@ -724,10 +1059,11 @@ impl ExecutionPlan for VortexInputsExec {
         let file_io = self.file_io.clone();
         let inputs = self.inputs.clone();
         let tenant = self.tenant;
+        let preserve_row_lineage = self.preserve_row_lineage;
         let cancel = self.cancel.clone();
 
         let stream = futures_util::stream::iter(inputs)
-            .map(move |(path, size)| {
+            .map(move |task| {
                 let target_schema = Arc::clone(&target_schema);
                 let file_io = file_io.clone();
                 let cancel = cancel.clone();
@@ -737,7 +1073,14 @@ impl ExecutionPlan for VortexInputsExec {
                             "Forge Vortex rewrite cancelled".to_owned(),
                         ));
                     }
-                    stream_one_vortex_file(&file_io, &path, size, tenant, target_schema).await
+                    stream_one_vortex_file(
+                        &file_io,
+                        task,
+                        tenant,
+                        preserve_row_lineage,
+                        target_schema,
+                    )
+                    .await
                 }
             })
             .buffered(1)
@@ -751,21 +1094,27 @@ impl ExecutionPlan for VortexInputsExec {
 }
 
 /// Opens one `.vortex` input via `file_io`, verifies its tenant seal, and
-/// returns a stream of `RecordBatch`es aligned to `target_schema` by field ID.
+/// returns an ordered stream of `RecordBatch`es aligned to `target_schema`
+/// strictly by field ID, synthesizing Iceberg v3 row lineage when enabled.
+///
+/// # Errors
+///
+/// Returns a `DataFusion` error when the object cannot be opened, its tenant
+/// seal fails verification, or decoding/alignment fails.
 async fn stream_one_vortex_file(
     file_io: &iceberg::io::FileIO,
-    path: &str,
-    size: u64,
+    task: VortexInputTask,
     tenant: DataTenantId,
+    preserve_row_lineage: bool,
     target_schema: SchemaRef,
 ) -> datafusion::error::Result<
     futures_util::stream::BoxStream<'static, datafusion::error::Result<RecordBatch>>,
 > {
     let input = file_io
-        .new_input(path)
+        .new_input(&task.path)
         .map_err(|error| datafusion::error::DataFusionError::External(Box::new(error)))?;
-    let file_size = if size > 0 {
-        size
+    let file_size = if task.size > 0 {
+        task.size
     } else {
         input
             .metadata()
@@ -782,7 +1131,7 @@ async fn stream_one_vortex_file(
     let read_at: Arc<dyn VortexReadAt> = Arc::new(FileIoReadAt {
         reader,
         size: file_size,
-        uri: Arc::from(path),
+        uri: Arc::from(task.path.as_str()),
     });
 
     let session = bifrost_session(laned_vortex_runtime());
@@ -807,6 +1156,10 @@ async fn stream_one_vortex_file(
 
     let arrow_session = session.clone();
     let sealed_physical = storage_schema(&sealed_schema);
+    let first_row_id = task.first_row_id;
+    let data_sequence_number = task.data_sequence_number;
+    let mut next_row_offset: i64 = 0;
+
     let arrow_stream = ScanBuilder::new(session, layout_reader)
         .with_ordered(true)
         .into_array_stream()
@@ -815,15 +1168,48 @@ async fn stream_one_vortex_file(
             let array = chunk
                 .map_err(|error| datafusion::error::DataFusionError::External(Box::new(error)))?;
             let batch = vortex_array_to_batch(array, &sealed_physical, &arrow_session)?;
-            align_batch_to_schema(&batch, &sealed_physical, &target_schema)
+            let batch_start = next_row_offset;
+            let row_count = i64::try_from(batch.num_rows()).map_err(|_| {
+                datafusion::error::DataFusionError::Execution(
+                    "Vortex batch row count exceeds i64".to_owned(),
+                )
+            })?;
+            next_row_offset = next_row_offset.checked_add(row_count).ok_or_else(|| {
+                datafusion::error::DataFusionError::Execution(
+                    "Vortex file row offset overflowed i64".to_owned(),
+                )
+            })?;
+            let lineage = preserve_row_lineage.then_some(RowLineageContext {
+                first_row_id,
+                data_sequence_number,
+                batch_start_row: batch_start,
+            });
+            align_batch_to_schema(&batch, &sealed_physical, &target_schema, lineage)
         })
         .boxed();
 
     Ok(arrow_stream)
 }
 
+/// Per-batch Iceberg v3 row-lineage inheritance parameters derived from the
+/// input [`VortexInputTask`] and ordered scan position.
+#[derive(Clone, Copy)]
+struct RowLineageContext {
+    /// Manifest `first_row_id` for the source file.
+    first_row_id: Option<i64>,
+    /// Manifest `data_sequence_number` for the source file.
+    data_sequence_number: Option<i64>,
+    /// Zero-based row ordinal of the first row in this batch within its source file.
+    batch_start_row: i64,
+}
+
 /// Converts a decoded Vortex struct array into an Arrow [`RecordBatch`] matching
 /// `sealed_schema`.
+///
+/// # Errors
+///
+/// Returns a `DataFusion` error when Arrow conversion or `RecordBatch`
+/// construction fails.
 fn vortex_array_to_batch(
     array: vortex::array::ArrayRef,
     sealed_schema: &SchemaRef,
@@ -840,12 +1226,20 @@ fn vortex_array_to_batch(
         .map_err(Into::into)
 }
 
-/// Aligns `batch` (with `source_schema`) to `target_schema` by Iceberg field ID,
-/// filling any newly added columns with typed nulls.
+/// Aligns `batch` (with `source_schema`) to `target_schema` exclusively by
+/// stable Iceberg field ID (`PARQUET:field_id`) for ID-bearing fields, filling
+/// unmatched target IDs with typed nulls and synthesizing Iceberg v3 row
+/// lineage columns when `lineage` is `Some`.
+///
+/// # Errors
+///
+/// Returns a `DataFusion` error when casting, lineage arithmetic, or
+/// `RecordBatch` construction fails.
 fn align_batch_to_schema(
     batch: &RecordBatch,
     source_schema: &Schema,
     target_schema: &SchemaRef,
+    lineage: Option<RowLineageContext>,
 ) -> datafusion::error::Result<RecordBatch> {
     let mut by_field_id: HashMap<&str, usize> =
         HashMap::with_capacity(source_schema.fields().len());
@@ -855,13 +1249,46 @@ fn align_batch_to_schema(
         }
     }
 
+    let row_id_key = RESERVED_FIELD_ID_ROW_ID.to_string();
+    let seq_num_key = RESERVED_FIELD_ID_LAST_UPDATED_SEQUENCE_NUMBER.to_string();
+
     let mut columns: Vec<ArrayRef> = Vec::with_capacity(target_schema.fields().len());
     for target_field in target_schema.fields() {
-        let source_idx = target_field
-            .metadata()
-            .get(PARQUET_FIELD_ID)
-            .and_then(|id| by_field_id.get(id.as_str()).copied())
-            .or_else(|| source_schema.index_of(target_field.name()).ok());
+        let target_id = target_field.metadata().get(PARQUET_FIELD_ID);
+        let source_idx = match target_id {
+            Some(id) => by_field_id.get(id.as_str()).copied(),
+            None => source_schema
+                .index_of(target_field.name())
+                .ok()
+                .filter(|&idx| {
+                    !source_schema
+                        .field(idx)
+                        .metadata()
+                        .contains_key(PARQUET_FIELD_ID)
+                }),
+        };
+
+        if let Some(ctx) = lineage {
+            if target_id.is_some_and(|id| id == &row_id_key) {
+                let col = resolve_row_id_column(
+                    source_idx.map(|idx| batch.column(idx)),
+                    batch.num_rows(),
+                    ctx,
+                )?;
+                columns.push(col);
+                continue;
+            }
+            if target_id.is_some_and(|id| id == &seq_num_key) {
+                let col = resolve_last_updated_seq_column(
+                    source_idx.map(|idx| batch.column(idx)),
+                    batch.num_rows(),
+                    ctx,
+                )?;
+                columns.push(col);
+                continue;
+            }
+        }
+
         match source_idx {
             Some(idx) => {
                 let col = batch.column(idx);
@@ -880,7 +1307,1452 @@ fn align_batch_to_schema(
     RecordBatch::try_new(Arc::clone(target_schema), columns).map_err(Into::into)
 }
 
+/// Resolves the Iceberg v3 `_row_id` column for one batch: keeps materialized
+/// non-null values from `source_col` and synthesizes `first_row_id + row_pos`
+/// wherever absent or null.
+///
+/// # Errors
+///
+/// Returns a `DataFusion` error when `source_col` cannot be cast to `Int64` or
+/// `first_row_id + row_pos` overflows `i64`.
+fn resolve_row_id_column(
+    source_col: Option<&ArrayRef>,
+    num_rows: usize,
+    ctx: RowLineageContext,
+) -> datafusion::error::Result<ArrayRef> {
+    let existing = match source_col {
+        Some(col) if col.data_type() == &DataType::Int64 => Some(Arc::clone(col)),
+        Some(col) => Some(arrow::compute::cast(col, &DataType::Int64)?),
+        None => None,
+    };
+    let existing_i64 = existing
+        .as_ref()
+        .map(arrow::array::AsArray::as_primitive::<Int64Type>);
+    if let Some(arr) = existing_i64
+        && arr.null_count() == 0
+    {
+        return Ok(existing.expect("invariant: existing is Some"));
+    }
+
+    let mut values: Vec<Option<i64>> = Vec::with_capacity(num_rows);
+    for row in 0..num_rows {
+        if let Some(arr) = existing_i64
+            && !arr.is_null(row)
+        {
+            values.push(Some(arr.value(row)));
+            continue;
+        }
+        let inherited = match ctx.first_row_id {
+            Some(base) => {
+                let offset = i64::try_from(row).map_err(|_| {
+                    datafusion::error::DataFusionError::Execution(
+                        "row ordinal exceeds i64".to_owned(),
+                    )
+                })?;
+                let pos = ctx.batch_start_row.checked_add(offset).ok_or_else(|| {
+                    datafusion::error::DataFusionError::Execution(
+                        "file row position overflowed i64".to_owned(),
+                    )
+                })?;
+                let row_id = base.checked_add(pos).ok_or_else(|| {
+                    datafusion::error::DataFusionError::Execution(
+                        "synthesized _row_id overflowed i64".to_owned(),
+                    )
+                })?;
+                Some(row_id)
+            }
+            None => None,
+        };
+        values.push(inherited);
+    }
+    Ok(Arc::new(Int64Array::from(values)))
+}
+
+/// Resolves the Iceberg v3 `_last_updated_sequence_number` column for one
+/// batch: keeps materialized non-null values from `source_col` and synthesizes
+/// `data_sequence_number` wherever absent or null.
+///
+/// # Errors
+///
+/// Returns a `DataFusion` error when `source_col` cannot be cast to `Int64`.
+fn resolve_last_updated_seq_column(
+    source_col: Option<&ArrayRef>,
+    num_rows: usize,
+    ctx: RowLineageContext,
+) -> datafusion::error::Result<ArrayRef> {
+    let existing = match source_col {
+        Some(col) if col.data_type() == &DataType::Int64 => Some(Arc::clone(col)),
+        Some(col) => Some(arrow::compute::cast(col, &DataType::Int64)?),
+        None => None,
+    };
+    let existing_i64 = existing
+        .as_ref()
+        .map(arrow::array::AsArray::as_primitive::<Int64Type>);
+    if let Some(arr) = existing_i64
+        && arr.null_count() == 0
+    {
+        return Ok(existing.expect("invariant: existing is Some"));
+    }
+
+    let mut values: Vec<Option<i64>> = Vec::with_capacity(num_rows);
+    for row in 0..num_rows {
+        if let Some(arr) = existing_i64
+            && !arr.is_null(row)
+        {
+            values.push(Some(arr.value(row)));
+        } else {
+            values.push(ctx.data_sequence_number);
+        }
+    }
+    Ok(Arc::new(Int64Array::from(values)))
+}
+
 /// Wraps an unexpected Forge rewrite detail in [`ForgeError::Catalog`].
 fn catalog_unexpected(detail: String) -> ForgeError {
     ForgeError::Catalog(iceberg::Error::new(iceberg::ErrorKind::Unexpected, detail))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+    use std::path::Path;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use arrow::array::{Int64Array, RecordBatch, StringArray, TimestampMicrosecondArray};
+    use arrow::datatypes::{DataType, Field, Schema, TimeUnit};
+    use iceberg::TableIdent;
+    use iceberg::io::{FileIOBuilder, LocalFsStorageFactory};
+    use iceberg::metadata_columns::{
+        RESERVED_COL_NAME_LAST_UPDATED_SEQUENCE_NUMBER, RESERVED_COL_NAME_ROW_ID,
+    };
+    use iceberg::scan::FileScanTask;
+    use iceberg::spec::{
+        DataFileFormat, FormatVersion, Literal, NestedField, NullOrder, PrimitiveLiteral,
+        PrimitiveType, Schema as IcebergSchema, SortDirection, SortField, SortOrder, Struct,
+        TableMetadataBuilder, Transform, Type, UnboundPartitionSpec,
+    };
+    use iceberg::table::Table;
+    use iceberg_compaction_core::compaction::CompactionPlan;
+    use iceberg_compaction_core::file_selection::FileGroup;
+    use iceberg_compaction_core::managed::{
+        AttemptId, ManagedExecutionContext, OutputIdentity, RewriteEvent, RewriteObserver,
+        SpillLease,
+    };
+    use tokio_util::sync::CancellationToken;
+    use uuid::Uuid;
+    use vortex::file::OpenOptionsSessionExt;
+    use vortex::layout::scan::scan_builder::ScanBuilder;
+    use wyrd_spec::DataTenantId;
+    use wyrd_spec::vala::ids::TableVersion;
+
+    use super::*;
+    use crate::forge::managed::observer::ForgeRewriteObserver;
+    use crate::resources::{BifrostRole, BifrostRuntimeResources};
+
+    /// Builds a local filesystem [`FileIO`] rooted at the host filesystem.
+    fn local_file_io() -> iceberg::io::FileIO {
+        FileIOBuilder::new(Arc::new(LocalFsStorageFactory)).build()
+    }
+
+    /// Generates one valid test tenant identifier.
+    fn test_tenant() -> DataTenantId {
+        DataTenantId::new(Uuid::now_v7()).expect("test tenant")
+    }
+
+    /// Writes one sealed `.vortex` file to `path` and returns its byte length.
+    fn write_vortex_fixture(
+        path: &Path,
+        batch: &RecordBatch,
+        tenant: DataTenantId,
+        object_identity: &str,
+    ) -> u64 {
+        let file = std::fs::File::create(path).expect("create fixture file");
+        let mut writer = BifrostVortexWriter::try_new(file, &batch.schema(), object_identity, &[])
+            .expect("open BifrostVortexWriter");
+        writer.write(batch).expect("write fixture batch");
+        let (_summary, _seal, mut file) = writer.finish(tenant, None).expect("finish fixture");
+        file.flush().expect("flush fixture");
+        std::fs::metadata(path).expect("stat fixture").len()
+    }
+
+    /// Reads every row from a sealed `.vortex` file on local disk.
+    async fn read_vortex_batches(path: &str, tenant: DataTenantId) -> Vec<RecordBatch> {
+        let file_io = local_file_io();
+        let input = file_io.new_input(path).expect("new_input");
+        let size = input.metadata().await.expect("metadata").size;
+        let reader: Arc<dyn FileRead> = Arc::from(input.reader().await.expect("reader"));
+        let read_at: Arc<dyn VortexReadAt> = Arc::new(FileIoReadAt {
+            reader,
+            size,
+            uri: Arc::from(path),
+        });
+        let session = bifrost_session(laned_vortex_runtime());
+        let vxf = session
+            .open_options()
+            .with_file_size(size)
+            .include_metadata()
+            .open_read(read_at)
+            .await
+            .expect("open vortex file");
+        let sealed_schema = VortexSeal::read_schema(&vxf, tenant).expect("read seal");
+        let sealed_physical = storage_schema(&sealed_schema);
+        let layout_reader = vxf.layout_reader().expect("layout_reader");
+        let arrow_session = session.clone();
+        ScanBuilder::new(session, layout_reader)
+            .with_ordered(true)
+            .into_array_stream()
+            .expect("array stream")
+            .map(move |chunk| {
+                let array = chunk.expect("decode chunk");
+                vortex_array_to_batch(array, &sealed_physical, &arrow_session).expect("to batch")
+            })
+            .collect()
+            .await
+    }
+
+    /// Builds a [`ManagedExecutionContext`] wired to a charged scratch ledger and `observer`.
+    fn test_managed_context(
+        attempt_id: Uuid,
+        cancel: &CancellationToken,
+        observer: Arc<dyn RewriteObserver>,
+        spill_root: &Path,
+        scratch_budget_bytes: u64,
+    ) -> (
+        Arc<ManagedExecutionContext>,
+        crate::resources::ForgeResources,
+    ) {
+        let roles = BifrostRuntimeResources::composed_for_test(
+            64 * 1024 * 1024,
+            scratch_budget_bytes,
+            [BifrostRole::Forge],
+        );
+        let forge = roles.forge().expect("Forge capability");
+        let (factory, _) = crate::oracle::spill::charged_spill_factory(
+            spill_root,
+            datafusion::execution::disk_manager::DEFAULT_MAX_TEMP_DIRECTORY_SIZE,
+            forge.scratch(),
+        )
+        .expect("charged spill factory");
+        let spill = SpillLease::new(spill_root)
+            .expect("spill lease")
+            .with_temp_file_factory(factory);
+        let context = ManagedExecutionContext::builder()
+            .with_attempt_id(AttemptId::from_uuid(attempt_id))
+            .with_cancellation(cancel.clone())
+            .with_observer(observer)
+            .with_memory_pool(forge.rewrite_memory_pool())
+            .with_spill_lease(spill)
+            .build()
+            .expect("managed context");
+        (context, forge)
+    }
+
+    /// Builds a [`ForgeTablePolicy`] for unit-testing `rewrite_vortex_plan`.
+    fn test_policy(table: &Table, target_file_size_bytes: u64) -> ForgeTablePolicy {
+        let metadata = table.metadata();
+        ForgeTablePolicy {
+            target_file_size_bytes,
+            row_group_target_bytes: 512 * 1024,
+            small_file_threshold_bytes: target_file_size_bytes / 2,
+            schema_id: metadata.current_schema_id(),
+            partition_spec_id: metadata.default_partition_spec_id(),
+            sort_order_id: i32::try_from(metadata.default_sort_order_id()).expect("sort_order_id"),
+            table_version: TableVersion::INITIAL,
+            data_location: crate::catalog::layout::forge_data_location(
+                metadata.location(),
+                TableVersion::INITIAL,
+            ),
+        }
+    }
+
+    /// Builds one [`FileScanTask`] pointing at a local Vortex fixture.
+    fn vortex_scan_task(
+        path: String,
+        length: u64,
+        schema: iceberg::spec::SchemaRef,
+        partition: Option<Struct>,
+        partition_spec: Option<iceberg::spec::PartitionSpecRef>,
+        first_row_id: Option<i64>,
+        data_sequence_number: Option<i64>,
+    ) -> FileScanTask {
+        FileScanTask {
+            file_size_in_bytes: length,
+            start: 0,
+            length,
+            record_count: None,
+            first_row_id,
+            data_sequence_number,
+            data_file_path: path,
+            data_file_format: DataFileFormat::Vortex,
+            schema,
+            project_field_ids: Vec::new(),
+            predicate: None,
+            deletes: Vec::new(),
+            sequence_number: data_sequence_number.unwrap_or(0),
+            file_sequence_number: data_sequence_number,
+            partition,
+            partition_spec,
+            name_mapping: None,
+            unified_partition_type: None,
+            case_sensitive: true,
+            key_metadata: None,
+        }
+    }
+
+    /// Finding #3: renaming `a` (ID 2) to `b` (ID 2) and adding a new nullable
+    /// `a` (ID 3) must preserve historical `b` values and emit nulls for new `a`.
+    #[tokio::test]
+    async fn vortex_rewrite_schema_alignment_matches_id_only_on_rename_and_readd() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let spill = tempfile::tempdir().expect("spill");
+        let tenant = test_tenant();
+        let attempt_id = Uuid::now_v7();
+
+        // Original file schema: ts (id 1), a (id 2).
+        let old_arrow = Arc::new(Schema::new(vec![
+            Field::new(
+                "ts",
+                DataType::Timestamp(TimeUnit::Microsecond, None),
+                false,
+            )
+            .with_metadata(HashMap::from([(
+                PARQUET_FIELD_ID.to_owned(),
+                "1".to_owned(),
+            )])),
+            Field::new("a", DataType::Utf8, true).with_metadata(HashMap::from([(
+                PARQUET_FIELD_ID.to_owned(),
+                "2".to_owned(),
+            )])),
+        ]));
+        let batch = RecordBatch::try_new(
+            Arc::clone(&old_arrow),
+            vec![
+                Arc::new(TimestampMicrosecondArray::from(vec![
+                    1_700_000_000_000_000_i64,
+                ])),
+                Arc::new(StringArray::from(vec![Some("historical_a")])),
+            ],
+        )
+        .expect("old batch");
+        let input_path = dir.path().join("input.vortex");
+        let input_uri = input_path.to_string_lossy().into_owned();
+        let len = write_vortex_fixture(&input_path, &batch, tenant, &input_uri);
+
+        // Evolved table schema: ts (id 1), b (id 2, renamed from a), a (id 3, newly added).
+        let evolved_schema = IcebergSchema::builder()
+            .with_schema_id(1)
+            .with_fields(vec![
+                Arc::new(NestedField::required(
+                    1,
+                    "ts",
+                    Type::Primitive(PrimitiveType::Timestamp),
+                )),
+                Arc::new(NestedField::optional(
+                    2,
+                    "b",
+                    Type::Primitive(PrimitiveType::String),
+                )),
+                Arc::new(NestedField::optional(
+                    3,
+                    "a",
+                    Type::Primitive(PrimitiveType::String),
+                )),
+            ])
+            .build()
+            .expect("evolved schema");
+
+        let metadata = TableMetadataBuilder::new(
+            evolved_schema,
+            UnboundPartitionSpec::builder().build(),
+            SortOrder::unsorted_order(),
+            dir.path().to_string_lossy().into_owned(),
+            FormatVersion::V2,
+            HashMap::new(),
+        )
+        .expect("metadata builder")
+        .build()
+        .expect("metadata")
+        .metadata;
+
+        let table = Table::builder()
+            .file_io(local_file_io())
+            .metadata(metadata)
+            .identifier(TableIdent::from_strs(["ns", "tbl"]).expect("ident"))
+            .readonly(true)
+            .runtime(iceberg::Runtime::current())
+            .disable_cache()
+            .build()
+            .expect("table");
+
+        let plan = CompactionPlan::new(
+            FileGroup::new(vec![vortex_scan_task(
+                input_uri,
+                len,
+                table.metadata().current_schema().clone(),
+                None,
+                None,
+                None,
+                None,
+            )]),
+            "main",
+            1,
+        );
+        let policy = test_policy(&table, 64 * 1024 * 1024);
+        let observer = Arc::new(ForgeRewriteObserver::new());
+        let cancel = CancellationToken::new();
+        let (context, _forge) = test_managed_context(
+            attempt_id,
+            &cancel,
+            Arc::clone(&observer) as Arc<dyn RewriteObserver>,
+            spill.path(),
+            64 * 1024 * 1024,
+        );
+
+        let outputs = rewrite_vortex_plan(VortexRewriteParams {
+            plan: &plan,
+            table: &table,
+            policy: &policy,
+            tenant,
+            attempt_id,
+            context: &context,
+            time_column: "ts",
+            bloom_columns: &[],
+        })
+        .await
+        .expect("rewrite succeeds");
+
+        assert_eq!(outputs.len(), 1);
+        let batches = read_vortex_batches(outputs[0].file_path(), tenant).await;
+        assert_eq!(batches.len(), 1);
+        let b_col = batches[0]
+            .column_by_name("b")
+            .expect("b column")
+            .as_string::<i32>();
+        let a_col = batches[0]
+            .column_by_name("a")
+            .expect("a column")
+            .as_string::<i32>();
+        assert_eq!(
+            b_col.value(0),
+            "historical_a",
+            "renamed column b must retain historical value"
+        );
+        assert!(
+            a_col.is_null(0),
+            "newly added column a must be null, never populated from renamed column"
+        );
+    }
+
+    /// Finding #4: after evolving from hourly to daily partitioning, compaction
+    /// must compute daily partition tuples and fan out rather than relabeling
+    /// the first input's hourly tuple with the daily spec ID.
+    #[tokio::test]
+    async fn vortex_rewrite_computes_evolved_daily_partitions_instead_of_relabeling_hourly() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let spill = tempfile::tempdir().expect("spill");
+        let tenant = test_tenant();
+        let attempt_id = Uuid::now_v7();
+
+        let schema = IcebergSchema::builder()
+            .with_schema_id(0)
+            .with_fields(vec![
+                Arc::new(NestedField::required(
+                    1,
+                    "ts",
+                    Type::Primitive(PrimitiveType::Timestamp),
+                )),
+                Arc::new(NestedField::required(
+                    2,
+                    "val",
+                    Type::Primitive(PrimitiveType::String),
+                )),
+            ])
+            .build()
+            .expect("schema");
+        let arrow_schema =
+            Arc::new(iceberg::arrow::schema_to_arrow_schema(&schema).expect("arrow"));
+
+        // Two hours on 2026-08-29 (day 20694) and one hour on 2026-08-30 (day 20695).
+        let day1_hr1: i64 = 1_787_965_200_000_000; // 2026-08-29T01:00:00Z
+        let day1_hr14: i64 = 1_788_012_000_000_000; // 2026-08-29T14:00:00Z
+        let day2_hr2: i64 = 1_788_055_200_000_000; // 2026-08-30T02:00:00Z
+
+        let batch1 = RecordBatch::try_new(
+            Arc::clone(&arrow_schema),
+            vec![
+                Arc::new(TimestampMicrosecondArray::from(vec![day1_hr1])),
+                Arc::new(StringArray::from(vec!["d1_h1"])),
+            ],
+        )
+        .expect("batch1");
+        let batch2 = RecordBatch::try_new(
+            Arc::clone(&arrow_schema),
+            vec![
+                Arc::new(TimestampMicrosecondArray::from(vec![day1_hr14, day2_hr2])),
+                Arc::new(StringArray::from(vec!["d1_h14", "d2_h2"])),
+            ],
+        )
+        .expect("batch2");
+
+        let p1 = dir.path().join("in1.vortex");
+        let p2 = dir.path().join("in2.vortex");
+        let u1 = p1.to_string_lossy().into_owned();
+        let u2 = p2.to_string_lossy().into_owned();
+        let l1 = write_vortex_fixture(&p1, &batch1, tenant, &u1);
+        let l2 = write_vortex_fixture(&p2, &batch2, tenant, &u2);
+
+        // Spec 0: hourly; evolve to Spec 1: daily.
+        let hourly_spec = UnboundPartitionSpec::builder()
+            .with_spec_id(0)
+            .add_partition_field(1, "ts_hour", Transform::Hour)
+            .expect("hour field")
+            .build();
+        let daily_spec = UnboundPartitionSpec::builder()
+            .with_spec_id(1)
+            .add_partition_field(1, "ts_day", Transform::Day)
+            .expect("day field")
+            .build();
+
+        let metadata = TableMetadataBuilder::new(
+            schema.clone(),
+            hourly_spec,
+            SortOrder::unsorted_order(),
+            dir.path().to_string_lossy().into_owned(),
+            FormatVersion::V2,
+            HashMap::new(),
+        )
+        .expect("builder")
+        .add_partition_spec(daily_spec)
+        .expect("add daily spec")
+        .set_default_partition_spec(1)
+        .expect("set daily default")
+        .build()
+        .expect("build metadata")
+        .metadata;
+
+        let table = Table::builder()
+            .file_io(local_file_io())
+            .metadata(metadata)
+            .identifier(TableIdent::from_strs(["ns", "tbl"]).expect("ident"))
+            .readonly(true)
+            .runtime(iceberg::Runtime::current())
+            .disable_cache()
+            .build()
+            .expect("table");
+
+        // Inputs carry old hourly partition integers (hours since epoch, ~496_657).
+        let old_hourly_tuple = Struct::from_iter([Some(Literal::Primitive(
+            PrimitiveLiteral::Int(i32::try_from(day1_hr1 / 3_600_000_000).expect("hour")),
+        ))]);
+        let plan = CompactionPlan::new(
+            FileGroup::new(vec![
+                vortex_scan_task(
+                    u1,
+                    l1,
+                    Arc::new(schema.clone()),
+                    Some(old_hourly_tuple.clone()),
+                    None,
+                    None,
+                    None,
+                ),
+                vortex_scan_task(
+                    u2,
+                    l2,
+                    Arc::new(schema),
+                    Some(old_hourly_tuple),
+                    None,
+                    None,
+                    None,
+                ),
+            ]),
+            "main",
+            1,
+        );
+        let policy = test_policy(&table, 64 * 1024 * 1024);
+        assert_eq!(policy.partition_spec_id, 1);
+        let observer = Arc::new(ForgeRewriteObserver::new());
+        let cancel = CancellationToken::new();
+        let (context, _forge) = test_managed_context(
+            attempt_id,
+            &cancel,
+            Arc::clone(&observer) as Arc<dyn RewriteObserver>,
+            spill.path(),
+            64 * 1024 * 1024,
+        );
+
+        let outputs = rewrite_vortex_plan(VortexRewriteParams {
+            plan: &plan,
+            table: &table,
+            policy: &policy,
+            tenant,
+            attempt_id,
+            context: &context,
+            time_column: "ts",
+            bloom_columns: &[],
+        })
+        .await
+        .expect("rewrite succeeds");
+
+        assert_eq!(outputs.len(), 2, "must fan out into two daily partitions");
+        let expected_day1 = i32::try_from(day1_hr1 / 86_400_000_000).expect("day1");
+        let expected_day2 = i32::try_from(day2_hr2 / 86_400_000_000).expect("day2");
+        let mut by_day: HashMap<i32, Vec<String>> = HashMap::new();
+        for df in &outputs {
+            assert_eq!(df.partition_spec_id(), 1);
+            let Some(Some(Literal::Primitive(PrimitiveLiteral::Int(day)))) =
+                df.partition().fields().first()
+            else {
+                panic!(
+                    "expected daily Int partition value, got {:?}",
+                    df.partition()
+                );
+            };
+            let batches = read_vortex_batches(df.file_path(), tenant).await;
+            let vals: Vec<String> = batches
+                .iter()
+                .flat_map(|b| {
+                    let arr = b.column_by_name("val").expect("val").as_string::<i32>();
+                    (0..arr.len())
+                        .map(|i| arr.value(i).to_owned())
+                        .collect::<Vec<_>>()
+                })
+                .collect();
+            by_day.insert(*day, vals);
+        }
+        let mut day1_vals = by_day.remove(&expected_day1).expect("day 1 partition");
+        day1_vals.sort();
+        assert_eq!(day1_vals, vec!["d1_h1", "d1_h14"]);
+        assert_eq!(
+            by_day.remove(&expected_day2).expect("day 2 partition"),
+            vec!["d2_h2"]
+        );
+    }
+
+    /// Finding #5: Iceberg v3 row lineage (`_row_id` and
+    /// `_last_updated_sequence_number`) must be synthesized from input task
+    /// metadata, carried through sorting, and preserved across repeated rewrites.
+    #[tokio::test]
+    async fn vortex_rewrite_preserves_v3_row_lineage_across_double_compaction() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let spill = tempfile::tempdir().expect("spill");
+        let tenant = test_tenant();
+
+        let schema = IcebergSchema::builder()
+            .with_schema_id(0)
+            .with_fields(vec![
+                Arc::new(NestedField::required(
+                    1,
+                    "id",
+                    Type::Primitive(PrimitiveType::Long),
+                )),
+                Arc::new(NestedField::required(
+                    2,
+                    "ts",
+                    Type::Primitive(PrimitiveType::Timestamp),
+                )),
+            ])
+            .build()
+            .expect("schema");
+        let arrow_schema =
+            Arc::new(iceberg::arrow::schema_to_arrow_schema(&schema).expect("arrow"));
+
+        let sort_order = SortOrder::builder()
+            .with_order_id(1)
+            .with_sort_field(
+                SortField::builder()
+                    .source_id(1)
+                    .transform(Transform::Identity)
+                    .direction(SortDirection::Ascending)
+                    .null_order(NullOrder::First)
+                    .build(),
+            )
+            .build(&schema)
+            .expect("sort order");
+
+        let metadata = TableMetadataBuilder::new(
+            schema.clone(),
+            UnboundPartitionSpec::builder().build(),
+            sort_order,
+            dir.path().to_string_lossy().into_owned(),
+            FormatVersion::V3,
+            HashMap::new(),
+        )
+        .expect("builder")
+        .build()
+        .expect("metadata")
+        .metadata;
+
+        let table = Table::builder()
+            .file_io(local_file_io())
+            .metadata(metadata)
+            .identifier(TableIdent::from_strs(["ns", "v3_tbl"]).expect("ident"))
+            .readonly(true)
+            .runtime(iceberg::Runtime::current())
+            .disable_cache()
+            .build()
+            .expect("table");
+
+        // File 1: ids [30, 10], first_row_id=100, seq=1 -> (30, 100, 1), (10, 101, 1)
+        // File 2: ids [20, 40], first_row_id=200, seq=2 -> (20, 200, 2), (40, 201, 2)
+        let b1 = RecordBatch::try_new(
+            Arc::clone(&arrow_schema),
+            vec![
+                Arc::new(Int64Array::from(vec![30, 10])),
+                Arc::new(TimestampMicrosecondArray::from(vec![1000, 2000])),
+            ],
+        )
+        .expect("b1");
+        let b2 = RecordBatch::try_new(
+            Arc::clone(&arrow_schema),
+            vec![
+                Arc::new(Int64Array::from(vec![20, 40])),
+                Arc::new(TimestampMicrosecondArray::from(vec![3000, 4000])),
+            ],
+        )
+        .expect("b2");
+        let p1 = dir.path().join("v3_1.vortex");
+        let p2 = dir.path().join("v3_2.vortex");
+        let u1 = p1.to_string_lossy().into_owned();
+        let u2 = p2.to_string_lossy().into_owned();
+        let l1 = write_vortex_fixture(&p1, &b1, tenant, &u1);
+        let l2 = write_vortex_fixture(&p2, &b2, tenant, &u2);
+
+        let policy = test_policy(&table, 64 * 1024 * 1024);
+        let expected = vec![
+            (10_i64, 101_i64, 1_i64),
+            (20, 200, 2),
+            (30, 100, 1),
+            (40, 201, 2),
+        ];
+
+        // First compaction.
+        let attempt1 = Uuid::now_v7();
+        let observer1 = Arc::new(ForgeRewriteObserver::new());
+        let cancel1 = CancellationToken::new();
+        let (ctx1, _f1) = test_managed_context(
+            attempt1,
+            &cancel1,
+            Arc::clone(&observer1) as Arc<dyn RewriteObserver>,
+            spill.path(),
+            64 * 1024 * 1024,
+        );
+        let plan1 = CompactionPlan::new(
+            FileGroup::new(vec![
+                vortex_scan_task(
+                    u1,
+                    l1,
+                    Arc::new(schema.clone()),
+                    None,
+                    None,
+                    Some(100),
+                    Some(1),
+                ),
+                vortex_scan_task(
+                    u2,
+                    l2,
+                    Arc::new(schema.clone()),
+                    None,
+                    None,
+                    Some(200),
+                    Some(2),
+                ),
+            ]),
+            "main",
+            1,
+        );
+        let out1 = rewrite_vortex_plan(VortexRewriteParams {
+            plan: &plan1,
+            table: &table,
+            policy: &policy,
+            tenant,
+            attempt_id: attempt1,
+            context: &ctx1,
+            time_column: "ts",
+            bloom_columns: &[],
+        })
+        .await
+        .expect("first v3 rewrite");
+        assert_eq!(out1.len(), 1);
+
+        let read_lineage = |batches: &[RecordBatch]| -> Vec<(i64, i64, i64)> {
+            batches
+                .iter()
+                .flat_map(|b| {
+                    let ids = b
+                        .column_by_name("id")
+                        .expect("id")
+                        .as_primitive::<arrow::datatypes::Int64Type>();
+                    let row_ids = b
+                        .column_by_name(RESERVED_COL_NAME_ROW_ID)
+                        .expect("_row_id must be written in v3 output")
+                        .as_primitive::<arrow::datatypes::Int64Type>();
+                    let seqs = b
+                        .column_by_name(RESERVED_COL_NAME_LAST_UPDATED_SEQUENCE_NUMBER)
+                        .expect("_last_updated_sequence_number must be written in v3 output")
+                        .as_primitive::<arrow::datatypes::Int64Type>();
+                    (0..b.num_rows())
+                        .map(|i| (ids.value(i), row_ids.value(i), seqs.value(i)))
+                        .collect::<Vec<_>>()
+                })
+                .collect()
+        };
+
+        let batches1 = read_vortex_batches(out1[0].file_path(), tenant).await;
+        assert_eq!(
+            read_lineage(&batches1),
+            expected,
+            "first compaction must preserve exact v3 lineage"
+        );
+
+        // Second compaction with a brand-new manifest first_row_id & sequence number:
+        // materialized lineage in the file must win over manifest inheritance.
+        let attempt2 = Uuid::now_v7();
+        let observer2 = Arc::new(ForgeRewriteObserver::new());
+        let cancel2 = CancellationToken::new();
+        let (ctx2, _f2) = test_managed_context(
+            attempt2,
+            &cancel2,
+            Arc::clone(&observer2) as Arc<dyn RewriteObserver>,
+            spill.path(),
+            64 * 1024 * 1024,
+        );
+        let plan2 = CompactionPlan::new(
+            FileGroup::new(vec![vortex_scan_task(
+                out1[0].file_path().to_owned(),
+                out1[0].file_size_in_bytes(),
+                Arc::new(schema),
+                None,
+                None,
+                Some(9_000),
+                Some(99),
+            )]),
+            "main",
+            1,
+        );
+        let out2 = rewrite_vortex_plan(VortexRewriteParams {
+            plan: &plan2,
+            table: &table,
+            policy: &policy,
+            tenant,
+            attempt_id: attempt2,
+            context: &ctx2,
+            time_column: "ts",
+            bloom_columns: &[],
+        })
+        .await
+        .expect("second v3 rewrite");
+        assert_eq!(out2.len(), 1);
+        let batches2 = read_vortex_batches(out2[0].file_path(), tenant).await;
+        assert_eq!(
+            read_lineage(&batches2),
+            expected,
+            "second compaction must preserve exact materialized v3 lineage"
+        );
+    }
+
+    /// Finding #6: repeated file rolling from wide batches and mid-rewrite
+    /// cancellation under output backpressure must never deadlock.
+    #[tokio::test]
+    async fn vortex_rewrite_wide_batch_rolling_and_cancellation_do_not_deadlock() {
+        #[derive(Debug)]
+        struct CancelOnFirstOpen(CancellationToken);
+        impl RewriteObserver for CancelOnFirstOpen {
+            fn on_event(&self, event: RewriteEvent) {
+                if matches!(event, RewriteEvent::OutputOpened { .. }) {
+                    self.0.cancel();
+                }
+            }
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let spill = tempfile::tempdir().expect("spill");
+        let tenant = test_tenant();
+
+        let schema = IcebergSchema::builder()
+            .with_schema_id(0)
+            .with_fields(vec![
+                Arc::new(NestedField::required(
+                    1,
+                    "ts",
+                    Type::Primitive(PrimitiveType::Timestamp),
+                )),
+                Arc::new(NestedField::required(
+                    2,
+                    "payload",
+                    Type::Primitive(PrimitiveType::String),
+                )),
+            ])
+            .build()
+            .expect("schema");
+        let arrow_schema =
+            Arc::new(iceberg::arrow::schema_to_arrow_schema(&schema).expect("arrow"));
+
+        // Wide batch: 10_240 rows * 256-byte string = ~2.6 MiB -> with target 16 KiB, rolls > 8 files
+        // inside a single sorted batch (far exceeding channel cap 2 + 4).
+        let rows = 10_240_usize;
+        let rows_i64 = i64::try_from(rows).expect("rows fits i64");
+        let payload = "x".repeat(256);
+        let batch = RecordBatch::try_new(
+            Arc::clone(&arrow_schema),
+            vec![
+                Arc::new(TimestampMicrosecondArray::from(
+                    (0..rows_i64)
+                        .map(|i| 1_700_000_000_000_000 + i)
+                        .collect::<Vec<_>>(),
+                )),
+                Arc::new(StringArray::from(vec![payload.as_str(); rows])),
+            ],
+        )
+        .expect("wide batch");
+        let p = dir.path().join("wide.vortex");
+        let u = p.to_string_lossy().into_owned();
+        let len = write_vortex_fixture(&p, &batch, tenant, &u);
+
+        let metadata = TableMetadataBuilder::new(
+            schema.clone(),
+            UnboundPartitionSpec::builder().build(),
+            SortOrder::unsorted_order(),
+            dir.path().to_string_lossy().into_owned(),
+            FormatVersion::V2,
+            HashMap::new(),
+        )
+        .expect("builder")
+        .build()
+        .expect("metadata")
+        .metadata;
+
+        let table = Table::builder()
+            .file_io(local_file_io())
+            .metadata(metadata)
+            .identifier(TableIdent::from_strs(["ns", "wide"]).expect("ident"))
+            .readonly(true)
+            .runtime(iceberg::Runtime::current())
+            .disable_cache()
+            .build()
+            .expect("table");
+
+        let plan = CompactionPlan::new(
+            FileGroup::new(vec![vortex_scan_task(
+                u,
+                len,
+                Arc::new(schema),
+                None,
+                None,
+                None,
+                None,
+            )]),
+            "main",
+            1,
+        );
+        let policy = test_policy(&table, 16 * 1024);
+
+        // 1. Normal completion under timeout.
+        let attempt1 = Uuid::now_v7();
+        let observer1 = Arc::new(ForgeRewriteObserver::new());
+        let cancel1 = CancellationToken::new();
+        let (ctx1, forge1) = test_managed_context(
+            attempt1,
+            &cancel1,
+            Arc::clone(&observer1) as Arc<dyn RewriteObserver>,
+            spill.path(),
+            128 * 1024 * 1024,
+        );
+        let out = tokio::time::timeout(
+            Duration::from_secs(15),
+            rewrite_vortex_plan(VortexRewriteParams {
+                plan: &plan,
+                table: &table,
+                policy: &policy,
+                tenant,
+                attempt_id: attempt1,
+                context: &ctx1,
+                time_column: "ts",
+                bloom_columns: &[],
+            }),
+        )
+        .await
+        .expect("wide batch rolling must not deadlock")
+        .expect("wide batch rolling succeeds");
+        assert!(
+            out.len() >= 5,
+            "expected repeated rolling, got {} files",
+            out.len()
+        );
+        let total_rows: u64 = out.iter().map(DataFile::record_count).sum();
+        assert_eq!(total_rows, rows as u64);
+        assert_eq!(forge1.scratch().used(), 0);
+
+        // 2. Cancellation triggered on first OutputOpened under output backpressure.
+        let attempt2 = Uuid::now_v7();
+        let cancel2 = CancellationToken::new();
+        let (ctx2, forge2) = test_managed_context(
+            attempt2,
+            &cancel2,
+            Arc::new(CancelOnFirstOpen(cancel2.clone())),
+            spill.path(),
+            128 * 1024 * 1024,
+        );
+        let cancelled = tokio::time::timeout(
+            Duration::from_secs(10),
+            rewrite_vortex_plan(VortexRewriteParams {
+                plan: &plan,
+                table: &table,
+                policy: &policy,
+                tenant,
+                attempt_id: attempt2,
+                context: &ctx2,
+                time_column: "ts",
+                bloom_columns: &[],
+            }),
+        )
+        .await
+        .expect("cancellation under output backpressure must not deadlock");
+        assert!(matches!(cancelled, Err(ForgeError::Shutdown)));
+        assert_eq!(forge2.scratch().used(), 0);
+    }
+
+    /// Finding #7: sibling plans in one attempt must allocate distinct
+    /// attempt-wide `logical_ordinal`s so observer evidence retains every
+    /// plan's outputs when publication fails.
+    #[tokio::test]
+    async fn vortex_rewrite_sibling_plans_keep_distinct_attempt_wide_ordinals() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let spill = tempfile::tempdir().expect("spill");
+        let tenant = test_tenant();
+        let attempt_id = Uuid::now_v7();
+
+        let schema = IcebergSchema::builder()
+            .with_schema_id(0)
+            .with_fields(vec![Arc::new(NestedField::required(
+                1,
+                "ts",
+                Type::Primitive(PrimitiveType::Timestamp),
+            ))])
+            .build()
+            .expect("schema");
+        let arrow_schema =
+            Arc::new(iceberg::arrow::schema_to_arrow_schema(&schema).expect("arrow"));
+
+        let b1 = RecordBatch::try_new(
+            Arc::clone(&arrow_schema),
+            vec![Arc::new(TimestampMicrosecondArray::from(vec![1000]))],
+        )
+        .expect("b1");
+        let b2 = RecordBatch::try_new(
+            Arc::clone(&arrow_schema),
+            vec![Arc::new(TimestampMicrosecondArray::from(vec![2000]))],
+        )
+        .expect("b2");
+        let p1 = dir.path().join("p1.vortex");
+        let p2 = dir.path().join("p2.vortex");
+        let u1 = p1.to_string_lossy().into_owned();
+        let u2 = p2.to_string_lossy().into_owned();
+        let l1 = write_vortex_fixture(&p1, &b1, tenant, &u1);
+        let l2 = write_vortex_fixture(&p2, &b2, tenant, &u2);
+
+        let metadata = TableMetadataBuilder::new(
+            schema.clone(),
+            UnboundPartitionSpec::builder().build(),
+            SortOrder::unsorted_order(),
+            dir.path().to_string_lossy().into_owned(),
+            FormatVersion::V2,
+            HashMap::new(),
+        )
+        .expect("builder")
+        .build()
+        .expect("metadata")
+        .metadata;
+
+        let table = Table::builder()
+            .file_io(local_file_io())
+            .metadata(metadata)
+            .identifier(TableIdent::from_strs(["ns", "siblings"]).expect("ident"))
+            .readonly(true)
+            .runtime(iceberg::Runtime::current())
+            .disable_cache()
+            .build()
+            .expect("table");
+
+        let policy = test_policy(&table, 64 * 1024 * 1024);
+        let observer = Arc::new(ForgeRewriteObserver::new());
+        let cancel = CancellationToken::new();
+        let (context, _forge) = test_managed_context(
+            attempt_id,
+            &cancel,
+            Arc::clone(&observer) as Arc<dyn RewriteObserver>,
+            spill.path(),
+            64 * 1024 * 1024,
+        );
+
+        let plan_a = CompactionPlan::new(
+            FileGroup::new(vec![vortex_scan_task(
+                u1,
+                l1,
+                Arc::new(schema.clone()),
+                None,
+                None,
+                None,
+                None,
+            )]),
+            "main",
+            1,
+        );
+        let plan_b = CompactionPlan::new(
+            FileGroup::new(vec![vortex_scan_task(
+                u2,
+                l2,
+                Arc::new(schema),
+                None,
+                None,
+                None,
+                None,
+            )]),
+            "main",
+            1,
+        );
+
+        let out_a = rewrite_vortex_plan(VortexRewriteParams {
+            plan: &plan_a,
+            table: &table,
+            policy: &policy,
+            tenant,
+            attempt_id,
+            context: &context,
+            time_column: "ts",
+            bloom_columns: &[],
+        })
+        .await
+        .expect("plan A");
+        let out_b = rewrite_vortex_plan(VortexRewriteParams {
+            plan: &plan_b,
+            table: &table,
+            policy: &policy,
+            tenant,
+            attempt_id,
+            context: &context,
+            time_column: "ts",
+            bloom_columns: &[],
+        })
+        .await
+        .expect("plan B");
+
+        let recorded: Vec<OutputIdentity> = observer.outputs();
+        assert_eq!(
+            recorded.len(),
+            2,
+            "both sibling plan outputs must remain in observer"
+        );
+        assert_ne!(
+            recorded[0].logical_ordinal, recorded[1].logical_ordinal,
+            "sibling plans must have distinct attempt-wide logical ordinals"
+        );
+        let paths: Vec<&str> = recorded.iter().map(|o| o.path.as_str()).collect();
+        assert_eq!(paths, vec![out_a[0].file_path(), out_b[0].file_path()]);
+    }
+
+    /// Finding #8: temporary Vortex outputs must charge the process scratch
+    /// ledger and clean up all files and charges on write, upload, and
+    /// cancellation failures.
+    #[tokio::test]
+    async fn vortex_rewrite_charges_scratch_and_cleans_up_on_write_and_upload_failures() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let tenant = test_tenant();
+
+        let schema = IcebergSchema::builder()
+            .with_schema_id(0)
+            .with_fields(vec![
+                Arc::new(NestedField::required(
+                    1,
+                    "ts",
+                    Type::Primitive(PrimitiveType::Timestamp),
+                )),
+                Arc::new(NestedField::required(
+                    2,
+                    "payload",
+                    Type::Primitive(PrimitiveType::String),
+                )),
+            ])
+            .build()
+            .expect("schema");
+        let arrow_schema =
+            Arc::new(iceberg::arrow::schema_to_arrow_schema(&schema).expect("arrow"));
+
+        let payload = "y".repeat(512);
+        let batch = RecordBatch::try_new(
+            Arc::clone(&arrow_schema),
+            vec![
+                Arc::new(TimestampMicrosecondArray::from(vec![1000; 256])),
+                Arc::new(StringArray::from(vec![payload.as_str(); 256])),
+            ],
+        )
+        .expect("batch");
+        let p = dir.path().join("in.vortex");
+        let u = p.to_string_lossy().into_owned();
+        let len = write_vortex_fixture(&p, &batch, tenant, &u);
+
+        let metadata = TableMetadataBuilder::new(
+            schema.clone(),
+            UnboundPartitionSpec::builder().build(),
+            SortOrder::unsorted_order(),
+            dir.path().to_string_lossy().into_owned(),
+            FormatVersion::V2,
+            HashMap::new(),
+        )
+        .expect("builder")
+        .build()
+        .expect("metadata")
+        .metadata;
+
+        let table = Table::builder()
+            .file_io(local_file_io())
+            .metadata(metadata)
+            .identifier(TableIdent::from_strs(["ns", "scratch"]).expect("ident"))
+            .readonly(true)
+            .runtime(iceberg::Runtime::current())
+            .disable_cache()
+            .build()
+            .expect("table");
+
+        let plan = CompactionPlan::new(
+            FileGroup::new(vec![vortex_scan_task(
+                u,
+                len,
+                Arc::new(schema),
+                None,
+                None,
+                None,
+                None,
+            )]),
+            "main",
+            1,
+        );
+        let policy = test_policy(&table, 64 * 1024 * 1024);
+
+        // 1. Scratch budget too small (128 bytes): must fail write AND leave 0 bytes / 0 files.
+        let spill1 = tempfile::tempdir().expect("spill1");
+        let attempt1 = Uuid::now_v7();
+        let observer1 = Arc::new(ForgeRewriteObserver::new());
+        let cancel1 = CancellationToken::new();
+        let (ctx1, forge1) = test_managed_context(
+            attempt1,
+            &cancel1,
+            Arc::clone(&observer1) as Arc<dyn RewriteObserver>,
+            spill1.path(),
+            128,
+        );
+        let write_err = rewrite_vortex_plan(VortexRewriteParams {
+            plan: &plan,
+            table: &table,
+            policy: &policy,
+            tenant,
+            attempt_id: attempt1,
+            context: &ctx1,
+            time_column: "ts",
+            bloom_columns: &[],
+        })
+        .await;
+        assert!(
+            write_err.is_err(),
+            "writing a Vortex output larger than the scratch budget must fail"
+        );
+        drop(ctx1);
+        assert_eq!(
+            forge1.scratch().used(),
+            0,
+            "scratch ledger must return to 0 after write failure"
+        );
+        assert_eq!(
+            std::fs::read_dir(spill1.path())
+                .expect("read spill1")
+                .count(),
+            0,
+            "no leftover temp files after write failure"
+        );
+
+        // 2. Upload failure (data_location points to a non-existent scheme / invalid path).
+        let spill2 = tempfile::tempdir().expect("spill2");
+        let attempt2 = Uuid::now_v7();
+        let observer2 = Arc::new(ForgeRewriteObserver::new());
+        let cancel2 = CancellationToken::new();
+        let (ctx2, forge2) = test_managed_context(
+            attempt2,
+            &cancel2,
+            Arc::clone(&observer2) as Arc<dyn RewriteObserver>,
+            spill2.path(),
+            64 * 1024 * 1024,
+        );
+        // Make the destination directory a regular file so local fs upload fails.
+        let blocking_file = dir.path().join("data").join("forge");
+        std::fs::create_dir_all(blocking_file.parent().expect("parent")).expect("mkdir");
+        std::fs::write(&blocking_file, b"not-a-directory").expect("block dir");
+        let upload_err = rewrite_vortex_plan(VortexRewriteParams {
+            plan: &plan,
+            table: &table,
+            policy: &policy,
+            tenant,
+            attempt_id: attempt2,
+            context: &ctx2,
+            time_column: "ts",
+            bloom_columns: &[],
+        })
+        .await;
+        assert!(
+            upload_err.is_err(),
+            "upload to blocked destination must fail"
+        );
+        drop(ctx2);
+        assert_eq!(
+            forge2.scratch().used(),
+            0,
+            "scratch ledger must return to 0 after upload failure"
+        );
+        assert_eq!(
+            std::fs::read_dir(spill2.path())
+                .expect("read spill2")
+                .count(),
+            0,
+            "no leftover temp files after upload failure"
+        );
+    }
+
+    /// Finding #15: string partition values containing reserved characters
+    /// (`?`, `#`, `//`, `..`) must be escaped through Iceberg's
+    /// `PartitionSpec::partition_to_path` and pass `ForgeOutputIdentity::validate`.
+    #[tokio::test]
+    async fn vortex_rewrite_escapes_reserved_partition_characters_and_validates_identity() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let spill = tempfile::tempdir().expect("spill");
+        let tenant = test_tenant();
+        let attempt_id = Uuid::now_v7();
+
+        let schema = IcebergSchema::builder()
+            .with_schema_id(0)
+            .with_fields(vec![
+                Arc::new(NestedField::required(
+                    1,
+                    "ts",
+                    Type::Primitive(PrimitiveType::Timestamp),
+                )),
+                Arc::new(NestedField::required(
+                    2,
+                    "region",
+                    Type::Primitive(PrimitiveType::String),
+                )),
+            ])
+            .build()
+            .expect("schema");
+        let arrow_schema =
+            Arc::new(iceberg::arrow::schema_to_arrow_schema(&schema).expect("arrow"));
+
+        let reserved_values = vec!["us?east#1", "a//b", "a/../b"];
+        let batch = RecordBatch::try_new(
+            Arc::clone(&arrow_schema),
+            vec![
+                Arc::new(TimestampMicrosecondArray::from(vec![1000, 2000, 3000])),
+                Arc::new(StringArray::from(reserved_values.clone())),
+            ],
+        )
+        .expect("batch");
+        let p = dir.path().join("reserved.vortex");
+        let u = p.to_string_lossy().into_owned();
+        let len = write_vortex_fixture(&p, &batch, tenant, &u);
+
+        let spec = UnboundPartitionSpec::builder()
+            .with_spec_id(0)
+            .add_partition_field(2, "region", Transform::Identity)
+            .expect("region field")
+            .build();
+
+        let metadata = TableMetadataBuilder::new(
+            schema.clone(),
+            spec,
+            SortOrder::unsorted_order(),
+            dir.path().to_string_lossy().into_owned(),
+            FormatVersion::V2,
+            HashMap::new(),
+        )
+        .expect("builder")
+        .build()
+        .expect("metadata")
+        .metadata;
+
+        let table = Table::builder()
+            .file_io(local_file_io())
+            .metadata(metadata)
+            .identifier(TableIdent::from_strs(["ns", "reserved"]).expect("ident"))
+            .readonly(true)
+            .runtime(iceberg::Runtime::current())
+            .disable_cache()
+            .build()
+            .expect("table");
+
+        let plan = CompactionPlan::new(
+            FileGroup::new(vec![vortex_scan_task(
+                u,
+                len,
+                Arc::new(schema),
+                Some(Struct::from_iter([Some(Literal::Primitive(
+                    PrimitiveLiteral::String("a/../b".to_owned()),
+                ))])),
+                None,
+                None,
+                None,
+            )]),
+            "main",
+            1,
+        );
+        let policy = test_policy(&table, 64 * 1024 * 1024);
+        let observer = Arc::new(ForgeRewriteObserver::new());
+        let cancel = CancellationToken::new();
+        let (context, _forge) = test_managed_context(
+            attempt_id,
+            &cancel,
+            Arc::clone(&observer) as Arc<dyn RewriteObserver>,
+            spill.path(),
+            64 * 1024 * 1024,
+        );
+
+        let outputs = rewrite_vortex_plan(VortexRewriteParams {
+            plan: &plan,
+            table: &table,
+            policy: &policy,
+            tenant,
+            attempt_id,
+            context: &context,
+            time_column: "ts",
+            bloom_columns: &[],
+        })
+        .await
+        .expect("reserved partition strings must compact cleanly");
+
+        assert_eq!(
+            outputs.len(),
+            3,
+            "each distinct reserved partition value gets an output"
+        );
+        let forge_root = crate::catalog::layout::forge_data_root(table.metadata().location());
+        let mut seen_values = Vec::new();
+        for df in &outputs {
+            ForgeOutputIdentity::validate(
+                df.file_path(),
+                &forge_root,
+                attempt_id,
+                policy.table_version,
+            )
+            .expect("output path must be canonical and pass ForgeOutputIdentity::validate");
+            assert!(!df.file_path().contains('?'));
+            assert!(!df.file_path().contains('#'));
+            if let Some(Some(Literal::Primitive(PrimitiveLiteral::String(val)))) =
+                df.partition().fields().first()
+            {
+                seen_values.push(val.clone());
+            }
+        }
+        seen_values.sort();
+        let mut expected_values: Vec<String> =
+            reserved_values.into_iter().map(str::to_owned).collect();
+        expected_values.sort();
+        assert_eq!(seen_values, expected_values);
+    }
 }

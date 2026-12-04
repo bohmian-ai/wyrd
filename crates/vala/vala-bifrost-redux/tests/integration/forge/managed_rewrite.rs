@@ -719,7 +719,7 @@ async fn managed_rewrite_scaled_geometry_has_no_legacy_file_or_group_ceiling() {
     let properties = table.metadata().properties();
     assert_eq!(
         properties.get("write.target-file-size-bytes"),
-        Some(&(1024_u64 * 1024 * 1024).to_string()),
+        Some(&(2 * 1024_u64 * 1024 * 1024).to_string()),
         "the fixture table persists the resolved deployment target, not a legacy ceiling"
     );
 

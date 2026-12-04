@@ -111,19 +111,17 @@ pub fn remote_partition_attempts_for_test() -> u64 {
     REMOTE_PARTITION_ATTEMPTS.load(std::sync::atomic::Ordering::SeqCst)
 }
 
-/// Reads one `DataFusion` Parquet scan's pruning metrics as
-/// [`PruningEvidence`].
+/// Extracts pruning evidence, output rows, and scanned bytes from one scan's
+/// `MetricsSet` in a single pass.
 ///
 /// `DataFusion` records every row group it considers as either pruned or
 /// matched by statistics; with no predicate every group is matched. The Bloom
 /// stage then records only the statistics-kept groups it actually evaluated,
 /// skipping groups statistics fully matched and groups without a loaded Bloom
 /// filter. The groups read are therefore the statistics matches less the
-/// Bloom-pruned groups. Files
-/// (or file ranges) its `FilePruner` skipped before opening them are counted
-/// separately, so a planned file count can be reduced to the files opened.
-/// Extracts pruning evidence, output rows, and scanned bytes from one scan's
-/// `MetricsSet` in a single pass.
+/// Bloom-pruned groups. Files (or file ranges) its `FilePruner` skipped before
+/// opening them are counted separately, so a planned file count can be reduced
+/// to the files opened.
 fn fold_scan_metrics(metrics: &MetricsSet) -> (PruningEvidence, Option<u64>, Option<u64>) {
     let mut files_pruned = 0_u64;
     let mut statistics_pruned = 0_u64;
@@ -188,6 +186,8 @@ fn fold_scan_metrics(metrics: &MetricsSet) -> (PruningEvidence, Option<u64>, Opt
     )
 }
 
+/// Returns only the [`PruningEvidence`] component extracted by
+/// [`fold_scan_metrics`] for one `DataFusion` scan's `MetricsSet`.
 fn parquet_pruning(metrics: &MetricsSet) -> PruningEvidence {
     fold_scan_metrics(metrics).0
 }
@@ -2129,11 +2129,6 @@ impl OracleTableProvider {
                             on_disk,
                         )
                         .await;
-                    if sizing.fell_back
-                        && let Some(cached) = footer.as_ref()
-                    {
-                        cached.reset_sizing_reader();
-                    }
                     (*file, sizing)
                 }
             })

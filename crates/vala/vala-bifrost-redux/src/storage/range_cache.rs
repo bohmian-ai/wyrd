@@ -1,7 +1,9 @@
 //! The node's warehouse byte cache: Parquet byte ranges and Vortex segments.
 
+use std::collections::HashMap;
 #[cfg(test)]
 use std::ops::Range;
+use std::sync::{Arc, Mutex, Weak};
 
 use bytes::{Bytes, BytesMut};
 use object_store::path::Path;
@@ -38,6 +40,11 @@ pub(crate) struct RangeCache {
     limit: u64,
     /// The Oracle memory root every cached allocation is charged to.
     resources: OracleMetadataResources,
+    /// In-flight Vortex read buffers already wrapped in a shared charged
+    /// allocation by [`Self::prepare_segment_read`], keyed by `(ptr_addr, len)`
+    /// so [`Self::put_segment_buffer`] can adopt them zero-copy even while the
+    /// Vortex cache adapter retains its handle for the active scan.
+    staged_segments: Mutex<HashMap<(usize, usize), Weak<ChargedSegmentBacking>>>,
 }
 
 /// What one entry holds of its object.
@@ -91,20 +98,31 @@ impl AsRef<[u8]> for ChargedAlignedVec {
     }
 }
 
-/// One cached Vortex segment backed by a uniquely owned [`ByteBuffer`] and its
-/// charge, avoiding any copy when the caller hands over an aligned owned buffer.
-struct ChargedByteBuffer {
+/// One aligned Vortex segment buffer paired with its Oracle memory-ledger
+/// reservation so active execution and [`RangeCache`] share the same backing
+/// allocation and charge lifetime without copying.
+struct ChargedSegmentBacking {
     /// The aligned Vortex segment buffer.
     bytes: ByteBuffer,
+    /// Actual retained backing allocation bytes charged to the memory ledger.
+    charged_bytes: usize,
     /// Ownership of `bytes` on the Oracle memory root.
     _reservation: MetadataReservation,
 }
 
-impl AsRef<[u8]> for ChargedByteBuffer {
+/// Shared owner adapter allowing `Arc<ChargedSegmentBacking>` to back
+/// [`bytes::Bytes`] via [`Bytes::from_owner`].
+struct SharedChargedSegment(Arc<ChargedSegmentBacking>);
+
+impl AsRef<[u8]> for SharedChargedSegment {
     fn as_ref(&self) -> &[u8] {
-        self.bytes.as_slice()
+        self.0.bytes.as_slice()
     }
 }
+
+/// Number of staged in-flight read entries before dead weak references are
+/// swept.
+const STAGED_SEGMENT_SWEEP_THRESHOLD: usize = 64;
 
 impl RangeCache {
     /// Builds an empty cache holding at most `limit` bytes of ranges, each
@@ -122,6 +140,7 @@ impl RangeCache {
             entries,
             limit,
             resources,
+            staged_segments: Mutex::new(HashMap::new()),
         }
     }
 
@@ -133,9 +152,12 @@ impl RangeCache {
 
     /// Drops every cached range/segment entry so a test read barrier observes
     /// a real object-store ranged read instead of a warm-cache hit.
-    #[cfg(feature = "test-support")]
+    #[cfg(any(test, feature = "test-support"))]
     pub fn clear_for_test(&self) {
+        use mini_moka::sync::ConcurrentCacheExt as _;
+
         self.entries.invalidate_all();
+        self.entries.sync();
     }
 
     /// Returns the cached bytes of `range` in `path`.
@@ -172,19 +194,74 @@ impl RangeCache {
     /// Used by speculative cache-only probes (such as Bloom filter sizing) that
     /// never fall back to object-store IO on a miss.
     #[must_use]
-    #[allow(
-        dead_code,
-        reason = "TASK-03 cache-only Bloom sizing consumes peek_segment; exercised by unit tests now"
-    )]
     pub(crate) fn peek_segment(&self, path: &Path, segment: u32) -> Option<(Bytes, usize)> {
         self.entries
             .get(&(path.clone(), Span::Segment(segment)))
             .map(|entry| (entry.bytes, entry.alignment))
     }
 
+    /// Wraps a newly read, uniquely owned Vortex [`ByteBuffer`] in a shared
+    /// ledger-charged backing allocation so the active scan and
+    /// [`Self::put_segment_buffer`] can share the exact allocation zero-copy.
+    ///
+    /// Returns `buffer` unchanged when it is empty, exceeds
+    /// [`MAX_CACHED_RANGE_BYTES`] or [`Self::limit_bytes`], is already shared,
+    /// has oversized spare capacity (`capacity > 2 * len`), is not aligned to
+    /// its declared alignment, or cannot be covered by the Oracle memory root.
+    #[must_use]
+    pub(crate) fn prepare_segment_read(&self, buffer: ByteBuffer) -> ByteBuffer {
+        let len = buffer.len();
+        if len == 0
+            || len > MAX_CACHED_RANGE_BYTES
+            || u64::try_from(len).unwrap_or(u64::MAX) > self.limit
+        {
+            return buffer;
+        }
+        let alignment = buffer.alignment();
+        let align_bytes = usize::from(alignment).max(1);
+        match buffer.try_into_mut() {
+            Ok(mut_buf)
+                if mut_buf.as_ptr().align_offset(align_bytes) == 0
+                    && mut_buf.capacity() <= len.saturating_mul(2)
+                    && mut_buf.capacity() <= MAX_CACHED_RANGE_BYTES
+                    && u64::try_from(mut_buf.capacity()).unwrap_or(u64::MAX) <= self.limit =>
+            {
+                let charge = mut_buf.capacity();
+                let Ok(reservation) = self.resources.try_reserve_metadata(charge) else {
+                    return mut_buf.freeze();
+                };
+                let frozen = mut_buf.freeze();
+                let key = (frozen.as_ptr().addr(), frozen.len());
+                let owner = Arc::new(ChargedSegmentBacking {
+                    bytes: frozen,
+                    charged_bytes: charge,
+                    _reservation: reservation,
+                });
+                if let Ok(mut staged) = self.staged_segments.lock() {
+                    if staged.len() >= STAGED_SEGMENT_SWEEP_THRESHOLD {
+                        staged.retain(|_, weak| weak.strong_count() > 0);
+                    }
+                    staged.insert(key, Arc::downgrade(&owner));
+                }
+                let shared = Bytes::from_owner(SharedChargedSegment(owner));
+                ByteBuffer::from(shared).aligned(alignment)
+            }
+            Ok(mut_buf) => mut_buf.freeze(),
+            Err(shared) => shared,
+        }
+    }
+
+    /// Removes and upgrades a staged zero-copy segment backing if `key`
+    /// matches an active [`Self::prepare_segment_read`] allocation.
+    fn take_staged_segment(&self, key: (usize, usize)) -> Option<Arc<ChargedSegmentBacking>> {
+        let weak = self.staged_segments.lock().ok()?.remove(&key)?;
+        weak.upgrade()
+    }
+
     /// Caches `buffer` as Vortex segment `segment` of `path`, transferring
-    /// ownership without copying when `buffer` is uniquely owned, aligned to
-    /// its declared alignment, and its backing capacity is within `2 * len`,
+    /// ownership without copying when `buffer` was staged by
+    /// [`Self::prepare_segment_read`] or is uniquely owned, aligned to its
+    /// declared alignment, and its backing capacity is within `2 * len`,
     /// [`MAX_CACHED_RANGE_BYTES`], and [`Self::limit_bytes`].
     ///
     /// Shared slices (such as coalesced reads) or oversized backing buffers are
@@ -198,6 +275,24 @@ impl RangeCache {
             return;
         }
         let alignment = usize::from(buffer.alignment()).max(1);
+        let key = (buffer.as_ptr().addr(), len);
+        if let Some(owner) = self.take_staged_segment(key)
+            && owner.bytes.as_ptr() == buffer.as_ptr()
+            && owner.bytes.len() == len
+            && owner.bytes.as_ptr().align_offset(alignment) == 0
+        {
+            let charged_bytes = owner.charged_bytes;
+            let cached = Bytes::from_owner(SharedChargedSegment(owner));
+            self.entries.insert(
+                (path.clone(), Span::Segment(segment)),
+                Entry {
+                    bytes: cached,
+                    alignment,
+                    charged_bytes,
+                },
+            );
+            return;
+        }
         match buffer.try_into_mut() {
             Ok(mut_buf)
                 if mut_buf.as_ptr().align_offset(alignment) == 0
@@ -211,10 +306,12 @@ impl RangeCache {
                     return;
                 };
                 let frozen = mut_buf.freeze();
-                let cached = Bytes::from_owner(ChargedByteBuffer {
+                let owner = Arc::new(ChargedSegmentBacking {
                     bytes: frozen,
+                    charged_bytes: charge,
                     _reservation: reservation,
                 });
+                let cached = Bytes::from_owner(SharedChargedSegment(owner));
                 self.entries.insert(
                     (path.clone(), Span::Segment(segment)),
                     Entry {
@@ -617,6 +714,11 @@ mod tests {
     /// Unique buffers with spare capacity must charge and weigh their full
     /// retained backing allocation, refuse caching when the ledger cannot cover
     /// it, and hold the charge until the last borrower drops after eviction.
+    ///
+    /// # Panics
+    ///
+    /// Panics if pointer identity, ledger accounting, eviction retention, or
+    /// over-budget refusal fails.
     #[test]
     fn range_cache_charges_full_backing_capacity_for_unique_spare_capacity_buffer() {
         use mini_moka::sync::ConcurrentCacheExt as _;
@@ -684,6 +786,101 @@ mod tests {
             "insufficient room for backing capacity must refuse caching"
         );
         drop(fill);
+        assert_eq!(used(), idle);
+    }
+
+    /// Proves `prepare_segment_read` lets `put_segment_buffer` adopt an active
+    /// scan buffer zero-copy even while the caller holds a clone, shares one
+    /// ledger reservation across eviction until the final owner drops, and
+    /// copies sub-slices of coalesced reads so small segments never pin larger
+    /// parent allocations.
+    ///
+    /// # Panics
+    ///
+    /// Panics if pointer identity, single-charge accounting, eviction
+    /// retention, or coalesced sub-slice isolation fails.
+    #[test]
+    fn range_cache_prepare_segment_read_zero_copy_shared_lifetime_and_subslice_isolation() {
+        use mini_moka::sync::ConcurrentCacheExt as _;
+        use vortex::buffer::{Alignment, BufferMut};
+
+        let oracle = crate::resources::OracleResources::for_test();
+        let used = || {
+            oracle
+                .snapshot()
+                .expect("snapshot")
+                .oracle_memory_used_bytes
+        };
+        let idle = used();
+        let cache = RangeCache::new(1 << 20, oracle.metadata());
+        let path = Path::from("tenant/spans/staged.vortex");
+
+        // Exact segment read staged by prepare_segment_read: caller keeps `held`
+        // while passing `held.clone()` to put_segment_buffer (the exact
+        // SegmentCacheSourceAdapter ownership pattern).
+        let mut owned = BufferMut::<u8>::with_capacity_aligned(512, Alignment::new(64));
+        let cap = owned.capacity();
+        owned.extend_from_slice(&[0xAB_u8; 512]);
+        let raw = owned.freeze();
+        let orig_ptr = raw.as_ptr();
+
+        let held = cache.prepare_segment_read(raw);
+        assert_eq!(
+            held.as_ptr(),
+            orig_ptr,
+            "prepare_segment_read must be zero-copy"
+        );
+        assert_eq!(used(), idle + cap, "staged read charges backing capacity");
+
+        cache.put_segment_buffer(&path, 7, held.clone());
+        assert_eq!(
+            used(),
+            idle + cap,
+            "admitting staged segment must share the reservation, never double-charge"
+        );
+        let (cached, alignment) = cache.peek_segment(&path, 7).expect("segment cached");
+        assert_eq!(
+            cached.as_ptr(),
+            orig_ptr,
+            "cached entry must share exact pointer identity with active scan buffer"
+        );
+        assert_eq!(alignment, 64);
+
+        // Evict from cache while active scan (`held`) and borrower (`cached`) still live.
+        cache.entries.invalidate(&(path.clone(), Span::Segment(7)));
+        cache.entries.sync();
+        assert_eq!(
+            used(),
+            idle + cap,
+            "eviction must not release charge while scan still holds buffer"
+        );
+        drop(cached);
+        assert_eq!(
+            used(),
+            idle + cap,
+            "charge must remain until the original scan handle also drops"
+        );
+        drop(held);
+        assert_eq!(used(), idle, "final owner drop returns full charge");
+
+        // Coalesced read sub-slice must copy into an exact allocation so it
+        // never pins the parent read after the scan drops it.
+        let mut coalesced = BufferMut::<u8>::with_capacity_aligned(4_096, Alignment::new(64));
+        coalesced.extend_from_slice(&[0xCD_u8; 4_096]);
+        let staged_parent = cache.prepare_segment_read(coalesced.freeze());
+        let subslice = staged_parent.slice(64..192);
+        let subslice_ptr = subslice.as_ptr();
+        cache.put_segment_buffer(&path, 8, subslice);
+        let (cached_sub, _) = cache.peek_segment(&path, 8).expect("subslice cached");
+        assert_ne!(
+            cached_sub.as_ptr(),
+            subslice_ptr,
+            "sub-slice of coalesced read must copy instead of pinning parent read"
+        );
+        drop(staged_parent);
+        drop(cached_sub);
+        cache.entries.invalidate_all();
+        cache.entries.sync();
         assert_eq!(used(), idle);
     }
 }

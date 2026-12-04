@@ -151,10 +151,11 @@ pub struct QueryTiming {
     pub rows: Option<usize>,
     /// First error encountered for this query, if any.
     pub error: Option<String>,
-    /// Canonicalized result cells (`rows x cols`) from run 1, kept only when `--verify` is set.
+    /// Canonicalized result cells (`rows x cols`) for every measured run, kept
+    /// only when `--verify` is set so warm-run value corruption cannot escape.
     #[serde(skip)]
-    pub sample_rows: Option<Vec<Vec<String>>>,
-    /// Output column names from run 1, kept only when `--verify` is set.
+    pub run_rows: Vec<Option<Vec<Vec<String>>>>,
+    /// Output column names from the first successful run, kept only when `--verify` is set.
     #[serde(skip)]
     pub sample_col_names: Option<Vec<String>>,
 }
@@ -833,7 +834,7 @@ impl ClickBenchRunner {
             .map_err(|error| format!("publish_scribe: {error}"))?;
 
         if self.config.tuned {
-            trigger_global_forge_compaction(server).await?;
+            trigger_global_forge_compaction(server, total_rows).await?;
         }
 
         let load_time_secs = load_started.elapsed().as_secs_f64();
@@ -908,9 +909,9 @@ impl ClickBenchRunner {
         for query_id in selected {
             let sql = rewrite_hits_sql(&all_queries[query_id]);
             let mut run_secs = Vec::with_capacity(self.config.runs);
+            let mut run_rows: Vec<Option<Vec<Vec<String>>>> = Vec::with_capacity(self.config.runs);
             let mut expected_rows: Option<usize> = None;
             let mut first_error: Option<String> = None;
-            let mut sample_rows: Option<Vec<Vec<String>>> = None;
             let mut sample_col_names: Option<Vec<String>> = None;
 
             for run_idx in 0..self.config.runs {
@@ -935,12 +936,14 @@ impl ClickBenchRunner {
                                     first_error = Some(msg);
                                 }
                                 run_secs.push(None);
+                                run_rows.push(None);
                                 continue;
                             }
                         } else {
                             expected_rows = Some(row_count);
-                            if self.config.verify {
-                                sample_rows = Some(canonical_rows(&collected.batches)?);
+                        }
+                        if self.config.verify {
+                            if sample_col_names.is_none() {
                                 sample_col_names = Some(
                                     collected
                                         .schema
@@ -950,6 +953,9 @@ impl ClickBenchRunner {
                                         .collect(),
                                 );
                             }
+                            run_rows.push(Some(canonical_rows(&collected.batches)?));
+                        } else {
+                            run_rows.push(None);
                         }
                         run_secs.push(Some(elapsed));
                     }
@@ -958,6 +964,7 @@ impl ClickBenchRunner {
                             first_error = Some(error.to_string());
                         }
                         run_secs.push(None);
+                        run_rows.push(None);
                     }
                 }
             }
@@ -987,7 +994,7 @@ impl ClickBenchRunner {
                 run_secs,
                 rows: expected_rows,
                 error: first_error,
-                sample_rows,
+                run_rows,
                 sample_col_names,
             });
         }
@@ -1061,25 +1068,48 @@ impl ClickBenchRunner {
                     timing.query_id
                 ));
             }
-            if let Some(bifrost_rows) = &timing.sample_rows {
-                let df_rows = canonical_rows(&df_batches)?;
-                let df_col_names: Vec<String> = df_batches
-                    .first()
-                    .map(|b| {
-                        b.schema()
-                            .fields()
-                            .iter()
-                            .map(|f| f.name().clone())
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                let aligned_bifrost = align_rows_by_column_name(
+            let df_rows = canonical_rows(&df_batches)?;
+            let df_col_names: Vec<String> = df_batches
+                .first()
+                .map(|b| {
+                    b.schema()
+                        .fields()
+                        .iter()
+                        .map(|f| f.name().clone())
+                        .collect()
+                })
+                .unwrap_or_default();
+
+            let captured_runs: Vec<(usize, &[Vec<String>])> = timing
+                .run_rows
+                .iter()
+                .enumerate()
+                .filter_map(|(idx, rows)| rows.as_deref().map(|r| (idx, r)))
+                .collect();
+            if captured_runs.is_empty() {
+                continue;
+            }
+
+            if timing.query_id == 17 {
+                let reference_groups = fetch_q17_reference_groups(&ctx, &captured_runs).await?;
+                for (run_idx, run_rows) in &captured_runs {
+                    verify_q17_membership(run_rows, &reference_groups, df_row_count)
+                        .map_err(|err| format!("Q17 run {}: {err}", run_idx + 1))?;
+                }
+            } else if timing.query_id == 24 {
+                let reference_timed = fetch_q24_reference_boundary(&ctx, df_row_count).await?;
+                for (run_idx, run_rows) in &captured_runs {
+                    verify_q24_ordered_boundary(run_rows, &reference_timed, df_row_count)
+                        .map_err(|err| format!("Q24 run {}: {err}", run_idx + 1))?;
+                }
+            } else {
+                verify_all_runs(
                     timing.query_id,
                     timing.sample_col_names.as_deref().unwrap_or(&[]),
-                    bifrost_rows,
                     &df_col_names,
-                );
-                verify_query_rows(timing.query_id, &df_col_names, &aligned_bifrost, &df_rows)?;
+                    &timing.run_rows,
+                    &df_rows,
+                )?;
             }
         }
         Ok(())
@@ -1429,15 +1459,137 @@ fn bench_client(server: &LocalServer) -> Result<WyrdClient, String> {
     .map_err(|error| format!("build bench WyrdClient: {error}"))
 }
 
-/// Enables Forge compaction on `bifrost.datasets.hits` under `--tuned` and
-/// waits for Forge's global merge-sort compaction pass over
-/// `(CounterID, EventDate, UserID, EventTime)` to commit a compacted snapshot.
+/// Observed Forge compaction progress and table snapshot state used to verify
+/// that the intended `small_files` compaction task actually completed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CompactionObservation {
+    /// Current Iceberg snapshot id of `bifrost.datasets.hits`.
+    snapshot_id: Option<i64>,
+    /// Current `total-data-files` count from the table's snapshot summary.
+    data_files: Option<u64>,
+    /// Cumulative `bifrost_forge_task_attempts_total{task_type="small_files",result="succeeded"}`.
+    succeeded_tasks: u64,
+    /// Cumulative `bifrost_forge_task_failures_total{task_type="small_files"}`.
+    failed_tasks: u64,
+    /// Currently running `bifrost_forge_active_tasks{task_type="small_files"}`.
+    active_tasks: u64,
+    /// Cumulative `bifrost_forge_input_files_total{task_type="small_files"}`.
+    input_files: u64,
+    /// Cumulative `bifrost_forge_output_files_total{task_type="small_files"}`.
+    output_files: u64,
+}
+
+/// Evaluates whether the intended Forge `small_files` compaction task has
+/// settled between `before` and `current`.
+///
+/// Requires explicit `small_files` task completion (`succeeded_tasks >
+/// before.succeeded_tasks` and `active_tasks == 0`), a new snapshot ID,
+/// rewritten input and output file evidence, and a valid post-compaction
+/// data-file count so an unrelated snapshot change is never mistaken for
+/// completed global-sort compaction.
+///
+/// # Errors
+///
+/// Returns an error if a `small_files` compaction task failed without any
+/// succeeding task and no compaction task remains active.
+fn evaluate_compaction_progress(
+    before: &CompactionObservation,
+    current: &CompactionObservation,
+) -> Result<bool, String> {
+    if current.failed_tasks > before.failed_tasks
+        && current.active_tasks == 0
+        && current.succeeded_tasks == before.succeeded_tasks
+    {
+        return Err(format!(
+            "Forge small_files compaction task failed (failures {} -> {}, snapshot={:?})",
+            before.failed_tasks, current.failed_tasks, current.snapshot_id
+        ));
+    }
+    if current.succeeded_tasks <= before.succeeded_tasks
+        || current.active_tasks > 0
+        || current.snapshot_id == before.snapshot_id
+    {
+        return Ok(false);
+    }
+    if current.input_files <= before.input_files || current.output_files <= before.output_files {
+        return Ok(false);
+    }
+    let Some(after_files) = current.data_files else {
+        return Ok(false);
+    };
+    if after_files == 0 {
+        return Err("Forge compaction produced 0 active data files".to_owned());
+    }
+    if let Some(before_files) = before.data_files
+        && before_files > 1
+        && after_files > before_files
+    {
+        return Err(format!(
+            "Forge compaction increased data file count from {before_files} to {after_files}"
+        ));
+    }
+    Ok(true)
+}
+
+/// Snapshots Forge `small_files` compaction counters from `server`.
+///
+/// # Errors
+///
+/// Returns an error if the server metrics endpoint cannot be queried.
+async fn sample_compaction_observation(
+    server: &LocalServer,
+    snapshot_id: Option<i64>,
+    data_files: Option<&str>,
+) -> Result<CompactionObservation, String> {
+    let metrics = server
+        .metrics()
+        .await
+        .map_err(|error| format!("read server metrics during Forge compaction: {error}"))?;
+    let sum_u64 = |family: &str, labels: &[&str]| -> u64 {
+        let value = metrics.sum(family, labels);
+        if !value.is_finite() || value <= 0.0 {
+            0
+        } else {
+            format!("{:.0}", value.round()).parse::<u64>().unwrap_or(0)
+        }
+    };
+    Ok(CompactionObservation {
+        snapshot_id,
+        data_files: data_files.and_then(|s| s.parse::<u64>().ok()),
+        succeeded_tasks: sum_u64(
+            "bifrost_forge_task_attempts_total",
+            &["task_type=\"small_files\"", "result=\"succeeded\""],
+        ),
+        failed_tasks: sum_u64(
+            "bifrost_forge_task_failures_total",
+            &["task_type=\"small_files\""],
+        ),
+        active_tasks: sum_u64("bifrost_forge_active_tasks", &["task_type=\"small_files\""]),
+        input_files: sum_u64(
+            "bifrost_forge_input_files_total",
+            &["task_type=\"small_files\""],
+        ),
+        output_files: sum_u64(
+            "bifrost_forge_output_files_total",
+            &["task_type=\"small_files\""],
+        ),
+    })
+}
+
+/// Enables Forge compaction on `bifrost.datasets.hits` under `--tuned`, waits
+/// for the intended `small_files` global merge-sort compaction task over
+/// `(CounterID, EventDate, UserID, EventTime)` to finish, and verifies
+/// resulting file and sort-order evidence before measurements begin.
 ///
 /// # Errors
 ///
 /// Returns an error if the catalog cannot be reached, the table properties
-/// cannot be updated, or compaction does not complete before the deadline.
-async fn trigger_global_forge_compaction(server: &LocalServer) -> Result<(), String> {
+/// cannot be updated, the Forge task fails or times out, or post-compaction
+/// row-count / sort-order evidence checks fail.
+async fn trigger_global_forge_compaction(
+    server: &LocalServer,
+    expected_rows: u64,
+) -> Result<(), String> {
     const COMPACTION_TIMEOUT: Duration = Duration::from_mins(15);
 
     let tenant_setup = server
@@ -1457,34 +1609,44 @@ async fn trigger_global_forge_compaction(server: &LocalServer) -> Result<(), Str
         eprintln!("[clickbench] hits table already has 1 data file; skipping Forge compaction");
         return Ok(());
     }
-    let before_snapshot = enabled.before_snapshot_id;
-    let before_files = enabled.before_data_files;
+    let before = sample_compaction_observation(
+        server,
+        enabled.before_snapshot_id,
+        enabled.before_data_files.as_deref(),
+    )
+    .await?;
 
     eprintln!(
-        "[clickbench] enabled Forge global merge-sort compaction on {HITS_TABLE} (before_snapshot={before_snapshot:?}, files={before_files:?}); waiting..."
+        "[clickbench] enabled Forge global merge-sort compaction on {HITS_TABLE} (before_snapshot={:?}, files={:?}); waiting for small_files task completion...",
+        before.snapshot_id, before.data_files
     );
 
     let started = Instant::now();
     let mut last_log = Instant::now();
-    loop {
+    let settled = loop {
         tokio::time::sleep(Duration::from_secs(2)).await;
         let status = server
             .compaction_status(tenant, "datasets", "hits")
             .await
             .map_err(|error| format!("reload hits table during Forge compaction: {error}"))?;
-        let current_snapshot = status.current_snapshot_id;
-        if current_snapshot != before_snapshot {
-            let after_files = status.data_files;
-            eprintln!(
-                "[clickbench] Forge global sort compaction committed in {:.1}s (snapshot={current_snapshot:?}, files={after_files:?})",
-                started.elapsed().as_secs_f64()
-            );
-            return Ok(());
+        let current = sample_compaction_observation(
+            server,
+            status.current_snapshot_id,
+            status.data_files.as_deref(),
+        )
+        .await?;
+        if evaluate_compaction_progress(&before, &current)? {
+            break current;
         }
         if last_log.elapsed() >= Duration::from_secs(15) {
             eprintln!(
-                "[clickbench] still waiting for Forge global sort compaction ({:.0}s elapsed)...",
-                started.elapsed().as_secs_f64()
+                "[clickbench] still waiting for Forge global sort compaction ({:.0}s elapsed, active={}, succeeded={}, files={:?})...",
+                started.elapsed().as_secs_f64(),
+                current.active_tasks,
+                current
+                    .succeeded_tasks
+                    .saturating_sub(before.succeeded_tasks),
+                current.data_files
             );
             last_log = Instant::now();
         }
@@ -1494,7 +1656,46 @@ async fn trigger_global_forge_compaction(server: &LocalServer) -> Result<(), Str
                 COMPACTION_TIMEOUT.as_secs()
             ));
         }
+    };
+
+    // Verify resulting file and sort-order evidence before measuring --tuned.
+    let client = bench_client(server)?;
+    let bifrost = Bifrost::query_only(&client);
+    let after_rows = count_hits_rows(&bifrost).await?;
+    if after_rows != expected_rows {
+        return Err(format!(
+            "post-compaction row count mismatch on {HITS_TABLE}: expected {expected_rows}, got {after_rows}"
+        ));
     }
+    let order_probe = BifrostQueryRequest {
+        sql: format!(
+            r#"SELECT "CounterID", "EventDate", "UserID", "EventTime" FROM {HITS_TABLE} ORDER BY "CounterID", "EventDate", "UserID", "EventTime" LIMIT 1"#
+        ),
+        params: Vec::new(),
+        deadline_ms: Some(QUERY_DEADLINE_MS),
+    };
+    let probe_res = bifrost
+        .collect_bounded(&order_probe, query_limits())
+        .await
+        .map_err(|error| format!("post-compaction sort-order probe failed: {error}"))?;
+    let probe_rows: usize = probe_res.batches.iter().map(RecordBatch::num_rows).sum();
+    if expected_rows > 0 && probe_rows == 0 {
+        return Err("post-compaction sort-order probe returned 0 rows".to_owned());
+    }
+    let storage = measure_published_storage(&server.storage_dir())?;
+    if storage.object_count == 0 {
+        return Err("post-compaction storage contains 0 published data files".to_owned());
+    }
+    eprintln!(
+        "[clickbench] Forge global sort compaction settled in {:.1}s (snapshot={:?}, files={:?}->{:?}, rewritten={}->{}, rows={after_rows})",
+        started.elapsed().as_secs_f64(),
+        settled.snapshot_id,
+        before.data_files,
+        settled.data_files,
+        settled.input_files.saturating_sub(before.input_files),
+        settled.output_files.saturating_sub(before.output_files),
+    );
+    Ok(())
 }
 
 /// Bounded collection limits for ClickBench query results.
@@ -1590,17 +1791,293 @@ fn align_rows_by_column_name(
         .collect()
 }
 
+/// Queries local DataFusion for the exact `(UserID, SearchPhrase) -> COUNT(*)`
+/// group counts of every `UserID` returned by Bifrost across all runs of Q17.
+///
+/// # Errors
+///
+/// Returns an error if the DataFusion reference query fails or a returned
+/// `UserID` cannot be parsed as an integer.
+async fn fetch_q17_reference_groups(
+    ctx: &SessionContext,
+    captured_runs: &[(usize, &[Vec<String>])],
+) -> Result<std::collections::HashMap<(String, String), String>, String> {
+    let mut user_ids = std::collections::BTreeSet::new();
+    for (_, rows) in captured_runs {
+        for row in *rows {
+            if let Some(uid_str) = row.first() {
+                let uid: i64 = uid_str
+                    .parse()
+                    .map_err(|error| format!("invalid Q17 UserID {uid_str:?}: {error}"))?;
+                user_ids.insert(uid);
+            }
+        }
+    }
+    if user_ids.is_empty() {
+        return Ok(std::collections::HashMap::new());
+    }
+    let in_list = user_ids
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join(", ");
+    let ref_sql = format!(
+        r#"SELECT "UserID", "SearchPhrase", COUNT(*) FROM hits WHERE "UserID" IN ({in_list}) GROUP BY "UserID", "SearchPhrase""#
+    );
+    let batches = ctx
+        .sql(&ref_sql)
+        .await
+        .map_err(|error| format!("DataFusion plan Q17 reference: {error}"))?
+        .collect()
+        .await
+        .map_err(|error| format!("DataFusion exec Q17 reference: {error}"))?;
+    let rows = canonical_rows(&batches)?;
+    let mut map = std::collections::HashMap::with_capacity(rows.len());
+    for row in rows {
+        if row.len() >= 3 {
+            map.insert((row[0].clone(), row[1].clone()), row[2].clone());
+        }
+    }
+    Ok(map)
+}
+
+/// Queries local DataFusion for all `(EventTime, SearchPhrase)` rows up to and
+/// including the `expected_len`-th `EventTime` boundary for Q24.
+///
+/// # Errors
+///
+/// Returns an error if either DataFusion reference query fails or the boundary
+/// `EventTime` cannot be parsed.
+async fn fetch_q24_reference_boundary(
+    ctx: &SessionContext,
+    expected_len: usize,
+) -> Result<Vec<(String, String)>, String> {
+    if expected_len == 0 {
+        return Ok(Vec::new());
+    }
+    let top_sql = format!(
+        r#"SELECT "EventTime", "SearchPhrase" FROM hits WHERE "SearchPhrase" <> '' ORDER BY "EventTime" LIMIT {expected_len}"#
+    );
+    let top_batches = ctx
+        .sql(&top_sql)
+        .await
+        .map_err(|error| format!("DataFusion plan Q24 boundary: {error}"))?
+        .collect()
+        .await
+        .map_err(|error| format!("DataFusion exec Q24 boundary: {error}"))?;
+    let top_rows = canonical_rows(&top_batches)?;
+    let Some(boundary_str) = top_rows.last().and_then(|r| r.first()) else {
+        return Ok(Vec::new());
+    };
+    let boundary: i64 = boundary_str
+        .parse()
+        .map_err(|error| format!("invalid Q24 boundary EventTime {boundary_str:?}: {error}"))?;
+    let pool_sql = format!(
+        r#"SELECT "EventTime", "SearchPhrase" FROM hits WHERE "SearchPhrase" <> '' AND "EventTime" <= {boundary} ORDER BY "EventTime""#
+    );
+    let pool_batches = ctx
+        .sql(&pool_sql)
+        .await
+        .map_err(|error| format!("DataFusion plan Q24 pool: {error}"))?
+        .collect()
+        .await
+        .map_err(|error| format!("DataFusion exec Q24 pool: {error}"))?;
+    let pool_rows = canonical_rows(&pool_batches)?;
+    Ok(pool_rows
+        .into_iter()
+        .filter(|r| r.len() >= 2)
+        .map(|r| (r[0].clone(), r[1].clone()))
+        .collect())
+}
+
+/// Validates every captured run of a standard ClickBench query against
+/// DataFusion's reference rows.
+///
+/// # Errors
+///
+/// Returns an error naming the failing run index when any cold or warm run
+/// disagrees with `df_rows`.
+fn verify_all_runs(
+    query_id: usize,
+    bf_col_names: &[String],
+    df_col_names: &[String],
+    run_rows: &[Option<Vec<Vec<String>>>],
+    df_rows: &[Vec<String>],
+) -> Result<(), String> {
+    for (run_idx, maybe_rows) in run_rows.iter().enumerate() {
+        let Some(bifrost_rows) = maybe_rows else {
+            continue;
+        };
+        let aligned = align_rows_by_column_name(query_id, bf_col_names, bifrost_rows, df_col_names);
+        verify_query_rows(query_id, df_col_names, &aligned, df_rows)
+            .map_err(|err| format!("run {}: {err}", run_idx + 1))?;
+    }
+    Ok(())
+}
+
+/// Validates Q17 (`GROUP BY "UserID", "SearchPhrase" LIMIT 10`) by verifying
+/// exact row count, distinct group keys, and exact group-count membership in
+/// DataFusion's reference groups.
+///
+/// # Errors
+///
+/// Returns an error if row count differs, duplicate `(UserID, SearchPhrase)`
+/// groups appear, or any returned group/count is absent from
+/// `reference_groups`.
+fn verify_q17_membership(
+    bifrost_rows: &[Vec<String>],
+    reference_groups: &std::collections::HashMap<(String, String), String>,
+    expected_len: usize,
+) -> Result<(), String> {
+    if bifrost_rows.len() != expected_len {
+        return Err(format!(
+            "verification mismatch on Q17: Bifrost returned {} rows, expected {expected_len}",
+            bifrost_rows.len()
+        ));
+    }
+    let mut seen = std::collections::HashSet::with_capacity(bifrost_rows.len());
+    for (idx, row) in bifrost_rows.iter().enumerate() {
+        if row.len() != 3 {
+            return Err(format!(
+                "verification mismatch on Q17 row {idx}: expected 3 columns, got {}",
+                row.len()
+            ));
+        }
+        let key = (row[0].clone(), row[1].clone());
+        if !seen.insert(key.clone()) {
+            return Err(format!(
+                "verification mismatch on Q17 row {idx}: duplicate group key {key:?}"
+            ));
+        }
+        match reference_groups.get(&key) {
+            Some(expected_count) if cells_match(&row[2], expected_count) => {}
+            Some(expected_count) => {
+                return Err(format!(
+                    "verification mismatch on Q17 row {idx} key {key:?}: Bifrost count={:?}, DataFusion count={expected_count:?}",
+                    row[2]
+                ));
+            }
+            None => {
+                return Err(format!(
+                    "verification mismatch on Q17 row {idx}: group {key:?} does not exist in DataFusion reference"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Validates Q24 (`SELECT "SearchPhrase" ... ORDER BY "EventTime" LIMIT 10`)
+/// against all `(EventTime, SearchPhrase)` rows up to the boundary `EventTime`.
+///
+/// Every non-boundary `EventTime` group must appear in exact `EventTime` order
+/// (with arbitrary tie order within an equal `EventTime`), and any remaining
+/// slots at the boundary `EventTime` must be drawn from the boundary multiset.
+///
+/// # Errors
+///
+/// Returns an error if row count differs, any non-boundary `EventTime` group
+/// is out of order or missing, or any boundary value is fabricated.
+fn verify_q24_ordered_boundary(
+    bifrost_rows: &[Vec<String>],
+    reference_timed_rows: &[(String, String)],
+    expected_len: usize,
+) -> Result<(), String> {
+    if bifrost_rows.len() != expected_len {
+        return Err(format!(
+            "verification mismatch on Q24: Bifrost returned {} rows, expected {expected_len}",
+            bifrost_rows.len()
+        ));
+    }
+    if expected_len == 0 {
+        return Ok(());
+    }
+    let Some((boundary_time, _)) = reference_timed_rows.last() else {
+        return Err("Q24 reference boundary is empty for non-empty result".to_owned());
+    };
+
+    // Group reference rows by consecutive equal EventTime.
+    let mut offset = 0_usize;
+    let mut idx = 0_usize;
+    while idx < reference_timed_rows.len() && offset < bifrost_rows.len() {
+        let group_time = &reference_timed_rows[idx].0;
+        let mut end = idx;
+        while end < reference_timed_rows.len() && &reference_timed_rows[end].0 == group_time {
+            end += 1;
+        }
+        let group_phrases: Vec<&str> = reference_timed_rows[idx..end]
+            .iter()
+            .map(|(_, phrase)| phrase.as_str())
+            .collect();
+        if group_time == boundary_time {
+            let mut remaining: std::collections::HashMap<&str, usize> =
+                std::collections::HashMap::new();
+            for phrase in group_phrases {
+                *remaining.entry(phrase).or_insert(0) += 1;
+            }
+            for (slot, row) in bifrost_rows[offset..].iter().enumerate() {
+                let phrase = row.first().map_or("", String::as_str);
+                match remaining.get_mut(phrase) {
+                    Some(count) if *count > 0 => *count -= 1,
+                    _ => {
+                        return Err(format!(
+                            "verification mismatch on Q24 boundary row {}: {phrase:?} is not in EventTime={boundary_time} candidate pool",
+                            offset + slot
+                        ));
+                    }
+                }
+            }
+            offset = bifrost_rows.len();
+        } else {
+            let group_len = group_phrases.len();
+            if offset + group_len > bifrost_rows.len() {
+                return Err(format!(
+                    "verification mismatch on Q24: non-boundary EventTime={group_time} group exceeds limit"
+                ));
+            }
+            let mut bf_group: Vec<&str> = bifrost_rows[offset..offset + group_len]
+                .iter()
+                .map(|r| r.first().map_or("", String::as_str))
+                .collect();
+            let mut ref_group = group_phrases;
+            bf_group.sort_unstable();
+            ref_group.sort_unstable();
+            if bf_group != ref_group {
+                return Err(format!(
+                    "verification mismatch on Q24 EventTime={group_time} group: Bifrost={bf_group:?}, DataFusion={ref_group:?}"
+                ));
+            }
+            offset += group_len;
+        }
+        idx = end;
+    }
+    if offset != bifrost_rows.len() {
+        return Err(format!(
+            "verification mismatch on Q24: only verified {offset} of {} rows",
+            bifrost_rows.len()
+        ));
+    }
+    Ok(())
+}
+
 /// Strictly compares Bifrost's query output against DataFusion's reference output.
 ///
 /// - Uses exact equality for integers, strings, dates, and nulls, and `1e-9`
 ///   relative tolerance for floating-point values (`AVG`).
-/// - For non-`LIMIT` queries (`Q0..=Q7`, `Q19`, `Q20`, `Q29`), requires every
-///   row and cell to match.
-/// - For `ORDER BY ... LIMIT` queries, requires the sort-key column sequence to
-///   match identically in order AND every non-boundary row (strictly ahead of
-///   any `LIMIT` tie) to match in full.
-/// - Only `Q17` (unordered `LIMIT 10`) and `Q24`/`Q26` (unprojected `ORDER BY
-///   "EventTime" LIMIT 10`) skip full-row comparison after verifying row count.
+/// - For `Q26` (`ORDER BY "EventTime", "SearchPhrase" LIMIT 10`), the projected
+///   column is the final tiebreaker, so exact row-for-row order is required.
+/// - For ordered queries (`Q7..=Q16`, `Q18`, `Q21..=Q23`, `Q25`, `Q27`, `Q28`,
+///   `Q30..=Q42`), ordering is verified **before** any multiset comparison: the
+///   sort-key column sequence must match in exact order, and every non-boundary
+///   equal-sort-key group must match as a multiset.
+/// - For unordered non-`LIMIT` queries (`Q0..=Q6`, `Q19`, `Q20`, `Q29`), every
+///   row and cell must match (as a multiset).
+/// - `Q17` and `Q24` are validated separately via [`verify_q17_membership`] and
+///   [`verify_q24_ordered_boundary`].
+///
+/// # Errors
+///
+/// Returns an error describing the first ordering, row-count, or cell mismatch.
 fn verify_query_rows(
     query_id: usize,
     col_names: &[String],
@@ -1614,7 +2091,7 @@ fn verify_query_rows(
             df_rows.len()
         ));
     }
-    if bifrost_rows.is_empty() || matches!(query_id, 17 | 24 | 26) {
+    if bifrost_rows.is_empty() {
         return Ok(());
     }
 
@@ -1627,16 +2104,17 @@ fn verify_query_rows(
         return Ok(());
     }
 
-    // Check sorted multiset match (handles unordered ties or non-ORDER BY outputs).
-    if sorted_rows_match(bifrost_rows, df_rows) {
-        return Ok(());
+    // Q26 projects only SearchPhrase and orders by (EventTime, SearchPhrase),
+    // making its output 100% deterministic in exact order.
+    if query_id == 26 {
+        return Err(format!(
+            "verification mismatch on Q26 (deterministic order): Bifrost={bifrost_rows:?}, DataFusion={df_rows:?}"
+        ));
     }
 
-    // For ORDER BY ... LIMIT/OFFSET queries, ties on the sort key at the
-    // boundary are valid in SQL. Verify the sort-key column matches in exact
-    // order for EVERY row, and for non-OFFSET queries verify every row strictly
-    // ahead of the final boundary sort-key value matches in full.
-    if let Some((key_col, has_offset)) = limit_sort_key_column(query_id, col_names) {
+    // Check ordering BEFORE unordered multiset equality for every ordered query
+    // so reversed or mis-ordered results are always rejected.
+    if let Some((key_col, has_limit, has_offset)) = ordered_sort_key_column(query_id, col_names) {
         for (idx, (bf, df)) in bifrost_rows.iter().zip(df_rows.iter()).enumerate() {
             let bf_key = bf.get(key_col).map_or("", String::as_str);
             let df_key = df.get(key_col).map_or("", String::as_str);
@@ -1646,27 +2124,46 @@ fn verify_query_rows(
                 ));
             }
         }
-        if !has_offset {
-            let boundary_key = df_rows
-                .last()
-                .and_then(|r| r.get(key_col))
-                .map_or("", String::as_str);
-            let bf_prefix: Vec<Vec<String>> = bifrost_rows
-                .iter()
-                .filter(|r| !cells_match(r.get(key_col).map_or("", String::as_str), boundary_key))
-                .cloned()
-                .collect();
-            let df_prefix: Vec<Vec<String>> = df_rows
-                .iter()
-                .filter(|r| !cells_match(r.get(key_col).map_or("", String::as_str), boundary_key))
-                .cloned()
-                .collect();
-            if !sorted_rows_match(&bf_prefix, &df_prefix) {
+        let first_key = df_rows
+            .first()
+            .and_then(|r| r.get(key_col))
+            .map_or("", String::as_str);
+        let last_key = df_rows
+            .last()
+            .and_then(|r| r.get(key_col))
+            .map_or("", String::as_str);
+        // Validate every non-boundary equal-sort-key group as a multiset.
+        let mut start = 0_usize;
+        while start < df_rows.len() {
+            let group_key = df_rows[start].get(key_col).map_or("", String::as_str);
+            let mut end = start + 1;
+            while end < df_rows.len()
+                && cells_match(
+                    df_rows[end].get(key_col).map_or("", String::as_str),
+                    group_key,
+                )
+            {
+                end += 1;
+            }
+            let is_top_boundary = has_offset && cells_match(group_key, first_key);
+            let is_bottom_boundary = has_limit && cells_match(group_key, last_key);
+            if !is_top_boundary
+                && !is_bottom_boundary
+                && !sorted_rows_match(&bifrost_rows[start..end], &df_rows[start..end])
+            {
                 return Err(format!(
-                    "verification mismatch on Q{query_id} non-tied prefix: Bifrost={bf_prefix:?}, DataFusion={df_prefix:?}"
+                    "verification mismatch on Q{query_id} sort-key group {group_key:?}: Bifrost={:?}, DataFusion={:?}",
+                    &bifrost_rows[start..end],
+                    &df_rows[start..end]
                 ));
             }
+            start = end;
         }
+        return Ok(());
+    }
+
+    // Unordered non-LIMIT queries may return rows in any order.
+    if sorted_rows_match(bifrost_rows, df_rows) {
         return Ok(());
     }
 
@@ -1675,23 +2172,24 @@ fn verify_query_rows(
     ))
 }
 
-/// Returns `Some((sort_key_col_index, has_offset))` for `ORDER BY ... LIMIT`
+/// Returns `Some((sort_key_col_index, has_limit, has_offset))` for ordered
 /// ClickBench queries whose sort key is projected in the output.
-fn limit_sort_key_column(query_id: usize, col_names: &[String]) -> Option<(usize, bool)> {
+fn ordered_sort_key_column(query_id: usize, col_names: &[String]) -> Option<(usize, bool, bool)> {
     match query_id {
-        8 | 10 | 12 | 13 | 15 | 27 | 28 | 33 | 36 | 37 => Some((1, false)),
-        9 | 11 | 14 | 16 | 21 | 30 | 31 | 32 | 34 => Some((2, false)),
-        18 | 22 => Some((3, false)),
+        7 => Some((1, false, false)),
+        8 | 10 | 12 | 13 | 15 | 27 | 28 | 33 | 36 | 37 => Some((1, true, false)),
+        9 | 11 | 14 | 16 | 21 | 30 | 31 | 32 | 34 => Some((2, true, false)),
+        18 | 22 => Some((3, true, false)),
         23 => col_names
             .iter()
             .position(|name| name == "EventTime")
-            .map(|idx| (idx, false)),
-        25 => Some((0, false)),
-        35 => Some((4, false)),
-        38 => Some((1, true)),
-        39 => Some((5, true)),
-        40 | 41 => Some((2, true)),
-        42 => Some((0, true)),
+            .map(|idx| (idx, true, false)),
+        25 => Some((0, true, false)),
+        35 => Some((4, true, false)),
+        38 => Some((1, true, true)),
+        39 => Some((5, true, true)),
+        40 | 41 => Some((2, true, true)),
+        42 => Some((0, true, true)),
         _ => None,
     }
 }
@@ -2208,6 +2706,164 @@ mod tests {
         // Wrong non-tied prefix row hard-fails.
         let bad_prefix = vec![r(&["1", "999", "50"]), r(&["2", "20", "5"])];
         assert!(verify_query_rows(30, &[], &bf, &bad_prefix).is_err());
+
+        // Reversed ordered results MUST be rejected even when the
+        // unordered multiset matches (checked before multiset comparison).
+        let ordered_df = vec![r(&["1", "10", "50"]), r(&["2", "20", "5"])];
+        let reversed_bf = vec![r(&["2", "20", "5"]), r(&["1", "10", "50"])];
+        assert!(
+            verify_query_rows(30, &[], &reversed_bf, &ordered_df).is_err(),
+            "reversed ORDER BY ... LIMIT result must fail"
+        );
+        let q7_df = vec![r(&["2", "500"]), r(&["3", "100"])];
+        let q7_reversed = vec![r(&["3", "100"]), r(&["2", "500"])];
+        assert!(
+            verify_query_rows(7, &[], &q7_reversed, &q7_df).is_err(),
+            "reversed Q7 (ORDER BY without LIMIT) must fail"
+        );
+
+        // Fabricated or reordered Q26 values MUST be rejected.
+        let q26_df = vec![r(&["alpha"]), r(&["beta"])];
+        let q26_fabricated = vec![r(&["fabricated_1"]), r(&["fabricated_2"])];
+        assert!(
+            verify_query_rows(26, &[], &q26_fabricated, &q26_df).is_err(),
+            "fabricated Q26 values must fail"
+        );
+        let q26_reversed = vec![r(&["beta"]), r(&["alpha"])];
+        assert!(
+            verify_query_rows(26, &[], &q26_reversed, &q26_df).is_err(),
+            "reordered Q26 values must fail"
+        );
+        assert!(verify_query_rows(26, &[], &q26_df, &q26_df).is_ok());
+
+        // Changed warm-run values with unchanged row counts MUST fail.
+        let runs = vec![
+            Some(vec![r(&["42"])]),
+            Some(vec![r(&["99"])]),
+            Some(vec![r(&["42"])]),
+        ];
+        let err = verify_all_runs(0, &[], &[], &runs, &[r(&["42"])])
+            .expect_err("corrupted warm run 2 must fail verification");
+        assert!(
+            err.contains("run 2"),
+            "error should identify failing warm run: {err}"
+        );
+    }
+
+    /// Q17 membership and Q24 ordered-boundary verification
+    /// accept valid nondeterministic selections and reject fabricated values,
+    /// wrong counts, duplicates, and out-of-order groups.
+    #[test]
+    fn verify_q17_and_q24_reject_fabricated_and_out_of_order_values() {
+        let r = |vals: &[&str]| -> Vec<String> { vals.iter().map(|s| (*s).to_owned()).collect() };
+
+        // Q17: valid distinct groups with exact counts pass.
+        let ref_groups = std::collections::HashMap::from([
+            (("10".to_owned(), "cat".to_owned()), "3".to_owned()),
+            (("20".to_owned(), "dog".to_owned()), "5".to_owned()),
+        ]);
+        assert!(
+            verify_q17_membership(
+                &[r(&["10", "cat", "3"]), r(&["20", "dog", "5"])],
+                &ref_groups,
+                2
+            )
+            .is_ok()
+        );
+        // Fabricated group fails.
+        assert!(
+            verify_q17_membership(
+                &[r(&["10", "cat", "3"]), r(&["99", "fake", "1"])],
+                &ref_groups,
+                2
+            )
+            .is_err()
+        );
+        // Wrong aggregate count fails.
+        assert!(
+            verify_q17_membership(
+                &[r(&["10", "cat", "4"]), r(&["20", "dog", "5"])],
+                &ref_groups,
+                2
+            )
+            .is_err()
+        );
+        // Duplicate group fails.
+        assert!(
+            verify_q17_membership(
+                &[r(&["10", "cat", "3"]), r(&["10", "cat", "3"])],
+                &ref_groups,
+                2
+            )
+            .is_err()
+        );
+
+        // Q24: EventTime=100 has ("a"), EventTime=200 (boundary) has ("b", "c").
+        let ref_timed = vec![
+            ("100".to_owned(), "a".to_owned()),
+            ("200".to_owned(), "b".to_owned()),
+            ("200".to_owned(), "c".to_owned()),
+        ];
+        assert!(verify_q24_ordered_boundary(&[r(&["a"]), r(&["c"])], &ref_timed, 2).is_ok());
+        // Fabricated boundary value fails.
+        assert!(verify_q24_ordered_boundary(&[r(&["a"]), r(&["fake"])], &ref_timed, 2).is_err());
+        // Reversed EventTime order fails.
+        assert!(verify_q24_ordered_boundary(&[r(&["b"]), r(&["a"])], &ref_timed, 2).is_err());
+    }
+
+    /// Forge compaction settlement requires `small_files` task
+    /// completion, zero active tasks, snapshot advancement, and rewritten
+    /// file evidence rather than any arbitrary snapshot ID change.
+    #[test]
+    fn evaluate_compaction_progress_requires_intended_forge_task_completion() {
+        let before = CompactionObservation {
+            snapshot_id: Some(10),
+            data_files: Some(8),
+            succeeded_tasks: 0,
+            failed_tasks: 0,
+            active_tasks: 0,
+            input_files: 0,
+            output_files: 0,
+        };
+
+        // Snapshot changed alone (e.g., unrelated commit) without small_files completion -> NOT settled.
+        let spurious_snapshot = CompactionObservation {
+            snapshot_id: Some(11),
+            ..before.clone()
+        };
+        assert!(!evaluate_compaction_progress(&before, &spurious_snapshot).expect("not error"));
+
+        // Task still active -> NOT settled.
+        let in_flight = CompactionObservation {
+            snapshot_id: Some(11),
+            data_files: Some(2),
+            succeeded_tasks: 1,
+            active_tasks: 1,
+            input_files: 8,
+            output_files: 2,
+            ..before.clone()
+        };
+        assert!(!evaluate_compaction_progress(&before, &in_flight).expect("not error"));
+
+        // Task failed with no active/succeeded tasks -> hard error.
+        let failed = CompactionObservation {
+            failed_tasks: 1,
+            ..before.clone()
+        };
+        assert!(evaluate_compaction_progress(&before, &failed).is_err());
+
+        // Intended small_files task succeeded, active == 0, snapshot changed,
+        // input/output files advanced, and active data files compacted -> settled.
+        let settled = CompactionObservation {
+            snapshot_id: Some(11),
+            data_files: Some(2),
+            succeeded_tasks: 1,
+            failed_tasks: 0,
+            active_tasks: 0,
+            input_files: 8,
+            output_files: 2,
+        };
+        assert!(evaluate_compaction_progress(&before, &settled).expect("settled"));
     }
 
     #[test]

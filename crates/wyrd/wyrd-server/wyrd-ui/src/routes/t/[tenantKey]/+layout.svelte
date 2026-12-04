@@ -13,7 +13,8 @@
     [
       { label: 'Home', href: base, icon: ICONS.home },
       { label: 'Cards', href: `${base}/cards`, icon: ICONS.cards },
-      { label: 'Repositories', href: `${base}/repositories`, icon: ICONS.repositories }
+      { label: 'Repositories', href: `${base}/repositories`, icon: ICONS.repositories },
+      { label: 'LLM Gateway', href: `${base}/settings/gateway`, icon: ICONS.gateway }
     ],
     [
       { label: 'Observe', href: `${base}/observe/overview`, section: [`${base}/observe`, `${base}/rum`], icon: ICONS.observe },
@@ -28,4 +29,4 @@
   });
 </script>
 
-<Shell home={base} {groups} settings={`${base}/settings`} find {me}>{@render children()}</Shell>
+<Shell home={base} {groups} settings={`${base}/settings`} {me}>{@render children()}</Shell>

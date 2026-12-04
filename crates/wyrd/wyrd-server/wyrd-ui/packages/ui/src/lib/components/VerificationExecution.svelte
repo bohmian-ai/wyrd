@@ -314,6 +314,7 @@
 {#if result.state === 'populated' && data}
   {@const status = data.status}
   <div class="execution">
+    <h1 class="sr-only">Execution {status.execution_id}</h1>
     <Panel title="Execution" note={status.execution_id}>
       {#snippet tools()}
         <button type="button" class="tool" aria-pressed={selection.node === 'outputs'} onclick={() => select({ node: 'outputs' })}>All retained outputs</button>
@@ -397,6 +398,18 @@
       <p class="banner warn" role="status" data-decision-notice>{decided.problem.title} <span class="mono small muted">{decided.problem.code}</span></p>
     {/if}
 
+    {#if type === 'report'}
+      <Panel title="Code review report" note="Selected from this execution's completed step outputs">
+        {#if loaded?.details?.state === 'populated'}
+          <CodeReviewReport details={loaded.details.data} finding={selection.finding} feedback={loaded.feedback} {actions} {onaction} onselect={(next) => select({ ...next, producer: undefined, output: undefined, finding: next.finding })} />
+        {:else if loaded?.details?.state === 'empty'}
+          <p class="hint">{loaded.details.reason}</p>
+        {:else if !loaded}
+          <p class="hint" role="status">Reading the completed details…</p>
+        {/if}
+      </Panel>
+    {/if}
+
     {#if definition && states}
       {#key fmtCardRef(definition.ref)}
         <VerifierGraph graph={definition.graph} {states} bind:selected={() => (selection.node?.includes(':') ? selection.node : ''), (key) => select({ node: key || 'none' })} />
@@ -447,17 +460,6 @@
     {#if selection.finding && type !== 'report'}
       {@const back = selection.finding}
       <p class="hint"><button type="button" class="open" onclick={() => select({ node: 'report', finding: back })}>Back to finding {back}</button></p>
-    {/if}
-    {#if type === 'report'}
-      <Panel title="Code review report" note="The report the server selects from this execution's completed step values">
-        {#if loaded?.details?.state === 'populated'}
-          <CodeReviewReport details={loaded.details.data} finding={selection.finding} feedback={loaded.feedback} {actions} {onaction} onselect={(next) => select({ ...next, producer: undefined, output: undefined, finding: next.finding })} />
-        {:else if loaded?.details?.state === 'empty'}
-          <p class="hint">{loaded.details.reason}</p>
-        {:else if !loaded}
-          <p class="hint" role="status">Reading the completed details…</p>
-        {/if}
-      </Panel>
     {/if}
     {#if type === 'outputs'}
       <Panel title="All retained outputs" note="Every publication, each with the invocation that produced it">
@@ -534,7 +536,12 @@
                   </tbody>
                 </table>
               {:else if data.publications?.state === 'populated'}
-                <p class="hint">This invocation retained no output.</p>
+                <p class="hint">
+                  This invocation retained no output.
+                  {#if !selection.details && settled(status.status)}
+                    <button type="button" class="open" onclick={() => select({ ...selection, details: true })}>Load completed details</button> to inspect step return values.
+                  {/if}
+                </p>
               {:else if data.publications?.state === 'empty'}
                 <p class="hint">{data.publications.reason}</p>
               {/if}

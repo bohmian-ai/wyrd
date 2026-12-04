@@ -206,10 +206,16 @@
 
 <div class="board">
   <div class="toolbar">
-    <div class="where" title="Read-only: the WHERE clause the selected filters describe">
-      <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="11" cy="11" r="7"></circle><path d="M20 20l-4-4"></path></svg>
-      <span>WHERE</span>
-      <output aria-label="WHERE: read-only projection of the active filters">{#if where}{where}{:else}<span class="hint">select facet values to filter</span>{/if}</output>
+    <div class="where" title="Active filters from the facet rail">
+      <span class="filter-lbl">Filters</span>
+      {#if current.where.length}
+        <span class="chips">
+          {#each current.where as f, idx (`${f.column}:${f.value}:${idx}`)}
+            <a class="chip" href={href({ ...current, where: current.where.filter((_, i) => i !== idx) })} title="Remove filter">{f.column} = {f.value} ×</a>
+          {/each}
+        </span>
+      {/if}
+      <output class={current.where.length ? 'sr-only' : ''} aria-label="WHERE: read-only projection of the active filters">{#if where}{where}{:else}<span class="hint">select facet values to filter</span>{/if}</output>
       {#if current.where.length}<a href={href({ ...current, where: [] })}>Clear</a>{/if}
     </div>
     <span class="group" role="group" aria-label="Zoom">
@@ -317,15 +323,41 @@
     display: flex;
     flex: 1 1 360px;
     align-items: center;
-    gap: 10px;
-    height: 34px;
+    gap: 8px;
+    min-height: 34px;
     box-sizing: border-box;
-    padding: 0 10px;
+    padding: 4px 10px;
+    border: 1px dashed var(--border);
+    border-radius: var(--r);
+    background: var(--surface-2);
+    color: var(--muted);
+    font: 12px var(--font-sans);
+  }
+  .filter-lbl {
+    font-size: 11px;
+    font-weight: var(--weight-strong);
+    text-transform: uppercase;
+    letter-spacing: 0.06em;
+  }
+  .chips {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    flex: 1;
+  }
+  .chip {
+    display: inline-flex;
+    align-items: center;
+    padding: 2px 8px;
     border: 1px solid var(--selected-border);
     border-radius: var(--r);
-    background: var(--surface);
-    color: var(--muted);
+    background: var(--declare-soft);
+    color: var(--text);
     font: 12px var(--font-mono);
+    text-decoration: none;
+  }
+  .chip:hover {
+    border-color: var(--declare);
   }
   .where:focus-within {
     box-shadow: 0 0 0 2px var(--declare-soft);

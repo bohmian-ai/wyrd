@@ -150,7 +150,7 @@
         <div><span class="label">Limitations</span><ul>{#each report.coverage.limitations as limitation, index (index)}<li>{limitation}</li>{/each}</ul></div>
       {:else}<p class="small muted">No coverage limitations recorded.</p>{/if}
     </div>
-    <p class="note small">These findings are what this execution's GitHub COMMENT review is written from. Severity describes a finding; the verdict comes from the authored requirement.</p>
+    <p class="note small">Findings posted to the GitHub review; authored requirements determine the pass/fail verdict.</p>
 
     {#if missing}<p class="banner warn" role="status" data-finding-missing>Finding {finding} is not in this report. No other finding was opened in its place.</p>{/if}
 
@@ -160,7 +160,7 @@
       <div class="findings">
         {#each report.findings as each (each.id)}
           {@const found = placed.get(each.id)}
-          <details class="finding" data-finding={each.id} data-severity={each.severity} open={each.id === finding} ontoggle={(event) => toggled(each.id, event.currentTarget.open)}>
+          <details class="finding" data-finding={each.id} data-severity={each.severity} open={each.id === finding || (!finding && report.findings.length <= 5)} ontoggle={(event) => toggled(each.id, event.currentTarget.open)}>
             <summary>
               <span class="badge sev" data-severity={each.severity}><span aria-hidden="true">{SEVERITY[each.severity]}</span>{each.severity}</span>
               <span class="mono small muted">{each.id}</span>
@@ -198,7 +198,7 @@
                 {:else if found.comment.placement === 'refused'}Check summary only, with <span class="mono">{found.comment.reason}</span>: {REFUSED[found.comment.reason]}. It is not moved to another line.
                 {:else if found.comment.placement === 'inline'}Inline comment on <span class="mono">{each.locations[0]?.path}:{each.locations[0] ? range(each.locations[0]) : ''}</span>{found.comment.suggestion ? ', with the suggested replacement as a GitHub suggestion' : ''}, and a line in the Check summary.
                 {:else}Check summary only: the location is outside the head-side diff.{/if}
-                <span class="muted">What delivery writes from this finding, not a per-comment receipt; GitHub delivery above records the outcome for the whole execution.</span>
+                <span class="muted">Delivery outcome for the run is recorded under GitHub delivery above.</span>
               </p>
             </div>
             {#if each.id === finding && review.state === 'selected'}

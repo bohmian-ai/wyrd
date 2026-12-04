@@ -1,0 +1,33 @@
+{
+  "include": ["app/**/*", ".react-router/types/**/*"],
+  "compilerOptions": {
+    "lib": ["DOM", "DOM.Iterable", "ES2022"],
+    "types": ["node", "vite/client"],
+    "target": "ES2022",
+    "module": "ES2022",
+    "moduleResolution": "bundler",
+    "jsx": "react-jsx",
+    "rootDirs": [".", "./.react-router/types"],
+    "baseUrl": ".",
+    "paths": {
+      "~/*": ["./app/*"],
+      "wyrd-ai-ui/loaders": ["../wyrd-ui/packages/ui/dist/loaders.d.ts"],
+      "wyrd-ai-ui/node": ["../wyrd-ui/packages/ui/dist/node.d.ts"],
+      "wyrd-ai-ui/plot": ["../wyrd-ui/packages/ui/dist/plot.d.ts"],
+      "wyrd-ai-ui/format": ["../wyrd-ui/packages/ui/dist/format.d.ts"],
+      "wyrd-ai-ui/contract": ["../wyrd-ui/packages/ui/dist/contract.d.ts"],
+      "wyrd-ai-ui/schemas": ["../wyrd-ui/packages/ui/dist/schemas.d.ts"],
+      "$lib/*": ["../wyrd-ui/src/lib/*"],
+      "$env/dynamic/private": ["./app/server/shims/env-private.ts"],
+      "$app/environment": ["./app/server/shims/app-environment.ts"],
+      "$app/server": ["./app/server/shims/app-server.ts"],
+      "@sveltejs/kit": ["./app/server/shims/sveltekit.ts"]
+    },
+    "esModuleInterop": true,
+    "verbatimModuleSyntax": true,
+    "noEmit": true,
+    "resolveJsonModule": true,
+    "skipLibCheck": true,
+    "strict": true
+  }
+}

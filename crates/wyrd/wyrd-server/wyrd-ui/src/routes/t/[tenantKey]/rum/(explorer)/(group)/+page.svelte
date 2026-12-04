@@ -121,7 +121,7 @@
   {#if data.applications.problem}
     <EmptyState state={denied(data.applications.problem) ? 'denied' : 'error'} problem={data.applications.problem} />
   {:else if !data.applications.value.applications.length}
-    <EmptyState state="empty" title="No browser applications yet" detail="Register an application for a Service, install wyrd-ai/browser behind a same-origin relay that runs as that Service, then come back here. The Browser RUM guide walks through each step." />
+    <EmptyState state="empty" title="No browser applications yet" detail="Register a browser application for a Service and install wyrd-ai/browser behind a same-origin relay to inspect sessions, errors, and web vitals here." />
   {:else if !data.application}
     <EmptyState state="empty" title="No application named {view.app}" detail="It was deleted or never registered. Pick one of this tenant's applications below." />
     <ul class="apps">{#each data.applications.value.applications as each (each.name)}<li><a href={at({ app: each.name, tab: 'sessions' })}>{each.name}</a></li>{/each}</ul>

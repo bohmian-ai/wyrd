@@ -91,17 +91,24 @@
           </Panel>
         {:then failed}
           {@const failures = failed.table.result.state === 'populated' ? keyed(failed.table.result.data.rows).slice(0, HOME_FAILURES) : []}
-          <Panel title="Recent failed verifications{failures.length ? ` · ${failures.length}` : ''}" note="executions recorded in range · latest verdict failed">
+          {@const grouped = failures.reduce<Array<{ row: Record<string, unknown>; verifier: string; count: number }>>((acc, row) => {
+            const verifier = failed.labels[String(row.verifier_card_uid)] ?? String(row.verifier_card_uid);
+            const key = `${row.service_name ?? ''}::${verifier}::${row.subject_kind ?? ''}::${row.subject_name ?? ''}::${row.subject_version ?? ''}`;
+            const hit = acc.find((each) => `${each.row.service_name ?? ''}::${each.verifier}::${each.row.subject_kind ?? ''}::${each.row.subject_name ?? ''}::${each.row.subject_version ?? ''}` === key);
+            if (hit) hit.count += 1;
+            else acc.push({ row, verifier, count: 1 });
+            return acc;
+          }, [])}
+          <Panel title="Recent failed verifications{failures.length ? ` · ${failures.length}` : ''}" note="latest failures in range · grouped by service and verifier">
             {#snippet tools()}<a href={verifyHref([{ column: 'verdict', value: 'failed' }])}>View all ↗</a>{/snippet}
-            {#if failed.table.result.state === 'populated' && failures.length}
+            {#if failed.table.result.state === 'populated' && grouped.length}
               <ul class="actions flush" aria-label="Failed executions">
-                {#each failures as row (String(row.execution_id))}
-                  {@const verifier = failed.labels[String(row.verifier_card_uid)] ?? String(row.verifier_card_uid)}
+                {#each grouped as { row, verifier, count } (String(row.execution_id))}
                   <li>
                     <a href="{base}/verify/executions/{encodeURIComponent(String(row.execution_id))}">
                       <span class="dot" aria-hidden="true">●</span>
                       <span>
-                        <span class="what">{row.service_name ?? row.subject_name ?? 'Unattributed'} · {verifier} failed</span><br />
+                        <span class="what">{row.service_name ?? row.subject_name ?? 'Unattributed'} · {verifier} failed{#if count > 1} <span class="count-badge">{count}×</span>{/if}</span><br />
                         <span class="sub">{row.subject_kind ?? 'Subject'}/{row.subject_name ?? '—'}{row.subject_version ? `@${row.subject_version}` : ''} · {row.status}</span>
                       </span>
                       <span class="sub">{fmtAgo(parseInstant(String(row.recorded_at)))}</span>
@@ -305,6 +312,17 @@
 {/if}
 
 <style>
+  .count-badge {
+    display: inline-block;
+    margin-left: 6px;
+    padding: 0 6px;
+    border: 1px solid var(--danger);
+    border-radius: var(--r);
+    background: var(--danger-soft);
+    color: var(--danger);
+    font: 600 11px/18px var(--font-mono);
+    vertical-align: middle;
+  }
   .bar {
     display: flex;
     align-items: center;

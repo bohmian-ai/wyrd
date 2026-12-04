@@ -138,7 +138,7 @@
                   <td><div class="cellbox">{#if execution}<StatusMark value={execution.status} />{:else if page.executions.state === 'populated'}<span class="muted">no execution evidence</span>{:else}<span class="muted">unavailable</span>{/if}</div></td>
                   <td><div class="cellbox">{#if execution?.verdict}<StatusMark value={execution.verdict} badge />{:else}<span class="muted">none</span>{/if}</div></td>
                   <td><div class="cellbox">{#if failedIds.length}<span class="mono c-danger">{failedIds.join(', ')}</span>{:else}<span class="muted mono">—</span>{/if}</div></td>
-                  <td><div class="cellbox">{#if !execution}<span class="muted mono">—</span>{:else if OPEN.includes(execution.status)}<span class="small muted">after it settles</span>{:else}{@render nav({ name: 'report.open', input: { execution_id: member.execution_id } }, 'Open review report')}{/if}</div></td>
+                  <td><div class="cellbox">{#if !execution}<span class="muted mono">—</span>{:else if OPEN.includes(execution.status)}<span class="small muted">after it settles</span>{:else}{@const to = go({ name: 'report.open', input: { execution_id: member.execution_id } })}<svelte:element this={to.tag} class="btn btn-sm primary" {...to.attrs}>Open review report</svelte:element>{/if}</div></td>
                 </tr>
               {/each}
             </tbody>

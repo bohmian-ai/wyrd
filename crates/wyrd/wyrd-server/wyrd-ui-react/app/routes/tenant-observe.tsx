@@ -1,0 +1,910 @@
+import { useState, useMemo } from 'react';
+import { Form, Link, redirect, useActionData, useLoaderData, useNavigate } from 'react-router';
+import type { ActionFunctionArgs, LoaderFunctionArgs } from 'react-router';
+import {
+  SIGNALS,
+  RangeSchema,
+  cellText,
+  columnLabel,
+  inputProblem,
+  loadPanel,
+  resolveRange,
+  shortId,
+  spanTree,
+  validatePanel,
+  type FacetRailInput,
+  type FacetRailProps,
+  type LoadContext,
+  type Problem,
+  type RecordDetailProps,
+  type RecordTableProps,
+  type TraceWaterfallProps,
+} from 'wyrd-ai-ui/loaders';
+import { nodeExecutor } from 'wyrd-ai-ui/node';
+import { fmtCount, fmtDuration, fmtNumber } from 'wyrd-ai-ui/format';
+import { observeSupport } from '$lib/server/support';
+import {
+  DETAIL_PARAMS,
+  FACETS,
+  PRESETS,
+  appliedRange,
+  closed,
+  groupColumns,
+  listInputs,
+  listSignal,
+  moved,
+  readState,
+  writeState,
+  zoomed,
+  type ObserveState,
+} from '$lib/observe-host';
+import { Search, Filter, RotateCcw, X } from 'lucide-react';
+import { requireTenantSession } from '~/server/session';
+import { WyrdChart } from '~/components/CompactChart';
+import { LiveTraceWaterfall } from '~/components/TraceWaterfall';
+import { LiveRecordDetail } from '~/components/RecordDetail';
+import { LiveRecordTable } from '~/components/RecordTable';
+import { LiveFacetRail } from '~/components/FacetRail';
+import { Badge, SheetDrawer, cn } from '~/components/ui/primitives';
+import { useThemeMode } from '~/lib/chartTheme';
+
+const DURATIONS = { p95: 'var(--observe)', p50: 'var(--declare)' } as const;
+const LEVELS = {
+  debug: 'var(--border)',
+  info: 'var(--level-info)',
+  warn: 'var(--warn)',
+  error: 'var(--danger)',
+  unset: 'var(--muted)',
+} as const;
+const SIGNAL_TABS = [
+  { id: 'overview', label: 'Overview' },
+  { id: 'logs', label: 'Logs', live: true },
+  { id: 'metrics', label: 'Metrics' },
+  { id: 'traces', label: 'Traces', live: true },
+  { id: 'browser', label: 'Browser' },
+  { id: 'dashboards', label: 'Dashboards' },
+] as const;
+
+export async function loader({ params, request }: LoaderFunctionArgs) {
+  const tenantKey = params.tenantKey ?? 'dev';
+  const { session, url } = await requireTenantSession(tenantKey, request);
+  const rawState = readState(url.searchParams);
+  const signal = rawState.signal === 'logs' ? 'logs' : 'traces';
+  const listState = closed({ ...rawState, signal });
+  const applied = RangeSchema.safeParse(appliedRange(listState));
+  if (!applied.success) {
+    return {
+      tenantKey,
+      state: listState,
+      range: undefined,
+      problem: inputProblem('Observe', applied.error.issues[0]),
+      list: undefined,
+      support: undefined,
+      facets: undefined,
+      waterfall: undefined,
+      record: undefined,
+      openTraceId: null as string | null,
+      openSpanId: null as string | null,
+      openLogKey: null as string | null,
+    };
+  }
+
+  const range = resolveRange(applied.data);
+  const context: LoadContext = {
+    executor: nodeExecutor(session.client(), (path) => session.api('GET', path)),
+    range,
+    signal: request.signal,
+  };
+  const inputs = listInputs(listState);
+  const rail = validatePanel('FacetRail', inputs.facets);
+  if ('code' in rail) {
+    return {
+      tenantKey,
+      state: listState,
+      range,
+      problem: rail,
+      list: undefined,
+      support: undefined,
+      facets: undefined,
+      waterfall: undefined,
+      record: undefined,
+      openTraceId: null as string | null,
+      openSpanId: null as string | null,
+      openLogKey: null as string | null,
+    };
+  }
+  const listed = validatePanel('RecordTable', inputs.list);
+  if ('code' in listed) {
+    return {
+      tenantKey,
+      state: listState,
+      range,
+      problem: listed,
+      list: undefined,
+      support: undefined,
+      facets: undefined,
+      waterfall: undefined,
+      record: undefined,
+      openTraceId: null as string | null,
+      openSpanId: null as string | null,
+      openLogKey: null as string | null,
+    };
+  }
+
+  const [traceId, spanId, logParam] = DETAIL_PARAMS.map((k) => url.searchParams.get(k));
+  const openFacetsParam = url.searchParams.get('facets')?.split(',').filter(Boolean) ?? [];
+  const allowedFacets = FACETS[listSignal(listState)] ?? [];
+  // Load default top 2 facets on Logs so the filter rail is immediately useful, plus any user-opened facets.
+  const defaultFacets = signal === 'logs' ? ['severity_text', 'service_name'] : [];
+  const activeFacets = [...new Set([...defaultFacets, ...openFacetsParam])].filter((c) =>
+    (allowedFacets as readonly string[]).includes(c),
+  );
+
+  let parsedLog: unknown = undefined;
+  if (logParam) {
+    try {
+      parsedLog = JSON.parse(logParam);
+    } catch {
+      parsedLog = logParam;
+    }
+  }
+
+  const [list, support, facets, waterfall, logRecord] = await Promise.all([
+    loadPanel('RecordTable', listed.input, context) as Promise<RecordTableProps>,
+    observeSupport(listState, rail.input as FacetRailInput, context),
+    activeFacets.length > 0
+      ? (loadPanel('FacetRail', { ...(rail.input as FacetRailInput), facets: activeFacets }, context) as Promise<FacetRailProps>)
+      : undefined,
+    traceId
+      ? (loadPanel('TraceWaterfall', { traceId, ...(spanId ? { spanId } : {}) }, context) as Promise<
+          TraceWaterfallProps | Problem
+        >)
+      : undefined,
+    logParam
+      ? (loadPanel('RecordDetail', { log: parsedLog }, context) as Promise<RecordDetailProps | Problem>)
+      : undefined,
+  ]);
+
+  let spanRecord: RecordDetailProps | Problem | undefined = logRecord;
+  let effectiveSpanId = spanId;
+  if (traceId && !logParam) {
+    if (!effectiveSpanId && waterfall && !('code' in waterfall) && waterfall.result.state === 'populated') {
+      const tree = spanTree(waterfall.result.data);
+      effectiveSpanId = tree[0]?.spanId ?? null;
+    }
+    if (effectiveSpanId) {
+      spanRecord = (await loadPanel('RecordDetail', { traceId, spanId: effectiveSpanId }, context)) as
+        | RecordDetailProps
+        | Problem;
+    }
+  }
+
+  return {
+    tenantKey,
+    state: listState,
+    range,
+    problem: undefined,
+    list,
+    support,
+    facets,
+    activeFacets,
+    waterfall,
+    record: spanRecord,
+    openTraceId: traceId,
+    openSpanId: effectiveSpanId,
+    openLogKey: logParam,
+  };
+}
+
+export async function action({ params, request }: ActionFunctionArgs) {
+  const tenantKey = params.tenantKey ?? 'dev';
+  const { session, url } = await requireTenantSession(tenantKey, request);
+  const form = await request.formData();
+  const draft = String(form.get('where_sql') ?? '');
+  const state = closed(readState(url.searchParams));
+  if (!draft.trim()) {
+    return redirect(`${url.pathname}?${writeState(moved(state, { ...state, where_sql: '' }))}`);
+  }
+  const table = SIGNALS[listSignal(state)].table;
+  const at = table.lastIndexOf('.');
+  const [result] = await nodeExecutor(session.client(), (path) => session.api('GET', path)).run(
+    [{ op: 'bifrost.validate_predicate', namespace: table.slice(0, at), name: table.slice(at + 1), expression: draft }],
+    request.signal
+  );
+  if (!result.ok) return { draft, problem: result.problem };
+  return redirect(`${url.pathname}?${writeState(moved(state, { ...state, where_sql: result.value.expression }))}`);
+}
+
+export default function TenantObserve() {
+  const data = useLoaderData<typeof loader>();
+  const actionData = useActionData<typeof action>();
+  const navigate = useNavigate();
+  const themeMode = useThemeMode();
+  const [filtersOpen, setFiltersOpen] = useState(true);
+  const [drawerExpanded, setDrawerExpanded] = useState(false);
+  const [logPanelWidth, setLogPanelWidth] = useState<number>(360);
+
+  const base = `/t/${encodeURIComponent(data.tenantKey)}`;
+  const current = data.state;
+  const isLogs = current.signal === 'logs';
+  const boardFacets = FACETS[listSignal(current)] ?? [];
+  const activeFacets = data.activeFacets ?? [];
+
+  const buildUrl = (next: ObserveState, extra?: Record<string, string | null>) => {
+    const params = writeState(moved(current, next));
+    if (activeFacets.length) params.set('facets', activeFacets.join(','));
+    if (extra) {
+      for (const [k, v] of Object.entries(extra)) {
+        if (v === null) params.delete(k);
+        else params.set(k, v);
+      }
+    }
+    return `${base}/observe?${params.toString()}`;
+  };
+  const go = (next: ObserveState, extra?: Record<string, string | null>) => navigate(buildUrl(next, extra));
+
+  const toggleFacetColumn = (col: string) => {
+    const next = activeFacets.includes(col) ? activeFacets.filter((c) => c !== col) : [...activeFacets, col];
+    const params = writeState(current);
+    if (next.length) params.set('facets', next.join(','));
+    else params.delete('facets');
+    navigate(`${base}/observe?${params.toString()}`);
+  };
+
+  const toggleWhere = (column: string, value: string | number | boolean | null, not = false) => {
+    const exists = current.where.some((w) => w.column === column && w.value === value && Boolean(w.not) === not);
+    const nextWhere = exists
+      ? current.where.filter((w) => !(w.column === column && w.value === value && Boolean(w.not) === not))
+      : [...current.where, { column, value, ...(not ? { not: true } : {}) }];
+    go({ ...closed(current), where: nextWhere });
+  };
+
+  const zoom = (factor: number) => {
+    if (!data.range) return;
+    const [from, to] = [Date.parse(data.range.from), Date.parse(data.range.to)];
+    const [centre, half] = [(from + to) / 2, ((to - from) * factor) / 2];
+    go(zoomed(current, centre - half, centre + half));
+  };
+
+  const switchSignal = (sig: 'logs' | 'traces') =>
+    navigate(
+      `${base}/observe?${writeState({
+        ...closed(current),
+        signal: sig,
+        where: [],
+        where_sql: '',
+        group: undefined,
+        columns: undefined,
+        sort: undefined,
+      }).toString()}`
+    );
+
+  const openTrace = (traceId: string, spanId?: string) => {
+    const next = new URLSearchParams(writeState(current));
+    if (activeFacets.length) next.set('facets', activeFacets.join(','));
+    next.set('trace', traceId);
+    if (spanId) next.set('span', spanId);
+    else next.delete('span');
+    next.delete('log');
+    navigate(`${base}/observe?${next.toString()}`);
+  };
+
+  const openLog = (keyObj: { time_unix_nano: string; wyrd_row_id: string }) => {
+    const next = new URLSearchParams(writeState(current));
+    if (activeFacets.length) next.set('facets', activeFacets.join(','));
+    next.set('log', JSON.stringify(keyObj));
+    next.delete('trace');
+    next.delete('span');
+    navigate(`${base}/observe?${next.toString()}`);
+  };
+
+  const closeDetail = () => {
+    const next = new URLSearchParams(writeState(closed(current)));
+    if (activeFacets.length) next.set('facets', activeFacets.join(','));
+    navigate(`${base}/observe?${next.toString()}`);
+  };
+
+  const handleDetailAction = (act: 'include' | 'exclude' | 'logs' | 'trace', val: string) => {
+    if (act === 'include') toggleWhere(isLogs ? 'service_name' : 'name', val, false);
+    else if (act === 'exclude') toggleWhere(isLogs ? 'service_name' : 'name', val, true);
+    else if (act === 'logs') {
+      navigate(
+        `${base}/observe?${writeState({
+          ...closed(current),
+          signal: 'logs',
+          where: [{ column: 'span_id', value: val }],
+          where_sql: '',
+        }).toString()}`
+      );
+    } else if (act === 'trace') {
+      const next = new URLSearchParams(writeState({ ...closed(current), signal: 'traces', where: [], where_sql: '' }));
+      next.set('trace', val);
+      navigate(`${base}/observe?${next.toString()}`);
+    }
+  };
+
+  const startLogResize = (e: React.PointerEvent<HTMLDivElement>) => {
+    const startX = e.clientX;
+    const startW = logPanelWidth;
+    const onMove = (ev: PointerEvent) => {
+      setLogPanelWidth(Math.max(320, Math.min(720, Math.round(startW + (startX - ev.clientX)))));
+    };
+    const onUp = () => {
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onUp);
+    };
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', onUp);
+  };
+
+  const totals = useMemo(() => {
+    const read = data.support?.overview?.totals;
+    if (read?.state !== 'populated' || !data.range) return undefined;
+    const row = read.data.rows[0];
+    if (!row) return undefined;
+    const at = (name: string) => Number(row[read.data.columns.findIndex((c) => c.name === name)] ?? 0);
+    const traces = at('traces');
+    const minutes = Math.max(1, (Date.parse(data.range.to) - Date.parse(data.range.from)) / 60_000);
+    return {
+      spans: at('spans'),
+      traces,
+      errorTraces: at('error_traces'),
+      errorShare: traces ? (at('error_traces') / traces) * 100 : 0,
+      p95: Math.round(at('p95_ms')),
+      minutes,
+    };
+  }, [data.support, data.range]);
+
+  const traceSummary = useMemo(() => {
+    const wf = data.waterfall;
+    if (!wf || 'code' in wf || wf.result.state !== 'populated') return undefined;
+    const spans = spanTree(wf.result.data);
+    const root = spans.find((s) => s.depth === 0);
+    const startIdx = wf.result.data.columns.findIndex((c) => c.name === 'start_time_unix_nano');
+    const first = startIdx >= 0 ? wf.result.data.rows.map((r) => String(r[startIdx])).sort()[0] : undefined;
+    return {
+      root,
+      start: first === undefined ? undefined : cellText('start_time_unix_nano', first),
+      duration: Math.max(0, ...spans.map((s) => s.startMs + s.durationMs)),
+      spans: spans.length,
+      errors: spans.filter((s) => s.error).length,
+    };
+  }, [data.waterfall]);
+
+  const logTableData = isLogs && data.list?.result.state === 'populated' ? data.list.result.data.rows : undefined;
+  const logCols = logTableData?.columns ?? [];
+  const logRows = logTableData?.rows ?? [];
+
+  const renderFacetRail = () => (
+    <div className="space-y-3">
+      {data.facets && <LiveFacetRail rail={data.facets} onFilter={(c, v) => toggleWhere(c, v)} />}
+      <ul className="m-0 flex flex-col gap-0.5 list-none p-0" aria-label="Facets">
+        {boardFacets.map((col) => {
+          const open = activeFacets.includes(col);
+          return (
+            <li key={col}>
+              <button
+                type="button"
+                aria-expanded={open}
+                onClick={() => toggleFacetColumn(col)}
+                className="border-0 bg-transparent py-1 text-left font-mono text-[11px] uppercase tracking-[0.06em] whitespace-nowrap text-[var(--muted)] hover:text-[var(--text)] cursor-pointer"
+              >
+                {open ? '−' : '+'} {columnLabel(col)}
+              </button>
+            </li>
+          );
+        })}
+      </ul>
+    </div>
+  );
+
+  return (
+    <div>
+      {/* 58px Top Bar — 1:1 with Svelte observe/+layout.svelte */}
+      <header className="flex min-h-[58px] flex-wrap items-center gap-x-12 gap-y-2 border-b border-[var(--border)] px-6">
+        <h1 className="sr-only">Observe · {isLogs ? 'Logs' : 'Traces'}</h1>
+        <p className="m-0 text-[13px] text-[var(--muted)]">
+          <span>{data.tenantKey}</span> / <span>Observe</span> /{' '}
+          <strong className="font-semibold text-[var(--text)]">{isLogs ? 'Logs' : 'Traces'}</strong>
+        </p>
+        <nav className="flex self-stretch overflow-x-auto" aria-label="Signal">
+          {SIGNAL_TABS.map((tab) => {
+            const active = (tab.id === 'logs' && isLogs) || (tab.id === 'traces' && !isLogs);
+            if ('live' in tab && tab.live) {
+              return (
+                <button
+                  key={tab.id}
+                  type="button"
+                  onClick={() => switchSignal(tab.id)}
+                  className={cn(
+                    'flex items-center whitespace-nowrap border-0 bg-transparent px-3.5 text-[13px] font-medium cursor-pointer',
+                    active
+                      ? 'text-[var(--text)] shadow-[inset_0_-2px_0_var(--declare)]'
+                      : 'text-[var(--muted)] hover:text-[var(--text)]'
+                  )}
+                >
+                  {tab.label}
+                </button>
+              );
+            }
+            return (
+              <span
+                key={tab.id}
+                className="flex items-center whitespace-nowrap px-3.5 text-[13px] font-medium text-[var(--muted)] opacity-55"
+              >
+                {tab.label}
+              </span>
+            );
+          })}
+        </nav>
+      </header>
+
+      <div className="flex flex-col gap-4 px-6 py-4 pb-6">
+        {/* Toolbar — 1:1 with Svelte observe/+layout.svelte */}
+        <div className="flex flex-wrap items-center gap-2">
+          <Form
+            method="post"
+            className="flex h-[34px] flex-1 basis-[360px] items-center gap-2.5 rounded-[2px] border border-[var(--selected-border)] bg-[var(--surface)] px-2.5 font-mono text-[12px] text-[var(--muted)] focus-within:shadow-[0_0_0_2px_var(--declare-soft)]"
+          >
+            <Search className="h-3.5 w-3.5 shrink-0" />
+            <label htmlFor="where_sql" className="select-none text-[11px] uppercase tracking-[0.04em]">
+              WHERE
+            </label>
+            <input
+              id="where_sql"
+              name="where_sql"
+              defaultValue={actionData?.draft ?? current.where_sql}
+              placeholder={isLogs ? "severity_number >= 13 AND body LIKE '%slow%'" : "service_name = 'support-desk'"}
+              className="min-w-0 flex-1 border-0 bg-transparent font-mono text-[12px] text-[var(--text)] placeholder:text-[var(--muted)] focus:outline-none"
+            />
+            <kbd className="rounded-[2px] border border-[var(--border)] px-1.5 font-mono text-[11px]">/</kbd>
+          </Form>
+
+          <span className="inline-flex">
+            <button
+              type="button"
+              aria-label="Zoom out"
+              disabled={!data.range}
+              onClick={() => zoom(2)}
+              className="inline-flex h-[34px] min-w-[34px] items-center justify-center rounded-l-[2px] border border-[var(--border)] bg-[var(--surface)] px-2.5 text-[13px] text-[var(--text)] cursor-pointer disabled:opacity-50"
+            >
+              −
+            </button>
+            <button
+              type="button"
+              aria-label="Zoom in"
+              disabled={!data.range}
+              onClick={() => zoom(0.5)}
+              className="-ml-px inline-flex h-[34px] min-w-[34px] items-center justify-center rounded-r-[2px] border border-[var(--border)] bg-[var(--surface)] px-2.5 text-[13px] text-[var(--text)] cursor-pointer disabled:opacity-50"
+            >
+              +
+            </button>
+          </span>
+
+          <button
+            type="button"
+            aria-label="Reset zoom"
+            disabled={!current.from}
+            onClick={() => go({ ...closed(current), from: undefined, to: undefined })}
+            className="inline-flex h-[34px] min-w-[34px] items-center justify-center rounded-[2px] border border-[var(--border)] bg-[var(--surface)] px-2.5 text-[var(--text)] cursor-pointer disabled:text-[var(--muted)] disabled:opacity-50"
+          >
+            <RotateCcw className="h-3.5 w-3.5" />
+          </button>
+
+          <select
+            aria-label="Time range"
+            value={current.last ?? '1h'}
+            onChange={(e) => go({ ...closed(current), last: e.target.value, from: undefined, to: undefined })}
+            className="h-[34px] rounded-[2px] border border-[var(--border)] bg-[var(--surface)] px-2.5 font-mono text-[12px] text-[var(--text)] cursor-pointer"
+          >
+            {PRESETS.map((p) => (
+              <option key={p} value={p}>
+                Last {p} · UTC
+              </option>
+            ))}
+          </select>
+
+          <button
+            type="button"
+            aria-pressed={current.live}
+            onClick={() => go({ ...closed(current), live: !current.live })}
+            className="inline-flex h-[34px] items-center gap-1.5 rounded-[2px] border border-[var(--border)] bg-[var(--surface)] px-3 text-[13px] text-[var(--text)] cursor-pointer"
+          >
+            <span
+              className={cn(
+                'h-2 w-2 rounded-full border',
+                current.live ? 'border-[var(--ok)] bg-[var(--ok)]' : 'border-[var(--muted)]'
+              )}
+            />
+            Live
+          </button>
+        </div>
+
+        {actionData?.problem && (
+          <p className="m-0 font-mono text-[12px] text-[var(--danger)]" role="alert">
+            Not applied: {actionData.problem.detail ?? actionData.problem.title} ({actionData.problem.code})
+          </p>
+        )}
+
+        {current.where.length > 0 && (
+          <ul className="m-0 flex flex-wrap gap-1.5 p-0 list-none">
+            {current.where.map((clause, idx) => (
+              <li
+                key={`${clause.column}-${idx}`}
+                className="inline-flex items-center gap-1.5 rounded-[2px] border border-[var(--selected-border)] bg-[var(--declare-soft)] px-2 py-0.5 font-mono text-[12px] text-[var(--text)]"
+              >
+                <code>
+                  {clause.column} {clause.not ? '≠' : '='} {JSON.stringify(clause.value)}
+                </code>
+                <Link
+                  to={buildUrl({ ...closed(current), where: current.where.filter((_, i) => i !== idx) })}
+                  className="text-[var(--muted)] no-underline hover:text-[var(--text)]"
+                >
+                  ✕
+                </Link>
+              </li>
+            ))}
+          </ul>
+        )}
+
+        {data.problem ? (
+          <div className="rounded-[2px] border border-[var(--danger)]/40 bg-[var(--danger-soft)] p-4 font-mono text-[12px] text-[var(--danger)]">
+            {data.problem.title}: {data.problem.detail}
+          </div>
+        ) : isLogs ? (
+          <>
+            {/* Logs Severity Timeline */}
+            {data.support?.timeline && (
+              <WyrdChart
+                chart={data.support.timeline}
+                title={`${data.support.timeline.input.title ?? 'Logs'} · drag to zoom`}
+                bars
+                colors={LEVELS}
+                themeMode={themeMode}
+              />
+            )}
+
+            {/* Logs Work Region: FacetRail + Approved Scannable Logs Table + Inline Resizable Log Record Panel (matches Svelte .work) */}
+            <div className="flex flex-col gap-4 lg:flex-row lg:items-start">
+              <div className="w-full shrink-0 lg:w-[172px]">{renderFacetRail()}</div>
+
+              <div className="min-w-0 flex-1 overflow-hidden rounded-[2px] border border-[var(--border)] bg-[var(--surface)] shadow-[var(--card-shadow)]">
+                {logRows.length > 0 ? (
+                  <div className="overflow-x-auto">
+                    <table className="w-full text-left">
+                      <thead>
+                        <tr className="border-b border-[var(--border)] bg-[var(--surface-2)]/50 font-mono text-[10.5px] uppercase tracking-[0.06em] text-[var(--muted)]">
+                          <th className="w-[144px] px-3 py-2 font-normal whitespace-nowrap">Time</th>
+                          <th className="w-[68px] px-2 py-2 font-normal whitespace-nowrap">Level</th>
+                          <th className="w-[112px] px-2 py-2 font-normal whitespace-nowrap">Service</th>
+                          <th className="px-3 py-2 font-normal">Message</th>
+                          {!data.openLogKey && <th className="w-[100px] px-3 py-2 font-normal text-right">Trace</th>}
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-[var(--border-soft)]/70">
+                        {logRows.map((row, rIdx) => {
+                          const timeIdx = logCols.findIndex((c) => c.name === 'time_unix_nano');
+                          const rowIdIdx = logCols.findIndex((c) => c.name === 'wyrd_row_id');
+                          const sevTextIdx = logCols.findIndex((c) => c.name === 'severity_text');
+                          const sevNumIdx = logCols.findIndex((c) => c.name === 'severity_number');
+                          const svcIdx = logCols.findIndex((c) => c.name === 'service_name');
+                          const bodyIdx = logCols.findIndex((c) => c.name === 'body_text' || c.name === 'body');
+                          const excIdx = logCols.findIndex((c) => c.name === 'exception_type');
+                          const tIdx = logCols.findIndex((c) => c.name === 'trace_id');
+
+                          const keyObj =
+                            timeIdx >= 0 && rowIdIdx >= 0
+                              ? { time_unix_nano: String(row[timeIdx]), wyrd_row_id: String(row[rowIdIdx]) }
+                              : null;
+                          const serialized = keyObj ? JSON.stringify(keyObj) : '';
+
+                          const sevNum = sevNumIdx >= 0 ? Number(row[sevNumIdx] ?? 0) : 0;
+                          const sevText =
+                            (sevTextIdx >= 0 ? String(row[sevTextIdx] ?? '') : '').toUpperCase() ||
+                            (sevNum >= 17 ? 'ERROR' : sevNum >= 13 ? 'WARN' : sevNum >= 9 ? 'INFO' : 'DEBUG');
+                          const isErr = sevNum >= 17 || sevText.includes('ERR') || sevText.includes('FATAL');
+                          const isWarn = !isErr && (sevNum >= 13 || sevText.includes('WARN'));
+                          const isDebug = !isErr && !isWarn && ((sevNum > 0 && sevNum < 9) || sevText.includes('DEBUG'));
+
+                          const timeStr = timeIdx >= 0 ? cellText('time_unix_nano', row[timeIdx]) : '';
+                          const svcStr = svcIdx >= 0 ? String(row[svcIdx] ?? '') : '';
+                          const bodyStr = bodyIdx >= 0 ? String(row[bodyIdx] ?? '') : '';
+                          const excStr = excIdx >= 0 && row[excIdx] ? String(row[excIdx]) : '';
+                          const logTraceId = tIdx >= 0 && row[tIdx] ? String(row[tIdx]) : '';
+
+                          return (
+                            <tr
+                              key={serialized || rIdx}
+                              onClick={() => keyObj && openLog(keyObj)}
+                              className={cn(
+                                'cursor-pointer border-l-[3px] transition-colors',
+                                isErr
+                                  ? 'border-l-[var(--danger)] bg-[var(--danger-soft)]/35 hover:bg-[var(--danger-soft)]/60'
+                                  : isWarn
+                                    ? 'border-l-[var(--warn)] bg-[var(--warn-soft)]/25 hover:bg-[var(--warn-soft)]/50'
+                                    : isDebug
+                                      ? 'border-l-transparent opacity-70 hover:bg-[var(--surface-hover)] hover:opacity-100'
+                                      : 'border-l-[var(--declare)]/40 hover:bg-[var(--surface-hover)]',
+                                data.openLogKey === serialized && 'bg-[var(--declare-soft)] opacity-100'
+                              )}
+                            >
+                              <td className="px-3 py-2 font-mono text-[11.5px] tabular-nums text-[var(--muted)] whitespace-nowrap">
+                                {timeStr}
+                              </td>
+                              <td className="px-2 py-2 whitespace-nowrap">
+                                <Badge tone={isErr ? 'danger' : isWarn ? 'warn' : isDebug ? 'neutral' : 'declare'}>
+                                  {sevText}
+                                </Badge>
+                              </td>
+                              <td className="px-2 py-2 font-mono text-[11.5px] text-[var(--text)] whitespace-nowrap">
+                                {svcStr}
+                              </td>
+                              <td className="px-3 py-2">
+                                <div className="flex flex-wrap items-center gap-2">
+                                  <span className={cn('text-[13px]', isErr ? 'font-medium text-[var(--text)]' : 'text-[var(--text)]')}>
+                                    {bodyStr}
+                                  </span>
+                                  {excStr && (
+                                    <Badge tone="danger" className="text-[10.5px]">
+                                      {excStr}
+                                    </Badge>
+                                  )}
+                                </div>
+                              </td>
+                              {!data.openLogKey && (
+                                <td className="px-3 py-2 text-right whitespace-nowrap">
+                                  {logTraceId && (
+                                    <button
+                                      type="button"
+                                      onClick={(e) => {
+                                        e.stopPropagation();
+                                        handleDetailAction('trace', logTraceId);
+                                      }}
+                                      className="rounded-[2px] border border-[var(--border)] bg-[var(--surface)] px-1.5 py-0.5 font-mono text-[10.5px] text-[var(--declare)] hover:border-[var(--declare)] cursor-pointer"
+                                    >
+                                      {logTraceId.slice(0, 8)} →
+                                    </button>
+                                  )}
+                                </td>
+                              )}
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                    </table>
+                  </div>
+                ) : (
+                  <p className="px-4 py-8 text-center font-mono text-[12px] text-[var(--muted)]">
+                    No log records in this range.
+                  </p>
+                )}
+              </div>
+
+              {/* Svelte-style Inline Resizable Log Record Aside (matches observe/+page.svelte `.record`) */}
+              {data.openLogKey && data.record && (
+                <aside
+                  aria-label="Log record"
+                  className="relative min-w-0 w-full shrink-0 overflow-hidden rounded-[2px] border border-[var(--border)] bg-[var(--surface)]"
+                  style={{ width: `${logPanelWidth}px`, maxWidth: '100%' }}
+                >
+                  <div
+                    role="separator"
+                    aria-orientation="vertical"
+                    aria-label="Resize log record"
+                    onPointerDown={startLogResize}
+                    className="absolute top-0 bottom-0 -left-1 z-10 hidden w-2 cursor-col-resize hover:bg-[var(--declare)]/40 lg:block"
+                  />
+                  <header className="flex items-center justify-between border-b border-[var(--border)] px-3.5 py-2.5">
+                    <p className="m-0 font-mono text-[11px] uppercase tracking-[0.06em] text-[var(--muted)]">Log record</p>
+                    <button
+                      type="button"
+                      aria-label="Close log record"
+                      onClick={closeDetail}
+                      className="border-0 bg-transparent p-0 text-[var(--muted)] hover:text-[var(--text)] cursor-pointer"
+                    >
+                      <X className="h-3.5 w-3.5" />
+                    </button>
+                  </header>
+                  <div className="p-3.5">
+                    {'code' in data.record ? (
+                      <p className="font-mono text-[12px] text-[var(--danger)]">{data.record.title}</p>
+                    ) : (
+                      <LiveRecordDetail record={data.record} onFilterAction={handleDetailAction} />
+                    )}
+                  </div>
+                </aside>
+              )}
+            </div>
+          </>
+        ) : (
+          <>
+            {/* Traces: 3 Compact RED ECharts Tiles — 1:1 with Svelte */}
+            {data.support?.overview && (
+              <section className="grid gap-2" aria-label="Overview">
+                <p className="m-0 font-mono text-[11px] uppercase tracking-[0.06em] text-[var(--muted)]">
+                  Drag across any chart to zoom all three
+                </p>
+                <div className="grid grid-cols-1 gap-4 lg:grid-cols-3">
+                  <WyrdChart
+                    chart={data.support.overview.spans}
+                    title="Spans / min"
+                    bars
+                    colors={{ spans: 'var(--series-3)' }}
+                    headline={
+                      totals
+                        ? {
+                            value: fmtNumber(totals.spans / totals.minutes),
+                            detail: `≈${fmtNumber(totals.traces)} traces`,
+                          }
+                        : undefined
+                    }
+                    themeMode={themeMode}
+                  />
+                  <WyrdChart
+                    chart={data.support.overview.errors}
+                    title="Errors"
+                    bars
+                    colors={{ errors: 'var(--danger)' }}
+                    headline={
+                      totals
+                        ? {
+                            value: `≈${fmtNumber(totals.errorTraces)}`,
+                            detail: `${fmtNumber(totals.errorShare)}% of traces`,
+                            tone: 'var(--danger)',
+                          }
+                        : undefined
+                    }
+                    themeMode={themeMode}
+                  />
+                  <WyrdChart
+                    chart={data.support.overview.duration}
+                    title="Duration"
+                    colors={DURATIONS}
+                    headline={totals ? { value: `p95 ${fmtDuration(totals.p95)}` } : undefined}
+                    themeMode={themeMode}
+                  />
+                </div>
+              </section>
+            )}
+
+            {/* Traces Listbar — 1:1 with Svelte */}
+            <div className="flex flex-wrap items-center gap-3 font-mono text-[12px]">
+              <span className="inline-flex">
+                {(['traces', 'spans'] as const).map((m) => (
+                  <button
+                    key={m}
+                    type="button"
+                    onClick={() => go({ ...closed(current), mode: m, group: undefined, columns: undefined })}
+                    className={cn(
+                      'h-7 border px-2.5 capitalize cursor-pointer first:rounded-l-[2px] last:rounded-r-[2px] last:-ml-px',
+                      current.mode === m
+                        ? 'z-10 border-[var(--selected-border)] bg-[var(--selected)] text-[var(--text)]'
+                        : 'border-[var(--border)] bg-[var(--surface)] text-[var(--muted)] hover:text-[var(--text)]'
+                    )}
+                  >
+                    {m}
+                  </button>
+                ))}
+              </span>
+
+              <button
+                type="button"
+                aria-expanded={filtersOpen}
+                onClick={() => setFiltersOpen((o) => !o)}
+                className={cn(
+                  'inline-flex h-7 items-center gap-1.5 rounded-[2px] border px-2.5 text-[12px] cursor-pointer',
+                  filtersOpen
+                    ? 'border-[var(--selected-border)] bg-[var(--selected)] text-[var(--text)]'
+                    : 'border-[var(--border)] bg-[var(--surface)] text-[var(--text)]'
+                )}
+              >
+                <Filter className="h-3 w-3" />
+                Filters{current.where.length ? ` · ${current.where.length}` : ''}
+              </button>
+
+              {totals && (
+                <span className="text-[var(--muted)]">
+                  ≈{fmtNumber(totals.traces)} traces ·{' '}
+                  <span className={totals.errorShare > 0 ? 'text-[var(--danger)]' : ''}>
+                    {fmtNumber(totals.errorShare)}% error
+                  </span>{' '}
+                  · p95 {fmtDuration(totals.p95)}
+                </span>
+              )}
+
+              <label className="ml-auto inline-flex items-center gap-2 text-[var(--muted)]">
+                Group by
+                <select
+                  aria-label="Group by"
+                  value={current.group ?? ''}
+                  onChange={(e) => go({ ...closed(current), group: e.target.value || undefined })}
+                  className="h-7 rounded-[2px] border border-[var(--border)] bg-[var(--surface)] px-2 font-mono text-[12px] text-[var(--text)] cursor-pointer"
+                >
+                  <option value="">none</option>
+                  {groupColumns(current).map((col) => (
+                    <option key={col} value={col}>
+                      {columnLabel(col)}
+                    </option>
+                  ))}
+                </select>
+              </label>
+            </div>
+
+            {/* Split: 1:1 FacetRail + 1:1 RecordTable */}
+            <div
+              className={cn(
+                'grid items-start gap-4',
+                filtersOpen ? 'grid-cols-1 lg:grid-cols-[220px_minmax(0,1fr)]' : 'grid-cols-1'
+              )}
+            >
+              {filtersOpen && renderFacetRail()}
+              {data.list && (
+                <LiveRecordTable
+                  table={data.list}
+                  onSort={(sort) => go({ ...closed(current), sort })}
+                  onColumns={(columns) => go({ ...closed(current), columns })}
+                  onOpen={({ trace_id, span_id }) => {
+                    if (trace_id) openTrace(trace_id, span_id);
+                  }}
+                />
+              )}
+            </div>
+          </>
+        )}
+      </div>
+
+      {/* Horizontal-Split Trace Waterfall + Span Detail Drawer (Logfire + OpsML blueprint) */}
+      <SheetDrawer
+        open={Boolean(data.openTraceId)}
+        onOpenChange={(open) => !open && closeDetail()}
+        width={drawerExpanded ? '100vw' : 'min(1180px, 96vw)'}
+        title="Trace"
+        heading={
+          <div>
+            <p className="m-0 flex flex-wrap items-center gap-2 text-[15px] font-semibold text-[var(--text)]">
+              <strong>{traceSummary?.root?.name ?? 'Trace'}</strong>
+              {traceSummary && traceSummary.errors > 0 && <Badge tone="danger">error</Badge>}
+              {traceSummary?.root?.service && (
+                <span className="rounded-[2px] border border-[var(--declare)] px-1.5 font-mono text-[11px] font-normal text-[var(--declare)]">
+                  {traceSummary.root.service}
+                </span>
+              )}
+            </p>
+            <p className="mt-1 m-0 font-mono text-[12px] text-[var(--muted)]">
+              trace {shortId(data.openTraceId ?? '')}
+              {traceSummary && (
+                <>
+                  {traceSummary.start ? ` · ${traceSummary.start}` : ''} · {fmtDuration(Math.round(traceSummary.duration))} ·{' '}
+                  {fmtCount(traceSummary.spans)} spans · {fmtCount(traceSummary.errors)}{' '}
+                  {traceSummary.errors === 1 ? 'error' : 'errors'}
+                </>
+              )}
+            </p>
+          </div>
+        }
+        tools={
+          <button
+            type="button"
+            aria-pressed={drawerExpanded}
+            onClick={() => setDrawerExpanded((e) => !e)}
+            className="h-7 rounded-[2px] border border-[var(--border)] bg-[var(--surface)] px-2.5 text-[12px] text-[var(--text)] hover:bg-[var(--surface-hover)] cursor-pointer"
+          >
+            {drawerExpanded ? 'Collapse' : 'Expand'} ↗
+          </button>
+        }
+      >
+        {data.waterfall && !('code' in data.waterfall) ? (
+          <LiveTraceWaterfall
+            waterfall={data.waterfall}
+            record={data.record && !('code' in data.record) ? data.record : undefined}
+            selectedSpanId={data.openSpanId ?? undefined}
+            onSelectSpan={(spanId) => data.openTraceId && openTrace(data.openTraceId, spanId)}
+            onFilterAction={handleDetailAction}
+          />
+        ) : data.waterfall && 'code' in data.waterfall ? (
+          <p className="font-mono text-[12px] text-[var(--danger)]">{data.waterfall.title}</p>
+        ) : null}
+      </SheetDrawer>
+    </div>
+  );
+}

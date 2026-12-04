@@ -56,6 +56,7 @@
 <svelte:head><title>{data.policy && 'input' in data.policy ? data.policy.input.cardRef.name : 'Repository'} · Repositories · Wyrd</title></svelte:head>
 <Crumbs items={[{ label: data.tenant.key }, { label: 'Repositories', href: `${base}/repositories${data.back}` }, { label: shown?.cardRef.name ?? 'Repository' }]} />
 <div class="content">
+  <h1 class="sr-only">{shown?.cardRef.name ?? 'Repository'}</h1>
   {#if 'code' in data.policy}
     <EmptyState state="error" problem={data.policy} />
   {:else}
@@ -71,7 +72,7 @@
         {:else}
           <RecordTable {...data.activity} labels={data.labels} {actions} onaction={onaction('RecordTable')} />
         {/if}
-        <p class="note">Each row is one exact execution of this Repository in the last 30 days, pinned to its Repository version and Verifier version. Cancelled or completed executions keep their recorded evidence.</p>
+        <p class="note">Last 30 days of executions for this repository.</p>
       </section>
     {/if}
   {/if}

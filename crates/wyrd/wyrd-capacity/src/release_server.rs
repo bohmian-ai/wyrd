@@ -473,19 +473,16 @@ impl LocalServer {
         let credential = self.platform_credential().ok_or_else(|| {
             ReleaseServerError::from("`wyrd-server setup` disclosed no platform credential")
         })?;
-        let request = wyrd_spec::auth::TokenRequest::TokenExchange {
-            subject_token: wyrd_spec::auth::SecretBearer::new(
-                credential.expose_secret().to_owned(),
-            ),
-            subject_token_type: wyrd_spec::auth::ExchangeTokenType::ApiKey,
-            actor_token: None,
-            actor_token_type: None,
-            audience: None,
-            workload_uid: None,
-        };
         let response = reqwest::Client::new()
             .post(format!("{SERVER_URL}/auth/platform/token"))
-            .json(&request)
+            .form(&[
+                (
+                    "grant_type",
+                    "urn:ietf:params:oauth:grant-type:token-exchange",
+                ),
+                ("subject_token", credential.expose_secret()),
+                ("subject_token_type", "urn:wyrd:oauth:token-type:api_key"),
+            ])
             .send()
             .await?;
         let status = response.status();
@@ -513,7 +510,10 @@ impl LocalServer {
         let token = self.platform_session_token().await?;
         let mut request = reqwest::Client::new()
             .post(format!("{SERVER_URL}{path}"))
-            .header("X-Wyrd-Access-Token", token.expose_secret());
+            .header(
+                "X-Wyrd-Access-Token",
+                format!("Bearer {}", token.expose_secret()),
+            );
         if let Some(body) = body {
             request = request.json(body);
         }

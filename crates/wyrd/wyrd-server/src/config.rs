@@ -370,7 +370,7 @@ pub struct ForgeRuntimeConfig {
     /// Soft rewrite file target for every table that declares no
     /// `write.target-file-size-bytes` property. Overridden by
     /// `WYRD_BIFROST_FORGE_TARGET_FILE_SIZE_BYTES`. Must be positive when set.
-    /// Default 1073741824 (1 GiB).
+    /// Default 2147483648 (2 GiB).
     #[serde(default)]
     pub target_file_size_bytes: Option<u64>,
 }

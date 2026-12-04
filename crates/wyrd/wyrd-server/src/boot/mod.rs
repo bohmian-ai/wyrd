@@ -1076,23 +1076,24 @@ pub async fn compose_bifrost(
 /// Every bound comes from values the immutable [`ResourcePlan`] already
 /// resolved, so a node cannot admit compaction work its own resource plan did
 /// not reserve. Memory is not bounded here: each rewrite charges the shared
-/// governor through its own pool. Running parallelism is twelve units per
-/// effective CPU, `RisingWave`'s Iceberg-mode compactor multiplier over its
-/// worker threads (`ceil(effective_cpu × 12)`), and waiting parallelism is
-/// four times that, so a burst of planned work queues rather than being refused
-/// while earlier plans still run. Tenant fairness is unrelated to either and
-/// stays with the SQL fair claim.
+/// governor through its own pool. Running parallelism is one unit per
+/// effective CPU (`effective_cpu.max(1)`), and waiting parallelism is roomy
+/// (`(effective_cpu × 16).max(64)`) so all `BinPack` plans of a compaction
+/// attempt fit in the pending queue without rejection while earlier plans run
+/// within the pod's CPU and memory budget. Tenant fairness is unrelated to
+/// either and stays with the SQL fair claim.
 fn forge_compaction_worker_config(
     plan: &ResourcePlan,
     forge_runtime: &ForgeRuntimeConfig,
 ) -> ForgeWorkerConfig {
-    let max_task_parallelism = u32::try_from(plan.effective_cpu.saturating_mul(12))
+    let max_task_parallelism = u32::try_from(plan.effective_cpu).unwrap_or(u32::MAX).max(1);
+    let pending_task_parallelism = u32::try_from(plan.effective_cpu.saturating_mul(16).max(64))
         .unwrap_or(u32::MAX)
-        .max(1);
+        .max(max_task_parallelism);
     ForgeWorkerConfig {
         per_tenant_active_cap: forge_runtime.resolved_per_tenant_active_cap(),
         max_task_parallelism,
-        pending_task_parallelism: max_task_parallelism.saturating_mul(4),
+        pending_task_parallelism,
         ..ForgeWorkerConfig::default()
     }
 }
@@ -2395,12 +2396,12 @@ mod tests {
         let forge_runtime = ForgeRuntimeConfig::default();
         let worker = super::forge_compaction_worker_config(&plan, &forge_runtime);
         assert_eq!(
-            worker.max_task_parallelism, 72,
-            "twelve per effective CPU, the Iceberg compactor multiplier"
+            worker.max_task_parallelism, 6,
+            "one parallelism unit per effective CPU"
         );
         assert_eq!(
-            worker.pending_task_parallelism, 288,
-            "four times running parallelism may wait"
+            worker.pending_task_parallelism, 96,
+            "pending queue holds (effective_cpu * 16).max(64)"
         );
         assert_eq!(worker.per_tenant_active_cap, 1);
         worker
@@ -2408,20 +2409,28 @@ mod tests {
             .expect("composition-derived bounds are usable");
         assert_eq!(
             ForgeConfig::default_max_plan_parallelism(plan.effective_cpu),
-            6,
-            "per-plan parallelism follows effective CPU up to the writer cap"
+            3,
+            "per-plan parallelism allocates half of effective CPU clamped to 1..=8"
         );
         assert_eq!(ForgeConfig::default_max_plan_parallelism(1), 1);
-        assert_eq!(ForgeConfig::default_max_plan_parallelism(4), 4);
-        assert_eq!(ForgeConfig::default_max_plan_parallelism(16), 16);
-        assert_eq!(ForgeConfig::default_max_plan_parallelism(64), 16);
+        assert_eq!(ForgeConfig::default_max_plan_parallelism(2), 1);
+        assert_eq!(ForgeConfig::default_max_plan_parallelism(4), 2);
+        assert_eq!(ForgeConfig::default_max_plan_parallelism(16), 8);
+        assert_eq!(ForgeConfig::default_max_plan_parallelism(64), 8);
+        plan.effective_cpu = 16;
+        let worker_16 = super::forge_compaction_worker_config(&plan, &forge_runtime);
+        assert_eq!(worker_16.max_task_parallelism, 16);
+        assert_eq!(worker_16.pending_task_parallelism, 256);
         plan.effective_cpu = 0;
         assert_eq!(
             ForgeConfig::default_max_plan_parallelism(plan.effective_cpu),
             1,
             "per-plan parallelism never falls below one"
         );
-        super::forge_compaction_worker_config(&plan, &forge_runtime)
+        let worker_zero = super::forge_compaction_worker_config(&plan, &forge_runtime);
+        assert_eq!(worker_zero.max_task_parallelism, 1);
+        assert_eq!(worker_zero.pending_task_parallelism, 64);
+        worker_zero
             .validate()
             .expect("running parallelism never falls below one");
 
@@ -2473,15 +2482,15 @@ mod tests {
     /// # Panics
     ///
     /// Panics when the resolved config or interval differs from the compiled
-    /// defaults, including the 1 GiB deployment file target.
+    /// defaults, including the 2 GiB deployment file target.
     #[test]
     fn resolve_forge_config_defaults_match_compiled_defaults() {
         let (config, maintenance_interval) = resolve_forge_config(&ForgeRuntimeConfig::default());
         assert_eq!(config, ForgeConfig::default());
         assert_eq!(
             config.default_target_file_size_bytes,
-            1024 * 1024 * 1024,
-            "an unset deployment file target is 1 GiB, not Iceberg's 512 MiB"
+            2 * 1024 * 1024 * 1024,
+            "an unset deployment file target is 2 GiB, not Iceberg's 512 MiB"
         );
         assert_eq!(maintenance_interval, DEFAULT_MAINTENANCE_INTERVAL);
     }
@@ -2501,11 +2510,11 @@ mod tests {
             orphan_gc_max_list_pages: Some(64),
             orphan_gc_run_budget_secs: Some(30),
             maintenance_interval_secs: Some(45),
-            target_file_size_bytes: Some(2_147_483_648),
+            target_file_size_bytes: Some(4_294_967_296),
             ..ForgeRuntimeConfig::default()
         };
         let (config, maintenance_interval) = resolve_forge_config(&runtime);
-        assert_eq!(config.default_target_file_size_bytes, 2_147_483_648);
+        assert_eq!(config.default_target_file_size_bytes, 4_294_967_296);
         assert_eq!(config.orphan_gc_ttl, Duration::from_hours(1));
         assert_eq!(config.snapshot_retention, Duration::from_hours(12));
         assert_eq!(config.orphan_gc_max_list_pages, 64);

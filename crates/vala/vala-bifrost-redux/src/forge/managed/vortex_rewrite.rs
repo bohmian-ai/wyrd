@@ -105,7 +105,7 @@ use super::policy::ForgeTablePolicy;
 /// encoder buffers regardless of output partition cardinality. When a new
 /// partition arrives at capacity, the largest open writer (breaking ties by
 /// least-recently-used order) is sealed and handed to the upload pipeline first.
-const MAX_OPEN_PARTITION_WRITERS: usize = crate::forge::compact::DEFAULT_MAX_PLAN_PARALLELISM_CAP;
+const MAX_OPEN_PARTITION_WRITERS: usize = 16;
 
 /// Sub-batch row slice ceiling for small-target tables (`< 1 MiB`) so rolling
 /// triggers accurately on small fixtures without overshooting.
@@ -186,10 +186,16 @@ pub(super) struct VortexRewriteParams<'a> {
 /// Scan and writer fanout are strictly bounded by
 /// `params.plan.recommended_executor_parallelism().clamp(1, MAX_OPEN_PARTITION_WRITERS)`
 /// so execution never exceeds the parallelism reserved by Forge's admission
-/// queue. Single-writer plans merge-sort globally across scan partitions;
-/// multi-writer plans sort each independent writer shard so every output file
-/// is individually sorted by the Iceberg sort order (sibling file key ranges
-/// may overlap) and output files complete in unspecified order.
+/// queue. When total input bytes fit within the 1.5× single-group soft ceiling
+/// (`target_file_size_bytes * 3 / 2`, safely below Iceberg's 1.8× oversized
+/// ceiling), execution uses one writer with a 1.5× rolling ceiling while
+/// keeping full parallel scan and merge-sort upstream so a `BinPack` group that
+/// expands slightly during re-encoding emits one clean file without a stub
+/// remainder, while still rolling safely if a pathological input expands past
+/// 1.5× target. Larger plans use multi-writer sharded sorting rolling at
+/// `target_file_size_bytes` (so every output file is individually sorted by the
+/// Iceberg sort order while sibling file key ranges may overlap and output
+/// files complete in unspecified order).
 ///
 /// # Cancellation, Partial Progress, and Retry
 ///
@@ -324,8 +330,15 @@ async fn rewrite_vortex_plan_inner(
         .iter()
         .map(|task| task.length)
         .sum();
-    let allow_size_rolling = plan_input_bytes >= params.policy.target_file_size_bytes;
-    let writer_parallelism = if allow_size_rolling {
+    let single_group_soft_ceiling = params.policy.target_file_size_bytes.saturating_mul(3) / 2;
+    let is_single_group = plan_input_bytes <= single_group_soft_ceiling;
+    let (writer_parallelism, roll_target_bytes, roll_soft_limit) = if is_single_group {
+        // Keep a BinPack group (<= 1.5× target) on a single writer with full
+        // parallel scan + merge-sort upstream and a 1.5× rolling ceiling so
+        // modest re-encoding expansion emits 1 clean file with zero stub
+        // remainder, while pathological expansion past 1.5× target still rolls.
+        (1, single_group_soft_ceiling, single_group_soft_ceiling)
+    } else {
         let expected_outputs =
             usize::try_from((plan_input_bytes / params.policy.target_file_size_bytes).max(1))
                 .unwrap_or(MAX_OPEN_PARTITION_WRITERS);
@@ -337,12 +350,12 @@ async fn rewrite_vortex_plan_inner(
         } else {
             (admitted_parallelism / 4).clamp(1, 4)
         };
-        scan_partitions
+        let writers = scan_partitions
             .min(expected_outputs)
             .min(max_writers)
-            .max(1)
-    } else {
-        1
+            .max(1);
+        let target = params.policy.target_file_size_bytes;
+        (writers, target, target.saturating_mul(85) / 100)
     };
     let per_writer_open_cap = (MAX_OPEN_PARTITION_WRITERS / writer_parallelism).max(1);
 
@@ -461,8 +474,9 @@ async fn rewrite_vortex_plan_inner(
             attempt_id: params.attempt_id,
             writer_uuid,
             next_local_ordinal: Arc::clone(&next_local_ordinal),
-            target_bytes: params.policy.target_file_size_bytes,
-            allow_size_rolling,
+            roll_target_bytes,
+            roll_soft_limit,
+            is_single_group,
             row_block_size: writer_row_block_size,
             per_writer_open_cap,
             upload_concurrency,
@@ -549,10 +563,13 @@ struct VortexWriterWorkerConfig {
     writer_uuid: Uuid,
     /// Plan-wide monotonic ordinal allocator shared by all writer workers.
     next_local_ordinal: Arc<AtomicU64>,
-    /// Target compressed file size in bytes.
-    target_bytes: u64,
-    /// Whether size-based rolling is enabled for this plan.
-    allow_size_rolling: bool,
+    /// Effective rolling target file size in bytes (`1.5×` target for single-group
+    /// plans, `target_file_size_bytes` for multi-output plans).
+    roll_target_bytes: u64,
+    /// Soft byte limit at which an open partition writer rolls to a new file.
+    roll_soft_limit: u64,
+    /// Whether total plan input fits within the `1.5×` single-group soft ceiling.
+    is_single_group: bool,
     /// Optional Vortex row-block size override for small-target fixtures.
     row_block_size: Option<usize>,
     /// Maximum open partition writers permitted inside this worker.
@@ -654,14 +671,14 @@ async fn run_vortex_writer_worker(
             })
         };
 
-        let sub_rows = if cfg.target_bytes < SMALL_TARGET_THRESHOLD_BYTES {
+        let sub_rows = if cfg.roll_target_bytes < SMALL_TARGET_THRESHOLD_BYTES {
             SMALL_TARGET_SUB_BATCH_ROWS
-        } else if cfg.target_bytes < MEDIUM_TARGET_THRESHOLD_BYTES {
+        } else if cfg.roll_target_bytes < MEDIUM_TARGET_THRESHOLD_BYTES {
             MEDIUM_TARGET_SUB_BATCH_ROWS
         } else {
             LARGE_TARGET_SUB_BATCH_ROWS
         };
-        let soft_limit = cfg.target_bytes.saturating_mul(85) / 100;
+        let soft_limit = cfg.roll_soft_limit;
 
         while let Some(batch) = batch_rx.blocking_recv() {
             if cfg.cancel.is_cancelled() {
@@ -756,31 +773,34 @@ async fn run_vortex_writer_worker(
                     let slice_schema = slice.schema();
                     let slice_bytes = slice.get_array_memory_size() as u64;
 
-                    // Roll before adding `slice` when the plan's total input can fill at least
-                    // one target file and adding `slice` (scaled by the writer's observed
-                    // compression ratio) would exceed the soft target. Fall back to
-                    // uncompressed Arrow bytes only before the writer produces its first
-                    // compressed size estimate.
-                    let should_roll = cfg.allow_size_rolling
-                        && open_writers.get(&partition_struct).is_some_and(|existing| {
-                            let compressed_est = existing.writer_estimated_size();
-                            let existing_uncompressed = existing.estimated_bytes();
-                            let projected = if compressed_est > 0 && existing_uncompressed > 0 {
-                                let added_compressed = u64::try_from(
-                                    u128::from(slice_bytes)
-                                        .saturating_mul(u128::from(compressed_est))
-                                        / u128::from(existing_uncompressed),
-                                )
-                                .unwrap_or(slice_bytes)
-                                .min(slice_bytes);
-                                compressed_est.saturating_add(added_compressed)
-                            } else {
-                                existing_uncompressed.saturating_add(slice_bytes)
-                            };
-                            existing.written_bytes() >= soft_limit
-                                || compressed_est >= soft_limit
-                                || (existing_uncompressed > 0 && projected > soft_limit)
-                        });
+                    // Roll before adding `slice` when the open writer has reached
+                    // `soft_limit`. Single-group plans (`plan_input_bytes <= 1.5× target`)
+                    // gate strictly on actual compressed `written_bytes()` so Vortex's
+                    // buffered `estimated_size()` never triggers a premature stub file on
+                    // compressible data, while pathological expansion past 1.5× target
+                    // still rolls safely below Iceberg's 1.8× oversized ceiling.
+                    let should_roll = open_writers.get(&partition_struct).is_some_and(|existing| {
+                        let written = existing.written_bytes();
+                        if cfg.is_single_group {
+                            return written >= soft_limit;
+                        }
+                        let compressed_est = existing.writer_estimated_size();
+                        let existing_uncompressed = existing.estimated_bytes();
+                        let projected = if compressed_est > 0 && existing_uncompressed > 0 {
+                            let added_compressed = u64::try_from(
+                                u128::from(slice_bytes).saturating_mul(u128::from(compressed_est))
+                                    / u128::from(existing_uncompressed),
+                            )
+                            .unwrap_or(slice_bytes)
+                            .min(slice_bytes);
+                            compressed_est.saturating_add(added_compressed)
+                        } else {
+                            existing_uncompressed.saturating_add(slice_bytes)
+                        };
+                        written >= soft_limit
+                            || compressed_est >= soft_limit
+                            || (existing_uncompressed > 0 && projected > soft_limit)
+                    });
                     if should_roll {
                         let finished = open_writers
                             .remove(&partition_struct)
@@ -5617,5 +5637,210 @@ mod tests {
         );
         assert_eq!(metrics_a.active_open_writers.load(Ordering::SeqCst), 0);
         assert_eq!(metrics_b.active_open_writers.load(Ordering::SeqCst), 0);
+    }
+
+    /// A single-group Vortex rewrite (`plan_input_bytes <= 1.5× target`) whose
+    /// output is `~1.2× target` emits exactly 1 clean file with zero stub
+    /// remainder while still fanning out parallel scan and merge-sort upstream,
+    /// whereas output exceeding the `1.5×` soft ceiling still rolls into
+    /// multiple files.
+    #[tokio::test]
+    async fn vortex_rewrite_single_group_soft_ceiling_avoids_stubs_and_rolls_above_ceiling() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let spill = tempfile::tempdir().expect("spill");
+        let tenant = test_tenant();
+
+        let schema = IcebergSchema::builder()
+            .with_schema_id(0)
+            .with_fields(vec![
+                Arc::new(NestedField::required(
+                    1,
+                    "ts",
+                    Type::Primitive(PrimitiveType::Timestamp),
+                )),
+                Arc::new(NestedField::required(
+                    2,
+                    "payload",
+                    Type::Primitive(PrimitiveType::String),
+                )),
+            ])
+            .build()
+            .expect("schema");
+        let arrow_schema =
+            Arc::new(iceberg::arrow::schema_to_arrow_schema(&schema).expect("arrow"));
+
+        let file_count = 4_usize;
+        let rows_per_file = 512_usize;
+        let mut state = 0xCAFE_BABE_1234_5678_u64;
+        let mut tasks = Vec::with_capacity(file_count);
+        let mut total_input_bytes = 0_u64;
+        for file_idx in 0..file_count {
+            let mut ts_vals = Vec::with_capacity(rows_per_file);
+            let mut payloads = Vec::with_capacity(rows_per_file);
+            for row_idx in 0..rows_per_file {
+                ts_vals.push(
+                    1_700_000_000_000_000
+                        + i64::try_from((rows_per_file - row_idx) * file_count + file_idx)
+                            .expect("fits i64"),
+                );
+                let mut s = String::with_capacity(128);
+                for _ in 0..8 {
+                    state ^= state << 13;
+                    state ^= state >> 7;
+                    state ^= state << 17;
+                    let _ = std::fmt::Write::write_fmt(&mut s, format_args!("{state:016x}"));
+                }
+                payloads.push(s);
+            }
+            let payload_refs: Vec<&str> = payloads.iter().map(String::as_str).collect();
+            let batch = RecordBatch::try_new(
+                Arc::clone(&arrow_schema),
+                vec![
+                    Arc::new(TimestampMicrosecondArray::from(ts_vals)),
+                    Arc::new(StringArray::from(payload_refs)),
+                ],
+            )
+            .expect("batch");
+            let path = dir.path().join(format!("soft_ceil_{file_idx:02}.vortex"));
+            let uri = path.to_string_lossy().into_owned();
+            let len = write_vortex_fixture(&path, &batch, tenant, &uri);
+            total_input_bytes += len;
+            tasks.push(vortex_scan_task(
+                uri,
+                len,
+                Arc::new(schema.clone()),
+                None,
+                None,
+                None,
+                Some(1),
+            ));
+        }
+
+        let sort_order = SortOrder::builder()
+            .with_order_id(1)
+            .with_sort_field(SortField {
+                source_id: 1,
+                transform: Transform::Identity,
+                direction: SortDirection::Ascending,
+                null_order: NullOrder::First,
+            })
+            .build(&schema)
+            .expect("sort order");
+        let metadata = TableMetadataBuilder::new(
+            schema.clone(),
+            UnboundPartitionSpec::builder().build(),
+            sort_order,
+            dir.path().to_string_lossy().into_owned(),
+            FormatVersion::V2,
+            HashMap::new(),
+        )
+        .expect("builder")
+        .build()
+        .expect("metadata")
+        .metadata;
+        let table = Table::builder()
+            .file_io(local_file_io())
+            .metadata(metadata)
+            .identifier(TableIdent::from_strs(["ns", "soft_ceiling"]).expect("ident"))
+            .readonly(true)
+            .runtime(iceberg::Runtime::current())
+            .disable_cache()
+            .build()
+            .expect("table");
+
+        // Case 1: target set so input & output are ~1.2× target (<= 1.5× soft
+        // ceiling). Must use 4 parallel scan/sort partitions into 1 writer and
+        // emit exactly 1 clean file with zero stub remainder.
+        let target_120 = total_input_bytes * 100 / 120;
+        let policy_single = test_policy(&table, target_120);
+        let mut plan_single = CompactionPlan::new(FileGroup::new(tasks.clone()), "main", 1);
+        plan_single.file_group.executor_parallelism = 4;
+        let attempt_single = Uuid::now_v7();
+        let observer_single = Arc::new(ForgeRewriteObserver::new());
+        let cancel_single = CancellationToken::new();
+        let (ctx_single, forge_single) = test_managed_context(
+            attempt_single,
+            &cancel_single,
+            Arc::clone(&observer_single) as Arc<dyn RewriteObserver>,
+            spill.path(),
+            128 * 1024 * 1024,
+        );
+        let metrics_single = Arc::new(VortexRewriteTestMetrics::default());
+        let outputs_single = rewrite_vortex_plan_inner(
+            VortexRewriteParams {
+                plan: &plan_single,
+                table: &table,
+                policy: &policy_single,
+                tenant,
+                attempt_id: attempt_single,
+                context: &ctx_single,
+                time_column: "ts",
+                bloom_columns: &[],
+            },
+            Some(Arc::clone(&metrics_single)),
+        )
+        .await
+        .expect("single-group rewrite succeeds");
+        assert_eq!(metrics_single.scan_partitions.load(Ordering::SeqCst), 4);
+        assert_eq!(metrics_single.writer_workers.load(Ordering::SeqCst), 1);
+        let sizes: Vec<u64> = outputs_single
+            .iter()
+            .map(DataFile::file_size_in_bytes)
+            .collect();
+        assert_eq!(
+            outputs_single.len(),
+            1,
+            "~1.2× target single-group rewrite must emit exactly 1 file with no stub (input={total_input_bytes}, target={target_120}, ceiling={}, outputs={sizes:?})",
+            target_120 * 3 / 2
+        );
+        assert!(
+            outputs_single[0].file_size_in_bytes() > target_120,
+            "single output ({}) should exceed 1.0× target ({target_120}) without rolling",
+            outputs_single[0].file_size_in_bytes()
+        );
+        assert!(
+            outputs_single[0].file_size_in_bytes() <= target_120 * 3 / 2,
+            "single output ({}) should stay within 1.5× soft ceiling ({})",
+            outputs_single[0].file_size_in_bytes(),
+            target_120 * 3 / 2
+        );
+        assert_eq!(forge_single.scratch().used(), 0);
+
+        // Case 2: input exceeding 1.5× target (target = input / 2) still rolls
+        // into multiple files cleanly.
+        let target_roll = total_input_bytes / 2;
+        let policy_roll = test_policy(&table, target_roll);
+        let mut plan_roll = CompactionPlan::new(FileGroup::new(tasks), "main", 1);
+        plan_roll.file_group.executor_parallelism = 4;
+        let attempt_roll = Uuid::now_v7();
+        let observer_roll = Arc::new(ForgeRewriteObserver::new());
+        let cancel_roll = CancellationToken::new();
+        let (ctx_roll, forge_roll) = test_managed_context(
+            attempt_roll,
+            &cancel_roll,
+            Arc::clone(&observer_roll) as Arc<dyn RewriteObserver>,
+            spill.path(),
+            128 * 1024 * 1024,
+        );
+        let outputs_roll = rewrite_vortex_plan(VortexRewriteParams {
+            plan: &plan_roll,
+            table: &table,
+            policy: &policy_roll,
+            tenant,
+            attempt_id: attempt_roll,
+            context: &ctx_roll,
+            time_column: "ts",
+            bloom_columns: &[],
+        })
+        .await
+        .expect("rolling rewrite above 1.5× ceiling succeeds");
+        assert!(
+            outputs_roll.len() >= 2,
+            "plan exceeding 1.5× target must roll into multiple files, got {}",
+            outputs_roll.len()
+        );
+        let total_rows: u64 = outputs_roll.iter().map(DataFile::record_count).sum();
+        assert_eq!(total_rows, (file_count * rows_per_file) as u64);
+        assert_eq!(forge_roll.scratch().used(), 0);
     }
 }

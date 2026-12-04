@@ -15,7 +15,7 @@ use iceberg::spec::{TableMetadata, TableProperties};
 use iceberg::table::Table;
 use iceberg_compaction_core::compaction::{CompactionPlan, CompactionPlanner};
 use iceberg_compaction_core::config::{
-    CompactionConfig, CompactionExecutionConfig, CompactionExecutionConfigBuilder,
+    BinPackConfig, CompactionConfig, CompactionExecutionConfig, CompactionExecutionConfigBuilder,
     CompactionPlanningConfig, FileGroupScope, FilesWithDeletesConfig, FullCompactionConfig,
     GroupFilters, GroupingStrategy, SmallFilesConfig,
 };
@@ -28,11 +28,16 @@ use crate::forge::compact::ForgeConfig;
 use crate::forge::error::ForgeError;
 use crate::forge::settings::ForgeCompactionType;
 
-/// `RisingWave`'s compactor runner `min_size_per_partition` default (1 GiB).
-const RUNNER_MIN_SIZE_PER_PARTITION: u64 = 1024 * 1024 * 1024;
-
-/// `RisingWave`'s compactor runner `max_file_count_per_partition` default.
-const RUNNER_MAX_FILE_COUNT_PER_PARTITION: usize = 32;
+/// Per-partition file-count divisor for `iceberg-compaction-core` parallelism
+/// sizing under `BinPack` grouping.
+///
+/// `iceberg-compaction-core` computes
+/// `input_parallelism = max(partition_by_size, ceil(files / max_file_count_per_partition)).min(max_input_parallelism)`,
+/// and for a target-sized `BinPack` group `partition_by_size` is `1`. Setting
+/// this to `1` lets each multi-file `BinPack` group scale its
+/// `recommended_executor_parallelism()` cleanly to
+/// `min(file_count, max_plan_parallelism)`.
+const BINPACK_MAX_FILE_COUNT_PER_PARTITION: usize = 1;
 
 /// `RisingWave`'s Iceberg sink `delete_files_count_threshold` default.
 const DELETE_FILES_COUNT_THRESHOLD: usize = 256;
@@ -256,22 +261,31 @@ impl ForgeTablePolicy {
         self
     }
 
-    /// Builds `RisingWave`'s planning configuration for one task type.
+    /// Derives the per-partition size floor so a target-sized `BinPack` group
+    /// scales its `recommended_executor_parallelism()` cleanly up to
+    /// [`Self::max_plan_parallelism`].
+    #[must_use]
+    fn min_size_per_partition(&self) -> u64 {
+        let divisor = u64::try_from(self.max_plan_parallelism)
+            .unwrap_or(u64::MAX)
+            .max(1);
+        (self.target_file_size_bytes / divisor).max(1)
+    }
+
+    /// Builds Forge's planning configuration for one task type.
     ///
-    /// Mirrors `build_task_planning_config`
-    /// (`iceberg_compactor_runner.rs:477-590` at e23ddf95) with its runner
-    /// defaults: 1 GiB minimum per partition, 32 files per partition,
-    /// heuristic output parallelism off, single grouping, and a delete-file
-    /// threshold of 256. The file target, small-file threshold, and per-plan
-    /// parallelism cap (`max_input_parallelism` / `max_output_parallelism`)
-    /// are this policy's. Copy-on-write plans `Full` over the whole table, as
-    /// `RisingWave` does for a copy-on-write sink.
+    /// Uses `GroupingStrategy::BinPack(BinPackConfig::new(target_file_size_bytes))`
+    /// across `Full`, `SmallFiles`, and `FilesWithDeletes` so large partitions
+    /// split into target-sized groups instead of one monolithic plan, and
+    /// derives `min_size_per_partition` from
+    /// `target_file_size_bytes / max_plan_parallelism` so each target-sized
+    /// group scales its `recommended_executor_parallelism()` up to
+    /// `max_plan_parallelism`. Copy-on-write plans `Full` over the whole table.
     ///
-    /// Forge departs from the runner in one place: an explicit `SmallFiles`
-    /// task keeps only groups of at least [`SMALL_FILES_MIN_GROUP_FILE_COUNT`]
-    /// files, so a lone staged file waits for a partner instead of being
-    /// rewritten into a copy of itself. `Auto`'s small-file candidate keeps the
-    /// upstream configuration.
+    /// An explicit `SmallFiles` task keeps only groups of at least
+    /// [`SMALL_FILES_MIN_GROUP_FILE_COUNT`] files, so a lone staged or
+    /// remainder file waits for a partner instead of being rewritten into a
+    /// copy of itself. `Auto`'s small-file candidate keeps no group filter.
     #[must_use]
     pub(crate) fn planning(
         &self,
@@ -287,12 +301,14 @@ impl ForgeTablePolicy {
             ForgeCompactionType::Full => {
                 ForgeTaskPlanning::Explicit(CompactionPlanningConfig::Full(FullCompactionConfig {
                     target_file_size_bytes: self.target_file_size_bytes,
-                    min_size_per_partition: RUNNER_MIN_SIZE_PER_PARTITION,
-                    max_file_count_per_partition: RUNNER_MAX_FILE_COUNT_PER_PARTITION,
+                    min_size_per_partition: self.min_size_per_partition(),
+                    max_file_count_per_partition: BINPACK_MAX_FILE_COUNT_PER_PARTITION,
                     max_input_parallelism: self.max_plan_parallelism,
                     max_output_parallelism: self.max_plan_parallelism,
                     enable_heuristic_output_parallelism: false,
-                    grouping_strategy: GroupingStrategy::Single,
+                    grouping_strategy: GroupingStrategy::BinPack(BinPackConfig::new(
+                        self.target_file_size_bytes,
+                    )),
                     file_group_scope: if copy_on_write {
                         FileGroupScope::Table
                     } else {
@@ -320,33 +336,37 @@ impl ForgeTablePolicy {
         }
     }
 
-    /// `RisingWave`'s `SmallFiles` configuration under this policy.
+    /// `SmallFiles` `BinPack` configuration under this policy.
     fn small_files(&self) -> SmallFilesConfig {
         SmallFilesConfig {
             target_file_size_bytes: self.target_file_size_bytes,
-            min_size_per_partition: RUNNER_MIN_SIZE_PER_PARTITION,
-            max_file_count_per_partition: RUNNER_MAX_FILE_COUNT_PER_PARTITION,
+            min_size_per_partition: self.min_size_per_partition(),
+            max_file_count_per_partition: BINPACK_MAX_FILE_COUNT_PER_PARTITION,
             max_input_parallelism: self.max_plan_parallelism,
             max_output_parallelism: self.max_plan_parallelism,
             enable_heuristic_output_parallelism: false,
             small_file_threshold_bytes: self.small_file_threshold_bytes,
-            grouping_strategy: GroupingStrategy::Single,
+            grouping_strategy: GroupingStrategy::BinPack(BinPackConfig::new(
+                self.target_file_size_bytes,
+            )),
             file_group_scope: FileGroupScope::Partition,
             max_file_sequence_number: None,
             group_filters: None,
         }
     }
 
-    /// `RisingWave`'s `FilesWithDelete` configuration under this policy.
+    /// `FilesWithDelete` `BinPack` configuration under this policy.
     fn files_with_deletes(&self) -> FilesWithDeletesConfig {
         FilesWithDeletesConfig {
             target_file_size_bytes: self.target_file_size_bytes,
-            min_size_per_partition: RUNNER_MIN_SIZE_PER_PARTITION,
-            max_file_count_per_partition: RUNNER_MAX_FILE_COUNT_PER_PARTITION,
+            min_size_per_partition: self.min_size_per_partition(),
+            max_file_count_per_partition: BINPACK_MAX_FILE_COUNT_PER_PARTITION,
             max_input_parallelism: self.max_plan_parallelism,
             max_output_parallelism: self.max_plan_parallelism,
             enable_heuristic_output_parallelism: false,
-            grouping_strategy: GroupingStrategy::Single,
+            grouping_strategy: GroupingStrategy::BinPack(BinPackConfig::new(
+                self.target_file_size_bytes,
+            )),
             file_group_scope: FileGroupScope::Partition,
             max_file_sequence_number: None,
             min_delete_file_count_threshold: DELETE_FILES_COUNT_THRESHOLD,
@@ -614,8 +634,8 @@ mod tests {
             .iter()
             .any(|(key, _)| *key == FILE_TARGET_PROPERTY)
         {
-            // Creation stores the 1 GiB compiled deployment default.
-            properties.push((FILE_TARGET_PROPERTY, "1073741824"));
+            // Creation stores the 2 GiB compiled deployment default.
+            properties.push((FILE_TARGET_PROPERTY, "2147483648"));
         }
         metadata_declaring(properties)
     }
@@ -676,7 +696,7 @@ mod tests {
     /// reusing one term for both, would change the selection boundary and the
     /// file geometry without any operator asking for it. The file target is
     /// the one the definition stores — creation resolved an omitted one to
-    /// the deployment default, 1 GiB unless the operator moved it — so moving
+    /// the deployment default, 2 GiB unless the operator moved it — so moving
     /// the deployment default later changes nothing; a definition storing none
     /// is refused. An undeclared row-group target is the Iceberg default.
     ///
@@ -743,7 +763,7 @@ mod tests {
 
         let unset = ForgeTablePolicy::extract(&metadata_with(Vec::new()), &limits())
             .expect("a creation-resolved target is admissible");
-        assert_eq!(unset.target_file_size_bytes, 1024 * 1024 * 1024);
+        assert_eq!(unset.target_file_size_bytes, 2 * 1024 * 1024 * 1024);
         assert_eq!(unset.row_group_target_bytes, 128 * 1024 * 1024);
         let moved = ForgeConfig {
             default_target_file_size_bytes: 256 * 1024 * 1024,
@@ -786,6 +806,11 @@ mod tests {
         assert_eq!(full.file_group_scope, FileGroupScope::Partition);
         assert_eq!(full.max_input_parallelism, policy.max_plan_parallelism);
         assert_eq!(full.max_output_parallelism, policy.max_plan_parallelism);
+        assert_eq!(full.min_size_per_partition, policy.min_size_per_partition());
+        assert_eq!(
+            full.grouping_strategy,
+            GroupingStrategy::BinPack(BinPackConfig::new(policy.target_file_size_bytes))
+        );
         assert!(!full.enable_heuristic_output_parallelism);
         for requested in [
             ForgeCompactionType::Auto,
@@ -808,6 +833,19 @@ mod tests {
         assert_eq!(
             deletes.min_delete_file_count_threshold,
             DELETE_FILES_COUNT_THRESHOLD
+        );
+        assert_eq!(
+            deletes.grouping_strategy,
+            GroupingStrategy::BinPack(BinPackConfig::new(policy.target_file_size_bytes))
+        );
+        let ForgeTaskPlanning::Explicit(CompactionPlanningConfig::SmallFiles(small)) =
+            policy.planning(ForgeCompactionType::SmallFiles, false)
+        else {
+            panic!("small-files planning is explicit");
+        };
+        assert_eq!(
+            small.grouping_strategy,
+            GroupingStrategy::BinPack(BinPackConfig::new(policy.target_file_size_bytes))
         );
         assert!(matches!(
             policy.planning(ForgeCompactionType::Auto, false),
@@ -936,9 +974,9 @@ mod tests {
 
     /// The small-file threshold is 75% of the table's resolved file target.
     ///
-    /// At the 1 GiB deployment default that is 768 MiB, which selects a
-    /// 512 MiB staged file and never a merged output that reached the target.
-    /// A declared target moves the threshold with it.
+    /// At the 2 GiB deployment default that is 1.5 GiB (1536 MiB), which
+    /// selects a 512 MiB staged file and never a merged output that reached
+    /// the target. A declared target moves the threshold with it.
     ///
     /// # Panics
     /// Panics when a default or declared target derives the wrong threshold.
@@ -947,8 +985,8 @@ mod tests {
         let defaulted =
             ForgeTablePolicy::extract(&metadata_with(Vec::new()), &ForgeConfig::default())
                 .expect("default geometry is admissible");
-        assert_eq!(defaulted.target_file_size_bytes, 1024 * 1024 * 1024);
-        assert_eq!(defaulted.small_file_threshold_bytes, 768 * 1024 * 1024);
+        assert_eq!(defaulted.target_file_size_bytes, 2 * 1024 * 1024 * 1024);
+        assert_eq!(defaulted.small_file_threshold_bytes, 1536 * 1024 * 1024);
 
         let declared = ForgeTablePolicy::extract(
             &metadata_with(vec![(FILE_TARGET_PROPERTY, "268435456")]),
@@ -1082,9 +1120,10 @@ mod tests {
             .collect()
     }
 
-    /// Two-level dynamic sizing scales a 100-file / 16 GiB rewrite plan with
-    /// pod vCPUs (16 on 16-vCPU, 4 on 4-vCPU, 1 on 1-vCPU) and preserves the
-    /// worker queue admission invariant when a worker has a narrower budget.
+    /// Two-level dynamic sizing scales `BinPack` groups with pod vCPUs
+    /// (`(effective_cpu / 2).clamp(1, 8)`: 8 on 16-vCPU, 2 on 4-vCPU, 1 on
+    /// 1-vCPU) and preserves the worker queue admission invariant when a
+    /// worker has a narrower budget.
     ///
     /// # Panics
     ///
@@ -1092,7 +1131,7 @@ mod tests {
     /// than expected for any pod size or when a bounded plan is refused by the
     /// worker admission queue.
     #[test]
-    fn dynamic_parallelism_scales_100_file_16_gib_plan_and_respects_worker_admission() {
+    fn dynamic_parallelism_scales_binpack_groups_and_respects_worker_admission() {
         use crate::forge::managed::queue::{
             ForgeCompactionQueue, ForgePlanAdmission, ForgePushResult,
         };
@@ -1113,11 +1152,14 @@ mod tests {
             Err(ForgeError::InvalidConfig { .. })
         ));
 
-        for (effective_cpu, expected_parallelism) in [(16_usize, 16_usize), (4, 4), (1, 1)] {
+        for (effective_cpu, expected_parallelism) in [(16_usize, 8_usize), (4, 2), (1, 1)] {
             let max_plan_parallelism = ForgeConfig::default_max_plan_parallelism(effective_cpu);
-            let worker_max_parallelism = u32::try_from(effective_cpu * 12)
+            let worker_max_parallelism = u32::try_from(effective_cpu)
                 .expect("worker parallelism fits u32")
                 .max(1);
+            let pending_budget = u32::try_from(effective_cpu.saturating_mul(16).max(64))
+                .expect("pending budget fits u32")
+                .max(worker_max_parallelism);
             let config = ForgeConfig {
                 max_plan_parallelism,
                 ..ForgeConfig::default()
@@ -1137,51 +1179,50 @@ mod tests {
                     PlanStrategy::from(&planning_config),
                     &planning_config,
                 )
-                .expect("100-file / 16 GiB grouping succeeds");
-                assert_eq!(
-                    groups.len(),
-                    1,
-                    "unpartitioned 100-file table forms one group"
+                .expect("100-file / 16 GiB BinPack grouping succeeds");
+                assert!(
+                    groups.len() >= 8,
+                    "16 GiB at 2 GiB BinPack target must split into ~8 groups, got {}",
+                    groups.len()
                 );
-                let plan = CompactionPlan::new(
-                    groups.into_iter().next().expect("one group"),
-                    "main".to_owned(),
-                    1,
-                );
-                assert_eq!(
-                    plan.recommended_executor_parallelism(),
-                    expected_parallelism,
-                    "{compaction_type:?} on {effective_cpu}-vCPU pod must recommend {expected_parallelism}"
-                );
-                assert_eq!(
-                    plan.recommended_output_parallelism(),
-                    expected_parallelism,
-                    "{compaction_type:?} output parallelism on {effective_cpu}-vCPU pod"
-                );
-                let mut queue =
-                    ForgeCompactionQueue::new(worker_max_parallelism, worker_max_parallelism * 4);
-                let required = u32::try_from(plan.recommended_executor_parallelism())
-                    .expect("parallelism fits u32");
-                assert_eq!(
-                    queue.push(
-                        ForgePlanAdmission {
-                            task_id: uuid::Uuid::nil(),
-                            plan_index: 0,
-                            required_parallelism: required,
-                        },
-                        None,
-                    ),
-                    ForgePushResult::Added,
-                    "planned group must always fit the worker admission queue"
-                );
+                let mut queue = ForgeCompactionQueue::new(worker_max_parallelism, pending_budget);
+                for (plan_index, group) in groups.into_iter().enumerate() {
+                    let group_bytes: u64 = group.data_files.iter().map(|t| t.length).sum();
+                    let plan = CompactionPlan::new(group, "main".to_owned(), 1);
+                    if group_bytes >= policy.target_file_size_bytes * 7 / 8 {
+                        assert_eq!(
+                            plan.recommended_executor_parallelism(),
+                            expected_parallelism,
+                            "{compaction_type:?} full BinPack group on {effective_cpu}-vCPU pod must recommend {expected_parallelism}"
+                        );
+                    }
+                    assert!(
+                        plan.recommended_executor_parallelism() <= expected_parallelism,
+                        "no group may exceed per-plan cap {expected_parallelism}"
+                    );
+                    let required = u32::try_from(plan.recommended_executor_parallelism())
+                        .expect("parallelism fits u32");
+                    assert_eq!(
+                        queue.push(
+                            ForgePlanAdmission {
+                                task_id: uuid::Uuid::nil(),
+                                plan_index,
+                                required_parallelism: required,
+                            },
+                            None,
+                        ),
+                        ForgePushResult::Added,
+                        "planned group must always fit the worker admission queue"
+                    );
+                }
             }
         }
 
-        // Admission invariant: even when ForgeConfig allows 16, a worker with a
+        // Admission invariant: even when ForgeConfig allows 8, a worker with a
         // narrower max_task_parallelism (1, 3, or 4) caps planning so the queue
         // never rejects the plan as RejectedTooLarge.
         let wide_config = ForgeConfig {
-            max_plan_parallelism: 16,
+            max_plan_parallelism: 8,
             ..ForgeConfig::default()
         };
         for worker_max in [1_u32, 3, 4] {
@@ -1200,7 +1241,7 @@ mod tests {
             )
             .expect("bounded grouping succeeds");
             let plan = CompactionPlan::new(
-                groups.into_iter().next().expect("one group"),
+                groups.into_iter().next().expect("at least one group"),
                 "main".to_owned(),
                 1,
             );
@@ -1226,5 +1267,116 @@ mod tests {
                 "worker-bounded plan must never be RejectedTooLarge"
             );
         }
+    }
+
+    /// `BinPack` packs a 13 GiB / 228-file partition into ~7 target-sized plans
+    /// (~2 GiB each, at most 1 remainder group), and on a 16-vCPU pod
+    /// (`max_task_parallelism = 16`, `max_plan_parallelism = 8`) each ~2 GiB
+    /// plan requests `recommended_executor_parallelism() = 8` so
+    /// [`ForgeCompactionQueue`] admits at most 2 concurrent plans
+    /// (`2 × 8 = 16`) while holding the remaining plans in pending.
+    ///
+    /// # Panics
+    ///
+    /// Panics when `BinPack` group counts, per-plan parallelism, or queue
+    /// admission bounds deviate from the production 16-vCPU sizing invariants.
+    #[test]
+    fn binpack_13_gib_partition_and_16_vcpu_queue_admits_at_most_two_concurrent_plans() {
+        use crate::forge::managed::queue::{
+            ForgeCompactionQueue, ForgePlanAdmission, ForgePushResult,
+        };
+
+        const THIRTEEN_GIB: u64 = 13 * 1024 * 1024 * 1024;
+        const TWO_GIB: u64 = 2 * 1024 * 1024 * 1024;
+
+        let metadata = metadata_with(Vec::new());
+        let tasks = synthetic_scan_tasks(&metadata, 228, THIRTEEN_GIB);
+
+        let effective_cpu = 16_usize;
+        let max_plan_parallelism = ForgeConfig::default_max_plan_parallelism(effective_cpu);
+        assert_eq!(max_plan_parallelism, 8);
+
+        let worker_max_parallelism = 16_u32;
+        let pending_budget = u32::try_from((effective_cpu * 16).max(64)).expect("fits u32");
+        assert_eq!(pending_budget, 256);
+
+        let config = ForgeConfig {
+            max_plan_parallelism,
+            ..ForgeConfig::default()
+        };
+        let policy = ForgeTablePolicy::extract(&metadata, &config)
+            .expect("16-vCPU geometry is admissible")
+            .with_max_plan_parallelism(worker_max_parallelism as usize);
+        assert_eq!(policy.target_file_size_bytes, TWO_GIB);
+        assert_eq!(policy.min_size_per_partition(), TWO_GIB / 8);
+
+        let ForgeTaskPlanning::Explicit(planning_config) =
+            policy.planning(ForgeCompactionType::SmallFiles, false)
+        else {
+            panic!("small-files planning must be explicit");
+        };
+        let groups = FileSelector::group_tasks_with_strategy(
+            tasks,
+            PlanStrategy::from(&planning_config),
+            &planning_config,
+        )
+        .expect("13 GiB / 228-file BinPack grouping succeeds");
+
+        assert!(
+            (6..=8).contains(&groups.len()),
+            "13 GiB at 2 GiB BinPack target should form ~7 plans, got {}",
+            groups.len()
+        );
+        let remainder_groups = groups
+            .iter()
+            .filter(|g| g.data_files.iter().map(|t| t.length).sum::<u64>() < TWO_GIB * 7 / 8)
+            .count();
+        assert!(
+            remainder_groups <= 1,
+            "at most 1 remainder group expected, got {remainder_groups}"
+        );
+
+        let mut queue = ForgeCompactionQueue::new(worker_max_parallelism, pending_budget);
+        let plans: Vec<CompactionPlan> = groups
+            .into_iter()
+            .map(|group| CompactionPlan::new(group, "main".to_owned(), 1))
+            .collect();
+
+        for (plan_index, plan) in plans.iter().enumerate() {
+            let group_bytes: u64 = plan.file_group.data_files.iter().map(|t| t.length).sum();
+            if group_bytes >= TWO_GIB * 7 / 8 {
+                assert_eq!(
+                    plan.recommended_executor_parallelism(),
+                    8,
+                    "each ~2 GiB BinPack plan must request 8 cores on a 16-vCPU pod"
+                );
+            }
+            assert_eq!(
+                queue.push(
+                    ForgePlanAdmission {
+                        task_id: uuid::Uuid::nil(),
+                        plan_index,
+                        required_parallelism: u32::try_from(
+                            plan.recommended_executor_parallelism()
+                        )
+                        .expect("fits u32"),
+                    },
+                    None,
+                ),
+                ForgePushResult::Added,
+                "every BinPack plan must fit in the pending queue"
+            );
+        }
+
+        let mut admitted = 0_usize;
+        while queue.pop().is_some() {
+            admitted += 1;
+        }
+        assert_eq!(
+            admitted, 2,
+            "16-vCPU queue with 8-core plans must admit at most 2 concurrent plans"
+        );
+        assert_eq!(queue.running_parallelism_sum(), 16);
+        assert_eq!(queue.waiting_plan_count(), plans.len() - 2);
     }
 }

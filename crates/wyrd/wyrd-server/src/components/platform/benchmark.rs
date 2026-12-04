@@ -345,9 +345,15 @@ async fn enable_compaction(
     }))
 }
 
-/// Immediately wakes the local Forge leader after compaction is enabled on a
-/// benchmark table so compaction starts without waiting for the cold-table
-/// sweep interval.
+/// Best-effort scheduling input to the local Forge leader after compaction is
+/// enabled on a benchmark table.
+///
+/// Records one pending commit notice with the updated table properties so
+/// compaction is evaluated against the configured snapshot threshold or
+/// interval without waiting for another write. Skips delivery when this node
+/// has no Forge handle, does not hold the leader term, or the table has no
+/// current snapshot; invalid settings or refused notices are logged as
+/// warnings and do not fail the already-committed property update.
 fn notify_forge_compaction_enabled(
     state: &AppState,
     tenant: DataTenantId,

@@ -43,8 +43,12 @@ pub struct BifrostStorageConfig {
     /// which for an Oracle-serving node is a share of managed memory and for
     /// every other node is nothing at all.
     pub metadata_cache_bytes: Option<u64>,
-    /// Charged-byte ceiling for cached Parquet byte ranges, resolved exactly
-    /// as `metadata_cache_bytes` is.
+    /// Charged-byte ceiling for cached object-store byte ranges and segments.
+    ///
+    /// Resolves with the same `managed_bytes / 20` default share and
+    /// `managed_bytes / 8` ceiling as `metadata_cache_bytes`, but caps at
+    /// `2 GiB` (`32 MiB..=2 GiB` derived, `1 MiB..=2 GiB` explicit) so large
+    /// Oracle pods retain full-scan working sets without raising metadata caps.
     pub data_cache_bytes: Option<u64>,
 }
 
@@ -297,7 +301,6 @@ mod tests {
             pod_32gib / 20,
             "byte-range cache scales to a twentieth (~1.55GiB) on 32GiB nodes"
         );
-        assert!(medium.data_cache_bytes() <= pod_32gib / 8);
 
         let huge =
             BifrostStoragePolicy::resolve(BifrostStorageConfig::default(), 512 * 1024 * MIB, true)

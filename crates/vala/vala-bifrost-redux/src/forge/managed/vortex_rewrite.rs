@@ -356,7 +356,11 @@ async fn rewrite_vortex_plan_inner(
             .store(writer_parallelism, Ordering::Relaxed);
     }
 
-    let session_config = SessionConfig::new().with_target_partitions(scan_partitions);
+    let mut session_config = SessionConfig::new().with_target_partitions(scan_partitions);
+    // Compress external sort spills with LZ4 frame so wide-table compactions
+    // avoid saturating NVMe bandwidth with uncompressed Arrow IPC runs.
+    session_config.options_mut().execution.spill_compression =
+        datafusion::config::SpillCompression::Lz4Frame;
     let session_ctx = SessionContext::new_with_config_rt(session_config, Arc::clone(&runtime_env));
 
     let local_cancel = params.context.cancellation().child_token();

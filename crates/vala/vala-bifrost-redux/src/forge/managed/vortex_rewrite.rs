@@ -30,9 +30,10 @@
 use std::collections::HashMap;
 use std::fmt;
 use std::io::Write;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
 
+use super::variant_combine::{CombinedVariantLayout, variant_field_paths};
 use arrow::array::{Array as _, ArrayRef, AsArray as _, Int64Array, RecordBatch, new_null_array};
 use arrow::compute::SortOptions;
 use arrow::datatypes::{DataType, Field, Int64Type, Schema, SchemaRef};
@@ -70,7 +71,6 @@ use iceberg::table::Table;
 use iceberg::writer::file_writer::rolling_writer::{
     RollingCloseReason, RollingWriterEvent, RollingWriterObserver as _,
 };
-use iceberg::writer::file_writer::variant_shredding::{VariantLayout, VariantSampler};
 use iceberg_compaction_core::compaction::CompactionPlan;
 use iceberg_compaction_core::managed::{
     AttemptId, ManagedExecutionContext, RewriteEvent, RollingObserverBridge,
@@ -446,14 +446,57 @@ async fn rewrite_vortex_plan_inner(
     let forge_root = crate::catalog::layout::forge_data_root(params.table.metadata().location());
     let writer_uuid = Uuid::new_v4();
     let next_local_ordinal = Arc::new(AtomicU64::new(0));
-    let needs_variant_shredding = !VariantSampler::new(
-        &physical_schema,
-        crate::parquet::BIFROST_VARIANT_SHREDDING,
-        0,
-        &[],
-    )
-    .is_inert();
-    let shared_variant_layout: Arc<Mutex<Option<VariantLayout>>> = Arc::new(Mutex::new(None));
+    let variant_layout = Arc::new(
+        if variant_field_paths(physical_schema.fields()).is_empty() {
+            CombinedVariantLayout::default()
+        } else {
+            let session = bifrost_session(laned_vortex_runtime());
+            let mut opened = Vec::with_capacity(params.plan.file_group.data_files.len());
+            for task in &params.plan.file_group.data_files {
+                let input = params
+                    .table
+                    .file_io()
+                    .new_input(&task.data_file_path)
+                    .map_err(ForgeError::Catalog)?;
+                let file_size = if task.length > 0 {
+                    task.length
+                } else {
+                    input.metadata().await.map_err(ForgeError::Catalog)?.size
+                };
+                let reader: Arc<dyn FileRead> =
+                    Arc::from(input.reader().await.map_err(ForgeError::Catalog)?);
+                let read_at: Arc<dyn VortexReadAt> = Arc::new(FileIoReadAt {
+                    reader,
+                    size: file_size,
+                    uri: Arc::from(task.data_file_path.as_str()),
+                });
+                let vxf = session
+                    .open_options()
+                    .with_file_size(file_size)
+                    .include_metadata()
+                    .open_read(read_at)
+                    .await
+                    .map_err(|error| {
+                        catalog_unexpected(format!(
+                            "open source Vortex footer for Variant layout combine: {error}"
+                        ))
+                    })?;
+                opened.push(vxf);
+            }
+            CombinedVariantLayout::combine_vortex_sources(
+                &physical_schema,
+                &opened,
+                &session,
+                &crate::parquet::BIFROST_VARIANT_SHREDDING,
+            )
+            .await
+            .map_err(|error| {
+                catalog_unexpected(format!(
+                    "combine Forge Vortex source Variant layouts: {error}"
+                ))
+            })?
+        },
+    );
 
     let writer_row_block_size = (params.policy.row_group_target_bytes
         < SMALL_TARGET_THRESHOLD_BYTES
@@ -477,7 +520,6 @@ async fn rewrite_vortex_plan_inner(
         };
         let worker_cfg = VortexWriterWorkerConfig {
             disk_manager: Arc::clone(&runtime_env.disk_manager),
-            physical_schema: Arc::clone(&physical_schema),
             iceberg_schema: Arc::clone(&current_schema),
             partition_spec: Arc::clone(&output_partition_spec),
             partition_splitter,
@@ -498,8 +540,7 @@ async fn rewrite_vortex_plan_inner(
             bloom_columns: params.bloom_columns.to_vec(),
             tenant: params.tenant,
             cancel: local_cancel.clone(),
-            needs_variant_shredding,
-            shared_variant_layout: Arc::clone(&shared_variant_layout),
+            variant_layout: Arc::clone(&variant_layout),
             #[cfg(test)]
             test_metrics: test_metrics.clone(),
         };
@@ -556,8 +597,6 @@ async fn rewrite_vortex_plan_inner(
 struct VortexWriterWorkerConfig {
     /// Governed spill disk manager for temporary `.vortex` outputs.
     disk_manager: Arc<DiskManager>,
-    /// Internal physical Arrow schema emitted by the sort/scan stream.
-    physical_schema: SchemaRef,
     /// Current Iceberg schema used to format partition directory segments.
     iceberg_schema: iceberg::spec::SchemaRef,
     /// Target Iceberg partition specification.
@@ -599,10 +638,8 @@ struct VortexWriterWorkerConfig {
     tenant: DataTenantId,
     /// Plan-wide cooperative cancellation token.
     cancel: CancellationToken,
-    /// Whether the target schema carries at least one Variant column to shred.
-    needs_variant_shredding: bool,
-    /// Shared sampled Variant shredding layout across all workers in the plan.
-    shared_variant_layout: Arc<Mutex<Option<VariantLayout>>>,
+    /// Combined Variant shredding layout derived from all source Vortex footers.
+    variant_layout: Arc<CombinedVariantLayout>,
     /// Optional test-owned per-rewrite metrics for active/peak open writers.
     #[cfg(test)]
     test_metrics: Option<Arc<VortexRewriteTestMetrics>>,
@@ -643,7 +680,6 @@ async fn run_vortex_writer_worker(
     let writer_task = tokio::task::spawn_blocking(move || {
         let mut touch_seq: u64 = 0;
         let mut open_writers: HashMap<Struct, OpenVortexOutput> = HashMap::new();
-        let mut local_variant_layout: Option<VariantLayout> = None;
 
         #[cfg(test)]
         let decrement_open = |metrics: &Option<Arc<VortexRewriteTestMetrics>>, count: usize| {
@@ -701,35 +737,6 @@ async fn run_vortex_writer_worker(
                 decrement_open(&cfg.test_metrics, open_writers.len());
                 return;
             }
-            if cfg.needs_variant_shredding && local_variant_layout.is_none() {
-                let mut guard = cfg
-                    .shared_variant_layout
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                if let Some(existing) = guard.as_ref() {
-                    local_variant_layout = Some(existing.clone());
-                } else {
-                    let mut sampler = VariantSampler::new(
-                        &cfg.physical_schema,
-                        crate::parquet::BIFROST_VARIANT_SHREDDING,
-                        cfg.writer_uuid.as_u64_pair().0,
-                        &[batch.num_rows()],
-                    );
-                    let strata = vec![0_usize; batch.num_rows()];
-                    if let Err(error) = sampler.offer(&batch, &strata, 0) {
-                        drop(guard);
-                        #[cfg(test)]
-                        decrement_open(&cfg.test_metrics, open_writers.len());
-                        let _ = sealed_tx.blocking_send(Err(catalog_unexpected(format!(
-                            "sample Forge Vortex variant layout: {error}"
-                        ))));
-                        return;
-                    }
-                    let layout = sampler.layout();
-                    *guard = Some(layout.clone());
-                    local_variant_layout = Some(layout);
-                }
-            }
 
             let mut offset = 0_usize;
             while offset < batch.num_rows() {
@@ -771,8 +778,10 @@ async fn run_vortex_writer_worker(
                     if part_slice.num_rows() == 0 {
                         continue;
                     }
-                    let slice = match &local_variant_layout {
-                        Some(layout) => match layout.shred(&part_slice) {
+                    let slice = if cfg.variant_layout.is_unshredded() {
+                        part_slice
+                    } else {
+                        match cfg.variant_layout.shred(&part_slice) {
                             Ok(shredded) => shredded,
                             Err(error) => {
                                 #[cfg(test)]
@@ -782,8 +791,7 @@ async fn run_vortex_writer_worker(
                                 ))));
                                 return;
                             }
-                        },
-                        None => part_slice,
+                        }
                     };
                     let slice_schema = slice.schema();
                     let slice_bytes = slice.get_array_memory_size() as u64;
@@ -1455,6 +1463,8 @@ async fn upload_sealed_vortex(
 
     let base_df = iceberg_data_file(target_schema, &footer, &output_path, uploaded_bytes)
         .map_err(|error| catalog_unexpected(format!("build Vortex Iceberg DataFile: {error}")))?;
+    crate::parquet::variant_residual::VariantWriter::Forge
+        .record(crate::vortex::evidence::variant_residual_share(&footer));
 
     let mut builder = DataFileBuilder::default();
     builder

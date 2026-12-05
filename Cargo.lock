@@ -2361,7 +2361,7 @@ checksum = "4583a4551df46e2792f82ceeac45e850d2e2d5debba0b91f102385cda5b11f06"
 [[package]]
 name = "datafusion"
 version = "56.0.0"
-source = "git+file:///home/thorrester/Documents/GitHub/datafusion?rev=005c5051e6ccc62b4c3c594c7fbb778530e7922e#005c5051e6ccc62b4c3c594c7fbb778530e7922e"
+source = "git+file:///home/thorrester/Documents/GitHub/datafusion?rev=7e2d21ae71816e3cf283c973cc9c9141e3c342c6#7e2d21ae71816e3cf283c973cc9c9141e3c342c6"
 dependencies = [
  "arrow",
  "arrow-schema",
@@ -2414,7 +2414,7 @@ dependencies = [
 [[package]]
 name = "datafusion-catalog"
 version = "56.0.0"
-source = "git+file:///home/thorrester/Documents/GitHub/datafusion?rev=005c5051e6ccc62b4c3c594c7fbb778530e7922e#005c5051e6ccc62b4c3c594c7fbb778530e7922e"
+source = "git+file:///home/thorrester/Documents/GitHub/datafusion?rev=7e2d21ae71816e3cf283c973cc9c9141e3c342c6#7e2d21ae71816e3cf283c973cc9c9141e3c342c6"
 dependencies = [
  "arrow",
  "async-trait",
@@ -2438,7 +2438,7 @@ dependencies = [
 [[package]]
 name = "datafusion-catalog-listing"
 version = "56.0.0"
-source = "git+file:///home/thorrester/Documents/GitHub/datafusion?rev=005c5051e6ccc62b4c3c594c7fbb778530e7922e#005c5051e6ccc62b4c3c594c7fbb778530e7922e"
+source = "git+file:///home/thorrester/Documents/GitHub/datafusion?rev=7e2d21ae71816e3cf283c973cc9c9141e3c342c6#7e2d21ae71816e3cf283c973cc9c9141e3c342c6"
 dependencies = [
  "arrow",
  "async-trait",
@@ -2461,7 +2461,7 @@ dependencies = [
 [[package]]
 name = "datafusion-common"
 version = "56.0.0"
-source = "git+file:///home/thorrester/Documents/GitHub/datafusion?rev=005c5051e6ccc62b4c3c594c7fbb778530e7922e#005c5051e6ccc62b4c3c594c7fbb778530e7922e"
+source = "git+file:///home/thorrester/Documents/GitHub/datafusion?rev=7e2d21ae71816e3cf283c973cc9c9141e3c342c6#7e2d21ae71816e3cf283c973cc9c9141e3c342c6"
 dependencies = [
  "arrow",
  "arrow-ipc",
@@ -2488,7 +2488,7 @@ dependencies = [
 [[package]]
 name = "datafusion-common-runtime"
 version = "56.0.0"
-source = "git+file:///home/thorrester/Documents/GitHub/datafusion?rev=005c5051e6ccc62b4c3c594c7fbb778530e7922e#005c5051e6ccc62b4c3c594c7fbb778530e7922e"
+source = "git+file:///home/thorrester/Documents/GitHub/datafusion?rev=7e2d21ae71816e3cf283c973cc9c9141e3c342c6#7e2d21ae71816e3cf283c973cc9c9141e3c342c6"
 dependencies = [
  "futures",
  "log",
@@ -2498,7 +2498,7 @@ dependencies = [
 [[package]]
 name = "datafusion-datasource"
 version = "56.0.0"
-source = "git+file:///home/thorrester/Documents/GitHub/datafusion?rev=005c5051e6ccc62b4c3c594c7fbb778530e7922e#005c5051e6ccc62b4c3c594c7fbb778530e7922e"
+source = "git+file:///home/thorrester/Documents/GitHub/datafusion?rev=7e2d21ae71816e3cf283c973cc9c9141e3c342c6#7e2d21ae71816e3cf283c973cc9c9141e3c342c6"
 dependencies = [
  "arrow",
  "async-compression",
@@ -2535,7 +2535,7 @@ dependencies = [
 [[package]]
 name = "datafusion-datasource-arrow"
 version = "56.0.0"
-source = "git+file:///home/thorrester/Documents/GitHub/datafusion?rev=005c5051e6ccc62b4c3c594c7fbb778530e7922e#005c5051e6ccc62b4c3c594c7fbb778530e7922e"
+source = "git+file:///home/thorrester/Documents/GitHub/datafusion?rev=7e2d21ae71816e3cf283c973cc9c9141e3c342c6#7e2d21ae71816e3cf283c973cc9c9141e3c342c6"
 dependencies = [
  "arrow",
  "arrow-ipc",
@@ -2559,7 +2559,7 @@ dependencies = [
 [[package]]
 name = "datafusion-datasource-csv"
 version = "56.0.0"
-source = "git+file:///home/thorrester/Documents/GitHub/datafusion?rev=005c5051e6ccc62b4c3c594c7fbb778530e7922e#005c5051e6ccc62b4c3c594c7fbb778530e7922e"
+source = "git+file:///home/thorrester/Documents/GitHub/datafusion?rev=7e2d21ae71816e3cf283c973cc9c9141e3c342c6#7e2d21ae71816e3cf283c973cc9c9141e3c342c6"
 dependencies = [
  "arrow",
  "async-trait",
@@ -2582,7 +2582,7 @@ dependencies = [
 [[package]]
 name = "datafusion-datasource-json"
 version = "56.0.0"
-source = "git+file:///home/thorrester/Documents/GitHub/datafusion?rev=005c5051e6ccc62b4c3c594c7fbb778530e7922e#005c5051e6ccc62b4c3c594c7fbb778530e7922e"
+source = "git+file:///home/thorrester/Documents/GitHub/datafusion?rev=7e2d21ae71816e3cf283c973cc9c9141e3c342c6#7e2d21ae71816e3cf283c973cc9c9141e3c342c6"
 dependencies = [
  "arrow",
  "async-trait",
@@ -2605,7 +2605,7 @@ dependencies = [
 [[package]]
 name = "datafusion-datasource-parquet"
 version = "56.0.0"
-source = "git+file:///home/thorrester/Documents/GitHub/datafusion?rev=005c5051e6ccc62b4c3c594c7fbb778530e7922e#005c5051e6ccc62b4c3c594c7fbb778530e7922e"
+source = "git+file:///home/thorrester/Documents/GitHub/datafusion?rev=7e2d21ae71816e3cf283c973cc9c9141e3c342c6#7e2d21ae71816e3cf283c973cc9c9141e3c342c6"
 dependencies = [
  "arrow",
  "arrow-schema",
@@ -2674,12 +2674,12 @@ dependencies = [
 [[package]]
 name = "datafusion-doc"
 version = "56.0.0"
-source = "git+file:///home/thorrester/Documents/GitHub/datafusion?rev=005c5051e6ccc62b4c3c594c7fbb778530e7922e#005c5051e6ccc62b4c3c594c7fbb778530e7922e"
+source = "git+file:///home/thorrester/Documents/GitHub/datafusion?rev=7e2d21ae71816e3cf283c973cc9c9141e3c342c6#7e2d21ae71816e3cf283c973cc9c9141e3c342c6"
 
 [[package]]
 name = "datafusion-execution"
 version = "56.0.0"
-source = "git+file:///home/thorrester/Documents/GitHub/datafusion?rev=005c5051e6ccc62b4c3c594c7fbb778530e7922e#005c5051e6ccc62b4c3c594c7fbb778530e7922e"
+source = "git+file:///home/thorrester/Documents/GitHub/datafusion?rev=7e2d21ae71816e3cf283c973cc9c9141e3c342c6#7e2d21ae71816e3cf283c973cc9c9141e3c342c6"
 dependencies = [
  "arrow",
  "arrow-buffer",
@@ -2704,7 +2704,7 @@ dependencies = [
 [[package]]
 name = "datafusion-expr"
 version = "56.0.0"
-source = "git+file:///home/thorrester/Documents/GitHub/datafusion?rev=005c5051e6ccc62b4c3c594c7fbb778530e7922e#005c5051e6ccc62b4c3c594c7fbb778530e7922e"
+source = "git+file:///home/thorrester/Documents/GitHub/datafusion?rev=7e2d21ae71816e3cf283c973cc9c9141e3c342c6#7e2d21ae71816e3cf283c973cc9c9141e3c342c6"
 dependencies = [
  "arrow",
  "arrow-schema",
@@ -2729,7 +2729,7 @@ dependencies = [
 [[package]]
 name = "datafusion-expr-common"
 version = "56.0.0"
-source = "git+file:///home/thorrester/Documents/GitHub/datafusion?rev=005c5051e6ccc62b4c3c594c7fbb778530e7922e#005c5051e6ccc62b4c3c594c7fbb778530e7922e"
+source = "git+file:///home/thorrester/Documents/GitHub/datafusion?rev=7e2d21ae71816e3cf283c973cc9c9141e3c342c6#7e2d21ae71816e3cf283c973cc9c9141e3c342c6"
 dependencies = [
  "arrow",
  "datafusion-common",
@@ -2740,7 +2740,7 @@ dependencies = [
 [[package]]
 name = "datafusion-functions"
 version = "56.0.0"
-source = "git+file:///home/thorrester/Documents/GitHub/datafusion?rev=005c5051e6ccc62b4c3c594c7fbb778530e7922e#005c5051e6ccc62b4c3c594c7fbb778530e7922e"
+source = "git+file:///home/thorrester/Documents/GitHub/datafusion?rev=7e2d21ae71816e3cf283c973cc9c9141e3c342c6#7e2d21ae71816e3cf283c973cc9c9141e3c342c6"
 dependencies = [
  "arrow",
  "arrow-buffer",
@@ -2772,7 +2772,7 @@ dependencies = [
 [[package]]
 name = "datafusion-functions-aggregate"
 version = "56.0.0"
-source = "git+file:///home/thorrester/Documents/GitHub/datafusion?rev=005c5051e6ccc62b4c3c594c7fbb778530e7922e#005c5051e6ccc62b4c3c594c7fbb778530e7922e"
+source = "git+file:///home/thorrester/Documents/GitHub/datafusion?rev=7e2d21ae71816e3cf283c973cc9c9141e3c342c6#7e2d21ae71816e3cf283c973cc9c9141e3c342c6"
 dependencies = [
  "arrow",
  "arrow-select",
@@ -2794,7 +2794,7 @@ dependencies = [
 [[package]]
 name = "datafusion-functions-aggregate-common"
 version = "56.0.0"
-source = "git+file:///home/thorrester/Documents/GitHub/datafusion?rev=005c5051e6ccc62b4c3c594c7fbb778530e7922e#005c5051e6ccc62b4c3c594c7fbb778530e7922e"
+source = "git+file:///home/thorrester/Documents/GitHub/datafusion?rev=7e2d21ae71816e3cf283c973cc9c9141e3c342c6#7e2d21ae71816e3cf283c973cc9c9141e3c342c6"
 dependencies = [
  "arrow",
  "datafusion-common",
@@ -2805,7 +2805,7 @@ dependencies = [
 [[package]]
 name = "datafusion-functions-nested"
 version = "56.0.0"
-source = "git+file:///home/thorrester/Documents/GitHub/datafusion?rev=005c5051e6ccc62b4c3c594c7fbb778530e7922e#005c5051e6ccc62b4c3c594c7fbb778530e7922e"
+source = "git+file:///home/thorrester/Documents/GitHub/datafusion?rev=7e2d21ae71816e3cf283c973cc9c9141e3c342c6#7e2d21ae71816e3cf283c973cc9c9141e3c342c6"
 dependencies = [
  "arrow",
  "arrow-ord",
@@ -2829,7 +2829,7 @@ dependencies = [
 [[package]]
 name = "datafusion-functions-table"
 version = "56.0.0"
-source = "git+file:///home/thorrester/Documents/GitHub/datafusion?rev=005c5051e6ccc62b4c3c594c7fbb778530e7922e#005c5051e6ccc62b4c3c594c7fbb778530e7922e"
+source = "git+file:///home/thorrester/Documents/GitHub/datafusion?rev=7e2d21ae71816e3cf283c973cc9c9141e3c342c6#7e2d21ae71816e3cf283c973cc9c9141e3c342c6"
 dependencies = [
  "arrow",
  "async-trait",
@@ -2846,7 +2846,7 @@ dependencies = [
 [[package]]
 name = "datafusion-functions-variant"
 version = "56.0.0"
-source = "git+file:///home/thorrester/Documents/GitHub/datafusion?rev=005c5051e6ccc62b4c3c594c7fbb778530e7922e#005c5051e6ccc62b4c3c594c7fbb778530e7922e"
+source = "git+file:///home/thorrester/Documents/GitHub/datafusion?rev=7e2d21ae71816e3cf283c973cc9c9141e3c342c6#7e2d21ae71816e3cf283c973cc9c9141e3c342c6"
 dependencies = [
  "arrow",
  "bohmian-parquet-variant",
@@ -2860,7 +2860,7 @@ dependencies = [
 [[package]]
 name = "datafusion-functions-window"
 version = "56.0.0"
-source = "git+file:///home/thorrester/Documents/GitHub/datafusion?rev=005c5051e6ccc62b4c3c594c7fbb778530e7922e#005c5051e6ccc62b4c3c594c7fbb778530e7922e"
+source = "git+file:///home/thorrester/Documents/GitHub/datafusion?rev=7e2d21ae71816e3cf283c973cc9c9141e3c342c6#7e2d21ae71816e3cf283c973cc9c9141e3c342c6"
 dependencies = [
  "arrow",
  "datafusion-common",
@@ -2876,7 +2876,7 @@ dependencies = [
 [[package]]
 name = "datafusion-functions-window-common"
 version = "56.0.0"
-source = "git+file:///home/thorrester/Documents/GitHub/datafusion?rev=005c5051e6ccc62b4c3c594c7fbb778530e7922e#005c5051e6ccc62b4c3c594c7fbb778530e7922e"
+source = "git+file:///home/thorrester/Documents/GitHub/datafusion?rev=7e2d21ae71816e3cf283c973cc9c9141e3c342c6#7e2d21ae71816e3cf283c973cc9c9141e3c342c6"
 dependencies = [
  "datafusion-common",
  "datafusion-physical-expr-common",
@@ -2885,7 +2885,7 @@ dependencies = [
 [[package]]
 name = "datafusion-macros"
 version = "56.0.0"
-source = "git+file:///home/thorrester/Documents/GitHub/datafusion?rev=005c5051e6ccc62b4c3c594c7fbb778530e7922e#005c5051e6ccc62b4c3c594c7fbb778530e7922e"
+source = "git+file:///home/thorrester/Documents/GitHub/datafusion?rev=7e2d21ae71816e3cf283c973cc9c9141e3c342c6#7e2d21ae71816e3cf283c973cc9c9141e3c342c6"
 dependencies = [
  "datafusion-doc",
  "quote",
@@ -2895,7 +2895,7 @@ dependencies = [
 [[package]]
 name = "datafusion-optimizer"
 version = "56.0.0"
-source = "git+file:///home/thorrester/Documents/GitHub/datafusion?rev=005c5051e6ccc62b4c3c594c7fbb778530e7922e#005c5051e6ccc62b4c3c594c7fbb778530e7922e"
+source = "git+file:///home/thorrester/Documents/GitHub/datafusion?rev=7e2d21ae71816e3cf283c973cc9c9141e3c342c6#7e2d21ae71816e3cf283c973cc9c9141e3c342c6"
 dependencies = [
  "arrow",
  "chrono",
@@ -2914,7 +2914,7 @@ dependencies = [
 [[package]]
 name = "datafusion-physical-expr"
 version = "56.0.0"
-source = "git+file:///home/thorrester/Documents/GitHub/datafusion?rev=005c5051e6ccc62b4c3c594c7fbb778530e7922e#005c5051e6ccc62b4c3c594c7fbb778530e7922e"
+source = "git+file:///home/thorrester/Documents/GitHub/datafusion?rev=7e2d21ae71816e3cf283c973cc9c9141e3c342c6#7e2d21ae71816e3cf283c973cc9c9141e3c342c6"
 dependencies = [
  "arrow",
  "arrow-schema",
@@ -2939,7 +2939,7 @@ dependencies = [
 [[package]]
 name = "datafusion-physical-expr-adapter"
 version = "56.0.0"
-source = "git+file:///home/thorrester/Documents/GitHub/datafusion?rev=005c5051e6ccc62b4c3c594c7fbb778530e7922e#005c5051e6ccc62b4c3c594c7fbb778530e7922e"
+source = "git+file:///home/thorrester/Documents/GitHub/datafusion?rev=7e2d21ae71816e3cf283c973cc9c9141e3c342c6#7e2d21ae71816e3cf283c973cc9c9141e3c342c6"
 dependencies = [
  "arrow",
  "datafusion-common",
@@ -2953,7 +2953,7 @@ dependencies = [
 [[package]]
 name = "datafusion-physical-expr-common"
 version = "56.0.0"
-source = "git+file:///home/thorrester/Documents/GitHub/datafusion?rev=005c5051e6ccc62b4c3c594c7fbb778530e7922e#005c5051e6ccc62b4c3c594c7fbb778530e7922e"
+source = "git+file:///home/thorrester/Documents/GitHub/datafusion?rev=7e2d21ae71816e3cf283c973cc9c9141e3c342c6#7e2d21ae71816e3cf283c973cc9c9141e3c342c6"
 dependencies = [
  "arrow",
  "chrono",
@@ -2971,7 +2971,7 @@ dependencies = [
 [[package]]
 name = "datafusion-physical-optimizer"
 version = "56.0.0"
-source = "git+file:///home/thorrester/Documents/GitHub/datafusion?rev=005c5051e6ccc62b4c3c594c7fbb778530e7922e#005c5051e6ccc62b4c3c594c7fbb778530e7922e"
+source = "git+file:///home/thorrester/Documents/GitHub/datafusion?rev=7e2d21ae71816e3cf283c973cc9c9141e3c342c6#7e2d21ae71816e3cf283c973cc9c9141e3c342c6"
 dependencies = [
  "arrow",
  "datafusion-common",
@@ -2991,7 +2991,7 @@ dependencies = [
 [[package]]
 name = "datafusion-physical-plan"
 version = "56.0.0"
-source = "git+file:///home/thorrester/Documents/GitHub/datafusion?rev=005c5051e6ccc62b4c3c594c7fbb778530e7922e#005c5051e6ccc62b4c3c594c7fbb778530e7922e"
+source = "git+file:///home/thorrester/Documents/GitHub/datafusion?rev=7e2d21ae71816e3cf283c973cc9c9141e3c342c6#7e2d21ae71816e3cf283c973cc9c9141e3c342c6"
 dependencies = [
  "arrow",
  "arrow-data",
@@ -3030,7 +3030,7 @@ dependencies = [
 [[package]]
 name = "datafusion-proto"
 version = "56.0.0"
-source = "git+file:///home/thorrester/Documents/GitHub/datafusion?rev=005c5051e6ccc62b4c3c594c7fbb778530e7922e#005c5051e6ccc62b4c3c594c7fbb778530e7922e"
+source = "git+file:///home/thorrester/Documents/GitHub/datafusion?rev=7e2d21ae71816e3cf283c973cc9c9141e3c342c6#7e2d21ae71816e3cf283c973cc9c9141e3c342c6"
 dependencies = [
  "arrow",
  "datafusion-catalog",
@@ -3056,7 +3056,7 @@ dependencies = [
 [[package]]
 name = "datafusion-proto-common"
 version = "56.0.0"
-source = "git+file:///home/thorrester/Documents/GitHub/datafusion?rev=005c5051e6ccc62b4c3c594c7fbb778530e7922e#005c5051e6ccc62b4c3c594c7fbb778530e7922e"
+source = "git+file:///home/thorrester/Documents/GitHub/datafusion?rev=7e2d21ae71816e3cf283c973cc9c9141e3c342c6#7e2d21ae71816e3cf283c973cc9c9141e3c342c6"
 dependencies = [
  "arrow",
  "datafusion-common",
@@ -3066,7 +3066,7 @@ dependencies = [
 [[package]]
 name = "datafusion-proto-models"
 version = "56.0.0"
-source = "git+file:///home/thorrester/Documents/GitHub/datafusion?rev=005c5051e6ccc62b4c3c594c7fbb778530e7922e#005c5051e6ccc62b4c3c594c7fbb778530e7922e"
+source = "git+file:///home/thorrester/Documents/GitHub/datafusion?rev=7e2d21ae71816e3cf283c973cc9c9141e3c342c6#7e2d21ae71816e3cf283c973cc9c9141e3c342c6"
 dependencies = [
  "datafusion-common",
  "datafusion-proto-common",
@@ -3076,7 +3076,7 @@ dependencies = [
 [[package]]
 name = "datafusion-pruning"
 version = "56.0.0"
-source = "git+file:///home/thorrester/Documents/GitHub/datafusion?rev=005c5051e6ccc62b4c3c594c7fbb778530e7922e#005c5051e6ccc62b4c3c594c7fbb778530e7922e"
+source = "git+file:///home/thorrester/Documents/GitHub/datafusion?rev=7e2d21ae71816e3cf283c973cc9c9141e3c342c6#7e2d21ae71816e3cf283c973cc9c9141e3c342c6"
 dependencies = [
  "arrow",
  "datafusion-common",
@@ -3091,7 +3091,7 @@ dependencies = [
 [[package]]
 name = "datafusion-session"
 version = "56.0.0"
-source = "git+file:///home/thorrester/Documents/GitHub/datafusion?rev=005c5051e6ccc62b4c3c594c7fbb778530e7922e#005c5051e6ccc62b4c3c594c7fbb778530e7922e"
+source = "git+file:///home/thorrester/Documents/GitHub/datafusion?rev=7e2d21ae71816e3cf283c973cc9c9141e3c342c6#7e2d21ae71816e3cf283c973cc9c9141e3c342c6"
 dependencies = [
  "arrow-schema",
  "async-trait",
@@ -3106,7 +3106,7 @@ dependencies = [
 [[package]]
 name = "datafusion-sql"
 version = "56.0.0"
-source = "git+file:///home/thorrester/Documents/GitHub/datafusion?rev=005c5051e6ccc62b4c3c594c7fbb778530e7922e#005c5051e6ccc62b4c3c594c7fbb778530e7922e"
+source = "git+file:///home/thorrester/Documents/GitHub/datafusion?rev=7e2d21ae71816e3cf283c973cc9c9141e3c342c6#7e2d21ae71816e3cf283c973cc9c9141e3c342c6"
 dependencies = [
  "arrow",
  "arrow-schema",
@@ -6951,7 +6951,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "03da047801ff44bb6a4d407d4860c05fd70bb81714e6b2f3812603d5b145b042"
 dependencies = [
  "heck",
- "itertools 0.13.0",
+ "itertools 0.10.5",
  "log",
  "multimap",
  "petgraph 0.8.3",
@@ -6972,7 +6972,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b570b25f7617e43d59005d0990ccb79e950a423952cea19671b7a876da390adf"
 dependencies = [
  "anyhow",
- "itertools 0.13.0",
+ "itertools 0.10.5",
  "proc-macro2",
  "quote",
  "syn 2.0.118",
@@ -10181,7 +10181,7 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 [[package]]
 name = "vortex"
 version = "0.1.0"
-source = "git+file:///home/thorrester/Documents/GitHub/vortex?rev=87831634cd5dfa9c904a8abe6a7a471788c6c21d#87831634cd5dfa9c904a8abe6a7a471788c6c21d"
+source = "git+file:///home/thorrester/Documents/GitHub/vortex?rev=48448ed297c16ebf311dd3c7d775869a45123988#48448ed297c16ebf311dd3c7d775869a45123988"
 dependencies = [
  "vortex-alp",
  "vortex-array",
@@ -10219,7 +10219,7 @@ dependencies = [
 [[package]]
 name = "vortex-alp"
 version = "0.1.0"
-source = "git+file:///home/thorrester/Documents/GitHub/vortex?rev=87831634cd5dfa9c904a8abe6a7a471788c6c21d#87831634cd5dfa9c904a8abe6a7a471788c6c21d"
+source = "git+file:///home/thorrester/Documents/GitHub/vortex?rev=48448ed297c16ebf311dd3c7d775869a45123988#48448ed297c16ebf311dd3c7d775869a45123988"
 dependencies = [
  "alp",
  "fearless_simd",
@@ -10239,7 +10239,7 @@ dependencies = [
 [[package]]
 name = "vortex-array"
 version = "0.1.0"
-source = "git+file:///home/thorrester/Documents/GitHub/vortex?rev=87831634cd5dfa9c904a8abe6a7a471788c6c21d#87831634cd5dfa9c904a8abe6a7a471788c6c21d"
+source = "git+file:///home/thorrester/Documents/GitHub/vortex?rev=48448ed297c16ebf311dd3c7d775869a45123988#48448ed297c16ebf311dd3c7d775869a45123988"
 dependencies = [
  "arc-swap",
  "arcref",
@@ -10281,7 +10281,7 @@ dependencies = [
 [[package]]
 name = "vortex-array-macros"
 version = "0.1.0"
-source = "git+file:///home/thorrester/Documents/GitHub/vortex?rev=87831634cd5dfa9c904a8abe6a7a471788c6c21d#87831634cd5dfa9c904a8abe6a7a471788c6c21d"
+source = "git+file:///home/thorrester/Documents/GitHub/vortex?rev=48448ed297c16ebf311dd3c7d775869a45123988#48448ed297c16ebf311dd3c7d775869a45123988"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -10291,7 +10291,7 @@ dependencies = [
 [[package]]
 name = "vortex-arrow"
 version = "0.1.0"
-source = "git+file:///home/thorrester/Documents/GitHub/vortex?rev=87831634cd5dfa9c904a8abe6a7a471788c6c21d#87831634cd5dfa9c904a8abe6a7a471788c6c21d"
+source = "git+file:///home/thorrester/Documents/GitHub/vortex?rev=48448ed297c16ebf311dd3c7d775869a45123988#48448ed297c16ebf311dd3c7d775869a45123988"
 dependencies = [
  "arrow-array",
  "arrow-buffer",
@@ -10317,7 +10317,7 @@ dependencies = [
 [[package]]
 name = "vortex-btrblocks"
 version = "0.1.0"
-source = "git+file:///home/thorrester/Documents/GitHub/vortex?rev=87831634cd5dfa9c904a8abe6a7a471788c6c21d#87831634cd5dfa9c904a8abe6a7a471788c6c21d"
+source = "git+file:///home/thorrester/Documents/GitHub/vortex?rev=48448ed297c16ebf311dd3c7d775869a45123988#48448ed297c16ebf311dd3c7d775869a45123988"
 dependencies = [
  "itertools 0.14.0",
  "parking_lot 0.12.5",
@@ -10348,7 +10348,7 @@ dependencies = [
 [[package]]
 name = "vortex-buffer"
 version = "0.1.0"
-source = "git+file:///home/thorrester/Documents/GitHub/vortex?rev=87831634cd5dfa9c904a8abe6a7a471788c6c21d#87831634cd5dfa9c904a8abe6a7a471788c6c21d"
+source = "git+file:///home/thorrester/Documents/GitHub/vortex?rev=48448ed297c16ebf311dd3c7d775869a45123988#48448ed297c16ebf311dd3c7d775869a45123988"
 dependencies = [
  "allocator-api2",
  "arrow-buffer",
@@ -10365,7 +10365,7 @@ dependencies = [
 [[package]]
 name = "vortex-bytebool"
 version = "0.1.0"
-source = "git+file:///home/thorrester/Documents/GitHub/vortex?rev=87831634cd5dfa9c904a8abe6a7a471788c6c21d#87831634cd5dfa9c904a8abe6a7a471788c6c21d"
+source = "git+file:///home/thorrester/Documents/GitHub/vortex?rev=48448ed297c16ebf311dd3c7d775869a45123988#48448ed297c16ebf311dd3c7d775869a45123988"
 dependencies = [
  "num-traits",
  "vortex-array",
@@ -10379,7 +10379,7 @@ dependencies = [
 [[package]]
 name = "vortex-compressor"
 version = "0.1.0"
-source = "git+file:///home/thorrester/Documents/GitHub/vortex?rev=87831634cd5dfa9c904a8abe6a7a471788c6c21d#87831634cd5dfa9c904a8abe6a7a471788c6c21d"
+source = "git+file:///home/thorrester/Documents/GitHub/vortex?rev=48448ed297c16ebf311dd3c7d775869a45123988#48448ed297c16ebf311dd3c7d775869a45123988"
 dependencies = [
  "num-traits",
  "parking_lot 0.12.5",
@@ -10397,7 +10397,7 @@ dependencies = [
 [[package]]
 name = "vortex-compute"
 version = "0.1.0"
-source = "git+file:///home/thorrester/Documents/GitHub/vortex?rev=87831634cd5dfa9c904a8abe6a7a471788c6c21d#87831634cd5dfa9c904a8abe6a7a471788c6c21d"
+source = "git+file:///home/thorrester/Documents/GitHub/vortex?rev=48448ed297c16ebf311dd3c7d775869a45123988#48448ed297c16ebf311dd3c7d775869a45123988"
 dependencies = [
  "vortex-buffer",
 ]
@@ -10405,7 +10405,7 @@ dependencies = [
 [[package]]
 name = "vortex-datafusion"
 version = "0.1.0"
-source = "git+file:///home/thorrester/Documents/GitHub/vortex?rev=87831634cd5dfa9c904a8abe6a7a471788c6c21d#87831634cd5dfa9c904a8abe6a7a471788c6c21d"
+source = "git+file:///home/thorrester/Documents/GitHub/vortex?rev=48448ed297c16ebf311dd3c7d775869a45123988#48448ed297c16ebf311dd3c7d775869a45123988"
 dependencies = [
  "arrow-array",
  "arrow-schema",
@@ -10440,7 +10440,7 @@ dependencies = [
 [[package]]
 name = "vortex-datetime-parts"
 version = "0.1.0"
-source = "git+file:///home/thorrester/Documents/GitHub/vortex?rev=87831634cd5dfa9c904a8abe6a7a471788c6c21d#87831634cd5dfa9c904a8abe6a7a471788c6c21d"
+source = "git+file:///home/thorrester/Documents/GitHub/vortex?rev=48448ed297c16ebf311dd3c7d775869a45123988#48448ed297c16ebf311dd3c7d775869a45123988"
 dependencies = [
  "num-traits",
  "prost",
@@ -10456,7 +10456,7 @@ dependencies = [
 [[package]]
 name = "vortex-decimal-byte-parts"
 version = "0.1.0"
-source = "git+file:///home/thorrester/Documents/GitHub/vortex?rev=87831634cd5dfa9c904a8abe6a7a471788c6c21d#87831634cd5dfa9c904a8abe6a7a471788c6c21d"
+source = "git+file:///home/thorrester/Documents/GitHub/vortex?rev=48448ed297c16ebf311dd3c7d775869a45123988#48448ed297c16ebf311dd3c7d775869a45123988"
 dependencies = [
  "num-traits",
  "prost",
@@ -10473,7 +10473,7 @@ dependencies = [
 [[package]]
 name = "vortex-edition"
 version = "0.1.0"
-source = "git+file:///home/thorrester/Documents/GitHub/vortex?rev=87831634cd5dfa9c904a8abe6a7a471788c6c21d#87831634cd5dfa9c904a8abe6a7a471788c6c21d"
+source = "git+file:///home/thorrester/Documents/GitHub/vortex?rev=48448ed297c16ebf311dd3c7d775869a45123988#48448ed297c16ebf311dd3c7d775869a45123988"
 dependencies = [
  "parking_lot 0.12.5",
  "vortex-error",
@@ -10483,7 +10483,7 @@ dependencies = [
 [[package]]
 name = "vortex-elias-fano"
 version = "0.1.0"
-source = "git+file:///home/thorrester/Documents/GitHub/vortex?rev=87831634cd5dfa9c904a8abe6a7a471788c6c21d#87831634cd5dfa9c904a8abe6a7a471788c6c21d"
+source = "git+file:///home/thorrester/Documents/GitHub/vortex?rev=48448ed297c16ebf311dd3c7d775869a45123988#48448ed297c16ebf311dd3c7d775869a45123988"
 dependencies = [
  "num-traits",
  "prost",
@@ -10496,7 +10496,7 @@ dependencies = [
 [[package]]
 name = "vortex-error"
 version = "0.1.0"
-source = "git+file:///home/thorrester/Documents/GitHub/vortex?rev=87831634cd5dfa9c904a8abe6a7a471788c6c21d#87831634cd5dfa9c904a8abe6a7a471788c6c21d"
+source = "git+file:///home/thorrester/Documents/GitHub/vortex?rev=48448ed297c16ebf311dd3c7d775869a45123988#48448ed297c16ebf311dd3c7d775869a45123988"
 dependencies = [
  "arrow-schema",
  "flatbuffers",
@@ -10509,7 +10509,7 @@ dependencies = [
 [[package]]
 name = "vortex-expr"
 version = "0.1.0"
-source = "git+file:///home/thorrester/Documents/GitHub/vortex?rev=87831634cd5dfa9c904a8abe6a7a471788c6c21d#87831634cd5dfa9c904a8abe6a7a471788c6c21d"
+source = "git+file:///home/thorrester/Documents/GitHub/vortex?rev=48448ed297c16ebf311dd3c7d775869a45123988#48448ed297c16ebf311dd3c7d775869a45123988"
 dependencies = [
  "itertools 0.14.0",
  "parking_lot 0.12.5",
@@ -10525,7 +10525,7 @@ dependencies = [
 [[package]]
 name = "vortex-fastlanes"
 version = "0.1.0"
-source = "git+file:///home/thorrester/Documents/GitHub/vortex?rev=87831634cd5dfa9c904a8abe6a7a471788c6c21d#87831634cd5dfa9c904a8abe6a7a471788c6c21d"
+source = "git+file:///home/thorrester/Documents/GitHub/vortex?rev=48448ed297c16ebf311dd3c7d775869a45123988#48448ed297c16ebf311dd3c7d775869a45123988"
 dependencies = [
  "fastlanes",
  "fearless_simd",
@@ -10544,7 +10544,7 @@ dependencies = [
 [[package]]
 name = "vortex-file"
 version = "0.1.0"
-source = "git+file:///home/thorrester/Documents/GitHub/vortex?rev=87831634cd5dfa9c904a8abe6a7a471788c6c21d#87831634cd5dfa9c904a8abe6a7a471788c6c21d"
+source = "git+file:///home/thorrester/Documents/GitHub/vortex?rev=48448ed297c16ebf311dd3c7d775869a45123988#48448ed297c16ebf311dd3c7d775869a45123988"
 dependencies = [
  "arrow-array",
  "arrow-schema",
@@ -10594,7 +10594,7 @@ dependencies = [
 [[package]]
 name = "vortex-fsst"
 version = "0.1.0"
-source = "git+file:///home/thorrester/Documents/GitHub/vortex?rev=87831634cd5dfa9c904a8abe6a7a471788c6c21d#87831634cd5dfa9c904a8abe6a7a471788c6c21d"
+source = "git+file:///home/thorrester/Documents/GitHub/vortex?rev=48448ed297c16ebf311dd3c7d775869a45123988#48448ed297c16ebf311dd3c7d775869a45123988"
 dependencies = [
  "fsst-rs",
  "num-traits",
@@ -10611,7 +10611,7 @@ dependencies = [
 [[package]]
 name = "vortex-functions"
 version = "0.1.0"
-source = "git+file:///home/thorrester/Documents/GitHub/vortex?rev=87831634cd5dfa9c904a8abe6a7a471788c6c21d#87831634cd5dfa9c904a8abe6a7a471788c6c21d"
+source = "git+file:///home/thorrester/Documents/GitHub/vortex?rev=48448ed297c16ebf311dd3c7d775869a45123988#48448ed297c16ebf311dd3c7d775869a45123988"
 dependencies = [
  "arrow-buffer",
  "itertools 0.14.0",
@@ -10637,7 +10637,7 @@ dependencies = [
 [[package]]
 name = "vortex-io"
 version = "0.1.0"
-source = "git+file:///home/thorrester/Documents/GitHub/vortex?rev=87831634cd5dfa9c904a8abe6a7a471788c6c21d#87831634cd5dfa9c904a8abe6a7a471788c6c21d"
+source = "git+file:///home/thorrester/Documents/GitHub/vortex?rev=48448ed297c16ebf311dd3c7d775869a45123988#48448ed297c16ebf311dd3c7d775869a45123988"
 dependencies = [
  "async-channel",
  "async-executor",
@@ -10666,7 +10666,7 @@ dependencies = [
 [[package]]
 name = "vortex-ipc"
 version = "0.1.0"
-source = "git+file:///home/thorrester/Documents/GitHub/vortex?rev=87831634cd5dfa9c904a8abe6a7a471788c6c21d#87831634cd5dfa9c904a8abe6a7a471788c6c21d"
+source = "git+file:///home/thorrester/Documents/GitHub/vortex?rev=48448ed297c16ebf311dd3c7d775869a45123988#48448ed297c16ebf311dd3c7d775869a45123988"
 dependencies = [
  "bytes",
  "flatbuffers",
@@ -10682,7 +10682,7 @@ dependencies = [
 [[package]]
 name = "vortex-json"
 version = "0.1.0"
-source = "git+file:///home/thorrester/Documents/GitHub/vortex?rev=87831634cd5dfa9c904a8abe6a7a471788c6c21d#87831634cd5dfa9c904a8abe6a7a471788c6c21d"
+source = "git+file:///home/thorrester/Documents/GitHub/vortex?rev=48448ed297c16ebf311dd3c7d775869a45123988#48448ed297c16ebf311dd3c7d775869a45123988"
 dependencies = [
  "arrow-array",
  "arrow-schema",
@@ -10700,7 +10700,7 @@ dependencies = [
 [[package]]
 name = "vortex-layout"
 version = "0.1.0"
-source = "git+file:///home/thorrester/Documents/GitHub/vortex?rev=87831634cd5dfa9c904a8abe6a7a471788c6c21d#87831634cd5dfa9c904a8abe6a7a471788c6c21d"
+source = "git+file:///home/thorrester/Documents/GitHub/vortex?rev=48448ed297c16ebf311dd3c7d775869a45123988#48448ed297c16ebf311dd3c7d775869a45123988"
 dependencies = [
  "arcref",
  "arrow-array",
@@ -10747,7 +10747,7 @@ dependencies = [
 [[package]]
 name = "vortex-mask"
 version = "0.1.0"
-source = "git+file:///home/thorrester/Documents/GitHub/vortex?rev=87831634cd5dfa9c904a8abe6a7a471788c6c21d#87831634cd5dfa9c904a8abe6a7a471788c6c21d"
+source = "git+file:///home/thorrester/Documents/GitHub/vortex?rev=48448ed297c16ebf311dd3c7d775869a45123988#48448ed297c16ebf311dd3c7d775869a45123988"
 dependencies = [
  "itertools 0.14.0",
  "vortex-buffer",
@@ -10757,7 +10757,7 @@ dependencies = [
 [[package]]
 name = "vortex-metrics"
 version = "0.1.0"
-source = "git+file:///home/thorrester/Documents/GitHub/vortex?rev=87831634cd5dfa9c904a8abe6a7a471788c6c21d#87831634cd5dfa9c904a8abe6a7a471788c6c21d"
+source = "git+file:///home/thorrester/Documents/GitHub/vortex?rev=48448ed297c16ebf311dd3c7d775869a45123988#48448ed297c16ebf311dd3c7d775869a45123988"
 dependencies = [
  "parking_lot 0.12.5",
  "sketches-ddsketch 0.4.2",
@@ -10766,7 +10766,7 @@ dependencies = [
 [[package]]
 name = "vortex-onpair"
 version = "0.1.0"
-source = "git+file:///home/thorrester/Documents/GitHub/vortex?rev=87831634cd5dfa9c904a8abe6a7a471788c6c21d#87831634cd5dfa9c904a8abe6a7a471788c6c21d"
+source = "git+file:///home/thorrester/Documents/GitHub/vortex?rev=48448ed297c16ebf311dd3c7d775869a45123988#48448ed297c16ebf311dd3c7d775869a45123988"
 dependencies = [
  "num-traits",
  "onpair",
@@ -10783,7 +10783,7 @@ dependencies = [
 [[package]]
 name = "vortex-parquet-variant"
 version = "0.1.0"
-source = "git+file:///home/thorrester/Documents/GitHub/vortex?rev=87831634cd5dfa9c904a8abe6a7a471788c6c21d#87831634cd5dfa9c904a8abe6a7a471788c6c21d"
+source = "git+file:///home/thorrester/Documents/GitHub/vortex?rev=48448ed297c16ebf311dd3c7d775869a45123988#48448ed297c16ebf311dd3c7d775869a45123988"
 dependencies = [
  "arrow-array",
  "arrow-buffer",
@@ -10805,7 +10805,7 @@ dependencies = [
 [[package]]
 name = "vortex-pco"
 version = "0.1.0"
-source = "git+file:///home/thorrester/Documents/GitHub/vortex?rev=87831634cd5dfa9c904a8abe6a7a471788c6c21d#87831634cd5dfa9c904a8abe6a7a471788c6c21d"
+source = "git+file:///home/thorrester/Documents/GitHub/vortex?rev=48448ed297c16ebf311dd3c7d775869a45123988#48448ed297c16ebf311dd3c7d775869a45123988"
 dependencies = [
  "pco",
  "prost",
@@ -10819,7 +10819,7 @@ dependencies = [
 [[package]]
 name = "vortex-scan"
 version = "0.1.0"
-source = "git+file:///home/thorrester/Documents/GitHub/vortex?rev=87831634cd5dfa9c904a8abe6a7a471788c6c21d#87831634cd5dfa9c904a8abe6a7a471788c6c21d"
+source = "git+file:///home/thorrester/Documents/GitHub/vortex?rev=48448ed297c16ebf311dd3c7d775869a45123988#48448ed297c16ebf311dd3c7d775869a45123988"
 dependencies = [
  "async-lock",
  "async-trait",
@@ -10847,7 +10847,7 @@ dependencies = [
 [[package]]
 name = "vortex-sequence"
 version = "0.1.0"
-source = "git+file:///home/thorrester/Documents/GitHub/vortex?rev=87831634cd5dfa9c904a8abe6a7a471788c6c21d#87831634cd5dfa9c904a8abe6a7a471788c6c21d"
+source = "git+file:///home/thorrester/Documents/GitHub/vortex?rev=48448ed297c16ebf311dd3c7d775869a45123988#48448ed297c16ebf311dd3c7d775869a45123988"
 dependencies = [
  "num-traits",
  "prost",
@@ -10865,7 +10865,7 @@ dependencies = [
 [[package]]
 name = "vortex-session"
 version = "0.1.0"
-source = "git+file:///home/thorrester/Documents/GitHub/vortex?rev=87831634cd5dfa9c904a8abe6a7a471788c6c21d#87831634cd5dfa9c904a8abe6a7a471788c6c21d"
+source = "git+file:///home/thorrester/Documents/GitHub/vortex?rev=48448ed297c16ebf311dd3c7d775869a45123988#48448ed297c16ebf311dd3c7d775869a45123988"
 dependencies = [
  "arc-swap",
  "lasso",
@@ -10877,7 +10877,7 @@ dependencies = [
 [[package]]
 name = "vortex-sparse"
 version = "0.1.0"
-source = "git+file:///home/thorrester/Documents/GitHub/vortex?rev=87831634cd5dfa9c904a8abe6a7a471788c6c21d#87831634cd5dfa9c904a8abe6a7a471788c6c21d"
+source = "git+file:///home/thorrester/Documents/GitHub/vortex?rev=48448ed297c16ebf311dd3c7d775869a45123988#48448ed297c16ebf311dd3c7d775869a45123988"
 dependencies = [
  "itertools 0.14.0",
  "num-traits",
@@ -10893,7 +10893,7 @@ dependencies = [
 [[package]]
 name = "vortex-utils"
 version = "0.1.0"
-source = "git+file:///home/thorrester/Documents/GitHub/vortex?rev=87831634cd5dfa9c904a8abe6a7a471788c6c21d#87831634cd5dfa9c904a8abe6a7a471788c6c21d"
+source = "git+file:///home/thorrester/Documents/GitHub/vortex?rev=48448ed297c16ebf311dd3c7d775869a45123988#48448ed297c16ebf311dd3c7d775869a45123988"
 dependencies = [
  "dashmap 6.2.1",
  "hashbrown 0.17.1",
@@ -10902,7 +10902,7 @@ dependencies = [
 [[package]]
 name = "vortex-uuid"
 version = "0.1.0"
-source = "git+file:///home/thorrester/Documents/GitHub/vortex?rev=87831634cd5dfa9c904a8abe6a7a471788c6c21d#87831634cd5dfa9c904a8abe6a7a471788c6c21d"
+source = "git+file:///home/thorrester/Documents/GitHub/vortex?rev=48448ed297c16ebf311dd3c7d775869a45123988#48448ed297c16ebf311dd3c7d775869a45123988"
 dependencies = [
  "arrow-array",
  "arrow-schema",
@@ -10917,7 +10917,7 @@ dependencies = [
 [[package]]
 name = "vortex-zigzag"
 version = "0.1.0"
-source = "git+file:///home/thorrester/Documents/GitHub/vortex?rev=87831634cd5dfa9c904a8abe6a7a471788c6c21d#87831634cd5dfa9c904a8abe6a7a471788c6c21d"
+source = "git+file:///home/thorrester/Documents/GitHub/vortex?rev=48448ed297c16ebf311dd3c7d775869a45123988#48448ed297c16ebf311dd3c7d775869a45123988"
 dependencies = [
  "num-traits",
  "vortex-array",
@@ -10932,7 +10932,7 @@ dependencies = [
 [[package]]
 name = "vortex-zstd"
 version = "0.1.0"
-source = "git+file:///home/thorrester/Documents/GitHub/vortex?rev=87831634cd5dfa9c904a8abe6a7a471788c6c21d#87831634cd5dfa9c904a8abe6a7a471788c6c21d"
+source = "git+file:///home/thorrester/Documents/GitHub/vortex?rev=48448ed297c16ebf311dd3c7d775869a45123988#48448ed297c16ebf311dd3c7d775869a45123988"
 dependencies = [
  "itertools 0.14.0",
  "num-traits",
@@ -11425,10 +11425,12 @@ version = "0.4.1"
 dependencies = [
  "ahash",
  "aho-corasick",
+ "allocator-api2",
  "arrayvec",
  "arrow",
  "arrow-array",
  "arrow-cast",
+ "arrow-data",
  "arrow-ipc",
  "arrow-schema",
  "async-compression",
@@ -11451,15 +11453,32 @@ dependencies = [
  "clap",
  "clap_builder",
  "compression-codecs",
+ "concurrent-queue",
  "console",
  "crossbeam-epoch",
  "crossbeam-utils",
  "crypto-common 0.1.7",
+ "dashmap 6.2.1",
+ "datafusion",
+ "datafusion-common",
+ "datafusion-datasource",
+ "datafusion-datasource-arrow",
+ "datafusion-datasource-csv",
+ "datafusion-datasource-json",
+ "datafusion-datasource-parquet",
+ "datafusion-execution",
+ "datafusion-expr",
+ "datafusion-functions-nested",
+ "datafusion-functions-table",
+ "datafusion-physical-expr",
+ "datafusion-physical-expr-common",
+ "datafusion-physical-plan",
  "digest 0.10.7",
  "digest 0.11.3",
  "either",
  "errno",
  "fastrand",
+ "flatbuffers",
  "flate2",
  "foldhash 0.2.0",
  "form_urlencoded",
@@ -11493,9 +11512,8 @@ dependencies = [
  "lexical-parse-integer",
  "lexical-util",
  "libc",
- "liblzma",
- "liblzma-sys",
  "linux-raw-sys",
+ "lock_api 0.4.14",
  "log",
  "md-5",
  "memchr",
@@ -11511,6 +11529,9 @@ dependencies = [
  "opentelemetry",
  "opentelemetry-proto",
  "opentelemetry_sdk",
+ "parking_lot 0.12.5",
+ "parking_lot_core 0.9.12",
+ "parquet",
  "percent-encoding",
  "petgraph 0.8.3",
  "phf 0.12.1",
@@ -11530,6 +11551,7 @@ dependencies = [
  "regex-syntax",
  "reqwest 0.12.28",
  "reqwest 0.13.4",
+ "ring",
  "rmcp",
  "rustix",
  "rustls",
@@ -11580,7 +11602,9 @@ dependencies = [
  "zerocopy",
  "zeroize",
  "zstd 0.13.3",
+ "zstd 0.14.5",
  "zstd-safe 7.2.4",
+ "zstd-safe 8.4.0",
  "zstd-sys",
 ]
 
@@ -11824,6 +11848,7 @@ dependencies = [
  "url",
  "uuid",
  "wiremock",
+ "workspace-hack",
  "wyrd-benchmark",
  "wyrd-client",
  "wyrd-queue",

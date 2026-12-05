@@ -482,7 +482,6 @@ static PROCESS: LazyLock<VortexSession> = LazyLock::new(|| {
         .and_then(|()| session.enable_edition(WYRD_2026_11_0))
         .expect("a fresh Vortex session enables the frozen core and wyrd editions");
     session.register(PartitionSession::default());
-    session.register(vortex::expr::stats::StatsSession::default());
     session
 });
 
@@ -1088,9 +1087,10 @@ impl SealedRun {
         self.into_batches_as(logical, batch_rows)
     }
 
-    /// The run's sealed schema with each top-level Variant column in the
-    /// storage its `wyrd.variant.v1` layout records: the shredded columns a
-    /// decode in this schema returns without reconstructing a value.
+    /// The run's sealed schema with each Variant column (top-level or nested
+    /// inside structs and lists) in the storage its `wyrd.variant.v1` layout
+    /// records: the shredded columns a decode in this schema returns without
+    /// reconstructing a value.
     ///
     /// A Variant column whose chunks record different storages, or no
     /// Variant layout, keeps its unshredded logical storage.
@@ -1101,36 +1101,13 @@ impl SealedRun {
     /// stored `typed_value` dtype has no Arrow export.
     pub fn stored_schema(&self) -> Result<SchemaRef, VortexFormatError> {
         let storages = self.variant_storages()?;
+        let mut path = Vec::new();
         let fields = self
             .seal
             .schema()
             .fields()
             .iter()
-            .map(|field| {
-                let Some((has_value, typed_value)) = is_variant(field)
-                    .then(|| storages.get(field.name().as_str()))
-                    .flatten()
-                    .and_then(|storages| single(storages))
-                else {
-                    return Ok(Arc::clone(field));
-                };
-                let mut children = vec![Field::new("metadata", DataType::Binary, false)];
-                if *has_value {
-                    children.push(Field::new("value", DataType::Binary, true));
-                }
-                if let Some(typed_value) = typed_value {
-                    let typed = PROCESS.arrow().to_arrow_field("typed_value", typed_value)?;
-                    children.push(plain_field(&typed));
-                }
-                Ok(Arc::new(
-                    Field::new(
-                        field.name(),
-                        DataType::Struct(children.into()),
-                        field.is_nullable(),
-                    )
-                    .with_metadata(field.metadata().clone()),
-                ))
-            })
+            .map(|field| stored_field(field, &mut path, &storages))
             .collect::<VortexResult<Fields>>()?;
         Ok(Arc::new(Schema::new_with_metadata(
             fields,
@@ -1159,7 +1136,7 @@ impl SealedRun {
                 .transpose()?;
             let expected = (children.find("value").is_some(), typed_value);
             let stored = storages
-                .get(field.name().as_str())
+                .get(&vec![field.name().clone()])
                 .and_then(|storages| single(storages));
             if stored != Some(&expected) {
                 return Ok(false);
@@ -1168,15 +1145,16 @@ impl SealedRun {
         Ok(true)
     }
 
-    /// The storages of the `wyrd.variant.v1` layouts under each top-level
-    /// column, deduplicated in footer order.
+    /// The storages of the `wyrd.variant.v1` layouts at each field path
+    /// (struct field names from the root), deduplicated in footer order.
     ///
     /// # Errors
     ///
     /// Returns the Vortex error when a layout's children cannot be read.
-    fn variant_storages(&self) -> VortexResult<HashMap<String, Vec<VariantStorage>>> {
+    fn variant_storages(&self) -> VortexResult<HashMap<Vec<String>, Vec<VariantStorage>>> {
         let mut storages = HashMap::new();
-        collect_variant_storages(self.file.footer().layout(), None, &mut storages)?;
+        let mut path = Vec::new();
+        collect_variant_storages(self.file.footer().layout(), &mut path, &mut storages)?;
         Ok(storages)
     }
 
@@ -1447,32 +1425,124 @@ fn single(storages: &[VariantStorage]) -> Option<&VariantStorage> {
     }
 }
 
+/// Rewrites `field` so any Variant at `path` (or nested inside structs and
+/// lists beneath it) takes its recorded `wyrd.variant.v1` storage.
+///
+/// # Errors
+///
+/// Returns the Vortex error when a stored `typed_value` dtype has no Arrow
+/// export.
+fn stored_field(
+    field: &FieldRef,
+    path: &mut Vec<String>,
+    storages: &HashMap<Vec<String>, Vec<VariantStorage>>,
+) -> VortexResult<FieldRef> {
+    path.push(field.name().clone());
+    let rewritten = stored_field_at_path(field, path, storages)?;
+    path.pop();
+    Ok(rewritten)
+}
+
+/// Rewrites `field` using the already-pushed `path`.
+///
+/// # Errors
+///
+/// Returns the Vortex error when a stored `typed_value` dtype has no Arrow
+/// export.
+fn stored_field_at_path(
+    field: &FieldRef,
+    path: &mut Vec<String>,
+    storages: &HashMap<Vec<String>, Vec<VariantStorage>>,
+) -> VortexResult<FieldRef> {
+    if is_variant(field) {
+        let Some((has_value, typed_value)) =
+            storages.get(path).and_then(|storages| single(storages))
+        else {
+            return Ok(Arc::clone(field));
+        };
+        let mut children = vec![Field::new("metadata", DataType::Binary, false)];
+        if *has_value {
+            children.push(Field::new("value", DataType::Binary, true));
+        }
+        if let Some(typed_value) = typed_value {
+            let typed = PROCESS.arrow().to_arrow_field("typed_value", typed_value)?;
+            children.push(plain_field(&typed));
+        }
+        return Ok(Arc::new(
+            Field::new(
+                field.name(),
+                DataType::Struct(children.into()),
+                field.is_nullable(),
+            )
+            .with_metadata(field.metadata().clone()),
+        ));
+    }
+    match field.data_type() {
+        DataType::Struct(children) => {
+            let rewritten = children
+                .iter()
+                .map(|child| stored_field(child, path, storages))
+                .collect::<VortexResult<Fields>>()?;
+            Ok(Arc::new(
+                Field::new(
+                    field.name(),
+                    DataType::Struct(rewritten),
+                    field.is_nullable(),
+                )
+                .with_metadata(field.metadata().clone()),
+            ))
+        }
+        DataType::List(item) => {
+            let rewritten = stored_field_at_path(item, path, storages)?;
+            Ok(Arc::new(
+                Field::new(field.name(), DataType::List(rewritten), field.is_nullable())
+                    .with_metadata(field.metadata().clone()),
+            ))
+        }
+        DataType::LargeList(item) => {
+            let rewritten = stored_field_at_path(item, path, storages)?;
+            Ok(Arc::new(
+                Field::new(
+                    field.name(),
+                    DataType::LargeList(rewritten),
+                    field.is_nullable(),
+                )
+                .with_metadata(field.metadata().clone()),
+            ))
+        }
+        _ => Ok(Arc::clone(field)),
+    }
+}
+
 /// Records the storage of every `wyrd.variant.v1` layout under `layout`
-/// against the top-level column it belongs to, `column` once a struct field
-/// child has named it.
+/// against its struct-field path from the root.
 ///
 /// # Errors
 ///
 /// Returns the Vortex error when a layout's children cannot be read.
 fn collect_variant_storages(
     layout: &vortex::layout::LayoutRef,
-    column: Option<&str>,
-    storages: &mut HashMap<String, Vec<VariantStorage>>,
+    path: &mut Vec<String>,
+    storages: &mut HashMap<Vec<String>, Vec<VariantStorage>>,
 ) -> VortexResult<()> {
-    if let (Some(column), Some(variant)) = (column, layout.as_opt::<WyrdVariant>()) {
+    if !path.is_empty()
+        && let Some(variant) = layout.as_opt::<WyrdVariant>()
+    {
         let storage = (variant.has_value(), variant.typed_value().cloned());
-        let column = storages.entry(column.to_owned()).or_default();
-        if !column.contains(&storage) {
-            column.push(storage);
+        let entry = storages.entry(path.clone()).or_default();
+        if !entry.contains(&storage) {
+            entry.push(storage);
         }
         return Ok(());
     }
     for (child, kind) in layout.children()?.iter().zip(layout.child_types()) {
-        let name = match (&kind, column) {
-            (vortex::layout::LayoutChildType::Field(name), None) => Some(name.as_ref()),
-            _ => column,
-        };
-        collect_variant_storages(child, name, storages)?;
+        if let vortex::layout::LayoutChildType::Field(name) = &kind {
+            path.push(name.as_ref().to_owned());
+            collect_variant_storages(child, path, storages)?;
+            path.pop();
+        } else {
+            collect_variant_storages(child, path, storages)?;
+        }
     }
     Ok(())
 }

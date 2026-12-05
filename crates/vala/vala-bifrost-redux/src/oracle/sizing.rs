@@ -174,4 +174,13 @@ impl OracleScans {
         }
         Ok(total)
     }
+
+    /// Returns `true` when any scan's [`OracleTableProvider::scan_size`] fell
+    /// back on a cold/unread footer or filter metadata segment.
+    #[must_use]
+    pub(super) fn had_cold_sizing(&self) -> bool {
+        self.scans
+            .iter()
+            .any(|scan| scan.provider.had_cold_sizing())
+    }
 }

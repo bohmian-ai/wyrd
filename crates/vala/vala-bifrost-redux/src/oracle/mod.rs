@@ -3158,6 +3158,7 @@ impl Oracle {
             .map_err(|error| map_query_planning_error(&error))?;
         physical_planning.done();
         if logical_cacheable
+            && !scans.had_cold_sizing()
             && let Some(phys_key) = physical_cache_key
             && live.tables.values().all(|routes| routes.routes.is_empty())
             && let Some(template) = prepare_cached_physical_plan(

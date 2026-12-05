@@ -1860,6 +1860,13 @@ pub(crate) struct OracleTableProvider {
     /// predicates beyond `pushed`, so a scope-narrowed scan never pollutes
     /// another scan sharing the same pushed filters.
     pruned: std::sync::Mutex<Vec<(Vec<Expr>, PrePrunedPlan)>>,
+    /// Set to `true` by [`Self::scan_size`] whenever any candidate file fell
+    /// back because its footer or filter metadata segment was not yet cached.
+    ///
+    /// Used by the physical-plan cache to skip admitting cold, un-prepruned
+    /// plans so the subsequent warm query can pre-prune from cached footers
+    /// and cache the optimal plan instead.
+    cold_sizing: AtomicBool,
 }
 
 /// Maximum number of distinct filter-set entries retained in each per-query
@@ -2077,18 +2084,32 @@ fn normalize_filter_key(filters: &[Expr]) -> Vec<Expr> {
         .collect()
 }
 
-/// Returns whether `scope_filters` carries the exact same normalized
-/// conjunction-split predicates as `pushed` (i.e. no extra above-scan
-/// predicates contributed to file elimination).
+/// Returns whether `scope_filters` carries the exact same deduplicated set of
+/// normalized conjunction-split predicates as `pushed` (i.e. no extra
+/// above-scan predicates contributed to file elimination).
+///
+/// `OracleScans::collect` concatenates `TableScan.filters` with the `Filter`
+/// directly above it, so any `TableProviderFilterPushDown::Inexact` predicate
+/// appears twice in `scope_filters` and once in `pushed`. Deduplicating both
+/// sides ensures repeated inexact predicates still match while any distinct
+/// above-scan predicate still returns `false`.
 fn scope_filters_match_pushed(pushed: &[Expr], scope_filters: &[Expr]) -> bool {
     let normalize_conjuncts = |exprs: &[Expr]| -> Vec<Expr> {
-        exprs
+        let mut out = Vec::new();
+        for expr in exprs
             .iter()
             .flat_map(datafusion::logical_expr::utils::split_conjunction)
             .map(|expr| datafusion::logical_expr::expr_rewriter::unnormalize_col(expr.clone()))
-            .collect()
+        {
+            if !out.contains(&expr) {
+                out.push(expr);
+            }
+        }
+        out
     };
-    normalize_conjuncts(pushed) == normalize_conjuncts(scope_filters)
+    let pushed_set = normalize_conjuncts(pushed);
+    let scope_set = normalize_conjuncts(scope_filters);
+    pushed_set.len() == scope_set.len() && scope_set.iter().all(|expr| pushed_set.contains(expr))
 }
 
 /// Per-file pruning result from single-pass [`OracleTableProvider::scan_size`],
@@ -2217,6 +2238,7 @@ impl OracleTableProvider {
             live: live.map(std::sync::OnceLock::from).unwrap_or_default(),
             planned: std::sync::Mutex::new(Vec::new()),
             pruned: std::sync::Mutex::new(Vec::new()),
+            cold_sizing: AtomicBool::new(false),
         })
     }
 }
@@ -2411,6 +2433,12 @@ impl OracleTableProvider {
         let _ = self.live.set(routes);
     }
 
+    /// Returns `true` when [`Self::scan_size`] encountered any candidate file
+    /// whose footer or pruning metadata segment was not yet cached.
+    pub(super) fn had_cold_sizing(&self) -> bool {
+        self.cold_sizing.load(Ordering::Acquire)
+    }
+
     /// Estimates what one scan of this table reads, before its physical plan
     /// exists: the bytes, and the row groups of its Parquet files.
     ///
@@ -2551,7 +2579,9 @@ impl OracleTableProvider {
         let mut kept_splits = 0_usize;
         let mut pruned_by_statistics = pre_dropped_bounds.saturating_add(scope_dropped_bounds);
         let mut pruned_by_bloom = 0_usize;
+        let mut had_cold_fallback = false;
         for (file, sizing) in results {
+            had_cold_fallback |= sizing.fell_back;
             persisted = persisted.plus(sizing.size);
             persisted_compressed = persisted_compressed.saturating_add(sizing.compressed_bytes);
             if sizing.keep {
@@ -2570,6 +2600,9 @@ impl OracleTableProvider {
                     }
                 }
             }
+        }
+        if had_cold_fallback {
+            self.cold_sizing.store(true, Ordering::Release);
         }
         if matches_pushed {
             let plan = PrePrunedPlan {

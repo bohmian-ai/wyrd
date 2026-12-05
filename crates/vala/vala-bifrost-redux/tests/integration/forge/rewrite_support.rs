@@ -549,7 +549,8 @@ impl PromotedRewriteFixture {
                 std::io::Write::write_all(&mut tmp, &bytes).expect("write temp vortex file");
                 let run = vala_bifrost_redux::vortex::SealedRun::open_recovered(tmp.path())
                     .expect("produced object is sealed Vortex");
-                run.into_batches(None, 8_192)
+                let stored = run.stored_schema().expect("produced Vortex stored schema");
+                run.into_batches_as(stored, 8_192)
                     .expect("produced Vortex reader")
                     .collect::<Result<Vec<_>, _>>()
                     .expect("produced Vortex batches")
